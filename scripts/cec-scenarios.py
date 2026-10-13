@@ -7,6 +7,7 @@ run directory or this process. Public evidence contains checks, IDs and times.
 from __future__ import annotations
 import argparse
 import base64
+import binascii
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -18,6 +19,54 @@ import subprocess
 import sys
 import time
 import uuid
+
+
+# Only commands used by these maintained scenarios, never caller-supplied argv.
+WALLET_COMMANDS = frozenset({"address", "status", "send", "receive", "retry", "scan"})
+WALLET_ERRORS = frozenset({
+    "INVALID_CEC_ADDRESS", "WRONG_NETWORK_OR_PROFILE", "INVALID_WALLET_ARTIFACT",
+    "WALLET_NOT_SYNCHRONIZED", "UNVERIFIED_OR_REWOUND_HISTORY", "INVALID_RECEIPT",
+    "RECIPIENT_OR_AMOUNT_MISMATCH", "NATIVE_CRYPTOGRAPHY_FAILED",
+    "INVALID_NOTE_COMMITMENT_OR_OWNERSHIP", "INSUFFICIENT_SPENDABLE_NOTES",
+    "CHECKPOINTED_CONSOLIDATION_REQUIRED", "ARITHMETIC_OVERFLOW",
+    "LOCAL_WALLET_RESOURCE_LIMIT", "WALLET_IO_ERROR", "PRIVATE_FILE_PERMISSIONS_REQUIRED",
+    "WALLET_ALREADY_OPEN", "AGE_ENCRYPTION_ERROR", "MISSING_OR_STALE_OPERATION_JOURNAL",
+    "PERSISTENCE_UNCERTAIN_REOPEN_REQUIRED", "OS_ENTROPY_UNAVAILABLE",
+    "UNKNOWN_OUTGOING_OPERATION", "RECOVERY_NOT_AUTHORIZED_OR_GUARDED",
+    "TERMINAL_OR_SUPERSEDED_OPERATION", "INVALID_WALLET_COMMAND",
+    "INVALID_WALLET_CONFIGURATION", "INVALID_TRUSTED_GENESIS_OR_PROFILE",
+    "INVALID_SIGNED_CHECKPOINT_HISTORY", "INVALID_REMOTE_EVIDENCE",
+    "HISTORY_SYNC_DEADLINE_REACHED",
+})
+WALLET_STATES = {
+    "send": frozenset({"PENDING_UNKNOWN"}),
+    "retry": frozenset({"PENDING_UNKNOWN"}),
+    "receive": frozenset({"FINAL_NOT_YET_SPENDABLE", "CHECKPOINTED"}),
+    "scan": frozenset({"INDEPENDENT_SCAN_COMPLETE"}),
+}
+WALLET_OUTPUT_LIMIT = 65536
+
+
+def wallet_error_code(stderr):
+    for code in WALLET_ERRORS:
+        if stderr in (code.encode("ascii"), code.encode("ascii") + b"\n"):
+            return code
+    return "WALLET_STDERR_UNCLASSIFIED" if stderr else "WALLET_STDERR_EMPTY"
+
+
+def payment_transaction_id(payment):
+    """cec-crypto::transaction_id framing; byte identity, not proof verification.
+
+    Keep this tiny helper local: other Python oracles are not frozen bundle roles.
+    """
+    return hashlib.sha256(b"CEC\0" + (5).to_bytes(2, "little") + b"TX-ID"
+                          + (1).to_bytes(2, "little")
+                          + len(payment).to_bytes(8, "little") + payment).hexdigest()
+
+
+def transaction_id_shape(value):
+    return (type(value) is str and len(value) == 64
+            and all(c in "0123456789abcdef" for c in value))
 
 
 class ScenarioError(Exception):
@@ -76,6 +125,7 @@ class Scenario:
         self.checks = []
         self.api = [v["api_address"] for v in run.manifest["validators"]]
         self.wallet_configs = {}
+        self.wallet_sequence = 0
         self.result = {"schema": "cec-scenario-result-v0", "scenario": name, "status": "RUNNING",
                        "run_id": run.manifest["run_id"], "manifest_sha256": run.manifest_hash,
                        "mode": run.manifest["mode"], "events": self.events, "checks": self.checks,
@@ -99,24 +149,134 @@ class Scenario:
             self.wallet_configs[key] = path
         return self.wallet_configs[key]
 
+    def retain_wallet_output(self, sequence, stdout, stderr):
+        # The existing aggregate limit remains unchanged. Give each stream room
+        # before distributing spare capacity; record every truncation explicitly.
+        out_length = min(len(stdout), WALLET_OUTPUT_LIMIT // 2)
+        err_length = min(len(stderr), WALLET_OUTPUT_LIMIT - out_length)
+        out_length = min(len(stdout), WALLET_OUTPUT_LIMIT - err_length)
+        self.lab.private(self.directory, directory=True)
+        self.lab.private(self.private, directory=True)
+        directory = os.open(self.private, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(directory)
+            require(info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700,
+                    "WALLET_DIAGNOSTICS_PERMISSIONS")
+            for suffix, data in (("stdout", stdout[:out_length]), ("stderr", stderr[:err_length])):
+                descriptor = os.open(f"wallet-{sequence:04d}.{suffix}",
+                                     os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                     0o600, dir_fd=directory)
+                with os.fdopen(descriptor, "wb") as stream:
+                    os.fchmod(stream.fileno(), 0o600)
+                    stream.write(data)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+        return out_length < len(stdout), err_length < len(stderr)
+
     def wallet(self, name, command, *options, api_index=0, expected_error=None):
+        require(command in WALLET_COMMANDS, "UNSUPPORTED_SCENARIO_WALLET_COMMAND")
+        require(expected_error is None or expected_error in WALLET_ERRORS,
+                "UNSUPPORTED_EXPECTED_WALLET_ERROR")
         argv = [self.run.binary("wallet"), command, "--config", str(self.config(name, api_index)), *map(str, options)]
+        self.wallet_sequence += 1
         start = time.monotonic_ns()
-        completed = subprocess.run(argv, cwd=self.run.path, capture_output=True, timeout=120,
-                                   env={**os.environ, "RAYON_NUM_THREADS": "2", "GOMAXPROCS": "1"}, check=False)
+        returncode, stdout, stderr = None, b"", b""
+        try:
+            completed = subprocess.run(argv, cwd=self.run.path, capture_output=True, timeout=120,
+                                       env={**os.environ, "RAYON_NUM_THREADS": "2", "GOMAXPROCS": "1"}, check=False)
+            returncode, stdout, stderr = completed.returncode, completed.stdout, completed.stderr
+            classification = "signal" if returncode < 0 else "normal_exit"
+        except subprocess.TimeoutExpired as error:
+            stdout, stderr = error.output or b"", error.stderr or b""
+            classification = "timeout"
+        except OSError:
+            classification = "spawn_error"
         duration = time.monotonic_ns() - start
-        require(len(completed.stdout) + len(completed.stderr) <= 65536, "WALLET_OUTPUT_LIMIT")
-        # Never export this raw output: status explicitly contains private data.
+        code = wallet_error_code(stderr)
+        refusal = (classification == "normal_exit" and returncode > 0 and code == expected_error)
+        failure = ({"signal": "WALLET_SIGNAL", "timeout": "WALLET_TIMEOUT",
+                    "spawn_error": "WALLET_SPAWN_ERROR"}.get(classification))
+        if failure is None:
+            if expected_error is not None and not refusal:
+                failure = "EXPECTED_WALLET_ERROR_NOT_OBSERVED"
+            elif expected_error is None and returncode != 0:
+                failure = "WALLET_" + command.upper() + "_FAILED"
+        # Append the observed child outcome before retention or assertions can
+        # fail. Never export raw bytes, argv, arbitrary text, or stream hashes.
+        self.event("wallet_child", sequence=self.wallet_sequence, command=command,
+                   duration_ns=duration, returncode=returncode, classification=classification,
+                   code=code, wrapper_failure=failure, diagnostics="pending",
+                   capture_complete=False, stdout_truncated=None, stderr_truncated=None)
+        observation = self.events[-1]
+        try:
+            out_cut, err_cut = self.retain_wallet_output(self.wallet_sequence, stdout, stderr)
+        except Exception:
+            observation["diagnostics"] = "failed"
+            raise ScenarioError("WALLET_DIAGNOSTICS_FAILED") from None
+        observation.update(diagnostics="retained", stdout_truncated=out_cut, stderr_truncated=err_cut,
+                           capture_complete=classification in {"normal_exit", "signal"} and not (out_cut or err_cut))
+        require(len(stdout) + len(stderr) <= WALLET_OUTPUT_LIMIT, "WALLET_OUTPUT_LIMIT")
+        require(failure is None, failure)
         if expected_error is not None:
-            require(completed.returncode != 0 and completed.stderr.strip() == expected_error.encode(),
-                    "EXPECTED_WALLET_ERROR_NOT_OBSERVED")
-            self.event("wallet_expected_rejection", code=expected_error, duration_ns=duration)
+            self.event("wallet_expected_rejection", code=code, returncode=returncode,
+                       sequence=self.wallet_sequence, duration_ns=duration)
             return None
-        require(completed.returncode == 0, "WALLET_" + command.upper() + "_FAILED")
-        value = json.loads(completed.stdout)
-        public = {"state": value.get("state")} if command in ["send", "receive", "retry", "scan"] else {}
+        try:
+            value = json.loads(stdout)
+        except (ValueError, UnicodeError):
+            raise ScenarioError("WALLET_JSON_INVALID") from None
+        require(type(value) is dict, "WALLET_JSON_INVALID")
+        public = {}
+        if command in WALLET_STATES:
+            state = value.get("state")
+            require(type(state) is str and state in WALLET_STATES[command], "WALLET_STATE_UNCLASSIFIED")
+            public["state"] = state
+        if command in {"send", "receive", "retry"}:
+            require(transaction_id_shape(value.get("tx_id_hex")), "WALLET_TX_ID_INVALID")
         self.event("wallet_command", command=command, duration_ns=duration, **public)
         return value
+
+    def replay_checkpointed_payment(self, index, tx, checkpoint):
+        """Observe duplicate admission only; native recipients/replay verify money."""
+        require(transaction_id_shape(tx) and type(checkpoint) is dict
+                and checkpoint.get("tx_id_hex") == tx and checkpoint.get("status") == "CHECKPOINTED"
+                and type(checkpoint.get("checkpoint_height")) is int
+                and 0 < checkpoint["checkpoint_height"] < 2**64, "REPLAY_CHECKPOINT_IDENTITY")
+        # Read only the manifest-bound public capacity report, never wallet state.
+        path = self.lab.immutable_file(self.run.path, "capacity-report.json")
+        require(self.lab.digest(path) == self.run.manifest["immutable_files_sha256"].get("capacity-report.json"),
+                "REPLAY_CAPACITY_BINDING")
+        capacity = self.lab.read_json(path)
+        limit = capacity.get("max_transaction_bytes")
+        require(type(limit) is int and 0 < limit <= 1048576
+                and capacity.get("max_api_response_bytes") == self.lab.MAX_RESPONSE,
+                "REPLAY_CAPACITY_BOUND")
+        artifact = self.request(index, "get_artifact", tx_id_hex=tx, kind="payment")
+        require(type(artifact) is dict and artifact.get("tx_id_hex") == tx
+                and artifact.get("kind") == "payment", "REPLAY_ARTIFACT_IDENTITY")
+        encoded = artifact.get("artifact_b64")
+        require(type(encoded) is str and 0 < len(encoded) <= 4 * ((limit + 2) // 3)
+                and len(encoded) < self.lab.MAX_RESPONSE, "REPLAY_ARTIFACT_BOUND")
+        try:
+            payment = base64.b64decode(encoded, validate=True)
+        except (ValueError, binascii.Error):
+            raise ScenarioError("REPLAY_ARTIFACT_ENCODING") from None
+        require(0 < len(payment) <= limit, "REPLAY_PAYMENT_BOUND")
+        require(base64.b64encode(payment).decode("ascii") == encoded, "REPLAY_ARTIFACT_ENCODING")
+        require(payment_transaction_id(payment) == tx, "REPLAY_PAYMENT_ID_MISMATCH")
+        duplicate = self.request(index, "submit_payment", payment_b64=encoded)
+        id_matches = type(duplicate) is dict and duplicate.get("tx_id_hex") == tx
+        checkpointed = type(duplicate) is dict and duplicate.get("status") == "CHECKPOINTED"
+        height_matches = (type(duplicate) is dict and type(duplicate.get("checkpoint_height")) is int
+                          and duplicate["checkpoint_height"] == checkpoint["checkpoint_height"])
+        self.event("checkpointed_duplicate_transport", tx_id_hex=tx,
+                   height=checkpoint["checkpoint_height"], submissions=1,
+                   response_id_matches=id_matches, response_checkpointed=checkpointed,
+                   response_height_matches=height_matches)
+        require(id_matches and checkpointed and height_matches, "REPLAY_DUPLICATE_MISMATCH")
 
     def payment_request(self, wallet, amount, label):
         address = self.wallet(wallet, "address")["address"]
@@ -184,8 +344,11 @@ class Scenario:
         self.checked("SIGNED_HISTORY_WITNESS_SPENDABLE", scan["state"] == "INDEPENDENT_SCAN_COMPLETE"
                      and int(balance["balances_atomic"]["SPENDABLE"]) == 40
                      and int(balance["balances_atomic"]["FINAL_NOT_YET_SPENDABLE"]) == 0)
-        resent = self.wallet("alice", "retry", "--tx-id", tx)
-        self.checked("ORIGINAL_EXACT_RETRY_AFTER_CHECKPOINT", resent["tx_id_hex"] == tx and resent["admission_reported"])
+        self.wallet("alice", "retry", "--tx-id", tx,
+                    expected_error="TERMINAL_OR_SUPERSEDED_OPERATION")
+        self.checked("CHECKPOINTED_WALLET_RETRY_REFUSED", True)
+        self.replay_checkpointed_payment(1, tx, checkpoint)
+        self.checked("ORIGINAL_EXACT_BYTES_NETWORK_REPLAY", True)
         spent = self.wallet("recipient", "send", "--request", second, api_index=1)
         second_tx = spent["tx_id_hex"]
         self.checked("GENUINE_RECIPIENT_RESPEND_SUBMITTED", second_tx != tx and spent["admission_reported"])
@@ -256,7 +419,8 @@ class Scenario:
         if error:
             self.result["error"] = error
         self.lab.write_new(self.directory / "result.json", self.lab.encoded(self.result))
-        return {"status": status, "scenario": self.name, "evidence": str(self.directory / "result.json"),
+        return {"status": status, "scenario": self.name,
+                "evidence": str((self.directory / "result.json").relative_to(self.run.path)),
                 "checks_passed": len(self.checks), "error": error}
 
 
@@ -279,7 +443,7 @@ def main():
             else:
                 scenario.run_outage()
     except Exception as error:
-        failure = str(error) if isinstance(error, ScenarioError) else type(error).__name__
+        failure = str(error) if isinstance(error, ScenarioError) else "SCENARIO_UNCLASSIFIED_FAILURE"
     if scenario and scenario.restart_required:
         try:
             # Run.start owns its own lock; never call it while the scenario's
@@ -288,7 +452,7 @@ def main():
             scenario.checked("OWNED_VALIDATOR_RESTARTED_FROM_RETAINED_HISTORY", restarted["ready"])
             scenario.event("validator_rejoined")
         except Exception as error:
-            scenario.result["restart_error"] = type(error).__name__
+            scenario.result["restart_error"] = "OWNED_VALIDATOR_RESTART_FAILED"
             failure = failure or "OWNED_VALIDATOR_RESTART_FAILED"
     result = scenario.finish("FAIL" if failure else "PASS", failure) if scenario else {"status": "FAIL", "error": failure}
     print(json.dumps(result, sort_keys=True))
