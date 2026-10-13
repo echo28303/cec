@@ -279,6 +279,54 @@ impl Server {
         let _ = self.task.await;
     }
 }
+/// Synchronous local-fault fixtures use the ordinary bounded HTTP server and
+/// its existing dependency runtime. Create and drop this owner outside Tokio.
+#[cfg(feature = "local-fault-tests")]
+pub struct LocalFaultServer {
+    runtime: tokio::runtime::Runtime,
+    server: Option<Server>,
+}
+#[cfg(feature = "local-fault-tests")]
+impl LocalFaultServer {
+    pub fn address(&self) -> SocketAddr {
+        self.server.as_ref().expect("held local server").address
+    }
+}
+#[cfg(feature = "local-fault-tests")]
+impl Drop for LocalFaultServer {
+    fn drop(&mut self) {
+        if let Some(server) = self.server.take() {
+            self.runtime.block_on(server.shutdown());
+        }
+    }
+}
+/// This is a synchronous wrapper only; `serve` retains all loopback, body,
+/// response, concurrency and connection-lifetime checks.
+#[cfg(feature = "local-fault-tests")]
+pub fn serve_blocking_for_local_fault<F, Fut>(
+    address: SocketAddr,
+    max_body: usize,
+    max_connections: usize,
+    handler: F,
+) -> Result<LocalFaultServer>
+where
+    F: Fn(Request, Option<String>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Response> + Send + 'static,
+{
+    if tokio::runtime::Handle::try_current().is_ok() {
+        return Err(Code::Malformed);
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|_| Code::Unavailable)?;
+    let server = runtime.block_on(serve(address, max_body, max_connections, handler))?;
+    Ok(LocalFaultServer {
+        runtime,
+        server: Some(server),
+    })
+}
 struct CappedJson {
     bytes: Vec<u8>,
 }
@@ -390,6 +438,52 @@ mod tests {
     use super::*;
     use std::cell::Cell;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    #[cfg(feature = "local-fault-tests")]
+    fn local_fault_blocking_server_preserves_bounds_and_owned_shutdown() {
+        for (address, body, connections) in [
+            ("192.0.2.1:0", 128, 1),
+            ("127.0.0.1:0", 0, 1),
+            ("127.0.0.1:0", 128, 0),
+            ("127.0.0.1:0", usize::MAX, 2),
+        ] {
+            assert!(matches!(
+                serve_blocking_for_local_fault(
+                    address.parse().unwrap(),
+                    body,
+                    connections,
+                    |_, _| async { Response::success(serde_json::json!({"bounded":true})) }
+                ),
+                Err(Code::Malformed)
+            ));
+        }
+        let server =
+            serve_blocking_for_local_fault("127.0.0.1:0".parse().unwrap(), 128, 1, |_, _| async {
+                Response::success(serde_json::json!({"bounded":true}))
+            })
+            .unwrap();
+        let address = server.address();
+        assert!(address.ip().is_loopback());
+        let response = post_blocking(address, &Request::GetHealth, 4096, Duration::from_secs(2))
+            .unwrap()
+            .into_result()
+            .unwrap();
+        assert_eq!(response, serde_json::json!({"bounded":true}));
+        drop(server);
+        assert!(post_blocking(address, &Request::GetHealth, 4096, Duration::from_secs(1)).is_err());
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "local-fault-tests")]
+    async fn local_fault_blocking_server_refuses_nested_runtime() {
+        assert!(matches!(
+            serve_blocking_for_local_fault("127.0.0.1:0".parse().unwrap(), 128, 1, |_, _| async {
+                Response::success(serde_json::json!({"bounded":true}))
+            }),
+            Err(Code::Malformed)
+        ));
+    }
 
     #[tokio::test]
     async fn guarded_request_refuses_socket_write_after_connect() {

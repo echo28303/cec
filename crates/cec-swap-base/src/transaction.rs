@@ -105,7 +105,7 @@ pub fn sign_public_candidate(
 ) -> Result<Vec<u8>, Error> {
     use cec_swap_core::{
         adapter::Action,
-        public_policy::{CHAIN_ID, policy_digest},
+        public_policy::{CHAIN_ID, PolicyVersion},
     };
     permit.check().map_err(|_| Error::Terms)?;
     agreement.validate().map_err(|_| Error::Terms)?;
@@ -170,21 +170,24 @@ pub fn sign_public_candidate(
         ),
         _ => return Err(Error::Terms),
     };
-    use cec_swap_core::public_policy::{ACTION_FEE, GAS, MAX_FEE_PER_GAS, MAX_PRIORITY_FEE};
+    use cec_swap_core::public_policy::{MAX_FEE_PER_GAS, MAX_PRIORITY_FEE};
+    let version = PolicyVersion::from_agreement(agreement).map_err(|_| Error::Terms)?;
+    let gas = version.gas();
+    let action_fee = version.action_fee();
     if plan.chain != CHAIN_ID
         || plan.to != permit.destination()
         || expected != data
         || plan.gas == 0
-        || plan.gas > GAS[index]
-        || (index == 1 || index == 3) && plan.gas != GAS[index]
+        || plan.gas > gas[index]
+        || (index == 1 || index == 3) && plan.gas != gas[index]
         || plan.max_fee > MAX_FEE_PER_GAS
         || plan.priority_fee > MAX_PRIORITY_FEE
         || plan.l1_fee_cap != 0
         || (plan.gas as u128)
             .checked_mul(plan.max_fee)
             .ok_or(Error::Reserve)?
-            > ACTION_FEE[index]
-        || permit.policy_digest() != policy_digest()
+            > action_fee[index]
+        || permit.policy_digest() != version.digest()
         || permit.value() != plan.value
         || data.len() > 1_000_000
         || <sha2::Sha256 as sha2::Digest>::digest(data).as_slice() != plan.calldata_digest

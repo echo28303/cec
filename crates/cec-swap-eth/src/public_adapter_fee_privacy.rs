@@ -30,8 +30,13 @@ impl RpcTransport for Capture {
 
 #[test]
 fn actual_private_claim_and_withdrawal_fee_reads_never_estimate_calldata() {
+    actual_private_claim_and_withdrawal_fee_reads_never_estimate_calldata_for(PolicyVersion::V1)
+}
+fn actual_private_claim_and_withdrawal_fee_reads_never_estimate_calldata_for(
+    version: PolicyVersion,
+) {
     let _clock = TEST_CLOCK.lock().unwrap();
-    let f = Fixture::new();
+    let f = Fixture::new_for(version);
     f.rpc.advance(5, header(5).timestamp);
     let requests = Arc::new(Mutex::new(Vec::new()));
     let rpc = Capture {
@@ -97,8 +102,11 @@ fn actual_private_claim_and_withdrawal_fee_reads_never_estimate_calldata() {
 
 #[test]
 fn actual_five_fee_samples_and_secret_safe_failure_classes() {
+    actual_five_fee_samples_and_secret_safe_failure_classes_for(PolicyVersion::V1)
+}
+fn actual_five_fee_samples_and_secret_safe_failure_classes_for(version: PolicyVersion) {
     let _clock = TEST_CLOCK.lock().unwrap();
-    let f = Fixture::new();
+    let f = Fixture::new_for(version);
     f.rpc.advance(5, header(5).timestamp);
     let history = Arc::new(Mutex::new(Some(
         json!({"oldestBlock":"0x1","baseFeePerGas":["0x1","0x1","0x1","0x1","0x3b9aca00","0x1"],"reward":[["0x77359400"],["0x3b9aca00"],["0x11e1a300"],["0xb2d05e00"],["0xee6b2800"]]}),
@@ -164,4 +172,15 @@ fn actual_five_fee_samples_and_secret_safe_failure_classes() {
         .unwrap_err();
     assert_eq!(error, Error::Adapter);
     assert!(!error.to_string().contains(&hex::encode([11; 32])));
+}
+
+// Fresh v1.1 bindings exercise the same original component tables.
+#[test]
+fn policy_v11_actual_private_claim_and_withdrawal_fee_reads_never_estimate_calldata() {
+    actual_private_claim_and_withdrawal_fee_reads_never_estimate_calldata_for(PolicyVersion::V1_1)
+}
+
+#[test]
+fn policy_v11_actual_five_fee_samples_and_secret_safe_failure_classes() {
+    actual_five_fee_samples_and_secret_safe_failure_classes_for(PolicyVersion::V1_1)
 }

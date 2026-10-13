@@ -21,4 +21,4 @@ rcgen = "=0.13.2"
 ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "zeroize"] }
 
 [features]
-local-fault-tests = []
+local-fault-tests = ["cec-swap-core/local-fault-tests"]

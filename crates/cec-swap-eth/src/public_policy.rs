@@ -372,6 +372,9 @@ pub(crate) struct Fixture {
 }
 impl Fixture {
     pub fn new() -> Self {
+        Self::new_for(PolicyVersion::V1)
+    }
+    pub fn new_for(version: PolicyVersion) -> Self {
         CLOCK.store(T0, Ordering::SeqCst);
         let artifact: Value = serde_json::from_str(include_str!(
             "../../../contracts/native-eth-swap/artifacts/NativeEthSwap.bytecode.json"
@@ -393,6 +396,7 @@ impl Fixture {
         let deadlines = deadline_profile(T0).unwrap();
         let key = Secret::generate().unwrap();
         let owner = cec_swap_base::transaction::address_for_key(key.as_bytes()).unwrap();
+        let fees = version.action_fee();
         let agreement = Agreement {
             schema: 2,
             protocol: 1,
@@ -414,10 +418,10 @@ impl Fixture {
             external_min_receive: 1000,
             fees: FeePolicy {
                 cec_native_fee: 1,
-                external_funding_max: ACTION_FEE[0],
-                external_claim_max: ACTION_FEE[1],
-                external_refund_max: ACTION_FEE[2],
-                external_withdrawal_max: ACTION_FEE[3],
+                external_funding_max: fees[0],
+                external_claim_max: fees[1],
+                external_refund_max: fees[2],
+                external_withdrawal_max: fees[3],
                 cec_payer: Role::CecContributor,
                 external_payer: Role::ExternalContributor,
             },
@@ -432,7 +436,7 @@ impl Fixture {
             cec_fee_policy: [12; 32],
             external_expiry: deadlines.external_expiry,
             quote_expiry: deadlines.activation,
-            confirmation_policy: policy_digest(),
+            confirmation_policy: version.digest(),
             deadlines: deadlines.deadlines,
             nonce: [13; 32],
             cec_identity: ed25519_dalek::SigningKey::from_bytes(&[14; 32])
@@ -454,7 +458,8 @@ impl Fixture {
             nonce: agreement.nonce,
             offer: id,
         };
-        let account = PublicAccount::initialize(
+        let account = PublicAccount::initialize_for(
+            version,
             owner,
             Role::CecContributor,
             id,
@@ -470,7 +475,7 @@ impl Fixture {
         .unwrap();
         let recovery = AdapterRecovery {
             schema: 2,
-            policy: policy_digest(),
+            policy: version.digest(),
             agreement: id,
             pins: pins.clone(),
             terms,
@@ -493,6 +498,12 @@ impl Fixture {
             events: BTreeMap::new(),
             key: Some(key),
         };
+        assert_eq!(PolicyVersion::from_agreement(&agreement).unwrap(), version);
+        assert_eq!(recovery.policy, version.digest());
+        assert_eq!(recovery.agreement, agreement.digest().unwrap());
+        assert_eq!(recovery.account.policy_version, version);
+        assert_eq!(recovery.account.agreement, recovery.agreement);
+        assert_eq!(recovery.terms.offer, recovery.agreement);
         let rpc = MockRpc(Arc::new(Mutex::new(RpcState {
             latest: 1,
             safe: 1,

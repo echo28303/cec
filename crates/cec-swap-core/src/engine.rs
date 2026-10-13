@@ -372,6 +372,9 @@ impl PublicRecoverySnapshot {
     pub fn status(&self, swap: Hash) -> Result<Status> {
         self.engine.status(swap)
     }
+    pub fn retained_head(&self) -> Result<Hash> {
+        self.engine.public_retained_head()
+    }
     pub fn state_digest(&self) -> Result<Hash> {
         self.check_current()?;
         match &self.engine.journal {
@@ -467,6 +470,84 @@ struct PublicObservationDelta {
 
 /// One process/writer owns the durable lease. Public status is secret-free;
 /// status itself does not scan. `reconcile` is the explicit persistent scan.
+#[derive(Default)]
+struct PublicFinancialHistory {
+    seen: [Vec<LegState>; 2],
+    latest: [Option<LegState>; 2],
+}
+type PublicFinancialFacts = BTreeMap<Hash, PublicFinancialHistory>;
+fn authenticated_financial_fact(state: &LegState) -> bool {
+    matches!(state, LegState::Funded(f) if f.assurance.accepted())
+        || state.terminal()
+        || matches!(state, LegState::WithdrawalCredit { assurance, .. } if assurance.accepted())
+}
+/// Exact monetary identity, distinct from health and the current native
+/// endorsement cursor. The complete observations remain in the journal.
+fn same_financial_identity(left: &LegState, right: &LegState) -> bool {
+    match (left, right) {
+        (LegState::Funded(a), LegState::Funded(b)) if a.cec_branches.is_some() => {
+            a.agreement_digest == b.agreement_digest
+                && a.locator == b.locator
+                && a.cec_branches == b.cec_branches
+                && a.assurance == b.assurance
+        }
+        (
+            LegState::WithdrawalCredit {
+                locator: a,
+                assurance: aa,
+                beneficiary: ab,
+                amount: am,
+                resolution: ar,
+                ..
+            },
+            LegState::WithdrawalCredit {
+                locator: b,
+                assurance: ba,
+                beneficiary: bb,
+                amount: bm,
+                resolution: br,
+                ..
+            },
+        ) => a == b && aa == ba && ab == bb && am == bm && ar == br,
+        _ => left == right,
+    }
+}
+fn new_financial_fact(leg: &LegState, retained: &[LegState]) -> bool {
+    if !retained
+        .iter()
+        .any(|previous| same_financial_identity(previous, leg))
+    {
+        return true;
+    }
+    if let LegState::WithdrawalCredit {
+        withdrawal: WithdrawalState::Failed { locator },
+        ..
+    } = leg
+    {
+        return !retained.iter().any(|previous| same_financial_identity(previous, leg)
+            && matches!(previous, LegState::WithdrawalCredit { withdrawal: WithdrawalState::Failed { locator: previous }, .. } if previous == locator));
+    }
+    false
+}
+fn retain_public_financial_facts(facts: &mut PublicFinancialFacts, state: &State) {
+    for (swap, record) in &state.records {
+        if let Some(observation) = &record.observation {
+            for (index, leg) in [&observation.cec, &observation.external]
+                .into_iter()
+                .enumerate()
+            {
+                if authenticated_financial_fact(leg) {
+                    let history = facts.entry(*swap).or_default();
+                    let retained = &mut history.seen[index];
+                    if new_financial_fact(leg, retained) {
+                        retained.push(leg.clone());
+                    }
+                    history.latest[index] = Some(leg.clone());
+                }
+            }
+        }
+    }
+}
 pub struct SwapEngine {
     journal: EngineJournal,
     state: State,
@@ -475,6 +556,10 @@ pub struct SwapEngine {
     // Runtime authority is never reconstructed from a raw backup. A coherent
     // older stream cannot prove the absence of hidden signing history.
     public_eth_resume_ready: bool,
+    // Accounting classification only: authenticated durable history, including
+    // facts preceding a routine Unknown interval. Never serialized or used as
+    // current financial/signing authority; old replay state remains unchanged.
+    public_financial_facts: PublicFinancialFacts,
 }
 // Stable frontend boundary carries separate CAS, intent, authority and adapter
 // arguments; keep those explicit rather than folding authority into a boolean.
@@ -497,8 +582,8 @@ impl SwapEngine {
     ) -> Result<Self> {
         Err(Error::ProductionDisabled)
     }
-    #[cfg(test)]
-    pub(crate) fn create_public_fixture(
+    #[cfg(any(test, feature = "local-fault-tests"))]
+    pub fn create_public_fixture(
         directory: &Path,
         keyring: &Path,
         policy: PublicPolicy,
@@ -514,10 +599,10 @@ impl SwapEngine {
         let journal = PublicJournal::create(
             directory,
             keyring,
-            public_policy::policy_digest(),
+            budget.policy_version()?.digest(),
             &raw,
             "PUBLIC_ENGINE_CREATED",
-            Usage::default(),
+            budget.forecast()?,
             budget,
         )?;
         let local = LocalPolicy {
@@ -533,6 +618,7 @@ impl SwapEngine {
             policy: local,
             public_policy: Some(policy),
             public_eth_resume_ready: true,
+            public_financial_facts: BTreeMap::new(),
         })
     }
     fn restore_public_reader(
@@ -543,10 +629,11 @@ impl SwapEngine {
     ) -> Result<Self> {
         policy.validate()?;
         let mut state: Option<State> = None;
+        let mut financial_facts = PublicFinancialFacts::new();
         let journal = PublicJournal::open(
             directory,
             keyring,
-            public_policy::policy_digest(),
+            budget.policy_version()?.digest(),
             |record: &PublicRecord| {
                 match &record.update {
                     crate::public_store::Update::FullSnapshot { state: raw } => {
@@ -571,6 +658,7 @@ impl SwapEngine {
                 for r in s.records.values() {
                     policy.accepts(&r.quote.terms)?;
                 }
+                retain_public_financial_facts(&mut financial_facts, s);
                 Ok(hash(&encode(s)?))
             },
             budget,
@@ -588,6 +676,7 @@ impl SwapEngine {
             policy: local,
             public_policy: Some(policy),
             public_eth_resume_ready: false,
+            public_financial_facts: financial_facts,
         };
         s.validate_state()?;
         for (swap, r) in &s.state.records {
@@ -634,8 +723,8 @@ impl SwapEngine {
         };
         Ok(j.state_digest())
     }
-    #[cfg(test)]
-    pub(crate) fn open_public_fixture(
+    #[cfg(any(test, feature = "local-fault-tests"))]
+    pub fn open_public_fixture(
         directory: &Path,
         keyring: &Path,
         policy: PublicPolicy,
@@ -646,8 +735,8 @@ impl SwapEngine {
     /// A raw replay is diagnostic only. This capability requires an independently
     /// retained latest complete head, checked against the fully replayed stream.
     /// No shipped public execution constructor uses this test-only authority.
-    #[cfg(test)]
-    pub(crate) fn open_public_fixture_trusted_head(
+    #[cfg(any(test, feature = "local-fault-tests"))]
+    pub fn open_public_fixture_trusted_head(
         directory: &Path,
         keyring: &Path,
         policy: PublicPolicy,
@@ -661,8 +750,30 @@ impl SwapEngine {
         reader.public_eth_resume_ready = true;
         Ok(reader)
     }
+    pub fn public_role_budget(&self) -> Result<SharedRoleBudget> {
+        self.journal.check_current()?;
+        match &self.journal {
+            EngineJournal::Public(j) => Ok(j.budget()),
+            _ => Err(Error::ProductionDisabled),
+        }
+    }
+    /// Identity of the authenticated durable journal held by this engine.
+    /// A coalesced observation can change live state without committing it;
+    /// recovery bindings must use this identity rather than encoding live state.
+    /// This does not acquire another writer or grant recovery signing authority.
+    pub fn public_durable_recovery_identity(&self) -> Result<(Hash, Hash)> {
+        let EngineJournal::Public(j) = &self.journal else {
+            return Err(Error::ProductionDisabled);
+        };
+        j.check_current()?;
+        Ok((j.head(), j.state_digest()))
+    }
     pub fn public_eth_signing_ready(&self) -> bool {
         self.public_policy.is_some() && self.public_eth_resume_ready
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture_public_retained_head(&self) -> Result<Hash> {
+        self.public_retained_head()
     }
     fn public_retained_head(&self) -> Result<Hash> {
         let EngineJournal::Public(j) = &self.journal else {
@@ -770,6 +881,7 @@ impl SwapEngine {
             policy,
             public_policy: None,
             public_eth_resume_ready: false,
+            public_financial_facts: BTreeMap::new(),
         })
     }
     pub fn open(directory: &Path, keyring: &Path, policy: LocalPolicy) -> Result<Self> {
@@ -782,6 +894,7 @@ impl SwapEngine {
             policy,
             public_policy: None,
             public_eth_resume_ready: false,
+            public_financial_facts: BTreeMap::new(),
         };
         s.validate_state()?;
         Ok(s)
@@ -793,6 +906,66 @@ impl SwapEngine {
             .get(&swap)
             .and_then(|r| r.public_observation.clone())
             .ok_or(Error::Unknown)
+    }
+    fn public_retained_preparation(
+        &self,
+        r: &Record,
+        intent: Hash,
+        action: Action,
+        signer: &SignerRef,
+        adapter: &mut impl ChainAdapter,
+    ) -> Result<bool> {
+        if r.outbox.iter().any(|out| out.intent == intent) {
+            return Ok(false);
+        }
+        let Some(retained) = self.state.intents.get(&intent) else {
+            return Ok(false);
+        };
+        if retained.swap != r.quote.terms.digest()? || retained.action != Some(action) {
+            return Err(Error::Intent);
+        }
+        if !r.signers.contains(signer) {
+            return Err(Error::Signer);
+        }
+        adapter.retained_public_preparation_matches(&r.quote.terms, intent, action, signer)
+    }
+    /// Planner-only observation loan for a saved operation. It issues no permit
+    /// and preserves the raw authenticated observation and signing history.
+    pub(crate) fn public_retry_observation(
+        &self,
+        swap: Hash,
+        intent: Hash,
+        action: Action,
+        signer: &SignerRef,
+        adapter: &mut impl ChainAdapter,
+    ) -> Result<PublicObservation> {
+        self.journal.check_current()?;
+        let r = self.state.records.get(&swap).ok_or(Error::Unknown)?;
+        let retained = self.state.intents.get(&intent).ok_or(Error::Intent)?;
+        if retained.swap != swap || retained.action != Some(action) {
+            return Err(Error::Intent);
+        }
+        self.require_public_signing_history(action, r.public_evidence.is_some())?;
+        self.adapter_matches(&r.quote.terms, adapter)?;
+        if let Some(out) = public_execution_outbox(r, intent, action, None)? {
+            validate_effect(&r.quote.terms, action, signer, &out.effect)?;
+            adapter.validate_effect(&r.quote.terms, &out.effect)?;
+        }
+        let owned = self.public_retained_preparation(r, intent, action, signer, adapter)?;
+        public_execution_observation_owned(r, intent, action, None, owned)
+    }
+    pub(crate) fn public_retained_action_matches(
+        &self,
+        swap: Hash,
+        intent: Hash,
+        action: Action,
+    ) -> Result<bool> {
+        self.journal.check_current()?;
+        Ok(self
+            .state
+            .intents
+            .get(&intent)
+            .is_some_and(|saved| saved.swap == swap && saved.action == Some(action)))
     }
     pub fn agreement(&self, swap: Hash) -> Result<Agreement> {
         self.journal.check_current()?;
@@ -1582,6 +1755,7 @@ impl SwapEngine {
             policy,
             public_policy: None,
             public_eth_resume_ready: false,
+            public_financial_facts: BTreeMap::new(),
         };
         engine.validate_state()?;
         Ok(engine)
@@ -1659,6 +1833,9 @@ impl SwapEngine {
         .map_err(|_| Error::Terms)?;
         let budget = j.budget();
         budget.check_identity(public_policy::CHAIN_ID, address, swap)?;
+        if budget.policy_version()? != public_policy::PolicyVersion::from_agreement(&quote.terms)? {
+            return Err(Error::Terms);
+        }
         adapter.refresh_public_exposure_census(&quote.terms, &budget)?;
         self.require_public_exposure_capacity()?;
         if (role == Role::CecContributor
@@ -1777,6 +1954,299 @@ impl SwapEngine {
         }
         Ok(())
     }
+    /// An exact protective command can retain its required headers after the
+    /// routine partition is full. Historical events or a completed payment
+    /// never turn ordinary observations into recovery writes.
+    fn observe_public_operation(
+        &self,
+        swap: Hash,
+        action: Action,
+        intent: Hash,
+        adapter: &mut impl ChainAdapter,
+    ) -> Result<PublicObservation> {
+        let r = self.state.records.get(&swap).ok_or(Error::Unknown)?;
+        let now = r
+            .public_observation
+            .as_ref()
+            .ok_or(Error::Stale)?
+            .safety_now()?;
+        let mut protective = self.public_recovery_storage_eligible(swap, action, intent, now)?;
+        let mut routine = None;
+        if !protective {
+            let observed = adapter.observe_public(&r.quote.terms)?;
+            protective = self.public_recovery_storage_eligible(
+                swap,
+                action,
+                intent,
+                observed.safety_now()?,
+            )?;
+            routine = Some(observed);
+        }
+        if protective {
+            let budget = match &self.journal {
+                EngineJournal::Public(j) => j.budget(),
+                _ => return Err(Error::ProductionDisabled),
+            };
+            let permit = RecoveryObservationPermit::new(&r.quote.terms, action, intent, budget)?;
+            adapter.observe_public_for_recovery(&r.quote.terms, &permit)
+        } else {
+            routine.ok_or(Error::Stale)
+        }
+    }
+    pub(crate) fn public_recovery_storage_eligible(
+        &self,
+        swap: Hash,
+        action: Action,
+        _intent: Hash,
+        now: u64,
+    ) -> Result<bool> {
+        self.journal.check_current()?;
+        let r = self.state.records.get(&swap).ok_or(Error::Unknown)?;
+        if r.public_terminal_proof
+            .as_ref()
+            .is_some_and(|proof| proof.eth_paid || proof.account_closed)
+        {
+            return Ok(false);
+        }
+        let retained_external = self.public_recovery_storage_external(swap)?;
+        let external = retained_external.as_ref();
+        let resolved_funding = self.public_financial_facts.get(&swap).is_some_and(|facts| {
+            facts.seen[1].iter().any(|fact| {
+                matches!(
+                    fact,
+                    LegState::WithdrawalCredit { .. }
+                        | LegState::Claimed { .. }
+                        | LegState::Refunded { .. }
+                )
+            })
+        });
+        let paid_history = self.public_financial_facts.get(&swap).is_some_and(|facts| {
+            facts.seen[1]
+                .iter()
+                .any(|fact| matches!(fact, LegState::Claimed { .. } | LegState::Refunded { .. }))
+        });
+        let unresolved_funding = !resolved_funding
+            && matches!(external, Some(LegState::Funded(f)) if f.assurance.accepted());
+        Ok(match action {
+            Action::RefundExternal => {
+                r.role == Role::ExternalContributor
+                    && unresolved_funding
+                    && now >= r.quote.terms.external_expiry
+            }
+            Action::ClaimExternal => {
+                r.role == Role::CecContributor
+                    && unresolved_funding
+                    && r.public_evidence.is_some()
+                    && now < r.quote.terms.external_expiry
+            }
+            Action::WithdrawExternal { destination } => {
+                destination != [0; 20]
+                    && !paid_history
+                    && !r.public_terminal_proof.as_ref().is_some_and(|p| p.eth_paid)
+                    && matches!(external, Some(LegState::WithdrawalCredit { assurance, beneficiary, amount, .. })
+                    if assurance.accepted() && *amount == r.quote.terms.external_gross
+                    && beneficiary.as_slice() == if r.role == Role::CecContributor {
+                        r.quote.terms.external_claim_destination.as_slice()
+                    } else { r.quote.terms.external_refund_destination.as_slice() })
+            }
+            _ => false,
+        })
+    }
+    pub(crate) fn public_recovery_storage_external(&self, swap: Hash) -> Result<Option<LegState>> {
+        let r = self.state.records.get(&swap).ok_or(Error::Unknown)?;
+        let external = r.observation.as_ref().map(|o| &o.external);
+        let external = if matches!(
+            external,
+            Some(
+                LegState::Unknown
+                    | LegState::Preparing
+                    | LegState::FundingPending { .. }
+                    | LegState::ClaimPending { .. }
+                    | LegState::RefundPending { .. }
+                    | LegState::Attention
+            )
+        ) {
+            self.public_financial_facts
+                .get(&swap)
+                .and_then(|facts| facts.latest[1].as_ref())
+                .or(external)
+        } else {
+            external
+        };
+        Ok(external.cloned())
+    }
+    pub(crate) fn reconcile_public_recovery(
+        &mut self,
+        swap: Hash,
+        action: Action,
+        intent: Hash,
+        now: u64,
+        adapter: &mut impl ChainAdapter,
+    ) -> Result<()> {
+        if !self.public_recovery_storage_eligible(swap, action, intent, now)? {
+            return Err(Error::State);
+        }
+        let r = self.state.records.get(&swap).ok_or(Error::Unknown)?;
+        self.adapter_matches(&r.quote.terms, adapter)?;
+        self.require_public_signing_history(action, r.public_evidence.is_some())?;
+        self.persist_public_disclosure(swap, adapter)?;
+        let o = self.observe_public_operation(swap, action, intent, adapter)?;
+        let class = if o
+            .eth
+            .as_ref()
+            .is_some_and(|e| e.coherent && e.exact_identity && e.extends_retained_finalized)
+        {
+            WriteClass::EssentialRecovery
+        } else {
+            WriteClass::Routine
+        };
+        self.refresh_public_projection(swap, o.safety_now()?)?;
+        let mut next = self.state.clone();
+        install_public_observation(next.records.get_mut(&swap).ok_or(Error::Unknown)?, o)?;
+        self.commit_public_refresh(next, swap, class, "EXACT_RECOVERY_OBSERVATION_ACQUISITION")
+    }
+    fn observe_public_retirement(
+        &self,
+        swap: Hash,
+        action: Action,
+        original_intent: Hash,
+        adapter: &mut impl ChainAdapter,
+    ) -> Result<PublicObservation> {
+        self.observe_public_retained_nonce(swap, action, original_intent, false, adapter)
+            .map(|(observation, _)| observation)
+    }
+    fn observe_public_retained_nonce(
+        &self,
+        swap: Hash,
+        action: Action,
+        original_intent: Hash,
+        replacement: bool,
+        adapter: &mut impl ChainAdapter,
+    ) -> Result<(PublicObservation, bool)> {
+        // The caller has independently recovered this exact intent's retained
+        // nonce from the adapter before reaching this storage boundary.
+        let original = self
+            .state
+            .intents
+            .get(&original_intent)
+            .ok_or(Error::Intent)?;
+        if original.swap != swap || original.action != Some(action) {
+            return Err(Error::Intent);
+        }
+        let r = self.state.records.get(&swap).ok_or(Error::Unknown)?;
+        let unresolved = adapter
+            .retained_recovery_observation_intent(&r.quote.terms, original_intent)?
+            == Some(action);
+        let mut ordinary = None;
+        let mut now = r
+            .public_observation
+            .as_ref()
+            .ok_or(Error::Stale)?
+            .safety_now()?;
+        let eligible = |now| {
+            unresolved
+                && match action {
+                    Action::FundExternal => !replacement && now >= r.quote.terms.external_expiry,
+                    Action::ClaimExternal => {
+                        r.public_evidence.is_some()
+                            && (!replacement || now < r.quote.terms.external_expiry)
+                    }
+                    Action::RefundExternal => !replacement || now >= r.quote.terms.external_expiry,
+                    Action::WithdrawExternal { .. } => true,
+                    _ => false,
+                }
+        };
+        if !eligible(now) {
+            let observed = adapter.observe_public(&r.quote.terms)?;
+            now = observed.safety_now()?;
+            ordinary = Some(observed);
+        }
+        if !eligible(now) {
+            return ordinary
+                .map(|observation| (observation, false))
+                .ok_or(Error::Stale);
+        }
+        let EngineJournal::Public(j) = &self.journal else {
+            return Err(Error::ProductionDisabled);
+        };
+        let permit =
+            RecoveryObservationPermit::new(&r.quote.terms, action, original_intent, j.budget())?;
+        adapter
+            .observe_public_for_recovery(&r.quote.terms, &permit)
+            .map(|observation| (observation, true))
+    }
+    pub(crate) fn reconcile_public_retirement_recovery(
+        &mut self,
+        swap: Hash,
+        original_intent: Hash,
+        adapter: &mut impl ChainAdapter,
+    ) -> Result<()> {
+        self.reconcile_public_retained_nonce_recovery(swap, original_intent, false, adapter)
+    }
+    pub(crate) fn reconcile_public_replacement_recovery(
+        &mut self,
+        swap: Hash,
+        original_intent: Hash,
+        adapter: &mut impl ChainAdapter,
+    ) -> Result<()> {
+        self.reconcile_public_retained_nonce_recovery(swap, original_intent, true, adapter)
+    }
+    fn reconcile_public_retained_nonce_recovery(
+        &mut self,
+        swap: Hash,
+        original_intent: Hash,
+        replacement: bool,
+        adapter: &mut impl ChainAdapter,
+    ) -> Result<()> {
+        self.journal.check_current()?;
+        let original = self
+            .state
+            .intents
+            .get(&original_intent)
+            .ok_or(Error::Intent)?;
+        if original.swap != swap {
+            return Err(Error::Intent);
+        }
+        let action = original.action.ok_or(Error::Intent)?;
+        let r = self.state.records.get(&swap).ok_or(Error::Unknown)?;
+        self.adapter_matches(&r.quote.terms, adapter)?;
+        self.require_public_signing_history(action, r.public_evidence.is_some())?;
+        let out = r
+            .outbox
+            .iter()
+            .find(|o| o.intent == original_intent)
+            .ok_or(Error::Intent)?;
+        validate_effect(&r.quote.terms, action, &out.effect.signer, &out.effect)?;
+        adapter.validate_effect(&r.quote.terms, &out.effect)?;
+        adapter.retained_public_nonce(&out.effect)?;
+        self.persist_public_disclosure(swap, adapter)?;
+        let (observed, acquired) = self.observe_public_retained_nonce(
+            swap,
+            action,
+            original_intent,
+            replacement,
+            adapter,
+        )?;
+        let class = if acquired
+            && observed
+                .eth
+                .as_ref()
+                .is_some_and(|e| e.coherent && e.exact_identity && e.extends_retained_finalized)
+        {
+            WriteClass::EssentialRecovery
+        } else {
+            WriteClass::Routine
+        };
+        self.refresh_public_projection(swap, observed.safety_now()?)?;
+        let mut next = self.state.clone();
+        install_public_observation(next.records.get_mut(&swap).ok_or(Error::Unknown)?, observed)?;
+        self.commit_public_refresh(
+            next,
+            swap,
+            class,
+            "EXACT_RETAINED_NONCE_OBSERVATION_ACQUISITION",
+        )
+    }
     fn reconcile_public(
         &mut self,
         expected: u64,
@@ -1835,29 +2305,38 @@ impl SwapEngine {
         class: WriteClass,
         audit: &str,
     ) -> Result<()> {
-        let before = self
-            .state
-            .records
-            .get(&swap)
-            .and_then(|r| r.observation.as_ref());
-        let after = next.records.get(&swap).and_then(|r| r.observation.as_ref());
-        let monetary = match (before, after) {
-            (Some(b), Some(a)) => b.cec != a.cec || b.external != a.external,
-            _ => true,
-        };
+        let monetary =
+            next.records
+                .get(&swap)
+                .and_then(|r| r.observation.as_ref())
+                .is_some_and(|observation| {
+                    [&observation.cec, &observation.external]
+                        .into_iter()
+                        .enumerate()
+                        .any(|(index, leg)| {
+                            authenticated_financial_fact(leg)
+                                && !self.public_financial_facts.get(&swap).is_some_and(|facts| {
+                                    !new_financial_fact(leg, &facts.seen[index])
+                                })
+                        })
+                });
         let previous_record = self.state.records.get(&swap).ok_or(Error::Unknown)?;
         let next_record = next.records.get(&swap).ok_or(Error::Unknown)?;
+        let old_proof = previous_record
+            .public_terminal_proof
+            .clone()
+            .unwrap_or_default();
+        let new_proof = next_record
+            .public_terminal_proof
+            .clone()
+            .unwrap_or_default();
+        let proof_promotion = new_proof.eth_paid && !old_proof.eth_paid
+            || new_proof.account_closed && !old_proof.account_closed
+            || new_proof.cec_spendable && !old_proof.cec_spendable
+            || new_proof.scan_complete && !old_proof.scan_complete;
         let essential_change = previous_record.public_evidence != next_record.public_evidence
             || previous_record.disclosure != next_record.disclosure
-            || previous_record.public_terminal_proof != next_record.public_terminal_proof
-            || next_record
-                .public_observation
-                .as_ref()
-                .is_some_and(|o| o.health.endpoint_quarantined)
-                && !previous_record
-                    .public_observation
-                    .as_ref()
-                    .is_some_and(|o| o.health.endpoint_quarantined);
+            || proof_promotion;
         if monetary || essential_change {
             self.commit(next)?;
             return Ok(());
@@ -1880,8 +2359,8 @@ impl SwapEngine {
         };
         let append =
             j.append_observation(j.sequence(), j.state_digest(), &bytes, digest, audit, class);
-        match append {
-            Ok(()) => {}
+        let durable = match append {
+            Ok(()) => true,
             Err(Error::Limit) if class == WriteClass::Routine => {
                 // Coalesce this uncommitted health poll. It consumes no audit
                 // or reserved observation slots and cannot admit new exposure.
@@ -1891,8 +2370,12 @@ impl SwapEngine {
                 if let Some(o) = &mut r.public_observation {
                     o.health.exposure_capacity = false;
                 }
+                false
             }
             Err(error) => return Err(error),
+        };
+        if durable {
+            retain_public_financial_facts(&mut self.public_financial_facts, &next);
         }
         self.state = next;
         Ok(())
@@ -1902,6 +2385,8 @@ impl SwapEngine {
         r: &'a Record,
         intent: Hash,
         action: Action,
+        replacement: Option<Hash>,
+        retained_preparation: bool,
     ) -> Result<PublicPermit<'a>> {
         let swap = r.quote.terms.digest()?;
         self.require_public_signing_history(action, r.public_evidence.is_some())?;
@@ -1933,14 +2418,20 @@ impl SwapEngine {
             &r.quote.terms,
             r.role,
             action,
-            &public_execution_observation(r, action)?,
+            &public_execution_observation_owned(
+                r,
+                intent,
+                action,
+                replacement,
+                retained_preparation,
+            )?,
             r.public_evidence.is_some(),
         )?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "local-fault-tests"))]
         let test_now = authorization.safety_now;
         Ok(PublicPermit {
             authorization,
-            policy: public_policy::policy_digest(),
+            policy: public_policy::PolicyVersion::from_agreement(&r.quote.terms)?.digest(),
             agreement: swap,
             action,
             destination: public_contract(&r.quote.terms)?,
@@ -1966,7 +2457,7 @@ impl SwapEngine {
                 0
             },
             issued: std::time::Instant::now(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "local-fault-tests"))]
             test_clock: Some(test_now),
         })
     }
@@ -2026,7 +2517,7 @@ impl SwapEngine {
             }
         }
         self.persist_public_disclosure(swap, adapter)?;
-        let o = adapter.observe_public(&self.state.records[&swap].quote.terms)?;
+        let o = self.observe_public_operation(swap, action, intent, adapter)?;
         self.refresh_public_projection(swap, o.safety_now()?)?;
         let mut next = self.state.clone();
         let r = next.records.get_mut(&swap).ok_or(Error::Unknown)?;
@@ -2108,6 +2599,12 @@ impl SwapEngine {
         if cap.max_fee < fee || cap.available_fee_reserve < required {
             return Err(Error::Fee);
         }
+        if let Some(out) = public_execution_outbox(r, intent, action, replacement.map(|x| x.0))? {
+            validate_effect(&r.quote.terms, action, signer, &out.effect)?;
+            adapter.validate_effect(&r.quote.terms, &out.effect)?;
+        }
+        let retained_preparation =
+            self.public_retained_preparation(r, intent, action, signer, adapter)?;
         public_policy::authorize(
             self.public_policy
                 .as_ref()
@@ -2115,7 +2612,13 @@ impl SwapEngine {
             &r.quote.terms,
             r.role,
             action,
-            &public_execution_observation(r, action)?,
+            &public_execution_observation_owned(
+                r,
+                intent,
+                action,
+                replacement.map(|x| x.0),
+                retained_preparation,
+            )?,
             r.public_evidence.is_some(),
         )?;
         if !retry {
@@ -2187,10 +2690,18 @@ impl SwapEngine {
             .any(|x| x.intent == intent)
         {
             self.persist_public_disclosure(swap, adapter)?;
-            let fresh = adapter.observe_public(&self.state.records[&swap].quote.terms)?;
+            let fresh = self.observe_public_operation(swap, action, intent, adapter)?;
             let mut current = self.state.records[&swap].clone();
             install_public_observation(&mut current, fresh)?;
-            let permit = self.public_permit(&current, intent, action)?;
+            let retained_preparation =
+                self.public_retained_preparation(&current, intent, action, signer, adapter)?;
+            let permit = self.public_permit(
+                &current,
+                intent,
+                action,
+                replacement.map(|x| x.0),
+                retained_preparation,
+            )?;
             permit.check()?;
             let effect = if let Some((previous, fee)) = replacement {
                 let old = current
@@ -2238,17 +2749,14 @@ impl SwapEngine {
             self.commit(next)?;
         }
         self.persist_public_disclosure(swap, adapter)?;
-        let fresh = adapter.observe_public(&self.state.records[&swap].quote.terms)?;
+        let fresh = self.observe_public_operation(swap, action, intent, adapter)?;
         let mut current = self.state.records[&swap].clone();
         install_public_observation(&mut current, fresh)?;
-        let permit = self.public_permit(&current, intent, action)?;
-        permit.check()?;
-        let out = current
-            .outbox
-            .iter()
-            .find(|x| x.intent == intent)
-            .ok_or(Error::Intent)?;
+        let out = public_execution_outbox(&current, intent, action, None)?.ok_or(Error::Intent)?;
+        validate_effect(&current.quote.terms, action, signer, &out.effect)?;
         adapter.validate_effect(&current.quote.terms, &out.effect)?;
+        let permit = self.public_permit(&current, intent, action, None, false)?;
+        permit.check()?;
         let receipt = adapter.submit_with_public_permit(&out.effect, &permit)?;
         if receipt.payload_digest != out.effect.payload_digest
             || receipt.locator.is_empty()
@@ -2377,8 +2885,7 @@ impl SwapEngine {
             self.check_version(expected)?;
         }
         self.persist_public_disclosure(swap, adapter)?;
-        let r = &self.state.records[&swap];
-        let fresh = adapter.observe_public(&r.quote.terms)?;
+        let fresh = self.observe_public_retirement(swap, action, original_intent, adapter)?;
         let mut next = self.state.clone();
         let r = next.records.get_mut(&swap).ok_or(Error::Unknown)?;
         install_public_observation(r, fresh)?;
@@ -2423,7 +2930,7 @@ impl SwapEngine {
             .any(|x| x.intent == use_intent);
         if needs_effect {
             let r = &self.state.records[&swap];
-            let fresh = adapter.observe_public(&r.quote.terms)?;
+            let fresh = self.observe_public_retirement(swap, action, original_intent, adapter)?;
             let mut current = r.clone();
             install_public_observation(&mut current, fresh)?;
             let permit = self.nonce_retirement_permit(&current, use_intent, action, nonce)?;
@@ -2483,7 +2990,7 @@ impl SwapEngine {
             self.commit(next)?;
         }
         let r = &self.state.records[&swap];
-        let fresh = adapter.observe_public(&r.quote.terms)?;
+        let fresh = self.observe_public_retirement(swap, action, original_intent, adapter)?;
         let mut current = r.clone();
         install_public_observation(&mut current, fresh)?;
         let permit = self.nonce_retirement_permit(&current, use_intent, action, nonce)?;
@@ -2537,11 +3044,11 @@ impl SwapEngine {
             r.public_evidence.is_some(),
             nonce,
         )?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "local-fault-tests"))]
         let test_now = authorization.safety_now;
         Ok(PublicPermit {
             authorization,
-            policy: public_policy::policy_digest(),
+            policy: public_policy::PolicyVersion::from_agreement(&r.quote.terms)?.digest(),
             agreement,
             action,
             destination: public_contract(&r.quote.terms)?,
@@ -2567,7 +3074,7 @@ impl SwapEngine {
                 0
             },
             issued: std::time::Instant::now(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "local-fault-tests"))]
             test_clock: Some(test_now),
         })
     }
@@ -2583,6 +3090,7 @@ impl SwapEngine {
             return Err(Error::Limit);
         }
         self.append_state_with_class(&mut next, Some(class))?;
+        retain_public_financial_facts(&mut self.public_financial_facts, &next);
         self.state = next;
         Ok(())
     }
@@ -2608,7 +3116,11 @@ impl SwapEngine {
             return Err(Error::State);
         };
         let budget = j.budget();
-        if budget.usage()?.watermark()? == crate::public_store::Watermark::RecoveryOnly {
+        if budget
+            .usage()?
+            .watermark_for_policy(budget.policy_version()?)?
+            == crate::public_store::Watermark::RecoveryOnly
+        {
             // Actual counters are monotonic and already permanently close new
             // exposure. Uncommitted routine polls must not debit the reserve
             // merely to restate a forecast; protective actions still debit their
@@ -2628,8 +3140,12 @@ impl SwapEngine {
         let EngineJournal::Public(j) = &self.journal else {
             return Err(Error::State);
         };
-        j.budget()
-            .check_identity(public_policy::CHAIN_ID, address, swap)
+        let budget = j.budget();
+        if budget.policy_version()? != public_policy::PolicyVersion::from_agreement(&r.quote.terms)?
+        {
+            return Err(Error::Terms);
+        }
+        budget.check_identity(public_policy::CHAIN_ID, address, swap)
     }
     fn adapter_matches(&self, a: &Agreement, adapter: &impl ChainAdapter) -> Result<()> {
         if adapter.external_network() != a.external || adapter.version() != a.adapter_version {
@@ -2777,6 +3293,9 @@ impl SwapEngine {
             }
         }
         self.append_state(&mut next)?;
+        if matches!(self.journal, EngineJournal::Public(_)) {
+            retain_public_financial_facts(&mut self.public_financial_facts, &next);
+        }
         self.state = next;
         #[cfg(feature = "local-fault-tests")]
         {
@@ -3127,21 +3646,80 @@ fn validate_public_retained_history(before: &State, after: &State) -> Result<()>
     Ok(())
 }
 
-fn public_execution_observation(r: &Record, action: Action) -> Result<PublicObservation> {
+// Only the exact durable operation (or its explicitly requested replacement
+// predecessor) may remove its local submission overlay for authorization.
+fn public_execution_outbox(
+    r: &Record,
+    intent: Hash,
+    action: Action,
+    replacement: Option<Hash>,
+) -> Result<Option<&Outbox>> {
+    let out = r.outbox.iter().find(|x| x.intent == intent).or_else(|| {
+        replacement.and_then(|previous| {
+            r.outbox
+                .iter()
+                .rev()
+                .find(|x| x.effect.payload_digest == previous)
+        })
+    });
+    if let Some(out) = out {
+        if !r.signers.contains(&out.effect.signer) {
+            return Err(Error::Signer);
+        }
+        validate_effect(&r.quote.terms, action, &out.effect.signer, &out.effect)?;
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+fn public_execution_observation(
+    r: &Record,
+    intent: Hash,
+    action: Action,
+    replacement: Option<Hash>,
+) -> Result<PublicObservation> {
+    public_execution_observation_owned(r, intent, action, replacement, false)
+}
+fn public_execution_observation_owned(
+    r: &Record,
+    intent: Hash,
+    action: Action,
+    replacement: Option<Hash>,
+    retained_preparation: bool,
+) -> Result<PublicObservation> {
     let mut o = r.public_observation.clone().ok_or(Error::Stale)?;
-    if r.outbox.iter().any(|x| x.effect.action == action) {
+    let out = public_execution_outbox(r, intent, action, replacement)?;
+    if out.is_some() || retained_preparation && action == Action::FundExternal {
         if let Some(e) = &mut o.eth {
-            match (&mut e.latest_state, action) {
-                (s @ LegState::FundingPending { .. }, Action::FundExternal) => {
-                    *s = LegState::Unfunded
+            let states = if action == Action::FundExternal {
+                vec![&mut e.latest_state, &mut e.finalized_state]
+            } else {
+                vec![&mut e.latest_state]
+            };
+            for state in states {
+                match (state, action) {
+                    (s @ LegState::Preparing, Action::FundExternal) => {
+                        *s = LegState::Unfunded;
+                    }
+                    (s @ LegState::FundingPending { .. }, Action::FundExternal) => {
+                        if let LegState::FundingPending { locator } = s {
+                            if out
+                                .and_then(|out| out.receipt.as_ref())
+                                .is_some_and(|ack| ack.locator != *locator)
+                            {
+                                return Err(Error::Intent);
+                            }
+                        }
+                        *s = LegState::Unfunded;
+                    }
+                    (
+                        LegState::WithdrawalCredit { withdrawal, .. },
+                        Action::WithdrawExternal { .. },
+                    ) if matches!(withdrawal, WithdrawalState::Pending { .. }) => {
+                        *withdrawal = WithdrawalState::Unpaid;
+                    }
+                    _ => {}
                 }
-                (
-                    LegState::WithdrawalCredit { withdrawal, .. },
-                    Action::WithdrawExternal { .. },
-                ) if matches!(withdrawal, WithdrawalState::Pending { .. }) => {
-                    *withdrawal = WithdrawalState::Unpaid
-                }
-                _ => {}
             }
         }
         if let Some(c) = &mut o.cec_verified {
@@ -3155,7 +3733,7 @@ fn public_execution_observation(r: &Record, action: Action) -> Result<PublicObse
             }
         }
     }
-    // Unknown/Reorged is never normalized into absence.
+    // Unknown/Reorged and authenticated monetary state are never normalized.
     Ok(o)
 }
 

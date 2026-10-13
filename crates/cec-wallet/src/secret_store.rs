@@ -300,6 +300,15 @@ fn read_head(dir: &Path) -> Result<[u8; 32]> {
 
 fn acquire_lock(dir: &Path, create: bool) -> Result<File> {
     let path = dir.join("writer.lock");
+    #[cfg(feature = "local-fault-tests")]
+    let measurement = if create {
+        Some(
+            cec_swap_core::store::retention_measurement::PathMutation::begin(&[&path])
+                .map_err(|_| WalletError::Io)?,
+        )
+    } else {
+        None
+    };
     let file = if create {
         OpenOptions::new()
             .read(true)
@@ -312,6 +321,8 @@ fn acquire_lock(dir: &Path, create: bool) -> Result<File> {
     } else {
         open_private(&path)?
     };
+    #[cfg(feature = "local-fault-tests")]
+    drop(measurement);
     file.try_lock().map_err(|_| WalletError::Busy)?;
     Ok(file)
 }
@@ -376,6 +387,9 @@ pub(crate) fn read_private(path: &Path, max: usize) -> Result<Vec<u8>> {
 fn write_new_sync(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().ok_or(WalletError::Io)?;
     private_dir(parent)?;
+    #[cfg(feature = "local-fault-tests")]
+    let mut measurement = cec_swap_core::store::retention_measurement::PathMutation::begin(&[path])
+        .map_err(|_| WalletError::Io)?;
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -383,7 +397,11 @@ fn write_new_sync(path: &Path, bytes: &[u8]) -> Result<()> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
         .map_err(|_| WalletError::Io)?;
+    #[cfg(feature = "local-fault-tests")]
+    measurement.checkpoint().map_err(|_| WalletError::Io)?;
     file.write_all(bytes).map_err(|_| WalletError::Io)?;
+    #[cfg(feature = "local-fault-tests")]
+    measurement.checkpoint().map_err(|_| WalletError::Io)?;
     file.sync_all().map_err(|_| WalletError::Io)?;
     sync_parent(path)
 }
@@ -397,7 +415,12 @@ pub(crate) fn atomic_replace(dir: &Path, name: &str, bytes: &[u8]) -> Result<()>
     let temporary = dir.join(format!(".{}.{}.tmp", name, hex::encode(random)));
     write_new_sync(&temporary, bytes)?;
     // Temporary files contain ciphertext or a public hash, never plaintext.
-    fs::rename(&temporary, dir.join(name)).map_err(|_| WalletError::Io)?;
+    let target = dir.join(name);
+    #[cfg(feature = "local-fault-tests")]
+    let _measurement =
+        cec_swap_core::store::retention_measurement::PathMutation::begin(&[&temporary, &target])
+            .map_err(|_| WalletError::Io)?;
+    fs::rename(&temporary, &target).map_err(|_| WalletError::Io)?;
     File::open(dir)
         .and_then(|f| f.sync_all())
         .map_err(|_| WalletError::Io)

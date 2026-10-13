@@ -262,6 +262,18 @@ fn remote_id(value: &Value, key: &str) -> Result<Id> {
 pub(crate) struct CacheLock(File);
 impl CacheLock {
     pub(crate) fn open(config: &Config) -> Result<Self> {
+        Self::open_inner(config, None)
+    }
+    pub(crate) fn open_budgeted(
+        config: &Config,
+        publication: &cec_ledger::page_store::PublicationBudget,
+    ) -> Result<Self> {
+        Self::open_inner(config, Some(publication))
+    }
+    fn open_inner(
+        config: &Config,
+        publication: Option<&cec_ledger::page_store::PublicationBudget>,
+    ) -> Result<Self> {
         if !config
             .history_cache
             .try_exists()
@@ -284,13 +296,50 @@ impl CacheLock {
         let file = if path.try_exists().map_err(|_| CliError::Io)? {
             secret_store::open_private(&path)?
         } else {
-            OpenOptions::new()
+            let permit = publication
+                .map(|callback| {
+                    callback(
+                        &config.history_cache,
+                        cec_ledger::page_store::PublicationGrowth {
+                            bytes: 0,
+                            files: 1,
+                            retained_bytes: 0,
+                            retained_files: 1,
+                            height: None,
+                        },
+                    )
+                })
+                .transpose()
+                .map_err(|_| CliError::Io)?;
+            #[cfg(feature = "local-fault-tests")]
+            let measurement = if permit.is_none() {
+                Some(
+                    cec_swap_core::store::retention_measurement::PathMutation::begin(&[&path])
+                        .map_err(|_| CliError::Io)?,
+                )
+            } else {
+                None
+            };
+            let file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
                 .custom_flags(libc::O_NOFOLLOW)
                 .open(&path)
-                .map_err(|_| CliError::Io)?
+                .map_err(|_| CliError::Io)?;
+            if let Some(p) = &permit {
+                p.materialized(0, 1).map_err(|_| CliError::Io)?;
+            }
+            file.sync_all().map_err(|_| CliError::Io)?;
+            File::open(&config.history_cache)
+                .and_then(|dir| dir.sync_all())
+                .map_err(|_| CliError::Io)?;
+            #[cfg(feature = "local-fault-tests")]
+            drop(measurement);
+            if let Some(p) = permit {
+                p.published().map_err(|_| CliError::Io)?;
+            }
+            file
         };
         file.try_lock().map_err(|_| WalletError::Busy)?;
         Ok(Self(file))
@@ -1763,6 +1812,69 @@ pub fn main_entry() -> ExitCode {
 mod tests {
     use super::*;
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    #[test]
+    fn public_cache_lock_refuses_before_creation_and_reuses_existing_lock() {
+        struct Permit;
+        impl cec_ledger::page_store::PublicationPermit for Permit {
+            fn materialized(&self, bytes: i64, files: i64) -> std::result::Result<(), ()> {
+                assert_eq!((bytes, files), (0, 1));
+                Ok(())
+            }
+            fn published(self: Box<Self>) -> std::result::Result<(), ()> {
+                Ok(())
+            }
+        }
+        let root = std::env::temp_dir().join(format!(
+            "cec-cache-lock-public-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        secret_store::create_private_dir(&root).unwrap();
+        for name in ["wallet", "keyring", "history"] {
+            secret_store::create_private_dir(&root.join(name)).unwrap();
+        }
+        let config = Config {
+            schema: "cec-wallet-cli-v1".into(),
+            wallet_dir: root.join("wallet"),
+            keyring_dir: root.join("keyring"),
+            api_address: "127.0.0.1:1".parse().unwrap(),
+            engine_genesis_file: root.join("unused"),
+            expected_engine_sha256: String::new(),
+            expected_config_hash: String::new(),
+            native_observer: root.join("unused"),
+            crypto_profile: root.join("unused"),
+            crypto_lock: root.join("unused"),
+            verification_key: root.join("unused"),
+            cargo_lock: root.join("unused"),
+            history_cache: root.join("history"),
+            public_pages_v2: None,
+            proof_threads: 1,
+            swap_clock_uncertainty_seconds: None,
+        };
+        let refuse: cec_ledger::page_store::PublicationBudget = std::sync::Arc::new(|_, _| Err(()));
+        assert!(CacheLock::open_budgeted(&config, &refuse).is_err());
+        assert!(!config.history_cache.join("cache.lock").exists());
+        let admit: cec_ledger::page_store::PublicationBudget = std::sync::Arc::new(|_, growth| {
+            assert_eq!(
+                (
+                    growth.bytes,
+                    growth.files,
+                    growth.retained_bytes,
+                    growth.retained_files
+                ),
+                (0, 1, 0, 1)
+            );
+            Ok(Box::new(Permit))
+        });
+        drop(CacheLock::open_budgeted(&config, &admit).unwrap());
+        drop(CacheLock::open_budgeted(&config, &refuse).unwrap());
+        assert_eq!(std::fs::read_dir(&config.history_cache).unwrap().count(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     fn synthetic_observation_job(count: usize) -> ObservationJob {
         ObservationJob {

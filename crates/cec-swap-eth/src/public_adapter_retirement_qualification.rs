@@ -147,7 +147,7 @@ impl EthOperationAuthority for RecoveryAuthority {
         self.agreement.digest().unwrap()
     }
     fn policy_digest(&self) -> Hash {
-        policy_digest()
+        self.agreement.confirmation_policy
     }
     fn journal_sequence(&self) -> u64 {
         1
@@ -373,8 +373,11 @@ fn scenario(action: Action) {
     scenario_mode(action, WireMode::Normal)
 }
 fn scenario_mode(action: Action, mode: WireMode) {
+    scenario_mode_for(action, mode, PolicyVersion::V1)
+}
+fn scenario_mode_for(action: Action, mode: WireMode, version: PolicyVersion) {
     let _lock = TEST_CLOCK.lock().unwrap();
-    let mut f = Fixture::new();
+    let mut f = Fixture::new_for(version);
     let owner = f.recovery.account.address;
     let role = if action == Action::ClaimExternal {
         Role::CecContributor
@@ -421,7 +424,7 @@ fn scenario_mode(action: Action, mode: WireMode) {
         },
         nonce: 0,
         calldata_digest: digest(&input),
-        gas: GAS[action_index(action).unwrap()],
+        gas: version.gas()[action_index(action).unwrap()],
         max_fee: 3_000_000_000,
         priority_fee: 1_000_000_000,
         l1_fee_cap: 0,
@@ -503,7 +506,7 @@ fn scenario_mode(action: Action, mode: WireMode) {
         &root,
         &root.join("budget"),
         &root.join("budget-keyring"),
-        policy_digest(),
+        version.digest(),
         Usage::default(),
         RoleLease::acquire(SEPOLIA, owner).unwrap(),
         agr,
@@ -910,4 +913,47 @@ fn actual_unknown_submit_before_after_body_bounded_exact_retry_and_deadline() {
 #[ignore = "explicit lost-ACK operation bridge; frozen CEC_PUBLIC_VECTOR_SIGNER required"]
 fn actual_lost_ack_known_hash_reconciles_without_rebroadcast_or_nonce_debit() {
     scenario_mode(Action::ClaimExternal, WireMode::LostAckKnown);
+}
+
+#[test]
+#[ignore = "explicit injected operation bridge; frozen CEC_PUBLIC_VECTOR_SIGNER required"]
+fn policy_v11_actual_relayed_claim_retirement_consumes_original_nonce_then_withdraws() {
+    scenario_mode_for(Action::ClaimExternal, WireMode::Normal, PolicyVersion::V1_1)
+}
+#[test]
+#[ignore = "explicit injected operation bridge; frozen CEC_PUBLIC_VECTOR_SIGNER required"]
+fn policy_v11_actual_relayed_refund_retirement_consumes_original_nonce_then_withdraws() {
+    scenario_mode_for(
+        Action::RefundExternal,
+        WireMode::Normal,
+        PolicyVersion::V1_1,
+    )
+}
+#[test]
+#[ignore = "explicit injected operation bridge; frozen CEC_PUBLIC_VECTOR_SIGNER required"]
+fn policy_v11_actual_funding_retirement_requires_finalized_expiry_and_consumes_exact_original() {
+    scenario_mode_for(Action::FundExternal, WireMode::Normal, PolicyVersion::V1_1)
+}
+#[test]
+#[ignore = "explicit exact-hash retry operation bridge; frozen CEC_PUBLIC_VECTOR_SIGNER required"]
+fn policy_v11_actual_unknown_submit_before_after_body_bounded_exact_retry_and_deadline() {
+    scenario_mode_for(
+        Action::ClaimExternal,
+        WireMode::BeforeBody,
+        PolicyVersion::V1_1,
+    );
+    scenario_mode_for(
+        Action::ClaimExternal,
+        WireMode::AfterBody,
+        PolicyVersion::V1_1,
+    );
+}
+#[test]
+#[ignore = "explicit lost-ACK operation bridge; frozen CEC_PUBLIC_VECTOR_SIGNER required"]
+fn policy_v11_actual_lost_ack_known_hash_reconciles_without_rebroadcast_or_nonce_debit() {
+    scenario_mode_for(
+        Action::ClaimExternal,
+        WireMode::LostAckKnown,
+        PolicyVersion::V1_1,
+    )
 }

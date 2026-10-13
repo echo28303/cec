@@ -9,8 +9,13 @@ use std::{fs, os::unix::fs::PermissionsExt, sync::atomic::Ordering};
 
 #[test]
 fn actual_unbound_native_guard_refuses_before_eth_read_nonce_or_signature() {
+    actual_unbound_native_guard_refuses_before_eth_read_nonce_or_signature_for(PolicyVersion::V1)
+}
+fn actual_unbound_native_guard_refuses_before_eth_read_nonce_or_signature_for(
+    version: PolicyVersion,
+) {
     let _clock = TEST_CLOCK.lock().unwrap();
-    let f = Fixture::new();
+    let f = Fixture::new_for(version);
     let root = std::env::current_dir()
         .unwrap()
         .join(".local/eth-public-policy-v1/adapter-native-guard")
@@ -21,7 +26,7 @@ fn actual_unbound_native_guard_refuses_before_eth_read_nonce_or_signature() {
         &root,
         &root.join("budget"),
         &root.join("budget-keyring"),
-        policy_digest(),
+        version.digest(),
         Usage::default(),
         RoleLease::acquire(SEPOLIA, f.recovery.account.address).unwrap(),
         f.recovery.agreement,
@@ -70,8 +75,15 @@ fn actual_unbound_native_guard_refuses_before_eth_read_nonce_or_signature() {
 
 #[test]
 fn actual_encrypted_financial_snapshots_atomic_routine_cap_preserves_public_cec_recovery() {
+    actual_encrypted_financial_snapshots_atomic_routine_cap_preserves_public_cec_recovery_for(
+        PolicyVersion::V1,
+    )
+}
+fn actual_encrypted_financial_snapshots_atomic_routine_cap_preserves_public_cec_recovery_for(
+    version: PolicyVersion,
+) {
     let _clock = TEST_CLOCK.lock().unwrap();
-    let mut f = Fixture::new();
+    let mut f = Fixture::new_for(version);
     let root = std::env::current_dir()
         .unwrap()
         .join(".local/eth-public-policy-v1/adapter-pressure")
@@ -88,7 +100,7 @@ fn actual_encrypted_financial_snapshots_atomic_routine_cap_preserves_public_cec_
         &root,
         &root.join("budget"),
         &root.join("budget-keyring"),
-        policy_digest(),
+        version.digest(),
         forecast,
         lease,
         f.recovery.agreement,
@@ -199,7 +211,7 @@ fn actual_encrypted_financial_snapshots_atomic_routine_cap_preserves_public_cec_
     let journal = PublicJournal::open(
         &root.join("adapter"),
         &root.join("adapter-keyring"),
-        policy_digest(),
+        version.digest(),
         |record| {
             match &record.update {
                 Update::FullSnapshot { state: bytes } => {
@@ -252,4 +264,18 @@ fn actual_encrypted_financial_snapshots_atomic_routine_cap_preserves_public_cec_
         budget.usage().unwrap().total_bytes().unwrap()
     );
     let _ = T0;
+}
+
+// Fresh v1.1 bindings exercise the same original component tables.
+#[test]
+fn policy_v11_actual_unbound_native_guard_refuses_before_eth_read_nonce_or_signature() {
+    actual_unbound_native_guard_refuses_before_eth_read_nonce_or_signature_for(PolicyVersion::V1_1)
+}
+
+#[test]
+fn policy_v11_actual_encrypted_financial_snapshots_atomic_routine_cap_preserves_public_cec_recovery()
+ {
+    actual_encrypted_financial_snapshots_atomic_routine_cap_preserves_public_cec_recovery_for(
+        PolicyVersion::V1_1,
+    )
 }

@@ -3,7 +3,7 @@
 //! observer repository must pin their exact root under its independent anchor.
 //! Do not put wallet ownership, private pending transactions or keys here.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -24,6 +24,9 @@ const FANOUT: usize = 32;
 const MAX_DEPTH: u64 = 32;
 const MAX_PAGE_ROWS: usize = 128;
 const MAX_CACHE_ENCODED_BYTES: usize = 2 * 1024 * 1024;
+// Only authenticated public applies coalesce already encoded missing objects.
+const PUBLICATION_BATCH_OBJECTS: usize = 16;
+const PUBLICATION_BATCH_BYTES: usize = 64 * 1024;
 // Linux O_NOFOLLOW, without introducing another dependency. Other operating
 // systems explicitly refuse this implementation instead of weakening opening.
 #[cfg(target_os = "linux")]
@@ -356,6 +359,16 @@ pub struct Page {
     pub next: Option<Cursor>,
 }
 
+pub use cec_crypto::tree_pages::{
+    PublicationBudget, PublicationGrowth, PublicationPermit, publication_budget,
+};
+
+struct PendingObject {
+    object: Object,
+    bytes: Vec<u8>,
+    hash: Id,
+}
+
 pub struct PageStore {
     directory: PathBuf,
     store: Id,
@@ -367,12 +380,22 @@ pub struct PageStore {
     work: Work,
     observations: Option<Observations>,
     turn: Option<(Work, Budget)>,
+    publication_budget: Option<PublicationBudget>,
+    pending: Vec<PendingObject>,
+    pending_bytes: usize,
     #[cfg(test)]
     fault: Option<TestFault>,
     #[cfg(test)]
     publication_trace: Option<Vec<PublicationStage>>,
 }
 impl PageStore {
+    pub fn publication_budget(&self) -> Option<PublicationBudget> {
+        self.publication_budget.clone()
+    }
+    pub fn set_publication_budget(&mut self, budget: Option<PublicationBudget>) {
+        self.publication_budget = budget;
+    }
+
     pub fn open(
         directory: &Path,
         store: Id,
@@ -435,6 +458,9 @@ impl PageStore {
             work,
             observations,
             turn: None,
+            publication_budget: None,
+            pending: Vec::new(),
+            pending_bytes: 0,
             #[cfg(test)]
             fault: None,
             #[cfg(test)]
@@ -495,12 +521,12 @@ impl PageStore {
     }
     fn admission(&self, read: bool, write_bytes: usize) -> Result<()> {
         if let Some((start, budget)) = self.turn {
+            let written = self.work.bytes_written - start.bytes_written + self.pending_bytes as u64;
+            let objects = self.work.object_writes - start.object_writes + self.pending.len() as u64;
             if (read && self.work.object_reads - start.object_reads >= budget.object_reads)
-                || (!read && self.work.object_writes - start.object_writes >= budget.object_writes)
-                || self.work.bytes_written - start.bytes_written > budget.new_bytes
-                || (!read
-                    && (write_bytes as u64)
-                        > budget.new_bytes - (self.work.bytes_written - start.bytes_written))
+                || (!read && objects >= budget.object_writes)
+                || written > budget.new_bytes
+                || (!read && (write_bytes as u64) > budget.new_bytes - written)
             {
                 return Err(Error::Budget);
             }
@@ -576,8 +602,13 @@ impl PageStore {
                 ..root.clone()
             };
             next.check()?;
+            self.flush_pending()?;
             Ok(next)
         })();
+        // A failed plan is never a cache entry or a selected root. Durable
+        // partial publications and their conservative admission remain retained.
+        self.pending.clear();
+        self.pending_bytes = 0;
         self.turn = None;
         result
     }
@@ -840,7 +871,16 @@ impl PageStore {
             .max(self.work.cache_encoded_bytes);
     }
     fn load(&mut self, hash: Id) -> Result<Object> {
+        self.load_inner(hash, true)
+    }
+    fn load_inner(&mut self, hash: Id, include_pending: bool) -> Result<Object> {
         self.observe(ObservationStage::LookupRead, |this| {
+            if include_pending {
+                if let Some(pending) = this.pending.iter().find(|object| object.hash == hash) {
+                    this.work.cache_hits += 1;
+                    return Ok(pending.object.clone());
+                }
+            }
             if let Some((object, _)) = this.cache.get(&hash) {
                 this.work.cache_hits += 1;
                 return Ok(object.clone());
@@ -917,94 +957,204 @@ impl PageStore {
                 this.publication_event(PublicationStage::Acknowledged)?;
                 return Ok(hash);
             }
+            if this.pending.iter().any(|pending| pending.hash == hash) {
+                this.work.publication_reuses += 1;
+                return Ok(hash);
+            }
             this.admission(false, bytes.len())?;
-            let (temporary, mut file) = this.temporary()?;
-            let mut offset = 0;
-            let halfway = (bytes.len() / 2).max(1);
-            while offset < bytes.len() {
-                let end = if offset < halfway {
-                    halfway
+            if this.publication_budget.is_some() && this.turn.is_some() {
+                if bytes.len() > PUBLICATION_BATCH_BYTES {
+                    this.flush_pending()?;
                 } else {
-                    bytes.len()
-                };
-                #[cfg(test)]
-                let end = if matches!(this.fault, Some(TestFault::ShortWrites)) {
-                    end.min(offset + 7)
-                } else {
-                    end
-                };
-                #[cfg(test)]
-                this.publication_event(PublicationStage::Write)?;
-                let size = file.write(&bytes[offset..end]).map_err(|_| Error::Io)?;
-                if size == 0 {
-                    return Err(Error::Io);
-                }
-                offset += size;
-                this.work.bytes_written += size as u64;
-                if offset == halfway {
-                    #[cfg(test)]
-                    this.publication_event(PublicationStage::PartialWrite)?;
+                    if this.pending.len() == PUBLICATION_BATCH_OBJECTS
+                        || this.pending_bytes + bytes.len() > PUBLICATION_BATCH_BYTES
+                    {
+                        this.flush_pending()?;
+                    }
+                    this.pending_bytes += bytes.len();
+                    this.pending.push(PendingObject {
+                        object,
+                        bytes,
+                        hash,
+                    });
+                    return Ok(hash);
                 }
             }
-            this.work.object_writes += 1;
-            #[cfg(test)]
-            this.publication_event(PublicationStage::PayloadWritten)?;
-            // Linux sync_all covers completed payload AND inode metadata. Set
-            // the immutable mode first so one full file sync covers both; mode
-            // and close alone provide neither durability nor writer revocation.
-            #[cfg(test)]
-            this.publication_event(PublicationStage::Permissions)?;
-            file.set_permissions(fs::Permissions::from_mode(0o444))
-                .map_err(|_| Error::Io)?;
-            #[cfg(test)]
-            this.publication_event(PublicationStage::PermissionsSet)?;
-            this.sync_file(&file)?;
-            #[cfg(test)]
-            this.publication_event(PublicationStage::FileSynced)?;
-            // Own the sole writable descriptor and close it before publishing
-            // any alias: changing permissions does not revoke an open writer.
-            drop(file);
-            #[cfg(test)]
-            this.publication_event(PublicationStage::WriterClosed)?;
-            this.sync_object_directory()?;
-            #[cfg(test)]
-            this.publication_event(PublicationStage::TemporaryDurable)?;
-            // Same-filesystem hard linking atomically installs a complete immutable
-            // object and refuses replacement. Complete aliases remain read-only;
-            // earlier failures retain their reached bytes/mode as evidence.
-            // No cleanup or history deletion occurs here.
-            #[cfg(test)]
-            this.publication_event(PublicationStage::Link)?;
-            #[cfg(test)]
-            if let Some(TestFault::LinkCollision { corrupt }) = this.fault {
-                // Model a competing no-overwrite publisher between the initial
-                // existence check and link. Production never creates this file.
-                if corrupt {
-                    fs::write(&path, b"collision").map_err(|_| Error::Io)?;
-                    fs::set_permissions(&path, fs::Permissions::from_mode(0o444))
-                        .map_err(|_| Error::Io)?;
-                } else {
-                    fs::hard_link(&temporary, &path).map_err(|_| Error::Io)?;
-                }
+            let publication = publication_budget(&this.directory, this.publication_budget.clone());
+            let permit = publication
+                .as_ref()
+                .map(|budget| {
+                    budget(
+                        &this.directory,
+                        PublicationGrowth {
+                            bytes: (bytes.len() as u64).checked_mul(2).ok_or(())?,
+                            files: 2,
+                            retained_bytes: i64::try_from(bytes.len())
+                                .map_err(|_| ())?
+                                .checked_mul(2)
+                                .ok_or(())?,
+                            retained_files: 2,
+                            height: None,
+                        },
+                    )
+                })
+                .transpose()
+                .map_err(|_| Error::Budget)?;
+            this.publish_encoded(&object, &bytes, hash, permit.as_deref(), 0, 0)?;
+            if let Some(p) = permit {
+                p.published().map_err(|_| Error::Budget)?;
             }
-            match fs::hard_link(&temporary, &path) {
-                Ok(()) => {
-                    this.work.objects_published += 1;
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(_) => return Err(Error::Io),
-            }
-            #[cfg(test)]
-            this.publication_event(PublicationStage::Published)?;
-            this.verify_existing(hash, &bytes)?;
-            #[cfg(test)]
-            this.publication_event(PublicationStage::Validated)?;
-            this.sync_publication()?;
-            this.remember(hash, &object, bytes.len());
             #[cfg(test)]
             this.publication_event(PublicationStage::Acknowledged)?;
             Ok(hash)
         })
+    }
+    // The caller owns the one admission/observer permit for this sequential
+    // batch. Every object retains its original immutable publication protocol.
+    fn publish_encoded(
+        &mut self,
+        object: &Object,
+        bytes: &[u8],
+        hash: Id,
+        permit: Option<&dyn PublicationPermit>,
+        base_bytes: i64,
+        base_files: i64,
+    ) -> Result<Id> {
+        let path = self.directory.join(hex(&hash));
+        let (temporary, mut file) = self.temporary()?;
+        if let Some(p) = permit {
+            p.materialized(base_bytes, base_files + 1)
+                .map_err(|_| Error::Budget)?;
+        }
+        let mut offset = 0;
+        let halfway = (bytes.len() / 2).max(1);
+        while offset < bytes.len() {
+            let end = if offset < halfway {
+                halfway
+            } else {
+                bytes.len()
+            };
+            #[cfg(test)]
+            let end = if matches!(self.fault, Some(TestFault::ShortWrites)) {
+                end.min(offset + 7)
+            } else {
+                end
+            };
+            #[cfg(test)]
+            self.publication_event(PublicationStage::Write)?;
+            let size = file.write(&bytes[offset..end]).map_err(|_| Error::Io)?;
+            if size == 0 {
+                return Err(Error::Io);
+            }
+            offset += size;
+            if let Some(p) = permit {
+                p.materialized(base_bytes + offset as i64, base_files + 1)
+                    .map_err(|_| Error::Budget)?;
+            }
+            self.work.bytes_written += size as u64;
+            if offset == halfway {
+                #[cfg(test)]
+                self.publication_event(PublicationStage::PartialWrite)?;
+            }
+        }
+        self.work.object_writes += 1;
+        #[cfg(test)]
+        self.publication_event(PublicationStage::PayloadWritten)?;
+        // Linux sync_all covers completed payload AND inode metadata. Set
+        // the immutable mode first so one full file sync covers both; mode
+        // and close alone provide neither durability nor writer revocation.
+        #[cfg(test)]
+        self.publication_event(PublicationStage::Permissions)?;
+        file.set_permissions(fs::Permissions::from_mode(0o444))
+            .map_err(|_| Error::Io)?;
+        #[cfg(test)]
+        self.publication_event(PublicationStage::PermissionsSet)?;
+        self.sync_file(&file)?;
+        #[cfg(test)]
+        self.publication_event(PublicationStage::FileSynced)?;
+        // Own the sole writable descriptor and close it before publishing
+        // any alias: changing permissions does not revoke an open writer.
+        drop(file);
+        #[cfg(test)]
+        self.publication_event(PublicationStage::WriterClosed)?;
+        self.sync_object_directory()?;
+        #[cfg(test)]
+        self.publication_event(PublicationStage::TemporaryDurable)?;
+        // Same-filesystem hard linking atomically installs a complete immutable
+        // object and refuses replacement. Complete aliases remain read-only;
+        // earlier failures retain their reached bytes/mode as evidence.
+        // No cleanup or history deletion occurs here.
+        #[cfg(test)]
+        self.publication_event(PublicationStage::Link)?;
+        #[cfg(test)]
+        if let Some(TestFault::LinkCollision { corrupt }) = self.fault {
+            // Model a competing no-overwrite publisher between the initial
+            // existence check and link. Production never creates this file.
+            if corrupt {
+                fs::write(&path, b"collision").map_err(|_| Error::Io)?;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o444))
+                    .map_err(|_| Error::Io)?;
+            } else {
+                fs::hard_link(&temporary, &path).map_err(|_| Error::Io)?;
+            }
+        }
+        match fs::hard_link(&temporary, &path) {
+            Ok(()) => {
+                self.work.objects_published += 1;
+                if let Some(p) = permit {
+                    p.materialized(base_bytes + 2 * bytes.len() as i64, base_files + 2)
+                        .map_err(|_| Error::Budget)?;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => return Err(Error::Io),
+        }
+        #[cfg(test)]
+        self.publication_event(PublicationStage::Published)?;
+        self.verify_existing(hash, bytes)?;
+        #[cfg(test)]
+        self.publication_event(PublicationStage::Validated)?;
+        self.sync_publication()?;
+        self.remember(hash, object, bytes.len());
+        Ok(hash)
+    }
+    fn flush_pending(&mut self) -> Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let growth = PublicationGrowth {
+            bytes: (self.pending_bytes as u64)
+                .checked_mul(2)
+                .ok_or(Error::Bounds)?,
+            files: (self.pending.len() as u64) * 2,
+            retained_bytes: (self.pending_bytes as i64) * 2,
+            retained_files: (self.pending.len() as i64) * 2,
+            height: None,
+        };
+        // No object path is created before this exact, bounded admission.
+        let permit =
+            self.publication_budget.as_ref().ok_or(Error::Budget)?(&self.directory, growth)
+                .map_err(|_| Error::Budget)?;
+        let pending = std::mem::take(&mut self.pending);
+        self.pending_bytes = 0;
+        let mut bytes = 0;
+        let mut files = 0;
+        for object in pending {
+            self.publish_encoded(
+                &object.object,
+                &object.bytes,
+                object.hash,
+                Some(permit.as_ref()),
+                bytes,
+                files,
+            )?;
+            bytes += 2 * object.bytes.len() as i64;
+            files += 2;
+            #[cfg(test)]
+            self.publication_event(PublicationStage::Acknowledged)?;
+        }
+        // Release the observer before any subsequent quota/journal operation.
+        permit.published().map_err(|_| Error::Budget)
     }
     fn temporary(&mut self) -> Result<(PathBuf, File)> {
         for _ in 0..64 {
@@ -1041,7 +1191,9 @@ impl PageStore {
             .remove(&hash)
             .map(|(_, size)| self.work.cache_encoded_bytes -= size as u64);
         self.order.retain(|id| id != &hash);
-        let existing = self.load(hash)?;
+        // Verification of an actual filesystem alias must never read the
+        // provisional overlay, even if a competing path appeared during planning.
+        let existing = self.load_inner(hash, false)?;
         self.observe(ObservationStage::EncodeValidate, |this| {
             if encode_object(&existing, this.store, this.context, &this.namespace) != bytes {
                 return Err(Error::Corrupt);
@@ -1503,6 +1655,319 @@ mod tests {
             fs::remove_dir_all(&self.0).unwrap();
         }
     }
+    #[test]
+    fn native_publication_precharge_refuses_before_any_path_and_reuse_is_free() {
+        let fixture = Fixture::new();
+        let mut store = fixture.store(1, Coverage::Sparse);
+        let before = fs::read_dir(&store.directory).unwrap().count();
+        store.set_publication_budget(Some(std::sync::Arc::new(|_, _| Err(()))));
+        assert!(matches!(
+            store.write(Object::Record {
+                key: b"key".to_vec(),
+                value: b"value".to_vec()
+            }),
+            Err(Error::Budget)
+        ));
+        assert_eq!(fs::read_dir(&store.directory).unwrap().count(), before);
+        struct Permit;
+        impl PublicationPermit for Permit {
+            fn materialized(&self, _: i64, _: i64) -> std::result::Result<(), ()> {
+                Ok(())
+            }
+            fn published(self: Box<Self>) -> std::result::Result<(), ()> {
+                Ok(())
+            }
+        }
+        let charged = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let tracked = charged.clone();
+        store.set_publication_budget(Some(std::sync::Arc::new(move |_, growth| {
+            assert_eq!(growth.files, 2);
+            assert_eq!(growth.retained_files, 2);
+            assert_eq!(growth.bytes as i64, growth.retained_bytes);
+            tracked.fetch_add(1, Ordering::Relaxed);
+            Ok(Box::new(Permit))
+        })));
+        let object = Object::Record {
+            key: b"key".to_vec(),
+            value: b"value".to_vec(),
+        };
+        let id = store.write(object.clone()).unwrap();
+        assert_eq!(fs::read_dir(&store.directory).unwrap().count(), before + 2);
+        assert_eq!(store.write(object).unwrap(), id);
+        assert_eq!(charged.load(Ordering::Relaxed), 1);
+    }
+    #[derive(Default)]
+    struct BatchState {
+        growth: Vec<PublicationGrowth>,
+        events: Vec<(i64, i64)>,
+        completed: u64,
+        active: bool,
+        fail_files: Option<i64>,
+    }
+    struct BatchPermit(std::sync::Arc<std::sync::Mutex<BatchState>>);
+    impl PublicationPermit for BatchPermit {
+        fn materialized(&self, bytes: i64, files: i64) -> std::result::Result<(), ()> {
+            let mut state = self.0.lock().unwrap();
+            state.events.push((bytes, files));
+            if state.fail_files == Some(files) {
+                Err(())
+            } else {
+                Ok(())
+            }
+        }
+        fn published(self: Box<Self>) -> std::result::Result<(), ()> {
+            self.0.lock().unwrap().completed += 1;
+            Ok(())
+        }
+    }
+    impl Drop for BatchPermit {
+        fn drop(&mut self) {
+            self.0.lock().unwrap().active = false;
+        }
+    }
+    fn batch_budget(state: &std::sync::Arc<std::sync::Mutex<BatchState>>) -> PublicationBudget {
+        let state = state.clone();
+        std::sync::Arc::new(move |_, growth| {
+            let mut current = state.lock().unwrap();
+            assert!(!current.active, "nested publication admission");
+            current.active = true;
+            assert!(growth.files <= 2 * PUBLICATION_BATCH_OBJECTS as u64);
+            assert!(growth.bytes <= 2 * PUBLICATION_BATCH_BYTES as u64 || growth.files == 2);
+            current.growth.push(growth);
+            drop(current);
+            Ok(Box::new(BatchPermit(state.clone())))
+        })
+    }
+    #[test]
+    fn public_batch_refusal_and_pending_inner_bounds_create_no_paths() {
+        let fixture = Fixture::new();
+        let mut store = fixture.store(1, Coverage::Sparse);
+        let empty = store.empty_root();
+        store.set_publication_budget(Some(std::sync::Arc::new(|_, growth| {
+            assert_eq!(growth.files, 4); // already encoded record + leaf, both aliases
+            Err(())
+        })));
+        assert_eq!(
+            store.apply(&empty, &[put(0)], Budget::default()),
+            Err(Error::Budget)
+        );
+        assert_eq!(fs::read_dir(&store.directory).unwrap().count(), 0);
+        assert!(store.pending.is_empty());
+        let state = Default::default();
+        store.set_publication_budget(Some(batch_budget(&state)));
+        assert_eq!(
+            store.apply(
+                &empty,
+                &[put(0)],
+                Budget {
+                    object_writes: 1,
+                    ..Budget::default()
+                }
+            ),
+            Err(Error::Budget)
+        );
+        let record = Object::Record {
+            key: key(0),
+            value: b"public-row-0".to_vec(),
+        };
+        let bytes = encode_object(&record, store.store, store.context, &store.namespace).len();
+        assert_eq!(
+            store.apply(
+                &empty,
+                &[put(0)],
+                Budget {
+                    new_bytes: bytes as u64,
+                    ..Budget::default()
+                }
+            ),
+            Err(Error::Budget)
+        );
+        assert_eq!(fs::read_dir(&store.directory).unwrap().count(), 0);
+        assert!(state.lock().unwrap().growth.is_empty());
+        let root = store
+            .apply(
+                &empty,
+                &[put(0)],
+                Budget {
+                    object_writes: 2,
+                    ..Budget::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            store.get(&root, &key(0)).unwrap(),
+            Some(b"public-row-0".to_vec())
+        );
+        assert_eq!(state.lock().unwrap().growth.len(), 1);
+    }
+    #[test]
+    fn public_batch_exact_encoded_byte_boundary_and_pending_cannot_verify_disk() {
+        let plain_fixture = Fixture::new();
+        let mut plain = plain_fixture.store(1, Coverage::Sparse);
+        let old = plain.empty_root();
+        let start = plain.work.bytes_written;
+        plain.apply(&old, &[put(0)], Budget::default()).unwrap();
+        let exact = plain.work.bytes_written - start;
+        for allowance in [exact - 1, exact] {
+            let fixture = Fixture::new();
+            let mut store = fixture.store(1, Coverage::Sparse);
+            let state = Default::default();
+            store.set_publication_budget(Some(batch_budget(&state)));
+            let result = store.apply(
+                &store.empty_root(),
+                &[put(0)],
+                Budget {
+                    new_bytes: allowance,
+                    ..Budget::default()
+                },
+            );
+            if allowance < exact {
+                assert_eq!(result, Err(Error::Budget));
+                assert_eq!(fs::read_dir(&store.directory).unwrap().count(), 0);
+                assert!(state.lock().unwrap().growth.is_empty());
+            } else {
+                result.unwrap();
+                let state = state.lock().unwrap();
+                assert_eq!(state.growth.len(), 1);
+                assert_eq!(state.growth[0].bytes, exact * 2);
+                assert_eq!(state.growth[0].files, 4);
+            }
+        }
+        let fixture = Fixture::new();
+        let mut store = fixture.store(1, Coverage::Sparse);
+        store.set_publication_budget(Some(batch_budget(&Default::default())));
+        store.turn = Some((store.work, Budget::default()));
+        let object = Object::Record {
+            key: key(0),
+            value: b"public-row-0".to_vec(),
+        };
+        let hash = store.write(object.clone()).unwrap();
+        let bytes = encode_object(&object, store.store, store.context, &store.namespace);
+        assert!(matches!(store.load(hash).unwrap(), Object::Record { .. }));
+        let path = store.directory.join(hex(&hash));
+        fs::write(&path, b"corrupt").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(store.verify_existing(hash, &bytes).is_err());
+    }
+    #[test]
+    fn public_batch_hashes_old_roots_reuse_and_bounded_singletons_match_ordinary() {
+        let plain_fixture = Fixture::new();
+        let public_fixture = Fixture::new();
+        let mut plain = plain_fixture.store(1, Coverage::Sparse);
+        let mut public = public_fixture.store(1, Coverage::Sparse);
+        let old = populate(&mut plain, 2);
+        let public_old = populate(&mut public, 2);
+        assert_eq!(old, public_old);
+        let state = Default::default();
+        public.set_publication_budget(Some(batch_budget(&state)));
+        let changes = (2..26).map(put).collect::<Vec<_>>();
+        let next = plain.apply(&old, &changes, Budget::default()).unwrap();
+        let public_next = public
+            .apply(&public_old, &changes, Budget::default())
+            .unwrap();
+        assert_eq!(next.encode(), public_next.encode());
+        for n in 0..27 {
+            assert_eq!(
+                plain.get(&old, &key(n)).unwrap(),
+                public.get(&public_old, &key(n)).unwrap()
+            );
+            assert_eq!(
+                plain.get(&next, &key(n)).unwrap(),
+                public.get(&public_next, &key(n)).unwrap()
+            );
+        }
+        let count = state.lock().unwrap().growth.len();
+        assert!(count > 1);
+        assert!(count < public.work.object_writes as usize);
+        assert_eq!(
+            public
+                .apply(&public_old, &changes, Budget::default())
+                .unwrap(),
+            public_next
+        );
+        assert_eq!(state.lock().unwrap().growth.len(), count);
+        let large = [Change::Put(
+            key(30),
+            vec![0x31; PUBLICATION_BATCH_BYTES + 1],
+        )];
+        assert_eq!(
+            plain.apply(&next, &large, Budget::default()).unwrap(),
+            public
+                .apply(&public_next, &large, Budget::default())
+                .unwrap()
+        );
+        assert!(
+            state
+                .lock()
+                .unwrap()
+                .growth
+                .iter()
+                .any(
+                    |growth| growth.bytes > 2 * PUBLICATION_BATCH_BYTES as u64 && growth.files == 2
+                )
+        );
+        for entry in fs::read_dir(&plain.directory).unwrap() {
+            let entry = entry.unwrap();
+            if !entry.file_name().to_string_lossy().starts_with('.') {
+                assert_eq!(
+                    fs::read(entry.path()).unwrap(),
+                    fs::read(public.directory.join(entry.file_name())).unwrap()
+                );
+            }
+        }
+        assert_eq!(plain.work.object_writes, public.work.object_writes);
+        assert_eq!(plain.work.bytes_written, public.work.bytes_written);
+        assert_eq!(plain.work.file_syncs, public.work.file_syncs);
+        drop(public);
+        let mut reopened = public_fixture.store(1, Coverage::Sparse);
+        assert_eq!(
+            reopened.get(&public_next, &key(25)).unwrap(),
+            Some(b"public-row-25".to_vec())
+        );
+        assert_eq!(reopened.get(&public_old, &key(2)).unwrap(), None);
+    }
+    #[test]
+    fn public_batch_partial_failure_retains_aliases_floor_and_reopens_without_pending_nodes() {
+        let fixture = Fixture::new();
+        let mut store = fixture.store(1, Coverage::Sparse);
+        let old = populate(&mut store, 1);
+        let before = fs::read_dir(&store.directory).unwrap().count();
+        let state = std::sync::Arc::new(std::sync::Mutex::new(BatchState {
+            fail_files: Some(3),
+            ..Default::default()
+        }));
+        store.set_publication_budget(Some(batch_budget(&state)));
+        assert_eq!(
+            store.apply(&old, &[put(1)], Budget::default()),
+            Err(Error::Budget)
+        );
+        assert_eq!(fs::read_dir(&store.directory).unwrap().count(), before + 3);
+        assert!(store.pending.is_empty());
+        assert_eq!(store.get(&old, &key(1)).unwrap(), None);
+        let growth = state.lock().unwrap().growth[0];
+        assert_eq!(growth.files, 4);
+        assert_eq!(state.lock().unwrap().completed, 0);
+        assert_eq!(state.lock().unwrap().events.last().unwrap().1, 3);
+        drop(store);
+        let mut reopened = fixture.store(1, Coverage::Sparse);
+        assert_eq!(
+            reopened.get(&old, &key(0)).unwrap(),
+            Some(b"public-row-0".to_vec())
+        );
+        state.lock().unwrap().fail_files = None;
+        reopened.set_publication_budget(Some(batch_budget(&state)));
+        let next = reopened.apply(&old, &[put(1)], Budget::default()).unwrap();
+        assert_eq!(
+            reopened.get(&next, &key(1)).unwrap(),
+            Some(b"public-row-1".to_vec())
+        );
+        let state = state.lock().unwrap();
+        // Failed reservation is not refunded; durable first record is reused,
+        // so only the missing leaf is charged in the successful retry.
+        assert_eq!(state.growth[0].files, 4);
+        assert_eq!(state.growth[1].files, 2);
+        assert_eq!(state.completed, 1);
+    }
     fn context() -> Context {
         Context {
             network: [1; 32],
@@ -1810,12 +2275,14 @@ mod tests {
         );
         assert!(page.next.is_some());
         assert!(cold.work().pages_decoded - before.pages_decoded <= 4);
-        assert!(cold
-            .page_after(&root, b"foreign/", Some(&key(250)), 3)
-            .is_err());
-        assert!(cold
-            .page_after(&root, &[], Some(&vec![0; MAX_KEY + 1]), 3)
-            .is_err());
+        assert!(
+            cold.page_after(&root, b"foreign/", Some(&key(250)), 3)
+                .is_err()
+        );
+        assert!(
+            cold.page_after(&root, &[], Some(&vec![0; MAX_KEY + 1]), 3)
+                .is_err()
+        );
         assert!(cold.page_after(&root, &[], None, 0).is_err());
         let mut other = fixture.store(2, Coverage::Sparse);
         assert!(other.page_after(&root, &[], Some(&key(250)), 3).is_err());
@@ -2123,9 +2590,11 @@ mod tests {
         assert!(!store.directory.join(hex(&hash)).exists());
         let evidence = publication_paths(&store);
         assert_eq!(evidence.len(), before + 1);
-        assert!(evidence
-            .iter()
-            .any(|path| fs::metadata(path).unwrap().len() < bytes.len() as u64));
+        assert!(
+            evidence
+                .iter()
+                .any(|path| fs::metadata(path).unwrap().len() < bytes.len() as u64)
+        );
         assert!(store.get(&old, &key(0)).unwrap().is_some());
         assert!(store.get(&old, &key(1)).unwrap().is_none());
         store.fault = None;

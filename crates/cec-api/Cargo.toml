@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+local-fault-tests = []
+
 [dependencies]
 base64 = "=0.22.1"
 bytes = "=1.12.1"

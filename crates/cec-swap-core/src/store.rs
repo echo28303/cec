@@ -14,9 +14,16 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+#[cfg(feature = "local-fault-tests")]
+#[path = "retention_measurement.rs"]
+pub mod retention_measurement;
+
 pub const MAX_PLAINTEXT: usize = 16 * 1024 * 1024;
 const MAX_CIPHER: usize = MAX_PLAINTEXT + 1024 * 1024;
 const PREFIX: &[u8] = b"CEC-SWAP-JOURNAL-HEAD-v1\0";
+/// The existing head and its atomic replacement have the same serialized size.
+/// A replacement temporarily retains one additional named file of this length.
+pub(crate) const JOURNAL_HEAD_BYTES: u64 = (PREFIX.len() + 8 + 32) as u64;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -89,6 +96,67 @@ impl EncryptedJournal {
         s.append_inner_checked(initial, false, &mut preflight)?;
         Ok(s)
     }
+    /// Corrected public accounting prepares every authority byte before its
+    /// quota callback. Empty directories are the only publication before it.
+    pub(crate) fn create_domain_accounted(
+        directory: &Path,
+        keyring: &Path,
+        initial: &[u8],
+        domain: &str,
+        mut preflight: impl FnMut(u64, &[u8], u64) -> Result<()>,
+    ) -> Result<Self> {
+        if initial.len() > MAX_PLAINTEXT / 2 {
+            return Err(Error::Limit);
+        }
+        let identity = x25519::Identity::generate();
+        let identity_bytes =
+            Zeroizing::new(identity.to_string().expose_secret().as_bytes().to_vec());
+        let entry = Entry {
+            domain: domain.into(),
+            sequence: 1,
+            previous: [0; 32],
+            payload: initial.to_vec(),
+        };
+        let raw = Zeroizing::new(serde_json::to_vec(&entry).map_err(|_| Error::Limit)?);
+        let cipher = age::encrypt(&identity.to_public(), &raw).map_err(|_| Error::Encryption)?;
+        if cipher.len() > MAX_CIPHER {
+            return Err(Error::Limit);
+        }
+        let head = hash(&cipher);
+        let mut head_bytes = PREFIX.to_vec();
+        head_bytes.extend(1u64.to_be_bytes());
+        head_bytes.extend(head);
+        let companions = u64::try_from(
+            identity_bytes
+                .len()
+                .checked_add(head_bytes.len())
+                .ok_or(Error::Limit)?,
+        )
+        .map_err(|_| Error::Limit)?;
+        create_dir(directory)?;
+        create_dir(keyring)?;
+        separate(directory, keyring)?;
+        preflight(1, &cipher, companions)?;
+        let lease = lock(keyring, true)?;
+        write_new(&keyring.join("identity.txt"), &identity_bytes)?;
+        write_new(
+            &directory.join(format!("{}.age", hex::encode(head))),
+            &cipher,
+        )?;
+        write_new(&keyring.join("current-head"), &head_bytes)?;
+        Ok(Self {
+            directory: directory.into(),
+            keyring: keyring.into(),
+            identity,
+            _lease: lease,
+            sequence: 1,
+            head,
+            poisoned: false,
+            domain: domain.into(),
+            #[cfg(test)]
+            fail_after_append: false,
+        })
+    }
     pub fn open(directory: &Path, keyring: &Path) -> Result<(Self, Zeroizing<Vec<u8>>)> {
         let mut latest = None;
         let journal = Self::open_replay(
@@ -110,12 +178,40 @@ impl EncryptedJournal {
         domain: &str,
         mut visit: impl FnMut(u64, &[u8], usize, Hash) -> Result<()>,
     ) -> Result<Self> {
+        Self::open_replay_inner(
+            directory,
+            keyring,
+            domain,
+            false,
+            |seq, raw, cipher, digest, _| visit(seq, raw, cipher, digest),
+        )
+    }
+    pub(crate) fn open_replay_accounted(
+        directory: &Path,
+        keyring: &Path,
+        domain: &str,
+        visit: impl FnMut(u64, &[u8], usize, Hash, u64) -> Result<()>,
+    ) -> Result<Self> {
+        Self::open_replay_inner(directory, keyring, domain, true, visit)
+    }
+    fn open_replay_inner(
+        directory: &Path,
+        keyring: &Path,
+        domain: &str,
+        accounted: bool,
+        mut visit: impl FnMut(u64, &[u8], usize, Hash, u64) -> Result<()>,
+    ) -> Result<Self> {
         private_dir(directory)?;
         private_dir(keyring)?;
         separate(directory, keyring)?;
         let lease = lock(keyring, false)?;
         let identity = read_identity(keyring)?;
         let (sequence, head) = read_head(keyring)?;
+        let companions = if accounted {
+            measured_companions(keyring)?
+        } else {
+            0
+        };
         let mut expected = head;
         let mut seq = sequence;
         let mut links = Vec::new();
@@ -149,7 +245,7 @@ impl EncryptedJournal {
             }
             let raw = decrypt(&identity, &cipher)?;
             let e: Entry = serde_json::from_slice(&raw).map_err(|_| Error::Rollback)?;
-            visit(index as u64 + 1, &e.payload, *length, *digest)?;
+            visit(index as u64 + 1, &e.payload, *length, *digest, companions)?;
         }
         Ok(Self {
             directory: directory.into(),
@@ -346,6 +442,34 @@ fn decrypt(identity: &x25519::Identity, cipher: &[u8]) -> Result<Zeroizing<Vec<u
     }
     Ok(raw)
 }
+/// The held writer must have exactly the accounted authority shape. A failed
+/// head-replacement temporary or modified lock is never silently omitted.
+fn measured_companions(keyring: &Path) -> Result<u64> {
+    let names = ["identity.txt", "current-head", "writer.lock"];
+    let mut seen = 0usize;
+    for entry in fs::read_dir(keyring).map_err(|_| Error::Io)? {
+        let entry = entry.map_err(|_| Error::Io)?;
+        if !names.iter().any(|name| entry.file_name() == *name) {
+            return Err(Error::Rollback);
+        }
+        seen += 1;
+    }
+    if seen != names.len() {
+        return Err(Error::Rollback);
+    }
+    let mut total = 0u64;
+    for name in names {
+        let bytes = open_private(&keyring.join(name))?
+            .metadata()
+            .map_err(|_| Error::Io)?
+            .len();
+        if name == "writer.lock" && bytes != 0 {
+            return Err(Error::Rollback);
+        }
+        total = total.checked_add(bytes).ok_or(Error::Limit)?;
+    }
+    Ok(total)
+}
 fn read_identity(keyring: &Path) -> Result<x25519::Identity> {
     let bytes = Zeroizing::new(read_private(&keyring.join("identity.txt"), 256)?);
     std::str::from_utf8(&bytes)
@@ -371,6 +495,9 @@ fn read_head(keyring: &Path) -> Result<(u64, Hash)> {
     ))
 }
 fn lock(keyring: &Path, create: bool) -> Result<File> {
+    #[cfg(feature = "local-fault-tests")]
+    let _measurement = retention_measurement::PathMutation::begin(&[&keyring.join("writer.lock")])
+        .map_err(|_| Error::Io)?;
     let f = if create {
         OpenOptions::new()
             .read(true)
@@ -437,6 +564,9 @@ fn read_private(path: &Path, limit: usize) -> Result<Vec<u8>> {
 }
 pub(crate) fn write_new(path: &Path, b: &[u8]) -> Result<()> {
     private_dir(path.parent().ok_or(Error::Io)?)?;
+    #[cfg(feature = "local-fault-tests")]
+    let _measurement =
+        retention_measurement::PathMutation::begin(&[path]).map_err(|_| Error::Io)?;
     let mut f = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -455,6 +585,9 @@ fn replace_sync(directory: &Path, name: &str, b: &[u8]) -> Result<()> {
         .map_err(|_| Error::Entropy)?;
     let path = directory.join(format!(".{}.{}.tmp", name, hex::encode(nonce)));
     write_new(&path, b)?;
+    #[cfg(feature = "local-fault-tests")]
+    let _measurement = retention_measurement::PathMutation::begin(&[&path, &directory.join(name)])
+        .map_err(|_| Error::Io)?;
     fs::rename(path, directory.join(name)).map_err(|_| Error::Io)?;
     File::open(directory)
         .and_then(|f| f.sync_all())

@@ -29,13 +29,91 @@ pub const EXTRA_RESERVE: u128 = 40_000_000_000_000_000;
 pub const MAX_FEE_PER_GAS: u128 = 100_000_000_000;
 pub const MAX_PRIORITY_FEE: u128 = 5_000_000_000;
 
+/// A reviewed profile selected by the digest authenticated in signed terms.
+/// Missing historical account metadata is V1, never a wider profile.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PolicyVersion {
+    #[default]
+    V1,
+    V1_1,
+}
+impl PolicyVersion {
+    pub fn from_digest(digest: Hash) -> Result<Self> {
+        for version in [Self::V1, Self::V1_1] {
+            if digest == policy_digest_for(version) {
+                return Ok(version);
+            }
+        }
+        Err(Error::Network)
+    }
+    pub fn from_agreement(agreement: &Agreement) -> Result<Self> {
+        Self::from_digest(agreement.confirmation_policy)
+    }
+    pub fn digest(self) -> Hash {
+        policy_digest_for(self)
+    }
+    pub const fn gas(self) -> [u64; 4] {
+        match self {
+            Self::V1 => GAS,
+            Self::V1_1 => [400_000, GAS[1], GAS[2], GAS[3]],
+        }
+    }
+    pub const fn action_fee(self) -> [u128; 4] {
+        match self {
+            Self::V1 => ACTION_FEE,
+            Self::V1_1 => [
+                40_000_000_000_000_000,
+                ACTION_FEE[1],
+                ACTION_FEE[2],
+                ACTION_FEE[3],
+            ],
+        }
+    }
+    pub const fn max_files(self) -> u64 {
+        match self {
+            Self::V1 => 131072,
+            Self::V1_1 => 524288,
+        }
+    }
+    pub const fn routine_files(self) -> u64 {
+        match self {
+            Self::V1 => 122880,
+            Self::V1_1 => 516096,
+        }
+    }
+    pub const fn max_manifest_bytes(self) -> u64 {
+        match self {
+            Self::V1 => 32 * 1024 * 1024,
+            Self::V1_1 => 128 * 1024 * 1024,
+        }
+    }
+    pub const fn recovery_version(self) -> u32 {
+        match self {
+            Self::V1 => 3,
+            Self::V1_1 => 4,
+        }
+    }
+}
+
 /// The field order is the policy wire contract, never a serde/map ordering.
 /// Every reviewed safety constant and recovery rule is encoded explicitly.
 /// Rules are versioned boolean requirements, with their order named here.
 pub fn canonical_policy() -> Vec<u8> {
-    let mut b = b"CEC-ETH-PUBLIC-POLICY-V1\0".to_vec();
+    canonical_policy_for(PolicyVersion::V1)
+}
+/// V1.1 changes only the domain/profile discriminator, funding gas/fee, archive
+/// files/manifest/routine-file bounds, and the corresponding recovery envelope.
+/// Header and audit ceilings (including their 131072 values) remain V1 limits.
+pub fn canonical_policy_for(version: PolicyVersion) -> Vec<u8> {
+    let mut b = match version {
+        PolicyVersion::V1 => b"CEC-ETH-PUBLIC-POLICY-V1\0".to_vec(),
+        PolicyVersion::V1_1 => b"CEC-ETH-PUBLIC-POLICY-V1.1\0".to_vec(),
+    };
     for n in [
-        1u64,
+        match version {
+            PolicyVersion::V1 => 1u64,
+            PolicyVersion::V1_1 => 2u64,
+        },
         CHAIN_ID, // capability/profile versions and chain
         1,
         4,
@@ -107,9 +185,9 @@ pub fn canonical_policy() -> Vec<u8> {
         5,
         50, // fee history samples and percentile
         16 * 1024 * 1024 * 1024,
-        131072,
+        version.max_files(),
         2048,
-        32 * 1024 * 1024,
+        version.max_manifest_bytes(),
         16 * 1024 * 1024, // archive totals
         4 * 1024 * 1024 * 1024,
         64 * 1024,
@@ -124,7 +202,7 @@ pub fn canonical_policy() -> Vec<u8> {
         2 * 1024 * 1024 * 1024,
         1024 * 1024 * 1024,
         8192, // metadata/recovery reserve
-        122880,
+        version.routine_files(),
         1920,
         131072,
         122880,
@@ -149,7 +227,7 @@ pub fn canonical_policy() -> Vec<u8> {
         11520,
         7560, // qualification workload envelope
         2,
-        3, // public journal / recovery versions
+        u64::from(version.recovery_version()), // public journal / recovery versions
     ] {
         b.extend_from_slice(&n.to_be_bytes());
     }
@@ -157,10 +235,10 @@ pub fn canonical_policy() -> Vec<u8> {
     b.extend_from_slice(&RUNTIME_HASH);
     b.extend_from_slice(&DOMAIN_HASH);
     b.extend_from_slice(&CONTRACT_VERSION.to_be_bytes());
-    for n in GAS {
+    for n in version.gas() {
         b.extend_from_slice(&n.to_be_bytes());
     }
-    for n in ACTION_FEE.into_iter().chain(ROLE_FEE).chain([
+    for n in version.action_fee().into_iter().chain(ROLE_FEE).chain([
         EXTRA_RESERVE,
         MAX_FEE_PER_GAS,
         MAX_PRIORITY_FEE,
@@ -181,7 +259,10 @@ pub fn canonical_policy() -> Vec<u8> {
     b
 }
 pub fn policy_digest() -> Hash {
-    hash(&canonical_policy())
+    policy_digest_for(PolicyVersion::V1)
+}
+pub fn policy_digest_for(version: PolicyVersion) -> Hash {
+    hash(&canonical_policy_for(version))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -209,6 +290,7 @@ impl PublicPolicy {
     pub fn accepts(&self, a: &Agreement) -> Result<()> {
         self.validate()?;
         a.validate()?;
+        let version = PolicyVersion::from_agreement(a)?;
         if self.external != a.external
             || (
                 self.cec_genesis,
@@ -221,7 +303,6 @@ impl PublicPolicy {
                 a.cec_configuration,
                 a.native_profile,
             )
-            || a.confirmation_policy != policy_digest()
         {
             return Err(Error::Network);
         }
@@ -240,7 +321,7 @@ impl PublicPolicy {
                 a.fees.external_claim_max,
                 a.fees.external_refund_max,
                 a.fees.external_withdrawal_max,
-            ] != ACTION_FEE
+            ] != version.action_fee()
         {
             return Err(Error::Terms);
         }
@@ -795,6 +876,7 @@ pub fn authorize(
 
 /// Opaque public-origin loan retained through the genuine native final body
 /// guard. Ordinary legacy permits never obtain this authority.
+#[derive(Clone)]
 pub struct NativePublicStoragePermit {
     agreement: Agreement,
     budget: crate::public_store::SharedRoleBudget,
@@ -803,7 +885,7 @@ pub struct NativePublicStoragePermit {
     safety_now: u64,
     absolute_expiry: u64,
     issued: std::time::Instant,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "local-fault-tests"))]
     test_clock: Option<u64>,
 }
 impl NativePublicStoragePermit {
@@ -821,23 +903,33 @@ impl NativePublicStoragePermit {
         }
     }
     pub fn check(&self) -> Result<()> {
+        self.check_common_time(None)
+    }
+    /// Check the original loan at a credible current common time. A caller
+    /// cannot lower its existing wall or real elapsed-time bound, renew its
+    /// expiry, or reset the original exposure forecast baseline and horizon.
+    pub fn check_at(&self, now: u64) -> Result<()> {
+        self.check_common_time(Some(now))
+    }
+    fn check_common_time(&self, common_now: Option<u64>) -> Result<()> {
+        check_storage_policy_binding(&self.agreement, &self.budget)?;
         let elapsed = self.issued.elapsed();
         let ceil = elapsed
             .as_secs()
             .checked_add(u64::from(elapsed.subsec_nanos() != 0))
             .ok_or(Error::Deadline)?;
         let latest = self.safety_now.checked_add(ceil).ok_or(Error::Deadline)?;
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "local-fault-tests")))]
         let wall = crate::engine::safety_time()?
             .checked_add(5)
             .ok_or(Error::Deadline)?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "local-fault-tests"))]
         let wall = self.test_clock.unwrap_or(
             crate::engine::safety_time()?
                 .checked_add(5)
                 .ok_or(Error::Deadline)?,
         );
-        let now = latest.max(wall);
+        let now = latest.max(wall).max(common_now.unwrap_or(0));
         if now >= self.absolute_expiry {
             return Err(Error::Deadline);
         }
@@ -846,6 +938,27 @@ impl NativePublicStoragePermit {
         }
         Ok(())
     }
+}
+fn check_storage_policy_binding(
+    agreement: &Agreement,
+    budget: &crate::public_store::SharedRoleBudget,
+) -> Result<(Hash, Hash)> {
+    let version = PolicyVersion::from_agreement(agreement)?;
+    let digest = agreement.digest()?;
+    let (chain, _, budget_agreement, budget_policy) = budget.identity()?;
+    if !matches!(
+        agreement.external,
+        ExternalNetwork::EthereumEth {
+            chain_id: CHAIN_ID,
+            ..
+        }
+    ) || chain != CHAIN_ID
+        || budget_agreement != digest
+        || budget_policy != version.digest()
+    {
+        return Err(Error::Intent);
+    }
+    Ok((digest, budget_policy))
 }
 fn refresh_exposure_projection(
     budget: &crate::public_store::SharedRoleBudget,
@@ -878,10 +991,18 @@ pub struct PublicPermit<'a> {
     pub(crate) secret: Option<&'a crate::Secret>,
     pub(crate) value: u128,
     pub(crate) issued: std::time::Instant,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "local-fault-tests"))]
     pub(crate) test_clock: Option<u64>,
 }
 impl PublicPermit<'_> {
+    /// A checked, owned loan for the native worker's final body guard.
+    pub fn native_storage_permit(&self) -> Result<NativePublicStoragePermit> {
+        if self.authorization.chain != RecoveryChain::Cec {
+            return Err(Error::State);
+        }
+        self.check()?;
+        Ok(self.native_storage_loan())
+    }
     fn native_storage_loan(&self) -> NativePublicStoragePermit {
         NativePublicStoragePermit {
             agreement: self.agreement_terms.clone(),
@@ -891,7 +1012,7 @@ impl PublicPermit<'_> {
             safety_now: self.authorization.safety_now,
             absolute_expiry: self.authorization.absolute_expiry,
             issued: self.issued,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "local-fault-tests"))]
             test_clock: self.test_clock,
         }
     }
@@ -1001,10 +1122,13 @@ impl PublicPermit<'_> {
         self.secret.map(crate::Secret::as_bytes)
     }
     pub fn check_at(&self, now: u64, action: Action, agreement: Hash, intent: Hash) -> Result<()> {
+        let (terms_digest, policy) =
+            check_storage_policy_binding(self.agreement_terms, &self.budget)?;
         if action != self.action
             || agreement != self.agreement
             || intent != self.intent
-            || self.policy != policy_digest()
+            || self.agreement != terms_digest
+            || self.policy != policy
             || self.journal_sequence == 0
         {
             return Err(Error::Intent);
@@ -1025,24 +1149,25 @@ impl PublicPermit<'_> {
             .safety_now
             .checked_add(ceil)
             .ok_or(Error::Deadline)?;
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "local-fault-tests")))]
         let wall = crate::engine::safety_time()?
             .checked_add(5)
             .ok_or(Error::Deadline)?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "local-fault-tests"))]
         let wall = self.test_clock.unwrap_or(
             crate::engine::safety_time()?
                 .checked_add(5)
                 .ok_or(Error::Deadline)?,
         );
         let now = latest.max(wall);
+        self.check_at(now, self.action, self.agreement, self.intent)?;
         if self.authorization.purpose == PermitPurpose::Exposure {
             // Native preparation/body guards may just have grown the genuine
             // census after minting. Recompute from the original accepted basis,
             // never a refreshed baseline or a newly extended horizon.
             refresh_exposure_projection(&self.budget, self.projection, now)?;
         }
-        self.check_at(now, self.action, self.agreement, self.intent)
+        Ok(())
     }
 }
 
@@ -1691,6 +1816,354 @@ pub(crate) mod tests {
             checked_deadline_predicates(&a, u64::MAX),
             Err(Error::Deadline)
         );
+    }
+    #[test]
+    fn public_policy_exact_version_bytes_and_digest_vectors() {
+        let v1 = concat!(
+            "4345432d4554482d5055424c49432d504f4c4943592d56310000000000000000010000000000aa36a70000000000000001000000000000000400000000000000",
+            "01000000000004000000000000000040000000000001000000000000000000004000000000000010000000000000004000000000000000008000000000000000",
+            "03000000000000000a000000000000001e0000000000000002000000000000000100000000000000fa0000000000000005000000000000000a00000000000000",
+            "14000000000000001e000000000000003c0000000000000100000000000000080000000000000200000000000000000005000000000000001e00000000000000",
+            "1e000000000000005a000000000000005a0000000000000708000000000000070800000000000000b4000000000000012c00000000000004b000000000000007",
+            "080000000000000708000000000000012c000000000000012c0000000000000708000000000000003c0000000000001c200000000000000258000000000000a8",
+            "c0000000000001518000000000000151800000000000015180000000000002a300000000000000001e0000000000000005000000000000070800000000000000",
+            "3c000000000000000100000000000000020000000000000005000000000000000a000000000000001e000000000000003c000000000000000800000000000000",
+            "2000000000000000030000000000000001000000000000003c000000000000003c000000000000046500000000000003e8000000000000000600000000000000",
+            "05000000000000000500000000000000320000000400000000000000000002000000000000000008000000000002000000000000000100000000000001000000",
+            "0000000000000100000000000000010000000000000000f000000000008000000000000000000001800000000000000100000000000040000000000002000000",
+            "000000000000010000000000008000000000000000400000000000000000002000000000000001e00000000000000007800000000000020000000000000001e0",
+            "0000000000000020000000000000000032000000000000003c000000000000004b00000000000000020000000100000000000000000000000100000000000010",
+            "00000000000000008000000000001000000000000000100000000000000010000000000000000002000000000000800000000000000300000000000000004000",
+            "000000000000002a3000000000000400000000000000002d000000000000001d880000000000000002000000000000000325a5cc106eea7138acab33231d7160",
+            "d69cb777ee0c2c553fcddf5138993e6dd9f8031e007df6580a0bae2a04626349f52d41a1b2ded95b428cb4b6bfae1cd07de3c32ecc312f053413106df9e070a7",
+            "32e0aa2cf82dd2907620519132c2daf820000000000000000100000000000493e00000000000030d4000000000000249f00000000000057e4000000000000000",
+            "00006a94d74f430000000000000000000000470de4df820000000000000000000000470de4df8200000000000000000000008e1bc9bf04000000000000000000",
+            "00016345785d8a000000000000000000000214e8348c4f00000000000000000000008e1bc9bf0400000000000000000000000000174876e80000000000000000",
+            "00000000012a05f2000000000000000000000000003b9aca000101010101010101010101010101010101010101010101010101010101010101",
+        );
+        let v11 = concat!(
+            "4345432d4554482d5055424c49432d504f4c4943592d56312e310000000000000000020000000000aa36a7000000000000000100000000000000040000000000",
+            "00000100000000000400000000000000004000000000000100000000000000000000400000000000001000000000000000400000000000000000800000000000",
+            "000003000000000000000a000000000000001e0000000000000002000000000000000100000000000000fa0000000000000005000000000000000a0000000000",
+            "000014000000000000001e000000000000003c0000000000000100000000000000080000000000000200000000000000000005000000000000001e0000000000",
+            "00001e000000000000005a000000000000005a0000000000000708000000000000070800000000000000b4000000000000012c00000000000004b00000000000",
+            "0007080000000000000708000000000000012c000000000000012c0000000000000708000000000000003c0000000000001c2000000000000002580000000000",
+            "00a8c0000000000001518000000000000151800000000000015180000000000002a300000000000000001e000000000000000500000000000007080000000000",
+            "00003c000000000000000100000000000000020000000000000005000000000000000a000000000000001e000000000000003c00000000000000080000000000",
+            "00002000000000000000030000000000000001000000000000003c000000000000003c000000000000046500000000000003e800000000000000060000000000",
+            "00000500000000000000050000000000000032000000040000000000000000000800000000000000000800000000000800000000000000010000000000000100",
+            "00000000000000000100000000000000010000000000000000f00000000000800000000000000000000180000000000000010000000000004000000000000200",
+            "0000000000000000010000000000008000000000000000400000000000000000002000000000000007e000000000000000078000000000000200000000000000",
+            "01e00000000000000020000000000000000032000000000000003c000000000000004b0000000000000002000000010000000000000000000000010000000000",
+            "00100000000000000000800000000000100000000000000010000000000000001000000000000000000200000000000080000000000000030000000000000000",
+            "4000000000000000002a3000000000000400000000000000002d000000000000001d880000000000000002000000000000000425a5cc106eea7138acab33231d",
+            "7160d69cb777ee0c2c553fcddf5138993e6dd9f8031e007df6580a0bae2a04626349f52d41a1b2ded95b428cb4b6bfae1cd07de3c32ecc312f053413106df9e0",
+            "70a732e0aa2cf82dd2907620519132c2daf82000000000000000010000000000061a800000000000030d4000000000000249f00000000000057e400000000000",
+            "000000008e1bc9bf040000000000000000000000470de4df820000000000000000000000470de4df8200000000000000000000008e1bc9bf0400000000000000",
+            "000000016345785d8a000000000000000000000214e8348c4f00000000000000000000008e1bc9bf0400000000000000000000000000174876e8000000000000",
+            "000000000000012a05f2000000000000000000000000003b9aca000101010101010101010101010101010101010101010101010101010101010101",
+        );
+        assert_eq!(hex::encode(canonical_policy_for(PolicyVersion::V1)), v1);
+        assert_eq!(canonical_policy_for(PolicyVersion::V1), canonical_policy());
+        assert_eq!(hex::encode(canonical_policy_for(PolicyVersion::V1_1)), v11);
+        assert_eq!(canonical_policy_for(PolicyVersion::V1_1).len(), 1275);
+        assert_eq!(
+            hex::encode(policy_digest_for(PolicyVersion::V1_1)),
+            "4cd7a31e3acffb60cd8668858e18d8880d9fd84e720b9d3530b5f5865a2394a2"
+        );
+        for version in [PolicyVersion::V1, PolicyVersion::V1_1] {
+            assert_eq!(PolicyVersion::from_digest(version.digest()), Ok(version));
+        }
+        assert_eq!(PolicyVersion::from_digest([0; 32]), Err(Error::Network));
+        // These are the complete reviewed differences after each domain prefix.
+        let old = canonical_policy_for(PolicyVersion::V1);
+        let new = canonical_policy_for(PolicyVersion::V1_1);
+        let mut expected = old[b"CEC-ETH-PUBLIC-POLICY-V1\0".len()..].to_vec();
+        for (field, value) in [
+            (0, 2u64),
+            (72, 524288),
+            (74, 134217728),
+            (89, 516096),
+            (114, 4),
+        ] {
+            expected[field * 8..field * 8 + 8].copy_from_slice(&value.to_be_bytes());
+        }
+        expected[1024..1032].copy_from_slice(&400000u64.to_be_bytes());
+        expected[1056..1072].copy_from_slice(&40000000000000000u128.to_be_bytes());
+        assert_eq!(new[b"CEC-ETH-PUBLIC-POLICY-V1.1\0".len()..], expected);
+    }
+    #[test]
+    fn public_policy_signed_version_substitution_cannot_widen_old_terms() {
+        let (policy, agreement, _) = fixture(1000);
+        let cec = ed25519_dalek::SigningKey::from_bytes(&[14; 32]);
+        let external = ed25519_dalek::SigningKey::from_bytes(&[15; 32]);
+        let old = SignedAgreement::sign(agreement, &cec, &external).unwrap();
+        let old_digest = old.verify().unwrap();
+        assert_eq!(old.terms.digest().unwrap(), old_digest);
+        assert_eq!(
+            PolicyVersion::from_agreement(&old.terms),
+            Ok(PolicyVersion::V1)
+        );
+        assert!(policy.accepts(&old.terms).is_ok());
+        let mut substituted = old.clone();
+        substituted.terms.confirmation_policy = PolicyVersion::V1_1.digest();
+        assert_eq!(substituted.verify(), Err(Error::Signature));
+        assert_eq!(policy.accepts(&substituted.terms), Err(Error::Terms));
+        substituted.terms.fees.external_funding_max = PolicyVersion::V1_1.action_fee()[0];
+        assert_eq!(substituted.verify(), Err(Error::Signature));
+        let new = SignedAgreement::sign(substituted.terms, &cec, &external).unwrap();
+        assert!(new.verify().is_ok());
+        assert_ne!(new.verify().unwrap(), old_digest);
+        assert_eq!(
+            PolicyVersion::from_agreement(&new.terms),
+            Ok(PolicyVersion::V1_1)
+        );
+        assert!(policy.accepts(&new.terms).is_ok());
+        let mut mismatched = new.terms.clone();
+        mismatched.confirmation_policy = PolicyVersion::V1.digest();
+        assert_eq!(policy.accepts(&mismatched), Err(Error::Terms));
+        mismatched.confirmation_policy = [99; 32];
+        assert_eq!(policy.accepts(&mismatched), Err(Error::Network));
+        assert_eq!(old.verify().unwrap(), old_digest);
+    }
+    #[test]
+    fn public_policy_opaque_permit_and_native_loan_bind_exact_terms_and_budget_version() {
+        use crate::public_store::{RoleLease, SharedRoleBudget, Usage};
+        use rand_core::RngCore;
+        use std::os::unix::{ffi::OsStrExt, fs::DirBuilderExt};
+        use std::{fs, path::Path, time::Instant};
+        let parent =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/eth-public-policy-v11");
+        fs::create_dir_all(&parent).unwrap();
+        for version in [PolicyVersion::V1, PolicyVersion::V1_1] {
+            let (policy, mut a, _) = fixture(1000);
+            a.confirmation_policy = version.digest();
+            a.fees.external_funding_max = version.action_fee()[0];
+            policy.accepts(&a).unwrap();
+            let root = parent.join(format!(
+                "permit-binding-{}-{}",
+                std::process::id(),
+                rand_core::OsRng.next_u64()
+            ));
+            fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+            let budget = SharedRoleBudget::create(
+                &root,
+                &root.join("budget"),
+                &root.join("budget-keyring"),
+                version.digest(),
+                Usage::default(),
+                RoleLease::acquire(
+                    CHAIN_ID,
+                    hash(root.as_os_str().as_bytes())[..20].try_into().unwrap(),
+                )
+                .unwrap(),
+                a.digest().unwrap(),
+            )
+            .unwrap();
+            let mut permit = PublicPermit {
+                authorization: PublicAuthorization {
+                    chain: RecoveryChain::Cec,
+                    purpose: PermitPurpose::Recovery,
+                    absolute_expiry: 1100,
+                    safety_now: 1000,
+                    nonce: None,
+                    evidence_refs: vec![[22; 32]],
+                },
+                policy: version.digest(),
+                agreement: a.digest().unwrap(),
+                action: Action::RefundCec,
+                destination: [5; 20],
+                intent: [33; 32],
+                journal_sequence: 1,
+                agreement_terms: &a,
+                budget,
+                projection: (Usage::default(), 1000, 1100),
+                secret: None,
+                value: 0,
+                issued: Instant::now(),
+                test_clock: Some(1000),
+            };
+            assert!(
+                permit
+                    .check_at(1000, permit.action, permit.agreement, permit.intent)
+                    .is_ok()
+            );
+            let loan = permit.native_storage_permit().unwrap();
+            assert!(loan.check().is_ok());
+            assert!(loan.clone().check().is_ok());
+            permit.policy = match version {
+                PolicyVersion::V1 => PolicyVersion::V1_1.digest(),
+                PolicyVersion::V1_1 => PolicyVersion::V1.digest(),
+            };
+            assert_eq!(permit.check(), Err(Error::Intent));
+            let mut changed_loan = loan.clone();
+            changed_loan.agreement.confirmation_policy = permit.policy;
+            changed_loan.agreement.fees.external_funding_max =
+                PolicyVersion::from_digest(permit.policy)
+                    .unwrap()
+                    .action_fee()[0];
+            assert_eq!(changed_loan.check(), Err(Error::Intent));
+            permit.policy = version.digest();
+            permit.agreement = [99; 32];
+            assert_eq!(permit.check(), Err(Error::Intent));
+            assert!(loan.check().is_ok());
+        }
+    }
+    #[test]
+    fn native_storage_common_time_preserves_original_expiry_binding_and_projection() {
+        use crate::public_store::{
+            NativeCensusDomain, NativeCensusRoot, PublicJournal, RoleLease, SharedRoleBudget,
+            Usage, WriteClass,
+        };
+        use rand_core::RngCore;
+        use std::os::unix::{ffi::OsStrExt, fs::DirBuilderExt};
+        use std::{
+            fs,
+            path::Path,
+            time::{Duration, Instant},
+        };
+        let parent =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/eth-public-policy-v11");
+        fs::create_dir_all(&parent).unwrap();
+        for version in [PolicyVersion::V1, PolicyVersion::V1_1] {
+            let (policy, mut agreement, _) = fixture(1000);
+            agreement.confirmation_policy = version.digest();
+            agreement.fees.external_funding_max = version.action_fee()[0];
+            policy.accepts(&agreement).unwrap();
+            let root = parent.join(format!(
+                "native-common-time-{}-{}",
+                std::process::id(),
+                rand_core::OsRng.next_u64()
+            ));
+            fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+            let budget = SharedRoleBudget::create(
+                &root,
+                &root.join("budget"),
+                &root.join("budget-keyring"),
+                version.digest(),
+                Usage::default(),
+                RoleLease::acquire(
+                    CHAIN_ID,
+                    hash(root.as_os_str().as_bytes())[..20].try_into().unwrap(),
+                )
+                .unwrap(),
+                agreement.digest().unwrap(),
+            )
+            .unwrap();
+            let mut loan = NativePublicStoragePermit {
+                agreement,
+                budget: budget.clone(),
+                projection: (Usage::default(), 1000, 1100),
+                purpose: PermitPurpose::Recovery,
+                safety_now: 1000,
+                absolute_expiry: 1100,
+                issued: Instant::now(),
+                test_clock: Some(1000),
+            };
+            let unchanged = (
+                budget.head().unwrap(),
+                budget.usage().unwrap(),
+                budget.forecast().unwrap(),
+            );
+            assert!(loan.check().is_ok());
+            assert!(loan.check_at(1099).is_ok());
+            assert_eq!(loan.check_at(1100), Err(Error::Deadline));
+            assert_eq!(loan.check_at(1101), Err(Error::Deadline));
+            assert!(loan.check_at(0).is_ok());
+            assert_eq!(loan.absolute_expiry, 1100);
+            let mut elapsed = loan.clone();
+            elapsed.issued = Instant::now() - Duration::from_secs(100);
+            assert_eq!(elapsed.check_at(0), Err(Error::Deadline));
+            assert_eq!(elapsed.check(), Err(Error::Deadline));
+            let mut wall = loan.clone();
+            wall.test_clock = Some(1100);
+            assert_eq!(wall.check_at(0), Err(Error::Deadline));
+            assert_eq!(wall.check(), Err(Error::Deadline));
+            let mut substituted = loan.clone();
+            let other = if version == PolicyVersion::V1 {
+                PolicyVersion::V1_1
+            } else {
+                PolicyVersion::V1
+            };
+            substituted.agreement.confirmation_policy = other.digest();
+            substituted.agreement.fees.external_funding_max = other.action_fee()[0];
+            assert_eq!(substituted.check_at(1099), Err(Error::Intent));
+            assert_eq!(substituted.check(), Err(Error::Intent));
+            assert_eq!(
+                (
+                    budget.head().unwrap(),
+                    budget.usage().unwrap(),
+                    budget.forecast().unwrap()
+                ),
+                unchanged,
+            );
+
+            // A real retained observation is projected from the ORIGINAL
+            // baseline/start/horizon at the supplied current common time.
+            let native = root.join("component-native");
+            fs::DirBuilder::new().mode(0o700).create(&native).unwrap();
+            crate::store::write_new(&native.join("profile-fixture"), &[7; 64]).unwrap();
+            budget
+                .observe_live_native_census(
+                    Usage {
+                        native_bytes: 64,
+                        files: 1,
+                        ..Usage::default()
+                    },
+                    [0x49; 32],
+                    &[NativeCensusRoot {
+                        member: "component-native".into(),
+                        domain: NativeCensusDomain::Native,
+                    }],
+                    WriteClass::Routine,
+                )
+                .unwrap();
+            let mut journal = PublicJournal::create(
+                &root.join("journal"),
+                &root.join("journal-keyring"),
+                version.digest(),
+                &0u64.to_be_bytes(),
+                "ACCEPTED",
+                Usage::default(),
+                budget.clone(),
+            )
+            .unwrap();
+            let baseline = budget.usage().unwrap();
+            loan.purpose = PermitPurpose::Exposure;
+            loan.projection = (baseline, 1000, 1100);
+            journal
+                .append_observation(
+                    journal.sequence(),
+                    journal.state_digest(),
+                    &1u64.to_be_bytes(),
+                    hash(&1u64.to_be_bytes()),
+                    "OBSERVED",
+                    WriteClass::Routine,
+                )
+                .unwrap();
+            assert!(loan.check_at(1031).is_ok());
+            // One observation + ceil(1 * original remaining69 / elapsed31).
+            assert_eq!(budget.forecast().unwrap().observation_records, 4);
+            assert_eq!(loan.projection, (baseline, 1000, 1100));
+            assert_eq!(loan.absolute_expiry, 1100);
+            assert_eq!(loan.write_class(), WriteClass::Routine);
+            let before_expiry = (
+                budget.head().unwrap(),
+                budget.usage().unwrap(),
+                budget.forecast().unwrap(),
+            );
+            assert_eq!(loan.check_at(1100), Err(Error::Deadline));
+            assert_eq!(loan.check_at(1101), Err(Error::Deadline));
+            assert_eq!(
+                (
+                    budget.head().unwrap(),
+                    budget.usage().unwrap(),
+                    budget.forecast().unwrap()
+                ),
+                before_expiry,
+                "expired common time must not mutate the original projection",
+            );
+        }
     }
     #[test]
     fn public_policy_digest_golden_vector() {

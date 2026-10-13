@@ -44,7 +44,7 @@ impl Dirs {
             &self.role,
             &self.budget_dir,
             &self.budget_keys,
-            policy_digest(),
+            PolicyVersion::from_agreement(a).unwrap().digest(),
             Usage::default(),
             crate::public_store::RoleLease::acquire(CHAIN_ID, address).unwrap(),
             a.digest().unwrap(),
@@ -95,14 +95,23 @@ pub(crate) struct Adapter {
     network: ExternalNetwork,
     pub(crate) disclosure: Option<PublicDisclosure>,
     pub(crate) fail_observe: bool,
-    fail_submit: bool,
-    fail_prepare: bool,
+    pub(crate) routine_eth_unavailable: bool,
+    pub(crate) recovery_acquisitions: usize,
+    pub(crate) budget: Option<SharedRoleBudget>,
+    pub(crate) recovery_nonce: Option<(Hash, Action)>,
+    pub(crate) extra_recovery_candidates: Vec<crate::public_monitor::RecoveryCandidate>,
+    pub(crate) fail_submit: bool,
+    pub(crate) fail_prepare: bool,
+    pub(crate) reserved_intent: Option<Hash>,
+    pub(crate) withdrawal_preparation_overlay: bool,
+    funding_preparation_overlay: bool,
+    fail_validate: bool,
     pub(crate) prepared: usize,
     pub(crate) submitted: usize,
     seen_sequence: u64,
     seen_secret: bool,
     last_payload: Option<Hash>,
-    failed: Option<Hash>,
+    pub(crate) failed: Option<Hash>,
     crash_stage: Option<&'static str>,
     canonical_receipt: Option<Receipt>,
 }
@@ -113,8 +122,17 @@ impl Adapter {
             network: a.external.clone(),
             disclosure: None,
             fail_observe: false,
+            routine_eth_unavailable: false,
+            recovery_acquisitions: 0,
+            budget: None,
+            recovery_nonce: None,
+            extra_recovery_candidates: vec![],
             fail_submit: false,
             fail_prepare: false,
+            reserved_intent: None,
+            withdrawal_preparation_overlay: false,
+            funding_preparation_overlay: false,
+            fail_validate: false,
             prepared: 0,
             submitted: 0,
             seen_sequence: 0,
@@ -154,18 +172,33 @@ impl ChainAdapter for Adapter {
         let (root, _, _) = budget.paths()?;
         let (binding, roots, _) = budget.live_native_census()?.ok_or(Error::State)?;
         let (_, _, agreement, policy) = budget.identity()?;
-        if agreement != a.digest()? || policy != policy_digest() {
+        if agreement != a.digest()? || policy != PolicyVersion::from_agreement(a)?.digest() {
             return Err(Error::Intent);
         }
         let measured = crate::public_store::measure_live_native_census(&root, &roots, 0)?;
-        budget.observe_live_native_census(measured.usage, binding, &roots, WriteClass::Routine)
+        budget.observe_live_native_census(measured.usage, binding, &roots, WriteClass::Routine)?;
+        self.budget = Some(budget.clone());
+        Ok(())
     }
     fn observe_public(&mut self, _: &Agreement) -> Result<PublicObservation> {
         if self.fail_observe {
             Err(Error::Adapter)
         } else {
-            Ok(self.observation.clone())
+            let mut observation = self.observation.clone();
+            if self.routine_eth_unavailable {
+                observation.eth = None;
+            }
+            Ok(observation)
         }
+    }
+    fn observe_public_for_recovery(
+        &mut self,
+        a: &Agreement,
+        permit: &RecoveryObservationPermit,
+    ) -> Result<PublicObservation> {
+        permit.check(a, self.budget.as_ref().ok_or(Error::Intent)?)?;
+        self.recovery_acquisitions += 1;
+        Ok(self.observation.clone())
     }
     fn validate_artifacts(&mut self, _: &Agreement, _: &[u8], _: &[u8]) -> Result<()> {
         Ok(())
@@ -184,7 +217,11 @@ impl ChainAdapter for Adapter {
         panic!("local prepare")
     }
     fn validate_effect(&mut self, _: &Agreement, _: &PreparedEffect) -> Result<()> {
-        Ok(())
+        if self.fail_validate {
+            Err(Error::Intent)
+        } else {
+            Ok(())
+        }
     }
     fn submit(&mut self, _: &PreparedEffect, _: Option<&ExposurePermit<'_>>) -> Result<Receipt> {
         panic!("local submit")
@@ -204,6 +241,14 @@ impl ChainAdapter for Adapter {
         self.prepared += 1;
         self.seen_sequence = p.journal_sequence();
         self.seen_secret = p.secret().is_some();
+        if signer.scheme == SignerScheme::EvmTransaction {
+            self.reserved_intent = Some(intent);
+        }
+        if action == Action::FundExternal && self.funding_preparation_overlay {
+            let e = self.observation.eth.as_mut().unwrap();
+            e.latest_state = LegState::Preparing;
+            e.finalized_state = LegState::Preparing;
+        }
         if self.crash_stage == Some("before_sign") {
             panic!("test-only crash before signer returns prepared bytes");
         }
@@ -213,6 +258,13 @@ impl ChainAdapter for Adapter {
         let payload = vec![action.tag(), self.prepared as u8, 3];
         let digest = hash(&payload);
         self.last_payload = Some(digest);
+        if action.is_withdrawal() && self.withdrawal_preparation_overlay {
+            if let LegState::WithdrawalCredit { withdrawal, .. } =
+                &mut self.observation.eth.as_mut().unwrap().latest_state
+            {
+                *withdrawal = WithdrawalState::Pending { locator: vec![96] };
+            }
+        }
         Ok(PreparedEffect {
             action,
             agreement_digest: a.digest()?,
@@ -275,6 +327,17 @@ impl ChainAdapter for Adapter {
     ) -> Result<bool> {
         Ok(self.failed == Some(e.payload_digest))
     }
+    fn retained_public_preparation_matches(
+        &mut self,
+        _: &Agreement,
+        intent: Hash,
+        action: Action,
+        signer: &SignerRef,
+    ) -> Result<bool> {
+        Ok(action == Action::FundExternal
+            && signer == &refs()[1]
+            && self.reserved_intent == Some(intent))
+    }
     fn retained_public_intent_nonce(&mut self, _: &Agreement, _: Hash) -> Result<u64> {
         Ok(0)
     }
@@ -304,6 +367,19 @@ impl ChainAdapter for Adapter {
     }
     fn retained_public_nonce(&mut self, _: &PreparedEffect) -> Result<u64> {
         Ok(0)
+    }
+    fn retained_recovery_observation_intent(
+        &self,
+        agreement: &Agreement,
+        intent: Hash,
+    ) -> Result<Option<Action>> {
+        if self.observation.agreement_digest != agreement.digest()? {
+            return Err(Error::Intent);
+        }
+        Ok(self
+            .recovery_nonce
+            .filter(|(retained, _)| *retained == intent)
+            .map(|(_, action)| action))
     }
 }
 pub(crate) struct Signers;
@@ -993,6 +1069,52 @@ fn public_engine_disclosure_survives_failed_other_chain_and_restore() {
     drop(engine);
     assert!(SwapEngine::validate_public_recovery(&d.journal, &d.keys, p, b).is_ok());
 }
+#[test]
+fn public_engine_owned_durable_identity_excludes_uncommitted_observation() {
+    let (p, mut a, mut o) = fixture(1000);
+    let d = Dirs::new();
+    bind_fixture_accounts(&d, &mut a, &mut o);
+    let b = d.budget(&a, Role::CecContributor);
+    let mut engine =
+        SwapEngine::create_public_fixture(&d.journal, &d.keys, p.clone(), b.clone()).unwrap();
+    let mut adapter = Adapter::new(o, &a);
+    let swap = accept(&mut engine, a.clone(), Role::CecContributor, &mut adapter);
+    set_funded(&mut adapter, &a);
+    adapter.fail_prepare = true;
+    assert!(matches!(
+        engine.execute(
+            engine.version(),
+            [94; 32],
+            swap,
+            Action::ClaimExternal,
+            &refs()[1],
+            &mut adapter,
+            &mut Signers
+        ),
+        Err(Error::Adapter)
+    ));
+    let durable = engine.public_durable_recovery_identity().unwrap();
+    assert_eq!(durable.1, engine.fixture_state_digest().unwrap());
+    // The actual quota rejection coalesces the fresh health observation in
+    // memory. It is neither a committed record nor a portable recovery state.
+    let used = b.usage().unwrap().observation_records;
+    b.test_pressure_observation_records(61440 - used).unwrap();
+    adapter.observation.health.monitor_ready = false;
+    engine
+        .reconcile(engine.version(), swap, &mut adapter)
+        .unwrap();
+    assert_ne!(engine.fixture_state_digest().unwrap(), durable.1);
+    assert_eq!(engine.public_durable_recovery_identity().unwrap(), durable);
+    assert!(matches!(
+        SwapEngine::capture_public_recovery(&d.journal, &d.keys, p.clone(), b.clone()),
+        Err(Error::Busy)
+    ));
+    drop(engine);
+    let replay = SwapEngine::capture_public_recovery(&d.journal, &d.keys, p, b).unwrap();
+    assert_eq!(replay.retained_head().unwrap(), durable.0);
+    assert_eq!(replay.state_digest().unwrap(), durable.1);
+}
+
 #[test]
 fn public_engine_secret_intent_before_prepare_failure_then_exact_retry() {
     let (p, mut a, mut o) = fixture(1000);
@@ -1684,7 +1806,7 @@ fn public_engine_post_mint_native_growth_refreshes_original_forecast_before_expo
         ));
         let record = engine.state.records[&swap].clone();
         let mut permit = engine
-            .public_permit(&record, [87; 32], Action::ClaimExternal)
+            .public_permit(&record, [87; 32], Action::ClaimExternal, None, false)
             .unwrap();
         let basis = permit.projection;
         let (root, _, _) = b.paths().unwrap();
@@ -1717,8 +1839,17 @@ fn public_engine_post_mint_native_growth_refreshes_original_forecast_before_expo
         } else {
             basis.1 + 1
         };
-        permit.test_clock = Some(now);
+        if midpoint_clock {
+            // Forecast admission can be evaluated independently; an expired
+            // capability must refuse before it changes accounting.
+            b.update_measured_projection(basis.0, now - basis.1, basis.2 - now)
+                .unwrap();
+            permit.test_clock = Some(basis.1 + 1);
+        } else {
+            permit.test_clock = Some(now);
+        }
         assert!(matches!(permit.check(), Err(Error::Limit)));
+        permit.test_clock = Some(now);
         assert_eq!(
             permit.projection, basis,
             "immutable accepted basis/horizon never reset"
@@ -1739,5 +1870,792 @@ fn public_engine_post_mint_native_growth_refreshes_original_forecast_before_expo
                 .unwrap();
         }
         assert_eq!(adapter.submitted, 0);
+    }
+}
+
+#[test]
+fn public_engine_v1_1_fresh_agreement_roundtrip_and_exact_policy_budget() {
+    let (p, mut a, mut o) = fixture(1000);
+    let d = Dirs::new();
+    let version = PolicyVersion::V1_1;
+    a.confirmation_policy = version.digest();
+    let fees = version.action_fee();
+    a.fees.external_funding_max = fees[0];
+    a.fees.external_claim_max = fees[1];
+    a.fees.external_refund_max = fees[2];
+    a.fees.external_withdrawal_max = fees[3];
+    bind_fixture_accounts(&d, &mut a, &mut o);
+    p.accepts(&a).unwrap();
+    let budget = d.budget(&a, Role::CecContributor);
+    let mut engine =
+        SwapEngine::create_public_fixture(&d.journal, &d.keys, p.clone(), budget.clone()).unwrap();
+    let mut adapter = Adapter::new(o, &a);
+    let swap = accept(&mut engine, a.clone(), Role::CecContributor, &mut adapter);
+    assert_eq!(
+        engine.agreement(swap).unwrap().confirmation_policy,
+        version.digest()
+    );
+    let head = engine.public_retained_head().unwrap();
+    let prior_status = engine.status(swap).unwrap();
+    let prior_usage = budget.usage().unwrap();
+    drop(engine);
+    let reopened = SwapEngine::open_public_fixture_trusted_head(
+        &d.journal,
+        &d.keys,
+        p.clone(),
+        budget.clone(),
+        head,
+    )
+    .unwrap();
+    assert!(reopened.public_eth_signing_ready());
+    assert_eq!(reopened.status(swap).unwrap().version, prior_status.version);
+    assert_eq!(budget.usage().unwrap(), prior_usage);
+    drop(reopened);
+    let raw =
+        SwapEngine::open_public_fixture(&d.journal, &d.keys, p.clone(), budget.clone()).unwrap();
+    assert!(!raw.public_eth_signing_ready());
+    drop(raw);
+    assert!(matches!(
+        SwapEngine::open_public_fixture_trusted_head(&d.journal, &d.keys, p, budget, [0; 32]),
+        Err(Error::Rollback)
+    ));
+}
+
+#[test]
+fn public_engine_exact_retained_funding_preparation_authorizes_both_heads() {
+    for version in [PolicyVersion::V1, PolicyVersion::V1_1] {
+        let (p, mut a, mut o) = fixture(1000);
+        a.confirmation_policy = version.digest();
+        let fees = version.action_fee();
+        a.fees.external_funding_max = fees[0];
+        a.fees.external_claim_max = fees[1];
+        a.fees.external_refund_max = fees[2];
+        a.fees.external_withdrawal_max = fees[3];
+        let d = Dirs::new();
+        bind_fixture_accounts(&d, &mut a, &mut o);
+        let b = d.budget(&a, Role::ExternalContributor);
+        let mut engine = SwapEngine::create_public_fixture(&d.journal, &d.keys, p, b).unwrap();
+        let mut adapter = Adapter::new(o, &a);
+        let swap = accept(
+            &mut engine,
+            a.clone(),
+            Role::ExternalContributor,
+            &mut adapter,
+        );
+        let c = adapter.observation.cec_verified.as_mut().unwrap();
+        c.state = funded(&a, true, c.branches);
+        adapter.funding_preparation_overlay = true;
+        adapter.fail_submit = true;
+        let intent = [91; 32];
+        assert!(matches!(
+            engine.execute(
+                engine.version(),
+                intent,
+                swap,
+                Action::FundExternal,
+                &refs()[1],
+                &mut adapter,
+                &mut Signers
+            ),
+            Err(Error::Adapter)
+        ));
+        assert_eq!(adapter.prepared, 1);
+        assert_eq!(adapter.submitted, 1);
+        let out = engine.state.records[&swap].outbox[0].clone();
+        let mut record = engine.state.records[&swap].clone();
+        record.public_observation = Some(adapter.observation.clone());
+        let normalized =
+            public_execution_observation(&record, intent, Action::FundExternal, None).unwrap();
+        let eth = normalized.eth.unwrap();
+        assert!(matches!(eth.latest_state, LegState::Unfunded));
+        assert!(matches!(eth.finalized_state, LegState::Unfunded));
+        assert!(matches!(
+            record
+                .public_observation
+                .as_ref()
+                .unwrap()
+                .eth
+                .as_ref()
+                .unwrap()
+                .latest_state,
+            LegState::Preparing
+        ));
+        // A distinct operation cannot borrow the retained preparation overlay.
+        let other =
+            public_execution_observation(&record, [92; 32], Action::FundExternal, None).unwrap();
+        assert!(matches!(
+            other.eth.unwrap().latest_state,
+            LegState::Preparing
+        ));
+        // Only an explicitly bound replacement predecessor permits this loan.
+        assert!(matches!(
+            public_execution_observation(
+                &record,
+                [92; 32],
+                Action::FundExternal,
+                Some(out.effect.payload_digest)
+            )
+            .unwrap()
+            .eth
+            .unwrap()
+            .finalized_state,
+            LegState::Unfunded
+        ));
+        assert!(matches!(
+            public_execution_observation(&record, [92; 32], Action::FundExternal, Some([93; 32]))
+                .unwrap()
+                .eth
+                .unwrap()
+                .latest_state,
+            LegState::Preparing
+        ));
+        let mut mismatch = record.clone();
+        mismatch.outbox[0].receipt = Some(Receipt {
+            payload_digest: out.effect.payload_digest,
+            locator: vec![1],
+        });
+        mismatch
+            .public_observation
+            .as_mut()
+            .unwrap()
+            .eth
+            .as_mut()
+            .unwrap()
+            .latest_state = LegState::FundingPending { locator: vec![2] };
+        assert!(matches!(
+            public_execution_observation(&mismatch, intent, Action::FundExternal, None),
+            Err(Error::Intent)
+        ));
+        let mut corrupt = record.clone();
+        corrupt.outbox[0].effect.payload[0] ^= 1;
+        assert!(matches!(
+            public_execution_observation(&corrupt, intent, Action::FundExternal, None),
+            Err(Error::Adapter)
+        ));
+        corrupt = record.clone();
+        corrupt.outbox[0].effect.signer = refs()[0].clone();
+        assert!(matches!(
+            public_execution_observation(&corrupt, intent, Action::ClaimExternal, None),
+            Err(Error::Adapter)
+        ));
+        for state in [
+            LegState::Unknown,
+            LegState::Reorged {
+                previous_locator: vec![94],
+            },
+        ] {
+            let eth = record
+                .public_observation
+                .as_mut()
+                .unwrap()
+                .eth
+                .as_mut()
+                .unwrap();
+            eth.latest_state = state.clone();
+            eth.finalized_state = state.clone();
+            let normalized =
+                public_execution_observation(&record, intent, Action::FundExternal, None).unwrap();
+            assert_eq!(normalized.eth.as_ref().unwrap().latest_state, state);
+            assert_eq!(normalized.eth.unwrap().finalized_state, state);
+        }
+        adapter.fail_submit = false;
+        adapter.fail_validate = true;
+        assert!(matches!(
+            engine.execute(
+                engine.version(),
+                intent,
+                swap,
+                Action::FundExternal,
+                &refs()[1],
+                &mut adapter,
+                &mut Signers
+            ),
+            Err(Error::Intent)
+        ));
+        assert_eq!(adapter.submitted, 1);
+        adapter.fail_validate = false;
+        engine
+            .execute(
+                engine.version(),
+                intent,
+                swap,
+                Action::FundExternal,
+                &refs()[1],
+                &mut adapter,
+                &mut Signers,
+            )
+            .unwrap();
+        assert_eq!(adapter.prepared, 1);
+        assert_eq!(adapter.submitted, 2);
+        assert_eq!(
+            engine.state.records[&swap].outbox[0].effect.payload,
+            out.effect.payload
+        );
+        assert!(matches!(
+            engine.execute(
+                engine.version(),
+                [92; 32],
+                swap,
+                Action::FundExternal,
+                &refs()[1],
+                &mut adapter,
+                &mut Signers
+            ),
+            Err(Error::Intent)
+        ));
+        // The adapter's qualified canonical failure permits one fresh attempt
+        // after nonce consumption; original bytes and ACK remain immutable.
+        let eth = adapter.observation.eth.as_mut().unwrap();
+        eth.latest_state = LegState::Unfunded;
+        eth.finalized_state = LegState::Unfunded;
+        eth.own_nonce = 1;
+        adapter.failed = Some(out.effect.payload_digest);
+        engine
+            .execute(
+                engine.version(),
+                [95; 32],
+                swap,
+                Action::FundExternal,
+                &refs()[1],
+                &mut adapter,
+                &mut Signers,
+            )
+            .unwrap();
+        assert_eq!(adapter.prepared, 2);
+        assert_eq!(engine.state.records[&swap].outbox.len(), 2);
+        assert_eq!(
+            engine.state.records[&swap].outbox[0].effect.payload,
+            out.effect.payload
+        );
+        assert!(engine.state.records[&swap].outbox[0].receipt.is_some());
+    }
+}
+
+#[test]
+fn public_engine_exact_unsigned_funding_preparation_requires_original_intent_binding() {
+    for version in [PolicyVersion::V1, PolicyVersion::V1_1] {
+        let (policy, mut agreement, mut observation) = fixture(1000);
+        agreement.confirmation_policy = version.digest();
+        let fees = version.action_fee();
+        agreement.fees.external_funding_max = fees[0];
+        agreement.fees.external_claim_max = fees[1];
+        agreement.fees.external_refund_max = fees[2];
+        agreement.fees.external_withdrawal_max = fees[3];
+        let d = Dirs::new();
+        bind_fixture_accounts(&d, &mut agreement, &mut observation);
+        let b = d.budget(&agreement, Role::ExternalContributor);
+        let mut engine = SwapEngine::create_public_fixture(&d.journal, &d.keys, policy, b).unwrap();
+        let mut adapter = Adapter::new(observation, &agreement);
+        let swap = accept(
+            &mut engine,
+            agreement.clone(),
+            Role::ExternalContributor,
+            &mut adapter,
+        );
+        let c = adapter.observation.cec_verified.as_mut().unwrap();
+        c.state = funded(&agreement, true, c.branches);
+        adapter.funding_preparation_overlay = true;
+        adapter.fail_prepare = true;
+        let intent = [98; 32];
+        assert!(matches!(
+            engine.execute(
+                engine.version(),
+                intent,
+                swap,
+                Action::FundExternal,
+                &refs()[1],
+                &mut adapter,
+                &mut Signers
+            ),
+            Err(Error::Adapter)
+        ));
+        assert!(engine.public_operations(swap).unwrap().is_empty());
+        assert!(engine.state.intents.contains_key(&intent));
+        adapter.fail_prepare = false;
+        assert!(matches!(
+            engine.execute(
+                engine.version(),
+                [99; 32],
+                swap,
+                Action::FundExternal,
+                &refs()[1],
+                &mut adapter,
+                &mut Signers
+            ),
+            Err(Error::State)
+        ));
+        assert_eq!(adapter.prepared, 1);
+        adapter.reserved_intent = Some([99; 32]);
+        assert!(matches!(
+            engine.execute(
+                engine.version(),
+                intent,
+                swap,
+                Action::FundExternal,
+                &refs()[1],
+                &mut adapter,
+                &mut Signers
+            ),
+            Err(Error::State)
+        ));
+        adapter.reserved_intent = Some(intent);
+        adapter.observation.eth.as_mut().unwrap().latest_state = LegState::Unknown;
+        assert!(matches!(
+            engine.execute(
+                engine.version(),
+                intent,
+                swap,
+                Action::FundExternal,
+                &refs()[1],
+                &mut adapter,
+                &mut Signers
+            ),
+            Err(Error::State)
+        ));
+        adapter.observation.eth.as_mut().unwrap().latest_state = LegState::Preparing;
+        engine
+            .execute(
+                engine.version(),
+                intent,
+                swap,
+                Action::FundExternal,
+                &refs()[1],
+                &mut adapter,
+                &mut Signers,
+            )
+            .unwrap();
+        assert_eq!(engine.public_operations(swap).unwrap().len(), 1);
+        assert_eq!(engine.public_operations(swap).unwrap()[0].intent, intent);
+        assert!(!engine.state.intents.contains_key(&[99; 32]));
+    }
+}
+
+#[test]
+fn public_engine_routine_health_restoration_preserves_recovery_reserve() {
+    for version in [PolicyVersion::V1, PolicyVersion::V1_1] {
+        let (p, mut a, mut o) = fixture(1000);
+        a.confirmation_policy = version.digest();
+        let fees = version.action_fee();
+        a.fees.external_funding_max = fees[0];
+        a.fees.external_claim_max = fees[1];
+        a.fees.external_refund_max = fees[2];
+        a.fees.external_withdrawal_max = fees[3];
+        let d = Dirs::new();
+        bind_fixture_accounts(&d, &mut a, &mut o);
+        let b = d.budget(&a, Role::CecContributor);
+        let mut e =
+            SwapEngine::create_public_fixture(&d.journal, &d.keys, p.clone(), b.clone()).unwrap();
+        let mut adapter = Adapter::new(o.clone(), &a);
+        let swap = accept(&mut e, a.clone(), Role::CecContributor, &mut adapter);
+        let initial_snapshots = b.usage().unwrap().snapshots;
+        for _ in 0..3 {
+            adapter.observation.eth = None;
+            adapter.observation.cec_verified = None;
+            adapter.observation.health.endpoint_quarantined = true;
+            e.reconcile(e.version(), swap, &mut adapter).unwrap();
+            adapter.observation = o.clone();
+            e.reconcile(e.version(), swap, &mut adapter).unwrap();
+        }
+        assert_eq!(b.usage().unwrap().snapshots, initial_snapshots);
+        set_funded(&mut adapter, &a);
+        let mut accepted_funded = adapter.observation.clone();
+        e.reconcile(e.version(), swap, &mut adapter).unwrap();
+        assert_eq!(b.usage().unwrap().snapshots, initial_snapshots + 1);
+        // Genuine actors report the CURRENT protected tip as native funding
+        // endorsement. These synthetic actor-shaped cursors exercise that
+        // classification contract, not private native proof verification.
+        for _ in 0..4 {
+            let native = adapter.observation.cec_verified.as_mut().unwrap();
+            native.cursor.height += 1;
+            native.cursor.parent_hash = native.cursor.block_hash;
+            native.cursor.block_hash = hash(&native.cursor.height.to_le_bytes());
+            if let LegState::Funded(fact) = &mut native.state {
+                fact.block_hash = native.cursor.block_hash;
+            }
+            adapter.observation.scan_coverage.through_height = native.cursor.height;
+            e.reconcile(e.version(), swap, &mut adapter).unwrap();
+            assert_eq!(b.usage().unwrap().snapshots, initial_snapshots + 1);
+        }
+        accepted_funded.clone_from(&adapter.observation);
+        let funded_snapshots = b.usage().unwrap().snapshots;
+        // Some(Unknown), unlike absent evidence, replaces the compatibility
+        // state. The historical accepted fact remains accounting evidence.
+        adapter.observation.cec_verified.as_mut().unwrap().state = LegState::Unknown;
+        let eth = adapter.observation.eth.as_mut().unwrap();
+        eth.latest_state = LegState::Unknown;
+        eth.finalized_state = LegState::Unknown;
+        e.reconcile(e.version(), swap, &mut adapter).unwrap();
+        assert!(matches!(
+            e.status(swap).unwrap().external,
+            LegState::Unknown
+        ));
+        drop(e);
+        let mut e =
+            SwapEngine::open_public_fixture(&d.journal, &d.keys, p.clone(), b.clone()).unwrap();
+        adapter.observation = accepted_funded.clone();
+        e.reconcile(e.version(), swap, &mut adapter).unwrap();
+        assert_eq!(b.usage().unwrap().snapshots, funded_snapshots);
+        // A distinct accepted financial fact still needs an essential snapshot.
+        if let LegState::Funded(f) = &mut adapter.observation.eth.as_mut().unwrap().finalized_state
+        {
+            f.locator = vec![91];
+        }
+        adapter.observation.eth.as_mut().unwrap().latest_state = adapter
+            .observation
+            .eth
+            .as_ref()
+            .unwrap()
+            .finalized_state
+            .clone();
+        e.reconcile(e.version(), swap, &mut adapter).unwrap();
+        assert_eq!(b.usage().unwrap().snapshots, funded_snapshots + 1);
+        // Restoring an older exact accepted fact is not a new financial fact.
+        adapter.observation = accepted_funded.clone();
+        e.reconcile(e.version(), swap, &mut adapter).unwrap();
+        assert_eq!(b.usage().unwrap().snapshots, funded_snapshots + 1);
+        b.test_pressure_observation_records(61440 - b.usage().unwrap().observation_records)
+            .unwrap();
+        let usage = b.usage().unwrap();
+        let head = b.head().unwrap();
+        let durable = e.public_durable_recovery_identity().unwrap();
+        for _ in 0..4 {
+            adapter.observation.eth.as_mut().unwrap().latest_state = LegState::Unknown;
+            adapter.observation.eth.as_mut().unwrap().finalized_state = LegState::Unknown;
+            e.reconcile(e.version(), swap, &mut adapter).unwrap();
+            adapter.observation = accepted_funded.clone();
+            e.reconcile(e.version(), swap, &mut adapter).unwrap();
+        }
+        assert_eq!(b.usage().unwrap(), usage);
+        assert_eq!(b.head().unwrap(), head);
+        assert_eq!(e.public_durable_recovery_identity().unwrap(), durable);
+        // Actual terminal-proof promotion remains essential, even at pressure;
+        // health loss/restoration cannot repeatedly spend that same proof.
+        let eth = adapter.observation.eth.as_mut().unwrap();
+        eth.canonical_payment = true;
+        eth.unresolved_obligations = 0;
+        e.reconcile(e.version(), swap, &mut adapter).unwrap();
+        assert_eq!(b.usage().unwrap().snapshots, usage.snapshots + 1);
+        let promoted = b.usage().unwrap();
+        adapter.observation.eth = None;
+        e.reconcile(e.version(), swap, &mut adapter).unwrap();
+        adapter.observation = accepted_funded;
+        e.reconcile(e.version(), swap, &mut adapter).unwrap();
+        assert_eq!(b.usage().unwrap(), promoted);
+        drop(e);
+        let e = SwapEngine::open_public_fixture(&d.journal, &d.keys, p, b).unwrap();
+        assert!(
+            e.state.records[&swap]
+                .public_terminal_proof
+                .as_ref()
+                .unwrap()
+                .eth_paid
+        );
+    }
+}
+
+#[test]
+fn public_engine_credit_health_preserves_each_canonical_failure_fact() {
+    for version in [PolicyVersion::V1, PolicyVersion::V1_1] {
+        let (policy, mut agreement, mut observation) = fixture(1000);
+        agreement.confirmation_policy = version.digest();
+        let fees = version.action_fee();
+        agreement.fees.external_funding_max = fees[0];
+        agreement.fees.external_claim_max = fees[1];
+        agreement.fees.external_refund_max = fees[2];
+        agreement.fees.external_withdrawal_max = fees[3];
+        let dirs = Dirs::new();
+        bind_fixture_accounts(&dirs, &mut agreement, &mut observation);
+        let budget = dirs.budget(&agreement, Role::CecContributor);
+        let mut engine = SwapEngine::create_public_fixture(
+            &dirs.journal,
+            &dirs.keys,
+            policy.clone(),
+            budget.clone(),
+        )
+        .unwrap();
+        let mut adapter = Adapter::new(observation, &agreement);
+        let swap = accept(
+            &mut engine,
+            agreement.clone(),
+            Role::CecContributor,
+            &mut adapter,
+        );
+        let set_withdrawal = |adapter: &mut Adapter, withdrawal| {
+            let eth = adapter.observation.eth.as_mut().unwrap();
+            eth.latest_state = credit(&agreement, true);
+            if let LegState::WithdrawalCredit {
+                withdrawal: state,
+                assurance,
+                ..
+            } = &mut eth.latest_state
+            {
+                *state = withdrawal;
+                *assurance = Assurance::ProviderReportedFinalizedLocallyCrossChecked;
+            }
+            eth.finalized_state = eth.latest_state.clone();
+        };
+        set_withdrawal(&mut adapter, WithdrawalState::Unpaid);
+        engine
+            .reconcile(engine.version(), swap, &mut adapter)
+            .unwrap();
+        let initial = budget.usage().unwrap().snapshots;
+        for locator in [91, 92, 93] {
+            set_withdrawal(
+                &mut adapter,
+                WithdrawalState::Pending {
+                    locator: vec![locator],
+                },
+            );
+            engine
+                .reconcile(engine.version(), swap, &mut adapter)
+                .unwrap();
+            set_withdrawal(&mut adapter, WithdrawalState::Unpaid);
+            engine
+                .reconcile(engine.version(), swap, &mut adapter)
+                .unwrap();
+        }
+        assert_eq!(budget.usage().unwrap().snapshots, initial);
+        set_withdrawal(&mut adapter, WithdrawalState::Failed { locator: vec![94] });
+        engine
+            .reconcile(engine.version(), swap, &mut adapter)
+            .unwrap();
+        assert_eq!(budget.usage().unwrap().snapshots, initial + 1);
+        set_withdrawal(&mut adapter, WithdrawalState::Pending { locator: vec![95] });
+        engine
+            .reconcile(engine.version(), swap, &mut adapter)
+            .unwrap();
+        drop(engine);
+        let mut engine =
+            SwapEngine::open_public_fixture(&dirs.journal, &dirs.keys, policy, budget.clone())
+                .unwrap();
+        set_withdrawal(&mut adapter, WithdrawalState::Unpaid);
+        engine
+            .reconcile(engine.version(), swap, &mut adapter)
+            .unwrap();
+        set_withdrawal(&mut adapter, WithdrawalState::Failed { locator: vec![94] });
+        engine
+            .reconcile(engine.version(), swap, &mut adapter)
+            .unwrap();
+        assert_eq!(budget.usage().unwrap().snapshots, initial + 1);
+        set_withdrawal(&mut adapter, WithdrawalState::Failed { locator: vec![96] });
+        engine
+            .reconcile(engine.version(), swap, &mut adapter)
+            .unwrap();
+        assert_eq!(budget.usage().unwrap().snapshots, initial + 2);
+    }
+}
+
+#[test]
+fn public_engine_recovery_observation_storage_cannot_revive_terminal_history() {
+    let (p, mut a, mut o) = fixture(1000);
+    let d = Dirs::new();
+    bind_fixture_accounts(&d, &mut a, &mut o);
+    let budget = d.budget(&a, Role::ExternalContributor);
+    let mut engine = SwapEngine::create_public_fixture(&d.journal, &d.keys, p, budget).unwrap();
+    let mut adapter = Adapter::new(o, &a);
+    let swap = accept(
+        &mut engine,
+        a.clone(),
+        Role::ExternalContributor,
+        &mut adapter,
+    );
+    set_funded(&mut adapter, &a);
+    engine
+        .reconcile(engine.version(), swap, &mut adapter)
+        .unwrap();
+    assert!(
+        !engine
+            .public_recovery_storage_eligible(
+                swap,
+                Action::FundExternal,
+                [90; 32],
+                a.external_expiry
+            )
+            .unwrap()
+    );
+    assert!(
+        !engine
+            .public_recovery_storage_eligible(
+                swap,
+                Action::ClaimExternal,
+                [90; 32],
+                a.external_expiry
+            )
+            .unwrap()
+    );
+    assert!(
+        !engine
+            .public_recovery_storage_eligible(
+                swap,
+                Action::RefundExternal,
+                [90; 32],
+                a.external_expiry - 1
+            )
+            .unwrap()
+    );
+    assert!(
+        engine
+            .public_recovery_storage_eligible(
+                swap,
+                Action::RefundExternal,
+                [90; 32],
+                a.external_expiry
+            )
+            .unwrap()
+    );
+    let eth = adapter.observation.eth.as_mut().unwrap();
+    eth.latest_state = LegState::Refunded {
+        locator: vec![91],
+        assurance: Assurance::CanonicalFinalized,
+    };
+    eth.finalized_state = eth.latest_state.clone();
+    engine
+        .reconcile(engine.version(), swap, &mut adapter)
+        .unwrap();
+    let eth = adapter.observation.eth.as_mut().unwrap();
+    eth.latest_state = LegState::Unknown;
+    eth.finalized_state = LegState::Unknown;
+    engine
+        .reconcile(engine.version(), swap, &mut adapter)
+        .unwrap();
+    assert!(
+        !engine
+            .public_recovery_storage_eligible(
+                swap,
+                Action::RefundExternal,
+                [90; 32],
+                a.external_expiry
+            )
+            .unwrap()
+    );
+    // Reappearance of the exact older accepted funding fact cannot revive a
+    // storage obligation after a retained accepted monetary resolution.
+    set_funded(&mut adapter, &a);
+    engine
+        .reconcile(engine.version(), swap, &mut adapter)
+        .unwrap();
+    assert!(
+        !engine
+            .public_recovery_storage_eligible(
+                swap,
+                Action::RefundExternal,
+                [90; 32],
+                a.external_expiry,
+            )
+            .unwrap()
+    );
+}
+
+#[test]
+fn public_engine_replacement_storage_cannot_borrow_retirement_purpose_after_expiry() {
+    for version in [PolicyVersion::V1, PolicyVersion::V1_1] {
+        for action in [Action::FundExternal, Action::ClaimExternal] {
+            let (policy, mut agreement, mut observation) = fixture(1000);
+            agreement.confirmation_policy = version.digest();
+            let fees = version.action_fee();
+            agreement.fees.external_funding_max = fees[0];
+            agreement.fees.external_claim_max = fees[1];
+            agreement.fees.external_refund_max = fees[2];
+            agreement.fees.external_withdrawal_max = fees[3];
+            let dirs = Dirs::new();
+            bind_fixture_accounts(&dirs, &mut agreement, &mut observation);
+            let role = if action == Action::FundExternal {
+                Role::ExternalContributor
+            } else {
+                Role::CecContributor
+            };
+            let budget = dirs.budget(&agreement, role);
+            let mut engine = SwapEngine::create_public_fixture(
+                &dirs.journal,
+                &dirs.keys,
+                policy,
+                budget.clone(),
+            )
+            .unwrap();
+            let mut adapter = Adapter::new(observation, &agreement);
+            let swap = accept(&mut engine, agreement.clone(), role, &mut adapter);
+            let native = adapter.observation.cec_verified.as_mut().unwrap();
+            native.state = funded(&agreement, true, native.branches);
+            if action == Action::ClaimExternal {
+                set_funded(&mut adapter, &agreement);
+                adapter.disclosure = Some(PublicDisclosure {
+                    secret: Secret::from_bytes([11; 32]),
+                    transaction: vec![40, 41],
+                    evidence_digest: hash(&[40, 41]),
+                });
+            }
+            engine
+                .execute(
+                    engine.version(),
+                    [117; 32],
+                    swap,
+                    action,
+                    &refs()[1],
+                    &mut adapter,
+                    &mut Signers,
+                )
+                .unwrap();
+            let original = engine.public_operations(swap).unwrap()[0].clone();
+            // Mock signed-current-nonce binding; this is a durable core
+            // component exercise, not an Ethereum signing/receipt claim.
+            adapter.recovery_nonce = Some((original.intent, original.action));
+            let (_, _, mut expired) = fixture(agreement.external_expiry);
+            expired.agreement_digest = swap;
+            adapter.observation = expired;
+            if action == Action::ClaimExternal {
+                set_funded(&mut adapter, &agreement);
+            }
+            engine
+                .reconcile(engine.version(), swap, &mut adapter)
+                .unwrap();
+            assert!(
+                !engine
+                    .public_recovery_storage_eligible(
+                        swap,
+                        Action::ClaimExternal,
+                        [118; 32],
+                        agreement.external_expiry,
+                    )
+                    .unwrap()
+            );
+            budget
+                .test_pressure_observation_records(
+                    61440 - budget.usage().unwrap().observation_records,
+                )
+                .unwrap();
+            let acquisitions = adapter.recovery_acquisitions;
+            let retained = original.payload_digest;
+            let usage = budget.usage().unwrap();
+            let head = budget.head().unwrap();
+            // Even a healthy ordinary read is not an authorized replacement
+            // acquisition and cannot spend the reserved delta partition.
+            engine
+                .reconcile_public_replacement_recovery(swap, original.intent, &mut adapter)
+                .unwrap();
+            assert_eq!(adapter.recovery_acquisitions, acquisitions);
+            assert_eq!(budget.usage().unwrap(), usage);
+            assert_eq!(budget.head().unwrap(), head);
+            adapter.routine_eth_unavailable = true;
+            engine
+                .reconcile_public_replacement_recovery(swap, original.intent, &mut adapter)
+                .unwrap();
+            assert_eq!(adapter.recovery_acquisitions, acquisitions);
+            assert_eq!(budget.usage().unwrap(), usage);
+            assert_eq!(budget.head().unwrap(), head);
+            let operations = engine.public_operations(swap).unwrap();
+            assert_eq!(operations.len(), 1);
+            assert_eq!(operations[0].payload_digest, retained);
+            assert_eq!(operations[0].intent, original.intent);
+            // Explicitly permitted retirement remains independently available
+            // for the same exact expired Fund/public Claim original.
+            engine
+                .reconcile_public_retirement_recovery(swap, original.intent, &mut adapter)
+                .unwrap();
+            assert_eq!(adapter.recovery_acquisitions, acquisitions + 1);
+            let operations = engine.public_operations(swap).unwrap();
+            assert_eq!(operations.len(), 1);
+            assert_eq!(operations[0].payload_digest, retained);
+            assert_eq!(operations[0].intent, original.intent);
+        }
     }
 }

@@ -28,8 +28,8 @@ use std::{
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -415,11 +415,19 @@ pub struct OpenedJointHead {
     expected_context: Context,
     expected_wallet: Hash,
     poisoned: bool,
+    publication_budget: Option<cec_ledger::page_store::PublicationBudget>,
     #[cfg(test)]
     fail_after_replace: bool,
 }
 
 impl OpenedJointHead {
+    pub fn publication_budget(&self) -> Option<cec_ledger::page_store::PublicationBudget> {
+        self.publication_budget.clone()
+    }
+    pub fn set_publication_budget(&mut self, budget: cec_ledger::page_store::PublicationBudget) {
+        self.publication_budget = Some(budget);
+    }
+
     /// Opens an established owner-only keyring, retaining its sole writer lock.
     /// The object directory must already exist separately; no identity is made.
     /// A v1 anchor may be opened for later migration, but exposes no replay tip.
@@ -465,6 +473,7 @@ impl OpenedJointHead {
             expected_context: context,
             expected_wallet: wallet,
             poisoned: false,
+            publication_budget: None,
             #[cfg(test)]
             fail_after_replace: false,
         };
@@ -1292,6 +1301,29 @@ impl OpenedJointHead {
             self.sync_directory(&self.objects)?;
             return Ok(id);
         }
+        let publication = cec_ledger::page_store::publication_budget(
+            &self.objects,
+            self.publication_budget.clone(),
+        );
+        let permit = publication
+            .as_ref()
+            .map(|budget| {
+                budget(
+                    &self.objects,
+                    cec_ledger::page_store::PublicationGrowth {
+                        bytes: (bytes.len() as u64).checked_mul(2).ok_or(())?,
+                        files: 2,
+                        retained_bytes: i64::try_from(bytes.len())
+                            .map_err(|_| ())?
+                            .checked_mul(2)
+                            .ok_or(())?,
+                        retained_files: 2,
+                        height: None,
+                    },
+                )
+            })
+            .transpose()
+            .map_err(|_| Error::Limit)?;
         let temporary = temporary(&self.objects, "object");
         durable_counted(
             &temporary,
@@ -1299,10 +1331,18 @@ impl OpenedJointHead {
             0o400,
             &self._lock.work,
             ContentKind::Object,
+            permit.as_deref(),
+            0,
+            0,
         )?;
         self.sync_directory(&self.objects)?;
         match fs::hard_link(&temporary, &final_path) {
-            Ok(()) => (),
+            Ok(()) => {
+                if let Some(p) = &permit {
+                    p.materialized(2 * bytes.len() as i64, 2)
+                        .map_err(|_| Error::Limit)?;
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
             Err(_) => return Err(Error::Io),
         }
@@ -1310,6 +1350,9 @@ impl OpenedJointHead {
             return Err(Error::Corrupt);
         }
         self.sync_directory(&self.objects)?;
+        if let Some(p) = permit {
+            p.published().map_err(|_| Error::Limit)?;
+        }
         // Preserve both successful immutable aliases and failed temporary evidence.
         Ok(id)
     }
@@ -1320,7 +1363,38 @@ impl OpenedJointHead {
         let history = self
             .keyring
             .join(format!("retained-head-{}", hex_hash(self.selected_hash)));
-        if history.exists() {
+        let retain_previous = !history.exists();
+        let retained_bytes = if retain_previous {
+            2 * self.selected_bytes.len() as i64
+        } else {
+            0
+        };
+        let retained_files = if retain_previous { 2 } else { 0 };
+        let publication = cec_ledger::page_store::publication_budget(
+            &self.keyring,
+            self.publication_budget.clone(),
+        );
+        let permit = publication
+            .as_ref()
+            .map(|budget| {
+                budget(
+                    &self.keyring,
+                    cec_ledger::page_store::PublicationGrowth {
+                        bytes: u64::try_from(retained_bytes)
+                            .map_err(|_| ())?
+                            .checked_add(encoded.len() as u64)
+                            .ok_or(())?,
+                        files: retained_files as u64 + 1,
+                        retained_bytes: retained_bytes + encoded.len() as i64
+                            - self.selected_bytes.len() as i64,
+                        retained_files,
+                        height: None,
+                    },
+                )
+            })
+            .transpose()
+            .map_err(|_| Error::Limit)?;
+        if !retain_previous {
             if read_counted(
                 &history,
                 0o400,
@@ -1340,9 +1414,16 @@ impl OpenedJointHead {
                 0o400,
                 &self._lock.work,
                 ContentKind::Head,
+                permit.as_deref(),
+                0,
+                0,
             )?;
             self.sync_directory(&self.keyring)?;
             fs::hard_link(&temporary, &history).map_err(|_| Error::Io)?;
+            if let Some(p) = &permit {
+                p.materialized(retained_bytes, retained_files)
+                    .map_err(|_| Error::Limit)?;
+            }
             self.sync_directory(&self.keyring)?;
         }
         if read_counted(
@@ -1362,14 +1443,27 @@ impl OpenedJointHead {
             0o600,
             &self._lock.work,
             ContentKind::Head,
+            permit.as_deref(),
+            retained_bytes,
+            retained_files,
         )?;
         self.sync_directory(&self.keyring)?;
         fs::rename(&temporary, self.keyring.join("current-head")).map_err(|_| Error::Io)?;
+        if let Some(p) = &permit {
+            p.materialized(
+                retained_bytes + encoded.len() as i64 - self.selected_bytes.len() as i64,
+                retained_files,
+            )
+            .map_err(|_| Error::Limit)?;
+        }
         #[cfg(test)]
         if self.fail_after_replace {
             return Err(Error::Io);
         }
         self.sync_directory(&self.keyring)?;
+        if let Some(p) = permit {
+            p.published().map_err(|_| Error::Limit)?;
+        }
         self.selected_hash = hash(&encoded);
         self.selected_bytes = encoded;
         self.selected = Selected::Joint(head, record);
@@ -1571,6 +1665,9 @@ fn durable_counted(
     mode: u32,
     work: &WorkCounters,
     kind: ContentKind,
+    permit: Option<&dyn cec_ledger::page_store::PublicationPermit>,
+    base_bytes: i64,
+    base_files: i64,
 ) -> Result<()> {
     let mut file = work.io(OpenOptions::new()
         .write(true)
@@ -1578,6 +1675,10 @@ fn durable_counted(
         .mode(0o600)
         .custom_flags(NOFOLLOW)
         .open(path))?;
+    if let Some(p) = permit {
+        p.materialized(base_bytes, base_files + 1)
+            .map_err(|_| Error::Limit)?;
+    }
     let (files, bytes_counter) = match kind {
         ContentKind::Head => (&work.head_writes, &work.head_write_bytes),
         ContentKind::Object => (&work.object_writes, &work.object_write_bytes),
@@ -1595,6 +1696,10 @@ fn durable_counted(
         }
         count(bytes_counter, n as u64);
         written += n;
+        if let Some(p) = permit {
+            p.materialized(base_bytes + written as i64, base_files + 1)
+                .map_err(|_| Error::Limit)?;
+        }
     }
     work.sync_file(&file)?;
     work.io(file.set_permissions(fs::Permissions::from_mode(mode)))?;
@@ -1632,7 +1737,7 @@ fn durable_new(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{symlink, DirBuilderExt};
+    use std::os::unix::fs::{DirBuilderExt, symlink};
 
     struct Fixture {
         root: PathBuf,
@@ -1697,6 +1802,40 @@ mod tests {
             // Only disposable structural fixture directory created above.
             let _ = fs::remove_dir_all(&self.root);
         }
+    }
+    #[test]
+    fn native_prepublication_refusal_creates_no_joint_object_or_head_path() {
+        let fixture = Fixture::new();
+        let mut opened = fixture.initialized();
+        let before_objects = fs::read_dir(&fixture.objects).unwrap().count();
+        let before_heads = fs::read_dir(&fixture.keyring).unwrap().count();
+        let selected = opened.selected_head_bytes().unwrap();
+        opened.set_publication_budget(std::sync::Arc::new(|_, _| Err(())));
+        assert!(matches!(
+            opened.stage_ciphertext_object(b"fresh-object-quota-refusal"),
+            Err(Error::Limit)
+        ));
+        assert_eq!(
+            fs::read_dir(&fixture.objects).unwrap().count(),
+            before_objects
+        );
+        assert_eq!(
+            fs::read_dir(&fixture.keyring).unwrap().count(),
+            before_heads
+        );
+        assert_eq!(
+            fs::read(fixture.keyring.join("current-head")).unwrap(),
+            selected
+        );
+        drop(opened);
+        let mut reopened = fixture.open().unwrap();
+        reopened.set_publication_budget(std::sync::Arc::new(|_, _| Err(())));
+        // Reuse still verifies the complete selected object's immutable bytes.
+        let id = hash(&fixture.legacy);
+        assert_eq!(
+            reopened.stage_ciphertext_object(&fixture.legacy).unwrap(),
+            id
+        );
     }
     fn closure(opened: &OpenedJointHead, objects: &[Vec<u8>]) -> Closure {
         let mut ids: Vec<_> = objects.iter().map(|v| hash(v)).collect();
@@ -1916,19 +2055,10 @@ mod tests {
         let fixture = Fixture::new();
         let mut opened = fixture.initialized();
         let prefix = opened.protected_replay_data().unwrap();
-        assert_eq!(
-            prefix.engine_genesis_sha,
-            [6; 32]
-        );
+        assert_eq!(prefix.engine_genesis_sha, [6; 32]);
         assert_eq!(prefix.chain_id, "fixture-chain");
-        assert_eq!(
-            prefix.validators_hash,
-            [7; 32]
-        );
-        assert_eq!(
-            prefix.consensus_hash,
-            [8; 32]
-        );
+        assert_eq!(prefix.validators_hash, [7; 32]);
+        assert_eq!(prefix.consensus_hash, [8; 32]);
         assert_eq!(prefix.block_version, 11);
         assert_eq!(prefix.app_version, 1);
         let private = private(&opened, b"same-height".to_vec());

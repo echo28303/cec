@@ -3,7 +3,7 @@
 //! public view without fetching or replaying all historical blocks.
 use crate::{
     cli::{CacheLock, Config},
-    indexed_store::IndexedStore,
+    indexed_store::{FrozenExport, IndexedStore, PreparedNativeExport},
     migration_v2::LockedLegacySource,
     runtime_actor::{ActorReport, RuntimeActor},
     runtime_backend::{BackendReport, ObservationScope, RuntimeBackend, RuntimeBackendConfig},
@@ -39,6 +39,11 @@ pub use crate::runtime_backend::{
 use admission::{Branch, Stage, Trace};
 pub use inspection::{InventoryInspection, OwnedNoteInspection};
 
+pub use crate::indexed_store::{
+    ArchiveExportLimits as RuntimeArchiveExportLimits,
+    ArchiveExportUsage as RuntimeArchiveExportUsage,
+};
+
 type Id = [u8; 32];
 const LEGACY: &[u8] = b"CEC-WALLET-HEAD-v1\n";
 const JOINT: &[u8] = b"CEC-WALLET-JOINT-HEAD-v2\n";
@@ -58,6 +63,9 @@ pub enum RuntimeError {
     PrivateState,
     #[error("INVALID_RUNTIME_PUBLIC_HISTORY")]
     History,
+    #[cfg(feature = "local-fault-tests")]
+    #[error("RUNTIME_CACHE_REPAIR_{0:?}")]
+    CacheRepairDiagnostic(CacheRepairFailureClass),
     #[error("RUNTIME_PUBLIC_CACHE_REPAIR_REQUIRED")]
     PublicCacheRepairRequired,
     #[error("RUNTIME_START_DEADLINE_REACHED")]
@@ -66,6 +74,83 @@ pub enum RuntimeError {
     Admission,
     #[error("RUNTIME_STOP_FAILED")]
     Stop,
+}
+
+/// Test-target diagnostics expose enum classes only, never decoder/IO payloads.
+#[cfg(feature = "local-fault-tests")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum CacheRepairFailureClass {
+    CacheLock,
+    NativeVerifier,
+    LedgerIo,
+    LedgerCorrupt,
+    LedgerHeight,
+    LedgerLimit,
+    LedgerOther,
+    Evidence,
+    ProtectedState,
+}
+
+#[cfg(feature = "local-fault-tests")]
+fn cache_repair_failure(error: cec_abci::observer::ReplayError) -> RuntimeError {
+    use CacheRepairFailureClass as Class;
+    use cec_abci::observer::ReplayError;
+    use cec_ledger::LedgerError;
+    let ledger = |error: LedgerError| match error {
+        LedgerError::PublicStateIo => Class::LedgerIo,
+        LedgerError::PublicStateCorrupt => Class::LedgerCorrupt,
+        LedgerError::Height => Class::LedgerHeight,
+        LedgerError::ResourceLimit => Class::LedgerLimit,
+        _ => Class::LedgerOther,
+    };
+    let class = match error {
+        ReplayError::Native(_) => Class::NativeVerifier,
+        ReplayError::Ledger(error) | ReplayError::PagedAttempt { source: error, .. } => {
+            ledger(error)
+        }
+        ReplayError::Evidence => Class::Evidence,
+        ReplayError::ProtectedState => Class::ProtectedState,
+        ReplayError::Observed { source, .. } => return cache_repair_failure(*source),
+    };
+    RuntimeError::CacheRepairDiagnostic(class)
+}
+
+#[cfg(not(feature = "local-fault-tests"))]
+fn cache_repair_failure(_: cec_abci::observer::ReplayError) -> RuntimeError {
+    RuntimeError::History
+}
+
+#[cfg(all(test, feature = "local-fault-tests"))]
+#[test]
+fn cache_repair_diagnostics_classify_observed_sources_without_payloads() {
+    use cec_abci::observer::{ReplayError, ReplayWork};
+    for (source, expected) in [
+        (
+            ReplayError::ProtectedState,
+            CacheRepairFailureClass::ProtectedState,
+        ),
+        (ReplayError::Evidence, CacheRepairFailureClass::Evidence),
+        (
+            ReplayError::Ledger(cec_ledger::LedgerError::PublicStateCorrupt),
+            CacheRepairFailureClass::LedgerCorrupt,
+        ),
+        (
+            ReplayError::Ledger(cec_ledger::LedgerError::ResourceLimit),
+            CacheRepairFailureClass::LedgerLimit,
+        ),
+    ] {
+        let classified = cache_repair_failure(ReplayError::Observed {
+            source: Box::new(source),
+            work: ReplayWork::default(),
+        });
+        assert!(
+            matches!(classified, RuntimeError::CacheRepairDiagnostic(class) if class == expected)
+        );
+        assert_eq!(
+            classified.to_string(),
+            format!("RUNTIME_CACHE_REPAIR_{expected:?}")
+        );
+    }
 }
 type Result<T> = std::result::Result<T, RuntimeError>;
 
@@ -538,7 +623,7 @@ impl RuntimeEnvironment {
         archive: &Path,
         deadline: Instant,
     ) -> Result<RuntimeMaintenanceReport> {
-        self.restore_archive_inner(configuration, archive, deadline, false)
+        self.restore_archive_inner(configuration, archive, deadline, false, None)
     }
 
     /// Whole-role swap bundles cannot infer external/engine authority from an
@@ -549,7 +634,18 @@ impl RuntimeEnvironment {
         archive: &Path,
         deadline: Instant,
     ) -> Result<RuntimeMaintenanceReport> {
-        self.restore_archive_inner(configuration, archive, deadline, true)
+        self.restore_archive_inner(configuration, archive, deadline, true, None)
+    }
+
+    /// Storage-only admission for an independently authenticated original public role.
+    pub fn restore_swap_archive_budgeted(
+        &self,
+        configuration: &Path,
+        archive: &Path,
+        deadline: Instant,
+        publication: cec_ledger::page_store::PublicationBudget,
+    ) -> Result<RuntimeMaintenanceReport> {
+        self.restore_archive_inner(configuration, archive, deadline, true, Some(publication))
     }
 
     fn restore_archive_inner(
@@ -558,6 +654,7 @@ impl RuntimeEnvironment {
         archive: &Path,
         deadline: Instant,
         whole_swap_role: bool,
+        publication: Option<cec_ledger::page_store::PublicationBudget>,
     ) -> Result<RuntimeMaintenanceReport> {
         let deadline = deadline.min(Instant::now() + START_TIMEOUT);
         check_deadline(deadline)?;
@@ -572,15 +669,27 @@ impl RuntimeEnvironment {
         let objects = config.wallet_dir.join("indexed-objects-v2");
         // restore_joint validates exact archive/current-head agreement before
         // creating this new directory, then rechecks through the writer handoff.
-        let store = IndexedStore::restore_joint_with_control(
-            &objects,
-            &config.keyring_dir,
-            archive,
-            self.context(),
-            id,
-            Arc::new(AtomicBool::new(false)),
-            deadline,
-        )
+        let store = match &publication {
+            Some(callback) => IndexedStore::restore_joint_with_control_budgeted(
+                &objects,
+                &config.keyring_dir,
+                archive,
+                self.context(),
+                id,
+                Arc::new(AtomicBool::new(false)),
+                deadline,
+                callback.clone(),
+            ),
+            None => IndexedStore::restore_joint_with_control(
+                &objects,
+                &config.keyring_dir,
+                archive,
+                self.context(),
+                id,
+                Arc::new(AtomicBool::new(false)),
+                deadline,
+            ),
+        }
         .map_err(wallet_error)?;
         check_deadline(deadline)?;
         let mut store =
@@ -595,16 +704,14 @@ impl RuntimeEnvironment {
         let height = head.replay_height().map_err(head_error)?;
         let generation = head.generation().map_err(head_error)?;
         let public = public_pages(&config);
-        let verified = VerifiedIncremental::restore(&self.genesis, head, &public).is_ok();
+        let public_cache = restored_public_cache_state(&public, || {
+            VerifiedIncremental::restore(&self.genesis, head, &public).is_ok()
+        });
         check_deadline(deadline)?;
         Ok(RuntimeMaintenanceReport {
             private_generation: generation,
             verified_height: height,
-            public_cache: if verified {
-                PublicCacheState::Verified
-            } else {
-                PublicCacheState::RepairRequired
-            },
+            public_cache,
         })
     }
 
@@ -948,6 +1055,74 @@ impl RuntimeEnvironment {
         deadline: Instant,
     ) -> Result<RuntimeArchiveSnapshot> {
         let deadline = deadline.min(Instant::now() + START_TIMEOUT);
+        let (store, capture, source) =
+            self.archive_capture(configuration, destination, deadline)?;
+        let generation = source.private_generation;
+        let height = source.verified_height;
+        let report = capture
+            .write_to(destination, Arc::new(AtomicBool::new(false)), deadline)
+            .map_err(wallet_error)?;
+        if report.generation != generation || store.generation() != generation {
+            return Err(RuntimeError::PrivateState);
+        }
+        check_deadline(deadline)?;
+        let mut snapshot = RuntimeArchiveSnapshot {
+            store,
+            report: RuntimeMaintenanceReport {
+                private_generation: generation,
+                verified_height: height,
+                public_cache: PublicCacheState::NotChecked,
+            },
+        };
+        snapshot.check_current()?;
+        Ok(snapshot)
+    }
+
+    /// Read-only exact Joint archive planning under the original sole writer.
+    /// No output file or marker is created; the returned opaque plan retains
+    /// that lease through a separate required-authority publication step.
+    pub fn prepare_archive_export_locked(
+        &self,
+        configuration: &Path,
+        destination: &Path,
+        limits: RuntimeArchiveExportLimits,
+        deadline: Instant,
+    ) -> Result<RuntimeArchiveExportPlan> {
+        let deadline = deadline.min(Instant::now() + START_TIMEOUT);
+        let config = self.configuration(configuration)?;
+        // Prepared public output is an additional namespace, never a writer
+        // into original wallet/keyring retention roots.
+        if destination.starts_with(&config.wallet_dir)
+            || destination.starts_with(&config.keyring_dir)
+        {
+            return Err(RuntimeError::Configuration);
+        }
+        let (store, capture, report) =
+            self.archive_capture(configuration, destination, deadline)?;
+        let capture = capture
+            .prepare(
+                destination,
+                limits,
+                Arc::new(AtomicBool::new(false)),
+                deadline,
+            )
+            .map_err(wallet_error)?;
+        let mut plan = RuntimeArchiveExportPlan {
+            store,
+            capture,
+            report,
+        };
+        plan.check_current()?;
+        Ok(plan)
+    }
+
+    fn archive_capture(
+        &self,
+        configuration: &Path,
+        destination: &Path,
+        deadline: Instant,
+    ) -> Result<(WalletStore, FrozenExport, RuntimeMaintenanceReport)> {
+        let deadline = deadline.min(Instant::now() + START_TIMEOUT);
         check_deadline(deadline)?;
         let config = self.configuration(configuration)?;
         owner_directory(&config.wallet_dir)?;
@@ -971,25 +1146,16 @@ impl RuntimeEnvironment {
         let generation = head.generation().map_err(head_error)?;
         let mut store = WalletStore::open_joint(&root, head).map_err(wallet_error)?;
         let capture = store.prepare_export().map_err(wallet_error)?;
-        let report = capture
-            .write_to(destination, Arc::new(AtomicBool::new(false)), deadline)
-            .map_err(wallet_error)?;
-        if report.generation != generation || store.generation() != generation {
-            return Err(RuntimeError::PrivateState);
-        }
-        check_deadline(deadline)?;
-        let mut snapshot = RuntimeArchiveSnapshot {
+        Ok((
             store,
-            report: RuntimeMaintenanceReport {
+            capture,
+            RuntimeMaintenanceReport {
                 private_generation: generation,
                 verified_height: height,
                 public_cache: PublicCacheState::NotChecked,
             },
-        };
-        snapshot.check_current()?;
-        Ok(snapshot)
+        ))
     }
-
     /// Rebuild reconstructible public cache into a fresh directory by genuine
     /// full native/common replay to the EXACT protected height. It leaves the
     /// selected private generation unchanged. Set public_pages_v2 to this path
@@ -999,6 +1165,26 @@ impl RuntimeEnvironment {
         configuration: &Path,
         destination: &Path,
         deadline: Instant,
+    ) -> Result<RuntimeMaintenanceReport> {
+        self.repair_cache_inner(configuration, destination, deadline, None)
+    }
+
+    pub fn repair_cache_budgeted(
+        &self,
+        configuration: &Path,
+        destination: &Path,
+        deadline: Instant,
+        publication: cec_ledger::page_store::PublicationBudget,
+    ) -> Result<RuntimeMaintenanceReport> {
+        self.repair_cache_inner(configuration, destination, deadline, Some(publication))
+    }
+
+    fn repair_cache_inner(
+        &self,
+        configuration: &Path,
+        destination: &Path,
+        deadline: Instant,
+        publication: Option<cec_ledger::page_store::PublicationBudget>,
     ) -> Result<RuntimeMaintenanceReport> {
         let deadline = deadline.min(Instant::now() + START_TIMEOUT);
         check_deadline(deadline)?;
@@ -1020,9 +1206,26 @@ impl RuntimeEnvironment {
         ensure_private_directory(destination)?;
         check_public_separation(&config, &objects, destination)?;
         let id = wallet_identity(&config.keyring_dir)?;
-        let head = OpenedJointHead::open(&config.keyring_dir, &object_files, self.context(), id)
-            .map_err(head_error)?;
-        let _cache = CacheLock::open(&config).map_err(|_| RuntimeError::History)?;
+        let mut head =
+            OpenedJointHead::open(&config.keyring_dir, &object_files, self.context(), id)
+                .map_err(head_error)?;
+        if let Some(callback) = &publication {
+            head.set_publication_budget(callback.clone());
+        }
+        let _cache = match &publication {
+            Some(callback) => CacheLock::open_budgeted(&config, callback),
+            None => CacheLock::open(&config),
+        }
+        .map_err(|_| {
+            #[cfg(feature = "local-fault-tests")]
+            {
+                RuntimeError::CacheRepairDiagnostic(CacheRepairFailureClass::CacheLock)
+            }
+            #[cfg(not(feature = "local-fault-tests"))]
+            {
+                RuntimeError::History
+            }
+        })?;
         let generation = head.generation().map_err(head_error)?;
         let height = head.replay_height().map_err(head_error)?;
         let repaired = incremental::repair_with_cancel(
@@ -1036,7 +1239,7 @@ impl RuntimeEnvironment {
             Arc::new(AtomicBool::new(false)),
             deadline,
         )
-        .map_err(|_| RuntimeError::History)?;
+        .map_err(cache_repair_failure)?;
         let view = repaired.into_view();
         if view.height() != height || head.generation().map_err(head_error)? != generation {
             return Err(RuntimeError::PrivateState);
@@ -1090,11 +1293,145 @@ pub enum PublicCacheState {
     RepairRequired,
     NotChecked,
 }
+/// Opening a paged ledger can create index directories before discovering that
+/// its retained tree is missing. Do not probe a cache which has no objects: it
+/// must remain fresh for explicit protected-prefix reconstruction. Existing
+/// cache contents still require the complete maintained warm-cache verifier.
+fn restored_public_cache_state(
+    directory: &Path,
+    verify_existing: impl FnOnce() -> bool,
+) -> PublicCacheState {
+    let has_no_cache = match fs::symlink_metadata(directory) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Ok(metadata) if metadata.is_dir() => {
+            fs::read_dir(directory).is_ok_and(|mut entries| entries.next().is_none())
+        }
+        _ => false,
+    };
+    if !has_no_cache && verify_existing() {
+        PublicCacheState::Verified
+    } else {
+        PublicCacheState::RepairRequired
+    }
+}
+
+#[test]
+fn restored_absent_or_empty_cache_remains_fresh_without_warm_probe() {
+    use rand_core::RngCore;
+    use std::{cell::Cell, os::unix::fs::symlink};
+    let mut random = [0u8; 16];
+    rand_core::OsRng.fill_bytes(&mut random);
+    let root = std::env::temp_dir().join(format!(
+        "cec-restored-cache-probe-{}-{}",
+        std::process::id(),
+        hex::encode(random)
+    ));
+    fs::create_dir(&root).unwrap();
+    let absent = root.join("absent");
+    let empty = root.join("empty");
+    fs::create_dir(&empty).unwrap();
+    for path in [&absent, &empty] {
+        let state = restored_public_cache_state(path, || {
+            fs::create_dir_all(path.join("index/objects")).unwrap();
+            panic!("a missing cache must not be opened as a warm ledger")
+        });
+        assert!(matches!(state, PublicCacheState::RepairRequired));
+    }
+    assert!(!absent.exists());
+    assert!(fs::read_dir(&empty).unwrap().next().is_none());
+    let existing = root.join("existing");
+    fs::create_dir(&existing).unwrap();
+    fs::write(
+        existing.join("retained-object"),
+        b"original immutable bytes",
+    )
+    .unwrap();
+    let linked = root.join("linked");
+    symlink(&existing, &linked).unwrap();
+    for (path, verified) in [(&existing, true), (&existing, false), (&linked, false)] {
+        let called = Cell::new(false);
+        let state = restored_public_cache_state(path, || {
+            called.set(true);
+            verified
+        });
+        assert!(called.get());
+        assert_eq!(matches!(state, PublicCacheState::Verified), verified);
+        assert_eq!(
+            fs::read(existing.join("retained-object")).unwrap(),
+            b"original immutable bytes"
+        );
+    }
+    fs::remove_file(linked).unwrap();
+    fs::remove_file(existing.join("retained-object")).unwrap();
+    fs::remove_dir(existing).unwrap();
+    fs::remove_dir(empty).unwrap();
+    fs::remove_dir(root).unwrap();
+}
 #[derive(Clone, Copy, Serialize)]
 pub struct RuntimeMaintenanceReport {
     pub private_generation: u64,
     pub verified_height: u64,
     pub public_cache: PublicCacheState,
+}
+
+/// Exact private output names for one prepared export, not quota authority.
+pub struct RuntimeArchiveExportInventory<'a> {
+    pub destination: &'a Path,
+    pub temporary: &'a Path,
+    pub seen_directory: &'a Path,
+}
+/// Source-bound, non-cloneable read-only plan retaining the original writer.
+/// It exposes numerical output data, never private rows, keys or commands.
+pub struct RuntimeArchiveExportPlan {
+    store: WalletStore,
+    capture: PreparedNativeExport,
+    report: RuntimeMaintenanceReport,
+}
+impl RuntimeArchiveExportPlan {
+    pub fn usage(&self) -> RuntimeArchiveExportUsage {
+        self.capture.usage()
+    }
+    pub fn inventory(&self) -> RuntimeArchiveExportInventory<'_> {
+        let (destination, temporary, seen_directory) = self.capture.inventory();
+        RuntimeArchiveExportInventory {
+            destination,
+            temporary,
+            seen_directory,
+        }
+    }
+    pub fn report(&self) -> &RuntimeMaintenanceReport {
+        &self.report
+    }
+    pub fn commitment(&self) -> [u8; 32] {
+        self.capture.commitment()
+    }
+    pub fn check_current(&mut self) -> Result<()> {
+        self.store.metadata().map_err(wallet_error)?;
+        if self.store.generation() != self.report.private_generation {
+            return Err(RuntimeError::PrivateState);
+        }
+        Ok(())
+    }
+    /// Consumes only this prepared output namespace. The caller must supply
+    /// the sealed same-role export-job publisher after durable floor admission.
+    pub fn publish(
+        mut self,
+        publication: cec_ledger::page_store::PublicationBudget,
+    ) -> Result<RuntimeArchiveSnapshot> {
+        self.check_current()?;
+        let report = self.capture.publish(publication).map_err(wallet_error)?;
+        if report.generation != self.report.private_generation
+            || self.store.generation() != self.report.private_generation
+        {
+            return Err(RuntimeError::PrivateState);
+        }
+        let mut snapshot = RuntimeArchiveSnapshot {
+            store: self.store,
+            report: self.report,
+        };
+        snapshot.check_current()?;
+        Ok(snapshot)
+    }
 }
 
 /// An exported private generation and its still-held sole writer lease.

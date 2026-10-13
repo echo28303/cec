@@ -33,7 +33,12 @@ def word(value):
     return value.removeprefix("0x").rjust(64, "0")
 
 
-def run():
+def run(policy_version="1.0"):
+    caps = dict(CAPS)
+    if policy_version == "1.1":
+        caps["fund"] = 400000
+    elif policy_version != "1.0":
+        raise ValueError("UNKNOWN_POLICY_VERSION")
     started = time.monotonic()
     artifact_path = ROOT / "contracts/native-eth-swap/artifacts/NativeEthSwap.bytecode.json"
     artifacts = json.loads(artifact_path.read_text())
@@ -89,7 +94,10 @@ def run():
         assert receipt is not None, "LOCAL_RECEIPT_MISSING"
         used = int(receipt["gasUsed"], 16)
         actual_success = int(receipt["status"], 16) == 1
+        price = int(receipt["effectiveGasPrice"], 16)
         observations.append({"variant": label, "gas_limit": gas, "gas_used": used,
+                             "effective_gas_price_wei": price,
+                             "charged_gas_wei": used * price,
                              "receipt_success": actual_success, "expected_success": success,
                              "transaction": txhash, "block_hash": receipt["blockHash"]})
         assert actual_success == success and used < gas, "GAS_OR_EXECUTION_POLICY_FAILURE"
@@ -130,11 +138,20 @@ def run():
                             "data": funding, "value": hex(principal)}, estimate_head["number"]]), 16)
             padded = (estimated * 6 + 4) // 5
             estimate_checks.append({"variant": scenario + "_fund_estimate", "estimate": estimated,
-                                    "policy_gas": padded, "ceiling": CAPS["fund"],
+                                    "policy_gas": padded, "ceiling": caps["fund"],
                                     "block_hash": estimate_head["hash"],
                                     "block_number": estimate_head["number"],
-                                    "fits": padded <= CAPS["fund"]})
-            funded = transact(funder, funding, CAPS["fund"], to=escrow, value=principal,
+                                    "fits": padded <= caps["fund"]})
+            # The historical v1 fixture intentionally measured an unsupported
+            # funding call and reported FAIL. A v1.1 candidate always uses the
+            # mandatory estimate margin and refuses an unsupported estimate.
+            if policy_version == "1.1":
+                assert padded <= caps["fund"], "FUNDING_ESTIMATE_EXCEEDS_POLICY"
+                chosen = padded
+            else:
+                chosen = caps["fund"]
+            estimate_checks[-1]["chosen_gas"] = chosen
+            funded = transact(funder, funding, chosen, to=escrow, value=principal,
                               label=scenario + "_fund")
             swap_id = funded["logs"][0]["topics"][1]
             if claimed:
@@ -164,7 +181,7 @@ def run():
             assert int(rpc("eth_getBalance", [alternate, "latest"]), 16) - before == principal
             assert int(rpc("eth_call", [{"to": escrow, "data": credit_call}, "latest"]), 16) == 0
             rpc("evm_setNextBlockTimestamp", [expiry + 1])
-            transact(funder, funding, CAPS["fund"], to=escrow, value=principal, success=False,
+            transact(funder, funding, chosen, to=escrow, value=principal, success=False,
                      label=scenario + "_expired_exact_funding_retirement")
 
         credit("claim", True)
@@ -172,6 +189,9 @@ def run():
         for signature in ["activeLiabilities()", "totalCredits()"]:
             assert int(rpc("eth_call", [{"to": escrow, "data": calldata(signature)}, "latest"]), 16) == 0
         return {"schema": "cec-eth-public-gas-qualification-v1",
+                "policy_version": policy_version,
+                "funding_gas_ceiling": caps["fund"],
+                "funding_fee_ceiling_wei": caps["fund"] * 100_000_000_000,
                 "status": "PASS" if all(r["fits"] for r in estimate_checks) else "FAIL",
                 "artifact_sha256": hashlib.sha256(artifact_path.read_bytes()).hexdigest(),
                 "runtime_keccak256": RUNTIME_KECCAK, "chain_id": 31337,
@@ -192,8 +212,9 @@ def run():
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--policy-version", choices=("1.0", "1.1"), default="1.0")
     args = parser.parse_args()
-    result = run()
+    result = run(args.policy_version)
     with args.output.open("x") as report:
         json.dump(result, report, indent=2)
         report.write("\n")

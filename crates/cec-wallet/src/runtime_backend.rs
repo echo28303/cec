@@ -568,6 +568,7 @@ pub(crate) enum NativeNetworkJob {
         config: Arc<RuntimeBackendConfig>,
         deadline_unix: Option<u64>,
         uncertainty: u64,
+        public_guard: Option<swap_runtime_actor::ActorPublicBodyGuard>,
         funding: Option<(
             cec_swap_core::terms::Agreement,
             cec_core::block_context::BlockContext,
@@ -2888,6 +2889,13 @@ impl Backend for RuntimeBackend {
         &mut self,
         pool: Pool,
     ) -> Result<Option<WorkJob<NativeProofJob, NativeNetworkJob>>, ActorError> {
+        let authority = self.actor_public_authority();
+        let _public_storage = authority
+            .as_ref()
+            .map(|a| a.storage_lock())
+            .transpose()
+            .map_err(|_| ActorError::Backend)?;
+        self.attach_native_publication_budget(None)?;
         let result = self.select_native_work(pool);
         self.publish_report();
         result
@@ -2897,16 +2905,37 @@ impl Backend for RuntimeBackend {
         ticket: JobTicket,
         result: WorkerResult<NativeProofResult, NativeNetworkResult>,
     ) -> Result<Apply, ActorError> {
+        let authority = self.actor_public_authority();
+        let _public_storage = authority
+            .as_ref()
+            .map(|a| a.storage_lock())
+            .transpose()
+            .map_err(|_| ActorError::Backend)?;
+        self.attach_native_publication_budget(None)?;
         let result = self.apply_native_result(ticket, result);
         self.publish_report();
         result
     }
     fn cancel_all_durable(&mut self, reason: DeferReason) -> Result<(), ActorError> {
+        let authority = self.actor_public_authority();
+        let _public_storage = authority
+            .as_ref()
+            .map(|a| a.storage_lock())
+            .transpose()
+            .map_err(|_| ActorError::Backend)?;
+        self.attach_native_publication_budget(None)?;
         let result = self.cancel_native_durable(reason);
         self.publish_report();
         result
     }
     fn execute(&mut self, request: RuntimeRequest) -> Result<RuntimeResponse, ActorError> {
+        let authority = self.actor_public_authority();
+        let _public_storage = authority
+            .as_ref()
+            .map(|a| a.storage_lock())
+            .transpose()
+            .map_err(|_| ActorError::Backend)?;
+        self.attach_native_publication_budget(None)?;
         let result = self.commands(request.command);
         self.publish_report();
         result
@@ -2942,6 +2971,23 @@ impl Backend for RuntimeBackend {
             NativeNetworkJob::Swap { clock, .. } => clock.clone(),
         };
         let _clock = JobClockGuard::start(clock.clone());
+        // The same mutex excludes actor turns and cache-writing Sync workers
+        // throughout public request guards and response handling.
+        let public_authority = match &job {
+            NativeNetworkJob::Swap {
+                public_guard: Some(guard),
+                ..
+            } => Some(guard.authority.clone()),
+            NativeNetworkJob::Sync { config, .. } => {
+                crate::swap_actor_client::actor_public_authority_for_pages(&config.public_pages)
+            }
+            _ => None,
+        };
+        let _public_storage = public_authority
+            .as_ref()
+            .map(|a| a.storage_lock())
+            .transpose()
+            .map_err(|_| WorkerError::Failed)?;
         match job {
             NativeNetworkJob::Swap {
                 request,
@@ -2950,19 +2996,33 @@ impl Backend for RuntimeBackend {
                 deadline_unix,
                 uncertainty,
                 funding,
+                public_guard,
                 ..
             } => {
+                let _public_cache = public_guard
+                    .as_ref()
+                    .map(|_| runtime_history::acquire_public_body_guard(&config.block_cache))
+                    .transpose()
+                    .map_err(|_| WorkerError::Failed)?;
                 let issued = Instant::now();
-                let anchor = native_latest_time(uncertainty).map_err(|_| WorkerError::Failed)?;
+                let sample_latest = || -> cec_api::Result<u64> {
+                    if let Some(public) = &public_guard {
+                        if let Some(latest) = public
+                            .authority
+                            .qualification_latest(&config.endpoints, uncertainty)
+                            .map_err(|_| cec_api::Code::Unavailable)?
+                        {
+                            return Ok(latest);
+                        }
+                    }
+                    native_latest_time(uncertainty).map_err(|_| cec_api::Code::Unavailable)
+                };
+                let anchor = sample_latest().map_err(|_| WorkerError::Failed)?;
                 let mut guard = || -> cec_api::Result<()> {
-                    let now = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map_err(|_| cec_api::Code::Unavailable)?;
-                    let latest = now
-                        .as_secs()
-                        .checked_add(u64::from(now.subsec_nanos() > 0))
-                        .and_then(|s| s.checked_add(uncertainty))
-                        .ok_or(cec_api::Code::Unavailable)?;
+                    if let Some(public) = &public_guard {
+                        public.check().map_err(|_| cec_api::Code::Unavailable)?;
+                    }
+                    let latest = sample_latest()?;
                     let elapsed = issued.elapsed();
                     let latest = latest.max(
                         anchor
@@ -3233,7 +3293,7 @@ impl Backend for RuntimeBackend {
                     .ok_or(WorkerError::Failed)?;
                 #[cfg(test)]
                 let download_started = Instant::now();
-                let downloaded = match runtime_history::download_suffix(
+                let downloaded = match runtime_history::download_suffix_budgeted(
                     &HistoryConfig {
                         address,
                         cache: config.block_cache.clone(),
@@ -3243,6 +3303,7 @@ impl Backend for RuntimeBackend {
                     config.max_sync_blocks,
                     cancel.clone(),
                     deadline,
+                    start.publication_budget(),
                 ) {
                     Ok(downloaded) => downloaded,
                     Err(failure) => {
@@ -4223,6 +4284,46 @@ impl RuntimeBackend {
                 config: self.config.clone(),
             },
         }))
+    }
+    pub(crate) fn attach_native_publication_budget(
+        &mut self,
+        loan: Option<cec_swap_core::public_policy::NativePublicStoragePermit>,
+    ) -> Result<(), ActorError> {
+        if let Some(authority) = self.actor_public_authority() {
+            if authority
+                .budget()
+                .policy_version()
+                .map_err(|_| ActorError::Backend)?
+                != cec_swap_core::public_policy::PolicyVersion::V1_1
+            {
+                return Ok(());
+            }
+            let paths = authority.paths();
+            for (actual, expected) in [
+                (&self.config.block_cache, &paths.history_cache),
+                (
+                    &self.config.public_pages,
+                    paths.public_pages.as_ref().ok_or(ActorError::Backend)?,
+                ),
+            ] {
+                if actual.canonicalize().map_err(|_| ActorError::Backend)?
+                    != expected.canonicalize().map_err(|_| ActorError::Backend)?
+                {
+                    return Err(ActorError::Backend);
+                }
+            }
+            let budget = authority
+                .native_publication_budget(
+                    self.wallet.store.joint_head().map_err(wallet_error)?,
+                    loan,
+                )
+                .map_err(|_| ActorError::Backend)?;
+            self.wallet
+                .store
+                .set_native_publication_budget(budget)
+                .map_err(wallet_error)?;
+        }
+        Ok(())
     }
     fn select_native_work(
         &mut self,

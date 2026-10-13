@@ -260,6 +260,7 @@ pub fn validate_native_funding_time(
 /// Complete configured native storage surfaces. These paths remain local DATA;
 /// the adapter compares wallet/keyring roots with its actual held store before
 /// the shared policy ledger can accept a physical census.
+#[derive(Clone)]
 pub struct NativePublicStoragePaths {
     pub wallet_dir: std::path::PathBuf,
     pub keyring_dir: std::path::PathBuf,
@@ -350,6 +351,28 @@ fn persist_held_native_census(
     Ok(())
 }
 
+/// Local qualification transports use the same actual held-store body census
+/// as the production native transport. The opaque loan cannot be deserialized.
+#[cfg(any(test, feature = "local-fault-tests"))]
+pub fn qualification_refresh_native_body_census(
+    wallet: &Wallet,
+    paths: &NativePublicStoragePaths,
+    loan: &cec_swap_core::public_policy::NativePublicStoragePermit,
+) -> Result<()> {
+    loan.check()?;
+    let a = loan.agreement_terms();
+    let height = native_census_wallet_height(wallet, a)?;
+    persist_held_native_census(
+        &wallet.store,
+        paths,
+        a,
+        &loan.budget(),
+        height,
+        loan.write_class(),
+    )?;
+    loan.check()
+}
+
 fn native_census_wallet_height(wallet: &Wallet, a: &Agreement) -> Result<u64> {
     a.validate()?;
     let ledger = wallet.ledger.as_ref().ok_or(Error::Observation)?;
@@ -420,6 +443,113 @@ pub trait NativeTransport {
         self.release(control, payload_digest, permit)
     }
 }
+/// Local cooperating recipients can hand off historical readiness from the
+/// actual held wallet. This capability is neither a wire DTO nor a remote
+/// cryptographic attestation. It contains only signed terms/public commitments;
+/// private keys, viewing keys, output nullifiers and witnesses never leave.
+#[cfg(any(test, feature = "local-fault-tests"))]
+#[derive(Clone)]
+pub struct VerifiedNativeRecipientSpendabilitySnapshot {
+    pub(crate) agreement: [u8; 32],
+    pub(crate) context: [[u8; 32]; 4],
+    pub(crate) cursor: Cursor,
+    pub(crate) lock_id: [u8; 32],
+    pub(crate) lock_digest: [u8; 32],
+    pub(crate) branch: SwapBranch,
+    pub(crate) branches: [[u8; 32]; 2],
+    pub(crate) recipient_role: Role,
+    pub(crate) recipient_identity: [u8; 32],
+    pub(crate) recipient: [u8; 43],
+    pub(crate) commitment: [u8; 32],
+    pub(crate) position: u64,
+    pub(crate) action: usize,
+    pub(crate) release_height: u64,
+    pub(crate) release_index: u32,
+    pub(crate) captured_at: u64,
+}
+#[cfg(any(test, feature = "local-fault-tests"))]
+impl VerifiedNativeRecipientSpendabilitySnapshot {
+    /// Retain this capture time when presenting the historical readiness fact.
+    pub fn captured_at(&self) -> u64 {
+        self.captured_at
+    }
+    /// Shared public binding for the actual Joint observer and its frontend.
+    /// Monetary/private readiness is proved only by the original recipient
+    /// wallet; the receiver independently checks signed release commitments.
+    pub(crate) fn check_actor_binding(
+        &self,
+        a: &Agreement,
+        role: Role,
+        lock_bytes: &[u8],
+        state: &LegState,
+        cursor: &Cursor,
+        native_ceiling: u64,
+        latest: u64,
+        branches: [[u8; 32]; 2],
+    ) -> Result<()> {
+        let (branch, recipient_role, identity, destination) = match state {
+            LegState::Claimed {
+                assurance: Assurance::CanonicalFinalized,
+                ..
+            } => (
+                SwapBranch::Claim,
+                Role::ExternalContributor,
+                a.external_identity,
+                &a.cec_claim_destination,
+            ),
+            LegState::Refunded {
+                assurance: Assurance::CanonicalFinalized,
+                ..
+            } => (
+                SwapBranch::Refund,
+                Role::CecContributor,
+                a.cec_identity,
+                &a.cec_refund_destination,
+            ),
+            _ => return Err(Error::State),
+        };
+        if role == recipient_role
+            || self.agreement != a.digest()?
+            || self.context
+                != [
+                    a.cec_network,
+                    a.cec_configuration,
+                    a.cec_genesis,
+                    a.native_profile,
+                ]
+            || self.cursor != *cursor
+            || self.lock_digest != <[u8; 32]>::from(Sha256::digest(lock_bytes))
+            || self.branch != branch
+            || self.branches != branches
+            || self.recipient_role != recipient_role
+            || self.recipient_identity != identity
+            || destination.as_slice() != self.recipient
+            || self.captured_at < native_ceiling
+            || self.captured_at > latest
+            || self.release_height == 0
+            || self.release_height > cursor.height
+        {
+            return Err(Error::Observation);
+        }
+        let safety_now = latest.checked_add(5).ok_or(Error::Deadline)?;
+        if safety_now
+            .checked_sub(self.captured_at)
+            .ok_or(Error::Stale)?
+            > a.deadlines.max_observation_age
+        {
+            return Err(Error::Stale);
+        }
+        let locator = match state {
+            LegState::Claimed { locator, .. } | LegState::Refunded { locator, .. } => locator,
+            _ => return Err(Error::State),
+        };
+        if locator.as_slice() != self.lock_id {
+            return Err(Error::Observation);
+        }
+        Ok(())
+    }
+}
+
 pub struct NativeCecWallet<'a, T> {
     wallet: &'a mut Wallet,
     crypto: &'a NativeCrypto,
@@ -428,6 +558,8 @@ pub struct NativeCecWallet<'a, T> {
     salt: Secret,
     role: Role,
     observed_agreement: Option<Agreement>,
+    #[cfg(any(test, feature = "local-fault-tests"))]
+    recipient_snapshot: Option<VerifiedNativeRecipientSpendabilitySnapshot>,
 }
 impl<'a, T: NativeTransport> NativeCecWallet<'a, T> {
     pub fn new(
@@ -446,7 +578,212 @@ impl<'a, T: NativeTransport> NativeCecWallet<'a, T> {
             salt,
             role,
             observed_agreement: None,
+            #[cfg(any(test, feature = "local-fault-tests"))]
+            recipient_snapshot: None,
         }
+    }
+    /// Capture only a presently healthy, witnessed, unspent and privately
+    /// unlocked recipient payout after genuine authenticated release replay.
+    #[cfg(any(test, feature = "local-fault-tests"))]
+    pub fn recipient_spendability(
+        &mut self,
+        a: &Agreement,
+    ) -> Result<VerifiedNativeRecipientSpendabilitySnapshot> {
+        let (state, cursor, latest, _) = self.observe_native(a)?;
+        let native_time = self
+            .wallet
+            .replay_tip
+            .as_ref()
+            .and_then(|tip| tip.consensus_time)
+            .ok_or(Error::Observation)?;
+        let native_ceiling = u64::try_from(native_time.seconds)
+            .map_err(|_| Error::Observation)?
+            .checked_add(u64::from(native_time.nanos > 0))
+            .ok_or(Error::Observation)?;
+        if latest < native_ceiling {
+            return Err(Error::Observation);
+        }
+        let branch = match (&state, self.role) {
+            (LegState::Claimed { .. }, Role::ExternalContributor) => SwapBranch::Claim,
+            (LegState::Refunded { .. }, Role::CecContributor) => SwapBranch::Refund,
+            _ => return Err(Error::State),
+        };
+        let lock = self.verified(a, &self.lock)?;
+        if !self
+            .wallet
+            .native_public_recipient_spendable(self.crypto, &lock, branch, a)
+            .map_err(|_| Error::Observation)?
+        {
+            return Err(Error::State);
+        }
+        let recipient: [u8; 43] = match branch {
+            SwapBranch::Claim => &a.cec_claim_destination,
+            SwapBranch::Refund => &a.cec_refund_destination,
+        }
+        .as_slice()
+        .try_into()
+        .map_err(|_| Error::Terms)?;
+        let address =
+            Option::<orchard::Address>::from(orchard::Address::from_raw_address_bytes(&recipient))
+                .ok_or(Error::Terms)?;
+        let fvk = self.wallet.viewing_key().map_err(|_| Error::Observation)?;
+        let scope = fvk.scope_for_address(&address).ok_or(Error::Terms)?;
+        let payout = lock
+            .check_private_output(branch, &fvk.to_ivk(scope), &address, a.cec_min_receive)
+            .map_err(|_| Error::Observation)?;
+        let mut matching = self
+            .wallet
+            .notes
+            .values()
+            .filter(|n| n.origin == *lock.lock_id() && n.action == payout.action_index);
+        let note = matching.next().ok_or(Error::Observation)?;
+        if matching.next().is_some() {
+            return Err(Error::Observation);
+        }
+        let record = self
+            .wallet
+            .finalized_escrow(self.crypto, *lock.lock_id())
+            .map_err(|_| Error::Observation)?;
+        Ok(VerifiedNativeRecipientSpendabilitySnapshot {
+            agreement: a.digest()?,
+            context: [
+                a.cec_network,
+                a.cec_configuration,
+                a.cec_genesis,
+                a.native_profile,
+            ],
+            cursor,
+            lock_id: *lock.lock_id(),
+            lock_digest: Sha256::digest(&self.lock).into(),
+            branch,
+            branches: [
+                Sha256::digest(lock.branch_bytes(SwapBranch::Claim)).into(),
+                Sha256::digest(lock.branch_bytes(SwapBranch::Refund)).into(),
+            ],
+            recipient_role: self.role,
+            recipient_identity: match self.role {
+                Role::CecContributor => a.cec_identity,
+                Role::ExternalContributor => a.external_identity,
+            },
+            recipient,
+            commitment: note.commitment,
+            position: note.position.ok_or(Error::Observation)?,
+            action: payout.action_index,
+            release_height: record.resolution_height.ok_or(Error::Observation)?,
+            release_index: record.resolution_index.ok_or(Error::Observation)?,
+            captured_at: latest,
+        })
+    }
+    /// Accept the other recipient's opaque local snapshot against this wallet's
+    /// own exact authenticated checkpoint. No recipient viewing-key decoding is
+    /// performed here and acceptance does not grant monetary execution authority.
+    #[cfg(any(test, feature = "local-fault-tests"))]
+    pub fn accept_recipient_spendability(
+        &mut self,
+        a: &Agreement,
+        snapshot: &VerifiedNativeRecipientSpendabilitySnapshot,
+    ) -> Result<()> {
+        let (state, cursor, latest, _) = self.observe_native(a)?;
+        let lock = self.verified(a, &self.lock)?;
+        self.check_recipient_snapshot(a, snapshot, &lock, &state, &cursor, latest)?;
+        self.recipient_snapshot = Some(snapshot.clone());
+        Ok(())
+    }
+    #[cfg(any(test, feature = "local-fault-tests"))]
+    fn check_recipient_snapshot(
+        &self,
+        a: &Agreement,
+        snapshot: &VerifiedNativeRecipientSpendabilitySnapshot,
+        lock: &VerifiedSwapLock,
+        state: &LegState,
+        cursor: &Cursor,
+        latest: u64,
+    ) -> Result<()> {
+        let native_time = self
+            .wallet
+            .replay_tip
+            .as_ref()
+            .and_then(|tip| tip.consensus_time)
+            .ok_or(Error::Observation)?;
+        let native_ceiling = u64::try_from(native_time.seconds)
+            .map_err(|_| Error::Observation)?
+            .checked_add(u64::from(native_time.nanos > 0))
+            .ok_or(Error::Observation)?;
+        let (branch, role, identity, destination) = match state {
+            LegState::Claimed {
+                assurance: Assurance::CanonicalFinalized,
+                ..
+            } => (
+                SwapBranch::Claim,
+                Role::ExternalContributor,
+                a.external_identity,
+                &a.cec_claim_destination,
+            ),
+            LegState::Refunded {
+                assurance: Assurance::CanonicalFinalized,
+                ..
+            } => (
+                SwapBranch::Refund,
+                Role::CecContributor,
+                a.cec_identity,
+                &a.cec_refund_destination,
+            ),
+            _ => return Err(Error::State),
+        };
+        if self.role == role
+            || snapshot.agreement != a.digest()?
+            || snapshot.context
+                != [
+                    a.cec_network,
+                    a.cec_configuration,
+                    a.cec_genesis,
+                    a.native_profile,
+                ]
+            || snapshot.cursor != *cursor
+            || snapshot.lock_id != *lock.lock_id()
+            || snapshot.lock_digest != <[u8; 32]>::from(Sha256::digest(&self.lock))
+            || snapshot.branch != branch
+            || snapshot.recipient_role != role
+            || snapshot.recipient_identity != identity
+            || destination.as_slice() != snapshot.recipient
+            || snapshot.captured_at < native_ceiling
+            || snapshot.captured_at > latest
+            || snapshot.branches
+                != [
+                    <[u8; 32]>::from(Sha256::digest(lock.branch_bytes(SwapBranch::Claim))),
+                    <[u8; 32]>::from(Sha256::digest(lock.branch_bytes(SwapBranch::Refund))),
+                ]
+        {
+            return Err(Error::Observation);
+        }
+        let record = self
+            .wallet
+            .finalized_escrow(self.crypto, *lock.lock_id())
+            .map_err(|_| Error::Observation)?;
+        let ledger = self
+            .wallet
+            .synchronized_ledger()
+            .map_err(|_| Error::Observation)?;
+        let commitment = lock
+            .commitments(branch)
+            .get(snapshot.action)
+            .copied()
+            .ok_or(Error::Observation)?;
+        if record.resolution_height != Some(snapshot.release_height)
+            || record.resolution_index != Some(snapshot.release_index)
+            || record
+                .first_position
+                .and_then(|p| p.checked_add(snapshot.action as u64))
+                != Some(snapshot.position)
+            || snapshot.commitment != commitment
+            || ledger
+                .commitments()
+                .get(usize::try_from(snapshot.position).map_err(|_| Error::Observation)?)
+                != Some(&commitment)
+        {
+            return Err(Error::Observation);
+        }
+        Ok(())
     }
     /// Secret-free reconciliation after a failed exact terminal submission.
     /// The shared engine retains the original effect; this method performs no
@@ -695,12 +1032,35 @@ impl<T: NativeTransport> NativeCecLeg for NativeCecWallet<'_, T> {
         } else {
             false
         };
+        #[cfg(any(test, feature = "local-fault-tests"))]
+        let (recipient_spendable, observed_at) = if let Some(snapshot) = self
+            .recipient_snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.cursor == cursor)
+        {
+            self.check_recipient_snapshot(a, snapshot, &lock, &state, &cursor, latest)?;
+            // This is the recipient's historical capture, not a fresh claim
+            // about its current private reservations. Repeated observations
+            // retain capture time so existing policy freshness still applies.
+            (true, snapshot.captured_at)
+        } else {
+            (recipient_spendable, latest)
+        };
+        #[cfg(not(any(test, feature = "local-fault-tests")))]
+        let observed_at = latest;
         let branches = [
             Sha256::digest(lock.branch_bytes(SwapBranch::Claim)).into(),
             Sha256::digest(lock.branch_bytes(SwapBranch::Refund)).into(),
         ];
         Ok((
-            native_public_evidence(state, cursor, time, branches, recipient_spendable, latest)?,
+            native_public_evidence(
+                state,
+                cursor,
+                time,
+                branches,
+                recipient_spendable,
+                observed_at,
+            )?,
             latest,
         ))
     }
@@ -1703,6 +2063,203 @@ impl Wallet {
 }
 
 #[cfg(test)]
+mod joint_recipient_binding_tests {
+    use super::*;
+
+    // Public binding component only. This does not construct a protected wallet,
+    // mint a recipient capability through IPC or claim genuine payment proof.
+    fn fixture(
+        branch: SwapBranch,
+    ) -> (
+        Agreement,
+        VerifiedNativeRecipientSpendabilitySnapshot,
+        LegState,
+        Vec<u8>,
+        Role,
+    ) {
+        let mut a = boundary_tests::agreement();
+        a.deadlines.max_observation_age = 30;
+        let lock_bytes = vec![42; 128];
+        let cursor = Cursor {
+            height: 7,
+            block_hash: [7; 32],
+            parent_hash: [6; 32],
+            native_time: 1_800_000_000,
+            undo_digest: [8; 32],
+        };
+        let (recipient_role, receiver, recipient, identity, state) = match branch {
+            SwapBranch::Claim => (
+                Role::ExternalContributor,
+                Role::CecContributor,
+                a.cec_claim_destination.clone(),
+                a.external_identity,
+                LegState::Claimed {
+                    locator: vec![9; 32],
+                    assurance: Assurance::CanonicalFinalized,
+                },
+            ),
+            SwapBranch::Refund => (
+                Role::CecContributor,
+                Role::ExternalContributor,
+                a.cec_refund_destination.clone(),
+                a.cec_identity,
+                LegState::Refunded {
+                    locator: vec![9; 32],
+                    assurance: Assurance::CanonicalFinalized,
+                },
+            ),
+        };
+        let snapshot = VerifiedNativeRecipientSpendabilitySnapshot {
+            agreement: a.digest().unwrap(),
+            context: [
+                a.cec_network,
+                a.cec_configuration,
+                a.cec_genesis,
+                a.native_profile,
+            ],
+            cursor,
+            lock_id: [9; 32],
+            lock_digest: Sha256::digest(&lock_bytes).into(),
+            branch,
+            branches: [[10; 32], [11; 32]],
+            recipient_role,
+            recipient_identity: identity,
+            recipient: recipient.try_into().unwrap(),
+            commitment: [12; 32],
+            position: 20,
+            action: 0,
+            release_height: 6,
+            release_index: 1,
+            captured_at: 1_800_000_005,
+        };
+        (a, snapshot, state, lock_bytes, receiver)
+    }
+    #[test]
+    fn joint_recipient_snapshot_binds_both_roles_identity_cursor_and_signed_state() {
+        for branch in [SwapBranch::Claim, SwapBranch::Refund] {
+            let (a, snapshot, state, lock_bytes, receiver) = fixture(branch);
+            let check = |candidate: &VerifiedNativeRecipientSpendabilitySnapshot,
+                         terms: &Agreement,
+                         state: &LegState,
+                         cursor: &Cursor,
+                         role: Role| {
+                candidate.check_actor_binding(
+                    terms,
+                    role,
+                    &lock_bytes,
+                    state,
+                    cursor,
+                    cursor.native_time,
+                    1_800_000_005,
+                    snapshot.branches,
+                )
+            };
+            check(&snapshot, &a, &state, &snapshot.cursor, receiver).unwrap();
+            assert!(
+                check(
+                    &snapshot,
+                    &a,
+                    &state,
+                    &snapshot.cursor,
+                    snapshot.recipient_role
+                )
+                .is_err()
+            );
+            let mut wrong = a.clone();
+            wrong.nonce[0] ^= 1;
+            assert!(check(&snapshot, &wrong, &state, &snapshot.cursor, receiver).is_err());
+            let mut cursor = snapshot.cursor.clone();
+            cursor.undo_digest[0] ^= 1;
+            assert!(check(&snapshot, &a, &state, &cursor, receiver).is_err());
+            let mut candidate = snapshot.clone();
+            candidate.recipient_identity[0] ^= 1;
+            assert!(check(&candidate, &a, &state, &snapshot.cursor, receiver).is_err());
+            candidate = snapshot.clone();
+            candidate.context[2][0] ^= 1;
+            assert!(check(&candidate, &a, &state, &snapshot.cursor, receiver).is_err());
+            candidate = snapshot.clone();
+            candidate.branches[0][0] ^= 1;
+            assert!(check(&candidate, &a, &state, &snapshot.cursor, receiver).is_err());
+            let wrong_locator = match branch {
+                SwapBranch::Claim => LegState::Claimed {
+                    locator: vec![8; 32],
+                    assurance: Assurance::CanonicalFinalized,
+                },
+                SwapBranch::Refund => LegState::Refunded {
+                    locator: vec![8; 32],
+                    assurance: Assurance::CanonicalFinalized,
+                },
+            };
+            assert!(check(&snapshot, &a, &wrong_locator, &snapshot.cursor, receiver).is_err());
+            candidate = snapshot.clone();
+            candidate.lock_digest[0] ^= 1;
+            assert!(check(&candidate, &a, &state, &snapshot.cursor, receiver).is_err());
+            assert!(
+                check(
+                    &snapshot,
+                    &a,
+                    &LegState::Unknown,
+                    &snapshot.cursor,
+                    receiver
+                )
+                .is_err()
+            );
+            let unproven = match branch {
+                SwapBranch::Claim => LegState::Claimed {
+                    locator: vec![9; 32],
+                    assurance: Assurance::LocalDevelopment,
+                },
+                SwapBranch::Refund => LegState::Refunded {
+                    locator: vec![9; 32],
+                    assurance: Assurance::Unconfirmed,
+                },
+            };
+            assert!(check(&snapshot, &a, &unproven, &snapshot.cursor, receiver).is_err());
+        }
+    }
+    #[test]
+    fn joint_recipient_snapshot_age_uses_engine_safety_and_never_redates_readiness() {
+        let (a, snapshot, state, lock_bytes, receiver) = fixture(SwapBranch::Claim);
+        let original_capture = snapshot.captured_at();
+        let check = |latest| {
+            snapshot.check_actor_binding(
+                &a,
+                receiver,
+                &lock_bytes,
+                &state,
+                &snapshot.cursor,
+                snapshot.cursor.native_time,
+                latest,
+                snapshot.branches,
+            )
+        };
+        // Current common upper + policy allowance is the engine safety domain.
+        check(original_capture + a.deadlines.max_observation_age - 5).unwrap();
+        assert_eq!(
+            check(original_capture + a.deadlines.max_observation_age - 4),
+            Err(Error::Stale)
+        );
+        assert_eq!(check(original_capture - 1), Err(Error::Observation));
+        assert_eq!(snapshot.captured_at(), original_capture);
+        let mut future = snapshot.clone();
+        future.captured_at = u64::MAX;
+        assert_eq!(
+            future.check_actor_binding(
+                &a,
+                receiver,
+                &lock_bytes,
+                &state,
+                &snapshot.cursor,
+                snapshot.cursor.native_time,
+                original_capture,
+                snapshot.branches
+            ),
+            Err(Error::Observation)
+        );
+    }
+}
+
+#[cfg(test)]
 mod public_evidence_tests {
     use super::*;
     #[test]
@@ -1818,33 +2375,45 @@ mod public_storage_tests {
                 swap_clock_uncertainty_seconds: Some(1),
             }
         }
-        fn budget(&self) -> (Agreement, SharedRoleBudget) {
+        fn budget(
+            &self,
+            version: cec_swap_core::public_policy::PolicyVersion,
+        ) -> (Agreement, SharedRoleBudget) {
             let mut a = boundary_tests::agreement();
             let mut account = [0; 20];
             rand_core::OsRng.try_fill_bytes(&mut account).unwrap();
             a.schema = 2;
             a.external = cec_swap_core::terms::ExternalNetwork::EthereumEth {
                 chain_id: cec_swap_core::public_policy::CHAIN_ID,
-                genesis: [6; 32],
+                genesis: cec_swap_core::public_policy::GENESIS,
                 contract: [7; 20],
-                bytecode: [8; 32],
-                template: [9; 32],
+                bytecode: cec_swap_core::public_policy::RUNTIME_HASH,
+                template: cec_swap_core::public_policy::DOMAIN_HASH,
             };
             a.external_min_receive = a.external_gross;
-            a.fees.external_withdrawal_max = 10;
             a.external_claim_destination = account.to_vec();
             a.external_refund_destination = vec![2; 20];
-            // Ethereum uses >= expiry; unlike BTC CLTV, its conservative
-            // earliest refund envelope has no extra strict-threshold second.
-            a.deadlines.external_refund_earliest =
-                a.external_expiry - 2 * a.deadlines.clock_uncertainty;
+            a.confirmation_policy = version.digest();
+            let profile = cec_swap_core::public_policy::deadline_profile(1_700_000_000).unwrap();
+            a.external_expiry = profile.external_expiry;
+            a.cec_expiry = profile.cec_expiry;
+            a.cec_activation_cutoff = profile.activation;
+            a.cec_minimum_remaining = profile.minimum_remaining;
+            a.quote_expiry = profile.activation;
+            a.deadlines = profile.deadlines;
+            let fees = version.action_fee();
+            a.fees.external_funding_max = fees[0];
+            a.fees.external_claim_max = fees[1];
+            a.fees.external_refund_max = fees[2];
+            a.fees.external_withdrawal_max = fees[3];
+            a.validate().unwrap();
             let lease =
                 RoleLease::acquire(cec_swap_core::public_policy::CHAIN_ID, account).unwrap();
             let budget = SharedRoleBudget::create(
                 &self.root,
                 &self.root.join("budget"),
                 &self.root.join("budget-keys"),
-                cec_swap_core::public_policy::policy_digest(),
+                version.digest(),
                 Usage::default(),
                 lease,
                 a.digest().unwrap(),
@@ -1861,10 +2430,166 @@ mod public_storage_tests {
     }
 
     #[test]
+    fn actor_public_authority_keeps_single_registration_and_exact_role_budget() {
+        use crate::swap_actor_client::{ActorPublicAuthority, actor_public_authority_for_pages};
+        let f = Fixture::new();
+        let mut a = boundary_tests::agreement();
+        let mut address = [0; 20];
+        rand_core::OsRng.try_fill_bytes(&mut address).unwrap();
+        a.schema = 2;
+        a.external = cec_swap_core::terms::ExternalNetwork::EthereumEth {
+            chain_id: cec_swap_core::public_policy::CHAIN_ID,
+            genesis: cec_swap_core::public_policy::GENESIS,
+            contract: [7; 20],
+            bytecode: cec_swap_core::public_policy::RUNTIME_HASH,
+            template: cec_swap_core::public_policy::DOMAIN_HASH,
+        };
+        a.external_min_receive = a.external_gross;
+        a.external_claim_destination = address.to_vec();
+        a.external_refund_destination = vec![2; 20];
+        a.fees.external_withdrawal_max = 10;
+        a.confirmation_policy = cec_swap_core::public_policy::PolicyVersion::V1_1.digest();
+        a.deadlines.external_refund_earliest =
+            a.external_expiry - 2 * a.deadlines.clock_uncertainty;
+        let profile = cec_swap_core::public_policy::deadline_profile(1_700_000_000).unwrap();
+        a.external_expiry = profile.external_expiry;
+        a.cec_expiry = profile.cec_expiry;
+        a.cec_activation_cutoff = profile.activation;
+        a.cec_minimum_remaining = profile.minimum_remaining;
+        a.quote_expiry = profile.activation;
+        a.deadlines = profile.deadlines;
+        let fees = cec_swap_core::public_policy::PolicyVersion::V1_1.action_fee();
+        a.fees.external_funding_max = fees[0];
+        a.fees.external_claim_max = fees[1];
+        a.fees.external_refund_max = fees[2];
+        a.fees.external_withdrawal_max = fees[3];
+        let b = SharedRoleBudget::create(
+            &f.root,
+            &f.root.join("budget"),
+            &f.root.join("budget-keys"),
+            a.confirmation_policy,
+            Usage::default(),
+            RoleLease::acquire(cec_swap_core::public_policy::CHAIN_ID, address).unwrap(),
+            a.digest().unwrap(),
+        )
+        .unwrap();
+        for digest in [
+            [0; 32],
+            cec_swap_core::public_policy::PolicyVersion::V1.digest(),
+        ] {
+            let mut mismatched = a.clone();
+            mismatched.confirmation_policy = digest;
+            assert!(
+                ActorPublicAuthority::register(
+                    f.paths.clone(),
+                    mismatched,
+                    Role::CecContributor,
+                    b.clone()
+                )
+                .is_err()
+            );
+        }
+        let mut mainnet = a.clone();
+        if let cec_swap_core::terms::ExternalNetwork::EthereumEth { chain_id, .. } =
+            &mut mainnet.external
+        {
+            *chain_id = 1;
+        }
+        assert!(
+            ActorPublicAuthority::register(
+                f.paths.clone(),
+                mainnet,
+                Role::CecContributor,
+                b.clone()
+            )
+            .is_err()
+        );
+        let authority = ActorPublicAuthority::register(
+            f.paths.clone(),
+            a.clone(),
+            Role::CecContributor,
+            b.clone(),
+        )
+        .unwrap();
+        assert!(authority.budget().same_budget(&b));
+        assert!(authority.matches(&a, Role::ExternalContributor).is_err());
+        for _ in 0..16 {
+            authority.record_public_class("actor.ipc.response", "observed".into());
+        }
+        authority.record_public_error("actor.loan.selection_refused", &Error::Limit);
+        let original_ring = authority.qualification_diagnostics();
+        assert_eq!(original_ring.len(), 16);
+        assert_eq!(
+            original_ring[0],
+            ("actor.ipc.response".into(), "observed".into())
+        );
+        assert_eq!(
+            original_ring[15],
+            (
+                "actor.loan.selection_refused".into(),
+                Error::Limit.to_string()
+            )
+        );
+        for stage in [
+            "actor.loan.body_refused",
+            "actor.loan.fund_selection_refused",
+            "actor.census.selection_refused",
+        ] {
+            authority.record_first_public_error(stage, &Error::Limit);
+            for _ in 0..64 {
+                authority.record_first_public_error(stage, &Error::Deadline);
+            }
+            assert_eq!(authority.qualification_diagnostics(), original_ring);
+            let first = authority.qualification_first_refusals();
+            let event = first.iter().find(|(name, _, _)| name == stage).unwrap();
+            assert_eq!(event.1, Error::Limit.to_string());
+        }
+        assert_eq!(authority.qualification_first_refusals().len(), 4);
+        assert!(matches!(
+            ActorPublicAuthority::register(
+                f.paths.clone(),
+                a.clone(),
+                Role::CecContributor,
+                b.clone()
+            ),
+            Err(Error::Busy)
+        ));
+        let worker =
+            actor_public_authority_for_pages(f.paths.public_pages.as_ref().unwrap()).unwrap();
+        drop(authority);
+        assert!(matches!(
+            ActorPublicAuthority::register(
+                f.paths.clone(),
+                a.clone(),
+                Role::CecContributor,
+                b.clone()
+            ),
+            Err(Error::Busy)
+        ));
+        assert!(worker.operation(1, [0; 32]).is_err());
+        drop(worker);
+        assert!(actor_public_authority_for_pages(f.paths.public_pages.as_ref().unwrap()).is_none());
+        let replacement =
+            ActorPublicAuthority::register(f.paths.clone(), a, Role::CecContributor, b).unwrap();
+        drop(replacement);
+    }
+
+    #[test]
     fn direct_public_census_persists_actual_held_roots_and_live_growth() {
+        for version in [
+            cec_swap_core::public_policy::PolicyVersion::V1,
+            cec_swap_core::public_policy::PolicyVersion::V1_1,
+        ] {
+            direct_public_census_persists_actual_held_roots_and_live_growth_for_version(version);
+        }
+    }
+
+    fn direct_public_census_persists_actual_held_roots_and_live_growth_for_version(
+        version: cec_swap_core::public_policy::PolicyVersion,
+    ) {
         use std::io::Write;
         let fixture = Fixture::new();
-        let (a, budget) = fixture.budget();
+        let (a, budget) = fixture.budget(version);
         assert!(
             !budget.exposure_capacity().unwrap(),
             "MISSING_NATIVE_CENSUS_REFUSES_EXPOSURE"
@@ -1955,8 +2680,19 @@ mod public_storage_tests {
 
     #[test]
     fn direct_public_census_refuses_changed_original_native_head() {
+        for version in [
+            cec_swap_core::public_policy::PolicyVersion::V1,
+            cec_swap_core::public_policy::PolicyVersion::V1_1,
+        ] {
+            direct_public_census_refuses_changed_original_native_head_for_version(version);
+        }
+    }
+
+    fn direct_public_census_refuses_changed_original_native_head_for_version(
+        version: cec_swap_core::public_policy::PolicyVersion,
+    ) {
         let fixture = Fixture::new();
-        let (a, budget) = fixture.budget();
+        let (a, budget) = fixture.budget(version);
         persist_held_native_census(
             fixture.store(),
             &fixture.paths,
@@ -1992,9 +2728,20 @@ mod public_storage_tests {
 
     #[test]
     fn direct_public_native_growth_before_body_refuses_all_socket_bytes() {
+        for version in [
+            cec_swap_core::public_policy::PolicyVersion::V1,
+            cec_swap_core::public_policy::PolicyVersion::V1_1,
+        ] {
+            direct_public_native_growth_before_body_refuses_all_socket_bytes_for_version(version);
+        }
+    }
+
+    fn direct_public_native_growth_before_body_refuses_all_socket_bytes_for_version(
+        version: cec_swap_core::public_policy::PolicyVersion,
+    ) {
         use std::io::Read;
         let fixture = Fixture::new();
-        let (a, budget) = fixture.budget();
+        let (a, budget) = fixture.budget(version);
         let config = fixture.cache_config();
         // Match the production outer-call lifetime: hold the shared-cache
         // writer lease across both census checks and the actual socket write.

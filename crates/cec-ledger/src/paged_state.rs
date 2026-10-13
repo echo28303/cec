@@ -560,8 +560,20 @@ pub struct PagedLedger {
     previous_selected_tree_work: TreePageWork,
     selected_tree_work_unknown_attempts: u64,
     last_candidate_tree_work: Option<TreePageWork>,
+    publication_budget: Option<page_store::PublicationBudget>,
 }
 impl PagedLedger {
+    pub fn set_publication_budget(&mut self, budget: Option<page_store::PublicationBudget>) {
+        for store in &mut self.stores {
+            store.set_publication_budget(budget.clone());
+        }
+        if let Some(store) = &mut self.swap_store {
+            store.set_publication_budget(budget.clone());
+        }
+        self.tree.set_publication_budget(budget.clone());
+        self.publication_budget = budget;
+    }
+
     fn open_swap_store(directory: &Path, context: Context, genesis: Id) -> Result<PageStore> {
         let store = crate::hash("SWAP-PUBLIC-INDEX-v1", &[&context.config])?;
         PageStore::open_observed(
@@ -682,7 +694,7 @@ impl PagedLedger {
             .collect()
     }
     pub fn import_genesis(directory: &Path, ledger: &Ledger) -> Result<Self> {
-        Self::rebuild_genesis(directory, ledger, false, None)
+        Self::rebuild_genesis(directory, ledger, false, None, None)
     }
     /// Explicit cold bootstrap/repair from an independently initialized genuine
     /// genesis Ledger. Existing immutable pages are merely reusable data; no
@@ -695,12 +707,28 @@ impl PagedLedger {
     pub fn import_genesis_reusing_objects_observed(
         directory: &Path,
         ledger: &Ledger,
+        observation: Option<&mut GenesisImportObservation>,
+    ) -> Result<Self> {
+        Self::import_genesis_reusing_objects_observed_budgeted(directory, ledger, observation, None)
+    }
+    /// Required caller-supplied storage admission attaches before the first
+    /// recomputed genesis object. It grants no validation or signing authority.
+    pub fn import_genesis_reusing_objects_observed_budgeted(
+        directory: &Path,
+        ledger: &Ledger,
         mut observation: Option<&mut GenesisImportObservation>,
+        publication: Option<page_store::PublicationBudget>,
     ) -> Result<Self> {
         if let Some(value) = observation.as_deref_mut() {
             value.begin();
         }
-        let result = Self::rebuild_genesis(directory, ledger, true, observation.as_deref_mut());
+        let result = Self::rebuild_genesis(
+            directory,
+            ledger,
+            true,
+            observation.as_deref_mut(),
+            publication,
+        );
         if let Some(value) = observation {
             value.finish(&result);
         }
@@ -711,6 +739,7 @@ impl PagedLedger {
         ledger: &Ledger,
         reuse_objects: bool,
         mut observation: Option<&mut GenesisImportObservation>,
+        publication: Option<page_store::PublicationBudget>,
     ) -> Result<Self> {
         if ledger.height() != 0 {
             return Err(LedgerError::Height);
@@ -732,6 +761,9 @@ impl PagedLedger {
                     .map_err(|_| LedgerError::Arithmetic)?;
                 Ok((stores, roots))
             })?;
+        for store in &mut stores {
+            store.set_publication_budget(publication.clone());
+        }
         let (mut tree, leaves) = measure(
             &mut observation,
             Stage::TreeInitializationAndCommitmentCollection,
@@ -756,6 +788,7 @@ impl PagedLedger {
                 Ok((tree, leaves))
             },
         )?;
+        tree.set_publication_budget(publication.clone());
         measure(&mut observation, Stage::TreeAppendBuild, |_| {
             for chunk in leaves.chunks(MAX_PAGED_APPEND) {
                 tree.append(chunk).map_err(tree_error)?;
@@ -803,7 +836,7 @@ impl PagedLedger {
             })
         })?;
         measure(&mut observation, Stage::DescriptorSummaryValidation, |_| {
-            let swap_store = if ledger.descriptor().swaps_enabled() {
+            let mut swap_store = if ledger.descriptor().swaps_enabled() {
                 Some(Self::open_swap_store(
                     directory,
                     ledger.context(),
@@ -812,6 +845,9 @@ impl PagedLedger {
             } else {
                 None
             };
+            if let Some(store) = &mut swap_store {
+                store.set_publication_budget(publication.clone());
+            }
             let swap_root = swap_store.as_ref().map(PageStore::empty_root);
             let swap_digest = if swap_root.is_some() {
                 Some(crate::swap::swap_digest(
@@ -845,6 +881,7 @@ impl PagedLedger {
                 previous_selected_tree_work: TreePageWork::default(),
                 selected_tree_work_unknown_attempts: 0,
                 last_candidate_tree_work: None,
+                publication_budget: publication,
             })
         })
     }
@@ -922,6 +959,7 @@ impl PagedLedger {
             previous_selected_tree_work: TreePageWork::default(),
             selected_tree_work_unknown_attempts: 0,
             last_candidate_tree_work: None,
+            publication_budget: None,
         };
         // Each root's identity/context/namespace is checked without a historical
         // scan. Dense coverage and accessed records remain fallible on demand.
@@ -1204,6 +1242,7 @@ impl PagedLedger {
             MAX_PAGED_APPEND,
         )
         .map_err(tree_error)?;
+        tree.set_publication_budget(self.publication_budget.clone());
         // Chunk within one unselected checkpoint. No intermediate root is
         // published to root history, metadata, or the protected joint head.
         self.last_candidate_tree_work = Some(tree.work());
@@ -1385,7 +1424,7 @@ impl PagedLedger {
             8,
             MAX_PAGED_APPEND,
         );
-        let tree = match opened {
+        let mut tree = match opened {
             Ok(tree) => tree,
             Err(error) => {
                 self.selected_tree_work_unknown_attempts = self
@@ -1395,6 +1434,7 @@ impl PagedLedger {
                 return Err(tree_error(error));
             }
         };
+        tree.set_publication_budget(self.publication_budget.clone());
         // Successful selected opens and queries accumulate across checkpoints;
         // candidate append work is a separate trace and is never added here.
         add_tree_work(previous_work, tree.work())?;
@@ -1809,6 +1849,45 @@ mod tests {
             include_bytes!("../../../artifacts/ledger-vectors/checkpoint-entry.bin").to_vec(),
         )
     }
+    #[test]
+    #[ignore = "genuine public genesis; optimized isolated component test"]
+    fn public_genesis_import_refuses_before_first_object_publication() {
+        let (_, memory, _) = fixture();
+        let directory = Directory::new();
+        let refused = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let calls = refused.clone();
+        let publication: page_store::PublicationBudget = std::sync::Arc::new(move |_, growth| {
+            assert!(growth.bytes > 0);
+            assert_eq!(growth.files, 2);
+            calls.fetch_add(1, Ordering::Relaxed);
+            Err(())
+        });
+        assert!(
+            PagedLedger::import_genesis_reusing_objects_observed_budgeted(
+                &directory.0,
+                &memory,
+                None,
+                Some(publication)
+            )
+            .is_err()
+        );
+        assert_eq!(refused.load(Ordering::Relaxed), 1);
+        fn retained_files(path: &std::path::Path) -> usize {
+            std::fs::read_dir(path)
+                .unwrap()
+                .map(|entry| {
+                    let path = entry.unwrap().path();
+                    if path.is_dir() {
+                        retained_files(&path)
+                    } else {
+                        1
+                    }
+                })
+                .sum()
+        }
+        assert_eq!(retained_files(&directory.0), 0);
+    }
+
     #[test]
     #[ignore = "genuine public genesis; optimized isolated component test"]
     fn observation_enabled_disabled_genesis_import_and_reimport_are_equivalent() {

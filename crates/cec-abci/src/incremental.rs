@@ -404,6 +404,14 @@ pub struct ReplayStart {
     header_previous_app_hash: Id,
 }
 impl ReplayStart {
+    pub fn publication_budget(&self) -> Option<page_store::PublicationBudget> {
+        self.evidence.publication_budget()
+    }
+    pub fn set_publication_budget(&mut self, budget: Option<page_store::PublicationBudget>) {
+        self.ledger.set_publication_budget(budget.clone());
+        self.evidence.set_publication_budget(budget);
+    }
+
     pub fn replay(
         self,
         genesis: &ApplicationGenesis,
@@ -474,14 +482,16 @@ pub fn begin_suffix(
         context: view.ledger.context(),
         genesis_hash: genesis.ledger().genesis_hash(),
     };
-    Ok(ReplayStart {
+    let mut start = ReplayStart {
         basis,
         ledger: view.ledger,
         prefix: view.prefix,
         evidence: view.evidence,
         evidence_root: view.evidence_root,
         header_previous_app_hash: view.header_previous_app_hash,
-    })
+    };
+    start.set_publication_budget(head.publication_budget());
+    Ok(start)
 }
 
 /// An unselected completed replay. Only the observer can construct this seal;
@@ -914,6 +924,7 @@ pub fn bootstrap_with_cancel_observed(
         cancel,
         deadline,
         import_observation,
+        head.publication_budget(),
     )
 }
 
@@ -930,6 +941,7 @@ fn full_from_genesis(
     cancel: Arc<AtomicBool>,
     deadline: Instant,
     import_observation: Option<&mut Option<GenesisImportObservation>>,
+    publication: Option<page_store::PublicationBudget>,
 ) -> Result<CompletedReplay, ReplayError> {
     crate::native::check_control(&cancel, deadline)?;
     if end_height > i64::MAX as u64 {
@@ -946,10 +958,11 @@ fn full_from_genesis(
     let mut cost = import_observation
         .as_ref()
         .map(|_| cec_ledger::genesis_import_observation::GenesisImportObservation::new());
-    let imported = PagedLedger::import_genesis_reusing_objects_observed(
+    let imported = PagedLedger::import_genesis_reusing_objects_observed_budgeted(
         directory,
         genesis.ledger(),
         cost.as_mut(),
+        publication.clone(),
     );
     if let (Some(observation), Some(started)) = (import_observation, import_started) {
         *observation = Some(GenesisImportObservation {
@@ -961,8 +974,9 @@ fn full_from_genesis(
     }
     let ledger =
         imported.map_err(|source| with_prior_work(ReplayError::from(source), &genesis_work))?;
-    let evidence = evidence_store(directory, genesis)
+    let mut evidence = evidence_store(directory, genesis)
         .map_err(|source| with_prior_work(source, &genesis_work))?;
+    evidence.set_publication_budget(publication);
     let evidence_root = evidence.empty_root();
     let first = end_height.min(observer::MAX_REPLAY_BATCH);
     let mut completed = complete(
@@ -1193,6 +1207,57 @@ pub fn repair_with_cancel(
     cancel: Arc<AtomicBool>,
     deadline: Instant,
 ) -> Result<RepairedPublicCache, ReplayError> {
+    repair_with_cancel_inner(
+        genesis,
+        head,
+        new_public_directory,
+        helper,
+        engine_genesis_file,
+        blocks_directory,
+        selected_height,
+        cancel,
+        deadline,
+        head.publication_budget(),
+    )
+}
+/// Same genuine repair, with required storage admission before genesis import.
+pub fn repair_with_cancel_budgeted(
+    genesis: &ApplicationGenesis,
+    head: &OpenedJointHead,
+    new_public_directory: &Path,
+    helper: &Path,
+    engine_genesis_file: &Path,
+    blocks_directory: &Path,
+    selected_height: u64,
+    cancel: Arc<AtomicBool>,
+    deadline: Instant,
+    publication: page_store::PublicationBudget,
+) -> Result<RepairedPublicCache, ReplayError> {
+    repair_with_cancel_inner(
+        genesis,
+        head,
+        new_public_directory,
+        helper,
+        engine_genesis_file,
+        blocks_directory,
+        selected_height,
+        cancel,
+        deadline,
+        Some(publication),
+    )
+}
+fn repair_with_cancel_inner(
+    genesis: &ApplicationGenesis,
+    head: &OpenedJointHead,
+    new_public_directory: &Path,
+    helper: &Path,
+    engine_genesis_file: &Path,
+    blocks_directory: &Path,
+    selected_height: u64,
+    cancel: Arc<AtomicBool>,
+    deadline: Instant,
+    publication: Option<page_store::PublicationBudget>,
+) -> Result<RepairedPublicCache, ReplayError> {
     crate::native::check_control(&cancel, deadline)?;
     let lease = head
         .protected_read_lease()
@@ -1249,6 +1314,7 @@ pub fn repair_with_cancel(
         cancel.clone(),
         deadline,
         None,
+        publication,
     )?;
     let finish = (|| {
         crate::native::check_control(&cancel, deadline)?;

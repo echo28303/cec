@@ -12,6 +12,43 @@ use cec_swap_core::{
     },
 };
 
+pub(crate) struct ActorPublicBodyGuard {
+    pub authority: crate::swap_actor_client::ActorPublicAuthority,
+    loan: cec_swap_core::public_policy::NativePublicStoragePermit,
+    roots: Vec<cec_swap_core::public_store::NativeCensusRoot>,
+    height: u64,
+    _clock: Option<crate::swap_actor_client::QualificationClockLease>,
+}
+impl ActorPublicBodyGuard {
+    pub(crate) fn check(&self) -> cec_swap_core::Result<()> {
+        self.check_inner().inspect_err(|error| {
+            self.authority
+                .record_first_public_error("actor.loan.body_refused", error);
+        })
+    }
+    fn check_inner(&self) -> cec_swap_core::Result<()> {
+        self.authority.check_native_loan(&self.loan)?;
+        let budget = self.authority.budget();
+        if !budget.same_budget(&self.loan.budget()) {
+            return Err(cec_swap_core::Error::Intent);
+        }
+        let (root, _, _) = budget.paths()?;
+        let census = cec_swap_core::public_store::measure_live_native_census(
+            &root,
+            &self.roots,
+            self.height,
+        )?;
+        let binding = budget.native_census_binding(self.loan.agreement_terms(), &census.roots)?;
+        budget.observe_live_native_census(
+            census.usage,
+            binding,
+            &census.roots,
+            self.loan.write_class(),
+        )?;
+        self.authority.check_native_loan(&self.loan)
+    }
+}
+
 const QUEUE_PREFIX: &[u8] = b"native-active/";
 const ROW_PREFIX: &[u8] = b"native-outbox/";
 const RESTORED_FUNDING_GUARD: &[u8] = b"native-restored-funding-guard";
@@ -202,6 +239,155 @@ pub(crate) fn mark_restored_swap_role_uncertain(
         .map_err(wallet_error)
 }
 impl RuntimeBackend {
+    pub(crate) fn actor_public_authority(
+        &self,
+    ) -> Option<crate::swap_actor_client::ActorPublicAuthority> {
+        crate::swap_actor_client::actor_public_authority_for_pages(&self.config.public_pages)
+    }
+    fn actor_public_roots(
+        &self,
+        authority: &crate::swap_actor_client::ActorPublicAuthority,
+        agreement: &cec_swap_core::terms::Agreement,
+        role: cec_swap_core::terms::Role,
+    ) -> cec_swap_core::Result<Vec<cec_swap_core::public_store::NativeCensusRoot>> {
+        use cec_swap_core::{
+            Error,
+            public_store::{NativeCensusDomain, NativeCensusRoot},
+        };
+        authority.matches(agreement, role)?;
+        let head = self
+            .wallet
+            .store
+            .joint_head()
+            .map_err(|_| Error::Persistence)?;
+        head.selected_head_bytes().map_err(|_| Error::Persistence)?;
+        let paths = authority.paths();
+        let original_objects = paths.wallet_dir.join("indexed-objects-v2").join("objects");
+        for (actual, expected) in [
+            (head.objects_directory(), original_objects.as_path()),
+            (head.keyring_directory(), paths.keyring_dir.as_path()),
+            (
+                self.config.block_cache.as_path(),
+                paths.history_cache.as_path(),
+            ),
+            (
+                self.config.public_pages.as_path(),
+                paths.public_pages.as_ref().ok_or(Error::Terms)?.as_path(),
+            ),
+        ] {
+            if actual.canonicalize().map_err(|_| Error::Permissions)?
+                != expected.canonicalize().map_err(|_| Error::Permissions)?
+            {
+                return Err(Error::Terms);
+            }
+        }
+        let (root, _, _) = authority.budget().paths()?;
+        let mut roots = Vec::new();
+        for (path, domain) in [
+            (&paths.wallet_dir, NativeCensusDomain::Native),
+            (&paths.keyring_dir, NativeCensusDomain::Metadata),
+            (&paths.history_cache, NativeCensusDomain::Native),
+            (
+                paths.public_pages.as_ref().ok_or(Error::Terms)?,
+                NativeCensusDomain::Native,
+            ),
+        ] {
+            let relative = path.strip_prefix(&root).map_err(|_| Error::Permissions)?;
+            if relative.as_os_str().is_empty()
+                || !relative
+                    .components()
+                    .all(|p| matches!(p, std::path::Component::Normal(_)))
+            {
+                return Err(Error::Permissions);
+            }
+            roots.push(NativeCensusRoot {
+                member: relative.to_str().ok_or(Error::Permissions)?.into(),
+                domain,
+            });
+        }
+        Ok(roots)
+    }
+    fn actor_public_census(
+        &self,
+        authority: &crate::swap_actor_client::ActorPublicAuthority,
+        agreement: &cec_swap_core::terms::Agreement,
+        role: cec_swap_core::terms::Role,
+        class: cec_swap_core::public_store::WriteClass,
+        require_exposure_capacity: bool,
+    ) -> cec_swap_core::Result<()> {
+        let roots = self
+            .actor_public_roots(authority, agreement, role)
+            .inspect_err(|error| {
+                authority.record_public_error("actor.census.original_roots", error)
+            })?;
+        let _cache = crate::runtime_history::acquire_public_body_guard(&self.config.block_cache)
+            .map_err(|_| cec_swap_core::Error::Busy)
+            .inspect_err(|error| {
+                authority.record_public_error("actor.census.original_cache", error)
+            })?;
+        let budget = authority.budget();
+        let (root, _, _) = budget.paths().inspect_err(|error| {
+            authority.record_public_error("actor.census.budget_paths", error)
+        })?;
+        let census = cec_swap_core::public_store::measure_live_native_census(
+            &root,
+            &roots,
+            self.view.height(),
+        )
+        .inspect_err(|error| authority.record_public_error("actor.census.actual_files", error))?;
+        self.wallet
+            .store
+            .joint_head()
+            .map_err(|_| cec_swap_core::Error::Persistence)?
+            .selected_head_bytes()
+            .map_err(|_| cec_swap_core::Error::Persistence)
+            .inspect_err(|error| {
+                authority.record_public_error("actor.census.original_head", error)
+            })?;
+        let binding = budget
+            .native_census_binding(agreement, &census.roots)
+            .inspect_err(|error| authority.record_public_error("actor.census.binding", error))?;
+        budget
+            .observe_live_native_census(census.usage, binding, &census.roots, class)
+            .inspect_err(|error| {
+                authority.record_public_error("actor.census.budget_commit", error)
+            })?;
+        authority.reconcile_native_publication_census(census.usage)?;
+        if let Some(request) = authority.scope_census_request()? {
+            let lease = self
+                .wallet
+                .store
+                .joint_head()
+                .map_err(|_| cec_swap_core::Error::Persistence)?
+                .protected_read_lease()
+                .map_err(|_| cec_swap_core::Error::Persistence)?;
+            authority.retain_census(
+                request,
+                crate::swap_actor_client::ActorCensusSnapshot {
+                    lease: std::sync::Arc::new(lease),
+                    roots: census.roots,
+                    height: self.view.height(),
+                },
+            )?;
+        }
+        // A read-only public observation retains authenticated evidence under
+        // forecast pressure. Actual Routine usage/disk checks above still apply;
+        // financial selection and every caller scope keep exposure admission.
+        if require_exposure_capacity
+            && class == cec_swap_core::public_store::WriteClass::Routine
+            && !budget.exposure_capacity().inspect_err(|error| {
+                authority.record_public_error("actor.census.capacity_check", error)
+            })?
+        {
+            authority.record_public_error(
+                "actor.census.capacity_refused",
+                &cec_swap_core::Error::Limit,
+            );
+            return Err(cec_swap_core::Error::Limit);
+        }
+        Ok(())
+    }
+
     fn native_restored_authority_uncertain(&mut self) -> Result<bool, ActorError> {
         Ok(self
             .wallet
@@ -378,6 +564,11 @@ impl RuntimeBackend {
         if row.terminal || row.generation != ticket.generation {
             return Ok(Apply::StaleRetained);
         }
+        if let Some(authority) = self.actor_public_authority() {
+            if let Ok(loan) = authority.operation(1, row.effect.payload_digest) {
+                self.attach_native_publication_budget(Some(loan))?;
+            }
+        }
         row.after_ms = self.clock()?.checked_add(1000).ok_or(ActorError::Counter)?;
         self.wallet
             .native_control_commit(
@@ -445,6 +636,11 @@ impl RuntimeBackend {
             _ => false,
         });
         if finalized {
+            if let Some(authority) = self.actor_public_authority() {
+                if let Ok(loan) = authority.operation(1, row.effect.payload_digest) {
+                    self.attach_native_publication_budget(Some(loan))?;
+                }
+            }
             // Old queue schemas have no control backing. Establish it under
             // current admission before altering terminal bookkeeping; Observe
             // and protected release scanning remain available on refusal.
@@ -498,7 +694,7 @@ impl RuntimeBackend {
                 };
                 let deadline =
                     funding_cutoff(&row.context.agreement, uncertainty)?.min(captured_until);
-                let latest = native_latest_time(uncertainty)?;
+                let latest = self.native_common_latest(uncertainty)?;
                 let context = cec_core::block_context::BlockContext {
                     height: self.view.height(),
                     time: self.view.consensus_time(),
@@ -574,6 +770,60 @@ impl RuntimeBackend {
             }
             _ => return Err(ActorError::Backend),
         };
+        let public_guard = if crate::swap_actor_client::is_public_actor_network(
+            row.context.agreement.schema,
+            &row.context.agreement.external,
+        ) {
+            let Some(authority) = self.actor_public_authority() else {
+                return Ok(None);
+            };
+            let loan = match authority.operation(1, row.effect.payload_digest) {
+                Ok(loan) => loan,
+                Err(error) => {
+                    authority.record_public_error("actor.loan.selection_refused", &error);
+                    let stage = match &request {
+                        Request::SubmitSwapSeal { .. } => "actor.loan.seal_selection_refused",
+                        Request::FundSwap { .. } => "actor.loan.fund_selection_refused",
+                        Request::ClaimSwap { .. } => "actor.loan.claim_selection_refused",
+                        Request::RefundSwap { .. } => "actor.loan.refund_selection_refused",
+                        _ => "actor.loan.other_selection_refused",
+                    };
+                    authority.record_first_public_error(stage, &error);
+                    return Ok(None);
+                }
+            };
+            if self
+                .actor_public_census(
+                    &authority,
+                    &row.context.agreement,
+                    row.context.role,
+                    loan.write_class(),
+                    true,
+                )
+                .inspect_err(|error| {
+                    authority.record_first_public_error("actor.census.selection_refused", error)
+                })
+                .is_err()
+            {
+                return Ok(None);
+            }
+            self.attach_native_publication_budget(Some(loan.clone()))?;
+            let roots = self
+                .actor_public_roots(&authority, &row.context.agreement, row.context.role)
+                .map_err(|_| ActorError::Backend)?;
+            let clock = authority
+                .hold_qualification_clock()
+                .map_err(|_| ActorError::Backend)?;
+            Some(ActorPublicBodyGuard {
+                authority,
+                loan,
+                roots,
+                height: self.view.height(),
+                _clock: clock,
+            })
+        } else {
+            None
+        };
         // Initial protective dispatch/result/terminal are already backed. A
         // repeat atomically admits two new commit units, records the bounded
         // attempt and draws its selection unit before any worker can export.
@@ -623,21 +873,26 @@ impl RuntimeBackend {
                 deadline_unix,
                 uncertainty,
                 funding,
+                public_guard,
             },
         }))
     }
     pub(crate) fn set_swap_clock_uncertainty(&mut self, uncertainty: Option<u64>) {
         self.swap_clock_uncertainty = uncertainty.filter(|v| *v > 0 && *v <= 86400);
     }
+    fn native_common_latest(&self, uncertainty: u64) -> Result<u64, ActorError> {
+        if let Some(authority) = self.actor_public_authority() {
+            if let Some(latest) = authority
+                .qualification_latest(&self.config.endpoints, uncertainty)
+                .map_err(|_| ActorError::Backend)?
+            {
+                return Ok(latest);
+            }
+        }
+        native_latest_time(uncertainty)
+    }
     fn native_safety_time(&self) -> Result<u64, ActorError> {
-        let uncertainty = self.swap_clock_uncertainty.ok_or(ActorError::Backend)?;
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| ActorError::Backend)?;
-        now.as_secs()
-            .checked_add(u64::from(now.subsec_nanos() > 0))
-            .and_then(|s| s.checked_add(uncertainty))
-            .ok_or(ActorError::Counter)
+        self.native_common_latest(self.swap_clock_uncertainty.ok_or(ActorError::Backend)?)
     }
     fn native_verified(
         &mut self,
@@ -757,7 +1012,7 @@ impl RuntimeBackend {
             .swap_clock_uncertainty
             .ok_or(ActorError::Backend)?
             .max(a.deadlines.clock_uncertainty);
-        let latest = native_latest_time(uncertainty)?;
+        let latest = self.native_common_latest(uncertainty)?;
         let cap = captured_until
             .ok_or(ActorError::Backend)?
             .min(funding_cutoff(a, uncertainty)?);
@@ -769,6 +1024,11 @@ impl RuntimeBackend {
             time: self.view.consensus_time(),
         };
         crate::swap_native::validate_native_funding_time(a, context, latest)
+            .inspect_err(|error| {
+                if let Some(authority) = self.actor_public_authority() {
+                    authority.record_public_error("actor.funding.native_time_guard", error);
+                }
+            })
             .map_err(|_| ActorError::Backend)
     }
     pub(super) fn swap_native_command(
@@ -791,6 +1051,54 @@ impl RuntimeBackend {
             Ok(lock) => lock,
             Err(_) => return Ok(RuntimeResponse::refused(ResponseCode::RuntimeRefused)),
         };
+        if crate::swap_actor_client::is_public_actor_network(
+            context.agreement.schema,
+            &context.agreement.external,
+        ) {
+            let financial = match &command {
+                SwapNativeCommand::Prepare { intent, .. } => Some((0, *intent)),
+                SwapNativeCommand::Submit { effect, .. }
+                | SwapNativeCommand::AuthorizeFunding { effect, .. } => {
+                    Some((1, effect.payload_digest))
+                }
+                _ => None,
+            };
+            if financial.is_some() || matches!(&command, SwapNativeCommand::ObservePublic { .. }) {
+                if financial.is_some() && self.actor_public_authority().is_none() {
+                    return Ok(RuntimeResponse::refused(ResponseCode::AuthorityGuarded));
+                }
+                if let Some(authority) = self.actor_public_authority() {
+                    let class = if let Some((kind, key)) = financial {
+                        match authority.operation(kind, key) {
+                            Ok(loan) => {
+                                self.attach_native_publication_budget(Some(loan.clone()))?;
+                                loan.write_class()
+                            }
+                            Err(error) => {
+                                authority.record_public_error("actor.loan.command_refused", &error);
+                                return Ok(RuntimeResponse::refused(
+                                    ResponseCode::AuthorityGuarded,
+                                ));
+                            }
+                        }
+                    } else {
+                        authority.census_class()
+                    };
+                    if self
+                        .actor_public_census(
+                            &authority,
+                            &context.agreement,
+                            context.role,
+                            class,
+                            financial.is_some(),
+                        )
+                        .is_err()
+                    {
+                        return Ok(RuntimeResponse::refused(ResponseCode::AuthorityGuarded));
+                    }
+                }
+            }
+        }
         let record = self
             .view
             .swap_record(lock.lock_id())
@@ -958,7 +1266,7 @@ impl RuntimeBackend {
                         .swap_clock_uncertainty
                         .ok_or(ActorError::Backend)?
                         .max(row.context.agreement.deadlines.clock_uncertainty);
-                    let latest = native_latest_time(uncertainty)?;
+                    let latest = self.native_common_latest(uncertainty)?;
                     let age = row
                         .context
                         .agreement
@@ -1146,7 +1454,19 @@ impl RuntimeBackend {
                         }
                         _ => None,
                     };
-                    let recipient_spendable = if let Some(branch) = selected {
+                    #[cfg(any(test, feature = "local-fault-tests"))]
+                    let recipient_authority = self.actor_public_authority();
+                    #[cfg(any(test, feature = "local-fault-tests"))]
+                    if let Some(authority) = &recipient_authority {
+                        authority
+                            .publish_recipient_capture(None)
+                            .map_err(|_| ActorError::Backend)?;
+                        authority
+                            .publish_validated_recipient_snapshot(None)
+                            .map_err(|_| ActorError::Backend)?;
+                    }
+                    #[allow(unused_mut)]
+                    let mut recipient_spendable = if let Some(branch) = selected {
                         match self.wallet.native_public_recipient_spendable(
                             &mut self.view,
                             &self.crypto,
@@ -1163,6 +1483,69 @@ impl RuntimeBackend {
                     } else {
                         false
                     };
+                    #[allow(unused_mut)]
+                    let mut captured_at = latest;
+                    #[cfg(any(test, feature = "local-fault-tests"))]
+                    if let Some(authority) = &recipient_authority {
+                        let lock_bytes =
+                            cec_api::decode(&context.lock_b64, cec_crypto::swap::SWAP_LOCK_BYTES)
+                                .map_err(|_| ActorError::Backend)?;
+                        if let Some(branch) = selected.filter(|_| recipient_spendable) {
+                            let snapshot = match self.wallet.native_recipient_spendability_snapshot(
+                                &mut self.view,
+                                &self.crypto,
+                                &lock,
+                                &lock_bytes,
+                                record.as_ref().ok_or(ActorError::Backend)?,
+                                branch,
+                                &context.agreement,
+                                context.role,
+                                cursor.clone(),
+                                latest,
+                            ) {
+                                Ok(snapshot) => snapshot,
+                                Err(_) => {
+                                    return Ok(RuntimeResponse::refused(
+                                        ResponseCode::HistoryNotReady,
+                                    ));
+                                }
+                            };
+                            authority
+                                .publish_recipient_capture(Some(snapshot))
+                                .map_err(|_| ActorError::Backend)?;
+                        } else if let Some(snapshot) = authority
+                            .counterpart_recipient_snapshot()
+                            .map_err(|_| ActorError::Backend)?
+                            .filter(|snapshot| snapshot.cursor == cursor)
+                        {
+                            if self
+                                .wallet
+                                .check_native_recipient_snapshot(
+                                    &mut self.view,
+                                    &lock,
+                                    &lock_bytes,
+                                    record.as_ref().ok_or(ActorError::Backend)?,
+                                    &context.agreement,
+                                    context.role,
+                                    &state,
+                                    &cursor,
+                                    latest,
+                                    &snapshot,
+                                )
+                                .is_ok()
+                            {
+                                recipient_spendable = true;
+                                // Historical recipient readiness is never redated by
+                                // a counterpart watch, restart or ordinary progress.
+                                captured_at = snapshot.captured_at;
+                                authority
+                                    .publish_validated_recipient_snapshot(Some(snapshot))
+                                    .map_err(|_| ActorError::Backend)?;
+                            }
+                            // An unavailable historical handoff cannot suppress
+                            // this actor's independently valid signed observation.
+                        }
+                    }
                     let evidence = crate::swap_native::native_public_evidence(
                         state,
                         cursor,
@@ -1172,7 +1555,7 @@ impl RuntimeBackend {
                             Sha256::digest(lock.branch_bytes(SwapBranch::Refund)).into(),
                         ],
                         recipient_spendable,
-                        latest,
+                        captured_at,
                     )
                     .map_err(|_| ActorError::Backend)?;
                     SwapNativeResponse::ObservationPublic {
@@ -1230,15 +1613,19 @@ impl RuntimeBackend {
                         if context.role == cec_swap_core::terms::Role::ExternalContributor
                             && observed < context.agreement.cec_expiry
                             && self.native_safety_time()? < context.agreement.cec_expiry
-                            && native_latest_time(
-                                self.swap_clock_uncertainty
-                                    .unwrap_or(0)
-                                    .max(context.agreement.deadlines.clock_uncertainty),
-                            )
-                            .is_ok_and(|latest| {
-                                latest
-                                    < disclosure_cutoff(&context.agreement, disclosure_valid_until)
-                            })
+                            && self
+                                .native_common_latest(
+                                    self.swap_clock_uncertainty
+                                        .unwrap_or(0)
+                                        .max(context.agreement.deadlines.clock_uncertainty),
+                                )
+                                .is_ok_and(|latest| {
+                                    latest
+                                        < disclosure_cutoff(
+                                            &context.agreement,
+                                            disclosure_valid_until,
+                                        )
+                                })
                             && record
                                 .as_ref()
                                 .is_some_and(|r| r.status == cec_ledger::SwapStatus::Active) =>
@@ -1326,14 +1713,15 @@ impl RuntimeBackend {
                 }
                 self.native_control(&context, &effect, &lock)?;
                 if effect.action == Action::ClaimCec
-                    && native_latest_time(
-                        self.swap_clock_uncertainty
-                            .unwrap_or(0)
-                            .max(context.agreement.deadlines.clock_uncertainty),
-                    )
-                    .map_or(true, |latest| {
-                        latest >= disclosure_cutoff(&context.agreement, disclosure_valid_until)
-                    })
+                    && self
+                        .native_common_latest(
+                            self.swap_clock_uncertainty
+                                .unwrap_or(0)
+                                .max(context.agreement.deadlines.clock_uncertainty),
+                        )
+                        .map_or(true, |latest| {
+                            latest >= disclosure_cutoff(&context.agreement, disclosure_valid_until)
+                        })
                 {
                     return Ok(RuntimeResponse::refused(ResponseCode::AuthorityGuarded));
                 }

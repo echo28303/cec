@@ -110,7 +110,7 @@ func TestETHPublicWorkloadRetainedVerification(t *testing.T) {
 	fmt.Printf("PUBLIC_RETAINED_NATIVE_ONLY height=%d batches=6 transcript_sha256=%s actual_ms=%d CEC_NOT_EVALUATED\n", last.Height, transcript, time.Since(started).Milliseconds())
 }
 
-func ethPublicBuildWorkload(genesis *types.GenesisDoc, roster *types.ValidatorSet, keys map[string]ed25519.PrivKey, rows []llwrScheduleRow, times []time.Time, directory string) (map[string]interface{}, error) {
+func ethPublicBuildWorkload(genesis *types.GenesisDoc, roster *types.ValidatorSet, keys map[string]ed25519.PrivKey, rows []llwrScheduleRow, times []time.Time, directory string, terminalNext *time.Time) (map[string]interface{}, error) {
 	if len(rows) < 1 || len(rows) > 11521 {
 		return nil, errors.New("LLWR_SCHEDULE_BOUND")
 	}
@@ -179,6 +179,11 @@ func ethPublicBuildWorkload(genesis *types.GenesisDoc, roster *types.ValidatorSe
 			commitTime = block.Time.Add(time.Nanosecond)
 			if rowIndex+1 < len(times) {
 				commitTime = times[rowIndex+1]
+			} else if terminalNext != nil {
+				if !terminalNext.After(block.Time) || terminalNext.Sub(block.Time) > 15*time.Second {
+					return nil, errors.New("COMPOSED_TERMINAL_COMMIT_TIME")
+				}
+				commitTime = *terminalNext
 			}
 		}
 		commit, err := llwrCommit(genesis.ChainID, row.Height, blockID, roster, keys, commitTime)
@@ -223,8 +228,135 @@ func ethPublicBuildWorkload(genesis *types.GenesisDoc, roster *types.ValidatorSe
 // immutable image with a finite buffer rather than imposing a 256 MiB image
 // cliff or retaining a whole executable in memory.
 
+type ethPublicSignedRequest struct {
+	llwrSwapSignedRequest
+	GenesisTimeSeconds      *int64 `json:"genesis_time_seconds,omitempty"`
+	TerminalNextTimeSeconds *int64 `json:"terminal_next_time_seconds,omitempty"`
+}
+
+type ethPublicComposedGenesisRequest struct {
+	llwrFairnessRequest
+	GenesisTimeSeconds int64 `json:"genesis_time_seconds"`
+}
+
+// The historic fairness wrapper remains byte-for-byte unchanged. The new
+// composed selector changes only the fresh genesis's explicitly bound epoch.
+func ethPublicComposedWrap(request ethPublicComposedGenesisRequest, requestPath string) ([]byte, string, error) {
+	if request.GenesisTimeSeconds < 1 || request.GenesisTimeSeconds > 253402127999 || request.Schema != "cec-eth-public-composed-genesis-request-v1" {
+		return nil, "", errors.New("COMPOSED_GENESIS_TIME")
+	}
+	base := request.llwrFairnessRequest
+	base.Schema = "cec-llwr-backend-fairness-wrapper-v1"
+	raw, err := json.Marshal(base)
+	if err != nil {
+		return nil, "", errors.New("COMPOSED_GENESIS_ENCODING")
+	}
+	canonical, output, err := llwrFairnessWrap(raw, requestPath)
+	if err != nil {
+		return nil, "", err
+	}
+	genesis, _, err := loadGenesis(canonical)
+	if err != nil {
+		return nil, "", errors.New("COMPOSED_GENESIS_BINDING")
+	}
+	genesis.GenesisTime = time.Unix(request.GenesisTimeSeconds, 0).UTC()
+	canonical, err = cmtjson.Marshal(genesis)
+	if err != nil || len(canonical) > 8*1024*1024 {
+		return nil, "", errors.New("COMPOSED_GENESIS_ENCODING")
+	}
+	if _, _, err = loadGenesis(canonical); err != nil {
+		return nil, "", errors.New("COMPOSED_GENESIS_NATIVE")
+	}
+	return canonical, output, nil
+}
+
+func TestETHPublicComposedGenesisWrapper(t *testing.T) {
+	path := os.Getenv("CEC_ETH_PUBLIC_COMPOSED_GENESIS_REQUEST")
+	if path == "" {
+		t.Skip("explicit fresh composed genesis absent")
+	}
+	if digest(ethPublicWorkloadSource) != os.Getenv("CEC_ETH_PUBLIC_WORKLOAD_SOURCE_SHA256") {
+		t.Fatal("COMPOSED_GENESIS_SOURCE_PIN")
+	}
+	raw, err := llwrFairnessRead(path)
+	if err != nil || digest(raw) != os.Getenv("CEC_ETH_PUBLIC_COMPOSED_GENESIS_REQUEST_SHA256") {
+		t.Fatal("COMPOSED_GENESIS_REQUEST_PIN")
+	}
+	var request ethPublicComposedGenesisRequest
+	if llwrDecode(raw, &request) != nil {
+		t.Fatal("COMPOSED_GENESIS_REQUEST")
+	}
+	canonical, output, err := ethPublicComposedWrap(request, path)
+	if err != nil {
+		t.Fatal(err.Error())
+	}
+	if err = llwrWrite(output, canonical); err != nil {
+		t.Fatal("COMPOSED_GENESIS_WRITE")
+	}
+	again, err := llwrFairnessRead(path)
+	if err != nil || !bytes.Equal(raw, again) {
+		t.Fatal("COMPOSED_GENESIS_REQUEST_CHANGED")
+	}
+}
+
+// Extending a qualified prefix must never re-sign a different timestamp for
+// an existing commit or invent a signed speculative future block.
+func TestETHPublicComposedAppendOnlyCommits(t *testing.T) {
+	validators := make([]types.GenesisValidator, 4)
+	keys := make(map[string]ed25519.PrivKey, 4)
+	defer llwrFairnessClearKeys(keys)
+	for i := range validators {
+		key := ed25519.GenPrivKey()
+		pub := key.PubKey()
+		validators[i] = types.GenesisValidator{Address: pub.Address(), PubKey: pub, Power: 10}
+		keys[string(pub.Address())] = key
+	}
+	params := types.DefaultConsensusParams()
+	params.ABCI.VoteExtensionsEnableHeight = 0
+	genesis := &types.GenesisDoc{GenesisTime: time.Unix(1800000000, 0).UTC(), ChainID: "composed-append-only-component", InitialHeight: 1,
+		ConsensusParams: params, Validators: validators, AppHash: make([]byte, 32), AppState: json.RawMessage(`{}`)}
+	encoded, err := cmtjson.Marshal(genesis)
+	if err != nil {
+		t.Fatal("COMPOSED_COMPONENT_GENESIS")
+	}
+	genesis, roster, err := loadGenesis(encoded)
+	if err != nil {
+		t.Fatal("COMPOSED_COMPONENT_ROSTER")
+	}
+	rows := make([]llwrScheduleRow, 3)
+	times := make([]time.Time, 3)
+	for i := range rows {
+		rows[i] = llwrScheduleRow{Schema: "cec-llwr-signed-schedule-row-v1", Height: int64(i + 1), HeaderAppHashHex: hex.EncodeToString(genesis.AppHash), PostAppHashHex: hex.EncodeToString(genesis.AppHash)}
+		times[i] = genesis.GenesisTime.Add(time.Duration(i) * 15 * time.Second)
+	}
+	short, extended := filepath.Join(t.TempDir(), "short"), filepath.Join(t.TempDir(), "extended")
+	if os.Mkdir(short, 0700) != nil || os.Mkdir(extended, 0700) != nil {
+		t.Fatal("COMPOSED_COMPONENT_DIRECTORY")
+	}
+	next2, next3 := genesis.GenesisTime.Add(30*time.Second), genesis.GenesisTime.Add(45*time.Second)
+	if _, err = ethPublicBuildWorkload(genesis, roster, keys, rows[:2], times[:2], short, &next2); err != nil {
+		t.Fatal("COMPOSED_SHORT_PREFIX")
+	}
+	if _, err = ethPublicBuildWorkload(genesis, roster, keys, rows, times, extended, &next3); err != nil {
+		t.Fatal("COMPOSED_EXTENDED_PREFIX")
+	}
+	for h := 1; h <= 2; h++ {
+		for _, prefix := range []string{"block", "commit"} {
+			name := fmt.Sprintf("%s-%d.json", prefix, h)
+			a, ea := os.ReadFile(filepath.Join(short, name))
+			b, eb := os.ReadFile(filepath.Join(extended, name))
+			if ea != nil || eb != nil || !bytes.Equal(a, b) {
+				t.Fatal("COMPOSED_EXISTING_SIGNED_BYTES_CHANGED")
+			}
+		}
+	}
+	if _, err = os.Stat(filepath.Join(short, "block-3.json")); !os.IsNotExist(err) {
+		t.Fatal("COMPOSED_SPECULATIVE_SIGNED_BLOCK")
+	}
+}
+
 func ethPublicSignedWorkload(raw []byte, requestPath string, seedInput io.Reader) error {
-	var request llwrSwapSignedRequest
+	var request ethPublicSignedRequest
 	if llwrDecode(raw, &request) != nil || request.Schema != "cec-eth-public-workload-request-v1" || len(request.Rows) < 1 || len(request.Rows) > 11521 ||
 		request.Genesis != filepath.Join(filepath.Dir(requestPath), "engine-genesis.json") || request.Output == request.Genesis ||
 		filepath.Dir(request.Output) != filepath.Dir(requestPath) || llwrCanonical(request.Output, true) != nil {
@@ -268,6 +400,16 @@ func ethPublicSignedWorkload(raw []byte, requestPath string, seedInput io.Reader
 		return errors.New("S2_SIGNED_GENESIS")
 	}
 	canonical, _, err := llwrFairnessWrap(wrapped, requestPath)
+	if request.GenesisTimeSeconds != nil {
+		if request.TerminalNextTimeSeconds == nil || *request.GenesisTimeSeconds != genesis.GenesisTime.Unix() || genesis.GenesisTime.Nanosecond() != 0 {
+			return errors.New("COMPOSED_SIGNED_GENESIS_TIME")
+		}
+		canonical, _, err = ethPublicComposedWrap(ethPublicComposedGenesisRequest{
+			llwrFairnessRequest: llwrFairnessRequest{Schema: "cec-eth-public-composed-genesis-request-v1", Output: request.Genesis, ChainID: genesis.ChainID, AppHash: hex.EncodeToString(genesis.AppHash), AppState: genesis.AppState, NativePublic: request.NativePublic},
+			GenesisTimeSeconds:  *request.GenesisTimeSeconds}, requestPath)
+	} else if request.TerminalNextTimeSeconds != nil {
+		return errors.New("COMPOSED_SIGNED_GENESIS_TIME")
+	}
 	if err != nil || !bytes.Equal(canonical, genesisRaw) {
 		return errors.New("S2_SIGNED_GENESIS_BINDING")
 	}
@@ -313,7 +455,20 @@ func ethPublicSignedWorkload(raw []byte, requestPath string, seedInput io.Reader
 	if err := os.Mkdir(request.Output, 0700); err != nil {
 		return errors.New("S2_SIGNED_OUTPUT_CREATE")
 	}
-	manifest, err := ethPublicBuildWorkload(genesis, roster, keys, rows, times, request.Output)
+	var terminalNext *time.Time
+	if request.TerminalNextTimeSeconds != nil {
+		terminal := time.Unix(*request.TerminalNextTimeSeconds, 0).UTC()
+		terminalNext = &terminal
+		for i, timestamp := range times {
+			if timestamp.Nanosecond() != 0 || (i > 0 && timestamp.Sub(times[i-1]) != 15*time.Second) {
+				return errors.New("COMPOSED_SIGNED_FIXED_SCHEDULE")
+			}
+		}
+		if terminal.Sub(times[len(times)-1]) != 15*time.Second {
+			return errors.New("COMPOSED_SIGNED_FIXED_SCHEDULE")
+		}
+	}
+	manifest, err := ethPublicBuildWorkload(genesis, roster, keys, rows, times, request.Output, terminalNext)
 	if err != nil {
 		return errors.New("S2_SIGNED_BUILD")
 	}
@@ -328,6 +483,12 @@ func ethPublicSignedWorkload(raw []byte, requestPath string, seedInput io.Reader
 	manifest["request_builder_source_sha256"] = digest(ethPublicWorkloadSource)
 	manifest["authenticated_prefix_stream_sha256"] = transcript
 	manifest["native_verification_batch_limit"] = maxReplayBatch
+	if request.GenesisTimeSeconds != nil {
+		manifest["composed_genesis_time_seconds"] = *request.GenesisTimeSeconds
+		manifest["terminal_next_time_seconds"] = *request.TerminalNextTimeSeconds
+		manifest["append_only_fixed_checkpoint_seconds"] = 15
+		manifest["speculative_future_blocks_signed"] = 0
+	}
 	encoded, err := json.Marshal(manifest)
 	if err != nil || llwrWrite(filepath.Join(request.Output, "signed-public-workload-manifest.json"), encoded) != nil {
 		return errors.New("S2_SIGNED_MANIFEST")

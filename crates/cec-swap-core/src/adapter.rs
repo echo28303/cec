@@ -42,6 +42,88 @@ impl Action {
     }
 }
 
+/// Storage authority for one bounded acquisition needed by an exact protective
+/// command. This is not a monetary, signing or body-write permit. Only the
+/// engine can create it from its retained unresolved obligation.
+pub struct RecoveryObservationPermit {
+    agreement: Hash,
+    policy: Hash,
+    action: Action,
+    intent: Hash,
+    budget: crate::public_store::SharedRoleBudget,
+    issued: std::time::Instant,
+    claimed: std::sync::atomic::AtomicBool,
+}
+impl RecoveryObservationPermit {
+    pub(crate) fn new(
+        agreement: &Agreement,
+        action: Action,
+        intent: Hash,
+        budget: crate::public_store::SharedRoleBudget,
+    ) -> Result<Self> {
+        let permit = Self {
+            agreement: agreement.digest()?,
+            policy: crate::public_policy::PolicyVersion::from_agreement(agreement)?.digest(),
+            action,
+            intent,
+            budget,
+            issued: std::time::Instant::now(),
+            claimed: std::sync::atomic::AtomicBool::new(false),
+        };
+        permit.check(agreement, &permit.budget)?;
+        Ok(permit)
+    }
+    pub fn action(&self) -> Action {
+        self.action
+    }
+    pub fn intent(&self) -> Hash {
+        self.intent
+    }
+    pub fn check(
+        &self,
+        agreement: &Agreement,
+        budget: &crate::public_store::SharedRoleBudget,
+    ) -> Result<()> {
+        if agreement.digest()? != self.agreement
+            || crate::public_policy::PolicyVersion::from_agreement(agreement)?.digest()
+                != self.policy
+            || !self.budget.same_budget(budget)
+        {
+            return Err(crate::Error::Intent);
+        }
+        let identity = budget.identity()?;
+        if identity.2 != self.agreement || identity.3 != self.policy {
+            return Err(crate::Error::Network);
+        }
+        if self.issued.elapsed() >= std::time::Duration::from_secs(30) {
+            return Err(crate::Error::Deadline);
+        }
+        Ok(())
+    }
+    /// The 2048 bound is the existing certificate catch-up limit. A caller
+    /// cannot reuse a capability for another acquisition or another role store.
+    pub fn claim_headers(
+        &self,
+        agreement: &Agreement,
+        budget: &crate::public_store::SharedRoleBudget,
+        headers: usize,
+    ) -> Result<()> {
+        self.check(agreement, budget)?;
+        if headers > 2048 {
+            return Err(crate::Error::Limit);
+        }
+        self.claimed
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .map_err(|_| crate::Error::Intent)?;
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Assurance {
@@ -430,6 +512,13 @@ pub trait ChainAdapter {
     ) -> Result<crate::public_policy::PublicObservation> {
         Err(crate::Error::ProductionDisabled)
     }
+    fn observe_public_for_recovery(
+        &mut self,
+        agreement: &Agreement,
+        _permit: &RecoveryObservationPermit,
+    ) -> Result<crate::public_policy::PublicObservation> {
+        self.observe_public(agreement)
+    }
     fn prepare_with_public_permit(
         &mut self,
         _agreement: &Agreement,
@@ -467,6 +556,18 @@ pub trait ChainAdapter {
     ) -> Result<bool> {
         Ok(false)
     }
+    /// Authenticate an already durable preparation when the engine has not yet
+    /// received its signed effect. This loans only that exact intent's local
+    /// overlay; the final signing/submission guards remain mandatory.
+    fn retained_public_preparation_matches(
+        &mut self,
+        _agreement: &Agreement,
+        _intent: Hash,
+        _action: Action,
+        _signer: &SignerRef,
+    ) -> Result<bool> {
+        Ok(false)
+    }
     fn retained_public_intent_nonce(
         &mut self,
         _agreement: &Agreement,
@@ -486,6 +587,15 @@ pub trait ChainAdapter {
     /// Decode the retained exact signed transaction, not an adopted live nonce.
     fn retained_public_nonce(&mut self, _effect: &PreparedEffect) -> Result<u64> {
         Err(crate::Error::ProductionDisabled)
+    }
+    /// Storage-purpose evidence for an exact signed, unresolved current nonce.
+    /// Historical preparation or an acknowledgment alone never qualifies.
+    fn retained_recovery_observation_intent(
+        &self,
+        _agreement: &Agreement,
+        _intent: Hash,
+    ) -> Result<Option<Action>> {
+        Ok(None)
     }
     /// Exact canonical retained receipt (success OR failure) and nonce
     /// consumption. This closes dispatch uncertainty, never monetary state.
@@ -577,7 +687,21 @@ pub trait ChainAdapter {
 
 /// Native half of a pair adapter. Implemented by cec-wallet; shared by the
 /// Bitcoin and Base pair composers, without a dependency back to the wallet.
+/// Owned scope retained through ETH signing, request guards and persistence.
+/// Implementations can retain their original native writer and cache ownership.
+pub trait PublicNativeOperationScope {
+    fn check(&self) -> Result<()>;
+}
 pub trait NativeCecLeg {
+    fn begin_public_operation(
+        &mut self,
+        _agreement: &Agreement,
+        _budget: &crate::public_store::SharedRoleBudget,
+        _class: crate::public_store::WriteClass,
+    ) -> Result<Option<Box<dyn PublicNativeOperationScope>>> {
+        Ok(None)
+    }
+
     fn observe_native(&mut self, agreement: &Agreement) -> Result<(LegState, Cursor, u64, u64)>;
     /// Genuine authenticated native time and recipient spendability, separate
     /// from the historical second-only local observer wire contract.
@@ -697,4 +821,66 @@ pub trait NativeCecLeg {
         effect: &PreparedEffect,
         permit: Option<&ExposurePermit<'_>>,
     ) -> Result<Receipt>;
+}
+
+#[cfg(test)]
+mod recovery_observation_tests {
+    use super::*;
+    use crate::{
+        Error,
+        engine::public_tests::{Dirs, bind_fixture_accounts},
+        public_policy::{PolicyVersion, tests::fixture},
+        terms::Role,
+    };
+
+    #[test]
+    fn recovery_observation_capability_is_single_use_bound_and_finite() {
+        for version in [PolicyVersion::V1, PolicyVersion::V1_1] {
+            let (_, mut a, mut o) = fixture(1000);
+            a.confirmation_policy = version.digest();
+            let fees = version.action_fee();
+            a.fees.external_funding_max = fees[0];
+            a.fees.external_claim_max = fees[1];
+            a.fees.external_refund_max = fees[2];
+            a.fees.external_withdrawal_max = fees[3];
+            let d = Dirs::new();
+            bind_fixture_accounts(&d, &mut a, &mut o);
+            let budget = d.budget(&a, Role::ExternalContributor);
+            let permit =
+                RecoveryObservationPermit::new(&a, Action::RefundExternal, [1; 32], budget.clone())
+                    .unwrap();
+            assert_eq!(
+                permit.claim_headers(&a, &budget, 2049).err(),
+                Some(Error::Limit)
+            );
+            let mut wrong = a.clone();
+            wrong.nonce = [92; 32];
+            assert_eq!(
+                permit.claim_headers(&wrong, &budget, 1).err(),
+                Some(Error::Intent)
+            );
+            let other = Dirs::new();
+            let mut other_a = a.clone();
+            let mut other_o = o.clone();
+            bind_fixture_accounts(&other, &mut other_a, &mut other_o);
+            let other_budget = other.budget(&other_a, Role::ExternalContributor);
+            assert_eq!(
+                permit.claim_headers(&a, &other_budget, 1).err(),
+                Some(Error::Intent)
+            );
+            permit.claim_headers(&a, &budget, 2048).unwrap();
+            assert_eq!(
+                permit.claim_headers(&a, &budget, 1).err(),
+                Some(Error::Intent)
+            );
+            let mut expired =
+                RecoveryObservationPermit::new(&a, Action::RefundExternal, [2; 32], budget.clone())
+                    .unwrap();
+            expired.issued = std::time::Instant::now() - std::time::Duration::from_secs(31);
+            assert_eq!(
+                expired.claim_headers(&a, &budget, 1).err(),
+                Some(Error::Deadline)
+            );
+        }
+    }
 }

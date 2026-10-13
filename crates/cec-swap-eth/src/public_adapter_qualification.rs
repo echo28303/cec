@@ -16,8 +16,11 @@ fn adapter(f: &Fixture) -> PublicPairAdapter<NativeMock, MockRpc, MemoryPersiste
 }
 #[test]
 fn l04_l08_identity_failure_keeps_native_recovery_and_public_bytes() {
+    l04_l08_identity_failure_keeps_native_recovery_and_public_bytes_for(PolicyVersion::V1)
+}
+fn l04_l08_identity_failure_keeps_native_recovery_and_public_bytes_for(version: PolicyVersion) {
     let _guard = TEST_CLOCK.lock().unwrap();
-    let f = Fixture::new();
+    let f = Fixture::new_for(version);
     let mut a = adapter(&f);
     let tx = [0x44; 32];
     let input = claim_calldata(
@@ -39,8 +42,13 @@ fn l04_l08_identity_failure_keeps_native_recovery_and_public_bytes() {
 }
 #[test]
 fn l13_l14_independent_public_claim_persists_before_failed_native_observer() {
+    l13_l14_independent_public_claim_persists_before_failed_native_observer_for(PolicyVersion::V1)
+}
+fn l13_l14_independent_public_claim_persists_before_failed_native_observer_for(
+    version: PolicyVersion,
+) {
     let _guard = TEST_CLOCK.lock().unwrap();
-    let f = Fixture::new();
+    let f = Fixture::new_for(version);
     let mut a = adapter(&f);
     let tx = [0x45; 32];
     let input = claim_calldata(
@@ -66,8 +74,11 @@ fn l13_l14_independent_public_claim_persists_before_failed_native_observer() {
 }
 #[test]
 fn l13_private_locally_retained_secret_is_never_public_disclosure() {
+    l13_private_locally_retained_secret_is_never_public_disclosure_for(PolicyVersion::V1)
+}
+fn l13_private_locally_retained_secret_is_never_public_disclosure_for(version: PolicyVersion) {
     let _guard = TEST_CLOCK.lock().unwrap();
-    let f = Fixture::new();
+    let f = Fixture::new_for(version);
     let mut a = adapter(&f);
     assert!(
         a.observe_public(&f.agreement)
@@ -91,8 +102,13 @@ fn l13_private_locally_retained_secret_is_never_public_disclosure() {
 
 #[test]
 fn l13_relayed_claimed_event_independently_discloses_before_native_failure() {
+    l13_relayed_claimed_event_independently_discloses_before_native_failure_for(PolicyVersion::V1)
+}
+fn l13_relayed_claimed_event_independently_discloses_before_native_failure_for(
+    version: PolicyVersion,
+) {
     let _guard = TEST_CLOCK.lock().unwrap();
-    let f = Fixture::new();
+    let f = Fixture::new_for(version);
     let mut a = adapter(&f);
     let id = f.recovery.terms.id(SEPOLIA, f.recovery.pins.escrow);
     let (fund_topics, fund_data) = f
@@ -177,8 +193,13 @@ fn l13_relayed_claimed_event_independently_discloses_before_native_failure() {
 }
 #[test]
 fn l08_l09_equal_heads_supported_stale_finalized_and_partial_rpc_do_not_zero() {
+    l08_l09_equal_heads_supported_stale_finalized_and_partial_rpc_do_not_zero_for(PolicyVersion::V1)
+}
+fn l08_l09_equal_heads_supported_stale_finalized_and_partial_rpc_do_not_zero_for(
+    version: PolicyVersion,
+) {
     let _guard = TEST_CLOCK.lock().unwrap();
-    let f = Fixture::new();
+    let f = Fixture::new_for(version);
     let mut a = adapter(&f);
     let equal = a.observe_public(&f.agreement).unwrap();
     let e = equal.eth.unwrap();
@@ -232,8 +253,11 @@ impl RpcTransport for FaultRpc {
 }
 #[test]
 fn l05_ignored_hash_selector_rejected_without_latest_downgrade() {
+    l05_ignored_hash_selector_rejected_without_latest_downgrade_for(PolicyVersion::V1)
+}
+fn l05_ignored_hash_selector_rejected_without_latest_downgrade_for(version: PolicyVersion) {
     let _guard = TEST_CLOCK.lock().unwrap();
-    let f = Fixture::new();
+    let f = Fixture::new_for(version);
     let rpc = FaultRpc {
         inner: f.rpc.clone(),
         wrong_height: None,
@@ -255,8 +279,11 @@ fn l05_ignored_hash_selector_rejected_without_latest_downgrade() {
 }
 #[test]
 fn l09_l10_finalized_reversal_quarantines_preserving_original_anchor() {
+    l09_l10_finalized_reversal_quarantines_preserving_original_anchor_for(PolicyVersion::V1)
+}
+fn l09_l10_finalized_reversal_quarantines_preserving_original_anchor_for(version: PolicyVersion) {
     let _guard = TEST_CLOCK.lock().unwrap();
-    let f = Fixture::new();
+    let f = Fixture::new_for(version);
     let mut certs = Certificates::anchored(header(1));
     certs.accept_finalized(&header(1)).unwrap();
     let rpc = FaultRpc {
@@ -275,8 +302,13 @@ fn l09_l10_finalized_reversal_quarantines_preserving_original_anchor() {
 }
 #[test]
 fn l22_old_receipt_over_8192_remains_linked_by_incremental_certificates() {
+    l22_old_receipt_over_8192_remains_linked_by_incremental_certificates_for(PolicyVersion::V1)
+}
+fn l22_old_receipt_over_8192_remains_linked_by_incremental_certificates_for(
+    version: PolicyVersion,
+) {
     let _guard = TEST_CLOCK.lock().unwrap();
-    let f = Fixture::new();
+    let f = Fixture::new_for(version);
     f.rpc.advance(9001, T0 + 9000 * 15);
     let mut c = Certificates::anchored(header(1));
     for _ in 0..5 {
@@ -305,8 +337,11 @@ fn l22_old_receipt_over_8192_remains_linked_by_incremental_certificates() {
 }
 #[test]
 fn shipped_adapter_and_mainnet_activation_always_reject() {
+    shipped_adapter_and_mainnet_activation_always_reject_for(PolicyVersion::V1)
+}
+fn shipped_adapter_and_mainnet_activation_always_reject_for(version: PolicyVersion) {
     let _guard = TEST_CLOCK.lock().unwrap();
-    let f = Fixture::new();
+    let f = Fixture::new_for(version);
     assert!(matches!(
         PublicPairAdapter::activate(
             f.native.clone(),
@@ -327,9 +362,14 @@ fn shipped_adapter_and_mainnet_activation_always_reject() {
 
 #[test]
 fn l13_l14_automatic_failed_pending_and_removed_claim_inputs_remain_public() {
+    l13_l14_automatic_failed_pending_and_removed_claim_inputs_remain_public_for(PolicyVersion::V1)
+}
+fn l13_l14_automatic_failed_pending_and_removed_claim_inputs_remain_public_for(
+    version: PolicyVersion,
+) {
     let _guard = TEST_CLOCK.lock().unwrap();
     for pending in [false, true] {
-        let f = Fixture::new();
+        let f = Fixture::new_for(version);
         let mut a = adapter(&f);
         let tx = [0x61; 32];
         let input = claim_calldata(
@@ -380,9 +420,12 @@ fn l13_l14_automatic_failed_pending_and_removed_claim_inputs_remain_public() {
 
 #[test]
 fn l14_header_retry_after_3600_prevents_every_early_eth_read_keeps_cec() {
+    l14_header_retry_after_3600_prevents_every_early_eth_read_keeps_cec_for(PolicyVersion::V1)
+}
+fn l14_header_retry_after_3600_prevents_every_early_eth_read_keeps_cec_for(version: PolicyVersion) {
     use crate::public_monitor::MonitorAdapter;
     let _guard = TEST_CLOCK.lock().unwrap();
-    let f = Fixture::new();
+    let f = Fixture::new_for(version);
     let mut a = adapter(&f);
     f.rpc.0.lock().unwrap().rate_limit = Some(RpcMethod::GetBlockByNumber);
     let observed = a.observe_public(&f.agreement).unwrap();
@@ -402,9 +445,14 @@ fn l14_header_retry_after_3600_prevents_every_early_eth_read_keeps_cec() {
 
 #[test]
 fn l14_prior_good_heads_then_eth_outage_extra_candidates_do_not_call_rpc() {
+    l14_prior_good_heads_then_eth_outage_extra_candidates_do_not_call_rpc_for(PolicyVersion::V1)
+}
+fn l14_prior_good_heads_then_eth_outage_extra_candidates_do_not_call_rpc_for(
+    version: PolicyVersion,
+) {
     use crate::public_monitor::MonitorAdapter;
     let _guard = TEST_CLOCK.lock().unwrap();
-    let f = Fixture::new();
+    let f = Fixture::new_for(version);
     let mut a = adapter(&f);
     assert!(a.observe_public(&f.agreement).unwrap().eth.is_some());
     f.rpc.0.lock().unwrap().fail = Some(RpcMethod::GetCode);
@@ -418,8 +466,13 @@ fn l14_prior_good_heads_then_eth_outage_extra_candidates_do_not_call_rpc() {
 
 #[test]
 fn l08_l14_unrelated_pruned_scan_keeps_mature_direct_eth_refund_evidence() {
+    l08_l14_unrelated_pruned_scan_keeps_mature_direct_eth_refund_evidence_for(PolicyVersion::V1)
+}
+fn l08_l14_unrelated_pruned_scan_keeps_mature_direct_eth_refund_evidence_for(
+    version: PolicyVersion,
+) {
     let _guard = TEST_CLOCK.lock().unwrap();
-    let f = Fixture::new();
+    let f = Fixture::new_for(version);
     let mut a = adapter(&f);
     let tx = [0x71; 32];
     let escrow = f.recovery.pins.escrow;
@@ -486,4 +539,72 @@ fn l08_l14_unrelated_pruned_scan_keeps_mature_direct_eth_refund_evidence() {
         .is_ok()
     );
     assert_eq!(f.rpc.0.lock().unwrap().submissions, 0);
+}
+
+// Fresh v1.1 bindings exercise the same original component tables.
+#[test]
+fn policy_v11_l04_l08_identity_failure_keeps_native_recovery_and_public_bytes() {
+    l04_l08_identity_failure_keeps_native_recovery_and_public_bytes_for(PolicyVersion::V1_1)
+}
+
+#[test]
+fn policy_v11_l13_l14_independent_public_claim_persists_before_failed_native_observer() {
+    l13_l14_independent_public_claim_persists_before_failed_native_observer_for(PolicyVersion::V1_1)
+}
+
+#[test]
+fn policy_v11_l13_private_locally_retained_secret_is_never_public_disclosure() {
+    l13_private_locally_retained_secret_is_never_public_disclosure_for(PolicyVersion::V1_1)
+}
+
+#[test]
+fn policy_v11_l13_relayed_claimed_event_independently_discloses_before_native_failure() {
+    l13_relayed_claimed_event_independently_discloses_before_native_failure_for(PolicyVersion::V1_1)
+}
+
+#[test]
+fn policy_v11_l08_l09_equal_heads_supported_stale_finalized_and_partial_rpc_do_not_zero() {
+    l08_l09_equal_heads_supported_stale_finalized_and_partial_rpc_do_not_zero_for(
+        PolicyVersion::V1_1,
+    )
+}
+
+#[test]
+fn policy_v11_l05_ignored_hash_selector_rejected_without_latest_downgrade() {
+    l05_ignored_hash_selector_rejected_without_latest_downgrade_for(PolicyVersion::V1_1)
+}
+
+#[test]
+fn policy_v11_l09_l10_finalized_reversal_quarantines_preserving_original_anchor() {
+    l09_l10_finalized_reversal_quarantines_preserving_original_anchor_for(PolicyVersion::V1_1)
+}
+
+#[test]
+fn policy_v11_l22_old_receipt_over_8192_remains_linked_by_incremental_certificates() {
+    l22_old_receipt_over_8192_remains_linked_by_incremental_certificates_for(PolicyVersion::V1_1)
+}
+
+#[test]
+fn policy_v11_shipped_adapter_and_mainnet_activation_always_reject() {
+    shipped_adapter_and_mainnet_activation_always_reject_for(PolicyVersion::V1_1)
+}
+
+#[test]
+fn policy_v11_l13_l14_automatic_failed_pending_and_removed_claim_inputs_remain_public() {
+    l13_l14_automatic_failed_pending_and_removed_claim_inputs_remain_public_for(PolicyVersion::V1_1)
+}
+
+#[test]
+fn policy_v11_l14_header_retry_after_3600_prevents_every_early_eth_read_keeps_cec() {
+    l14_header_retry_after_3600_prevents_every_early_eth_read_keeps_cec_for(PolicyVersion::V1_1)
+}
+
+#[test]
+fn policy_v11_l14_prior_good_heads_then_eth_outage_extra_candidates_do_not_call_rpc() {
+    l14_prior_good_heads_then_eth_outage_extra_candidates_do_not_call_rpc_for(PolicyVersion::V1_1)
+}
+
+#[test]
+fn policy_v11_l08_l14_unrelated_pruned_scan_keeps_mature_direct_eth_refund_evidence() {
+    l08_l14_unrelated_pruned_scan_keeps_mature_direct_eth_refund_evidence_for(PolicyVersion::V1_1)
 }

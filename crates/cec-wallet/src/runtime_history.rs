@@ -83,7 +83,7 @@ struct Page {
     next_height: u64,
     tip_height: u64,
 }
-struct CacheOwner(File);
+pub(crate) struct CacheOwner(File);
 impl Drop for CacheOwner {
     fn drop(&mut self) {
         let _ = self.0.unlock();
@@ -105,8 +105,16 @@ fn acquire(config: &HistoryConfig) -> Result<CacheOwner, HistoryError> {
     {
         return Err(HistoryError::Configuration);
     }
-    private_dir(&config.cache)?;
-    let path = config.cache.join("cache.lock");
+    acquire_public_body_guard(&config.cache)
+}
+/// The same retained cache-lock inode protects sync and financial body census.
+/// This acquires no network or signing authority and never recreates a root.
+pub(crate) fn acquire_public_body_guard(cache: &Path) -> Result<CacheOwner, HistoryError> {
+    if !cache.is_absolute() {
+        return Err(HistoryError::Configuration);
+    }
+    private_dir(cache)?;
+    let path = cache.join("cache.lock");
     let options = || {
         let mut options = OpenOptions::new();
         options
@@ -115,6 +123,9 @@ fn acquire(config: &HistoryConfig) -> Result<CacheOwner, HistoryError> {
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         options
     };
+    #[cfg(feature = "local-fault-tests")]
+    let measurement = cec_swap_core::store::retention_measurement::PathMutation::begin(&[&path])
+        .map_err(|_| HistoryError::Io)?;
     let file = match options().open(&path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -128,6 +139,8 @@ fn acquire(config: &HistoryConfig) -> Result<CacheOwner, HistoryError> {
         }
         Err(_) => return Err(HistoryError::Io),
     };
+    #[cfg(feature = "local-fault-tests")]
+    drop(measurement);
     let meta = file.metadata().map_err(|_| HistoryError::Io)?;
     if !meta.is_file() || meta.mode() & 0o777 != 0o600 || meta.uid() != unsafe { libc::geteuid() } {
         return Err(HistoryError::Permissions);
@@ -207,12 +220,49 @@ fn publish(
     name: &str,
     bytes: &[u8],
     work: &mut HistoryWork,
+    budget: Option<&cec_ledger::page_store::PublicationBudget>,
+    height: u64,
 ) -> Result<(), HistoryError> {
     private_dir(cache)?;
+    let (retained_bytes, retained_files) = replacement_delta(cache, name, bytes)?;
+    let publication = cec_ledger::page_store::publication_budget(cache, budget.cloned());
+    let permit = publication
+        .as_ref()
+        .map(|budget| {
+            budget(
+                cache,
+                cec_ledger::page_store::PublicationGrowth {
+                    bytes: bytes.len() as u64,
+                    files: 1,
+                    retained_bytes,
+                    retained_files,
+                    height: Some(height),
+                },
+            )
+        })
+        .transpose()
+        .map_err(|_| HistoryError::Evidence)?;
+    publish_admitted(
+        cache,
+        name,
+        bytes,
+        work,
+        permit.as_deref(),
+        0,
+        0,
+        retained_bytes,
+        retained_files,
+    )?;
+    if let Some(p) = permit {
+        p.published().map_err(|_| HistoryError::Evidence)?;
+    }
+    Ok(())
+}
+fn replacement_delta(cache: &Path, name: &str, bytes: &[u8]) -> Result<(i64, i64), HistoryError> {
     let destination = cache.join(name);
     // Cache objects are reconstructible. Refuse symlinks and foreign files
     // instead of using them as writable aliases to other wallet state.
-    match fs::symlink_metadata(&destination) {
+    let previous = match fs::symlink_metadata(&destination) {
         Ok(meta)
             if !meta.is_file()
                 || meta.mode() & 0o077 != 0
@@ -220,10 +270,28 @@ fn publish(
         {
             return Err(HistoryError::Permissions);
         }
-        Ok(_) => (),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Ok(meta) => Some(meta.len()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(_) => return Err(HistoryError::Io),
-    }
+    };
+    let retained_bytes = i64::try_from(bytes.len()).map_err(|_| HistoryError::Counter)?
+        - i64::try_from(previous.unwrap_or(0)).map_err(|_| HistoryError::Counter)?;
+    Ok((retained_bytes, i64::from(previous.is_none())))
+}
+// This helper never acquires an admission/observer permit. Its caller holds
+// one permit over sequential physical events, including a partial failure.
+fn publish_admitted(
+    cache: &Path,
+    name: &str,
+    bytes: &[u8],
+    work: &mut HistoryWork,
+    permit: Option<&dyn cec_ledger::page_store::PublicationPermit>,
+    base_bytes: i64,
+    base_files: i64,
+    retained_bytes: i64,
+    retained_files: i64,
+) -> Result<(), HistoryError> {
+    let destination = cache.join(name);
     let mut nonce = [0; 16];
     OsRng
         .try_fill_bytes(&mut nonce)
@@ -236,6 +304,10 @@ fn publish(
         .custom_flags(libc::O_NOFOLLOW)
         .open(&temporary)
         .map_err(|_| HistoryError::Io)?;
+    if let Some(p) = permit {
+        p.materialized(base_bytes, base_files + 1)
+            .map_err(|_| HistoryError::Evidence)?;
+    }
     // Record observed writes, including a partial write preceding a failure.
     let mut remaining = bytes;
     while !remaining.is_empty() {
@@ -245,17 +317,95 @@ fn publish(
         }
         add(&mut work.bytes_written, n as u64)?;
         remaining = &remaining[n..];
+        if let Some(p) = permit {
+            p.materialized(
+                base_bytes + (bytes.len() - remaining.len()) as i64,
+                base_files + 1,
+            )
+            .map_err(|_| HistoryError::Evidence)?;
+        }
     }
     add(&mut work.file_sync_attempts, 1)?;
     file.sync_all().map_err(|_| HistoryError::Io)?;
     drop(file);
     fs::rename(&temporary, destination).map_err(|_| HistoryError::Io)?;
+    if let Some(p) = permit {
+        p.materialized(base_bytes + retained_bytes, base_files + retained_files)
+            .map_err(|_| HistoryError::Evidence)?;
+    }
     add(&mut work.directory_sync_attempts, 1)?;
     File::open(cache)
         .and_then(|file| file.sync_all())
         .map_err(|_| HistoryError::Io)?;
     add(&mut work.files_written, 1)?;
     Ok(())
+}
+fn publish_pair(
+    cache: &Path,
+    first: (&str, &[u8]),
+    second: (&str, &[u8]),
+    work: &mut HistoryWork,
+    budget: &cec_ledger::page_store::PublicationBudget,
+    height: u64,
+) -> Result<(), HistoryError> {
+    private_dir(cache)?;
+    if first.0 == second.0 {
+        return Err(HistoryError::Evidence);
+    }
+    // Check both destinations before either dependent temporary is created.
+    let (first_bytes, first_files) = replacement_delta(cache, first.0, first.1)?;
+    let (second_bytes, second_files) = replacement_delta(cache, second.0, second.1)?;
+    let first_temporary = i64::try_from(first.1.len()).map_err(|_| HistoryError::Counter)?;
+    let second_temporary = i64::try_from(second.1.len()).map_err(|_| HistoryError::Counter)?;
+    let retained_bytes = first_bytes
+        .checked_add(second_bytes)
+        .ok_or(HistoryError::Counter)?;
+    let retained_files = first_files + second_files;
+    // Rename releases each temporary before the next is created. Account the
+    // componentwise maximum of these actual sequential phases, not two temps.
+    let bytes = first_temporary
+        .max(
+            first_bytes
+                .checked_add(second_temporary)
+                .ok_or(HistoryError::Counter)?,
+        )
+        .max(retained_bytes)
+        .max(0) as u64;
+    let files = 1.max(first_files + 1).max(retained_files) as u64;
+    let permit = budget(
+        cache,
+        cec_ledger::page_store::PublicationGrowth {
+            bytes,
+            files,
+            retained_bytes,
+            retained_files,
+            height: Some(height),
+        },
+    )
+    .map_err(|_| HistoryError::Evidence)?;
+    publish_admitted(
+        cache,
+        first.0,
+        first.1,
+        work,
+        Some(permit.as_ref()),
+        0,
+        0,
+        first_bytes,
+        first_files,
+    )?;
+    publish_admitted(
+        cache,
+        second.0,
+        second.1,
+        work,
+        Some(permit.as_ref()),
+        first_bytes,
+        first_files,
+        second_bytes,
+        second_files,
+    )?;
+    permit.published().map_err(|_| HistoryError::Evidence)
 }
 /// Fetch only `(after, min(snapshot_tip, after + max_blocks)]`. There is no
 /// aggregate lifetime byte cap. A turn, frame and native integer remain finite.
@@ -266,6 +416,16 @@ pub(crate) fn download_suffix(
     max_blocks: u64,
     cancel: Arc<AtomicBool>,
     deadline: Instant,
+) -> Result<HistoryResult, HistoryFailure> {
+    download_suffix_budgeted(config, after, max_blocks, cancel, deadline, None)
+}
+pub(crate) fn download_suffix_budgeted(
+    config: &HistoryConfig,
+    after: u64,
+    max_blocks: u64,
+    cancel: Arc<AtomicBool>,
+    deadline: Instant,
+    budget: Option<cec_ledger::page_store::PublicationBudget>,
 ) -> Result<HistoryResult, HistoryFailure> {
     let mut work = HistoryWork::default();
     let result = (|| {
@@ -320,18 +480,34 @@ pub(crate) fn download_suffix(
             add(&mut work.block_bytes_downloaded, block.len() as u64)?;
             add(&mut work.commit_bytes_downloaded, commit.len() as u64)?;
             control(&cancel, deadline)?;
-            publish(
-                &config.cache,
-                &format!("block-{next}.json"),
-                &block,
-                &mut work,
-            )?;
-            publish(
-                &config.cache,
-                &format!("commit-{next}.json"),
-                &commit,
-                &mut work,
-            )?;
+            if let Some(budget) = budget.as_ref() {
+                publish_pair(
+                    &config.cache,
+                    (&format!("block-{next}.json"), &block),
+                    (&format!("commit-{next}.json"), &commit),
+                    &mut work,
+                    budget,
+                    next,
+                )?;
+            } else {
+                // Ordinary unbound publication retains its original behavior.
+                publish(
+                    &config.cache,
+                    &format!("block-{next}.json"),
+                    &block,
+                    &mut work,
+                    None,
+                    next,
+                )?;
+                publish(
+                    &config.cache,
+                    &format!("commit-{next}.json"),
+                    &commit,
+                    &mut work,
+                    None,
+                    next,
+                )?;
+            }
             control(&cancel, deadline)?;
             if next == end {
                 return Ok((end, observed_tip, owner));
@@ -356,6 +532,260 @@ mod inner_limit_tests {
     use super::*;
     use std::os::unix::fs::DirBuilderExt;
 
+    #[test]
+    fn native_cache_prepublication_refusal_and_same_path_peak() {
+        let cache = std::env::temp_dir().join(format!(
+            "cec-cache-precharge-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&cache).unwrap();
+        let refuse: cec_ledger::page_store::PublicationBudget = std::sync::Arc::new(|_, _| Err(()));
+        let mut work = HistoryWork::default();
+        assert!(matches!(
+            publish(&cache, "1.block", b"block", &mut work, Some(&refuse), 1),
+            Err(HistoryError::Evidence)
+        ));
+        assert_eq!(fs::read_dir(&cache).unwrap().count(), 0);
+        assert_eq!(work.bytes_written, 0);
+        struct Permit;
+        impl cec_ledger::page_store::PublicationPermit for Permit {
+            fn materialized(&self, _: i64, _: i64) -> std::result::Result<(), ()> {
+                Ok(())
+            }
+            fn published(self: Box<Self>) -> std::result::Result<(), ()> {
+                Ok(())
+            }
+        }
+        let changes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let tracked = changes.clone();
+        let accept: cec_ledger::page_store::PublicationBudget =
+            std::sync::Arc::new(move |_, growth| {
+                tracked.lock().unwrap().push((
+                    growth.bytes,
+                    growth.files,
+                    growth.retained_bytes,
+                    growth.retained_files,
+                ));
+                Ok(Box::new(Permit))
+            });
+        publish(&cache, "1.block", b"block", &mut work, Some(&accept), 1).unwrap();
+        publish(
+            &cache,
+            "1.block",
+            b"replacement",
+            &mut work,
+            Some(&accept),
+            1,
+        )
+        .unwrap();
+        assert_eq!(*changes.lock().unwrap(), vec![(5, 1, 5, 1), (11, 1, 6, 0)]);
+        assert_eq!(fs::read_dir(&cache).unwrap().count(), 1);
+        assert_eq!(fs::read(cache.join("1.block")).unwrap(), b"replacement");
+        fs::remove_dir_all(cache).unwrap();
+    }
+    #[derive(Default)]
+    struct PairState {
+        growth: Vec<cec_ledger::page_store::PublicationGrowth>,
+        events: Vec<(i64, i64)>,
+        completed: u64,
+        active: bool,
+        fail_second_creation: bool,
+    }
+    struct PairPermit(std::sync::Arc<std::sync::Mutex<PairState>>);
+    impl cec_ledger::page_store::PublicationPermit for PairPermit {
+        fn materialized(&self, bytes: i64, files: i64) -> std::result::Result<(), ()> {
+            let mut state = self.0.lock().unwrap();
+            state.events.push((bytes, files));
+            if state.fail_second_creation && bytes == 5 && files == 2 {
+                Err(())
+            } else {
+                Ok(())
+            }
+        }
+        fn published(self: Box<Self>) -> std::result::Result<(), ()> {
+            self.0.lock().unwrap().completed += 1;
+            Ok(())
+        }
+    }
+    impl Drop for PairPermit {
+        fn drop(&mut self) {
+            self.0.lock().unwrap().active = false;
+        }
+    }
+    fn pair_budget(
+        state: &std::sync::Arc<std::sync::Mutex<PairState>>,
+    ) -> cec_ledger::page_store::PublicationBudget {
+        let state = state.clone();
+        std::sync::Arc::new(move |_, growth| {
+            let mut current = state.lock().unwrap();
+            assert!(!current.active, "nested cache publication admission");
+            current.active = true;
+            current.growth.push(growth);
+            drop(current);
+            Ok(Box::new(PairPermit(state.clone())))
+        })
+    }
+    fn pair_cache() -> std::path::PathBuf {
+        let cache = std::env::temp_dir().join(format!(
+            "cec-cache-pair-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&cache).unwrap();
+        cache
+    }
+    #[test]
+    fn public_cache_pair_refusal_checks_both_destinations_before_any_path() {
+        let cache = pair_cache();
+        let refuse: cec_ledger::page_store::PublicationBudget = std::sync::Arc::new(|_, growth| {
+            assert_eq!(
+                (
+                    growth.bytes,
+                    growth.files,
+                    growth.retained_bytes,
+                    growth.retained_files
+                ),
+                (11, 2, 11, 2)
+            );
+            Err(())
+        });
+        let mut work = HistoryWork::default();
+        assert!(matches!(
+            publish_pair(
+                &cache,
+                ("block", b"block"),
+                ("commit", b"commit"),
+                &mut work,
+                &refuse,
+                1
+            ),
+            Err(HistoryError::Evidence)
+        ));
+        assert_eq!(fs::read_dir(&cache).unwrap().count(), 0);
+        assert_eq!(work.bytes_written, 0);
+        std::os::unix::fs::symlink("missing", cache.join("commit")).unwrap();
+        let must_not_admit: cec_ledger::page_store::PublicationBudget =
+            std::sync::Arc::new(|_, _| panic!("foreign second destination admitted"));
+        assert!(matches!(
+            publish_pair(
+                &cache,
+                ("block", b"block"),
+                ("commit", b"commit"),
+                &mut work,
+                &must_not_admit,
+                1
+            ),
+            Err(HistoryError::Permissions)
+        ));
+        assert_eq!(fs::read_dir(&cache).unwrap().count(), 1);
+        assert!(!cache.join("block").exists());
+        fs::remove_dir_all(cache).unwrap();
+    }
+    #[test]
+    fn public_cache_pair_exact_sequential_peak_and_same_path_shrink() {
+        let cache = pair_cache();
+        let state = Default::default();
+        let budget = pair_budget(&state);
+        let mut work = HistoryWork::default();
+        publish_pair(
+            &cache,
+            ("block", b"block"),
+            ("commit", b"commit"),
+            &mut work,
+            &budget,
+            1,
+        )
+        .unwrap();
+        publish_pair(
+            &cache,
+            ("block", &[0x31; 20]),
+            ("commit", b"old"),
+            &mut work,
+            &budget,
+            1,
+        )
+        .unwrap();
+        publish_pair(
+            &cache,
+            ("block", b"block"),
+            ("commit", b"replacement"),
+            &mut work,
+            &budget,
+            1,
+        )
+        .unwrap();
+        let state = state.lock().unwrap();
+        let growth = state
+            .growth
+            .iter()
+            .map(|g| (g.bytes, g.files, g.retained_bytes, g.retained_files))
+            .collect::<Vec<_>>();
+        assert_eq!(growth, vec![(11, 2, 11, 2), (20, 1, 12, 0), (5, 1, -7, 0)]);
+        assert_eq!(
+            &state.events[..6],
+            &[(0, 1), (5, 1), (5, 1), (5, 2), (11, 2), (11, 2)]
+        );
+        assert_eq!(state.completed, 3);
+        assert_eq!(fs::read_dir(&cache).unwrap().count(), 2);
+        assert_eq!(work.files_written, 6);
+        assert_eq!(fs::read(cache.join("block")).unwrap(), b"block");
+        assert_eq!(fs::read(cache.join("commit")).unwrap(), b"replacement");
+        fs::remove_dir_all(cache).unwrap();
+    }
+    #[test]
+    fn public_cache_pair_partial_failure_retains_first_and_floor_on_reopen() {
+        let cache = pair_cache();
+        let state = std::sync::Arc::new(std::sync::Mutex::new(PairState {
+            fail_second_creation: true,
+            ..Default::default()
+        }));
+        let budget = pair_budget(&state);
+        let mut work = HistoryWork::default();
+        assert!(matches!(
+            publish_pair(
+                &cache,
+                ("block", b"block"),
+                ("commit", b"commit"),
+                &mut work,
+                &budget,
+                1
+            ),
+            Err(HistoryError::Evidence)
+        ));
+        assert_eq!(fs::read(cache.join("block")).unwrap(), b"block");
+        assert!(!cache.join("commit").exists());
+        assert_eq!(fs::read_dir(&cache).unwrap().count(), 2);
+        assert_eq!(work.files_written, 1);
+        assert_eq!(state.lock().unwrap().completed, 0);
+        assert!(!state.lock().unwrap().active);
+        // Reopening reads actual retained paths; failed admission history remains
+        // in the authority and is not reduced by a successful later pair.
+        private_dir(&cache).unwrap();
+        state.lock().unwrap().fail_second_creation = false;
+        publish_pair(
+            &cache,
+            ("block", b"block"),
+            ("commit", b"commit"),
+            &mut work,
+            &budget,
+            1,
+        )
+        .unwrap();
+        let state = state.lock().unwrap();
+        assert_eq!((state.growth[0].bytes, state.growth[0].files), (11, 2));
+        assert_eq!((state.growth[1].bytes, state.growth[1].files), (6, 1));
+        assert_eq!(state.completed, 1);
+        assert_eq!(fs::read_dir(&cache).unwrap().count(), 3); // failed temp retained
+        assert_eq!(fs::read(cache.join("commit")).unwrap(), b"commit");
+        fs::remove_dir_all(cache).unwrap();
+    }
     #[test]
     fn native_block_48mib_ceiling_accepts_boundary_and_refuses_one_extra_byte() {
         assert_eq!(MAX_BLOCK, 48 * 1024 * 1024);
@@ -385,6 +815,38 @@ mod inner_limit_tests {
         drop(boundary);
         let oversized = cec_api::encode(&raw);
         assert!(cec_api::decode(&oversized, MAX_COMMIT).is_err());
+    }
+
+    #[test]
+    fn public_body_guard_excludes_original_sync_cache_lease_and_retains_inode() {
+        let cache = std::env::temp_dir().join(format!(
+            "cec-public-cache-lock-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&cache).unwrap();
+        let cfg = HistoryConfig {
+            address: "127.0.0.1:1".parse().unwrap(),
+            cache: cache.clone(),
+            request_timeout: Duration::from_millis(100),
+        };
+        let sync = acquire(&cfg).unwrap();
+        let inode = fs::metadata(cache.join("cache.lock")).unwrap().ino();
+        assert!(matches!(
+            acquire_public_body_guard(&cache),
+            Err(HistoryError::Busy)
+        ));
+        drop(sync);
+        let body = acquire_public_body_guard(&cache).unwrap();
+        assert!(matches!(acquire(&cfg), Err(HistoryError::Busy)));
+        assert_eq!(fs::metadata(cache.join("cache.lock")).unwrap().ino(), inode);
+        drop(body);
+        drop(acquire(&cfg).unwrap());
+        assert_eq!(fs::metadata(cache.join("cache.lock")).unwrap().ino(), inode);
+        fs::remove_dir_all(cache).unwrap();
     }
 
     #[test]

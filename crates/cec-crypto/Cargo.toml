@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+local-fault-tests = []
+
 [dependencies]
 orchard = { version = "=0.16.0", default-features = false, features = ["circuit", "std", "multicore", "zeroize"] }
 incrementalmerkletree = "=0.9.0"

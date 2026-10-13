@@ -5,7 +5,10 @@ use super::{ActorConfig, ActorState, Operation, PublicActor, Result, check, dige
 use cec_swap_core::{Hash, engine::SwapEngine, store::EncryptedJournal, terms::Role};
 use cec_wallet::{
     Wallet,
-    runtime_daemon::{RuntimeArchiveSnapshot, RuntimeEnvironment},
+    runtime_daemon::{
+        RuntimeArchiveExportLimits, RuntimeArchiveExportPlan, RuntimeArchiveSnapshot,
+        RuntimeEnvironment,
+    },
 };
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
@@ -20,11 +23,23 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(test)]
+#[derive(Clone)]
+struct CleanupFailureEvidence {
+    staged: Vec<(PathBuf, u64, Hash)>,
+    accounting: Value,
+}
+#[cfg(test)]
+std::thread_local! {
+    static FAIL_BEFORE_STAGING_CLEANUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static CLEANUP_FAILURE_EVIDENCE: std::cell::RefCell<Option<CleanupFailureEvidence>> = const { std::cell::RefCell::new(None) };
+}
 const SCHEMA: &str = "cec-local-pair-recovery-bundle-v1";
 // BTC/Base archives retain their v1 encoding and interpretation. Native ETH
 // requires the new lane and the actor's encrypted software EOA signing key.
 const ETH_SCHEMA: &str = "cec-local-pair-recovery-bundle-v2";
 const PUBLIC_SCHEMA: &str = super::public_recovery::SCHEMA;
+const PUBLIC_SCHEMA_V4: &str = super::public_recovery::SCHEMA_V4;
 fn schema_for_pair(pair: &str) -> Result<&'static str> {
     match pair {
         "btc" | "base" => Ok(SCHEMA),
@@ -33,7 +48,11 @@ fn schema_for_pair(pair: &str) -> Result<&'static str> {
     }
 }
 
-fn check_actor_lane(c: &ActorConfig, s: &ActorState, public: &PublicActor) -> Result<()> {
+pub(super) fn check_actor_lane(
+    c: &ActorConfig,
+    s: &ActorState,
+    public: &PublicActor,
+) -> Result<()> {
     use cec_swap_core::terms::ExternalNetwork;
     let q = s.quote.as_ref().ok_or("SWAP_BUNDLE_QUOTE_REQUIRED")?;
     match (&q.terms.external, c.pair.as_str()) {
@@ -188,6 +207,22 @@ struct Request {
     operation_files: Vec<PathBuf>,
     #[serde(default)]
     native_observer: Option<PathBuf>,
+    /// SHA-256 of independently retained latest raw keyring/current-head bytes.
+    /// Capture these from authoritative live stores after export while ownership
+    /// is retained. An archive cannot supply its own latest-history authority.
+    #[serde(default)]
+    independently_retained_heads: Option<IndependentHeads>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IndependentHeads {
+    actor: Hash,
+    native: Hash,
+    engine: Hash,
+    adapter: Hash,
+    budget: Hash,
+    #[serde(default)]
+    monitor: Option<Hash>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -295,12 +330,15 @@ impl NativeSidecar {
         self.check_named_file(directory, expected)?;
         no_symlinks(destination)?;
         let mut input = native_source(&directory.join(expected))?;
+        let mut measurement =
+            super::public_recovery::retention_events::PathMutation::begin(&[destination])?;
         let mut output = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .custom_flags(0x20000)
             .open(destination)?;
+        measurement.checkpoint()?;
         let mut sha = Sha256::new();
         let mut length = 0u64;
         let mut chunk = [0u8; 64 * 1024];
@@ -315,6 +353,7 @@ impl NativeSidecar {
                 "SWAP_BUNDLE_SIZE",
             )?;
             output.write_all(&chunk[..n])?;
+            measurement.checkpoint()?;
             sha.update(&chunk[..n]);
         }
         check(
@@ -420,7 +459,21 @@ struct HistoryCapture {
 }
 impl HistoryCapture {
     fn open(source: &Path) -> Result<Self> {
-        private_entries(source)?;
+        Self::open_with_limit(source, MAX_FILES)
+    }
+    fn open_for_public(
+        source: &Path,
+        version: cec_swap_core::public_policy::PolicyVersion,
+    ) -> Result<Self> {
+        use cec_swap_core::public_policy::PolicyVersion;
+        match version {
+            // Retain the historical V3 precheck, including its local bound.
+            PolicyVersion::V1 => Self::open(source),
+            PolicyVersion::V1_1 => Self::open_with_limit(source, version.max_files() as usize),
+        }
+    }
+    fn open_with_limit(source: &Path, limit: usize) -> Result<Self> {
+        private_entries_bounded(source, limit)?;
         let path = source.join("cache.lock");
         no_symlinks(&path)?;
         let before = fs::symlink_metadata(&path)?;
@@ -479,6 +532,114 @@ impl NativeFormat {
 enum NativeCapture {
     Legacy(Wallet),
     Joint(RuntimeArchiveSnapshot),
+    PreparedJoint(Option<RuntimeArchiveExportPlan>),
+}
+struct NativeExportPublication {
+    authority: cec_swap_core::public_store::ExportJobAuthority,
+    inventory: Hash,
+    root: PathBuf,
+    bytes: u64,
+    files: u64,
+    current: std::sync::Mutex<(i64, i64, bool)>,
+    #[cfg(feature = "local-fault-tests")]
+    observer: Option<cec_swap_core::store::retention_measurement::PublicationOrder>,
+}
+impl cec_ledger::page_store::PublicationPermit for NativeExportPublication {
+    fn materialized(&self, bytes: i64, files: i64) -> std::result::Result<(), ()> {
+        let mut current = self.current.lock().map_err(|_| ())?;
+        if current.2
+            || bytes < 0
+            || files < 0
+            || bytes as u64 > self.bytes
+            || files as u64 > self.files
+        {
+            return Err(());
+        }
+        self.authority
+            .authorize_native_group(
+                self.inventory,
+                cec_swap_core::public_store::Usage {
+                    native_bytes: self.bytes,
+                    files: self.files,
+                    ..Default::default()
+                },
+            )
+            .map_err(|_| ())?;
+        #[cfg(feature = "local-fault-tests")]
+        if let Some(observer) = &self.observer {
+            observer.delta(
+                &self.root,
+                (files - current.1) as i128,
+                (bytes - current.0) as i128,
+            );
+        }
+        *current = (bytes, files, false);
+        Ok(())
+    }
+    fn published(self: Box<Self>) -> std::result::Result<(), ()> {
+        let current = *self.current.lock().map_err(|_| ())?;
+        if current != (i64::try_from(self.bytes).map_err(|_| ())?, 2, false) {
+            return Err(());
+        }
+        self.authority
+            .check_captured_source(self.authority.source_head())
+            .map_err(|_| ())?;
+        self.current.lock().map_err(|_| ())?.2 = true;
+        Ok(())
+    }
+}
+impl Drop for NativeExportPublication {
+    fn drop(&mut self) {
+        #[cfg(feature = "local-fault-tests")]
+        if self.current.lock().map_or(true, |current| !current.2) {
+            if let Some(observer) = &self.observer {
+                observer.incomplete(&self.root);
+            }
+        }
+    }
+}
+fn native_export_publication(
+    authority: &cec_swap_core::public_store::ExportJobAuthority,
+    root: &Path,
+    archive_bytes: u64,
+    seen_files: u64,
+) -> Result<cec_ledger::page_store::PublicationBudget> {
+    let authority = authority.clone();
+    let root = root.to_path_buf();
+    let inventory = authority.native_inventory_commitment()?;
+    let bytes = archive_bytes.checked_mul(2).ok_or("PUBLIC_RECOVERY_SIZE")?;
+    let files = seen_files.checked_add(2).ok_or("PUBLIC_RECOVERY_SIZE")?;
+    Ok(std::sync::Arc::new(move |path, growth| {
+        if path != root
+            || growth.bytes != bytes
+            || growth.files != files
+            || growth.retained_bytes != i64::try_from(bytes).map_err(|_| ())?
+            || growth.retained_files != 2
+            || growth.height.is_some()
+        {
+            return Err(());
+        }
+        authority
+            .authorize_native_group(
+                inventory,
+                cec_swap_core::public_store::Usage {
+                    native_bytes: bytes,
+                    files,
+                    ..Default::default()
+                },
+            )
+            .map_err(|_| ())?;
+        Ok(Box::new(NativeExportPublication {
+            authority: authority.clone(),
+            inventory,
+            root: root.clone(),
+            bytes,
+            files,
+            current: std::sync::Mutex::new((0, 0, false)),
+            #[cfg(feature = "local-fault-tests")]
+            observer: cec_swap_core::store::retention_measurement::PublicationOrder::begin(&root),
+        }))
+    }))
 }
 impl NativeCapture {
     fn check(&mut self, directory: &Path, keys: &Path, bundle: &Bundle) -> Result<()> {
@@ -501,6 +662,16 @@ impl NativeCapture {
             }
             Self::Joint(snapshot) => {
                 snapshot.check_current()?;
+                check(
+                    private_read(&keys.join("current-head"), 4096, true)?
+                        == bundle.get("native/keyring/current-head")?,
+                    "SWAP_BUNDLE_NATIVE_CHANGED",
+                )?;
+            }
+            Self::PreparedJoint(plan) => {
+                plan.as_mut()
+                    .ok_or("PUBLIC_RECOVERY_EXPORT_PLAN")?
+                    .check_current()?;
                 check(
                     private_read(&keys.join("current-head"), 4096, true)?
                         == bundle.get("native/keyring/current-head")?,
@@ -594,13 +765,16 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 fn write_new_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     no_symlinks(path)?;
+    let mut measurement = super::public_recovery::retention_events::PathMutation::begin(&[path])?;
     let mut f = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(mode)
         .custom_flags(0x20000)
         .open(path)?;
+    measurement.checkpoint()?;
     f.write_all(bytes)?;
+    measurement.checkpoint()?;
     f.sync_all()?;
     File::open(path.parent().ok_or("SWAP_BUNDLE_PARENT")?)?.sync_all()?;
     Ok(())
@@ -672,15 +846,76 @@ fn public_history_name(name: &str) -> Option<(bool, u64)> {
 fn check_public_history_bytes(name: &str, bytes: &[u8]) -> Result<()> {
     let (block, height) = public_history_name(name).ok_or("SWAP_BUNDLE_HISTORY_MEMBER")?;
     let v: Value = serde_json::from_slice(bytes).map_err(|_| "SWAP_BUNDLE_HISTORY_JSON")?;
+    // The maintained native observer accepts canonical result bytes directly
+    // as well as complete RPC envelopes. Preserve either representation exactly;
+    // an explicit malformed result must not fall back to another root payload.
+    check(
+        v.get("error").is_none_or(Value::is_null),
+        "SWAP_BUNDLE_HISTORY_JSON",
+    )?;
+    let result = v.get("result").unwrap_or(&v);
+    check(result.is_object(), "SWAP_BUNDLE_HISTORY_JSON")?;
     let actual = if block {
-        &v["result"]["block"]["header"]["height"]
+        &result["block"]["header"]["height"]
     } else {
-        &v["result"]["signed_header"]["header"]["height"]
+        &result["signed_header"]["header"]["height"]
     };
     check(
         actual.as_str() == Some(height.to_string().as_str()),
         "SWAP_BUNDLE_HISTORY_HEIGHT",
     )
+}
+
+fn native_recovery_phase<T>(
+    report: Option<&Path>,
+    phase: &'static str,
+    reserved_bytes: Option<u64>,
+    operation: impl FnOnce() -> std::result::Result<T, cec_wallet::runtime_daemon::RuntimeError>,
+) -> Result<T> {
+    let record = |state: &str, elapsed_ms: u128| -> Result<()> {
+        if let Some(path) = report {
+            let row =
+                serde_json::to_vec(&json!({"phase":phase,"state":state,"elapsed_ms":elapsed_ms}))?;
+            if let Some(bound) = reserved_bytes {
+                check(
+                    fs::metadata(path)?
+                        .len()
+                        .checked_add(row.len() as u64 + 1)
+                        .is_some_and(|bytes| bytes <= bound),
+                    "PUBLIC_RECOVERY_NATIVE_PHASE_BOUND",
+                )?;
+            }
+            let mut measurement =
+                super::public_recovery::retention_events::PathMutation::begin(&[path])?;
+            let mut file = OpenOptions::new()
+                .append(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(path)?;
+            file.write_all(&row)?;
+            file.write_all(b"\n")?;
+            measurement.checkpoint()?;
+            file.sync_all()?;
+        }
+        Ok(())
+    };
+    record("STARTED", 0)?;
+    let started = Instant::now();
+    let result = operation();
+    record(
+        if result.is_ok() { "PASS" } else { "FAIL" },
+        started.elapsed().as_millis(),
+    )?;
+    result.map_err(|error| {
+        if report.is_none() {
+            return error.into();
+        }
+        #[cfg(feature = "local-fault-tests")]
+        if let cec_wallet::runtime_daemon::RuntimeError::CacheRepairDiagnostic(class) = error {
+            return format!("{phase}_{class:?}").into();
+        }
+        let _ = error;
+        phase.into()
+    })
 }
 fn check_joint_history_bytes(name: &str, bytes: &[u8]) -> Result<()> {
     check(!bytes.is_empty() && bytes.len() <= 4096, "SWAP_BUNDLE_SIZE")?;
@@ -805,7 +1040,15 @@ impl Bundle {
                     || name.starts_with("metadata/destinations/")))
     }
     fn is_public(&self) -> bool {
-        self.schema == PUBLIC_SCHEMA
+        matches!(self.schema.as_str(), PUBLIC_SCHEMA | PUBLIC_SCHEMA_V4)
+    }
+    fn policy_version(&self) -> Result<cec_swap_core::public_policy::PolicyVersion> {
+        use cec_swap_core::public_policy::PolicyVersion;
+        match self.schema.as_str() {
+            PUBLIC_SCHEMA => Ok(PolicyVersion::V1),
+            PUBLIC_SCHEMA_V4 => Ok(PolicyVersion::V1_1),
+            _ => Err("PUBLIC_RECOVERY_SCHEMA".into()),
+        }
     }
     fn member_limit(&self, name: &str) -> usize {
         if !self.is_public() {
@@ -826,7 +1069,13 @@ impl Bundle {
         cec_swap_core::store::MAX_PLAINTEXT + 1024 * 1024
     }
     fn file_limit(&self) -> usize {
-        if self.is_public() { 131072 } else { MAX_FILES }
+        if self.schema == PUBLIC_SCHEMA_V4 {
+            524288
+        } else if self.is_public() {
+            131072
+        } else {
+            MAX_FILES
+        }
     }
     fn height_limit(&self) -> u64 {
         if self.is_public() {
@@ -1195,7 +1444,10 @@ impl Bundle {
                     && usage.files == 1,
                 "PUBLIC_RECOVERY_EXTERNAL_FILE_BINDING",
             )?;
-            usage.validate(cec_swap_core::public_store::WriteClass::EssentialRecovery)?;
+            usage.validate_for_policy(
+                cec_swap_core::public_store::WriteClass::EssentialRecovery,
+                self.policy_version()?,
+            )?;
         }
 
         for (name, (hash, usage)) in &self.retained_objects {
@@ -1204,7 +1456,10 @@ impl Bundle {
                 .iter()
                 .find(|file| &file.name == name)
                 .ok_or("SWAP_BUNDLE_INCOMPLETE")?;
-            usage.validate(cec_swap_core::public_store::WriteClass::EssentialRecovery)?;
+            usage.validate_for_policy(
+                cec_swap_core::public_store::WriteClass::EssentialRecovery,
+                self.policy_version()?,
+            )?;
             check(
                 file.sha256 == *hash
                     && file.bytes == Some(usage.total_bytes()?)
@@ -1341,14 +1596,121 @@ impl Bundle {
         }
         Ok(())
     }
+    fn public_file_domain(
+        &self,
+        file: &PortableFile,
+        allocations: &[(String, u64, Hash, cec_swap_core::public_store::Usage)],
+    ) -> super::public_recovery::Domain {
+        use super::public_recovery::Domain;
+        let allocated = allocations
+            .iter()
+            .find(|(_, sequence, hash, _)| *sequence > 0 && *hash == file.sha256)
+            .map(|(_, _, _, usage)| usage);
+        if let Some((_, u)) = self.retained_objects.get(&file.name) {
+            if u.observation_bytes > 0 {
+                Domain::ObservationObject
+            } else if u.snapshot_bytes > 0 {
+                Domain::SnapshotObject
+            } else if u.native_bytes > 0 {
+                Domain::Native
+            } else {
+                Domain::Metadata
+            }
+        } else if let Some(u) = allocated {
+            if u.files > 1 && u.snapshots == 0 {
+                Domain::Metadata
+            } else if u.observation_records > 0 {
+                Domain::Observation
+            } else if u.snapshots > 0 {
+                Domain::Snapshot
+            } else {
+                Domain::Metadata
+            }
+        } else if file.name.starts_with("native/") {
+            Domain::Native
+        } else if file.name.starts_with("metadata/")
+            || file.name.starts_with("budget/")
+            || file.name.ends_with("identity.txt")
+            || file.name.ends_with("current-head")
+            || file.name.ends_with("writer.lock")
+        {
+            Domain::Metadata
+        } else {
+            Domain::Snapshot
+        }
+    }
+    fn public_export_plan(
+        &self,
+        budget: &cec_swap_core::public_store::SharedRoleBudget,
+        future_quota_name: &str,
+    ) -> Result<super::public_recovery::CodecExportPlan> {
+        use super::public_recovery::ExportSourceShape;
+        check(
+            self.policy_version()? == cec_swap_core::public_policy::PolicyVersion::V1_1,
+            "PUBLIC_RECOVERY_SCHEMA_POLICY",
+        )?;
+        let allocations = budget.allocations()?;
+        let mut metadata = serde_json::to_value(self)?;
+        let rows = metadata["files"]
+            .as_array_mut()
+            .ok_or("PUBLIC_RECOVERY_METADATA")?;
+        let mut sources = Vec::with_capacity(self.files.len());
+        for (row, file) in rows.iter_mut().zip(&self.files) {
+            let bytes = file.bytes.unwrap_or((file.hex.len() / 2) as u64);
+            let future = file.name == future_quota_name;
+            let unknown_head = file.name == "budget/keyring/current-head";
+            row["hex"] = json!("");
+            row["bytes"] = json!(bytes);
+            if future || unknown_head {
+                row["sha256"] = serde_json::to_value([255u8; 32])?;
+            }
+            let immutable = file
+                .name
+                .strip_prefix("native/keyring/")
+                .is_some_and(|n| retained_head_hash(n).is_some() || retained_head_alias(n));
+            let mode = if immutable
+                || file
+                    .source
+                    .as_ref()
+                    .is_some_and(|p| fs::metadata(p).is_ok_and(|m| m.mode() & 0o777 == 0o400))
+            {
+                0o400
+            } else {
+                0o600
+            };
+            sources.push(ExportSourceShape {
+                name: file.name.clone(),
+                domain: self.public_file_domain(file, &allocations),
+                bytes,
+                minimum_bytes: if future { 0 } else { bytes },
+                mode,
+                sha256: if future || unknown_head {
+                    None
+                } else {
+                    Some(file.sha256)
+                },
+            });
+        }
+        super::public_recovery::plan_export(metadata, sources)
+    }
     fn export_public(
         &self,
         directory: &Path,
         keyring: &Path,
         budget: Option<&cec_swap_core::public_store::SharedRoleBudget>,
+        job: Option<(
+            super::public_recovery::CodecExportPlan,
+            &cec_swap_core::public_store::ExportJobAuthority,
+        )>,
     ) -> Result<super::public_recovery::Counters> {
-        use super::public_recovery::{Domain, Input, Source};
+        use super::public_recovery::{Input, Source};
         check(self.is_public(), "PUBLIC_RECOVERY_SCHEMA")?;
+        if let Some(budget) = budget {
+            check(
+                budget.policy_version()? == self.policy_version()?,
+                "PUBLIC_RECOVERY_SCHEMA_POLICY",
+            )?;
+        }
         let mut metadata = serde_json::to_value(self)?;
         let rows = metadata["files"]
             .as_array_mut()
@@ -1369,48 +1731,7 @@ impl Bundle {
             };
             row["hex"] = json!("");
             row["bytes"] = json!(bytes);
-            let allocated = allocations
-                .iter()
-                .find(|(_, sequence, hash, _)| *sequence > 0 && *hash == file.sha256)
-                .map(|(_, _, _, usage)| usage);
-            let object = self
-                .retained_objects
-                .get(&file.name)
-                .map(|(_, usage)| usage);
-            let domain = if let Some(u) = object {
-                if u.observation_bytes > 0 {
-                    Domain::ObservationObject
-                } else if u.snapshot_bytes > 0 {
-                    Domain::SnapshotObject
-                } else if u.native_bytes > 0 {
-                    Domain::Native
-                } else {
-                    Domain::Metadata
-                }
-            } else if let Some(u) = allocated {
-                if u.files > 1 && u.snapshots == 0 {
-                    // A RetainedObject ticket debits its metadata record plus
-                    // the separately manifested exact evidence object.
-                    Domain::Metadata
-                } else if u.observation_records > 0 {
-                    Domain::Observation
-                } else if u.snapshots > 0 {
-                    Domain::Snapshot
-                } else {
-                    Domain::Metadata
-                }
-            } else if file.name.starts_with("native/") {
-                Domain::Native
-            } else if file.name.starts_with("metadata/")
-                || file.name.starts_with("budget/")
-                || file.name.ends_with("identity.txt")
-                || file.name.ends_with("current-head")
-                || file.name.ends_with("writer.lock")
-            {
-                Domain::Metadata
-            } else {
-                Domain::Snapshot
-            };
+            let domain = self.public_file_domain(file, &allocations);
             let immutable = file
                 .name
                 .strip_prefix("native/keyring/")
@@ -1432,10 +1753,26 @@ impl Bundle {
                 expected_sha256: Some(file.sha256),
             });
         }
-        if let Some(budget) = budget {
+        if let Some((plan, authority)) = job {
+            super::public_recovery::export_with_job(
+                directory,
+                keyring,
+                metadata,
+                inputs,
+                budget.ok_or("PUBLIC_RECOVERY_EXPORT_JOB_REQUIRED")?,
+                plan,
+                authority,
+            )
+        } else if let Some(budget) = budget {
             super::public_recovery::export_with_budget(directory, keyring, metadata, inputs, budget)
         } else {
-            super::public_recovery::export(directory, keyring, metadata, inputs)
+            super::public_recovery::export_for_version(
+                directory,
+                keyring,
+                metadata,
+                inputs,
+                self.policy_version()?,
+            )
         }
     }
     fn copy_original(&self, name: &str, destination: &Path) -> Result<()> {
@@ -1450,6 +1787,8 @@ impl Bundle {
             .read(true)
             .custom_flags(0x20000 | 0x800)
             .open(source)?;
+        let mut measurement =
+            super::public_recovery::retention_events::PathMutation::begin(&[destination])?;
         let mut output = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1460,6 +1799,7 @@ impl Bundle {
             })
             .custom_flags(0x20000 | 0x800)
             .open(destination)?;
+        measurement.checkpoint()?;
         let mut sha = Sha256::new();
         let mut bytes = 0u64;
         let mut b = [0; 65536];
@@ -1472,6 +1812,7 @@ impl Bundle {
             bytes = bytes.checked_add(n as u64).ok_or("SWAP_BUNDLE_SIZE")?;
             check(Some(bytes) <= f.bytes, "SWAP_BUNDLE_MEMBER_LENGTH")?;
             output.write_all(&b[..n])?;
+            measurement.checkpoint()?;
         }
         check(
             Some(bytes) == f.bytes && <Hash>::from(sha.finalize()) == f.sha256,
@@ -1610,7 +1951,705 @@ fn create_private_tree(root: &Path, directory: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn hash_private_file(path: &Path, expected: u64) -> Result<Hash> {
+fn acquire_public_recovery_role(
+    c: &ActorConfig,
+    policy: Hash,
+    address: [u8; 20],
+) -> Result<cec_swap_core::public_store::RoleLease> {
+    use cec_swap_core::{
+        public_policy::{CHAIN_ID, PolicyVersion},
+        public_store::RoleLease,
+    };
+    Ok(match PolicyVersion::from_digest(policy)? {
+        PolicyVersion::V1 => RoleLease::acquire(CHAIN_ID, address)?,
+        PolicyVersion::V1_1 => RoleLease::acquire_for_role_root(CHAIN_ID, address, &c.run)?,
+    })
+}
+
+fn verify_public_recovery_role_authority(
+    budget: &cec_swap_core::public_store::SharedRoleBudget,
+    agreement: Hash,
+    policy: Hash,
+    address: [u8; 20],
+) -> Result<()> {
+    use cec_swap_core::{
+        public_policy::{CHAIN_ID, PolicyVersion},
+        public_store::{RoleAuthorityKind, Usage},
+    };
+    let version = PolicyVersion::from_digest(policy)?;
+    check(
+        budget.policy_version()? == version,
+        "PUBLIC_RECOVERY_ROLE_AUTHORITY_BINDING",
+    )?;
+    if version == PolicyVersion::V1 {
+        return Ok(());
+    }
+    check(
+        budget.identity()? == (CHAIN_ID, address, agreement, policy),
+        "PUBLIC_RECOVERY_ROLE_AUTHORITY_BINDING",
+    )?;
+    // Inventory verifies the original held host lock and its named inode, plus
+    // the anchor derived from this authenticated ledger's original origin.
+    // These two host names are already billed once in the first sealed record;
+    // they are never copied into an archive or registered as additional aliases.
+    let inventory = budget.role_authority_inventory()?;
+    let mut binding = b"CEC-ETH-PUBLIC-ROLE-BUDGET-v1\0".to_vec();
+    binding.extend(agreement);
+    binding.extend(policy);
+    binding.extend(budget.authenticated_origin()?);
+    check(
+        inventory.usage()
+            == Usage {
+                metadata_bytes: binding.len() as u64,
+                files: 2,
+                ..Default::default()
+            },
+        "PUBLIC_RECOVERY_ROLE_AUTHORITY_BINDING",
+    )?;
+    let mut lock = None;
+    let mut anchor = None;
+    for member in inventory.members() {
+        no_symlinks(member.path())?;
+        let slot = match member.kind() {
+            RoleAuthorityKind::Lock => {
+                check(
+                    member.bytes() == 0 && member.digest() == digest(&[]),
+                    "PUBLIC_RECOVERY_ROLE_AUTHORITY_BINDING",
+                )?;
+                &mut lock
+            }
+            RoleAuthorityKind::BudgetAnchor => {
+                check(
+                    member.bytes() == binding.len() as u64 && member.digest() == digest(&binding),
+                    "PUBLIC_RECOVERY_ROLE_AUTHORITY_BINDING",
+                )?;
+                &mut anchor
+            }
+        };
+        check(
+            slot.replace(member.path()).is_none(),
+            "PUBLIC_RECOVERY_ROLE_AUTHORITY_BINDING",
+        )?;
+    }
+    check(
+        lock.is_some() && anchor.is_some() && lock != anchor,
+        "PUBLIC_RECOVERY_ROLE_AUTHORITY_BINDING",
+    )
+}
+
+fn authenticate_restored_public_budget(
+    c: &ActorConfig,
+    bundle: &Bundle,
+    q: &cec_swap_core::terms::SignedAgreement,
+    public: &PublicActor,
+) -> Result<(cec_swap_core::public_store::SharedRoleBudget, String)> {
+    let (_, _, engine_dir, engine_keys) = paths(c);
+    for (relative, (name, hash, usage)) in &bundle.budget_files {
+        let destination = c.run.join(relative);
+        no_symlinks(&destination)?;
+        if destination.try_exists()? {
+            check(
+                hash_private_file(&destination, usage.total_bytes()?)? == *hash,
+                "PUBLIC_RECOVERY_EXTERNAL_FILE_CHANGED",
+            )?;
+        } else {
+            create_private_tree(
+                &c.run,
+                destination.parent().ok_or("PUBLIC_RECOVERY_PARENT")?,
+            )?;
+            if bundle
+                .files
+                .iter()
+                .find(|file| &file.name == name)
+                .is_some_and(|file| file.source.is_some())
+            {
+                bundle.copy_original(name, &destination)?;
+            } else {
+                write_new(&destination, &bundle.get(name)?)?;
+            }
+        }
+    }
+    let (dir, keys) = budget_paths(c);
+    let budget = cec_swap_core::public_store::SharedRoleBudget::open(
+        &c.run,
+        &dir,
+        &keys,
+        q.terms.confirmation_policy,
+        acquire_public_recovery_role(
+            c,
+            q.terms.confirmation_policy,
+            public.eth_address.ok_or("PUBLIC_RECOVERY_SIGNER")?,
+        )?,
+        bundle.agreement,
+    )?;
+    verify_public_recovery_role_authority(
+        &budget,
+        bundle.agreement,
+        q.terms.confirmation_policy,
+        public.eth_address.ok_or("PUBLIC_RECOVERY_SIGNER")?,
+    )?;
+    if bundle.native_format == NativeFormat::Joint {
+        let captured: NativeLiveCensus =
+            serde_json::from_slice(&bundle.get("metadata/native-live-census.json")?)?;
+        captured.usage.validate_for_policy(
+            cec_swap_core::public_store::WriteClass::EssentialRecovery,
+            bundle.policy_version()?,
+        )?;
+        check(
+            captured.unique_file_inodes <= captured.usage.files
+                && Some(captured.usage.native_heights) == bundle.native_history.map(|h| h.height),
+            "PUBLIC_RECOVERY_NATIVE_CENSUS_BINDING",
+        )?;
+        let roots: Vec<_> = captured
+            .roots
+            .iter()
+            .map(
+                |(member, metadata)| cec_swap_core::public_store::NativeCensusRoot {
+                    member: member.clone(),
+                    domain: if *metadata {
+                        cec_swap_core::public_store::NativeCensusDomain::Metadata
+                    } else {
+                        cec_swap_core::public_store::NativeCensusDomain::Native
+                    },
+                },
+            )
+            .collect();
+        let binding = budget.native_census_binding(&q.terms, &roots)?;
+        let (original_binding, original_roots, high_water) = budget
+            .live_native_census()?
+            .ok_or("PUBLIC_RECOVERY_NATIVE_CENSUS_BINDING")?;
+        check(
+            binding == original_binding
+                && roots == original_roots
+                && high_water.projected(captured.usage) == high_water,
+            "PUBLIC_RECOVERY_NATIVE_CENSUS_BINDING",
+        )?;
+    }
+    let expected_external: BTreeMap<_, _> = budget
+        .allocations()?
+        .into_iter()
+        .filter(|(_, sequence, _, _)| *sequence == 0)
+        .map(|(relative, _, hash, usage)| (relative, (hash, usage)))
+        .collect();
+    let supplied_external: BTreeMap<_, _> = bundle
+        .budget_files
+        .iter()
+        .map(|(relative, (_, hash, usage))| (relative.clone(), (*hash, *usage)))
+        .collect();
+    check(
+        expected_external == supplied_external,
+        "PUBLIC_RECOVERY_EXTERNAL_FILE_BINDING",
+    )?;
+    let engine = SwapEngine::capture_public_recovery(
+        &engine_dir,
+        &engine_keys,
+        public_policy_for(&q.terms),
+        budget.clone(),
+    )?;
+    check(
+        engine.swaps().len() == 1 && engine.status(bundle.agreement)?.role == c.role,
+        "SWAP_BUNDLE_ENGINE_SCOPE",
+    )?;
+    let public_state_digest = hex::encode(engine.state_digest()?);
+    let expected_engine: BTreeMap<_, _> = engine
+        .retained_object_members()?
+        .into_iter()
+        .map(|(name, hash, usage)| (format!("engine/private/{name}"), (hash, usage)))
+        .collect();
+    check(
+        expected_engine
+            == bundle
+                .retained_objects
+                .iter()
+                .filter(|(name, _)| name.starts_with("engine/private/"))
+                .map(|(name, value)| (name.clone(), *value))
+                .collect(),
+        "PUBLIC_RECOVERY_OBJECT_BINDING",
+    )?;
+
+    let (adapter, retained_headers) = cec_swap_eth::public_adapter::PublicAdapterPersistence::open(
+        &c.directory.join("adapter"),
+        &c.directory.join("adapter-keyring"),
+        budget.clone(),
+    )?;
+    let expected_adapter: BTreeMap<_, _> = adapter
+        .retained_object_members()
+        .into_iter()
+        .map(|(name, hash, usage)| (format!("adapter/private/{name}"), (hash, usage)))
+        .collect();
+    check(
+        expected_adapter
+            == bundle
+                .retained_objects
+                .iter()
+                .filter(|(name, _)| name.starts_with("adapter/private/"))
+                .map(|(name, value)| (name.clone(), *value))
+                .collect(),
+        "PUBLIC_RECOVERY_OBJECT_BINDING",
+    )?;
+    let raw = adapter.recovery_bytes()?;
+    check_adapter_lane(c, &public, q, &raw)?;
+    let recovered: cec_swap_eth::public_adapter::AdapterRecovery = serde_json::from_slice(&raw)?;
+    cec_swap_eth::public_adapter::restore_certificates(&recovered, &retained_headers)?;
+    check(
+        bundle.get("metadata/public-deployment.json")? == serde_json::to_vec(&recovered.pins)?,
+        "PUBLIC_RECOVERY_DEPLOYMENT_BINDING",
+    )?;
+    if c.directory.join("public-monitor").try_exists()? {
+        let monitor = cec_swap_eth::public_monitor::EncryptedMonitorStore::open(
+            &c.directory.join("public-monitor"),
+            &c.directory.join("public-monitor-keyring"),
+            q.terms.confirmation_policy,
+            budget.clone(),
+        )?;
+        monitor.check_current()?;
+    }
+    engine.check_current()?;
+    Ok((budget, public_state_digest))
+}
+
+fn authenticated_staging_usage(
+    bundle: &Bundle,
+    budget: &cec_swap_core::public_store::SharedRoleBudget,
+    staged_namespace: Option<&Path>,
+    staging_domains: &mut BTreeMap<PathBuf, &'static str>,
+) -> Result<(
+    cec_swap_core::public_store::Usage,
+    Vec<(PathBuf, u64, Hash)>,
+)> {
+    // Recovered original public records are classified from their signed
+    // original tickets, exactly as export_public classified them. Staging
+    // copies consume the same byte domain without inventing logical events.
+    let allocations = budget.allocations()?;
+    for member in &bundle.files {
+        if let Some(path) = &member.source {
+            if let Some(usage) = allocations
+                .iter()
+                .find(|(_, sequence, hash, _)| *sequence > 0 && *hash == member.sha256)
+                .map(|(_, _, _, usage)| usage)
+            {
+                let domain = if usage.files > 1 && usage.snapshots == 0 {
+                    "metadata"
+                } else if usage.observation_records > 0 {
+                    "observation"
+                } else if usage.snapshots > 0 {
+                    "snapshot"
+                } else {
+                    "metadata"
+                };
+                // Retained evidence objects carry their own exact byte
+                // domain and take precedence over journal-record tickets.
+                if !bundle.retained_objects.contains_key(&member.name) {
+                    staging_domains.insert(path.clone(), domain);
+                }
+            }
+        }
+    }
+    let mut transient_usage = cec_swap_core::public_store::Usage::default();
+    let mut verified_staging = Vec::new();
+    for member in &bundle.files {
+        if let Some(path) = &member.source {
+            check(
+                staged_namespace.is_some_and(|root| path.starts_with(root)),
+                "PUBLIC_RECOVERY_RELATIVE_LAYOUT",
+            )?;
+            let bytes = member.bytes.ok_or("PUBLIC_RECOVERY_ENCODING")?;
+            check(
+                hash_private_file(path, bytes)? == member.sha256,
+                "SWAP_BUNDLE_MEMBER_HASH",
+            )?;
+            let mut usage = cec_swap_core::public_store::Usage {
+                files: 1,
+                ..Default::default()
+            };
+            match staging_domains.get(path).copied().unwrap_or("metadata") {
+                "native" => usage.native_bytes = bytes,
+                "observation" => usage.observation_bytes = bytes,
+                "snapshot" => usage.snapshot_bytes = bytes,
+                _ => usage.metadata_bytes = bytes,
+            }
+            transient_usage = transient_usage.checked_add(usage)?;
+            verified_staging.push((path.clone(), bytes, member.sha256));
+        }
+    }
+    Ok((transient_usage, verified_staging))
+}
+
+// This verifier-owned value cannot be deserialized, cloned or minted by a
+// caller-selected class. It authorizes storage admission only, before protected
+// native reconstruction; the separate final import token requires verified cache.
+struct VerifiedPortableNativeRecovery {
+    scope: std::sync::Arc<PortableNativeScope>,
+}
+struct PortableNativeScope {
+    root: PathBuf,
+    budget: cec_swap_core::public_store::SharedRoleBudget,
+    binding: Hash,
+    roots: Vec<cec_swap_core::public_store::NativeCensusRoot>,
+    staging: cec_swap_core::public_store::Usage,
+    progress: std::sync::Mutex<PortableNativeProgress>,
+}
+struct PortableNativeProgress {
+    current: cec_swap_core::public_store::Usage,
+    complete: bool,
+}
+struct PortableNativePublication {
+    scope: std::sync::Arc<PortableNativeScope>,
+    domain: cec_swap_core::public_store::NativeCensusDomain,
+    growth: cec_ledger::page_store::PublicationGrowth,
+    progress: std::sync::Mutex<(i64, i64, bool)>,
+    #[cfg(feature = "local-fault-tests")]
+    observer: Option<cec_swap_core::store::retention_measurement::PublicationOrder>,
+    #[cfg(feature = "local-fault-tests")]
+    path: PathBuf,
+}
+fn apply_native_delta(value: u64, delta: i64) -> std::result::Result<u64, ()> {
+    if delta >= 0 {
+        value.checked_add(delta as u64).ok_or(())
+    } else {
+        value.checked_sub(delta.unsigned_abs()).ok_or(())
+    }
+}
+impl cec_ledger::page_store::PublicationPermit for PortableNativePublication {
+    fn materialized(&self, bytes: i64, files: i64) -> std::result::Result<(), ()> {
+        if bytes > self.growth.bytes as i64 || files > self.growth.files as i64 {
+            return Err(());
+        }
+        let mut progress = self.progress.lock().map_err(|_| ())?;
+        if progress.2 {
+            return Err(());
+        }
+        let byte_delta = bytes.checked_sub(progress.0).ok_or(())?;
+        let file_delta = files.checked_sub(progress.1).ok_or(())?;
+        let mut tracked = self.scope.progress.lock().map_err(|_| ())?;
+        let current_bytes = match self.domain {
+            cec_swap_core::public_store::NativeCensusDomain::Native => {
+                &mut tracked.current.native_bytes
+            }
+            cec_swap_core::public_store::NativeCensusDomain::Metadata => {
+                &mut tracked.current.metadata_bytes
+            }
+        };
+        *current_bytes = apply_native_delta(*current_bytes, byte_delta)?;
+        tracked.current.files = apply_native_delta(tracked.current.files, file_delta)?;
+        #[cfg(feature = "local-fault-tests")]
+        if let Some(observer) = &self.observer {
+            observer.delta(&self.path, i128::from(file_delta), i128::from(byte_delta));
+        }
+        *progress = (bytes, files, false);
+        Ok(())
+    }
+    fn published(self: Box<Self>) -> std::result::Result<(), ()> {
+        self.materialized(self.growth.retained_bytes, self.growth.retained_files)?;
+        if let Some(height) = self.growth.height {
+            let mut tracked = self.scope.progress.lock().map_err(|_| ())?;
+            tracked.current.native_heights = tracked.current.native_heights.max(height);
+        }
+        self.progress.lock().map_err(|_| ())?.2 = true;
+        Ok(())
+    }
+}
+impl Drop for PortableNativePublication {
+    fn drop(&mut self) {
+        if self.progress.lock().map_or(true, |progress| !progress.2) {
+            if let Ok(mut tracked) = self.scope.progress.lock() {
+                tracked.complete = false;
+            }
+            #[cfg(feature = "local-fault-tests")]
+            if let Some(observer) = &self.observer {
+                observer.incomplete(&self.path);
+            }
+        }
+    }
+}
+impl VerifiedPortableNativeRecovery {
+    fn into_publication(
+        self,
+    ) -> (
+        cec_ledger::page_store::PublicationBudget,
+        std::sync::Arc<PortableNativeScope>,
+    ) {
+        let scope = self.scope;
+        let callback_scope = scope.clone();
+        let publication: cec_ledger::page_store::PublicationBudget =
+            std::sync::Arc::new(move |path, growth| {
+                use cec_swap_core::public_store::{NativeCensusDomain, Usage, WriteClass};
+                no_symlinks(path).map_err(|_| ())?;
+                let relative = path.strip_prefix(&callback_scope.root).map_err(|_| ())?;
+                if relative
+                    .components()
+                    .any(|part| !matches!(part, Component::Normal(_)))
+                    || growth.bytes > i64::MAX as u64
+                    || growth.files > i64::MAX as u64
+                {
+                    return Err(());
+                }
+                let domain = callback_scope
+                    .roots
+                    .iter()
+                    .filter(|root| relative.starts_with(&root.member))
+                    .max_by_key(|root| root.member.len())
+                    .ok_or(())?
+                    .domain;
+                let current = {
+                    let tracked = callback_scope.progress.lock().map_err(|_| ())?;
+                    if !tracked.complete {
+                        return Err(());
+                    }
+                    tracked.current
+                };
+                let peak = Usage {
+                    native_bytes: if domain == NativeCensusDomain::Native {
+                        growth.bytes
+                    } else {
+                        0
+                    },
+                    metadata_bytes: if domain == NativeCensusDomain::Metadata {
+                        growth.bytes
+                    } else {
+                        0
+                    },
+                    files: growth.files,
+                    native_heights: growth
+                        .height
+                        .unwrap_or(0)
+                        .saturating_sub(current.native_heights),
+                    ..Default::default()
+                };
+                callback_scope
+                    .budget
+                    .reserve_native_growth_with_staging(
+                        current,
+                        peak,
+                        callback_scope.staging,
+                        callback_scope.binding,
+                        &callback_scope.roots,
+                        WriteClass::EssentialRecovery,
+                    )
+                    .map_err(|_| ())?;
+                Ok(Box::new(PortableNativePublication {
+                    scope: callback_scope.clone(),
+                    domain,
+                    growth,
+                    progress: std::sync::Mutex::new((0, 0, false)),
+                    #[cfg(feature = "local-fault-tests")]
+                    observer: cec_swap_core::store::retention_measurement::PublicationOrder::begin(
+                        path,
+                    ),
+                    #[cfg(feature = "local-fault-tests")]
+                    path: path.into(),
+                })
+                    as Box<dyn cec_ledger::page_store::PublicationPermit>)
+            });
+        (publication, scope)
+    }
+}
+impl PortableNativeScope {
+    fn verify_complete_census(&self, height: u64) -> Result<()> {
+        let measured = cec_swap_core::public_store::measure_live_native_census(
+            &self.root,
+            &self.roots,
+            height,
+        )?;
+        let tracked = self
+            .progress
+            .lock()
+            .map_err(|_| "PUBLIC_RECOVERY_NATIVE_ADMISSION")?;
+        check(
+            tracked.complete && tracked.current == measured.usage,
+            "PUBLIC_RECOVERY_NATIVE_ADMISSION_CENSUS",
+        )
+    }
+}
+
+fn native_phase_report_bound() -> Result<u64> {
+    let mut bytes = 0u64;
+    for phase in [
+        "PUBLIC_RECOVERY_NATIVE_ENVIRONMENT_LOAD",
+        "PUBLIC_RECOVERY_NATIVE_ARCHIVE_RESTORE",
+        "PUBLIC_RECOVERY_NATIVE_CACHE_REPAIR",
+    ] {
+        for state in ["STARTED", "FAIL"] {
+            let row =
+                serde_json::to_vec(&json!({"phase":phase,"state":state,"elapsed_ms":u64::MAX}))?;
+            bytes = bytes
+                .checked_add(row.len() as u64 + 1)
+                .ok_or("PUBLIC_RECOVERY_NATIVE_ADMISSION")?;
+        }
+    }
+    Ok(bytes)
+}
+
+/// Account every additional retained role path. Native mutable roots are measured
+/// by their authenticated high-water census; maintained public journals already
+/// debit their immutable records and three authority files. All other aliases
+/// receive independent immutable tickets, even when their inodes or bytes match.
+fn account_restored_paths(
+    c: &ActorConfig,
+    budget: &cec_swap_core::public_store::SharedRoleBudget,
+    native: &Value,
+    height: Option<u64>,
+    domains: &BTreeMap<PathBuf, &str>,
+    transient_root: Option<&Path>,
+    transient_usage: cec_swap_core::public_store::Usage,
+    pre_native_roots: Option<&[cec_swap_core::public_store::NativeCensusRoot]>,
+) -> Result<Value> {
+    use cec_swap_core::public_store::{Usage, WriteClass};
+    let before_head = budget.head()?;
+    let before_usage = budget.usage()?;
+    let before_allocations = budget.allocations()?;
+    let mut excluded = pre_native_roots
+        .unwrap_or_default()
+        .iter()
+        .map(|root| c.run.join(&root.member))
+        .collect::<Vec<_>>();
+    if let Some(height) = height {
+        let measured = native_live_census(&c.run, native, height)?;
+        let roots: Vec<_> = measured
+            .roots
+            .iter()
+            .map(
+                |(member, metadata)| cec_swap_core::public_store::NativeCensusRoot {
+                    member: member.clone(),
+                    domain: if *metadata {
+                        cec_swap_core::public_store::NativeCensusDomain::Metadata
+                    } else {
+                        cec_swap_core::public_store::NativeCensusDomain::Native
+                    },
+                },
+            )
+            .collect();
+        let (binding, original_roots, _) = budget
+            .live_native_census()?
+            .ok_or("PUBLIC_RECOVERY_NATIVE_CENSUS_BINDING")?;
+        check(
+            original_roots == roots,
+            "PUBLIC_RECOVERY_NATIVE_CENSUS_BINDING",
+        )?;
+        budget.observe_live_native_census(
+            measured.usage,
+            binding,
+            &roots,
+            WriteClass::EssentialRecovery,
+        )?;
+        excluded.extend(roots.into_iter().map(|r| c.run.join(r.member)));
+    }
+    let (_, budget_dir, budget_keys) = budget.paths()?;
+    let (_, _, engine_dir, engine_keys) = paths(c);
+    excluded.extend([
+        budget_dir,
+        budget_keys,
+        engine_dir,
+        engine_keys,
+        c.directory.join("adapter"),
+        c.directory.join("adapter-keyring"),
+        c.directory.join("public-monitor"),
+        c.directory.join("public-monitor-keyring"),
+    ]);
+    for root in &excluded {
+        check(
+            root.starts_with(&c.run) && root != &c.run,
+            "PUBLIC_RECOVERY_RELATIVE_LAYOUT",
+        )?;
+    }
+    let registered: BTreeMap<_, _> = before_allocations
+        .iter()
+        .filter(|(_, sequence, _, _)| *sequence == 0)
+        .map(|(name, _, hash, usage)| (c.run.join(name), (*hash, *usage)))
+        .collect();
+    let mut pending = vec![c.run.clone()];
+    let mut files = Vec::new();
+    let limit = budget.policy_version()?.max_files() as usize;
+    while let Some(directory) = pending.pop() {
+        for entry in private_entries_bounded(&directory, limit)? {
+            let path = entry.path();
+            no_symlinks(&path)?;
+            if excluded.iter().any(|root| path.starts_with(root)) {
+                continue;
+            }
+            let metadata = fs::symlink_metadata(&path)?;
+            if metadata.is_dir() {
+                pending.push(path);
+            } else {
+                check(metadata.is_file(), "PUBLIC_RECOVERY_PERMISSIONS")?;
+                check(files.len() < limit, "PUBLIC_RECOVERY_FILES")?;
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    let mut extra_usage = Usage::default();
+    let mut additional = Vec::new();
+    for path in files {
+        if transient_root.is_some_and(|root| path.starts_with(root)) {
+            continue;
+        }
+        let bytes = fs::metadata(&path)?.len();
+        if let Some((expected, usage)) = registered.get(&path) {
+            check(
+                bytes == usage.total_bytes()? && hash_private_file(&path, bytes)? == *expected,
+                "PUBLIC_RECOVERY_EXTERNAL_FILE_CHANGED",
+            )?;
+            continue;
+        }
+        let mut usage = Usage {
+            files: 1,
+            ..Default::default()
+        };
+        let fallback = if path.starts_with(c.directory.join("private")) {
+            "snapshot"
+        } else {
+            "metadata"
+        };
+        match domains.get(&path).copied().unwrap_or(fallback) {
+            "native" => usage.native_bytes = bytes,
+            "observation" => usage.observation_bytes = bytes,
+            "snapshot" => usage.snapshot_bytes = bytes,
+            _ => usage.metadata_bytes = bytes,
+        }
+        extra_usage = extra_usage.checked_add(usage)?;
+        additional.push((path, usage));
+    }
+    // Count all simultaneously named reconstruction files before disposal;
+    // immutable failed-effect debits and native high-water floors stay intact.
+    let peak_before_records = budget
+        .usage()?
+        .checked_add(transient_usage)?
+        .checked_add(extra_usage)?;
+    budget.export_preflight(peak_before_records)?;
+    let mut transient_peak = peak_before_records;
+    for (path, usage) in additional {
+        if budget.policy_version()? == cec_swap_core::public_policy::PolicyVersion::V1_1 {
+            budget.register_file_with_staging(
+                &path,
+                usage,
+                transient_usage,
+                WriteClass::EssentialRecovery,
+            )?;
+        } else {
+            budget.register_file(&path, usage, WriteClass::EssentialRecovery)?;
+        }
+        let measured = budget.usage()?.checked_add(transient_usage)?;
+        transient_peak = transient_peak.projected(measured);
+        budget.export_preflight(measured)?;
+    }
+    let original: BTreeSet<_> = before_allocations
+        .iter()
+        .map(|(name, sequence, hash, _)| (name.clone(), *sequence, *hash))
+        .collect();
+    let added: Vec<_> = budget
+        .allocations()?
+        .into_iter()
+        .filter(|(name, sequence, hash, _)| !original.contains(&(name.clone(), *sequence, *hash)))
+        .collect();
+    let after_head = budget.head()?;
+    Ok(json!({"before_head":before_head,"after_head":after_head,
+        "before_usage":before_usage,"after_usage":budget.usage()?,
+        "added_allocations":added,"class":"EssentialRecovery",
+        "named_aliases_count_separately":true,"transient_staging_usage":transient_usage,
+        "transient_peak_usage":transient_peak}))
+}
+pub(super) fn hash_private_file(path: &Path, expected: u64) -> Result<Hash> {
     no_symlinks(path)?;
     let mut file = OpenOptions::new()
         .read(true)
@@ -1792,6 +2831,8 @@ fn export_bundle_inner(
     public_v3: bool,
 ) -> Result<Value> {
     let r = request(request_path)?;
+    super::public_recovery::retention_events::join_registered_role(&c.run, &r.directory)?;
+    super::public_recovery::retention_events::join_registered_role(&c.run, &r.recovery_keyring)?;
     let capture_directory = if public_v3 {
         r.directory
             .parent()
@@ -1807,7 +2848,10 @@ fn export_bundle_inner(
         !r.directory.try_exists()? && !r.recovery_keyring.try_exists()?,
         "SWAP_BUNDLE_FRESH_DESTINATION",
     )?;
-    check(r.native_observer.is_none(), "SWAP_BUNDLE_EXPORT_REQUEST")?;
+    check(
+        r.native_observer.is_none() && r.independently_retained_heads.is_none(),
+        "SWAP_BUNDLE_EXPORT_REQUEST",
+    )?;
     let (native_dir, native_keys, engine_dir, engine_keys) = paths(c);
     let stores = [
         c.directory.join("private"),
@@ -1831,23 +2875,36 @@ fn export_bundle_inner(
     let s: ActorState = serde_json::from_slice(&actor_raw)?;
     let q = s.quote.as_ref().ok_or("SWAP_BUNDLE_QUOTE_REQUIRED")?;
     let agreement = q.verify()?;
+    let public_version = if public_v3 && c.public_profile.is_some() {
+        cec_swap_core::public_policy::PolicyVersion::from_agreement(&q.terms)?
+    } else {
+        cec_swap_core::public_policy::PolicyVersion::V1
+    };
     let public_bytes = private_read(&c.directory.join("public.json"), MAX_CONFIG, true)?;
     let public: PublicActor = serde_json::from_slice(&public_bytes)?;
     check_actor_lane(c, &s, &public)?;
     let public_budget = if c.public_profile.is_some() {
         check(public_v3, "PUBLIC_RECOVERY_REQUIRES_V3")?;
         let (dir, keys) = budget_paths(c);
-        Some(cec_swap_core::public_store::SharedRoleBudget::open(
+        let budget = cec_swap_core::public_store::SharedRoleBudget::open(
             &c.run,
             &dir,
             &keys,
-            cec_swap_core::public_policy::policy_digest(),
-            cec_swap_core::public_store::RoleLease::acquire(
-                cec_swap_core::public_policy::CHAIN_ID,
+            q.terms.confirmation_policy,
+            acquire_public_recovery_role(
+                c,
+                q.terms.confirmation_policy,
                 public.eth_address.ok_or("PUBLIC_RECOVERY_SIGNER")?,
             )?,
             agreement,
-        )?)
+        )?;
+        verify_public_recovery_role_authority(
+            &budget,
+            agreement,
+            q.terms.confirmation_policy,
+            public.eth_address.ok_or("PUBLIC_RECOVERY_SIGNER")?,
+        )?;
+        Some(budget)
     } else {
         None
     };
@@ -1894,7 +2951,7 @@ fn export_bundle_inner(
             Some(cec_swap_eth::public_monitor::EncryptedMonitorStore::open(
                 &dir,
                 &keys,
-                cec_swap_core::public_policy::policy_digest(),
+                q.terms.confirmation_policy,
                 budget.clone(),
             )?)
         } else {
@@ -1918,6 +2975,12 @@ fn export_bundle_inner(
         true,
     )?)?;
     let inner_native = capture_directory.join("native.age");
+    check(
+        public_version != cec_swap_core::public_policy::PolicyVersion::V1_1
+            || native_format == NativeFormat::Joint,
+        "PUBLIC_RECOVERY_V4_JOINT_REQUIRED",
+    )?;
+    super::public_recovery::retention_events::join_registered_role(&c.run, &capture_directory)?;
     let mut native_capture = match native_format {
         NativeFormat::Legacy => NativeCapture::Legacy(Wallet::open(&native_dir, &native_keys)?),
         NativeFormat::Joint => {
@@ -1941,12 +3004,24 @@ fn export_bundle_inner(
                 ),
                 "SWAP_BUNDLE_NATIVE_CONTEXT",
             )?;
-            new_dir(&capture_directory)?;
-            NativeCapture::Joint(environment.export_archive_locked(
-                &c.wallet_config(),
-                &inner_native,
-                deadline,
-            )?)
+            if public_version == cec_swap_core::public_policy::PolicyVersion::V1_1 {
+                NativeCapture::PreparedJoint(Some(environment.prepare_archive_export_locked(
+                    &c.wallet_config(),
+                    &inner_native,
+                    RuntimeArchiveExportLimits {
+                        max_archive_bytes: 8 * 1024 * 1024 * 1024,
+                        max_seen_files: public_version.max_files(),
+                    },
+                    deadline,
+                )?))
+            } else {
+                new_dir(&capture_directory)?;
+                NativeCapture::Joint(environment.export_archive_locked(
+                    &c.wallet_config(),
+                    &inner_native,
+                    deadline,
+                )?)
+            }
         }
     };
     let native_history = match &native_capture {
@@ -1955,17 +3030,31 @@ fn export_bundle_inner(
             height: snapshot.report().verified_height,
             private_generation: snapshot.report().private_generation,
         }),
+        NativeCapture::PreparedJoint(plan) => {
+            let report = plan.as_ref().ok_or("PUBLIC_RECOVERY_EXPORT_PLAN")?.report();
+            Some(NativeHistory {
+                height: report.verified_height,
+                private_generation: report.private_generation,
+            })
+        }
     };
     let native_live = if let (Some(budget), Some(protected)) = (&public_budget, &native_history) {
         let census = native_live_census(&c.run, &native, protected.height)?;
         // Retain a private diagnostic even when the measured original workspace
         // refuses admission/export. It contains aggregate counts, no key bytes.
-        write_new(
-            &capture_directory.join("native-live-census.json"),
-            &serde_json::to_vec(&census)?,
-        )?;
+        if public_version == cec_swap_core::public_policy::PolicyVersion::V1 {
+            write_new(
+                &capture_directory.join("native-live-census.json"),
+                &serde_json::to_vec(&census)?,
+            )?;
+        }
         if let NativeCapture::Joint(snapshot) = &mut native_capture {
             snapshot.check_current()?;
+        }
+        if let NativeCapture::PreparedJoint(plan) = &mut native_capture {
+            plan.as_mut()
+                .ok_or("PUBLIC_RECOVERY_EXPORT_PLAN")?
+                .check_current()?;
         }
         let roots: Vec<_> = census
             .roots
@@ -1999,7 +3088,11 @@ fn export_bundle_inner(
         }
         disjoint(&source, &r.directory)?;
         disjoint(&source, &r.recovery_keyring)?;
-        Some(HistoryCapture::open(&source)?)
+        Some(if public_v3 {
+            HistoryCapture::open_for_public(&source, public_version)?
+        } else {
+            HistoryCapture::open(&source)?
+        })
     } else {
         None
     };
@@ -2008,7 +3101,7 @@ fn export_bundle_inner(
     }
     let mut bundle = Bundle {
         schema: if public_v3 {
-            PUBLIC_SCHEMA
+            super::public_recovery::schema(public_version)
         } else {
             schema_for_pair(&c.pair)?
         }
@@ -2163,7 +3256,19 @@ fn export_bundle_inner(
         engine.export(&inner_engine)?;
     }
     if bundle.native_sidecar.is_none() {
-        bundle.add_file("native/wallet.age", &inner_native, true)?;
+        if let NativeCapture::PreparedJoint(plan) = &native_capture {
+            let usage = plan.as_ref().ok_or("PUBLIC_RECOVERY_EXPORT_PLAN")?.usage();
+            bundle.files.push(PortableFile {
+                name: "native/wallet.age".into(),
+                sha256: usage.stream_sha256,
+                hex: String::new(),
+                bytes: Some(usage.archive_bytes),
+                source: Some(inner_native.clone()),
+                identity: None,
+            });
+        } else {
+            bundle.add_file("native/wallet.age", &inner_native, true)?;
+        }
     }
     if !public_v3 {
         bundle.add_file("engine/archive.age", &inner_engine, true)?;
@@ -2211,6 +3316,214 @@ fn export_bundle_inner(
             serde_json::to_vec(census)?,
         )?;
     }
+    let mut export_job = None;
+    let mut export_job_report = None;
+    if public_version == cec_swap_core::public_policy::PolicyVersion::V1_1 {
+        use cec_swap_core::public_store::{
+            ExportJobNamespaces, ExportJobPlan, ExportOutputGroup, ExportOutputKind, Usage,
+            export_job_record_bound,
+        };
+        let budget = public_budget
+            .as_ref()
+            .ok_or("PUBLIC_RECOVERY_EXPORT_JOB_REQUIRED")?;
+        let prepared = match &native_capture {
+            NativeCapture::PreparedJoint(Some(plan)) => plan,
+            _ => return Err("PUBLIC_RECOVERY_V4_JOINT_REQUIRED".into()),
+        };
+        let native_usage = prepared.usage();
+        let inventory = prepared.inventory();
+        let native_commitment = prepared.commitment();
+        let native_temporary = inventory.temporary.to_path_buf();
+        let native_seen = inventory.seen_directory.to_path_buf();
+        let quota_bound = export_job_record_bound()?;
+        let future_quota_name = format!("budget/private/{}.age", "f".repeat(64));
+        check(
+            !bundle.files.iter().any(|f| f.name == future_quota_name),
+            "PUBLIC_RECOVERY_EXPORT_PLAN",
+        )?;
+        // The future row is counted but never fabricated as source evidence.
+        // Its final ciphertext/name/hash is captured from the original journal
+        // after the single admitted job append, before any output publication.
+        bundle.files.push(PortableFile {
+            name: future_quota_name.clone(),
+            sha256: [255; 32],
+            hex: String::new(),
+            bytes: Some(quota_bound.max_cipher_bytes()),
+            source: None,
+            identity: None,
+        });
+        let codec_plan = bundle.public_export_plan(budget, &future_quota_name)?;
+        bundle.files.pop().ok_or("PUBLIC_RECOVERY_EXPORT_PLAN")?;
+        let census_bytes = serde_json::to_vec(
+            native_live
+                .as_ref()
+                .ok_or("PUBLIC_RECOVERY_NATIVE_CENSUS_BINDING")?,
+        )?;
+        let outer_complete = serde_json::to_vec(&json!({
+            "schema": bundle.schema, "agreement": hex::encode(agreement),
+            "policy": public_version.digest(), "policy_version": public_version,
+        }))?;
+        let metadata = |bytes| Usage {
+            metadata_bytes: bytes,
+            files: 1,
+            ..Usage::default()
+        };
+        let native_archive = Usage {
+            native_bytes: native_usage.archive_bytes,
+            files: 1,
+            ..Usage::default()
+        };
+        let codec_root = r.directory.join("v4");
+        let groups = vec![
+            ExportOutputGroup::new(
+                ExportOutputKind::NativeArchive,
+                &inner_native,
+                native_archive,
+            )?,
+            ExportOutputGroup::new(
+                ExportOutputKind::NativePartial,
+                &native_temporary,
+                native_archive,
+            )?,
+            ExportOutputGroup::new(
+                ExportOutputKind::NativeSeenMarkers,
+                &native_seen,
+                Usage {
+                    files: native_usage.seen_files,
+                    ..Usage::default()
+                },
+            )?,
+            ExportOutputGroup::new(
+                ExportOutputKind::NativeCensusDiagnostic,
+                &capture_directory.join("native-live-census.json"),
+                metadata(census_bytes.len() as u64),
+            )?,
+            ExportOutputGroup::new(
+                ExportOutputKind::WrappingIdentity,
+                &r.recovery_keyring.join("identity.txt"),
+                metadata(codec_plan.identity_bytes),
+            )?,
+            ExportOutputGroup::new(
+                ExportOutputKind::CodecChunks,
+                &codec_root,
+                codec_plan.chunk_usage,
+            )?,
+            ExportOutputGroup::new(
+                ExportOutputKind::Manifest,
+                &codec_root.join("manifest.age"),
+                metadata(codec_plan.manifest_ciphertext_bound),
+            )?,
+            ExportOutputGroup::new(
+                ExportOutputKind::CodecCompletion,
+                &codec_root.join("complete.json"),
+                metadata(codec_plan.complete_bytes_bound),
+            )?,
+            ExportOutputGroup::new(
+                ExportOutputKind::OuterCompletion,
+                &r.directory.join("complete.json"),
+                metadata(outer_complete.len() as u64),
+            )?,
+        ];
+        let source_members: Vec<_> = bundle
+            .files
+            .iter()
+            .map(|f| (&f.name, f.sha256, f.bytes))
+            .collect();
+        let before_head = budget.head()?;
+        let source_binding = digest(&serde_json::to_vec(&(
+            "CEC-ETH-PUBLIC-EXPORT-SOURCE-v1",
+            agreement,
+            public_version.digest(),
+            native_commitment,
+            before_head,
+            source_members,
+        ))?);
+        let job_plan = ExportJobPlan::new(
+            super::random()?,
+            source_binding,
+            before_head,
+            ExportJobNamespaces::new(&r.directory, &capture_directory, &r.recovery_keyring)?,
+            groups,
+        )?;
+        let output_usage_bound = job_plan.output_usage()?;
+        let plan_digest = job_plan.digest()?;
+        let before_usage = budget.usage()?;
+        let authority = budget.reserve_export_job(job_plan)?;
+        // Replace the old captured budget by the genuine original post-floor
+        // journal. This is the last source-budget mutation until cap drop.
+        bundle.files.retain(|f| {
+            !f.name.starts_with("budget/private/") && !f.name.starts_with("budget/keyring/")
+        });
+        let (budget_dir, budget_keys) = budget_paths(c);
+        bundle.add_directory("budget/private", &budget_dir)?;
+        bundle.add_directory("budget/keyring", &budget_keys)?;
+        authority.check_captured_source(budget.head()?)?;
+        let quota_member = format!(
+            "budget/private/{}.age",
+            hex::encode(authority.source_head().1)
+        );
+        let quota_bytes = bundle
+            .files
+            .iter()
+            .find(|f| f.name == quota_member)
+            .and_then(|f| f.bytes)
+            .ok_or("PUBLIC_RECOVERY_EXPORT_PLAN")?;
+        check(
+            quota_bytes <= quota_bound.max_cipher_bytes(),
+            "PUBLIC_RECOVERY_EXPORT_PLAN",
+        )?;
+        verify_public_recovery_role_authority(
+            budget,
+            agreement,
+            q.terms.confirmation_policy,
+            public.eth_address.ok_or("PUBLIC_RECOVERY_SIGNER")?,
+        )?;
+        actor.check_current()?;
+        adapter.check_current()?;
+        engine.status(agreement)?;
+        native_capture.check(&capture_directory, &native_keys, &bundle)?;
+        if let Some(monitor) = &monitor {
+            monitor.check_current()?;
+        }
+        if let Some(history) = &history_capture {
+            bundle.check_history_source(history)?;
+        }
+        authority.authorize_directory(&capture_directory)?;
+        new_dir(&capture_directory)?;
+        let publication = native_export_publication(
+            &authority,
+            &capture_directory,
+            native_usage.archive_bytes,
+            native_usage.seen_files,
+        )?;
+        let prepared = match &mut native_capture {
+            NativeCapture::PreparedJoint(plan) => {
+                plan.take().ok_or("PUBLIC_RECOVERY_EXPORT_PLAN")?
+            }
+            _ => return Err("PUBLIC_RECOVERY_EXPORT_PLAN".into()),
+        };
+        native_capture = NativeCapture::Joint(prepared.publish(publication)?);
+        check(
+            hash_private_file(&inner_native, native_usage.archive_bytes)?
+                == native_usage.stream_sha256,
+            "PUBLIC_RECOVERY_EXPORT_PLAN",
+        )?;
+        let census_path = capture_directory.join("native-live-census.json");
+        authority.authorize_output(&census_path, metadata(census_bytes.len() as u64))?;
+        write_new(&census_path, &census_bytes)?;
+        authority.check_captured_source(budget.head()?)?;
+        export_job_report = Some(json!({
+            "plan_sha256": hex::encode(plan_digest), "output_usage_bound": output_usage_bound,
+            "before_usage": before_usage, "after_usage": budget.usage()?,
+            "quota_record_ciphertext_bytes": quota_bytes,
+            "quota_record_ciphertext_bound": quota_bound.max_cipher_bytes(),
+            "manifest_plaintext_bound": codec_plan.manifest_plaintext_bound,
+            "manifest_ciphertext_bound": codec_plan.manifest_ciphertext_bound,
+            "budget_head_frozen_before_outputs": true,
+            "native_publication_reports": "aggregate materialized aliases and markers; exact names bound by opaque native plan",
+        }));
+        export_job = Some((codec_plan, authority));
+    }
     bundle.validate()?;
     actor.check_current()?;
     adapter.check_current()?;
@@ -2225,14 +3538,28 @@ fn export_bundle_inner(
         native_capture.check(&capture_directory, &native_keys, &bundle)?;
     }
     if public_v3 {
+        if let Some((_, authority)) = &export_job {
+            authority.authorize_directory(&r.directory)?;
+        }
         new_dir(&r.directory)?;
         if let Some(monitor) = &monitor {
             monitor.check_current()?;
         }
+        let (codec_plan, authority) = match export_job {
+            Some((plan, authority)) => (Some(plan), Some(authority)),
+            None => (None, None),
+        };
         let counters = bundle.export_public(
-            &r.directory.join("v3"),
+            &r.directory.join(
+                if public_version == cec_swap_core::public_policy::PolicyVersion::V1 {
+                    "v3"
+                } else {
+                    "v4"
+                },
+            ),
             &r.recovery_keyring,
             public_budget.as_ref(),
+            codec_plan.zip(authority.as_ref()),
         )?;
         actor.check_current()?;
         adapter.check_current()?;
@@ -2244,15 +3571,38 @@ fn export_bundle_inner(
         if let Some(capture) = &history_capture {
             bundle.check_history_source(capture)?;
         }
-        write_new(
-            &r.directory.join("complete.json"),
-            &serde_json::to_vec(
-                &json!({"schema":PUBLIC_SCHEMA,"agreement":hex::encode(agreement)}),
-            )?,
+        if let Some(budget) = &public_budget {
+            verify_public_recovery_role_authority(
+                budget,
+                agreement,
+                q.terms.confirmation_policy,
+                public.eth_address.ok_or("PUBLIC_RECOVERY_SIGNER")?,
+            )?;
+        }
+        let complete = serde_json::to_vec(
+            &json!({"schema":bundle.schema,"agreement":hex::encode(agreement),"policy":public_version.digest(),"policy_version":public_version}),
         )?;
-        return Ok(
-            json!({"state":"PUBLIC_V3_ROLE_BUNDLE_EXPORTED","schema":PUBLIC_SCHEMA,"role":c.role,"native_format":native_format,"counters":counters,"recovery_key_required":true,"public_execution_enabled":false}),
-        );
+        if let Some(authority) = &authority {
+            authority.authorize_output(
+                &r.directory.join("complete.json"),
+                cec_swap_core::public_store::Usage {
+                    metadata_bytes: complete.len() as u64,
+                    files: 1,
+                    ..Default::default()
+                },
+            )?;
+        }
+        write_new(&r.directory.join("complete.json"), &complete)?;
+        let captured_native_report = match &native_capture {
+            NativeCapture::Joint(snapshot) => Some(serde_json::to_value(snapshot.report())?),
+            NativeCapture::Legacy(_) => None,
+            NativeCapture::PreparedJoint(_) => return Err("PUBLIC_RECOVERY_EXPORT_PLAN".into()),
+        };
+        let mut report = json!({"state":if public_version == cec_swap_core::public_policy::PolicyVersion::V1 {"PUBLIC_V3_ROLE_BUNDLE_EXPORTED"} else {"PUBLIC_V4_ROLE_BUNDLE_EXPORTED"},"schema":bundle.schema,"role":c.role,"native_format":native_format,"native_report":captured_native_report,"native_live_census":native_live,"counters":counters,"recovery_key_required":true,"public_execution_enabled":false});
+        if let Some(job) = export_job_report {
+            report["export_job"] = job;
+        }
+        return Ok(report);
     }
     let raw = serde_json::to_vec(&bundle)?;
     check(
@@ -2284,6 +3634,99 @@ fn export_bundle_inner(
     )
 }
 
+/// A successful portable import can certify query-only restoration readiness.
+/// No JSON report, caller flag or archive-derived latest head can mint this type.
+pub(super) struct VerifiedPortableImport {
+    root: PathBuf,
+    identity: (u64, [u8; 20], Hash, Hash),
+    origin: Hash,
+    head: (u64, Hash),
+}
+pub(super) struct VerifiedRecoveryQuery {
+    root: PathBuf,
+    budget: cec_swap_core::public_store::SharedRoleBudget,
+}
+pub(super) struct RecoveryStatusClient {
+    client: cec_wallet::runtime_client::RuntimeClient,
+}
+impl VerifiedPortableImport {
+    /// Consume immediately against the genuinely reopened original budget,
+    /// before any later legitimate recovery allocation advances its head.
+    pub(super) fn consume(
+        self,
+        budget: &cec_swap_core::public_store::SharedRoleBudget,
+    ) -> Result<VerifiedRecoveryQuery> {
+        check(
+            budget.paths()?.0 == self.root
+                && budget.identity()? == self.identity
+                && budget.authenticated_origin()? == self.origin
+                && budget.head()? == self.head,
+            "PUBLIC_RECOVERY_QUERY_AUTHORITY",
+        )?;
+        verify_public_recovery_role_authority(
+            budget,
+            self.identity.2,
+            self.identity.3,
+            self.identity.1,
+        )?;
+        Ok(VerifiedRecoveryQuery {
+            root: self.root,
+            budget: budget.clone(),
+        })
+    }
+}
+impl VerifiedRecoveryQuery {
+    /// The only recovery-only publication is this exact client binding. The
+    /// returned wrapper has no command retention or delivery interface.
+    pub(super) fn open_status_client(
+        self,
+        socket: &Path,
+        state: &Path,
+    ) -> Result<RecoveryStatusClient> {
+        use cec_swap_core::public_store::{Usage, WriteClass};
+        check(
+            state.starts_with(&self.root),
+            "PUBLIC_RECOVERY_QUERY_AUTHORITY",
+        )?;
+        let bytes =
+            cec_wallet::runtime_client::RuntimeClient::encoded_query_context(socket, state)?;
+        let context = state.join("context.json");
+        check(
+            !context.try_exists()?,
+            "PUBLIC_RECOVERY_QUERY_FRESH_CONTEXT",
+        )?;
+        self.budget.reserve_external_metadata(
+            &context,
+            bytes.len() as u64,
+            1,
+            WriteClass::EssentialRecovery,
+        )?;
+        write_new(&context, &bytes)?;
+        let client = cec_wallet::runtime_client::RuntimeClient::open(socket, state)?;
+        self.budget.register_file(
+            &context,
+            Usage {
+                metadata_bytes: bytes.len() as u64,
+                files: 1,
+                ..Default::default()
+            },
+            WriteClass::EssentialRecovery,
+        )?;
+        Ok(RecoveryStatusClient { client })
+    }
+}
+impl RecoveryStatusClient {
+    pub(super) fn status(&self) -> Result<cec_wallet::runtime_ipc::RuntimeResponse> {
+        Ok(self.client.status()?)
+    }
+    pub(super) fn status_details(&self) -> Result<cec_wallet::runtime_ipc::StatusPayload> {
+        Ok(self.client.status_details()?)
+    }
+}
+pub(super) struct AuthenticatedImport {
+    pub report: Value,
+    pub verified: Option<VerifiedPortableImport>,
+}
 /// Fresh private destinations only. The caller MUST reconcile through the actual
 /// pair before returning restored status or allowing any financial action.
 pub(super) fn import_bundle(
@@ -2291,13 +3734,20 @@ pub(super) fn import_bundle(
     c: &ActorConfig,
     request_path: &Path,
 ) -> Result<Value> {
-    import_bundle_inner(config_path, c, request_path, false)
+    Ok(import_bundle_inner(config_path, c, request_path, false)?.report)
 }
 pub(super) fn import_public_bundle(
     config_path: &Path,
     c: &ActorConfig,
     request_path: &Path,
 ) -> Result<Value> {
+    Ok(import_public_bundle_authenticated(config_path, c, request_path)?.report)
+}
+pub(super) fn import_public_bundle_authenticated(
+    config_path: &Path,
+    c: &ActorConfig,
+    request_path: &Path,
+) -> Result<AuthenticatedImport> {
     check(c.pair == "eth", "PUBLIC_RECOVERY_ETH_ONLY")?;
     if matches!(
         c.public_profile,
@@ -2312,7 +3762,7 @@ fn import_bundle_inner(
     c: &ActorConfig,
     request_path: &Path,
     public_v3: bool,
-) -> Result<Value> {
+) -> Result<AuthenticatedImport> {
     let r = request(request_path)?;
     check(r.operation_files.is_empty(), "SWAP_BUNDLE_IMPORT_REQUEST")?;
     let dir_meta = fs::symlink_metadata(&r.directory)?;
@@ -2328,9 +3778,11 @@ fn import_bundle_inner(
         MAX_CONFIG,
         true,
     )?)?;
-    let bundle: Bundle = if public_v3 {
+    let mut retained_staging = None;
+    let mut export_job_accounting = None;
+    let mut bundle: Bundle = if public_v3 {
         check(
-            complete["schema"] == PUBLIC_SCHEMA,
+            complete["schema"] == PUBLIC_SCHEMA || complete["schema"] == PUBLIC_SCHEMA_V4,
             "PUBLIC_RECOVERY_SCHEMA",
         )?;
         let entries = private_entries_bounded(&r.directory, 3)?;
@@ -2338,16 +3790,41 @@ fn import_bundle_inner(
             .iter()
             .map(|e| e.file_name().to_string_lossy().to_string())
             .collect();
+        let envelope_name = if complete["schema"] == PUBLIC_SCHEMA {
+            "v3"
+        } else {
+            "v4"
+        };
         check(
-            names == BTreeSet::from(["complete.json".to_string(), "v3".to_string()]),
+            names == BTreeSet::from(["complete.json".to_string(), envelope_name.to_string()]),
             "PUBLIC_RECOVERY_EXTRA_OR_MISSING",
         )?;
         let parent = c.run.parent().ok_or("PUBLIC_RECOVERY_PARENT")?;
         let staging = parent.join(format!(".public-restore-{}", hex::encode(super::random()?)));
-        let restored =
-            super::public_recovery::import(&r.directory.join("v3"), &r.recovery_keyring, &staging)?;
+        super::public_recovery::retention_events::join_registered_role(&c.run, &staging)?;
+        retained_staging = Some(staging.clone());
+        let restored = super::public_recovery::import(
+            &r.directory.join(envelope_name),
+            &r.recovery_keyring,
+            &staging,
+        )?;
         let mut bundle: Bundle = serde_json::from_value(restored.metadata)?;
-        check(bundle.schema == PUBLIC_SCHEMA, "PUBLIC_RECOVERY_SCHEMA")?;
+        export_job_accounting = restored.export_job_accounting;
+        check(
+            bundle.is_public() && bundle.schema == complete["schema"],
+            "PUBLIC_RECOVERY_SCHEMA",
+        )?;
+        check(
+            bundle.policy_version()? == restored.version,
+            "PUBLIC_RECOVERY_SCHEMA_POLICY",
+        )?;
+        if restored.version != cec_swap_core::public_policy::PolicyVersion::V1 {
+            check(
+                complete["policy"] == serde_json::to_value(restored.version.digest())?
+                    && complete["policy_version"] == serde_json::to_value(restored.version)?,
+                "PUBLIC_RECOVERY_SCHEMA_POLICY",
+            )?;
+        }
         let mut members = restored.files;
         let mut identities = restored.identities;
         for f in &mut bundle.files {
@@ -2382,6 +3859,10 @@ fn import_bundle_inner(
         bundle
     };
     bundle.validate()?;
+    check(
+        export_job_accounting.is_none() || bundle.native_format == NativeFormat::Joint,
+        "PUBLIC_RECOVERY_EXPORT_ACCOUNTING",
+    )?;
     check(complete["schema"] == bundle.schema, "SWAP_BUNDLE_SCHEMA")?;
     if let Some(sidecar) = &bundle.adapter_sidecar {
         sidecar.check_file(&r.directory)?;
@@ -2459,11 +3940,138 @@ fn import_bundle_inner(
         }
     }
     disjoint(&engine_dir, &engine_keys)?;
+    if public_v3 {
+        for path in [&engine_dir, &engine_keys] {
+            check(
+                path.starts_with(&c.run) && path != &c.run,
+                "PUBLIC_RECOVERY_RELATIVE_LAYOUT",
+            )?;
+        }
+    }
+    if c.wallet_configuration.is_some() {
+        let configuration = c.wallet_config();
+        no_symlinks(&configuration)?;
+        let relative = configuration
+            .strip_prefix(&c.run)
+            .map_err(|_| "PUBLIC_RECOVERY_RELATIVE_LAYOUT")?;
+        check(
+            !relative.as_os_str().is_empty()
+                && relative
+                    .components()
+                    .all(|part| matches!(part, Component::Normal(_))),
+            "PUBLIC_RECOVERY_RELATIVE_LAYOUT",
+        )?;
+        check(
+            !configuration.try_exists()?,
+            "SWAP_BUNDLE_FRESH_DESTINATION",
+        )?;
+        for store in [
+            &native_dir,
+            &native_keys,
+            &engine_dir,
+            &engine_keys,
+            &c.directory,
+        ] {
+            disjoint(&configuration, store)?;
+        }
+    }
     check(c.run != c.directory, "SWAP_BUNDLE_PATH_OVERLAP")?;
     check(!c.run.starts_with(&c.directory), "SWAP_BUNDLE_PATH_OVERLAP")?;
+    let latest_private_history_verified = if let Some(heads) = &r.independently_retained_heads {
+        check(
+            public_v3 && c.public_profile.is_some(),
+            "PUBLIC_RECOVERY_LATEST_PRIVATE_HISTORY_SCOPE",
+        )?;
+        for (member, expected) in [
+            ("actor/keyring/current-head", heads.actor),
+            ("native/keyring/current-head", heads.native),
+            ("engine/keyring/current-head", heads.engine),
+            ("adapter/keyring/current-head", heads.adapter),
+            ("budget/keyring/current-head", heads.budget),
+        ] {
+            check(
+                digest(&bundle.get(member)?) == expected,
+                "PUBLIC_RECOVERY_LATEST_PRIVATE_HISTORY_MISMATCH",
+            )?;
+        }
+        let retained_monitor = bundle
+            .files
+            .iter()
+            .any(|f| f.name == "monitor/keyring/current-head");
+        check(
+            retained_monitor == heads.monitor.is_some(),
+            "PUBLIC_RECOVERY_LATEST_PRIVATE_HISTORY_MISMATCH",
+        )?;
+        if let Some(expected) = heads.monitor {
+            check(
+                digest(&bundle.get("monitor/keyring/current-head")?) == expected,
+                "PUBLIC_RECOVERY_LATEST_PRIVATE_HISTORY_MISMATCH",
+            )?;
+        }
+        true
+    } else {
+        false
+    };
     // All import outputs are private and deliberately retained on failure. There
     // is no automatic cleanup/retry or replacement of a partial destination.
     new_dir(&c.run)?;
+    let mut staging_domains = BTreeMap::new();
+    let mut staged_namespace = None;
+    if let Some(original) = retained_staging {
+        let namespace = c.run.join("recovery-staging");
+        new_dir(&namespace)?;
+        let destination = namespace.join(hex::encode(super::random()?));
+        fs::rename(&original, &destination)?;
+        File::open(original.parent().ok_or("PUBLIC_RECOVERY_PARENT")?)?.sync_all()?;
+        File::open(&namespace)?.sync_all()?;
+        File::open(&c.run)?.sync_all()?;
+        staged_namespace = Some(destination.clone());
+        for member in &mut bundle.files {
+            if let Some(path) = &member.source {
+                let relative = path
+                    .strip_prefix(&original)
+                    .map_err(|_| "PUBLIC_RECOVERY_RELATIVE_LAYOUT")?;
+                let relocated = destination.join(relative);
+                let allocation = bundle
+                    .retained_objects
+                    .get(&member.name)
+                    .map(|(_, usage)| *usage)
+                    .or_else(|| {
+                        bundle
+                            .budget_files
+                            .values()
+                            .find(|(name, _, _)| name == &member.name)
+                            .map(|(_, _, usage)| *usage)
+                    });
+                let domain = if member.name.starts_with("native/keyring/")
+                    || member.name.ends_with("current-head")
+                    || member.name.ends_with("writer.lock")
+                    || member.name.starts_with("metadata/")
+                    || member.name.starts_with("budget/")
+                {
+                    "metadata"
+                } else if let Some(usage) = allocation {
+                    if usage.observation_bytes > 0 {
+                        "observation"
+                    } else if usage.snapshot_bytes > 0 {
+                        "snapshot"
+                    } else if usage.native_bytes > 0 {
+                        "native"
+                    } else {
+                        "metadata"
+                    }
+                } else if member.name.starts_with("native/") {
+                    "native"
+                } else if member.name.starts_with("actor/private/") {
+                    "snapshot"
+                } else {
+                    "metadata"
+                };
+                staging_domains.insert(relocated.clone(), domain);
+                member.source = Some(relocated);
+            }
+        }
+    }
     new_dir(&c.run.join("wallets"))?;
     new_dir(&c.run.join("keyrings"))?;
     if c.directory.parent().is_some_and(|p| !p.exists()) {
@@ -2485,13 +4093,25 @@ fn import_bundle_inner(
     check_actor_lane(c, &state, &public)?;
     if c.public_profile.is_some() {
         check(
+            bundle.policy_version()?
+                == cec_swap_core::public_policy::PolicyVersion::from_agreement(&q.terms)?,
+            "PUBLIC_RECOVERY_POLICY_BINDING",
+        )?;
+        check(
             bundle.get("metadata/public-policy.json")?
                 == serde_json::to_vec(&public_policy_for(&q.terms))?,
             "PUBLIC_RECOVERY_POLICY_BINDING",
         )?;
     }
     bundle.restore_native_keyring(&native_keys)?;
-    let native_archive = c.run.join("native-original.age");
+    let native_archive = if public_v3 {
+        c.run.join(format!(
+            "native-original-{}.age",
+            hex::encode(super::random()?)
+        ))
+    } else {
+        c.run.join("native-original.age")
+    };
     if let Some(sidecar) = &bundle.native_sidecar {
         sidecar.copy_fresh(&r.directory, &native_archive)?;
     } else if public_v3 {
@@ -2656,7 +4276,11 @@ fn import_bundle_inner(
         &c.run.join("swap-lock.bin"),
         &bundle.get("metadata/lock.bin")?,
     )?;
-    let operations = c.run.join("recovered-operations");
+    let operations = c.run.join(if public_v3 {
+        format!("recovered-operations-{}", hex::encode(super::random()?))
+    } else {
+        "recovered-operations".into()
+    });
     new_dir(&operations)?;
     let original_operation_paths: BTreeMap<String, PathBuf> = if public_v3 {
         serde_json::from_slice(&bundle.get("metadata/original-operation-paths.json")?)?
@@ -2700,7 +4324,10 @@ fn import_bundle_inner(
         "PUBLIC_RECOVERY_OPERATION_PATH",
     )?;
     if public_v3 {
-        let requests = c.run.join("recovered-destinations");
+        let requests = c.run.join(format!(
+            "recovered-destinations-{}",
+            hex::encode(super::random()?)
+        ));
         new_dir(&requests)?;
         for f in &bundle.files {
             if let Some(name) = f.name.strip_prefix("metadata/destinations/") {
@@ -2708,9 +4335,134 @@ fn import_bundle_inner(
             }
         }
     }
+    let guard_bytes = serde_json::to_vec(&json!({
+        "schema":bundle.schema,"agreement":hex::encode(bundle.agreement),"engine":if public_v3 {"AuthenticatedOriginalReadOnly"} else {"RestoreUncertain"},
+        "native_format":bundle.native_format,"native_disclosure_uncertain":true,
+        "native_restart_required":bundle.native_format==NativeFormat::Joint,
+        "latest_private_history_verified":latest_private_history_verified,
+        "eth_signing_history_ready":latest_private_history_verified,
+        "reconciliation_required":true}))?;
+    let mut original_recovery_baseline = None;
+    let mut early_authenticated = None;
+    let mut native_admission = None;
+    if bundle.schema == PUBLIC_SCHEMA_V4 && bundle.native_format == NativeFormat::Joint {
+        check(
+            latest_private_history_verified && c.public_profile.is_some(),
+            "PUBLIC_RECOVERY_NATIVE_ADMISSION_LATEST_HISTORY",
+        )?;
+        let heads = r
+            .independently_retained_heads
+            .as_ref()
+            .ok_or("PUBLIC_RECOVERY_NATIVE_ADMISSION_LATEST_HISTORY")?;
+        let (budget, state_digest) = authenticate_restored_public_budget(c, &bundle, q, &public)?;
+        check(
+            budget.policy_version()? == cec_swap_core::public_policy::PolicyVersion::V1_1,
+            "PUBLIC_RECOVERY_POLICY_BINDING",
+        )?;
+        if let Some((head, retained_usage)) = export_job_accounting {
+            budget.verify_imported_export_job(head, retained_usage)?;
+        }
+        original_recovery_baseline = Some((budget.head()?, budget.usage()?, budget.allocations()?));
+        let (binding, roots, _) = budget
+            .live_native_census()?
+            .ok_or("PUBLIC_RECOVERY_NATIVE_CENSUS_BINDING")?;
+        // This anchor was supplied independently, and the full original budget
+        // and all public histories have authenticated before any native output.
+        check(
+            digest(&private_read(
+                &native_keys.join("current-head"),
+                4096,
+                true,
+            )?) == heads.native,
+            "PUBLIC_RECOVERY_LATEST_PRIVATE_HISTORY_MISMATCH",
+        )?;
+        let (staging, _) = authenticated_staging_usage(
+            &bundle,
+            &budget,
+            staged_namespace.as_deref(),
+            &mut staging_domains,
+        )?;
+        staging_domains.insert(native_archive.clone(), "native");
+        let canonical_guard = c.directory.join("restore-uncertain.json");
+        if !canonical_guard.try_exists()? {
+            budget.reserve_external_metadata_with_staging(
+                &canonical_guard,
+                guard_bytes.len() as u64,
+                1,
+                staging,
+                cec_swap_core::public_store::WriteClass::EssentialRecovery,
+            )?;
+            write_new(&canonical_guard, &guard_bytes)?;
+        }
+        account_restored_paths(
+            c,
+            &budget,
+            &native,
+            None,
+            &staging_domains,
+            staged_namespace.as_deref(),
+            staging,
+            Some(&roots),
+        )?;
+        // Empty future roots introduce no regular-file aliases and let the
+        // authoritative native census measure the exact reconstruction baseline.
+        for root in &roots {
+            create_private_tree(&c.run, &c.run.join(&root.member))?;
+        }
+        let height = bundle
+            .native_history
+            .ok_or("SWAP_BUNDLE_HISTORY_REQUIRED")?
+            .height;
+        let current =
+            cec_swap_core::public_store::measure_live_native_census(&c.run, &roots, height)?.usage;
+        let verified = VerifiedPortableNativeRecovery {
+            scope: std::sync::Arc::new(PortableNativeScope {
+                root: c.run.clone(),
+                budget: budget.clone(),
+                binding,
+                roots,
+                staging,
+                progress: std::sync::Mutex::new(PortableNativeProgress {
+                    current,
+                    complete: true,
+                }),
+            }),
+        };
+        native_admission = Some(verified.into_publication());
+        early_authenticated = Some((budget, state_digest));
+    }
     let native_report = if bundle.native_format == NativeFormat::Joint {
+        let native_restore_started = Instant::now();
+        let phase_report = if public_v3 {
+            let path = metadata.join(format!(
+                "native-recovery-phases-{}.jsonl",
+                hex::encode(super::random()?)
+            ));
+            if let Some((_, scope)) = &native_admission {
+                scope.budget.reserve_external_metadata_with_staging(
+                    &path,
+                    native_phase_report_bound()?,
+                    1,
+                    scope.staging,
+                    cec_swap_core::public_store::WriteClass::EssentialRecovery,
+                )?;
+            }
+            write_new(&path, &[])?;
+            Some(path)
+        } else {
+            None
+        };
+        let phase_reserved_bytes = native_admission
+            .as_ref()
+            .map(|_| native_phase_report_bound())
+            .transpose()?;
         let deadline = Instant::now() + Duration::from_secs(1800);
-        let environment = RuntimeEnvironment::load_until(&c.wallet_config(), deadline)?;
+        let environment = native_recovery_phase(
+            phase_report.as_deref(),
+            "PUBLIC_RECOVERY_NATIVE_ENVIRONMENT_LOAD",
+            phase_reserved_bytes,
+            || RuntimeEnvironment::load_until(&c.wallet_config(), deadline),
+        )?;
         let ledger = environment.validated_genesis().ledger();
         check(
             (
@@ -2726,11 +4478,60 @@ fn import_bundle_inner(
             ),
             "SWAP_BUNDLE_NATIVE_CONTEXT",
         )?;
-        // Existing exact archive/current-head/identity/context validation is
-        // authoritative. A missing public cache is reported for explicit repair;
-        // this function starts no daemon and grants no reconciliation authority.
-        let report =
-            environment.restore_swap_archive(&c.wallet_config(), &native_archive, deadline)?;
+        // Exact archive/current-head/identity/context validation precedes offline
+        // cache repair from the protected prefix. No daemon or RPC is started.
+        let archive_restore_started = Instant::now();
+        let restored = native_recovery_phase(
+            phase_report.as_deref(),
+            "PUBLIC_RECOVERY_NATIVE_ARCHIVE_RESTORE",
+            phase_reserved_bytes,
+            || match &native_admission {
+                Some((publication, _)) => environment.restore_swap_archive_budgeted(
+                    &c.wallet_config(),
+                    &native_archive,
+                    deadline,
+                    publication.clone(),
+                ),
+                None => {
+                    environment.restore_swap_archive(&c.wallet_config(), &native_archive, deadline)
+                }
+            },
+        )?;
+        let archive_restore_elapsed_ms = archive_restore_started.elapsed().as_millis();
+        let mut cache_repair_elapsed_ms = 0;
+        let mut cache_repair_performed = false;
+        let report = if public_v3
+            && matches!(
+                restored.public_cache,
+                cec_wallet::runtime_daemon::PublicCacheState::RepairRequired
+            ) {
+            let destination = native_path(&native, "public_pages_v2")?;
+            let cache_repair_started = Instant::now();
+            let repaired = native_recovery_phase(
+                phase_report.as_deref(),
+                "PUBLIC_RECOVERY_NATIVE_CACHE_REPAIR",
+                phase_reserved_bytes,
+                || match &native_admission {
+                    Some((publication, _)) => environment.repair_cache_budgeted(
+                        &c.wallet_config(),
+                        &destination,
+                        deadline,
+                        publication.clone(),
+                    ),
+                    None => environment.repair_cache(&c.wallet_config(), &destination, deadline),
+                },
+            )?;
+            cache_repair_elapsed_ms = cache_repair_started.elapsed().as_millis();
+            cache_repair_performed = true;
+            check(
+                repaired.verified_height == restored.verified_height
+                    && repaired.private_generation == restored.private_generation,
+                "PUBLIC_RECOVERY_CACHE_REPAIR_BINDING",
+            )?;
+            repaired
+        } else {
+            restored
+        };
         let expected = bundle
             .native_history
             .ok_or("SWAP_BUNDLE_HISTORY_REQUIRED")?;
@@ -2742,7 +4543,15 @@ fn import_bundle_inner(
                 && report.private_generation >= expected.private_generation,
             "SWAP_BUNDLE_HISTORY_BINDING",
         )?;
-        Some(serde_json::to_value(report)?)
+        if let Some((_, scope)) = &native_admission {
+            scope.verify_complete_census(report.verified_height)?;
+        }
+        let mut report = serde_json::to_value(report)?;
+        report["phase_report"] = json!(phase_report);
+        report["recovery_timings"] = json!({"archive_restore_elapsed_ms":archive_restore_elapsed_ms,
+            "cache_repair_performed":cache_repair_performed,"cache_repair_elapsed_ms":cache_repair_elapsed_ms,
+            "native_restore_total_elapsed_ms":native_restore_started.elapsed().as_millis()});
+        Some(report)
     } else {
         None
     };
@@ -2750,190 +4559,165 @@ fn import_bundle_inner(
     if let Some(adapter) = &adapter {
         adapter.check_current()?;
     }
-    let mut public_state_digest = None;
-    if c.public_profile.is_some() {
-        for (relative, (name, hash, usage)) in &bundle.budget_files {
-            let destination = c.run.join(relative);
-            no_symlinks(&destination)?;
-            if destination.try_exists()? {
-                check(
-                    hash_private_file(&destination, usage.total_bytes()?)? == *hash,
-                    "PUBLIC_RECOVERY_EXTERNAL_FILE_CHANGED",
-                )?;
-            } else {
-                create_private_tree(
-                    &c.run,
-                    destination.parent().ok_or("PUBLIC_RECOVERY_PARENT")?,
-                )?;
-                if bundle
-                    .files
-                    .iter()
-                    .find(|file| &file.name == name)
-                    .is_some_and(|file| file.source.is_some())
-                {
-                    bundle.copy_original(name, &destination)?;
-                } else {
-                    write_new(&destination, &bundle.get(name)?)?;
-                }
-            }
+    let (restored_budget, public_state_digest) = match early_authenticated {
+        Some((budget, state_digest)) => (Some(budget), Some(state_digest)),
+        None if c.public_profile.is_some() => {
+            let (budget, state_digest) =
+                authenticate_restored_public_budget(c, &bundle, q, &public)?;
+            (Some(budget), Some(state_digest))
         }
-        let (dir, keys) = budget_paths(c);
-        let budget = cec_swap_core::public_store::SharedRoleBudget::open(
-            &c.run,
-            &dir,
-            &keys,
-            cec_swap_core::public_policy::policy_digest(),
-            cec_swap_core::public_store::RoleLease::acquire(
-                cec_swap_core::public_policy::CHAIN_ID,
-                public.eth_address.ok_or("PUBLIC_RECOVERY_SIGNER")?,
-            )?,
-            bundle.agreement,
-        )?;
-        if bundle.native_format == NativeFormat::Joint {
-            let captured: NativeLiveCensus =
-                serde_json::from_slice(&bundle.get("metadata/native-live-census.json")?)?;
-            captured
-                .usage
-                .validate(cec_swap_core::public_store::WriteClass::EssentialRecovery)?;
-            check(
-                captured.unique_file_inodes <= captured.usage.files
-                    && Some(captured.usage.native_heights)
-                        == bundle.native_history.map(|h| h.height),
-                "PUBLIC_RECOVERY_NATIVE_CENSUS_BINDING",
-            )?;
-            let roots: Vec<_> = captured
-                .roots
-                .iter()
-                .map(
-                    |(member, metadata)| cec_swap_core::public_store::NativeCensusRoot {
-                        member: member.clone(),
-                        domain: if *metadata {
-                            cec_swap_core::public_store::NativeCensusDomain::Metadata
-                        } else {
-                            cec_swap_core::public_store::NativeCensusDomain::Native
-                        },
-                    },
-                )
-                .collect();
-            let binding = budget.native_census_binding(&q.terms, &roots)?;
-            let (original_binding, original_roots, high_water) = budget
-                .live_native_census()?
-                .ok_or("PUBLIC_RECOVERY_NATIVE_CENSUS_BINDING")?;
-            check(
-                binding == original_binding
-                    && roots == original_roots
-                    && high_water.projected(captured.usage) == high_water,
-                "PUBLIC_RECOVERY_NATIVE_CENSUS_BINDING",
-            )?;
-        }
-        let expected_external: BTreeMap<_, _> = budget
-            .allocations()?
-            .into_iter()
-            .filter(|(_, sequence, _, _)| *sequence == 0)
-            .map(|(relative, _, hash, usage)| (relative, (hash, usage)))
-            .collect();
-        let supplied_external: BTreeMap<_, _> = bundle
-            .budget_files
-            .iter()
-            .map(|(relative, (_, hash, usage))| (relative.clone(), (*hash, *usage)))
-            .collect();
-        check(
-            expected_external == supplied_external,
-            "PUBLIC_RECOVERY_EXTERNAL_FILE_BINDING",
-        )?;
-        let engine = SwapEngine::capture_public_recovery(
-            &engine_dir,
-            &engine_keys,
-            public_policy_for(&q.terms),
-            budget.clone(),
-        )?;
-        check(
-            engine.swaps().len() == 1 && engine.status(bundle.agreement)?.role == c.role,
-            "SWAP_BUNDLE_ENGINE_SCOPE",
-        )?;
-        public_state_digest = Some(hex::encode(engine.state_digest()?));
-        let expected_engine: BTreeMap<_, _> = engine
-            .retained_object_members()?
-            .into_iter()
-            .map(|(name, hash, usage)| (format!("engine/private/{name}"), (hash, usage)))
-            .collect();
-        check(
-            expected_engine
-                == bundle
-                    .retained_objects
-                    .iter()
-                    .filter(|(name, _)| name.starts_with("engine/private/"))
-                    .map(|(name, value)| (name.clone(), *value))
-                    .collect(),
-            "PUBLIC_RECOVERY_OBJECT_BINDING",
-        )?;
-
-        let (adapter, retained_headers) =
-            cec_swap_eth::public_adapter::PublicAdapterPersistence::open(
-                &c.directory.join("adapter"),
-                &c.directory.join("adapter-keyring"),
-                budget.clone(),
-            )?;
-        let expected_adapter: BTreeMap<_, _> = adapter
-            .retained_object_members()
-            .into_iter()
-            .map(|(name, hash, usage)| (format!("adapter/private/{name}"), (hash, usage)))
-            .collect();
-        check(
-            expected_adapter
-                == bundle
-                    .retained_objects
-                    .iter()
-                    .filter(|(name, _)| name.starts_with("adapter/private/"))
-                    .map(|(name, value)| (name.clone(), *value))
-                    .collect(),
-            "PUBLIC_RECOVERY_OBJECT_BINDING",
-        )?;
-        let raw = adapter.recovery_bytes()?;
-        check_adapter_lane(c, &public, q, &raw)?;
-        let recovered: cec_swap_eth::public_adapter::AdapterRecovery =
-            serde_json::from_slice(&raw)?;
-        cec_swap_eth::public_adapter::restore_certificates(&recovered, &retained_headers)?;
-        check(
-            bundle.get("metadata/public-deployment.json")? == serde_json::to_vec(&recovered.pins)?,
-            "PUBLIC_RECOVERY_DEPLOYMENT_BINDING",
-        )?;
-        if c.directory.join("public-monitor").try_exists()? {
-            let monitor = cec_swap_eth::public_monitor::EncryptedMonitorStore::open(
-                &c.directory.join("public-monitor"),
-                &c.directory.join("public-monitor-keyring"),
-                cec_swap_core::public_policy::policy_digest(),
-                budget,
-            )?;
-            monitor.check_current()?;
-        }
-        engine.check_current()?;
-    }
+        None => (None, None),
+    };
     if let Some(wallet) = &wallet {
         check(
             wallet.imported_swaps_uncertain(),
             "SWAP_BUNDLE_NATIVE_GUARD",
         )?;
     }
-    write_new(
-        &c.directory.join("restore-uncertain.json"),
-        &serde_json::to_vec(&json!({
-        "schema":bundle.schema,"agreement":hex::encode(bundle.agreement),"engine":if public_v3 {"AuthenticatedOriginalReadOnly"} else {"RestoreUncertain"},
-        "native_format":bundle.native_format,"native_disclosure_uncertain":true,
-        "native_restart_required":bundle.native_format==NativeFormat::Joint,
-        "reconciliation_required":true}))?,
-    )?;
+    let canonical_guard = c.directory.join("restore-uncertain.json");
+    if !canonical_guard.try_exists()? {
+        write_new(&canonical_guard, &guard_bytes)?;
+    } else {
+        // A previous restoration guard is an original immutable retained ticket;
+        // preserve its exact bytes and keep the production execution guard active.
+        check(public_v3, "PUBLIC_RECOVERY_EXTERNAL_FILE_CHANGED")?;
+    }
+    let recovery_guard_report = if public_v3 {
+        let report = metadata.join(format!(
+            "restore-uncertain-{}.json",
+            hex::encode(super::random()?)
+        ));
+        if let Some((_, scope)) = &native_admission {
+            scope.budget.reserve_external_metadata_with_staging(
+                &report,
+                guard_bytes.len() as u64,
+                1,
+                scope.staging,
+                cec_swap_core::public_store::WriteClass::EssentialRecovery,
+            )?;
+        }
+        write_new(&report, &guard_bytes)?;
+        Some(report)
+    } else {
+        None
+    };
     let mut native_history_report = bundle.history_report()?;
     if let Some(report) = &native_report {
         native_history_report["private_generation"] = report["private_generation"].clone();
     }
-    Ok(
-        json!({"state":if bundle.native_format==NativeFormat::Joint {
+    let recovery_accounting = if let Some(budget) = &restored_budget {
+        let (transient_usage, verified_staging) = authenticated_staging_usage(
+            &bundle,
+            budget,
+            staged_namespace.as_deref(),
+            &mut staging_domains,
+        )?;
+        staging_domains.insert(native_archive.clone(), "native");
+        let mut accounting = account_restored_paths(
+            c,
+            budget,
+            &native,
+            bundle.native_history.map(|h| h.height),
+            &staging_domains,
+            staged_namespace.as_deref(),
+            transient_usage,
+            None,
+        )?;
+        if let Some((head, usage, allocations)) = &original_recovery_baseline {
+            let original: BTreeSet<_> = allocations
+                .iter()
+                .map(|(name, sequence, hash, _)| (name.clone(), *sequence, *hash))
+                .collect();
+            let added = budget
+                .allocations()?
+                .into_iter()
+                .filter(|(name, sequence, hash, _)| {
+                    !original.contains(&(name.clone(), *sequence, *hash))
+                })
+                .collect::<Vec<_>>();
+            accounting["before_head"] = serde_json::to_value(head)?;
+            accounting["before_usage"] = serde_json::to_value(usage)?;
+            accounting["added_allocations"] = serde_json::to_value(added)?;
+            accounting["native_admission_before_publication"] = json!(true);
+        }
+        let original_native = bundle
+            .files
+            .iter()
+            .find(|member| member.name == "native/wallet.age")
+            .ok_or("SWAP_BUNDLE_INCOMPLETE")?;
+        check(
+            hash_private_file(
+                &native_archive,
+                original_native.bytes.ok_or("PUBLIC_RECOVERY_ENCODING")?,
+            )? == original_native.sha256,
+            "SWAP_BUNDLE_MEMBER_HASH",
+        )?;
+        #[cfg(test)]
+        if FAIL_BEFORE_STAGING_CLEANUP.with(|fault| fault.replace(false)) {
+            CLEANUP_FAILURE_EVIDENCE.with(|slot| {
+                *slot.borrow_mut() = Some(CleanupFailureEvidence {
+                    staged: verified_staging.clone(),
+                    accounting: accounting.clone(),
+                });
+            });
+            return Err("PUBLIC_RECOVERY_TEST_PERSISTENCE_BEFORE_CLEANUP".into());
+        }
+        // All reconstructed original stores/tickets and final outputs have now
+        // authenticated and passed quota accounting. Successful temporary member
+        // copies are disposable; preserve archive and every original history.
+        for (path, bytes, expected) in verified_staging {
+            check(
+                hash_private_file(&path, bytes)? == expected,
+                "SWAP_BUNDLE_MEMBER_HASH",
+            )?;
+            let mut measurement =
+                super::public_recovery::retention_events::PathMutation::begin(&[&path])?;
+            fs::remove_file(path)?;
+            measurement.checkpoint()?;
+        }
+        if let Some(directory) = &staged_namespace {
+            File::open(directory)?.sync_all()?;
+            fs::remove_dir(directory)?;
+            File::open(directory.parent().ok_or("PUBLIC_RECOVERY_PARENT")?)?.sync_all()?;
+        }
+        Some(accounting)
+    } else {
+        None
+    };
+    let verified = if latest_private_history_verified
+        && public_v3
+        && bundle.native_format == NativeFormat::Joint
+        && native_report
+            .as_ref()
+            .is_some_and(|report| report["public_cache"] == "VERIFIED")
+        && recovery_accounting.is_some()
+    {
+        let budget = restored_budget
+            .as_ref()
+            .ok_or("PUBLIC_RECOVERY_QUERY_AUTHORITY")?;
+        verify_public_recovery_role_authority(
+            budget,
+            bundle.agreement,
+            q.terms.confirmation_policy,
+            public.eth_address.ok_or("PUBLIC_RECOVERY_SIGNER")?,
+        )?;
+        Some(VerifiedPortableImport {
+            root: budget.paths()?.0,
+            identity: budget.identity()?,
+            origin: budget.authenticated_origin()?,
+            head: budget.head()?,
+        })
+    } else {
+        None
+    };
+    Ok(AuthenticatedImport {
+        report: json!({"state":if bundle.native_format==NativeFormat::Joint {
             "PORTABLE_ROOTED_ROLE_BUNDLE_IMPORTED_RESTART_RECONCILIATION_REQUIRED"
         } else {"PORTABLE_ROLE_BUNDLE_IMPORTED_RECONCILIATION_REQUIRED"},"schema":bundle.schema,
         "native_format":bundle.native_format,"native_report":native_report,"native_history":native_history_report,
-        "role":c.role,"native_disclosure_uncertain":true,"engine_disclosure":if public_v3 {"AuthenticatedOriginalReadOnly"} else {"RestoreUncertain"},"public_state_digest":public_state_digest,"public_execution_enabled":false}),
-    )
+        "role":c.role,"recovery_guard_report":recovery_guard_report,"recovery_accounting":recovery_accounting,"native_disclosure_uncertain":true,"engine_disclosure":if public_v3 {"AuthenticatedOriginalReadOnly"} else {"RestoreUncertain"},"public_state_digest":public_state_digest,"latest_private_history_verified":latest_private_history_verified,"eth_signing_history_ready":latest_private_history_verified,"public_execution_enabled":false}),
+        verified,
+    })
 }
 
 #[cfg(test)]
@@ -2942,6 +4726,314 @@ mod tests {
     use cec_swap_core::{Secret, engine::DisclosureState, terms::*};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::fs::symlink;
+
+    #[cfg(feature = "local-fault-tests")]
+    #[test]
+    fn public_v4_role_authority_same_host_restore_preserves_inodes_and_single_charge() -> Result<()>
+    {
+        use cec_swap_core::{
+            public_policy::PolicyVersion,
+            public_store::{SharedRoleBudget, Usage},
+        };
+        let f = Fixture::new();
+        let policy = PolicyVersion::V1_1.digest();
+        let agreement = f.quote.verify()?;
+        let address = super::super::random()?[..20].try_into()?;
+        let measurement = cec_swap_core::store::retention_measurement::register(&f.config.run)?;
+        let directory = f.config.run.join("authority-budget");
+        let keyring = f.config.run.join("authority-budget-keyring");
+        let budget = SharedRoleBudget::create(
+            &f.config.run,
+            &directory,
+            &keyring,
+            policy,
+            Usage::default(),
+            acquire_public_recovery_role(&f.config, policy, address)?,
+            agreement,
+        )?;
+        verify_public_recovery_role_authority(&budget, agreement, policy, address)?;
+        let inventory = budget.role_authority_inventory()?;
+        let identities = inventory
+            .members()
+            .iter()
+            .map(|member| {
+                let metadata = fs::symlink_metadata(member.path())?;
+                Ok((
+                    member.path().to_owned(),
+                    metadata.dev(),
+                    metadata.ino(),
+                    member.bytes(),
+                    member.digest(),
+                ))
+            })
+            .collect::<std::io::Result<Vec<_>>>()?;
+        assert_eq!(
+            inventory.usage(),
+            Usage {
+                metadata_bytes: 126,
+                files: 2,
+                ..Default::default()
+            }
+        );
+        let original_head = budget.head()?;
+        let original_usage = budget.usage()?;
+        assert!(
+            verify_public_recovery_role_authority(&budget, [0x91; 32], policy, address).is_err()
+        );
+        assert!(
+            verify_public_recovery_role_authority(
+                &budget,
+                agreement,
+                PolicyVersion::V1.digest(),
+                address
+            )
+            .is_err()
+        );
+        let mut wrong_address = address;
+        wrong_address[0] ^= 1;
+        assert!(
+            verify_public_recovery_role_authority(&budget, agreement, policy, wrong_address)
+                .is_err()
+        );
+        assert_eq!(budget.head()?, original_head);
+        assert_eq!(budget.usage()?, original_usage);
+        let mut restored = f.config.clone();
+        restored.run = f.root.join("authority-restored");
+        restored.directory = restored.run.join("actor-A");
+        super::super::public_recovery::retention_events::join_registered_role(
+            &f.config.run,
+            &restored.run,
+        )?;
+        new_dir(&restored.run)?;
+        let restored_directory = restored.run.join("authority-budget");
+        let restored_keyring = restored.run.join("authority-budget-keyring");
+        for (source, destination) in [
+            (&directory, &restored_directory),
+            (&keyring, &restored_keyring),
+        ] {
+            new_dir(destination)?;
+            for entry in private_entries_bounded(source, 16)? {
+                let path = entry.path();
+                let bytes = private_read(&path, MAX_CONFIG, true)?;
+                write_new_mode(
+                    &destination.join(entry.file_name()),
+                    &bytes,
+                    fs::metadata(path)?.mode() & 0o777,
+                )?;
+            }
+        }
+        drop(budget);
+        let budget = SharedRoleBudget::open(
+            &restored.run,
+            &restored_directory,
+            &restored_keyring,
+            policy,
+            acquire_public_recovery_role(&restored, policy, address)?,
+            agreement,
+        )?;
+        verify_public_recovery_role_authority(&budget, agreement, policy, address)?;
+        assert_eq!(budget.head()?, original_head);
+        assert_eq!(budget.usage()?, original_usage);
+        let restored_inventory = budget.role_authority_inventory()?;
+        for (member, (path, device, inode, bytes, digest)) in
+            restored_inventory.members().iter().zip(identities)
+        {
+            let metadata = fs::symlink_metadata(member.path())?;
+            assert_eq!(member.path(), path);
+            assert_eq!((metadata.dev(), metadata.ino()), (device, inode));
+            assert_eq!((member.bytes(), member.digest()), (bytes, digest));
+            assert!(!member.path().starts_with(&restored.run));
+        }
+        assert_eq!(restored_inventory.usage(), inventory.usage());
+        assert!(measurement.verify_current()?.complete);
+        Ok(())
+    }
+
+    #[test]
+    fn public_v4_native_recovery_precharges_pages_and_refuses_live_staging_overflow() -> Result<()>
+    {
+        use cec_crypto::tree_pages::{PagedCommitmentTree, PublicationGrowth};
+        use cec_swap_core::{
+            public_policy::PolicyVersion,
+            public_store::{
+                NativeCensusDomain, NativeCensusRoot, RoleLease, SharedRoleBudget, Usage,
+                WriteClass,
+            },
+        };
+        for version in [PolicyVersion::V1, PolicyVersion::V1_1] {
+            let root = std::env::temp_dir().join(format!(
+                "cec-recovery-native-admission-{}",
+                hex::encode(super::super::random()?)
+            ));
+            new_dir(&root)?;
+            new_dir(&root.join("native"))?;
+            new_dir(&root.join("native/keyring"))?;
+            new_dir(&root.join("native/pages"))?;
+            new_dir(&root.join("staging"))?;
+            write_new(&root.join("staging/observation"), &[1; 17])?;
+            write_new(&root.join("staging/snapshot"), &[2; 23])?;
+            let roots = vec![
+                NativeCensusRoot {
+                    member: "native/keyring".into(),
+                    domain: NativeCensusDomain::Metadata,
+                },
+                NativeCensusRoot {
+                    member: "native/pages".into(),
+                    domain: NativeCensusDomain::Native,
+                },
+            ];
+            let address = super::super::random()?[..20].try_into()?;
+            let budget = SharedRoleBudget::create(
+                &root,
+                &root.join("budget"),
+                &root.join("budget-keyring"),
+                version.digest(),
+                Usage::default(),
+                RoleLease::acquire(cec_swap_core::public_policy::CHAIN_ID, address)?,
+                [8; 32],
+            )?;
+            let binding = [9; 32];
+            let current =
+                cec_swap_core::public_store::measure_live_native_census(&root, &roots, 1)?.usage;
+            budget.observe_live_native_census(
+                current,
+                binding,
+                &roots,
+                WriteClass::EssentialRecovery,
+            )?;
+            // This unit constructs the private numeric scope to test admission;
+            // it does not claim to execute the whole-role verifier token mint.
+            let verified = VerifiedPortableNativeRecovery {
+                scope: std::sync::Arc::new(PortableNativeScope {
+                    root: root.clone(),
+                    budget: budget.clone(),
+                    binding,
+                    roots: roots.clone(),
+                    staging: Usage {
+                        observation_bytes: 17,
+                        snapshot_bytes: 23,
+                        files: 2,
+                        ..Default::default()
+                    },
+                    progress: std::sync::Mutex::new(PortableNativeProgress {
+                        current,
+                        complete: true,
+                    }),
+                }),
+            };
+            let (publication, scope) = verified.into_publication();
+            let mut tree = PagedCommitmentTree::create(&root.join("native/pages/tree"), 4, 8)?;
+            tree.set_publication_budget(Some(publication));
+            let before = budget.head()?;
+            if version == PolicyVersion::V1 {
+                assert!(tree.append(&[[0; 32]]).is_err());
+                assert_eq!(budget.head()?, before);
+                assert_eq!(fs::read_dir(root.join("native/pages/tree"))?.count(), 0);
+                continue;
+            }
+            tree.append(&[[0; 32]])?;
+            assert!(budget.head()?.0 > before.0);
+            scope.verify_complete_census(1)?;
+            let prior = budget.head()?;
+            let usage = budget.usage()?;
+            let retained =
+                cec_swap_core::public_store::measure_live_native_census(&root, &roots, 1)?.usage;
+            let blocked = VerifiedPortableNativeRecovery {
+                scope: std::sync::Arc::new(PortableNativeScope {
+                    root: root.clone(),
+                    budget: budget.clone(),
+                    binding,
+                    roots: roots.clone(),
+                    staging: Usage {
+                        files: version
+                            .max_files()
+                            .checked_sub(usage.files)
+                            .ok_or("TEST_NATIVE_USAGE")?
+                            + 1,
+                        ..Default::default()
+                    },
+                    progress: std::sync::Mutex::new(PortableNativeProgress {
+                        current: retained,
+                        complete: true,
+                    }),
+                }),
+            };
+            let (blocked, _) = blocked.into_publication();
+            // Even zero new growth beneath the retained floor must admit the
+            // simultaneously retained transport names, before any publication.
+            assert!(
+                blocked(
+                    &root.join("native/pages/tree"),
+                    PublicationGrowth {
+                        bytes: 0,
+                        files: 0,
+                        retained_bytes: 0,
+                        retained_files: 0,
+                        height: None,
+                    }
+                )
+                .is_err()
+            );
+            assert_eq!(budget.head()?, prior);
+            assert_eq!(budget.usage()?, usage);
+            assert_eq!(
+                cec_swap_core::public_store::measure_live_native_census(&root, &roots, 1)?.usage,
+                retained
+            );
+            drop(tree);
+            drop(scope);
+            drop(blocked);
+            drop(budget);
+            let reopened = SharedRoleBudget::open(
+                &root,
+                &root.join("budget"),
+                &root.join("budget-keyring"),
+                version.digest(),
+                RoleLease::acquire(cec_swap_core::public_policy::CHAIN_ID, address)?,
+                [8; 32],
+            )?;
+            assert_eq!(reopened.head()?, prior);
+            assert_eq!(reopened.usage()?, usage);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn public_v4_native_recovery_phase_report_bound_refuses_before_append() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "cec-recovery-phase-bound-{}",
+            hex::encode(super::super::random()?)
+        ));
+        new_dir(&root)?;
+        let report = root.join("phases.jsonl");
+        write_new(&report, &[])?;
+        let bound = native_phase_report_bound()?;
+        for phase in [
+            "PUBLIC_RECOVERY_NATIVE_ENVIRONMENT_LOAD",
+            "PUBLIC_RECOVERY_NATIVE_ARCHIVE_RESTORE",
+            "PUBLIC_RECOVERY_NATIVE_CACHE_REPAIR",
+        ] {
+            native_recovery_phase(Some(&report), phase, Some(bound), || Ok(()))?;
+        }
+        assert!(fs::metadata(&report)?.len() <= bound);
+        let before = fs::read(&report)?;
+        let called = std::cell::Cell::new(false);
+        assert!(
+            native_recovery_phase(
+                Some(&report),
+                "PUBLIC_RECOVERY_NATIVE_CACHE_REPAIR",
+                Some(before.len() as u64),
+                || {
+                    called.set(true);
+                    Ok(())
+                }
+            )
+            .is_err()
+        );
+        assert!(!called.get());
+        assert_eq!(fs::read(&report)?, before);
+        Ok(())
+    }
 
     struct Fixture {
         root: PathBuf,
@@ -2989,6 +5081,7 @@ mod tests {
                 engine_directory: None,
                 engine_keyring: None,
                 actor_socket: None,
+                wallet_configuration: None,
             };
             let config_path = root.join("original-config.json");
             write_new(&config_path, &serde_json::to_vec(&config).unwrap()).unwrap();
@@ -3372,6 +5465,17 @@ mod tests {
             f
         }
         fn public_eth_history(role: Role, signed_history: bool) -> Self {
+            Self::public_eth_history_for(
+                role,
+                signed_history,
+                cec_swap_core::public_policy::PolicyVersion::V1,
+            )
+        }
+        fn public_eth_history_for(
+            role: Role,
+            signed_history: bool,
+            version: cec_swap_core::public_policy::PolicyVersion,
+        ) -> Self {
             use cec_swap_core::public_policy::*;
             use cec_swap_core::public_store::{PublicJournal, RoleLease, SharedRoleBudget, Usage};
             use cec_swap_eth::{
@@ -3411,8 +5515,8 @@ mod tests {
             terms.cec_minimum_remaining = profile.minimum_remaining;
             terms.quote_expiry = profile.activation;
             terms.deadlines = profile.deadlines;
-            terms.confirmation_policy = policy_digest();
-            terms.fees.external_funding_max = ACTION_FEE[0];
+            terms.confirmation_policy = version.digest();
+            terms.fees.external_funding_max = version.action_fee()[0];
             terms.fees.external_claim_max = ACTION_FEE[1];
             terms.fees.external_refund_max = ACTION_FEE[2];
             terms.fees.external_withdrawal_max = ACTION_FEE[3];
@@ -3490,7 +5594,7 @@ mod tests {
                 &f.config.run,
                 &dir,
                 &keys,
-                policy_digest(),
+                version.digest(),
                 Usage::default(),
                 RoleLease::acquire(CHAIN_ID, address).unwrap(),
                 agreement,
@@ -3524,7 +5628,7 @@ mod tests {
             let mut engine = PublicJournal::create(
                 &f.config.directory.join("engine"),
                 &f.config.directory.join("engine-keyring"),
-                policy_digest(),
+                version.digest(),
                 &canonical_state,
                 "PUBLIC_RECOVERY_FIXTURE_ENGINE",
                 Usage::default(),
@@ -3617,7 +5721,8 @@ mod tests {
                 nonce: f.quote.terms.nonce,
                 offer: agreement,
             };
-            let mut account = PublicAccount::initialize(
+            let mut account = PublicAccount::initialize_for(
+                version,
                 address,
                 role,
                 agreement,
@@ -3670,7 +5775,7 @@ mod tests {
                 .unwrap();
             let mut recovery = AdapterRecovery {
                 schema: 2,
-                policy: policy_digest(),
+                policy: version.digest(),
                 agreement,
                 pins,
                 terms: eth_terms,
@@ -3717,7 +5822,7 @@ mod tests {
         root: &Path,
         recovery: &mut cec_swap_eth::public_adapter::AdapterRecovery,
     ) {
-        use cec_swap_core::{adapter::Action, public_policy::GAS};
+        use cec_swap_core::adapter::Action;
         use cec_swap_eth::{
             public_account::{PublicAccount, PublicPreparation},
             public_evidence::ReceiptCertificate,
@@ -3728,6 +5833,7 @@ mod tests {
         no_symlinks(&signer).unwrap();
         let address = recovery.account.address;
         let role = recovery.account.role;
+        let selected_version = recovery.account.policy_version;
         let actions = if role == Role::CecContributor {
             vec![
                 Action::ClaimExternal,
@@ -3779,7 +5885,7 @@ mod tests {
                     value,
                     nonce: nonce as u64,
                     calldata_digest: digest(&input),
-                    gas: GAS[index],
+                    gas: selected_version.gas()[index],
                     max_fee: fee,
                     priority_fee: priority,
                     l1_fee_cap: 0,
@@ -3812,7 +5918,8 @@ mod tests {
         let rows = output["plans"].as_array().unwrap();
         assert_eq!(rows.len(), actions.len() * 4);
         let balance = 1_000_000_000_000_000_000;
-        let mut account = PublicAccount::initialize(
+        let mut account = PublicAccount::initialize_for(
+            selected_version,
             address,
             role,
             recovery.agreement,
@@ -3904,6 +6011,126 @@ mod tests {
         recovery.account = account;
     }
 
+    #[test]
+    fn public_recovery_query_authority_rechecks_reopened_budget_and_precharges_context() {
+        use cec_swap_core::{
+            public_policy::PolicyVersion,
+            public_store::{RoleLease, SharedRoleBudget, Usage, WriteClass},
+        };
+        let root = std::env::temp_dir().join(format!(
+            "cec-query-authority-{}",
+            hex::encode(super::super::random().unwrap())
+        ));
+        new_dir(&root).unwrap();
+        let keyring = root.join("budget-keyring");
+        let directory = root.join("budget");
+        let address: [u8; 20] = super::super::random().unwrap()[..20].try_into().unwrap();
+        let lease = RoleLease::acquire(cec_swap_core::public_policy::CHAIN_ID, address).unwrap();
+        let budget = SharedRoleBudget::create(
+            &root,
+            &directory,
+            &keyring,
+            PolicyVersion::V1_1.digest(),
+            Usage::default(),
+            lease.clone(),
+            [9; 32],
+        )
+        .unwrap();
+        let token = |budget: &SharedRoleBudget| VerifiedPortableImport {
+            root: budget.paths().unwrap().0,
+            identity: budget.identity().unwrap(),
+            origin: budget.authenticated_origin().unwrap(),
+            head: budget.head().unwrap(),
+        };
+        let original = token(&budget);
+        drop(budget);
+        let budget = SharedRoleBudget::open(
+            &root,
+            &directory,
+            &keyring,
+            PolicyVersion::V1_1.digest(),
+            lease,
+            [9; 32],
+        )
+        .unwrap();
+        let authority = original.consume(&budget).unwrap();
+        let before = budget.usage().unwrap();
+        let head = budget.head().unwrap();
+        let ledger_before: BTreeSet<_> = fs::read_dir(&directory)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        let ipc = root.join("ipc");
+        new_dir(&ipc).unwrap();
+        let socket = ipc.join("status.sock");
+        let state = root.join("recovery-status");
+        new_dir(&state).unwrap();
+        assert!(!state.join("context.json").exists());
+        let client = authority.open_status_client(&socket, &state).unwrap();
+        let context = state.join("context.json");
+        assert_eq!(fs::metadata(&context).unwrap().mode() & 0o777, 0o600);
+        let ledger_after: BTreeSet<_> = fs::read_dir(&directory)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        let added: Vec<_> = ledger_after.difference(&ledger_before).collect();
+        assert_eq!(added.len(), 2); // durable precharge then exact immutable ticket
+        let ledger_bytes: u64 = added.iter().map(|p| fs::metadata(p).unwrap().len()).sum();
+        assert_eq!(budget.head().unwrap().0, head.0 + 2);
+        assert_eq!(
+            budget.usage().unwrap(),
+            before
+                .checked_add(Usage {
+                    metadata_bytes: fs::metadata(&context).unwrap().len() + ledger_bytes,
+                    files: 3,
+                    ..Default::default()
+                })
+                .unwrap()
+        );
+        let current = budget.head().unwrap();
+        // Querying an unavailable daemon cannot retain or deliver a command or
+        // mutate the context/budget. The wrapper exposes only these two queries.
+        assert!(client.status().is_err());
+        assert!(client.status_details().is_err());
+        assert_eq!(budget.head().unwrap(), current);
+        assert_eq!(fs::read_dir(&state).unwrap().count(), 1);
+        let stale = token(&budget);
+        let later = root.join("legitimate-later");
+        write_new(&later, b"later").unwrap();
+        budget
+            .register_file(
+                &later,
+                Usage {
+                    metadata_bytes: 5,
+                    files: 1,
+                    ..Default::default()
+                },
+                WriteClass::EssentialRecovery,
+            )
+            .unwrap();
+        assert!(stale.consume(&budget).is_err());
+        let mut wrong_origin = token(&budget);
+        wrong_origin.origin[0] ^= 1;
+        assert!(wrong_origin.consume(&budget).is_err());
+        let mut wrong_root = token(&budget);
+        wrong_root.root = ipc;
+        assert!(wrong_root.consume(&budget).is_err());
+        let outside = std::env::temp_dir().join(format!(
+            "cec-query-outside-{}",
+            hex::encode(super::super::random().unwrap())
+        ));
+        new_dir(&outside).unwrap();
+        let unchanged = budget.head().unwrap();
+        assert!(
+            token(&budget)
+                .consume(&budget)
+                .unwrap()
+                .open_status_client(&socket, &outside)
+                .is_err()
+        );
+        assert!(!outside.join("context.json").exists());
+        assert_eq!(budget.head().unwrap(), unchanged);
+    }
     #[test]
     fn public_v3_live_native_census_counts_alias_paths_and_refuses_symlinks() {
         let f = Fixture::new();
@@ -4159,17 +6386,301 @@ mod tests {
     }
     #[test]
     fn public_v3_both_roles_restore_public_v2_journals_nonce_intents_and_budget_without_source() {
-        restore_public_roles(false);
+        restore_public_roles(
+            false,
+            cec_swap_core::public_policy::PolicyVersion::V1,
+            false,
+        );
     }
     #[test]
     #[ignore = "explicit maximum valid signed history; frozen CEC_PUBLIC_VECTOR_SIGNER test executable required"]
     fn public_v3_maximum_signed_role_histories_restore_without_source() {
         assert!(std::env::var_os("CEC_PUBLIC_VECTOR_SIGNER").is_some());
-        restore_public_roles(true);
+        restore_public_roles(true, cec_swap_core::public_policy::PolicyVersion::V1, false);
     }
-    fn restore_public_roles(signed_history: bool) {
+    #[test]
+    #[ignore = "historical V4 Legacy fixture; current ordinary V11 export requires genuine Joint source; no fabricated migration"]
+    fn public_v4_maximum_signed_role_histories_restore_with_independent_latest_heads() {
+        assert!(std::env::var_os("CEC_PUBLIC_VECTOR_SIGNER").is_some());
+        restore_public_roles(
+            true,
+            cec_swap_core::public_policy::PolicyVersion::V1_1,
+            true,
+        );
+    }
+    #[test]
+    #[ignore = "historical V4 Legacy fixture; current ordinary V11 export requires genuine Joint source"]
+    fn public_v4_without_latest_heads_remains_read_only() {
+        restore_public_roles(
+            false,
+            cec_swap_core::public_policy::PolicyVersion::V1_1,
+            false,
+        );
+    }
+    #[test]
+    #[ignore = "historical V4 Legacy fixture; use genuine Joint composed recovery for current V11 export"]
+    fn public_v4_both_roles_restore_with_independent_latest_history_and_reject_uncertain_anchor() {
+        restore_public_roles(
+            false,
+            cec_swap_core::public_policy::PolicyVersion::V1_1,
+            true,
+        );
+    }
+    #[test]
+    fn public_v4_legacy_export_refuses_before_outputs_or_budget_head_change() -> Result<()> {
+        use cec_swap_core::{public_policy::PolicyVersion, public_store::SharedRoleBudget};
         for role in [Role::CecContributor, Role::ExternalContributor] {
-            let f = Fixture::public_eth_history(role, signed_history);
+            let f = Fixture::public_eth_history_for(role, false, PolicyVersion::V1_1);
+            let directory = f.root.join("v4-legacy-refused");
+            let keyring = f.root.join("v4-legacy-refused-keyring");
+            let request = f.root.join("v4-legacy-request.json");
+            write_new(
+                &request,
+                &serde_json::to_vec(&json!({"directory":directory,"recovery_keyring":keyring}))?,
+            )?;
+            let open = || {
+                let (dir, keys) = budget_paths(&f.config);
+                SharedRoleBudget::open(
+                    &f.config.run,
+                    &dir,
+                    &keys,
+                    PolicyVersion::V1_1.digest(),
+                    acquire_public_recovery_role(
+                        &f.config,
+                        PolicyVersion::V1_1.digest(),
+                        f.config.eth_address.ok_or("TEST_ADDRESS")?,
+                    )?,
+                    f.quote.verify()?,
+                )
+                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })
+            };
+            let budget = open()?;
+            let head = budget.head()?;
+            let usage = budget.usage()?;
+            let authority = budget
+                .role_authority_inventory()?
+                .members()
+                .iter()
+                .map(|m| (m.kind(), m.bytes(), m.digest()))
+                .collect::<Vec<_>>();
+            drop(budget);
+            let error = export_public_bundle(&f.config_path, &f.config, &request)
+                .err()
+                .ok_or("TEST_LEGACY_EXPORTED")?;
+            assert_eq!(error.to_string(), "PUBLIC_RECOVERY_V4_JOINT_REQUIRED");
+            assert!(!directory.exists() && !keyring.exists());
+            assert!(!fs::read_dir(&f.root)?.any(|entry| entry.is_ok_and(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".public-v3-capture-")
+            })));
+            let budget = open()?;
+            assert_eq!((budget.head()?, budget.usage()?), (head, usage));
+            assert_eq!(
+                budget
+                    .role_authority_inventory()?
+                    .members()
+                    .iter()
+                    .map(|m| (m.kind(), m.bytes(), m.digest()))
+                    .collect::<Vec<_>>(),
+                authority
+            );
+        }
+        Ok(())
+    }
+    #[test]
+    #[ignore = "historical V4 Legacy fixture; current failure closure requires genuine Joint composed source"]
+    fn public_v4_failed_import_preserves_verified_staging_and_requires_explicit_fresh_retry() {
+        failed_import_preserves_verified_staging(cec_swap_core::public_policy::PolicyVersion::V1_1);
+    }
+    #[test]
+    fn public_v3_failed_import_preserves_verified_staging_and_requires_explicit_fresh_retry() {
+        failed_import_preserves_verified_staging(cec_swap_core::public_policy::PolicyVersion::V1);
+    }
+    fn failed_import_preserves_verified_staging(
+        version: cec_swap_core::public_policy::PolicyVersion,
+    ) {
+        use cec_swap_core::public_store::{SharedRoleBudget, Usage};
+        fn inventory(root: &Path) -> BTreeMap<PathBuf, (u64, Hash)> {
+            let mut result = BTreeMap::new();
+            let mut pending = vec![root.to_path_buf()];
+            while let Some(directory) = pending.pop() {
+                for entry in fs::read_dir(directory).unwrap() {
+                    let path = entry.unwrap().path();
+                    let metadata = fs::symlink_metadata(&path).unwrap();
+                    assert!(!metadata.file_type().is_symlink());
+                    if metadata.is_dir() {
+                        pending.push(path);
+                    } else {
+                        assert!(metadata.is_file());
+                        result.insert(
+                            path.strip_prefix(root).unwrap().to_path_buf(),
+                            (
+                                metadata.len(),
+                                hash_private_file(&path, metadata.len()).unwrap(),
+                            ),
+                        );
+                    }
+                }
+            }
+            result
+        }
+        struct ResetFault;
+        impl Drop for ResetFault {
+            fn drop(&mut self) {
+                FAIL_BEFORE_STAGING_CLEANUP.with(|fault| fault.set(false));
+            }
+        }
+        for role in [Role::CecContributor, Role::ExternalContributor] {
+            let f = Fixture::public_eth_history_for(role, false, version);
+            let archive = f.root.join("failure-portable");
+            let keyring = f.root.join("failure-portable-keyring");
+            let export_request = f.root.join("failure-export-request.json");
+            write_new(
+                &export_request,
+                &serde_json::to_vec(&json!({
+                    "directory":archive,"recovery_keyring":keyring
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            export_public_bundle(&f.config_path, &f.config, &export_request).unwrap();
+            let anchors = json!({
+                "actor":digest(&private_read(&f.config.directory.join("keyring/current-head"),4096,true).unwrap()),
+                "native":digest(&private_read(&paths(&f.config).1.join("current-head"),4096,true).unwrap()),
+                "engine":digest(&private_read(&f.config.directory.join("engine-keyring/current-head"),4096,true).unwrap()),
+                "adapter":digest(&private_read(&f.config.directory.join("adapter-keyring/current-head"),4096,true).unwrap()),
+                "budget":digest(&private_read(&f.config.directory.join("public-budget-keyring/current-head"),4096,true).unwrap())
+            });
+            // Expected latest heads are retained independently; neither retry nor
+            // import may obtain their authority from the backup being imported.
+            let anchors_path = f.root.join("independent-latest-heads.json");
+            write_new(&anchors_path, &serde_json::to_vec(&anchors).unwrap()).unwrap();
+            let original_inventory = inventory(&f.config.run);
+            let archive_inventory = inventory(&archive);
+            let recovery_keys_inventory = inventory(&keyring);
+            let preserved_source = f.root.join("preserved-unavailable-original");
+            fs::rename(&f.config.run, &preserved_source).unwrap();
+            assert!(!f.config.run.exists());
+            let failed = f.destination("failed-import");
+            let failed_config = f.root.join("failed-actor-config.json");
+            write_new(&failed_config, &serde_json::to_vec(&failed).unwrap()).unwrap();
+            let import_request = f.root.join("failure-import-request.json");
+            write_new(
+                &import_request,
+                &serde_json::to_vec(&json!({
+                    "directory":archive,"recovery_keyring":keyring,
+                    "independently_retained_heads":anchors
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let reset_fault = ResetFault;
+            CLEANUP_FAILURE_EVIDENCE.with(|slot| *slot.borrow_mut() = None);
+            FAIL_BEFORE_STAGING_CLEANUP.with(|fault| fault.set(true));
+            let error = import_public_bundle(&failed_config, &failed, &import_request).unwrap_err();
+            drop(reset_fault);
+            assert_eq!(
+                error.to_string(),
+                "PUBLIC_RECOVERY_TEST_PERSISTENCE_BEFORE_CLEANUP"
+            );
+            let evidence = CLEANUP_FAILURE_EVIDENCE
+                .with(|slot| slot.borrow_mut().take())
+                .unwrap();
+            assert!(!evidence.staged.is_empty());
+            let staged_root = evidence.staged[0].0.parent().unwrap();
+            assert_eq!(
+                fs::read_dir(staged_root).unwrap().count(),
+                evidence.staged.len()
+            );
+            for (path, bytes, hash) in &evidence.staged {
+                assert_eq!(fs::metadata(path).unwrap().len(), *bytes);
+                assert_eq!(hash_private_file(path, *bytes).unwrap(), *hash);
+            }
+            let before: Usage =
+                serde_json::from_value(evidence.accounting["before_usage"].clone()).unwrap();
+            let after: Usage =
+                serde_json::from_value(evidence.accounting["after_usage"].clone()).unwrap();
+            let transient: Usage =
+                serde_json::from_value(evidence.accounting["transient_staging_usage"].clone())
+                    .unwrap();
+            let peak: Usage =
+                serde_json::from_value(evidence.accounting["transient_peak_usage"].clone())
+                    .unwrap();
+            assert_eq!(after.projected(before), after);
+            assert!(after.files > before.files && after.metadata_bytes > before.metadata_bytes);
+            assert_eq!(transient.files, evidence.staged.len() as u64);
+            assert_eq!(peak.projected(after.checked_add(transient).unwrap()), peak);
+            let public: PublicActor =
+                serde_json::from_slice(&fs::read(failed.directory.join("public.json")).unwrap())
+                    .unwrap();
+            let (directory, keys) = budget_paths(&failed);
+            let budget = SharedRoleBudget::open(
+                &failed.run,
+                &directory,
+                &keys,
+                version.digest(),
+                acquire_public_recovery_role(
+                    &failed,
+                    version.digest(),
+                    public.eth_address.unwrap(),
+                )
+                .unwrap(),
+                f.quote.verify().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                serde_json::to_value(budget.head().unwrap()).unwrap(),
+                evidence.accounting["after_head"]
+            );
+            assert_eq!(budget.usage().unwrap(), after);
+            drop(budget);
+            let refused = super::super::run(
+                &failed_config,
+                Operation {
+                    action: "fund-external".into(),
+                    request: None,
+                    output: None,
+                    intent: Some([91; 32]),
+                    transaction: None,
+                    fault: None,
+                },
+            )
+            .unwrap_err();
+            assert_eq!(refused.to_string(), "SWAP_PRODUCTION_DISABLED");
+            let failed_inventory = inventory(&failed.run);
+            assert!(import_public_bundle(&failed_config, &failed, &import_request).is_err());
+            assert_eq!(inventory(&failed.run), failed_inventory);
+            let retry = f.destination("explicit-fresh-retry");
+            let retry_config = f.root.join("retry-actor-config.json");
+            write_new(&retry_config, &serde_json::to_vec(&retry).unwrap()).unwrap();
+            let recovered = import_public_bundle(&retry_config, &retry, &import_request).unwrap();
+            assert_eq!(recovered["latest_private_history_verified"], true);
+            assert_eq!(recovered["eth_signing_history_ready"], true);
+            assert_eq!(recovered["public_execution_enabled"], false);
+            assert_eq!(
+                fs::read_dir(retry.run.join("recovery-staging"))
+                    .unwrap()
+                    .count(),
+                0
+            );
+            assert_eq!(inventory(&failed.run), failed_inventory);
+            assert_eq!(inventory(&preserved_source), original_inventory);
+            assert_eq!(inventory(&archive), archive_inventory);
+            assert_eq!(inventory(&keyring), recovery_keys_inventory);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&fs::read(&anchors_path).unwrap()).unwrap(),
+                anchors
+            );
+        }
+    }
+    fn restore_public_roles(
+        signed_history: bool,
+        version: cec_swap_core::public_policy::PolicyVersion,
+        anchored: bool,
+    ) {
+        for role in [Role::CecContributor, Role::ExternalContributor] {
+            let f = Fixture::public_eth_history_for(role, signed_history, version);
             let request_path = f.root.join("public-v3-request.json");
             let directory = f.root.join("public-v3-bundle");
             let operation_path = f.root.join("original-public-withdrawal.json");
@@ -4208,6 +6719,11 @@ mod tests {
                 true,
             )
             .unwrap();
+            let anchors = json!({
+                "actor":digest(&private_read(&f.config.directory.join("keyring/current-head"),4096,true).unwrap()),
+                "native":digest(&private_read(&paths(&f.config).1.join("current-head"),4096,true).unwrap()),
+                "engine":digest(&original_engine), "adapter":digest(&original_adapter), "budget":digest(&original_budget)
+            });
             let exported = super::super::run(
                 &f.config_path,
                 Operation {
@@ -4220,7 +6736,10 @@ mod tests {
                 },
             )
             .unwrap();
-            assert_eq!(exported["schema"], PUBLIC_SCHEMA);
+            assert_eq!(
+                exported["schema"],
+                super::super::public_recovery::schema(version)
+            );
             fs::rename(
                 &f.config.directory,
                 f.root.join("public-original-actor-unavailable"),
@@ -4245,7 +6764,23 @@ mod tests {
             let config = f.root.join("public-restored-config.json");
             write_new(&config, &serde_json::to_vec(&target).unwrap()).unwrap();
             let import_request = f.root.join("public-import-request.json");
-            write_new(&import_request, &serde_json::to_vec(&json!({"directory":directory, "recovery_keyring":f.root.join("public-v3-keyring")})).unwrap()).unwrap();
+            let mut request =
+                json!({"directory":directory, "recovery_keyring":f.root.join("public-v3-keyring")});
+            if anchored {
+                let mut wrong = anchors.clone();
+                wrong["native"] = json!(vec![0u8; 32]);
+                request["independently_retained_heads"] = wrong;
+                let refused_request = f.root.join("refused-anchor-request.json");
+                write_new(&refused_request, &serde_json::to_vec(&request).unwrap()).unwrap();
+                let error = import_public_bundle(&config, &target, &refused_request).unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    "PUBLIC_RECOVERY_LATEST_PRIVATE_HISTORY_MISMATCH"
+                );
+                assert!(!target.run.exists() && !target.directory.exists());
+                request["independently_retained_heads"] = anchors;
+            }
+            write_new(&import_request, &serde_json::to_vec(&request).unwrap()).unwrap();
             let imported = super::super::run(
                 &config,
                 Operation {
@@ -4258,7 +6793,11 @@ mod tests {
                 },
             )
             .unwrap();
-            assert_eq!(imported["schema"], PUBLIC_SCHEMA);
+            assert_eq!(
+                imported["schema"],
+                super::super::public_recovery::schema(version)
+            );
+            assert_eq!(imported["latest_private_history_verified"], anchored);
             assert!(imported["public_state_digest"].is_string());
             assert!(
                 target
@@ -4295,7 +6834,7 @@ mod tests {
                     &target.run,
                     &dir,
                     &keys,
-                    cec_swap_core::public_policy::policy_digest(),
+                    version.digest(),
                     cec_swap_core::public_store::RoleLease::acquire(
                         cec_swap_core::public_policy::CHAIN_ID,
                         target.eth_address.unwrap(),
@@ -4373,7 +6912,7 @@ mod tests {
                 )
                 .unwrap()
             );
-            assert_eq!(
+            assert_ne!(
                 original_budget,
                 private_read(
                     &target.directory.join("public-budget-keyring/current-head"),
@@ -4382,6 +6921,138 @@ mod tests {
                 )
                 .unwrap()
             );
+            let original_budget_hash: Hash = original_budget[original_budget.len() - 32..]
+                .try_into()
+                .unwrap();
+            assert_eq!(
+                imported["recovery_accounting"]["before_head"][1],
+                json!(original_budget_hash)
+            );
+            let additions: Vec<(String, u64, Hash, cec_swap_core::public_store::Usage)> =
+                serde_json::from_value(
+                    imported["recovery_accounting"]["added_allocations"].clone(),
+                )
+                .unwrap();
+            assert!(
+                !additions
+                    .iter()
+                    .any(|(name, _, _, _)| name.starts_with("recovery-staging/"))
+            );
+            assert!(
+                imported["recovery_accounting"]["transient_staging_usage"]["files"]
+                    .as_u64()
+                    .unwrap()
+                    > 0
+            );
+            assert_eq!(
+                fs::read_dir(target.run.join("recovery-staging"))
+                    .unwrap()
+                    .count(),
+                0
+            );
+            assert!(
+                additions
+                    .iter()
+                    .any(|(name, _, _, _)| name.starts_with("native-original-")
+                        && name.ends_with(".age"))
+            );
+            assert!(
+                additions
+                    .iter()
+                    .any(|(name, _, _, _)| name.ends_with("restore-uncertain.json"))
+            );
+            for (name, sequence, hash, usage) in &additions {
+                assert_eq!(*sequence, 0);
+                assert_eq!(usage.files, 1);
+                let bytes = fs::read(target.run.join(name)).unwrap();
+                assert_eq!(bytes.len() as u64, usage.total_bytes().unwrap());
+                assert_eq!(digest(&bytes), *hash);
+            }
+            if version == cec_swap_core::public_policy::PolicyVersion::V1_1
+                && anchored
+                && !signed_history
+            {
+                let second_archive = f.root.join("second-portable");
+                let second_keyring = f.root.join("second-portable-keyring");
+                let second_export_request = f.root.join("second-export-request.json");
+                write_new(
+                    &second_export_request,
+                    &serde_json::to_vec(&json!({
+                        "directory":second_archive,"recovery_keyring":second_keyring
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+                export_public_bundle(&config, &target, &second_export_request).unwrap();
+                let mut second = f.destination("second-restored");
+                second.wallet_configuration = Some(
+                    second
+                        .run
+                        .join("recovery-metadata/second-operating-wallet.json"),
+                );
+                let second_config = f.root.join("second-actor-config.json");
+                write_new(&second_config, &serde_json::to_vec(&second).unwrap()).unwrap();
+                let second_import_request = f.root.join("second-import-request.json");
+                write_new(
+                    &second_import_request,
+                    &serde_json::to_vec(&json!({
+                        "directory":second_archive,"recovery_keyring":second_keyring
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+                let repeated =
+                    import_public_bundle(&second_config, &second, &second_import_request).unwrap();
+                assert_eq!(repeated["schema"], super::super::public_recovery::SCHEMA_V4);
+                assert_eq!(
+                    fs::read_dir(second.run.join("recovery-staging"))
+                        .unwrap()
+                        .count(),
+                    0
+                );
+                for (name, _, hash, usage) in &additions {
+                    assert_eq!(
+                        hash_private_file(&second.run.join(name), usage.total_bytes().unwrap())
+                            .unwrap(),
+                        *hash
+                    );
+                }
+                assert!(
+                    repeated["recovery_accounting"]["transient_staging_usage"]["snapshot_bytes"]
+                        .as_u64()
+                        .unwrap()
+                        > 0
+                );
+                assert!(
+                    repeated["recovery_accounting"]["transient_staging_usage"]["observation_bytes"]
+                        .as_u64()
+                        .unwrap()
+                        > 0
+                );
+            }
+            // Restart admission must authenticate each newly charged alias too.
+            let alias = target.run.join(
+                &additions
+                    .iter()
+                    .find(|(name, _, _, _)| name.starts_with("recovery-metadata/"))
+                    .unwrap()
+                    .0,
+            );
+            let alias_hold = f.root.join("held-recovery-alias");
+            fs::rename(&alias, &alias_hold).unwrap();
+            let refused_alias_request = f.root.join("refused-alias-export.json");
+            write_new(
+                &refused_alias_request,
+                &serde_json::to_vec(&json!({
+                    "directory":f.root.join("alias-export-refused"),
+                    "recovery_keyring":f.root.join("alias-export-refused-keyring")
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            assert!(export_public_bundle(&config, &target, &refused_alias_request).is_err());
+            assert!(!f.root.join("alias-export-refused").exists());
+            fs::rename(&alias_hold, &alias).unwrap();
             let retained_path = target.run.join("original-external-evidence/allocation.age");
             let missing_hold = f.root.join("held-retained-allocation.age");
             fs::rename(&retained_path, &missing_hold).unwrap();
@@ -5267,6 +7938,122 @@ mod tests {
     }
 
     #[test]
+    fn public_history_height_accepts_native_result_and_rpc_envelope_without_fallback() {
+        for (name, kind) in [
+            ("block-2.json", "block"),
+            ("commit-2.json", "signed_header"),
+        ] {
+            let direct = json!({kind:{"header":{"height":"2"}}});
+            for wrapped in [false, true] {
+                let encode = |result: Value| {
+                    serde_json::to_vec(&if wrapped {
+                        json!({"jsonrpc":"2.0","id":1,"result":result})
+                    } else {
+                        result
+                    })
+                    .unwrap()
+                };
+                check_public_history_bytes(name, &encode(direct.clone())).unwrap();
+                for bad in [
+                    json!({kind:{"header":{"height":"1"}}}),
+                    json!({kind:{"header":{"height":"02"}}}),
+                    json!({kind:{"header":{"height":2}}}),
+                    json!({kind:{"header":{}}}),
+                    json!({}),
+                    Value::Null,
+                ] {
+                    assert!(check_public_history_bytes(name, &encode(bad)).is_err());
+                }
+            }
+            for result in [Value::Null, json!(2), json!([])] {
+                let mut malformed = direct.clone();
+                malformed["result"] = result;
+                assert!(
+                    check_public_history_bytes(name, &serde_json::to_vec(&malformed).unwrap())
+                        .is_err()
+                );
+            }
+            let error = json!({"result":direct,"error":{"code":-1}});
+            assert!(
+                check_public_history_bytes(name, &serde_json::to_vec(&error).unwrap()).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn public_v4_history_capture_exceeds_local_precheck_without_widening_old_versions() {
+        use cec_swap_core::public_policy::PolicyVersion;
+        let fixture = Fixture::new();
+        let directory = fixture.root.join("public-v4-long-history");
+        new_dir(&directory).unwrap();
+        write_new(&directory.join("cache.lock"), &[]).unwrap();
+        // 512 complete block/commit pairs + the retained lock is MAX_FILES+1.
+        for height in 1..=512 {
+            for (kind, key) in [("block", "block"), ("commit", "signed_header")] {
+                write_new(
+                    &directory.join(format!("{kind}-{height}.json")),
+                    &serde_json::to_vec(&json!({key:{"header":{"height":height.to_string()}}}))
+                        .unwrap(),
+                )
+                .unwrap();
+            }
+        }
+        assert_eq!(
+            private_entries_bounded(&directory, MAX_FILES + 1)
+                .unwrap()
+                .len(),
+            MAX_FILES + 1
+        );
+        assert!(HistoryCapture::open(&directory).is_err());
+        assert!(HistoryCapture::open_for_public(&directory, PolicyVersion::V1).is_err());
+        assert!(HistoryCapture::open_with_limit(&directory, MAX_FILES).is_err());
+        let lease = HistoryCapture::open_for_public(&directory, PolicyVersion::V1_1).unwrap();
+        assert!(HistoryCapture::open_for_public(&directory, PolicyVersion::V1_1).is_err());
+        let mut bundle = Bundle {
+            schema: PUBLIC_SCHEMA_V4.into(),
+            role: fixture.config.role,
+            pair: "eth".into(),
+            agreement: fixture.quote.verify().unwrap(),
+            observer_sha256: [0; 32],
+            native_format: NativeFormat::Joint,
+            native_history: Some(NativeHistory {
+                height: 512,
+                private_generation: 7,
+            }),
+            native_sidecar: None,
+            adapter_sidecar: None,
+            retained_objects: BTreeMap::new(),
+            budget_files: BTreeMap::new(),
+            files: vec![],
+        };
+        bundle.capture_history(&lease).unwrap();
+        bundle.validate_history().unwrap();
+        bundle.check_history_source(&lease).unwrap();
+        assert_eq!(bundle.files.len(), MAX_FILES);
+        assert!(bundle.files.iter().all(|member| member.source.is_some()));
+        drop(lease);
+        assert!(HistoryCapture::open_with_limit(&directory, MAX_FILES + 1).is_ok());
+        // Neither the larger census nor successful locking admits missing or
+        // linked lock files. All original members and their bytes remain intact.
+        let missing = fixture.root.join("public-v4-missing-lock");
+        new_dir(&missing).unwrap();
+        assert!(HistoryCapture::open_for_public(&missing, PolicyVersion::V1_1).is_err());
+        std::os::unix::fs::symlink(directory.join("cache.lock"), missing.join("cache.lock"))
+            .unwrap();
+        assert!(HistoryCapture::open_for_public(&missing, PolicyVersion::V1_1).is_err());
+        let wrong = fixture.root.join("public-v4-wrong-lock");
+        new_dir(&wrong).unwrap();
+        write_new(&wrong.join("cache.lock"), b"not an empty lock").unwrap();
+        assert!(HistoryCapture::open_for_public(&wrong, PolicyVersion::V1_1).is_err());
+        assert_eq!(
+            private_entries_bounded(&directory, MAX_FILES + 1)
+                .unwrap()
+                .len(),
+            MAX_FILES + 1
+        );
+    }
+
+    #[test]
     fn exact_public_prefix_is_leased_preserved_and_refuses_partial_or_changed_sources() {
         let f = Fixture::new();
         let directory = f.root.join("original-public-history");
@@ -5274,7 +8061,15 @@ mod tests {
         write_new(&directory.join("cache.lock"), &[]).unwrap();
         for height in 1..=2 {
             for kind in ["block", "commit"] {
-                let bytes = if kind == "block" {
+                let bytes = if height == 2 {
+                    let key = if kind == "block" {
+                        "block"
+                    } else {
+                        "signed_header"
+                    };
+                    serde_json::to_string(&json!({key:{"header":{"height":height.to_string()}}}))
+                        .unwrap()
+                } else if kind == "block" {
                     format!(
                         " {{\"result\":{{\"block\":{{\"header\":{{\"height\":\"{height}\"}}}}}}}} "
                     )

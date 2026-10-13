@@ -16,10 +16,90 @@ use std::{
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
         Arc,
+        atomic::{AtomicU64, Ordering},
     },
 };
+
+/// Numeric persistence budget; no ledger, signing or replay authority. Opt-in
+/// users reserve the simultaneous temporary/alias peak before creating a path.
+#[derive(Clone, Copy, Debug)]
+pub struct PublicationGrowth {
+    pub bytes: u64,
+    pub files: u64,
+    pub retained_bytes: i64,
+    pub retained_files: i64,
+    pub height: Option<u64>,
+}
+pub trait PublicationPermit {
+    /// Actual simultaneous new bytes/paths since this batch began, never its
+    /// reserved estimate. Called after actual writes/link/rename/remove events.
+    fn materialized(&self, bytes: i64, files: i64) -> std::result::Result<(), ()>;
+    fn published(self: Box<Self>) -> std::result::Result<(), ()>;
+}
+pub type PublicationBudget = Arc<
+    dyn Fn(&Path, PublicationGrowth) -> std::result::Result<Box<dyn PublicationPermit>, ()>
+        + Send
+        + Sync,
+>;
+
+/// Optional local observation fallback. A required operational callback always
+/// wins, including a dead/refused authority; instrumentation never substitutes.
+pub fn publication_budget(
+    path: &Path,
+    operational: Option<PublicationBudget>,
+) -> Option<PublicationBudget> {
+    if operational.is_some() {
+        return operational;
+    }
+    #[cfg(feature = "local-fault-tests")]
+    if let Ok(registry) = publication_observers().lock() {
+        return registry
+            .iter()
+            .filter(|(root, _)| path.starts_with(root))
+            .max_by_key(|(root, _)| root.components().count())
+            .map(|(_, budget)| budget.clone());
+    }
+    let _ = path;
+    None
+}
+#[cfg(feature = "local-fault-tests")]
+fn publication_observers()
+-> &'static std::sync::Mutex<std::collections::BTreeMap<PathBuf, PublicationBudget>> {
+    static OBSERVERS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::BTreeMap<PathBuf, PublicationBudget>>,
+    > = std::sync::OnceLock::new();
+    OBSERVERS.get_or_init(Default::default)
+}
+#[cfg(feature = "local-fault-tests")]
+pub struct PublicationObserverLease(PathBuf);
+#[cfg(feature = "local-fault-tests")]
+impl Drop for PublicationObserverLease {
+    fn drop(&mut self) {
+        if let Ok(mut registry) = publication_observers().lock() {
+            registry.remove(&self.0);
+        }
+    }
+}
+#[cfg(feature = "local-fault-tests")]
+pub fn register_publication_observer(
+    root: &Path,
+    budget: PublicationBudget,
+) -> std::result::Result<PublicationObserverLease, ()> {
+    if !root.is_absolute()
+        || root
+            .components()
+            .any(|c| !matches!(c, Component::RootDir | Component::Normal(_)))
+    {
+        return Err(());
+    }
+    let mut registry = publication_observers().lock().map_err(|_| ())?;
+    if registry.contains_key(root) {
+        return Err(());
+    }
+    registry.insert(root.into(), budget);
+    Ok(PublicationObserverLease(root.into()))
+}
 
 const DEPTH: u8 = 32;
 const STRIDE: u8 = 8;
@@ -464,10 +544,15 @@ pub struct PagedCommitmentTree {
     append_limit: usize,
     work: TreePageWork,
     observations: Option<Observations>,
+    publication_budget: Option<PublicationBudget>,
     #[cfg(test)]
     fail_next_directory_sync: bool,
 }
 impl PagedCommitmentTree {
+    pub fn set_publication_budget(&mut self, budget: Option<PublicationBudget>) {
+        self.publication_budget = budget;
+    }
+
     pub fn create(directory: &Path, cache_limit: usize, append_limit: usize) -> Result<Self> {
         Self::create_observed(directory, cache_limit, append_limit, false)
     }
@@ -572,6 +657,7 @@ impl PagedCommitmentTree {
             append_limit,
             work: TreePageWork::default(),
             observations: observed.then(Default::default),
+            publication_budget: None,
             #[cfg(test)]
             fail_next_directory_sync: false,
         };
@@ -783,6 +869,23 @@ impl PagedCommitmentTree {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(TreePageError::Io(e)),
             }
+            let publication = publication_budget(&this.directory, this.publication_budget.clone());
+            let permit = publication
+                .as_ref()
+                .map(|budget| {
+                    budget(
+                        &this.directory,
+                        PublicationGrowth {
+                            bytes: (raw.len() as u64).checked_mul(2).ok_or(())?,
+                            files: 2,
+                            retained_bytes: i64::try_from(raw.len()).map_err(|_| ())?,
+                            retained_files: 1,
+                            height: None,
+                        },
+                    )
+                })
+                .transpose()
+                .map_err(|_| TreePageError::Limit)?;
             let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
             let temporary = this
                 .directory
@@ -794,6 +897,9 @@ impl PagedCommitmentTree {
                     .mode(0o600)
                     .custom_flags(0x20000)
                     .open(&temporary))?;
+                if let Some(p) = &permit {
+                    p.materialized(0, 1).map_err(|_| TreePageError::Limit)?;
+                }
                 let mut written = 0;
                 while written < raw.len() {
                     let count = io(file.write(&raw[written..]))?;
@@ -804,12 +910,20 @@ impl PagedCommitmentTree {
                     }
                     add(&mut this.work.bytes_written, count as u64)?;
                     written += count;
+                    if let Some(p) = &permit {
+                        p.materialized(written as i64, 1)
+                            .map_err(|_| TreePageError::Limit)?;
+                    }
                 }
                 io(file.set_permissions(fs::Permissions::from_mode(0o444)))?;
                 this.sync_file(&file)?;
                 match fs::hard_link(&temporary, &path) {
                     Ok(()) => {
                         add(&mut this.work.pages_written, 1)?;
+                        if let Some(p) = &permit {
+                            p.materialized(2 * raw.len() as i64, 2)
+                                .map_err(|_| TreePageError::Limit)?;
+                        }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                         this.forget(object);
@@ -819,6 +933,10 @@ impl PagedCommitmentTree {
                     Err(e) => return Err(TreePageError::Io(e)),
                 }
                 io(fs::remove_file(&temporary))?;
+                if let Some(p) = &permit {
+                    p.materialized(raw.len() as i64, 1)
+                        .map_err(|_| TreePageError::Limit)?;
+                }
                 this.sync_directory()?;
                 Ok(())
             })();
@@ -826,6 +944,9 @@ impl PagedCommitmentTree {
                 let _ = fs::remove_file(&temporary);
             }
             result?;
+            if let Some(p) = permit {
+                p.published().map_err(|_| TreePageError::Limit)?;
+            }
             // An existing object could have entered the cache during a concurrent
             // publication race; do not grow the cache with duplicate keys.
             if !this.cache.iter().any(|(id, _)| *id == object) {

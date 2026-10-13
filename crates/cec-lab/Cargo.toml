@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+local-fault-tests = ["cec-wallet/local-fault-tests"]
+
 [dependencies]
 cec-core = { path = "../cec-core", version = "=0.1.0" }
 cec-crypto = { path = "../cec-crypto", version = "=0.1.0" }

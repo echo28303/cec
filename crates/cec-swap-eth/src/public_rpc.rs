@@ -128,6 +128,12 @@ pub enum RpcError {
 /// One attempt only. The scheduler owns retry/backoff and releases store leases
 /// before waiting. Implementations must invoke the guard at the body-write edge.
 pub trait RpcTransport: Send + Sync {
+    /// Available only to explicitly compiled local qualification transports.
+    /// The shipped public transport never supplies this local capability.
+    #[cfg(feature = "local-fault-tests")]
+    fn qualification_endpoint(&self) -> Option<SocketAddr> {
+        None
+    }
     fn request(
         &self,
         method: RpcMethod,

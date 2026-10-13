@@ -16,6 +16,1006 @@ use std::{
     path::{Path, PathBuf},
 };
 
+fn public_evidence_binding_checks(
+    evidence: &cec_swap_core::public_policy::CecVerifiedEvidence,
+    verified_ref: Hash,
+    expected_branches: [Hash; 2],
+    role: Role,
+    common_now_latest: u64,
+) -> [bool; 5] {
+    let owns_selected = matches!(
+        (&evidence.state, role),
+        (LegState::Claimed { .. }, Role::ExternalContributor)
+            | (LegState::Refunded { .. }, Role::CecContributor)
+    );
+    [
+        evidence.evidence_ref == verified_ref,
+        evidence.branches == expected_branches,
+        evidence.time.seconds <= common_now_latest,
+        evidence.observed_at <= common_now_latest,
+        !evidence.recipient_spendable || owns_selected,
+    ]
+}
+
+/// Injected timeline for an owned loopback qualification only. It has no wire,
+/// serialization, CLI or configuration representation. Advancement never renews
+/// a permit: every permit and worker still measures elapsed real `Instant` time.
+#[cfg(any(test, feature = "local-fault-tests"))]
+#[derive(Clone)]
+pub struct QualificationNativeClock(std::sync::Arc<QualificationNativeClockInner>);
+#[cfg(any(test, feature = "local-fault-tests"))]
+struct QualificationNativeClockInner {
+    progress: std::sync::Mutex<(u64, u64)>,
+    initial: u64,
+    endpoint: std::net::SocketAddr,
+}
+#[cfg(any(test, feature = "local-fault-tests"))]
+impl QualificationNativeClock {
+    pub fn new(raw_seconds: u64, endpoint: std::net::SocketAddr) -> Result<Self> {
+        if raw_seconds == 0 || !endpoint.ip().is_loopback() || endpoint.port() == 0 {
+            return Err(Error::ProductionDisabled);
+        }
+        raw_seconds.checked_add(172800).ok_or(Error::Deadline)?;
+        Ok(Self(std::sync::Arc::new(QualificationNativeClockInner {
+            progress: std::sync::Mutex::new((raw_seconds, 0)),
+            initial: raw_seconds,
+            endpoint,
+        })))
+    }
+    pub fn advance_to(&self, raw_seconds: u64) -> Result<()> {
+        if raw_seconds
+            .checked_sub(self.0.initial)
+            .ok_or(Error::Rollback)?
+            > 172800
+        {
+            return Err(Error::Deadline);
+        }
+        let mut progress = self.0.progress.lock().map_err(|_| Error::Persistence)?;
+        if raw_seconds < progress.0 {
+            return Err(Error::Rollback);
+        }
+        if raw_seconds != progress.0 && progress.1 != 0 {
+            return Err(Error::Busy);
+        }
+        progress.0 = raw_seconds;
+        Ok(())
+    }
+    pub fn common_upper(&self, uncertainty: u64) -> Result<u64> {
+        if uncertainty == 0 || uncertainty > 86400 {
+            return Err(Error::Deadline);
+        }
+        self.0
+            .progress
+            .lock()
+            .map_err(|_| Error::Persistence)?
+            .0
+            .checked_add(uncertainty)
+            .ok_or(Error::Deadline)
+    }
+    /// Engine permits apply the unchanged public policy's additional five
+    /// seconds after the adapter/common observation upper bound.
+    pub fn engine_safety_now(&self, uncertainty: u64) -> Result<u64> {
+        self.common_upper(uncertainty)?
+            .checked_add(5)
+            .ok_or(Error::Deadline)
+    }
+    fn hold(&self) -> Result<QualificationClockLease> {
+        let mut progress = self.0.progress.lock().map_err(|_| Error::Persistence)?;
+        progress.1 = progress.1.checked_add(1).ok_or(Error::Limit)?;
+        Ok(QualificationClockLease(self.clone()))
+    }
+    fn matches_endpoints(&self, endpoints: &[std::net::SocketAddr]) -> bool {
+        endpoints == [self.0.endpoint]
+    }
+}
+
+#[cfg(any(test, feature = "local-fault-tests"))]
+pub(crate) struct QualificationClockLease(QualificationNativeClock);
+#[cfg(any(test, feature = "local-fault-tests"))]
+impl Drop for QualificationClockLease {
+    fn drop(&mut self) {
+        if let Ok(mut progress) = self.0.0.progress.lock() {
+            progress.1 = progress.1.saturating_sub(1);
+        }
+    }
+}
+#[cfg(not(any(test, feature = "local-fault-tests")))]
+pub(crate) struct QualificationClockLease;
+
+/// Local actor and its caller hold the same account owner and budget object.
+/// This capability is process-local and has no wire or serialization format.
+#[derive(Clone)]
+pub struct ActorPublicAuthority(std::sync::Arc<ActorPublicAuthorityInner>);
+#[cfg(any(test, feature = "local-fault-tests"))]
+struct FirstPublicRefusals {
+    origin: std::time::Instant,
+    events: std::sync::Mutex<Vec<(&'static str, String, u64)>>,
+}
+#[cfg(any(test, feature = "local-fault-tests"))]
+impl FirstPublicRefusals {
+    fn new() -> Self {
+        Self {
+            origin: std::time::Instant::now(),
+            events: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+    fn record(&self, stage: &'static str, error: &Error) {
+        if let Ok(mut events) = self.events.lock() {
+            if events.len() < 32 && !events.iter().any(|(old, _, _)| *old == stage) {
+                events.push((
+                    stage,
+                    error.to_string(),
+                    u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX),
+                ));
+            }
+        }
+    }
+    fn snapshot(&self) -> Vec<(String, String, u64)> {
+        self.events
+            .lock()
+            .map(|events| {
+                events
+                    .iter()
+                    .map(|(stage, class, elapsed)| ((*stage).into(), class.clone(), *elapsed))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+struct ActorPublicAuthorityInner {
+    #[cfg(any(test, feature = "local-fault-tests"))]
+    qualification_clock: std::sync::Mutex<Option<QualificationNativeClock>>,
+    #[cfg(any(test, feature = "local-fault-tests"))]
+    diagnostics: std::sync::Mutex<std::collections::VecDeque<(String, String)>>,
+    #[cfg(any(test, feature = "local-fault-tests"))]
+    recipient_capture:
+        std::sync::Mutex<Option<crate::swap_native::VerifiedNativeRecipientSpendabilitySnapshot>>,
+    #[cfg(any(test, feature = "local-fault-tests"))]
+    recipient_counterpart:
+        std::sync::Mutex<Option<crate::swap_native::VerifiedNativeRecipientSpendabilitySnapshot>>,
+    #[cfg(any(test, feature = "local-fault-tests"))]
+    recipient_validated:
+        std::sync::Mutex<Option<crate::swap_native::VerifiedNativeRecipientSpendabilitySnapshot>>,
+    #[cfg(any(test, feature = "local-fault-tests"))]
+    first_refusals: FirstPublicRefusals,
+    paths: crate::swap_native::NativePublicStoragePaths,
+    agreement: Agreement,
+    role: Role,
+    budget: cec_swap_core::public_store::SharedRoleBudget,
+    storage: std::sync::Arc<ActorStorageGate>,
+    census: std::sync::Mutex<ActorScopeCensus>,
+    census_recovery: std::sync::atomic::AtomicBool,
+    publication: std::sync::Mutex<Option<NativePublicationState>>,
+    operations: std::sync::Mutex<
+        std::collections::BTreeMap<
+            (u8, Hash),
+            cec_swap_core::public_policy::NativePublicStoragePermit,
+        >,
+    >,
+}
+#[derive(Clone, Copy)]
+struct NativePublicationState {
+    current: cec_swap_core::public_store::Usage,
+    observed_peak: cec_swap_core::public_store::Usage,
+    complete: bool,
+}
+struct NativePublicationTicket {
+    authority: std::sync::Weak<ActorPublicAuthorityInner>,
+    growth: cec_ledger::page_store::PublicationGrowth,
+    domain: cec_swap_core::public_store::NativeCensusDomain,
+    progress: std::sync::Mutex<(i64, i64, bool)>,
+    #[cfg(feature = "local-fault-tests")]
+    observer: Option<cec_swap_core::store::retention_measurement::PublicationOrder>,
+    #[cfg(feature = "local-fault-tests")]
+    path: std::path::PathBuf,
+}
+fn apply_signed(value: u64, delta: i64) -> std::result::Result<u64, ()> {
+    if delta >= 0 {
+        value.checked_add(delta as u64).ok_or(())
+    } else {
+        value.checked_sub(delta.unsigned_abs()).ok_or(())
+    }
+}
+impl cec_ledger::page_store::PublicationPermit for NativePublicationTicket {
+    fn materialized(&self, bytes: i64, files: i64) -> std::result::Result<(), ()> {
+        if bytes > self.growth.bytes as i64 || files > self.growth.files as i64 {
+            return Err(());
+        }
+        let authority = self.authority.upgrade().ok_or(())?;
+        let mut progress = self.progress.lock().map_err(|_| ())?;
+        if progress.2 {
+            return Err(());
+        }
+        let byte_delta = bytes.checked_sub(progress.0).ok_or(())?;
+        let file_delta = files.checked_sub(progress.1).ok_or(())?;
+        let mut tracked = authority.publication.lock().map_err(|_| ())?;
+        let tracked = tracked.as_mut().ok_or(())?;
+        let current_bytes = match self.domain {
+            cec_swap_core::public_store::NativeCensusDomain::Native => {
+                &mut tracked.current.native_bytes
+            }
+            cec_swap_core::public_store::NativeCensusDomain::Metadata => {
+                &mut tracked.current.metadata_bytes
+            }
+        };
+        *current_bytes = apply_signed(*current_bytes, byte_delta)?;
+        tracked.current.files = apply_signed(tracked.current.files, file_delta)?;
+        tracked.observed_peak = tracked.observed_peak.projected(tracked.current);
+        #[cfg(feature = "local-fault-tests")]
+        if let Some(observer) = &self.observer {
+            observer.delta(&self.path, i128::from(file_delta), i128::from(byte_delta));
+        }
+        *progress = (bytes, files, false);
+        Ok(())
+    }
+    fn published(self: Box<Self>) -> std::result::Result<(), ()> {
+        self.materialized(self.growth.retained_bytes, self.growth.retained_files)?;
+        let authority = self.authority.upgrade().ok_or(())?;
+        if let Some(height) = self.growth.height {
+            let mut tracked = authority.publication.lock().map_err(|_| ())?;
+            let tracked = tracked.as_mut().ok_or(())?;
+            tracked.current.native_heights = tracked.current.native_heights.max(height);
+        }
+        self.progress.lock().map_err(|_| ())?.2 = true;
+        Ok(())
+    }
+}
+impl Drop for NativePublicationTicket {
+    fn drop(&mut self) {
+        if self.progress.lock().map_or(true, |p| !p.2) {
+            if let Some(authority) = self.authority.upgrade() {
+                if let Ok(mut tracked) = authority.publication.lock() {
+                    if let Some(tracked) = tracked.as_mut() {
+                        tracked.complete = false;
+                    }
+                }
+            }
+            #[cfg(feature = "local-fault-tests")]
+            if let Some(observer) = &self.observer {
+                observer.incomplete(&self.path);
+            }
+        }
+    }
+}
+#[cfg(feature = "local-fault-tests")]
+struct LocalPublicationObservation {
+    observer: Option<cec_swap_core::store::retention_measurement::PublicationOrder>,
+    path: std::path::PathBuf,
+    growth: cec_ledger::page_store::PublicationGrowth,
+    progress: std::cell::RefCell<(i64, i64, bool)>,
+}
+#[cfg(feature = "local-fault-tests")]
+impl cec_ledger::page_store::PublicationPermit for LocalPublicationObservation {
+    fn materialized(&self, bytes: i64, files: i64) -> std::result::Result<(), ()> {
+        let mut prior = self.progress.borrow_mut();
+        if prior.2 {
+            return Err(());
+        }
+        if let Some(observer) = &self.observer {
+            observer.delta(
+                &self.path,
+                i128::from(files - prior.1),
+                i128::from(bytes - prior.0),
+            );
+        }
+        *prior = (bytes, files, false);
+        Ok(())
+    }
+    fn published(self: Box<Self>) -> std::result::Result<(), ()> {
+        self.materialized(self.growth.retained_bytes, self.growth.retained_files)?;
+        self.progress.borrow_mut().2 = true;
+        Ok(())
+    }
+}
+#[cfg(feature = "local-fault-tests")]
+impl Drop for LocalPublicationObservation {
+    fn drop(&mut self) {
+        if !self.progress.borrow().2 {
+            if let Some(observer) = &self.observer {
+                observer.incomplete(&self.path);
+            }
+        }
+    }
+}
+/// Local numeric instrumentation only. Register before bootstrap/import; it
+/// cannot mint quota, keys, native/public authority or a completed replay.
+#[cfg(feature = "local-fault-tests")]
+pub fn register_local_publication_observer(
+    root: &Path,
+) -> Result<cec_crypto::tree_pages::PublicationObserverLease> {
+    cec_crypto::tree_pages::register_publication_observer(
+        root,
+        std::sync::Arc::new(|path, growth| {
+            Ok(Box::new(LocalPublicationObservation {
+                observer: cec_swap_core::store::retention_measurement::PublicationOrder::begin(
+                    path,
+                ),
+                path: path.into(),
+                growth,
+                progress: std::cell::RefCell::new((0, 0, false)),
+            })
+                as Box<dyn cec_ledger::page_store::PublicationPermit>)
+        }),
+    )
+    .map_err(|_| Error::Busy)
+}
+struct ActorStorageGate {
+    held: std::sync::Mutex<bool>,
+    changed: std::sync::Condvar,
+}
+pub(crate) struct ActorStorageGuard(std::sync::Arc<ActorStorageGate>);
+impl Drop for ActorStorageGuard {
+    fn drop(&mut self) {
+        if let Ok(mut held) = self.0.held.lock() {
+            *held = false;
+            self.0.changed.notify_all();
+        }
+    }
+}
+#[derive(Default)]
+struct ActorScopeCensus {
+    next: u64,
+    request: Option<u64>,
+    snapshot: Option<std::sync::Arc<ActorCensusSnapshot>>,
+}
+pub(crate) struct ActorCensusSnapshot {
+    pub lease: std::sync::Arc<cec_abci::joint_head::ProtectedReadLease>,
+    pub roots: Vec<cec_swap_core::public_store::NativeCensusRoot>,
+    pub height: u64,
+}
+struct ActorEthScopeState {
+    authority: ActorPublicAuthority,
+    census: std::sync::Arc<ActorCensusSnapshot>,
+    class: cec_swap_core::public_store::WriteClass,
+}
+impl ActorEthScopeState {
+    fn check(&self) -> Result<()> {
+        self.census
+            .lease
+            .check_current()
+            .map_err(|_| Error::Rollback)?;
+        let budget = self.authority.budget();
+        let (root, _, _) = budget.paths()?;
+        let census = cec_swap_core::public_store::measure_live_native_census(
+            &root,
+            &self.census.roots,
+            self.census.height,
+        )?;
+        self.census
+            .lease
+            .check_current()
+            .map_err(|_| Error::Rollback)?;
+        let binding = budget.native_census_binding(&self.authority.0.agreement, &census.roots)?;
+        budget.observe_live_native_census(census.usage, binding, &census.roots, self.class)?;
+        self.authority
+            .reconcile_native_publication_census(census.usage)?;
+        if self.class == cec_swap_core::public_store::WriteClass::Routine
+            && !budget.exposure_capacity()?
+        {
+            return Err(Error::Limit);
+        }
+        Ok(())
+    }
+}
+struct ActorEthOperationGuard {
+    state: std::sync::Arc<ActorEthScopeState>,
+    active: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<ActorEthScopeState>>>>,
+    _cache: crate::runtime_history::CacheOwner,
+    _storage: ActorStorageGuard,
+    _clock: Option<QualificationClockLease>,
+}
+impl PublicNativeOperationScope for ActorEthOperationGuard {
+    fn check(&self) -> Result<()> {
+        self.state.check()
+    }
+}
+impl Drop for ActorEthOperationGuard {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.active.lock() {
+            *active = None;
+        }
+    }
+}
+fn actor_authorities() -> &'static std::sync::Mutex<
+    std::collections::BTreeMap<PathBuf, std::sync::Weak<ActorPublicAuthorityInner>>,
+> {
+    static AUTHORITIES: std::sync::OnceLock<
+        std::sync::Mutex<
+            std::collections::BTreeMap<PathBuf, std::sync::Weak<ActorPublicAuthorityInner>>,
+        >,
+    > = std::sync::OnceLock::new();
+    AUTHORITIES.get_or_init(Default::default)
+}
+pub(crate) fn is_public_actor_network(
+    schema: u16,
+    external: &cec_swap_core::terms::ExternalNetwork,
+) -> bool {
+    schema == 2
+        && matches!(external, cec_swap_core::terms::ExternalNetwork::EthereumEth { chain_id, .. } if *chain_id != 31337)
+}
+pub(crate) fn actor_public_authority_for_pages(pages: &Path) -> Option<ActorPublicAuthority> {
+    let pages = pages.canonicalize().ok()?;
+    actor_authorities()
+        .lock()
+        .ok()?
+        .get(&pages)?
+        .upgrade()
+        .map(ActorPublicAuthority)
+}
+impl ActorPublicAuthority {
+    /// Registration is available only in an explicitly selected local test build.
+    /// Backend configuration must independently match all original held roots.
+    #[cfg(any(test, feature = "local-fault-tests"))]
+    pub fn register(
+        paths: crate::swap_native::NativePublicStoragePaths,
+        agreement: Agreement,
+        role: Role,
+        budget: cec_swap_core::public_store::SharedRoleBudget,
+    ) -> Result<Self> {
+        cec_swap_core::public_policy::PublicPolicy {
+            cec_genesis: agreement.cec_genesis,
+            cec_network: agreement.cec_network,
+            cec_configuration: agreement.cec_configuration,
+            native_profile: agreement.native_profile,
+            external: agreement.external.clone(),
+        }
+        .accepts(&agreement)?;
+        let account: [u8; 20] = match role {
+            Role::CecContributor => agreement.external_claim_destination.as_slice(),
+            Role::ExternalContributor => agreement.external_refund_destination.as_slice(),
+        }
+        .try_into()
+        .map_err(|_| Error::Terms)?;
+        let version = cec_swap_core::public_policy::PolicyVersion::from_agreement(&agreement)?;
+        if budget.identity()?
+            != (
+                cec_swap_core::public_policy::CHAIN_ID,
+                account,
+                agreement.digest()?,
+                version.digest(),
+            )
+        {
+            return Err(Error::Intent);
+        }
+        let pages = paths
+            .public_pages
+            .as_ref()
+            .ok_or(Error::Terms)?
+            .canonicalize()
+            .map_err(|_| Error::Permissions)?;
+        let mut registered = actor_authorities().lock().map_err(|_| Error::Persistence)?;
+        if registered
+            .get(&pages)
+            .and_then(std::sync::Weak::upgrade)
+            .is_some()
+        {
+            return Err(Error::Busy);
+        }
+        let authority = Self(std::sync::Arc::new(ActorPublicAuthorityInner {
+            diagnostics: std::sync::Mutex::new(Default::default()),
+            qualification_clock: std::sync::Mutex::new(None),
+            recipient_capture: std::sync::Mutex::new(None),
+            recipient_counterpart: std::sync::Mutex::new(None),
+            recipient_validated: std::sync::Mutex::new(None),
+            first_refusals: FirstPublicRefusals::new(),
+            paths,
+            agreement,
+            role,
+            budget,
+            storage: std::sync::Arc::new(ActorStorageGate {
+                held: std::sync::Mutex::new(false),
+                changed: std::sync::Condvar::new(),
+            }),
+            census: std::sync::Mutex::new(ActorScopeCensus::default()),
+            census_recovery: std::sync::atomic::AtomicBool::new(false),
+            publication: std::sync::Mutex::new(None),
+            operations: std::sync::Mutex::new(Default::default()),
+        }));
+        registered.insert(pages, std::sync::Arc::downgrade(&authority.0));
+        Ok(authority)
+    }
+    /// Same registration checks as `register`, with an immutable locally bound
+    /// clock. The backend checks its actual endpoint again before every sample.
+    #[cfg(any(test, feature = "local-fault-tests"))]
+    pub fn register_with_qualification_clock(
+        paths: crate::swap_native::NativePublicStoragePaths,
+        agreement: Agreement,
+        role: Role,
+        budget: cec_swap_core::public_store::SharedRoleBudget,
+        clock: QualificationNativeClock,
+    ) -> Result<Self> {
+        let authority = Self::register(paths, agreement, role, budget)?;
+        *authority
+            .0
+            .qualification_clock
+            .lock()
+            .map_err(|_| Error::Persistence)? = Some(clock);
+        Ok(authority)
+    }
+    pub(crate) fn qualification_latest(
+        &self,
+        endpoints: &[std::net::SocketAddr],
+        uncertainty: u64,
+    ) -> Result<Option<u64>> {
+        #[cfg(any(test, feature = "local-fault-tests"))]
+        if let Some(clock) = self
+            .0
+            .qualification_clock
+            .lock()
+            .map_err(|_| Error::Persistence)?
+            .as_ref()
+        {
+            if !clock.matches_endpoints(endpoints) {
+                return Err(Error::ProductionDisabled);
+            }
+            return Ok(Some(clock.common_upper(uncertainty)?));
+        }
+        let _ = (endpoints, uncertainty);
+        Ok(None)
+    }
+    pub(crate) fn hold_qualification_clock(&self) -> Result<Option<QualificationClockLease>> {
+        #[cfg(any(test, feature = "local-fault-tests"))]
+        if let Some(clock) = self
+            .0
+            .qualification_clock
+            .lock()
+            .map_err(|_| Error::Persistence)?
+            .as_ref()
+        {
+            return Ok(Some(clock.hold()?));
+        }
+        Ok(None)
+    }
+    pub(crate) fn storage_lock(&self) -> Result<ActorStorageGuard> {
+        let mut held = self.0.storage.held.lock().map_err(|_| Error::Persistence)?;
+        while *held {
+            held = self
+                .0
+                .storage
+                .changed
+                .wait(held)
+                .map_err(|_| Error::Persistence)?;
+        }
+        *held = true;
+        Ok(ActorStorageGuard(self.0.storage.clone()))
+    }
+    fn storage_lock_until(&self, deadline: std::time::Instant) -> Result<ActorStorageGuard> {
+        let mut held = self.0.storage.held.lock().map_err(|_| Error::Persistence)?;
+        while *held {
+            let remaining = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .ok_or(Error::Busy)?;
+            let (next, wait) = self
+                .0
+                .storage
+                .changed
+                .wait_timeout(held, remaining)
+                .map_err(|_| Error::Persistence)?;
+            held = next;
+            if wait.timed_out() && *held {
+                return Err(Error::Busy);
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(Error::Busy);
+        }
+        *held = true;
+        Ok(ActorStorageGuard(self.0.storage.clone()))
+    }
+    pub(crate) fn scope_census_request(&self) -> Result<Option<u64>> {
+        Ok(self
+            .0
+            .census
+            .lock()
+            .map_err(|_| Error::Persistence)?
+            .request)
+    }
+    pub(crate) fn retain_census(&self, request: u64, census: ActorCensusSnapshot) -> Result<()> {
+        census.lease.check_current().map_err(|_| Error::Rollback)?;
+        let mut pending = self.0.census.lock().map_err(|_| Error::Persistence)?;
+        // A timed-out or superseded IPC caller cannot leave a retained lease.
+        if pending.request == Some(request) {
+            pending.snapshot = Some(std::sync::Arc::new(census));
+        }
+        Ok(())
+    }
+    pub(crate) fn paths(&self) -> &crate::swap_native::NativePublicStoragePaths {
+        &self.0.paths
+    }
+    /// Fixed error/response classes only; never request or private response data.
+    #[cfg(any(test, feature = "local-fault-tests"))]
+    pub fn qualification_diagnostics(&self) -> Vec<(String, String)> {
+        self.0
+            .diagnostics
+            .lock()
+            .map(|d| d.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+    /// Inspect only an already installed original native loan. The check is the
+    /// same current-clock/real-elapsed/budget guard used by native selection;
+    /// it cannot install, renew or replace any operation authority.
+    #[cfg(any(test, feature = "local-fault-tests"))]
+    pub fn qualification_check_retained_native_loan(
+        &self,
+        kind: u8,
+        key: Hash,
+    ) -> Result<(
+        Hash,
+        cec_swap_core::public_store::WriteClass,
+        usize,
+        Result<()>,
+    )> {
+        let (loan, retained_entries) = {
+            let operations = self.0.operations.lock().map_err(|_| Error::Persistence)?;
+            (
+                operations.get(&(kind, key)).cloned().ok_or(Error::Intent)?,
+                operations.len(),
+            )
+        };
+        let agreement = loan.agreement_terms().digest()?;
+        let class = loan.write_class();
+        let check = self.check_native_loan(&loan);
+        Ok((agreement, class, retained_entries, check))
+    }
+    #[cfg(any(test, feature = "local-fault-tests"))]
+    pub(crate) fn publish_recipient_capture(
+        &self,
+        snapshot: Option<crate::swap_native::VerifiedNativeRecipientSpendabilitySnapshot>,
+    ) -> Result<()> {
+        *self
+            .0
+            .recipient_capture
+            .lock()
+            .map_err(|_| Error::Persistence)? = snapshot;
+        Ok(())
+    }
+    #[cfg(any(test, feature = "local-fault-tests"))]
+    pub(crate) fn take_recipient_capture(
+        &self,
+    ) -> Result<Option<crate::swap_native::VerifiedNativeRecipientSpendabilitySnapshot>> {
+        Ok(self
+            .0
+            .recipient_capture
+            .lock()
+            .map_err(|_| Error::Persistence)?
+            .take())
+    }
+    #[cfg(any(test, feature = "local-fault-tests"))]
+    pub(crate) fn counterpart_recipient_snapshot(
+        &self,
+    ) -> Result<Option<crate::swap_native::VerifiedNativeRecipientSpendabilitySnapshot>> {
+        Ok(self
+            .0
+            .recipient_counterpart
+            .lock()
+            .map_err(|_| Error::Persistence)?
+            .clone())
+    }
+    #[cfg(any(test, feature = "local-fault-tests"))]
+    fn replace_counterpart_recipient_snapshot(
+        &self,
+        snapshot: Option<crate::swap_native::VerifiedNativeRecipientSpendabilitySnapshot>,
+    ) -> Result<Option<crate::swap_native::VerifiedNativeRecipientSpendabilitySnapshot>> {
+        Ok(std::mem::replace(
+            &mut *self
+                .0
+                .recipient_counterpart
+                .lock()
+                .map_err(|_| Error::Persistence)?,
+            snapshot,
+        ))
+    }
+    #[cfg(any(test, feature = "local-fault-tests"))]
+    pub(crate) fn publish_validated_recipient_snapshot(
+        &self,
+        snapshot: Option<crate::swap_native::VerifiedNativeRecipientSpendabilitySnapshot>,
+    ) -> Result<()> {
+        *self
+            .0
+            .recipient_validated
+            .lock()
+            .map_err(|_| Error::Persistence)? = snapshot;
+        Ok(())
+    }
+    #[cfg(any(test, feature = "local-fault-tests"))]
+    fn validated_recipient_snapshot(
+        &self,
+    ) -> Result<Option<crate::swap_native::VerifiedNativeRecipientSpendabilitySnapshot>> {
+        Ok(self
+            .0
+            .recipient_validated
+            .lock()
+            .map_err(|_| Error::Persistence)?
+            .clone())
+    }
+    /// Earliest actual core refusal per fixed source stage for this original
+    /// authority. Registration-relative monotonic milliseconds are telemetry;
+    /// they never influence permit time, projection or any execution decision.
+    #[cfg(any(test, feature = "local-fault-tests"))]
+    pub fn qualification_first_refusals(&self) -> Vec<(String, String, u64)> {
+        self.0.first_refusals.snapshot()
+    }
+    /// New diagnostic probes use only the first-refusal map. They must never
+    /// append to or evict entries from the existing last-16 diagnostic ring.
+    pub(crate) fn record_first_public_error(&self, stage: &'static str, error: &Error) {
+        #[cfg(any(test, feature = "local-fault-tests"))]
+        self.0.first_refusals.record(stage, error);
+        #[cfg(not(any(test, feature = "local-fault-tests")))]
+        let _ = (stage, error);
+    }
+    pub(crate) fn record_public_error(&self, stage: &'static str, error: &Error) {
+        self.record_first_public_error(stage, error);
+        self.record_public_class(stage, error.to_string());
+    }
+    pub(crate) fn record_public_class(&self, stage: &'static str, class: String) {
+        #[cfg(any(test, feature = "local-fault-tests"))]
+        if let Ok(mut diagnostics) = self.0.diagnostics.lock() {
+            if diagnostics.len() == 16 {
+                diagnostics.pop_front();
+            }
+            diagnostics.push_back((stage.into(), class));
+        }
+        #[cfg(not(any(test, feature = "local-fault-tests")))]
+        let _ = (stage, class);
+    }
+    fn publication_roots(&self) -> Result<Vec<cec_swap_core::public_store::NativeCensusRoot>> {
+        use cec_swap_core::public_store::{NativeCensusDomain, NativeCensusRoot};
+        let (root, _, _) = self.budget().paths()?;
+        let paths = &self.0.paths;
+        let mut roots = Vec::new();
+        for (path, domain) in [
+            (&paths.wallet_dir, NativeCensusDomain::Native),
+            (&paths.keyring_dir, NativeCensusDomain::Metadata),
+            (&paths.history_cache, NativeCensusDomain::Native),
+            (
+                paths.public_pages.as_ref().ok_or(Error::Terms)?,
+                NativeCensusDomain::Native,
+            ),
+        ] {
+            // Complete census validates ancestors/modes; keep exact original root names.
+            let relative = path.strip_prefix(&root).map_err(|_| Error::Permissions)?;
+            roots.push(NativeCensusRoot {
+                member: relative.to_str().ok_or(Error::Permissions)?.into(),
+                domain,
+            });
+        }
+        roots.sort_by(|a, b| a.member.cmp(&b.member));
+        roots.dedup();
+        Ok(roots)
+    }
+    pub(crate) fn reconcile_native_publication_census(
+        &self,
+        usage: cec_swap_core::public_store::Usage,
+    ) -> Result<()> {
+        let mut state = self.0.publication.lock().map_err(|_| Error::Persistence)?;
+        if let Some(state) = state.as_mut() {
+            state.current = usage;
+            state.observed_peak = state.observed_peak.projected(usage);
+        }
+        Ok(())
+    }
+    /// Hooks preserve only the original association; dropping its owner makes
+    /// them refuse. Essential reserve requires a checked exact operation loan.
+    pub(crate) fn native_publication_budget(
+        &self,
+        head: &cec_abci::joint_head::OpenedJointHead,
+        loan: Option<cec_swap_core::public_policy::NativePublicStoragePermit>,
+    ) -> Result<cec_ledger::page_store::PublicationBudget> {
+        if let Some(loan) = &loan {
+            if !self.budget().same_budget(&loan.budget())
+                || loan.agreement_terms().digest()? != self.0.agreement.digest()?
+            {
+                return Err(Error::Intent);
+            }
+            self.check_native_loan(loan)?;
+        }
+        for (actual, expected) in [
+            (
+                head.objects_directory(),
+                self.0.paths.wallet_dir.join("indexed-objects-v2/objects"),
+            ),
+            (head.keyring_directory(), self.0.paths.keyring_dir.clone()),
+        ] {
+            if actual.canonicalize().map_err(|_| Error::Permissions)?
+                != expected.canonicalize().map_err(|_| Error::Permissions)?
+            {
+                return Err(Error::Terms);
+            }
+        }
+        head.selected_head_bytes().map_err(|_| Error::Rollback)?;
+        let roots = self.publication_roots()?;
+        let budget = self.budget();
+        let binding = budget.native_census_binding(&self.0.agreement, &roots)?;
+        if self
+            .0
+            .publication
+            .lock()
+            .map_err(|_| Error::Persistence)?
+            .is_none()
+        {
+            let (root, _, _) = budget.paths()?;
+            let actual = cec_swap_core::public_store::measure_live_native_census(
+                &root,
+                &roots,
+                head.replay_height().map_err(|_| Error::Rollback)?,
+            )?;
+            head.selected_head_bytes().map_err(|_| Error::Rollback)?;
+            let class = loan
+                .as_ref()
+                .map_or(cec_swap_core::public_store::WriteClass::Routine, |l| {
+                    l.write_class()
+                });
+            budget.observe_live_native_census(actual.usage, binding, &roots, class)?;
+            *self.0.publication.lock().map_err(|_| Error::Persistence)? =
+                Some(NativePublicationState {
+                    current: actual.usage,
+                    observed_peak: actual.usage,
+                    complete: true,
+                });
+        }
+        let weak = std::sync::Arc::downgrade(&self.0);
+        Ok(std::sync::Arc::new(move |path, growth| {
+            use cec_swap_core::public_store::{NativeCensusDomain, Usage, WriteClass};
+            let inner = weak.upgrade().ok_or(())?;
+            let authority = ActorPublicAuthority(inner);
+            let class = if let Some(loan) = &loan {
+                authority.check_native_loan(loan).map_err(|_| ())?;
+                loan.write_class()
+            } else {
+                WriteClass::Routine
+            };
+            let (root, _, _) = authority.budget().paths().map_err(|_| ())?;
+            let canonical = path.canonicalize().map_err(|_| ())?;
+            let relative = canonical
+                .strip_prefix(&root)
+                .map_err(|_| ())?
+                .to_str()
+                .ok_or(())?;
+            let domain = roots
+                .iter()
+                .filter(|r| {
+                    relative == r.member
+                        || relative
+                            .strip_prefix(&r.member)
+                            .is_some_and(|p| p.starts_with('/'))
+                })
+                .max_by_key(|r| r.member.len())
+                .ok_or(())?
+                .domain;
+            let current = authority
+                .0
+                .publication
+                .lock()
+                .map_err(|_| ())?
+                .as_ref()
+                .ok_or(())?
+                .current;
+            let peak = Usage {
+                native_bytes: if domain == NativeCensusDomain::Native {
+                    growth.bytes
+                } else {
+                    0
+                },
+                metadata_bytes: if domain == NativeCensusDomain::Metadata {
+                    growth.bytes
+                } else {
+                    0
+                },
+                files: growth.files,
+                native_heights: growth
+                    .height
+                    .unwrap_or(0)
+                    .saturating_sub(current.native_heights),
+                ..Usage::default()
+            };
+            authority
+                .budget()
+                .reserve_native_growth(current, peak, binding, &roots, class)
+                .inspect_err(|error| {
+                    authority.record_public_error("actor.publication.precharge", error)
+                })
+                .map_err(|_| ())?;
+            Ok(Box::new(NativePublicationTicket {
+                authority: weak.clone(),
+                growth,
+                domain,
+                progress: std::sync::Mutex::new((0, 0, false)),
+                #[cfg(feature = "local-fault-tests")]
+                observer: cec_swap_core::store::retention_measurement::PublicationOrder::begin(
+                    path,
+                ),
+                #[cfg(feature = "local-fault-tests")]
+                path: path.into(),
+            })
+                as Box<dyn cec_ledger::page_store::PublicationPermit>)
+        }))
+    }
+    #[cfg(any(test, feature = "local-fault-tests"))]
+    pub fn native_publication_metrics(&self) -> Result<serde_json::Value> {
+        let state = *self.0.publication.lock().map_err(|_| Error::Persistence)?;
+        Ok(match state {
+            Some(state) => serde_json::json!({ "current_tracked_native":state.current,
+                "native_observed_peak_only":state.observed_peak, "complete":state.complete,
+                "reserved_floor":self.budget().native_reservation_floor()?,
+                "scope":"native roots only; not a combined role peak; common same-event observer required" }),
+            None => serde_json::json!({"status":"NOT_ATTACHED"}),
+        })
+    }
+    pub(crate) fn budget(&self) -> cec_swap_core::public_store::SharedRoleBudget {
+        self.0.budget.clone()
+    }
+    pub(crate) fn matches(&self, agreement: &Agreement, role: Role) -> Result<()> {
+        if agreement.digest()? != self.0.agreement.digest()? || role != self.0.role {
+            return Err(Error::Intent);
+        }
+        Ok(())
+    }
+    pub(crate) fn check_native_loan(
+        &self,
+        loan: &cec_swap_core::public_policy::NativePublicStoragePermit,
+    ) -> Result<()> {
+        #[cfg(any(test, feature = "local-fault-tests"))]
+        if let Some(clock) = self
+            .0
+            .qualification_clock
+            .lock()
+            .map_err(|_| Error::Persistence)?
+            .as_ref()
+        {
+            return loan.check_at(
+                clock.engine_safety_now(loan.agreement_terms().deadlines.clock_uncertainty)?,
+            );
+        }
+        loan.check()
+    }
+    fn install_loan(
+        &self,
+        kind: u8,
+        key: Hash,
+        loan: cec_swap_core::public_policy::NativePublicStoragePermit,
+    ) -> Result<()> {
+        if loan.agreement_terms().digest()? != self.0.agreement.digest()?
+            || !loan.budget().same_budget(&self.0.budget)
+        {
+            return Err(Error::Intent);
+        }
+        self.check_native_loan(&loan)?;
+        self.0
+            .operations
+            .lock()
+            .map_err(|_| Error::Persistence)?
+            .insert((kind, key), loan);
+        Ok(())
+    }
+    pub(crate) fn operation(
+        &self,
+        kind: u8,
+        key: Hash,
+    ) -> Result<cec_swap_core::public_policy::NativePublicStoragePermit> {
+        let loan = self
+            .0
+            .operations
+            .lock()
+            .map_err(|_| Error::Persistence)?
+            .get(&(kind, key))
+            .cloned()
+            .ok_or(Error::ProductionDisabled)?;
+        self.check_native_loan(&loan)?;
+        Ok(loan)
+    }
+    pub(crate) fn census_class(&self) -> cec_swap_core::public_store::WriteClass {
+        if self
+            .0
+            .census_recovery
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            cec_swap_core::public_store::WriteClass::EssentialRecovery
+        } else {
+            cec_swap_core::public_store::WriteClass::Routine
+        }
+    }
+}
+
 /// Map an immutable engine intent to the actor's canonical 16-byte local
 /// command domain. Use the same result for the request and all status polls;
 /// the original 32-byte engine intent remains unchanged in the swap journal.
@@ -55,6 +1055,9 @@ pub struct ActorCecWallet {
     lock: Vec<u8>,
     salt: Secret,
     role: Role,
+    public_authority: Option<ActorPublicAuthority>,
+    active_public_scope:
+        std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<ActorEthScopeState>>>>,
 }
 impl ActorCecWallet {
     /// Queue genuine two-input preparation. The caller polls `prepared_escrow`
@@ -170,6 +1173,86 @@ impl ActorCecWallet {
     ) -> Result<Self> {
         Self::new(socket, quote, Self::prepared_bytes(reply)?.lock, salt, role)
     }
+    /// Capture genuine recipient-owned readiness through the original actor's
+    /// protected replay. The opaque capability travels only in this process;
+    /// the authenticated IPC response contains public evidence, never notes.
+    #[cfg(any(test, feature = "local-fault-tests"))]
+    pub fn recipient_spendability(
+        &mut self,
+        a: &Agreement,
+    ) -> Result<crate::swap_native::VerifiedNativeRecipientSpendabilitySnapshot> {
+        let authority = self
+            .public_authority
+            .clone()
+            .ok_or(Error::ProductionDisabled)?;
+        authority.matches(a, self.role)?;
+        authority.take_recipient_capture()?;
+        let (evidence, latest) = self.observe_native_public(a)?;
+        let snapshot = authority.take_recipient_capture()?.ok_or(Error::State)?;
+        let recipient_role = match evidence.state {
+            LegState::Claimed {
+                assurance: Assurance::CanonicalFinalized,
+                ..
+            } => Role::ExternalContributor,
+            LegState::Refunded {
+                assurance: Assurance::CanonicalFinalized,
+                ..
+            } => Role::CecContributor,
+            _ => return Err(Error::State),
+        };
+        if !evidence.recipient_spendable
+            || self.role != recipient_role
+            || snapshot.recipient_role != self.role
+            || snapshot.agreement != a.digest()?
+            || snapshot.context
+                != [
+                    a.cec_network,
+                    a.cec_configuration,
+                    a.cec_genesis,
+                    a.native_profile,
+                ]
+            || snapshot.cursor != evidence.cursor
+            || snapshot.branches != evidence.branches
+            || snapshot.lock_digest != Hash::from(Sha256::digest(&self.lock))
+            || snapshot.captured_at != evidence.observed_at
+            || snapshot.captured_at > latest
+        {
+            return Err(Error::Observation);
+        }
+        Ok(snapshot)
+    }
+    /// Hand the recipient's opaque historical readiness to the counterpart.
+    /// Its own actor verifies the exact signed release/cursor and commitments.
+    #[cfg(any(test, feature = "local-fault-tests"))]
+    pub fn accept_recipient_spendability(
+        &mut self,
+        a: &Agreement,
+        snapshot: &crate::swap_native::VerifiedNativeRecipientSpendabilitySnapshot,
+    ) -> Result<()> {
+        let authority = self
+            .public_authority
+            .clone()
+            .ok_or(Error::ProductionDisabled)?;
+        authority.matches(a, self.role)?;
+        if snapshot.agreement != a.digest()? || snapshot.recipient_role == self.role {
+            return Err(Error::Observation);
+        }
+        let previous = authority.replace_counterpart_recipient_snapshot(Some(snapshot.clone()))?;
+        let result = self.observe_native_public(a).and_then(|(evidence, _)| {
+            if evidence.recipient_spendable
+                && evidence.cursor == snapshot.cursor
+                && evidence.observed_at == snapshot.captured_at
+            {
+                Ok(())
+            } else {
+                Err(Error::Observation)
+            }
+        });
+        if result.is_err() {
+            authority.replace_counterpart_recipient_snapshot(previous)?;
+        }
+        result
+    }
     pub fn released_note_provenance(
         &self,
         expected_lock_id: Hash,
@@ -253,7 +1336,15 @@ impl ActorCecWallet {
             lock,
             salt,
             role,
+            public_authority: None,
+            active_public_scope: std::sync::Arc::new(std::sync::Mutex::new(None)),
         })
+    }
+    #[cfg(any(test, feature = "local-fault-tests"))]
+    pub fn with_public_authority(mut self, authority: ActorPublicAuthority) -> Result<Self> {
+        authority.matches(&self.quote.terms, self.role)?;
+        self.public_authority = Some(authority);
+        Ok(self)
     }
     fn context(&self, a: &Agreement) -> Result<NativeSwapContext> {
         if a.digest()? != self.quote.verify()? {
@@ -287,7 +1378,22 @@ impl ActorCecWallet {
         if let Some(error) = refusal.into_inner() {
             return Err(error);
         }
-        let reply = reply.map_err(|_| Error::Adapter)?;
+        let reply = reply.map_err(|error| {
+            if let Some(authority) = &self.public_authority {
+                authority.record_public_class("actor.ipc.transport", error.to_string());
+            }
+            Error::Adapter
+        })?;
+        if let Some(authority) = &self.public_authority {
+            authority.record_public_class(
+                "actor.ipc.response",
+                serde_json::json!({
+                    "status":reply.status, "code":reply.error_code,
+                    "native_response_present":reply.swap_native.is_some()
+                })
+                .to_string(),
+            );
+        }
         if !matches!(
             reply.status,
             ResponseStatus::Accepted | ResponseStatus::Observed
@@ -375,17 +1481,199 @@ impl ActorCecWallet {
     }
 }
 impl NativeCecLeg for ActorCecWallet {
+    fn begin_public_operation(
+        &mut self,
+        agreement: &Agreement,
+        budget: &cec_swap_core::public_store::SharedRoleBudget,
+        class: cec_swap_core::public_store::WriteClass,
+    ) -> Result<Option<Box<dyn PublicNativeOperationScope>>> {
+        let acquisition_deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(800);
+        if self
+            .active_public_scope
+            .lock()
+            .map_err(|_| Error::Persistence)?
+            .is_some()
+        {
+            return Err(Error::Busy);
+        }
+        let authority = self
+            .public_authority
+            .clone()
+            .ok_or(Error::ProductionDisabled)?;
+        let clock = authority.hold_qualification_clock()?;
+        let request = {
+            let mut pending = authority.0.census.lock().map_err(|_| Error::Persistence)?;
+            pending.next = pending.next.checked_add(1).ok_or(Error::Limit)?;
+            pending.request = Some(pending.next);
+            pending.snapshot = None;
+            pending.next
+        };
+        let refreshed = self.refresh_native_public_census(agreement, budget, class);
+        // Cancellation and snapshot transfer are one transaction. Late actor
+        // responses cannot pin the original Joint writer after a failed caller.
+        let census = {
+            let mut pending = authority.0.census.lock().map_err(|_| Error::Persistence)?;
+            if pending.request != Some(request) {
+                return Err(Error::Intent);
+            }
+            pending.request = None;
+            pending.snapshot.take()
+        };
+        refreshed?;
+        let census = census.ok_or(Error::ProductionDisabled)?;
+        // The actor can start a housekeeping turn immediately after replying.
+        // Wait within the original acquisition window, then recheck the pinned
+        // head under the gate. This does not retry a sign or network body.
+        let storage = authority.storage_lock_until(acquisition_deadline)?;
+        let cache =
+            crate::runtime_history::acquire_public_body_guard(&authority.paths().history_cache)
+                .map_err(|_| Error::Busy)?;
+        let state = std::sync::Arc::new(ActorEthScopeState {
+            authority,
+            census,
+            class,
+        });
+        state.check()?;
+        let mut active = self
+            .active_public_scope
+            .lock()
+            .map_err(|_| Error::Persistence)?;
+        if active.is_some() {
+            return Err(Error::Busy);
+        }
+        *active = Some(state.clone());
+        drop(active);
+        Ok(Some(Box::new(ActorEthOperationGuard {
+            state,
+            active: self.active_public_scope.clone(),
+            _storage: storage,
+            _cache: cache,
+            _clock: clock,
+        })))
+    }
     fn refresh_native_public_census(
         &mut self,
-        _agreement: &Agreement,
-        _budget: &cec_swap_core::public_store::SharedRoleBudget,
-        _class: cec_swap_core::public_store::WriteClass,
+        agreement: &Agreement,
+        budget: &cec_swap_core::public_store::SharedRoleBudget,
+        class: cec_swap_core::public_store::WriteClass,
     ) -> Result<()> {
-        // This process does not hold the actor's original native writer lease.
-        // A separate census RPC followed by a public operation would leave a
-        // mutation window; no delegated quota authority is implemented here.
-        // Genuine observation and historical actor commands stay independent.
-        Err(Error::ProductionDisabled)
+        let authority = self
+            .public_authority
+            .as_ref()
+            .ok_or(Error::ProductionDisabled)?;
+        authority.matches(agreement, self.role)?;
+        if let Some(scope) = self
+            .active_public_scope
+            .lock()
+            .map_err(|_| Error::Persistence)?
+            .clone()
+        {
+            if !scope.authority.budget().same_budget(budget) || scope.class != class {
+                return Err(Error::Intent);
+            }
+            return scope.check();
+        }
+        if !authority.budget().same_budget(budget) {
+            return Err(Error::Intent);
+        }
+        authority.0.census_recovery.store(
+            class == cec_swap_core::public_store::WriteClass::EssentialRecovery,
+            std::sync::atomic::Ordering::Release,
+        );
+        self.observe_native_public(agreement)?;
+        if class == cec_swap_core::public_store::WriteClass::Routine
+            && !budget.exposure_capacity()?
+        {
+            return Err(Error::Limit);
+        }
+        Ok(())
+    }
+    fn prepare_native_with_public_permit(
+        &mut self,
+        agreement: &Agreement,
+        action: Action,
+        intent: Hash,
+        signer: &SignerRef,
+        permit: &cec_swap_core::public_policy::PublicPermit<'_>,
+    ) -> Result<PreparedEffect> {
+        if permit.agreement_digest() != agreement.digest()?
+            || permit.action() != action
+            || permit.intent() != intent
+        {
+            return Err(Error::Intent);
+        }
+        let authority = self
+            .public_authority
+            .clone()
+            .ok_or(Error::ProductionDisabled)?;
+        authority.matches(agreement, self.role)?;
+        let loan = permit.native_storage_permit()?;
+        authority.install_loan(0, intent, loan.clone())?;
+        self.refresh_native_public_census(agreement, &permit.budget(), permit.write_class())?;
+        let effect = self.prepared(
+            agreement,
+            action,
+            intent,
+            signer,
+            permit.secret().map(|secret| cec_api::encode(secret)),
+            if action == Action::FundCec {
+                Some(permit.authorization().absolute_expiry)
+            } else {
+                None
+            },
+            if action == Action::ClaimCec {
+                Some(permit.authorization().absolute_expiry)
+            } else {
+                None
+            },
+            || permit.check(),
+        )?;
+        authority.install_loan(1, effect.payload_digest, loan)?;
+        Ok(effect)
+    }
+    fn submit_native_with_public_permit(
+        &mut self,
+        effect: &PreparedEffect,
+        permit: &cec_swap_core::public_policy::PublicPermit<'_>,
+    ) -> Result<Receipt> {
+        if permit.action() != effect.action || permit.agreement_digest() != effect.agreement_digest
+        {
+            return Err(Error::Intent);
+        }
+        let authority = self
+            .public_authority
+            .clone()
+            .ok_or(Error::ProductionDisabled)?;
+        authority.install_loan(1, effect.payload_digest, permit.native_storage_permit()?)?;
+        self.refresh_native_public_census(
+            permit.agreement_terms(),
+            &permit.budget(),
+            permit.write_class(),
+        )?;
+        if effect.action == Action::FundCec {
+            let reply = self.call(
+                SwapNativeCommand::AuthorizeFunding {
+                    context: self.context(permit.agreement_terms())?,
+                    effect: effect.clone(),
+                    intent: permit.intent(),
+                    funding_valid_until: permit.authorization().absolute_expiry,
+                },
+                || permit.check(),
+            )?;
+            Self::receipt(reply, effect)
+        } else {
+            self.queued(
+                effect,
+                None,
+                if effect.action == Action::ClaimCec {
+                    Some(permit.authorization().absolute_expiry)
+                } else {
+                    None
+                },
+                || permit.check(),
+            )
+        }
     }
     fn confirmed_native_effect(
         &mut self,
@@ -459,7 +1747,11 @@ impl NativeCecLeg for ActorCecWallet {
         else {
             return Err(Error::Observation);
         };
-        evidence.time.validate()?;
+        evidence.time.validate().inspect_err(|error| {
+            if let Some(authority) = &self.public_authority {
+                authority.record_public_error("actor.ipc.evidence_time", error);
+            }
+        })?;
         let verified = crate::swap_native::native_public_evidence(
             evidence.state.clone(),
             evidence.cursor.clone(),
@@ -470,7 +1762,12 @@ impl NativeCecLeg for ActorCecWallet {
             evidence.branches,
             evidence.recipient_spendable,
             evidence.observed_at,
-        )?;
+        )
+        .inspect_err(|error| {
+            if let Some(authority) = &self.public_authority {
+                authority.record_public_error("actor.ipc.evidence_reconstruction", error);
+            }
+        })?;
         let start = self
             .lock
             .len()
@@ -484,17 +1781,54 @@ impl NativeCecLeg for ActorCecWallet {
                 &self.lock[start + cec_crypto::GENESIS_BYTES..],
             )),
         ];
-        let owns_selected = matches!(
-            (&evidence.state, self.role),
-            (LegState::Claimed { .. }, Role::ExternalContributor)
-                | (LegState::Refunded { .. }, Role::CecContributor)
+        #[allow(unused_mut)]
+        let mut binding = public_evidence_binding_checks(
+            &evidence,
+            verified.evidence_ref,
+            expected_branches,
+            self.role,
+            common_now_latest,
         );
-        if evidence.evidence_ref != verified.evidence_ref
-            || evidence.branches != expected_branches
-            || evidence.time.seconds > common_now_latest
-            || evidence.observed_at > common_now_latest
-            || (evidence.recipient_spendable && !owns_selected)
-        {
+        #[cfg(any(test, feature = "local-fault-tests"))]
+        if !binding[4] && evidence.recipient_spendable {
+            if let Some(snapshot) = self
+                .public_authority
+                .as_ref()
+                .map(|authority| authority.validated_recipient_snapshot())
+                .transpose()?
+                .flatten()
+            {
+                let native_ceiling = evidence
+                    .time
+                    .seconds
+                    .checked_add(u64::from(evidence.time.nanoseconds > 0))
+                    .ok_or(Error::Observation)?;
+                binding[4] = snapshot
+                    .check_actor_binding(
+                        a,
+                        self.role,
+                        &self.lock,
+                        &evidence.state,
+                        &evidence.cursor,
+                        native_ceiling,
+                        common_now_latest,
+                        expected_branches,
+                    )
+                    .is_ok()
+                    && evidence.observed_at == snapshot.captured_at;
+            }
+        }
+        if !binding.into_iter().all(|valid| valid) {
+            if let Some(authority) = &self.public_authority {
+                authority.record_public_class(
+                    "actor.ipc.evidence_binding_predicates",
+                    format!(
+                        "reference_matches={} branches_match={} time_not_future={} capture_not_future={} selected_role_valid={}",
+                        binding[0], binding[1], binding[2], binding[3], binding[4]
+                    ),
+                );
+                authority.record_public_error("actor.ipc.evidence_binding", &Error::Observation);
+            }
             return Err(Error::Observation);
         }
         Ok((evidence, common_now_latest))
@@ -678,6 +2012,128 @@ impl NativeCecLeg for ActorCecWallet {
 #[cfg(test)]
 mod command_identity_tests {
     use super::*;
+
+    #[test]
+    fn first_public_refusals_keep_early_limit_separate_from_later_expiry_and_roles() {
+        let original = FirstPublicRefusals::new();
+        original.record("actor.loan.fund_selection_refused", &Error::Limit);
+        for _ in 0..64 {
+            original.record("actor.loan.fund_selection_refused", &Error::Deadline);
+        }
+        let first = original.snapshot();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].0, "actor.loan.fund_selection_refused");
+        assert_eq!(first[0].1, Error::Limit.to_string());
+        let other_role = FirstPublicRefusals::new();
+        other_role.record("actor.loan.fund_selection_refused", &Error::Deadline);
+        assert_eq!(other_role.snapshot()[0].1, Error::Deadline.to_string());
+        const STAGES: [&str; 33] = [
+            "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "s12", "s13",
+            "s14", "s15", "s16", "s17", "s18", "s19", "s20", "s21", "s22", "s23", "s24", "s25",
+            "s26", "s27", "s28", "s29", "s30", "s31", "s32",
+        ];
+        for stage in STAGES {
+            original.record(stage, &Error::Observation);
+        }
+        let retained = original.snapshot();
+        assert_eq!(retained.len(), 32);
+        assert_eq!(retained[0], first[0]);
+        assert!(!retained.iter().any(|(stage, _, _)| stage == "s32"));
+        assert_eq!(other_role.snapshot().len(), 1);
+    }
+    #[test]
+    fn qualified_native_clock_refuses_rewind_endpoint_change_and_horizon_extension() {
+        let endpoint: std::net::SocketAddr = "127.0.0.1:23117".parse().unwrap();
+        assert!(matches!(
+            QualificationNativeClock::new(1000, "192.0.2.1:23117".parse().unwrap()),
+            Err(Error::ProductionDisabled)
+        ));
+        let clock = QualificationNativeClock::new(1000, endpoint).unwrap();
+        assert_eq!(clock.common_upper(5).unwrap(), 1005);
+        assert!(clock.matches_endpoints(&[endpoint]));
+        assert!(!clock.matches_endpoints(&["127.0.0.1:23118".parse().unwrap()]));
+        assert!(!clock.matches_endpoints(&[endpoint, endpoint]));
+        let original_actor_handle = clock.clone();
+        let held = clock.hold().unwrap();
+        assert!(matches!(clock.advance_to(1031), Err(Error::Busy)));
+        assert_eq!(clock.common_upper(5).unwrap(), 1005);
+        drop(held);
+        clock.advance_to(1030).unwrap();
+        assert_eq!(original_actor_handle.common_upper(5).unwrap(), 1035);
+        assert_eq!(original_actor_handle.engine_safety_now(5).unwrap(), 1040);
+        clock.advance_to(1031).unwrap();
+        assert_eq!(original_actor_handle.engine_safety_now(5).unwrap(), 1041);
+        assert!(matches!(clock.advance_to(1029), Err(Error::Rollback)));
+        assert_eq!(clock.common_upper(5).unwrap(), 1036);
+        clock.advance_to(1000 + 172800).unwrap();
+        assert!(matches!(
+            clock.advance_to(1000 + 172801),
+            Err(Error::Deadline)
+        ));
+        assert_eq!(original_actor_handle.common_upper(5).unwrap(), 173805);
+    }
+
+    #[test]
+    fn same_encoded_native_evidence_matures_without_relaxing_actor_bindings() {
+        let branches = [[3; 32], [4; 32]];
+        let evidence = crate::swap_native::native_public_evidence(
+            LegState::Unfunded,
+            Cursor {
+                height: 6,
+                block_hash: [6; 32],
+                parent_hash: [5; 32],
+                native_time: 130,
+                undo_digest: [7; 32],
+            },
+            cec_core::block_context::ConsensusTime {
+                seconds: 130,
+                nanos: 0,
+            },
+            branches,
+            false,
+            105,
+        )
+        .unwrap();
+        let encoded = serde_json::to_vec(&evidence).unwrap();
+        let checks = |value: &cec_swap_core::public_policy::CecVerifiedEvidence, now| {
+            public_evidence_binding_checks(
+                value,
+                evidence.evidence_ref,
+                branches,
+                Role::ExternalContributor,
+                now,
+            )
+        };
+        assert_eq!(checks(&evidence, 105), [true, true, false, true, true]);
+        assert_eq!(checks(&evidence, 130), [true; 5]);
+        assert_eq!(serde_json::to_vec(&evidence).unwrap(), encoded);
+        let mut altered = evidence.clone();
+        altered.evidence_ref[0] ^= 1;
+        assert!(!checks(&altered, 130)[0]);
+        altered = evidence.clone();
+        altered.branches[0][0] ^= 1;
+        assert!(!checks(&altered, 130)[1]);
+        altered = evidence.clone();
+        altered.observed_at = 131;
+        assert!(!checks(&altered, 130)[3]);
+        altered = evidence.clone();
+        altered.recipient_spendable = true;
+        assert!(!checks(&altered, 130)[4]);
+    }
+
+    #[test]
+    fn public_actor_gate_classifies_chain_independently_of_supplied_policy_digest() {
+        let network = |chain_id| cec_swap_core::terms::ExternalNetwork::EthereumEth {
+            chain_id,
+            genesis: [1; 32],
+            contract: [1; 20],
+            bytecode: [1; 32],
+            template: [1; 32],
+        };
+        assert!(!is_public_actor_network(2, &network(31337)));
+        assert!(is_public_actor_network(2, &network(11155111)));
+        assert!(is_public_actor_network(2, &network(1)));
+    }
 
     #[test]
     fn full_intent_is_bound_to_stable_canonical_actor_identity() {

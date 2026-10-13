@@ -14,10 +14,11 @@ use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeSet,
     fs::{self, DirBuilder, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -152,6 +153,57 @@ impl FrozenExport {
     }
     pub(crate) fn selection_hash(&self) -> Hash {
         self.selection_hash
+    }
+    pub(crate) fn prepare(
+        mut self,
+        destination: &Path,
+        limits: ArchiveExportLimits,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<PreparedNativeExport> {
+        if limits.max_archive_bytes == 0
+            || limits.max_seen_files == 0
+            || self.reader.export_snapshot.is_none()
+        {
+            return Err(WalletError::Limit);
+        }
+        self.reader.export_control = Some((cancel, deadline));
+        self.reader.check_current()?;
+        crate::wallet_store::audit_export_engine(&mut self.reader)?;
+        let parent_binding = ExportParentBinding::prepare(destination)?;
+        let parent = destination.parent().ok_or(WalletError::Permissions)?;
+        if parent.starts_with(&self.reader.directory)
+            || parent.starts_with(&self.reader.keyring)
+            || self.reader.directory.starts_with(parent)
+            || self.reader.keyring.starts_with(parent)
+        {
+            return Err(WalletError::Permissions);
+        }
+        let temporary = parent.join(format!(".llwr-export-{}.partial", random_name()?));
+        let marker = parent.join(format!(".llwr-export-seen-{}", random_name()?));
+        for path in [destination, temporary.as_path(), marker.as_path()] {
+            require_absent(path)?;
+        }
+        let usage = self.reader.count_export(limits)?;
+        usage
+            .archive_bytes
+            .checked_mul(2)
+            .and_then(|n| i64::try_from(n).ok().map(|_| n))
+            .ok_or(WalletError::Limit)?;
+        usage
+            .seen_files
+            .checked_add(2)
+            .and_then(|n| i64::try_from(n).ok().map(|_| n))
+            .ok_or(WalletError::Limit)?;
+        self.reader.check_current()?;
+        Ok(PreparedNativeExport {
+            frozen: self,
+            destination: destination.to_owned(),
+            temporary,
+            marker,
+            usage,
+            parent_binding,
+        })
     }
     pub(crate) fn write_to(
         mut self,
@@ -335,12 +387,43 @@ impl MaintenanceBudget {
 struct BudgetedWriter {
     file: File,
     budget: MaintenanceBudget,
+    observed_path: Option<PathBuf>,
+    publication: Option<Box<dyn cec_ledger::page_store::PublicationPermit>>,
+    written: u64,
+    materialized_files: i64,
 }
 impl Write for BudgetedWriter {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         let length = bytes.len().min(MAINTENANCE_QUANTUM);
         let _guard = self.budget.guard(&self.file, length as u64)?;
-        self.file.write(&bytes[..length])
+        #[cfg(feature = "local-fault-tests")]
+        let _measurement = if self.publication.is_some() {
+            None
+        } else {
+            self.observed_path
+                .as_ref()
+                .map(|path| {
+                    cec_swap_core::store::retention_measurement::PathMutation::begin(&[
+                        path.as_path()
+                    ])
+                })
+                .transpose()?
+        };
+        let count = self.file.write(&bytes[..length])?;
+        self.written = self
+            .written
+            .checked_add(count as u64)
+            .ok_or_else(|| std::io::Error::other("PUBLICATION_LIMIT"))?;
+        if let Some(permit) = &self.publication {
+            permit
+                .materialized(
+                    i64::try_from(self.written)
+                        .map_err(|_| std::io::Error::other("PUBLICATION_LIMIT"))?,
+                    self.materialized_files,
+                )
+                .map_err(|_| std::io::Error::other("PUBLICATION_LIMIT"))?;
+        }
+        Ok(count)
     }
     fn flush(&mut self) -> std::io::Result<()> {
         self.file.flush()
@@ -349,6 +432,303 @@ impl Write for BudgetedWriter {
 impl BudgetedWriter {
     fn sync_all(&self) -> std::io::Result<()> {
         self.file.sync_all()
+    }
+}
+
+/// Finite caller job bounds, independent of ordinary native lifetime capacity.
+#[derive(Clone, Copy)]
+pub struct ArchiveExportLimits {
+    pub max_archive_bytes: u64,
+    pub max_seen_files: u64,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArchiveExportUsage {
+    pub archive_bytes: u64,
+    pub seen_files: u64,
+    pub stream_sha256: Hash,
+}
+/// Opaque source-bound plan; only the maintained count pass constructs it.
+pub(crate) struct PreparedNativeExport {
+    frozen: FrozenExport,
+    destination: PathBuf,
+    temporary: PathBuf,
+    marker: PathBuf,
+    usage: ArchiveExportUsage,
+    parent_binding: ExportParentBinding,
+}
+impl PreparedNativeExport {
+    pub(crate) fn usage(&self) -> ArchiveExportUsage {
+        self.usage
+    }
+    pub(crate) fn inventory(&self) -> (&Path, &Path, &Path) {
+        (&self.destination, &self.temporary, &self.marker)
+    }
+    pub(crate) fn commitment(&self) -> Hash {
+        let mut hash = Sha256::new();
+        hash.update(b"cec-joint-export-plan-v1\0");
+        hash.update(self.frozen.selection_hash);
+        hash.update(self.frozen.reader.anchor.generation.to_le_bytes());
+        hash.update(self.usage.archive_bytes.to_le_bytes());
+        hash.update(self.usage.seen_files.to_le_bytes());
+        hash.update(self.usage.stream_sha256);
+        self.parent_binding.commitment(&mut hash);
+        for path in [&self.destination, &self.temporary, &self.marker] {
+            let bytes = path.as_os_str().as_encoded_bytes();
+            hash.update((bytes.len() as u64).to_le_bytes());
+            hash.update(bytes);
+        }
+        hash.finalize().into()
+    }
+    pub(crate) fn publish(
+        mut self,
+        publication: cec_ledger::page_store::PublicationBudget,
+    ) -> Result<ExportReport> {
+        // The caller creates a future capture namespace only after shared job
+        // admission. Recheck its original canonical anchor before any callback.
+        self.parent_binding.check_current()?;
+        self.frozen.reader.export_prepared(
+            &self.destination,
+            &self.temporary,
+            &self.marker,
+            self.usage,
+            publication,
+        )?;
+        Ok(ExportReport {
+            generation: self.frozen.reader.anchor.generation,
+            selection_hash: self.frozen.selection_hash,
+            work: self.frozen.reader.work,
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ExportDirectoryIdentity {
+    device: u64,
+    inode: u64,
+    owner: u32,
+    mode: u32,
+}
+impl ExportDirectoryIdentity {
+    fn read(path: &Path) -> Result<Self> {
+        private_dir(path)?;
+        let meta = fs::symlink_metadata(path).map_err(|_| WalletError::Io)?;
+        Ok(Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+            owner: meta.uid(),
+            mode: meta.mode() & 0o7777,
+        })
+    }
+}
+struct ExportParentBinding {
+    parent: PathBuf,
+    anchor: PathBuf,
+    identity: ExportDirectoryIdentity,
+    future: bool,
+}
+impl ExportParentBinding {
+    fn prepare(destination: &Path) -> Result<Self> {
+        // Path::components normalizes interior dots/separators. Compare its
+        // exact reconstructed bytes too; only RootDir/Normal spelling is valid.
+        let mut normal = PathBuf::new();
+        for component in destination.components() {
+            match component {
+                Component::RootDir | Component::Normal(_) => normal.push(component.as_os_str()),
+                _ => return Err(WalletError::Permissions),
+            }
+        }
+        if !destination.is_absolute()
+            || destination.file_name().is_none()
+            || normal.as_os_str() != destination.as_os_str()
+        {
+            return Err(WalletError::Permissions);
+        }
+        let parent = destination.parent().ok_or(WalletError::Permissions)?;
+        let future = match fs::symlink_metadata(parent) {
+            Ok(_) => false,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => return Err(WalletError::Permissions),
+        };
+        // At most one absent immediate parent; its grandparent must already be
+        // the exact canonical owner-private 0700 directory, without symlinks.
+        let anchor = if future {
+            parent.parent().ok_or(WalletError::Permissions)?
+        } else {
+            parent
+        };
+        if anchor
+            .canonicalize()
+            .map_err(|_| WalletError::Permissions)?
+            != anchor
+        {
+            return Err(WalletError::Permissions);
+        }
+        let identity = ExportDirectoryIdentity::read(anchor)?;
+        if future && identity.mode != 0o700 {
+            return Err(WalletError::Permissions);
+        }
+        Ok(Self {
+            parent: parent.to_owned(),
+            anchor: anchor.to_owned(),
+            identity,
+            future,
+        })
+    }
+    fn check_current(&self) -> Result<()> {
+        if self
+            .anchor
+            .canonicalize()
+            .map_err(|_| WalletError::Permissions)?
+            != self.anchor
+            || ExportDirectoryIdentity::read(&self.anchor)? != self.identity
+            || self
+                .parent
+                .canonicalize()
+                .map_err(|_| WalletError::Permissions)?
+                != self.parent
+        {
+            return Err(WalletError::Permissions);
+        }
+        let parent = ExportDirectoryIdentity::read(&self.parent)?;
+        if self.future && (parent.mode != 0o700 || parent.device != self.identity.device) {
+            return Err(WalletError::Permissions);
+        }
+        Ok(())
+    }
+    fn commitment(&self, hash: &mut Sha256) {
+        hash.update([u8::from(self.future)]);
+        hash.update(self.identity.device.to_le_bytes());
+        hash.update(self.identity.inode.to_le_bytes());
+        hash.update(self.identity.owner.to_le_bytes());
+        hash.update(self.identity.mode.to_le_bytes());
+        let bytes = self.anchor.as_os_str().as_encoded_bytes();
+        hash.update((bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
+    }
+}
+
+// Both modes run the same framing and authenticated ancestry walker. Only the
+// count mode uses a caller-bounded opaque-hash set; ordinary output keeps its
+// original disk-marker deduplication and unlimited historical coverage.
+struct ExportStream {
+    writer: Option<BudgetedWriter>,
+    marker: Option<PathBuf>,
+    seen: BTreeSet<Hash>,
+    limits: ArchiveExportLimits,
+    seen_files: u64,
+    bytes: u64,
+    hash: Sha256,
+}
+impl ExportStream {
+    fn count(limits: ArchiveExportLimits) -> Self {
+        Self {
+            writer: None,
+            marker: None,
+            seen: BTreeSet::new(),
+            limits,
+            seen_files: 0,
+            bytes: 0,
+            hash: Sha256::new(),
+        }
+    }
+    fn output(writer: BudgetedWriter, marker: PathBuf, limits: ArchiveExportLimits) -> Self {
+        Self {
+            writer: Some(writer),
+            marker: Some(marker),
+            seen: BTreeSet::new(),
+            limits,
+            seen_files: 0,
+            bytes: 0,
+            hash: Sha256::new(),
+        }
+    }
+    fn usage(&self) -> ArchiveExportUsage {
+        ArchiveExportUsage {
+            archive_bytes: self.bytes,
+            seen_files: self.seen_files,
+            stream_sha256: self.hash.clone().finalize().into(),
+        }
+    }
+    fn first_visit(&mut self, hash: Hash) -> Result<bool> {
+        if let Some(writer) = &mut self.writer {
+            let marker = self.marker.as_ref().ok_or(WalletError::Artifact)?;
+            let mark = marker.join(hex::encode(hash));
+            if self.seen_files >= self.limits.max_seen_files {
+                if mark.try_exists().map_err(|_| WalletError::Io)? {
+                    return Ok(false);
+                }
+                return Err(WalletError::Limit);
+            }
+            let result = {
+                let _guard = writer.budget.metadata_guard(marker)?;
+                #[cfg(feature = "local-fault-tests")]
+                let _measurement = if writer.publication.is_none() {
+                    Some(
+                        cec_swap_core::store::retention_measurement::PathMutation::begin(&[&mark])
+                            .map_err(|_| WalletError::Io)?,
+                    )
+                } else {
+                    None
+                };
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                    .open(&mark)
+            };
+            match result {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+                Err(_) => return Err(WalletError::Io),
+            }
+            self.seen_files = self.seen_files.checked_add(1).ok_or(WalletError::Limit)?;
+            writer.materialized_files =
+                1 + i64::try_from(self.seen_files).map_err(|_| WalletError::Limit)?;
+            if let Some(permit) = &writer.publication {
+                permit
+                    .materialized(
+                        i64::try_from(writer.written).map_err(|_| WalletError::Limit)?,
+                        writer.materialized_files,
+                    )
+                    .map_err(|_| WalletError::Limit)?;
+            }
+        } else {
+            if self.seen.contains(&hash) {
+                return Ok(false);
+            }
+            if self.seen_files >= self.limits.max_seen_files {
+                return Err(WalletError::Limit);
+            }
+            self.seen.insert(hash);
+            self.seen_files = self.seen_files.checked_add(1).ok_or(WalletError::Limit)?;
+        }
+        Ok(true)
+    }
+}
+impl Write for ExportStream {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() as u64 > self.limits.max_archive_bytes.saturating_sub(self.bytes) {
+            return Err(std::io::Error::other("EXPORT_JOB_LIMIT"));
+        }
+        let n = if let Some(writer) = &mut self.writer {
+            writer.write(bytes)?
+        } else {
+            bytes.len()
+        };
+        self.bytes = self
+            .bytes
+            .checked_add(n as u64)
+            .ok_or_else(|| std::io::Error::other("EXPORT_JOB_LIMIT"))?;
+        self.hash.update(&bytes[..n]);
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        if let Some(writer) = &mut self.writer {
+            writer.flush()
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -388,6 +768,7 @@ pub struct IndexedStore {
     identity: x25519::Identity,
     _lock: Option<WriterLock>,
     joint: Option<OpenedJointHead>,
+    native_publication_budget: Option<cec_ledger::page_store::PublicationBudget>,
     export_snapshot: Option<ExportSelection>,
     export_control: Option<(Arc<AtomicBool>, Instant)>,
     maintenance_space: Arc<Mutex<u64>>,
@@ -454,6 +835,7 @@ impl IndexedStore {
             identity,
             _lock: None,
             joint: Some(head),
+            native_publication_budget: None,
             export_snapshot: None,
             export_control: None,
             maintenance_space: Arc::new(Mutex::new(0)),
@@ -524,6 +906,7 @@ impl IndexedStore {
             identity,
             _lock: None,
             joint: Some(head),
+            native_publication_budget: None,
             export_snapshot: None,
             export_control: None,
             maintenance_space: Arc::new(Mutex::new(0)),
@@ -667,7 +1050,7 @@ impl IndexedStore {
             .join(format!(".llwr-migration-stage-{}.tmp", random_name()?));
         write_new(&temporary, &bytes)?;
         sync_dir(&self.keyring)?;
-        fs::rename(temporary, target).map_err(|_| WalletError::Io)?;
+        observed_rename(temporary, target).map_err(|_| WalletError::Io)?;
         sync_dir(&self.keyring)
     }
     pub(crate) fn joint_head(&self) -> Result<&OpenedJointHead> {
@@ -724,6 +1107,7 @@ impl IndexedStore {
             identity,
             _lock: Some(lock),
             joint: None,
+            native_publication_budget: None,
             export_snapshot: None,
             export_control: None,
             maintenance_space: Arc::new(Mutex::new(0)),
@@ -784,6 +1168,7 @@ impl IndexedStore {
             identity,
             _lock: Some(lock),
             joint: None,
+            native_publication_budget: None,
             export_snapshot: None,
             export_control: None,
             maintenance_space: Arc::new(Mutex::new(0)),
@@ -837,6 +1222,17 @@ impl IndexedStore {
     pub fn metadata(&mut self) -> Result<&[u8]> {
         self.check_current()?;
         Ok(&self.metadata)
+    }
+    pub(crate) fn set_native_publication_budget(
+        &mut self,
+        budget: cec_ledger::page_store::PublicationBudget,
+    ) -> Result<()> {
+        self.native_publication_budget = Some(budget.clone());
+        self.joint
+            .as_mut()
+            .ok_or(WalletError::NotSynchronized)?
+            .set_publication_budget(budget);
+        Ok(())
     }
     pub fn work(&self) -> Work {
         self.work
@@ -1072,13 +1468,55 @@ impl IndexedStore {
         private_dir(staging)?;
         let budget = self.maintenance_budget()?;
         let temporary = staging.join(format!(".{}.partial", random_name()?));
+        let target = directory.join(name);
+        let old = match fs::symlink_metadata(&target) {
+            Ok(m) if m.is_file() && !m.file_type().is_symlink() => Some(m.len()),
+            Ok(_) => return Err(WalletError::Permissions),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return Err(WalletError::Io),
+        };
+        let retained_bytes = i64::try_from(bytes.len()).map_err(|_| WalletError::Limit)?
+            - i64::try_from(old.unwrap_or(0)).map_err(|_| WalletError::Limit)?;
+        let retained_files = i64::from(old.is_none());
+        let permit = self
+            .native_publication_budget
+            .as_ref()
+            .map(|callback| {
+                callback(
+                    staging,
+                    cec_ledger::page_store::PublicationGrowth {
+                        bytes: bytes.len() as u64,
+                        files: 1,
+                        retained_bytes,
+                        retained_files,
+                        height: None,
+                    },
+                )
+            })
+            .transpose()
+            .map_err(|_| WalletError::Limit)?;
         let created = {
             let _guard = budget.metadata_guard(staging)?;
-            new_file(&temporary)?
+            if permit.is_some() {
+                new_file_unobserved(&temporary)?
+            } else {
+                new_file(&temporary)?
+            }
         };
+        if let Some(p) = &permit {
+            p.materialized(0, 1).map_err(|_| WalletError::Limit)?;
+        }
         let mut file = BudgetedWriter {
             file: created,
             budget: budget.clone(),
+            observed_path: if permit.is_some() {
+                None
+            } else {
+                Some(temporary.clone())
+            },
+            publication: None,
+            written: 0,
+            materialized_files: 1,
         };
         self.work.job_files_written = self
             .work
@@ -1101,6 +1539,10 @@ impl IndexedStore {
                 .checked_add(count as u64)
                 .ok_or(WalletError::Limit)?;
             written = written.checked_add(count).ok_or(WalletError::Limit)?;
+            if let Some(p) = &permit {
+                p.materialized(written as i64, 1)
+                    .map_err(|_| WalletError::Limit)?;
+            }
         }
         self.work.job_file_sync_attempts = self
             .work
@@ -1118,7 +1560,16 @@ impl IndexedStore {
         self.check_current()?;
         {
             let _guard = budget.metadata_guard(directory)?;
-            fs::rename(&temporary, directory.join(name)).map_err(|_| WalletError::Io)?;
+            if permit.is_some() {
+                fs::rename(&temporary, &target)
+            } else {
+                observed_rename(&temporary, &target)
+            }
+            .map_err(|_| WalletError::Io)?;
+            if let Some(p) = &permit {
+                p.materialized(retained_bytes, retained_files)
+                    .map_err(|_| WalletError::Limit)?;
+            }
         }
         self.work.job_directory_sync_attempts = self
             .work
@@ -1132,6 +1583,9 @@ impl IndexedStore {
             .checked_add(1)
             .ok_or(WalletError::Limit)?;
         sync_dir(staging)?;
+        if let Some(p) = permit {
+            p.published().map_err(|_| WalletError::Limit)?;
+        }
         self.check_current()
     }
     pub(crate) fn runtime_job_write(&mut self, id: Hash, bytes: &[u8], active: bool) -> Result<()> {
@@ -1167,7 +1621,33 @@ impl IndexedStore {
         if active && !already_active {
             self.job_atomic(&active_directory, &name, &[1])?;
         } else if !active && already_active {
-            fs::remove_file(active_directory.join(&name)).map_err(|_| WalletError::Io)?;
+            let permit = self
+                .native_publication_budget
+                .as_ref()
+                .map(|callback| {
+                    callback(
+                        &active_directory,
+                        cec_ledger::page_store::PublicationGrowth {
+                            bytes: 0,
+                            files: 0,
+                            retained_bytes: -1,
+                            retained_files: -1,
+                            height: None,
+                        },
+                    )
+                })
+                .transpose()
+                .map_err(|_| WalletError::Limit)?;
+            let target = active_directory.join(&name);
+            if permit.is_some() {
+                fs::remove_file(&target)
+            } else {
+                observed_remove_file(&target)
+            }
+            .map_err(|_| WalletError::Io)?;
+            if let Some(p) = permit {
+                p.published().map_err(|_| WalletError::Limit)?;
+            }
         }
         // Retry uncertain marker publication/removal durability even when its
         // new state is already visible. File existence alone never supplies ACK.
@@ -1236,6 +1716,7 @@ impl IndexedStore {
                 identity: self.identity.clone(),
                 _lock: None,
                 joint: None,
+                native_publication_budget: None,
                 export_snapshot: Some(ExportSelection {
                     selected_head,
                     metadata_objects,
@@ -1291,6 +1772,7 @@ impl IndexedStore {
             identity: self.identity.clone(),
             _lock: None,
             joint: None,
+            native_publication_budget: None,
             export_snapshot: Some(ExportSelection {
                 selected_head,
                 metadata_objects,
@@ -1470,10 +1952,63 @@ impl IndexedStore {
             let _guard = budget.metadata_guard(parent)?;
             new_file(&temporary)?
         };
-        let mut output = BudgetedWriter {
+        let output = BudgetedWriter {
             file,
             budget: budget.clone(),
+            observed_path: Some(temporary.clone()),
+            publication: None,
+            written: 0,
+            materialized_files: 1,
         };
+        let mut stream = ExportStream::output(
+            output,
+            marker.clone(),
+            ArchiveExportLimits {
+                max_archive_bytes: u64::MAX,
+                max_seen_files: u64::MAX,
+            },
+        );
+        let selected = self.stream_export(&mut stream)?;
+        let output = stream.writer.take().ok_or(WalletError::Artifact)?;
+        output.sync_all().map_err(|_| WalletError::Io)?;
+        drop(output);
+        sync_dir(parent)?;
+        self.check_current()?;
+        if let Some(selected) = selected {
+            if self.export_snapshot.is_none() {
+                if self
+                    .joint_head()?
+                    .selected_head_bytes()
+                    .map_err(joint_error)?
+                    != selected
+                {
+                    return Err(WalletError::JournalRollback);
+                }
+            }
+        }
+        self.check_export_control()?;
+        {
+            let _guard = budget.metadata_guard(parent)?;
+            observed_hard_link(&temporary, path).map_err(|_| WalletError::Io)?;
+        }
+        sync_dir(parent)?;
+        for entry in fs::read_dir(&marker).map_err(|_| WalletError::Io)? {
+            self.check_export_control()?;
+            let entry = entry.map_err(|_| WalletError::Io)?;
+            observed_remove_file(entry.path()).map_err(|_| WalletError::Io)?;
+        }
+        fs::remove_dir(&marker).map_err(|_| WalletError::Io)?;
+        Ok(())
+    }
+
+    fn count_export(&mut self, limits: ArchiveExportLimits) -> Result<ArchiveExportUsage> {
+        self.check_current()?;
+        let mut output = ExportStream::count(limits);
+        self.stream_export(&mut output)?;
+        self.check_current()?;
+        Ok(output.usage())
+    }
+    fn stream_export(&mut self, output: &mut ExportStream) -> Result<Option<Vec<u8>>> {
         let selection = if let Some(snapshot) = &self.export_snapshot {
             Some(snapshot.clone())
         } else if let Some(head) = self.joint.as_ref() {
@@ -1489,7 +2024,7 @@ impl IndexedStore {
             output
                 .write_all(JOINT_EXPORT)
                 .map_err(|_| WalletError::Io)?;
-            write_bounded_bytes(&mut output, &selected, 4096)?;
+            write_bounded_bytes(output, &selected, 4096)?;
             let objects = selection.metadata_objects;
             if objects.len() != 3 {
                 return Err(WalletError::Artifact);
@@ -1502,7 +2037,7 @@ impl IndexedStore {
                     return Err(WalletError::Artifact);
                 }
                 output.write_all(&hash).map_err(|_| WalletError::Io)?;
-                write_bounded_bytes(&mut output, &bytes, 1024 * 1024)?;
+                write_bounded_bytes(output, &bytes, 1024 * 1024)?;
             }
             // Exact legacy ciphertext remains unique retained evidence. It is
             // streamed as ciphertext and never decoded with the new page codec.
@@ -1518,7 +2053,7 @@ impl IndexedStore {
                     .map_err(|_| WalletError::Io)?;
                 copy_hashed_controlled(
                     &mut source,
-                    &mut output,
+                    output,
                     length,
                     hash,
                     self.export_control.as_ref(),
@@ -1542,20 +2077,8 @@ impl IndexedStore {
             if depth > MAX_DEPTH {
                 return Err(WalletError::Limit);
             }
-            let mark = marker.join(hex::encode(hash));
-            let marker_result = {
-                let _guard = budget.metadata_guard(&marker)?;
-                OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                    .open(&mark)
-            };
-            match marker_result {
-                Ok(_) => (),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(_) => return Err(WalletError::Io),
+            if !output.first_visit(hash)? {
+                continue;
             }
             let ciphertext = self.read_cipher(hash)?;
             let object = self.decode_object(&ciphertext)?;
@@ -1613,8 +2136,13 @@ impl IndexedStore {
             if first_written_frame {
                 first_written_frame = false;
                 if let Some(hook) = &self.fixture_export_hook {
-                    let written = output.file.metadata().map_err(|_| WalletError::Io)?.len();
-                    hook(&temporary, written)?;
+                    if let Some(writer) = &output.writer {
+                        let written = writer.file.metadata().map_err(|_| WalletError::Io)?.len();
+                        hook(
+                            writer.observed_path.as_ref().ok_or(WalletError::Artifact)?,
+                            written,
+                        )?;
+                    }
                 }
             }
         }
@@ -1623,35 +2151,111 @@ impl IndexedStore {
             .write_all(&[0; 32])
             .and_then(|_| output.write_all(&0u32.to_le_bytes()))
             .map_err(|_| WalletError::Io)?;
-        output.sync_all().map_err(|_| WalletError::Io)?;
-        drop(output);
+        Ok(selected)
+    }
+    fn export_prepared(
+        &mut self,
+        destination: &Path,
+        temporary: &Path,
+        marker: &Path,
+        planned: ArchiveExportUsage,
+        publication: cec_ledger::page_store::PublicationBudget,
+    ) -> Result<()> {
+        self.check_current()?;
+        if self.export_snapshot.is_none() || self.coherent_update_pending() {
+            return Err(WalletError::Busy);
+        }
+        let parent = destination.parent().ok_or(WalletError::Io)?;
+        private_dir(parent)?;
+        for path in [destination, temporary, marker] {
+            require_absent(path)?;
+        }
+        let budget = self.maintenance_budget()?;
+        let bytes = planned
+            .archive_bytes
+            .checked_mul(2)
+            .ok_or(WalletError::Limit)?;
+        let files = planned
+            .seen_files
+            .checked_add(2)
+            .ok_or(WalletError::Limit)?;
+        let permit = publication(
+            parent,
+            cec_ledger::page_store::PublicationGrowth {
+                bytes,
+                files,
+                retained_bytes: i64::try_from(bytes).map_err(|_| WalletError::Limit)?,
+                retained_files: 2,
+                height: None,
+            },
+        )
+        .map_err(|_| WalletError::Limit)?;
+        {
+            let _guard = budget.metadata_guard(parent)?;
+            make_dir(marker)?;
+        }
+        let file = {
+            let _guard = budget.metadata_guard(parent)?;
+            new_file_unobserved(temporary)?
+        };
+        permit.materialized(0, 1).map_err(|_| WalletError::Limit)?;
+        let writer = BudgetedWriter {
+            file,
+            budget: budget.clone(),
+            observed_path: Some(temporary.to_owned()),
+            publication: Some(permit),
+            written: 0,
+            materialized_files: 1,
+        };
+        let mut output = ExportStream::output(
+            writer,
+            marker.to_owned(),
+            ArchiveExportLimits {
+                max_archive_bytes: planned.archive_bytes,
+                max_seen_files: planned.seen_files,
+            },
+        );
+        self.stream_export(&mut output)?;
+        if output.usage() != planned {
+            return Err(WalletError::Artifact);
+        }
+        let mut writer = output.writer.take().ok_or(WalletError::Artifact)?;
+        writer.sync_all().map_err(|_| WalletError::Io)?;
+        let permit = writer.publication.take().ok_or(WalletError::Permissions)?;
+        drop(writer);
         sync_dir(parent)?;
         self.check_current()?;
-        if let Some(selected) = selected {
-            if self.export_snapshot.is_none() {
-                if self
-                    .joint_head()?
-                    .selected_head_bytes()
-                    .map_err(joint_error)?
-                    != selected
-                {
-                    return Err(WalletError::JournalRollback);
-                }
-            }
-        }
         self.check_export_control()?;
         {
             let _guard = budget.metadata_guard(parent)?;
-            fs::hard_link(&temporary, path).map_err(|_| WalletError::Io)?;
+            fs::hard_link(temporary, destination).map_err(|_| WalletError::Io)?;
         }
+        permit
+            .materialized(
+                i64::try_from(bytes).map_err(|_| WalletError::Limit)?,
+                i64::try_from(files).map_err(|_| WalletError::Limit)?,
+            )
+            .map_err(|_| WalletError::Limit)?;
         sync_dir(parent)?;
-        for entry in fs::read_dir(&marker).map_err(|_| WalletError::Io)? {
+        let mut remaining = planned.seen_files;
+        for entry in fs::read_dir(marker).map_err(|_| WalletError::Io)? {
             self.check_export_control()?;
-            let entry = entry.map_err(|_| WalletError::Io)?;
-            fs::remove_file(entry.path()).map_err(|_| WalletError::Io)?;
+            fs::remove_file(entry.map_err(|_| WalletError::Io)?.path())
+                .map_err(|_| WalletError::Io)?;
+            remaining = remaining.checked_sub(1).ok_or(WalletError::Artifact)?;
+            permit
+                .materialized(
+                    i64::try_from(bytes).map_err(|_| WalletError::Limit)?,
+                    2 + i64::try_from(remaining).map_err(|_| WalletError::Limit)?,
+                )
+                .map_err(|_| WalletError::Limit)?;
         }
-        fs::remove_dir(&marker).map_err(|_| WalletError::Io)?;
-        Ok(())
+        if remaining != 0 {
+            return Err(WalletError::Artifact);
+        }
+        fs::remove_dir(marker).map_err(|_| WalletError::Io)?;
+        sync_dir(parent)?;
+        permit.published().map_err(|_| WalletError::Limit)
     }
 
     /// Restore one exact private generation against the already retained
@@ -1685,6 +2289,43 @@ impl IndexedStore {
         wallet: Hash,
         cancel: Arc<AtomicBool>,
         deadline: Instant,
+    ) -> Result<Self> {
+        Self::restore_joint_with_control_inner(
+            directory, keyring, archive, context, wallet, cancel, deadline, None,
+        )
+    }
+
+    pub(crate) fn restore_joint_with_control_budgeted(
+        directory: &Path,
+        keyring: &Path,
+        archive: &Path,
+        context: JointContext,
+        wallet: Hash,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+        publication: cec_ledger::page_store::PublicationBudget,
+    ) -> Result<Self> {
+        Self::restore_joint_with_control_inner(
+            directory,
+            keyring,
+            archive,
+            context,
+            wallet,
+            cancel,
+            deadline,
+            Some(publication),
+        )
+    }
+
+    fn restore_joint_with_control_inner(
+        directory: &Path,
+        keyring: &Path,
+        archive: &Path,
+        context: JointContext,
+        wallet: Hash,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+        publication: Option<cec_ledger::page_store::PublicationBudget>,
     ) -> Result<Self> {
         let control = (cancel, deadline);
         let check = || {
@@ -1762,24 +2403,13 @@ impl IndexedStore {
                 }
                 let cipher = age::encrypt(&identity.to_public(), &raw)
                     .map_err(|_| WalletError::Encryption)?;
-                let temporary =
-                    keyring.join(format!(".llwr-restore-stage-{}.partial", random_name()?));
-                let file = {
-                    let _guard = budget.metadata_guard(keyring)?;
-                    new_file(&temporary)?
-                };
-                let mut writer = BudgetedWriter {
-                    file,
-                    budget: budget.clone(),
-                };
-                writer.write_all(&cipher).map_err(|_| WalletError::Io)?;
-                writer.sync_all().map_err(|_| WalletError::Io)?;
-                sync_dir(keyring)?;
-                {
-                    let _guard = budget.metadata_guard(keyring)?;
-                    fs::hard_link(&temporary, &stage_path).map_err(|_| WalletError::Io)?;
-                }
-                sync_dir(keyring)?;
+                publish_restore_stage_budgeted(
+                    keyring,
+                    &stage_path,
+                    &cipher,
+                    &budget,
+                    publication.as_ref(),
+                )?;
                 verify_restore_stage(&stage_path, &identity, &stage)?;
             }
             Err(_) => return Err(WalletError::Io),
@@ -1802,7 +2432,13 @@ impl IndexedStore {
                 // publish an independently durable equal ciphertext, not a
                 // cross-device hardlink or a new wrapping identity.
                 let cipher = read_private(&stage_path, 16 * 1024)?;
-                publish_restore_stage(directory, &inner_stage, &cipher, &budget)?;
+                publish_restore_stage_budgeted(
+                    directory,
+                    &inner_stage,
+                    &cipher,
+                    &budget,
+                    publication.as_ref(),
+                )?;
                 verify_restore_stage(&inner_stage, &identity, &stage)?;
             }
             Err(_) => return Err(WalletError::Io),
@@ -1832,7 +2468,7 @@ impl IndexedStore {
             &context,
             wallet,
             &identity,
-            Some((&objects, &budget)),
+            Some((&objects, &budget, publication.as_ref())),
         )?;
         let second_length = second.length;
         let second_sha: Hash = second.hash.finalize().into();
@@ -1860,12 +2496,18 @@ impl IndexedStore {
         drop(owner);
         // Actual head/keyring ownership, exact source and complete audits remain
         // mandatory on EVERY retry. The resume journal never mints authority.
-        let head =
+        let mut head =
             OpenedJointHead::open(keyring, &objects, context, wallet).map_err(joint_error)?;
+        if let Some(callback) = &publication {
+            head.set_publication_budget(callback.clone());
+        }
         if head.selected_head_bytes().map_err(joint_error)? != actual {
             return Err(WalletError::JournalRollback);
         }
         let mut restored = Self::open_joint_internal(directory, head, true)?;
+        if let Some(callback) = &publication {
+            restored.set_native_publication_budget(callback.clone())?;
+        }
         restored.export_control = Some(control);
         restored.maintenance_space = budget.requirement.clone();
         if encode_anchor(&restored.anchor)? != checked.anchor
@@ -1879,9 +2521,9 @@ impl IndexedStore {
         restored.check_current()?;
         verify_restore_stage(&stage_path, &restored.identity, &stage)?;
         verify_restore_stage(&inner_stage, &restored.identity, &stage)?;
-        fs::remove_file(&inner_stage).map_err(|_| WalletError::Io)?;
+        remove_publication_file(&inner_stage, publication.as_ref())?;
         sync_dir(directory)?;
-        fs::remove_file(&stage_path).map_err(|_| WalletError::Io)?;
+        remove_publication_file(&stage_path, publication.as_ref())?;
         sync_dir(keyring)?;
         restored.export_control = None;
         Ok(restored)
@@ -1913,19 +2555,40 @@ impl IndexedStore {
                 }
             }
             let mark = marker.join(hex::encode(hash));
-            let marker_result = {
+            if mark.try_exists().map_err(|_| WalletError::Io)? {
+                continue;
+            }
+            let permit = self
+                .native_publication_budget
+                .as_ref()
+                .map(|callback| {
+                    callback(
+                        &marker,
+                        cec_ledger::page_store::PublicationGrowth {
+                            bytes: 0,
+                            files: 1,
+                            retained_bytes: 0,
+                            retained_files: 1,
+                            height: None,
+                        },
+                    )
+                })
+                .transpose()
+                .map_err(|_| WalletError::Limit)?;
+            {
                 let _guard = budget.metadata_guard(&marker)?;
-                OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                    .open(&mark)
-            };
-            match marker_result {
-                Ok(_) => (),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(_) => return Err(WalletError::Io),
+                if permit.is_some() {
+                    new_file_unobserved(&mark)?;
+                } else {
+                    new_file(&mark)?;
+                }
+            }
+            if let Some(p) = &permit {
+                p.materialized(0, 1).map_err(|_| WalletError::Limit)?;
+            }
+            sync_dir(&marker)?;
+            if let Some(p) = permit {
+                p.published().map_err(|_| WalletError::Limit)?;
             }
             match object {
                 Object::Manifest {
@@ -1977,8 +2640,10 @@ impl IndexedStore {
         }
         for entry in fs::read_dir(&marker).map_err(|_| WalletError::Io)? {
             self.check_export_control()?;
-            fs::remove_file(entry.map_err(|_| WalletError::Io)?.path())
-                .map_err(|_| WalletError::Io)?;
+            remove_publication_file(
+                &entry.map_err(|_| WalletError::Io)?.path(),
+                self.native_publication_budget.as_ref(),
+            )?;
         }
         fs::remove_dir(&marker).map_err(|_| WalletError::Io)?;
         self.check_current()
@@ -2146,7 +2811,12 @@ impl IndexedStore {
         }
         #[cfg(test)]
         self.trip(Failpoint::ObjectWrite)?;
-        let mut file = new_file(&self.path(hash))?;
+        let path = self.path(hash);
+        let mut file = new_file(&path)?;
+        #[cfg(feature = "local-fault-tests")]
+        let _measurement =
+            cec_swap_core::store::retention_measurement::PathMutation::begin(&[&path])
+                .map_err(|_| WalletError::Io)?;
         file.write_all(&bytes).map_err(|_| WalletError::Io)?;
         #[cfg(test)]
         self.trip(Failpoint::ObjectSync)?;
@@ -2699,7 +3369,7 @@ impl Transaction<'_> {
         write_new(&temporary, &encode_anchor(&anchor)?)?;
         #[cfg(test)]
         self.store.trip(Failpoint::HeadRename)?;
-        fs::rename(&temporary, self.store.keyring.join("current-head"))
+        observed_rename(&temporary, self.store.keyring.join("current-head"))
             .map_err(|_| WalletError::Io)?;
         #[cfg(test)]
         self.store.trip(Failpoint::HeadSync)?;
@@ -2813,7 +3483,41 @@ fn locations(directory: &Path, keyring: &Path) -> Result<()> {
     }
     Ok(())
 }
+fn observed_rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> std::io::Result<()> {
+    #[cfg(feature = "local-fault-tests")]
+    let _measurement = cec_swap_core::store::retention_measurement::PathMutation::begin(&[
+        from.as_ref(),
+        to.as_ref(),
+    ])?;
+    fs::rename(from, to)
+}
+fn observed_hard_link(from: impl AsRef<Path>, to: impl AsRef<Path>) -> std::io::Result<()> {
+    #[cfg(feature = "local-fault-tests")]
+    let _measurement = cec_swap_core::store::retention_measurement::PathMutation::begin(&[
+        from.as_ref(),
+        to.as_ref(),
+    ])?;
+    fs::hard_link(from, to)
+}
+fn observed_remove_file(path: impl AsRef<Path>) -> std::io::Result<()> {
+    #[cfg(feature = "local-fault-tests")]
+    let _measurement =
+        cec_swap_core::store::retention_measurement::PathMutation::begin(&[path.as_ref()])?;
+    fs::remove_file(path)
+}
+fn require_absent(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err(WalletError::Permissions),
+    }
+}
 fn new_file(path: &Path) -> Result<File> {
+    #[cfg(feature = "local-fault-tests")]
+    let _measurement = cec_swap_core::store::retention_measurement::PathMutation::begin(&[path])
+        .map_err(|_| WalletError::Io)?;
+    new_file_unobserved(path)
+}
+fn new_file_unobserved(path: &Path) -> Result<File> {
     private_dir(path.parent().ok_or(WalletError::Io)?)?;
     OpenOptions::new()
         .write(true)
@@ -2963,7 +3667,11 @@ fn checked_restore_archive(
     context: &JointContext,
     wallet: Hash,
     identity: &x25519::Identity,
-    target: Option<(&Path, &MaintenanceBudget)>,
+    target: Option<(
+        &Path,
+        &MaintenanceBudget,
+        Option<&cec_ledger::page_store::PublicationBudget>,
+    )>,
 ) -> Result<CheckedArchive> {
     let raw_head = actual
         .strip_prefix(b"CEC-WALLET-JOINT-HEAD-v2\n")
@@ -3003,13 +3711,14 @@ fn checked_restore_archive(
         {
             return Err(WalletError::Artifact);
         }
-        if let Some((directory, budget)) = target {
-            publish_restore_object(
+        if let Some((directory, budget, publication)) = target {
+            publish_restore_object_budgeted(
                 directory,
                 hash,
                 &mut std::io::Cursor::new(&bytes),
                 bytes.len() as u64,
                 budget,
+                publication,
             )?;
         }
         metadata.push((hash, bytes));
@@ -3062,8 +3771,8 @@ fn checked_restore_archive(
         if length == 0 || length > MAX_LEGACY_CIPHER {
             return Err(WalletError::Limit);
         }
-        if let Some((directory, budget)) = target {
-            publish_restore_object(directory, hash, input, length, budget)?;
+        if let Some((directory, budget, publication)) = target {
+            publish_restore_object_budgeted(directory, hash, input, length, budget, publication)?;
         } else {
             copy_hashed(input, &mut std::io::sink(), length, hash)?;
         }
@@ -3113,13 +3822,14 @@ fn checked_restore_archive(
             }
             manifest = Some(bytes.clone());
         }
-        if let Some((directory, budget)) = target {
-            publish_restore_object(
+        if let Some((directory, budget, publication)) = target {
+            publish_restore_object_budgeted(
                 directory,
                 hash,
                 &mut std::io::Cursor::new(&bytes),
                 length as u64,
                 budget,
+                publication,
             )?;
         }
     }
@@ -3183,32 +3893,35 @@ fn restore_stage_path(directory: &Path, keyring: &Path) -> Result<PathBuf> {
         hex::encode(digest(path.as_os_str().as_bytes()))
     )))
 }
+#[cfg(test)]
 fn publish_restore_stage(
     directory: &Path,
     final_path: &Path,
     cipher: &[u8],
     budget: &MaintenanceBudget,
 ) -> Result<()> {
+    publish_restore_stage_budgeted(directory, final_path, cipher, budget, None)
+}
+fn publish_restore_stage_budgeted(
+    directory: &Path,
+    final_path: &Path,
+    cipher: &[u8],
+    budget: &MaintenanceBudget,
+    publication: Option<&cec_ledger::page_store::PublicationBudget>,
+) -> Result<()> {
     if cipher.is_empty() || cipher.len() > 16 * 1024 {
         return Err(WalletError::Limit);
     }
-    let temporary = directory.join(format!(".llwr-restore-stage-{}.partial", random_name()?));
-    let file = {
-        let _guard = budget.metadata_guard(directory)?;
-        new_file(&temporary)?
-    };
-    let mut writer = BudgetedWriter {
-        file,
-        budget: budget.clone(),
-    };
-    writer.write_all(cipher).map_err(|_| WalletError::Io)?;
-    writer.sync_all().map_err(|_| WalletError::Io)?;
-    sync_dir(directory)?;
-    {
-        let _guard = budget.metadata_guard(directory)?;
-        fs::hard_link(&temporary, final_path).map_err(|_| WalletError::Io)?;
-    }
-    sync_dir(directory)
+    publish_restore_new(
+        directory,
+        final_path,
+        &mut std::io::Cursor::new(cipher),
+        cipher.len() as u64,
+        digest(cipher),
+        budget,
+        publication,
+        false,
+    )
 }
 fn verify_restore_stage(
     path: &Path,
@@ -3229,6 +3942,16 @@ fn publish_restore_object(
     input: &mut impl Read,
     length: u64,
     budget: &MaintenanceBudget,
+) -> Result<()> {
+    publish_restore_object_budgeted(directory, hash, input, length, budget, None)
+}
+fn publish_restore_object_budgeted(
+    directory: &Path,
+    hash: Hash,
+    input: &mut impl Read,
+    length: u64,
+    budget: &MaintenanceBudget,
+    publication: Option<&cec_ledger::page_store::PublicationBudget>,
 ) -> Result<()> {
     if length == 0 || length > MAX_LEGACY_CIPHER {
         return Err(WalletError::Limit);
@@ -3269,44 +3992,151 @@ fn publish_restore_object(
             existing.sync_all().map_err(|_| WalletError::Io)?;
             sync_dir(directory)
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let temporary = directory.join(format!(".llwr-restore-{}.partial", random_name()?));
-            let file = {
-                let _guard = budget.metadata_guard(directory)?;
-                new_file(&temporary)?
-            };
-            let mut output = BudgetedWriter {
-                file,
-                budget: budget.clone(),
-            };
-            copy_hashed_controlled(input, &mut output, length, hash, budget.control.as_ref())?;
-            output.sync_all().map_err(|_| WalletError::Io)?;
-            output
-                .file
-                .set_permissions(fs::Permissions::from_mode(0o400))
-                .map_err(|_| WalletError::Io)?;
-            output.sync_all().map_err(|_| WalletError::Io)?;
-            sync_dir(directory)?;
-            {
-                let _guard = budget.metadata_guard(directory)?;
-                fs::hard_link(&temporary, &final_path).map_err(|_| WalletError::Io)?;
-            }
-            let mut final_file = open_readonly_object(&final_path, MAX_LEGACY_CIPHER)?;
-            copy_hashed_controlled(
-                &mut final_file,
-                &mut std::io::sink(),
-                length,
-                hash,
-                budget.control.as_ref(),
-            )?;
-            if final_file.metadata().map_err(|_| WalletError::Io)?.len() != length {
-                return Err(WalletError::Artifact);
-            }
-            final_file.sync_all().map_err(|_| WalletError::Io)?;
-            sync_dir(directory)
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => publish_restore_new(
+            directory,
+            &final_path,
+            input,
+            length,
+            hash,
+            budget,
+            publication,
+            true,
+        ),
         Err(_) => Err(WalletError::Io),
     }
+}
+fn publish_restore_new(
+    directory: &Path,
+    final_path: &Path,
+    input: &mut impl Read,
+    length: u64,
+    hash: Hash,
+    budget: &MaintenanceBudget,
+    publication: Option<&cec_ledger::page_store::PublicationBudget>,
+    readonly: bool,
+) -> Result<()> {
+    let twice = length.checked_mul(2).ok_or(WalletError::Limit)?;
+    let permit = publication
+        .map(|callback| {
+            callback(
+                directory,
+                cec_ledger::page_store::PublicationGrowth {
+                    bytes: twice,
+                    files: 2,
+                    retained_bytes: i64::try_from(twice).map_err(|_| ())?,
+                    retained_files: 2,
+                    height: None,
+                },
+            )
+        })
+        .transpose()
+        .map_err(|_| WalletError::Limit)?;
+    let prefix = if readonly {
+        ".llwr-restore"
+    } else {
+        ".llwr-restore-stage"
+    };
+    let temporary = directory.join(format!("{prefix}-{}.partial", random_name()?));
+    let file = {
+        let _guard = budget.metadata_guard(directory)?;
+        if permit.is_some() {
+            new_file_unobserved(&temporary)?
+        } else {
+            new_file(&temporary)?
+        }
+    };
+    if let Some(p) = &permit {
+        p.materialized(0, 1).map_err(|_| WalletError::Limit)?;
+    }
+    let mut writer = BudgetedWriter {
+        file,
+        budget: budget.clone(),
+        observed_path: if permit.is_some() {
+            None
+        } else {
+            Some(temporary.clone())
+        },
+        publication: permit,
+        written: 0,
+        materialized_files: 1,
+    };
+    copy_hashed_controlled(input, &mut writer, length, hash, budget.control.as_ref())?;
+    writer.sync_all().map_err(|_| WalletError::Io)?;
+    if readonly {
+        writer
+            .file
+            .set_permissions(fs::Permissions::from_mode(0o400))
+            .map_err(|_| WalletError::Io)?;
+    }
+    writer.sync_all().map_err(|_| WalletError::Io)?;
+    sync_dir(directory)?;
+    {
+        let _guard = budget.metadata_guard(directory)?;
+        if writer.publication.is_some() {
+            fs::hard_link(&temporary, final_path)
+        } else {
+            observed_hard_link(&temporary, final_path)
+        }
+        .map_err(|_| WalletError::Io)?;
+    }
+    if let Some(p) = &writer.publication {
+        p.materialized(i64::try_from(twice).map_err(|_| WalletError::Limit)?, 2)
+            .map_err(|_| WalletError::Limit)?;
+    }
+    let mut final_file = if readonly {
+        open_readonly_object(final_path, MAX_LEGACY_CIPHER)?
+    } else {
+        open_private_archive(final_path)?
+    };
+    copy_hashed_controlled(
+        &mut final_file,
+        &mut std::io::sink(),
+        length,
+        hash,
+        budget.control.as_ref(),
+    )?;
+    if final_file.metadata().map_err(|_| WalletError::Io)?.len() != length {
+        return Err(WalletError::Artifact);
+    }
+    final_file.sync_all().map_err(|_| WalletError::Io)?;
+    sync_dir(directory)?;
+    if let Some(p) = writer.publication.take() {
+        p.published().map_err(|_| WalletError::Limit)?;
+    }
+    Ok(())
+}
+fn remove_publication_file(
+    path: &Path,
+    publication: Option<&cec_ledger::page_store::PublicationBudget>,
+) -> Result<()> {
+    let permit = publication
+        .map(|callback| {
+            let bytes =
+                i64::try_from(fs::symlink_metadata(path).map_err(|_| ())?.len()).map_err(|_| ())?;
+            callback(
+                path.parent().ok_or(())?,
+                cec_ledger::page_store::PublicationGrowth {
+                    bytes: 0,
+                    files: 0,
+                    retained_bytes: -bytes,
+                    retained_files: -1,
+                    height: None,
+                },
+            )
+        })
+        .transpose()
+        .map_err(|_| WalletError::Limit)?;
+    if permit.is_some() {
+        fs::remove_file(path)
+    } else {
+        observed_remove_file(path)
+    }
+    .map_err(|_| WalletError::Io)?;
+    sync_dir(path.parent().ok_or(WalletError::Io)?)?;
+    if let Some(p) = permit {
+        p.published().map_err(|_| WalletError::Limit)?;
+    }
+    Ok(())
 }
 /// Finite buffer for an exact ciphertext frame. There is no aggregate archive
 /// byte/record ceiling. Truncation, overlong frames and changed bytes fail closed.
@@ -3367,7 +4197,18 @@ fn lock(keyring: &Path, create: bool) -> Result<WriterLock> {
     if create {
         options.create_new(true).mode(0o600);
     }
+    #[cfg(feature = "local-fault-tests")]
+    let measurement = if create {
+        Some(
+            cec_swap_core::store::retention_measurement::PathMutation::begin(&[&path])
+                .map_err(|_| WalletError::Io)?,
+        )
+    } else {
+        None
+    };
     let file = options.open(&path).map_err(|_| WalletError::Io)?;
+    #[cfg(feature = "local-fault-tests")]
+    drop(measurement);
     let metadata = file.metadata().map_err(|_| WalletError::Io)?;
     if !metadata.is_file()
         || metadata.mode() & 0o077 != 0
@@ -3412,6 +4253,9 @@ fn read_private(path: &Path, max: usize) -> Result<Vec<u8>> {
 }
 fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = new_file(path)?;
+    #[cfg(feature = "local-fault-tests")]
+    let _measurement = cec_swap_core::store::retention_measurement::PathMutation::begin(&[path])
+        .map_err(|_| WalletError::Io)?;
     file.write_all(bytes).map_err(|_| WalletError::Io)?;
     file.sync_all().map_err(|_| WalletError::Io)?;
     sync_dir(path.parent().ok_or(WalletError::Io)?)
@@ -3610,6 +4454,398 @@ mod tests {
     fn create(root: &Path) -> IndexedStore {
         IndexedStore::create(&root.join("wallet"), &root.join("keyring"), [7; 32]).unwrap()
     }
+    // Framing/producer fixtures use real indexed ciphertext and ancestry, but
+    // their synthetic selection metadata does not claim genuine native replay.
+    fn export_fixture(root: &Path) -> IndexedStore {
+        let mut store = create(root);
+        for generation in 0..3 {
+            let mut tx = store.transaction().unwrap();
+            tx.put(&key(0), &vec![generation; MAINTENANCE_QUANTUM * 2])
+                .unwrap();
+            tx.put(&key(generation as u64 + 1), b"retained-history")
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        store.export_snapshot = Some(ExportSelection {
+            selected_head: b"fixture-opaque-selection".to_vec(),
+            metadata_objects: (0..3)
+                .map(|n| {
+                    let bytes = vec![n; 17];
+                    (digest(&bytes), bytes)
+                })
+                .collect(),
+        });
+        store
+    }
+    fn export_count(store: &mut IndexedStore) -> ArchiveExportUsage {
+        store
+            .count_export(ArchiveExportLimits {
+                max_archive_bytes: 8 * 1024 * 1024,
+                max_seen_files: 512,
+            })
+            .unwrap()
+    }
+    #[derive(Default)]
+    struct ExportPublicationState {
+        growth: Vec<cec_ledger::page_store::PublicationGrowth>,
+        events: Vec<(i64, i64)>,
+        completed: u64,
+        active: bool,
+        fail: u8,
+    }
+    struct ExportPermit {
+        state: Arc<Mutex<ExportPublicationState>>,
+        parent: PathBuf,
+        bytes: u64,
+        files: u64,
+    }
+    fn export_physical(parent: &Path) -> (i64, i64) {
+        let mut bytes = 0;
+        let mut files = 0;
+        for entry in fs::read_dir(parent).unwrap() {
+            let entry = entry.unwrap();
+            let meta = entry.metadata().unwrap();
+            if meta.is_dir() {
+                for child in fs::read_dir(entry.path()).unwrap() {
+                    let meta = child.unwrap().metadata().unwrap();
+                    assert!(meta.is_file());
+                    files += 1;
+                    bytes += meta.len() as i64;
+                }
+            } else {
+                assert!(meta.is_file());
+                files += 1;
+                bytes += meta.len() as i64;
+            }
+        }
+        (bytes, files)
+    }
+    impl cec_ledger::page_store::PublicationPermit for ExportPermit {
+        fn materialized(&self, bytes: i64, files: i64) -> std::result::Result<(), ()> {
+            assert_eq!((bytes, files), export_physical(&self.parent));
+            assert!(bytes >= 0 && bytes as u64 <= self.bytes);
+            assert!(files >= 0 && files as u64 <= self.files);
+            let mut state = self.state.lock().unwrap();
+            state.events.push((bytes, files));
+            let fail = match state.fail {
+                1 => files == 2 && bytes < self.bytes as i64 / 2, // first seen marker
+                2 => bytes >= self.bytes as i64 / 4 && bytes < self.bytes as i64 / 2,
+                3 => files == self.files as i64 && bytes == self.bytes as i64, // final alias
+                4 => files == self.files as i64 - 1 && bytes == self.bytes as i64, // cleanup
+                _ => false,
+            };
+            if fail { Err(()) } else { Ok(()) }
+        }
+        fn published(self: Box<Self>) -> std::result::Result<(), ()> {
+            let mut state = self.state.lock().unwrap();
+            assert_eq!(state.events.last(), Some(&(self.bytes as i64, 2)));
+            state.completed += 1;
+            Ok(())
+        }
+    }
+    impl Drop for ExportPermit {
+        fn drop(&mut self) {
+            self.state.lock().unwrap().active = false;
+        }
+    }
+    fn export_callback(
+        state: &Arc<Mutex<ExportPublicationState>>,
+        parent: &Path,
+        usage: ArchiveExportUsage,
+    ) -> cec_ledger::page_store::PublicationBudget {
+        let state = state.clone();
+        let parent = parent.to_owned();
+        Arc::new(move |path, growth| {
+            assert_eq!(path, parent);
+            assert_eq!(growth.bytes, 2 * usage.archive_bytes);
+            assert_eq!(growth.files, usage.seen_files + 2);
+            assert_eq!(growth.retained_bytes, 2 * usage.archive_bytes as i64);
+            assert_eq!(growth.retained_files, 2);
+            assert_eq!(export_physical(&parent), (0, 0));
+            let mut current = state.lock().unwrap();
+            assert!(!current.active, "nested export admission/observer");
+            current.active = true;
+            current.growth.push(growth);
+            drop(current);
+            Ok(Box::new(ExportPermit {
+                state: state.clone(),
+                parent: parent.clone(),
+                bytes: growth.bytes,
+                files: growth.files,
+            }))
+        })
+    }
+    #[test]
+    fn public_export_future_capture_parent_plans_without_files_then_publishes() {
+        let root = fixture();
+        let mut store = export_fixture(&root);
+        let parent = root.join("fresh-capture");
+        let destination = parent.join("native.age");
+        let before = fs::read_dir(&root).unwrap().count();
+        let parent_binding = ExportParentBinding::prepare(&destination).unwrap();
+        assert!(parent_binding.future);
+        assert!(!parent.exists());
+        assert!(parent_binding.check_current().is_err());
+        let usage = export_count(&mut store);
+        let selected = store
+            .export_snapshot
+            .as_ref()
+            .unwrap()
+            .selected_head
+            .clone();
+        let plan = PreparedNativeExport {
+            frozen: FrozenExport {
+                reader: store,
+                selection_hash: digest(&selected),
+            },
+            destination: destination.clone(),
+            temporary: parent.join("partial"),
+            marker: parent.join("seen"),
+            usage,
+            parent_binding,
+        };
+        let commitment = plan.commitment();
+        assert!(!parent.exists());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), before);
+        assert_eq!(plan.inventory().0, destination);
+        // The caller admits its sealed job floor before creating this namespace.
+        make_dir(&parent).unwrap();
+        assert_eq!(plan.commitment(), commitment);
+        let state = Default::default();
+        plan.publish(export_callback(&state, &parent, usage))
+            .unwrap();
+        assert_eq!(state.lock().unwrap().completed, 1);
+        assert_eq!(
+            export_physical(&parent),
+            (2 * usage.archive_bytes as i64, 2)
+        );
+        assert_eq!(digest(&fs::read(destination).unwrap()), usage.stream_sha256);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn public_export_future_capture_rejects_missing_grandparent_and_malformed_paths() {
+        let root = fixture();
+        for path in [
+            root.join("missing-grandparent/capture/native.age"),
+            root.join("capture/../capture/native.age"),
+            root.join("capture/./native.age"),
+            PathBuf::from(format!("{}//capture/native.age", root.display())),
+            PathBuf::from("relative/capture/native.age"),
+        ] {
+            assert!(ExportParentBinding::prepare(&path).is_err());
+        }
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        let anchor = root.join("anchor");
+        make_dir(&anchor).unwrap();
+        fs::set_permissions(&anchor, fs::Permissions::from_mode(0o750)).unwrap();
+        assert!(ExportParentBinding::prepare(&anchor.join("future/native.age")).is_err());
+        fs::set_permissions(&anchor, fs::Permissions::from_mode(0o700)).unwrap();
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(&anchor, &alias).unwrap();
+        assert!(ExportParentBinding::prepare(&alias.join("native.age")).is_err());
+        assert!(ExportParentBinding::prepare(&alias.join("future/native.age")).is_err());
+        assert!(!anchor.join("future").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn public_export_capture_binding_rejects_anchor_replacement_and_parent_symlink() {
+        let root = fixture();
+        let anchor = root.join("anchor");
+        make_dir(&anchor).unwrap();
+        let parent = anchor.join("capture");
+        let binding = ExportParentBinding::prepare(&parent.join("native.age")).unwrap();
+        make_dir(&parent).unwrap();
+        binding.check_current().unwrap();
+        fs::rename(&anchor, root.join("retained-original-anchor")).unwrap();
+        make_dir(&anchor).unwrap();
+        make_dir(&parent).unwrap();
+        assert!(binding.check_current().is_err());
+        // Existing-parent plans bind the original inode too.
+        let existing = ExportParentBinding::prepare(&parent.join("native.age")).unwrap();
+        assert!(!existing.future);
+        existing.check_current().unwrap();
+        fs::rename(&parent, anchor.join("retained-original-parent")).unwrap();
+        std::os::unix::fs::symlink(anchor.join("retained-original-parent"), &parent).unwrap();
+        assert!(existing.check_current().is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn public_export_count_is_read_only_exact_and_matches_existing_stream() {
+        let root = fixture();
+        let mut store = export_fixture(&root);
+        let before = fs::read_dir(&root).unwrap().count();
+        let usage = export_count(&mut store);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), before);
+        assert!(usage.seen_files > store.count()); // all previous generations retained
+        let exact = ArchiveExportLimits {
+            max_archive_bytes: usage.archive_bytes,
+            max_seen_files: usage.seen_files,
+        };
+        assert_eq!(store.count_export(exact).unwrap(), usage);
+        assert!(
+            store
+                .count_export(ArchiveExportLimits {
+                    max_archive_bytes: usage.archive_bytes - 1,
+                    ..exact
+                })
+                .is_err()
+        );
+        assert!(
+            store
+                .count_export(ArchiveExportLimits {
+                    max_seen_files: usage.seen_files - 1,
+                    ..exact
+                })
+                .is_err()
+        );
+        assert_eq!(fs::read_dir(&root).unwrap().count(), before);
+        let destination = root.join("ordinary-export");
+        store.export(&destination).unwrap();
+        let bytes = fs::read(&destination).unwrap();
+        assert_eq!(bytes.len() as u64, usage.archive_bytes);
+        assert_eq!(digest(&bytes), usage.stream_sha256);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), before + 2);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn public_export_required_callback_refuses_before_partial_or_seen_paths() {
+        let root = fixture();
+        let mut store = export_fixture(&root);
+        let usage = export_count(&mut store);
+        let parent = root.join("capture");
+        make_dir(&parent).unwrap();
+        let refuse = Arc::new(|_: &Path, _: cec_ledger::page_store::PublicationGrowth| Err(()));
+        assert!(matches!(
+            store.export_prepared(
+                &parent.join("final"),
+                &parent.join("partial"),
+                &parent.join("seen"),
+                usage,
+                refuse
+            ),
+            Err(WalletError::Limit)
+        ));
+        assert_eq!(export_physical(&parent), (0, 0));
+        assert_eq!(fs::read_dir(&parent).unwrap().count(), 0);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn public_export_group_actual_peak_counts_both_aliases_and_markers() {
+        let root = fixture();
+        let mut store = export_fixture(&root);
+        let usage = export_count(&mut store);
+        let parent = root.join("capture");
+        make_dir(&parent).unwrap();
+        let state = Default::default();
+        store
+            .export_prepared(
+                &parent.join("final"),
+                &parent.join("partial"),
+                &parent.join("seen"),
+                usage,
+                export_callback(&state, &parent, usage),
+            )
+            .unwrap();
+        assert_eq!(
+            fs::read(parent.join("final")).unwrap(),
+            fs::read(parent.join("partial")).unwrap()
+        );
+        let a = fs::metadata(parent.join("final")).unwrap();
+        let b = fs::metadata(parent.join("partial")).unwrap();
+        assert_eq!((a.dev(), a.ino()), (b.dev(), b.ino()));
+        assert!(!parent.join("seen").exists());
+        assert_eq!(
+            digest(&fs::read(parent.join("final")).unwrap()),
+            usage.stream_sha256
+        );
+        let state = state.lock().unwrap();
+        assert_eq!(state.growth.len(), 1);
+        assert_eq!(state.completed, 1);
+        assert!(
+            state
+                .events
+                .contains(&(2 * usage.archive_bytes as i64, usage.seen_files as i64 + 2))
+        );
+        assert_eq!(
+            state.events.last(),
+            Some(&(2 * usage.archive_bytes as i64, 2))
+        );
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn public_export_partial_alias_cleanup_failures_keep_floor_and_no_completion() {
+        for fail in 1..=4 {
+            let root = fixture();
+            let mut store = export_fixture(&root);
+            let usage = export_count(&mut store);
+            let parent = root.join("capture");
+            make_dir(&parent).unwrap();
+            let state = Arc::new(Mutex::new(ExportPublicationState {
+                fail,
+                ..Default::default()
+            }));
+            assert!(
+                store
+                    .export_prepared(
+                        &parent.join("final"),
+                        &parent.join("partial"),
+                        &parent.join("seen"),
+                        usage,
+                        export_callback(&state, &parent, usage)
+                    )
+                    .is_err()
+            );
+            let state = state.lock().unwrap();
+            assert_eq!(state.growth.len(), 1);
+            assert_eq!(state.growth[0].bytes, 2 * usage.archive_bytes);
+            assert_eq!(state.growth[0].files, usage.seen_files + 2);
+            assert_eq!(state.completed, 0);
+            assert!(!state.active);
+            assert_eq!(
+                state.events.last().copied().unwrap(),
+                export_physical(&parent)
+            );
+            assert!(parent.join("partial").is_file());
+            assert!(parent.join("seen").is_dir());
+            assert_eq!(parent.join("final").exists(), fail >= 3);
+            let generation = store.generation();
+            drop(store);
+            let reopened = reopen(&root);
+            assert_eq!(reopened.generation(), generation);
+            drop(reopened);
+            // Numerical producer callback has no refund or deletion path.
+            assert_eq!(state.growth[0].files, usage.seen_files + 2);
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+    #[test]
+    fn public_export_count_transcript_mismatch_refuses_final_alias() {
+        let root = fixture();
+        let mut store = export_fixture(&root);
+        let mut usage = export_count(&mut store);
+        usage.stream_sha256[0] ^= 1;
+        let parent = root.join("capture");
+        make_dir(&parent).unwrap();
+        let state = Default::default();
+        assert!(matches!(
+            store.export_prepared(
+                &parent.join("final"),
+                &parent.join("partial"),
+                &parent.join("seen"),
+                usage,
+                export_callback(&state, &parent, usage)
+            ),
+            Err(WalletError::Artifact)
+        ));
+        assert!(!parent.join("final").exists());
+        assert!(parent.join("partial").is_file());
+        assert_eq!(state.lock().unwrap().completed, 0);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
     fn reopen(root: &Path) -> IndexedStore {
         IndexedStore::open(&root.join("wallet"), &root.join("keyring"), [7; 32]).unwrap()
     }
@@ -3668,6 +4904,119 @@ mod tests {
             self.bytes.read(output)
         }
     }
+    #[test]
+    fn public_restore_publisher_refuses_before_stage_or_object_path() {
+        let root = fixture();
+        let budget = maintenance_fixture(&root);
+        let bytes = b"public synthetic restore frame";
+        let refuse: cec_ledger::page_store::PublicationBudget = Arc::new(|_, _| Err(()));
+        let target = root.join("stage.age");
+        assert!(matches!(
+            publish_restore_stage_budgeted(&root, &target, bytes, &budget, Some(&refuse)),
+            Err(WalletError::Limit)
+        ));
+        assert!(matches!(
+            publish_restore_object_budgeted(
+                &root,
+                digest(bytes),
+                &mut std::io::Cursor::new(bytes),
+                bytes.len() as u64,
+                &budget,
+                Some(&refuse)
+            ),
+            Err(WalletError::Limit)
+        ));
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn public_restore_stream_failure_retains_partial_and_alias_reuse_has_no_new_charge() {
+        type Event = (u8, i64, i64);
+        struct Permit(Arc<Mutex<Vec<Event>>>);
+        impl cec_ledger::page_store::PublicationPermit for Permit {
+            fn materialized(&self, bytes: i64, files: i64) -> std::result::Result<(), ()> {
+                self.0.lock().unwrap().push((1, bytes, files));
+                Ok(())
+            }
+            fn published(self: Box<Self>) -> std::result::Result<(), ()> {
+                self.0.lock().unwrap().push((2, 0, 0));
+                Ok(())
+            }
+        }
+        let root = fixture();
+        let budget = maintenance_fixture(&root);
+        let bytes = vec![19; MAINTENANCE_QUANTUM * 3 + 11];
+        let hash = digest(&bytes);
+        let events = Arc::new(Mutex::new(Vec::<Event>::new()));
+        let retained_events = events.clone();
+        let publication: cec_ledger::page_store::PublicationBudget = Arc::new(move |_, growth| {
+            assert_eq!(growth.retained_bytes, growth.bytes as i64);
+            assert_eq!((growth.files, growth.retained_files), (2, 2));
+            retained_events
+                .lock()
+                .unwrap()
+                .push((0, growth.bytes as i64, growth.files as i64));
+            Ok(Box::new(Permit(retained_events.clone())))
+        });
+        let mut interrupted = InterruptedFrame {
+            bytes: std::io::Cursor::new(bytes.clone()),
+            calls: 0,
+            cancel: None,
+        };
+        assert!(
+            publish_restore_object_budgeted(
+                &root,
+                hash,
+                &mut interrupted,
+                bytes.len() as u64,
+                &budget,
+                Some(&publication)
+            )
+            .is_err()
+        );
+        assert!(!root.join(hex::encode(hash)).exists());
+        let partials: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(partials.len(), 1);
+        assert!(fs::metadata(&partials[0]).unwrap().len() > 0);
+        assert!(events.lock().unwrap().iter().all(|e| e.0 != 2));
+        publish_restore_object_budgeted(
+            &root,
+            hash,
+            &mut std::io::Cursor::new(&bytes),
+            bytes.len() as u64,
+            &budget,
+            Some(&publication),
+        )
+        .unwrap();
+        let events_before_reuse = events.lock().unwrap().clone();
+        let final_path = root.join(hex::encode(hash));
+        let final_inode = fs::metadata(&final_path).unwrap().ino();
+        assert!(fs::read_dir(&root).unwrap().any(|e| {
+            let path = e.unwrap().path();
+            path != final_path && fs::metadata(path).unwrap().ino() == final_inode
+        }));
+        assert_eq!(events_before_reuse.iter().filter(|e| e.0 == 0).count(), 2);
+        assert_eq!(events_before_reuse.iter().filter(|e| e.0 == 2).count(), 1);
+        assert!(events_before_reuse.contains(&(1, (bytes.len() * 2) as i64, 2)));
+        let refuse: cec_ledger::page_store::PublicationBudget = Arc::new(|_, _| Err(()));
+        publish_restore_object_budgeted(
+            &root,
+            hash,
+            &mut std::io::Cursor::new(&bytes),
+            bytes.len() as u64,
+            &budget,
+            Some(&refuse),
+        )
+        .unwrap();
+        assert_eq!(*events.lock().unwrap(), events_before_reuse);
+        assert_eq!(fs::metadata(final_path).unwrap().ino(), final_inode);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn maintenance_restore_truncated_frame_resumes_same_destination_without_overwrite() {
         let root = fixture();
@@ -3943,6 +5292,10 @@ mod tests {
         let mut writer = BudgetedWriter {
             file,
             budget: inherited,
+            observed_path: Some(root.join("backup.partial")),
+            publication: None,
+            written: 0,
+            materialized_files: 1,
         };
         let payload = vec![7u8; MAINTENANCE_QUANTUM * 2];
         assert_eq!(writer.write(&payload).unwrap(), MAINTENANCE_QUANTUM);
@@ -4263,7 +5616,7 @@ mod tests {
         tx.commit().unwrap();
         let victim = retained_path(&root, &mut store, &key(23));
         let original = fs::read(&victim).unwrap();
-        fs::remove_file(&victim).unwrap();
+        observed_remove_file(&victim).unwrap();
         assert!(store.read(&key(23)).is_err());
         assert!(store.audit().is_err());
         write_new(&victim, &original).unwrap();
@@ -4273,7 +5626,7 @@ mod tests {
         tx.put(&key(23), b"foreign-wallet").unwrap();
         tx.commit().unwrap();
         let foreign_record = retained_path(&foreign_root, &mut foreign, &key(23));
-        fs::remove_file(&victim).unwrap();
+        observed_remove_file(&victim).unwrap();
         write_new(&victim, &fs::read(foreign_record).unwrap()).unwrap();
         assert!(store.read(&key(23)).is_err());
         drop(store);
@@ -4294,11 +5647,11 @@ mod tests {
         let current_path = store.path(store.anchor.manifest);
         let stale = fs::read(store.path(old_manifest)).unwrap();
         drop(store);
-        fs::remove_file(&current_path).unwrap();
+        observed_remove_file(&current_path).unwrap();
         write_new(&current_path, &stale).unwrap();
         assert!(IndexedStore::open(&root.join("wallet"), &root.join("keyring"), [7; 32]).is_err());
         let head = root.join("keyring/current-head");
-        fs::remove_file(&head).unwrap();
+        observed_remove_file(&head).unwrap();
         write_new(&head, b"UNKNOWN_SCHEMA").unwrap();
         assert!(matches!(
             IndexedStore::open(&root.join("wallet"), &root.join("keyring"), [7; 32]),

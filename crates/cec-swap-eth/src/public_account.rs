@@ -2,10 +2,12 @@
 //! separate: a provisional receipt releases cash reservation, never fee authority.
 use crate::public_evidence::{ReceiptCertificate, SEPOLIA};
 use crate::{Address, Hash, NonceBook, TransactionPlan, code_hash, digest};
+#[cfg(test)]
+use cec_swap_core::public_policy::{ACTION_FEE, GAS};
 use cec_swap_core::{
     Error, Result,
     adapter::Action,
-    public_policy::{ACTION_FEE, EXTRA_RESERVE, GAS, MAX_FEE_PER_GAS, MAX_PRIORITY_FEE, ROLE_FEE},
+    public_policy::{EXTRA_RESERVE, MAX_FEE_PER_GAS, MAX_PRIORITY_FEE, PolicyVersion, ROLE_FEE},
     terms::Role,
 };
 use serde::{Deserialize, Serialize};
@@ -25,6 +27,15 @@ pub fn gas_cost(p: &TransactionPlan) -> Result<u128> {
 }
 pub fn initial_fees(
     base: u128,
+    rewards: [u128; 5],
+    gas: u64,
+    action: Action,
+) -> Result<(u128, u128)> {
+    initial_fees_for(PolicyVersion::V1, base, rewards, gas, action)
+}
+pub fn initial_fees_for(
+    version: PolicyVersion,
+    base: u128,
     mut rewards: [u128; 5],
     gas: u64,
     action: Action,
@@ -37,16 +48,21 @@ pub fn initial_fees(
         .ok_or(Error::Fee)?;
     if priority > MAX_PRIORITY_FEE
         || max > MAX_FEE_PER_GAS
-        || (gas as u128).checked_mul(max).ok_or(Error::Fee)? > ACTION_FEE[action_index(action)?]
+        || (gas as u128).checked_mul(max).ok_or(Error::Fee)?
+            > version.action_fee()[action_index(action)?]
     {
         return Err(Error::Fee);
     }
     Ok((max, priority))
 }
 pub fn gas_limit(action: Action, estimate: Option<u64>) -> Result<u64> {
+    gas_limit_for(PolicyVersion::V1, action, estimate)
+}
+pub fn gas_limit_for(version: PolicyVersion, action: Action, estimate: Option<u64>) -> Result<u64> {
     let i = action_index(action)?;
+    let caps = version.gas();
     if i == 1 || i == 3 {
-        return Ok(GAS[i]);
+        return Ok(caps[i]);
     }
     let gas = estimate
         .ok_or(Error::Fee)?
@@ -54,18 +70,19 @@ pub fn gas_limit(action: Action, estimate: Option<u64>) -> Result<u64> {
         .and_then(|n| n.checked_add(4))
         .ok_or(Error::Fee)?
         / 5;
-    if gas == 0 || gas > GAS[i] {
+    if gas == 0 || gas > caps[i] {
         return Err(Error::Fee);
     }
     Ok(gas)
 }
 pub fn remaining_budget(a: Action) -> Result<u128> {
+    remaining_budget_for(PolicyVersion::V1, a)
+}
+pub fn remaining_budget_for(version: PolicyVersion, a: Action) -> Result<u128> {
+    let fees = version.action_fee();
     match a {
-        Action::FundExternal => ACTION_FEE[1]
-            .max(ACTION_FEE[2])
-            .checked_add(ACTION_FEE[3])
-            .ok_or(Error::Fee),
-        Action::ClaimExternal | Action::RefundExternal => Ok(ACTION_FEE[3]),
+        Action::FundExternal => fees[1].max(fees[2]).checked_add(fees[3]).ok_or(Error::Fee),
+        Action::ClaimExternal | Action::RefundExternal => Ok(fees[3]),
         Action::WithdrawExternal { .. } => Ok(0),
         _ => Err(Error::State),
     }
@@ -102,6 +119,8 @@ pub struct PublicAccount {
     pub address: Address,
     pub role: Role,
     pub agreement: Hash,
+    #[serde(default, skip_serializing_if = "policy_is_v1")]
+    pub policy_version: PolicyVersion,
     pub origin_nonce: u64,
     pub nonces: NonceBook,
     pub prepared: BTreeMap<String, PublicPreparation>,
@@ -111,8 +130,40 @@ pub struct PublicAccount {
     pub frozen: bool,
     pub initialized: bool,
 }
+fn policy_is_v1(version: &PolicyVersion) -> bool {
+    *version == PolicyVersion::V1
+}
 impl PublicAccount {
     pub fn initialize(
+        address: Address,
+        role: Role,
+        agreement: Hash,
+        l: u64,
+        f: u64,
+        p: u64,
+        code_empty: bool,
+        pool_empty: bool,
+        latest_balance: u128,
+        finalized_balance: u128,
+        principal: u128,
+    ) -> Result<Self> {
+        Self::initialize_for(
+            PolicyVersion::V1,
+            address,
+            role,
+            agreement,
+            l,
+            f,
+            p,
+            code_empty,
+            pool_empty,
+            latest_balance,
+            finalized_balance,
+            principal,
+        )
+    }
+    pub fn initialize_for(
+        policy_version: PolicyVersion,
         address: Address,
         role: Role,
         agreement: Hash,
@@ -148,6 +199,7 @@ impl PublicAccount {
             address,
             role,
             agreement,
+            policy_version,
             origin_nonce: 0,
             nonces: NonceBook::default(),
             prepared: BTreeMap::new(),
@@ -157,6 +209,13 @@ impl PublicAccount {
             frozen: false,
             initialized: true,
         })
+    }
+    /// Compare persisted account metadata with the version authenticated in terms.
+    pub fn validate_policy(&self, version: PolicyVersion) -> Result<()> {
+        if self.policy_version != version {
+            return Err(Error::Network);
+        }
+        Ok(())
     }
     pub fn validate_restore(&self) -> Result<()> {
         if self.address == [0; 20]
@@ -245,16 +304,18 @@ impl PublicAccount {
     }
     pub fn validate_plan(&self, p: &TransactionPlan, a: Action) -> Result<()> {
         let i = action_index(a)?;
+        let gas = self.policy_version.gas();
+        let fees = self.policy_version.action_fee();
         if p.chain != SEPOLIA
             || p.signer != self.address
             || p.gas == 0
-            || p.gas > GAS[i]
-            || (i == 1 || i == 3) && p.gas != GAS[i]
+            || p.gas > gas[i]
+            || (i == 1 || i == 3) && p.gas != gas[i]
             || p.max_fee > MAX_FEE_PER_GAS
             || p.priority_fee > MAX_PRIORITY_FEE
             || p.priority_fee > p.max_fee
             || p.l1_fee_cap != 0
-            || gas_cost(p)? > ACTION_FEE[i]
+            || gas_cost(p)? > fees[i]
         {
             return Err(Error::Fee);
         }
@@ -429,7 +490,7 @@ impl PublicAccount {
                 return Err(Error::State);
             }
         }
-        let remaining = remaining_budget(preparation.action)?;
+        let remaining = remaining_budget_for(self.policy_version, preparation.action)?;
         self.cumulative(Some(&preparation.plan), remaining)?;
         self.nonces
             .reserve(
@@ -488,7 +549,7 @@ impl PublicAccount {
             return Err(Error::Limit);
         }
         self.validate_plan(&p.plan, p.action)?;
-        let remaining = remaining_budget(p.action)?;
+        let remaining = remaining_budget_for(self.policy_version, p.action)?;
         self.cumulative(Some(&p.plan), remaining)?;
         self.nonces
             .replace(

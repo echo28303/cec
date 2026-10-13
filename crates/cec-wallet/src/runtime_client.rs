@@ -40,6 +40,8 @@ pub enum ClientError {
     Deferred,
     RuntimeRefused,
     NotPrepared,
+    PublicLimit,
+    PublicBudget,
 }
 impl std::fmt::Display for ClientError {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -56,6 +58,8 @@ impl std::fmt::Display for ClientError {
             Self::Deferred => "RUNTIME_CLIENT_DEFERRED",
             Self::RuntimeRefused => "RUNTIME_CLIENT_RUNTIME_REFUSED",
             Self::NotPrepared => "RUNTIME_CLIENT_PROOF_NOT_HELD",
+            Self::PublicLimit => "RUNTIME_CLIENT_PUBLIC_STORAGE_LIMIT",
+            Self::PublicBudget => "RUNTIME_CLIENT_PUBLIC_STORAGE_AUTHORITY",
         })
     }
 }
@@ -122,6 +126,7 @@ pub struct RuntimeClient {
     socket: PathBuf,
     state: PathBuf,
     socket_hash: String,
+    public_budget: Option<cec_swap_core::public_store::SharedRoleBudget>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -261,10 +266,16 @@ fn new_file(path: &Path, bytes: &[u8]) -> Result<Metadata> {
     new_file_owned(path, bytes).map(|(_, metadata)| metadata)
 }
 
+#[cfg(feature = "local-fault-tests")]
+pub use cec_swap_core::store::retention_measurement;
+
 fn new_file_owned(path: &Path, bytes: &[u8]) -> Result<(File, Metadata)> {
     if bytes.len() > RECORD_BYTES {
         return Err(ClientError::Invalid);
     }
+    #[cfg(feature = "local-fault-tests")]
+    let _measurement = cec_swap_core::store::retention_measurement::PathMutation::begin(&[path])
+        .map_err(|_| ClientError::Io)?;
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -295,6 +306,10 @@ fn replace_own_file(path: &Path, expected: &Metadata, bytes: &[u8]) -> Result<()
     {
         return Err(ClientError::Context);
     }
+    #[cfg(feature = "local-fault-tests")]
+    let _measurement =
+        cec_swap_core::store::retention_measurement::PathMutation::begin(&[&temporary, path])
+            .map_err(|_| ClientError::Io)?;
     fs::rename(&temporary, path).map_err(|_| ClientError::Io)?;
     sync_directory(path.parent().ok_or(ClientError::PrivatePath)?)
 }
@@ -309,23 +324,34 @@ fn unknown(command_id: Option<&str>) -> RuntimeResponse {
 impl RuntimeClient {
     /// The daemon is admitted separately. This opens only client-private data.
     pub fn open(socket: &Path, state: &Path) -> Result<Self> {
-        private_directory(state)?;
-        let parent = socket.parent().ok_or(ClientError::PrivatePath)?;
-        private_directory(parent)?;
-        let leaf = socket.file_name().ok_or(ClientError::PrivatePath)?;
-        if !socket.is_absolute() || parent.join(leaf).as_os_str() != socket.as_os_str() {
-            return Err(ClientError::PrivatePath);
-        }
+        Self::open_inner(socket, state, None)
+    }
+
+    /// Retain ordinary client DATA under the original role's public allowance.
+    /// This constructor grants no native or financial execution authority and
+    /// can only spend Routine capacity, including the complete receipt sequence.
+    pub fn open_public(
+        socket: &Path,
+        state: &Path,
+        budget: cec_swap_core::public_store::SharedRoleBudget,
+    ) -> Result<Self> {
+        Self::open_inner(socket, state, Some(budget))
+    }
+
+    fn open_inner(
+        socket: &Path,
+        state: &Path,
+        public_budget: Option<cec_swap_core::public_store::SharedRoleBudget>,
+    ) -> Result<Self> {
+        let encoded = Self::encoded_query_context(socket, state)?;
         use std::os::unix::ffi::OsStrExt;
         let socket_hash = hash(socket.as_os_str().as_bytes());
         let context_path = state.join("context.json");
-        let context = ContextRecord {
-            schema: CONTEXT_SCHEMA.into(),
-            socket_path_sha256_hex: socket_hash.clone(),
-            owner_uid: owner(),
-        };
+        if let Some(budget) = &public_budget {
+            Self::reserve_metadata(budget, &context_path, encoded.len() as u64, 1)?;
+        }
         if !context_path.exists() {
-            new_file(&context_path, &encode(&context)?)?;
+            new_file(&context_path, &encoded)?;
         }
         let actual: ContextRecord =
             serde_json::from_slice(&read_private_file(&context_path, 4096)?)
@@ -340,7 +366,59 @@ impl RuntimeClient {
             socket: socket.into(),
             state: state.into(),
             socket_hash,
+            public_budget,
         })
+    }
+
+    /// Exact maintained context bytes after path validation, with zero writes.
+    /// A verifier-owned recovery wrapper may precharge and publish these bytes
+    /// after authenticating its separate portable-recovery capability. These
+    /// bytes alone grant no recovery or reserve authority.
+    pub fn encoded_query_context(socket: &Path, state: &Path) -> Result<Vec<u8>> {
+        private_directory(state)?;
+        let parent = socket.parent().ok_or(ClientError::PrivatePath)?;
+        private_directory(parent)?;
+        let leaf = socket.file_name().ok_or(ClientError::PrivatePath)?;
+        if !socket.is_absolute() || parent.join(leaf).as_os_str() != socket.as_os_str() {
+            return Err(ClientError::PrivatePath);
+        }
+        use std::os::unix::ffi::OsStrExt;
+        let socket_hash = hash(socket.as_os_str().as_bytes());
+        let context = ContextRecord {
+            schema: CONTEXT_SCHEMA.into(),
+            socket_path_sha256_hex: socket_hash.clone(),
+            owner_uid: owner(),
+        };
+        encode(&context)
+    }
+
+    fn reserve_metadata(
+        budget: &cec_swap_core::public_store::SharedRoleBudget,
+        path: &Path,
+        bytes: u64,
+        files: u64,
+    ) -> Result<()> {
+        budget
+            .reserve_external_metadata(
+                path,
+                bytes,
+                files,
+                cec_swap_core::public_store::WriteClass::Routine,
+            )
+            .map_err(|error| match error {
+                cec_swap_core::Error::Limit => ClientError::PublicLimit,
+                _ => ClientError::PublicBudget,
+            })
+    }
+
+    fn reserve_public_metadata(&self, path: &Path, bytes: u64, files: u64) -> Result<()> {
+        if let Some(budget) = &self.public_budget {
+            if path.parent() != Some(self.state.as_path()) {
+                return Err(ClientError::PublicBudget);
+            }
+            Self::reserve_metadata(budget, path, bytes, files)?;
+        }
+        Ok(())
     }
 
     fn request_path(&self, id: &str) -> Result<PathBuf> {
@@ -383,10 +461,10 @@ impl RuntimeClient {
             request_sha256_hex: hash(&request_raw),
             request,
         };
-        new_file(
-            &self.request_path(&record.local_request_id)?,
-            &encode(&record)?,
-        )?;
+        let path = self.request_path(&record.local_request_id)?;
+        let bytes = encode(&record)?;
+        self.reserve_public_metadata(&path, bytes.len() as u64, 1)?;
+        new_file(&path, &bytes)?;
         Ok(RetainedCommand { record })
     }
 
@@ -436,6 +514,11 @@ impl RuntimeClient {
         let lock_path = self
             .state
             .join(format!("{}.delivery.lock", retained.local_request_id()));
+        self.reserve_public_metadata(&lock_path, 0, 1)?;
+        #[cfg(feature = "local-fault-tests")]
+        let measurement =
+            cec_swap_core::store::retention_measurement::PathMutation::begin(&[&lock_path])
+                .map_err(|_| ClientError::Io)?;
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
@@ -445,6 +528,8 @@ impl RuntimeClient {
             .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(lock_path)
             .map_err(|_| ClientError::PrivateFile)?;
+        #[cfg(feature = "local-fault-tests")]
+        drop(measurement);
         let metadata = lock.metadata().map_err(|_| ClientError::PrivateFile)?;
         if !metadata.is_file() || metadata.uid() != owner() || metadata.mode() & 0o777 != 0o600 {
             return Err(ClientError::PrivateFile);
@@ -466,7 +551,18 @@ impl RuntimeClient {
             phase: ReceiptPhase::DeliveryAttemptedUnknown,
             response: unknown(retained.command_id()),
         };
-        let original = new_file(&receipt_path, &encode(&receipt)?)?;
+        let original_bytes = encode(&receipt)?;
+        // Reserve the attempted receipt plus the largest permitted reply
+        // temporary BEFORE any dispatch. Failed replacement retains the
+        // original-ID uncertainty and its durable reservation after restart.
+        self.reserve_public_metadata(
+            &receipt_path,
+            (original_bytes.len() as u64)
+                .checked_add(RECORD_BYTES as u64)
+                .ok_or(ClientError::PublicLimit)?,
+            2,
+        )?;
+        let original = new_file(&receipt_path, &original_bytes)?;
         let response = runtime_ipc::call(&self.socket, current.record.request.command)
             .unwrap_or_else(|_| unknown(retained.command_id()));
         if !matches!(response.status, ResponseStatus::Unknown) {
@@ -693,6 +789,177 @@ mod tests {
             address: "transport-only-test-data".into(),
             amount: 1,
         }
+    }
+
+    fn public_budget(
+        fixture: &Fixture,
+    ) -> (cec_swap_core::public_store::SharedRoleBudget, [u8; 20]) {
+        use cec_swap_core::public_policy::PolicyVersion;
+        use cec_swap_core::public_store::{RoleLease, SharedRoleBudget, Usage};
+        let digest = Sha256::digest(fixture.directory.as_os_str().as_bytes());
+        let address: [u8; 20] = digest[..20].try_into().unwrap();
+        let role = RoleLease::acquire(11155111, address).unwrap();
+        let budget = SharedRoleBudget::create(
+            &fixture.directory,
+            &fixture.directory.join("budget"),
+            &fixture.directory.join("budget-keyring"),
+            PolicyVersion::V1_1.digest(),
+            Usage::default(),
+            role,
+            [0x55; 32],
+        )
+        .unwrap();
+        (budget, address)
+    }
+
+    fn fill_routine_files(
+        fixture: &Fixture,
+        budget: &cec_swap_core::public_store::SharedRoleBudget,
+    ) {
+        use cec_swap_core::public_policy::PolicyVersion;
+        use cec_swap_core::public_store::WriteClass;
+        let ceiling = PolicyVersion::V1_1.routine_files();
+        let used = budget.usage().unwrap().files;
+        // An authenticated conservative reservation, not a physical census.
+        // The reservation retains one ciphertext and temporarily publishes one
+        // journal head. Its actual peak reaches the routine ceiling; after the
+        // head rename the retained usage is one below that ceiling.
+        budget
+            .reserve_external_metadata(
+                &fixture.directory.join("test-only-conservative-pressure"),
+                0,
+                ceiling - used - 2,
+                WriteClass::Routine,
+            )
+            .unwrap();
+        assert_eq!(budget.usage().unwrap().files, ceiling - 1);
+    }
+
+    #[test]
+    fn public_client_context_precharge_refuses_before_publication_at_routine_limit() {
+        use cec_swap_core::public_store::WriteClass;
+        let fixture = Fixture::new();
+        let (budget, _) = public_budget(&fixture);
+        fill_routine_files(&fixture, &budget);
+        let prior = budget.head().unwrap();
+        assert!(matches!(
+            RuntimeClient::open_public(
+                &fixture.socket(),
+                &fixture.directory.join("state"),
+                budget.clone()
+            ),
+            Err(ClientError::PublicLimit)
+        ));
+        assert!(!fixture.directory.join("state/context.json").exists());
+        assert_eq!(budget.head().unwrap(), prior);
+        // Ordinary client refusal leaves the independent recovery partition.
+        budget
+            .reserve_external_metadata(
+                &fixture.directory.join("test-only-recovery-reservation"),
+                1,
+                1,
+                WriteClass::EssentialRecovery,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn public_client_delivery_limit_refuses_before_lock_receipt_or_ipc() {
+        let fixture = Fixture::new();
+        let (budget, _) = public_budget(&fixture);
+        let client = RuntimeClient::open_public(
+            &fixture.socket(),
+            &fixture.directory.join("state"),
+            budget.clone(),
+        )
+        .unwrap();
+        let retained = client.retain(command()).unwrap();
+        let (channels, inbox) = runtime_ipc::bounded_actor_channels();
+        let _server = UnixServer::bind(&fixture.socket(), channels).unwrap();
+        fill_routine_files(&fixture, &budget);
+        let prior = budget.head().unwrap();
+        assert!(matches!(
+            client.deliver_once(&retained),
+            Err(ClientError::PublicLimit)
+        ));
+        assert_eq!(budget.head().unwrap(), prior);
+        assert!(!client.receipt_file(&retained).unwrap().exists());
+        assert!(
+            !fixture
+                .directory
+                .join("state")
+                .join(format!("{}.delivery.lock", retained.local_request_id()))
+                .exists()
+        );
+        assert!(inbox.normal.try_recv().is_err());
+    }
+
+    #[test]
+    fn public_client_receipt_sequence_reservation_and_unknown_survive_reopen() {
+        use cec_swap_core::public_policy::PolicyVersion;
+        use cec_swap_core::public_store::{RoleLease, SharedRoleBudget};
+        let fixture = Fixture::new();
+        let (budget, address) = public_budget(&fixture);
+        let client = RuntimeClient::open_public(
+            &fixture.socket(),
+            &fixture.directory.join("state"),
+            budget.clone(),
+        )
+        .unwrap();
+        let retained = client.retain(command()).unwrap();
+        let original_id = retained.local_request_id().to_owned();
+        let before = budget.usage().unwrap();
+        let reply = client.deliver_once(&retained).unwrap();
+        assert!(matches!(reply.status, ResponseStatus::Unknown));
+        let usage = budget.usage().unwrap();
+        assert!(usage.metadata_bytes >= before.metadata_bytes + RECORD_BYTES as u64);
+        assert!(usage.files >= before.files + 5); // lock + receipt/temp + two journal records
+        let head = budget.head().unwrap();
+        drop(client);
+        drop(budget);
+        let reopened = SharedRoleBudget::open(
+            &fixture.directory,
+            &fixture.directory.join("budget"),
+            &fixture.directory.join("budget-keyring"),
+            PolicyVersion::V1_1.digest(),
+            RoleLease::acquire(11155111, address).unwrap(),
+            [0x55; 32],
+        )
+        .unwrap();
+        assert_eq!(reopened.usage().unwrap(), usage);
+        assert_eq!(reopened.head().unwrap(), head);
+        let client = RuntimeClient::open_public(
+            &fixture.socket(),
+            &fixture.directory.join("state"),
+            reopened.clone(),
+        )
+        .unwrap();
+        let retained = client.load(&original_id).unwrap();
+        assert!(matches!(
+            client.deliver_once(&retained),
+            Err(ClientError::AlreadyAttempted)
+        ));
+        assert_eq!(reopened.usage().unwrap(), usage);
+        assert_eq!(reopened.head().unwrap(), head);
+    }
+
+    #[test]
+    fn public_client_context_encoding_is_read_only_and_foreign_root_refuses() {
+        let fixture = Fixture::new();
+        let state = fixture.directory.join("state");
+        let expected = RuntimeClient::encoded_query_context(&fixture.socket(), &state).unwrap();
+        assert_eq!(fs::read_dir(&state).unwrap().count(), 0);
+        let foreign = Fixture::new();
+        let (budget, _) = public_budget(&foreign);
+        let prior = budget.head().unwrap();
+        assert!(matches!(
+            RuntimeClient::open_public(&fixture.socket(), &state, budget.clone()),
+            Err(ClientError::PublicBudget)
+        ));
+        assert_eq!(budget.head().unwrap(), prior);
+        assert_eq!(fs::read_dir(&state).unwrap().count(), 0);
+        let _client = fixture.client();
+        assert_eq!(fs::read(state.join("context.json")).unwrap(), expected);
     }
 
     #[test]

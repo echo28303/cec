@@ -426,6 +426,188 @@ impl WalletV2 {
         let nf = selected.ok_or(WalletError::Note)?;
         Ok(view.spend(&nf).map_err(history)?.is_none() && self.store.lock_data(&nf)?.is_none())
     }
+    /// Mint an opaque local recipient capability only after genuine protected
+    /// release/private replay, exact agreed payout decoding and reservation checks.
+    #[cfg(any(test, feature = "local-fault-tests"))]
+    pub(crate) fn native_recipient_spendability_snapshot(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        crypto: &NativeCrypto,
+        lock: &VerifiedSwapLock,
+        lock_bytes: &[u8],
+        record: &cec_ledger::SwapRecord,
+        branch: SwapBranch,
+        agreement: &cec_swap_core::terms::Agreement,
+        role: cec_swap_core::terms::Role,
+        cursor: cec_swap_core::adapter::Cursor,
+        captured_at: u64,
+    ) -> Result<crate::swap_native::VerifiedNativeRecipientSpendabilitySnapshot> {
+        if !matches!(
+            (role, branch),
+            (
+                cec_swap_core::terms::Role::ExternalContributor,
+                SwapBranch::Claim
+            ) | (
+                cec_swap_core::terms::Role::CecContributor,
+                SwapBranch::Refund
+            )
+        ) || !self
+            .native_public_recipient_spendable(view, crypto, lock, record, branch, agreement)?
+        {
+            return Err(WalletError::Note);
+        }
+        let native = view.consensus_time().ok_or(WalletError::History)?;
+        let native_ceiling = u64::try_from(native.seconds)
+            .map_err(|_| WalletError::History)?
+            .checked_add(u64::from(native.nanos > 0))
+            .ok_or(WalletError::History)?;
+        if captured_at < native_ceiling {
+            return Err(WalletError::History);
+        }
+        let recipient: [u8; 43] = match branch {
+            SwapBranch::Claim => &agreement.cec_claim_destination,
+            SwapBranch::Refund => &agreement.cec_refund_destination,
+        }
+        .as_slice()
+        .try_into()
+        .map_err(|_| WalletError::Address)?;
+        let address = Option::<Address>::from(Address::from_raw_address_bytes(&recipient))
+            .ok_or(WalletError::Address)?;
+        let fvk = self.scan_viewing_key()?;
+        let scope = fvk
+            .scope_for_address(&address)
+            .ok_or(WalletError::Address)?;
+        let payout = lock
+            .check_private_output(
+                branch,
+                &fvk.to_ivk(scope),
+                &address,
+                agreement.cec_min_receive,
+            )
+            .map_err(|_| WalletError::Note)?;
+        let mut selected = None;
+        for received in lock.trial_decrypt(branch, &fvk.to_ivk(scope)) {
+            let data = received_data(
+                record.lock_id,
+                &lock.commitments(branch),
+                received,
+                &fvk,
+                scope,
+                record.first_position,
+            )?;
+            if usize::from(data.action) == payout.action_index {
+                if selected.replace(data).is_some() {
+                    return Err(WalletError::Note);
+                }
+            }
+        }
+        let note = selected.ok_or(WalletError::Note)?;
+        Ok(
+            crate::swap_native::VerifiedNativeRecipientSpendabilitySnapshot {
+                agreement: agreement.digest().map_err(|_| WalletError::Note)?,
+                context: [
+                    agreement.cec_network,
+                    agreement.cec_configuration,
+                    agreement.cec_genesis,
+                    agreement.native_profile,
+                ],
+                cursor,
+                lock_id: *lock.lock_id(),
+                lock_digest: Sha256::digest(lock_bytes).into(),
+                branch,
+                branches: [
+                    Sha256::digest(lock.branch_bytes(SwapBranch::Claim)).into(),
+                    Sha256::digest(lock.branch_bytes(SwapBranch::Refund)).into(),
+                ],
+                recipient_role: role,
+                recipient_identity: match role {
+                    cec_swap_core::terms::Role::CecContributor => agreement.cec_identity,
+                    cec_swap_core::terms::Role::ExternalContributor => agreement.external_identity,
+                },
+                recipient,
+                commitment: note.commitment,
+                position: note.position.ok_or(WalletError::Note)?,
+                action: payout.action_index,
+                release_height: record.resolution_height.ok_or(WalletError::History)?,
+                release_index: record.resolution_index.ok_or(WalletError::History)?,
+                captured_at,
+            },
+        )
+    }
+    /// The counterpart's own original Joint observer validates every public
+    /// binding and signed commitment at the recipient's exact historical cursor.
+    #[cfg(any(test, feature = "local-fault-tests"))]
+    pub(crate) fn check_native_recipient_snapshot(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        lock: &VerifiedSwapLock,
+        lock_bytes: &[u8],
+        record: &cec_ledger::SwapRecord,
+        agreement: &cec_swap_core::terms::Agreement,
+        role: cec_swap_core::terms::Role,
+        state: &cec_swap_core::adapter::LegState,
+        cursor: &cec_swap_core::adapter::Cursor,
+        latest: u64,
+        snapshot: &crate::swap_native::VerifiedNativeRecipientSpendabilitySnapshot,
+    ) -> Result<()> {
+        self.check_observer(view)?;
+        let metadata = self.store.metadata()?;
+        if metadata.seed_only_guard
+            || metadata.contradiction_guard
+            || metadata
+                .private_floor
+                .as_ref()
+                .is_none_or(|p| p.height != view.height() || p.state_hash != view.state_hash())
+            || metadata
+                .observed_floor
+                .as_ref()
+                .is_none_or(|p| p.height != view.height() || p.state_hash != view.state_hash())
+            || metadata.public_scan_count != view.payment_count()
+            || metadata.swap_scan_count != view.swap_release_count()
+        {
+            return Err(WalletError::NotSynchronized);
+        }
+        let native = view.consensus_time().ok_or(WalletError::History)?;
+        let native_ceiling = u64::try_from(native.seconds)
+            .map_err(|_| WalletError::History)?
+            .checked_add(u64::from(native.nanos > 0))
+            .ok_or(WalletError::History)?;
+        snapshot
+            .check_actor_binding(
+                agreement,
+                role,
+                lock_bytes,
+                state,
+                cursor,
+                native_ceiling,
+                latest,
+                [
+                    Sha256::digest(lock.branch_bytes(SwapBranch::Claim)).into(),
+                    Sha256::digest(lock.branch_bytes(SwapBranch::Refund)).into(),
+                ],
+            )
+            .map_err(|_| WalletError::History)?;
+        let commitment = lock
+            .commitments(snapshot.branch)
+            .get(snapshot.action)
+            .copied()
+            .ok_or(WalletError::Note)?;
+        if record.lock_id != *lock.lock_id()
+            || snapshot.lock_id != *lock.lock_id()
+            || record.scope != *lock.nullifiers()
+            || record.resolution_height != Some(snapshot.release_height)
+            || record.resolution_index != Some(snapshot.release_index)
+            || record
+                .first_position
+                .and_then(|p| p.checked_add(snapshot.action as u64))
+                != Some(snapshot.position)
+            || snapshot.commitment != commitment
+            || view.commitment(snapshot.position).map_err(history)? != commitment
+        {
+            return Err(WalletError::History);
+        }
+        Ok(())
+    }
     /// Point-bounded owner observation from the protected selected release and
     /// ordinary checkpoint. Private notes/nullifiers never leave the wallet.
     pub(crate) fn native_release_provenance(

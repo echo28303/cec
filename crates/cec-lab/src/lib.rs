@@ -285,6 +285,9 @@ pub fn id(encoded: &str) -> Result<Id> {
         .map_err(|_| "LAB_ID_LENGTH")?)
 }
 pub fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    #[cfg(feature = "local-fault-tests")]
+    let _measurement =
+        cec_wallet::runtime_client::retention_measurement::PathMutation::begin(&[path])?;
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)

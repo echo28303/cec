@@ -1364,6 +1364,12 @@ impl WalletStore {
         }
         Ok(store)
     }
+    pub(crate) fn set_native_publication_budget(
+        &mut self,
+        budget: cec_ledger::page_store::PublicationBudget,
+    ) -> Result<()> {
+        self.engine.set_native_publication_budget(budget)
+    }
     pub(crate) fn joint_head(&self) -> Result<&OpenedJointHead> {
         self.engine.joint_head()
     }

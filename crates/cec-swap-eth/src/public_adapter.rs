@@ -24,6 +24,9 @@ use zeroize::Zeroizing;
 // permit. Tests may implement checked recovery authority inside this module;
 // no constructor or alternate authority is exported by the candidate.
 trait EthOperationAuthority {
+    fn agreement_terms(&self) -> Option<&Agreement> {
+        None
+    }
     fn check(&self) -> Result<()>;
     fn authorization(&self) -> &PublicAuthorization;
     fn action(&self) -> Action;
@@ -47,6 +50,9 @@ trait EthOperationAuthority {
     ) -> Result<()>;
 }
 impl EthOperationAuthority for PublicPermit<'_> {
+    fn agreement_terms(&self) -> Option<&Agreement> {
+        Some(PublicPermit::agreement_terms(self))
+    }
     fn check(&self) -> Result<()> {
         PublicPermit::check(self)
     }
@@ -91,6 +97,11 @@ impl EthOperationAuthority for PublicPermit<'_> {
         &self,
         adapter: &mut PublicPairAdapter<C, T, S>,
     ) -> Result<()> {
+        if let Some(held) = adapter.persistence.role_budget() {
+            if !held.same_budget(&self.budget()) {
+                return Err(Error::Intent);
+            }
+        }
         adapter.refresh_exposure_census(self)
     }
 }
@@ -176,6 +187,9 @@ impl<T: RpcTransport> RpcTransport for TrackedTransport<'_, T> {
 /// durable state. Headers are separately appended as deltas, never replicated
 /// inside each financial snapshot.
 pub trait AdapterPersistence {
+    fn role_budget(&self) -> Option<cec_swap_core::public_store::SharedRoleBudget> {
+        None
+    }
     fn transition(&mut self, bytes: &[u8]) -> Result<()>;
     fn transition_with_class(
         &mut self,
@@ -220,6 +234,13 @@ enum AdapterDelta {
     Disclosure { disclosure: Value },
 }
 impl PublicAdapterPersistence {
+    pub fn retained_head(&self) -> Result<Hash> {
+        self.journal.check_current()?;
+        Ok(self.journal.head())
+    }
+    pub fn budget(&self) -> cec_swap_core::public_store::SharedRoleBudget {
+        self.journal.budget()
+    }
     pub fn retained_object_members(
         &self,
     ) -> Vec<(String, Hash, cec_swap_core::public_store::Usage)> {
@@ -234,12 +255,15 @@ impl PublicAdapterPersistence {
     ) -> Result<Self> {
         let binding: AdapterRecovery =
             serde_json::from_slice(recovery).map_err(|_| Error::Rollback)?;
+        binding
+            .account
+            .validate_policy(PolicyVersion::from_digest(binding.policy)?)?;
         if budget.identity()?
             != (
                 SEPOLIA,
                 binding.account.address,
                 binding.agreement,
-                policy_digest(),
+                binding.policy,
             )
         {
             return Err(Error::Terms);
@@ -249,7 +273,7 @@ impl PublicAdapterPersistence {
         let journal = cec_swap_core::public_store::PublicJournal::create(
             directory,
             keyring,
-            policy_digest(),
+            binding.policy,
             &bytes,
             "adapter-initialized",
             forecast,
@@ -269,7 +293,7 @@ impl PublicAdapterPersistence {
         let journal = cec_swap_core::public_store::PublicJournal::open(
             directory,
             keyring,
-            policy_digest(),
+            identity.3,
             |record| {
                 match &record.update {
                     Update::FullSnapshot { state: bytes } => {
@@ -298,12 +322,15 @@ impl PublicAdapterPersistence {
         )?;
         let binding: AdapterRecovery =
             serde_json::from_value(state["recovery"].clone()).map_err(|_| Error::Rollback)?;
+        binding
+            .account
+            .validate_policy(PolicyVersion::from_digest(binding.policy)?)?;
         if identity
             != (
                 SEPOLIA,
                 binding.account.address,
                 binding.agreement,
-                policy_digest(),
+                binding.policy,
             )
         {
             return Err(Error::Terms);
@@ -324,6 +351,23 @@ impl PublicAdapterPersistence {
         class: cec_swap_core::public_store::WriteClass,
     ) -> Result<()> {
         for page in headers.chunks(8) {
+            if let Some(first) = page.first() {
+                let scan_next = self.state["recovery"]["scan_next"]
+                    .as_u64()
+                    .ok_or(Error::Rollback)?;
+                if first.number < scan_next {
+                    // Authenticate the conservative rescan BEFORE replacing
+                    // ancestry. A failed reset publishes no headers; a failed
+                    // page may rewind scanning, never skip its new fork.
+                    self.delta(
+                        AdapterDelta::Recovery {
+                            patch: json!({"scan_next":first.number}),
+                        },
+                        "header-scan-prefix-reset",
+                        class,
+                    )?;
+                }
+            }
             self.delta(
                 AdapterDelta::Headers {
                     headers: page.to_vec(),
@@ -473,7 +517,11 @@ impl PublicAdapterPersistence {
             return Ok(());
         }
         if routine.is_empty()
-            || self.journal.budget().usage()?.watermark()?
+            || self
+                .journal
+                .budget()
+                .usage()?
+                .watermark_for_policy(self.journal.budget().policy_version()?)?
                 == cec_swap_core::public_store::Watermark::RecoveryOnly
         {
             return Ok(());
@@ -491,6 +539,9 @@ impl PublicAdapterPersistence {
     }
 }
 impl AdapterPersistence for PublicAdapterPersistence {
+    fn role_budget(&self) -> Option<cec_swap_core::public_store::SharedRoleBudget> {
+        Some(self.journal.budget())
+    }
     fn transition(&mut self, bytes: &[u8]) -> Result<()> {
         self.transition_classed(
             bytes,
@@ -625,7 +676,13 @@ pub struct PublicPairAdapter<C: NativeCecLeg, T: RpcTransport, S: AdapterPersist
     last_heads: Option<PublicHeads>,
     last_native: Option<CecVerifiedEvidence>,
     fresh_eth_observation: bool,
+    last_eth_state: Option<LegState>,
     discovery_complete: bool,
+    // A failed scan/checkpoint can leave valid RAM coverage ahead of the
+    // retained recovery record. Its next page must first persist that state.
+    scan_persistence_pending: bool,
+    #[cfg(any(test, feature = "local-fault-tests"))]
+    qualification_local_only: bool,
 }
 impl<C: NativeCecLeg, T: RpcTransport, S: AdapterPersistence> PublicPairAdapter<C, T, S> {
     /// No deployment, endpoint, or fee setting opens the shipped execution gate.
@@ -637,8 +694,8 @@ impl<C: NativeCecLeg, T: RpcTransport, S: AdapterPersistence> PublicPairAdapter<
     ) -> Result<Self> {
         Err(Error::ProductionDisabled)
     }
-    #[cfg(test)]
-    pub(crate) fn candidate(
+    #[cfg(any(test, feature = "local-fault-tests"))]
+    fn candidate_inner(
         native: C,
         rpc: T,
         mut persistence: S,
@@ -648,8 +705,11 @@ impl<C: NativeCecLeg, T: RpcTransport, S: AdapterPersistence> PublicPairAdapter<
     ) -> Result<Self> {
         recovery.pins.validate()?;
         recovery.account.validate_restore()?;
+        recovery
+            .account
+            .validate_policy(PolicyVersion::from_digest(recovery.policy)?)?;
         if recovery.schema != 2
-            || recovery.policy != policy_digest()
+            || PolicyVersion::from_digest(recovery.policy).is_err()
             || recovery.agreement != recovery.account.agreement
             || recovery.terms.offer != recovery.agreement
         {
@@ -674,8 +734,54 @@ impl<C: NativeCecLeg, T: RpcTransport, S: AdapterPersistence> PublicPairAdapter<
             last_heads: None,
             last_native: None,
             fresh_eth_observation: false,
+            last_eth_state: None,
             discovery_complete: false,
+            scan_persistence_pending: false,
+            qualification_local_only: false,
         })
+    }
+    #[cfg(test)]
+    pub(crate) fn candidate(
+        native: C,
+        rpc: T,
+        persistence: S,
+        recovery: AdapterRecovery,
+        certificates: Certificates,
+        clock: fn() -> u64,
+    ) -> Result<Self> {
+        Self::candidate_inner(native, rpc, persistence, recovery, certificates, clock)
+    }
+    /// Explicit local-only qualification, never accepted by the shipped RPC.
+    #[cfg(feature = "local-fault-tests")]
+    pub fn qualification(
+        native: C,
+        rpc: T,
+        persistence: S,
+        recovery: AdapterRecovery,
+        certificates: Certificates,
+        clock: fn() -> u64,
+    ) -> Result<Self> {
+        let endpoint = rpc
+            .qualification_endpoint()
+            .ok_or(Error::ProductionDisabled)?;
+        if !endpoint.ip().is_loopback() || endpoint.port() == 0 {
+            return Err(Error::ProductionDisabled);
+        }
+        let budget = persistence.role_budget().ok_or(Error::ProductionDisabled)?;
+        if budget.identity()?
+            != (
+                SEPOLIA,
+                recovery.account.address,
+                recovery.agreement,
+                recovery.policy,
+            )
+        {
+            return Err(Error::Intent);
+        }
+        let mut adapter =
+            Self::candidate_inner(native, rpc, persistence, recovery, certificates, clock)?;
+        adapter.qualification_local_only = true;
+        Ok(adapter)
     }
     pub fn reconnect(&mut self, endpoint_id: String, rpc: T) -> Result<()> {
         if endpoint_id.is_empty()
@@ -686,6 +792,15 @@ impl<C: NativeCecLeg, T: RpcTransport, S: AdapterPersistence> PublicPairAdapter<
         {
             return Err(Error::Terms);
         }
+        #[cfg(feature = "local-fault-tests")]
+        if self.qualification_local_only {
+            let endpoint = rpc
+                .qualification_endpoint()
+                .ok_or(Error::ProductionDisabled)?;
+            if !endpoint.ip().is_loopback() || endpoint.port() == 0 {
+                return Err(Error::ProductionDisabled);
+            }
+        }
         self.rpc = rpc;
         self.endpoint_id = endpoint_id;
         self.capabilities_ready = false;
@@ -693,8 +808,38 @@ impl<C: NativeCecLeg, T: RpcTransport, S: AdapterPersistence> PublicPairAdapter<
         // observation performs the full capability/continuity reconciliation.
         Ok(())
     }
+    fn native_operation_scope(
+        &mut self,
+        agreement: &Agreement,
+        class: cec_swap_core::public_store::WriteClass,
+    ) -> Result<Option<Box<dyn PublicNativeOperationScope>>> {
+        self.check(agreement)?;
+        match self.persistence.role_budget() {
+            Some(budget) => self
+                .native
+                .begin_public_operation(agreement, &budget, class),
+            None => Ok(None),
+        }
+    }
     fn deadline() -> Instant {
         Instant::now() + Duration::from_secs(30)
+    }
+    fn unresolved_recovery_observation_intent(&self, intent: Hash) -> Option<Action> {
+        if self.certificates.quarantined {
+            return None;
+        }
+        let p = self.recovery.account.prepared.get(&hex::encode(intent))?;
+        if p.intent != intent
+            || p.signed.is_none()
+            || p.receipt.is_some()
+            || p.plan.nonce != self.recovery.account.latest_nonce
+            || self.recovery.account.prepared.values().any(|other| {
+                other.plan.nonce == p.plan.nonce && other.plan.max_fee > p.plan.max_fee
+            })
+        {
+            return None;
+        }
+        Some(p.action)
     }
     fn call(&self, m: RpcMethod, params: Value, d: Instant) -> Result<Value> {
         let tracked = TrackedTransport {
@@ -719,7 +864,11 @@ impl<C: NativeCecLeg, T: RpcTransport, S: AdapterPersistence> PublicPairAdapter<
         self.recovery.contradictions = self.certificates.contradictions.clone();
         self.recovery.scan_next = self.certificates.scan_next;
         let b = Zeroizing::new(serde_json::to_vec(&self.recovery).map_err(|_| Error::Adapter)?);
-        self.persistence.transition(&b)
+        let result = self.persistence.transition(&b);
+        if result.is_err() && self.recovery.policy == PolicyVersion::V1_1.digest() {
+            self.scan_persistence_pending = true;
+        }
+        result
     }
     fn commit_with_permit(&mut self, permit: &PublicPermit<'_>) -> Result<()> {
         self.commit_with_authority(permit)
@@ -730,8 +879,49 @@ impl<C: NativeCecLeg, T: RpcTransport, S: AdapterPersistence> PublicPairAdapter<
         self.recovery.contradictions = self.certificates.contradictions.clone();
         self.recovery.scan_next = self.certificates.scan_next;
         let bytes = Zeroizing::new(serde_json::to_vec(&self.recovery).map_err(|_| Error::Adapter)?);
-        self.persistence
-            .transition_with_class(&bytes, permit.write_class())
+        let result = self
+            .persistence
+            .transition_with_class(&bytes, permit.write_class());
+        if result.is_err() && self.recovery.policy == PolicyVersion::V1_1.digest() {
+            self.scan_persistence_pending = true;
+        }
+        result
+    }
+    fn check_scan_storage(&self) -> Result<()> {
+        use cec_swap_core::public_store::{Watermark, WriteClass};
+
+        self.persistence.check()?;
+        if let Some(budget) = self.persistence.role_budget() {
+            budget.check_identity(
+                SEPOLIA,
+                self.recovery.account.address,
+                self.recovery.agreement,
+            )?;
+            if budget.policy_version()?.digest() != self.recovery.policy {
+                return Err(Error::Terms);
+            }
+            let usage = budget.usage()?;
+            usage.validate_for_policy(WriteClass::Routine, PolicyVersion::V1_1)?;
+            if usage.watermark_for_policy(PolicyVersion::V1_1)? == Watermark::RecoveryOnly {
+                return Err(Error::Limit);
+            }
+        }
+        Ok(())
+    }
+    fn commit_scan(&mut self) -> Result<()> {
+        if self.recovery.policy != PolicyVersion::V1_1.digest() {
+            return self.commit();
+        }
+        self.scan_persistence_pending = true;
+        // Ordinary recovery metadata may coalesce at actual Routine pressure.
+        // A scan checkpoint must refuse that no-op, including pressure reached
+        // between the first check and the transition. No recovery reserve is
+        // authority to report unretained scan progress.
+        self.check_scan_storage()?;
+        self.commit()?;
+        self.check_scan_storage()?;
+        self.scan_persistence_pending = false;
+        Ok(())
     }
     pub fn recovery_bytes(&self) -> Result<Vec<u8>> {
         self.persistence.check()?;
@@ -748,6 +938,11 @@ impl<C: NativeCecLeg, T: RpcTransport, S: AdapterPersistence> PublicPairAdapter<
     }
     fn check(&self, a: &Agreement) -> Result<()> {
         self.policy(a).accepts(a)?;
+        let version = PolicyVersion::from_agreement(a)?;
+        self.recovery.account.validate_policy(version)?;
+        if version.digest() != self.recovery.policy {
+            return Err(Error::Terms);
+        }
         let t = &self.recovery.terms;
         if a.digest()? != self.recovery.agreement
             || a.hashlock != t.hashlock
@@ -1165,6 +1360,9 @@ impl<C: NativeCecLeg, T: RpcTransport, S: AdapterPersistence> PublicPairAdapter<
             .ok_or(Error::Limit)?
             .min(h.latest.number);
         if start > h.latest.number {
+            if self.scan_persistence_pending {
+                self.commit_scan()?;
+            }
             return Ok(true);
         }
         let topics = [
@@ -1264,8 +1462,11 @@ impl<C: NativeCecLeg, T: RpcTransport, S: AdapterPersistence> PublicPairAdapter<
                 }
             }
             self.certificates.scan_next = n.checked_add(1).ok_or(Error::Limit)?;
+            if self.recovery.policy == PolicyVersion::V1_1.digest() {
+                self.scan_persistence_pending = true;
+            }
         }
-        self.commit()?;
+        self.commit_scan()?;
         Ok(self.certificates.scan_next > h.latest.number)
     }
     fn event(&self, signature: Hash, h: &Header) -> Result<Option<RetainedEvent>> {
@@ -1367,6 +1568,47 @@ impl<C: NativeCecLeg, T: RpcTransport, S: AdapterPersistence> PublicPairAdapter<
         }
         Ok(Some(r))
     }
+    fn failed_effect_lineage_at(&self, p: &PublicPreparation, h: &Header) -> bool {
+        self.recovery.account.prepared.values().any(|other| {
+            // The nonce alone cannot lend a failure from an unrelated operation.
+            other.action == p.action
+                && other.input == p.input
+                && other.plan.chain == p.plan.chain
+                && other.plan.signer == p.plan.signer
+                && other.plan.to == p.plan.to
+                && other.plan.value == p.plan.value
+                && other.plan.nonce == p.plan.nonce
+                && other.plan.calldata_digest == p.plan.calldata_digest
+                && other.plan.gas == p.plan.gas
+                && other.plan.l1_fee_cap == p.plan.l1_fee_cap
+                && other.receipt.as_ref().is_some_and(|receipt| {
+                    !receipt.success
+                        && other.transaction() == Some(receipt.transaction)
+                        && self.certificates.extends(&receipt.block, h)
+                })
+        })
+    }
+    // Synchronization has already verified exact signed transactions, receipts
+    // and nonce counts at the captured heads. A losing replacement shares the
+    // consumed nonce, but no historical receipt is treated as current evidence.
+    fn failed_funding_nonce_at(&self, nonce: u64, h: &Header, finalized: bool) -> bool {
+        let consumed = if finalized {
+            self.recovery.account.finalized_nonce
+        } else {
+            self.recovery.account.latest_nonce
+        };
+        self.certificates.scan_next > h.number
+            && nonce < consumed
+            && self.recovery.account.prepared.values().any(|p| {
+                p.action == Action::FundExternal
+                    && p.plan.nonce == nonce
+                    && p.receipt.as_ref().is_some_and(|receipt| {
+                        !receipt.success
+                            && p.transaction() == Some(receipt.transaction)
+                            && self.certificates.extends(&receipt.block, h)
+                    })
+            })
+    }
     fn state_at(&mut self, h: &Header, finalized: bool, d: Instant) -> Result<LegState> {
         let rec = self.current_record(h.hash, d)?;
         if rec.state == 0 {
@@ -1376,17 +1618,21 @@ impl<C: NativeCecLeg, T: RpcTransport, S: AdapterPersistence> PublicPairAdapter<
                 });
             }
             if let Some(tx) = self.recovery.funding {
-                return Ok(LegState::FundingPending {
-                    locator: tx.to_vec(),
+                let consumed_failure = self.recovery.account.prepared.values().any(|p| {
+                    p.action == Action::FundExternal
+                        && p.transaction() == Some(tx)
+                        && self.failed_funding_nonce_at(p.plan.nonce, h, finalized)
                 });
+                if !consumed_failure {
+                    return Ok(LegState::FundingPending {
+                        locator: tx.to_vec(),
+                    });
+                }
             }
-            if self
-                .recovery
-                .account
-                .prepared
-                .values()
-                .any(|p| p.action == Action::FundExternal)
-            {
+            if self.recovery.account.prepared.values().any(|p| {
+                p.action == Action::FundExternal
+                    && !self.failed_funding_nonce_at(p.plan.nonce, h, finalized)
+            }) {
                 return Ok(LegState::Preparing);
             }
             return Ok(if self.certificates.scan_next > h.number {
@@ -1666,7 +1912,118 @@ impl<C: NativeCecLeg, T: RpcTransport, S: AdapterPersistence> PublicPairAdapter<
             }
         })
     }
-    fn observe_eth(&mut self, _a: &Agreement, now: u64, d: Instant) -> Result<EthCurrentEvidence> {
+    fn observe_public_impl(
+        &mut self,
+        a: &Agreement,
+        recovery: Option<&RecoveryObservationPermit>,
+    ) -> Result<PublicObservation> {
+        self.check(a)?;
+        self.persistence.check()?;
+        // A failed ETH read does not suppress authenticated native recovery;
+        // collection was attempted first and every observed secret is durable.
+        let start = (self.clock)();
+        self.retry_after.record_failure(None);
+        let disclosure_result = self.collect_impl(a);
+        let eth_result = if self.eth_not_before.is_some_and(|n| start < n) {
+            Err(Error::Stale)
+        } else {
+            self.observe_eth(a, start, Self::deadline(), recovery)
+        };
+        self.fresh_eth_observation = eth_result.is_ok();
+        self.last_eth_state = eth_result.as_ref().ok().map(|e| e.latest_state.clone());
+        let native_result = self.native.observe_native_public(a);
+        let mut chain_failures = Vec::new();
+        if let Err(error) = &eth_result {
+            chain_failures.push(ChainFailure {
+                chain: RecoveryChain::Ethereum,
+                class: match error {
+                    Error::CapabilityUnsupported => PublicErrorClass::CapabilityUnsupported,
+                    Error::Network => PublicErrorClass::Identity,
+                    Error::NonceConflict => PublicErrorClass::NonceConflict,
+                    Error::Persistence => PublicErrorClass::Persistence,
+                    _ if self.certificates.quarantined => PublicErrorClass::FinalizedConflict,
+                    _ if self.retry_after.get().is_some_and(|n| start < n) => {
+                        PublicErrorClass::RateLimited
+                    }
+                    _ => self
+                        .retry_after
+                        .failure()
+                        .unwrap_or(PublicErrorClass::Unavailable),
+                },
+            });
+        }
+        if native_result.is_err() {
+            chain_failures.push(ChainFailure {
+                chain: RecoveryChain::Cec,
+                class: PublicErrorClass::Unavailable,
+            });
+        }
+        let cec_verified = native_result.ok().map(|(evidence, common)| {
+            self.recovery.retained_safety_high_water =
+                self.recovery.retained_safety_high_water.max(common);
+            evidence
+        });
+        if matches!(&eth_result, Err(Error::Network)) {
+            self.certificates.quarantined = true;
+            if let Some(h) = &self.last_heads {
+                self.certificates.contradictions.push(h.latest.hash);
+            }
+        }
+        self.last_native = cec_verified.clone();
+        let eth = eth_result.ok();
+        let ended = (self.clock)();
+        let rollback = ended < self.recovery.retained_safety_high_water;
+        self.recovery.retained_safety_high_water =
+            self.recovery.retained_safety_high_water.max(ended);
+        let public_disclosure = disclosure_result
+            .ok()
+            .flatten()
+            .or_else(|| self.recovery.public_disclosure.clone());
+        self.commit()?;
+        Ok(PublicObservation {
+            agreement_digest: a.digest()?,
+            endpoint_id: self.endpoint_id.clone(),
+            started_at: NativeTime {
+                seconds: start,
+                nanoseconds: 0,
+            },
+            ended_at: NativeTime {
+                seconds: ended,
+                nanoseconds: 0,
+            },
+            common_upper: self.recovery.retained_safety_high_water,
+            retained_safety_high_water: self.recovery.retained_safety_high_water,
+            eth,
+            cec_verified,
+            chain_failures,
+            public_disclosure,
+            scan_coverage: ScanCoverage {
+                complete: self.discovery_complete
+                    && self
+                        .last_heads
+                        .as_ref()
+                        .is_some_and(|h| self.certificates.scan_next > h.latest.number),
+                from_height: self.recovery.pins.deployment.number,
+                through_height: self.certificates.scan_next.saturating_sub(1),
+                retained_headers: self.certificates.headers.len() as u64,
+            },
+            health: PublicHealth {
+                clock_healthy: self.clock_healthy,
+                clock_rollback: rollback,
+                endpoint_quarantined: self.certificates.quarantined,
+                monitor_ready: self.monitor_ready,
+                storage_ready: self.storage_ready,
+                exposure_capacity: self.storage_ready && self.persistence.exposure_capacity()?,
+            },
+        })
+    }
+    fn observe_eth(
+        &mut self,
+        a: &Agreement,
+        now: u64,
+        d: Instant,
+        recovery: Option<&RecoveryObservationPermit>,
+    ) -> Result<EthCurrentEvidence> {
         if !self.capabilities_ready {
             self.probe_capabilities(d)?;
         }
@@ -1701,6 +2058,7 @@ impl<C: NativeCecLeg, T: RpcTransport, S: AdapterPersistence> PublicPairAdapter<
             started_at: now,
             ended_at: (self.clock)(),
         };
+        let mut durable = self.certificates.clone();
         let old_header = self.certificates.headers.values().next_back().cloned();
         let old_last = self
             .certificates
@@ -1710,7 +2068,7 @@ impl<C: NativeCecLeg, T: RpcTransport, S: AdapterPersistence> PublicPairAdapter<
             .copied()
             .unwrap_or(0);
         let old_f = self.certificates.accepted_finalized.clone();
-        let complete = self.certificates.coherent(
+        let complete = match self.certificates.coherent(
             &TrackedTransport {
                 rpc: &self.rpc,
                 retry_after: &self.retry_after,
@@ -1718,7 +2076,21 @@ impl<C: NativeCecLeg, T: RpcTransport, S: AdapterPersistence> PublicPairAdapter<
             },
             &h,
             d,
-        )?;
+        ) {
+            Ok(complete) => complete,
+            Err(error) => {
+                // A verified contradiction must remain quarantined even when
+                // ordinary certificate acquisition fails before publication.
+                durable.quarantined |= self.certificates.quarantined;
+                for contradiction in &self.certificates.contradictions {
+                    if !durable.contradictions.contains(contradiction) {
+                        durable.contradictions.push(*contradiction);
+                    }
+                }
+                self.certificates = durable;
+                return Err(error);
+            }
+        };
         let delta: Vec<_> = self
             .certificates
             .headers
@@ -1737,14 +2109,48 @@ impl<C: NativeCecLeg, T: RpcTransport, S: AdapterPersistence> PublicPairAdapter<
             )
             .map(|(_, v)| v.clone())
             .collect();
-        let recovery_needed = self.recovery.funding_proven
-            || self.recovery.public_disclosure.is_some()
-            || !self.recovery.account.prepared.is_empty()
-            || !self.recovery.events.is_empty();
-        if recovery_needed {
-            self.persistence.recovery_headers(&delta)?;
+        let budget = if let Some(permit) = recovery {
+            let Some(budget) = self.persistence.role_budget() else {
+                self.certificates = durable;
+                return Err(Error::ProductionDisabled);
+            };
+            if let Err(error) = permit.claim_headers(a, &budget, delta.len()) {
+                self.certificates = durable;
+                return Err(error);
+            }
+            Some(budget)
         } else {
-            self.persistence.headers(&delta)?;
+            None
+        };
+        // Catch-up is a candidate until each <=8-header page has its durable
+        // ticket. Retain successfully written pages when a later page refuses,
+        // but never use the uncommitted candidate tail on the next observation.
+        for page in delta.chunks(8) {
+            if let Some(first) = page.first() {
+                durable.scan_next = durable.scan_next.min(first.number);
+            }
+            let result = if let Some(permit) = recovery {
+                permit
+                    .check(a, budget.as_ref().ok_or(Error::ProductionDisabled)?)
+                    .and_then(|()| self.persistence.recovery_headers(page))
+            } else {
+                self.persistence.headers(page)
+            };
+            if let Err(error) = result {
+                self.certificates = durable;
+                return Err(error);
+            }
+            for header in page {
+                if durable.headers.get(&header.number) != Some(header) {
+                    durable.headers.retain(|n, _| *n < header.number);
+                    durable.headers.insert(header.number, header.clone());
+                    durable.scan_next = durable.scan_next.min(header.number);
+                }
+                durable.retained_header_count = durable
+                    .retained_header_count
+                    .checked_add(1)
+                    .ok_or(Error::Limit)?;
+            }
         }
         if old_f.as_ref().is_none_or(|f| f.number < h.finalized.number) {
             self.recovery.finalized_progress_at = now;
@@ -1801,9 +2207,12 @@ impl<C: NativeCecLeg, T: RpcTransport, S: AdapterPersistence> PublicPairAdapter<
             .values()
             .any(|p| matches!(p.action, Action::ClaimExternal | Action::RefundExternal))
         {
-            ACTION_FEE[3]
+            self.recovery.account.policy_version.action_fee()[3]
         } else {
-            ACTION_FEE[1].max(ACTION_FEE[2]) + ACTION_FEE[3]
+            {
+                let fees = self.recovery.account.policy_version.action_fee();
+                fees[1].max(fees[2]) + fees[3]
+            }
         };
         let gas_needed = outstanding
             .checked_add(remaining)
@@ -2000,7 +2409,8 @@ impl<C: NativeCecLeg, T: RpcTransport, S: AdapterPersistence> PublicPairAdapter<
         } else {
             None
         };
-        let gas = gas_limit(a, estimate)?;
+        let version = PolicyVersion::from_digest(self.recovery.policy)?;
+        let gas = gas_limit_for(version, a, estimate)?;
         let history = self.call(
             RpcMethod::FeeHistory,
             json!(["0x5", format!("0x{:x}", h.number), [50]]),
@@ -2026,7 +2436,7 @@ impl<C: NativeCecLeg, T: RpcTransport, S: AdapterPersistence> PublicPairAdapter<
             }
             rewards[i] = quantity(&row[0])?;
         }
-        let (max, priority) = initial_fees(quantity(&bases[4])?, rewards, gas, a)?;
+        let (max, priority) = initial_fees_for(version, quantity(&bases[4])?, rewards, gas, a)?;
         if header_number(
             &TrackedTransport {
                 rpc: &self.rpc,
@@ -2048,12 +2458,17 @@ impl<C: NativeCecLeg, T: RpcTransport, S: AdapterPersistence> PublicPairAdapter<
         class: cec_swap_core::public_store::WriteClass,
     ) -> Result<()> {
         self.check(agreement)?;
+        if let Some(held) = self.persistence.role_budget() {
+            if !held.same_budget(budget) {
+                return Err(Error::Intent);
+            }
+        }
         if budget.identity()?
             != (
                 SEPOLIA,
                 self.recovery.account.address,
                 self.recovery.agreement,
-                policy_digest(),
+                self.recovery.policy,
             )
         {
             return Err(Error::Intent);
@@ -2097,7 +2512,7 @@ impl<C: NativeCecLeg, T: RpcTransport, S: AdapterPersistence> PublicPairAdapter<
         if p.action() != action
             || p.intent() != intent
             || p.agreement_digest() != self.recovery.agreement
-            || p.policy_digest() != policy_digest()
+            || p.policy_digest() != self.recovery.policy
             || p.journal_sequence() == 0
         {
             return Err(Error::Intent);
@@ -2156,6 +2571,8 @@ impl<C: NativeCecLeg, T: RpcTransport, S: AdapterPersistence> PublicPairAdapter<
         s: &SignerRef,
         permit: &P,
     ) -> Result<PreparedEffect> {
+        permit.check()?;
+        let _native_scope = self.native_operation_scope(a, permit.write_class())?;
         self.guard_eth(a, action, intent, permit)?;
         self.signer_check(s)?;
         self.persistence.check()?;
@@ -2288,6 +2705,9 @@ impl<C: NativeCecLeg, T: RpcTransport, S: AdapterPersistence> PublicPairAdapter<
             .prepared
             .get(&hex::encode(intent))
             .ok_or(Error::Intent)?;
+        if let Some(scope) = &_native_scope {
+            scope.check()?;
+        }
         let signed = permit.sign(
             &p.plan,
             &p.input,
@@ -2318,6 +2738,8 @@ impl<C: NativeCecLeg, T: RpcTransport, S: AdapterPersistence> PublicPairAdapter<
         s: &SignerRef,
         permit: &PublicPermit<'_>,
     ) -> Result<PreparedEffect> {
+        permit.check()?;
+        let _native_scope = self.native_operation_scope(a, permit.write_class())?;
         self.guard(a, previous.action, intent, permit)?;
         self.signer_check(s)?;
         self.validate_effect(a, previous)?;
@@ -2396,6 +2818,9 @@ impl<C: NativeCecLeg, T: RpcTransport, S: AdapterPersistence> PublicPairAdapter<
             .prepared
             .get(&hex::encode(intent))
             .ok_or(Error::Intent)?;
+        if let Some(scope) = &_native_scope {
+            scope.check()?;
+        }
         let signed = cec_swap_base::transaction::sign_public_candidate(
             &p.plan,
             &p.input,
@@ -2427,6 +2852,8 @@ impl<C: NativeCecLeg, T: RpcTransport, S: AdapterPersistence> PublicPairAdapter<
         permit: &P,
     ) -> Result<PreparedEffect> {
         self.check(a)?;
+        permit.check()?;
+        let _native_scope = self.native_operation_scope(a, permit.write_class())?;
         self.signer_check(s)?;
         let p = self
             .recovery
@@ -2442,6 +2869,9 @@ impl<C: NativeCecLeg, T: RpcTransport, S: AdapterPersistence> PublicPairAdapter<
         if p.signed.is_none() {
             self.commit_with_authority(permit)?;
             permit.check()?;
+            if let Some(scope) = &_native_scope {
+                scope.check()?;
+            }
             let bytes = permit.sign(
                 &p.plan,
                 &p.input,
@@ -2499,12 +2929,16 @@ impl<C: NativeCecLeg, T: RpcTransport, S: AdapterPersistence> PublicPairAdapter<
             || p.authorization().nonce != Some(own.plan.nonce)
             || p.agreement_digest() != e.agreement_digest
             || p.agreement_digest() != self.recovery.agreement
-            || p.policy_digest() != policy_digest()
+            || p.policy_digest() != self.recovery.policy
             || p.intent() != own.intent
             || digest(&e.payload) != e.payload_digest
         {
             return Err(Error::Intent);
         }
+        let _native_scope = match p.agreement_terms() {
+            Some(agreement) => self.native_operation_scope(agreement, p.write_class())?,
+            None => None,
+        };
         p.refresh(self)?;
         let d = Self::deadline();
         let h = header_tag(
@@ -2561,7 +2995,7 @@ impl<C: NativeCecLeg, T: RpcTransport, S: AdapterPersistence> PublicPairAdapter<
             d,
         )?)?;
         let reserve = self.recovery.account.nonces.pending.values().try_fold(
-            remaining_budget(own.action)?
+            remaining_budget_for(self.recovery.account.policy_version, own.action)?
                 .checked_add(EXTRA_RESERVE)
                 .ok_or(Error::Fee)?,
             |n, plan| {
@@ -2572,9 +3006,10 @@ impl<C: NativeCecLeg, T: RpcTransport, S: AdapterPersistence> PublicPairAdapter<
         if balance < reserve {
             return Err(Error::Fee);
         }
-        self.recovery
-            .account
-            .cumulative(None, remaining_budget(own.action)?)?;
+        self.recovery.account.cumulative(
+            None,
+            remaining_budget_for(self.recovery.account.policy_version, own.action)?,
+        )?;
         if !own.retirement {
             let rec = self.current_record(h.hash, d)?;
             match own.action {
@@ -2647,7 +3082,12 @@ impl<C: NativeCecLeg, T: RpcTransport, S: AdapterPersistence> PublicPairAdapter<
                 RpcMethod::SendRawTransaction,
                 json!([hx(&e.payload)]),
                 d,
-                &mut || p.check().is_ok(),
+                &mut || {
+                    p.check().is_ok()
+                        && _native_scope
+                            .as_ref()
+                            .is_none_or(|scope| scope.check().is_ok())
+                },
             )
             .map_err(|_| Error::Adapter)?;
         if hh(&answer)? != tx {
@@ -2726,104 +3166,14 @@ impl<C: NativeCecLeg, T: RpcTransport, S: AdapterPersistence> ChainAdapter
         self.collect_impl(a)
     }
     fn observe_public(&mut self, a: &Agreement) -> Result<PublicObservation> {
-        self.check(a)?;
-        self.persistence.check()?;
-        // A failed ETH read does not suppress authenticated native recovery;
-        // collection was attempted first and every observed secret is durable.
-        let start = (self.clock)();
-        self.retry_after.record_failure(None);
-        let disclosure_result = self.collect_impl(a);
-        let eth_result = if self.eth_not_before.is_some_and(|n| start < n) {
-            Err(Error::Stale)
-        } else {
-            self.observe_eth(a, start, Self::deadline())
-        };
-        self.fresh_eth_observation = eth_result.is_ok();
-        let native_result = self.native.observe_native_public(a);
-        let mut chain_failures = Vec::new();
-        if let Err(error) = &eth_result {
-            chain_failures.push(ChainFailure {
-                chain: RecoveryChain::Ethereum,
-                class: match error {
-                    Error::CapabilityUnsupported => PublicErrorClass::CapabilityUnsupported,
-                    Error::Network => PublicErrorClass::Identity,
-                    Error::NonceConflict => PublicErrorClass::NonceConflict,
-                    Error::Persistence => PublicErrorClass::Persistence,
-                    _ if self.certificates.quarantined => PublicErrorClass::FinalizedConflict,
-                    _ if self.retry_after.get().is_some_and(|n| start < n) => {
-                        PublicErrorClass::RateLimited
-                    }
-                    _ => self
-                        .retry_after
-                        .failure()
-                        .unwrap_or(PublicErrorClass::Unavailable),
-                },
-            });
-        }
-        if native_result.is_err() {
-            chain_failures.push(ChainFailure {
-                chain: RecoveryChain::Cec,
-                class: PublicErrorClass::Unavailable,
-            });
-        }
-        let cec_verified = native_result.ok().map(|(evidence, common)| {
-            self.recovery.retained_safety_high_water =
-                self.recovery.retained_safety_high_water.max(common);
-            evidence
-        });
-        if matches!(&eth_result, Err(Error::Network)) {
-            self.certificates.quarantined = true;
-            if let Some(h) = &self.last_heads {
-                self.certificates.contradictions.push(h.latest.hash);
-            }
-        }
-        self.last_native = cec_verified.clone();
-        let eth = eth_result.ok();
-        let ended = (self.clock)();
-        let rollback = ended < self.recovery.retained_safety_high_water;
-        self.recovery.retained_safety_high_water =
-            self.recovery.retained_safety_high_water.max(ended);
-        let public_disclosure = disclosure_result
-            .ok()
-            .flatten()
-            .or_else(|| self.recovery.public_disclosure.clone());
-        self.commit()?;
-        Ok(PublicObservation {
-            agreement_digest: a.digest()?,
-            endpoint_id: self.endpoint_id.clone(),
-            started_at: NativeTime {
-                seconds: start,
-                nanoseconds: 0,
-            },
-            ended_at: NativeTime {
-                seconds: ended,
-                nanoseconds: 0,
-            },
-            common_upper: self.recovery.retained_safety_high_water,
-            retained_safety_high_water: self.recovery.retained_safety_high_water,
-            eth,
-            cec_verified,
-            chain_failures,
-            public_disclosure,
-            scan_coverage: ScanCoverage {
-                complete: self.discovery_complete
-                    && self
-                        .last_heads
-                        .as_ref()
-                        .is_some_and(|h| self.certificates.scan_next > h.latest.number),
-                from_height: self.recovery.pins.deployment.number,
-                through_height: self.certificates.scan_next.saturating_sub(1),
-                retained_headers: self.certificates.headers.len() as u64,
-            },
-            health: PublicHealth {
-                clock_healthy: self.clock_healthy,
-                clock_rollback: rollback,
-                endpoint_quarantined: self.certificates.quarantined,
-                monitor_ready: self.monitor_ready,
-                storage_ready: self.storage_ready,
-                exposure_capacity: self.storage_ready && self.persistence.exposure_capacity()?,
-            },
-        })
+        self.observe_public_impl(a, None)
+    }
+    fn observe_public_for_recovery(
+        &mut self,
+        a: &Agreement,
+        permit: &RecoveryObservationPermit,
+    ) -> Result<PublicObservation> {
+        self.observe_public_impl(a, Some(permit))
     }
     fn prepare(
         &mut self,
@@ -2899,6 +3249,44 @@ impl<C: NativeCecLeg, T: RpcTransport, S: AdapterPersistence> ChainAdapter
         cec_swap_base::transaction::verify_signed(&e.payload, &p.plan, &p.input)
             .map_err(adapter_error)
     }
+    fn retained_public_preparation_matches(
+        &mut self,
+        a: &Agreement,
+        intent: Hash,
+        action: Action,
+        signer: &SignerRef,
+    ) -> Result<bool> {
+        self.check(a)?;
+        if action != Action::FundExternal || self.recovery.account.role != Role::ExternalContributor
+        {
+            return Ok(false);
+        }
+        self.signer_check(signer)?;
+        let Some(p) = self.recovery.account.prepared.get(&hex::encode(intent)) else {
+            return Ok(false);
+        };
+        if p.intent != intent
+            || p.action != action
+            || p.plan.nonce != self.recovery.account.latest_nonce
+            || p.plan.signer != self.recovery.account.address
+            || p.plan.to != self.recovery.pins.escrow
+            || p.plan.value != self.recovery.terms.amount
+            || p.input != self.recovery.terms.fund_calldata()
+            || p.plan.calldata_digest != digest(&p.input)
+            || p.receipt.is_some()
+            || self.recovery.account.prepared.values().any(|other| {
+                other.plan.nonce == p.plan.nonce && other.plan.max_fee > p.plan.max_fee
+            })
+        {
+            return Ok(false);
+        }
+        self.recovery.account.validate_plan(&p.plan, p.action)?;
+        if let Some(bytes) = &p.signed {
+            cec_swap_base::transaction::verify_signed(bytes, &p.plan, &p.input)
+                .map_err(adapter_error)?;
+        }
+        Ok(true)
+    }
     fn retained_public_intent_nonce(&mut self, a: &Agreement, intent: Hash) -> Result<u64> {
         self.check(a)?;
         self.recovery
@@ -2926,6 +3314,15 @@ impl<C: NativeCecLeg, T: RpcTransport, S: AdapterPersistence> ChainAdapter
             .map(|p| p.plan.nonce)
             .ok_or(Error::Intent)
     }
+    fn retained_recovery_observation_intent(
+        &self,
+        agreement: &Agreement,
+        intent: Hash,
+    ) -> Result<Option<Action>> {
+        self.check(agreement)?;
+        self.persistence.check()?;
+        Ok(self.unresolved_recovery_observation_intent(intent))
+    }
     fn canonically_failed_public_effect(
         &mut self,
         a: &Agreement,
@@ -2944,16 +3341,14 @@ impl<C: NativeCecLeg, T: RpcTransport, S: AdapterPersistence> ChainAdapter
             .find(|p| p.signed.as_ref() == Some(&effect.payload))
             .ok_or(Error::Intent)?;
         Ok(preparation.plan.nonce < eth.own_nonce
-            && preparation.receipt.as_ref().is_some_and(|r| {
-                !r.success
-                    && r.block.number <= eth.latest.height
-                    && self.certificates.headers.get(&r.block.number) == Some(&r.block)
-                    && self
-                        .certificates
-                        .headers
-                        .get(&eth.latest.height)
-                        .is_some_and(|latest| self.certificates.extends(&r.block, latest))
-            }))
+            && self
+                .certificates
+                .headers
+                .get(&eth.latest.height)
+                .is_some_and(|latest| {
+                    latest.hash == eth.latest.block_hash
+                        && self.failed_effect_lineage_at(preparation, latest)
+                }))
     }
     fn confirmed_public_effect(
         &mut self,
@@ -3002,8 +3397,10 @@ pub fn validate_public_recovery(
     let r: AdapterRecovery = serde_json::from_slice(bytes).map_err(|_| Error::Rollback)?;
     pins.validate()?;
     r.account.validate_restore()?;
+    r.account
+        .validate_policy(PolicyVersion::from_agreement(a)?)?;
     if r.schema != 2
-        || r.policy != policy_digest()
+        || r.policy != PolicyVersion::from_agreement(a)?.digest()
         || r.agreement != a.digest()?
         || r.pins != *pins
         || r.signer != *signer
@@ -3088,9 +3485,65 @@ pub fn validate_public_recovery(
     }
     Ok(r)
 }
+// A raw credit read cannot propose retirement while the authenticated event
+// catch-up still reports Unknown. The engine rechecks this same state predicate
+// before issuing any permit; this gate only avoids dispatching an unusable task.
+fn retirement_state_matches(action: Action, state: Option<&LegState>, terms: &Terms) -> bool {
+    match action {
+        Action::FundExternal => true,
+        Action::ClaimExternal | Action::RefundExternal => {
+            let Some(LegState::WithdrawalCredit {
+                beneficiary,
+                amount,
+                resolution,
+                ..
+            }) = state
+            else {
+                return false;
+            };
+            let (owner, kind) = if action == Action::ClaimExternal {
+                (terms.recipient, ExternalResolution::Claim)
+            } else {
+                (terms.refund_recipient, ExternalResolution::Refund)
+            };
+            *beneficiary == owner && *amount == terms.amount && *resolution == kind
+        }
+        _ => false,
+    }
+}
+
 impl<C: NativeCecLeg, T: RpcTransport, S: AdapterPersistence> crate::public_monitor::MonitorAdapter
     for PublicPairAdapter<C, T, S>
 {
+    fn monitor_can_retry_intent(&self, intent: Hash) -> bool {
+        self.fresh_eth_observation
+            && !self.certificates.quarantined
+            && self
+                .recovery
+                .account
+                .prepared
+                .get(&hex::encode(intent))
+                .is_some_and(|p| {
+                    p.intent == intent
+                        && p.plan.nonce == self.recovery.account.latest_nonce
+                        && p.receipt.is_none()
+                        && !self.recovery.account.prepared.values().any(|other| {
+                            other.plan.nonce == p.plan.nonce && other.plan.max_fee > p.plan.max_fee
+                        })
+                })
+    }
+    fn monitor_nonce_occupied(&self) -> bool {
+        // Preparation reserves the nonce before signing. Missing signed bytes
+        // must not let the generic planner allocate a competing fresh intent.
+        self.recovery
+            .account
+            .prepared
+            .values()
+            .any(|p| p.plan.nonce >= self.recovery.account.latest_nonce)
+    }
+    fn monitor_recovery_observation_intent(&self, intent: Hash) -> Option<Action> {
+        self.unresolved_recovery_observation_intent(intent)
+    }
     fn monitor_unmined(&self) -> bool {
         self.recovery.account.prepared.values().any(|p| {
             p.signed.is_some()
@@ -3131,6 +3584,9 @@ impl<C: NativeCecLeg, T: RpcTransport, S: AdapterPersistence> crate::public_moni
                 .get(&hex::encode(intent.id))
                 .is_some_and(|p| p.receipt.is_some())),
         }
+    }
+    fn monitor_budget(&self) -> Option<cec_swap_core::public_store::SharedRoleBudget> {
+        self.persistence.role_budget()
     }
     fn configure_eth_not_before(&mut self, _now: u64, not_before: Option<u64>) {
         self.eth_not_before = not_before;
@@ -3174,36 +3630,91 @@ impl<C: NativeCecLeg, T: RpcTransport, S: AdapterPersistence> crate::public_moni
             return Err(Error::Limit);
         }
         let h = self.last_heads.clone().ok_or(Error::Stale)?;
-        let start_height = self.certificates.scan_next.saturating_sub(1);
-        let start = ScanCursor {
-            height: start_height,
-            hash: self
-                .certificates
-                .headers
-                .get(&start_height)
-                .map_or([0; 32], |h| h.hash),
-        };
-        if cursor != start {
+        // The scheduler has its own durable cursor. Foreground observations
+        // may already have authenticated and scanned headers beyond it; that
+        // work does not advance the scheduler's retained progress implicitly.
+        let anchor = self
+            .certificates
+            .headers
+            .get(&cursor.height)
+            .ok_or(Error::Rollback)?;
+        if cursor.height < self.recovery.pins.deployment.number
+            || cursor.height > h.latest.number
+            || cursor.hash != anchor.hash
+        {
             return Err(Error::Rollback);
         }
-        let complete = self.scan(&h, Self::deadline(), maximum as u64)?;
-        let height = self.certificates.scan_next.saturating_sub(1);
+        let mut scanned = self.certificates.scan_next.saturating_sub(1);
+        if cursor.height > scanned {
+            return Err(Error::Rollback);
+        }
+        if self.scan_persistence_pending {
+            // Track the failed full checkpoint, rather than comparing only
+            // cursor numbers: branch/hash and other recovery changes at the
+            // same height also require a successful retained transition.
+            if !self.fresh_eth_observation
+                || self.eth_not_before.is_some_and(|n| (self.clock)() < n)
+                || self.retry_after.get().is_some_and(|n| (self.clock)() < n)
+            {
+                return Err(Error::Stale);
+            }
+            self.commit_scan()?;
+        }
+        let capacity = if self.recovery.policy == PolicyVersion::V1_1.digest() {
+            // Already retained input/log scans consume this page's header
+            // allowance. Use only its remaining capacity for genuine new scans
+            // so a short retained backlog need not force an intermediate page.
+            u64::from(maximum).saturating_sub(scanned - cursor.height)
+        } else if scanned <= cursor.height {
+            u64::from(maximum)
+        } else {
+            0
+        };
+        if capacity > 0 {
+            self.scan(&h, Self::deadline(), capacity)?;
+            scanned = self.certificates.scan_next.saturating_sub(1);
+        }
+        let height = cursor
+            .height
+            .checked_add(u64::from(maximum))
+            .ok_or(Error::Limit)?
+            .min(scanned.min(h.latest.number))
+            .max(cursor.height);
+        // Every returned header has both authenticated ancestry and a completed
+        // actual input/log scan. Unknown or changed retained anchors still fail.
+        for number in cursor.height + 1..=height {
+            let previous = self
+                .certificates
+                .headers
+                .get(&(number - 1))
+                .ok_or(Error::Rollback)?;
+            let next = self
+                .certificates
+                .headers
+                .get(&number)
+                .ok_or(Error::Rollback)?;
+            if next.parent != previous.hash {
+                return Err(Error::Rollback);
+            }
+        }
         let end = ScanCursor {
             height,
             hash: self
                 .certificates
                 .headers
                 .get(&height)
-                .map_or([0; 32], |h| h.hash),
+                .ok_or(Error::Rollback)?
+                .hash,
         };
         Ok(ScanPage {
-            start,
+            start: cursor,
             end,
             headers: height
-                .saturating_sub(start.height)
+                .checked_sub(cursor.height)
+                .ok_or(Error::Rollback)?
                 .try_into()
                 .map_err(|_| Error::Limit)?,
-            complete,
+            complete: height == h.latest.number && self.certificates.scan_next > h.latest.number,
         })
     }
     fn monitor_extra_candidates(
@@ -3258,7 +3769,11 @@ impl<C: NativeCecLeg, T: RpcTransport, S: AdapterPersistence> crate::public_moni
                 && h.finalized.timestamp >= self.recovery.terms.refund_at;
             // The engine re-reads exact current credit and issues the opaque
             // retirement permit; this proposal never submits on its own.
-            if self
+            if retirement_state_matches(
+                p.action,
+                self.last_eth_state.as_ref(),
+                &self.recovery.terms,
+            ) && self
                 .recovery
                 .account
                 .retirement(
@@ -3345,7 +3860,10 @@ impl<C: NativeCecLeg, T: RpcTransport, S: AdapterPersistence> crate::public_moni
                 || self
                     .recovery
                     .account
-                    .cumulative(Some(&plan), remaining_budget(p.action)?)
+                    .cumulative(
+                        Some(&plan),
+                        remaining_budget_for(self.recovery.account.policy_version, p.action)?,
+                    )
                     .is_err()
             {
                 continue;
@@ -3425,6 +3943,739 @@ pub fn restore_certificates(
 }
 
 #[cfg(test)]
+mod retained_monitor_page_tests {
+    use super::*;
+    use crate::public_monitor::{MonitorAdapter, ScanCursor};
+    use crate::public_policy::{
+        Fixture, MemoryPersistence, MockRpc, T0, TEST_CLOCK, clock, header,
+    };
+    use std::sync::Mutex;
+
+    // Current tags and availability of already retained numbered headers are
+    // independent. Keep the actual mock RPC route for all other reads.
+    struct RetainedHeaderRpc(MockRpc);
+    impl RpcTransport for RetainedHeaderRpc {
+        fn request(
+            &self,
+            method: RpcMethod,
+            params: Value,
+            deadline: Instant,
+            guard: &mut dyn FnMut() -> bool,
+        ) -> std::result::Result<Value, crate::public_rpc::RpcError> {
+            if method == RpcMethod::GetBlockByNumber {
+                let height = params[0]
+                    .as_str()
+                    .and_then(|tag| tag.strip_prefix("0x"))
+                    .and_then(|number| u64::from_str_radix(number, 16).ok());
+                if let Some(height) = height.filter(|height| *height <= 10) {
+                    let current = self.0.0.lock().unwrap().latest;
+                    if height > current {
+                        if Instant::now() >= deadline {
+                            return Err(crate::public_rpc::RpcError::Timeout);
+                        }
+                        if !guard() {
+                            return Err(crate::public_rpc::RpcError::GuardRejected);
+                        }
+                        let retained = header(height);
+                        return Ok(json!({
+                            "number":format!("0x{height:x}"), "hash":hx(&retained.hash),
+                            "parentHash":hx(&retained.parent), "timestamp":format!("0x{:x}",retained.timestamp),
+                            "transactions":[]
+                        }));
+                    }
+                }
+            }
+            self.0.request(method, params, deadline, guard)
+        }
+    }
+
+    #[derive(Default)]
+    struct ScanReads {
+        inputs: Vec<u64>,
+        logs: Vec<u64>,
+    }
+    struct ObservedScanRpc {
+        inner: RetainedHeaderRpc,
+        reads: Mutex<ScanReads>,
+    }
+    impl ObservedScanRpc {
+        fn new(rpc: MockRpc) -> Self {
+            Self {
+                inner: RetainedHeaderRpc(rpc),
+                reads: Mutex::new(ScanReads::default()),
+            }
+        }
+    }
+    impl RpcTransport for ObservedScanRpc {
+        fn request(
+            &self,
+            method: RpcMethod,
+            params: Value,
+            deadline: Instant,
+            guard: &mut dyn FnMut() -> bool,
+        ) -> std::result::Result<Value, crate::public_rpc::RpcError> {
+            if method == RpcMethod::GetBlockByNumber
+                && params[1] == json!(true)
+                && let Some(height) = params[0]
+                    .as_str()
+                    .and_then(|tag| tag.strip_prefix("0x"))
+                    .and_then(|number| u64::from_str_radix(number, 16).ok())
+            {
+                self.reads.lock().unwrap().inputs.push(height);
+            } else if method == RpcMethod::GetLogs
+                && let Ok(hash) = hh(&params[0]["blockHash"])
+            {
+                self.reads
+                    .lock()
+                    .unwrap()
+                    .logs
+                    .push(u64::from_be_bytes(hash[24..].try_into().unwrap()));
+            }
+            self.inner.request(method, params, deadline, guard)
+        }
+    }
+    fn prepare_backlog<C: NativeCecLeg, T: RpcTransport, S: AdapterPersistence>(
+        adapter: &mut PublicPairAdapter<C, T, S>,
+        rpc: &MockRpc,
+        agreement: &Agreement,
+    ) {
+        rpc.advance(5, T0 + 60);
+        assert!(adapter.observe_public(agreement).unwrap().eth.is_some());
+        assert_eq!(adapter.certificates.scan_next, 6);
+        adapter.configure_eth_not_before(T0 + 60, None);
+        rpc.advance(10, T0 + 135);
+        {
+            let mut provider = rpc.0.lock().unwrap();
+            provider.safe = 5;
+            provider.finalized = 5;
+        }
+        assert!(adapter.observe_public(agreement).unwrap().eth.is_some());
+        assert_eq!(adapter.certificates.scan_next, 6);
+    }
+
+    #[test]
+    fn monitor_pages_v1_1_use_only_capacity_left_after_retained_backlog() {
+        let _clock = TEST_CLOCK.lock().unwrap();
+        // Small/equal/large retained backlogs, a partial new scan, and full
+        // newest-tip coverage all use the same actual input/log scan route.
+        for (cursor, maximum, expected_end, new_inputs) in [
+            (1, 6, 7, vec![6, 7]),
+            (1, 4, 5, vec![]),
+            (1, 2, 3, vec![]),
+            (3, 5, 8, vec![6, 7, 8]),
+            (4, 1, 5, vec![]),
+            (5, 5, 10, vec![6, 7, 8, 9, 10]),
+            (1, 256, 10, vec![6, 7, 8, 9, 10]),
+        ] {
+            let f = Fixture::new_for(PolicyVersion::V1_1);
+            let mut adapter = PublicPairAdapter::candidate(
+                f.native,
+                ObservedScanRpc::new(f.rpc.clone()),
+                MemoryPersistence::default(),
+                f.recovery,
+                f.certificates,
+                clock,
+            )
+            .unwrap();
+            prepare_backlog(&mut adapter, &f.rpc, &f.agreement);
+            *adapter.rpc.reads.lock().unwrap() = ScanReads::default();
+            let before = adapter.persistence.transitions.len();
+            let page = adapter
+                .monitor_scan_page(
+                    ScanCursor {
+                        height: cursor,
+                        hash: header(cursor).hash,
+                    },
+                    maximum,
+                )
+                .unwrap();
+            assert_eq!(page.end.height, expected_end);
+            assert_eq!(page.end.hash, header(expected_end).hash);
+            assert_eq!(u64::from(page.headers), expected_end - cursor);
+            assert!(page.headers <= maximum);
+            assert_eq!(page.complete, expected_end == 10);
+            let reads = adapter.rpc.reads.lock().unwrap();
+            assert_eq!(reads.inputs, new_inputs);
+            assert_eq!(
+                reads.logs,
+                new_inputs
+                    .iter()
+                    .flat_map(|height| std::iter::repeat_n(*height, 4))
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                adapter.persistence.transitions.len() - before,
+                usize::from(!new_inputs.is_empty())
+            );
+            let persisted: AdapterRecovery =
+                serde_json::from_slice(adapter.persistence.transitions.last().unwrap()).unwrap();
+            assert_eq!(persisted.scan_next, adapter.certificates.scan_next);
+            assert_eq!(persisted.scan_next, expected_end.max(5) + 1);
+            assert_eq!(f.rpc.0.lock().unwrap().submissions, 0);
+        }
+    }
+
+    #[test]
+    fn monitor_pages_v1_preserve_separate_retained_backlog_and_new_scan() {
+        let _clock = TEST_CLOCK.lock().unwrap();
+        let f = Fixture::new_for(PolicyVersion::V1);
+        let mut adapter = PublicPairAdapter::candidate(
+            f.native,
+            ObservedScanRpc::new(f.rpc.clone()),
+            MemoryPersistence::default(),
+            f.recovery,
+            f.certificates,
+            clock,
+        )
+        .unwrap();
+        prepare_backlog(&mut adapter, &f.rpc, &f.agreement);
+        *adapter.rpc.reads.lock().unwrap() = ScanReads::default();
+        let before = adapter.persistence.transitions.len();
+        let retained = adapter
+            .monitor_scan_page(
+                ScanCursor {
+                    height: 1,
+                    hash: header(1).hash,
+                },
+                256,
+            )
+            .unwrap();
+        assert_eq!(retained.end.height, 5);
+        assert_eq!(retained.headers, 4);
+        assert!(!retained.complete);
+        assert!(adapter.rpc.reads.lock().unwrap().inputs.is_empty());
+        assert!(adapter.rpc.reads.lock().unwrap().logs.is_empty());
+        assert_eq!(adapter.persistence.transitions.len(), before);
+        let advanced = adapter.monitor_scan_page(retained.end, 2).unwrap();
+        assert_eq!(advanced.end.height, 7);
+        assert_eq!(advanced.headers, 2);
+        assert!(!advanced.complete);
+        assert_eq!(adapter.rpc.reads.lock().unwrap().inputs, vec![6, 7]);
+        assert_eq!(adapter.persistence.transitions.len(), before + 1);
+        assert_eq!(f.rpc.0.lock().unwrap().submissions, 0);
+    }
+
+    #[test]
+    fn monitor_pages_v1_1_refuse_failed_new_scans_and_keep_rate_backoff() {
+        let _clock = TEST_CLOCK.lock().unwrap();
+        for failure in ["rpc", "rate", "logs", "persistence"] {
+            let f = Fixture::new_for(PolicyVersion::V1_1);
+            let mut adapter = PublicPairAdapter::candidate(
+                f.native,
+                ObservedScanRpc::new(f.rpc.clone()),
+                MemoryPersistence::default(),
+                f.recovery,
+                f.certificates,
+                clock,
+            )
+            .unwrap();
+            prepare_backlog(&mut adapter, &f.rpc, &f.agreement);
+            let before = adapter.persistence.transitions.len();
+            match failure {
+                "rpc" => f.rpc.0.lock().unwrap().fail = Some(RpcMethod::GetLogs),
+                "rate" => f.rpc.0.lock().unwrap().rate_limit = Some(RpcMethod::GetLogs),
+                "logs" => {
+                    f.rpc.0.lock().unwrap().logs.insert(
+                        6,
+                        vec![json!({"removed":true,"topics":[hx(&code_hash(b"Funded(bytes32,address,address,address,uint256,bytes32,uint64,bytes32,bytes32)"))]})],
+                    );
+                }
+                "persistence" => adapter.persistence.fail = true,
+                _ => unreachable!(),
+            }
+            let anchor = ScanCursor {
+                height: 1,
+                hash: header(1).hash,
+            };
+            let error = adapter.monitor_scan_page(anchor, 5).unwrap_err();
+            assert!(matches!(
+                (failure, error),
+                ("rpc", Error::Adapter)
+                    | ("rate", Error::Stale)
+                    | ("logs", Error::Observation)
+                    | ("persistence", Error::Persistence)
+            ));
+            assert_eq!(adapter.persistence.transitions.len(), before);
+            let retained: AdapterRecovery =
+                serde_json::from_slice(adapter.persistence.transitions.last().unwrap()).unwrap();
+            assert_eq!(retained.scan_next, 6);
+            if failure == "rate" {
+                assert!(adapter.monitor_retry_after().unwrap() > clock());
+                f.rpc.0.lock().unwrap().rate_limit = None;
+                let calls = f.rpc.0.lock().unwrap().calls;
+                assert!(matches!(
+                    adapter.monitor_scan_page(anchor, 5),
+                    Err(Error::Stale)
+                ));
+                assert_eq!(f.rpc.0.lock().unwrap().calls, calls);
+            }
+            assert_eq!(f.rpc.0.lock().unwrap().submissions, 0);
+        }
+    }
+
+    struct PagePersistence {
+        inner: PublicAdapterPersistence,
+        refuse: bool,
+    }
+    impl AdapterPersistence for PagePersistence {
+        fn role_budget(&self) -> Option<cec_swap_core::public_store::SharedRoleBudget> {
+            self.inner.role_budget()
+        }
+        fn transition(&mut self, bytes: &[u8]) -> Result<()> {
+            if self.refuse {
+                return Err(Error::Persistence);
+            }
+            self.inner.transition(bytes)
+        }
+        fn headers(&mut self, headers: &[Header]) -> Result<()> {
+            self.inner.headers(headers)
+        }
+        fn disclosure(&mut self, bytes: &[u8]) -> Result<()> {
+            self.inner.disclosure(bytes)
+        }
+        fn check(&self) -> Result<()> {
+            self.inner.check()
+        }
+        fn exposure_capacity(&self) -> Result<bool> {
+            self.inner.exposure_capacity()
+        }
+    }
+
+    #[test]
+    fn monitor_pages_v1_1_completed_scan_requires_encrypted_commit_and_reopens() {
+        use cec_swap_core::public_store::{RoleLease, SharedRoleBudget, Usage};
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let _clock = TEST_CLOCK.lock().unwrap();
+        for refuse in [false, true] {
+            let f = Fixture::new_for(PolicyVersion::V1_1);
+            let root = std::env::current_dir()
+                .unwrap()
+                .join(".local/eth-public-policy-v1.1/monitor-page-capacity")
+                .join(hex::encode(f.recovery.account.address));
+            fs::create_dir_all(&root).unwrap();
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+            let budget = SharedRoleBudget::create(
+                &root,
+                &root.join("budget"),
+                &root.join("budget-keyring"),
+                f.recovery.policy,
+                Usage::default(),
+                RoleLease::acquire(SEPOLIA, f.recovery.account.address).unwrap(),
+                f.recovery.agreement,
+            )
+            .unwrap();
+            let inner = PublicAdapterPersistence::create(
+                &root.join("adapter"),
+                &root.join("adapter-keyring"),
+                &serde_json::to_vec(&f.recovery).unwrap(),
+                Usage::default(),
+                budget.clone(),
+            )
+            .unwrap();
+            let mut adapter = PublicPairAdapter::candidate(
+                f.native,
+                ObservedScanRpc::new(f.rpc.clone()),
+                PagePersistence {
+                    inner,
+                    refuse: false,
+                },
+                f.recovery,
+                f.certificates,
+                clock,
+            )
+            .unwrap();
+            prepare_backlog(&mut adapter, &f.rpc, &f.agreement);
+            let before = adapter.persistence.inner.retained_head().unwrap();
+            let before_usage = budget.usage().unwrap();
+            adapter.persistence.refuse = refuse;
+            let page = adapter.monitor_scan_page(
+                ScanCursor {
+                    height: 1,
+                    hash: header(1).hash,
+                },
+                256,
+            );
+            if refuse {
+                assert!(matches!(page, Err(Error::Persistence)));
+                assert_eq!(adapter.persistence.inner.retained_head().unwrap(), before);
+                assert_eq!(budget.usage().unwrap(), before_usage);
+            } else {
+                let page = page.unwrap();
+                assert_eq!(page.headers, 9);
+                assert_eq!(page.end.height, 10);
+                assert!(page.complete);
+                assert_ne!(adapter.persistence.inner.retained_head().unwrap(), before);
+                assert_eq!(
+                    budget.usage().unwrap().observation_records,
+                    before_usage.observation_records + 1
+                );
+            }
+            let retained_head = adapter.persistence.inner.retained_head().unwrap();
+            drop(adapter);
+            let (opened, headers) = PublicAdapterPersistence::open(
+                &root.join("adapter"),
+                &root.join("adapter-keyring"),
+                budget,
+            )
+            .unwrap();
+            assert_eq!(opened.retained_head().unwrap(), retained_head);
+            let recovered: AdapterRecovery =
+                serde_json::from_slice(&opened.recovery_bytes().unwrap()).unwrap();
+            let certificates = restore_certificates(&recovered, &headers).unwrap();
+            assert_eq!(recovered.scan_next, if refuse { 6 } else { 11 });
+            assert_eq!(certificates.scan_next, recovered.scan_next);
+            assert_eq!(f.rpc.0.lock().unwrap().submissions, 0);
+        }
+    }
+
+    #[test]
+    fn monitor_pages_v1_1_same_live_retry_requires_successful_encrypted_scan_commit() {
+        use cec_swap_core::public_store::{
+            PublicJournal, RoleLease, SharedRoleBudget, Usage, WriteClass,
+        };
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let _clock = TEST_CLOCK.lock().unwrap();
+        for scenario in ["full", "partial", "quota"] {
+            let partial_first = scenario == "partial";
+            let f = Fixture::new_for(PolicyVersion::V1_1);
+            let root = std::env::current_dir()
+                .unwrap()
+                .join(".local/eth-public-policy-v1.1/monitor-page-live-retry")
+                .join(hex::encode(f.recovery.account.address));
+            fs::create_dir_all(&root).unwrap();
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+            let budget = SharedRoleBudget::create(
+                &root,
+                &root.join("budget"),
+                &root.join("budget-keyring"),
+                f.recovery.policy,
+                Usage::default(),
+                RoleLease::acquire(SEPOLIA, f.recovery.account.address).unwrap(),
+                f.recovery.agreement,
+            )
+            .unwrap();
+            let inner = PublicAdapterPersistence::create(
+                &root.join("adapter"),
+                &root.join("adapter-keyring"),
+                &serde_json::to_vec(&f.recovery).unwrap(),
+                Usage::default(),
+                budget.clone(),
+            )
+            .unwrap();
+            let mut adapter = PublicPairAdapter::candidate(
+                f.native,
+                ObservedScanRpc::new(f.rpc.clone()),
+                PagePersistence {
+                    inner,
+                    refuse: false,
+                },
+                f.recovery,
+                f.certificates,
+                clock,
+            )
+            .unwrap();
+            prepare_backlog(&mut adapter, &f.rpc, &f.agreement);
+            let mut anchor = ScanCursor {
+                height: 1,
+                hash: header(1).hash,
+            };
+            if partial_first {
+                let page = adapter.monitor_scan_page(anchor, 6).unwrap();
+                assert_eq!(page.end.height, 7);
+                assert!(!page.complete);
+                anchor = page.end;
+            }
+            let durable_scan_next = if partial_first { 8 } else { 6 };
+            let before = adapter.persistence.inner.retained_head().unwrap();
+            let before_usage = budget.usage().unwrap();
+            adapter.persistence.refuse = true;
+            for _ in 0..2 {
+                assert!(matches!(
+                    adapter.monitor_scan_page(anchor, 256),
+                    Err(Error::Persistence)
+                ));
+                assert_eq!(adapter.persistence.inner.retained_head().unwrap(), before);
+                assert_eq!(budget.usage().unwrap(), before_usage);
+                let durable: AdapterRecovery =
+                    serde_json::from_slice(&adapter.persistence.inner.recovery_bytes().unwrap())
+                        .unwrap();
+                assert_eq!(durable.scan_next, durable_scan_next);
+            }
+            // Retrying a local checkpoint does not bypass current observation
+            // or retry-after gates, even though it requires no new RPC scan.
+            let calls = f.rpc.0.lock().unwrap().calls;
+            adapter.retry_after.set(Some(clock() + 1));
+            assert!(matches!(
+                adapter.monitor_scan_page(anchor, 256),
+                Err(Error::Stale)
+            ));
+            adapter.retry_after.set(None);
+            adapter.configure_eth_not_before(clock(), Some(clock() + 1));
+            assert!(matches!(
+                adapter.monitor_scan_page(anchor, 256),
+                Err(Error::Stale)
+            ));
+            adapter.configure_eth_not_before(clock(), None);
+            adapter.fresh_eth_observation = false;
+            assert!(matches!(
+                adapter.monitor_scan_page(anchor, 256),
+                Err(Error::Stale)
+            ));
+            adapter.fresh_eth_observation = true;
+            assert_eq!(f.rpc.0.lock().unwrap().calls, calls);
+            assert_eq!(budget.usage().unwrap(), before_usage);
+            assert_eq!(adapter.persistence.inner.retained_head().unwrap(), before);
+
+            if scenario == "quota" {
+                // Actual encrypted component snapshots reach the existing
+                // Routine partition; no invented usage counters or RAM store.
+                let mut pressure = PublicJournal::create(
+                    &root.join("component-pressure"),
+                    &root.join("component-pressure-keyring"),
+                    PolicyVersion::V1_1.digest(),
+                    b"0",
+                    "COMPONENT_SCAN_STORAGE_PRESSURE",
+                    Usage::default(),
+                    budget.clone(),
+                )
+                .unwrap();
+                while budget.usage().unwrap().snapshots < 256 {
+                    let bytes = pressure.sequence().to_string().into_bytes();
+                    pressure
+                        .append_full_snapshot(
+                            pressure.sequence(),
+                            pressure.state_digest(),
+                            &bytes,
+                            digest(&bytes),
+                            "COMPONENT_SCAN_STORAGE_PRESSURE",
+                            WriteClass::EssentialRecovery,
+                        )
+                        .unwrap();
+                }
+                let pressure_head = budget.head().unwrap();
+                let pressure_usage = budget.usage().unwrap();
+                adapter.persistence.refuse = false;
+                for _ in 0..2 {
+                    assert!(matches!(
+                        adapter.monitor_scan_page(anchor, 256),
+                        Err(Error::Limit)
+                    ));
+                    assert_eq!(budget.head().unwrap(), pressure_head);
+                    assert_eq!(budget.usage().unwrap(), pressure_usage);
+                    assert_eq!(adapter.persistence.inner.retained_head().unwrap(), before);
+                }
+                drop(adapter);
+                let (opened, _) = PublicAdapterPersistence::open(
+                    &root.join("adapter"),
+                    &root.join("adapter-keyring"),
+                    budget,
+                )
+                .unwrap();
+                let recovered: AdapterRecovery =
+                    serde_json::from_slice(&opened.recovery_bytes().unwrap()).unwrap();
+                assert_eq!(recovered.scan_next, durable_scan_next);
+                assert_eq!(f.rpc.0.lock().unwrap().submissions, 0);
+                continue;
+            }
+            // Only a genuinely successful transition can expose the newest
+            // completed cursor, including after a durable intermediate prefix.
+            adapter.persistence.refuse = false;
+            let page = adapter.monitor_scan_page(anchor, 256).unwrap();
+            assert_eq!(page.end.height, 10);
+            assert!(page.complete);
+            assert_ne!(adapter.persistence.inner.retained_head().unwrap(), before);
+            assert_eq!(
+                budget.usage().unwrap().observation_records,
+                before_usage.observation_records + 1
+            );
+            // A failed checkpoint at the same scan number is still pending.
+            // Finalized header/hash metadata must not be considered durable
+            // merely because a numeric cursor comparison would match.
+            let same_height_head = adapter.persistence.inner.retained_head().unwrap();
+            let same_height_usage = budget.usage().unwrap();
+            let scan_next = adapter.certificates.scan_next;
+            adapter.certificates.accepted_finalized = Some(header(6));
+            adapter.persistence.refuse = true;
+            assert!(matches!(adapter.commit(), Err(Error::Persistence)));
+            assert_eq!(adapter.certificates.scan_next, scan_next);
+            assert!(matches!(
+                adapter.monitor_scan_page(page.end, 256),
+                Err(Error::Persistence)
+            ));
+            assert_eq!(
+                adapter.persistence.inner.retained_head().unwrap(),
+                same_height_head
+            );
+            assert_eq!(budget.usage().unwrap(), same_height_usage);
+            let durable: AdapterRecovery =
+                serde_json::from_slice(&adapter.persistence.inner.recovery_bytes().unwrap())
+                    .unwrap();
+            assert_eq!(durable.accepted_finalized.unwrap().hash, header(5).hash);
+            adapter.persistence.refuse = false;
+            assert!(adapter.monitor_scan_page(page.end, 256).unwrap().complete);
+            assert_ne!(
+                adapter.persistence.inner.retained_head().unwrap(),
+                same_height_head
+            );
+            assert_eq!(
+                budget.usage().unwrap().observation_records,
+                same_height_usage.observation_records + 1
+            );
+            let retained_head = adapter.persistence.inner.retained_head().unwrap();
+            drop(adapter);
+            let (opened, headers) = PublicAdapterPersistence::open(
+                &root.join("adapter"),
+                &root.join("adapter-keyring"),
+                budget,
+            )
+            .unwrap();
+            assert_eq!(opened.retained_head().unwrap(), retained_head);
+            let recovered: AdapterRecovery =
+                serde_json::from_slice(&opened.recovery_bytes().unwrap()).unwrap();
+            assert_eq!(recovered.scan_next, 11);
+            assert_eq!(
+                restore_certificates(&recovered, &headers)
+                    .unwrap()
+                    .scan_next,
+                11
+            );
+            assert_eq!(f.rpc.0.lock().unwrap().submissions, 0);
+        }
+    }
+
+    #[test]
+    fn monitor_pages_follow_authenticated_scheduler_cursor_after_foreground_scan() {
+        retained_pages(cec_swap_core::public_policy::PolicyVersion::V1);
+    }
+    #[test]
+    fn monitor_pages_v1_1_follow_authenticated_scheduler_cursor_after_foreground_scan() {
+        retained_pages(cec_swap_core::public_policy::PolicyVersion::V1_1);
+    }
+    fn retained_pages(version: cec_swap_core::public_policy::PolicyVersion) {
+        let _clock = TEST_CLOCK.lock().unwrap();
+        let fixture = Fixture::new_for(version);
+        let mut adapter = PublicPairAdapter::candidate(
+            fixture.native,
+            RetainedHeaderRpc(fixture.rpc.clone()),
+            MemoryPersistence::default(),
+            fixture.recovery,
+            fixture.certificates,
+            clock,
+        )
+        .unwrap();
+        fixture.rpc.advance(5, T0 + 60);
+        assert!(
+            adapter
+                .observe_public(&fixture.agreement)
+                .unwrap()
+                .eth
+                .is_some()
+        );
+        let anchor = ScanCursor {
+            height: 1,
+            hash: header(1).hash,
+        };
+        let calls = fixture.rpc.0.lock().unwrap().calls;
+        let first = adapter.monitor_scan_page(anchor, 2).unwrap();
+        assert_eq!(first.start, anchor);
+        assert_eq!(
+            first.end,
+            ScanCursor {
+                height: 3,
+                hash: header(3).hash
+            }
+        );
+        assert_eq!(first.headers, 2);
+        assert!(!first.complete);
+        assert_eq!(fixture.rpc.0.lock().unwrap().calls, calls);
+        assert!(matches!(
+            adapter.monitor_scan_page(ScanCursor::default(), 2),
+            Err(Error::Rollback)
+        ));
+        assert!(matches!(
+            adapter.monitor_scan_page(
+                ScanCursor {
+                    height: 3,
+                    hash: [0x22; 32]
+                },
+                2
+            ),
+            Err(Error::Rollback)
+        ));
+        // Further foreground reconciliation may advance the real scan without
+        // altering the scheduler's independently retained cursor.
+        fixture.rpc.advance(7, T0 + 90);
+        assert!(
+            adapter
+                .observe_public(&fixture.agreement)
+                .unwrap()
+                .eth
+                .is_some()
+        );
+        let second = adapter.monitor_scan_page(first.end, 2).unwrap();
+        assert_eq!(second.headers, 2);
+        assert_eq!(second.end.height, 5);
+        assert!(!second.complete);
+        let third = adapter.monitor_scan_page(second.end, 2).unwrap();
+        assert_eq!(third.end.height, 7);
+        assert!(third.complete);
+        // Once foreground observations stop scanning, a page at the retained
+        // frontier performs the bounded genuine RPC input/log scan itself.
+        adapter.configure_eth_not_before(T0 + 90, None);
+        fixture.rpc.advance(10, T0 + 135);
+        {
+            let mut provider = fixture.rpc.0.lock().unwrap();
+            // Keep the accepted finalized anchor unchanged while the current
+            // latest tag advances, then later lags that retained unfinalized tip.
+            provider.safe = 7;
+            provider.finalized = 7;
+        }
+        assert!(
+            adapter
+                .observe_public(&fixture.agreement)
+                .unwrap()
+                .eth
+                .is_some()
+        );
+        assert_eq!(adapter.certificates.scan_next, 8);
+        let next = adapter.monitor_scan_page(third.end, 3).unwrap();
+        assert_eq!(next.headers, 3);
+        assert_eq!(next.end.height, 10);
+        assert!(next.complete);
+        assert_eq!(adapter.certificates.scan_next, 11);
+        // A coherent provider can advertise a lower current tip while older
+        // numbered headers remain retained. Historical scan coverage cannot
+        // advance a scheduler beyond that independently current tip.
+        fixture.rpc.advance(7, T0 + 135);
+        assert!(
+            adapter
+                .observe_public(&fixture.agreement)
+                .unwrap()
+                .eth
+                .is_some()
+        );
+        assert_eq!(adapter.certificates.scan_next, 11);
+        let lower = adapter.monitor_scan_page(second.end, 256).unwrap();
+        assert_eq!(lower.end.height, 7);
+        assert_eq!(lower.headers, 2);
+        assert!(lower.complete);
+        assert!(matches!(
+            adapter.monitor_scan_page(next.end, 256),
+            Err(Error::Rollback)
+        ));
+        for maximum in [0, 257] {
+            assert!(matches!(
+                adapter.monitor_scan_page(next.end, maximum),
+                Err(Error::Limit)
+            ));
+        }
+        assert_eq!(fixture.rpc.0.lock().unwrap().submissions, 0);
+    }
+}
+
+#[cfg(test)]
 mod signed_effect_tests {
     use super::*;
     use crate::public_policy::{Fixture, MemoryPersistence, TEST_CLOCK, clock};
@@ -3433,8 +4684,16 @@ mod signed_effect_tests {
     #[test]
     #[ignore = "requires frozen CEC_PUBLIC_VECTOR_SIGNER; generates disposable owner-private component vectors"]
     fn actual_signed_replacement_ids_current_failure_and_finalized_consumption() {
+        signed_effects(cec_swap_core::public_policy::PolicyVersion::V1);
+    }
+    #[test]
+    #[ignore = "requires frozen CEC_PUBLIC_VECTOR_SIGNER; disposable owner-private v1.1 component vectors"]
+    fn actual_signed_v1_1_replacement_ids_current_failure_and_finalized_consumption() {
+        signed_effects(cec_swap_core::public_policy::PolicyVersion::V1_1);
+    }
+    fn signed_effects(version: cec_swap_core::public_policy::PolicyVersion) {
         let _clock = TEST_CLOCK.lock().unwrap();
-        let mut fixture = Fixture::new();
+        let mut fixture = Fixture::new_for(version);
         let root = std::env::current_dir()
             .unwrap()
             .join(".local/eth-public-policy-v1/adapter-signature-vectors")
@@ -3482,7 +4741,12 @@ mod signed_effect_tests {
                 .unwrap();
             assert_eq!(
                 failed,
-                preparation.receipt.as_ref().is_some_and(|r| !r.success)
+                preparations.iter().any(|other| {
+                    other.plan.nonce == preparation.plan.nonce
+                        && other.action == preparation.action
+                        && other.input == preparation.input
+                        && other.receipt.as_ref().is_some_and(|r| !r.success)
+                })
             );
             let consumed = adapter
                 .confirmed_public_effect(&fixture.agreement, &effect, &observation)
@@ -3492,6 +4756,56 @@ mod signed_effect_tests {
                 preparation.finalized && preparation.receipt.is_some()
             );
         }
+        // A different exact signed fee version may win the same consumed nonce.
+        // Reconcile real signed bytes through the maintained provider boundary;
+        // provider inclusion here remains a component fixture, not EVM execution.
+        let older = preparations
+            .iter()
+            .filter(|p| p.plan.nonce == 0)
+            .min_by_key(|p| p.plan.max_fee)
+            .unwrap();
+        let loser = preparations
+            .iter()
+            .filter(|p| p.plan.nonce == 0)
+            .max_by_key(|p| p.plan.max_fee)
+            .unwrap();
+        assert!(older.receipt.is_none());
+        assert!(loser.receipt.as_ref().is_some_and(|r| !r.success));
+        let older_tx = older.transaction().unwrap();
+        let loser_tx = loser.transaction().unwrap();
+        {
+            let mut rpc = fixture.rpc.0.lock().unwrap();
+            rpc.receipts.remove(&hx(&loser_tx));
+            rpc.receipts.insert(
+                hx(&older_tx),
+                json!({"transactionHash":hx(&older_tx),
+                "blockNumber":"0x1", "blockHash":hx(&crate::public_policy::header(1).hash),
+                "status":"0x0", "gasUsed":"0x5208", "effectiveGasPrice":"0x3b9aca00", "logs":[]}),
+            );
+            rpc.transactions.insert(hx(&older_tx), json!({"hash":hx(&older_tx),
+                "from":hx(&older.plan.signer), "to":hx(&older.plan.to), "input":hx(&older.input),
+                "value":"0x0", "nonce":"0x0", "gas":format!("0x{:x}",older.plan.gas),
+                "maxFeePerGas":format!("0x{:x}",older.plan.max_fee),
+                "maxPriorityFeePerGas":format!("0x{:x}",older.plan.priority_fee),
+                "chainId":format!("0x{SEPOLIA:x}"), "blockHash":hx(&crate::public_policy::header(1).hash)}));
+        }
+        let next = adapter.observe_public(&fixture.agreement).unwrap();
+        let latest_effect = adapter.effect(loser).unwrap();
+        assert!(
+            adapter
+                .canonically_failed_public_effect(&fixture.agreement, &latest_effect, &next)
+                .unwrap()
+        );
+        let retained_loser = &adapter.recovery.account.prepared[&hex::encode(loser.intent)];
+        assert!(retained_loser.receipt.is_none());
+        assert!(!retained_loser.historical_receipts.is_empty());
+        assert_eq!(retained_loser.signed, loser.signed);
+        assert!(
+            adapter.recovery.account.prepared[&hex::encode(older.intent)]
+                .receipt
+                .as_ref()
+                .is_some_and(|r| !r.success)
+        );
     }
 }
 
@@ -3510,3 +4824,1369 @@ mod fee_privacy;
 #[cfg(test)]
 #[path = "public_adapter_retirement_qualification.rs"]
 mod retirement_qualification;
+
+#[cfg(all(test, feature = "local-fault-tests"))]
+mod qualification_boundary_tests {
+    use super::*;
+    use crate::public_policy::{Fixture, MemoryPersistence, MockRpc, TEST_CLOCK, clock};
+    #[derive(Clone)]
+    struct EndpointRpc {
+        inner: MockRpc,
+        endpoint: Option<std::net::SocketAddr>,
+    }
+    impl RpcTransport for EndpointRpc {
+        fn qualification_endpoint(&self) -> Option<std::net::SocketAddr> {
+            self.endpoint
+        }
+        fn request(
+            &self,
+            method: RpcMethod,
+            params: Value,
+            deadline: Instant,
+            guard: &mut dyn FnMut() -> bool,
+        ) -> std::result::Result<Value, crate::public_rpc::RpcError> {
+            self.inner.request(method, params, deadline, guard)
+        }
+    }
+    #[test]
+    fn qualification_reconnect_refuses_public_transport_without_replacing_local_state() {
+        let _clock = TEST_CLOCK.lock().unwrap();
+        let f = Fixture::new();
+        let local = EndpointRpc {
+            inner: f.rpc.clone(),
+            endpoint: Some("127.0.0.1:8545".parse().unwrap()),
+        };
+        let mut adapter = PublicPairAdapter::candidate(
+            f.native,
+            local.clone(),
+            MemoryPersistence::default(),
+            f.recovery,
+            f.certificates,
+            clock,
+        )
+        .unwrap();
+        // This is the exact mode set by qualification after constructor validation.
+        adapter.qualification_local_only = true;
+        adapter.capabilities_ready = true;
+        let original_id = adapter.endpoint_id.clone();
+        for endpoint in [
+            None,
+            Some("192.0.2.1:8545".parse().unwrap()),
+            Some("127.0.0.1:0".parse().unwrap()),
+        ] {
+            let replacement = EndpointRpc {
+                inner: f.rpc.clone(),
+                endpoint,
+            };
+            assert!(matches!(
+                adapter.reconnect("rejected".into(), replacement),
+                Err(Error::ProductionDisabled)
+            ));
+            assert_eq!(adapter.rpc.endpoint, local.endpoint);
+            assert_eq!(adapter.endpoint_id, original_id);
+            assert!(adapter.capabilities_ready);
+            assert_eq!(f.rpc.0.lock().unwrap().submissions, 0);
+        }
+        adapter
+            .reconnect("local-replacement".into(), local)
+            .unwrap();
+        assert_eq!(adapter.endpoint_id, "local-replacement");
+        assert!(!adapter.capabilities_ready);
+    }
+}
+
+#[cfg(test)]
+mod retained_funding_overlay_tests {
+    use super::*;
+    use crate::public_policy::{Fixture, MemoryPersistence, T0, TEST_CLOCK, clock, header};
+
+    // This component test starts at the post-synchronization evidence boundary.
+    // Dummy bytes identify immutable versions; it makes no EVM signing claim.
+    fn prepared(
+        adapter: &PublicPairAdapter<
+            crate::public_policy::NativeMock,
+            crate::public_policy::MockRpc,
+            MemoryPersistence,
+        >,
+        id: u8,
+    ) -> PublicPreparation {
+        let input = adapter.recovery.terms.fund_calldata();
+        PublicPreparation {
+            intent: [id; 32],
+            action: Action::FundExternal,
+            plan: TransactionPlan {
+                chain: SEPOLIA,
+                signer: adapter.recovery.account.address,
+                to: adapter.recovery.pins.escrow,
+                value: adapter.recovery.terms.amount,
+                nonce: 0,
+                calldata_digest: digest(&input),
+                gas: adapter.recovery.account.policy_version.gas()[0],
+                max_fee: 10_000_000_000,
+                priority_fee: 1_000_000_000,
+                l1_fee_cap: 0,
+            },
+            input,
+            signed: Some(vec![id; 4]),
+            replacement_of: None,
+            created_at: T0,
+            last_replacement_at: T0,
+            broadcast_attempts: 1,
+            possible_exposure: false,
+            retirement: false,
+            receipt: None,
+            historical_receipts: vec![],
+            finalized: false,
+        }
+    }
+
+    #[test]
+    fn failed_funding_overlay_requires_captured_canonical_nonce_consumption() {
+        let _clock = TEST_CLOCK.lock().unwrap();
+        for version in [PolicyVersion::V1, PolicyVersion::V1_1] {
+            let f = Fixture::new_for(version);
+            let mut adapter = PublicPairAdapter::candidate(
+                f.native,
+                f.rpc,
+                MemoryPersistence::default(),
+                f.recovery,
+                f.certificates,
+                clock,
+            )
+            .unwrap();
+            let h = header(1);
+            adapter.certificates.scan_next = 2;
+            let old = prepared(&adapter, 101);
+            let tx = old.transaction().unwrap();
+            use crate::public_monitor::MonitorAdapter;
+            let mut unsigned = old.clone();
+            unsigned.signed = None;
+            adapter
+                .recovery
+                .account
+                .prepared
+                .insert(hex::encode(unsigned.intent), unsigned);
+            assert!(adapter.monitor_nonce_occupied());
+            assert!(!adapter.monitor_unmined());
+            adapter.recovery.account.prepared.clear();
+            let mut winner = prepared(&adapter, 102);
+            winner.replacement_of = Some(tx);
+            winner.receipt = Some(ReceiptCertificate {
+                transaction: winner.transaction().unwrap(),
+                block: h.clone(),
+                success: false,
+                gas_used: 21_000,
+                effective_gas_price: 1_000_000_000,
+                logs: vec![],
+            });
+            adapter
+                .recovery
+                .account
+                .prepared
+                .insert(hex::encode(old.intent), old.clone());
+            adapter
+                .recovery
+                .account
+                .prepared
+                .insert(hex::encode(winner.intent), winner.clone());
+            adapter.recovery.funding = Some(tx);
+            assert!(matches!(
+                adapter.state_at(
+                    &h,
+                    false,
+                    PublicPairAdapter::<
+                        crate::public_policy::NativeMock,
+                        crate::public_policy::MockRpc,
+                        MemoryPersistence,
+                    >::deadline()
+                ),
+                Ok(LegState::FundingPending { .. })
+            ));
+            assert!(adapter.failed_effect_lineage_at(&old, &h));
+            let mut unrelated = old.clone();
+            unrelated.input.push(1);
+            assert!(!adapter.failed_effect_lineage_at(&unrelated, &h));
+            unrelated = old.clone();
+            unrelated.plan.value += 1;
+            assert!(!adapter.failed_effect_lineage_at(&unrelated, &h));
+            unrelated = old.clone();
+            unrelated.plan.nonce += 1;
+            assert!(!adapter.failed_effect_lineage_at(&unrelated, &h));
+            adapter.recovery.account.latest_nonce = 1;
+            assert!(matches!(
+                adapter.state_at(
+                    &h,
+                    false,
+                    PublicPairAdapter::<
+                        crate::public_policy::NativeMock,
+                        crate::public_policy::MockRpc,
+                        MemoryPersistence,
+                    >::deadline()
+                ),
+                Ok(LegState::Unfunded)
+            ));
+            assert!(matches!(
+                adapter.state_at(
+                    &h,
+                    true,
+                    PublicPairAdapter::<
+                        crate::public_policy::NativeMock,
+                        crate::public_policy::MockRpc,
+                        MemoryPersistence,
+                    >::deadline()
+                ),
+                Ok(LegState::FundingPending { .. })
+            ));
+            adapter.recovery.account.finalized_nonce = 1;
+            assert!(matches!(
+                adapter.state_at(
+                    &h,
+                    true,
+                    PublicPairAdapter::<
+                        crate::public_policy::NativeMock,
+                        crate::public_policy::MockRpc,
+                        MemoryPersistence,
+                    >::deadline()
+                ),
+                Ok(LegState::Unfunded)
+            ));
+            // Original pointer, losing version and current failure stay retained.
+            assert_eq!(adapter.recovery.funding, Some(tx));
+            assert_eq!(adapter.recovery.account.prepared.len(), 2);
+            adapter.certificates.scan_next = 1;
+            assert!(matches!(
+                adapter.state_at(
+                    &h,
+                    true,
+                    PublicPairAdapter::<
+                        crate::public_policy::NativeMock,
+                        crate::public_policy::MockRpc,
+                        MemoryPersistence,
+                    >::deadline()
+                ),
+                Ok(LegState::FundingPending { .. })
+            ));
+            adapter.certificates.scan_next = 2;
+            let entry = adapter
+                .recovery
+                .account
+                .prepared
+                .get_mut(&hex::encode(winner.intent))
+                .unwrap();
+            entry.receipt.as_mut().unwrap().block.hash[0] ^= 1;
+            assert!(matches!(
+                adapter.state_at(
+                    &h,
+                    true,
+                    PublicPairAdapter::<
+                        crate::public_policy::NativeMock,
+                        crate::public_policy::MockRpc,
+                        MemoryPersistence,
+                    >::deadline()
+                ),
+                Ok(LegState::FundingPending { .. })
+            ));
+            let entry = adapter
+                .recovery
+                .account
+                .prepared
+                .get_mut(&hex::encode(winner.intent))
+                .unwrap();
+            entry.receipt = winner.receipt.clone();
+            entry.receipt.as_mut().unwrap().success = true;
+            assert!(matches!(
+                adapter.state_at(
+                    &h,
+                    true,
+                    PublicPairAdapter::<
+                        crate::public_policy::NativeMock,
+                        crate::public_policy::MockRpc,
+                        MemoryPersistence,
+                    >::deadline()
+                ),
+                Ok(LegState::FundingPending { .. })
+            ));
+            let entry = adapter
+                .recovery
+                .account
+                .prepared
+                .get_mut(&hex::encode(winner.intent))
+                .unwrap();
+            entry.historical_receipts = winner.receipt.clone().into_iter().collect();
+            entry.receipt = None;
+            assert!(matches!(
+                adapter.state_at(
+                    &h,
+                    true,
+                    PublicPairAdapter::<
+                        crate::public_policy::NativeMock,
+                        crate::public_policy::MockRpc,
+                        MemoryPersistence,
+                    >::deadline()
+                ),
+                Ok(LegState::FundingPending { .. })
+            ));
+            adapter
+                .recovery
+                .account
+                .prepared
+                .get_mut(&hex::encode(winner.intent))
+                .unwrap()
+                .receipt = winner.receipt;
+            let mut next = prepared(&adapter, 103);
+            next.plan.nonce = 1;
+            adapter
+                .recovery
+                .account
+                .prepared
+                .insert(hex::encode(next.intent), next);
+            assert!(matches!(
+                adapter.state_at(
+                    &h,
+                    true,
+                    PublicPairAdapter::<
+                        crate::public_policy::NativeMock,
+                        crate::public_policy::MockRpc,
+                        MemoryPersistence,
+                    >::deadline()
+                ),
+                Ok(LegState::Preparing)
+            ));
+            adapter.recovery.funding_proven = true;
+            assert!(matches!(
+                adapter.state_at(
+                    &h,
+                    true,
+                    PublicPairAdapter::<
+                        crate::public_policy::NativeMock,
+                        crate::public_policy::MockRpc,
+                        MemoryPersistence,
+                    >::deadline()
+                ),
+                Ok(LegState::Reorged { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn native_preparation_actions_do_not_request_eth_signer_or_loan() {
+        let _clock = TEST_CLOCK.lock().unwrap();
+        for version in [PolicyVersion::V1, PolicyVersion::V1_1] {
+            let f = Fixture::new_for(version);
+            let mut adapter = PublicPairAdapter::candidate(
+                f.native,
+                f.rpc,
+                MemoryPersistence::default(),
+                f.recovery,
+                f.certificates,
+                clock,
+            )
+            .unwrap();
+            let native = SignerRef {
+                provider: "native-component".into(),
+                key_reference: "native-component-key".into(),
+                scheme: SignerScheme::CecNative,
+            };
+            for action in [Action::FundCec, Action::ClaimCec, Action::RefundCec] {
+                assert!(
+                    !adapter
+                        .retained_public_preparation_matches(
+                            &f.agreement,
+                            [113; 32],
+                            action,
+                            &native
+                        )
+                        .unwrap()
+                );
+            }
+            // The hook still validates its agreement before any action loan.
+            let mut wrong = f.agreement.clone();
+            wrong.nonce[0] ^= 1;
+            assert!(
+                adapter
+                    .retained_public_preparation_matches(
+                        &wrong,
+                        [113; 32],
+                        Action::FundCec,
+                        &native
+                    )
+                    .is_err()
+            );
+            assert!(adapter.recovery.account.prepared.is_empty());
+        }
+    }
+
+    #[test]
+    fn unsigned_funding_preparation_loan_binds_original_terms_signer_nonce_and_input() {
+        let _clock = TEST_CLOCK.lock().unwrap();
+        for version in [PolicyVersion::V1, PolicyVersion::V1_1] {
+            let mut f = Fixture::new_for(version);
+            let owner = f.recovery.account.address;
+            let other = f.recovery.terms.funder;
+            f.agreement.external_claim_destination = other.to_vec();
+            f.agreement.external_refund_destination = owner.to_vec();
+            let id = f.agreement.digest().unwrap();
+            f.recovery.agreement = id;
+            f.recovery.terms.offer = id;
+            f.recovery.terms.funder = owner;
+            f.recovery.terms.recipient = other;
+            f.recovery.terms.refund_recipient = owner;
+            f.recovery.account = PublicAccount::initialize_for(
+                version,
+                owner,
+                Role::ExternalContributor,
+                id,
+                0,
+                0,
+                0,
+                true,
+                true,
+                u128::MAX / 2,
+                u128::MAX / 2,
+                0,
+            )
+            .unwrap();
+            let mut adapter = PublicPairAdapter::candidate(
+                f.native,
+                f.rpc,
+                MemoryPersistence::default(),
+                f.recovery,
+                f.certificates,
+                clock,
+            )
+            .unwrap();
+            let mut original = prepared(&adapter, 110);
+            original.signed = None;
+            let signer = adapter.recovery.signer.clone();
+            let native = SignerRef {
+                provider: "native-component".into(),
+                key_reference: "native-component-key".into(),
+                scheme: SignerScheme::CecNative,
+            };
+            // Both roles can carry native operations through the composed adapter.
+            for action in [Action::FundCec, Action::ClaimCec, Action::RefundCec] {
+                assert!(
+                    !adapter
+                        .retained_public_preparation_matches(
+                            &f.agreement,
+                            original.intent,
+                            action,
+                            &native
+                        )
+                        .unwrap()
+                );
+            }
+            assert!(
+                adapter
+                    .retained_public_preparation_matches(
+                        &f.agreement,
+                        original.intent,
+                        Action::FundExternal,
+                        &native
+                    )
+                    .is_err()
+            );
+            let key = hex::encode(original.intent);
+            adapter
+                .recovery
+                .account
+                .prepared
+                .insert(key.clone(), original.clone());
+            assert!(
+                adapter
+                    .retained_public_preparation_matches(
+                        &f.agreement,
+                        original.intent,
+                        Action::FundExternal,
+                        &signer
+                    )
+                    .unwrap()
+            );
+            assert!(
+                !adapter
+                    .retained_public_preparation_matches(
+                        &f.agreement,
+                        [111; 32],
+                        Action::FundExternal,
+                        &signer
+                    )
+                    .unwrap()
+            );
+            assert!(
+                !adapter
+                    .retained_public_preparation_matches(
+                        &f.agreement,
+                        original.intent,
+                        Action::RefundExternal,
+                        &signer
+                    )
+                    .unwrap()
+            );
+            let mut wrong_signer = signer.clone();
+            wrong_signer.key_reference.push('x');
+            assert!(
+                adapter
+                    .retained_public_preparation_matches(
+                        &f.agreement,
+                        original.intent,
+                        Action::FundExternal,
+                        &wrong_signer
+                    )
+                    .is_err()
+            );
+            let mut wrong_agreement = f.agreement.clone();
+            wrong_agreement.nonce[0] ^= 1;
+            assert!(
+                adapter
+                    .retained_public_preparation_matches(
+                        &wrong_agreement,
+                        original.intent,
+                        Action::FundExternal,
+                        &signer
+                    )
+                    .is_err()
+            );
+            for variant in 0..5 {
+                let mut wrong = original.clone();
+                match variant {
+                    0 => wrong.plan.nonce += 1,
+                    1 => wrong.input[4] ^= 1,
+                    2 => wrong.plan.value += 1,
+                    3 => wrong.plan.to[0] ^= 1,
+                    _ => wrong.plan.signer[0] ^= 1,
+                }
+                adapter.recovery.account.prepared.insert(key.clone(), wrong);
+                assert!(
+                    !adapter
+                        .retained_public_preparation_matches(
+                            &f.agreement,
+                            original.intent,
+                            Action::FundExternal,
+                            &signer
+                        )
+                        .unwrap()
+                );
+            }
+            adapter
+                .recovery
+                .account
+                .prepared
+                .insert(key.clone(), original.clone());
+            let mut superseding = original.clone();
+            superseding.intent = [112; 32];
+            superseding.plan.max_fee += 1;
+            adapter
+                .recovery
+                .account
+                .prepared
+                .insert(hex::encode(superseding.intent), superseding);
+            assert!(
+                !adapter
+                    .retained_public_preparation_matches(
+                        &f.agreement,
+                        original.intent,
+                        Action::FundExternal,
+                        &signer
+                    )
+                    .unwrap()
+            );
+            adapter
+                .recovery
+                .account
+                .prepared
+                .remove(&hex::encode([112; 32]));
+            adapter
+                .recovery
+                .account
+                .prepared
+                .get_mut(&key)
+                .unwrap()
+                .signed = Some(vec![1; 4]);
+            assert!(
+                adapter
+                    .retained_public_preparation_matches(
+                        &f.agreement,
+                        original.intent,
+                        Action::FundExternal,
+                        &signer
+                    )
+                    .is_err()
+            );
+        }
+    }
+    #[test]
+    fn retirement_candidate_waits_for_authenticated_credit_after_scan_backlog() {
+        let _clock = TEST_CLOCK.lock().unwrap();
+        let f = Fixture::new_for(PolicyVersion::V1_1);
+        let terms = f.recovery.terms;
+        for (action, beneficiary, resolution) in [
+            (
+                Action::ClaimExternal,
+                terms.recipient,
+                ExternalResolution::Claim,
+            ),
+            (
+                Action::RefundExternal,
+                terms.refund_recipient,
+                ExternalResolution::Refund,
+            ),
+        ] {
+            assert!(!retirement_state_matches(
+                action,
+                Some(&LegState::Unknown),
+                &terms
+            ));
+            assert!(!retirement_state_matches(action, None, &terms));
+            let state = LegState::WithdrawalCredit {
+                beneficiary,
+                amount: terms.amount,
+                resolution,
+                locator: vec![1],
+                assurance: Assurance::CanonicalFinalized,
+                withdrawal: WithdrawalState::Unpaid,
+            };
+            assert!(retirement_state_matches(action, Some(&state), &terms));
+            let mut wrong = terms.clone();
+            wrong.amount += 1;
+            assert!(!retirement_state_matches(action, Some(&state), &wrong));
+        }
+    }
+}
+
+#[cfg(test)]
+mod recovery_header_reserve_tests {
+    use super::*;
+    use crate::public_policy::{Fixture, T0, TEST_CLOCK, clock, header};
+    use cec_swap_core::public_store::{RoleLease, SharedRoleBudget, Usage, WriteClass};
+    use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
+
+    struct ControlledPersistence {
+        inner: PublicAdapterPersistence,
+        refuse_page: Option<usize>,
+        routine_calls: usize,
+        recovery_calls: usize,
+    }
+    impl AdapterPersistence for ControlledPersistence {
+        fn role_budget(&self) -> Option<SharedRoleBudget> {
+            self.inner.role_budget()
+        }
+        fn transition(&mut self, b: &[u8]) -> Result<()> {
+            self.inner.transition(b)
+        }
+        fn transition_with_class(&mut self, b: &[u8], c: WriteClass) -> Result<()> {
+            self.inner.transition_with_class(b, c)
+        }
+        fn headers(&mut self, h: &[Header]) -> Result<()> {
+            self.routine_calls += 1;
+            if self.refuse_page == Some(self.routine_calls) {
+                return Err(Error::Limit);
+            }
+            self.inner.headers(h)
+        }
+        fn recovery_headers(&mut self, h: &[Header]) -> Result<()> {
+            self.recovery_calls += 1;
+            self.inner.recovery_headers(h)
+        }
+        fn disclosure(&mut self, b: &[u8]) -> Result<()> {
+            self.inner.disclosure(b)
+        }
+        fn check(&self) -> Result<()> {
+            self.inner.check()
+        }
+        fn exposure_capacity(&self) -> Result<bool> {
+            self.inner.exposure_capacity()
+        }
+    }
+    fn root(f: &Fixture) -> PathBuf {
+        let root = std::env::current_dir()
+            .unwrap()
+            .join(".local/eth-public-policy-v1/header-reserve")
+            .join(hex::encode(f.recovery.account.address));
+        fs::create_dir_all(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        root
+    }
+    fn persistence(f: &Fixture, root: &Path) -> (ControlledPersistence, SharedRoleBudget) {
+        let budget = SharedRoleBudget::create(
+            root,
+            &root.join("budget"),
+            &root.join("budget-keyring"),
+            f.recovery.policy,
+            Usage::default(),
+            RoleLease::acquire(SEPOLIA, f.recovery.account.address).unwrap(),
+            f.recovery.agreement,
+        )
+        .unwrap();
+        let inner = PublicAdapterPersistence::create(
+            &root.join("adapter"),
+            &root.join("adapter-keyring"),
+            &serde_json::to_vec(&f.recovery).unwrap(),
+            Usage::default(),
+            budget.clone(),
+        )
+        .unwrap();
+        (
+            ControlledPersistence {
+                inner,
+                refuse_page: Some(2),
+                routine_calls: 0,
+                recovery_calls: 0,
+            },
+            budget,
+        )
+    }
+    struct FailRecheck {
+        rpc: crate::public_policy::MockRpc,
+        reads: std::sync::atomic::AtomicUsize,
+        armed: std::sync::atomic::AtomicBool,
+    }
+    impl RpcTransport for FailRecheck {
+        fn request(
+            &self,
+            method: RpcMethod,
+            params: Value,
+            deadline: Instant,
+            guard: &mut dyn FnMut() -> bool,
+        ) -> std::result::Result<Value, crate::public_rpc::RpcError> {
+            use std::sync::atomic::Ordering;
+            if method == RpcMethod::GetBlockByNumber
+                && params[0] == json!("0x11")
+                && self.reads.fetch_add(1, Ordering::SeqCst) == 1
+                && self.armed.load(Ordering::SeqCst)
+            {
+                return Err(crate::public_rpc::RpcError::Disconnected);
+            }
+            self.rpc.request(method, params, deadline, guard)
+        }
+    }
+    fn replacement_headers() -> Vec<Header> {
+        let mut parent = header(1).hash;
+        (2..=17)
+            .map(|number| {
+                let mut replacement = header(number);
+                replacement.parent = parent;
+                replacement.hash = digest(&number.to_le_bytes());
+                parent = replacement.hash;
+                replacement
+            })
+            .collect()
+    }
+    #[test]
+    fn replacement_prefix_authenticates_rescan_before_page_and_refuses_before_publication() {
+        for version in [PolicyVersion::V1, PolicyVersion::V1_1] {
+            let _clock = TEST_CLOCK.lock().unwrap();
+            for full in [false, true] {
+                let f = Fixture::new_for(version);
+                let root = root(&f);
+                let (mut persistence, budget) = persistence(&f, &root);
+                persistence.refuse_page = None;
+                let original: Vec<_> = (2..=17).map(header).collect();
+                persistence.headers(&original).unwrap();
+                let mut recovery = f.recovery;
+                recovery.scan_next = 18;
+                recovery.accepted_finalized = Some(header(1));
+                persistence
+                    .transition_with_class(
+                        &serde_json::to_vec(&recovery).unwrap(),
+                        WriteClass::Routine,
+                    )
+                    .unwrap();
+                let replacement = replacement_headers();
+                if full {
+                    while budget.usage().unwrap().snapshots < 256 {
+                        recovery.initial_provision_verified = !recovery.initial_provision_verified;
+                        persistence
+                            .transition_with_class(
+                                &serde_json::to_vec(&recovery).unwrap(),
+                                WriteClass::Routine,
+                            )
+                            .unwrap();
+                    }
+                    let usage = budget.usage().unwrap();
+                    let head = budget.head().unwrap();
+                    assert_eq!(
+                        persistence.headers(&replacement[..8]).err(),
+                        Some(Error::Limit)
+                    );
+                    assert_eq!(budget.usage().unwrap(), usage);
+                    assert_eq!(budget.head().unwrap(), head);
+                } else {
+                    let before = budget.usage().unwrap();
+                    persistence.headers(&replacement[..8]).unwrap();
+                    // One tiny rescan reset and one header page, with no new
+                    // snapshot. The next page refuses after that durable prefix.
+                    assert_eq!(
+                        budget.usage().unwrap().observation_records,
+                        before.observation_records + 2
+                    );
+                    persistence.refuse_page = Some(persistence.routine_calls + 1);
+                    let usage = budget.usage().unwrap();
+                    assert_eq!(
+                        persistence.headers(&replacement[8..]).err(),
+                        Some(Error::Limit)
+                    );
+                    assert_eq!(budget.usage().unwrap(), usage);
+                }
+                drop(persistence);
+                let (persistence, retained) = PublicAdapterPersistence::open(
+                    &root.join("adapter"),
+                    &root.join("adapter-keyring"),
+                    budget,
+                )
+                .unwrap();
+                assert_eq!(&retained[..original.len()], original.as_slice());
+                let recovery: AdapterRecovery =
+                    serde_json::from_slice(&persistence.recovery_bytes().unwrap()).unwrap();
+                let certificates = restore_certificates(&recovery, &retained).unwrap();
+                if full {
+                    assert_eq!(retained, original);
+                    assert_eq!(certificates.scan_next, 18);
+                    assert_eq!(certificates.headers.last_key_value().unwrap().0, &17);
+                } else {
+                    assert_eq!(&retained[original.len()..], &replacement[..8]);
+                    assert_eq!(certificates.scan_next, 2);
+                    assert_eq!(certificates.headers.last_key_value().unwrap().0, &9);
+                    assert_eq!(certificates.headers[&9], replacement[7]);
+                }
+            }
+        }
+    }
+    #[test]
+    fn coherent_recheck_failure_cannot_publish_or_reuse_candidate_headers() {
+        for version in [PolicyVersion::V1, PolicyVersion::V1_1] {
+            let _clock = TEST_CLOCK.lock().unwrap();
+            let f = Fixture::new_for(version);
+            let root = root(&f);
+            let (mut persistence, budget) = persistence(&f, &root);
+            persistence.refuse_page = None;
+            let rpc = FailRecheck {
+                rpc: f.rpc.clone(),
+                reads: 0.into(),
+                armed: true.into(),
+            };
+            let mut adapter = PublicPairAdapter::candidate(
+                f.native,
+                rpc,
+                persistence,
+                f.recovery,
+                f.certificates,
+                clock,
+            )
+            .unwrap();
+            f.rpc.advance(17, header(17).timestamp);
+            let before = budget.usage().unwrap();
+            assert_eq!(
+                adapter
+                    .observe_eth(
+                        &f.agreement,
+                        clock(),
+                        PublicPairAdapter::<
+                            crate::public_policy::NativeMock,
+                            FailRecheck,
+                            ControlledPersistence,
+                        >::deadline(),
+                        None
+                    )
+                    .err(),
+                Some(Error::Adapter)
+            );
+            assert_eq!(adapter.certificates.headers.last_key_value().unwrap().0, &1);
+            assert_eq!(adapter.certificates.accepted_finalized, None);
+            assert_eq!(adapter.persistence.routine_calls, 0);
+            assert_eq!(adapter.persistence.recovery_calls, 0);
+            assert_eq!(budget.usage().unwrap(), before);
+            adapter
+                .rpc
+                .armed
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            adapter
+                .observe_eth(
+                    &f.agreement,
+                    clock(),
+                    PublicPairAdapter::<
+                        crate::public_policy::NativeMock,
+                        FailRecheck,
+                        ControlledPersistence,
+                    >::deadline(),
+                    None,
+                )
+                .unwrap();
+            assert_eq!(adapter.persistence.routine_calls, 2);
+            assert_eq!(
+                adapter.certificates.headers.last_key_value().unwrap().0,
+                &17
+            );
+        }
+    }
+    #[test]
+    fn ordinary_headers_never_spend_reserve_and_partial_failure_retains_only_committed_prefix() {
+        for version in [PolicyVersion::V1, PolicyVersion::V1_1] {
+            let _clock = TEST_CLOCK.lock().unwrap();
+            let mut f = Fixture::new_for(version);
+            // An independently public secret is sticky history, not a new
+            // request to acquire protective evidence on every future poll.
+            f.recovery.public_disclosure = Some(PublicDisclosure {
+                secret: Secret::from_bytes([11; 32]),
+                transaction: vec![91],
+                evidence_digest: digest(&[91]),
+            });
+            let root = root(&f);
+            let (persistence, budget) = persistence(&f, &root);
+            let mut adapter = PublicPairAdapter::candidate(
+                f.native,
+                f.rpc.clone(),
+                persistence,
+                f.recovery,
+                f.certificates,
+                clock,
+            )
+            .unwrap();
+            f.rpc.advance(17, header(17).timestamp);
+            assert!(adapter.observe_public(&f.agreement).unwrap().eth.is_none());
+            assert_eq!(adapter.persistence.routine_calls, 2);
+            assert_eq!(adapter.persistence.recovery_calls, 0);
+            assert_eq!(adapter.certificates.headers.last_key_value().unwrap().0, &9);
+            assert_eq!(adapter.certificates.accepted_finalized, None);
+            let before = budget.usage().unwrap();
+            adapter.persistence.refuse_page = Some(3);
+            assert!(adapter.observe_public(&f.agreement).unwrap().eth.is_none());
+            assert_eq!(adapter.certificates.headers.last_key_value().unwrap().0, &9);
+            assert_eq!(budget.usage().unwrap(), before);
+            drop(adapter);
+            let (persistence, retained) = PublicAdapterPersistence::open(
+                &root.join("adapter"),
+                &root.join("adapter-keyring"),
+                budget,
+            )
+            .unwrap();
+            assert_eq!(retained, (2..=9).map(header).collect::<Vec<_>>());
+            let recovery: AdapterRecovery =
+                serde_json::from_slice(&persistence.recovery_bytes().unwrap()).unwrap();
+            let certificates = restore_certificates(&recovery, &retained).unwrap();
+            assert_eq!(certificates.headers.last_key_value().unwrap().0, &9);
+            let mut adapter = PublicPairAdapter::candidate(
+                crate::public_policy::NativeMock {
+                    state: LegState::Unfunded,
+                    fail: false,
+                    height: 1,
+                    nanoseconds: 0,
+                },
+                f.rpc,
+                ControlledPersistence {
+                    inner: persistence,
+                    refuse_page: None,
+                    routine_calls: 0,
+                    recovery_calls: 0,
+                },
+                recovery,
+                certificates,
+                clock,
+            )
+            .unwrap();
+            assert!(adapter.observe_public(&f.agreement).unwrap().eth.is_some());
+            assert_eq!(adapter.persistence.recovery_calls, 0);
+            assert_eq!(
+                adapter.certificates.headers.last_key_value().unwrap().0,
+                &17
+            );
+            let _ = T0;
+        }
+    }
+    #[cfg(feature = "local-fault-tests")]
+    struct CoreAcquisition {
+        adapter: PublicPairAdapter<
+            crate::public_policy::NativeMock,
+            crate::public_policy::MockRpc,
+            ControlledPersistence,
+        >,
+        seed: PublicObservation,
+    }
+    #[cfg(feature = "local-fault-tests")]
+    impl ChainAdapter for CoreAcquisition {
+        fn external_network(&self) -> ExternalNetwork {
+            ExternalNetwork::EthereumEth {
+                chain_id: SEPOLIA,
+                genesis: evidence::GENESIS,
+                contract: self.adapter.recovery.pins.escrow,
+                bytecode: code_hash(&self.adapter.recovery.pins.runtime),
+                template: domain(),
+            }
+        }
+        fn version(&self) -> u32 {
+            1
+        }
+        fn observe(&mut self, _: &Agreement) -> Result<Observation> {
+            Err(Error::ProductionDisabled)
+        }
+        fn collect_public_disclosure(&mut self, _: &Agreement) -> Result<Option<PublicDisclosure>> {
+            Ok(self.seed.public_disclosure.clone())
+        }
+        fn observe_public(&mut self, _: &Agreement) -> Result<PublicObservation> {
+            Ok(self.seed.clone())
+        }
+        fn observe_public_for_recovery(
+            &mut self,
+            a: &Agreement,
+            permit: &RecoveryObservationPermit,
+        ) -> Result<PublicObservation> {
+            assert_eq!(permit.action(), Action::ClaimExternal);
+            self.adapter.observe_eth(
+                a,
+                clock(),
+                PublicPairAdapter::<
+                    crate::public_policy::NativeMock,
+                    crate::public_policy::MockRpc,
+                    ControlledPersistence,
+                >::deadline(),
+                Some(permit),
+            )?;
+            // This regression proves storage acquisition, not a financial
+            // effect. Stop before the monetary permit, signing or body write.
+            Err(Error::Adapter)
+        }
+        fn refresh_public_exposure_census(
+            &mut self,
+            a: &Agreement,
+            budget: &SharedRoleBudget,
+        ) -> Result<()> {
+            use cec_swap_core::public_store::{
+                NativeCensusDomain, NativeCensusRoot, measure_live_native_census,
+            };
+            let (root, _, _) = budget.paths()?;
+            let native = root.join("mock-native");
+            let native_keys = root.join("mock-native-keys");
+            // Physical encrypted mock roots, not a genuine private native
+            // replay/proof. Their complete measured bytes are actually debited.
+            if !native.exists() {
+                drop(
+                    cec_swap_core::store::EncryptedJournal::create(
+                        &native,
+                        &native_keys,
+                        b"HEADER-RESERVE-COMPONENT-NATIVE",
+                    )
+                    .unwrap(),
+                );
+            }
+            let roots = [
+                NativeCensusRoot {
+                    member: "mock-native".into(),
+                    domain: NativeCensusDomain::Native,
+                },
+                NativeCensusRoot {
+                    member: "mock-native-keys".into(),
+                    domain: NativeCensusDomain::Metadata,
+                },
+            ];
+            let measured = measure_live_native_census(&root, &roots, 0)?;
+            budget.observe_live_native_census(
+                measured.usage,
+                a.digest()?,
+                &roots,
+                WriteClass::Routine,
+            )?;
+            self.seed.health.exposure_capacity = budget.exposure_capacity()?;
+            Ok(())
+        }
+        fn validate_artifacts(&mut self, _: &Agreement, _: &[u8], _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn validate_lock(&mut self, _: &Agreement, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn validate_effect(&mut self, _: &Agreement, _: &PreparedEffect) -> Result<()> {
+            Err(Error::Adapter)
+        }
+        fn prepare(
+            &mut self,
+            _: &Agreement,
+            _: Action,
+            _: Hash,
+            _: &SignerRef,
+            _: Option<&ExposurePermit<'_>>,
+        ) -> Result<PreparedEffect> {
+            Err(Error::ProductionDisabled)
+        }
+        fn submit(
+            &mut self,
+            _: &PreparedEffect,
+            _: Option<&ExposurePermit<'_>>,
+        ) -> Result<adapter::Receipt> {
+            Err(Error::ProductionDisabled)
+        }
+    }
+    #[cfg(feature = "local-fault-tests")]
+    struct NoSigners;
+    #[cfg(feature = "local-fault-tests")]
+    impl SignerProvider for NoSigners {
+        fn capabilities(&mut self, _: &SignerRef) -> Result<SignerCapabilities> {
+            panic!("header acquisition regression must stop before signer")
+        }
+    }
+    #[cfg(feature = "local-fault-tests")]
+    #[test]
+    fn encrypted_routine_refusal_then_core_scoped_headers_survive_same_process_and_reopen() {
+        use cec_swap_core::{
+            engine::{BranchArtifacts, SwapEngine},
+            terms::SignedAgreement,
+        };
+        for version in [PolicyVersion::V1, PolicyVersion::V1_1] {
+            let _clock = TEST_CLOCK.lock().unwrap();
+            let f = Fixture::new_for(version);
+            let root = root(&f);
+            let (mut persistence, budget) = persistence(&f, &root);
+            persistence.refuse_page = None;
+            let mut adapter = PublicPairAdapter::candidate(
+                f.native,
+                f.rpc.clone(),
+                persistence,
+                f.recovery.clone(),
+                f.certificates,
+                clock,
+            )
+            .unwrap();
+            let mut seed = adapter.observe_public(&f.agreement).unwrap();
+            let branches = [digest(b"claim"), digest(b"refund")];
+            // The component native seed must bind the exact retained engine
+            // artifacts from admission, including while still Unfunded.
+            seed.cec_verified.as_mut().unwrap().branches = branches;
+            let mut source = CoreAcquisition { adapter, seed };
+            let policy = PublicPolicy {
+                cec_genesis: f.agreement.cec_genesis,
+                cec_network: f.agreement.cec_network,
+                cec_configuration: f.agreement.cec_configuration,
+                native_profile: f.agreement.native_profile,
+                external: f.agreement.external.clone(),
+            };
+            let mut engine = SwapEngine::create_public_fixture(
+                &root.join("engine"),
+                &root.join("engine-keyring"),
+                policy.clone(),
+                budget.clone(),
+            )
+            .unwrap();
+            let quote =
+                SignedAgreement::sign_from_private_bytes(f.agreement.clone(), &[14; 32], &[15; 32])
+                    .unwrap();
+            let refs = vec![
+                SignerRef {
+                    provider: "component-native".into(),
+                    key_reference: "component".into(),
+                    scheme: SignerScheme::CecNative,
+                },
+                f.recovery.signer.clone(),
+            ];
+            let swap = engine
+                .accept(
+                    engine.version(),
+                    [1; 32],
+                    quote,
+                    Role::CecContributor,
+                    Some(Secret::from_bytes([11; 32])),
+                    Secret::from_bytes([30; 32]),
+                    BranchArtifacts {
+                        claim: b"claim".to_vec(),
+                        refund: b"refund".to_vec(),
+                        lock: b"lock".to_vec(),
+                    },
+                    refs.clone(),
+                    &mut source,
+                )
+                .unwrap();
+            let now = header(17).timestamp;
+            f.rpc.advance(17, now);
+            // Injected financial/disclosure observations establish only a core
+            // component obligation. No Ethereum/native monetary proof is claimed.
+            source.seed.started_at.seconds = now;
+            source.seed.ended_at.seconds = now;
+            source.seed.common_upper = now;
+            source.seed.retained_safety_high_water = now;
+            let cec = source.seed.cec_verified.as_mut().unwrap();
+            cec.observed_at = now;
+            cec.time.seconds = now;
+            cec.cursor.native_time = now;
+            cec.branches = branches;
+            cec.state = LegState::Funded(FundedLeg {
+                agreement_digest: swap,
+                locator: vec![1],
+                assurance: Assurance::CanonicalFinalized,
+                block_hash: cec.cursor.block_hash,
+                cec_branches: Some(branches),
+            });
+            let eth = source.seed.eth.as_mut().unwrap();
+            eth.latest = cursor(&header(17));
+            eth.safe = eth.latest.clone();
+            eth.finalized = eth.latest.clone();
+            eth.observed_at = now;
+            eth.finalized_progress_at = now;
+            eth.latest_state = LegState::Funded(FundedLeg {
+                agreement_digest: swap,
+                locator: vec![2],
+                assurance: Assurance::ProviderReportedFinalizedLocallyCrossChecked,
+                block_hash: eth.finalized.block_hash,
+                cec_branches: None,
+            });
+            eth.finalized_state = eth.latest_state.clone();
+            source.seed.public_disclosure = Some(PublicDisclosure {
+                secret: Secret::from_bytes([11; 32]),
+                transaction: vec![91],
+                evidence_digest: digest(&[91]),
+            });
+            engine
+                .reconcile(engine.version(), swap, &mut source)
+                .unwrap();
+            // Reach the real encrypted routine snapshot partition; no quota
+            // precharge, padding files, new agreement or baseline reset.
+            while budget.usage().unwrap().snapshots < 256 {
+                source.adapter.recovery.initial_provision_verified =
+                    !source.adapter.recovery.initial_provision_verified;
+                source
+                    .adapter
+                    .persistence
+                    .inner
+                    .transition_with_class(
+                        &serde_json::to_vec(&source.adapter.recovery).unwrap(),
+                        WriteClass::Routine,
+                    )
+                    .unwrap();
+            }
+            let before = budget.usage().unwrap();
+            let head = budget.head().unwrap();
+            assert!(
+                source
+                    .adapter
+                    .observe_public(&f.agreement)
+                    .unwrap()
+                    .eth
+                    .is_none()
+            );
+            assert_eq!(
+                source
+                    .adapter
+                    .certificates
+                    .headers
+                    .last_key_value()
+                    .unwrap()
+                    .0,
+                &1
+            );
+            assert_eq!(source.adapter.persistence.recovery_calls, 0);
+            assert_eq!(budget.usage().unwrap(), before);
+            assert_eq!(budget.head().unwrap(), head);
+            assert_eq!(
+                engine
+                    .execute(
+                        engine.version(),
+                        [92; 32],
+                        swap,
+                        Action::ClaimExternal,
+                        &refs[1],
+                        &mut source,
+                        &mut NoSigners
+                    )
+                    .err(),
+                Some(Error::Adapter)
+            );
+            assert_eq!(
+                source
+                    .adapter
+                    .certificates
+                    .headers
+                    .last_key_value()
+                    .unwrap()
+                    .0,
+                &17
+            );
+            assert_eq!(source.adapter.persistence.recovery_calls, 2);
+            let independently_retained_head = engine.public_durable_recovery_identity().unwrap().0;
+            drop(source);
+            drop(engine);
+            let mut engine = SwapEngine::open_public_fixture_trusted_head(
+                &root.join("engine"),
+                &root.join("engine-keyring"),
+                policy,
+                budget.clone(),
+                independently_retained_head,
+            )
+            .unwrap();
+            let (persistence, retained) = PublicAdapterPersistence::open(
+                &root.join("adapter"),
+                &root.join("adapter-keyring"),
+                budget,
+            )
+            .unwrap();
+            assert_eq!(retained, (2..=17).map(header).collect::<Vec<_>>());
+            let recovery: AdapterRecovery =
+                serde_json::from_slice(&persistence.recovery_bytes().unwrap()).unwrap();
+            let certificates = restore_certificates(&recovery, &retained).unwrap();
+            let adapter = PublicPairAdapter::candidate(
+                crate::public_policy::NativeMock {
+                    state: LegState::Unfunded,
+                    fail: false,
+                    height: 1,
+                    nanoseconds: 0,
+                },
+                f.rpc.clone(),
+                ControlledPersistence {
+                    inner: persistence,
+                    refuse_page: None,
+                    routine_calls: 0,
+                    recovery_calls: 0,
+                },
+                recovery,
+                certificates,
+                clock,
+            )
+            .unwrap();
+            // Reuse the original capture (and original authority/budget), not a
+            // fabricated fresh funded view, for the reopened storage obligation.
+            let seed = engine.public_observation(swap).unwrap();
+            let mut source = CoreAcquisition { adapter, seed };
+            f.rpc.advance(18, header(18).timestamp);
+            assert!(
+                source
+                    .adapter
+                    .observe_public(&f.agreement)
+                    .unwrap()
+                    .eth
+                    .is_none()
+            );
+            assert_eq!(
+                source
+                    .adapter
+                    .certificates
+                    .headers
+                    .last_key_value()
+                    .unwrap()
+                    .0,
+                &17
+            );
+            assert_eq!(
+                engine
+                    .execute(
+                        engine.version(),
+                        [93; 32],
+                        swap,
+                        Action::ClaimExternal,
+                        &refs[1],
+                        &mut source,
+                        &mut NoSigners
+                    )
+                    .err(),
+                Some(Error::Adapter)
+            );
+            assert_eq!(
+                source
+                    .adapter
+                    .certificates
+                    .headers
+                    .last_key_value()
+                    .unwrap()
+                    .0,
+                &18
+            );
+            assert_eq!(source.adapter.persistence.recovery_calls, 1);
+            assert_eq!(f.rpc.0.lock().unwrap().submissions, 0);
+            assert!(engine.public_operations(swap).unwrap().is_empty());
+        }
+    }
+}

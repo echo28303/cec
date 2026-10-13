@@ -235,6 +235,9 @@ fn funded(f: &Fixture) {
 
 #[test]
 fn l04_identity_provider_and_record_mutations() {
+    l04_identity_provider_and_record_mutations_for(PolicyVersion::V1)
+}
+fn l04_identity_provider_and_record_mutations_for(version: PolicyVersion) {
     let _clock = TEST_CLOCK.lock().unwrap();
     for id in [
         "wrong_chain",
@@ -244,7 +247,7 @@ fn l04_identity_provider_and_record_mutations() {
         "wrong_domain",
         "wrong_version",
     ] {
-        let f = Fixture::new();
+        let f = Fixture::new_for(version);
         let rpc = VariantRpc::new(f.rpc.clone());
         rpc.set(Mutation::Identity(id));
         let mut a = adapter(&f, rpc);
@@ -268,7 +271,7 @@ fn l04_identity_provider_and_record_mutations() {
         "wrong_nonce",
         "wrong_expiry",
     ] {
-        let f = Fixture::new();
+        let f = Fixture::new_for(version);
         funded(&f);
         let mut bad = f.recovery.terms.clone();
         match id {
@@ -294,8 +297,11 @@ fn l04_identity_provider_and_record_mutations() {
 }
 #[test]
 fn l04_wrong_cec_profile_preserves_exact_adapter_agreement_binding() {
+    l04_wrong_cec_profile_preserves_exact_adapter_agreement_binding_for(PolicyVersion::V1)
+}
+fn l04_wrong_cec_profile_preserves_exact_adapter_agreement_binding_for(version: PolicyVersion) {
     let _clock = TEST_CLOCK.lock().unwrap();
-    let f = Fixture::new();
+    let f = Fixture::new_for(version);
     let mut a = adapter(&f, VariantRpc::new(f.rpc.clone()));
     let mut wrong = f.agreement.clone();
     wrong.native_profile[0] ^= 1;
@@ -352,8 +358,11 @@ impl NativeCecLeg for MismatchedBranchNative {
 }
 #[test]
 fn l04_wrong_cec_branch_recovery_evidence_refused_by_actual_policy() {
+    l04_wrong_cec_branch_recovery_evidence_refused_by_actual_policy_for(PolicyVersion::V1)
+}
+fn l04_wrong_cec_branch_recovery_evidence_refused_by_actual_policy_for(version: PolicyVersion) {
     let _clock = TEST_CLOCK.lock().unwrap();
-    let mut f = Fixture::new();
+    let mut f = Fixture::new_for(version);
     f.native.state = LegState::Funded(FundedLeg {
         agreement_digest: f.agreement.digest().unwrap(),
         locator: vec![1],
@@ -400,6 +409,9 @@ fn l04_wrong_cec_branch_recovery_evidence_refused_by_actual_policy() {
 }
 #[test]
 fn l05_capability_mutation_table_and_equal_valid_heads() {
+    l05_capability_mutation_table_and_equal_valid_heads_for(PolicyVersion::V1)
+}
+fn l05_capability_mutation_table_and_equal_valid_heads_for(version: PolicyVersion) {
     let _clock = TEST_CLOCK.lock().unwrap();
     for id in [
         "missing_safe",
@@ -409,7 +421,7 @@ fn l05_capability_mutation_table_and_equal_valid_heads() {
         "pruned_historical_call",
         "pruned_historical_receipt",
     ] {
-        let f = Fixture::new();
+        let f = Fixture::new_for(version);
         let rpc = VariantRpc::new(f.rpc.clone());
         rpc.set(Mutation::Capability(id));
         let mut a = adapter(&f, rpc);
@@ -423,7 +435,7 @@ fn l05_capability_mutation_table_and_equal_valid_heads() {
         println!("VARIANT L05 {id} PASS actual_adapter capability_refused no_fallback");
     }
     for id in ["ignored_safe_finalized", "malformed_safe"] {
-        let f = Fixture::new();
+        let f = Fixture::new_for(version);
         f.rpc.advance(3, T0 + 30);
         {
             let mut s = f.rpc.0.lock().unwrap();
@@ -444,7 +456,7 @@ fn l05_capability_mutation_table_and_equal_valid_heads() {
             "VARIANT L05 {id} PASS detectable_inconsistent_or_malformed_tag_refused independent_cec"
         );
     }
-    let f = Fixture::new();
+    let f = Fixture::new_for(version);
     let mut a = adapter(&f, VariantRpc::new(f.rpc.clone()));
     a.probe_capabilities(Instant::now() + Duration::from_secs(30))
         .unwrap();
@@ -456,8 +468,13 @@ fn l05_capability_mutation_table_and_equal_valid_heads() {
 }
 #[test]
 fn l05_coherent_ignored_tags_are_observationally_equal_to_valid_equal_heads() {
+    l05_coherent_ignored_tags_are_observationally_equal_to_valid_equal_heads_for(PolicyVersion::V1)
+}
+fn l05_coherent_ignored_tags_are_observationally_equal_to_valid_equal_heads_for(
+    version: PolicyVersion,
+) {
     let _clock = TEST_CLOCK.lock().unwrap();
-    let f = Fixture::new();
+    let f = Fixture::new_for(version);
     f.rpc.advance(3, T0 + 30);
     {
         let mut s = f.rpc.0.lock().unwrap();
@@ -481,9 +498,12 @@ fn l05_coherent_ignored_tags_are_observationally_equal_to_valid_equal_heads() {
 }
 #[test]
 fn l09_replacement_conflict_lag_and_coherent_original_recovery() {
+    l09_replacement_conflict_lag_and_coherent_original_recovery_for(PolicyVersion::V1)
+}
+fn l09_replacement_conflict_lag_and_coherent_original_recovery_for(version: PolicyVersion) {
     let _clock = TEST_CLOCK.lock().unwrap();
     for conflict in [false, true] {
-        let f = Fixture::new();
+        let f = Fixture::new_for(version);
         f.rpc.advance(3, T0 + 30);
         let original = VariantRpc::new(f.rpc.clone());
         let mut a = adapter(&f, original.clone());
@@ -526,9 +546,12 @@ fn l09_replacement_conflict_lag_and_coherent_original_recovery() {
 }
 #[test]
 fn l10_nonfinal_funding_resolution_withdrawal_reorgs() {
+    l10_nonfinal_funding_resolution_withdrawal_reorgs_for(PolicyVersion::V1)
+}
+fn l10_nonfinal_funding_resolution_withdrawal_reorgs_for(version: PolicyVersion) {
     let _clock = TEST_CLOCK.lock().unwrap();
     for id in ["funding_reorg", "resolution_reorg", "withdrawal_reorg"] {
-        let f = Fixture::new();
+        let f = Fixture::new_for(version);
         funded(&f);
         let t = &f.recovery.terms;
         let swap = t.id(SEPOLIA, f.recovery.pins.escrow);
@@ -651,4 +674,42 @@ fn l10_nonfinal_funding_resolution_withdrawal_reorgs() {
             "VARIANT L10 {id} PASS actual_adapter nonfinal_fact_invalidated finalized_anchor_retained disclosure_monotonic no_payment"
         );
     }
+}
+
+// Fresh v1.1 bindings exercise the same original component tables.
+#[test]
+fn policy_v11_l04_identity_provider_and_record_mutations() {
+    l04_identity_provider_and_record_mutations_for(PolicyVersion::V1_1)
+}
+
+#[test]
+fn policy_v11_l04_wrong_cec_profile_preserves_exact_adapter_agreement_binding() {
+    l04_wrong_cec_profile_preserves_exact_adapter_agreement_binding_for(PolicyVersion::V1_1)
+}
+
+#[test]
+fn policy_v11_l04_wrong_cec_branch_recovery_evidence_refused_by_actual_policy() {
+    l04_wrong_cec_branch_recovery_evidence_refused_by_actual_policy_for(PolicyVersion::V1_1)
+}
+
+#[test]
+fn policy_v11_l05_capability_mutation_table_and_equal_valid_heads() {
+    l05_capability_mutation_table_and_equal_valid_heads_for(PolicyVersion::V1_1)
+}
+
+#[test]
+fn policy_v11_l05_coherent_ignored_tags_are_observationally_equal_to_valid_equal_heads() {
+    l05_coherent_ignored_tags_are_observationally_equal_to_valid_equal_heads_for(
+        PolicyVersion::V1_1,
+    )
+}
+
+#[test]
+fn policy_v11_l09_replacement_conflict_lag_and_coherent_original_recovery() {
+    l09_replacement_conflict_lag_and_coherent_original_recovery_for(PolicyVersion::V1_1)
+}
+
+#[test]
+fn policy_v11_l10_nonfinal_funding_resolution_withdrawal_reorgs() {
+    l10_nonfinal_funding_resolution_withdrawal_reorgs_for(PolicyVersion::V1_1)
 }

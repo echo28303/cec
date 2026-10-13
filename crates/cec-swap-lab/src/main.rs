@@ -6,6 +6,22 @@ mod capability_probe;
 #[cfg(feature = "local-fault-tests")]
 mod halted;
 mod operator;
+#[cfg(all(test, feature = "local-fault-tests"))]
+mod public_composed;
+#[cfg(all(test, feature = "local-fault-tests"))]
+mod public_composed_actor;
+#[cfg(all(test, feature = "local-fault-tests"))]
+mod public_composed_evm;
+#[cfg(all(test, feature = "local-fault-tests"))]
+mod public_composed_joint;
+#[cfg(all(test, feature = "local-fault-tests"))]
+mod public_composed_lifecycle;
+#[cfg(all(test, feature = "local-fault-tests"))]
+mod public_composed_native;
+#[cfg(all(test, feature = "local-fault-tests"))]
+mod public_composed_preflight;
+#[cfg(all(test, feature = "local-fault-tests"))]
+mod public_composed_recovery;
 mod public_recovery;
 #[cfg(test)]
 mod public_workload;
@@ -74,6 +90,8 @@ enum PublicExecutionProfile {
 #[serde(deny_unknown_fields)]
 struct ActorConfig {
     run: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wallet_configuration: Option<PathBuf>,
     directory: PathBuf,
     role: Role,
     pair: String,
@@ -105,7 +123,9 @@ impl ActorConfig {
         }
     }
     fn wallet_config(&self) -> PathBuf {
-        self.run.join(format!("swap-wallet-{}.json", self.name()))
+        self.wallet_configuration
+            .clone()
+            .unwrap_or_else(|| self.run.join(format!("swap-wallet-{}.json", self.name())))
     }
     fn core(&self) -> Result<cec_swap_btc::rpc::CoreRpc> {
         Ok(cec_swap_btc::rpc::CoreRpc {
@@ -200,6 +220,58 @@ struct PublicActor {
     base_address: Option<[u8; 20]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     eth_address: Option<[u8; 20]>,
+}
+/// Generate the original LAB actor material once, before any negotiation. The
+/// same initialization is used by the maintained command and local composed
+/// qualification; neither route reconstructs a signer from later swap state.
+fn generate_actor_state(role: Role, pair: &str) -> Result<ActorState> {
+    Ok(ActorState {
+        signing: Secret::generate()?,
+        bitcoin: Secret::generate()?,
+        eth_signing: if pair == "eth" {
+            Some(Secret::generate()?)
+        } else {
+            None
+        },
+        secret: if role == Role::CecContributor {
+            Some(Secret::generate()?)
+        } else {
+            None
+        },
+        salt: if role == Role::CecContributor {
+            Some(Secret::generate()?)
+        } else {
+            None
+        },
+        quote: None,
+        nonce: random()?,
+    })
+}
+fn initialize_actor_material(c: &ActorConfig, s: &ActorState, raw: Vec<u8>) -> Result<PublicActor> {
+    check(!c.directory.exists(), "SWAP_LAB_ACTOR_ALREADY_EXISTS")?;
+    fs::create_dir(&c.directory)?;
+    fs::set_permissions(&c.directory, fs::Permissions::from_mode(0o700))?;
+    let public = PublicActor {
+        role: c.role,
+        identity: SigningKey::from_bytes(s.signing.as_bytes())
+            .verifying_key()
+            .to_bytes(),
+        receiver: raw,
+        bitcoin_key: pubkey(s)?.to_bytes(),
+        base_address: c.base_address,
+        eth_address: s
+            .eth_signing
+            .as_ref()
+            .map(|key| cec_swap_base::transaction::address_for_key(key.as_bytes()))
+            .transpose()?,
+    };
+    EncryptedJournal::create(
+        &c.directory.join("private"),
+        &c.directory.join("keyring"),
+        &serde_json::to_vec(s)?,
+    )?;
+    write(&c.directory.join("public.json"), &public)?;
+    Ok(public)
 }
 fn pubkey(s: &ActorState) -> Result<PublicKey> {
     Ok(
@@ -941,7 +1013,8 @@ fn run(config: &Path, op: Operation) -> Result<Value> {
     }
     if c.directory.join("restore-uncertain.json").is_file() {
         let restored: Value = read(&c.directory.join("restore-uncertain.json"))?;
-        if restored["schema"] == public_recovery::SCHEMA
+        if (restored["schema"] == public_recovery::SCHEMA
+            || restored["schema"] == public_recovery::SCHEMA_V4)
             && matches!(
                 op.action.as_str(),
                 "init"
@@ -1023,8 +1096,6 @@ fn run(config: &Path, op: Operation) -> Result<Value> {
     }
     if op.action == "init" {
         check(!c.directory.exists(), "SWAP_LAB_ACTOR_ALREADY_EXISTS")?;
-        fs::create_dir(&c.directory)?;
-        fs::set_permissions(&c.directory, fs::Permissions::from_mode(0o700))?;
         let (mut w, _, _) = c.wallet()?;
         let raw = cec_wallet::address::decode_address(
             &w.receiver()?,
@@ -1032,47 +1103,8 @@ fn run(config: &Path, op: Operation) -> Result<Value> {
         )?
         .to_raw_address_bytes()
         .to_vec();
-        let s = ActorState {
-            signing: Secret::generate()?,
-            bitcoin: Secret::generate()?,
-            eth_signing: if c.pair == "eth" {
-                Some(Secret::generate()?)
-            } else {
-                None
-            },
-            secret: if c.role == Role::CecContributor {
-                Some(Secret::generate()?)
-            } else {
-                None
-            },
-            salt: if c.role == Role::CecContributor {
-                Some(Secret::generate()?)
-            } else {
-                None
-            },
-            quote: None,
-            nonce: random()?,
-        };
-        let public = PublicActor {
-            role: c.role,
-            identity: SigningKey::from_bytes(s.signing.as_bytes())
-                .verifying_key()
-                .to_bytes(),
-            receiver: raw,
-            bitcoin_key: pubkey(&s)?.to_bytes(),
-            base_address: c.base_address,
-            eth_address: s
-                .eth_signing
-                .as_ref()
-                .map(|key| cec_swap_base::transaction::address_for_key(key.as_bytes()))
-                .transpose()?,
-        };
-        EncryptedJournal::create(
-            &c.directory.join("private"),
-            &c.directory.join("keyring"),
-            &serde_json::to_vec(&s)?,
-        )?;
-        write(&c.directory.join("public.json"), &public)?;
+        let s = generate_actor_state(c.role, &c.pair)?;
+        let public = initialize_actor_material(&c, &s, raw)?;
         return Ok(
             json!({"state":"INDEPENDENT_ACTOR_INITIALIZED","role":c.role,"identity":hex::encode(public.identity)}),
         );
@@ -1708,6 +1740,53 @@ mod tests {
     }
 
     #[test]
+    fn restored_v4_remains_disabled_when_public_profile_is_removed() {
+        let root = std::env::temp_dir().join(format!(
+            "cec-public-v4-gate-{}",
+            hex::encode(random().unwrap())
+        ));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let actor = root.join("actor");
+        fs::create_dir(&actor).unwrap();
+        fs::set_permissions(&actor, fs::Permissions::from_mode(0o700)).unwrap();
+        write(
+            &actor.join("restore-uncertain.json"),
+            &json!({"schema":public_recovery::SCHEMA_V4}),
+        )
+        .unwrap();
+        let config = root.join("config.json");
+        write(&config, &json!({"run":root.join("absent-run"),"directory":actor,"role":"CecContributor","pair":"eth","bitcoin_cli":null,"bitcoin_datadir":null,"bitcoin_port":null,"base_endpoint":null,"base_identity":null,"base_address":null,"eth_endpoint":"192.0.2.1:1","eth_identity":null,"eth_address":null,"confirmations":1,"public_profile":null,"engine_directory":null,"engine_keyring":null,"actor_socket":null})).unwrap();
+        for action in [
+            "init",
+            "accept",
+            "fund-cec",
+            "fund-external",
+            "claim",
+            "refund",
+            "withdraw",
+            "withdraw-to",
+        ] {
+            let error = run(
+                &config,
+                Operation {
+                    action: action.into(),
+                    request: None,
+                    output: None,
+                    intent: None,
+                    transaction: None,
+                    fault: None,
+                },
+            )
+            .unwrap_err();
+            assert_eq!(error.to_string(), "SWAP_PRODUCTION_DISABLED");
+        }
+        assert!(!root.join("absent-run").exists());
+        assert!(!actor.join("private").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn negotiation_requires_public_metadata_match_retained_private_identity() {
         let signing = Secret::from_bytes([1; 32]);
         let identity = SigningKey::from_bytes(signing.as_bytes())
@@ -1741,6 +1820,7 @@ mod tests {
         .unwrap();
         let config = ActorConfig {
             run: root.join("absent-native-run"),
+            wallet_configuration: None,
             directory: root.clone(),
             role: Role::CecContributor,
             pair: "btc".into(),

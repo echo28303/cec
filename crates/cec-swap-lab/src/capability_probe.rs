@@ -238,6 +238,7 @@ mod tests {
 
     fn btc_config(role: cec_swap_core::terms::Role) -> crate::ActorConfig {
         crate::ActorConfig {
+            wallet_configuration: None,
             run: "/unavailable-capability-probe".into(),
             directory: "/unavailable-capability-probe/B".into(),
             role,

@@ -781,6 +781,88 @@ impl VerifiedReplay {
     pub fn ledger(&self) -> &Ledger {
         &self.ledger
     }
+    /// Local qualification continuation from an already authenticated immutable
+    /// prefix. The same native signature, identity, time and CEC evaluator gates
+    /// apply to every new height; a caller supplies no ledger or prefix bytes.
+    #[cfg(any(test, feature = "local-fault-tests"))]
+    pub fn qualification_extend_until(
+        &self,
+        genesis: &ApplicationGenesis,
+        helper: &Path,
+        engine_genesis_file: &Path,
+        blocks_directory: &Path,
+        end_height: u64,
+        deadline: Instant,
+    ) -> Result<Self, ReplayError> {
+        if self.engine_genesis_sha256 != genesis.engine_sha256()
+            || self.genesis_state_hash != genesis.ledger().state_hash()
+            || self.ledger.context() != genesis.ledger().context()
+            || self.ledger.genesis_hash() != genesis.ledger().genesis_hash()
+            || self.prefix.height() != self.ledger.height()
+            || self.prefix.block_hash()? != self.native_tip
+            || end_height < self.ledger.height()
+            || end_height > i64::MAX as u64
+            || Instant::now() >= deadline
+        {
+            return Err(ReplayError::Evidence);
+        }
+        let crypto = genesis.crypto();
+        let before = crypto.verification_stats();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut ledger = self.ledger.clone();
+        let mut blocks = self.blocks.clone();
+        let mut prefix = self.prefix.clone();
+        let mut work = ReplayWork {
+            history_counters_complete: true,
+            ..Default::default()
+        };
+        while ledger.height() < end_height {
+            let target = ledger
+                .height()
+                .checked_add(MAX_REPLAY_BATCH)
+                .unwrap_or(end_height)
+                .min(end_height);
+            let batch = replay_batch_controlled(
+                genesis,
+                helper,
+                engine_genesis_file,
+                blocks_directory,
+                Some(&prefix),
+                target,
+                cancel.clone(),
+                deadline,
+                |context, app_hash, entries| {
+                    if app_hash != ledger.state_hash() {
+                        return Err(ReplayError::Evidence);
+                    }
+                    let prepared = ledger.prepare_with_context(&crypto, context, entries)?;
+                    ledger.activate(&prepared)?;
+                    Ok(ledger.state_hash())
+                },
+            )?;
+            work.add(&batch.work)?;
+            blocks.extend(batch.evidence);
+            prefix = batch.prefix;
+        }
+        let after = crypto.verification_stats();
+        work.proof_checks = after
+            .proof_checks
+            .checked_sub(before.proof_checks)
+            .ok_or(ReplayError::Evidence)?;
+        work.authorization_checks = after
+            .authorization_checks
+            .checked_sub(before.authorization_checks)
+            .ok_or(ReplayError::Evidence)?;
+        Ok(Self {
+            native_tip: prefix.block_hash()?,
+            ledger,
+            engine_genesis_sha256: self.engine_genesis_sha256,
+            blocks,
+            genesis_state_hash: self.genesis_state_hash,
+            prefix,
+            work,
+        })
+    }
     pub(crate) fn into_full_ledger(self) -> Ledger {
         self.ledger
     }
