@@ -2,6 +2,8 @@
 //! Wallet secrets are native objects and deliberately excluded from Debug and Serde.
 #[cfg(feature = "pndr-private-candidate")]
 pub mod pndr_private;
+#[cfg(feature = "pndr-private-candidate")]
+pub mod pndr_contacts;
 mod anchor_hint;
 mod timings;
 pub mod swap;

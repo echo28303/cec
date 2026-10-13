@@ -47,3 +47,8 @@ harness = false
 name = "authority_vault"
 path = "tests/authority_vault.rs"
 harness = false
+
+[[test]]
+name = "receiving_contacts"
+path = "tests/receiving_contacts.rs"
+harness = false

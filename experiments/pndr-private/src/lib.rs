@@ -1,6 +1,7 @@
 //! Inactive S06 private-package component. No transport, wallet credit or sender identity.
 //! HPKE operation selection follows S05 as requalified under S06b's combined lock.
 pub mod authority_vault;
+pub mod contacts;
 use cec_crypto::{FullViewingKey, pndr_private as native};
 use hpke::{
     Deserializable, Kem, OpModeR, OpModeS, Serializable, aead::ChaCha20Poly1305, kdf::HkdfSha256,
