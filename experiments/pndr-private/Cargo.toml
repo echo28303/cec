@@ -42,3 +42,8 @@ harness = false
 name = "conformance"
 path = "tests/conformance.rs"
 harness = false
+
+[[test]]
+name = "authority_vault"
+path = "tests/authority_vault.rs"
+harness = false
