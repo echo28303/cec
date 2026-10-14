@@ -676,6 +676,18 @@ impl Fixture {
                 right: if i < 2 { 1 } else { 2 },
             });
         }
+        // Funded enrollment requires all three permission rights. This retained
+        // setup-only renewal credential is never handed to a survivor client.
+        fields.push(a::PermissionFields {
+            namespace,
+            grant: random()?,
+            account: policy.account,
+            policy: policy.id,
+            stage: grants[0].id,
+            set_request: [50; 32],
+            generation: policy.generation,
+            right: 3,
+        });
         let discover = c::DiscoverFields::new(namespace, random()?, random()?, 1, 2)?;
         let reserved = c::reserved_metadata(&policy)?;
         let lane = j::LaneFields {
@@ -885,18 +897,45 @@ fn select(
     m: &Metrics,
 ) -> R<Vec<u8>> {
     let raw = request12(f, j::SELECT, cap, q, &j::select_body(expected, e))?;
-    j::SignedReceipt::verify_intent(
+    verify_select_transition(
         &raw,
         &f.enrollment,
-        2,
         &q,
         expected,
         &cap.fields().grant,
         &e,
         m,
+    )?;
+    Ok(raw)
+}
+fn verify_select_transition(
+    raw: &[u8],
+    enrollment: &j::Enrollment,
+    request: &p::Id,
+    expected: &j::Expected,
+    actor: &p::Id,
+    entry: &p::Id,
+    m: &Metrics,
+) -> R<j::Expected> {
+    let receipt = j::SignedReceipt::verify_intent(
+        raw,
+        enrollment,
+        j::SELECT,
+        request,
+        expected,
+        actor,
+        entry,
+        m,
     )
     .map_err(|_| Failure::Check)?;
-    Ok(raw)
+    let after = receipt.expected_after(m)?;
+    check!(
+        after.revision == expected.revision.checked_add(1).ok_or(Failure::Check)?
+            && after.selected == *entry
+            && after.generation == expected.generation
+            && after.session == expected.session
+    );
+    Ok(after)
 }
 fn fence(
     f: &Fixture,
@@ -914,20 +953,17 @@ fn fence(
         q,
         &j::fence_body(expected, session, grant),
     )?;
-    let parsed = j::FenceResult::parse(&raw, &f.enrollment, m).map_err(|_| Failure::Check)?;
-    let mut payload = session.to_vec();
-    payload.extend_from_slice(&grant);
-    j::SignedReceipt::verify_intent(
-        parsed.receipt.bytes(),
+    Ok(j::FenceResult::verify_intent(
+        &raw,
         &f.enrollment,
-        4,
         &q,
         expected,
         &cap.fields().grant,
-        &payload,
+        &session,
+        &grant,
         m,
-    )?;
-    Ok(parsed)
+    )
+    .map_err(|_| Failure::Check)?)
 }
 fn wire12(op: u8, cap: &j::Capability12, q: p::Id, body: &[u8]) -> Vec<u8> {
     let mut v = ((j::HEADER + body.len()) as u32).to_be_bytes().to_vec();
@@ -1017,16 +1053,144 @@ fn probe_input(live: &Fixture, offline: &Fixture) -> R<Zeroizing<Vec<u8>>> {
         raw.extend_from_slice(&e);
         raw.extend_from_slice(f.credentials.read.bytes());
         raw.extend_from_slice(f.credentials.recovery.bytes());
-        let read = f
-            .setup
-            .capabilities
-            .iter()
-            .find(|c| c.grant().right == 2)
-            .ok_or(Failure::Check)?;
-        raw.extend_from_slice(read.bytes());
     }
     check!(raw.len() <= 16384);
     Ok(raw)
+}
+struct ProbeEnrollment {
+    endpoint: PathBuf,
+    enrollment: j::Enrollment,
+    read: j::Capability12,
+    recovery: j::Capability12,
+}
+/// Decode the same journal-only input in the survivor and direct privacy control.
+/// No endpoint is contacted until both original enrollments and exact EOF validate.
+fn decode_probe_input(raw: &[u8], m: &Metrics) -> R<[ProbeEnrollment; 2]> {
+    check!(raw.len() <= 16384);
+    let mut cur = c::Cursor::new(raw);
+    check!(cur.take(9)? == b"PNDRS12I\x01");
+    let mut entries = vec![];
+    for _ in 0..2 {
+        let len = cur.u8()? as usize;
+        check!(len > 0 && len <= 100);
+        let endpoint =
+            PathBuf::from(std::str::from_utf8(cur.take(len)?).map_err(|_| Failure::Check)?);
+        check!(endpoint.is_absolute() && endpoint.file_name().is_some_and(|n| n == "m.sock"));
+        let pin = p::Pin::new(cur.id()?, cur.id()?, m)?;
+        let n = cur.u32()?;
+        check!(n <= 4096);
+        let enrollment = j::Enrollment::parse(cur.take(n)?, &pin, m)?;
+        let read = j::Capability12::parse(cur.take(j::CAP_LEN12)?, &pin, m)?;
+        let recovery = j::Capability12::parse(cur.take(j::CAP_LEN12)?, &pin, m)?;
+        for (cap, right, grant) in [
+            (&read, j::READ, enrollment.lane.read_grant),
+            (&recovery, j::RECOVERY, enrollment.lane.recovery_grant),
+        ] {
+            let f = cap.fields();
+            check!(
+                f.namespace == enrollment.namespace
+                    && f.account == enrollment.account
+                    && f.policy == enrollment.policy
+                    && f.lane == enrollment.lane.lane
+                    && f.config == enrollment.lane.config
+                    && f.right == right
+                    && f.grant == grant
+                    && f.session == [0; 32]
+                    && f.generation == 0
+            );
+        }
+        entries.push(ProbeEnrollment {
+            endpoint,
+            enrollment,
+            read,
+            recovery,
+        });
+    }
+    cur.end()?;
+    entries.try_into().map_err(|_| Failure::Check)
+}
+
+/// Each invocation runs in one of T07.survivor_A / T07.survivor_B.
+/// Reuse genuine reply bytes; change exactly one saved independent expectation.
+fn fence_intent_controls(
+    raw: &[u8],
+    enrollment: &j::Enrollment,
+    request: p::Id,
+    expected: j::Expected,
+    actor: p::Id,
+    session: p::Id,
+    grant: p::Id,
+    m: &Metrics,
+) -> R {
+    for assertion in [
+        "F01.request",
+        "F02.cut",
+        "F03.actor",
+        "F04.session",
+        "F05.grant",
+    ] {
+        // Unchanged-intent positive control for this named negative.
+        check!(
+            j::FenceResult::verify_intent(
+                raw, enrollment, &request, &expected, &actor, &session, &grant, m
+            )
+            .is_ok()
+        );
+        let (mut q, mut predecessor, mut recovery, mut replacement_session, mut replacement_grant) =
+            (request, expected, actor, session, grant);
+        match assertion {
+            "F01.request" => q[0] ^= 1,
+            "F02.cut" => predecessor.cut[0] ^= 1,
+            "F03.actor" => recovery[0] ^= 1,
+            "F04.session" => replacement_session[0] ^= 1,
+            "F05.grant" => replacement_grant[0] ^= 1,
+            _ => return Err(Failure::Check),
+        }
+        check!(
+            j::FenceResult::verify_intent(
+                raw,
+                enrollment,
+                &q,
+                &predecessor,
+                &recovery,
+                &replacement_session,
+                &replacement_grant,
+                m,
+            )
+            .is_err()
+        );
+    }
+    Ok(())
+}
+fn select_intent_controls(
+    raw: &[u8],
+    enrollment: &j::Enrollment,
+    request: p::Id,
+    expected: j::Expected,
+    actor: p::Id,
+    entry: p::Id,
+    m: &Metrics,
+) -> R {
+    for assertion in ["S01.request", "S02.cut", "S03.actor", "S04.entry"] {
+        // Unchanged-intent positive control for this named negative.
+        check!(
+            verify_select_transition(raw, enrollment, &request, &expected, &actor, &entry, m)
+                .is_ok()
+        );
+        let (mut q, mut predecessor, mut writer, mut target) = (request, expected, actor, entry);
+        match assertion {
+            "S01.request" => q[0] ^= 1,
+            "S02.cut" => predecessor.cut[0] ^= 1,
+            "S03.actor" => writer[0] ^= 1,
+            "S04.entry" => target[0] ^= 1,
+            _ => return Err(Failure::Check),
+        }
+        check!(
+            verify_select_transition(raw, enrollment, &q, &predecessor, &writer, &target, m)
+                .is_err()
+        );
+    }
+    Ok(())
 }
 fn recovery_probe() -> i32 {
     if !descriptor_scope() {
@@ -1035,71 +1199,85 @@ fn recovery_probe() -> i32 {
     let result = (|| -> R {
         let mut raw = Zeroizing::new(Vec::new());
         std::io::stdin().take(16385).read_to_end(&mut raw)?;
-        check!(raw.len() <= 16384);
         let m = Metrics::default();
-        let mut cur = c::Cursor::new(&raw);
-        check!(cur.take(9)? == b"PNDRS12I\x01");
-        let mut entries = vec![];
-        for _ in 0..2 {
-            let len = cur.u8()? as usize;
-            check!(len > 0 && len <= 100);
-            let endpoint =
-                PathBuf::from(std::str::from_utf8(cur.take(len)?).map_err(|_| Failure::Check)?);
-            check!(endpoint.is_absolute() && endpoint.file_name().is_some_and(|n| n == "m.sock"));
-            let pin = p::Pin::new(cur.id()?, cur.id()?, &m)?;
-            let n = cur.u32()?;
-            check!(n <= 4096);
-            let enrollment = j::Enrollment::parse(cur.take(n)?, &pin, &m)?;
-            let read = j::Capability12::parse(cur.take(j::CAP_LEN12)?, &pin, &m)?;
-            let recovery = j::Capability12::parse(cur.take(j::CAP_LEN12)?, &pin, &m)?;
-            let payload_read = p::Capability::parse(cur.take(p::CAP_LEN)?, &pin, &m)?;
-            check!(read.fields().right == j::READ && recovery.fields().right == j::RECOVERY);
-            entries.push((endpoint, pin, enrollment, read, recovery, payload_read));
-        }
-        cur.end()?;
+        let entries = decode_probe_input(&raw, &m)?;
         drop(raw);
         let live = &entries[0];
         let offline = &entries[1];
-        check!(UnixStream::connect(&offline.0).is_err());
-        let observation = observe_at(&live.0, &live.2, &live.3, &m)?;
+        check!(UnixStream::connect(&offline.endpoint).is_err());
+        let observation = observe_at(&live.endpoint, &live.enrollment, &live.read, &m)?;
         let discovered = observation.entries()?;
         check!(!discovered.is_empty());
-        for entry in &discovered {
-            let q = random()?;
-            let raw = exchange(&live.0, &p::request(2, &live.5, q, entry.root.object, &[])?)?;
-            let (receipt, bytes) =
-                p::verify_get(&raw, &q, &live.2.namespace, &entry.root.object, &live.1, &m)?;
-            check!(a::Association::from_receipt(&receipt) == entry.root);
-            receipt.verify_bytes(&bytes, &m)?;
-        }
+        // Retain all caller intent independently before the FENCE request is sent.
+        let expected = observation.expected();
+        let actor = live.recovery.fields().grant;
         let session = random()?;
         let grant = random()?;
         let q = random()?;
         let raw = request12_at(
-            &live.0,
+            &live.endpoint,
             j::FENCE,
-            &live.4,
+            &live.recovery,
             q,
-            &j::fence_body(&observation.expected(), session, grant),
+            &j::fence_body(&expected, session, grant),
         )?;
-        let replacement = j::FenceResult::parse(&raw, &live.2, &m).map_err(|_| Failure::Check)?;
-        let adopted = observe_at(&live.0, &live.2, &live.3, &m)?;
-        check!(adopted.expected().generation == observation.expected().generation + 1);
+        fence_intent_controls(
+            &raw,
+            &live.enrollment,
+            q,
+            expected,
+            actor,
+            session,
+            grant,
+            &m,
+        )?;
+        let replacement = j::FenceResult::verify_intent(
+            &raw,
+            &live.enrollment,
+            &q,
+            &expected,
+            &actor,
+            &session,
+            &grant,
+            &m,
+        )
+        .map_err(|_| Failure::Check)?;
+        let fenced = replacement.receipt.expected_after(&m)?;
+        // A new challenge plus the independently verified fence floor forbids rewind.
+        let challenge = random()?;
+        let raw = request12_at(&live.endpoint, j::OBSERVE, &live.read, challenge, &[])?;
+        let adopted = j::Observation::verify(
+            &raw,
+            &live.enrollment,
+            &challenge,
+            Some(j::Floor {
+                revision: fenced.revision,
+                cut: fenced.cut,
+            }),
+            &m,
+        )?;
+        check!(adopted.expected() == fenced && adopted.writer_grant() == grant);
         let target = adopted
             .entries()?
             .into_iter()
-            .find(|entry| entry.parent == adopted.expected().selected)
+            .find(|entry| entry.parent == fenced.selected)
             .ok_or(Failure::Check)?
             .id;
+        // Save the full verified predecessor, actor and selected entry before sending.
+        let expected = adopted.expected();
+        let actor = replacement.writer.fields().grant;
         let q = random()?;
         let raw = request12_at(
-            &live.0,
+            &live.endpoint,
             j::SELECT,
             &replacement.writer,
             q,
-            &j::select_body(&adopted.expected(), target),
+            &j::select_body(&expected, target),
         )?;
-        j::SignedReceipt::verify(&raw, &live.2, 2, &m).map_err(|_| Failure::Check)?;
+        select_intent_controls(&raw, &live.enrollment, q, expected, actor, target, &m)?;
+        let selected =
+            verify_select_transition(&raw, &live.enrollment, &q, &expected, &actor, &target, &m)?;
+        check!(selected.selected == target);
         std::io::stdout().write_all(&[1, 1, 1, 1])?;
         Ok(())
     })();
@@ -2219,7 +2397,7 @@ fn run(parent: &Path, m: Arc<Metrics>) -> R {
             },
         ];
         let policy = a::Policy::laboratory(random()?, random()?);
-        let fields = vec![a::PermissionFields {
+        let mut fields = vec![a::PermissionFields {
             namespace,
             grant: stage_id,
             account: policy.account,
@@ -2229,6 +2407,18 @@ fn run(parent: &Path, m: Arc<Metrics>) -> R {
             generation: 1,
             right: 1,
         }];
+        for right in [2, 3] {
+            fields.push(a::PermissionFields {
+                namespace,
+                grant: random()?,
+                account: policy.account,
+                policy: policy.id,
+                stage: stage_id,
+                set_request: if right == 3 { [50; 32] } else { [0; 32] },
+                generation: policy.generation,
+                right,
+            });
+        }
         let reserved = c::reserved_metadata(&policy)?;
         let (f, e) = Store::provision_catalog(
             &root,
@@ -2298,6 +2488,21 @@ fn run(parent: &Path, m: Arc<Metrics>) -> R {
                 && l.abnormal == 0
         );
         drop(l);
+        // D01.legacy_trailing: shared decoder refuses a genuine legacy READ bearer
+        // appended to otherwise valid journal-only input, before any endpoint call.
+        let valid = input_a.as_ref().ok_or(Failure::Check)?;
+        check!(decode_probe_input(valid, &m).is_ok());
+        let legacy = fa
+            .as_ref()
+            .ok_or(Failure::Check)?
+            .setup
+            .capabilities
+            .iter()
+            .find(|cap| cap.grant().right == 2)
+            .ok_or(Failure::Check)?;
+        let mut trailing = Zeroizing::new(valid.to_vec());
+        trailing.extend_from_slice(legacy.bytes());
+        check!(decode_probe_input(&trailing, &m).is_err());
         check!(socket_count(parent)? == 0);
         private_retained(parent)?;
         Ok(())

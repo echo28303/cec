@@ -974,6 +974,55 @@ pub struct FenceResult {
     pub writer: Capability12,
 }
 impl FenceResult {
+    /// Return a usable replacement only after authenticating the saved caller intent.
+    /// The receipt binds the old writer tuple; the credential binds the requested new one.
+    pub fn verify_intent(
+        raw: &[u8],
+        e: &Enrollment,
+        request: &Id,
+        expected: &Expected,
+        actor: &Id,
+        session: &Id,
+        grant: &Id,
+        m: &Metrics,
+    ) -> Result<Self> {
+        let out = Self::parse(raw, e, m)?;
+        let mut payload = session.to_vec();
+        payload.extend_from_slice(grant);
+        SignedReceipt::verify_intent(
+            out.receipt.bytes(),
+            e,
+            FENCE,
+            request,
+            expected,
+            actor,
+            &payload,
+            m,
+        )?;
+        let generation = expected
+            .generation
+            .checked_add(1)
+            .ok_or(Error::IntegrityFailure)?;
+        let w = out.writer.fields();
+        let after = out.receipt.expected_after(m)?;
+        if !w.enrolled(e)
+            || w.right != WRITER
+            || w.generation != generation
+            || w.session != *session
+            || w.grant != *grant
+            || after.revision
+                != expected
+                    .revision
+                    .checked_add(1)
+                    .ok_or(Error::IntegrityFailure)?
+            || after.selected != expected.selected
+            || after.generation != generation
+            || after.session != *session
+        {
+            return Err(Error::Denied);
+        }
+        Ok(out)
+    }
     pub fn parse(raw: &[u8], e: &Enrollment, m: &Metrics) -> Result<Self> {
         if raw.len() < 2 + CAP_LEN12 || raw.len() > 2 + MAX_RECORD + CAP_LEN12 {
             return Err(Error::Invalid);
