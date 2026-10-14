@@ -492,6 +492,14 @@ impl Node {
                                 }
                             }
                         };
+                        if !success && Instant::now() >= deadline {
+                            // The blocking budget is exhausted. Attempt the fixed refusal
+                            // once without waiting; backpressure may still prevent delivery.
+                            if stream.set_nonblocking(true).is_ok() {
+                                let _ = stream.write(&raw);
+                            }
+                            return;
+                        }
                         if write_deadline(&mut stream, &raw, deadline, &metrics).is_ok() && success
                         {
                             #[cfg(test)]

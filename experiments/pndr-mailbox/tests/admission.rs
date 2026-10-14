@@ -317,7 +317,7 @@ impl Proc {
                 if libc::setsid() < 0
                     || libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) < 0
                     || libc::getppid() != parent
-                    || libc::close_range(3, u32::MAX, libc::CLOSE_RANGE_CLOEXEC) < 0
+                    || libc::close_range(3, u32::MAX, libc::CLOSE_RANGE_CLOEXEC as libc::c_int) < 0
                 {
                     return Err(std::io::Error::last_os_error());
                 }
