@@ -1,0 +1,24 @@
+[package]
+name = "pndr-mailbox"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[workspace]
+
+[dependencies]
+rocksdb = { version = "=0.25.0", default-features = false, features = ["bindgen-runtime", "lz4"] }
+ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "zeroize"] }
+sha2 = "=0.10.9"
+getrandom = { version = "=0.4.3", default-features = false, features = ["sys_rng"] }
+libc = { version = "=0.2.189", default-features = false }
+zeroize = "=1.9.1"
+
+[profile.release]
+debug = 1
+
+[[test]]
+name = "mailbox_storage"
+path = "tests/mailbox_storage.rs"
+harness = false

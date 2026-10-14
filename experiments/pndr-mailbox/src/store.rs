@@ -1,0 +1,718 @@
+//! A mailbox-only RocksDB database. No financial database dependencies.
+use super::protocol::{
+    CAP_LEN, Capability, Grant, Id, MAX_OBJECT, Pin, Receipt, ReceiptFields, ServiceSigner, hash,
+};
+use super::{
+    Error, Metrics, Result, metric, private_read, private_root, private_write, verify_db_files,
+};
+use rocksdb::{BlockBasedOptions, Cache, DB, DBRecoveryMode, Options, WriteBatch, WriteOptions};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+use zeroize::Zeroizing;
+
+const N: &[u8] = b"N\x01";
+const L: &[u8] = b"L\x01";
+const T: &[u8] = b"T\x01";
+fn key(tag: u8, ids: &[&Id]) -> Vec<u8> {
+    let mut k = vec![tag, 1];
+    for id in ids {
+        k.extend_from_slice(*id);
+    }
+    k
+}
+fn options(create: bool) -> Options {
+    let mut o = Options::default();
+    o.create_if_missing(create);
+    o.set_error_if_exists(create);
+    o.set_wal_recovery_mode(DBRecoveryMode::AbsoluteConsistency);
+    o.set_paranoid_checks(true);
+    o.set_manual_wal_flush(false);
+    o.set_unordered_write(false);
+    o.set_use_fsync(true);
+    o.set_write_buffer_size(4 * 1024 * 1024);
+    o.set_max_write_buffer_number(2);
+    o.set_max_background_jobs(2);
+    o.set_max_open_files(64);
+    let mut block = BlockBasedOptions::default();
+    block.set_block_cache(&Cache::new_lru_cache(8 * 1024 * 1024));
+    o.set_block_based_table_factory(&block);
+    o
+}
+fn durability() -> WriteOptions {
+    let mut w = WriteOptions::default();
+    w.disable_wal(false);
+    w.set_sync(true);
+    w
+}
+
+#[derive(Clone, Copy)]
+pub struct Limits {
+    pub objects: u32,
+    pub bytes: u64,
+}
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            objects: 256,
+            bytes: 4 * 1024 * 1024,
+        }
+    }
+}
+impl Limits {
+    fn validate(self) -> Result<()> {
+        if self.objects == 0
+            || self.objects > 256
+            || self.bytes == 0
+            || self.bytes > 4 * 1024 * 1024
+        {
+            Err(Error::Invalid)
+        } else {
+            Ok(())
+        }
+    }
+}
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct Counts {
+    pub objects: u32,
+    pub bytes: u64,
+}
+impl Counts {
+    fn encode(self) -> [u8; 12] {
+        let mut b = [0; 12];
+        b[..4].copy_from_slice(&self.objects.to_be_bytes());
+        b[4..].copy_from_slice(&self.bytes.to_be_bytes());
+        b
+    }
+    fn parse(b: &[u8]) -> Result<Self> {
+        if b.len() != 12 {
+            return Err(Error::IntegrityFailure);
+        }
+        Ok(Self {
+            objects: u32::from_be_bytes(b[..4].try_into().unwrap()),
+            bytes: u64::from_be_bytes(b[4..].try_into().unwrap()),
+        })
+    }
+    fn plus(self, n: usize) -> Result<Self> {
+        Ok(Self {
+            objects: self.objects.checked_add(1).ok_or(Error::IntegrityFailure)?,
+            bytes: self
+                .bytes
+                .checked_add(n as u64)
+                .ok_or(Error::IntegrityFailure)?,
+        })
+    }
+    fn within(self, objects: u32, bytes: u64) -> bool {
+        self.objects <= objects && self.bytes <= bytes
+    }
+}
+pub struct Provisioned {
+    pub pin: Pin,
+    pub capabilities: Vec<Capability>,
+    pub namespace: Id,
+}
+struct Config {
+    raw: Zeroizing<Vec<u8>>,
+    namespace: Id,
+    limits: Limits,
+    grants: Vec<Capability>,
+}
+impl Config {
+    fn parse(raw: Zeroizing<Vec<u8>>, signer: &ServiceSigner, metrics: &Metrics) -> Result<Self> {
+        if raw.len() < 118
+            || &raw[..9] != b"PNDRS09N\x01"
+            || raw[9..41] != *signer.pin.network()
+            || raw[73..105] != *signer.pin.public_key()
+        {
+            return Err(Error::IntegrityFailure);
+        }
+        let namespace = raw[41..73].try_into().unwrap();
+        let limits = Limits {
+            objects: u32::from_be_bytes(raw[105..109].try_into().unwrap()),
+            bytes: u64::from_be_bytes(raw[109..117].try_into().unwrap()),
+        };
+        limits.validate().map_err(|_| Error::IntegrityFailure)?;
+        let n = raw[117] as usize;
+        if !(2..=8).contains(&n) || raw.len() != 118 + n * CAP_LEN {
+            return Err(Error::IntegrityFailure);
+        }
+        let mut grants = Vec::new();
+        let mut ids = BTreeSet::new();
+        let mut rights = [false; 2];
+        for x in raw[118..].chunks_exact(CAP_LEN) {
+            let cap =
+                Capability::parse(x, &signer.pin, metrics).map_err(|_| Error::IntegrityFailure)?;
+            if cap.grant().namespace != namespace || !ids.insert(cap.grant().id) {
+                return Err(Error::IntegrityFailure);
+            }
+            rights[(cap.grant().right - 1) as usize] = true;
+            grants.push(cap);
+        }
+        if rights != [true, true] {
+            return Err(Error::IntegrityFailure);
+        }
+        Ok(Self {
+            raw,
+            namespace,
+            limits,
+            grants,
+        })
+    }
+}
+
+pub struct Store {
+    db: DB,
+    config: Config,
+    signer: ServiceSigner,
+    write: Mutex<()>,
+    poisoned: AtomicBool,
+    metrics: Arc<Metrics>,
+    #[cfg(test)]
+    pub(crate) hook: Option<super::Hook>,
+}
+impl Store {
+    /// Owner-only, once, at a fresh path. No wire provisioning endpoint exists.
+    pub fn provision(
+        root: &Path,
+        network: Id,
+        namespace: Id,
+        limits: Limits,
+        grants: Vec<Grant>,
+        metrics: Arc<Metrics>,
+    ) -> Result<Provisioned> {
+        limits.validate()?;
+        if !(2..=8).contains(&grants.len()) {
+            return Err(Error::Invalid);
+        }
+        let parent = private_root(root.parent().ok_or(Error::Denied)?)?;
+        if fs::symlink_metadata(root).is_ok() {
+            return Err(Error::Denied);
+        }
+        // Process-role initialization happens before worker threads are created.
+        unsafe {
+            libc::umask(0o077);
+        }
+        fs::create_dir(root).map_err(|_| Error::StorageUnavailable)?;
+        fs::set_permissions(root, fs::Permissions::from_mode(0o700))
+            .map_err(|_| Error::StorageUnavailable)?;
+        parent.sync_all().map_err(|_| Error::PersistenceUncertain)?;
+        metrics.add(metric::FS_SYNC, 1);
+        let mut seed = Zeroizing::new([0; 32]);
+        getrandom::fill(&mut *seed).map_err(|_| Error::StorageUnavailable)?;
+        metrics.add(metric::KEY_GENERATION, 1);
+        let signer = ServiceSigner::from_seed(&seed, network, metrics.clone())?;
+        let mut raw = Zeroizing::new(b"PNDRS09N\x01".to_vec());
+        raw.extend_from_slice(&network);
+        raw.extend_from_slice(&namespace);
+        raw.extend_from_slice(signer.pin.public_key());
+        raw.extend_from_slice(&limits.objects.to_be_bytes());
+        raw.extend_from_slice(&limits.bytes.to_be_bytes());
+        raw.push(grants.len() as u8);
+        for grant in grants {
+            if grant.namespace != namespace {
+                return Err(Error::Invalid);
+            }
+            raw.extend_from_slice(signer.capability(grant)?.bytes());
+        }
+        let config = Config::parse(raw, &signer, &metrics)?;
+        private_write(root, "seed", &*seed, &metrics)?;
+        private_write(root, "config", &config.raw, &metrics)?;
+        let db_path = root.join("db");
+        let db = DB::open(&options(true), &db_path).map_err(|_| Error::StorageUnavailable)?;
+        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o700))
+            .map_err(|_| Error::StorageUnavailable)?;
+        let mut batch = WriteBatch::default();
+        batch.put(N, &*config.raw);
+        batch.put(L, 0u64.to_be_bytes());
+        batch.put(T, Counts::default().encode());
+        batch.put(key(b'U', &[&namespace]), Counts::default().encode());
+        for cap in &config.grants {
+            if cap.grant().right == 1 {
+                batch.put(
+                    key(b'Q', &[&namespace, &cap.grant().id]),
+                    Counts::default().encode(),
+                );
+            }
+        }
+        db.write_opt(batch, &durability())
+            .map_err(|_| Error::PersistenceUncertain)?;
+        metrics.add(metric::SYNC_BATCH, 1);
+        private_root(&db_path)?
+            .sync_all()
+            .map_err(|_| Error::PersistenceUncertain)?;
+        private_root(root)?
+            .sync_all()
+            .map_err(|_| Error::PersistenceUncertain)?;
+        parent.sync_all().map_err(|_| Error::PersistenceUncertain)?;
+        metrics.add(metric::FS_SYNC, 3);
+        let out = Provisioned {
+            pin: signer.pin.clone(),
+            capabilities: config.grants.clone(),
+            namespace,
+        };
+        let store = Self {
+            db,
+            config,
+            signer,
+            write: Mutex::new(()),
+            poisoned: AtomicBool::new(false),
+            metrics,
+            #[cfg(test)]
+            hook: None,
+        };
+        store.audit_inner()?;
+        Ok(out)
+    }
+    pub fn open(root: &Path, metrics: Arc<Metrics>) -> Result<Self> {
+        private_root(root)?;
+        let raw = private_read(root, "config", 118 + 8 * CAP_LEN)?;
+        if raw.len() < 118 {
+            return Err(Error::IntegrityFailure);
+        }
+        let network = raw[9..41].try_into().unwrap();
+        let seed = private_read(root, "seed", 32)?;
+        if seed.len() != 32 {
+            return Err(Error::IntegrityFailure);
+        }
+        let mut fixed = Zeroizing::new([0; 32]);
+        fixed.copy_from_slice(&seed);
+        let signer = ServiceSigner::from_seed(&fixed, network, metrics.clone())?;
+        let config = Config::parse(raw, &signer, &metrics)?;
+        let path = root.join("db");
+        verify_db_files(&path)?;
+        unsafe {
+            libc::umask(0o077);
+        }
+        let db = DB::open(&options(false), &path).map_err(|_| Error::IntegrityFailure)?;
+        let store = Self {
+            db,
+            config,
+            signer,
+            write: Mutex::new(()),
+            poisoned: AtomicBool::new(false),
+            metrics,
+            #[cfg(test)]
+            hook: None,
+        };
+        store.audit_inner()?;
+        Ok(store)
+    }
+    pub fn pin(&self) -> Pin {
+        self.signer.pin.clone()
+    }
+    pub fn authorize(&self, cap: &Capability, right: u8) -> Result<()> {
+        // Registry comparison precedes any object/index lookup. A valid signature cannot create a grant.
+        if cap.grant().right != right
+            || cap.grant().namespace != self.config.namespace
+            || !self.config.grants.iter().any(|g| g.bytes() == cap.bytes())
+        {
+            return Err(Error::Denied);
+        }
+        Capability::parse(cap.bytes(), &self.signer.pin, &self.metrics)?;
+        if self.poisoned.load(Ordering::SeqCst) {
+            return Err(Error::StorageUnavailable);
+        }
+        Ok(())
+    }
+    fn read(&self, k: &[u8], max: usize) -> Result<Option<Vec<u8>>> {
+        self.metrics.add(metric::LOOKUP, 1);
+        let v = self
+            .db
+            .get_pinned(k)
+            .map_err(|_| Error::StorageUnavailable)?;
+        match v {
+            Some(v) => {
+                if v.len() > max {
+                    return Err(Error::IntegrityFailure);
+                }
+                Ok(Some(v.to_vec()))
+            }
+            None => Ok(None),
+        }
+    }
+    fn required(&self, k: &[u8], max: usize) -> Result<Vec<u8>> {
+        self.read(k, max)?.ok_or(Error::IntegrityFailure)
+    }
+    fn counts(&self, k: &[u8]) -> Result<Counts> {
+        Counts::parse(&self.required(k, 12)?)
+    }
+    fn seq(&self) -> Result<u64> {
+        let b = self.required(L, 8)?;
+        if b.len() != 8 {
+            return Err(Error::IntegrityFailure);
+        }
+        Ok(u64::from_be_bytes(b.try_into().unwrap()))
+    }
+    fn guarded<T>(&self, result: Result<T>) -> Result<T> {
+        if matches!(
+            result,
+            Err(Error::IntegrityFailure | Error::StorageUnavailable | Error::PersistenceUncertain)
+        ) {
+            self.poisoned.store(true, Ordering::SeqCst);
+        }
+        result
+    }
+    fn barrier(&self) -> Result<()> {
+        self.db
+            .flush_wal(true)
+            .map_err(|_| Error::PersistenceUncertain)?;
+        self.metrics.add(metric::WAL_BARRIER, 1);
+        Ok(())
+    }
+    fn association(&self, object: &Id) -> Result<(Receipt, Vec<u8>)> {
+        let ns = &self.config.namespace;
+        let bytes = self.required(&key(b'O', &[ns, object]), MAX_OBJECT)?;
+        let raw = self.required(&key(b'I', &[ns, object]), super::protocol::RECEIPT_LEN)?;
+        let r = Receipt::verify(&raw, &self.signer.pin, ns, object, &self.metrics)
+            .map_err(|_| Error::IntegrityFailure)?;
+        r.verify_bytes(&bytes, &self.metrics)?;
+        if self.required(
+            &key(b'R', &[ns, &r.fields().put_grant, &r.fields().put_request]),
+            super::protocol::RECEIPT_LEN,
+        )? != raw
+        {
+            return Err(Error::IntegrityFailure);
+        }
+        let grant = self
+            .config
+            .grants
+            .iter()
+            .find(|g| {
+                g.grant().right == 1
+                    && g.grant().id == r.fields().put_grant
+                    && g.grant().generation == r.fields().generation
+            })
+            .ok_or(Error::IntegrityFailure)?;
+        if r.fields().length > grant.grant().max_object || r.fields().sequence > self.seq()? {
+            return Err(Error::IntegrityFailure);
+        }
+        self.metrics.add(metric::READBACK, 1);
+        Ok((r, bytes))
+    }
+    pub fn put(&self, cap: &Capability, request: Id, object: Id, bytes: &[u8]) -> Result<Receipt> {
+        self.authorize(cap, 1)?;
+        if bytes.is_empty() || bytes.len() > cap.grant().max_object as usize {
+            return Err(Error::Invalid);
+        }
+        let _guard = self.write.lock().map_err(|_| Error::StorageUnavailable)?;
+        if self.poisoned.load(Ordering::SeqCst) {
+            return Err(Error::StorageUnavailable);
+        }
+        self.guarded((|| {
+            let ns = &self.config.namespace;
+            let rk = key(b'R', &[ns, &cap.grant().id, &request]);
+            let ik = key(b'I', &[ns, &object]);
+            let ok = key(b'O', &[ns, &object]);
+            let old_r = self.read(&rk, 318)?;
+            let old_i = self.read(&ik, 318)?;
+            let old_o = self.read(&ok, MAX_OBJECT)?;
+            if old_r.is_some() || old_i.is_some() || old_o.is_some() {
+                // Audit all existing rows even when the submitted association conflicts.
+                self.audit_inner()?;
+                if let (Some(saved), Some(index), Some(payload)) = (old_r, old_i, old_o) {
+                    let (receipt, stored) = self.association(&object)?;
+                    if saved == index
+                        && saved == receipt.bytes()
+                        && stored == bytes
+                        && payload == bytes
+                        && receipt.fields().put_grant == cap.grant().id
+                        && receipt.fields().put_request == request
+                        && receipt.fields().generation == cap.grant().generation
+                    {
+                        self.barrier()?;
+                        let (again, readback) = self.association(&object)?;
+                        if again.bytes() != saved || readback != bytes {
+                            return Err(Error::PersistenceUncertain);
+                        }
+                        return Ok(again);
+                    }
+                }
+                return Err(Error::ImmutableConflict);
+            }
+            let qk = key(b'Q', &[ns, &cap.grant().id]);
+            let uk = key(b'U', &[ns]);
+            let q = self.counts(&qk)?.plus(bytes.len())?;
+            let total = self.counts(T)?.plus(bytes.len())?;
+            let namespace = self.counts(&uk)?.plus(bytes.len())?;
+            if !q.within(cap.grant().max_objects, cap.grant().max_bytes)
+                || !total.within(self.config.limits.objects, self.config.limits.bytes)
+                || !namespace.within(self.config.limits.objects, self.config.limits.bytes)
+            {
+                return Err(Error::Busy);
+            }
+            let sequence = self.seq()?.checked_add(1).ok_or(Error::IntegrityFailure)?;
+            let receipt = self.signer.receipt(ReceiptFields {
+                namespace: *ns,
+                put_grant: cap.grant().id,
+                put_request: request,
+                object,
+                length: bytes.len() as u32,
+                digest: hash(bytes, &self.metrics),
+                sequence,
+                generation: cap.grant().generation,
+            })?;
+            let mut batch = WriteBatch::default();
+            batch.put(ok, bytes);
+            batch.put(ik, receipt.bytes());
+            batch.put(rk, receipt.bytes());
+            batch.put(qk, q.encode());
+            batch.put(uk, namespace.encode());
+            batch.put(T, total.encode());
+            batch.put(L, sequence.to_be_bytes());
+            #[cfg(test)]
+            if let Some(hook) = &self.hook {
+                hook(super::Stage::BeforeBatch)?;
+            }
+            self.db
+                .write_opt(batch, &durability())
+                .map_err(|_| Error::PersistenceUncertain)?;
+            self.metrics.add(metric::SYNC_BATCH, 1);
+            #[cfg(test)]
+            if let Some(hook) = &self.hook {
+                hook(super::Stage::AfterSync)?;
+            }
+            if self.audit_inner()? != total {
+                return Err(Error::PersistenceUncertain);
+            }
+            let (read_receipt, read_bytes) = self.association(&object)?;
+            if read_receipt.bytes() != receipt.bytes()
+                || read_bytes != bytes
+                || self.counts(&key(b'Q', &[ns, &cap.grant().id]))? != q
+                || self.seq()? != sequence
+            {
+                return Err(Error::PersistenceUncertain);
+            }
+            Ok(read_receipt)
+        })())
+    }
+    pub fn get(&self, cap: &Capability, object: Id) -> Result<(Receipt, Vec<u8>)> {
+        self.authorize(cap, 2)?;
+        let _guard = self.write.lock().map_err(|_| Error::StorageUnavailable)?;
+        if self.poisoned.load(Ordering::SeqCst) {
+            return Err(Error::StorageUnavailable);
+        }
+        self.guarded((|| {
+            self.audit_inner()?;
+            if self
+                .read(&key(b'O', &[&self.config.namespace, &object]), MAX_OBJECT)?
+                .is_none()
+            {
+                return Err(Error::MissingObject);
+            }
+            self.barrier()?;
+            self.association(&object)
+        })())
+    }
+    pub fn audit(&self) -> Result<Counts> {
+        let _guard = self.write.lock().map_err(|_| Error::StorageUnavailable)?;
+        if self.poisoned.load(Ordering::SeqCst) {
+            return Err(Error::StorageUnavailable);
+        }
+        self.guarded(self.audit_inner())
+    }
+    fn audit_inner(&self) -> Result<Counts> {
+        if self.required(N, 118 + 8 * CAP_LEN)? != *self.config.raw {
+            return Err(Error::IntegrityFailure);
+        }
+        let mut objects = BTreeSet::new();
+        let mut indexes = BTreeSet::new();
+        let mut retries = BTreeSet::new();
+        let mut seen = 0usize;
+        let mut iterator = self.db.raw_iterator();
+        iterator.seek_to_first();
+        while iterator.valid() {
+            seen += 1;
+            if seen > 3 * 256 + 12 {
+                return Err(Error::IntegrityFailure);
+            }
+            let k = iterator.key().ok_or(Error::IntegrityFailure)?;
+            let v = iterator.value().ok_or(Error::IntegrityFailure)?;
+            if k.len() < 2 || k[1] != 1 {
+                return Err(Error::IntegrityFailure);
+            }
+            match k[0] {
+                b'O' | b'I' => {
+                    if k.len() != 66
+                        || k[2..34] != self.config.namespace
+                        || v.len() > if k[0] == b'O' { MAX_OBJECT } else { 318 }
+                    {
+                        return Err(Error::IntegrityFailure);
+                    }
+                    let id: Id = k[34..66].try_into().unwrap();
+                    if k[0] == b'O' {
+                        objects.insert(id);
+                    } else {
+                        indexes.insert(id);
+                    }
+                }
+                b'R' => {
+                    if k.len() != 98 || k[2..34] != self.config.namespace || v.len() != 318 {
+                        return Err(Error::IntegrityFailure);
+                    }
+                    retries.insert(k.to_vec());
+                }
+                b'Q' => {
+                    if k.len() != 66
+                        || k[2..34] != self.config.namespace
+                        || v.len() != 12
+                        || !self
+                            .config
+                            .grants
+                            .iter()
+                            .any(|g| g.grant().right == 1 && g.grant().id == k[34..66])
+                    {
+                        return Err(Error::IntegrityFailure);
+                    }
+                }
+                b'U' => {
+                    if k != key(b'U', &[&self.config.namespace]) || v.len() != 12 {
+                        return Err(Error::IntegrityFailure);
+                    }
+                }
+                b'N' => {
+                    if k != N || v != *self.config.raw {
+                        return Err(Error::IntegrityFailure);
+                    }
+                }
+                b'T' => {
+                    if k != T || v.len() != 12 {
+                        return Err(Error::IntegrityFailure);
+                    }
+                }
+                b'L' => {
+                    if k != L || v.len() != 8 {
+                        return Err(Error::IntegrityFailure);
+                    }
+                }
+                _ => return Err(Error::IntegrityFailure),
+            }
+            iterator.next();
+        }
+        iterator.status().map_err(|_| Error::IntegrityFailure)?;
+        if objects != indexes || objects.len() > self.config.limits.objects as usize {
+            return Err(Error::IntegrityFailure);
+        }
+        let mut total = Counts::default();
+        let mut quotas: BTreeMap<Id, Counts> = self
+            .config
+            .grants
+            .iter()
+            .filter(|g| g.grant().right == 1)
+            .map(|g| (g.grant().id, Counts::default()))
+            .collect();
+        let mut expected_retries = BTreeSet::new();
+        let mut sequences = BTreeSet::new();
+        for object in objects {
+            let (receipt, bytes) = self.association(&object)?;
+            let f = receipt.fields().clone();
+            if !sequences.insert(f.sequence) {
+                return Err(Error::IntegrityFailure);
+            }
+            total = total.plus(bytes.len())?;
+            let q = quotas
+                .get_mut(&f.put_grant)
+                .ok_or(Error::IntegrityFailure)?;
+            *q = q.plus(bytes.len())?;
+            expected_retries.insert(key(
+                b'R',
+                &[&self.config.namespace, &f.put_grant, &f.put_request],
+            ));
+        }
+        if retries != expected_retries
+            || self.seq() != Ok(total.objects as u64)
+            || self.counts(T)? != total
+            || self.counts(&key(b'U', &[&self.config.namespace]))? != total
+            || !total.within(self.config.limits.objects, self.config.limits.bytes)
+        {
+            return Err(Error::IntegrityFailure);
+        }
+        for cap in self.config.grants.iter().filter(|g| g.grant().right == 1) {
+            let q = quotas[&cap.grant().id];
+            if self.counts(&key(b'Q', &[&self.config.namespace, &cap.grant().id]))? != q
+                || !q.within(cap.grant().max_objects, cap.grant().max_bytes)
+            {
+                return Err(Error::IntegrityFailure);
+            }
+        }
+        Ok(total)
+    }
+    #[cfg(test)]
+    pub fn test_oracle(&self) -> Result<[u64; 6]> {
+        let _guard = self.write.lock().map_err(|_| Error::StorageUnavailable)?;
+        let counts = self.audit_inner()?;
+        let mut rows = [0u64; 3];
+        let mut iter = self.db.raw_iterator();
+        iter.seek_to_first();
+        while iter.valid() {
+            match iter.key().ok_or(Error::IntegrityFailure)?[0] {
+                b'O' => rows[0] += 1,
+                b'I' => rows[1] += 1,
+                b'R' => rows[2] += 1,
+                _ => (),
+            }
+            iter.next();
+        }
+        iter.status().map_err(|_| Error::IntegrityFailure)?;
+        Ok([
+            rows[0],
+            rows[1],
+            rows[2],
+            self.seq()?,
+            counts.objects as u64,
+            counts.bytes,
+        ])
+    }
+    #[cfg(test)]
+    pub fn test_capability(&self, grant: Grant) -> Result<Capability> {
+        self.signer.capability(grant)
+    }
+}
+
+/// Only compiled into the test executable, never the normal library or wire.
+#[cfg(test)]
+pub enum Corruption {
+    MissingIndex(Id),
+    ChangedObject(Id),
+    MissingSchema,
+    BadCount,
+}
+#[cfg(test)]
+pub fn corrupt_stopped(root: &Path, namespace: &Id, corruption: Corruption) -> Result<()> {
+    private_root(root)?;
+    verify_db_files(&root.join("db"))?;
+    let db = DB::open(&options(false), root.join("db")).map_err(|_| Error::StorageUnavailable)?;
+    let mut batch = WriteBatch::default();
+    match corruption {
+        Corruption::MissingIndex(id) => batch.delete(key(b'I', &[namespace, &id])),
+        Corruption::ChangedObject(id) => {
+            let k = key(b'O', &[namespace, &id]);
+            let mut v = db
+                .get(&k)
+                .map_err(|_| Error::StorageUnavailable)?
+                .ok_or(Error::MissingObject)?;
+            if v.is_empty() {
+                return Err(Error::Invalid);
+            }
+            v[0] ^= 1;
+            batch.put(k, v);
+        }
+        Corruption::MissingSchema => batch.delete(N),
+        Corruption::BadCount => batch.put(
+            T,
+            Counts {
+                objects: 99,
+                bytes: 1,
+            }
+            .encode(),
+        ),
+    }
+    db.write_opt(batch, &durability())
+        .map_err(|_| Error::PersistenceUncertain)
+}

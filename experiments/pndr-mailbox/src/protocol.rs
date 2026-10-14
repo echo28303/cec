@@ -1,0 +1,434 @@
+//! Canonical, bounded S09 service authentication. No financial authority.
+use super::{Error, Metrics, Result, metric};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
+use zeroize::Zeroizing;
+
+pub type Id = [u8; 32];
+pub const CAP_BODY: usize = 162;
+pub const CAP_LEN: usize = 226;
+pub const REQUEST_FIXED: usize = 304;
+pub const RECEIPT_BODY: usize = 254;
+pub const RECEIPT_LEN: usize = 318;
+pub const RESPONSE_FIXED: usize = 43;
+pub const MAX_OBJECT: usize = 65536;
+pub const MAX_REQUEST: usize = REQUEST_FIXED + MAX_OBJECT;
+pub const MAX_RESPONSE: usize = RESPONSE_FIXED + RECEIPT_LEN + MAX_OBJECT;
+
+pub fn hash(bytes: &[u8], metrics: &Metrics) -> Id {
+    metrics.add(metric::HASH, 1);
+    Sha256::digest(bytes).into()
+}
+fn service_id(key: &Id, metrics: &Metrics) -> Id {
+    let mut input = b"CEC-PNDR-S09-SERVICE\x01".to_vec();
+    input.extend_from_slice(key);
+    hash(&input, metrics)
+}
+fn signed_message(kind: u8, body: &[u8]) -> Zeroizing<Vec<u8>> {
+    let mut v = Zeroizing::new(b"CEC-PNDR-S09-AUTH\x01".to_vec());
+    v.push(kind);
+    v.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    v.extend_from_slice(body);
+    v
+}
+/// The caller independently retains this pin; a received record cannot install it.
+#[derive(Clone)]
+pub struct Pin {
+    network: Id,
+    public_key: Id,
+    service: Id,
+    key: VerifyingKey,
+}
+impl Pin {
+    pub fn network(&self) -> &Id {
+        &self.network
+    }
+    pub fn public_key(&self) -> &Id {
+        &self.public_key
+    }
+    pub fn service(&self) -> &Id {
+        &self.service
+    }
+    pub fn new(network: Id, public_key: Id, metrics: &Metrics) -> Result<Self> {
+        let key = VerifyingKey::from_bytes(&public_key).map_err(|_| Error::Denied)?;
+        if key.is_weak()
+            || key.to_edwards().compress().to_bytes() != public_key
+            || !key.to_edwards().is_torsion_free()
+        {
+            return Err(Error::Denied);
+        }
+        Ok(Self {
+            network,
+            public_key,
+            service: service_id(&public_key, metrics),
+            key,
+        })
+    }
+    fn verify(&self, kind: u8, body: &[u8], bytes: &[u8], metrics: &Metrics) -> Result<()> {
+        let sig: [u8; 64] = bytes.try_into().map_err(|_| Error::Invalid)?;
+        metrics.add(metric::VERIFY, 1);
+        self.key
+            .verify_strict(&signed_message(kind, body), &Signature::from_bytes(&sig))
+            .map_err(|_| Error::Denied)
+    }
+}
+pub(crate) struct ServiceSigner {
+    key: SigningKey,
+    pub pin: Pin,
+    metrics: Arc<Metrics>,
+}
+impl ServiceSigner {
+    pub(crate) fn from_seed(seed: &[u8; 32], network: Id, metrics: Arc<Metrics>) -> Result<Self> {
+        let key = SigningKey::from_bytes(seed);
+        let pin = Pin::new(network, key.verifying_key().to_bytes(), &metrics)?;
+        Ok(Self { key, pin, metrics })
+    }
+    pub(crate) fn capability(&self, grant: Grant) -> Result<Capability> {
+        grant.validate()?;
+        let mut raw = Zeroizing::new(b"PNDRS09C\x01".to_vec());
+        raw.extend_from_slice(&self.pin.network);
+        raw.extend_from_slice(&self.pin.service);
+        grant.encode(&mut raw);
+        if raw.len() != CAP_BODY {
+            return Err(Error::IntegrityFailure);
+        }
+        let sig = self.key.sign(&signed_message(1, &raw));
+        self.metrics.add(metric::CAP_SIGN, 1);
+        raw.extend_from_slice(&sig.to_bytes());
+        Ok(Capability { raw, grant })
+    }
+    pub(crate) fn receipt(&self, fields: ReceiptFields) -> Result<Receipt> {
+        if fields.length == 0
+            || fields.length as usize > MAX_OBJECT
+            || fields.sequence == 0
+            || fields.generation == 0
+        {
+            return Err(Error::IntegrityFailure);
+        }
+        let mut raw = b"PNDRS09A\x01\x01".to_vec();
+        raw.extend_from_slice(&self.pin.network);
+        raw.extend_from_slice(&self.pin.service);
+        fields.encode(&mut raw);
+        if raw.len() != RECEIPT_BODY {
+            return Err(Error::IntegrityFailure);
+        }
+        let sig = self.key.sign(&signed_message(2, &raw));
+        self.metrics.add(metric::RECEIPT_SIGN, 1);
+        raw.extend_from_slice(&sig.to_bytes());
+        Ok(Receipt { raw, fields })
+    }
+}
+#[derive(Clone, PartialEq, Eq)]
+pub struct Grant {
+    pub namespace: Id,
+    pub id: Id,
+    pub right: u8,
+    pub max_object: u32,
+    pub max_bytes: u64,
+    pub max_objects: u32,
+    pub generation: u64,
+}
+impl Grant {
+    pub fn validate(&self) -> Result<()> {
+        if !matches!(self.right, 1 | 2)
+            || self.generation == 0
+            || self.max_object == 0
+            || self.max_object as usize > MAX_OBJECT
+            || self.max_objects == 0
+            || self.max_objects > 64
+            || self.max_bytes == 0
+            || self.max_bytes > 1048576
+            || u64::from(self.max_object) > self.max_bytes
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(())
+    }
+    fn encode(&self, v: &mut Vec<u8>) {
+        v.extend_from_slice(&self.namespace);
+        v.extend_from_slice(&self.id);
+        v.push(self.right);
+        v.extend_from_slice(&self.max_object.to_be_bytes());
+        v.extend_from_slice(&self.max_bytes.to_be_bytes());
+        v.extend_from_slice(&self.max_objects.to_be_bytes());
+        v.extend_from_slice(&self.generation.to_be_bytes());
+    }
+}
+/// Bearer bytes deliberately have neither Debug nor an unprotected owned export.
+#[derive(Clone)]
+pub struct Capability {
+    raw: Zeroizing<Vec<u8>>,
+    grant: Grant,
+}
+impl Capability {
+    pub fn grant(&self) -> &Grant {
+        &self.grant
+    }
+    pub fn bytes(&self) -> &[u8] {
+        &self.raw
+    }
+    pub fn parse(raw: &[u8], pin: &Pin, metrics: &Metrics) -> Result<Self> {
+        if raw.len() != CAP_LEN || &raw[..9] != b"PNDRS09C\x01" {
+            return Err(Error::Denied);
+        }
+        if raw[9..41] != pin.network || raw[41..73] != pin.service {
+            return Err(Error::Denied);
+        }
+        pin.verify(1, &raw[..CAP_BODY], &raw[CAP_BODY..], metrics)?;
+        let grant = Grant {
+            namespace: raw[73..105].try_into().unwrap(),
+            id: raw[105..137].try_into().unwrap(),
+            right: raw[137],
+            max_object: u32::from_be_bytes(raw[138..142].try_into().unwrap()),
+            max_bytes: u64::from_be_bytes(raw[142..150].try_into().unwrap()),
+            max_objects: u32::from_be_bytes(raw[150..154].try_into().unwrap()),
+            generation: u64::from_be_bytes(raw[154..162].try_into().unwrap()),
+        };
+        grant.validate().map_err(|_| Error::Denied)?;
+        Ok(Self {
+            raw: Zeroizing::new(raw.to_vec()),
+            grant,
+        })
+    }
+}
+#[derive(Clone)]
+pub struct ReceiptFields {
+    pub namespace: Id,
+    pub put_grant: Id,
+    pub put_request: Id,
+    pub object: Id,
+    pub length: u32,
+    pub digest: Id,
+    pub sequence: u64,
+    pub generation: u64,
+}
+impl ReceiptFields {
+    fn encode(&self, v: &mut Vec<u8>) {
+        for x in [
+            &self.namespace,
+            &self.put_grant,
+            &self.put_request,
+            &self.object,
+        ] {
+            v.extend_from_slice(x);
+        }
+        v.extend_from_slice(&self.length.to_be_bytes());
+        v.extend_from_slice(&self.digest);
+        v.extend_from_slice(&self.sequence.to_be_bytes());
+        v.extend_from_slice(&self.generation.to_be_bytes());
+    }
+}
+#[derive(Clone)]
+pub struct Receipt {
+    raw: Vec<u8>,
+    fields: ReceiptFields,
+}
+impl Receipt {
+    pub fn fields(&self) -> &ReceiptFields {
+        &self.fields
+    }
+    pub fn bytes(&self) -> &[u8] {
+        &self.raw
+    }
+    pub fn verify(
+        raw: &[u8],
+        pin: &Pin,
+        namespace: &Id,
+        object: &Id,
+        metrics: &Metrics,
+    ) -> Result<Self> {
+        if raw.len() != RECEIPT_LEN || &raw[..10] != b"PNDRS09A\x01\x01" {
+            return Err(Error::Invalid);
+        }
+        if raw[10..42] != pin.network
+            || raw[42..74] != pin.service
+            || raw[74..106] != *namespace
+            || raw[170..202] != *object
+        {
+            return Err(Error::Denied);
+        }
+        pin.verify(2, &raw[..RECEIPT_BODY], &raw[RECEIPT_BODY..], metrics)?;
+        let fields = ReceiptFields {
+            namespace: raw[74..106].try_into().unwrap(),
+            put_grant: raw[106..138].try_into().unwrap(),
+            put_request: raw[138..170].try_into().unwrap(),
+            object: raw[170..202].try_into().unwrap(),
+            length: u32::from_be_bytes(raw[202..206].try_into().unwrap()),
+            digest: raw[206..238].try_into().unwrap(),
+            sequence: u64::from_be_bytes(raw[238..246].try_into().unwrap()),
+            generation: u64::from_be_bytes(raw[246..254].try_into().unwrap()),
+        };
+        if fields.length == 0
+            || fields.length as usize > MAX_OBJECT
+            || fields.sequence == 0
+            || fields.generation == 0
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(Self {
+            raw: raw.to_vec(),
+            fields,
+        })
+    }
+    pub fn verify_bytes(&self, bytes: &[u8], metrics: &Metrics) -> Result<()> {
+        if bytes.len() != self.fields.length as usize || hash(bytes, metrics) != self.fields.digest
+        {
+            return Err(Error::IntegrityFailure);
+        }
+        Ok(())
+    }
+}
+pub struct Header {
+    pub op: u8,
+    pub capability: Capability,
+    pub request: Id,
+    pub object: Id,
+    pub length: usize,
+}
+impl Header {
+    pub fn parse(
+        declared: usize,
+        raw: &[u8; REQUEST_FIXED],
+        pin: &Pin,
+        metrics: &Metrics,
+    ) -> Result<Self> {
+        if &raw[..9] != b"PNDRS09Q\x01" || !matches!(raw[9], 1 | 2) {
+            return Err(Error::Invalid);
+        }
+        let length = u32::from_be_bytes(raw[300..304].try_into().unwrap()) as usize;
+        if length > MAX_OBJECT
+            || REQUEST_FIXED.checked_add(length) != Some(declared)
+            || (raw[9] == 2 && length != 0)
+            || (raw[9] == 1 && length == 0)
+        {
+            return Err(Error::Invalid);
+        }
+        let capability = Capability::parse(&raw[10..236], pin, metrics)?;
+        if capability.grant.right != raw[9] || length > capability.grant.max_object as usize {
+            return Err(Error::Denied);
+        }
+        Ok(Self {
+            op: raw[9],
+            capability,
+            request: raw[236..268].try_into().unwrap(),
+            object: raw[268..300].try_into().unwrap(),
+            length,
+        })
+    }
+}
+pub fn request(
+    op: u8,
+    cap: &Capability,
+    request: Id,
+    object: Id,
+    bytes: &[u8],
+) -> Result<Zeroizing<Vec<u8>>> {
+    if bytes.len() > MAX_OBJECT {
+        return Err(Error::Invalid);
+    }
+    let mut v = Zeroizing::new(Vec::with_capacity(4 + REQUEST_FIXED + bytes.len()));
+    v.extend_from_slice(&((REQUEST_FIXED + bytes.len()) as u32).to_be_bytes());
+    v.extend_from_slice(b"PNDRS09Q\x01");
+    v.push(op);
+    v.extend_from_slice(cap.bytes());
+    v.extend_from_slice(&request);
+    v.extend_from_slice(&object);
+    v.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    v.extend_from_slice(bytes);
+    Ok(v)
+}
+pub(crate) fn response(
+    op: u8,
+    request: &Id,
+    value: Result<(Receipt, Vec<u8>)>,
+) -> Zeroizing<Vec<u8>> {
+    let mut v = Zeroizing::new(vec![0; 4]);
+    v.extend_from_slice(b"PNDRS09R\x01");
+    v.push(op);
+    match value {
+        Ok((receipt, bytes)) => {
+            v.push(0);
+            v.extend_from_slice(request);
+            v.extend_from_slice(receipt.bytes());
+            v.extend_from_slice(&bytes);
+        }
+        Err(e) => {
+            v.push(e as u8);
+            v.extend_from_slice(request);
+        }
+    }
+    let len = (v.len() - 4) as u32;
+    v[..4].copy_from_slice(&len.to_be_bytes());
+    v
+}
+/// Client validation requires the independently saved service pin and expectation.
+fn verify_response(
+    raw: &[u8],
+    op: u8,
+    query: &Id,
+    namespace: &Id,
+    object: &Id,
+    pin: &Pin,
+    metrics: &Metrics,
+) -> Result<(Receipt, Vec<u8>)> {
+    if raw.len() < 4 + RESPONSE_FIXED
+        || raw.len() > 4 + MAX_RESPONSE
+        || u32::from_be_bytes(raw[..4].try_into().unwrap()) as usize != raw.len() - 4
+        || &raw[4..13] != b"PNDRS09R\x01"
+        || raw[13] != op
+        || raw[15..47] != *query
+    {
+        return Err(Error::Invalid);
+    }
+    if raw[14] != 0 {
+        if raw.len() != 4 + RESPONSE_FIXED {
+            return Err(Error::Invalid);
+        }
+        return Err(Error::from_byte(raw[14]).ok_or(Error::Invalid)?);
+    }
+    if raw.len() < 4 + RESPONSE_FIXED + RECEIPT_LEN {
+        return Err(Error::Invalid);
+    }
+    let receipt = Receipt::verify(&raw[47..365], pin, namespace, object, metrics)?;
+    let bytes = &raw[365..];
+    if op == 2 {
+        receipt.verify_bytes(bytes, metrics)?;
+    } else if op != 1 || !bytes.is_empty() {
+        return Err(Error::Invalid);
+    }
+    Ok((receipt, bytes.to_vec()))
+}
+
+/// PUT authentication binds the signed original association and exact submitted bytes.
+pub fn verify_put(
+    raw: &[u8],
+    cap: &Capability,
+    query: &Id,
+    object: &Id,
+    bytes: &[u8],
+    pin: &Pin,
+    metrics: &Metrics,
+) -> Result<Receipt> {
+    let (receipt, _) = verify_response(raw, 1, query, &cap.grant.namespace, object, pin, metrics)?;
+    let f = &receipt.fields;
+    if cap.grant.right != 1
+        || f.put_grant != cap.grant.id
+        || f.put_request != *query
+        || f.generation != cap.grant.generation
+    {
+        return Err(Error::Denied);
+    }
+    receipt.verify_bytes(bytes, metrics)?;
+    Ok(receipt)
+}
+pub fn verify_get(
+    raw: &[u8],
+    query: &Id,
+    namespace: &Id,
+    object: &Id,
+    pin: &Pin,
+    metrics: &Metrics,
+) -> Result<(Receipt, Vec<u8>)> {
+    verify_response(raw, 2, query, namespace, object, pin, metrics)
+}
