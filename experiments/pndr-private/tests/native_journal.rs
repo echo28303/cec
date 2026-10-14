@@ -141,56 +141,223 @@ fn identity(pid: u32) -> Result<u64> {
         .parse()
         .map_err(|_| Error::Storage)
 }
+fn private_root(root: &Path) -> Result<File> {
+    need(root.is_absolute())?;
+    for ancestor in root.ancestors() {
+        need(io(fs::symlink_metadata(ancestor))?.is_dir())?;
+    }
+    let f = io(OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(root))?;
+    let m = io(f.metadata())?;
+    need(m.is_dir() && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o7777 == 0o700)?;
+    Ok(f)
+}
+fn absent(p: &Path) -> Result<()> {
+    match fs::symlink_metadata(p) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err(Error::Storage),
+    }
+}
+fn private_file(f: &File, limit: u64) -> Result<()> {
+    let m = io(f.metadata())?;
+    need(
+        m.is_file()
+            && m.uid() == unsafe { libc::geteuid() }
+            && m.mode() & 0o7777 == 0o600
+            && m.nlink() == 1
+            && m.len() <= limit,
+    )
+}
+fn sink(parent: &File, name: &str, append: bool) -> Result<File> {
+    let name = std::ffi::CString::new(name).map_err(|_| Error::Storage)?;
+    let flags = libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
+    let flags = flags | if append { libc::O_APPEND } else { 0 };
+    let mut fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            flags | libc::O_CREAT | libc::O_EXCL,
+            0o600,
+        )
+    };
+    if fd < 0
+        && append
+        && std::io::Error::last_os_error().kind() == std::io::ErrorKind::AlreadyExists
+    {
+        fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
+    }
+    if fd < 0 {
+        return Err(Error::Storage);
+    }
+    let f = unsafe { File::from_raw_fd(fd) };
+    private_file(&f, if append { 1024 } else { 0 })?;
+    Ok(f)
+}
+fn setup_root(root: &Path) -> Result<()> {
+    let _parent = private_root(root)?;
+    for name in [
+        "producer",
+        "batch",
+        "fresh-restore",
+        "exits.txt",
+        "child-1.stdout",
+        "child-1.stderr",
+        "child-2.stdout",
+        "child-2.stderr",
+        "child-4.stdout",
+        "child-4.stderr",
+    ] {
+        absent(&root.join(name))?;
+    }
+    Ok(())
+}
 struct Owned {
     child: Child,
     start: u64,
+    executable: (u64, u64),
     reaped: Option<ExitStatus>,
     socket: UnixStream,
-    root: PathBuf,
     role: u8,
+    exits: File,
+    stdout_sink: File,
+    stderr_sink: File,
+    diagnostics: Option<(Vec<u8>, Vec<u8>)>,
+    evidence_failed: bool,
 }
 impl Owned {
     fn record(&mut self, s: ExitStatus) -> Result<()> {
+        // Observation precedes every fallible retention operation. A failed
+        // ledger write must never turn a reaped child back into a live child.
         self.reaped = Some(s);
         let text = format!("EXIT {} {:?} {:?}\n", self.role, s.code(), s.signal());
-        let mut f = io(OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(self.root.join("exits.txt")))?;
-        io(f.write_all(text.as_bytes()))?;
         if self.role != 3 {
-            print!("{text}");
+            let mut out = std::io::stdout().lock();
+            if out
+                .write_all(text.as_bytes())
+                .and_then(|_| out.flush())
+                .is_err()
+            {
+                self.evidence_failed = true;
+            }
+        }
+        // Role3's established parent capture is this pre-opened private ledger;
+        // successful fresh-probe stdout must remain empty. On retention error,
+        // its already-open stderr pipe carries the actual observation instead.
+        if self
+            .exits
+            .write_all(text.as_bytes())
+            .and_then(|_| self.exits.sync_data())
+            .is_err()
+        {
+            self.evidence_failed = true;
+        }
+        if self.evidence_failed {
+            self.evidence_failure();
+            return Err(Error::Storage);
         }
         Ok(())
     }
+    fn evidence_failure(&mut self) {
+        self.evidence_failed = true;
+        if let Some(s) = self.reaped {
+            let _ = writeln!(
+                std::io::stderr(),
+                "EXIT {} {:?} {:?}",
+                self.role,
+                s.code(),
+                s.signal()
+            );
+        }
+        let _ = writeln!(
+            std::io::stderr(),
+            "S12B_EVIDENCE_RETENTION_FAILURE {}",
+            self.role
+        );
+    }
+    fn drain(&mut self) -> Result<()> {
+        if self.diagnostics.is_none() {
+            fn read_pipe<P: Read + AsRawFd>(
+                pipe: Option<P>,
+                data: &mut Vec<u8>,
+            ) -> std::io::Result<()> {
+                if let Some(mut p) = pipe {
+                    // Do not block on an inherited writer after reaping. A
+                    // partial/oversize diagnostic is retained and refuses.
+                    let flags = unsafe { libc::fcntl(p.as_raw_fd(), libc::F_GETFL) };
+                    if flags < 0
+                        || unsafe {
+                            libc::fcntl(p.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK)
+                        } < 0
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Read::by_ref(&mut p).take(4097).read_to_end(data)?;
+                }
+                Ok(())
+            }
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let out_read = read_pipe(self.child.stdout.take(), &mut out);
+            let err_read = read_pipe(self.child.stderr.take(), &mut err);
+            let out_write = self
+                .stdout_sink
+                .write_all(&out)
+                .and_then(|_| self.stdout_sink.sync_data());
+            let err_write = self
+                .stderr_sink
+                .write_all(&err)
+                .and_then(|_| self.stderr_sink.sync_data());
+            self.diagnostics = Some((out, err));
+            if out_read.is_err() || err_read.is_err() || out_write.is_err() || err_write.is_err() {
+                self.evidence_failure();
+            }
+        }
+        if self.evidence_failed {
+            Err(Error::Storage)
+        } else {
+            Ok(())
+        }
+    }
     fn finish(&mut self) -> Result<()> {
-        let waiting = Instant::now();
-        while self.reaped.is_none() {
-            if let Some(s) = io(self.child.try_wait())? {
-                self.record(s)?;
-                break;
+        let waited = (|| {
+            let waiting = Instant::now();
+            while self.reaped.is_none() {
+                if let Some(s) = io(self.child.try_wait())? {
+                    self.record(s)?;
+                    break;
+                }
+                if waiting.elapsed() > Duration::from_secs(180) {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "S12B_POST_PROTOCOL_TIMEOUT {}",
+                        self.role
+                    );
+                    return Err(Error::Storage);
+                }
+                std::thread::sleep(Duration::from_millis(5));
             }
-            if waiting.elapsed() > Duration::from_secs(180) {
-                self.stop()?;
-                return Err(Error::Storage);
-            }
-            std::thread::sleep(Duration::from_millis(5));
+            Ok(())
+        })();
+        // Cleanup and drain happen even if observation/retention failed.
+        let stopped = if self.reaped.is_none() {
+            self.stop()
+        } else {
+            Ok(())
+        };
+        let drained = self.drain();
+        if stopped.is_err() && self.reaped.is_none() {
+            let _ = writeln!(std::io::stderr(), "S12B_OWNED_REAP_FAILURE {}", self.role);
         }
+        waited?;
+        stopped?;
+        drained?;
         let s = self.reaped.ok_or(Error::Storage)?;
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        if let Some(mut p) = self.child.stdout.take() {
-            io(p.by_ref().take(4097).read_to_end(&mut out))?;
-        }
-        if let Some(mut p) = self.child.stderr.take() {
-            io(p.by_ref().take(4097).read_to_end(&mut err))?;
-        }
-        io(file_new(&self.root.join(format!("child-{}.stdout", self.role)))?.write_all(&out))?;
-        io(file_new(&self.root.join(format!("child-{}.stderr", self.role)))?.write_all(&err))?;
+        let (out, err) = self.diagnostics.as_ref().ok_or(Error::Storage)?;
         need(s.success() && err.is_empty() && out.len() <= 4096)?;
         if self.role != 4 {
-            let t = std::str::from_utf8(&out).map_err(|_| Error::Encoding)?;
+            let t = std::str::from_utf8(out).map_err(|_| Error::Encoding)?;
             need(t.contains("1 passed; 0 failed") && !t.contains("FAILED"))?;
         } else {
             need(out.is_empty())?;
@@ -204,10 +371,11 @@ impl Owned {
         if let Some(s) = io(self.child.try_wait())? {
             return self.record(s);
         }
-        need(identity(self.child.id())? == self.start)?;
+        self.check_identity()?;
         if unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) } != 0 {
             return Err(Error::Storage);
         }
+        let _ = writeln!(std::io::stderr(), "S12B_CLEANUP_SIGNAL {} 15", self.role);
         let until = Instant::now() + Duration::from_secs(5);
         loop {
             if let Some(s) = io(self.child.try_wait())? {
@@ -218,17 +386,24 @@ impl Owned {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        need(identity(self.child.id())? == self.start)?;
+        self.check_identity()?;
         io(self.child.kill())?;
+        let _ = writeln!(std::io::stderr(), "S12B_CLEANUP_SIGNAL {} 9", self.role);
         let s = io(self.child.wait())?;
         self.record(s)
+    }
+    fn check_identity(&self) -> Result<()> {
+        need(identity(self.child.id())? == self.start)?;
+        let m = io(fs::metadata(format!("/proc/{}/exe", self.child.id())))?;
+        need((m.dev(), m.ino()) == self.executable)
     }
 }
 impl Drop for Owned {
     fn drop(&mut self) {
-        if self.reaped.is_none() && self.stop().is_err() {
-            eprintln!("S12B_OWNED_REAP_FAILURE");
+        if self.stop().is_err() && self.reaped.is_none() {
+            let _ = writeln!(std::io::stderr(), "S12B_OWNED_REAP_FAILURE {}", self.role);
         }
+        let _ = self.drain();
     }
 }
 fn spawn(
@@ -239,6 +414,17 @@ fn spawn(
     helper: &Path,
     role: u8,
 ) -> Result<Owned> {
+    let parent_dir = private_root(root)?;
+    need(childroot.parent() == Some(root))?;
+    absent(childroot)?;
+    // All fallible sink creation/validation precedes the child. These owned
+    // CLOEXEC handles are also used by finish/drop; never reopen create-only files.
+    let stdout_sink = sink(&parent_dir, &format!("child-{role}.stdout"), false)?;
+    let stderr_sink = sink(&parent_dir, &format!("child-{role}.stderr"), false)?;
+    let exits = sink(&parent_dir, "exits.txt", true)?;
+    let executable = io(fs::symlink_metadata(exe))?;
+    need(executable.is_file())?;
+    let executable = (executable.dev(), executable.ino());
     let (parent, child) = io(UnixStream::pair())?;
     io(parent.set_read_timeout(Some(Duration::from_secs(150))))?;
     io(parent.set_write_timeout(Some(Duration::from_secs(150))))?;
@@ -299,26 +485,43 @@ fn spawn(
             Ok(())
         });
     }
-    let process = io(command.spawn())?;
+    let process = command.spawn().map_err(|_| {
+        let _ = writeln!(std::io::stderr(), "S12B_SPAWN_NOT_STARTED {role}");
+        Error::Storage
+    })?;
     drop(child);
     let mut owned = Owned {
         child: process,
         start: 0,
+        executable,
         reaped: None,
         socket: parent,
-        root: root.to_owned(),
         role,
+        exits,
+        stdout_sink,
+        stderr_sink,
+        diagnostics: None,
+        evidence_failed: false,
     };
     match identity(owned.child.id()) {
         Ok(start) => owned.start = start,
         Err(error) => {
+            let _ = writeln!(std::io::stderr(), "S12B_IDENTITY_FAILURE {role}");
             // Only this unreaped child owns the peer. Closing IPC makes both
             // fixed helpers stop; do not signal an unverified PID identity.
             // The enclosing suite deadline and parent-death control remain.
             let closed = owned.socket.shutdown(std::net::Shutdown::Both);
-            let status = io(owned.child.wait())?;
-            owned.record(status)?;
-            io(closed)?;
+            match owned.child.wait() {
+                Ok(status) => {
+                    let _ = owned.record(status);
+                }
+                Err(_) => {
+                    let _ = writeln!(std::io::stderr(), "S12B_OWNED_REAP_FAILURE {role}");
+                }
+            }
+            if closed.is_err() {
+                let _ = writeln!(std::io::stderr(), "S12B_IPC_CLOSE_FAILURE {role}");
+            }
             return Err(error);
         }
     }
@@ -387,6 +590,7 @@ fn capture(producer: &mut Owned, root: &Path, name: &str, g: &SealingGrant) -> R
     })
 }
 fn setup(root: &Path, helper: &Path) -> Result<Fixture> {
+    setup_root(root)?;
     let mut producer = spawn(helper, true, root, &root.join("producer"), helper, 1)?;
     let mut b = vec![1];
     b.extend(random()?);
@@ -1007,7 +1211,20 @@ fn last_restore(f: Fixture) -> Result<()> {
     let c = counts(&reply[113..], 3)?;
     need(c[0] == 0 && c[4] == 1)?;
     child.finish()?;
-    println!("EXIT 3 Some(0) None");
+    // The probe has stopped. Forward only its actual bounded native exit
+    // record, never a status inferred from a successful delegated reply.
+    let _parent = private_root(&root.join("fresh-restore"))?;
+    let mut exit_record = io(OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(root.join("fresh-restore/exits.txt")))?;
+    private_file(&exit_record, 1024)?;
+    let mut text = String::new();
+    io(Read::by_ref(&mut exit_record)
+        .take(1025)
+        .read_to_string(&mut text))?;
+    need(text == "EXIT 3 Some(0) None\n")?;
+    print!("{text}");
     Ok(())
 }
 fn run() -> Result<()> {
