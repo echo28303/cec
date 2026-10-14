@@ -532,3 +532,82 @@ impl ServiceSigner {
         super::catalog::Page::parse(&body, &self.pin, &self.metrics)
     }
 }
+
+// S12e offers typed methods only. No generic journal-domain signing entry point.
+fn s12e_message(kind: u8, body: &[u8]) -> Zeroizing<Vec<u8>> {
+    let mut v = Zeroizing::new(b"CEC-PNDR-S12E-AUTH\x01".to_vec());
+    v.push(kind);
+    v.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    v.extend_from_slice(body);
+    v
+}
+impl Pin {
+    pub(crate) fn verify_journal_capability(
+        &self,
+        body: &[u8],
+        sig: &[u8],
+        m: &Metrics,
+    ) -> Result<()> {
+        let sig: [u8; 64] = sig.try_into().map_err(|_| Error::Invalid)?;
+        m.add(metric::VERIFY, 1);
+        self.key
+            .verify_strict(&s12e_message(1, body), &Signature::from_bytes(&sig))
+            .map_err(|_| Error::Denied)
+    }
+    pub(crate) fn verify_journal_receipt(
+        &self,
+        body: &[u8],
+        sig: &[u8],
+        m: &Metrics,
+    ) -> Result<()> {
+        let sig: [u8; 64] = sig.try_into().map_err(|_| Error::Invalid)?;
+        m.add(metric::VERIFY, 1);
+        self.key
+            .verify_strict(&s12e_message(2, body), &Signature::from_bytes(&sig))
+            .map_err(|_| Error::Denied)
+    }
+    pub(crate) fn verify_journal_observation(
+        &self,
+        body: &[u8],
+        sig: &[u8],
+        m: &Metrics,
+    ) -> Result<()> {
+        let sig: [u8; 64] = sig.try_into().map_err(|_| Error::Invalid)?;
+        m.add(metric::VERIFY, 1);
+        self.key
+            .verify_strict(&s12e_message(3, body), &Signature::from_bytes(&sig))
+            .map_err(|_| Error::Denied)
+    }
+}
+impl ServiceSigner {
+    pub(crate) fn journal_capability(
+        &self,
+        fields: super::journal::CapabilityFields,
+    ) -> Result<super::journal::Capability12> {
+        let mut body = fields.encode(&self.pin)?;
+        let sig = self.key.sign(&s12e_message(1, &body));
+        self.metrics.add(metric::CAP_SIGN, 1);
+        body.extend_from_slice(&sig.to_bytes());
+        super::journal::Capability12::parse(&body, &self.pin, &self.metrics)
+    }
+    pub(crate) fn journal_receipt(
+        &self,
+        fields: super::journal::RecordFields,
+    ) -> Result<super::journal::SignedReceipt> {
+        let mut body = fields.encode()?;
+        let sig = self.key.sign(&s12e_message(2, &body));
+        self.metrics.add(metric::RECEIPT_SIGN, 1);
+        body.extend_from_slice(&sig.to_bytes());
+        super::journal::SignedReceipt::parse(&body, &self.pin, &self.metrics)
+    }
+    pub(crate) fn journal_observation(
+        &self,
+        fields: super::journal::ObservationFields,
+    ) -> Result<super::journal::Observation> {
+        let mut body = fields.encode(&self.metrics)?;
+        let sig = self.key.sign(&s12e_message(3, &body));
+        self.metrics.add(metric::RECEIPT_SIGN, 1);
+        body.extend_from_slice(&sig.to_bytes());
+        super::journal::Observation::parse(&body, &fields.enrollment, &self.metrics)
+    }
+}

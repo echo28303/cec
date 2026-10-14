@@ -22,6 +22,8 @@ use zeroize::Zeroizing;
 pub mod admission;
 #[path = "catalog.rs"]
 pub mod catalog;
+#[path = "journal.rs"]
+pub mod journal;
 
 const N: &[u8] = b"N\x01";
 const L: &[u8] = b"L\x01";
@@ -130,9 +132,31 @@ struct Config {
     grants: Vec<Capability>,
     funded: Option<admission::FundedConfig>,
     catalog: Option<catalog::CatalogConfig>,
+    journal: Option<journal::JournalConfig>,
 }
 impl Config {
     fn parse(raw: Zeroizing<Vec<u8>>, signer: &ServiceSigner, metrics: &Metrics) -> Result<Self> {
+        if raw.starts_with(b"PNDRJ12F\x01") {
+            let (base, section) = journal::config_sections(&raw)?;
+            let mut parsed = Self::parse(Zeroizing::new(base.to_vec()), signer, metrics)?;
+            if parsed.catalog.is_none() || parsed.journal.is_some() {
+                return Err(Error::IntegrityFailure);
+            }
+            let funding = parsed.funded.as_ref().ok_or(Error::IntegrityFailure)?;
+            parsed.journal = Some(
+                journal::JournalConfig::parse(
+                    section,
+                    base,
+                    parsed.namespace,
+                    &funding.policy,
+                    signer,
+                    metrics,
+                )
+                .map_err(|_| Error::IntegrityFailure)?,
+            );
+            parsed.raw = raw;
+            return Ok(parsed);
+        }
         if raw.starts_with(b"PNDRS11N\x01") {
             let (base, funding, cat) = catalog::config_sections(&raw)?;
             let mut parsed = Self::parse(Zeroizing::new(base.to_vec()), signer, metrics)?;
@@ -207,6 +231,7 @@ impl Config {
             grants,
             funded,
             catalog: None,
+            journal: None,
         })
     }
 }
@@ -255,6 +280,21 @@ impl Store {
         grants: Vec<Grant>,
         funding: Option<(admission::Policy, Vec<admission::PermissionFields>)>,
         discovery: Option<(catalog::DiscoverFields, u64)>,
+        metrics: Arc<Metrics>,
+    ) -> Result<(Provisioned, Option<admission::FundedConfig>)> {
+        Self::provision_inner_all(
+            root, network, namespace, limits, grants, funding, discovery, None, metrics,
+        )
+    }
+    fn provision_inner_all(
+        root: &Path,
+        network: Id,
+        namespace: Id,
+        limits: Limits,
+        grants: Vec<Grant>,
+        funding: Option<(admission::Policy, Vec<admission::PermissionFields>)>,
+        discovery: Option<(catalog::DiscoverFields, u64)>,
+        journal_lane: Option<journal::LaneFields>,
         metrics: Arc<Metrics>,
     ) -> Result<(Provisioned, Option<admission::FundedConfig>)> {
         limits.validate()?;
@@ -317,6 +357,22 @@ impl Store {
         } else if discovery.is_some() {
             return Err(Error::Invalid);
         }
+        if let Some(lane) = journal_lane {
+            let base = Config::parse(Zeroizing::new(raw.to_vec()), &signer, &metrics)?;
+            if base.catalog.is_none() {
+                return Err(Error::Invalid);
+            }
+            let funded = base.funded.as_ref().ok_or(Error::Invalid)?;
+            let journal = journal::JournalConfig::create(
+                &raw,
+                namespace,
+                &funded.policy,
+                lane,
+                &signer,
+                &metrics,
+            )?;
+            raw = journal::wrap_config(&raw, &journal.encode())?;
+        }
         let config = Config::parse(raw, &signer, &metrics)?;
         private_write(root, "seed", &*seed, &metrics)?;
         private_write(root, "config", &config.raw, &metrics)?;
@@ -336,6 +392,9 @@ impl Store {
                 &metrics,
             ));
             batch.put(catalog::HEAD_KEY, h);
+        }
+        if let Some(journal) = &config.journal {
+            Self::journal_initial(journal, &metrics, &mut batch)?;
         }
         if config.funded.is_some() {
             batch.put(admission::ACCOUNTING, admission::initial_counts());
@@ -390,11 +449,14 @@ impl Store {
         clock: Arc<dyn admission::Clock>,
     ) -> Result<Self> {
         private_root(root)?;
-        let raw = private_read(root, "config", catalog::MAX_CONFIG)?;
+        let raw = private_read(root, "config", journal::MAX_CONFIG12)?;
         if raw.len() < 118 {
             return Err(Error::IntegrityFailure);
         }
-        let network = if raw.starts_with(b"PNDRS11N\x01") {
+        let network = if raw.starts_with(b"PNDRJ12F\x01") {
+            let (base, _) = journal::config_sections(&raw)?;
+            catalog::config_sections(base)?.0[9..41].try_into().unwrap()
+        } else if raw.starts_with(b"PNDRS11N\x01") {
             catalog::config_sections(&raw)?.0[9..41].try_into().unwrap()
         } else {
             raw[9..41].try_into().unwrap()
@@ -690,7 +752,7 @@ impl Store {
         self.guarded(self.audit_inner())
     }
     fn audit_inner(&self) -> Result<Counts> {
-        if self.required(N, catalog::MAX_CONFIG)? != *self.config.raw {
+        if self.required(N, journal::MAX_CONFIG12)? != *self.config.raw {
             return Err(Error::IntegrityFailure);
         }
         let mut objects = BTreeSet::new();
@@ -763,6 +825,7 @@ impl Store {
                         return Err(Error::IntegrityFailure);
                     }
                 }
+                _ if self.journal_key(k, v) => (),
                 _ if self.catalog_key(k, v) => (),
                 _ if self.admission_key(k, v) => (),
                 _ => return Err(Error::IntegrityFailure),
@@ -817,6 +880,7 @@ impl Store {
         }
         self.admission_audit()?;
         self.catalog_audit()?;
+        self.journal_audit()?;
         Ok(total)
     }
     #[cfg(test)]

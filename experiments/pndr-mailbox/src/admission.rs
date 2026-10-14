@@ -1205,6 +1205,27 @@ impl Store {
         }
         Ok(l)
     }
+    /// Read-only S12e bridge into the actual retained S10 ledger. Caller holds
+    /// the existing Store mutation mutex (or is performing unopened-state audit).
+    /// Original membership/association is immutable; only the latest funded term
+    /// may change through the existing S10 renewal protocol.
+    pub(super) fn retained_protection(
+        &self,
+        grant: &Id,
+        request: &Id,
+        current: bool,
+    ) -> Result<Protected> {
+        let ledger = self.ledger()?;
+        let original = ledger
+            .sets
+            .get(&key(b'P', &[grant, request]))
+            .ok_or(Error::Denied)?;
+        let latest = ledger.latest(original);
+        if current {
+            latest.current_at(self.now(&ledger)?)?;
+        }
+        Ok(latest.clone())
+    }
     // Nonlocking, independently reconstructed from validated funded source rows.
     // Called only with Store's mutation mutex held, or before publication at open.
     pub(super) fn catalog_sources(&self) -> Result<Vec<(u8, Vec<u8>)>> {

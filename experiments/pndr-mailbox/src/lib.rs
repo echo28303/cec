@@ -1,7 +1,7 @@
 //! Inactive owner-local opaque mailbox node. No wallet or public-network role.
 pub mod protocol;
 pub mod store;
-pub use store::{admission, catalog};
+pub use store::{admission, catalog, journal};
 
 use protocol::{Header, MAX_OBJECT, MAX_REQUEST, REQUEST_FIXED};
 use std::{
@@ -93,9 +93,15 @@ pub mod metric {
     pub const CAT_DECLARED_EVENTS: usize = 37;
     pub const COUNT: usize = 26;
     pub const S11_COUNT: usize = 38;
+    pub const JOURNAL_PREPARED: usize = 38;
+    pub const JOURNAL_SELECTED: usize = 39;
+    pub const JOURNAL_FENCED: usize = 40;
+    pub const JOURNAL_OBSERVED: usize = 41;
+    pub const JOURNAL_RECORD_BYTES: usize = 42;
+    pub const S12_COUNT: usize = 43;
 }
 pub struct Metrics {
-    values: [AtomicU64; metric::S11_COUNT],
+    values: [AtomicU64; metric::S12_COUNT],
 }
 impl Default for Metrics {
     fn default() -> Self {
@@ -118,6 +124,9 @@ impl Metrics {
         std::array::from_fn(|i| self.values[i].load(Ordering::SeqCst))
     }
     pub fn snapshot_s11(&self) -> [u64; metric::S11_COUNT] {
+        std::array::from_fn(|i| self.values[i].load(Ordering::SeqCst))
+    }
+    pub fn snapshot_s12(&self) -> [u64; metric::S12_COUNT] {
         std::array::from_fn(|i| self.values[i].load(Ordering::SeqCst))
     }
 }
@@ -328,6 +337,10 @@ pub enum Stage {
     BeforeReserve = 8,
     AfterReserveSync = 9,
     BeforeProtectWork = 10,
+    BeforeJournalWork = 11,
+    BeforeJournalBatch = 12,
+    AfterJournalPrepareSync = 13,
+    AfterJournalFenceSync = 14,
 }
 #[cfg(test)]
 pub type Hook = Arc<dyn Fn(Stage) -> Result<()> + Send + Sync>;
@@ -415,6 +428,7 @@ impl Node {
                         let mut query = [0; 32];
                         let mut s10 = false;
                         let mut s11 = false;
+                        let mut s12e = false;
                         let result: Result<Vec<u8>> = (|| {
                             let mut prefix = [0; 4];
                             read_deadline(&mut stream, &mut prefix, deadline, &metrics)?;
@@ -426,7 +440,38 @@ impl Node {
                             read_deadline(&mut stream, &mut tag, deadline, &metrics)?;
                             s10 = &tag[..8] == b"PNDRS10Q";
                             s11 = &tag[..8] == b"PNDRS11Q";
-                            if s11 {
+                            s12e = &tag[..8] == b"PNDRJ12Q";
+                            if s12e {
+                                if declared < journal::HEADER
+                                    || declared
+                                        .checked_add(4)
+                                        .is_none_or(|n| n > journal::MAX_WIRE)
+                                {
+                                    return Err(Error::Invalid);
+                                }
+                                let mut fixed = Zeroizing::new([0; journal::HEADER]);
+                                fixed[..9].copy_from_slice(&tag);
+                                read_deadline(&mut stream, &mut fixed[9..], deadline, &metrics)?;
+                                op = fixed[9];
+                                query.copy_from_slice(&fixed[380..412]);
+                                let h = journal::Header12::parse(
+                                    declared,
+                                    &fixed[..],
+                                    &store.pin(),
+                                    &metrics,
+                                )?;
+                                store.authorize12(&h.capability)?;
+                                // Stack bounded body: reject the length before any body allocation.
+                                let mut body = Zeroizing::new([0; journal::MAX_BODY]);
+                                read_deadline(
+                                    &mut stream,
+                                    &mut body[..h.length],
+                                    deadline,
+                                    &metrics,
+                                )?;
+                                let data = store.handle12(&h, &body[..h.length])?;
+                                Ok(journal::response(op, &query, Ok(data)).to_vec())
+                            } else if s11 {
                                 if declared > catalog::MAX_REQUEST11 {
                                     return Err(Error::Invalid);
                                 }
@@ -528,7 +573,9 @@ impl Node {
                         let raw = match result {
                             Ok(v) => Zeroizing::new(v),
                             Err(e) => {
-                                if s11 {
+                                if s12e {
+                                    journal::response(op, &query, Err(e))
+                                } else if s11 {
                                     catalog::response(op, &query, Err(e))
                                 } else if s10 {
                                     admission::response(op, &query, Err(e))
