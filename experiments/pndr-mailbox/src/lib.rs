@@ -1,7 +1,7 @@
 //! Inactive owner-local opaque mailbox node. No wallet or public-network role.
 pub mod protocol;
 pub mod store;
-pub use store::admission;
+pub use store::{admission, catalog};
 
 use protocol::{Header, MAX_OBJECT, MAX_REQUEST, REQUEST_FIXED};
 use std::{
@@ -79,10 +79,23 @@ pub mod metric {
     pub const UNITS_DEBIT: usize = 23;
     pub const RENEWAL: usize = 24;
     pub const EXACT_RETRY: usize = 25;
+    pub const CAT_HEAD_SIGN: usize = 26;
+    pub const CAT_PAGE_SIGN: usize = 27;
+    pub const CAT_AUDIT: usize = 28;
+    pub const CAT_OPEN: usize = 29;
+    pub const CAT_PAGE: usize = 30;
+    pub const GET: usize = 31;
+    pub const CAT_MATERIALIZED: usize = 32;
+    pub const CAT_PROTECTED: usize = 33;
+    pub const CAT_RENEWED: usize = 34;
+    pub const CAT_EVENT_BYTES: usize = 35;
+    pub const CAT_RETURNED_EVENTS: usize = 36;
+    pub const CAT_DECLARED_EVENTS: usize = 37;
     pub const COUNT: usize = 26;
+    pub const S11_COUNT: usize = 38;
 }
 pub struct Metrics {
-    values: [AtomicU64; metric::COUNT],
+    values: [AtomicU64; metric::S11_COUNT],
 }
 impl Default for Metrics {
     fn default() -> Self {
@@ -102,6 +115,9 @@ impl Metrics {
         self.values[i].fetch_max(n, Ordering::SeqCst);
     }
     pub fn snapshot(&self) -> [u64; metric::COUNT] {
+        std::array::from_fn(|i| self.values[i].load(Ordering::SeqCst))
+    }
+    pub fn snapshot_s11(&self) -> [u64; metric::S11_COUNT] {
         std::array::from_fn(|i| self.values[i].load(Ordering::SeqCst))
     }
 }
@@ -398,17 +414,44 @@ impl Node {
                         let mut op = 0;
                         let mut query = [0; 32];
                         let mut s10 = false;
+                        let mut s11 = false;
                         let result: Result<Vec<u8>> = (|| {
                             let mut prefix = [0; 4];
                             read_deadline(&mut stream, &mut prefix, deadline, &metrics)?;
                             let declared = u32::from_be_bytes(prefix) as usize;
-                            if !(REQUEST_FIXED..=admission::MAX_FRAME).contains(&declared) {
+                            if !(catalog::HEADER..=admission::MAX_FRAME).contains(&declared) {
                                 return Err(Error::Invalid);
                             }
                             let mut tag = [0; 9];
                             read_deadline(&mut stream, &mut tag, deadline, &metrics)?;
                             s10 = &tag[..8] == b"PNDRS10Q";
-                            if s10 {
+                            s11 = &tag[..8] == b"PNDRS11Q";
+                            if s11 {
+                                if declared > catalog::MAX_REQUEST11 {
+                                    return Err(Error::Invalid);
+                                }
+                                let mut fixed = Zeroizing::new([0; catalog::HEADER]);
+                                fixed[..9].copy_from_slice(&tag);
+                                read_deadline(&mut stream, &mut fixed[9..], deadline, &metrics)?;
+                                op = fixed[9];
+                                query.copy_from_slice(&fixed[253..285]);
+                                let h = catalog::Header11::parse(
+                                    declared,
+                                    &fixed[..],
+                                    &store.pin(),
+                                    &metrics,
+                                )?;
+                                store.authorize11(&h.capability)?;
+                                let mut body = Zeroizing::new([0; catalog::PAGE_REQUEST]);
+                                read_deadline(
+                                    &mut stream,
+                                    &mut body[..h.length],
+                                    deadline,
+                                    &metrics,
+                                )?;
+                                let data = store.handle11(&h, &body[..h.length])?;
+                                Ok(catalog::response(op, &query, Ok(data)).to_vec())
+                            } else if s10 {
                                 if declared < admission::HEADER {
                                     return Err(Error::Invalid);
                                 }
@@ -445,7 +488,7 @@ impl Node {
                                 let data = store.handle10(&h, &bytes)?;
                                 Ok(admission::response(op, &query, Ok(data)).to_vec())
                             } else {
-                                if declared > MAX_REQUEST {
+                                if !(REQUEST_FIXED..=MAX_REQUEST).contains(&declared) {
                                     return Err(Error::Invalid);
                                 }
                                 let mut fixed = Zeroizing::new([0; REQUEST_FIXED]);
@@ -485,7 +528,9 @@ impl Node {
                         let raw = match result {
                             Ok(v) => Zeroizing::new(v),
                             Err(e) => {
-                                if s10 {
+                                if s11 {
+                                    catalog::response(op, &query, Err(e))
+                                } else if s10 {
                                     admission::response(op, &query, Err(e))
                                 } else {
                                     protocol::response(op, &query, Err(e))

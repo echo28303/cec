@@ -997,7 +997,7 @@ impl Store {
         let mut seen = 0;
         while it.valid() {
             seen += 1;
-            if seen > 1600 {
+            if seen > self.catalog_row_limit() {
                 return Err(Error::IntegrityFailure);
             }
             let k = it.key().ok_or(Error::IntegrityFailure)?;
@@ -1205,6 +1205,28 @@ impl Store {
         }
         Ok(l)
     }
+    // Nonlocking, independently reconstructed from validated funded source rows.
+    // Called only with Store's mutation mutex held, or before publication at open.
+    pub(super) fn catalog_sources(&self) -> Result<Vec<(u8, Vec<u8>)>> {
+        let ledger = self.ledger()?;
+        let mut records = Vec::new();
+        for r in ledger.stages.values().filter(|r| r.materialized != 0) {
+            records.push((
+                1,
+                self.association(&r.ticket.fields.object)?
+                    .0
+                    .bytes()
+                    .to_vec(),
+            ));
+        }
+        for r in ledger.sets.values() {
+            records.push((2, r.bytes().to_vec()));
+        }
+        for r in ledger.renewals.values() {
+            records.push((3, r.bytes().to_vec()));
+        }
+        Ok(records)
+    }
     pub(super) fn admission_audit(&self) -> Result<()> {
         if self.funded() {
             self.ledger()
@@ -1221,6 +1243,7 @@ impl Store {
         if let Some(h) = &self.hook {
             h(match kind {
                 3 | 4 => super::super::Stage::BeforeProtect,
+                2 if self.config.catalog.is_some() => super::super::Stage::BeforeBatch,
                 _ => super::super::Stage::BeforeReserve,
             })?;
         }
@@ -1228,6 +1251,7 @@ impl Store {
             .write_opt(batch, &durability())
             .map_err(|_| Error::PersistenceUncertain)?;
         self.metrics.add(metric::SYNC_BATCH, 1);
+        self.catalog_committed(kind)?;
         #[cfg(test)]
         if let Some(h) = &self.hook {
             h(match kind {
@@ -1430,6 +1454,7 @@ impl Store {
                 r.materialized = now;
                 l.stages.insert(k.clone(), r.clone());
                 b.put(k, r.encode());
+                self.catalog_append(&mut b, 1, receipt.bytes())?;
                 self.persist(b, &l, 2)?;
                 let (read, stored) = self.association(&t.object)?;
                 if read.bytes() != receipt.bytes() || stored != bytes {
@@ -1514,6 +1539,7 @@ impl Store {
                 for a in &r.fields.members {
                     b.put(key(b'M', &[&a.object, &cf.grant, &h.request]), [1]);
                 }
+                self.catalog_append(&mut b, 2, r.bytes())?;
                 self.persist(b, &l, 3)?;
                 self.metrics.add(metric::PROTECTED_SET, 1);
                 self.metrics.add(metric::PROTECTED_MEMBER, n as u64);
@@ -1572,6 +1598,7 @@ impl Store {
                 l.renewals.insert(k.clone(), r.clone());
                 let mut b = WriteBatch::default();
                 b.put(k, &r.raw);
+                self.catalog_append(&mut b, 3, r.bytes())?;
                 self.persist(b, &l, 4)?;
                 self.metrics.add(metric::RENEWAL, 1);
                 self.metrics.add(metric::UNITS_DEBIT, charge);

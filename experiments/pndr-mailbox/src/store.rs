@@ -20,6 +20,8 @@ use zeroize::Zeroizing;
 
 #[path = "admission.rs"]
 pub mod admission;
+#[path = "catalog.rs"]
+pub mod catalog;
 
 const N: &[u8] = b"N\x01";
 const L: &[u8] = b"L\x01";
@@ -127,9 +129,35 @@ struct Config {
     limits: Limits,
     grants: Vec<Capability>,
     funded: Option<admission::FundedConfig>,
+    catalog: Option<catalog::CatalogConfig>,
 }
 impl Config {
     fn parse(raw: Zeroizing<Vec<u8>>, signer: &ServiceSigner, metrics: &Metrics) -> Result<Self> {
+        if raw.starts_with(b"PNDRS11N\x01") {
+            let (base, funding, cat) = catalog::config_sections(&raw)?;
+            let mut parsed = Self::parse(Zeroizing::new(base.to_vec()), signer, metrics)?;
+            let funded = admission::FundedConfig::parse(
+                funding,
+                signer,
+                &parsed.grants,
+                parsed.limits,
+                metrics,
+            )?;
+            if funded.encode() != funding {
+                return Err(Error::IntegrityFailure);
+            }
+            let catalog = catalog::CatalogConfig::parse(
+                cat,
+                &signer.pin,
+                &parsed.namespace,
+                &funded.policy,
+                metrics,
+            )?;
+            parsed.funded = Some(funded);
+            parsed.catalog = Some(catalog);
+            parsed.raw = raw;
+            return Ok(parsed);
+        }
         if raw.len() < 118
             || (&raw[..9] != b"PNDRS09N\x01" && &raw[..9] != b"PNDRS10N\x01")
             || raw[9..41] != *signer.pin.network()
@@ -178,6 +206,7 @@ impl Config {
             limits,
             grants,
             funded,
+            catalog: None,
         })
     }
 }
@@ -214,6 +243,20 @@ impl Store {
         funding: Option<(admission::Policy, Vec<admission::PermissionFields>)>,
         metrics: Arc<Metrics>,
     ) -> Result<(Provisioned, Option<admission::FundedConfig>)> {
+        Self::provision_inner_catalog(
+            root, network, namespace, limits, grants, funding, None, metrics,
+        )
+    }
+    fn provision_inner_catalog(
+        root: &Path,
+        network: Id,
+        namespace: Id,
+        limits: Limits,
+        grants: Vec<Grant>,
+        funding: Option<(admission::Policy, Vec<admission::PermissionFields>)>,
+        discovery: Option<(catalog::DiscoverFields, u64)>,
+        metrics: Arc<Metrics>,
+    ) -> Result<(Provisioned, Option<admission::FundedConfig>)> {
         limits.validate()?;
         if !(2..=8).contains(&grants.len()) {
             return Err(Error::Invalid);
@@ -236,7 +279,7 @@ impl Store {
         metrics.add(metric::KEY_GENERATION, 1);
         let signer = ServiceSigner::from_seed(&seed, network, metrics.clone())?;
         let mut raw = Zeroizing::new(
-            if funding.is_some() {
+            if funding.is_some() && discovery.is_none() {
                 b"PNDRS10N\x01"
             } else {
                 b"PNDRS09N\x01"
@@ -260,13 +303,19 @@ impl Store {
                 .into_iter()
                 .map(|f| signer.permission(f))
                 .collect::<Result<Vec<_>>>()?;
-            raw.extend_from_slice(
-                &admission::FundedConfig {
-                    policy,
-                    permissions,
-                }
-                .encode(),
-            );
+            let funded = admission::FundedConfig {
+                policy,
+                permissions,
+            };
+            if let Some((fields, reserved)) = discovery {
+                let discover = signer.catalog_capability(fields)?;
+                let cat = catalog::provisioned_section(discover, &funded.policy, reserved)?;
+                raw = catalog::wrap_config(&raw, &funded.encode(), &cat)?;
+            } else {
+                raw.extend_from_slice(&funded.encode());
+            }
+        } else if discovery.is_some() {
+            return Err(Error::Invalid);
         }
         let config = Config::parse(raw, &signer, &metrics)?;
         private_write(root, "seed", &*seed, &metrics)?;
@@ -277,6 +326,17 @@ impl Store {
             .map_err(|_| Error::StorageUnavailable)?;
         let mut batch = WriteBatch::default();
         batch.put(N, &*config.raw);
+        if let Some(c) = &config.catalog {
+            let mut h = 0u64.to_be_bytes().to_vec();
+            h.extend_from_slice(&catalog::initial_anchor(
+                &signer.pin,
+                &namespace,
+                c,
+                &config.raw,
+                &metrics,
+            ));
+            batch.put(catalog::HEAD_KEY, h);
+        }
         if config.funded.is_some() {
             batch.put(admission::ACCOUNTING, admission::initial_counts());
         }
@@ -330,11 +390,15 @@ impl Store {
         clock: Arc<dyn admission::Clock>,
     ) -> Result<Self> {
         private_root(root)?;
-        let raw = private_read(root, "config", 118 + 8 * CAP_LEN + admission::CONFIG_MAX)?;
+        let raw = private_read(root, "config", catalog::MAX_CONFIG)?;
         if raw.len() < 118 {
             return Err(Error::IntegrityFailure);
         }
-        let network = raw[9..41].try_into().unwrap();
+        let network = if raw.starts_with(b"PNDRS11N\x01") {
+            catalog::config_sections(&raw)?.0[9..41].try_into().unwrap()
+        } else {
+            raw[9..41].try_into().unwrap()
+        };
         let seed = private_read(root, "seed", 32)?;
         if seed.len() != 32 {
             return Err(Error::IntegrityFailure);
@@ -600,7 +664,8 @@ impl Store {
         })())
     }
     pub fn get(&self, cap: &Capability, object: Id) -> Result<(Receipt, Vec<u8>)> {
-        self.authorize(cap, 2)?;
+        self.metrics.add(metric::GET, 1);
+        self.authorize_catalog_access(cap.bytes(), catalog::Access::Read)?;
         let _guard = self.write.lock().map_err(|_| Error::StorageUnavailable)?;
         if self.poisoned.load(Ordering::SeqCst) {
             return Err(Error::StorageUnavailable);
@@ -625,7 +690,7 @@ impl Store {
         self.guarded(self.audit_inner())
     }
     fn audit_inner(&self) -> Result<Counts> {
-        if self.required(N, 118 + 8 * CAP_LEN + admission::CONFIG_MAX)? != *self.config.raw {
+        if self.required(N, catalog::MAX_CONFIG)? != *self.config.raw {
             return Err(Error::IntegrityFailure);
         }
         let mut objects = BTreeSet::new();
@@ -636,7 +701,7 @@ impl Store {
         iterator.seek_to_first();
         while iterator.valid() {
             seen += 1;
-            if seen > if self.funded() { 1600 } else { 3 * 256 + 12 } {
+            if seen > self.catalog_row_limit() {
                 return Err(Error::IntegrityFailure);
             }
             let k = iterator.key().ok_or(Error::IntegrityFailure)?;
@@ -698,6 +763,7 @@ impl Store {
                         return Err(Error::IntegrityFailure);
                     }
                 }
+                _ if self.catalog_key(k, v) => (),
                 _ if self.admission_key(k, v) => (),
                 _ => return Err(Error::IntegrityFailure),
             }
@@ -750,6 +816,7 @@ impl Store {
             }
         }
         self.admission_audit()?;
+        self.catalog_audit()?;
         Ok(total)
     }
     #[cfg(test)]

@@ -482,3 +482,53 @@ impl ServiceSigner {
         super::admission::Protected::parse(&body, &self.pin, &self.metrics)
     }
 }
+
+// S11 has separate typed service domains; S09/S10 signing stays unchanged.
+fn s11_message(kind: u8, body: &[u8]) -> Zeroizing<Vec<u8>> {
+    let mut v = Zeroizing::new(b"CEC-PNDR-S11-AUTH\x01".to_vec());
+    v.push(kind);
+    v.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    v.extend_from_slice(body);
+    v
+}
+impl Pin {
+    pub(crate) fn verify_s11(&self, kind: u8, body: &[u8], sig: &[u8], m: &Metrics) -> Result<()> {
+        let sig: [u8; 64] = sig.try_into().map_err(|_| Error::Invalid)?;
+        m.add(metric::VERIFY, 1);
+        self.key
+            .verify_strict(&s11_message(kind, body), &Signature::from_bytes(&sig))
+            .map_err(|_| Error::Denied)
+    }
+}
+impl ServiceSigner {
+    pub(crate) fn catalog_capability(
+        &self,
+        fields: super::catalog::DiscoverFields,
+    ) -> Result<super::catalog::Discover> {
+        let mut body = fields.encode(&self.pin)?;
+        let sig = self.key.sign(&s11_message(1, &body));
+        self.metrics.add(metric::CAP_SIGN, 1);
+        body.extend_from_slice(&sig.to_bytes());
+        super::catalog::Discover::parse(&body, &self.pin, &self.metrics)
+    }
+    pub(crate) fn catalog_head(
+        &self,
+        fields: super::catalog::HeadFields,
+    ) -> Result<super::catalog::Head> {
+        let mut body = fields.encode()?;
+        let sig = self.key.sign(&s11_message(2, &body));
+        self.metrics.add(metric::CAT_HEAD_SIGN, 1);
+        body.extend_from_slice(&sig.to_bytes());
+        super::catalog::Head::verify(&body, &fields.enrollment, &fields.challenge, &self.metrics)
+    }
+    pub(crate) fn catalog_page(
+        &self,
+        fields: super::catalog::PageFields,
+    ) -> Result<super::catalog::Page> {
+        let mut body = fields.encode()?;
+        let sig = self.key.sign(&s11_message(3, &body));
+        self.metrics.add(metric::CAT_PAGE_SIGN, 1);
+        body.extend_from_slice(&sig.to_bytes());
+        super::catalog::Page::parse(&body, &self.pin, &self.metrics)
+    }
+}
