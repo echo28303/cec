@@ -28,8 +28,8 @@ use std::{
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{
-        Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
     },
 };
 
@@ -223,6 +223,36 @@ pub struct RootedPrivateSelection {
     pub legacy_source_cipher_sha: Option<Hash>,
 }
 
+/// Strict source selection DATA used by the separate native archive verifier.
+/// This validates canonical bytes and their binding only; it cannot construct a
+/// writer lease, replay completion, or publication permit.
+pub fn validate_rooted_private_data(
+    head_bytes: &[u8],
+    private_bytes: &[u8],
+    context: &Context,
+    wallet: Hash,
+) -> Result<RootedPrivateSelection> {
+    let head = match decode_selection(head_bytes, context, wallet)? {
+        Selected::Joint(head, _) if head.private_kind == 2 => head,
+        _ => return Err(Error::MigrationRequired),
+    };
+    if hash(private_bytes) != head.private_closure {
+        return Err(Error::Corrupt);
+    }
+    let private: RootedPrivateSelection = decode(private_bytes, MAX_HEAD)?;
+    if private.generation != head.generation
+        || private.source_selection_sha != head.previous_head
+        || private.wallet != head.wallet
+        || private.context != head.context
+        || private.manifest_cipher_len == 0
+        || private.manifest_cipher_len > MAX_OBJECT
+        || private.rooted_manifest_commitment == [0; 32]
+    {
+        return Err(Error::Corrupt);
+    }
+    Ok(private)
+}
+
 /// Only the crate-private factory consuming actual CompletedReplay constructs
 /// this opaque candidate. It binds the verified previous protected record,
 /// previous height/app hash, all intermediate header previous-state linkages,
@@ -364,6 +394,7 @@ pub struct ProtectedReadLease {
     selected_sha: Hash,
     context: Context,
     wallet: Hash,
+    publication: PublicationMode,
 }
 impl ProtectedReadLease {
     /// Every authenticated query checks this before interpreting rooted data.
@@ -384,6 +415,22 @@ impl ProtectedReadLease {
         )?;
         if hash(&current) != self.selected_sha {
             return Err(Error::Stale);
+        }
+        match &self.publication {
+            PublicationMode::Enrolled(authority) => authority
+                .check_current(self.selected_sha)
+                .map_err(publication_error)?,
+            PublicationMode::Legacy
+                if crate::pndr_publication::marker_present(&self.keyring)
+                    .map_err(publication_error)? =>
+            {
+                return Err(Error::Poisoned);
+            }
+            PublicationMode::Guarded => {
+                crate::pndr_publication::validate_guarded_marker(&self.keyring)
+                    .map_err(publication_error)?
+            }
+            _ => (),
         }
         Ok(())
     }
@@ -416,8 +463,51 @@ pub struct OpenedJointHead {
     expected_wallet: Hash,
     poisoned: bool,
     publication_budget: Option<cec_ledger::page_store::PublicationBudget>,
+    publication: PublicationMode,
     #[cfg(test)]
     fail_after_replace: bool,
+}
+
+#[derive(Clone)]
+enum PublicationMode {
+    Legacy,
+    Guarded,
+    Enrolled(Arc<crate::pndr_publication::Authority>),
+}
+
+/// Exact durable candidate DATA under the current owned native lease. It is not
+/// a selected head or a publication permit, and has no public data constructor.
+pub struct PreparedPublication {
+    source: Hash,
+    head: Head,
+    record: ReplayRecord,
+    encoded: Vec<u8>,
+    metadata: Vec<(Hash, Vec<u8>)>,
+    binding: cec_core::pndr_publication::NativeBinding,
+}
+impl PreparedPublication {
+    pub fn source_hash(&self) -> Hash {
+        self.source
+    }
+    pub fn head_bytes(&self) -> &[u8] {
+        &self.encoded
+    }
+    pub fn metadata_objects(&self) -> &[(Hash, Vec<u8>)] {
+        &self.metadata
+    }
+    pub fn binding(&self) -> &cec_core::pndr_publication::NativeBinding {
+        &self.binding
+    }
+}
+fn publication_error(error: crate::pndr_publication::Error) -> Error {
+    use crate::pndr_publication::Error as E;
+    match error {
+        E::Io => Error::Io,
+        E::Permissions => Error::Permissions,
+        E::Stale | E::Historical => Error::Stale,
+        E::Protocol | E::Fork => Error::Corrupt,
+        E::Unavailable | E::Guarded | E::UnknownDecision => Error::Poisoned,
+    }
 }
 
 impl OpenedJointHead {
@@ -432,6 +522,139 @@ impl OpenedJointHead {
     /// The object directory must already exist separately; no identity is made.
     /// A v1 anchor may be opened for later migration, but exposes no replay tip.
     pub fn open(keyring: &Path, objects: &Path, context: Context, wallet: Hash) -> Result<Self> {
+        Self::open_mode(keyring, objects, context, wallet, PublicationMode::Legacy)
+    }
+    /// Guarded data/history recovery cannot create a current writer. The marker
+    /// survives process loss and ordinary opens refuse the same destination.
+    pub fn open_guarded(
+        keyring: &Path,
+        objects: &Path,
+        context: Context,
+        wallet: Hash,
+    ) -> Result<Self> {
+        Self::open_mode(keyring, objects, context, wallet, PublicationMode::Guarded)
+    }
+    pub fn open_publication(
+        keyring: &Path,
+        objects: &Path,
+        context: Context,
+        wallet: Hash,
+        authority: Arc<crate::pndr_publication::Authority>,
+    ) -> Result<Self> {
+        Self::open_mode(
+            keyring,
+            objects,
+            context,
+            wallet,
+            PublicationMode::Enrolled(authority),
+        )
+    }
+    pub fn initialize_recovery_guard(keyring: &Path) -> Result<()> {
+        private_dir_chain(keyring)?;
+        crate::pndr_publication::initialize_guard(keyring).map_err(publication_error)
+    }
+    pub fn mark_recovery_guarded(&mut self) -> Result<()> {
+        if !crate::pndr_publication::marker_present(&self.keyring).map_err(publication_error)? {
+            Self::initialize_recovery_guard(&self.keyring)?;
+        }
+        self.publication = PublicationMode::Guarded;
+        Ok(())
+    }
+    pub fn activate_publication(
+        &mut self,
+        authority: Arc<crate::pndr_publication::Authority>,
+    ) -> Result<()> {
+        self.check_current()?;
+        authority
+            .check_native_context(&self.expected_context, self.expected_wallet)
+            .map_err(publication_error)?;
+        authority
+            .attach(&self.keyring, self.selected_hash, true)
+            .map_err(publication_error)?;
+        self.publication = PublicationMode::Enrolled(authority);
+        self.check_writable()
+    }
+    /// Enroll an already verified native selection as the new publication
+    /// ledger's genesis. ZERO is the ledger parent, not native ancestry.
+    /// Persist guarded mode before any remote decision can be made.
+    pub fn bootstrap_publication(
+        &mut self,
+        authority: Arc<crate::pndr_publication::Authority>,
+        archive: Vec<u8>,
+    ) -> Result<()> {
+        self.check_current()?;
+        if matches!(self.publication, PublicationMode::Enrolled(_)) || authority.generation() != 1 {
+            return Err(Error::Stale);
+        }
+        authority
+            .check_native_context(&self.expected_context, self.expected_wallet)
+            .map_err(publication_error)?;
+        let private = self.private_manifest_hash()?;
+        let source_private =
+            serde_json::to_vec(&self.private_selection()?).map_err(|_| Error::Codec)?;
+        let public = self.public_record_hash()?;
+        let mut command = b"CEC-PNDR-NATIVE-SELECT-v1\0".to_vec();
+        command.extend([0u8; 32]);
+        command.extend(private);
+        command.extend(public);
+        command.push(3);
+        let binding = cec_core::pndr_publication::NativeBinding {
+            parent: [0; 32],
+            head: self.selected_hash,
+            private_manifest: private,
+            public_record: public,
+            command: hash(&command),
+            command_kind: 3,
+            archive_digest: crate::pndr_archive::digest(&archive),
+            archive_length: archive.len() as u64,
+        };
+        let token = self.with_identity_reader(|file| {
+            let mut identity = Vec::new();
+            Read::by_ref(file)
+                .take(257)
+                .read_to_end(&mut identity)
+                .map_err(|_| Error::Io)?;
+            let result = authority
+                .verify_archive(
+                    binding.clone(),
+                    &self.selected_bytes,
+                    &self.selected_bytes,
+                    &source_private,
+                    &identity,
+                    archive,
+                )
+                .map_err(publication_error);
+            for byte in &mut identity {
+                unsafe {
+                    std::ptr::write_volatile(byte, 0);
+                }
+            }
+            result
+        })?;
+        self.check_current()?;
+        self.mark_recovery_guarded()?;
+        authority
+            .publish(&binding, &token)
+            .map_err(publication_error)?;
+        self.activate_publication(authority)
+    }
+    pub fn requires_publication_archive(&self) -> bool {
+        matches!(self.publication, PublicationMode::Enrolled(_))
+    }
+    pub fn check_writable(&self) -> Result<()> {
+        self.check_current()?;
+        if matches!(self.publication, PublicationMode::Guarded) {
+            return Err(Error::Poisoned);
+        }
+        Ok(())
+    }
+    fn open_mode(
+        keyring: &Path,
+        objects: &Path,
+        context: Context,
+        wallet: Hash,
+        publication: PublicationMode,
+    ) -> Result<Self> {
         if !cfg!(target_os = "linux") {
             return Err(Error::Unsupported);
         }
@@ -439,6 +662,17 @@ impl OpenedJointHead {
         private_dir_chain(objects)?;
         let keyring = keyring.canonicalize().map_err(|_| Error::Io)?;
         let objects = objects.canonicalize().map_err(|_| Error::Io)?;
+        match &publication {
+            PublicationMode::Legacy
+                if crate::pndr_publication::marker_present(&keyring)
+                    .map_err(publication_error)? =>
+            {
+                return Err(Error::Poisoned);
+            }
+            PublicationMode::Guarded => crate::pndr_publication::validate_guarded_marker(&keyring)
+                .map_err(publication_error)?,
+            _ => (),
+        }
         if keyring.starts_with(&objects) || objects.starts_with(&keyring) {
             return Err(Error::Permissions);
         }
@@ -474,6 +708,7 @@ impl OpenedJointHead {
             expected_wallet: wallet,
             poisoned: false,
             publication_budget: None,
+            publication,
             #[cfg(test)]
             fail_after_replace: false,
         };
@@ -481,6 +716,14 @@ impl OpenedJointHead {
         // Retry durability when reopening after an uncertain selected-head sync.
         opened.sync_directory(&opened.keyring)?;
         opened.sync_directory(&opened.objects)?;
+        if let PublicationMode::Enrolled(authority) = &opened.publication {
+            authority
+                .check_native_context(&opened.expected_context, opened.expected_wallet)
+                .map_err(publication_error)?;
+            authority
+                .attach(&opened.keyring, opened.selected_hash, false)
+                .map_err(publication_error)?;
+        }
         Ok(opened)
     }
 
@@ -653,6 +896,7 @@ impl OpenedJointHead {
             selected_sha: self.selected_hash,
             context: self.expected_context.clone(),
             wallet: self.expected_wallet,
+            publication: self.publication.clone(),
         })
     }
 
@@ -711,7 +955,7 @@ impl OpenedJointHead {
     /// construct PrivateCandidate; the rooted wallet adapter must validate the
     /// complete encrypted index/intent/policy closure before sealing a candidate.
     pub fn stage_ciphertext_object(&mut self, bytes: &[u8]) -> Result<Hash> {
-        self.check_current()?;
+        self.check_writable()?;
         self.set_poisoned(true);
         let id = self.publish(bytes)?;
         self.set_poisoned(false);
@@ -811,7 +1055,14 @@ impl OpenedJointHead {
     }
 
     pub fn commit_private(&mut self, private: RootedPrivateSelection) -> Result<()> {
-        self.check_current()?;
+        let prepared = self.prepare_private(private)?;
+        self.finish_publication(prepared, None)
+    }
+    pub fn prepare_private(
+        &mut self,
+        private: RootedPrivateSelection,
+    ) -> Result<PreparedPublication> {
+        self.check_writable()?;
         let (old, record) = match &self.selected {
             Selected::Joint(h, r) => (h.clone(), r.clone()),
             _ => return Err(Error::MigrationRequired),
@@ -825,7 +1076,7 @@ impl OpenedJointHead {
         }
         self.set_poisoned(true);
         let private_closure = self.publish(&canonical(&private, MAX_HEAD)?)?;
-        self.install(
+        self.prepare_install(
             Head {
                 generation,
                 previous_head: self.selected_hash,
@@ -971,7 +1222,15 @@ impl OpenedJointHead {
         private: RootedPrivateSelection,
         replay: ReplayCandidate,
     ) -> Result<()> {
-        self.check_current()?;
+        let prepared = self.prepare_joint(private, replay)?;
+        self.finish_publication(prepared, None)
+    }
+    pub fn prepare_joint(
+        &mut self,
+        private: RootedPrivateSelection,
+        replay: ReplayCandidate,
+    ) -> Result<PreparedPublication> {
+        self.check_writable()?;
         if replay.selected_hash != self.selected_hash {
             return Err(Error::Stale);
         }
@@ -1020,7 +1279,7 @@ impl OpenedJointHead {
             return Err(Error::Corrupt);
         }
         let public_record = self.publish(&canonical(&replay.record, MAX_RECORD)?)?;
-        self.install(
+        self.prepare_install(
             Head {
                 version: 2,
                 context: self.expected_context.clone(),
@@ -1158,6 +1417,22 @@ impl OpenedJointHead {
         )? != self.selected_bytes
         {
             return Err(Error::Stale);
+        }
+        match &self.publication {
+            PublicationMode::Enrolled(authority) => authority
+                .check_current(self.selected_hash)
+                .map_err(publication_error)?,
+            PublicationMode::Legacy
+                if crate::pndr_publication::marker_present(&self.keyring)
+                    .map_err(publication_error)? =>
+            {
+                return Err(Error::Poisoned);
+            }
+            PublicationMode::Guarded => {
+                crate::pndr_publication::validate_guarded_marker(&self.keyring)
+                    .map_err(publication_error)?
+            }
+            _ => (),
         }
         Ok(())
     }
@@ -1357,8 +1632,136 @@ impl OpenedJointHead {
         Ok(id)
     }
     fn install(&mut self, head: Head, record: ReplayRecord) -> Result<()> {
+        let prepared = self.prepare_install(head, record)?;
+        self.finish_publication(prepared, None)
+    }
+    fn prepare_install(&mut self, head: Head, record: ReplayRecord) -> Result<PreparedPublication> {
         let mut encoded = JOINT.to_vec();
         encoded.extend(canonical(&head, MAX_HEAD - JOINT.len())?);
+        let private = self.read_rooted_private(head.private_closure);
+        let manifest = if head.private_kind == 2 {
+            private?.manifest_cipher_sha
+        } else {
+            self.read_closure(head.private_closure)?.manifest
+        };
+        let mut command = b"CEC-PNDR-NATIVE-SELECT-v1\0".to_vec();
+        command.extend(self.selected_hash);
+        command.extend(manifest);
+        command.extend(head.public_record);
+        let command_kind = match &self.selected {
+            Selected::Joint(old, _) if old.public_record == head.public_record => 1,
+            _ => 2,
+        };
+        command.push(command_kind);
+        let binding = cec_core::pndr_publication::NativeBinding {
+            parent: self.selected_hash,
+            head: hash(&encoded),
+            private_manifest: manifest,
+            public_record: head.public_record,
+            command: hash(&command),
+            command_kind,
+            archive_digest: [0; 32],
+            archive_length: 0,
+        };
+        let mut metadata = Vec::with_capacity(3);
+        let private_limit = if head.private_kind == 2 {
+            MAX_HEAD
+        } else {
+            MAX_CLOSURE
+        };
+        let public_limit = if record.public_kind == 2 {
+            MAX_DESCRIPTOR
+        } else {
+            MAX_CLOSURE
+        };
+        for (id, limit) in [
+            (head.private_closure, private_limit),
+            (head.public_record, MAX_RECORD),
+            (record.closure, public_limit),
+        ] {
+            if !metadata.iter().any(|(seen, _)| *seen == id) {
+                metadata.push((id, self.read_object(id, limit)?));
+            }
+        }
+        let prepared = PreparedPublication {
+            source: self.selected_hash,
+            head,
+            record,
+            encoded,
+            metadata,
+            binding,
+        };
+        self.set_poisoned(false);
+        Ok(prepared)
+    }
+    /// Full native parser/auditor completion bound to this exact opaque staged
+    /// candidate. There is no token factory accepting an asserted digest/pass.
+    pub fn verify_publication_archive(
+        &self,
+        prepared: &mut PreparedPublication,
+        archive: Vec<u8>,
+    ) -> Result<crate::pndr_archive::ProtectedArchive> {
+        self.check_writable()?;
+        if prepared.source != self.selected_hash {
+            return Err(Error::Stale);
+        }
+        let authority = match &self.publication {
+            PublicationMode::Enrolled(a) => a,
+            _ => return Err(Error::Unsupported),
+        };
+        prepared.binding.archive_digest = crate::pndr_archive::digest(&archive);
+        prepared.binding.archive_length = archive.len() as u64;
+        let source_private =
+            serde_json::to_vec(&self.private_selection()?).map_err(|_| Error::Codec)?;
+        let token = self.with_identity_reader(|file| {
+            let mut identity = Vec::new();
+            Read::by_ref(file)
+                .take(257)
+                .read_to_end(&mut identity)
+                .map_err(|_| Error::Io)?;
+            let result = authority
+                .verify_archive(
+                    prepared.binding.clone(),
+                    &prepared.encoded,
+                    &self.selected_bytes,
+                    &source_private,
+                    &identity,
+                    archive,
+                )
+                .map_err(publication_error);
+            for byte in &mut identity {
+                unsafe {
+                    std::ptr::write_volatile(byte, 0);
+                }
+            }
+            result
+        })?;
+        self.check_writable()?;
+        if prepared.source != self.selected_hash {
+            return Err(Error::Stale);
+        }
+        Ok(token)
+    }
+    pub fn finish_publication(
+        &mut self,
+        prepared: PreparedPublication,
+        archive: Option<crate::pndr_archive::ProtectedArchive>,
+    ) -> Result<()> {
+        self.check_writable()?;
+        if prepared.source != self.selected_hash {
+            return Err(Error::Stale);
+        }
+        if self.requires_publication_archive() && archive.is_none() {
+            return Err(Error::Poisoned);
+        }
+        self.set_poisoned(true);
+        let PreparedPublication {
+            head,
+            record,
+            encoded,
+            binding,
+            ..
+        } = prepared;
         // Retain exact previous independent anchor in the keyring, not the wallet.
         let history = self
             .keyring
@@ -1448,6 +1851,14 @@ impl OpenedJointHead {
             retained_files,
         )?;
         self.sync_directory(&self.keyring)?;
+        if let PublicationMode::Enrolled(authority) = &self.publication {
+            authority
+                .publish(&binding, archive.as_ref().ok_or(Error::Poisoned)?)
+                .map_err(publication_error)?;
+            authority
+                .before_materialize(&binding)
+                .map_err(publication_error)?;
+        }
         fs::rename(&temporary, self.keyring.join("current-head")).map_err(|_| Error::Io)?;
         if let Some(p) = &permit {
             p.materialized(
@@ -1467,6 +1878,14 @@ impl OpenedJointHead {
         self.selected_hash = hash(&encoded);
         self.selected_bytes = encoded;
         self.selected = Selected::Joint(head, record);
+        if let PublicationMode::Enrolled(authority) = &self.publication {
+            // This is post-install classification, not a second commit point.
+            // A fence after the shared decision preserves this historical head
+            // but may not turn delayed copying into current old-writer success.
+            authority
+                .check_current(self.selected_hash)
+                .map_err(publication_error)?;
+        }
         self.set_poisoned(false);
         Ok(())
     }
@@ -1737,7 +2156,7 @@ fn durable_new(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{DirBuilderExt, symlink};
+    use std::os::unix::fs::{symlink, DirBuilderExt};
 
     struct Fixture {
         root: PathBuf,

@@ -1,0 +1,245 @@
+//! Bounded owner-only IPC to the source-bound separate-graph coordinator.
+//! All returned data is still untrusted until Authority verifies both domains.
+use crate::pndr_publication::{Error, Floor, Observation, Publication, Result, Transport};
+use cec_core::pndr_publication::{Id, NativeBinding, MAX_STATEMENT};
+use std::{
+    fs,
+    io::{Read, Write},
+    os::unix::{
+        fs::{FileTypeExt, MetadataExt},
+        net::UnixStream,
+    },
+    path::{Path, PathBuf},
+    time::Duration,
+};
+const REQUEST: &[u8] = b"PNDR-NATIVE-COORD-v1\n";
+const RESPONSE: &[u8] = b"PNDR-NATIVE-COORD-RESULT-v1\n";
+const MAX_RESPONSE: usize = 65536;
+const MAX_REQUEST: usize = 64 * 1024 * 1024 + 32768;
+pub struct UnixTransport {
+    endpoint: PathBuf,
+}
+impl UnixTransport {
+    pub fn new(endpoint: &Path) -> Result<Self> {
+        validate_endpoint(endpoint)?;
+        Ok(Self {
+            endpoint: endpoint.to_path_buf(),
+        })
+    }
+    fn request(&self, op: u8, body: &[u8]) -> Result<Vec<u8>> {
+        validate_endpoint(&self.endpoint)?;
+        if body.len() > MAX_REQUEST {
+            return Err(Error::Protocol);
+        }
+        let mut stream = UnixStream::connect(&self.endpoint).map_err(|_| Error::Unavailable)?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(600)))
+            .map_err(|_| Error::Io)?;
+        stream
+            .set_write_timeout(Some(Duration::from_secs(600)))
+            .map_err(|_| Error::Io)?;
+        let ambiguous = || {
+            if op == 3 {
+                Error::UnknownDecision
+            } else {
+                Error::Unavailable
+            }
+        };
+        stream
+            .write_all(REQUEST)
+            .and_then(|_| stream.write_all(&[op]))
+            .and_then(|_| stream.write_all(&(body.len() as u64).to_be_bytes()))
+            .and_then(|_| stream.write_all(body))
+            .map_err(|_| ambiguous())?;
+        stream
+            .shutdown(std::net::Shutdown::Write)
+            .map_err(|_| ambiguous())?;
+        let mut magic = vec![0; RESPONSE.len()];
+        stream.read_exact(&mut magic).map_err(|_| ambiguous())?;
+        if magic != RESPONSE {
+            return Err(Error::Protocol);
+        }
+        let mut status = [0];
+        stream.read_exact(&mut status).map_err(|_| ambiguous())?;
+        let mut length = [0; 8];
+        stream.read_exact(&mut length).map_err(|_| ambiguous())?;
+        let length = usize::try_from(u64::from_be_bytes(length)).map_err(|_| Error::Protocol)?;
+        if length > MAX_RESPONSE {
+            return Err(Error::Protocol);
+        }
+        let mut out = vec![0; length];
+        stream.read_exact(&mut out).map_err(|_| ambiguous())?;
+        let mut tail = [0];
+        if stream.read(&mut tail).map_err(|_| ambiguous())? != 0 {
+            return Err(Error::Protocol);
+        }
+        status_result(status[0])?;
+        Ok(out)
+    }
+}
+impl Transport for UnixTransport {
+    fn observe(&self, challenge: Id, floors: [Floor; 2]) -> [Result<Observation>; 2] {
+        let mut request = challenge.to_vec();
+        for floor in floors {
+            request.extend(floor.revision.to_be_bytes());
+            request.extend(floor.cut);
+        }
+        let raw = match self.request(1, &request) {
+            Ok(v) => v,
+            Err(e) => return [Err(e), Err(e)],
+        };
+        let mut reader = Reader::new(&raw);
+        let result = (|| -> Result<[Result<Observation>; 2]> {
+            let mut one = || -> Result<Result<Observation>> {
+                let status = reader.byte()?;
+                let blob = reader.blob(MAX_RESPONSE)?;
+                if status != 0 {
+                    if !blob.is_empty() {
+                        return Err(Error::Protocol);
+                    }
+                    return Ok(Err(status_error(status)?));
+                }
+                Ok(Ok(observation(blob)?))
+            };
+            let outcomes = [one()?, one()?];
+            reader.end()?;
+            Ok(outcomes)
+        })();
+        match result {
+            Ok(v) => v,
+            Err(e) => [Err(e), Err(e)],
+        }
+    }
+    fn current_publication(&self) -> Result<Publication> {
+        publication(&self.request(2, &[])?)
+    }
+    fn publish(
+        &self,
+        candidate: &NativeBinding,
+        descriptor: &[u8],
+        archive: &[u8],
+    ) -> Result<Publication> {
+        if descriptor.is_empty() || descriptor.len() > 24576 || archive.len() > 64 * 1024 * 1024 {
+            return Err(Error::Protocol);
+        }
+        let mut request = candidate.encode().to_vec();
+        request.extend((descriptor.len() as u32).to_be_bytes());
+        request.extend(descriptor);
+        request.extend((archive.len() as u64).to_be_bytes());
+        request.extend(archive);
+        let result = self.request(3, &request).and_then(|raw| publication(&raw));
+        // Descriptor contains native owner material. Never leave a routine log.
+        for byte in &mut request {
+            unsafe {
+                std::ptr::write_volatile(byte, 0);
+            }
+        }
+        result
+    }
+    fn before_materialize(&self, candidate: &NativeBinding) -> Result<()> {
+        if !self.request(4, &candidate.encode())?.is_empty() {
+            return Err(Error::Protocol);
+        }
+        Ok(())
+    }
+}
+fn status_error(status: u8) -> Result<Error> {
+    Ok(match status {
+        1 => Error::Unavailable,
+        2 => Error::Guarded,
+        3 => Error::Stale,
+        4 => Error::Fork,
+        5 => Error::Protocol,
+        6 => Error::Permissions,
+        7 => Error::Io,
+        8 => Error::UnknownDecision,
+        9 => Error::Historical,
+        _ => return Err(Error::Protocol),
+    })
+}
+fn status_result(status: u8) -> Result<()> {
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(status_error(status)?)
+    }
+}
+fn observation(raw: &[u8]) -> Result<Observation> {
+    let mut r = Reader::new(raw);
+    let snapshot = r.blob(1024)?.to_vec();
+    let n = r.byte()? as usize;
+    if n > 48 {
+        return Err(Error::Protocol);
+    }
+    let suffix = (0..n)
+        .map(|_| r.blob(512).map(|v| v.to_vec()))
+        .collect::<Result<Vec<_>>>()?;
+    r.end()?;
+    Ok(Observation { snapshot, suffix })
+}
+fn publication(raw: &[u8]) -> Result<Publication> {
+    let mut r = Reader::new(raw);
+    let statement = r.blob(MAX_STATEMENT)?.to_vec();
+    if r.byte()? != 5 {
+        return Err(Error::Protocol);
+    }
+    let mut record = || r.blob(512).map(|v| v.to_vec());
+    let records = [record()?, record()?, record()?, record()?, record()?];
+    r.end()?;
+    Ok(Publication { statement, records })
+}
+struct Reader<'a> {
+    raw: &'a [u8],
+    at: usize,
+}
+impl<'a> Reader<'a> {
+    fn new(raw: &'a [u8]) -> Self {
+        Self { raw, at: 0 }
+    }
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        let end = self.at.checked_add(n).ok_or(Error::Protocol)?;
+        let out = self.raw.get(self.at..end).ok_or(Error::Protocol)?;
+        self.at = end;
+        Ok(out)
+    }
+    fn byte(&mut self) -> Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+    fn blob(&mut self, max: usize) -> Result<&'a [u8]> {
+        let n = u32::from_be_bytes(self.take(4)?.try_into().map_err(|_| Error::Protocol)?) as usize;
+        if n > max {
+            return Err(Error::Protocol);
+        }
+        self.take(n)
+    }
+    fn end(&self) -> Result<()> {
+        if self.at == self.raw.len() {
+            Ok(())
+        } else {
+            Err(Error::Protocol)
+        }
+    }
+}
+fn validate_endpoint(path: &Path) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    if !path.is_absolute() || path.as_os_str().as_bytes().len() > 100 {
+        return Err(Error::Permissions);
+    }
+    let owner = fs::metadata("/proc/self").map_err(|_| Error::Io)?.uid();
+    let metadata = fs::symlink_metadata(path).map_err(|_| Error::Unavailable)?;
+    let parent = path.parent().ok_or(Error::Permissions)?;
+    let directory = fs::symlink_metadata(parent).map_err(|_| Error::Io)?;
+    if !metadata.file_type().is_socket()
+        || metadata.uid() != owner
+        || metadata.mode() & 0o777 != 0o600
+        || !directory.is_dir()
+        || directory.uid() != owner
+        || directory.mode() & 0o777 != 0o700
+    {
+        return Err(Error::Permissions);
+    }
+    if parent.canonicalize().map_err(|_| Error::Io)? != parent {
+        return Err(Error::Permissions);
+    }
+    Ok(())
+}

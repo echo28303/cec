@@ -1191,6 +1191,169 @@ fn check_repaired_record(
     check_retained_root_bindings(&original, &evidence, retained)
 }
 
+/// Same-height recovery completion. The token is produced only by the actual
+/// native observer/evaluator through full EOF and successful child exit. It
+/// carries the owned lease and cannot be decoded, cloned or constructed from
+/// a descriptor. This does not advance or replace the selected native head.
+pub struct GuardedRecoveryReplay {
+    completed: CompletedReplay,
+    lease: ProtectedReadLease,
+}
+impl GuardedRecoveryReplay {
+    pub fn height(&self) -> u64 {
+        self.completed.height()
+    }
+    pub fn state_hash_at(&mut self, height: u64) -> Result<Id, ReplayError> {
+        self.lease
+            .check_current()
+            .map_err(|_| ReplayError::ProtectedState)?;
+        let hash = self.completed.state_hash_at(height)?;
+        self.lease
+            .check_current()
+            .map_err(|_| ReplayError::ProtectedState)?;
+        Ok(hash)
+    }
+    pub fn commitment(&mut self, position: u64) -> Result<Id, ReplayError> {
+        self.lease
+            .check_current()
+            .map_err(|_| ReplayError::ProtectedState)?;
+        let commitment = self.completed.commitment(position)?;
+        self.lease
+            .check_current()
+            .map_err(|_| ReplayError::ProtectedState)?;
+        Ok(commitment)
+    }
+    pub fn accepted_root(&mut self, root: &Id) -> Result<bool, ReplayError> {
+        self.lease
+            .check_current()
+            .map_err(|_| ReplayError::ProtectedState)?;
+        let present = self.completed.accepted_root(root)?;
+        self.lease
+            .check_current()
+            .map_err(|_| ReplayError::ProtectedState)?;
+        Ok(present)
+    }
+    pub fn applied(&mut self, tx: &Id) -> Result<Option<(u64, u32)>, ReplayError> {
+        self.lease
+            .check_current()
+            .map_err(|_| ReplayError::ProtectedState)?;
+        let applied = self.completed.applied(tx)?;
+        self.lease
+            .check_current()
+            .map_err(|_| ReplayError::ProtectedState)?;
+        Ok(applied)
+    }
+    pub fn work(&self) -> &ReplayWork {
+        self.completed.work()
+    }
+    pub fn selection_hash(&self) -> Id {
+        self.lease.selection_hash()
+    }
+    pub fn check_current(&self, head: &OpenedJointHead) -> Result<(), ReplayError> {
+        self.lease
+            .check_current()
+            .map_err(|_| ReplayError::ProtectedState)?;
+        if head
+            .selection_hash()
+            .map_err(|_| ReplayError::ProtectedState)?
+            != self.lease.selection_hash()
+            || head.expected_context() != self.lease.expected_context()
+            || head
+                .wallet_identity()
+                .map_err(|_| ReplayError::ProtectedState)?
+                != self.lease.wallet_identity()
+        {
+            return Err(ReplayError::ProtectedState);
+        }
+        Ok(())
+    }
+    /// Install the verified public cache under exactly the recovered binding.
+    /// A recovery coordinator must separately establish current writer authority.
+    pub fn into_view(
+        self,
+        genesis: &ApplicationGenesis,
+        head: &OpenedJointHead,
+        directory: &Path,
+    ) -> Result<VerifiedIncremental, ReplayError> {
+        self.check_current(head)?;
+        let view = VerifiedIncremental::restore(genesis, head, directory)?;
+        self.check_current(head)?;
+        Ok(view)
+    }
+}
+
+/// Verify recovered owner-authenticated joint DATA against independent genuine
+/// public history. No caller-provided projection or expected replay flag exists.
+pub fn recover_joint_with_cancel(
+    genesis: &ApplicationGenesis,
+    head: &OpenedJointHead,
+    new_public_directory: &Path,
+    helper: &Path,
+    engine_genesis_file: &Path,
+    blocks_directory: &Path,
+    cancel: Arc<AtomicBool>,
+    deadline: Instant,
+) -> Result<GuardedRecoveryReplay, ReplayError> {
+    crate::native::check_control(&cancel, deadline)?;
+    let lease = head
+        .protected_read_lease()
+        .map_err(|_| ReplayError::ProtectedState)?;
+    let retained = head
+        .continuation()
+        .map_err(|_| ReplayError::ProtectedState)?;
+    check_context(genesis, &retained)?;
+    let expected_prefix = NativePrefix::from_protected(head, genesis)?;
+    if !new_public_directory.is_absolute() {
+        return Err(ReplayError::ProtectedState);
+    }
+    match std::fs::symlink_metadata(new_public_directory) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        _ => return Err(ReplayError::ProtectedState),
+    }
+    let basis = ReplayBasis {
+        selection_hash: lease.selection_hash(),
+        public_record_hash: Some(
+            head.public_record_hash()
+                .map_err(|_| ReplayError::ProtectedState)?,
+        ),
+        height: 0,
+        app_hash: genesis.ledger().state_hash(),
+        context: genesis.ledger().context(),
+        genesis_hash: genesis.ledger().genesis_hash(),
+    };
+    let completed = full_from_genesis(
+        genesis,
+        new_public_directory,
+        helper,
+        engine_genesis_file,
+        blocks_directory,
+        retained.height,
+        basis,
+        cancel.clone(),
+        deadline,
+        None,
+        head.publication_budget(),
+    )?;
+    let finish = (|| {
+        crate::native::check_control(&cancel, deadline)?;
+        lease
+            .check_current()
+            .map_err(|_| ReplayError::ProtectedState)?;
+        check_repaired_record(&completed, &retained, &expected_prefix)?;
+        // Complete authenticated indexes, tree and exact raw block evidence
+        // are reopened using the original retained generations, never forged.
+        let _ = VerifiedIncremental::restore(genesis, head, new_public_directory)?;
+        lease
+            .check_current()
+            .map_err(|_| ReplayError::ProtectedState)
+    })();
+    finish.map_err(|source| ReplayError::Observed {
+        source: Box::new(source),
+        work: completed.work.clone(),
+    })?;
+    Ok(GuardedRecoveryReplay { completed, lease })
+}
+
 /// Explicit reconstruction from genuine genesis and actual native evidence into
 /// a fresh public directory. The requested height MUST equal the selected
 /// protected height; neither an arbitrary snapshot nor a lower prefix is used.

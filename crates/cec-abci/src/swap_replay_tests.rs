@@ -72,6 +72,7 @@ fn genuine_signed_swap_full_paged_suffix_and_cache_reconstruction() {
         Arc::new(AtomicBool::new(false)),
         Instant::now() + crate::native::DEFAULT_NATIVE_WAIT,
         None,
+        None,
     )
     .unwrap();
     assert_eq!(prefix.swap_release_count(), 0);
@@ -174,6 +175,7 @@ fn genuine_signed_swap_full_paged_suffix_and_cache_reconstruction() {
         basis(),
         Arc::new(AtomicBool::new(false)),
         Instant::now() + crate::native::DEFAULT_NATIVE_WAIT,
+        None,
         None,
     )
     .unwrap();
@@ -455,6 +457,7 @@ fn retained_native_full_oracle_paged_prefix_suffix_time_and_effects_join() {
         basis,
         cancel.clone(),
         deadline,
+        None,
         None,
     )
     .cec18_required("CEC18_PAGED_PREFIX");

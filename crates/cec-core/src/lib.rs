@@ -4,6 +4,7 @@ pub mod block_context;
 pub mod certificate;
 mod certificate_cache;
 pub mod cj;
+pub mod pndr_publication;
 pub mod protocol;
 pub mod recovery;
 pub mod recovery_v2;
