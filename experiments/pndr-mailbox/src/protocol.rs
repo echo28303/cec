@@ -432,3 +432,53 @@ pub fn verify_get(
 ) -> Result<(Receipt, Vec<u8>)> {
     verify_response(raw, 2, query, namespace, object, pin, metrics)
 }
+
+// S10 uses separate typed domains. None of these methods signs arbitrary bytes.
+fn s10_message(kind: u8, body: &[u8]) -> Zeroizing<Vec<u8>> {
+    let mut v = Zeroizing::new(b"CEC-PNDR-S10-AUTH\x01".to_vec());
+    v.push(kind);
+    v.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    v.extend_from_slice(body);
+    v
+}
+impl Pin {
+    pub(crate) fn verify_s10(&self, kind: u8, body: &[u8], sig: &[u8], m: &Metrics) -> Result<()> {
+        let sig: [u8; 64] = sig.try_into().map_err(|_| Error::Invalid)?;
+        m.add(metric::VERIFY, 1);
+        self.key
+            .verify_strict(&s10_message(kind, body), &Signature::from_bytes(&sig))
+            .map_err(|_| Error::Denied)
+    }
+}
+impl ServiceSigner {
+    pub(crate) fn permission(
+        &self,
+        fields: super::admission::PermissionFields,
+    ) -> Result<super::admission::Permission> {
+        let mut body = fields.encode(&self.pin)?;
+        let sig = self.key.sign(&s10_message(1, &body));
+        self.metrics.add(metric::CAP_SIGN, 1);
+        body.extend_from_slice(&sig.to_bytes());
+        super::admission::Permission::verify(&body, &self.pin, &self.metrics)
+    }
+    pub(crate) fn ticket(
+        &self,
+        fields: super::admission::TicketFields,
+    ) -> Result<super::admission::Ticket> {
+        let mut body = fields.encode(&self.pin)?;
+        let sig = self.key.sign(&s10_message(2, &body));
+        self.metrics.add(metric::RECEIPT_SIGN, 1);
+        body.extend_from_slice(&sig.to_bytes());
+        super::admission::Ticket::parse(&body, &self.pin, &self.metrics)
+    }
+    pub(crate) fn protected(
+        &self,
+        fields: super::admission::ProtectedFields,
+    ) -> Result<super::admission::Protected> {
+        let mut body = fields.encode(&self.pin)?;
+        let sig = self.key.sign(&s10_message(3, &body));
+        self.metrics.add(metric::RECEIPT_SIGN, 1);
+        body.extend_from_slice(&sig.to_bytes());
+        super::admission::Protected::parse(&body, &self.pin, &self.metrics)
+    }
+}

@@ -18,6 +18,9 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+#[path = "admission.rs"]
+pub mod admission;
+
 const N: &[u8] = b"N\x01";
 const L: &[u8] = b"L\x01";
 const T: &[u8] = b"T\x01";
@@ -123,11 +126,12 @@ struct Config {
     namespace: Id,
     limits: Limits,
     grants: Vec<Capability>,
+    funded: Option<admission::FundedConfig>,
 }
 impl Config {
     fn parse(raw: Zeroizing<Vec<u8>>, signer: &ServiceSigner, metrics: &Metrics) -> Result<Self> {
         if raw.len() < 118
-            || &raw[..9] != b"PNDRS09N\x01"
+            || (&raw[..9] != b"PNDRS09N\x01" && &raw[..9] != b"PNDRS10N\x01")
             || raw[9..41] != *signer.pin.network()
             || raw[73..105] != *signer.pin.public_key()
         {
@@ -140,13 +144,15 @@ impl Config {
         };
         limits.validate().map_err(|_| Error::IntegrityFailure)?;
         let n = raw[117] as usize;
-        if !(2..=8).contains(&n) || raw.len() != 118 + n * CAP_LEN {
+        let funded_mode = &raw[..9] == b"PNDRS10N\x01";
+        let base = 118 + n * CAP_LEN;
+        if !(2..=8).contains(&n) || raw.len() < base || (!funded_mode && raw.len() != base) {
             return Err(Error::IntegrityFailure);
         }
         let mut grants = Vec::new();
         let mut ids = BTreeSet::new();
         let mut rights = [false; 2];
-        for x in raw[118..].chunks_exact(CAP_LEN) {
+        for x in raw[118..base].chunks_exact(CAP_LEN) {
             let cap =
                 Capability::parse(x, &signer.pin, metrics).map_err(|_| Error::IntegrityFailure)?;
             if cap.grant().namespace != namespace || !ids.insert(cap.grant().id) {
@@ -158,11 +164,20 @@ impl Config {
         if rights != [true, true] {
             return Err(Error::IntegrityFailure);
         }
+        let funded = if funded_mode {
+            Some(
+                admission::FundedConfig::parse(&raw[base..], signer, &grants, limits, metrics)
+                    .map_err(|_| Error::IntegrityFailure)?,
+            )
+        } else {
+            None
+        };
         Ok(Self {
             raw,
             namespace,
             limits,
             grants,
+            funded,
         })
     }
 }
@@ -172,6 +187,7 @@ pub struct Store {
     config: Config,
     signer: ServiceSigner,
     write: Mutex<()>,
+    clock: Arc<dyn admission::Clock>,
     poisoned: AtomicBool,
     metrics: Arc<Metrics>,
     #[cfg(test)]
@@ -187,6 +203,17 @@ impl Store {
         grants: Vec<Grant>,
         metrics: Arc<Metrics>,
     ) -> Result<Provisioned> {
+        Self::provision_inner(root, network, namespace, limits, grants, None, metrics).map(|x| x.0)
+    }
+    fn provision_inner(
+        root: &Path,
+        network: Id,
+        namespace: Id,
+        limits: Limits,
+        grants: Vec<Grant>,
+        funding: Option<(admission::Policy, Vec<admission::PermissionFields>)>,
+        metrics: Arc<Metrics>,
+    ) -> Result<(Provisioned, Option<admission::FundedConfig>)> {
         limits.validate()?;
         if !(2..=8).contains(&grants.len()) {
             return Err(Error::Invalid);
@@ -208,7 +235,14 @@ impl Store {
         getrandom::fill(&mut *seed).map_err(|_| Error::StorageUnavailable)?;
         metrics.add(metric::KEY_GENERATION, 1);
         let signer = ServiceSigner::from_seed(&seed, network, metrics.clone())?;
-        let mut raw = Zeroizing::new(b"PNDRS09N\x01".to_vec());
+        let mut raw = Zeroizing::new(
+            if funding.is_some() {
+                b"PNDRS10N\x01"
+            } else {
+                b"PNDRS09N\x01"
+            }
+            .to_vec(),
+        );
         raw.extend_from_slice(&network);
         raw.extend_from_slice(&namespace);
         raw.extend_from_slice(signer.pin.public_key());
@@ -221,6 +255,19 @@ impl Store {
             }
             raw.extend_from_slice(signer.capability(grant)?.bytes());
         }
+        if let Some((policy, fields)) = funding {
+            let permissions = fields
+                .into_iter()
+                .map(|f| signer.permission(f))
+                .collect::<Result<Vec<_>>>()?;
+            raw.extend_from_slice(
+                &admission::FundedConfig {
+                    policy,
+                    permissions,
+                }
+                .encode(),
+            );
+        }
         let config = Config::parse(raw, &signer, &metrics)?;
         private_write(root, "seed", &*seed, &metrics)?;
         private_write(root, "config", &config.raw, &metrics)?;
@@ -230,6 +277,9 @@ impl Store {
             .map_err(|_| Error::StorageUnavailable)?;
         let mut batch = WriteBatch::default();
         batch.put(N, &*config.raw);
+        if config.funded.is_some() {
+            batch.put(admission::ACCOUNTING, admission::initial_counts());
+        }
         batch.put(L, 0u64.to_be_bytes());
         batch.put(T, Counts::default().encode());
         batch.put(key(b'U', &[&namespace]), Counts::default().encode());
@@ -262,17 +312,25 @@ impl Store {
             config,
             signer,
             write: Mutex::new(()),
+            clock: Arc::new(admission::HostClock),
             poisoned: AtomicBool::new(false),
             metrics,
             #[cfg(test)]
             hook: None,
         };
         store.audit_inner()?;
-        Ok(out)
+        Ok((out, store.config.funded))
     }
     pub fn open(root: &Path, metrics: Arc<Metrics>) -> Result<Self> {
+        Self::open_with_clock(root, metrics, Arc::new(admission::HostClock))
+    }
+    pub fn open_with_clock(
+        root: &Path,
+        metrics: Arc<Metrics>,
+        clock: Arc<dyn admission::Clock>,
+    ) -> Result<Self> {
         private_root(root)?;
-        let raw = private_read(root, "config", 118 + 8 * CAP_LEN)?;
+        let raw = private_read(root, "config", 118 + 8 * CAP_LEN + admission::CONFIG_MAX)?;
         if raw.len() < 118 {
             return Err(Error::IntegrityFailure);
         }
@@ -296,6 +354,7 @@ impl Store {
             config,
             signer,
             write: Mutex::new(()),
+            clock,
             poisoned: AtomicBool::new(false),
             metrics,
             #[cfg(test)]
@@ -318,6 +377,32 @@ impl Store {
         Capability::parse(cap.bytes(), &self.signer.pin, &self.metrics)?;
         if self.poisoned.load(Ordering::SeqCst) {
             return Err(Error::StorageUnavailable);
+        }
+        Ok(())
+    }
+    pub fn authorize_legacy_header(&self, h: &super::protocol::Header) -> Result<()> {
+        self.authorize(&h.capability, h.op)?;
+        if self.funded() && h.op == 1 {
+            let _guard = self.write.lock().map_err(|_| Error::StorageUnavailable)?;
+            let raw = self
+                .read(
+                    &key(
+                        b'R',
+                        &[&self.config.namespace, &h.capability.grant().id, &h.request],
+                    ),
+                    318,
+                )?
+                .ok_or(Error::Denied)?;
+            let r = Receipt::verify(
+                &raw,
+                &self.signer.pin,
+                &self.config.namespace,
+                &h.object,
+                &self.metrics,
+            )?;
+            if r.fields().length as usize != h.length {
+                return Err(Error::Denied);
+            }
         }
         Ok(())
     }
@@ -396,6 +481,49 @@ impl Store {
         self.metrics.add(metric::READBACK, 1);
         Ok((r, bytes))
     }
+    fn prepare_put(
+        &self,
+        batch: &mut WriteBatch,
+        cap: &Capability,
+        request: Id,
+        object: Id,
+        bytes: &[u8],
+    ) -> Result<(Receipt, Counts)> {
+        let ns = &self.config.namespace;
+        let rk = key(b'R', &[ns, &cap.grant().id, &request]);
+        let ik = key(b'I', &[ns, &object]);
+        let ok = key(b'O', &[ns, &object]);
+        let qk = key(b'Q', &[ns, &cap.grant().id]);
+        let uk = key(b'U', &[ns]);
+        let q = self.counts(&qk)?.plus(bytes.len())?;
+        let total = self.counts(T)?.plus(bytes.len())?;
+        let namespace = self.counts(&uk)?.plus(bytes.len())?;
+        if !q.within(cap.grant().max_objects, cap.grant().max_bytes)
+            || !total.within(self.config.limits.objects, self.config.limits.bytes)
+            || !namespace.within(self.config.limits.objects, self.config.limits.bytes)
+        {
+            return Err(Error::Busy);
+        }
+        let sequence = self.seq()?.checked_add(1).ok_or(Error::IntegrityFailure)?;
+        let receipt = self.signer.receipt(ReceiptFields {
+            namespace: *ns,
+            put_grant: cap.grant().id,
+            put_request: request,
+            object,
+            length: bytes.len() as u32,
+            digest: hash(bytes, &self.metrics),
+            sequence,
+            generation: cap.grant().generation,
+        })?;
+        batch.put(ok, bytes);
+        batch.put(ik, receipt.bytes());
+        batch.put(rk, receipt.bytes());
+        batch.put(qk, q.encode());
+        batch.put(uk, namespace.encode());
+        batch.put(T, total.encode());
+        batch.put(L, sequence.to_be_bytes());
+        Ok((receipt, total))
+    }
     pub fn put(&self, cap: &Capability, request: Id, object: Id, bytes: &[u8]) -> Result<Receipt> {
         self.authorize(cap, 1)?;
         if bytes.is_empty() || bytes.len() > cap.grant().max_object as usize {
@@ -436,36 +564,15 @@ impl Store {
                 }
                 return Err(Error::ImmutableConflict);
             }
-            let qk = key(b'Q', &[ns, &cap.grant().id]);
-            let uk = key(b'U', &[ns]);
-            let q = self.counts(&qk)?.plus(bytes.len())?;
-            let total = self.counts(T)?.plus(bytes.len())?;
-            let namespace = self.counts(&uk)?.plus(bytes.len())?;
-            if !q.within(cap.grant().max_objects, cap.grant().max_bytes)
-                || !total.within(self.config.limits.objects, self.config.limits.bytes)
-                || !namespace.within(self.config.limits.objects, self.config.limits.bytes)
-            {
-                return Err(Error::Busy);
+            if self.funded() {
+                return Err(Error::Denied);
             }
-            let sequence = self.seq()?.checked_add(1).ok_or(Error::IntegrityFailure)?;
-            let receipt = self.signer.receipt(ReceiptFields {
-                namespace: *ns,
-                put_grant: cap.grant().id,
-                put_request: request,
-                object,
-                length: bytes.len() as u32,
-                digest: hash(bytes, &self.metrics),
-                sequence,
-                generation: cap.grant().generation,
-            })?;
             let mut batch = WriteBatch::default();
-            batch.put(ok, bytes);
-            batch.put(ik, receipt.bytes());
-            batch.put(rk, receipt.bytes());
-            batch.put(qk, q.encode());
-            batch.put(uk, namespace.encode());
-            batch.put(T, total.encode());
-            batch.put(L, sequence.to_be_bytes());
+            let (receipt, total) = self.prepare_put(&mut batch, cap, request, object, bytes)?;
+            let q = self
+                .counts(&key(b'Q', &[ns, &cap.grant().id]))?
+                .plus(bytes.len())?;
+            let sequence = receipt.fields().sequence;
             #[cfg(test)]
             if let Some(hook) = &self.hook {
                 hook(super::Stage::BeforeBatch)?;
@@ -518,7 +625,7 @@ impl Store {
         self.guarded(self.audit_inner())
     }
     fn audit_inner(&self) -> Result<Counts> {
-        if self.required(N, 118 + 8 * CAP_LEN)? != *self.config.raw {
+        if self.required(N, 118 + 8 * CAP_LEN + admission::CONFIG_MAX)? != *self.config.raw {
             return Err(Error::IntegrityFailure);
         }
         let mut objects = BTreeSet::new();
@@ -529,7 +636,7 @@ impl Store {
         iterator.seek_to_first();
         while iterator.valid() {
             seen += 1;
-            if seen > 3 * 256 + 12 {
+            if seen > if self.funded() { 1600 } else { 3 * 256 + 12 } {
                 return Err(Error::IntegrityFailure);
             }
             let k = iterator.key().ok_or(Error::IntegrityFailure)?;
@@ -591,6 +698,7 @@ impl Store {
                         return Err(Error::IntegrityFailure);
                     }
                 }
+                _ if self.admission_key(k, v) => (),
                 _ => return Err(Error::IntegrityFailure),
             }
             iterator.next();
@@ -641,6 +749,7 @@ impl Store {
                 return Err(Error::IntegrityFailure);
             }
         }
+        self.admission_audit()?;
         Ok(total)
     }
     #[cfg(test)]

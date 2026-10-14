@@ -22,3 +22,8 @@ debug = 1
 name = "mailbox_storage"
 path = "tests/mailbox_storage.rs"
 harness = false
+
+[[test]]
+name = "admission"
+path = "tests/admission.rs"
+harness = false

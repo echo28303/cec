@@ -1,6 +1,7 @@
 //! Inactive owner-local opaque mailbox node. No wallet or public-network role.
 pub mod protocol;
 pub mod store;
+pub use store::admission;
 
 use protocol::{Header, MAX_OBJECT, MAX_REQUEST, REQUEST_FIXED};
 use std::{
@@ -70,7 +71,15 @@ pub mod metric {
     pub const REFUSED_SLOTS: usize = 15;
     pub const DEADLINE: usize = 16;
     pub const FS_SYNC: usize = 17;
-    pub const COUNT: usize = 18;
+    pub const RESERVATION: usize = 18;
+    pub const MATERIALIZED: usize = 19;
+    pub const EXPIRED_HOLD: usize = 20;
+    pub const PROTECTED_SET: usize = 21;
+    pub const PROTECTED_MEMBER: usize = 22;
+    pub const UNITS_DEBIT: usize = 23;
+    pub const RENEWAL: usize = 24;
+    pub const EXACT_RETRY: usize = 25;
+    pub const COUNT: usize = 26;
 }
 pub struct Metrics {
     values: [AtomicU64; metric::COUNT],
@@ -297,6 +306,12 @@ pub enum Stage {
     BeforeBatch = 2,
     AfterSync = 3,
     AfterAck = 4,
+    BeforeProtect = 5,
+    AfterProtectSync = 6,
+    AfterProtectAck = 7,
+    BeforeReserve = 8,
+    AfterReserveSync = 9,
+    BeforeProtectWork = 10,
 }
 #[cfg(test)]
 pub type Hook = Arc<dyn Fn(Stage) -> Result<()> + Send + Sync>;
@@ -309,7 +324,14 @@ pub struct Node {
 }
 impl Node {
     pub fn open(root: &Path, metrics: Arc<Metrics>) -> Result<Self> {
-        let store = Arc::new(store::Store::open(root, metrics.clone())?);
+        Self::open_with_clock(root, metrics, Arc::new(admission::HostClock))
+    }
+    pub fn open_with_clock(
+        root: &Path,
+        metrics: Arc<Metrics>,
+        clock: Arc<dyn admission::Clock>,
+    ) -> Result<Self> {
+        let store = Arc::new(store::Store::open_with_clock(root, metrics.clone(), clock)?);
         let socket = root.join("m.sock");
         if socket.as_os_str().len() > 100 || fs::symlink_metadata(&socket).is_ok() {
             return Err(Error::StorageUnavailable);
@@ -375,50 +397,110 @@ impl Node {
                         let _permit = WorkerPermit(metrics.clone());
                         let mut op = 0;
                         let mut query = [0; 32];
-                        let result = (|| {
+                        let mut s10 = false;
+                        let result: Result<Vec<u8>> = (|| {
                             let mut prefix = [0; 4];
                             read_deadline(&mut stream, &mut prefix, deadline, &metrics)?;
                             let declared = u32::from_be_bytes(prefix) as usize;
-                            if !(REQUEST_FIXED..=MAX_REQUEST).contains(&declared) {
+                            if !(REQUEST_FIXED..=admission::MAX_FRAME).contains(&declared) {
                                 return Err(Error::Invalid);
                             }
-                            let mut fixed = Zeroizing::new([0; REQUEST_FIXED]);
-                            read_deadline(&mut stream, &mut *fixed, deadline, &metrics)?;
-                            op = fixed[9];
-                            query.copy_from_slice(&fixed[236..268]);
-                            let header = Header::parse(declared, &fixed, &store.pin(), &metrics)?;
-                            store.authorize(&header.capability, header.op)?;
-                            // A worker owns at most MAX_OBJECT body bytes even while native I/O waits.
-                            metrics.add(metric::BODY_LIVE, header.length as u64);
-                            metrics.peak(metric::BODY_PEAK, metrics.snapshot()[metric::BODY_LIVE]);
-                            let _body = BodyPermit {
-                                metrics: metrics.clone(),
-                                length: header.length as u64,
-                            };
-                            if header.length > 0 {
+                            let mut tag = [0; 9];
+                            read_deadline(&mut stream, &mut tag, deadline, &metrics)?;
+                            s10 = &tag[..8] == b"PNDRS10Q";
+                            if s10 {
+                                if declared < admission::HEADER {
+                                    return Err(Error::Invalid);
+                                }
+                                let mut fixed = Zeroizing::new([0; admission::HEADER]);
+                                fixed[..9].copy_from_slice(&tag);
+                                read_deadline(&mut stream, &mut fixed[9..], deadline, &metrics)?;
+                                op = fixed[9];
+                                query.copy_from_slice(&fixed[348..380]);
+                                let h = admission::Header10::parse(
+                                    declared,
+                                    &fixed[..],
+                                    &store.pin(),
+                                    &metrics,
+                                )?;
+                                store.authorize10(&h.permission)?;
+                                metrics.add(metric::BODY_LIVE, h.length as u64);
+                                metrics
+                                    .peak(metric::BODY_PEAK, metrics.snapshot()[metric::BODY_LIVE]);
+                                let _body = BodyPermit {
+                                    metrics: metrics.clone(),
+                                    length: h.length as u64,
+                                };
                                 metrics.add(metric::BODY_ALLOCS, 1);
-                            }
-                            let mut bytes = Zeroizing::new(vec![0; header.length]);
-                            read_deadline(&mut stream, &mut bytes, deadline, &metrics)?;
-                            #[cfg(test)]
-                            if let Some(hook) = &store.hook {
-                                hook(Stage::BeforeWork)?;
-                            }
-                            if header.op == 1 {
-                                store
-                                    .put(&header.capability, header.request, header.object, &bytes)
-                                    .map(|r| (r, Vec::new()))
+                                let mut bytes = Zeroizing::new(vec![0; h.length]);
+                                read_deadline(&mut stream, &mut bytes, deadline, &metrics)?;
+                                #[cfg(test)]
+                                if let Some(hook) = &store.hook {
+                                    hook(if matches!(h.op, 3 | 4) {
+                                        Stage::BeforeProtectWork
+                                    } else {
+                                        Stage::BeforeWork
+                                    })?;
+                                }
+                                let data = store.handle10(&h, &bytes)?;
+                                Ok(admission::response(op, &query, Ok(data)).to_vec())
                             } else {
-                                store.get(&header.capability, header.object)
+                                if declared > MAX_REQUEST {
+                                    return Err(Error::Invalid);
+                                }
+                                let mut fixed = Zeroizing::new([0; REQUEST_FIXED]);
+                                fixed[..9].copy_from_slice(&tag);
+                                read_deadline(&mut stream, &mut fixed[9..], deadline, &metrics)?;
+                                op = fixed[9];
+                                query.copy_from_slice(&fixed[236..268]);
+                                let h = Header::parse(declared, &fixed, &store.pin(), &metrics)?;
+                                store.authorize_legacy_header(&h)?;
+                                metrics.add(metric::BODY_LIVE, h.length as u64);
+                                metrics
+                                    .peak(metric::BODY_PEAK, metrics.snapshot()[metric::BODY_LIVE]);
+                                let _body = BodyPermit {
+                                    metrics: metrics.clone(),
+                                    length: h.length as u64,
+                                };
+                                if h.length > 0 {
+                                    metrics.add(metric::BODY_ALLOCS, 1);
+                                }
+                                let mut bytes = Zeroizing::new(vec![0; h.length]);
+                                read_deadline(&mut stream, &mut bytes, deadline, &metrics)?;
+                                #[cfg(test)]
+                                if let Some(hook) = &store.hook {
+                                    hook(Stage::BeforeWork)?;
+                                }
+                                let value = match h.op {
+                                    1 => store
+                                        .put(&h.capability, h.request, h.object, &bytes)
+                                        .map(|r| (r, Vec::new())),
+                                    2 => store.get(&h.capability, h.object),
+                                    _ => Err(Error::Invalid),
+                                }?;
+                                Ok(protocol::response(op, &query, Ok(value)).to_vec())
                             }
                         })();
                         let success = result.is_ok();
-                        let raw = protocol::response(op, &query, result);
+                        let raw = match result {
+                            Ok(v) => Zeroizing::new(v),
+                            Err(e) => {
+                                if s10 {
+                                    admission::response(op, &query, Err(e))
+                                } else {
+                                    protocol::response(op, &query, Err(e))
+                                }
+                            }
+                        };
                         if write_deadline(&mut stream, &raw, deadline, &metrics).is_ok() && success
                         {
                             #[cfg(test)]
                             if let Some(hook) = &store.hook {
-                                let _ = hook(Stage::AfterAck);
+                                let _ = hook(if s10 && matches!(op, 3 | 4) {
+                                    Stage::AfterProtectAck
+                                } else {
+                                    Stage::AfterAck
+                                });
                             }
                         }
                     }));

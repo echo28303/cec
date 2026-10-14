@@ -1,0 +1,1688 @@
+//! S10 operator-sponsored local service units. Authoritative rows share Store's DB
+//! and mutex. Parsed ledgers are ephemeral audit results, never an admission sidecar.
+use super::*;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const PERMISSION_BODY: usize = 274;
+pub const PERMISSION_LEN: usize = 338;
+pub const HEADER: usize = 384;
+pub const MEMBER: usize = 140;
+pub const TICKET_BODY: usize = 326;
+pub const TICKET_LEN: usize = 390;
+pub const PROTECTED_BASE: usize = 381;
+pub const MAX_PROTECTED: usize = PROTECTED_BASE + 8 * MEMBER + 64;
+pub const MAX_BODY: usize = TICKET_LEN + MAX_OBJECT;
+pub const MAX_FRAME: usize = HEADER + MAX_BODY;
+pub const ACCOUNTING: &[u8] = b"A\x01";
+pub const DRAIN: &[u8] = b"Z\x01";
+pub const CONFIG_MAX: usize = 512 + 8 * PERMISSION_LEN;
+
+pub trait Clock: Send + Sync {
+    fn seconds(&self) -> Result<u64>;
+}
+pub struct HostClock;
+impl Clock for HostClock {
+    fn seconds(&self) -> Result<u64> {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|x| x.as_secs())
+            .map_err(|_| Error::Invalid)
+    }
+}
+#[derive(Clone, PartialEq, Eq)]
+pub struct PermissionFields {
+    pub namespace: Id,
+    pub grant: Id,
+    pub account: Id,
+    pub policy: Id,
+    pub stage: Id,
+    pub set_request: Id,
+    pub generation: u64,
+    pub right: u8,
+}
+impl PermissionFields {
+    pub(crate) fn encode(&self, pin: &Pin) -> Result<Vec<u8>> {
+        if !matches!(self.right, 1..=3)
+            || self.generation == 0
+            || (self.right != 3 && self.set_request != [0; 32])
+        {
+            return Err(Error::Invalid);
+        }
+        let mut v = b"PNDRS10C\x01".to_vec();
+        for id in [
+            pin.network(),
+            pin.service(),
+            &self.namespace,
+            &self.grant,
+            &self.account,
+            &self.policy,
+            &self.stage,
+            &self.set_request,
+        ] {
+            v.extend_from_slice(id);
+        }
+        v.extend_from_slice(&self.generation.to_be_bytes());
+        v.push(self.right);
+        Ok(v)
+    }
+}
+#[derive(Clone)]
+pub struct Permission {
+    raw: Zeroizing<Vec<u8>>,
+    fields: PermissionFields,
+}
+impl Permission {
+    pub fn bytes(&self) -> &[u8] {
+        &self.raw
+    }
+    pub fn fields(&self) -> &PermissionFields {
+        &self.fields
+    }
+    pub fn verify(raw: &[u8], pin: &Pin, m: &Metrics) -> Result<Self> {
+        if raw.len() != PERMISSION_LEN || &raw[..9] != b"PNDRS10C\x01" {
+            return Err(Error::Denied);
+        }
+        let mut c = Cursor::new(&raw[9..PERMISSION_BODY]);
+        if c.id()? != *pin.network() || c.id()? != *pin.service() {
+            return Err(Error::Denied);
+        }
+        let fields = PermissionFields {
+            namespace: c.id()?,
+            grant: c.id()?,
+            account: c.id()?,
+            policy: c.id()?,
+            stage: c.id()?,
+            set_request: c.id()?,
+            generation: c.u64()?,
+            right: c.u8()?,
+        };
+        c.end()?;
+        if fields.encode(pin)? != raw[..PERMISSION_BODY] {
+            return Err(Error::Invalid);
+        }
+        pin.verify_s10(1, &raw[..PERMISSION_BODY], &raw[PERMISSION_BODY..], m)?;
+        Ok(Self {
+            raw: Zeroizing::new(raw.to_vec()),
+            fields,
+        })
+    }
+}
+#[derive(Clone, PartialEq, Eq)]
+pub struct Association {
+    pub object: Id,
+    pub length: u32,
+    pub digest: Id,
+    pub grant: Id,
+    pub generation: u64,
+    pub request: Id,
+}
+impl Association {
+    pub fn from_receipt(r: &Receipt) -> Self {
+        let f = r.fields();
+        Self {
+            object: f.object,
+            length: f.length,
+            digest: f.digest,
+            grant: f.put_grant,
+            generation: f.generation,
+            request: f.put_request,
+        }
+    }
+    pub fn encode(&self, v: &mut Vec<u8>) {
+        v.extend_from_slice(&self.object);
+        v.extend_from_slice(&self.length.to_be_bytes());
+        v.extend_from_slice(&self.digest);
+        v.extend_from_slice(&self.grant);
+        v.extend_from_slice(&self.generation.to_be_bytes());
+        v.extend_from_slice(&self.request);
+    }
+    fn read(c: &mut Cursor<'_>) -> Result<Self> {
+        let x = Self {
+            object: c.id()?,
+            length: c.u32()?,
+            digest: c.id()?,
+            grant: c.id()?,
+            generation: c.u64()?,
+            request: c.id()?,
+        };
+        if x.length == 0 || x.length as usize > MAX_OBJECT || x.generation == 0 {
+            return Err(Error::Invalid);
+        }
+        Ok(x)
+    }
+}
+fn canonical(members: &[Association]) -> Result<()> {
+    if !(1..=8).contains(&members.len()) {
+        return Err(Error::Invalid);
+    }
+    for a in members {
+        if a.length == 0 || a.length as usize > MAX_OBJECT || a.generation == 0 {
+            return Err(Error::Invalid);
+        }
+    }
+    if members.windows(2).any(|w| w[0].object >= w[1].object) {
+        return Err(Error::Invalid);
+    }
+    Ok(())
+}
+pub fn set_units(members: &[Association]) -> Result<u64> {
+    canonical(members)?;
+    members
+        .iter()
+        .try_fold(1u64 + members.len() as u64, |a, m| {
+            a.checked_add(u64::from(m.length).div_ceil(1024))
+                .ok_or(Error::Invalid)
+        })
+}
+pub fn cost(units: u64, start: u64, end: u64) -> Result<u64> {
+    if units == 0 || start == 0 || end <= start {
+        return Err(Error::Invalid);
+    }
+    units.checked_mul(end - start).ok_or(Error::Invalid)
+}
+#[derive(Clone, PartialEq, Eq)]
+pub struct TicketFields {
+    pub namespace: Id,
+    pub account: Id,
+    pub policy: Id,
+    pub stage: Id,
+    pub request: Id,
+    pub object: Id,
+    pub digest: Id,
+    pub generation: u64,
+    pub length: u32,
+    pub admitted_at: u64,
+    pub expires: u64,
+}
+impl TicketFields {
+    pub(crate) fn encode(&self, pin: &Pin) -> Result<Vec<u8>> {
+        if self.generation == 0
+            || self.length == 0
+            || self.length as usize > MAX_OBJECT
+            || self.admitted_at == 0
+            || self.expires <= self.admitted_at
+        {
+            return Err(Error::Invalid);
+        }
+        let mut v = b"PNDRS10T\x01\x01".to_vec();
+        for id in [
+            pin.network(),
+            pin.service(),
+            &self.namespace,
+            &self.account,
+            &self.policy,
+            &self.stage,
+            &self.request,
+            &self.object,
+            &self.digest,
+        ] {
+            v.extend_from_slice(id);
+        }
+        v.extend_from_slice(&self.generation.to_be_bytes());
+        v.extend_from_slice(&self.length.to_be_bytes());
+        v.extend_from_slice(&self.admitted_at.to_be_bytes());
+        v.extend_from_slice(&self.expires.to_be_bytes());
+        Ok(v)
+    }
+    fn association(&self) -> Association {
+        Association {
+            object: self.object,
+            length: self.length,
+            digest: self.digest,
+            grant: self.stage,
+            generation: self.generation,
+            request: self.request,
+        }
+    }
+}
+#[derive(Clone)]
+pub struct Ticket {
+    raw: Vec<u8>,
+    fields: TicketFields,
+}
+impl Ticket {
+    pub fn bytes(&self) -> &[u8] {
+        &self.raw
+    }
+    pub fn fields(&self) -> &TicketFields {
+        &self.fields
+    }
+    pub(crate) fn parse(raw: &[u8], pin: &Pin, m: &Metrics) -> Result<Self> {
+        if raw.len() != TICKET_LEN || &raw[..10] != b"PNDRS10T\x01\x01" {
+            return Err(Error::Invalid);
+        }
+        let mut c = Cursor::new(&raw[10..TICKET_BODY]);
+        if c.id()? != *pin.network() || c.id()? != *pin.service() {
+            return Err(Error::Denied);
+        }
+        let fields = TicketFields {
+            namespace: c.id()?,
+            account: c.id()?,
+            policy: c.id()?,
+            stage: c.id()?,
+            request: c.id()?,
+            object: c.id()?,
+            digest: c.id()?,
+            generation: c.u64()?,
+            length: c.u32()?,
+            admitted_at: c.u64()?,
+            expires: c.u64()?,
+        };
+        c.end()?;
+        if fields.encode(pin)? != raw[..TICKET_BODY] {
+            return Err(Error::Invalid);
+        }
+        pin.verify_s10(2, &raw[..TICKET_BODY], &raw[TICKET_BODY..], m)?;
+        Ok(Self {
+            raw: raw.to_vec(),
+            fields,
+        })
+    }
+    pub fn verify(raw: &[u8], pin: &Pin, expected: &TicketFields, m: &Metrics) -> Result<Self> {
+        let x = Self::parse(raw, pin, m)?;
+        if &x.fields != expected {
+            return Err(Error::Denied);
+        }
+        Ok(x)
+    }
+}
+/// Caller-supplied expectation is not verified state. The resulting Protected is immutable.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ProtectedFields {
+    pub namespace: Id,
+    pub account: Id,
+    pub policy: Id,
+    pub original_grant: Id,
+    pub original_request: Id,
+    pub operation_grant: Id,
+    pub operation_request: Id,
+    pub previous: Id,
+    pub generation: u64,
+    pub admitted_at: u64,
+    pub recorded_at: u64,
+    pub until: u64,
+    pub charge: u64,
+    pub units: u64,
+    pub step: u8,
+    pub members: Vec<Association>,
+}
+impl ProtectedFields {
+    pub(crate) fn encode(&self, pin: &Pin) -> Result<Vec<u8>> {
+        canonical(&self.members)?;
+        if self.generation == 0
+            || self.admitted_at == 0
+            || self.recorded_at < self.admitted_at
+            || self.until <= self.recorded_at
+            || self.charge == 0
+            || self.units != set_units(&self.members)?
+            || self.step > 2
+        {
+            return Err(Error::Invalid);
+        }
+        let mut v = b"PNDRS10P\x01\x02\x01".to_vec(); // class2 LOCAL_DECLARED_SET_PROTECTED; coverage1 DECLARED_OPAQUE_SET_ONLY
+        for id in [
+            pin.network(),
+            pin.service(),
+            &self.namespace,
+            &self.account,
+            &self.policy,
+            &self.original_grant,
+            &self.original_request,
+            &self.operation_grant,
+            &self.operation_request,
+            &self.previous,
+        ] {
+            v.extend_from_slice(id);
+        }
+        for n in [
+            self.generation,
+            self.admitted_at,
+            self.recorded_at,
+            self.until,
+            self.charge,
+            self.units,
+        ] {
+            v.extend_from_slice(&n.to_be_bytes());
+        }
+        v.push(self.step);
+        v.push(self.members.len() as u8);
+        for a in &self.members {
+            a.encode(&mut v);
+        }
+        Ok(v)
+    }
+}
+#[derive(Clone)]
+pub struct Protected {
+    raw: Vec<u8>,
+    fields: ProtectedFields,
+}
+impl Protected {
+    pub fn bytes(&self) -> &[u8] {
+        &self.raw
+    }
+    pub fn fields(&self) -> &ProtectedFields {
+        &self.fields
+    }
+    pub fn body_identity(&self, m: &Metrics) -> Id {
+        hash(&self.raw[..self.raw.len() - 64], m)
+    }
+    pub fn current_at(&self, now: u64) -> Result<()> {
+        if now < self.fields.recorded_at || now >= self.fields.until {
+            return Err(Error::Denied);
+        }
+        Ok(())
+    }
+    pub(crate) fn parse(raw: &[u8], pin: &Pin, m: &Metrics) -> Result<Self> {
+        if raw.len() < PROTECTED_BASE + MEMBER + 64
+            || raw.len() > MAX_PROTECTED
+            || &raw[..11] != b"PNDRS10P\x01\x02\x01"
+        {
+            return Err(Error::Invalid);
+        }
+        let end = raw.len() - 64;
+        let mut c = Cursor::new(&raw[11..end]);
+        if c.id()? != *pin.network() || c.id()? != *pin.service() {
+            return Err(Error::Denied);
+        }
+        let mut fields = ProtectedFields {
+            namespace: c.id()?,
+            account: c.id()?,
+            policy: c.id()?,
+            original_grant: c.id()?,
+            original_request: c.id()?,
+            operation_grant: c.id()?,
+            operation_request: c.id()?,
+            previous: c.id()?,
+            generation: c.u64()?,
+            admitted_at: c.u64()?,
+            recorded_at: c.u64()?,
+            until: c.u64()?,
+            charge: c.u64()?,
+            units: c.u64()?,
+            step: c.u8()?,
+            members: vec![],
+        };
+        let n = c.u8()? as usize;
+        if !(1..=8).contains(&n) {
+            return Err(Error::Invalid);
+        }
+        for _ in 0..n {
+            fields.members.push(Association::read(&mut c)?);
+        }
+        c.end()?;
+        if fields.encode(pin)? != raw[..end] {
+            return Err(Error::Invalid);
+        }
+        pin.verify_s10(3, &raw[..end], &raw[end..], m)?;
+        Ok(Self {
+            raw: raw.to_vec(),
+            fields,
+        })
+    }
+    pub fn verify(raw: &[u8], pin: &Pin, expected: &ProtectedFields, m: &Metrics) -> Result<Self> {
+        let x = Self::parse(raw, pin, m)?;
+        if &x.fields != expected {
+            return Err(Error::Denied);
+        }
+        Ok(x)
+    }
+}
+
+#[derive(Clone)]
+pub struct Policy {
+    pub account: Id,
+    pub id: Id,
+    pub generation: u64,
+    pub prepaid: u64,
+    pub new_admission_until: u64,
+    pub max_funded_until: u64,
+    pub drain: u64,
+    pub stage_lifetime: u64,
+    pub stage_objects: u64,
+    pub stage_bytes: u64,
+    pub lifetime_reservations: u64,
+    pub protected_sets: u64,
+    pub protected_members: u64,
+    pub protected_bytes: u64,
+    pub completion_records: u64,
+    pub completion_objects: u64,
+    pub completion_bytes: u64,
+}
+impl Policy {
+    pub fn laboratory(account: Id, id: Id) -> Self {
+        Self {
+            account,
+            id,
+            generation: 1,
+            prepaid: 2000,
+            new_admission_until: 200,
+            max_funded_until: 1000,
+            drain: 20,
+            stage_lifetime: 40,
+            stage_objects: 8,
+            stage_bytes: 8192,
+            lifetime_reservations: 16,
+            protected_sets: 4,
+            protected_members: 16,
+            protected_bytes: 16384,
+            completion_records: 8,
+            completion_objects: 8,
+            completion_bytes: 8192,
+        }
+    }
+    fn numbers(&self) -> [u64; 16] {
+        [
+            self.generation,
+            self.prepaid,
+            self.new_admission_until,
+            self.max_funded_until,
+            self.drain,
+            self.stage_lifetime,
+            self.stage_objects,
+            self.stage_bytes,
+            self.lifetime_reservations,
+            self.protected_sets,
+            self.protected_members,
+            self.protected_bytes,
+            self.completion_records,
+            self.completion_objects,
+            self.completion_bytes,
+            1,
+        ]
+    }
+    fn validate(&self, limits: Limits) -> Result<()> {
+        let n = self.numbers();
+        if n.iter().any(|x| *x == 0)
+            || self.lifetime_reservations > 128
+            || self.protected_sets > 32
+            || self.protected_members > 256
+            || self.protected_members > self.protected_sets * 8
+            || self.completion_records != self.protected_sets * 2
+            || self.stage_objects > self.lifetime_reservations
+            || self
+                .new_admission_until
+                .checked_add(self.drain)
+                .is_none_or(|x| x > self.max_funded_until)
+            || self
+                .stage_objects
+                .checked_add(self.protected_members)
+                .and_then(|x| x.checked_add(self.completion_objects))
+                .is_none_or(|x| x > limits.objects as u64)
+            || self
+                .stage_bytes
+                .checked_add(self.protected_bytes)
+                .and_then(|x| x.checked_add(self.completion_bytes))
+                .is_none_or(|x| x > limits.bytes)
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(())
+    }
+    fn encode(&self, v: &mut Vec<u8>) {
+        v.extend_from_slice(b"PNDRS10F\x01");
+        v.extend_from_slice(&self.account);
+        v.extend_from_slice(&self.id);
+        for n in self.numbers() {
+            v.extend_from_slice(&n.to_be_bytes());
+        }
+    }
+    fn read(c: &mut Cursor<'_>) -> Result<Self> {
+        if c.take(9)? != b"PNDRS10F\x01" {
+            return Err(Error::Invalid);
+        }
+        let account = c.id()?;
+        let id = c.id()?;
+        let mut n = [0; 16];
+        for x in &mut n {
+            *x = c.u64()?;
+        }
+        if n[15] != 1 {
+            return Err(Error::Invalid);
+        }
+        Ok(Self {
+            account,
+            id,
+            generation: n[0],
+            prepaid: n[1],
+            new_admission_until: n[2],
+            max_funded_until: n[3],
+            drain: n[4],
+            stage_lifetime: n[5],
+            stage_objects: n[6],
+            stage_bytes: n[7],
+            lifetime_reservations: n[8],
+            protected_sets: n[9],
+            protected_members: n[10],
+            protected_bytes: n[11],
+            completion_records: n[12],
+            completion_objects: n[13],
+            completion_bytes: n[14],
+        })
+    }
+}
+pub struct FundedProvisioned {
+    pub legacy: Provisioned,
+    pub permissions: Vec<Permission>,
+    pub policy: Policy,
+}
+pub(super) struct FundedConfig {
+    pub policy: Policy,
+    pub permissions: Vec<Permission>,
+}
+impl FundedConfig {
+    pub(super) fn encode(&self) -> Vec<u8> {
+        let mut v = vec![];
+        self.policy.encode(&mut v);
+        v.push(self.permissions.len() as u8);
+        for p in &self.permissions {
+            v.extend_from_slice(p.bytes());
+        }
+        v
+    }
+    pub(super) fn parse(
+        raw: &[u8],
+        signer: &ServiceSigner,
+        legacy: &[Capability],
+        limits: Limits,
+        m: &Metrics,
+    ) -> Result<Self> {
+        let mut c = Cursor::new(raw);
+        let policy = Policy::read(&mut c)?;
+        policy.validate(limits)?;
+        let n = c.u8()? as usize;
+        if !(3..=8).contains(&n) {
+            return Err(Error::Invalid);
+        }
+        let mut permissions = vec![];
+        let mut ids = BTreeSet::new();
+        let mut rights = BTreeSet::new();
+        for _ in 0..n {
+            let p = Permission::verify(c.take(PERMISSION_LEN)?, &signer.pin, m)?;
+            let f = p.fields();
+            if !ids.insert(f.grant)
+                || f.account != policy.account
+                || f.policy != policy.id
+                || f.generation != policy.generation
+                || !legacy.iter().any(|l| {
+                    l.grant().right == 1
+                        && l.grant().id == f.stage
+                        && l.grant().generation == f.generation
+                        && l.grant().namespace == f.namespace
+                })
+                || (f.right == 1 && f.stage != f.grant)
+            {
+                return Err(Error::Invalid);
+            }
+            rights.insert(f.right);
+            permissions.push(p);
+        }
+        c.end()?;
+        if rights != BTreeSet::from([1, 2, 3]) {
+            return Err(Error::Invalid);
+        }
+        Ok(Self {
+            policy,
+            permissions,
+        })
+    }
+}
+struct Cursor<'a> {
+    raw: &'a [u8],
+    pos: usize,
+}
+impl<'a> Cursor<'a> {
+    fn new(raw: &'a [u8]) -> Self {
+        Self { raw, pos: 0 }
+    }
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        let e = self.pos.checked_add(n).ok_or(Error::Invalid)?;
+        let v = self.raw.get(self.pos..e).ok_or(Error::Invalid)?;
+        self.pos = e;
+        Ok(v)
+    }
+    fn id(&mut self) -> Result<Id> {
+        Ok(self.take(32)?.try_into().unwrap())
+    }
+    fn u64(&mut self) -> Result<u64> {
+        Ok(u64::from_be_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    fn u32(&mut self) -> Result<u32> {
+        Ok(u32::from_be_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn u8(&mut self) -> Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+    fn end(&self) -> Result<()> {
+        if self.pos == self.raw.len() {
+            Ok(())
+        } else {
+            Err(Error::Invalid)
+        }
+    }
+}
+
+pub struct Header10 {
+    pub op: u8,
+    pub permission: Permission,
+    pub request: Id,
+    pub length: usize,
+}
+impl Header10 {
+    pub fn parse(declared: usize, raw: &[u8], pin: &Pin, m: &Metrics) -> Result<Self> {
+        if raw.len() != HEADER || &raw[..9] != b"PNDRS10Q\x01" || !matches!(raw[9], 1..=6) {
+            return Err(Error::Invalid);
+        }
+        let length = u32::from_be_bytes(raw[380..384].try_into().unwrap()) as usize;
+        let bounded = match raw[9] {
+            1 => length == 76,
+            2 => (TICKET_LEN + 1..=MAX_BODY).contains(&length),
+            3 => (9 + MEMBER..=9 + 8 * MEMBER).contains(&length),
+            4 => length == 104,
+            5 => length == 64,
+            6 => length == TICKET_LEN,
+            _ => false,
+        };
+        if !bounded || HEADER.checked_add(length) != Some(declared) {
+            return Err(Error::Invalid);
+        }
+        let permission = Permission::verify(&raw[10..348], pin, m)?;
+        let right = permission.fields.right;
+        if !matches!(
+            (raw[9], right),
+            (1 | 2 | 6, 1) | (3, 2) | (4, 3) | (5, 2 | 3)
+        ) {
+            return Err(Error::Denied);
+        }
+        Ok(Self {
+            op: raw[9],
+            permission,
+            request: raw[348..380].try_into().unwrap(),
+            length,
+        })
+    }
+}
+pub fn request(op: u8, cap: &Permission, query: Id, body: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    if body.len() > MAX_BODY {
+        return Err(Error::Invalid);
+    }
+    let mut v = Zeroizing::new(Vec::new());
+    v.extend_from_slice(&((HEADER + body.len()) as u32).to_be_bytes());
+    v.extend_from_slice(b"PNDRS10Q\x01");
+    v.push(op);
+    v.extend_from_slice(cap.bytes());
+    v.extend_from_slice(&query);
+    v.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    v.extend_from_slice(body);
+    Ok(v)
+}
+pub fn reserve_body(object: Id, length: u32, digest: Id, expiry: u64) -> Vec<u8> {
+    let mut v = object.to_vec();
+    v.extend_from_slice(&length.to_be_bytes());
+    v.extend_from_slice(&digest);
+    v.extend_from_slice(&expiry.to_be_bytes());
+    v
+}
+pub fn protect_body(until: u64, members: &[Association]) -> Result<Vec<u8>> {
+    canonical(members)?;
+    let mut v = until.to_be_bytes().to_vec();
+    v.push(members.len() as u8);
+    for a in members {
+        a.encode(&mut v);
+    }
+    Ok(v)
+}
+pub fn renew_body(original_grant: Id, original_request: Id, previous: Id, until: u64) -> Vec<u8> {
+    let mut v = original_grant.to_vec();
+    v.extend_from_slice(&original_request);
+    v.extend_from_slice(&previous);
+    v.extend_from_slice(&until.to_be_bytes());
+    v
+}
+pub(crate) fn response(op: u8, query: &Id, r: Result<Vec<u8>>) -> Zeroizing<Vec<u8>> {
+    let mut v = Zeroizing::new(vec![0; 4]);
+    v.extend_from_slice(b"PNDRS10R\x01");
+    v.push(op);
+    v.push(r.as_ref().err().map_or(0, |x| *x as u8));
+    v.extend_from_slice(query);
+    if let Ok(b) = r {
+        v.extend_from_slice(&b);
+    }
+    let n = (v.len() - 4) as u32;
+    v[..4].copy_from_slice(&n.to_be_bytes());
+    v
+}
+pub fn response_body<'a>(raw: &'a [u8], op: u8, query: &Id) -> Result<&'a [u8]> {
+    if raw.len() < 47
+        || raw.len() > 47 + MAX_BODY
+        || u32::from_be_bytes(raw[..4].try_into().unwrap()) as usize != raw.len() - 4
+        || &raw[4..13] != b"PNDRS10R\x01"
+        || raw[13] != op
+        || raw[15..47] != *query
+    {
+        return Err(Error::Invalid);
+    }
+    if raw[14] != 0 {
+        if raw.len() != 47 {
+            return Err(Error::Invalid);
+        }
+        return Err(Error::from_byte(raw[14]).ok_or(Error::Invalid)?);
+    }
+    Ok(&raw[47..])
+}
+
+#[derive(Clone)]
+struct Reservation {
+    ticket: Ticket,
+    materialized: u64,
+    expired: u64,
+}
+impl Reservation {
+    fn encode(&self) -> Vec<u8> {
+        let mut v = self.ticket.raw.clone();
+        v.extend_from_slice(&self.materialized.to_be_bytes());
+        v.extend_from_slice(&self.expired.to_be_bytes());
+        v
+    }
+}
+#[derive(Clone, Default)]
+struct Ledger {
+    stages: BTreeMap<Vec<u8>, Reservation>,
+    sets: BTreeMap<Vec<u8>, Protected>,
+    renewals: BTreeMap<Vec<u8>, Protected>,
+    disabled: BTreeMap<Id, u64>,
+    drain: u64,
+}
+impl Ledger {
+    fn refs(&self) -> BTreeSet<Vec<u8>> {
+        let mut refs = BTreeSet::new();
+        for r in self.sets.values() {
+            for a in &r.fields.members {
+                refs.insert(key(
+                    b'M',
+                    &[
+                        &a.object,
+                        &r.fields.original_grant,
+                        &r.fields.original_request,
+                    ],
+                ));
+            }
+        }
+        refs
+    }
+    fn retained(&self, object: &Id) -> bool {
+        self.sets
+            .values()
+            .any(|r| r.fields.members.iter().any(|a| &a.object == object))
+    }
+    fn latest<'a>(&'a self, origin: &Protected) -> &'a Protected {
+        let f = &origin.fields;
+        self.renewals
+            .values()
+            .filter(|r| {
+                r.fields.original_grant == f.original_grant
+                    && r.fields.original_request == f.original_request
+            })
+            .max_by_key(|r| r.fields.step)
+            .unwrap_or_else(|| {
+                self.sets
+                    .get(&key(b'P', &[&f.original_grant, &f.original_request]))
+                    .unwrap()
+            })
+    }
+    fn counts(&self) -> Result<[u64; 16]> {
+        let mut n = [0u64; 16];
+        n[0] = self.stages.len() as u64;
+        n[5] = self.sets.len() as u64;
+        n[9] = self.renewals.len() as u64;
+        n[14] = u64::from(self.drain != 0);
+        n[13] = self.drain;
+        for r in self.stages.values() {
+            let f = &r.ticket.fields;
+            n[13] = n[13].max(f.admitted_at).max(r.materialized).max(r.expired);
+            if r.materialized != 0 {
+                n[10] += 1;
+                n[11] += u64::from(f.length);
+                if !self.retained(&f.object) {
+                    n[3] += 1;
+                    n[4] += u64::from(f.length);
+                }
+            } else if r.expired == 0 {
+                n[1] += 1;
+                n[2] += u64::from(f.length);
+            } else {
+                n[12] += 1;
+            }
+        }
+        for r in self.sets.values() {
+            n[6] += r.fields.members.len() as u64;
+            for a in &r.fields.members {
+                n[7] += u64::from(a.length);
+            }
+        }
+        for r in self.sets.values().chain(self.renewals.values()) {
+            n[8] = n[8]
+                .checked_add(r.fields.charge)
+                .ok_or(Error::IntegrityFailure)?;
+            n[13] = n[13].max(r.fields.recorded_at);
+        }
+        for t in self.disabled.values() {
+            n[13] = n[13].max(*t);
+        }
+        n[15] =
+            1 + n[0] + n[5] + n[9] + self.refs().len() as u64 + self.disabled.len() as u64 + n[14];
+        Ok(n)
+    }
+}
+fn encode_counts(n: [u64; 16]) -> Vec<u8> {
+    n.into_iter().flat_map(u64::to_be_bytes).collect()
+}
+
+impl Store {
+    pub fn provision_funded(
+        root: &Path,
+        network: Id,
+        namespace: Id,
+        limits: Limits,
+        grants: Vec<Grant>,
+        policy: Policy,
+        permissions: Vec<PermissionFields>,
+        metrics: Arc<Metrics>,
+    ) -> Result<FundedProvisioned> {
+        policy.validate(limits)?;
+        Self::provision_inner(
+            root,
+            network,
+            namespace,
+            limits,
+            grants,
+            Some((policy, permissions)),
+            metrics,
+        )
+        .map(|(legacy, funded)| {
+            let f = funded.unwrap();
+            FundedProvisioned {
+                legacy,
+                permissions: f.permissions,
+                policy: f.policy,
+            }
+        })
+    }
+    pub fn funded(&self) -> bool {
+        self.config.funded.is_some()
+    }
+    fn fc(&self) -> Result<&FundedConfig> {
+        self.config.funded.as_ref().ok_or(Error::Denied)
+    }
+    pub fn authorize10(&self, cap: &Permission) -> Result<()> {
+        let f = self.fc()?;
+        if !f.permissions.iter().any(|p| p.bytes() == cap.bytes()) {
+            return Err(Error::Denied);
+        }
+        Permission::verify(cap.bytes(), &self.signer.pin, &self.metrics)?;
+        if self.poisoned.load(Ordering::SeqCst) {
+            return Err(Error::StorageUnavailable);
+        }
+        Ok(())
+    }
+    fn enabled(&self, l: &Ledger, p: &Permission) -> Result<()> {
+        if l.disabled.contains_key(&p.fields.grant) {
+            Err(Error::Denied)
+        } else {
+            Ok(())
+        }
+    }
+    fn now(&self, l: &Ledger) -> Result<u64> {
+        let now = self.clock.seconds()?;
+        if now == 0 || now < l.counts()?[13] {
+            return Err(Error::Invalid);
+        }
+        Ok(now)
+    }
+    fn budget(&self, l: &Ledger) -> Result<()> {
+        let p = &self.fc()?.policy;
+        let n = l.counts()?;
+        if n[0] > p.lifetime_reservations
+            || n[1] + n[3] > p.stage_objects
+            || n[2] + n[4] > p.stage_bytes
+            || n[5] > p.protected_sets
+            || n[6] > p.protected_members
+            || n[7] > p.protected_bytes
+            || n[8] > p.prepaid
+            || n[9] > p.completion_records
+            || n[1] + n[10] > u64::from(self.config.limits.objects) - p.completion_objects
+            || n[2] + n[11] > self.config.limits.bytes - p.completion_bytes
+        {
+            return Err(Error::Busy);
+        }
+        for g in self.config.grants.iter().filter(|g| g.grant().right == 1) {
+            let mut objects = 0;
+            let mut bytes = 0;
+            for r in l
+                .stages
+                .values()
+                .filter(|r| r.ticket.fields.stage == g.grant().id)
+            {
+                if r.materialized != 0 || r.expired == 0 {
+                    objects += 1;
+                    bytes += u64::from(r.ticket.fields.length);
+                }
+            }
+            if objects > u64::from(g.grant().max_objects) || bytes > g.grant().max_bytes {
+                return Err(Error::Busy);
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn admission_key(&self, k: &[u8], v: &[u8]) -> bool {
+        if !self.funded() {
+            return false;
+        }
+        match k.first() {
+            Some(b'A') => k == ACCOUNTING && v.len() == 128,
+            Some(b'Z') => k == DRAIN && v.len() == 8,
+            Some(b'V') => k.len() == 66 && v.len() == TICKET_LEN + 16,
+            Some(b'P' | b'E') => k.len() == 66 && v.len() <= MAX_PROTECTED,
+            Some(b'M') => k.len() == 98 && v == [1],
+            Some(b'D') => k.len() == 34 && v.len() == 8,
+            _ => false,
+        }
+    }
+    fn ledger(&self) -> Result<Ledger> {
+        let f = self.fc()?;
+        let mut l = Ledger::default();
+        let mut refs = BTreeSet::new();
+        let mut it = self.db.raw_iterator();
+        it.seek_to_first();
+        let mut seen = 0;
+        while it.valid() {
+            seen += 1;
+            if seen > 1600 {
+                return Err(Error::IntegrityFailure);
+            }
+            let k = it.key().ok_or(Error::IntegrityFailure)?;
+            let v = it.value().ok_or(Error::IntegrityFailure)?;
+            match k[0] {
+                b'V' => {
+                    let ticket = Ticket::parse(&v[..TICKET_LEN], &self.signer.pin, &self.metrics)?;
+                    let mut c = Cursor::new(&v[TICKET_LEN..]);
+                    let r = Reservation {
+                        ticket,
+                        materialized: c.u64()?,
+                        expired: c.u64()?,
+                    };
+                    c.end()?;
+                    let t = &r.ticket.fields;
+                    if k != key(b'V', &[&t.stage, &t.request])
+                        || t.namespace != self.config.namespace
+                        || t.account != f.policy.account
+                        || t.policy != f.policy.id
+                        || t.generation != f.policy.generation
+                        || t.admitted_at >= f.policy.new_admission_until
+                        || t.expires - t.admitted_at > f.policy.stage_lifetime
+                        || !f
+                            .permissions
+                            .iter()
+                            .any(|p| p.fields.right == 1 && p.fields.grant == t.stage)
+                        || (r.materialized != 0
+                            && (r.materialized < t.admitted_at || r.materialized >= t.expires))
+                        || (r.expired != 0 && r.expired < t.expires)
+                    {
+                        return Err(Error::IntegrityFailure);
+                    }
+                    if r.materialized != 0 {
+                        let (receipt, _) = self.association(&t.object)?;
+                        if Association::from_receipt(&receipt) != t.association() {
+                            return Err(Error::IntegrityFailure);
+                        }
+                    } else if self
+                        .read(&key(b'O', &[&t.namespace, &t.object]), MAX_OBJECT)?
+                        .is_some()
+                        || self
+                            .read(&key(b'I', &[&t.namespace, &t.object]), 318)?
+                            .is_some()
+                        || self
+                            .read(&key(b'R', &[&t.namespace, &t.stage, &t.request]), 318)?
+                            .is_some()
+                    {
+                        return Err(Error::IntegrityFailure);
+                    }
+                    l.stages.insert(k.to_vec(), r);
+                }
+                b'P' | b'E' => {
+                    let r = Protected::parse(v, &self.signer.pin, &self.metrics)?;
+                    let p = &r.fields;
+                    let right = if k[0] == b'P' { 2 } else { 3 };
+                    let cap = f
+                        .permissions
+                        .iter()
+                        .find(|c| c.fields.grant == p.operation_grant && c.fields.right == right)
+                        .ok_or(Error::IntegrityFailure)?;
+                    if k != key(k[0], &[&p.operation_grant, &p.operation_request])
+                        || p.namespace != self.config.namespace
+                        || p.account != f.policy.account
+                        || p.policy != f.policy.id
+                        || p.generation != f.policy.generation
+                        || p.until > f.policy.max_funded_until
+                        || p.members
+                            .iter()
+                            .any(|a| a.grant != cap.fields.stage || a.generation != p.generation)
+                    {
+                        return Err(Error::IntegrityFailure);
+                    }
+                    if k[0] == b'P' {
+                        if p.step != 0
+                            || p.previous != [0; 32]
+                            || p.original_grant != p.operation_grant
+                            || p.original_request != p.operation_request
+                            || p.admitted_at != p.recorded_at
+                            || p.admitted_at >= f.policy.new_admission_until
+                            || p.until - p.admitted_at < f.policy.drain
+                            || cost(p.units, p.admitted_at, p.until)? != p.charge
+                        {
+                            return Err(Error::IntegrityFailure);
+                        }
+                        l.sets.insert(k.to_vec(), r);
+                    } else {
+                        if p.step == 0 || cap.fields.set_request != p.original_request {
+                            return Err(Error::IntegrityFailure);
+                        }
+                        l.renewals.insert(k.to_vec(), r);
+                    }
+                }
+                b'M' => {
+                    refs.insert(k.to_vec());
+                }
+                b'D' => {
+                    let id: Id = k[2..].try_into().map_err(|_| Error::IntegrityFailure)?;
+                    if !f.permissions.iter().any(|p| p.fields.grant == id) {
+                        return Err(Error::IntegrityFailure);
+                    }
+                    let t = u64::from_be_bytes(v.try_into().map_err(|_| Error::IntegrityFailure)?);
+                    if t == 0 {
+                        return Err(Error::IntegrityFailure);
+                    }
+                    l.disabled.insert(id, t);
+                }
+                b'Z' => {
+                    l.drain =
+                        u64::from_be_bytes(v.try_into().map_err(|_| Error::IntegrityFailure)?);
+                    if l.drain == 0 {
+                        return Err(Error::IntegrityFailure);
+                    }
+                }
+                _ => (),
+            }
+            it.next();
+        }
+        it.status().map_err(|_| Error::IntegrityFailure)?;
+        // Every protected membership must retain exact original O/I/R and its staging origin.
+        for r in l.sets.values() {
+            for a in &r.fields.members {
+                let origin = l
+                    .stages
+                    .get(&key(b'V', &[&a.grant, &a.request]))
+                    .ok_or(Error::IntegrityFailure)?;
+                if origin.materialized == 0
+                    || origin.materialized > r.fields.admitted_at
+                    || origin.ticket.fields.association() != *a
+                {
+                    return Err(Error::IntegrityFailure);
+                }
+                if r.fields.admitted_at >= origin.ticket.fields.expires
+                    && !l.sets.values().any(|early| {
+                        early.fields.admitted_at >= origin.materialized
+                            && early.fields.admitted_at < origin.ticket.fields.expires
+                            && early.fields.admitted_at <= r.fields.admitted_at
+                            && early.fields.members.contains(a)
+                    })
+                {
+                    return Err(Error::IntegrityFailure);
+                }
+                let (receipt, _) = self.association(&a.object)?;
+                if Association::from_receipt(&receipt) != *a {
+                    return Err(Error::IntegrityFailure);
+                }
+            }
+        }
+        for r in l.renewals.values() {
+            let p = &r.fields;
+            let origin = l
+                .sets
+                .get(&key(b'P', &[&p.original_grant, &p.original_request]))
+                .ok_or(Error::IntegrityFailure)?;
+            let prior = if p.step == 1 {
+                origin
+            } else {
+                l.renewals
+                    .values()
+                    .find(|x| {
+                        x.fields.original_grant == p.original_grant
+                            && x.fields.original_request == p.original_request
+                            && x.fields.step + 1 == p.step
+                    })
+                    .ok_or(Error::IntegrityFailure)?
+            };
+            if l.renewals
+                .values()
+                .filter(|x| {
+                    x.fields.original_grant == p.original_grant
+                        && x.fields.original_request == p.original_request
+                        && x.fields.step == p.step
+                })
+                .count()
+                != 1
+                || p.members != origin.fields.members
+                || p.admitted_at != origin.fields.admitted_at
+                || p.units != origin.fields.units
+                || p.previous != prior.body_identity(&self.metrics)
+                || p.recorded_at < prior.fields.recorded_at
+                || p.recorded_at >= prior.fields.until
+                || cost(p.units, prior.fields.until, p.until)? != p.charge
+            {
+                return Err(Error::IntegrityFailure);
+            }
+        }
+        for r in l.sets.values().chain(l.renewals.values()) {
+            if l.disabled
+                .get(&r.fields.operation_grant)
+                .is_some_and(|t| r.fields.recorded_at > *t)
+            {
+                return Err(Error::IntegrityFailure);
+            }
+            if r.fields.step == 0 && l.drain != 0 && r.fields.recorded_at > l.drain {
+                return Err(Error::IntegrityFailure);
+            }
+        }
+        if refs != l.refs() || self.required(ACCOUNTING, 128)? != encode_counts(l.counts()?) {
+            return Err(Error::IntegrityFailure);
+        }
+        self.budget(&l).map_err(|_| Error::IntegrityFailure)?;
+        let n = l.counts()?;
+        let total = self.counts(T)?;
+        if n[10] != u64::from(total.objects) || n[11] != total.bytes {
+            return Err(Error::IntegrityFailure);
+        }
+        Ok(l)
+    }
+    pub(super) fn admission_audit(&self) -> Result<()> {
+        if self.funded() {
+            self.ledger()
+                .map(|_| ())
+                .map_err(|_| Error::IntegrityFailure)
+        } else {
+            Ok(())
+        }
+    }
+    fn persist(&self, mut batch: WriteBatch, l: &Ledger, kind: u8) -> Result<()> {
+        self.budget(l)?;
+        batch.put(ACCOUNTING, encode_counts(l.counts()?));
+        #[cfg(test)]
+        if let Some(h) = &self.hook {
+            h(match kind {
+                3 | 4 => super::super::Stage::BeforeProtect,
+                _ => super::super::Stage::BeforeReserve,
+            })?;
+        }
+        self.db
+            .write_opt(batch, &durability())
+            .map_err(|_| Error::PersistenceUncertain)?;
+        self.metrics.add(metric::SYNC_BATCH, 1);
+        #[cfg(test)]
+        if let Some(h) = &self.hook {
+            h(match kind {
+                3 | 4 => super::super::Stage::AfterProtectSync,
+                _ => super::super::Stage::AfterReserveSync,
+            })?;
+        }
+        self.audit_inner()?;
+        if self.required(ACCOUNTING, 128)? != encode_counts(l.counts()?) {
+            return Err(Error::PersistenceUncertain);
+        }
+        self.metrics.add(metric::READBACK, 1);
+        Ok(())
+    }
+    fn new_admission(&self, l: &mut Ledger, now: u64) -> Result<()> {
+        if l.drain != 0 {
+            return Err(Error::Busy);
+        }
+        if now >= self.fc()?.policy.new_admission_until {
+            l.drain = now;
+            let mut b = WriteBatch::default();
+            b.put(DRAIN, now.to_be_bytes());
+            self.persist(b, l, 0)?;
+            return Err(Error::Busy);
+        }
+        Ok(())
+    }
+    fn saved(&self, bytes: &[u8], k: &[u8], max: usize) -> Result<Vec<u8>> {
+        self.barrier()?;
+        if self.required(k, max)? != bytes {
+            return Err(Error::PersistenceUncertain);
+        }
+        self.metrics.add(metric::EXACT_RETRY, 1);
+        self.metrics.add(metric::READBACK, 1);
+        Ok(bytes.to_vec())
+    }
+    pub fn handle10(&self, h: &Header10, body: &[u8]) -> Result<Vec<u8>> {
+        self.authorize10(&h.permission)?;
+        if !matches!(
+            (h.op, h.permission.fields.right),
+            (1 | 2 | 6, 1) | (3, 2) | (4, 3) | (5, 2 | 3)
+        ) {
+            return Err(Error::Denied);
+        }
+        if body.len() != h.length {
+            return Err(Error::Invalid);
+        }
+        let _guard = self.write.lock().map_err(|_| Error::StorageUnavailable)?;
+        if self.poisoned.load(Ordering::SeqCst) {
+            return Err(Error::StorageUnavailable);
+        }
+        self.guarded(self.handle10_inner(h, body))
+    }
+    fn handle10_inner(&self, h: &Header10, body: &[u8]) -> Result<Vec<u8>> {
+        self.audit_inner()?;
+        let mut l = self.ledger()?;
+        let cap = &h.permission;
+        let cf = &cap.fields;
+        let policy = &self.fc()?.policy;
+        let mut c = Cursor::new(body);
+        match h.op {
+            1 => {
+                let object = c.id()?;
+                let length = c.u32()?;
+                let digest = c.id()?;
+                let expires = c.u64()?;
+                c.end()?;
+                if length == 0 || length as usize > MAX_OBJECT {
+                    return Err(Error::Invalid);
+                }
+                let k = key(b'V', &[&cf.grant, &h.request]);
+                if let Some(r) = l.stages.get(&k) {
+                    let t = &r.ticket.fields;
+                    if t.object != object
+                        || t.length != length
+                        || t.digest != digest
+                        || t.expires != expires
+                    {
+                        return Err(Error::ImmutableConflict);
+                    }
+                    self.saved(&r.encode(), &k, TICKET_LEN + 16)?;
+                    return Ok(r.ticket.raw.clone());
+                }
+                self.enabled(&l, cap)?;
+                let now = self.now(&l)?;
+                self.new_admission(&mut l, now)?;
+                if expires <= now
+                    || expires
+                        > now
+                            .checked_add(policy.stage_lifetime)
+                            .ok_or(Error::Invalid)?
+                {
+                    return Err(Error::Invalid);
+                }
+                let g = self
+                    .config
+                    .grants
+                    .iter()
+                    .find(|g| g.grant().id == cf.stage && g.grant().right == 1)
+                    .ok_or(Error::Denied)?;
+                if length > g.grant().max_object {
+                    return Err(Error::Invalid);
+                }
+                if l.stages.values().any(|r| r.ticket.fields.object == object) {
+                    return Err(Error::ImmutableConflict);
+                }
+                let ticket = self.signer.ticket(TicketFields {
+                    namespace: cf.namespace,
+                    account: cf.account,
+                    policy: cf.policy,
+                    stage: cf.grant,
+                    request: h.request,
+                    object,
+                    digest,
+                    generation: cf.generation,
+                    length,
+                    admitted_at: now,
+                    expires,
+                })?;
+                let r = Reservation {
+                    ticket: ticket.clone(),
+                    materialized: 0,
+                    expired: 0,
+                };
+                l.stages.insert(k.clone(), r.clone());
+                let mut b = WriteBatch::default();
+                b.put(k, r.encode());
+                self.persist(b, &l, 1)?;
+                self.metrics.add(metric::RESERVATION, 1);
+                Ok(ticket.raw)
+            }
+            2 | 6 => {
+                let ticket = Ticket::parse(c.take(TICKET_LEN)?, &self.signer.pin, &self.metrics)?;
+                let t = &ticket.fields;
+                if cf.right != 1
+                    || t.stage != cf.grant
+                    || t.request != h.request
+                    || t.namespace != cf.namespace
+                {
+                    return Err(Error::Denied);
+                }
+                let k = key(b'V', &[&cf.grant, &h.request]);
+                let r = l.stages.get(&k).ok_or(Error::Denied)?;
+                if r.ticket.raw != ticket.raw {
+                    return Err(Error::ImmutableConflict);
+                }
+                if h.op == 6 {
+                    c.end()?;
+                    if r.expired != 0 {
+                        self.saved(&r.encode(), &k, TICKET_LEN + 16)?;
+                        return Ok(ticket.raw);
+                    }
+                    self.enabled(&l, cap)?;
+                    let now = self.now(&l)?;
+                    if now < t.expires {
+                        return Err(Error::Invalid);
+                    }
+                    let mut r = r.clone();
+                    r.expired = now;
+                    l.stages.insert(k.clone(), r.clone());
+                    let mut b = WriteBatch::default();
+                    b.put(k, r.encode());
+                    self.persist(b, &l, 6)?;
+                    if r.materialized == 0 {
+                        self.metrics.add(metric::EXPIRED_HOLD, 1);
+                    }
+                    return Ok(ticket.raw);
+                }
+                let bytes = c.take(c.raw.len() - c.pos)?;
+                if bytes.len() != t.length as usize || hash(bytes, &self.metrics) != t.digest {
+                    return Err(Error::ImmutableConflict);
+                }
+                if r.materialized != 0 {
+                    let (receipt, stored) = self.association(&t.object)?;
+                    if Association::from_receipt(&receipt) != t.association() || stored != bytes {
+                        return Err(Error::IntegrityFailure);
+                    }
+                    self.barrier()?;
+                    let (again, _) = self.association(&t.object)?;
+                    if again.bytes() != receipt.bytes() {
+                        return Err(Error::PersistenceUncertain);
+                    }
+                    self.metrics.add(metric::EXACT_RETRY, 1);
+                    return Ok(receipt.bytes().to_vec());
+                }
+                self.enabled(&l, cap)?;
+                let now = self.now(&l)?;
+                if now >= t.expires || r.expired != 0 {
+                    return Err(Error::Busy);
+                }
+                let old = self
+                    .config
+                    .grants
+                    .iter()
+                    .find(|g| g.grant().id == cf.stage && g.grant().right == 1)
+                    .ok_or(Error::Denied)?;
+                let mut b = WriteBatch::default();
+                let (receipt, _) = self.prepare_put(&mut b, old, h.request, t.object, bytes)?;
+                let mut r = r.clone();
+                r.materialized = now;
+                l.stages.insert(k.clone(), r.clone());
+                b.put(k, r.encode());
+                self.persist(b, &l, 2)?;
+                let (read, stored) = self.association(&t.object)?;
+                if read.bytes() != receipt.bytes() || stored != bytes {
+                    return Err(Error::PersistenceUncertain);
+                }
+                self.metrics.add(metric::MATERIALIZED, 1);
+                Ok(read.bytes().to_vec())
+            }
+            3 => {
+                let until = c.u64()?;
+                let n = c.u8()? as usize;
+                if !(1..=8).contains(&n) {
+                    return Err(Error::Invalid);
+                }
+                let mut members = Vec::with_capacity(n);
+                for _ in 0..n {
+                    members.push(Association::read(&mut c)?);
+                }
+                c.end()?;
+                canonical(&members)?;
+                let k = key(b'P', &[&cf.grant, &h.request]);
+                if let Some(r) = l.sets.get(&k) {
+                    if r.fields.until != until || r.fields.members != members {
+                        return Err(Error::ImmutableConflict);
+                    }
+                    return self.saved(&r.raw, &k, MAX_PROTECTED);
+                }
+                self.enabled(&l, cap)?;
+                let now = self.now(&l)?;
+                self.new_admission(&mut l, now)?;
+                if until > policy.max_funded_until
+                    || until.checked_sub(now).is_none_or(|x| x < policy.drain)
+                {
+                    return Err(Error::Invalid);
+                }
+                for a in &members {
+                    if a.grant != cf.stage || a.generation != cf.generation {
+                        return Err(Error::Denied);
+                    }
+                    let r = l
+                        .stages
+                        .get(&key(b'V', &[&a.grant, &a.request]))
+                        .ok_or(Error::MissingObject)?;
+                    if r.materialized == 0 {
+                        return Err(Error::MissingObject);
+                    }
+                    if r.ticket.fields.association() != *a {
+                        return Err(Error::ImmutableConflict);
+                    }
+                    if now >= r.ticket.fields.expires && !l.retained(&a.object) {
+                        return Err(Error::Busy);
+                    }
+                    let (r, _) = self.association(&a.object)?;
+                    if Association::from_receipt(&r) != *a {
+                        return Err(Error::IntegrityFailure);
+                    }
+                }
+                let units = set_units(&members)?;
+                let charge = cost(units, now, until)?;
+                let fields = ProtectedFields {
+                    namespace: cf.namespace,
+                    account: cf.account,
+                    policy: cf.policy,
+                    original_grant: cf.grant,
+                    original_request: h.request,
+                    operation_grant: cf.grant,
+                    operation_request: h.request,
+                    previous: [0; 32],
+                    generation: cf.generation,
+                    admitted_at: now,
+                    recorded_at: now,
+                    until,
+                    charge,
+                    units,
+                    step: 0,
+                    members,
+                };
+                let r = self.signer.protected(fields)?;
+                l.sets.insert(k.clone(), r.clone());
+                let mut b = WriteBatch::default();
+                b.put(&k, &r.raw);
+                for a in &r.fields.members {
+                    b.put(key(b'M', &[&a.object, &cf.grant, &h.request]), [1]);
+                }
+                self.persist(b, &l, 3)?;
+                self.metrics.add(metric::PROTECTED_SET, 1);
+                self.metrics.add(metric::PROTECTED_MEMBER, n as u64);
+                self.metrics.add(metric::UNITS_DEBIT, charge);
+                Ok(r.raw)
+            }
+            4 => {
+                let original_grant = c.id()?;
+                let original_request = c.id()?;
+                let previous = c.id()?;
+                let until = c.u64()?;
+                c.end()?;
+                let k = key(b'E', &[&cf.grant, &h.request]);
+                if let Some(r) = l.renewals.get(&k) {
+                    let p = &r.fields;
+                    if p.original_grant != original_grant
+                        || p.original_request != original_request
+                        || p.previous != previous
+                        || p.until != until
+                    {
+                        return Err(Error::ImmutableConflict);
+                    }
+                    return self.saved(&r.raw, &k, MAX_PROTECTED);
+                }
+                if cf.set_request != original_request {
+                    return Err(Error::Denied);
+                }
+                self.enabled(&l, cap)?;
+                let now = self.now(&l)?;
+                let origin = l
+                    .sets
+                    .get(&key(b'P', &[&original_grant, &original_request]))
+                    .ok_or(Error::MissingObject)?;
+                if origin.fields.members.iter().any(|a| a.grant != cf.stage) {
+                    return Err(Error::Denied);
+                }
+                let prior = l.latest(origin);
+                let p = &prior.fields;
+                let charge = cost(p.units, p.until, until)?;
+                if p.step >= 2
+                    || previous != prior.body_identity(&self.metrics)
+                    || now >= p.until
+                    || until > policy.max_funded_until
+                {
+                    return Err(Error::Invalid);
+                }
+                let mut fields = p.clone();
+                fields.operation_grant = cf.grant;
+                fields.operation_request = h.request;
+                fields.previous = previous;
+                fields.recorded_at = now;
+                fields.until = until;
+                fields.charge = charge;
+                fields.step += 1;
+                let r = self.signer.protected(fields)?;
+                l.renewals.insert(k.clone(), r.clone());
+                let mut b = WriteBatch::default();
+                b.put(k, &r.raw);
+                self.persist(b, &l, 4)?;
+                self.metrics.add(metric::RENEWAL, 1);
+                self.metrics.add(metric::UNITS_DEBIT, charge);
+                Ok(r.raw)
+            }
+            5 => {
+                let grant = c.id()?;
+                let request = c.id()?;
+                c.end()?;
+                let origin = l
+                    .sets
+                    .get(&key(b'P', &[&grant, &request]))
+                    .ok_or(Error::MissingObject)?;
+                if (cf.right == 2 && cf.grant != grant)
+                    || (cf.right == 3
+                        && (cf.set_request != request
+                            || origin.fields.members.iter().any(|a| a.grant != cf.stage)))
+                {
+                    return Err(Error::Denied);
+                }
+                let latest = l.latest(origin);
+                self.barrier()?;
+                self.audit_inner()?;
+                Ok(latest.raw.clone())
+            }
+            _ => Err(Error::Invalid),
+        }
+    }
+    /// Local administration only, with no refund/erase/re-enable operation.
+    pub fn close_admission(&self) -> Result<()> {
+        if self.poisoned.load(Ordering::SeqCst) {
+            return Err(Error::StorageUnavailable);
+        }
+        let _g = self.write.lock().map_err(|_| Error::StorageUnavailable)?;
+        self.guarded((|| {
+            self.audit_inner()?;
+            let mut l = self.ledger()?;
+            if l.drain != 0 {
+                return self.barrier();
+            }
+            let now = self.now(&l)?;
+            l.drain = now;
+            let mut b = WriteBatch::default();
+            b.put(DRAIN, now.to_be_bytes());
+            self.persist(b, &l, 0)
+        })())
+    }
+    pub fn disable_grant(&self, id: Id) -> Result<()> {
+        if self.poisoned.load(Ordering::SeqCst) {
+            return Err(Error::StorageUnavailable);
+        }
+        let _g = self.write.lock().map_err(|_| Error::StorageUnavailable)?;
+        self.guarded((|| {
+            self.audit_inner()?;
+            if !self.fc()?.permissions.iter().any(|p| p.fields.grant == id) {
+                return Err(Error::Denied);
+            }
+            let mut l = self.ledger()?;
+            if l.disabled.contains_key(&id) {
+                return self.barrier();
+            }
+            let now = self.now(&l)?;
+            l.disabled.insert(id, now);
+            let mut b = WriteBatch::default();
+            b.put(key(b'D', &[&id]), now.to_be_bytes());
+            self.persist(b, &l, 0)
+        })())
+    }
+    pub fn close_completed(&self) -> Result<()> {
+        if self.poisoned.load(Ordering::SeqCst) {
+            return Err(Error::StorageUnavailable);
+        }
+        let _g = self.write.lock().map_err(|_| Error::StorageUnavailable)?;
+        self.audit_inner()?;
+        let l = self.ledger()?;
+        if !l.stages.is_empty() || !l.sets.is_empty() {
+            return Err(Error::Busy);
+        }
+        Err(Error::Denied)
+    }
+    #[cfg(test)]
+    pub fn admission_oracle(&self) -> Result<[u64; 16]> {
+        let _g = self.write.lock().map_err(|_| Error::StorageUnavailable)?;
+        self.audit_inner()?;
+        self.ledger()?.counts()
+    }
+    #[cfg(test)]
+    pub fn test_permission(&self, f: PermissionFields) -> Result<Permission> {
+        self.signer.permission(f)
+    }
+}
+#[cfg(test)]
+pub fn corrupt_funded_stopped(root: &Path, missing_dependency: bool) -> Result<()> {
+    private_root(root)?;
+    verify_db_files(&root.join("db"))?;
+    let db = DB::open(&options(false), root.join("db")).map_err(|_| Error::StorageUnavailable)?;
+    let mut b = WriteBatch::default();
+    if missing_dependency {
+        let mut it = db.raw_iterator();
+        it.seek(b"M\x01");
+        if !it.valid() || it.key().unwrap()[0] != b'M' {
+            return Err(Error::IntegrityFailure);
+        }
+        b.delete(it.key().unwrap());
+    } else {
+        b.put(ACCOUNTING, [0u8; 128]);
+    }
+    db.write_opt(b, &durability())
+        .map_err(|_| Error::PersistenceUncertain)
+}
+
+pub(super) fn initial_counts() -> Vec<u8> {
+    encode_counts(Ledger::default().counts().expect("empty ledger"))
+}
