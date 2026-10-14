@@ -32,3 +32,8 @@ harness = false
 name = "discovery"
 path = "tests/discovery.rs"
 harness = false
+
+[[test]]
+name = "recovery_enrollment"
+path = "tests/recovery_enrollment.rs"
+harness = false

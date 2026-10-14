@@ -1140,3 +1140,6 @@ pub fn recover(
     }
     Ok(GuardedRecovered { owner })
 }
+
+#[path = "recovery_contents.rs"]
+pub mod recovery_contents;

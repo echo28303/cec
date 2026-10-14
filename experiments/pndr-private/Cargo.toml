@@ -52,3 +52,8 @@ harness = false
 name = "receiving_contacts"
 path = "tests/receiving_contacts.rs"
 harness = false
+
+[[test]]
+name = "recovery_contents"
+path = "tests/recovery_contents.rs"
+harness = false

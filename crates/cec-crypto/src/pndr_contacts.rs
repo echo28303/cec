@@ -2,7 +2,7 @@
 use orchard::primitives::redpallas::{Signature, SigningKey, SpendAuth, VerificationKey};
 use rand_core::RngCore;
 use std::sync::Mutex;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 pub const BUNDLE_BODY_LEN: usize = 2855;
 pub const NOTICE_BODY_LEN: usize = 265;
@@ -21,12 +21,18 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Clone, Copy, Default)]
 pub struct Metrics {
     pub keys: u64,
+    pub exports: u64,
+    pub import_attempts: u64,
+    pub imports: u64,
     pub draws: u64,
     pub signs: u64,
     pub verifies: u64,
 }
 static COUNTS: Mutex<Metrics> = Mutex::new(Metrics {
     keys: 0,
+    exports: 0,
+    import_attempts: 0,
+    imports: 0,
     draws: 0,
     signs: 0,
     verifies: 0,
@@ -68,8 +74,26 @@ impl ContactPublicKey {
     }
 }
 
-/// Independent issuer authority. No Clone, Debug, seed import or secret export.
-/// Supported owned seeds and upstream scalars clear on drop; not all-copy erasure.
+/// Secret owner-recovery bytes for private persistence only. No Clone or Debug.
+/// Owned bytes clear on drop; caller copies and upstream temporaries are not
+/// covered by an all-copy erasure guarantee.
+pub struct OwnerRecoveryMaterial([u8; 32]);
+impl OwnerRecoveryMaterial {
+    pub fn from_owner_recovery_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+    pub fn owner_recovery_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+impl Drop for OwnerRecoveryMaterial {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+/// Independent issuer authority. No Clone or Debug; owner recovery is explicit.
+/// Supported owned bytes and upstream scalars clear on drop; not all-copy erasure.
 pub struct ContactIssuer(SigningKey<SpendAuth>);
 impl ContactIssuer {
     pub fn generate() -> Result<Self> {
@@ -90,6 +114,32 @@ impl ContactIssuer {
     }
     pub fn public_key(&self) -> ContactPublicKey {
         ContactPublicKey(<[u8; 32]>::from(&VerificationKey::from(&self.0)))
+    }
+    /// Export only for private owner recovery; never log or publish these bytes.
+    pub fn export_owner_recovery(&self) -> OwnerRecoveryMaterial {
+        let material = OwnerRecoveryMaterial(self.0.to_bytes());
+        COUNTS.lock().expect("CONTACT_COUNTER").exports += 1;
+        material
+    }
+    /// Restore the exact canonical issuer scalar bound to the retained public key.
+    /// No randomness is drawn and no substitute issuer is generated on failure.
+    pub fn import_owner_recovery(
+        material: OwnerRecoveryMaterial,
+        expected: ContactPublicKey,
+    ) -> Result<Self> {
+        COUNTS.lock().expect("CONTACT_COUNTER").import_attempts += 1;
+        let sk = SigningKey::<SpendAuth>::try_from(*material.owner_recovery_bytes())
+            .map_err(|_| Error::Key)?;
+        let canonical = Zeroizing::new(sk.to_bytes());
+        let vk = VerificationKey::from(&sk);
+        if &*canonical != material.owner_recovery_bytes()
+            || vk.is_identity()
+            || <[u8; 32]>::from(&vk) != expected.0
+        {
+            return Err(Error::Key);
+        }
+        COUNTS.lock().expect("CONTACT_COUNTER").imports += 1;
+        Ok(Self(sk))
     }
     pub fn sign_bundle(&self, body: &[u8]) -> Result<[u8; 64]> {
         self.sign(1, body)
