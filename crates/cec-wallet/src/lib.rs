@@ -8,6 +8,12 @@ mod migration_v2;
 /// Explicit wallet-private assertions for the bounded native note-shape example.
 /// This is not a node API, transaction constructor, or alternate verifier.
 pub mod note_shapes;
+#[cfg(feature = "pndr-recovery-candidate")]
+pub mod pndr_archive_verifier;
+#[cfg(all(test, feature = "pndr-recovery-candidate"))]
+mod pndr_fixture;
+#[cfg(all(test, feature = "pndr-recovery-candidate"))]
+mod pndr_integration;
 mod runtime_actor;
 mod runtime_backend;
 #[cfg(test)]
@@ -27,11 +33,11 @@ pub mod runtime_ipc;
 #[cfg(test)]
 mod runtime_privacy_tests;
 pub mod swap;
+pub mod swap_actor_client;
 mod swap_cli;
 pub mod swap_consumer;
-pub mod swap_actor_client;
-pub mod swap_native;
 mod swap_fault;
+pub mod swap_native;
 mod timings;
 mod wallet_store;
 mod wallet_v2;

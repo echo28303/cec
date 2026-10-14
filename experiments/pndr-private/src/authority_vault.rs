@@ -385,6 +385,236 @@ impl SoftwareBackend {
             route: self.route,
         })
     }
+    /// Original software recovery credential in an opaque owner-only file.
+    /// OS ownership protects this root secret; this is not encryption at rest.
+    pub fn write_owner_private_new(&self, path: &Path) -> Result<()> {
+        private_parents(path)?;
+        let mut raw = Zeroizing::new(b"PNDRS12K\x02".to_vec());
+        self.enrollment.encode(&mut raw);
+        raw.push(self.route as u8);
+        raw.extend_from_slice(self.seed.0.as_ref());
+        raw.extend_from_slice(self.mac.0.as_ref());
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+            .map_err(|_| Error::Storage)?;
+        file.write_all(&raw)
+            .and_then(|_| file.sync_all())
+            .map_err(|_| Error::Storage)?;
+        std::fs::File::open(path.parent().ok_or(Error::Storage)?)
+            .and_then(|f| f.sync_all())
+            .map_err(|_| Error::Storage)
+    }
+    pub fn read_owner_private(path: &Path, expected: &Enrollment, route: Route) -> Result<Self> {
+        private_parents(path)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|_| Error::Storage)?;
+        let m = file.metadata().map_err(|_| Error::Storage)?;
+        if !m.is_file()
+            || m.uid() != unsafe { libc::geteuid() }
+            || m.mode() & 0o7777 != 0o600
+            || m.nlink() != 1
+            || m.len() != 234
+        {
+            return Err(Error::Storage);
+        }
+        let mut raw = Zeroizing::new(Vec::new());
+        file.take(235)
+            .read_to_end(&mut raw)
+            .map_err(|_| Error::Storage)?;
+        let mut r = Reader::new(&raw);
+        r.tag(b"PNDRS12K\x02")?;
+        let enrollment = Enrollment::decode(&mut r)?;
+        if enrollment != *expected || r.byte()? != route as u8 {
+            return Err(Error::Context);
+        }
+        let seed = Secret(Zeroizing::new(r.array()?));
+        let mac = Secret(Zeroizing::new(r.array()?));
+        r.end()?;
+        seed.public()?;
+        Ok(Self {
+            seed,
+            mac,
+            enrollment,
+            route,
+        })
+    }
+    /// Owner-authenticated additive data. It is not provider/native authority.
+    pub fn seal_owner_data(
+        &self,
+        purpose: OwnerDataPurpose,
+        ordinal: u8,
+        plain: &[u8],
+    ) -> Result<Vec<u8>> {
+        let cap = purpose.cap(ordinal)?;
+        if plain.is_empty() || plain.len() > cap {
+            return Err(Error::Bounds);
+        }
+        let info = owner_data_info(&self.enrollment, self.route, purpose, ordinal);
+        let frame = encrypt(&self.seed.public()?, plain, &info)?;
+        let mac = tag(&self.mac, &info, &frame)?;
+        let mut raw = b"PNDRS12V\x01".to_vec();
+        raw.extend([self.route as u8, purpose as u8, ordinal]);
+        blob(&mut raw, &frame);
+        raw.extend(mac);
+        if purpose == OwnerDataPurpose::Coordinator && raw.len() > 4096 {
+            return Err(Error::Bounds);
+        }
+        Ok(raw)
+    }
+    pub fn open_owner_data(
+        &self,
+        purpose: OwnerDataPurpose,
+        ordinal: u8,
+        raw: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        let cap = purpose.cap(ordinal)?;
+        if raw.len() > cap + 1206 {
+            return Err(Error::Bounds);
+        }
+        let mut r = Reader::new(raw);
+        r.tag(b"PNDRS12V\x01")?;
+        if r.byte()? != self.route as u8 || r.byte()? != purpose as u8 || r.byte()? != ordinal {
+            return Err(Error::Domain);
+        }
+        let frame = r.blob(FRAME_CAP)?;
+        let mac = r.array::<32>()?;
+        r.end()?;
+        let info = owner_data_info(&self.enrollment, self.route, purpose, ordinal);
+        verify_tag(&self.mac, &info, frame, &mac)?;
+        let plain = decrypt(&self.seed, frame, &info)?;
+        if plain.is_empty() || plain.len() > cap {
+            return Err(Error::Bounds);
+        }
+        Ok(plain)
+    }
+    /// Additive large control profile. The complete object stays within Y's
+    /// existing64KiB object cap; service funding/reserves must admit its actual
+    /// bytes separately. The v1 4KiB control decoder never accepts this packet.
+    pub fn seal_owner_coordinator_packet(&self, ordinal: u8, plain: &[u8]) -> Result<Vec<u8>> {
+        if ordinal >= 6 || plain.is_empty() || plain.len() > 32768 {
+            return Err(Error::Bounds);
+        }
+        let count = plain.len().div_ceil(7000);
+        let whole = digest(plain);
+        let mut out = b"PNDRS12V\x02".to_vec();
+        out.extend([self.route as u8, 4, ordinal]);
+        out.extend((plain.len() as u32).to_be_bytes());
+        out.push(count as u8);
+        for (index, bytes) in plain.chunks(7000).enumerate() {
+            let mut info = owner_data_info(
+                &self.enrollment,
+                self.route,
+                OwnerDataPurpose::CoordinatorPacket,
+                ordinal,
+            );
+            info.extend((plain.len() as u32).to_be_bytes());
+            info.extend([count as u8, index as u8]);
+            let mut p = Zeroizing::new(b"PNDRS12C\x02".to_vec());
+            p.extend(whole);
+            blob(&mut p, bytes);
+            let frame = encrypt(&self.seed.public()?, &p, &info)?;
+            let mac = tag(&self.mac, &info, &frame)?;
+            blob(&mut out, &frame);
+            out.extend(mac);
+        }
+        if out.len() > 65536 {
+            return Err(Error::Bounds);
+        }
+        Ok(out)
+    }
+    pub fn open_owner_coordinator_packet(
+        &self,
+        ordinal: u8,
+        raw: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        if ordinal >= 6 || raw.len() > 65536 {
+            return Err(Error::Bounds);
+        }
+        let mut r = Reader::new(raw);
+        r.tag(b"PNDRS12V\x02")?;
+        if r.byte()? != self.route as u8 || r.byte()? != 4 || r.byte()? != ordinal {
+            return Err(Error::Domain);
+        }
+        let total = u32::from_be_bytes(r.array()?) as usize;
+        let count = r.byte()? as usize;
+        if total == 0 || total > 32768 || count != total.div_ceil(7000) {
+            return Err(Error::Bounds);
+        }
+        let mut out = Zeroizing::new(Vec::with_capacity(total));
+        let mut whole = None;
+        for index in 0..count {
+            let frame = r.blob(FRAME_CAP)?;
+            let mac = r.array::<32>()?;
+            let mut info = owner_data_info(
+                &self.enrollment,
+                self.route,
+                OwnerDataPurpose::CoordinatorPacket,
+                ordinal,
+            );
+            info.extend((total as u32).to_be_bytes());
+            info.extend([count as u8, index as u8]);
+            verify_tag(&self.mac, &info, frame, &mac)?;
+            let p = decrypt(&self.seed, frame, &info)?;
+            let mut chunk = Reader::new(&p);
+            chunk.tag(b"PNDRS12C\x02")?;
+            let hash = chunk.array::<32>()?;
+            if whole.is_some_and(|prior| prior != hash) {
+                return Err(Error::Completeness);
+            }
+            whole = Some(hash);
+            let bytes = chunk.blob(7000)?;
+            let expected = if index + 1 == count {
+                total - index * 7000
+            } else {
+                7000
+            };
+            if bytes.len() != expected {
+                return Err(Error::Completeness);
+            }
+            chunk.end()?;
+            out.extend_from_slice(bytes);
+        }
+        r.end()?;
+        if out.len() != total || Some(digest(&out)) != whole {
+            return Err(Error::Completeness);
+        }
+        Ok(out)
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum OwnerDataPurpose {
+    DeliveryLineage = 1,
+    Coordinator = 2,
+    Identity = 3,
+    CoordinatorPacket = 4,
+}
+impl OwnerDataPurpose {
+    fn cap(self, ordinal: u8) -> Result<usize> {
+        match self {
+            Self::Coordinator if ordinal < 6 => Ok(2890),
+            Self::DeliveryLineage | Self::Identity if ordinal == 0 => Ok(8192),
+            _ => Err(Error::Bounds),
+        }
+    }
+}
+fn owner_data_info(
+    e: &Enrollment,
+    route: Route,
+    purpose: OwnerDataPurpose,
+    ordinal: u8,
+) -> Vec<u8> {
+    let mut b = b"CEC-PNDR-S12H-OWNER-DATA\x01".to_vec();
+    e.encode(&mut b);
+    b.extend([route as u8, purpose as u8, ordinal]);
+    b
 }
 /// This includes MAC authority. It is owner-private, never a provider projection.
 pub struct SealingGrant {
@@ -863,6 +1093,54 @@ pub struct DomainGrant {
     pub(crate) entry: Entry,
     pub(crate) frame: Vec<u8>,
 }
+
+/// Original journal credentials only. Verification and registration stay in Y;
+/// this grant never contains payload, owner, native or replacement-writer state.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum JournalAccess {
+    Read,
+    Recovery,
+}
+pub struct JournalGrant {
+    pub(crate) wire: Zeroizing<Vec<u8>>,
+    pub(crate) access: JournalAccess,
+}
+impl JournalGrant {
+    pub fn access(&self) -> JournalAccess {
+        self.access
+    }
+    /// Endpoint, enrolled pin/context and one capability for the isolated Y worker.
+    pub fn export_original(&self) -> Zeroizing<Vec<u8>> {
+        Zeroizing::new(self.wire.to_vec())
+    }
+    pub fn request_root_administration(&self) -> Result<()> {
+        Err(Error::Permission)
+    }
+    pub fn request_live_writer(&self) -> Result<()> {
+        Err(Error::Guarded)
+    }
+    pub fn request_live_spending(&self) -> Result<()> {
+        Err(Error::Guarded)
+    }
+}
+/// Original PUT/funded credentials; input to a ciphertext-only Y repair worker.
+pub struct CiphertextRepairGrant {
+    pub(crate) wire: Zeroizing<Vec<u8>>,
+}
+impl CiphertextRepairGrant {
+    pub fn export_original(&self) -> Zeroizing<Vec<u8>> {
+        Zeroizing::new(self.wire.to_vec())
+    }
+    pub fn request_root_administration(&self) -> Result<()> {
+        Err(Error::Permission)
+    }
+    pub fn request_live_writer(&self) -> Result<()> {
+        Err(Error::Guarded)
+    }
+    pub fn request_live_spending(&self) -> Result<()> {
+        Err(Error::Guarded)
+    }
+}
 impl DomainGrant {
     pub fn domain(&self) -> Domain {
         self.entry.descriptor.domain
@@ -928,6 +1206,110 @@ pub struct Owner {
     pub(crate) records: Vec<(Domain, Vec<u8>)>,
 }
 impl Owner {
+    pub fn selection(&self) -> &Selection {
+        &self.manifest.selection
+    }
+    pub fn delivery_public(&self, generation: u64) -> Result<Vec<u8>> {
+        let keys = delivery_keys(&self.enrollment, &self.grant(Domain::Delivery).payload()?)?;
+        keys.into_iter()
+            .find(|(g, _)| *g == generation)
+            .map(|(_, k)| k.public)
+            .ok_or(Error::Completeness)
+    }
+    /// Use the actual original native key supplied by the owned native exporter.
+    /// This creates delivery/domain credentials, never a replacement native key.
+    pub fn enroll_original_native(
+        e: Enrollment,
+        selection: Selection,
+        native_seed: &[u8; 32],
+        discovery: [u8; 96],
+        protected_state: &[u8],
+        grant: &SealingGrant,
+    ) -> Result<Self> {
+        if selection.required_delivery != [1, 2] {
+            return Err(Error::Completeness);
+        }
+        // This is the retained native wallet ZIP32 seed, not encoded Orchard
+        // SpendingKey bytes. Match WalletV2's existing coin/account derivation.
+        let sk =
+            SpendingKey::from_zip32_seed(native_seed, 1, 0u32.try_into().map_err(|_| Error::Key)?)
+                .map_err(|_| Error::Key)?;
+        let viewing = FullViewingKey::from(&sk);
+        let first = super::DeliveryKey::generate().map_err(|_| Error::Crypto)?;
+        let second = super::DeliveryKey::generate().map_err(|_| Error::Crypto)?;
+        count(|m| m.delivery_keygen += 2);
+        let delivery = delivery_payload(&e, &[(1, first), (2, second)])?;
+        let credential = Secret::random()?;
+        count(|m| m.credential_random += 1);
+        let writer = encode_writer(&credential.0, &selection, protected_state)?;
+        Self::enroll(
+            e,
+            selection,
+            [
+                Zeroizing::new(sk.to_bytes().to_vec()),
+                Zeroizing::new(viewing.to_bytes().to_vec()),
+                delivery,
+                Zeroizing::new(discovery.to_vec()),
+                writer,
+            ],
+            grant,
+        )
+    }
+    /// New owner snapshot, optionally one genuine next delivery generation.
+    /// Exact older encrypted delivery records and unwrap material are retained.
+    pub fn next_snapshot(
+        &self,
+        selection: Selection,
+        protected_state: &[u8],
+        rotate: bool,
+        lineage: &mut RetainedDeliveryLineage,
+        grant: &SealingGrant,
+    ) -> Result<Self> {
+        self.validate()?;
+        lineage.verify_owner(self)?;
+        if selection.generation
+            != self
+                .manifest
+                .selection
+                .generation
+                .checked_add(1)
+                .ok_or(Error::Bounds)?
+            || selection.identity != self.manifest.selection.identity
+        {
+            return Err(Error::Context);
+        }
+        let mut payloads: Vec<Zeroizing<Vec<u8>>> = DOMAINS
+            .iter()
+            .map(|d| self.grant(*d).payload())
+            .collect::<Result<_>>()?;
+        let old_delivery = self.grant(Domain::Delivery);
+        let mut keys = delivery_keys(&self.enrollment, &payloads[2])?;
+        if rotate {
+            if lineage.entries.len() >= 2 {
+                return Err(Error::Bounds);
+            }
+            let next = keys[1].0.checked_add(1).ok_or(Error::Bounds)?;
+            let new = super::DeliveryKey::generate().map_err(|_| Error::Crypto)?;
+            count(|m| m.delivery_keygen += 1);
+            keys.remove(0);
+            keys.push((next, new));
+            payloads[2] = delivery_payload(&self.enrollment, &keys)?;
+        }
+        if selection.required_delivery != [keys[0].0, keys[1].0] {
+            return Err(Error::Completeness);
+        }
+        let mut r = Reader::new(&payloads[4]);
+        r.tag(b"PNDRS07W\x01")?;
+        let credential = Zeroizing::new(r.array::<32>()?);
+        payloads[4] = encode_writer(&credential, &selection, protected_state)?;
+        let all: [Zeroizing<Vec<u8>>; 5] = payloads.try_into().map_err(|_| Error::Completeness)?;
+        let next = Self::enroll(self.enrollment.clone(), selection, all, grant)?;
+        if rotate {
+            lineage.entries.push(old_delivery);
+        }
+        lineage.verify_owner(&next)?;
+        Ok(next)
+    }
     pub fn enroll(
         enrollment: Enrollment,
         selection: Selection,
@@ -1073,6 +1455,150 @@ impl Owner {
     }
 }
 
+/// Versioned complete old delivery records, not a list of replacement keys.
+/// Encodings contain owner secret material and require owner-encrypted storage.
+pub struct RetainedDeliveryLineage {
+    enrollment: Enrollment,
+    entries: Vec<DomainGrant>,
+}
+pub struct DeliveryLineageInspection {
+    pub rotations: usize,
+    pub generations: usize,
+    pub first: u64,
+    pub last: u64,
+}
+/// Material compatibility only. Native ancestry and current publication
+/// authority are checked by their independent native and provider guards.
+pub struct OwnerCompatibilityInspection {
+    pub current_generations: usize,
+    pub candidate_generations: usize,
+}
+impl RetainedDeliveryLineage {
+    pub fn original(e: Enrollment) -> Self {
+        Self {
+            enrollment: e,
+            entries: Vec::new(),
+        }
+    }
+    pub fn open_retained_delivery(
+        &self,
+        generation: u64,
+        frame: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        for grant in &self.entries {
+            match grant.open_delivery(generation, frame) {
+                Ok(bytes) => return Ok(bytes),
+                Err(Error::Completeness) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(Error::Completeness)
+    }
+    pub fn encode_owner_private(&self) -> Result<Zeroizing<Vec<u8>>> {
+        if self.entries.len() > 2 {
+            return Err(Error::Bounds);
+        }
+        let mut out = Zeroizing::new(b"PNDRS12L\x01".to_vec());
+        self.enrollment.encode(&mut out);
+        out.push(self.entries.len() as u8);
+        for entry in &self.entries {
+            if entry.enrollment != self.enrollment || entry.domain() != Domain::Delivery {
+                return Err(Error::Context);
+            }
+            entry.entry.descriptor.encode(&mut out);
+            out.extend_from_slice(entry.entry.seed.0.as_ref());
+            blob(&mut out, &entry.frame);
+        }
+        if out.len() > 8192 {
+            return Err(Error::Bounds);
+        }
+        Ok(out)
+    }
+    pub fn decode_owner_private(bytes: &[u8], expected: &Enrollment) -> Result<Self> {
+        if bytes.len() > 8192 {
+            return Err(Error::Bounds);
+        }
+        let mut r = Reader::new(bytes);
+        r.tag(b"PNDRS12L\x01")?;
+        let enrollment = Enrollment::decode(&mut r)?;
+        if enrollment != *expected {
+            return Err(Error::Context);
+        }
+        let count = r.byte()? as usize;
+        if count > 2 {
+            return Err(Error::Bounds);
+        }
+        let mut entries = Vec::new();
+        for _ in 0..count {
+            let descriptor = Descriptor::decode(&mut r)?;
+            if descriptor.domain != Domain::Delivery {
+                return Err(Error::Permission);
+            }
+            let seed = Secret(Zeroizing::new(r.array()?));
+            let frame = r.blob(FRAME_CAP)?.to_vec();
+            let entry = DomainGrant {
+                enrollment: enrollment.clone(),
+                entry: Entry { descriptor, seed },
+                frame,
+            };
+            delivery_keys(&enrollment, &entry.payload()?)?;
+            entries.push(entry);
+        }
+        r.end()?;
+        Ok(Self {
+            enrollment,
+            entries,
+        })
+    }
+    pub(crate) fn verify_owner(&self, owner: &Owner) -> Result<DeliveryLineageInspection> {
+        if self.enrollment != owner.enrollment || self.entries.len() > 2 {
+            return Err(Error::Context);
+        }
+        let mut all: std::collections::BTreeMap<u64, Zeroizing<[u8; 32]>> =
+            std::collections::BTreeMap::new();
+        for (index, grant) in self.entries.iter().enumerate() {
+            let keys = delivery_keys(&self.enrollment, &grant.payload()?)?;
+            if [keys[0].0, keys[1].0] != [index as u64 + 1, index as u64 + 2] {
+                return Err(Error::Completeness);
+            }
+            for (generation, key) in keys {
+                if let Some(prior) = all.get(&generation) {
+                    if prior.as_slice() != key.seed.as_slice() {
+                        return Err(Error::Fork);
+                    }
+                } else {
+                    all.insert(generation, Zeroizing::new(*key.seed));
+                }
+            }
+        }
+        let current = delivery_keys(&self.enrollment, &owner.grant(Domain::Delivery).payload()?)?;
+        let expected = [self.entries.len() as u64 + 1, self.entries.len() as u64 + 2];
+        if owner.selection().required_delivery != expected {
+            return Err(Error::Completeness);
+        }
+        for (generation, key) in current {
+            if let Some(prior) = all.get(&generation) {
+                if prior.as_slice() != key.seed.as_slice() {
+                    return Err(Error::Fork);
+                }
+            } else {
+                all.insert(generation, Zeroizing::new(*key.seed));
+            }
+        }
+        let generations = all.len();
+        // Retained temporary key copies clear on every normal/refusal path.
+        for value in all.values_mut() {
+            value.zeroize();
+        }
+        Ok(DeliveryLineageInspection {
+            rotations: self.entries.len(),
+            generations,
+            first: 1,
+            last: self.entries.len() as u64 + 2,
+        })
+    }
+}
+
 /// Independently retained observation; never reconstructed from the tested archive.
 pub struct KnownFloor {
     pub selection: Selection,
@@ -1081,6 +1607,102 @@ pub struct GuardedRecovered {
     pub(crate) owner: Owner,
 }
 impl GuardedRecovered {
+    /// Compare actual authenticated recovered owners without an expected source
+    /// fixture. No live signing/writer handle is released by a compatible result.
+    pub fn check_successor_material(
+        &self,
+        candidate: &Self,
+        current_lineage: &RetainedDeliveryLineage,
+        candidate_lineage: &RetainedDeliveryLineage,
+    ) -> Result<OwnerCompatibilityInspection> {
+        let current = current_lineage.verify_owner(&self.owner)?;
+        let next = candidate_lineage.verify_owner(&candidate.owner)?;
+        if self.owner.enrollment != candidate.owner.enrollment {
+            return Err(Error::Context);
+        }
+        if candidate.selection().generation < self.selection().generation {
+            return Err(Error::Rollback);
+        }
+        for domain in [Domain::Spending, Domain::Viewing] {
+            if self.grant(domain).payload()?.as_slice()
+                != candidate.grant(domain).payload()?.as_slice()
+            {
+                return Err(Error::Key);
+            }
+        }
+        let keys = |owner: &Owner,
+                    lineage: &RetainedDeliveryLineage|
+         -> Result<std::collections::BTreeMap<u64, Zeroizing<[u8; 32]>>> {
+            let mut keys = std::collections::BTreeMap::new();
+            let active = owner.grant(Domain::Delivery);
+            for grant in lineage.entries.iter().chain(std::iter::once(&active)) {
+                for (generation, key) in delivery_keys(&owner.enrollment, &grant.payload()?)? {
+                    keys.insert(generation, Zeroizing::new(*key.seed));
+                }
+            }
+            Ok(keys)
+        };
+        let before = keys(&self.owner, current_lineage)?;
+        let after = keys(&candidate.owner, candidate_lineage)?;
+        for (generation, key) in &before {
+            let next = after.get(generation).ok_or(Error::Completeness)?;
+            if key.as_slice() != next.as_slice() {
+                return Err(Error::Fork);
+            }
+        }
+        Ok(OwnerCompatibilityInspection {
+            current_generations: current.generations,
+            candidate_generations: next.generations,
+        })
+    }
+    /// Checker-only equality of already authenticated secret material. This
+    /// returns no signing handle or key bytes and never generates a key.
+    pub fn check_original_and_exact_material(
+        &self,
+        original: &Self,
+        expected: &Self,
+        lineage: &RetainedDeliveryLineage,
+        expected_lineage: &RetainedDeliveryLineage,
+    ) -> Result<DeliveryLineageInspection> {
+        let inspection = lineage.verify_owner(&self.owner)?;
+        expected_lineage.verify_owner(&expected.owner)?;
+        if self.owner.enrollment != original.owner.enrollment
+            || self.owner.enrollment != expected.owner.enrollment
+            || original.selection().required_delivery != [1, 2]
+            || self.selection() != expected.selection()
+            || self.owner.manifest.state_hash != expected.owner.manifest.state_hash
+            || lineage.encode_owner_private()?.as_slice()
+                != expected_lineage.encode_owner_private()?.as_slice()
+        {
+            return Err(Error::Context);
+        }
+        for domain in DOMAINS {
+            let actual = self.grant(domain).payload()?;
+            if actual.as_slice() != expected.grant(domain).payload()?.as_slice() {
+                return Err(Error::Key);
+            }
+            if matches!(domain, Domain::Spending | Domain::Viewing)
+                && actual.as_slice() != original.grant(domain).payload()?.as_slice()
+            {
+                return Err(Error::Key);
+            }
+        }
+        let earliest = if let Some(first) = lineage.entries.first() {
+            first.payload()?
+        } else {
+            self.grant(Domain::Delivery).payload()?
+        };
+        if earliest.as_slice() != original.grant(Domain::Delivery).payload()?.as_slice() {
+            return Err(Error::Key);
+        }
+        Ok(inspection)
+    }
+    pub fn verify_retained_delivery(
+        &self,
+        lineage: &RetainedDeliveryLineage,
+    ) -> Result<DeliveryLineageInspection> {
+        lineage.verify_owner(&self.owner)
+    }
     pub fn grant(&self, domain: Domain) -> DomainGrant {
         self.owner.grant(domain)
     }

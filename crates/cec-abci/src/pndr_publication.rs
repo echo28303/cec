@@ -77,7 +77,7 @@ pub trait Transport: Send + Sync {
 }
 struct State {
     floors: [Floor; 2],
-    marker: Option<PathBuf>,
+    marker: Option<(PathBuf, u64, Id)>,
 }
 pub struct Authority {
     pair: Pair,
@@ -122,6 +122,21 @@ impl Authority {
     }
     pub fn session(&self) -> Id {
         self.session
+    }
+    /// Check only that retained local enrollment DATA names this authority's
+    /// exact pair, epoch and verifier. This makes no currentness claim and does
+    /// not observe providers, advance floors or modify the retained marker.
+    pub fn check_retained_epoch(&self, keyring: &Path) -> Result<()> {
+        let raw = read_marker(&keyring.join(MARKER))?.ok_or(Error::Guarded)?;
+        let (pair, generation, session, _, verifier) = decode_enrolled(&raw)?;
+        if pair != self.pair_identity()?
+            || generation != self.generation
+            || session != self.session
+            || verifier != self.verifier.binary_identity()
+        {
+            return Err(Error::Stale);
+        }
+        Ok(())
     }
     pub(crate) fn check_native_context(
         &self,
@@ -177,12 +192,12 @@ impl Authority {
     }
     fn observe(&self, head: Id) -> Result<Id> {
         let mut state = self.state.lock().map_err(|_| Error::Guarded)?;
-        if let Some(path) = &state.marker {
+        if let Some((path, retained_generation, retained_session)) = &state.marker {
             let raw = read_marker(path)?.ok_or(Error::Guarded)?;
             let (pair, generation, session, floors, verifier) = decode_enrolled(&raw)?;
             if pair != self.pair_identity()?
-                || generation != self.generation
-                || session != self.session
+                || generation != *retained_generation
+                || session != *retained_session
                 || verifier != self.verifier.binary_identity()
             {
                 return Err(Error::Stale);
@@ -258,8 +273,24 @@ impl Authority {
             }
             publication = Some(f.publication);
         }
-        if let Some(path) = &state.marker {
-            replace_marker(path, &self.marker_bytes(floors)?)?;
+        if let Some((path, retained_generation, retained_session)) = &state.marker {
+            // An attach may be checking a newer epoch while its old retained
+            // marker is only a floor persistence target. Preserve that marker's
+            // epoch until the complete current certificate has been verified.
+            let raw = read_marker(path)?.ok_or(Error::Guarded)?;
+            let (pair, generation, session, _, verifier) = decode_enrolled(&raw)?;
+            if pair != self.pair_identity()?
+                || generation != *retained_generation
+                || session != *retained_session
+                || verifier != self.verifier.binary_identity()
+            {
+                return Err(Error::Stale);
+            }
+            let mut bytes = self.marker_bytes(floors)?;
+            let offset = ENROLLED.len() + 32;
+            bytes[offset..offset + 8].copy_from_slice(&generation.to_be_bytes());
+            bytes[offset + 8..offset + 40].copy_from_slice(&session);
+            replace_marker(path, &bytes)?;
         }
         state.floors = floors;
         if let Some(error) = refusal {
@@ -273,15 +304,21 @@ impl Authority {
     /// Full certificate and current observations are both necessary for a new
     /// enrollment/recovered writer. A historical certificate alone is DATA.
     pub fn verify_existing(&self, head: Id) -> Result<()> {
-        let committed = self.verified(self.transport.current_publication()?)?;
-        let s = committed.statement();
-        self.verify_epoch(s)?;
-        if s.native.head != head
-            || self.observe(head)? != s.identity().map_err(|_| Error::Protocol)?
-        {
+        if self.verified_current_head()? != head {
             return Err(Error::Stale);
         }
         Ok(())
+    }
+    /// Return only head DATA after the same full certificate, epoch and both
+    /// independently challenged provider checks used by an enrolled reopen.
+    pub fn verified_current_head(&self) -> Result<Id> {
+        let committed = self.verified(self.transport.current_publication()?)?;
+        let s = committed.statement();
+        self.verify_epoch(s)?;
+        if self.observe(s.native.head)? != s.identity().map_err(|_| Error::Protocol)? {
+            return Err(Error::Stale);
+        }
+        Ok(s.native.head)
     }
     pub(crate) fn publish(
         &self,
@@ -376,7 +413,7 @@ impl Authority {
         // An existing independent floor constrains the challenge BEFORE any
         // authority is accepted or the marker is replaced on reopen/takeover.
         if let Some(bytes) = old.as_deref().filter(|b| *b != GUARDED) {
-            let (_, _, _, retained, _) = decode_enrolled(bytes)?;
+            let (_, retained_generation, retained_session, retained, _) = decode_enrolled(bytes)?;
             let mut state = self.state.lock().map_err(|_| Error::Guarded)?;
             for (known, floor) in state.floors.iter_mut().zip(retained) {
                 if known.revision == floor.revision && known.cut != floor.cut {
@@ -386,6 +423,10 @@ impl Authority {
                     *known = floor;
                 }
             }
+            // Bind the existing exact marker before contacting either peer.
+            // A verified higher suffix must survive a failed/partial reopen.
+            // This grants no authority: verify_existing still must complete.
+            state.marker = Some((path.clone(), retained_generation, retained_session));
         }
         self.verify_existing(head)?;
         let mut state = self.state.lock().map_err(|_| Error::Guarded)?;
@@ -395,7 +436,7 @@ impl Authority {
         } else {
             create_marker(&path, &bytes)?;
         }
-        state.marker = Some(path);
+        state.marker = Some((path, self.generation, self.session));
         Ok(())
     }
 }

@@ -26,7 +26,7 @@ pub const MAX_FENCES: u8 = 4;
 pub const MAX_MUTATIONS: u8 = 20;
 pub const RESERVED_METADATA: u64 = 131072;
 const STATE: &[u8] = b"j\x01";
-const REGISTRY: &[u8] = b"g\x01";
+pub(super) const REGISTRY: &[u8] = b"g\x01";
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct LaneFields {
@@ -386,7 +386,7 @@ pub struct Expected {
     pub session: Id,
 }
 impl Expected {
-    fn encode(&self, v: &mut Vec<u8>) {
+    pub(super) fn encode(&self, v: &mut Vec<u8>) {
         v.extend_from_slice(&self.revision.to_be_bytes());
         v.extend_from_slice(&self.cut);
         v.extend_from_slice(&self.selected);
@@ -1263,7 +1263,7 @@ impl Store {
                     && k.starts_with(b"r\x01")
                     && v.len() <= HEADER + MAX_BODY + 2 + MAX_RECORD + CAP_LEN12 + 4))
     }
-    fn journal_records(&self) -> Result<Vec<Vec<u8>>> {
+    pub(super) fn journal_records(&self) -> Result<Vec<Vec<u8>>> {
         let mut it = self.db.raw_iterator();
         it.seek(b"e\x01");
         let mut out = Vec::new();
@@ -1309,9 +1309,12 @@ impl Store {
             &self.metrics,
         )
         .map_err(|_| Error::IntegrityFailure)?;
-        if !cap.fields.enrolled(e)
-            || cap.fields.right != WRITER
-            || cap.fields.grant != replay.grant
+        if !cap.fields.enrolled(e) || cap.fields.right != WRITER {
+            return Err(Error::IntegrityFailure);
+        }
+        if self.publication_enrolled()? {
+            self.publication_check_writer(&cap)?;
+        } else if cap.fields.grant != replay.grant
             || cap.fields.session != replay.expected.session
             || cap.fields.generation != replay.expected.generation
         {
@@ -1465,6 +1468,9 @@ impl Store {
     }
     fn handle12_inner(&self, h: &Header12, body: &[u8]) -> Result<Vec<u8>> {
         self.audit_inner()?;
+        if h.op != OBSERVE && self.publication_enrolled()? {
+            return Err(Error::Denied);
+        }
         let (mut replay, records) = self.journal_replay()?;
         let e = self.jc()?.enrollment.clone();
         if h.op == OBSERVE {

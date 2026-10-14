@@ -679,6 +679,8 @@ pub struct VerifiedCatalogPrefix {
     count: u64,
     tail: Id,
     objects: Vec<Receipt>,
+    retained_sets: Vec<Protected>,
+    renewal_count: u64,
 }
 impl VerifiedCatalogPrefix {
     pub fn count(&self) -> u64 {
@@ -689,6 +691,15 @@ impl VerifiedCatalogPrefix {
     }
     pub fn objects(&self) -> &[Receipt] {
         &self.objects
+    }
+    /// Every original protected-set identity in the authenticated lifetime
+    /// prefix, including expired sets. A renewal changes its latest term, never
+    /// removes its immutable membership or creates a new original identity.
+    pub fn retained_sets(&self) -> &[Protected] {
+        &self.retained_sets
+    }
+    pub fn renewal_count(&self) -> u64 {
+        self.renewal_count
     }
     pub fn class(&self) -> &'static str {
         "AUTHENTICATED_LOCAL_PREFIX"
@@ -799,6 +810,13 @@ impl Verifier {
             count: self.next,
             tail: self.tail,
             objects: self.history.objects,
+            renewal_count: self
+                .history
+                .operations
+                .iter()
+                .filter(|(kind, _, _)| *kind == 3)
+                .count() as u64,
+            retained_sets: self.history.sets.into_values().collect(),
         })
     }
 }

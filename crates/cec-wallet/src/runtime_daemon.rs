@@ -199,8 +199,40 @@ pub struct RuntimeEnvironment {
     delivery_scope: Option<ReleasedDeliveryScope>,
     selected_release_scope: Option<SelectedOriginalReleaseScope>,
     selected_recipient_transactions: Option<Vec<Id>>,
+    #[cfg(feature = "pndr-recovery-candidate")]
+    pndr_authority: Option<Arc<cec_abci::pndr_publication::Authority>>,
 }
 impl RuntimeEnvironment {
+    /// Explicit inactive-profile opt-in. The original pair, independently
+    /// retained floors and immutable native verifier have already been supplied
+    /// to Authority; actual opens and writes still verify both signed domains.
+    #[cfg(feature = "pndr-recovery-candidate")]
+    pub fn with_pndr_authority(
+        mut self,
+        authority: Arc<cec_abci::pndr_publication::Authority>,
+    ) -> Self {
+        self.pndr_authority = Some(authority);
+        self
+    }
+    fn open_native_head(
+        &self,
+        keyring: &Path,
+        objects: &Path,
+        context: Context,
+        wallet: Id,
+    ) -> cec_abci::joint_head::Result<OpenedJointHead> {
+        #[cfg(feature = "pndr-recovery-candidate")]
+        if let Some(authority) = &self.pndr_authority {
+            return OpenedJointHead::open_publication(
+                keyring,
+                objects,
+                context,
+                wallet,
+                authority.clone(),
+            );
+        }
+        OpenedJointHead::open(keyring, objects, context, wallet)
+    }
     /// The genuinely validated configuration genesis used by this runtime.
     pub fn validated_genesis(&self) -> &ApplicationGenesis {
         &self.genesis
@@ -242,6 +274,8 @@ impl RuntimeEnvironment {
             delivery_scope: None,
             selected_release_scope: None,
             selected_recipient_transactions: None,
+            #[cfg(feature = "pndr-recovery-candidate")]
+            pndr_authority: None,
         })
     }
     /// Explicit bounded computation sharing for multiple in-process wallets.
@@ -374,6 +408,10 @@ impl RuntimeEnvironment {
         let object_files = objects.join("objects");
         let public_pages = public_pages(&config);
         let selected = selected_format(&config.keyring_dir)?;
+        #[cfg(feature = "pndr-recovery-candidate")]
+        if self.pndr_authority.is_some() && selected != SelectedFormat::Joint {
+            return Err(RuntimeError::MigrationRequired);
+        }
         if (self.observation_scope.is_some() || self.delivery_scope.is_some())
             && selected != SelectedFormat::Joint
         {
@@ -404,9 +442,9 @@ impl RuntimeEnvironment {
             SelectedFormat::Joint => {
                 let store = admission::measure(trace, Stage::ProtectedOpen, || {
                     let id = wallet_identity(&config.keyring_dir)?;
-                    let head =
-                        OpenedJointHead::open(&config.keyring_dir, &object_files, context, id)
-                            .map_err(head_error)?;
+                    let head = self
+                        .open_native_head(&config.keyring_dir, &object_files, context, id)
+                        .map_err(head_error)?;
                     WalletStore::open_joint(&objects, head).map_err(wallet_error)
                 })?;
                 let view = admission::measure(trace, Stage::IndexedRootRestore, || {
@@ -738,13 +776,14 @@ impl RuntimeEnvironment {
         let objects = config.wallet_dir.join("indexed-objects-v2");
         let public = public_pages(&config);
         check_public_separation(&config, &objects, &public)?;
-        let head = OpenedJointHead::open(
-            &config.keyring_dir,
-            &objects.join("objects"),
-            self.context(),
-            id,
-        )
-        .map_err(head_error)?;
+        let head = self
+            .open_native_head(
+                &config.keyring_dir,
+                &objects.join("objects"),
+                self.context(),
+                id,
+            )
+            .map_err(head_error)?;
         let mut store = WalletStore::open_joint(&objects, head).map_err(wallet_error)?;
         let mut view = VerifiedIncremental::restore(
             &self.genesis,
@@ -1007,13 +1046,14 @@ impl RuntimeEnvironment {
         let objects = config.wallet_dir.join("indexed-objects-v2");
         let public = public_pages(&config);
         check_public_separation(&config, &objects, &public)?;
-        let head = OpenedJointHead::open(
-            &config.keyring_dir,
-            &objects.join("objects"),
-            self.context(),
-            id,
-        )
-        .map_err(head_error)?;
+        let head = self
+            .open_native_head(
+                &config.keyring_dir,
+                &objects.join("objects"),
+                self.context(),
+                id,
+            )
+            .map_err(head_error)?;
         let mut store = WalletStore::open_joint(&objects, head).map_err(wallet_error)?;
         let mut view = VerifiedIncremental::restore(
             &self.genesis,
@@ -1135,13 +1175,14 @@ impl RuntimeEnvironment {
         let root = config.wallet_dir.join("indexed-objects-v2");
         owner_directory(&root)?;
         let id = wallet_identity(&config.keyring_dir)?;
-        let head = OpenedJointHead::open(
-            &config.keyring_dir,
-            &root.join("objects"),
-            self.context(),
-            id,
-        )
-        .map_err(head_error)?;
+        let head = self
+            .open_native_head(
+                &config.keyring_dir,
+                &root.join("objects"),
+                self.context(),
+                id,
+            )
+            .map_err(head_error)?;
         let height = head.replay_height().map_err(head_error)?;
         let generation = head.generation().map_err(head_error)?;
         let mut store = WalletStore::open_joint(&root, head).map_err(wallet_error)?;
@@ -1206,9 +1247,9 @@ impl RuntimeEnvironment {
         ensure_private_directory(destination)?;
         check_public_separation(&config, &objects, destination)?;
         let id = wallet_identity(&config.keyring_dir)?;
-        let mut head =
-            OpenedJointHead::open(&config.keyring_dir, &object_files, self.context(), id)
-                .map_err(head_error)?;
+        let mut head = self
+            .open_native_head(&config.keyring_dir, &object_files, self.context(), id)
+            .map_err(head_error)?;
         if let Some(callback) = &publication {
             head.set_publication_budget(callback.clone());
         }

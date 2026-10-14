@@ -1144,30 +1144,136 @@ fn check_repaired_record(
     retained: &joint_head::RetainedReplay,
     expected_prefix: &NativePrefix,
 ) -> Result<(), ReplayError> {
-    if completed.prefix != *expected_prefix
-        || completed.ledger.height() != retained.height
-        || completed.ledger.state_hash() != retained.app_hash
-        || completed.previous_app_hash != retained.header_previous_app_hash
-        || <Id>::from(Sha256::digest(&retained.paged_descriptor)) != retained.paged_descriptor_sha
-    {
-        return Err(ReplayError::ProtectedState);
-    }
-    let original = PagedStateDescriptor::decode(&retained.paged_descriptor)?;
-    let rebuilt = PagedStateDescriptor::decode(&completed.paged_descriptor)?;
-    if original.encode()? != retained.paged_descriptor
-        || original.recovery_digest() != retained.recovery_global_digest
-    {
-        return Err(ReplayError::ProtectedState);
-    }
-    for (actual, expected) in rebuilt.index_roots().iter().zip(original.index_roots()) {
-        if !same_root_content(actual, expected)? {
-            return Err(ReplayError::ProtectedState);
+    check_repaired_record_diagnostic(completed, retained, expected_prefix)
+        .map_err(|failure| failure.source)
+}
+
+/// Stable diagnostic DATA for the explicit guarded recovery path. These errors
+/// neither mint history authority nor alter the maintained replay checks.
+#[derive(Clone, Copy, Debug)]
+pub enum JointRecoveryStage {
+    Basis,
+    FullReplay,
+    RetainedComparison(u8),
+    Reopen,
+    FinalLease,
+}
+#[derive(Debug)]
+pub struct JointRecoveryFailure {
+    stage: JointRecoveryStage,
+    source: ReplayError,
+}
+impl JointRecoveryFailure {
+    pub fn stage_code(&self) -> u16 {
+        match self.stage {
+            JointRecoveryStage::Basis => 1,
+            JointRecoveryStage::FullReplay => 2,
+            JointRecoveryStage::Reopen => 3,
+            JointRecoveryStage::FinalLease => 4,
+            JointRecoveryStage::RetainedComparison(field) => 100 + u16::from(field),
         }
     }
-    let mut original_shape: serde_json::Value =
-        serde_json::from_slice(&original.encode()?).map_err(|_| ReplayError::ProtectedState)?;
-    let mut rebuilt_shape: serde_json::Value =
-        serde_json::from_slice(&rebuilt.encode()?).map_err(|_| ReplayError::ProtectedState)?;
+    pub fn source_class_code(&self) -> u16 {
+        fn class(source: &ReplayError) -> u16 {
+            match source {
+                ReplayError::Observed { source, .. } => class(source),
+                ReplayError::Native(source) => {
+                    100 + match source {
+                        crate::native::NativeError::Io(_) => 1,
+                        crate::native::NativeError::Encoding(_) => 2,
+                        crate::native::NativeError::BinaryPin => 3,
+                        crate::native::NativeError::Limit => 4,
+                        crate::native::NativeError::Rejected => 5,
+                        crate::native::NativeError::Incomplete => 6,
+                        crate::native::NativeError::Cancelled => 7,
+                        crate::native::NativeError::Timeout => 8,
+                        crate::native::NativeError::Unsupported => 9,
+                    }
+                }
+                ReplayError::Ledger(_) => 1,
+                ReplayError::ProtectedState => 2,
+                ReplayError::Evidence => 3,
+                ReplayError::PagedAttempt { .. } => 4,
+            }
+        }
+        class(&self.source)
+    }
+}
+impl std::fmt::Display for JointRecoveryFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GUARDED_JOINT_RECOVERY_FAILED")
+    }
+}
+impl std::error::Error for JointRecoveryFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+fn recovery_failure(stage: JointRecoveryStage, source: ReplayError) -> JointRecoveryFailure {
+    JointRecoveryFailure { stage, source }
+}
+fn check_repaired_record_diagnostic(
+    completed: &CompletedReplay,
+    retained: &joint_head::RetainedReplay,
+    expected_prefix: &NativePrefix,
+) -> Result<(), JointRecoveryFailure> {
+    let failed =
+        |field, source| recovery_failure(JointRecoveryStage::RetainedComparison(field), source);
+    for (field, mismatch) in [
+        (1, completed.prefix != *expected_prefix),
+        (2, completed.ledger.height() != retained.height),
+        (3, completed.ledger.state_hash() != retained.app_hash),
+        (
+            4,
+            completed.previous_app_hash != retained.header_previous_app_hash,
+        ),
+        (
+            5,
+            <Id>::from(Sha256::digest(&retained.paged_descriptor)) != retained.paged_descriptor_sha,
+        ),
+    ] {
+        if mismatch {
+            return Err(failed(field, ReplayError::ProtectedState));
+        }
+    }
+    let original = PagedStateDescriptor::decode(&retained.paged_descriptor)
+        .map_err(|source| failed(6, source.into()))?;
+    let rebuilt = PagedStateDescriptor::decode(&completed.paged_descriptor)
+        .map_err(|source| failed(7, source.into()))?;
+    if original
+        .encode()
+        .map_err(|source| failed(8, source.into()))?
+        != retained.paged_descriptor
+    {
+        return Err(failed(8, ReplayError::ProtectedState));
+    }
+    if original.recovery_digest() != retained.recovery_global_digest {
+        return Err(failed(9, ReplayError::ProtectedState));
+    }
+    for (index, (actual, expected)) in rebuilt
+        .index_roots()
+        .iter()
+        .zip(original.index_roots())
+        .enumerate()
+    {
+        let field =
+            20 + u8::try_from(index).map_err(|_| failed(20, ReplayError::ProtectedState))?;
+        if !same_root_content(actual, expected).map_err(|source| failed(field, source))? {
+            return Err(failed(field, ReplayError::ProtectedState));
+        }
+    }
+    let mut original_shape: serde_json::Value = serde_json::from_slice(
+        &original
+            .encode()
+            .map_err(|source| failed(40, source.into()))?,
+    )
+    .map_err(|_| failed(40, ReplayError::ProtectedState))?;
+    let mut rebuilt_shape: serde_json::Value = serde_json::from_slice(
+        &rebuilt
+            .encode()
+            .map_err(|source| failed(40, source.into()))?,
+    )
+    .map_err(|_| failed(40, ReplayError::ProtectedState))?;
     // Each index was compared above. Every remaining descriptor byte/field,
     // including tree object hashes, history and supply summary, stays exact.
     for value in [&mut original_shape, &mut rebuilt_shape] {
@@ -1176,19 +1282,24 @@ fn check_repaired_record(
             .and_then(|object| object.remove("indexes"))
             .is_none()
         {
-            return Err(ReplayError::ProtectedState);
+            return Err(failed(40, ReplayError::ProtectedState));
         }
     }
     if original_shape != rebuilt_shape {
-        return Err(ReplayError::ProtectedState);
+        return Err(failed(41, ReplayError::ProtectedState));
     }
-    let evidence = storage(Root::decode(&retained.block_evidence_descriptor))?;
-    if evidence.encode() != retained.block_evidence_descriptor
-        || !same_root_content(&completed.evidence_root, &evidence)?
+    let evidence = storage(Root::decode(&retained.block_evidence_descriptor))
+        .map_err(|source| failed(42, source))?;
+    if evidence.encode() != retained.block_evidence_descriptor {
+        return Err(failed(43, ReplayError::ProtectedState));
+    }
+    if !same_root_content(&completed.evidence_root, &evidence)
+        .map_err(|source| failed(44, source))?
     {
-        return Err(ReplayError::ProtectedState);
+        return Err(failed(44, ReplayError::ProtectedState));
     }
     check_retained_root_bindings(&original, &evidence, retained)
+        .map_err(|source| failed(45, source))
 }
 
 /// Same-height recovery completion. The token is produced only by the actual
@@ -1293,34 +1404,38 @@ pub fn recover_joint_with_cancel(
     blocks_directory: &Path,
     cancel: Arc<AtomicBool>,
     deadline: Instant,
-) -> Result<GuardedRecoveryReplay, ReplayError> {
-    crate::native::check_control(&cancel, deadline)?;
-    let lease = head
-        .protected_read_lease()
-        .map_err(|_| ReplayError::ProtectedState)?;
-    let retained = head
-        .continuation()
-        .map_err(|_| ReplayError::ProtectedState)?;
-    check_context(genesis, &retained)?;
-    let expected_prefix = NativePrefix::from_protected(head, genesis)?;
-    if !new_public_directory.is_absolute() {
-        return Err(ReplayError::ProtectedState);
-    }
-    match std::fs::symlink_metadata(new_public_directory) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-        _ => return Err(ReplayError::ProtectedState),
-    }
-    let basis = ReplayBasis {
-        selection_hash: lease.selection_hash(),
-        public_record_hash: Some(
-            head.public_record_hash()
-                .map_err(|_| ReplayError::ProtectedState)?,
-        ),
-        height: 0,
-        app_hash: genesis.ledger().state_hash(),
-        context: genesis.ledger().context(),
-        genesis_hash: genesis.ledger().genesis_hash(),
-    };
+) -> Result<GuardedRecoveryReplay, JointRecoveryFailure> {
+    let (lease, retained, expected_prefix, basis) = (|| -> Result<_, ReplayError> {
+        crate::native::check_control(&cancel, deadline)?;
+        let lease = head
+            .protected_read_lease()
+            .map_err(|_| ReplayError::ProtectedState)?;
+        let retained = head
+            .continuation()
+            .map_err(|_| ReplayError::ProtectedState)?;
+        check_context(genesis, &retained)?;
+        let expected_prefix = NativePrefix::from_protected(head, genesis)?;
+        if !new_public_directory.is_absolute() {
+            return Err(ReplayError::ProtectedState);
+        }
+        match std::fs::symlink_metadata(new_public_directory) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            _ => return Err(ReplayError::ProtectedState),
+        }
+        let basis = ReplayBasis {
+            selection_hash: lease.selection_hash(),
+            public_record_hash: Some(
+                head.public_record_hash()
+                    .map_err(|_| ReplayError::ProtectedState)?,
+            ),
+            height: 0,
+            app_hash: genesis.ledger().state_hash(),
+            context: genesis.ledger().context(),
+            genesis_hash: genesis.ledger().genesis_hash(),
+        };
+        Ok((lease, retained, expected_prefix, basis))
+    })()
+    .map_err(|source| recovery_failure(JointRecoveryStage::Basis, source))?;
     let completed = full_from_genesis(
         genesis,
         new_public_directory,
@@ -1333,24 +1448,31 @@ pub fn recover_joint_with_cancel(
         deadline,
         None,
         head.publication_budget(),
-    )?;
-    let finish = (|| {
-        crate::native::check_control(&cancel, deadline)?;
-        lease
-            .check_current()
-            .map_err(|_| ReplayError::ProtectedState)?;
-        check_repaired_record(&completed, &retained, &expected_prefix)?;
-        // Complete authenticated indexes, tree and exact raw block evidence
-        // are reopened using the original retained generations, never forged.
-        let _ = VerifiedIncremental::restore(genesis, head, new_public_directory)?;
-        lease
-            .check_current()
-            .map_err(|_| ReplayError::ProtectedState)
-    })();
-    finish.map_err(|source| ReplayError::Observed {
-        source: Box::new(source),
-        work: completed.work.clone(),
-    })?;
+    )
+    .map_err(|source| recovery_failure(JointRecoveryStage::FullReplay, source))?;
+    let observed = |stage, source| {
+        recovery_failure(
+            stage,
+            ReplayError::Observed {
+                source: Box::new(source),
+                work: completed.work.clone(),
+            },
+        )
+    };
+    crate::native::check_control(&cancel, deadline)
+        .map_err(|source| observed(JointRecoveryStage::FinalLease, source.into()))?;
+    lease
+        .check_current()
+        .map_err(|_| observed(JointRecoveryStage::FinalLease, ReplayError::ProtectedState))?;
+    check_repaired_record_diagnostic(&completed, &retained, &expected_prefix)
+        .map_err(|failure| observed(failure.stage, failure.source))?;
+    // Complete authenticated indexes, tree and exact raw block evidence
+    // are reopened using the original retained generations, never forged.
+    let _ = VerifiedIncremental::restore(genesis, head, new_public_directory)
+        .map_err(|source| observed(JointRecoveryStage::Reopen, source))?;
+    lease
+        .check_current()
+        .map_err(|_| observed(JointRecoveryStage::FinalLease, ReplayError::ProtectedState))?;
     Ok(GuardedRecoveryReplay { completed, lease })
 }
 

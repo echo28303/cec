@@ -611,3 +611,32 @@ impl ServiceSigner {
         super::journal::Observation::parse(&body, &fields.enrollment, &self.metrics)
     }
 }
+
+impl ServiceSigner {
+    /// Typed v2 publication records only; no caller-supplied signing domain.
+    pub(crate) fn publication_record(
+        &self,
+        fields: super::publication::wire::RecordFields,
+        pair: &super::publication::wire::Pair,
+    ) -> Result<super::publication::wire::Record> {
+        let mut body = fields.body().map_err(|_| Error::Invalid)?;
+        let sig = self
+            .key
+            .sign(&super::publication::wire::signature_message(&body));
+        self.metrics.add(metric::RECEIPT_SIGN, 1);
+        body.extend_from_slice(&sig.to_bytes());
+        super::publication::wire::Record::parse(&body, pair).map_err(|_| Error::IntegrityFailure)
+    }
+    pub(crate) fn publication_snapshot(
+        &self,
+        fields: super::publication::wire::SnapshotFields,
+    ) -> Result<Vec<u8>> {
+        let mut body = fields.body().map_err(|_| Error::Invalid)?;
+        let sig = self
+            .key
+            .sign(&super::publication::wire::signature_message(&body));
+        self.metrics.add(metric::RECEIPT_SIGN, 1);
+        body.extend_from_slice(&sig.to_bytes());
+        Ok(body)
+    }
+}

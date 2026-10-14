@@ -42,3 +42,11 @@ harness = false
 name = "writer_journal"
 path = "tests/writer_journal.rs"
 harness = false
+
+[features]
+s12h-coordinator = []
+
+[[bin]]
+name = "s12h-coordinator"
+path = "src/bin/s12h-coordinator.rs"
+required-features = ["s12h-coordinator"]

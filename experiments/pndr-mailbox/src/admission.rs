@@ -117,6 +117,17 @@ pub struct Association {
     pub request: Id,
 }
 impl Association {
+    pub(super) fn from_wire(raw: &[u8]) -> Result<Self> {
+        let mut c = Cursor::new(raw);
+        let a = Self::read(&mut c)?;
+        c.end()?;
+        let mut canonical = Vec::new();
+        a.encode(&mut canonical);
+        if canonical != raw {
+            return Err(Error::Invalid);
+        }
+        Ok(a)
+    }
     pub fn from_receipt(r: &Receipt) -> Self {
         let f = r.fields();
         Self {
@@ -792,8 +803,31 @@ struct Ledger {
     renewals: BTreeMap<Vec<u8>, Protected>,
     disabled: BTreeMap<Id, u64>,
     drain: u64,
+    publication: super::publication::Funding,
 }
 impl Ledger {
+    /// S10 never reclaims materialized protected O/I/R rows or memberships on
+    /// expiry. A v2 completion hold references these same allocated objects;
+    /// it does not reserve a second physical copy from the metadata allowance.
+    fn protected_occupancy(&self) -> Result<(u64, u64)> {
+        let mut objects = BTreeMap::new();
+        for protection in self.sets.values() {
+            for association in &protection.fields.members {
+                if objects
+                    .insert(association.object, association.length)
+                    .is_some_and(|length| length != association.length)
+                {
+                    return Err(Error::IntegrityFailure);
+                }
+            }
+        }
+        let bytes = objects.values().try_fold(0u64, |total, length| {
+            total
+                .checked_add(u64::from(*length))
+                .ok_or(Error::IntegrityFailure)
+        })?;
+        Ok((objects.len() as u64, bytes))
+    }
     fn refs(&self) -> BTreeSet<Vec<u8>> {
         let mut refs = BTreeSet::new();
         for r in self.sets.values() {
@@ -832,6 +866,7 @@ impl Ledger {
     }
     fn counts(&self) -> Result<[u64; 16]> {
         let mut n = [0u64; 16];
+        n[8] = self.publication.spent;
         n[0] = self.stages.len() as u64;
         n[5] = self.sets.len() as u64;
         n[9] = self.renewals.len() as u64;
@@ -942,6 +977,7 @@ impl Store {
     fn budget(&self, l: &Ledger) -> Result<()> {
         let p = &self.fc()?.policy;
         let n = l.counts()?;
+        let retained = l.protected_occupancy()?;
         if n[0] > p.lifetime_reservations
             || n[1] + n[3] > p.stage_objects
             || n[2] + n[4] > p.stage_bytes
@@ -949,7 +985,11 @@ impl Store {
             || n[6] > p.protected_members
             || n[7] > p.protected_bytes
             || n[8] > p.prepaid
-            || n[9] > p.completion_records
+            || n[9]
+                .checked_add(l.publication.transactions)
+                .is_none_or(|n| n > p.completion_records)
+            || l.publication.members > retained.0
+            || l.publication.bytes > retained.1
             || n[1] + n[10] > u64::from(self.config.limits.objects) - p.completion_objects
             || n[2] + n[11] > self.config.limits.bytes - p.completion_bytes
         {
@@ -991,6 +1031,7 @@ impl Store {
     fn ledger(&self) -> Result<Ledger> {
         let f = self.fc()?;
         let mut l = Ledger::default();
+        l.publication = self.publication_funding()?;
         let mut refs = BTreeSet::new();
         let mut it = self.db.raw_iterator();
         it.seek_to_first();
@@ -1204,6 +1245,20 @@ impl Store {
             return Err(Error::IntegrityFailure);
         }
         Ok(l)
+    }
+    /// Called under Store.write. The hold/debit and publication transition use
+    /// the very same durable batch; term expiry cannot remove this reservation.
+    pub(super) fn publication_fund_batch(
+        &self,
+        batch: &mut WriteBatch,
+        funding: super::publication::Funding,
+    ) -> Result<()> {
+        let mut ledger = self.ledger()?;
+        ledger.publication = funding;
+        self.budget(&ledger)?;
+        batch.put(super::publication::FUNDING, funding.encode());
+        batch.put(ACCOUNTING, encode_counts(ledger.counts()?));
+        Ok(())
     }
     /// Read-only S12e bridge into the actual retained S10 ledger. Caller holds
     /// the existing Store mutation mutex (or is performing unopened-state audit).

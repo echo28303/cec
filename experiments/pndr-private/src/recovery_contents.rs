@@ -2,6 +2,8 @@
 //! Authentication wraps the unchanged S07 archive; it grants no live authority.
 #[path = "financial_journal.rs"]
 pub mod financial_journal;
+#[path = "packed_transport.rs"]
+pub mod packed_transport;
 use super::{
     Archive, Domain, DomainGrant, Enrollment, Error, GuardedRecovered, KnownFloor, Owner, Reader,
     Result, Route, SealingGrant, Selection, SoftwareBackend, blob, decrypt, digest, encrypt,
@@ -318,6 +320,562 @@ pub fn open_bootstrap(
     Ok(authenticated_bootstrap(backend, expected, capsule)?.discovery())
 }
 
+// Additive original-kit grammar. RootCapsule and the P1 bootstrap parser remain
+// strict: neither accepts these new purpose tags or a protected-kit envelope.
+pub const PROTECTED_ENROLLMENT_CAP: usize = 24576;
+pub const JOURNAL_EXTENSION_CAP: usize = 2774;
+pub const REPAIR_EXTENSION_CAP: usize = 6358;
+const KIT_TAG: &[u8] = b"PNDRS12K\x01";
+const PROTECTED_WRAP_TAG: &[u8] = b"PNDRS12P\x01";
+const JOURNAL_TAG: &[u8] = b"PNDRS12J\x01";
+const REPAIR_TAG: &[u8] = b"PNDRS12R\x01";
+
+struct OriginalService {
+    network: [u8; 32],
+    public: [u8; 32],
+    service: [u8; 32],
+    namespace: [u8; 32],
+    account: [u8; 32],
+    policy: [u8; 32],
+    generation: u64,
+    endpoint: Vec<u8>,
+}
+fn original_services(bootstrap: &OwnerBootstrap) -> Result<Vec<OriginalService>> {
+    let mut r = Reader::new(&bootstrap.body[73..]);
+    if r.byte()? != 2 {
+        return Err(Error::Completeness);
+    }
+    let mut services = Vec::new();
+    for _ in 0..2 {
+        let len = u16::from_be_bytes(r.array()?) as usize;
+        let endpoint = r.take(len)?.to_vec();
+        let network = r.array()?;
+        let public = r.array()?;
+        let namespace = r.array()?;
+        r.take(32 + 32 + 8)?; // Catalog, catalog configuration and event cap.
+        let account = r.array()?;
+        let policy = r.array()?;
+        let generation = r.u64()?;
+        r.take(243 + 226)?;
+        let mut service_input = b"CEC-PNDR-S09-SERVICE\x01".to_vec();
+        service_input.extend_from_slice(&public);
+        services.push(OriginalService {
+            network,
+            public,
+            service: digest(&service_input),
+            namespace,
+            account,
+            policy,
+            generation,
+            endpoint,
+        });
+    }
+    r.end()?;
+    Ok(services)
+}
+fn extension_header<'a>(
+    bytes: &'a [u8],
+    tag: &[u8],
+    cap: usize,
+    bootstrap: &OwnerBootstrap,
+) -> Result<Reader<'a>> {
+    if bytes.len() > cap {
+        return Err(Error::Bounds);
+    }
+    let mut r = Reader::new(bytes);
+    r.tag(tag)?;
+    if Enrollment::decode(&mut r)? != bootstrap.enrollment
+        || r.array::<32>()? != bootstrap.identity()
+    {
+        return Err(Error::Context);
+    }
+    if r.byte()? != 2 {
+        return Err(Error::Completeness);
+    }
+    Ok(r)
+}
+struct JournalOriginal {
+    endpoint: Vec<u8>,
+    enrollment: Zeroizing<Vec<u8>>,
+    read: Zeroizing<Vec<u8>>,
+    recovery: Zeroizing<Vec<u8>>,
+    service: [u8; 32],
+}
+// X checks canonical grammar and associations; signatures/local registration are
+// deliberately verified by the real Y parsers in the receiving worker, not X.
+fn journal_originals(bytes: &[u8], bootstrap: &OwnerBootstrap) -> Result<Vec<JournalOriginal>> {
+    let services = original_services(bootstrap)?;
+    let mut r = extension_header(bytes, JOURNAL_TAG, JOURNAL_EXTENSION_CAP, bootstrap)?;
+    let mut originals = Vec::new();
+    for s in services {
+        let len = u16::from_be_bytes(r.array()?) as usize;
+        if !(1..=100).contains(&len) {
+            return Err(Error::Bounds);
+        }
+        let endpoint_bytes = r.take(len)?;
+        endpoint(endpoint_bytes)?;
+        if endpoint_bytes != s.endpoint {
+            return Err(Error::Context);
+        }
+        let enrollment = r.take(444)?;
+        let mut e = Reader::new(enrollment);
+        e.tag(b"PNDRJ12I\x01")?;
+        if e.array::<32>()? != s.network
+            || e.array::<32>()? != s.service
+            || e.array::<32>()? != s.public
+            || e.array::<32>()? != s.namespace
+            || e.array::<32>()? != s.account
+            || e.array::<32>()? != s.policy
+        {
+            return Err(Error::Context);
+        }
+        let lane = e.array::<32>()?;
+        let config = e.array::<32>()?;
+        let session = e.array::<32>()?;
+        let writer_id = e.array::<32>()?;
+        let read_id = e.array::<32>()?;
+        let recovery_id = e.array::<32>()?;
+        e.take(32)?; // Base configuration digest is pinned by exact enrollment bytes.
+        if e.u64()? == 0
+            || session == [0; 32]
+            || writer_id == read_id
+            || writer_id == recovery_id
+            || read_id == recovery_id
+            || e.take(3)? != [8, 8, 4]
+            || e.u64()? != 131072
+        {
+            return Err(Error::Encoding);
+        }
+        e.end()?;
+        let mut caps = Vec::new();
+        for (right, grant) in [(1, read_id), (3, recovery_id)] {
+            let bytes = r.take(370)?;
+            let mut c = Reader::new(bytes);
+            c.tag(b"PNDRJ12C\x01")?;
+            for id in [
+                s.network,
+                s.service,
+                s.namespace,
+                s.account,
+                s.policy,
+                lane,
+                config,
+                grant,
+            ] {
+                if c.array::<32>()? != id {
+                    return Err(Error::Context);
+                }
+            }
+            if c.array::<32>()? != [0; 32] || c.u64()? != 0 || c.byte()? != right {
+                return Err(Error::Permission);
+            }
+            c.take(64)?;
+            c.end()?;
+            caps.push(Zeroizing::new(bytes.to_vec()));
+        }
+        originals.push(JournalOriginal {
+            endpoint: endpoint_bytes.to_vec(),
+            enrollment: Zeroizing::new(enrollment.to_vec()),
+            read: caps.remove(0),
+            recovery: caps.remove(0),
+            service: s.service,
+        });
+    }
+    r.end()?;
+    Ok(originals)
+}
+struct RepairOriginal {
+    service: [u8; 32],
+    wire: Zeroizing<Vec<u8>>,
+    stages: Vec<[u8; 32]>,
+}
+fn repair_originals(bytes: &[u8], bootstrap: &OwnerBootstrap) -> Result<Vec<RepairOriginal>> {
+    let services = original_services(bootstrap)?;
+    let mut r = extension_header(bytes, REPAIR_TAG, REPAIR_EXTENSION_CAP, bootstrap)?;
+    let mut originals = Vec::new();
+    for s in services {
+        let start = r.pos;
+        if r.array::<32>()? != s.service {
+            return Err(Error::Context);
+        }
+        let count = r.byte()?;
+        if !(1..=3).contains(&count) {
+            return Err(Error::Completeness);
+        }
+        let mut stages = Vec::new();
+        for _ in 0..count {
+            let mut c = Reader::new(r.take(226)?);
+            c.tag(b"PNDRS09C\x01")?;
+            if c.array::<32>()? != s.network
+                || c.array::<32>()? != s.service
+                || c.array::<32>()? != s.namespace
+            {
+                return Err(Error::Context);
+            }
+            let stage = c.array::<32>()?;
+            if stages.contains(&stage) || c.byte()? != 1 {
+                return Err(Error::Permission);
+            }
+            stages.push(stage);
+            let max_object = u32::from_be_bytes(c.array()?) as u64;
+            let max_bytes = c.u64()?;
+            let max_objects = u32::from_be_bytes(c.array()?);
+            if max_object == 0
+                || max_object > 65536
+                || max_bytes == 0
+                || max_bytes > 1048576
+                || max_object > max_bytes
+                || max_objects == 0
+                || max_objects > 64
+                || c.u64()? != s.generation
+            {
+                return Err(Error::Encoding);
+            }
+            c.take(64)?;
+            c.end()?;
+        }
+        let count = r.byte()?;
+        if !(1..=7).contains(&count) {
+            return Err(Error::Completeness);
+        }
+        let mut permissions = Vec::new();
+        let mut admitted = Vec::new();
+        let mut account = false;
+        let mut protected = false;
+        for _ in 0..count {
+            let mut c = Reader::new(r.take(338)?);
+            c.tag(b"PNDRS10C\x01")?;
+            if c.array::<32>()? != s.network
+                || c.array::<32>()? != s.service
+                || c.array::<32>()? != s.namespace
+            {
+                return Err(Error::Context);
+            }
+            let grant = c.array::<32>()?;
+            if permissions.contains(&grant) {
+                return Err(Error::Encoding);
+            }
+            permissions.push(grant);
+            if c.array::<32>()? != s.account || c.array::<32>()? != s.policy {
+                return Err(Error::Context);
+            }
+            let stage = c.array::<32>()?;
+            let request = c.array::<32>()?;
+            if c.u64()? != s.generation {
+                return Err(Error::Context);
+            }
+            let right = c.byte()?;
+            if !matches!(right, 1..=3) || (right != 3 && request != [0; 32]) {
+                return Err(Error::Permission);
+            }
+            match right {
+                1 if stages.contains(&stage) => admitted.push(stage),
+                1 => return Err(Error::Context),
+                2 => account = true,
+                3 => protected = true,
+                _ => return Err(Error::Permission),
+            }
+            c.take(64)?;
+            c.end()?;
+        }
+        if !account || !protected || stages.iter().any(|stage| !admitted.contains(stage)) {
+            return Err(Error::Completeness);
+        }
+        originals.push(RepairOriginal {
+            service: s.service,
+            wire: Zeroizing::new(bytes[start..r.pos].to_vec()),
+            stages,
+        });
+    }
+    r.end()?;
+    Ok(originals)
+}
+
+/// Original owner-private kit, created before any archive or current-state head.
+/// Serialized Y signatures remain opaque here and are verified at the Y boundary.
+pub struct OwnerProtectedEnrollment {
+    bootstrap: OwnerBootstrap,
+    journal: Zeroizing<Vec<u8>>,
+    repair: Zeroizing<Vec<u8>>,
+}
+impl OwnerProtectedEnrollment {
+    /// Pair bodies are canonical provider order inherited from the P1 bootstrap.
+    /// They omit the extension header, which this constructor binds itself.
+    pub fn from_original(
+        bootstrap: OwnerBootstrap,
+        journal_pair: &[u8],
+        repair_pair: &[u8],
+    ) -> Result<Self> {
+        fn bound(
+            tag: &[u8],
+            bootstrap: &OwnerBootstrap,
+            pair: &[u8],
+            cap: usize,
+        ) -> Result<Zeroizing<Vec<u8>>> {
+            if pair.len().checked_add(201).is_none_or(|n| n > cap) {
+                return Err(Error::Bounds);
+            }
+            let mut out = Zeroizing::new(tag.to_vec());
+            bootstrap.enrollment.encode(&mut out);
+            out.extend_from_slice(&bootstrap.identity());
+            out.extend_from_slice(pair);
+            Ok(out)
+        }
+        let journal = bound(JOURNAL_TAG, &bootstrap, journal_pair, JOURNAL_EXTENSION_CAP)?;
+        let repair = bound(REPAIR_TAG, &bootstrap, repair_pair, REPAIR_EXTENSION_CAP)?;
+        journal_originals(&journal, &bootstrap)?;
+        repair_originals(&repair, &bootstrap)?;
+        Ok(Self {
+            bootstrap,
+            journal,
+            repair,
+        })
+    }
+}
+struct ProtectedCapsule {
+    purpose: u8,
+    route: Route,
+    frame: Vec<u8>,
+    mac: [u8; 32],
+}
+impl ProtectedCapsule {
+    fn cap(purpose: u8) -> Result<usize> {
+        match purpose {
+            3 => Ok(JOURNAL_EXTENSION_CAP),
+            4 => Ok(REPAIR_EXTENSION_CAP),
+            _ => Err(Error::Domain),
+        }
+    }
+    fn check(&self) -> Result<()> {
+        if parse_frame(&self.frame)?.2.len() > Self::cap(self.purpose)? + 16 {
+            return Err(Error::Bounds);
+        }
+        Ok(())
+    }
+    fn encode(&self) -> Result<Vec<u8>> {
+        self.check()?;
+        let mut out = PROTECTED_WRAP_TAG.to_vec();
+        out.extend_from_slice(&[self.purpose, self.route as u8]);
+        blob(&mut out, &self.frame);
+        out.extend_from_slice(&self.mac);
+        Ok(out)
+    }
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(bytes);
+        r.tag(PROTECTED_WRAP_TAG)?;
+        let purpose = r.byte()?;
+        let route = match r.byte()? {
+            1 => Route::Local,
+            2 => Route::Recovery,
+            _ => return Err(Error::Domain),
+        };
+        let frame = r.blob(super::FRAME_CAP)?.to_vec();
+        let mac = r.array()?;
+        r.end()?;
+        let out = Self {
+            purpose,
+            route,
+            frame,
+            mac,
+        };
+        out.check()?;
+        Ok(out)
+    }
+}
+fn protected_info(
+    expected: &Enrollment,
+    purpose: u8,
+    route: Route,
+    bootstrap: &OwnerBootstrap,
+) -> Zeroizing<Vec<u8>> {
+    let mut out = Zeroizing::new(b"CEC-PNDR-S12-PROTECTED-INFO\x01".to_vec());
+    expected.encode(&mut out);
+    out.extend_from_slice(&[purpose, route as u8]);
+    out.extend_from_slice(&bootstrap.identity());
+    out
+}
+fn seal_protected(
+    plain: &[u8],
+    purpose: u8,
+    bootstrap: &OwnerBootstrap,
+    grant: &SealingGrant,
+) -> Result<ProtectedCapsule> {
+    if plain.len() > ProtectedCapsule::cap(purpose)? {
+        return Err(Error::Bounds);
+    }
+    let info = protected_info(&grant.enrollment, purpose, grant.route, bootstrap);
+    let frame = encrypt(&grant.public, plain, &info)?;
+    let mac = tag(&grant.mac, &info, &frame)?;
+    Ok(ProtectedCapsule {
+        purpose,
+        route: grant.route,
+        frame,
+        mac,
+    })
+}
+fn open_protected(
+    backend: &SoftwareBackend,
+    expected: &Enrollment,
+    capsule: &ProtectedCapsule,
+    purpose: u8,
+    bootstrap: &OwnerBootstrap,
+) -> Result<Zeroizing<Vec<u8>>> {
+    if &backend.enrollment != expected
+        || capsule.route != backend.route
+        || capsule.purpose != purpose
+    {
+        return Err(Error::Context);
+    }
+    capsule.check()?;
+    let info = protected_info(expected, purpose, backend.route, bootstrap);
+    verify_tag(&backend.mac, &info, &capsule.frame, &capsule.mac)?;
+    decrypt(&backend.seed, &capsule.frame, &info)
+}
+
+/// Inactive additive v1 encrypted kit. No root/current-head state is required.
+pub struct ProtectedEnrollment {
+    bootstrap: RootCapsule,
+    journal: ProtectedCapsule,
+    repair: ProtectedCapsule,
+}
+impl ProtectedEnrollment {
+    /// The exact original P1 ciphertext; exposing it grants no unwrap authority.
+    pub fn bootstrap_capsule(&self) -> &RootCapsule {
+        &self.bootstrap
+    }
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let mut out = KIT_TAG.to_vec();
+        blob(&mut out, &self.bootstrap.encode()?);
+        blob(&mut out, &self.journal.encode()?);
+        blob(&mut out, &self.repair.encode()?);
+        if out.len() > PROTECTED_ENROLLMENT_CAP {
+            return Err(Error::Bounds);
+        }
+        Ok(out)
+    }
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > PROTECTED_ENROLLMENT_CAP {
+            return Err(Error::Bounds);
+        }
+        let mut r = Reader::new(bytes);
+        r.tag(KIT_TAG)?;
+        let bootstrap = RootCapsule::decode(r.blob(CAPSULE_CAP)?)?;
+        let journal = ProtectedCapsule::decode(r.blob(super::FRAME_CAP + 47)?)?;
+        let repair = ProtectedCapsule::decode(r.blob(super::FRAME_CAP + 47)?)?;
+        r.end()?;
+        if bootstrap.purpose != 1
+            || journal.purpose != 3
+            || repair.purpose != 4
+            || bootstrap.route != journal.route
+            || bootstrap.route != repair.route
+        {
+            return Err(Error::Context);
+        }
+        Ok(Self {
+            bootstrap,
+            journal,
+            repair,
+        })
+    }
+}
+pub fn seal_protected_enrollment(
+    original: &OwnerProtectedEnrollment,
+    grant: &SealingGrant,
+) -> Result<ProtectedEnrollment> {
+    if original.bootstrap.enrollment != grant.enrollment {
+        return Err(Error::Context);
+    }
+    Ok(ProtectedEnrollment {
+        bootstrap: seal_bootstrap(&original.bootstrap, grant)?,
+        journal: seal_protected(&original.journal, 3, &original.bootstrap, grant)?,
+        repair: seal_protected(&original.repair, 4, &original.bootstrap, grant)?,
+    })
+}
+pub struct RecoveredProtectedEnrollment {
+    discovery: PortableDiscoveryGrant,
+    journals: Vec<JournalOriginal>,
+    repairs: Vec<RepairOriginal>,
+    bootstrap_identity: [u8; 32],
+}
+impl RecoveredProtectedEnrollment {
+    pub fn bootstrap_identity(&self) -> [u8; 32] {
+        self.bootstrap_identity
+    }
+    /// Exact original provider IDs and three PUT grant IDs for P4 packing.
+    /// Actual signatures and current funding/expiry remain Y's responsibility.
+    pub fn packed_service_scopes(&self) -> Result<([[u8; 32]; 2], [[[u8; 32]; 3]; 2])> {
+        if self.journals.len() != 2 || self.repairs.len() != 2 {
+            return Err(Error::Completeness);
+        }
+        let mut services = [[0; 32]; 2];
+        let mut grants = [[[0; 32]; 3]; 2];
+        for i in 0..2 {
+            if self.journals[i].service != self.repairs[i].service
+                || self.repairs[i].stages.len() != 3
+            {
+                return Err(Error::Context);
+            }
+            services[i] = self.journals[i].service;
+            grants[i].copy_from_slice(&self.repairs[i].stages);
+        }
+        Ok((services, grants))
+    }
+    pub fn discovery(&self) -> &PortableDiscoveryGrant {
+        &self.discovery
+    }
+    pub fn journal_grant(
+        &self,
+        service: &[u8; 32],
+        access: super::JournalAccess,
+    ) -> Result<super::JournalGrant> {
+        let original = self
+            .journals
+            .iter()
+            .find(|j| &j.service == service)
+            .ok_or(Error::Context)?;
+        let mut wire = Zeroizing::new(b"PNDRS12G\x01".to_vec());
+        wire.extend_from_slice(&(original.endpoint.len() as u16).to_be_bytes());
+        wire.extend_from_slice(&original.endpoint);
+        wire.extend_from_slice(&original.enrollment);
+        wire.extend_from_slice(match access {
+            super::JournalAccess::Read => &original.read,
+            super::JournalAccess::Recovery => &original.recovery,
+        });
+        Ok(super::JournalGrant { wire, access })
+    }
+    pub fn repair_grant(&self, service: &[u8; 32]) -> Result<super::CiphertextRepairGrant> {
+        let original = self
+            .repairs
+            .iter()
+            .find(|r| &r.service == service)
+            .ok_or(Error::Context)?;
+        let mut wire = Zeroizing::new(b"PNDRS12H\x01".to_vec());
+        wire.extend_from_slice(&original.wire);
+        Ok(super::CiphertextRepairGrant { wire })
+    }
+    pub fn request_live_writer(&self) -> Result<()> {
+        Err(Error::Guarded)
+    }
+    pub fn request_live_spending(&self) -> Result<()> {
+        Err(Error::Guarded)
+    }
+}
+pub fn open_protected_enrollment(
+    backend: &SoftwareBackend,
+    expected: &Enrollment,
+    kit: &ProtectedEnrollment,
+) -> Result<RecoveredProtectedEnrollment> {
+    let bootstrap = authenticated_bootstrap(backend, expected, &kit.bootstrap)?;
+    let journal = open_protected(backend, expected, &kit.journal, 3, &bootstrap)?;
+    let repair = open_protected(backend, expected, &kit.repair, 4, &bootstrap)?;
+    Ok(RecoveredProtectedEnrollment {
+        journals: journal_originals(&journal, &bootstrap)?,
+        repairs: repair_originals(&repair, &bootstrap)?,
+        discovery: bootstrap.discovery(),
+        bootstrap_identity: bootstrap.identity(),
+    })
+}
+
 /// The inner S07 bytes remain exact. Extension absence never means legacy fallback.
 pub struct PortableArchive {
     archive: Archive,
@@ -456,6 +1014,116 @@ pub struct GuardedPortable {
     contact_root: ContactPublicKey,
 }
 impl GuardedPortable {
+    /// Compatibility of two actual recovered owners. This has no expected
+    /// fixture input and is not an adoption or native history permit.
+    pub fn check_successor_material(
+        &self,
+        candidate: &Self,
+        current_lineage: &super::RetainedDeliveryLineage,
+        candidate_lineage: &super::RetainedDeliveryLineage,
+    ) -> Result<super::OwnerCompatibilityInspection> {
+        if self.contact_root != candidate.contact_root
+            || self.issuer.public_key() != self.contact_root
+            || candidate.issuer.public_key() != candidate.contact_root
+            || self.issuer.export_owner_recovery().owner_recovery_bytes()
+                != candidate
+                    .issuer
+                    .export_owner_recovery()
+                    .owner_recovery_bytes()
+        {
+            return Err(Error::Key);
+        }
+        self.recovered.check_successor_material(
+            &candidate.recovered,
+            current_lineage,
+            candidate_lineage,
+        )
+    }
+    /// Match the complete protected native DATA bytes, including fields that
+    /// are not represented by the two P1 selection digests.
+    pub fn check_native_descriptor_bytes(&self, descriptor: &[u8]) -> Result<()> {
+        let writer = self.recovered.owner.grant(Domain::Writer).payload()?;
+        let (_, protected) = super::writer_parts(&writer)?;
+        if protected != descriptor {
+            return Err(Error::Context);
+        }
+        Ok(())
+    }
+    /// Independent parent checker: expected and original state are consumed
+    /// only for equality, never for recovery or refreshing guarded authority.
+    pub fn check_original_and_exact_material(
+        &self,
+        original: &Self,
+        expected: &Self,
+        lineage: &super::RetainedDeliveryLineage,
+        expected_lineage: &super::RetainedDeliveryLineage,
+    ) -> Result<super::DeliveryLineageInspection> {
+        if self.contact_root != original.contact_root
+            || self.contact_root != expected.contact_root
+            || self.issuer.public_key() != self.contact_root
+            || self.issuer.export_owner_recovery().owner_recovery_bytes()
+                != original
+                    .issuer
+                    .export_owner_recovery()
+                    .owner_recovery_bytes()
+            || self.issuer.export_owner_recovery().owner_recovery_bytes()
+                != expected
+                    .issuer
+                    .export_owner_recovery()
+                    .owner_recovery_bytes()
+        {
+            return Err(Error::Key);
+        }
+        self.recovered.check_original_and_exact_material(
+            &original.recovered,
+            &expected.recovered,
+            lineage,
+            expected_lineage,
+        )
+    }
+    pub fn verify_retained_delivery(
+        &self,
+        lineage: &super::RetainedDeliveryLineage,
+    ) -> Result<super::DeliveryLineageInspection> {
+        lineage.verify_owner(&self.recovered.owner)
+    }
+    /// Re-archive an authenticated recovered owner with a new exact native DATA
+    /// binding. No Owner/spending handle or contact-refresh permit is returned.
+    /// Genuine history and the actual current publication writer are checked in
+    /// the separate native/Y path; these wrapping operations grant neither.
+    pub fn next_guarded_checkpoint(
+        &self,
+        backend: &SoftwareBackend,
+        selection: Selection,
+        protected_state: &[u8],
+        lineage: &mut super::RetainedDeliveryLineage,
+    ) -> Result<PortableArchive> {
+        if backend.route != Route::Recovery || backend.enrollment != self.recovered.owner.enrollment
+        {
+            return Err(Error::Permission);
+        }
+        self.verify_retained_delivery(lineage)?;
+        let grant = backend.sealing_grant()?;
+        let next = self.recovered.owner.next_snapshot(
+            selection,
+            protected_state,
+            false,
+            lineage,
+            &grant,
+        )?;
+        let bootstrap = OwnerBootstrap::from_retrieval(
+            &backend.enrollment,
+            self.issuer.public_key(),
+            &self.discovery.export_retrieval(),
+        )?;
+        seal_checkpoint(
+            &next,
+            &self.issuer,
+            &bootstrap,
+            &next.archive(&grant)?,
+            &grant,
+        )
+    }
     pub fn discovery(&self) -> &PortableDiscoveryGrant {
         &self.discovery
     }

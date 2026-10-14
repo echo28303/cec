@@ -426,6 +426,11 @@ pub struct Intent {
     template: Statement,
 }
 impl Intent {
+    /// Authenticated preimage DATA; this does not finish the statement or
+    /// supply either provider's still-required actual intent association.
+    pub fn template(&self) -> &Statement {
+        &self.template
+    }
     pub fn new(template: Statement) -> Result<Self> {
         template.encode_inner(true)?;
         Ok(Self { template })

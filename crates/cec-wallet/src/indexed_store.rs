@@ -1056,6 +1056,43 @@ impl IndexedStore {
     pub(crate) fn joint_head(&self) -> Result<&OpenedJointHead> {
         self.joint.as_ref().ok_or(WalletError::NotSynchronized)
     }
+    pub(crate) fn check_native_writable(&mut self) -> Result<()> {
+        self.check_current()?;
+        if self.export_snapshot.is_some() {
+            return Err(WalletError::Permissions);
+        }
+        if let Some(head) = &self.joint {
+            head.check_writable().map_err(joint_error)?;
+        }
+        Ok(())
+    }
+    #[cfg(feature = "pndr-recovery-candidate")]
+    pub(crate) fn activate_pndr_publication(
+        &mut self,
+        authority: Arc<cec_abci::pndr_publication::Authority>,
+    ) -> Result<()> {
+        self.check_current()?;
+        self.joint
+            .as_mut()
+            .ok_or(WalletError::NotSynchronized)?
+            .activate_publication(authority)
+            .map_err(joint_error)?;
+        self.check_current()
+    }
+    #[cfg(feature = "pndr-recovery-candidate")]
+    pub(crate) fn bootstrap_pndr_publication(
+        &mut self,
+        authority: Arc<cec_abci::pndr_publication::Authority>,
+        archive: Vec<u8>,
+    ) -> Result<()> {
+        self.check_current()?;
+        self.joint
+            .as_mut()
+            .ok_or(WalletError::NotSynchronized)?
+            .bootstrap_publication(authority, archive)
+            .map_err(joint_error)?;
+        self.check_current()
+    }
     pub(crate) fn check_joint_selection(&self, expected: Hash) -> Result<()> {
         if self.joint_head()?.selection_hash().map_err(joint_error)? != expected {
             return Err(WalletError::History);
@@ -1292,6 +1329,7 @@ impl IndexedStore {
         object_bytes: u64,
         head_bytes: u64,
     ) -> Result<()> {
+        self.check_native_writable()?;
         let capacity = self.maintenance_space.clone();
         let _capacity_guard = capacity
             .lock()
@@ -1688,6 +1726,7 @@ impl IndexedStore {
             return Err(WalletError::Permissions);
         }
         self.check_current()?;
+        self.check_native_writable()?;
         let root = self.root.clone();
         let metadata = self.metadata.clone();
         Ok(Transaction {
@@ -1739,6 +1778,114 @@ impl IndexedStore {
                 fixture_export_hook: None,
             },
         })
+    }
+    /// Export the complete *unselected* candidate through the maintained joint
+    /// grammar. PreparedPublication is opaque native DATA from the real head;
+    /// this snapshot cannot create a writer, substitute roots or select itself.
+    #[cfg(feature = "pndr-recovery-candidate")]
+    fn publication_candidate_archive(
+        &self,
+        prepared: &cec_abci::joint_head::PreparedPublication,
+        anchor: &Anchor,
+        root: Option<Reference>,
+        metadata: Zeroizing<Vec<u8>>,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        let head = self.joint_head()?;
+        let lease = head.protected_read_lease().map_err(joint_error)?;
+        if lease.selection_hash() != prepared.source_hash() {
+            return Err(WalletError::JournalRollback);
+        }
+        let mut candidate = Self {
+            directory: self.directory.clone(),
+            keyring: self.keyring.clone(),
+            identity: self.identity.clone(),
+            _lock: None,
+            joint: None,
+            native_publication_budget: None,
+            export_snapshot: Some(ExportSelection {
+                selected_head: prepared.head_bytes().to_vec(),
+                metadata_objects: prepared.metadata_objects().to_vec(),
+            }),
+            export_control: self.export_control.clone(),
+            maintenance_space: self.maintenance_space.clone(),
+            legacy_source: self.legacy_source,
+            migration_staging: false,
+            staging_source: None,
+            staging_parent: None,
+            staging_generation: None,
+            anchor: anchor.clone(),
+            root,
+            metadata,
+            poisoned: false,
+            work: Work::default(),
+            #[cfg(test)]
+            failpoint: None,
+            #[cfg(test)]
+            fixture_export_hook: None,
+        };
+        // Parse the staged manifest itself before using copied root/metadata.
+        // This proves that prepared head, actual ciphertext and all domain
+        // audits describe exactly the same native candidate.
+        candidate.load_joint_manifest()?;
+        candidate = crate::wallet_store::WalletStore::audit_publication_candidate(
+            candidate,
+            head.expected_context(),
+            anchor.wallet,
+        )?;
+        lease.check_current().map_err(joint_error)?;
+        let limits = ArchiveExportLimits {
+            max_archive_bytes: crate::pndr_archive_verifier::ARCHIVE_CAP,
+            max_seen_files: crate::pndr_archive_verifier::ARCHIVE_CAP / 36,
+        };
+        let usage = candidate.count_export(limits)?;
+        let budget = candidate.maintenance_budget()?;
+        let archive = self
+            .directory
+            .join(format!(".pndr-publication-{}.archive", random_name()?));
+        let marker = self
+            .directory
+            .join(format!(".pndr-publication-seen-{}", random_name()?));
+        let file = {
+            let _guard = budget.metadata_guard(&self.directory)?;
+            make_dir(&marker)?;
+            new_file(&archive)?
+        };
+        let writer = BudgetedWriter {
+            file,
+            budget: budget.clone(),
+            observed_path: Some(archive.clone()),
+            publication: None,
+            written: 0,
+            materialized_files: 1,
+        };
+        let mut output = ExportStream::output(writer, marker.clone(), limits);
+        if candidate.stream_export(&mut output)?.as_deref() != Some(prepared.head_bytes())
+            || output.usage() != usage
+        {
+            return Err(WalletError::JournalRollback);
+        }
+        let writer = output.writer.take().ok_or(WalletError::Artifact)?;
+        writer.sync_all().map_err(|_| WalletError::Io)?;
+        drop(writer);
+        sync_dir(&self.directory)?;
+        lease.check_current().map_err(joint_error)?;
+        let bytes = Zeroizing::new(read_private(
+            &archive,
+            crate::pndr_archive_verifier::ARCHIVE_CAP as usize,
+        )?);
+        if bytes.len() as u64 != usage.archive_bytes || digest(&bytes) != usage.stream_sha256 {
+            return Err(WalletError::Artifact);
+        }
+        for entry in fs::read_dir(&marker).map_err(|_| WalletError::Io)? {
+            observed_remove_file(entry.map_err(|_| WalletError::Io)?.path())
+                .map_err(|_| WalletError::Io)?;
+        }
+        fs::remove_dir(&marker).map_err(|_| WalletError::Io)?;
+        sync_dir(&self.directory)?;
+        lease.check_current().map_err(joint_error)?;
+        // Exact archive bytes remain retained local evidence after either
+        // provider outcome. Nothing here installs or promotes the candidate.
+        Ok(bytes)
     }
     pub(crate) fn resume_export(
         &mut self,
@@ -2291,7 +2438,7 @@ impl IndexedStore {
         deadline: Instant,
     ) -> Result<Self> {
         Self::restore_joint_with_control_inner(
-            directory, keyring, archive, context, wallet, cancel, deadline, None,
+            directory, keyring, archive, context, wallet, cancel, deadline, None, false,
         )
     }
 
@@ -2314,6 +2461,7 @@ impl IndexedStore {
             cancel,
             deadline,
             Some(publication),
+            false,
         )
     }
 
@@ -2326,6 +2474,7 @@ impl IndexedStore {
         cancel: Arc<AtomicBool>,
         deadline: Instant,
         publication: Option<cec_ledger::page_store::PublicationBudget>,
+        recovery_guarded: bool,
     ) -> Result<Self> {
         let control = (cancel, deadline);
         let check = || {
@@ -2496,8 +2645,12 @@ impl IndexedStore {
         drop(owner);
         // Actual head/keyring ownership, exact source and complete audits remain
         // mandatory on EVERY retry. The resume journal never mints authority.
-        let mut head =
-            OpenedJointHead::open(keyring, &objects, context, wallet).map_err(joint_error)?;
+        let mut head = if recovery_guarded {
+            OpenedJointHead::open_guarded(keyring, &objects, context, wallet)
+        } else {
+            OpenedJointHead::open(keyring, &objects, context, wallet)
+        }
+        .map_err(joint_error)?;
         if let Some(callback) = &publication {
             head.set_publication_budget(callback.clone());
         }
@@ -2532,6 +2685,9 @@ impl IndexedStore {
     /// Backup/restore qualification walks all retained private generations in
     /// bounded memory. Ordinary reopen and point queries never perform this.
     fn audit_retained_ancestry(&mut self) -> Result<()> {
+        self.audit_retained_ancestry_inner(false)
+    }
+    fn audit_retained_ancestry_inner(&mut self, publication_retention: bool) -> Result<()> {
         self.check_current()?;
         let budget = self.maintenance_budget()?;
         let marker = self
@@ -2600,6 +2756,12 @@ impl IndexedStore {
                     if expected_generation != Some(generation) || metadata.len() > MAX_METADATA {
                         return Err(WalletError::Artifact);
                     }
+                    if publication_retention {
+                        crate::wallet_store::audit_publication_metadata_retention(
+                            &self.metadata,
+                            &metadata,
+                        )?;
+                    }
                     match (generation, previous) {
                         (0, None) => (),
                         (0, Some(_)) | (_, None) => return Err(WalletError::Artifact),
@@ -2635,6 +2797,13 @@ impl IndexedStore {
                         return Err(WalletError::Artifact);
                     }
                     check_key(&key)?;
+                    if publication_retention
+                        && !key.starts_with(CURRENT_INDEX_PREFIX)
+                        && self.read(&key)?.as_ref().map(|bytes| bytes.as_slice())
+                            != Some(value.as_slice())
+                    {
+                        return Err(WalletError::JournalRollback);
+                    }
                 }
             }
         }
@@ -3183,6 +3352,7 @@ impl Transaction<'_> {
     }
     fn select_joint(self, completed: Option<CompletedReplay>) -> Result<u64> {
         self.store.check_current()?;
+        self.store.check_native_writable()?;
         let staged = self.store.staging_source.is_some();
         let generation = if let Some(generation) = self.store.staging_generation {
             generation
@@ -3243,14 +3413,49 @@ impl Transaction<'_> {
             rooted_manifest_commitment: digest(&encode_anchor(&anchor)?),
             legacy_source_cipher_sha: self.store.legacy_source,
         };
-        if let Some(completed) = completed {
+        let mut prepared = if let Some(completed) = completed {
             let candidate = completed
                 .candidate(head)
                 .map_err(|_| WalletError::History)?;
-            head.commit_joint(private, candidate).map_err(joint_error)?;
+            head.prepare_joint(private, candidate)
+                .map_err(joint_error)?
         } else {
-            head.commit_private(private).map_err(joint_error)?;
-        }
+            head.prepare_private(private).map_err(joint_error)?
+        };
+        let requires_archive = head.requires_publication_archive();
+        #[cfg(feature = "pndr-recovery-candidate")]
+        let archive = if requires_archive {
+            Some(self.store.publication_candidate_archive(
+                &prepared,
+                &anchor,
+                self.root.clone(),
+                self.metadata.clone(),
+            )?)
+        } else {
+            None
+        };
+        #[cfg(not(feature = "pndr-recovery-candidate"))]
+        let archive: Option<Zeroizing<Vec<u8>>> = if requires_archive {
+            return Err(WalletError::RecoveryGuarded);
+        } else {
+            None
+        };
+        let protected = if let Some(archive) = archive {
+            Some(
+                self.store
+                    .joint_head()?
+                    .verify_publication_archive(&mut prepared, archive.to_vec())
+                    .map_err(joint_error)?,
+            )
+        } else {
+            None
+        };
+        self.store
+            .joint
+            .as_mut()
+            .ok_or(WalletError::NotSynchronized)?
+            .finish_publication(prepared, protected)
+            .map_err(joint_error)?;
         #[cfg(test)]
         self.store.trip(Failpoint::HeadDurable)?;
         self.store.anchor = anchor;
@@ -6254,6 +6459,83 @@ pub(crate) mod pndr_native {
             identity,
         })
     }
+    /// Joint recovery material is captured under the actual owned head. It is
+    /// DATA for the owner-authenticated recovery capsule, never a replay seal.
+    pub(crate) fn capture_joint(store: &mut IndexedStore) -> Result<Selection> {
+        store.check_current()?;
+        if store.coherent_update_pending() || store.export_snapshot.is_some() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let head = store.joint_head()?;
+        let selected = Zeroizing::new(head.selected_head_bytes().map_err(joint_error)?);
+        let identity = head
+            .with_identity_reader(|file| {
+                let mut raw = Zeroizing::new(Vec::new());
+                file.take(257)
+                    .read_to_end(&mut raw)
+                    .map_err(|_| cec_abci::joint_head::Error::Io)?;
+                if raw.is_empty() || raw.len() > 256 {
+                    return Err(cec_abci::joint_head::Error::Corrupt);
+                }
+                Ok(raw)
+            })
+            .map_err(joint_error)?;
+        if identity.as_slice() != store.identity.to_string().expose_secret().as_bytes() {
+            return Err(WalletError::Encryption);
+        }
+        let result = Selection {
+            wallet: head.wallet_identity().map_err(joint_error)?,
+            context: store.anchor.context,
+            generation: head.generation().map_err(joint_error)?,
+            head: selected,
+            identity,
+        };
+        if result.generation != store.anchor.generation {
+            return Err(WalletError::JournalRollback);
+        }
+        store.check_current()?;
+        Ok(result)
+    }
+    /// New lost-device destination only. No original source path or current
+    /// keyring is an input. The maintained two-pass joint grammar and durable
+    /// restore journal remain responsible for the complete archive closure.
+    pub(crate) fn reconstruct_joint(
+        root: &Path,
+        archive: &Path,
+        selection: &Selection,
+        context: JointContext,
+    ) -> Result<IndexedStore> {
+        require_absent(root)?;
+        let parent = root.parent().ok_or(WalletError::Permissions)?;
+        private_dir(parent)?;
+        restore_destination(root)?;
+        make_dir(root)?;
+        sync_dir(parent)?;
+        let keyring = root.join("keyring");
+        make_dir(&keyring)?;
+        let owner = lock(&keyring, true)?;
+        OpenedJointHead::initialize_recovery_guard(&keyring).map_err(joint_error)?;
+        write_new(&keyring.join("identity.txt"), &selection.identity)?;
+        write_new(&keyring.join("current-head"), &selection.head)?;
+        sync_dir(&keyring)?;
+        sync_dir(root)?;
+        drop(owner);
+        let mut store = IndexedStore::restore_joint_with_control_inner(
+            &root.join("data"),
+            &keyring,
+            archive,
+            context,
+            selection.wallet,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + std::time::Duration::from_secs(480),
+            None,
+            true,
+        )?;
+        if !capture_joint(&mut store)?.same(selection) {
+            return Err(WalletError::JournalRollback);
+        }
+        Ok(store)
+    }
     fn anchor(selection: &Selection) -> Result<Anchor> {
         if selection.head.len() > 2048 || selection.identity.len() > 256 {
             return Err(WalletError::Limit);
@@ -6457,8 +6739,101 @@ pub(crate) mod pndr_native {
     pub(crate) fn ancestry(store: &mut IndexedStore) -> Result<()> {
         store.audit_retained_ancestry()
     }
+    pub(crate) fn publication_retention(store: &mut IndexedStore) -> Result<()> {
+        store.audit_retained_ancestry_inner(true)
+    }
+    /// Bind the decrypted candidate's actual manifest edge to the private
+    /// descriptor captured by the parent's already owned native head. A valid
+    /// unrelated generation chain is not an authorized parent transition.
+    pub(crate) fn publication_parent(
+        store: &mut IndexedStore,
+        source: &RootedPrivateSelection,
+        bootstrap: bool,
+    ) -> Result<()> {
+        store.check_current()?;
+        let source_anchor = Anchor {
+            schema: SCHEMA.into(),
+            wallet: source.wallet,
+            context: context_digest(&source.context)?,
+            generation: source.generation,
+            manifest: source.manifest_cipher_sha,
+        };
+        if source.wallet != store.anchor.wallet
+            || source_anchor.context != store.anchor.context
+            || digest(&encode_anchor(&source_anchor)?) != source.rooted_manifest_commitment
+            || source.legacy_source_cipher_sha != store.legacy_source
+            || store.read_cipher(source.manifest_cipher_sha)?.len() as u64
+                != source.manifest_cipher_len
+        {
+            return Err(WalletError::JournalRollback);
+        }
+        let Object::Manifest { generation, .. } = store.read_object(source.manifest_cipher_sha)?
+        else {
+            return Err(WalletError::Artifact);
+        };
+        if generation != source.generation {
+            return Err(WalletError::JournalRollback);
+        }
+        let Object::Manifest {
+            generation,
+            previous,
+            ..
+        } = store.read_object(store.anchor.manifest)?
+        else {
+            return Err(WalletError::Artifact);
+        };
+        if bootstrap {
+            if store.anchor.manifest != source.manifest_cipher_sha
+                || generation != source.generation
+            {
+                return Err(WalletError::JournalRollback);
+            }
+        } else if generation != source.generation.checked_add(1).ok_or(WalletError::Limit)?
+            || previous != Some(source.manifest_cipher_sha)
+        {
+            return Err(WalletError::JournalRollback);
+        }
+        store.check_current()
+    }
+    pub(crate) fn archive_digest(path: &Path) -> Result<(Hash, u64)> {
+        let mut file = open_private_archive(path)?;
+        let length = file.metadata().map_err(|_| WalletError::Io)?.len();
+        if length == 0 || length > CAP {
+            return Err(WalletError::Limit);
+        }
+        let mut hash = Sha256::new();
+        let mut total = 0u64;
+        let mut buffer = Zeroizing::new([0; 65536]);
+        loop {
+            let n = file.read(&mut *buffer).map_err(|_| WalletError::Io)?;
+            if n == 0 {
+                break;
+            }
+            total = total.checked_add(n as u64).ok_or(WalletError::Limit)?;
+            if total > CAP {
+                return Err(WalletError::Limit);
+            }
+            hash.update(&buffer[..n]);
+        }
+        if total != length {
+            return Err(WalletError::Artifact);
+        }
+        Ok((hash.finalize().into(), total))
+    }
     pub(crate) fn export_bounded(store: &mut IndexedStore, destination: &Path) -> Result<()> {
         let selected = capture(store)?;
+        export_bounded_inner(store, destination, selected, false)
+    }
+    pub(crate) fn export_joint_bounded(store: &mut IndexedStore, destination: &Path) -> Result<()> {
+        let selected = capture_joint(store)?;
+        export_bounded_inner(store, destination, selected, true)
+    }
+    fn export_bounded_inner(
+        store: &mut IndexedStore,
+        destination: &Path,
+        selected: Selection,
+        joint: bool,
+    ) -> Result<()> {
         let parent = destination.parent().ok_or(WalletError::Permissions)?;
         private_dir(parent)?;
         require_absent(destination)?;
@@ -6487,13 +6862,18 @@ pub(crate) mod pndr_native {
                 max_seen_files: CAP / 36,
             },
         );
-        if store.stream_export(&mut output)?.is_some() {
+        if store.stream_export(&mut output)?.is_some() != joint {
             return Err(WalletError::Artifact);
         }
         let writer = output.writer.take().ok_or(WalletError::Artifact)?;
         writer.sync_all().map_err(|_| WalletError::Io)?;
         drop(writer);
-        if !capture(store)?.same(&selected) {
+        let current = if joint {
+            capture_joint(store)?
+        } else {
+            capture(store)?
+        };
+        if !current.same(&selected) {
             return Err(WalletError::JournalRollback);
         }
         {

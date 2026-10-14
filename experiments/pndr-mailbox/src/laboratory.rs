@@ -1,0 +1,544 @@
+//! Owner-local S12h composition. Private binary files keep authority out of argv.
+use super::{
+    Error, Metrics, Result, admission as a, catalog as c, journal as j, protocol as p,
+    publication as v,
+    store::{Limits, Store},
+};
+use std::{
+    io::{Read, Write},
+    os::unix::net::UnixStream,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+use zeroize::Zeroizing;
+pub const PRIVATE: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S12h/attempt-01";
+pub fn need(b: bool) -> Result<()> {
+    if b { Ok(()) } else { Err(Error::Invalid) }
+}
+pub fn random() -> Result<p::Id> {
+    let mut id = [0; 32];
+    getrandom::fill(&mut id).map_err(|_| Error::StorageUnavailable)?;
+    Ok(id)
+}
+pub fn inside(path: &Path) -> Result<()> {
+    need(
+        path.is_absolute()
+            && path.starts_with(PRIVATE)
+            && path.components().all(|c| {
+                matches!(
+                    c,
+                    std::path::Component::Normal(_) | std::path::Component::RootDir
+                )
+            }),
+    )
+}
+pub fn read(path: &Path, max: usize) -> Result<Zeroizing<Vec<u8>>> {
+    inside(path)?;
+    super::private_read(
+        path.parent().ok_or(Error::Denied)?,
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .ok_or(Error::Denied)?,
+        max,
+    )
+}
+pub fn write(path: &Path, bytes: &[u8]) -> Result<()> {
+    inside(path)?;
+    super::private_write(
+        path.parent().ok_or(Error::Denied)?,
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .ok_or(Error::Denied)?,
+        bytes,
+        &Metrics::default(),
+    )
+}
+pub fn blob(v: &mut Vec<u8>, b: &[u8]) -> Result<()> {
+    v.extend(
+        u32::try_from(b.len())
+            .map_err(|_| Error::Invalid)?
+            .to_be_bytes(),
+    );
+    v.extend(b);
+    Ok(())
+}
+pub struct Cursor<'a> {
+    b: &'a [u8],
+    at: usize,
+}
+impl<'a> Cursor<'a> {
+    pub fn new(b: &'a [u8]) -> Self {
+        Self { b, at: 0 }
+    }
+    pub fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        let end = self.at.checked_add(n).ok_or(Error::Invalid)?;
+        let b = self.b.get(self.at..end).ok_or(Error::Invalid)?;
+        self.at = end;
+        Ok(b)
+    }
+    pub fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
+        self.take(N)?.try_into().map_err(|_| Error::Invalid)
+    }
+    pub fn byte(&mut self) -> Result<u8> {
+        Ok(self.array::<1>()?[0])
+    }
+    pub fn blob(&mut self, max: usize) -> Result<&'a [u8]> {
+        let n = u32::from_be_bytes(self.array()?) as usize;
+        need(n <= max)?;
+        self.take(n)
+    }
+    pub fn path(&mut self) -> Result<PathBuf> {
+        let p = PathBuf::from(std::str::from_utf8(self.blob(1000)?).map_err(|_| Error::Invalid)?);
+        inside(&p)?;
+        Ok(p)
+    }
+    pub fn tag(&mut self, b: &[u8]) -> Result<()> {
+        need(self.take(b.len())? == b)
+    }
+    pub fn end(&self) -> Result<()> {
+        need(self.at == self.b.len())
+    }
+}
+pub struct LogicalClock(pub PathBuf);
+impl a::Clock for LogicalClock {
+    fn seconds(&self) -> Result<u64> {
+        let b = read(&self.0, 8)?;
+        Ok(u64::from_be_bytes(
+            b.as_slice().try_into().map_err(|_| Error::Invalid)?,
+        ))
+    }
+}
+pub struct Original {
+    pub root: PathBuf,
+    pub catalog: c::Enrollment,
+    pub enrollment: j::Enrollment,
+    pub credentials: j::Credentials,
+    pub puts: Vec<p::Capability>,
+    pub permissions: Vec<a::Permission>,
+}
+pub(crate) fn catalog_from_config(
+    root: &Path,
+    policy: &a::Policy,
+    pin: p::Pin,
+    read: p::Capability,
+    m: &Metrics,
+) -> Result<c::Enrollment> {
+    let raw = read_config(root)?;
+    let mut outer = Cursor::new(&raw);
+    outer.tag(b"PNDRJ12F\x01")?;
+    let mut base = Cursor::new(outer.blob(j::MAX_CONFIG12)?);
+    base.tag(b"PNDRS11N\x01")?;
+    base.blob(j::MAX_CONFIG12)?;
+    base.blob(j::MAX_CONFIG12)?;
+    let mut cat = Cursor::new(base.blob(j::MAX_CONFIG12)?);
+    cat.tag(b"PNDRS11F\x01")?;
+    let id = cat.array()?;
+    let max = u64::from_be_bytes(cat.array()?);
+    let _reserved = cat.array::<8>()?;
+    let discover = c::Discover::parse(cat.take(243)?, &pin, m)?;
+    cat.end()?;
+    c::Enrollment::new(
+        pin,
+        read.grant().namespace,
+        id,
+        p::hash(&raw, m),
+        max,
+        policy.account,
+        policy.id,
+        policy.generation,
+        discover,
+        read,
+        m,
+    )
+}
+fn read_config(root: &Path) -> Result<Zeroizing<Vec<u8>>> {
+    super::private_read(root, "config", j::MAX_CONFIG12)
+}
+fn provision_domain(
+    root: &Path,
+    network: p::Id,
+    session: p::Id,
+    m: Arc<Metrics>,
+    clock: Arc<LogicalClock>,
+) -> Result<Original> {
+    inside(root)?;
+    let namespace = random()?;
+    let stages = [random()?, random()?, random()?];
+    let mut grants = Vec::new();
+    for stage in stages {
+        grants.push(p::Grant {
+            namespace,
+            id: stage,
+            right: 1,
+            max_object: 65536,
+            max_bytes: 1048576,
+            max_objects: 64,
+            generation: 1,
+        });
+    }
+    grants.push(p::Grant {
+        namespace,
+        id: random()?,
+        right: 2,
+        max_object: 65536,
+        max_bytes: 1048576,
+        max_objects: 64,
+        generation: 1,
+    });
+    let mut policy = a::Policy::laboratory(random()?, random()?);
+    policy.prepaid = 16000000;
+    policy.stage_bytes = 524288;
+    policy.lifetime_reservations = 128;
+    policy.protected_sets = 32;
+    policy.protected_members = 240;
+    policy.protected_bytes = 3145728;
+    policy.completion_records = 64;
+    policy.completion_objects = 8;
+    policy.completion_bytes = 524288;
+    let mut fields = Vec::new();
+    for right in [1, 2] {
+        for stage in stages {
+            fields.push(a::PermissionFields {
+                namespace,
+                grant: if right == 1 { stage } else { random()? },
+                account: policy.account,
+                policy: policy.id,
+                stage,
+                set_request: [0; 32],
+                generation: 1,
+                right,
+            });
+        }
+    }
+    fields.push(a::PermissionFields {
+        namespace,
+        grant: random()?,
+        account: policy.account,
+        policy: policy.id,
+        stage: stages[2],
+        set_request: random()?,
+        generation: 1,
+        right: 3,
+    });
+    let discover = c::DiscoverFields::new(namespace, random()?, random()?, 1, 2)?;
+    let lane = j::LaneFields {
+        lane: random()?,
+        config: random()?,
+        writer_generation: 1,
+        writer_session: session,
+        writer_grant: random()?,
+        read_grant: random()?,
+        recovery_grant: random()?,
+    };
+    let (funded, enrollment, credentials) = Store::provision_journal(
+        root,
+        network,
+        namespace,
+        Limits {
+            objects: 256,
+            bytes: 4194304,
+        },
+        grants,
+        policy.clone(),
+        fields,
+        discover,
+        c::reserved_metadata(&policy)?,
+        lane,
+        m.clone(),
+    )?;
+    let readcap = funded
+        .legacy
+        .capabilities
+        .iter()
+        .find(|c| c.grant().right == 2)
+        .ok_or(Error::Invalid)?
+        .clone();
+    let catalog = catalog_from_config(root, &policy, funded.legacy.pin.clone(), readcap, &m)?;
+    let s = Store::open_with_clock(root, m, clock)?;
+    s.authorize_catalog_access(catalog.discover().bytes(), c::Access::Discover)?;
+    Ok(Original {
+        root: root.to_path_buf(),
+        catalog,
+        enrollment,
+        credentials,
+        puts: funded
+            .legacy
+            .capabilities
+            .into_iter()
+            .filter(|c| c.grant().right == 1)
+            .collect(),
+        permissions: funded.permissions,
+    })
+}
+/// Creates one fresh pair and its complete original encrypted-kit input carrier.
+/// The writer carrier is separate and is never an input to fresh recovery.
+pub fn provision_pair(
+    original_path: &Path,
+    roots: [PathBuf; 2],
+    clock_path: &Path,
+    input: &Path,
+    writer: &Path,
+    pair_path: &Path,
+) -> Result<()> {
+    let original: [u8; 160] = read(original_path, 160)?
+        .as_slice()
+        .try_into()
+        .map_err(|_| Error::Invalid)?;
+    let network = original[..32].try_into().map_err(|_| Error::Invalid)?;
+    let session = random()?;
+    let m = Arc::new(Metrics::default());
+    let clock = Arc::new(LogicalClock(clock_path.to_path_buf()));
+    let mut domains = [
+        provision_domain(&roots[0], network, session, m.clone(), clock.clone())?,
+        provision_domain(&roots[1], network, session, m.clone(), clock.clone())?,
+    ];
+    domains.sort_by_key(|d| *d.catalog.pin().public_key());
+    let pair = v::wire::Pair {
+        original,
+        domains: std::array::from_fn(|i| v::wire::Domain {
+            service: *domains[i].enrollment.pin.service(),
+            key: *domains[i].enrollment.pin.public_key(),
+            enrollment: domains[i].enrollment.identity(&m),
+        }),
+    };
+    for (i, d) in domains.iter().enumerate() {
+        Store::open_with_clock(&d.root, m.clone(), clock.clone())?
+            .enroll_publication(&pair, i as u8, [0; 32])?;
+    }
+    let mut retrieval = Zeroizing::new(vec![2]);
+    let mut journal = Zeroizing::new(vec![2]);
+    let mut repair = Zeroizing::new(vec![2]);
+    let mut writers = Zeroizing::new(b"PNDRS12W\x01".to_vec());
+    for d in &domains {
+        let endpoint = d.root.join("m.sock");
+        let endpoint = endpoint.to_str().ok_or(Error::Invalid)?.as_bytes();
+        need(endpoint.len() <= 100)?;
+        for out in [&mut retrieval, &mut journal] {
+            out.extend((endpoint.len() as u16).to_be_bytes());
+            out.extend(endpoint);
+        }
+        let e = &d.catalog;
+        for id in [
+            e.pin().network(),
+            e.pin().public_key(),
+            e.namespace(),
+            e.catalog(),
+            e.config_digest(),
+        ] {
+            retrieval.extend(id);
+        }
+        retrieval.extend(e.max_events().to_be_bytes());
+        retrieval.extend(e.account());
+        retrieval.extend(e.policy());
+        retrieval.extend(e.generation().to_be_bytes());
+        retrieval.extend(e.discover().bytes());
+        retrieval.extend(e.read().bytes());
+        journal.extend(d.enrollment.encode());
+        journal.extend(d.credentials.read.bytes());
+        journal.extend(d.credentials.recovery.bytes());
+        repair.extend(e.pin().service());
+        repair.push(d.puts.len() as u8);
+        for cap in &d.puts {
+            repair.extend(cap.bytes());
+        }
+        repair.push(d.permissions.len() as u8);
+        for cap in &d.permissions {
+            repair.extend(cap.bytes());
+        }
+        blob(&mut writers, endpoint)?;
+        blob(&mut writers, &d.enrollment.encode())?;
+        blob(&mut writers, d.credentials.writer.bytes())?;
+    }
+    let mut carrier = Zeroizing::new(original.to_vec());
+    blob(&mut carrier, &retrieval)?;
+    blob(&mut carrier, &journal)?;
+    blob(&mut carrier, &repair)?;
+    write(input, &carrier)?;
+    write(writer, &writers)?;
+    write(pair_path, &pair.encode().map_err(|_| Error::Invalid)?)
+}
+/// Bounded owner-local transport; authentic fixed responses are parsed by callers.
+pub fn exchange(endpoint: &Path, request: &[u8], max: usize) -> Result<Zeroizing<Vec<u8>>> {
+    inside(endpoint)?;
+    super::private_root(endpoint.parent().ok_or(Error::Denied)?)?;
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(endpoint).map_err(|_| Error::StorageUnavailable)?;
+    need(meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o777 == 0o600)?;
+    let mut stream = UnixStream::connect(endpoint).map_err(|_| Error::StorageUnavailable)?;
+    let mut peer: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    use std::os::fd::AsRawFd;
+    need(
+        unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                &mut peer as *mut _ as *mut _,
+                &mut len,
+            )
+        } == 0
+            && peer.uid == unsafe { libc::geteuid() },
+    )?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .map_err(|_| Error::StorageUnavailable)?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .map_err(|_| Error::StorageUnavailable)?;
+    stream
+        .write_all(request)
+        .map_err(|_| Error::PersistenceUncertain)?;
+    let mut size = [0; 4];
+    stream
+        .read_exact(&mut size)
+        .map_err(|_| Error::PersistenceUncertain)?;
+    let size = u32::from_be_bytes(size) as usize;
+    need(size <= max)?;
+    let mut response = Zeroizing::new(vec![0; size]);
+    stream
+        .read_exact(&mut response)
+        .map_err(|_| Error::PersistenceUncertain)?;
+    let mut framed = Zeroizing::new((size as u32).to_be_bytes().to_vec());
+    framed.extend_from_slice(&response);
+    Ok(framed)
+}
+/// Explicit v2 cumulative admission. Both retained complete versions, root
+/// upper bounds, and every actual retained/planned control count together.
+/// This does not change the original X v1 per-packet admission formula.
+pub fn cumulative_preflight(versions: &[Vec<u64>], controls: &[u64]) -> Result<[u64; 5]> {
+    need(
+        !versions.is_empty() && versions.len() <= 2 && !controls.is_empty() && controls.len() <= 6,
+    )?;
+    let mut grants = [0u64; 3];
+    let mut count = [0u64; 3];
+    let mut total = 0u64;
+    for (version, objects) in versions.iter().enumerate() {
+        need(objects.len() == 24)?;
+        for (ordinal, size) in objects.iter().copied().enumerate() {
+            need(size > 0 && size <= 65536)?;
+            let slot = if version == 0 {
+                if ordinal < 15 || ordinal == 23 { 0 } else { 1 }
+            } else if ordinal < 8 {
+                1
+            } else {
+                2
+            };
+            grants[slot] = grants[slot].checked_add(size).ok_or(Error::Invalid)?;
+            count[slot] += 1;
+            total = total.checked_add(size).ok_or(Error::Invalid)?;
+        }
+    }
+    for size in controls.iter().copied() {
+        need(size > 0 && size <= 38980)?;
+        grants[2] = grants[2].checked_add(size).ok_or(Error::Invalid)?;
+        count[2] += 1;
+        total = total.checked_add(size).ok_or(Error::Invalid)?;
+    }
+    need(
+        grants.iter().all(|n| *n <= 1048576) && count.iter().all(|n| *n <= 64) && total <= 3145728,
+    )?;
+    // Worst protected interval999; per-object reservation/deposit and ceil
+    // storage charges plus every set charge are charged by actual S10 ledger.
+    let storage = versions
+        .iter()
+        .flatten()
+        .chain(controls.iter())
+        .try_fold(0u64, |sum, n| {
+            sum.checked_add(n.div_ceil(1024) + 2).ok_or(Error::Invalid)
+        })?;
+    let bound = storage
+        .checked_mul(999)
+        .and_then(|n| n.checked_add(128 * 42 + 32 * 999))
+        .ok_or(Error::Invalid)?;
+    need(bound <= 16000000)?;
+    Ok([grants[0], grants[1], grants[2], total, bound])
+}
+/// Project the fixed S12h original profile against its authenticated lifetime
+/// catalog. Planned lengths are allocation bounds, never receipt associations.
+/// The actual S10 ledger remains the final reservation/protection authority.
+pub fn schedule_preflight(
+    prefix: &c::VerifiedCatalogPrefix,
+    planned: &[(p::Id, p::Id, Vec<u32>)],
+    new_reservations: u64,
+) -> Result<[u64; 4]> {
+    let mut sets = prefix.retained_sets().len() as u64;
+    let mut members = 0u64;
+    let mut bytes = 0u64;
+    for protected in prefix.retained_sets() {
+        members = members
+            .checked_add(protected.fields().members.len() as u64)
+            .ok_or(Error::Invalid)?;
+        for member in &protected.fields().members {
+            bytes = bytes
+                .checked_add(u64::from(member.length))
+                .ok_or(Error::Invalid)?;
+        }
+    }
+    let mut identities = std::collections::BTreeSet::new();
+    for (grant, request, lengths) in planned {
+        need(
+            identities.insert((*grant, *request))
+                && !lengths.is_empty()
+                && lengths.len() <= 8
+                && lengths.iter().all(|n| *n > 0 && *n <= 65536),
+        )?;
+        if let Some(existing) = prefix.retained_sets().iter().find(|p| {
+            p.fields().original_grant == *grant && p.fields().original_request == *request
+        }) {
+            let mut actual = existing
+                .fields()
+                .members
+                .iter()
+                .map(|m| m.length)
+                .collect::<Vec<_>>();
+            let mut expected = lengths.clone();
+            actual.sort();
+            expected.sort();
+            need(actual == expected)?;
+            continue;
+        }
+        sets = sets.checked_add(1).ok_or(Error::Invalid)?;
+        members = members
+            .checked_add(lengths.len() as u64)
+            .ok_or(Error::Invalid)?;
+        for length in lengths {
+            bytes = bytes
+                .checked_add(u64::from(*length))
+                .ok_or(Error::Invalid)?;
+        }
+    }
+    let reservations = (prefix.objects().len() as u64)
+        .checked_add(new_reservations)
+        .ok_or(Error::Invalid)?;
+    need(
+        sets <= 32
+            && members <= 240
+            && bytes <= 3145728
+            && reservations <= 128
+            && prefix
+                .renewal_count()
+                .checked_add(16)
+                .is_some_and(|n| n <= 64),
+    )?;
+    Ok([sets, members, bytes, reservations])
+}
+
+/// Bind explicit lab instrumentation to the actual original store service pin.
+#[cfg(any(test, feature = "s12h-coordinator"))]
+pub fn configure_prepare_pause(
+    root: &Path,
+    clock: &Path,
+    endpoint: PathBuf,
+    request: p::Id,
+) -> Result<()> {
+    inside(root)?;
+    inside(clock)?;
+    let store = Store::open_with_clock(
+        root,
+        Arc::new(Metrics::default()),
+        Arc::new(LogicalClock(clock.to_path_buf())),
+    )?;
+    v::configure_s12h_prepare_pause(*store.pin().service(), endpoint, request)
+}

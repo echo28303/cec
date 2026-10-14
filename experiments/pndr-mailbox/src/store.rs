@@ -24,6 +24,8 @@ pub mod admission;
 pub mod catalog;
 #[path = "journal.rs"]
 pub mod journal;
+#[path = "publication.rs"]
+pub mod publication;
 
 const N: &[u8] = b"N\x01";
 const L: &[u8] = b"L\x01";
@@ -826,6 +828,7 @@ impl Store {
                     }
                 }
                 _ if self.journal_key(k, v) => (),
+                _ if self.publication_key(k, v) => (),
                 _ if self.catalog_key(k, v) => (),
                 _ if self.admission_key(k, v) => (),
                 _ => return Err(Error::IntegrityFailure),
@@ -881,6 +884,7 @@ impl Store {
         self.admission_audit()?;
         self.catalog_audit()?;
         self.journal_audit()?;
+        self.publication_audit()?;
         Ok(total)
     }
     #[cfg(test)]

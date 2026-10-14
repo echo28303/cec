@@ -1112,6 +1112,10 @@ fn index_json(work: cec_ledger::page_store::Work) -> serde_json::Value {
         cache_encoded_bytes,maximum_cache_encoded_bytes,syncs)
 }
 impl RuntimeBackend {
+    #[cfg(test)]
+    pub(crate) fn protected_fixture_command_intent(&self, local: &str) -> Result<Id, ActorError> {
+        self.id(local)
+    }
     /// Installed once, before actor startup or any work dispatch. Never changes
     /// retained scheduler policy, outboxes, reservations or signing history.
     pub(crate) fn set_observation_only(
@@ -2889,6 +2893,10 @@ impl Backend for RuntimeBackend {
         &mut self,
         pool: Pool,
     ) -> Result<Option<WorkJob<NativeProofJob, NativeNetworkJob>>, ActorError> {
+        self.wallet
+            .store
+            .check_native_writable()
+            .map_err(wallet_error)?;
         let authority = self.actor_public_authority();
         let _public_storage = authority
             .as_ref()
@@ -2905,6 +2913,10 @@ impl Backend for RuntimeBackend {
         ticket: JobTicket,
         result: WorkerResult<NativeProofResult, NativeNetworkResult>,
     ) -> Result<Apply, ActorError> {
+        self.wallet
+            .store
+            .check_native_writable()
+            .map_err(wallet_error)?;
         let authority = self.actor_public_authority();
         let _public_storage = authority
             .as_ref()
@@ -2917,6 +2929,10 @@ impl Backend for RuntimeBackend {
         result
     }
     fn cancel_all_durable(&mut self, reason: DeferReason) -> Result<(), ActorError> {
+        self.wallet
+            .store
+            .check_native_writable()
+            .map_err(wallet_error)?;
         let authority = self.actor_public_authority();
         let _public_storage = authority
             .as_ref()
@@ -2929,6 +2945,10 @@ impl Backend for RuntimeBackend {
         result
     }
     fn execute(&mut self, request: RuntimeRequest) -> Result<RuntimeResponse, ActorError> {
+        self.wallet
+            .store
+            .check_native_writable()
+            .map_err(wallet_error)?;
         let authority = self.actor_public_authority();
         let _public_storage = authority
             .as_ref()
@@ -5277,4 +5297,145 @@ impl RuntimeBackend {
         let row = self.row(&intent)?.ok_or(ActorError::Backend)?;
         self.retire_runtime(&row)
     }
+}
+
+/// Read-only payment-runtime closure audit for the inactive joint recovery
+/// profile. Reuses real DTO validators without starting an actor, rebasing its
+/// scheduler, allocating commands or treating an endpoint as native evidence.
+#[cfg(feature = "pndr-recovery-candidate")]
+pub(crate) fn audit_pndr_recovered_runtime(
+    store: &mut wallet_store::WalletStore,
+) -> Result<(), WalletError> {
+    let wallet = store
+        .joint_head()?
+        .wallet_identity()
+        .map_err(|_| WalletError::Artifact)?;
+    audit_pndr_runtime_data(store, wallet)
+}
+#[cfg(feature = "pndr-recovery-candidate")]
+pub(crate) fn audit_pndr_runtime_data(
+    store: &mut wallet_store::WalletStore,
+    wallet: Id,
+) -> Result<(), WalletError> {
+    let fail = |_| WalletError::Artifact;
+    let Some(raw) = store.runtime_record(META_KEY)? else {
+        if !store.runtime_page(None, 1)?.is_empty() {
+            return Err(WalletError::Artifact);
+        }
+        return Ok(());
+    };
+    let meta: Scheduler = decode(&raw).map_err(fail)?;
+    let m = store.metadata()?.clone();
+    meta.check(m.network, m.profile, wallet).map_err(fail)?;
+    if meta
+        .cursor
+        .as_ref()
+        .is_some_and(|cursor| !cursor.starts_with(ACTIVE_PREFIX))
+    {
+        return Err(WalletError::Artifact);
+    }
+    // S12's versioned profile is payment-only. Unsupported namespaces refuse
+    // rather than silently dropping future obligations from a restored archive.
+    if m.swap_count != 0 || m.native_control_count != 0 || meta.swap_network_active != 0 {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let mut after = None;
+    let mut active = 0u32;
+    let mut roots = 0u16;
+    let mut reserved = 0u64;
+    loop {
+        let rows = store.runtime_page(after.as_deref(), PAGE)?;
+        if rows.is_empty() {
+            break;
+        }
+        for (logical, raw) in &rows {
+            if logical.as_slice() == META_KEY {
+                continue;
+            }
+            if logical.starts_with(COMMAND_PREFIX) {
+                let row: CommandRow = decode(raw).map_err(fail)?;
+                row.check(&meta).map_err(fail)?;
+                if *logical != key(COMMAND_PREFIX, &row.intent)
+                    || row.generation > meta.next_generation
+                    || (!row.charged && row.fee_reserved != 0)
+                {
+                    return Err(WalletError::Artifact);
+                }
+                if row.stage == Stage::Reserved {
+                    let intent = store.intent_data(&row.intent)?;
+                    if intent.original != row.association.original {
+                        return Err(WalletError::Artifact);
+                    }
+                }
+                if let Some(tx) = row.tx {
+                    let operation = store.operation(&tx)?.ok_or(WalletError::Artifact)?;
+                    if operation.original != row.association.original {
+                        return Err(WalletError::Artifact);
+                    }
+                }
+                if row.charged {
+                    let root = row.association.original.ok_or(WalletError::Artifact)?;
+                    let raw = store
+                        .runtime_record(&key(BUDGET_PREFIX, &root))?
+                        .ok_or(WalletError::Artifact)?;
+                    let budget: RootBudget = decode(&raw).map_err(fail)?;
+                    if budget.candidates == 0
+                        || row.fee_reserved == 0
+                        || budget.reserved_fee < row.fee_reserved
+                    {
+                        return Err(WalletError::Artifact);
+                    }
+                }
+            } else if logical.starts_with(ACTIVE_PREFIX) {
+                let ActiveReference::Payment { id } = decode(raw).map_err(fail)?;
+                if *logical != key(ACTIVE_PREFIX, &id) {
+                    return Err(WalletError::Artifact);
+                }
+                let raw = store
+                    .runtime_record(&key(COMMAND_PREFIX, &id))?
+                    .ok_or(WalletError::Artifact)?;
+                let row: CommandRow = decode(&raw).map_err(fail)?;
+                row.check(&meta).map_err(fail)?;
+                active = active.checked_add(1).ok_or(WalletError::Limit)?;
+            } else if logical.starts_with(BUDGET_PREFIX) {
+                let root: Id = logical[BUDGET_PREFIX.len()..]
+                    .try_into()
+                    .map_err(|_| WalletError::Artifact)?;
+                let budget: RootBudget = decode(raw).map_err(fail)?;
+                if budget.candidates > 256
+                    || budget.candidates == 0
+                    || store.operation(&root)?.is_none()
+                {
+                    return Err(WalletError::Artifact);
+                }
+                reserved = reserved
+                    .checked_add(budget.reserved_fee)
+                    .ok_or(WalletError::Limit)?;
+                if !budget.closed {
+                    roots = roots.checked_add(1).ok_or(WalletError::Limit)?;
+                }
+            } else if logical.starts_with(RECOVERY_REASON_PREFIX) {
+                let reason: QueuedRecoveryReason = decode(raw).map_err(fail)?;
+                if *logical != key(RECOVERY_REASON_PREFIX, &reason.intent) {
+                    return Err(WalletError::Artifact);
+                }
+                let raw = store
+                    .runtime_record(&key(COMMAND_PREFIX, &reason.intent))?
+                    .ok_or(WalletError::Artifact)?;
+                let row: CommandRow = decode(&raw).map_err(fail)?;
+                row.check(&meta).map_err(fail)?;
+                reason.check(&row).map_err(fail)?;
+            } else {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        after = rows.last().map(|(logical, _)| logical.clone());
+    }
+    if active != meta.active
+        || roots != meta.active_recovery_roots
+        || reserved != meta.reserved_recovery_fee
+    {
+        return Err(WalletError::Artifact);
+    }
+    Ok(())
 }

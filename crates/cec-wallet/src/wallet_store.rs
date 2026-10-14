@@ -1367,6 +1367,43 @@ impl WalletStore {
         }
         Ok(store)
     }
+    /// Candidate DATA only: the engine is a read-only export snapshot tied by
+    /// the caller's owned lease to the prepared native candidate. It cannot
+    /// start a transaction, select a head, or produce a replay capability.
+    #[cfg(feature = "pndr-recovery-candidate")]
+    pub(crate) fn audit_publication_candidate(
+        engine: IndexedStore,
+        expected: &cec_abci::joint_head::Context,
+        wallet: Id,
+    ) -> Result<IndexedStore> {
+        let mut engine = engine;
+        let metadata: Metadata = decode(engine.metadata()?)?;
+        metadata.validate()?;
+        let binding = metadata.binding.as_ref().ok_or(WalletError::Network)?;
+        if metadata.network != expected.network
+            || metadata.profile != expected.profile
+            || binding.config != expected.config
+            || binding.genesis != expected.genesis
+        {
+            return Err(WalletError::Network);
+        }
+        let generation = engine.generation();
+        let mut store = Self {
+            engine,
+            metadata,
+            committed_metadata: None,
+            committed_generation: generation,
+            #[cfg(test)]
+            final_operation_failure: None,
+            #[cfg(test)]
+            intent_reservation_failure: None,
+        };
+        store.audit()?;
+        audit_export_engine(&mut store.engine)?;
+        pndr_recovery::audit_joint_keys(&mut store)?;
+        crate::runtime_backend::audit_pndr_runtime_data(&mut store, wallet)?;
+        Ok(store.engine)
+    }
     pub(crate) fn set_native_publication_budget(
         &mut self,
         budget: cec_ledger::page_store::PublicationBudget,
@@ -1375,6 +1412,43 @@ impl WalletStore {
     }
     pub(crate) fn joint_head(&self) -> Result<&OpenedJointHead> {
         self.engine.joint_head()
+    }
+    pub(crate) fn check_native_writable(&mut self) -> Result<()> {
+        // A coherent history scan owns an unselected staging view but must
+        // still check the selected writer's current publication authority on
+        // every actor turn. Domain mutation methods keep their own committed
+        // view guards; this gate must allow Status and scan progress.
+        self.engine.check_native_writable()
+    }
+    #[cfg(feature = "pndr-recovery-candidate")]
+    pub(crate) fn bootstrap_pndr_publication(
+        &mut self,
+        authority: std::sync::Arc<cec_abci::pndr_publication::Authority>,
+        archive: Vec<u8>,
+    ) -> Result<()> {
+        self.ensure_committed()?;
+        self.engine.bootstrap_pndr_publication(authority, archive)
+    }
+    #[cfg(feature = "pndr-recovery-candidate")]
+    pub(crate) fn check_recovered_joint_binding(
+        &mut self,
+        expected: &cec_abci::joint_head::Context,
+        fee: u64,
+    ) -> Result<()> {
+        self.ensure_committed()?;
+        let m = self.metadata()?;
+        let b = m.binding.as_ref().ok_or(WalletError::Network)?;
+        if m.schema != DOMAIN
+            || m.network != expected.network
+            || m.profile != expected.profile
+            || b.config != expected.config
+            || b.genesis != expected.genesis
+            || b.fee != fee
+            || self.joint_head()?.expected_context() != expected
+        {
+            return Err(WalletError::Network);
+        }
+        Ok(())
     }
     pub(crate) fn synchronizing(&self) -> bool {
         self.committed_metadata.is_some()
@@ -7364,6 +7438,119 @@ fn runtime_key(logical: &[u8]) -> Result<CurrentIndexKey> {
 
 /// Worker-only read audit. It accepts an immutable engine without joint lease
 /// and neither installs public authority nor constructs financial commands.
+/// Strict publication-only extension: history is not sufficient if selected
+/// private state silently discards the original keys or monotonic obligations.
+pub(crate) fn audit_publication_metadata_retention(current: &[u8], previous: &[u8]) -> Result<()> {
+    let current: Metadata = decode(current)?;
+    let previous: Metadata = decode(previous)?;
+    current.validate()?;
+    previous.validate()?;
+    if current.schema != previous.schema
+        || current.seed != previous.seed
+        || current.network != previous.network
+        || current.profile != previous.profile
+        || encode(&current.binding)? != encode(&previous.binding)?
+        || current.recovery_v2 != previous.recovery_v2
+        || (previous.seed_only_guard && !current.seed_only_guard)
+        || (previous.contradiction_guard && !current.contradiction_guard)
+        || (previous.contradiction.is_some() && current.contradiction != previous.contradiction)
+    {
+        return Err(WalletError::JournalRollback);
+    }
+    for (old, new) in [
+        (
+            previous.next_receiver.as_slice(),
+            current.next_receiver.as_slice(),
+        ),
+        (
+            previous.next_change.as_slice(),
+            current.next_change.as_slice(),
+        ),
+    ] {
+        // Diversifier counters are little endian, rather than bytewise order.
+        if old.iter().rev().cmp(new.iter().rev()).is_gt() {
+            return Err(WalletError::JournalRollback);
+        }
+    }
+    for (old, new) in [
+        (previous.operation_count, current.operation_count),
+        (previous.receipt_count, current.receipt_count),
+        (previous.event_count, current.event_count),
+        (previous.intent_count, current.intent_count),
+        (previous.resolution_cursor, current.resolution_cursor),
+        (previous.public_scan_count, current.public_scan_count),
+        (
+            previous.completion.object_assigned_highwater,
+            current.completion.object_assigned_highwater,
+        ),
+        (
+            previous.completion.object_consumed_highwater,
+            current.completion.object_consumed_highwater,
+        ),
+        (
+            previous.completion.head_assigned_highwater,
+            current.completion.head_assigned_highwater,
+        ),
+        (
+            previous.completion.head_consumed_highwater,
+            current.completion.head_consumed_highwater,
+        ),
+        (
+            previous.completion.legacy_obligation_highwater,
+            current.completion.legacy_obligation_highwater,
+        ),
+        (
+            previous.completion.emergency_object_highwater,
+            current.completion.emergency_object_highwater,
+        ),
+        (
+            previous.completion.emergency_head_highwater,
+            current.completion.emergency_head_highwater,
+        ),
+        (
+            previous.completion.future_object_assigned_highwater,
+            current.completion.future_object_assigned_highwater,
+        ),
+        (
+            previous.completion.future_head_assigned_highwater,
+            current.completion.future_head_assigned_highwater,
+        ),
+        (
+            previous.completion.future_object_drawn_highwater,
+            current.completion.future_object_drawn_highwater,
+        ),
+        (
+            previous.completion.future_head_drawn_highwater,
+            current.completion.future_head_drawn_highwater,
+        ),
+        (
+            previous.completion.future_object_released_highwater,
+            current.completion.future_object_released_highwater,
+        ),
+        (
+            previous.completion.future_head_released_highwater,
+            current.completion.future_head_released_highwater,
+        ),
+    ] {
+        if old > new {
+            return Err(WalletError::JournalRollback);
+        }
+    }
+    for (old, new) in [
+        (&previous.observed_floor, &current.observed_floor),
+        (&previous.private_floor, &current.private_floor),
+    ] {
+        if let Some(old) = old {
+            if new.as_ref().is_none_or(|new| {
+                new.height < old.height
+                    || (new.height == old.height && new.state_hash != old.state_hash)
+            }) {
+                return Err(WalletError::JournalRollback);
+            }
+        }
+    }
+    Ok(())
+}
 pub(crate) fn audit_export_engine(engine: &mut IndexedStore) -> Result<()> {
     let metadata: Metadata = decode(engine.metadata()?)?;
     metadata.validate()?;

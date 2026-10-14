@@ -1,7 +1,8 @@
 //! Inactive owner-local opaque mailbox node. No wallet or public-network role.
+pub mod laboratory;
 pub mod protocol;
 pub mod store;
-pub use store::{admission, catalog, journal};
+pub use store::{admission, catalog, journal, publication};
 
 use protocol::{Header, MAX_OBJECT, MAX_REQUEST, REQUEST_FIXED};
 use std::{
@@ -35,6 +36,8 @@ pub enum Error {
     IntegrityFailure = 6,
     StorageUnavailable = 7,
     PersistenceUncertain = 8,
+    // Versioned publication only: authenticated original writer epoch fenced.
+    Stale = 9,
 }
 pub type Result<T> = std::result::Result<T, Error>;
 impl Error {
@@ -429,6 +432,7 @@ impl Node {
                         let mut s10 = false;
                         let mut s11 = false;
                         let mut s12e = false;
+                        let mut s12pub = false;
                         let result: Result<Vec<u8>> = (|| {
                             let mut prefix = [0; 4];
                             read_deadline(&mut stream, &mut prefix, deadline, &metrics)?;
@@ -441,7 +445,38 @@ impl Node {
                             s10 = &tag[..8] == b"PNDRS10Q";
                             s11 = &tag[..8] == b"PNDRS11Q";
                             s12e = &tag[..8] == b"PNDRJ12Q";
-                            if s12e {
+                            s12pub = &tag[..8] == b"PNDRPUBQ";
+                            if s12pub {
+                                if declared < publication::HEADER
+                                    || declared + 4 > publication::MAX_WIRE
+                                {
+                                    return Err(Error::Invalid);
+                                }
+                                let mut fixed = Zeroizing::new([0; publication::HEADER]);
+                                fixed[..9].copy_from_slice(&tag);
+                                read_deadline(&mut stream, &mut fixed[9..], deadline, &metrics)?;
+                                op = fixed[9];
+                                query.copy_from_slice(&fixed[380..412]);
+                                let h = publication::Header::parse(
+                                    declared,
+                                    &fixed[..],
+                                    &store.pin(),
+                                    &metrics,
+                                )?;
+                                store.authorize12(&h.capability)?;
+                                metrics.add(metric::BODY_LIVE, h.length as u64);
+                                metrics
+                                    .peak(metric::BODY_PEAK, metrics.snapshot()[metric::BODY_LIVE]);
+                                let _body = BodyPermit {
+                                    metrics: metrics.clone(),
+                                    length: h.length as u64,
+                                };
+                                metrics.add(metric::BODY_ALLOCS, 1);
+                                let mut body = Zeroizing::new(vec![0; h.length]);
+                                read_deadline(&mut stream, &mut body, deadline, &metrics)?;
+                                let data = store.handle_publication(&h, &body)?;
+                                Ok(publication::response(op, &query, Ok(data)).to_vec())
+                            } else if s12e {
                                 if declared < journal::HEADER
                                     || declared
                                         .checked_add(4)
@@ -573,7 +608,9 @@ impl Node {
                         let raw = match result {
                             Ok(v) => Zeroizing::new(v),
                             Err(e) => {
-                                if s12e {
+                                if s12pub {
+                                    publication::response(op, &query, Err(e))
+                                } else if s12e {
                                     journal::response(op, &query, Err(e))
                                 } else if s11 {
                                     catalog::response(op, &query, Err(e))

@@ -12,6 +12,11 @@ local-fault-tests = ["cec-swap-core/local-fault-tests", "cec-crypto/local-fault-
 name = "cec-wallet"
 path = "src/bin/wallet.rs"
 
+[[bin]]
+name = "pndr-archive-verifier"
+path = "src/bin/pndr-archive-verifier.rs"
+required-features = ["pndr-recovery-candidate"]
+
 [[example]]
 name = "nsr_instrumentation_calibration"
 # Standalone paired calibration; ABCI owns the included modules' unit/corpus tests.
