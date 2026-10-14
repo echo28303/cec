@@ -1,5 +1,7 @@
 //! Inactive S12 P1 portable discovery and owner-issuer recovery.
 //! Authentication wraps the unchanged S07 archive; it grants no live authority.
+#[path = "financial_journal.rs"]
+pub mod financial_journal;
 use super::{
     Archive, Domain, DomainGrant, Enrollment, Error, GuardedRecovered, KnownFloor, Owner, Reader,
     Result, Route, SealingGrant, Selection, SoftwareBackend, blob, decrypt, digest, encrypt,

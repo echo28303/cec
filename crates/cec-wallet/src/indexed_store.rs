@@ -6205,3 +6205,307 @@ pub(crate) fn runtime_fixture_archive_census(
         rows,
     })
 }
+
+/// Inactive PNDR DATA-only capture and quarantine validation. No source write,
+/// joint head, identity generation, selector replacement or financial authority.
+#[cfg(feature = "pndr-recovery-candidate")]
+pub(crate) mod pndr_native {
+    use super::*;
+    pub(crate) const CAP: u64 = 128 * 1024 * 1024;
+    pub(crate) struct Selection {
+        pub wallet: Hash,
+        pub context: Hash,
+        pub generation: u64,
+        pub head: Zeroizing<Vec<u8>>,
+        pub identity: Zeroizing<Vec<u8>>,
+    }
+    impl Selection {
+        pub(crate) fn same(&self, other: &Self) -> bool {
+            self.wallet == other.wallet
+                && self.context == other.context
+                && self.generation == other.generation
+                && self.head == other.head
+                && self.identity == other.identity
+        }
+    }
+    pub(crate) fn capture(store: &mut IndexedStore) -> Result<Selection> {
+        store.check_current()?;
+        if store.joint.is_some()
+            || store.coherent_update_pending()
+            || store.export_snapshot.is_some()
+            || store._lock.is_none()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let head = Zeroizing::new(read_private(&store.keyring.join("current-head"), 2048)?);
+        if head.as_slice() != encode_anchor(&store.anchor)?.as_slice() {
+            return Err(WalletError::JournalRollback);
+        }
+        let identity = Zeroizing::new(read_private(&store.keyring.join("identity.txt"), 256)?);
+        if identity.as_slice() != store.identity.to_string().expose_secret().as_bytes() {
+            return Err(WalletError::Encryption);
+        }
+        store.check_current()?;
+        Ok(Selection {
+            wallet: store.anchor.wallet,
+            context: store.anchor.context,
+            generation: store.anchor.generation,
+            head,
+            identity,
+        })
+    }
+    fn anchor(selection: &Selection) -> Result<Anchor> {
+        if selection.head.len() > 2048 || selection.identity.len() > 256 {
+            return Err(WalletError::Limit);
+        }
+        let parsed: Anchor = serde_json::from_slice(
+            selection
+                .head
+                .strip_prefix(HEAD)
+                .ok_or(WalletError::Artifact)?,
+        )
+        .map_err(|_| WalletError::Artifact)?;
+        if parsed.schema != SCHEMA
+            || parsed.wallet != selection.wallet
+            || parsed.context != selection.context
+            || parsed.generation != selection.generation
+            || encode_anchor(&parsed)?.as_slice() != selection.head.as_slice()
+        {
+            return Err(WalletError::JournalRollback);
+        }
+        Ok(parsed)
+    }
+    // Native grammar and native DTOs, without conversion to a joint envelope.
+    // Each pass allocates at most one MAX_CIPHER object, never the archive.
+    fn pass(
+        input: &mut File,
+        selection: &Selection,
+        target: Option<(&Path, &MaintenanceBudget)>,
+    ) -> Result<(Hash, u64)> {
+        let anchor = anchor(selection)?;
+        let identity: x25519::Identity = std::str::from_utf8(&selection.identity)
+            .map_err(|_| WalletError::Encryption)?
+            .parse()
+            .map_err(|_| WalletError::Encryption)?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let control = (cancel, Instant::now() + std::time::Duration::from_secs(120));
+        let mut reader = ArchiveReader {
+            file: input,
+            hash: Sha256::new(),
+            length: 0,
+            control: &control,
+        };
+        let mut magic = [0; EXPORT.len()];
+        // The maintained standalone magic has a fixed exact length.
+        if magic.len() != EXPORT.len() {
+            return Err(WalletError::Artifact);
+        }
+        reader
+            .read_exact(&mut magic)
+            .map_err(|_| WalletError::Artifact)?;
+        if magic != EXPORT {
+            return Err(WalletError::Artifact);
+        }
+        if read_bounded_bytes(&mut reader, 2048)? != *selection.head {
+            return Err(WalletError::JournalRollback);
+        }
+        let mut requirement = None;
+        loop {
+            let hash = read_hash(&mut reader)?;
+            let length = read_u32(&mut reader)? as usize;
+            if hash == [0; 32] && length == 0 {
+                break;
+            }
+            if hash == [0; 32]
+                || length == 0
+                || length > MAX_CIPHER
+                || reader
+                    .length
+                    .checked_add(length as u64)
+                    .is_none_or(|n| n > CAP)
+            {
+                return Err(WalletError::Limit);
+            }
+            let mut bytes = Zeroizing::new(vec![0; length]);
+            reader
+                .read_exact(&mut bytes)
+                .map_err(|_| WalletError::Artifact)?;
+            if digest(&bytes) != hash {
+                return Err(WalletError::Artifact);
+            }
+            if hash == anchor.manifest {
+                if requirement.is_some() {
+                    return Err(WalletError::Artifact);
+                }
+                let raw = decode_with_identity(&identity, &bytes, MAX_OBJECT)?;
+                let envelope: Envelope =
+                    serde_json::from_slice(&raw).map_err(|_| WalletError::Artifact)?;
+                if envelope.schema != SCHEMA
+                    || envelope.wallet != anchor.wallet
+                    || envelope.context != anchor.context
+                {
+                    return Err(WalletError::JournalRollback);
+                }
+                let Object::Manifest {
+                    generation,
+                    previous,
+                    metadata,
+                    ..
+                } = envelope.object
+                else {
+                    return Err(WalletError::Artifact);
+                };
+                if generation != anchor.generation || (generation == 0) != previous.is_none() {
+                    return Err(WalletError::JournalRollback);
+                }
+                requirement = Some(crate::wallet_store::maintenance_space_requirement(
+                    &metadata,
+                )?);
+            }
+            if let Some((objects, budget)) = target {
+                // Duplicate native frames are noncanonical, including identical ones.
+                require_absent(&objects.join(hex::encode(hash)))?;
+                publish_restore_object_budgeted(
+                    objects,
+                    hash,
+                    &mut std::io::Cursor::new(&bytes),
+                    length as u64,
+                    budget,
+                    None,
+                )?;
+            }
+        }
+        let mut tail = [0];
+        if reader.read(&mut tail).map_err(|_| WalletError::Artifact)? != 0 || reader.length > CAP {
+            return Err(WalletError::Artifact);
+        }
+        Ok((
+            reader.hash.finalize().into(),
+            requirement.ok_or(WalletError::Artifact)?,
+        ))
+    }
+    /// The root must be absent. The only writable tree is that new quarantine.
+    /// Exact recovered key/head bytes are parser inputs, never a freshness claim.
+    pub(crate) fn reconstruct(root: &Path, archive: &Path, selection: &Selection) -> Result<()> {
+        require_absent(root)?;
+        let parent = root.parent().ok_or(WalletError::Permissions)?;
+        private_dir(parent)?;
+        restore_destination(root)?;
+        let mut input = open_private_archive(archive)?;
+        let original = input.metadata().map_err(|_| WalletError::Io)?;
+        if original.len() == 0 || original.len() > CAP {
+            return Err(WalletError::Limit);
+        }
+        let first = pass(&mut input, selection, None)?;
+        let dev = fs::metadata(parent).map_err(|_| WalletError::Io)?.dev();
+        let budget = MaintenanceBudget {
+            requirement: Arc::new(Mutex::new(first.1)),
+            protected_devices: [dev, dev],
+            control: None,
+        };
+        {
+            let _guard = budget.metadata_guard(parent)?;
+            make_dir(root)?;
+        }
+        let data = root.join("data");
+        let keyring = root.join("keyring");
+        {
+            let _guard = budget.metadata_guard(root)?;
+            make_dir(&data)?;
+            make_dir(&keyring)?;
+        }
+        let objects = data.join("objects");
+        {
+            let _guard = budget.metadata_guard(&data)?;
+            make_dir(&objects)?;
+        }
+        let owner = lock(&keyring, true)?;
+        {
+            let _guard = budget.metadata_guard(&keyring)?;
+            write_new(&keyring.join("identity.txt"), &selection.identity)?;
+            write_new(&keyring.join("current-head"), &selection.head)?;
+        }
+        input.rewind().map_err(|_| WalletError::Io)?;
+        if pass(&mut input, selection, Some((&objects, &budget)))? != first {
+            return Err(WalletError::JournalRollback);
+        }
+        let after = input.metadata().map_err(|_| WalletError::Io)?;
+        if after.ino() != original.ino()
+            || after.dev() != original.dev()
+            || after.len() != original.len()
+        {
+            return Err(WalletError::Artifact);
+        }
+        sync_dir(&objects)?;
+        sync_dir(&data)?;
+        sync_dir(&keyring)?;
+        sync_dir(root)?;
+        drop(owner);
+        let mut store = IndexedStore::open(&data, &keyring, selection.context)?;
+        store.set_maintenance_space_requirement(first.1)?;
+        if !capture(&mut store)?.same(selection) {
+            return Err(WalletError::JournalRollback);
+        }
+        store.audit_retained_ancestry()?;
+        crate::wallet_store::audit_export_engine(&mut store)?;
+        if !capture(&mut store)?.same(selection) {
+            return Err(WalletError::JournalRollback);
+        }
+        drop(store);
+        Ok(())
+    }
+    pub(crate) fn ancestry(store: &mut IndexedStore) -> Result<()> {
+        store.audit_retained_ancestry()
+    }
+    pub(crate) fn export_bounded(store: &mut IndexedStore, destination: &Path) -> Result<()> {
+        let selected = capture(store)?;
+        let parent = destination.parent().ok_or(WalletError::Permissions)?;
+        private_dir(parent)?;
+        require_absent(destination)?;
+        let budget = store.maintenance_budget()?;
+        let temporary = parent.join(format!(".pndr-native-{}.partial", random_name()?));
+        let marker = parent.join(format!(".pndr-native-seen-{}", random_name()?));
+        let file = {
+            let _guard = budget.metadata_guard(parent)?;
+            make_dir(&marker)?;
+            new_file(&temporary)?
+        };
+        let writer = BudgetedWriter {
+            file,
+            budget: budget.clone(),
+            observed_path: Some(temporary.clone()),
+            publication: None,
+            written: 0,
+            materialized_files: 1,
+        };
+        // On-disk deduplication; no history-sized count-pass collection.
+        let mut output = ExportStream::output(
+            writer,
+            marker.clone(),
+            ArchiveExportLimits {
+                max_archive_bytes: CAP,
+                max_seen_files: CAP / 36,
+            },
+        );
+        if store.stream_export(&mut output)?.is_some() {
+            return Err(WalletError::Artifact);
+        }
+        let writer = output.writer.take().ok_or(WalletError::Artifact)?;
+        writer.sync_all().map_err(|_| WalletError::Io)?;
+        drop(writer);
+        if !capture(store)?.same(&selected) {
+            return Err(WalletError::JournalRollback);
+        }
+        {
+            let _guard = budget.metadata_guard(parent)?;
+            observed_hard_link(&temporary, destination).map_err(|_| WalletError::Io)?;
+        }
+        sync_dir(parent)?;
+        for entry in fs::read_dir(&marker).map_err(|_| WalletError::Io)? {
+            observed_remove_file(entry.map_err(|_| WalletError::Io)?.path())
+                .map_err(|_| WalletError::Io)?;
+        }
+        fs::remove_dir(marker).map_err(|_| WalletError::Io)?;
+        Ok(())
+    }
+}

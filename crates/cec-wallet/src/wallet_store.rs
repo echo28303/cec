@@ -1,6 +1,9 @@
 //! Inactive wallet-private domain storage. These DTOs retain data; none is a
 //! verified replay, authenticated finality or note-spendability capability.
 //! The owning Wallet must validate genuine payments/receipts/notes before use.
+#[cfg(feature = "pndr-recovery-candidate")]
+#[path = "pndr_recovery.rs"]
+pub(crate) mod pndr_recovery;
 use crate::{
     Result, WalletError,
     indexed_store::{self, CurrentIndexKey, Cursor, IndexedStore, Work},

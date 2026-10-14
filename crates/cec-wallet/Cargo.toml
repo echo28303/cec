@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
+pndr-recovery-candidate = []
 local-fault-tests = ["cec-swap-core/local-fault-tests", "cec-crypto/local-fault-tests"]
 
 [[bin]]

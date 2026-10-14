@@ -57,3 +57,8 @@ harness = false
 name = "recovery_contents"
 path = "tests/recovery_contents.rs"
 harness = false
+
+[[test]]
+name = "native_journal"
+path = "tests/native_journal.rs"
+harness = false
