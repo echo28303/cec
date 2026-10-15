@@ -2231,12 +2231,65 @@ fn worker() -> Result<()> {
             let position = authority
                 .diagnostic_position()
                 .map_err(|_| Failure::Authority)?;
-            let error = match bound.into_authorized(authority.clone(), &g, &public_directory) {
+            let outcome = bound.into_authorized(authority.clone(), &g, &public_directory);
+            println!("PNDR_NATIVE_ACTIVATION_OUTCOME_OK={}", outcome.is_ok());
+            println!(
+                "PNDR_NATIVE_ACTIVATION_WALLET_ERROR_CLASS={}",
+                match &outcome {
+                    Ok(_) => 0,
+                    Err(WalletError::PersistenceUncertain) => 1,
+                    Err(WalletError::JournalRollback) => 2,
+                    Err(WalletError::Io) => 3,
+                    Err(_) => 4,
+                }
+            );
+            let receipt_query = authority.diagnostic_failure_since(position);
+            println!(
+                "PNDR_NATIVE_ACTIVATION_RECEIPT_QUERY_OK={}",
+                receipt_query.is_ok()
+            );
+            println!(
+                "PNDR_NATIVE_ACTIVATION_RECEIPT_PRESENT={}",
+                matches!(&receipt_query, Ok(Some(_)))
+            );
+            println!(
+                "PNDR_NATIVE_ACTIVATION_RECEIPT_QUERY_CLASS={}",
+                authority_class(receipt_query.as_ref().map(|_| ()).map_err(|e| *e))
+            );
+            if let Ok(Some(receipt)) = &receipt_query {
+                println!(
+                    "PNDR_NATIVE_ACTIVATION_REFUSAL_CLASS={}",
+                    authority_class(Err(receipt.error()))
+                );
+                println!(
+                    "PNDR_NATIVE_ACTIVATION_REFUSAL_STAGE={}",
+                    match receipt.stage() {
+                        FailureStage::Current => 1,
+                        FailureStage::Publish => 2,
+                        FailureStage::BeforeMaterialize => 3,
+                        FailureStage::AfterMaterialize => 4,
+                        FailureStage::Activate => 5,
+                        FailureStage::Open => 6,
+                    }
+                );
+                println!(
+                    "PNDR_NATIVE_ACTIVATION_REFUSAL_SEQUENCE={}",
+                    receipt.sequence()
+                );
+                println!(
+                    "PNDR_NATIVE_ACTIVATION_RECEIPT_SOURCE_HEAD_MATCH={}",
+                    receipt.head() == before.head
+                );
+                println!(
+                    "PNDR_NATIVE_ACTIVATION_RECEIPT_CANDIDATE_PRESENT={}",
+                    receipt.candidate().is_some()
+                );
+            }
+            let error = match outcome {
                 Ok(_) => return Err(Failure::UnexpectedDenial),
                 Err(error) => error,
             };
-            let receipt = authority
-                .diagnostic_failure_since(position)
+            let receipt = receipt_query
                 .map_err(|_| Failure::Authority)?
                 .ok_or(Failure::UnexpectedDenial)?;
             let expected = match cause {
@@ -2275,14 +2328,6 @@ fn worker() -> Result<()> {
             crate::pndr_key_metrics::snapshot()
                 .restored(key_metrics_before, "ACTIVATE_REFUSED")
                 .map_err(|_| Failure::KeyMetrics)?;
-            println!(
-                "PNDR_NATIVE_ACTIVATION_REFUSAL_CLASS={}",
-                authority_class(Err(receipt.error()))
-            );
-            println!(
-                "PNDR_NATIVE_ACTIVATION_REFUSAL_SEQUENCE={}",
-                receipt.sequence()
-            );
             println!("PNDR_NATIVE_ACTIVATION_SELECTED_DATA_EQUAL=true");
             println!("PNDR_NATIVE_ACTIVATION_GUARD_MARKER_EQUAL=true");
             println!("PNDR_NATIVE_ACTIVATION_NO_WRITER=true");

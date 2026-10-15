@@ -1247,6 +1247,119 @@ fn node_dispatch_classifies_authenticated_old_writer_before_body_allocation() ->
 }
 
 #[test]
+fn current_read_distinguishes_absent_peer_from_postdispatch_failure() -> R {
+    use mailbox::laboratory::ObservationExchangeError::{Fault, Unavailable};
+    use std::{
+        io::Read,
+        os::unix::{fs::PermissionsExt, net::UnixListener},
+        sync::atomic::AtomicBool,
+        time::{Duration, Instant},
+    };
+    let mut f = Fixture::new("r")?;
+    let committed = f.bootstrap()?;
+    let query = random()?;
+    let request = v::request(v::CURRENT, &f.d[0].credentials.read, query, &[])?;
+    let parent = PathBuf::from(std::env::var_os("PNDR_S12H_PRIVATE_DIR").ok_or(Error::Invalid)?);
+    let endpoint = parent.join("cr.sock");
+    need(matches!(
+        mailbox::laboratory::observation_exchange(&endpoint, &request, v::MAX_WIRE),
+        Err(Unavailable)
+    ))?;
+    // A retained socket inode with no listener is also predispatch absence.
+    let listener = UnixListener::bind(&endpoint).map_err(|_| Error::StorageUnavailable)?;
+    std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600))
+        .map_err(|_| Error::StorageUnavailable)?;
+    drop(listener);
+    need(matches!(
+        mailbox::laboratory::observation_exchange(&endpoint, &request, v::MAX_WIRE),
+        Err(Unavailable)
+    ))?;
+    need(matches!(
+        mailbox::laboratory::exchange(&endpoint, &request, v::MAX_WIRE),
+        Err(Error::StorageUnavailable)
+    ))?;
+    std::fs::remove_file(&endpoint).map_err(|_| Error::StorageUnavailable)?;
+    let listener = UnixListener::bind(&endpoint).map_err(|_| Error::StorageUnavailable)?;
+    std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600))
+        .map_err(|_| Error::StorageUnavailable)?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|_| Error::StorageUnavailable)?;
+    std::thread::scope(|scope| -> R {
+        let peer = scope.spawn(|| -> R {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let (mut stream, _) = loop {
+                match listener.accept() {
+                    Ok(value) => break value,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(10))
+                    }
+                    Err(_) => return Err(Error::Busy),
+                }
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .map_err(|_| Error::StorageUnavailable)?;
+            let mut received = vec![0; request.len()];
+            stream
+                .read_exact(&mut received)
+                .map_err(|_| Error::StorageUnavailable)?;
+            need(received == request.as_slice())
+            // Close only after receiving the exact genuine signed CURRENT.
+        });
+        let result = mailbox::laboratory::observation_exchange(&endpoint, &request, v::MAX_WIRE);
+        peer.join().map_err(|_| Error::StorageUnavailable)??;
+        need(matches!(result, Err(Fault(Error::PersistenceUncertain))))
+    })?;
+    drop(listener);
+    std::fs::remove_file(&endpoint).map_err(|_| Error::StorageUnavailable)?;
+    drop(f.d[0].store.take());
+    let node = mailbox::Node::open_with_clock(&f.d[0].root, f.m.clone(), f.clock.clone())?;
+    let endpoint = f.d[0].root.join("m.sock");
+    let stop = Arc::new(AtomicBool::new(false));
+    std::thread::scope(|scope| -> R {
+        let stopped = stop.clone();
+        let service = scope.spawn(move || node.serve(stopped));
+        let result = (|| -> R {
+            let response =
+                mailbox::laboratory::observation_exchange(&endpoint, &request, v::MAX_WIRE)
+                    .map_err(|_| Error::Invalid)?;
+            let tx =
+                v::Transaction::parse(v::response_body(&response, v::CURRENT, &query)?, &f.pair)?;
+            need(tx.statement == *committed.statement())?;
+            let records = [
+                w::PREPARED_A,
+                w::PREPARED_B,
+                w::COMMIT,
+                w::RESOLVED_COMMIT,
+                w::SETTLED_COMMIT,
+            ]
+            .into_iter()
+            .map(|phase| {
+                tx.records
+                    .iter()
+                    .find(|record| record.fields().phase == phase)
+                    .map(|record| record.bytes())
+                    .ok_or(Error::Invalid)
+            })
+            .collect::<R<Vec<_>>>()?;
+            wire(w::Committed::verify(
+                &f.pair,
+                tx.statement.clone(),
+                records.try_into().map_err(|_| Error::Invalid)?,
+            ))?;
+            Ok(())
+        })();
+        stop.store(true, Ordering::SeqCst);
+        service.join().map_err(|_| Error::StorageUnavailable)??;
+        result
+    })
+}
+
+#[test]
 fn node_prelock_response_outlives_ten_seconds_and_fence_returns_stale() -> R {
     use std::{
         io::{Read, Write},

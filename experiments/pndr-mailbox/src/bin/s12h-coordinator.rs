@@ -2729,6 +2729,25 @@ impl Coordinator {
             &self.pair,
         )
     }
+    /// Public CURRENT is a read: distinguish only an absent original A peer
+    /// before dispatch. Internal recovery and mutation calls keep their errors.
+    fn public_current(
+        &self,
+        body: &[u8],
+    ) -> std::result::Result<Vec<u8>, l::ObservationExchangeError> {
+        use l::ObservationExchangeError::Fault;
+        l::need(body.is_empty()).map_err(Fault)?;
+        let query = l::random().map_err(Fault)?;
+        let request = v::request(v::CURRENT, &self.services[0].read, query, &[]).map_err(Fault)?;
+        let response = l::observation_exchange(&self.services[0].endpoint, &request, v::MAX_WIRE)?;
+        let tx = v::Transaction::parse(
+            v::response_body(&response, v::CURRENT, &query).map_err(Fault)?,
+            &self.pair,
+        )
+        .map_err(Fault)?;
+        certificate(&self.pair, &tx).map_err(Fault)?;
+        tx.encode().map_err(Fault)
+    }
     fn observe(&self, challenge: p::Id, floors: [(u64, p::Id); 2]) -> Vec<u8> {
         let mut out = Vec::new();
         for i in 0..2 {
@@ -3449,12 +3468,6 @@ fn handle(c: &mut Coordinator, op: u8, body: &[u8]) -> Result<Vec<u8>> {
             r.end()?;
             Ok(c.observe(challenge, floors))
         }
-        2 => {
-            r.end()?;
-            let tx = c.current()?;
-            certificate(&c.pair, &tx)?;
-            tx.encode()
-        }
         3 => {
             let binding = checked(w::NativeBinding::parse(r.take(201)?))?;
             let descriptor = r.blob(2 * 1024 * 1024)?;
@@ -3575,17 +3588,26 @@ fn connection(c: &mut Coordinator, s: &mut UnixStream) -> Result<()> {
     let mut body = Zeroizing::new(vec![0; n]);
     s.read_exact(&mut body)
         .map_err(|_| Error::StorageUnavailable)?;
-    let result = handle(c, op[0], &body);
+    let result = if op[0] == 2 {
+        c.public_current(&body)
+    } else {
+        handle(c, op[0], &body).map_err(l::ObservationExchangeError::Fault)
+    };
+    let response = native_response(result);
+    s.write_all(&response)
+        .map_err(|_| Error::PersistenceUncertain)
+}
+fn native_response(result: std::result::Result<Vec<u8>, l::ObservationExchangeError>) -> Vec<u8> {
     let (status, bytes) = match result {
         Ok(v) => (0, v),
-        Err(e) => (status(e), Vec::new()),
+        Err(l::ObservationExchangeError::Unavailable) => (1, Vec::new()),
+        Err(l::ObservationExchangeError::Fault(e)) => (status(e), Vec::new()),
     };
     let mut response = RESPONSE.to_vec();
     response.push(status);
     response.extend((bytes.len() as u64).to_be_bytes());
     response.extend(bytes);
-    s.write_all(&response)
-        .map_err(|_| Error::PersistenceUncertain)
+    response
 }
 fn main() {
     let result = (|| {
@@ -3606,6 +3628,29 @@ fn main() {
 #[cfg(test)]
 mod laboratory_option_tests {
     use super::*;
+    #[test]
+    fn current_read_availability_has_exact_native_error_framing() -> Result<()> {
+        use l::ObservationExchangeError::{Fault, Unavailable};
+        for (error, expected) in [
+            (Unavailable, 1),
+            (Fault(Error::StorageUnavailable), 7),
+            (Fault(Error::PersistenceUncertain), 8),
+            (Fault(Error::Invalid), 5),
+            (Fault(Error::Denied), 6),
+        ] {
+            let response = native_response(Err(error));
+            let mut exact = RESPONSE.to_vec();
+            exact.push(expected);
+            exact.extend(0u64.to_be_bytes());
+            l::need(response == exact)?;
+        }
+        let response = native_response(Ok(vec![1, 2]));
+        let mut exact = RESPONSE.to_vec();
+        exact.push(0);
+        exact.extend(2u64.to_be_bytes());
+        exact.extend([1, 2]);
+        l::need(response == exact)
+    }
     #[test]
     fn extended_response_only_for_exact_injected_first_a_prepare() -> Result<()> {
         let id = [1; 32];
