@@ -445,6 +445,115 @@ impl Drop for Proc {
         }
     }
 }
+// A live /proc/<pid>/fd enumeration is not a snapshot: background database
+// threads may close an entry before read_link. Stop every thread in this owned
+// child for the complete census rather than accepting a missing descriptor.
+struct StoppedChild<'a> {
+    process: &'a mut Proc,
+    deadline: Instant,
+    resume_needed: bool,
+}
+impl<'a> StoppedChild<'a> {
+    fn new(process: &'a mut Proc) -> TestResult<Self> {
+        let pid = process.child.id();
+        ensure!(
+            start_identity(pid).map_err(|_| Failure::Check("census identity read"))?
+                == process.start,
+            "census owned child identity"
+        );
+        ensure!(
+            process
+                .child
+                .try_wait()
+                .map_err(|_| Failure::Check("census child status"))?
+                .is_none(),
+            "census child alive"
+        );
+        // Arm the guard immediately after SIGSTOP succeeds, before waiting
+        // for its kernel acknowledgement. No exit status is consumed here.
+        let mut stopped = Self {
+            process,
+            deadline: Instant::now() + Duration::from_secs(5),
+            resume_needed: false,
+        };
+        ensure!(
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGSTOP) } == 0,
+            "census stop signal"
+        );
+        stopped.resume_needed = true;
+        loop {
+            stopped.within_deadline()?;
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let result = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid as libc::id_t,
+                    &mut info,
+                    libc::WSTOPPED | libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            if result != 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(Failure::Check("census kernel stop wait"));
+            }
+            if unsafe { info.si_pid() } != 0 {
+                ensure!(
+                    unsafe { info.si_pid() } == pid as libc::pid_t,
+                    "census kernel child identity"
+                );
+                if matches!(
+                    info.si_code,
+                    libc::CLD_EXITED | libc::CLD_KILLED | libc::CLD_DUMPED
+                ) {
+                    // WNOWAIT keeps this terminal child owned and unreaped for
+                    // the existing Child cleanup; a dead child needs no resume.
+                    stopped.resume_needed = false;
+                    return Err(Failure::Check("census child terminated before stop"));
+                }
+                ensure!(
+                    unsafe { info.si_pid() } == pid as libc::pid_t
+                        && info.si_code == libc::CLD_STOPPED
+                        && unsafe { info.si_status() } == libc::SIGSTOP,
+                    "census kernel group stop"
+                );
+                return Ok(stopped);
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    fn within_deadline(&self) -> TestResult {
+        ensure!(Instant::now() < self.deadline, "census stop deadline");
+        Ok(())
+    }
+    fn resume(&mut self) -> TestResult {
+        if !self.resume_needed {
+            return Ok(());
+        }
+        let pid = self.process.child.id();
+        ensure!(
+            start_identity(pid).map_err(|_| Failure::Check("census resume identity read"))?
+                == self.process.start,
+            "census resume owned identity"
+        );
+        ensure!(
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGCONT) } == 0,
+            "census resume signal"
+        );
+        self.resume_needed = false;
+        Ok(())
+    }
+}
+impl Drop for StoppedChild<'_> {
+    fn drop(&mut self) {
+        if self.resume_needed && self.resume().is_err() {
+            // Existing Proc cleanup still owns, terminates and reaps the child.
+            // Never include PID, paths, descriptor targets or process bytes.
+            eprintln!("S09_CENSUS_RESUME_REFUSED");
+        }
+    }
+}
 fn random() -> TestResult<p::Id> {
     let mut id = [0; 32];
     getrandom::fill(&mut id).map_err(|_| Failure::Check("OS random"))?;
@@ -1214,10 +1323,13 @@ fn run(parent: &Path, m: Arc<Metrics>) -> TestResult {
     case(CASES[29], || {
         proc = Some(Proc::start(&f.root, 0, true)?);
         let pid = proc.as_ref().unwrap().child.id();
+        let mut stopped = StoppedChild::new(proc.as_mut().unwrap())?;
+        stopped.within_deadline()?;
         ensure!(
             fs::read(format!("/proc/{pid}/environ"))?.is_empty(),
             "worker empty environment"
         );
+        stopped.within_deadline()?;
         let args = fs::read(format!("/proc/{pid}/cmdline"))?;
         let expected = std::env::current_exe()?;
         let fields: Vec<_> = args.split(|x| *x == 0).filter(|x| !x.is_empty()).collect();
@@ -1230,7 +1342,9 @@ fn run(parent: &Path, m: Arc<Metrics>) -> TestResult {
                 && fields[3] == b"0",
             "worker receives only owned root and test mode"
         );
+        stopped.within_deadline()?;
         for fd in fs::read_dir(format!("/proc/{pid}/fd"))? {
+            stopped.within_deadline()?;
             let target = fs::read_link(fd?.path())?;
             let value = target.to_string_lossy();
             ensure!(
@@ -1241,6 +1355,9 @@ fn run(parent: &Path, m: Arc<Metrics>) -> TestResult {
                 "worker descriptor authority allowlist"
             );
         }
+        stopped.within_deadline()?;
+        stopped.resume()?;
+        drop(stopped);
         let link = parent.join("symlink-root");
         std::os::unix::fs::symlink(&f.root, &link)?;
         ensure!(

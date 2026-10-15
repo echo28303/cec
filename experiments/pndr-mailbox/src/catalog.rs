@@ -1011,14 +1011,25 @@ impl Store {
     pub fn authorize11(&self, cap: &Discover) -> Result<()> {
         self.authorize_catalog_access(cap.bytes(), Access::Discover)
     }
-    pub(super) fn catalog_row_limit(&self) -> usize {
-        if let Some(c) = &self.config.catalog {
+    pub(super) fn catalog_row_limit(&self) -> Result<usize> {
+        let original = if let Some(c) = &self.config.catalog {
             1600 + c.max_events as usize + 1
         } else if self.funded() {
             1600
         } else {
             3 * 256 + 12
-        }
+        };
+        // Only the explicit S13 opt-in adds migration rows. DB read errors
+        // propagate instead of silently widening or weakening the scan ceiling.
+        let extra = if self
+            .read(b"m\x01\x00", super::migration::FINITE_METADATA_BYTES)?
+            .is_some()
+        {
+            super::migration::MAX_ROWS
+        } else {
+            0
+        };
+        Ok(original + extra)
     }
     pub(super) fn catalog_key(&self, k: &[u8], v: &[u8]) -> bool {
         self.config.catalog.is_some()

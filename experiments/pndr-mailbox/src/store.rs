@@ -24,6 +24,8 @@ pub mod admission;
 pub mod catalog;
 #[path = "journal.rs"]
 pub mod journal;
+#[path = "migration.rs"]
+pub mod migration;
 #[path = "publication.rs"]
 pub mod publication;
 
@@ -239,6 +241,7 @@ impl Config {
 }
 
 pub struct Store {
+    root: std::path::PathBuf,
     db: DB,
     config: Config,
     signer: ServiceSigner,
@@ -429,6 +432,7 @@ impl Store {
             namespace,
         };
         let store = Self {
+            root: root.to_owned(),
             db,
             config,
             signer,
@@ -478,6 +482,7 @@ impl Store {
         }
         let db = DB::open(&options(false), &path).map_err(|_| Error::IntegrityFailure)?;
         let store = Self {
+            root: root.to_owned(),
             db,
             config,
             signer,
@@ -765,12 +770,12 @@ impl Store {
         iterator.seek_to_first();
         while iterator.valid() {
             seen += 1;
-            if seen > self.catalog_row_limit() {
+            if seen > self.catalog_row_limit()? {
                 return Err(Error::IntegrityFailure);
             }
             let k = iterator.key().ok_or(Error::IntegrityFailure)?;
             let v = iterator.value().ok_or(Error::IntegrityFailure)?;
-            if k.len() < 2 || k[1] != 1 {
+            if k.len() < 2 || (k[1] != 1 && !self.publication_key(k, v)) {
                 return Err(Error::IntegrityFailure);
             }
             match k[0] {
@@ -831,6 +836,7 @@ impl Store {
                 _ if self.publication_key(k, v) => (),
                 _ if self.catalog_key(k, v) => (),
                 _ if self.admission_key(k, v) => (),
+                _ if self.migration_key(k, v) => (),
                 _ => return Err(Error::IntegrityFailure),
             }
             iterator.next();
@@ -885,6 +891,7 @@ impl Store {
         self.catalog_audit()?;
         self.journal_audit()?;
         self.publication_audit()?;
+        self.migration_audit()?;
         Ok(total)
     }
     #[cfg(test)]

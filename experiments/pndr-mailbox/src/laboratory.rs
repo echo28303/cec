@@ -13,6 +13,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 pub const PRIVATE: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S12h/attempt-01";
+pub const PRIVATE_S13: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S13/attempt-01";
 pub fn need(b: bool) -> Result<()> {
     if b { Ok(()) } else { Err(Error::Invalid) }
 }
@@ -24,7 +25,7 @@ pub fn random() -> Result<p::Id> {
 pub fn inside(path: &Path) -> Result<()> {
     need(
         path.is_absolute()
-            && path.starts_with(PRIVATE)
+            && (path.starts_with(PRIVATE) || path.starts_with(PRIVATE_S13))
             && path.components().all(|c| {
                 matches!(
                     c,
@@ -161,6 +162,7 @@ fn provision_domain(
     session: p::Id,
     m: Arc<Metrics>,
     clock: Arc<LogicalClock>,
+    s13: bool,
 ) -> Result<Original> {
     inside(root)?;
     let namespace = random()?;
@@ -188,6 +190,20 @@ fn provision_domain(
     });
     let mut policy = a::Policy::laboratory(random()?, random()?);
     policy.prepaid = 16000000;
+    if s13 {
+        // Explicit finite operator-sponsored profile. The two possible imports
+        // reserve all proof/control bytes through the unchanged policy horizon;
+        // legacy S12 funding and all payload/storage quotas are untouched.
+        let units = 1u64
+            .checked_add((super::migration::FINITE_METADATA_BYTES as u64).div_ceil(1024))
+            .and_then(|n| n.checked_add(256 + 4096))
+            .ok_or(Error::Invalid)?;
+        let reservation = a::cost(units, 1, policy.max_funded_until)?;
+        policy.prepaid = policy
+            .prepaid
+            .checked_add(reservation.checked_mul(2).ok_or(Error::Invalid)?)
+            .ok_or(Error::Invalid)?;
+    }
     policy.stage_bytes = 524288;
     policy.lifetime_reservations = 128;
     policy.protected_sets = 32;
@@ -271,6 +287,25 @@ fn provision_domain(
         permissions: funded.permissions,
     })
 }
+
+/// Fresh, independently keyed S13 standby/original service. Callers register the
+/// complete four-service enrollment only after all four identities are known.
+pub fn provision_s13_domain(
+    root: &Path,
+    network: p::Id,
+    session: p::Id,
+    clock_path: &Path,
+) -> Result<Original> {
+    need(root.starts_with(PRIVATE_S13) && clock_path.starts_with(PRIVATE_S13))?;
+    provision_domain(
+        root,
+        network,
+        session,
+        Arc::new(Metrics::default()),
+        Arc::new(LogicalClock(clock_path.to_owned())),
+        true,
+    )
+}
 /// Creates one fresh pair and its complete original encrypted-kit input carrier.
 /// The writer carrier is separate and is never an input to fresh recovery.
 pub fn provision_pair(
@@ -290,8 +325,8 @@ pub fn provision_pair(
     let m = Arc::new(Metrics::default());
     let clock = Arc::new(LogicalClock(clock_path.to_path_buf()));
     let mut domains = [
-        provision_domain(&roots[0], network, session, m.clone(), clock.clone())?,
-        provision_domain(&roots[1], network, session, m.clone(), clock.clone())?,
+        provision_domain(&roots[0], network, session, m.clone(), clock.clone(), false)?,
+        provision_domain(&roots[1], network, session, m.clone(), clock.clone(), false)?,
     ];
     domains.sort_by_key(|d| *d.catalog.pin().public_key());
     let pair = v::wire::Pair {

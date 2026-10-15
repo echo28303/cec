@@ -1,5 +1,6 @@
 //! Explicit opt-in shared publication authority. Provider statements authenticate
 //! recovery/publication decisions, never native financial validity or history.
+use cec_core::pndr_arrangement::NativeAnchor;
 use cec_core::pndr_publication::{
     self as wire, Committed, Id, NativeBinding, Pair, Record, Snapshot, Statement,
 };
@@ -15,6 +16,7 @@ const NOFOLLOW: i32 = 0x20000;
 pub(crate) const MARKER: &str = "pndr-publication-v1";
 const GUARDED: &[u8] = b"PNDR-NATIVE-GUARDED-v1\n";
 const ENROLLED: &[u8] = b"PNDR-NATIVE-ENROLLED-v1\n";
+const ENROLLED_S13: &[u8] = b"PNDR-NATIVE-ENROLLED-S13-v1\n";
 const MAX_RECORDS: usize = wire::MAX_TRANSACTIONS * 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,7 +79,25 @@ pub trait Transport: Send + Sync {
 }
 struct State {
     floors: [Floor; 2],
-    marker: Option<(PathBuf, u64, Id)>,
+    marker: Option<(PathBuf, MarkerEpoch)>,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ArrangementStamp {
+    enrollment: Id,
+    arrangement: Id,
+    generation: u64,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MarkerEpoch {
+    pair: Id,
+    generation: u64,
+    session: Id,
+    verifier: Id,
+    arrangement: Option<ArrangementStamp>,
+}
+struct RetainedMarker {
+    epoch: MarkerEpoch,
+    floors: [Floor; 2],
 }
 /// Non-authorizing observation of a failed native publication boundary.
 /// Diagnostics never invoke transport or alter the returned operation result.
@@ -168,6 +188,8 @@ pub struct Authority {
     verifier: Arc<crate::pndr_archive::Verifier>,
     state: Mutex<State>,
     diagnostics: Mutex<Diagnostics>,
+    // Authenticated arrangement DATA, not a maintenance-issued writer token.
+    successor: Option<NativeAnchor>,
 }
 impl Authority {
     /// The pair comes from original owner-authenticated enrollment; floors are
@@ -195,7 +217,65 @@ impl Authority {
                 marker: None,
             }),
             diagnostics: Mutex::new(Diagnostics::default()),
+            successor: None,
         })
+    }
+    /// Opt-in S13 activation uses an authenticated selected arrangement and a
+    /// separate real owner RECOVERY FENCE under that pair. The initial selected
+    /// anchor retains the inherited native head/epoch; the owner fence advances
+    /// exactly once. A copied archive or maintenance selection cannot activate
+    /// this authority: attach still requires the full current five-record
+    /// certificate and both independently challenged selected providers.
+    pub fn connect_successor(
+        anchor: NativeAnchor,
+        generation: u64,
+        session: Id,
+        floors: [Floor; 2],
+        transport: Arc<dyn Transport>,
+        verifier: Arc<crate::pndr_archive::Verifier>,
+    ) -> Result<Self> {
+        anchor
+            .activation_state()
+            .map_err(|_| Error::UnknownDecision)?;
+        if anchor.writer_generation().checked_add(1) != Some(generation)
+            || session == anchor.session()
+        {
+            return Err(Error::Stale);
+        }
+        let mut authority = Self::connect(
+            anchor.pair().clone(),
+            generation,
+            session,
+            floors,
+            transport,
+            verifier,
+        )?;
+        authority.successor = Some(anchor);
+        Ok(authority)
+    }
+    /// Exact authenticated migration-anchor DATA for the guarded native import
+    /// path. It is not the potentially newer current native publication.
+    pub fn successor_anchor(&self) -> Option<&NativeAnchor> {
+        self.successor.as_ref()
+    }
+    fn marker_epoch(&self) -> Result<MarkerEpoch> {
+        Ok(MarkerEpoch {
+            pair: self.pair_identity()?,
+            generation: self.generation,
+            session: self.session,
+            verifier: self.verifier.binary_identity(),
+            arrangement: self.successor.as_ref().map(|a| ArrangementStamp {
+                enrollment: a.enrollment_identity(),
+                arrangement: a.arrangement_identity(),
+                generation: a.arrangement_generation(),
+            }),
+        })
+    }
+    /// Binds a prepared native operation to this exact immutable authority.
+    /// This identity is private DATA and supplies no writer permission itself.
+    pub(crate) fn epoch_identity(&self) -> Result<Id> {
+        let encoded = encode_marker(self.marker_epoch()?, [Floor::genesis(&self.pair)?; 2]);
+        Ok(wire::digest(&encoded))
     }
     pub fn diagnostic_position(&self) -> Result<DiagnosticPosition<'_>> {
         let d = self.diagnostics.lock().map_err(|_| Error::Guarded)?;
@@ -247,12 +327,7 @@ impl Authority {
     /// not observe providers, advance floors or modify the retained marker.
     pub fn check_retained_epoch(&self, keyring: &Path) -> Result<()> {
         let raw = read_marker(&keyring.join(MARKER))?.ok_or(Error::Guarded)?;
-        let (pair, generation, session, _, verifier) = decode_enrolled(&raw)?;
-        if pair != self.pair_identity()?
-            || generation != self.generation
-            || session != self.session
-            || verifier != self.verifier.binary_identity()
-        {
+        if decode_marker(&raw)?.epoch != self.marker_epoch()? {
             return Err(Error::Stale);
         }
         Ok(())
@@ -311,24 +386,20 @@ impl Authority {
     }
     fn observe(&self, head: Id) -> Result<Id> {
         let mut state = self.state.lock().map_err(|_| Error::Guarded)?;
-        if let Some((path, retained_generation, retained_session)) = &state.marker {
+        if let Some((path, retained_epoch)) = &state.marker {
             let raw = read_marker(path)?.ok_or(Error::Guarded)?;
-            let (pair, generation, session, floors, verifier) = decode_enrolled(&raw)?;
-            if pair != self.pair_identity()?
-                || generation != *retained_generation
-                || session != *retained_session
-                || verifier != self.verifier.binary_identity()
-            {
+            let retained = decode_marker(&raw)?;
+            if retained.epoch != *retained_epoch {
                 return Err(Error::Stale);
             }
-            for (known, retained) in state.floors.iter().zip(floors) {
+            for (known, retained) in state.floors.iter().zip(retained.floors) {
                 if retained.revision < known.revision
                     || (retained.revision == known.revision && retained.cut != known.cut)
                 {
                     return Err(Error::Fork);
                 }
             }
-            state.floors = floors;
+            state.floors = retained.floors;
         }
         let mut challenge = [0u8; 32];
         File::open("/dev/urandom")
@@ -392,24 +463,15 @@ impl Authority {
             }
             publication = Some(f.publication);
         }
-        if let Some((path, retained_generation, retained_session)) = &state.marker {
+        if let Some((path, retained_epoch)) = &state.marker {
             // An attach may be checking a newer epoch while its old retained
             // marker is only a floor persistence target. Preserve that marker's
             // epoch until the complete current certificate has been verified.
             let raw = read_marker(path)?.ok_or(Error::Guarded)?;
-            let (pair, generation, session, _, verifier) = decode_enrolled(&raw)?;
-            if pair != self.pair_identity()?
-                || generation != *retained_generation
-                || session != *retained_session
-                || verifier != self.verifier.binary_identity()
-            {
+            if decode_marker(&raw)?.epoch != *retained_epoch {
                 return Err(Error::Stale);
             }
-            let mut bytes = self.marker_bytes(floors)?;
-            let offset = ENROLLED.len() + 32;
-            bytes[offset..offset + 8].copy_from_slice(&generation.to_be_bytes());
-            bytes[offset + 8..offset + 40].copy_from_slice(&session);
-            replace_marker(path, &bytes)?;
+            replace_marker(path, &encode_marker(*retained_epoch, floors))?;
         }
         state.floors = floors;
         if let Some(error) = refusal {
@@ -545,16 +607,7 @@ impl Authority {
         result
     }
     fn marker_bytes(&self, floors: [Floor; 2]) -> Result<Vec<u8>> {
-        let mut out = ENROLLED.to_vec();
-        out.extend(self.pair_identity()?);
-        out.extend(self.generation.to_be_bytes());
-        out.extend(self.session);
-        for floor in floors {
-            out.extend(floor.revision.to_be_bytes());
-            out.extend(floor.cut);
-        }
-        out.extend(self.verifier.binary_identity());
-        Ok(out)
+        Ok(encode_marker(self.marker_epoch()?, floors))
     }
     pub(crate) fn attach(&self, keyring: &Path, head: Id, allow_enroll: bool) -> Result<()> {
         let result = self.attach_inner(keyring, head, allow_enroll);
@@ -573,34 +626,57 @@ impl Authority {
     fn attach_inner(&self, keyring: &Path, head: Id, allow_enroll: bool) -> Result<()> {
         let path = keyring.join(MARKER);
         let old = read_marker(&path)?;
+        let epoch = self.marker_epoch()?;
+        let mut changed_arrangement = false;
         if !allow_enroll {
-            let (pair, generation, session, _, verifier) =
-                decode_enrolled(old.as_deref().ok_or(Error::Guarded)?)?;
-            if pair != self.pair_identity()?
-                || generation != self.generation
-                || session != self.session
-                || verifier != self.verifier.binary_identity()
-            {
+            if decode_marker(old.as_deref().ok_or(Error::Guarded)?)?.epoch != epoch {
                 return Err(Error::Stale);
             }
         } else if let Some(bytes) = &old {
             if bytes != GUARDED {
-                let (pair, generation, session, _, verifier) = decode_enrolled(bytes)?;
-                if pair != self.pair_identity()?
-                    || generation > self.generation
-                    || (generation == self.generation && session != self.session)
-                    || verifier != self.verifier.binary_identity()
-                {
-                    return Err(Error::Stale);
+                let previous = decode_marker(bytes)?;
+                if previous.epoch.arrangement != epoch.arrangement {
+                    self.check_predecessor_marker(&previous)?;
+                    changed_arrangement = true;
+                } else {
+                    let previous = previous.epoch;
+                    if previous.pair != epoch.pair
+                        || previous.generation > epoch.generation
+                        || (previous.generation == epoch.generation
+                            && previous.session != epoch.session)
+                        || previous.verifier != epoch.verifier
+                    {
+                        return Err(Error::Stale);
+                    }
                 }
             }
         }
+        if changed_arrangement {
+            // First authenticate the real new-pair owner decision. A requested
+            // epoch/session alone must never replace independently retained
+            // enrollment. The signed full settlement need not yet be current;
+            // it is safe retained DATA while challenged currentness can fail.
+            let committed = self.verified(self.transport.current_publication()?)?;
+            self.verify_epoch(committed.statement())?;
+            if committed.statement().native.head != head {
+                return Err(Error::Stale);
+            }
+            let mut state = self.state.lock().map_err(|_| Error::Guarded)?;
+            if read_marker(&path)?.as_deref() != old.as_deref() {
+                return Err(Error::Stale);
+            }
+            replace_marker(&path, &self.marker_bytes(state.floors)?)?;
+            state.marker = Some((path.clone(), epoch));
+        }
         // An existing independent floor constrains the challenge BEFORE any
         // authority is accepted or the marker is replaced on reopen/takeover.
-        if let Some(bytes) = old.as_deref().filter(|b| *b != GUARDED) {
-            let (_, retained_generation, retained_session, retained, _) = decode_enrolled(bytes)?;
+        if let Some(bytes) = old
+            .as_deref()
+            .filter(|b| *b != GUARDED && !changed_arrangement)
+        {
+            let retained = decode_marker(bytes)?;
             let mut state = self.state.lock().map_err(|_| Error::Guarded)?;
-            for (known, floor) in state.floors.iter_mut().zip(retained) {
+            for (known, floor) in state.floors.iter_mut().zip(retained.floors) {
                 if known.revision == floor.revision && known.cut != floor.cut {
                     return Err(Error::Fork);
                 }
@@ -611,7 +687,7 @@ impl Authority {
             // Bind the existing exact marker before contacting either peer.
             // A verified higher suffix must survive a failed/partial reopen.
             // This grants no authority: verify_existing still must complete.
-            state.marker = Some((path.clone(), retained_generation, retained_session));
+            state.marker = Some((path.clone(), retained.epoch));
         }
         self.verify_existing(head)?;
         let mut state = self.state.lock().map_err(|_| Error::Guarded)?;
@@ -621,7 +697,42 @@ impl Authority {
         } else {
             create_marker(&path, &bytes)?;
         }
-        state.marker = Some((path, self.generation, self.session));
+        state.marker = Some((path, epoch));
+        Ok(())
+    }
+    fn check_predecessor_marker(&self, previous: &RetainedMarker) -> Result<()> {
+        let anchor = self.successor.as_ref().ok_or(Error::Stale)?;
+        let old = previous.epoch.arrangement.ok_or(Error::Stale)?;
+        if old.enrollment != anchor.enrollment_identity()
+            || old.generation >= anchor.arrangement_generation()
+            || !anchor.contains_arrangement(old.arrangement, old.generation)
+            || previous.epoch.verifier != self.verifier.binary_identity()
+            || previous.epoch.generation > anchor.writer_generation()
+            || (previous.epoch.generation == anchor.writer_generation()
+                && previous.epoch.session != anchor.session())
+            || !(0..2).all(|domain| {
+                anchor.covers_position(
+                    old.arrangement,
+                    old.generation,
+                    domain,
+                    0,
+                    previous.epoch.pair,
+                )
+            })
+        {
+            return Err(Error::Stale);
+        }
+        for (domain, floor) in previous.floors.iter().enumerate() {
+            if !anchor.covers_position(
+                old.arrangement,
+                old.generation,
+                domain as u8,
+                floor.revision,
+                floor.cut,
+            ) {
+                return Err(Error::Fork);
+            }
+        }
         Ok(())
     }
 }
@@ -634,12 +745,47 @@ pub(crate) fn initialize_guard(keyring: &Path) -> Result<()> {
 pub(crate) fn validate_guarded_marker(keyring: &Path) -> Result<()> {
     let raw = read_marker(&keyring.join(MARKER))?.ok_or(Error::Guarded)?;
     if raw != GUARDED {
-        decode_enrolled(&raw)?;
+        decode_marker(&raw)?;
     }
     Ok(())
 }
-fn decode_enrolled(raw: &[u8]) -> Result<(Id, u64, Id, [Floor; 2], Id)> {
-    let raw = raw.strip_prefix(ENROLLED).ok_or(Error::Guarded)?;
+fn encode_marker(epoch: MarkerEpoch, floors: [Floor; 2]) -> Vec<u8> {
+    let mut out = if let Some(stamp) = epoch.arrangement {
+        let mut bytes = ENROLLED_S13.to_vec();
+        bytes.extend(stamp.enrollment);
+        bytes.extend(stamp.arrangement);
+        bytes.extend(stamp.generation.to_be_bytes());
+        bytes
+    } else {
+        ENROLLED.to_vec()
+    };
+    out.extend(epoch.pair);
+    out.extend(epoch.generation.to_be_bytes());
+    out.extend(epoch.session);
+    for floor in floors {
+        out.extend(floor.revision.to_be_bytes());
+        out.extend(floor.cut);
+    }
+    out.extend(epoch.verifier);
+    out
+}
+fn decode_marker(raw: &[u8]) -> Result<RetainedMarker> {
+    let (raw, arrangement) = if let Some(body) = raw.strip_prefix(ENROLLED_S13) {
+        if body.len() < 72 {
+            return Err(Error::Protocol);
+        }
+        let stamp = ArrangementStamp {
+            enrollment: body[..32].try_into().map_err(|_| Error::Protocol)?,
+            arrangement: body[32..64].try_into().map_err(|_| Error::Protocol)?,
+            generation: u64::from_be_bytes(body[64..72].try_into().map_err(|_| Error::Protocol)?),
+        };
+        if stamp.enrollment == [0; 32] || stamp.arrangement == [0; 32] || stamp.generation > 2 {
+            return Err(Error::Protocol);
+        }
+        (&body[72..], Some(stamp))
+    } else {
+        (raw.strip_prefix(ENROLLED).ok_or(Error::Guarded)?, None)
+    };
     if raw.len() != 32 + 8 + 32 + 2 * (8 + 32) + 32 {
         return Err(Error::Protocol);
     }
@@ -666,7 +812,25 @@ fn decode_enrolled(raw: &[u8]) -> Result<(Id, u64, Id, [Floor; 2], Id)> {
     if verifier == [0; 32] {
         return Err(Error::Protocol);
     }
-    Ok((pair, generation, session, floors, verifier))
+    Ok(RetainedMarker {
+        epoch: MarkerEpoch {
+            pair,
+            generation,
+            session,
+            verifier,
+            arrangement,
+        },
+        floors,
+    })
+}
+#[cfg(test)]
+fn decode_enrolled(raw: &[u8]) -> Result<(Id, u64, Id, [Floor; 2], Id)> {
+    let retained = decode_marker(raw)?;
+    if retained.epoch.arrangement.is_some() {
+        return Err(Error::Guarded);
+    }
+    let e = retained.epoch;
+    Ok((e.pair, e.generation, e.session, retained.floors, e.verifier))
 }
 fn read_marker(path: &Path) -> Result<Option<Vec<u8>>> {
     let file = OpenOptions::new()
@@ -795,5 +959,60 @@ mod tests {
         assert!(matches!(decode_enrolled(&marker), Err(Error::Protocol)));
         marker[at..at + 32].fill(43);
         assert!(matches!(decode_enrolled(&marker), Err(Error::Protocol)));
+    }
+    #[test]
+    fn s13_marker_roundtrip_preserves_arrangement_and_separate_writer_epoch() {
+        let epoch = MarkerEpoch {
+            pair: [17; 32],
+            generation: 9,
+            session: [19; 32],
+            verifier: [23; 32],
+            arrangement: Some(ArrangementStamp {
+                enrollment: [29; 32],
+                arrangement: [31; 32],
+                generation: 2,
+            }),
+        };
+        let floors = [
+            Floor {
+                revision: 0,
+                cut: epoch.pair,
+            },
+            Floor {
+                revision: 7,
+                cut: [37; 32],
+            },
+        ];
+        let bytes = encode_marker(epoch, floors);
+        let decoded = decode_marker(&bytes).unwrap();
+        assert!(decoded.epoch == epoch && decoded.floors == floors);
+        // An S12 caller cannot interpret this opt-in enrollment as its own.
+        assert!(matches!(decode_enrolled(&bytes), Err(Error::Guarded)));
+        let mut extra = bytes.clone();
+        extra.push(0);
+        assert!(matches!(decode_marker(&extra), Err(Error::Protocol)));
+        assert!(decode_marker(&bytes[..bytes.len() - 1]).is_err());
+    }
+    #[test]
+    fn s13_marker_rejects_missing_identity_and_unqualified_replacement_horizon() {
+        let mut epoch = MarkerEpoch {
+            pair: [17; 32],
+            generation: 9,
+            session: [19; 32],
+            verifier: [23; 32],
+            arrangement: Some(ArrangementStamp {
+                enrollment: [29; 32],
+                arrangement: [31; 32],
+                generation: 3,
+            }),
+        };
+        let floors = [Floor {
+            revision: 0,
+            cut: epoch.pair,
+        }; 2];
+        assert!(decode_marker(&encode_marker(epoch, floors)).is_err());
+        epoch.arrangement.as_mut().unwrap().generation = 0;
+        epoch.arrangement.as_mut().unwrap().enrollment = [0; 32];
+        assert!(decode_marker(&encode_marker(epoch, floors)).is_err());
     }
 }

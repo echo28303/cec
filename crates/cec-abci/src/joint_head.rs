@@ -479,6 +479,7 @@ enum PublicationMode {
 /// a selected head or a publication permit, and has no public data constructor.
 pub struct PreparedPublication {
     source: Hash,
+    authority_epoch: Option<Hash>,
     head: Head,
     record: ReplayRecord,
     encoded: Vec<u8>,
@@ -1685,6 +1686,12 @@ impl OpenedJointHead {
         }
         let prepared = PreparedPublication {
             source: self.selected_hash,
+            authority_epoch: match &self.publication {
+                PublicationMode::Enrolled(authority) => {
+                    Some(authority.epoch_identity().map_err(publication_error)?)
+                }
+                _ => None,
+            },
             head,
             record,
             encoded,
@@ -1709,6 +1716,10 @@ impl OpenedJointHead {
             PublicationMode::Enrolled(a) => a,
             _ => return Err(Error::Unsupported),
         };
+        if prepared.authority_epoch != Some(authority.epoch_identity().map_err(publication_error)?)
+        {
+            return Err(Error::Stale);
+        }
         prepared.binding.archive_digest = crate::pndr_archive::digest(&archive);
         prepared.binding.archive_length = archive.len() as u64;
         let source_private =
@@ -1749,6 +1760,15 @@ impl OpenedJointHead {
     ) -> Result<()> {
         self.check_writable()?;
         if prepared.source != self.selected_hash {
+            return Err(Error::Stale);
+        }
+        let epoch = match &self.publication {
+            PublicationMode::Enrolled(authority) => {
+                Some(authority.epoch_identity().map_err(publication_error)?)
+            }
+            _ => None,
+        };
+        if prepared.authority_epoch != epoch {
             return Err(Error::Stale);
         }
         if self.requires_publication_archive() && archive.is_none() {

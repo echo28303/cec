@@ -1343,6 +1343,32 @@ pub(crate) fn import_joint(
         inspection: inspected,
     })
 }
+/// S13's fresh guarded import binds the authenticated movement's exact native
+/// effect before native reconstruction. Neither the selected service arrangement
+/// nor this successful import supplies genuine public-history completion or a
+/// current owner writer. Those remain the separate verify_history/into_authorized
+/// path and the selected pair's actual owner RECOVERY fence.
+pub(crate) fn import_successor_joint(
+    anchor: &cec_core::pndr_arrangement::NativeAnchor,
+    raw: &[u8],
+    archive: &Path,
+    absent_quarantine: &Path,
+    known: Option<(u64, &[u8])>,
+) -> Result<GuardedJointRecovery> {
+    anchor
+        .activation_state()
+        .map_err(|_| WalletError::JournalRollback)?;
+    let original = Original(*anchor.original());
+    let descriptor = JointDescriptor::decode(raw, &original)?;
+    let native = anchor.native_binding();
+    if Sha256::digest(&descriptor.selection.head).as_slice() != native.head
+        || descriptor.inspection.archive != native.archive_digest
+        || descriptor.archive_length != native.archive_length
+    {
+        return Err(WalletError::JournalRollback);
+    }
+    import_joint(&original, raw, archive, absent_quarantine, known)
+}
 /// Resume only this goal's already recovered quarantine. Exact original owner
 /// descriptor/archive and all audits remain mandatory; no lost-device source
 /// keyring, replacement identity or deserialized history capability is used.

@@ -1,10 +1,11 @@
 //! Inactive owner-local opaque mailbox node. No wallet or public-network role.
 pub mod laboratory;
+pub mod migration_client;
 pub mod protocol;
 pub mod store;
-pub use store::{admission, catalog, journal, publication};
+pub use store::{admission, catalog, journal, migration, publication};
 
-use protocol::{Header, MAX_OBJECT, MAX_REQUEST, REQUEST_FIXED};
+use protocol::{Header, MAX_REQUEST, REQUEST_FIXED};
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
@@ -344,6 +345,8 @@ pub enum Stage {
     BeforeJournalBatch = 12,
     AfterJournalPrepareSync = 13,
     AfterJournalFenceSync = 14,
+    AfterMigrationObjectSync = 15,
+    AfterMigrationReadySync = 16,
 }
 #[cfg(test)]
 pub type Hook = Arc<dyn Fn(Stage) -> Result<()> + Send + Sync>;
@@ -433,11 +436,15 @@ impl Node {
                         let mut s11 = false;
                         let mut s12e = false;
                         let mut s12pub = false;
+                        let mut s13 = false;
                         let result: Result<Vec<u8>> = (|| {
                             let mut prefix = [0; 4];
                             read_deadline(&mut stream, &mut prefix, deadline, &metrics)?;
                             let declared = u32::from_be_bytes(prefix) as usize;
-                            if !(catalog::HEADER..=admission::MAX_FRAME).contains(&declared) {
+                            if !(migration::HEADER.min(catalog::HEADER)
+                                ..=migration::MAX_FRAME.max(admission::MAX_FRAME))
+                                .contains(&declared)
+                            {
                                 return Err(Error::Invalid);
                             }
                             let mut tag = [0; 9];
@@ -446,7 +453,41 @@ impl Node {
                             s11 = &tag[..8] == b"PNDRS11Q";
                             s12e = &tag[..8] == b"PNDRJ12Q";
                             s12pub = &tag[..8] == b"PNDRPUBQ";
-                            if s12pub {
+                            s13 = &tag[..8] == b"PNDRM13Q";
+                            if s13 {
+                                if declared < migration::HEADER || declared > migration::MAX_FRAME {
+                                    return Err(Error::Invalid);
+                                }
+                                let mut fixed = Zeroizing::new(vec![0; migration::HEADER]);
+                                fixed[..9].copy_from_slice(&tag);
+                                read_deadline(&mut stream, &mut fixed[9..], deadline, &metrics)?;
+                                op = fixed[9];
+                                query.copy_from_slice(
+                                    &fixed[10 + migration::CAP_LEN..42 + migration::CAP_LEN],
+                                );
+                                let header =
+                                    migration::Header13::parse(declared, &fixed, &store.pin())?;
+                                store.authorize13(
+                                    &header.capability,
+                                    !matches!(
+                                        header.op,
+                                        migration::DISCOVER
+                                            | migration::ADMISSION
+                                            | migration::AUDIT
+                                    ),
+                                )?;
+                                metrics.add(metric::BODY_LIVE, header.length as u64);
+                                metrics
+                                    .peak(metric::BODY_PEAK, metrics.snapshot()[metric::BODY_LIVE]);
+                                let _body = BodyPermit {
+                                    metrics: metrics.clone(),
+                                    length: header.length as u64,
+                                };
+                                let mut body = Zeroizing::new(vec![0; header.length]);
+                                read_deadline(&mut stream, &mut body, deadline, &metrics)?;
+                                let data = store.handle13(&header, &body)?;
+                                Ok(migration::response(op, &query, Ok(data)).to_vec())
+                            } else if s12pub {
                                 if declared < publication::HEADER
                                     || declared + 4 > publication::MAX_WIRE
                                 {
@@ -608,7 +649,9 @@ impl Node {
                         let raw = match result {
                             Ok(v) => Zeroizing::new(v),
                             Err(e) => {
-                                if s12pub {
+                                if s13 {
+                                    migration::response(op, &query, Err(e))
+                                } else if s12pub {
                                     publication::response(op, &query, Err(e))
                                 } else if s12e {
                                     journal::response(op, &query, Err(e))

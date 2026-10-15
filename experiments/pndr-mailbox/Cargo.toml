@@ -45,8 +45,14 @@ harness = false
 
 [features]
 s12h-coordinator = []
+s13-coordinator = ["s12h-coordinator"]
 
 [[bin]]
 name = "s12h-coordinator"
 path = "src/bin/s12h-coordinator.rs"
 required-features = ["s12h-coordinator"]
+
+[[bin]]
+name = "s13-coordinator"
+path = "src/bin/s13-coordinator.rs"
+required-features = ["s13-coordinator"]

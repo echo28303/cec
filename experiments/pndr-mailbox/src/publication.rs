@@ -24,6 +24,8 @@ pub const OBSERVE: u8 = 6;
 pub const GET: u8 = 7;
 pub const WRITER: u8 = 8;
 pub const CURRENT: u8 = 9;
+/// Replicate authentic terminal DATA; never signs a new decision.
+pub const RETAIN_TERMINAL: u8 = 10;
 pub const HEADER: usize = 416;
 pub const MAX_BODY: usize = 32768;
 pub const MAX_WIRE: usize = 65536;
@@ -342,6 +344,59 @@ impl State {
         Ok(())
     }
 }
+#[derive(Clone)]
+struct PublicationScope {
+    arrangement: Option<Id>,
+    pair: Pair,
+    domain: usize,
+    initial: State,
+}
+impl PublicationScope {
+    fn row(&self, tag: u8, id: Option<&Id>) -> Vec<u8> {
+        if let Some(arrangement) = self.arrangement {
+            let mut out = vec![tag, 3];
+            out.extend(arrangement);
+            if let Some(id) = id {
+                out.extend(id);
+            }
+            out
+        } else if let Some(id) = id {
+            key(tag, id)
+        } else {
+            vec![tag, 1]
+        }
+    }
+    fn encode(&self) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        blob(&mut out, &checked(self.pair.encode())?);
+        out.push(self.domain as u8);
+        out.extend(self.initial.encode());
+        Ok(out)
+    }
+    fn parse(arrangement: Id, raw: &[u8]) -> Result<Self> {
+        let mut c = Cursor::new(raw);
+        let pair = checked(Pair::parse(c.blob()?))?;
+        let domain = c.byte()? as usize;
+        let initial = State::parse(c.take(208)?)?;
+        c.end()?;
+        if domain > 1
+            || initial.cut != checked(pair.identity())?
+            || initial.revision != 0
+            || initial.pending != ZERO
+            || initial.publication != ZERO
+            || initial.grant != ZERO
+        {
+            return Err(Error::IntegrityFailure);
+        }
+        Ok(Self {
+            arrangement: Some(arrangement),
+            pair,
+            domain,
+            initial,
+        })
+    }
+}
+
 #[derive(Clone, Default)]
 struct Tx {
     records: [Id; 5],
@@ -447,9 +502,15 @@ impl Observation {
 
 impl Store {
     pub(super) fn publication_enrolled(&self) -> Result<bool> {
+        Ok(
+            self.publication_original_enrolled()?
+                || self.migration_publication_context()?.is_some(),
+        )
+    }
+    pub(super) fn publication_original_enrolled(&self) -> Result<bool> {
         Ok(self.read(MARKER, 512)?.is_some())
     }
-    fn publication_context(&self) -> Result<(Pair, usize)> {
+    fn publication_original_context(&self) -> Result<(Pair, usize)> {
         let raw = self.required(MARKER, 512)?;
         let mut r = Cursor::new(&raw);
         let pair = checked(Pair::parse(r.blob()?))?;
@@ -475,8 +536,87 @@ impl Store {
         }
         Ok((pair, domain))
     }
+    fn publication_scope(&self) -> Result<PublicationScope> {
+        if let Some(context) = self.migration_publication_context()? {
+            let e = self.enrollment12()?;
+            let d = context
+                .pair
+                .domains
+                .get(context.domain)
+                .ok_or(Error::IntegrityFailure)?;
+            if d.service != *e.pin.service()
+                || d.key != *e.pin.public_key()
+                || d.enrollment != e.identity(&self.metrics)
+                || context.anchor == ZERO
+            {
+                return Err(Error::Denied);
+            }
+            let initial = State {
+                generation: context.generation,
+                session: context.session,
+                head: context.head,
+                publication: ZERO,
+                revision: 0,
+                cut: checked(context.pair.identity())?,
+                pending: ZERO,
+                grant: ZERO,
+            };
+            let scope = PublicationScope {
+                arrangement: Some(context.arrangement),
+                pair: context.pair,
+                domain: context.domain,
+                initial,
+            };
+            if let Some(raw) = self.read(&scope.row(b'v', None), 1024)? {
+                let retained = PublicationScope::parse(context.arrangement, &raw)?;
+                if retained.encode()? != scope.encode()? {
+                    return Err(Error::IntegrityFailure);
+                }
+            }
+            return Ok(scope);
+        }
+        let (pair, domain) = self.publication_original_context()?;
+        Ok(PublicationScope {
+            initial: State::initial(&pair, &self.enrollment12()?)?,
+            pair,
+            domain,
+            arrangement: None,
+        })
+    }
+    fn publication_context(&self) -> Result<(Pair, usize)> {
+        let scope = self.publication_scope()?;
+        Ok((scope.pair, scope.domain))
+    }
+    pub fn publication_active_pair(&self) -> Result<Pair> {
+        Ok(self.publication_scope()?.pair)
+    }
+    pub fn publication_anchor(&self) -> Result<Option<Id>> {
+        Ok(self.migration_publication_context()?.map(|c| c.anchor))
+    }
+    fn publication_row_key(&self, tag: u8, id: &Id) -> Result<Vec<u8>> {
+        Ok(self.publication_scope()?.row(tag, Some(id)))
+    }
+    fn publication_state_in(&self, scope: &PublicationScope) -> Result<State> {
+        match self.read(&scope.row(b'w', None), 208)? {
+            Some(raw) => State::parse(&raw),
+            None if scope.arrangement.is_some() => Ok(scope.initial.clone()),
+            None => Err(Error::IntegrityFailure),
+        }
+    }
     fn publication_state(&self) -> Result<State> {
-        State::parse(&self.required(STATE, 208)?)
+        self.publication_state_in(&self.publication_scope()?)
+    }
+    pub(super) fn publication_registry_key(&self) -> Result<Vec<u8>> {
+        Ok(self.publication_scope()?.row(b'g', None))
+    }
+    pub(super) fn publication_check_original_writer(&self, cap: &Capability12) -> Result<()> {
+        let state = State::parse(&self.required(STATE, 208)?)?;
+        let c = cap.fields();
+        if c.grant != state.grant || c.generation != state.generation || c.session != state.session
+        {
+            return Err(Error::IntegrityFailure);
+        }
+        Ok(())
     }
     pub(super) fn publication_funding(&self) -> Result<Funding> {
         match self.read(FUNDING, 32)? {
@@ -485,11 +625,14 @@ impl Store {
         }
     }
     fn publication_tx(&self, id: &Id) -> Result<Tx> {
-        Tx::parse(&self.required(&key(b't', id), 184)?)
+        Tx::parse(&self.required(&self.publication_row_key(b't', id)?, 184)?)
     }
     fn publication_statement(&self, id: &Id) -> Result<Statement> {
+        self.publication_statement_in(id, &self.publication_scope()?)
+    }
+    fn publication_statement_in(&self, id: &Id, scope: &PublicationScope) -> Result<Statement> {
         let raw = self
-            .read(&key(b'x', id), wire::MAX_STATEMENT)?
+            .read(&scope.row(b'x', Some(id)), wire::MAX_STATEMENT)?
             .ok_or(Error::MissingObject)?;
         let s = checked(Statement::parse(&raw))?;
         if checked(s.identity())? != *id {
@@ -498,8 +641,16 @@ impl Store {
         Ok(s)
     }
     fn publication_record(&self, id: &Id, pair: &Pair) -> Result<Record> {
+        self.publication_record_in(id, pair, &self.publication_scope()?)
+    }
+    fn publication_record_in(
+        &self,
+        id: &Id,
+        pair: &Pair,
+        scope: &PublicationScope,
+    ) -> Result<Record> {
         let r = checked(Record::parse(
-            &self.required(&key(b'y', id), RECORD_LEN)?,
+            &self.required(&scope.row(b'y', Some(id)), RECORD_LEN)?,
             pair,
         ))?;
         if r.identity() != *id {
@@ -538,7 +689,28 @@ impl Store {
     /// Authenticate the versioned header before reading or allocating its body.
     /// Each operation still checks its own rights and repeats authorization.
     pub(crate) fn authorize_publication_header(&self, cap: &Capability12) -> Result<()> {
-        self.publication_auth(cap, &[j::READ, j::WRITER, j::RECOVERY])
+        match self.publication_auth(cap, &[j::READ, j::WRITER, j::RECOVERY]) {
+            Err(Error::Denied | Error::Stale) if self.migration_enabled()? => {
+                // A signed historical WRITER may request bounded historical
+                // DATA. The operation still checks exact retained bytes under
+                // Store.write; this header is never mutation authority.
+                let e = self.enrollment12()?;
+                let verified = Capability12::parse(cap.bytes(), &e.pin, &self.metrics)?;
+                let c = verified.fields();
+                if c.right == j::WRITER
+                    && c.namespace == e.namespace
+                    && c.account == e.account
+                    && c.policy == e.policy
+                    && c.lane == e.lane.lane
+                    && c.config == e.lane.config
+                {
+                    Ok(())
+                } else {
+                    Err(Error::Denied)
+                }
+            }
+            out => out,
+        }
     }
     pub(super) fn publication_check_writer(&self, cap: &Capability12) -> Result<()> {
         let s = self.publication_state()?;
@@ -567,6 +739,10 @@ impl Store {
                     Err(Error::ImmutableConflict)
                 };
             }
+            // Exact historical marker retries above remain DATA. A fresh
+            // legacy marker must not bypass any selected S13 epoch, frozen
+            // predecessor, or durable drain intent under this same lock.
+            self.migration_check_original_write()?;
             let e = self.enrollment12()?;
             let d = &pair.domains[domain as usize];
             if d.key != *e.pin.public_key()
@@ -588,7 +764,14 @@ impl Store {
             Ok(())
         })())
     }
-    fn publication_write(&self, b: WriteBatch) -> Result<()> {
+    fn publication_write(&self, mut b: WriteBatch) -> Result<()> {
+        if self.publication_original_enrolled()? || self.migration_publication_context()?.is_some()
+        {
+            let scope = self.publication_scope()?;
+            if scope.arrangement.is_some() {
+                b.put(scope.row(b'v', None), scope.encode()?);
+            }
+        }
         self.db
             .write_opt(b, &durability())
             .map_err(|_| Error::PersistenceUncertain)?;
@@ -596,7 +779,7 @@ impl Store {
         self.barrier()
     }
     fn publication_save_record(&self, b: &mut WriteBatch, r: &Record) -> Result<()> {
-        let k = key(b'y', &r.identity());
+        let k = self.publication_row_key(b'y', &r.identity())?;
         if let Some(old) = self.read(&k, RECORD_LEN)? {
             if old != r.bytes() {
                 return Err(Error::IntegrityFailure);
@@ -708,7 +891,10 @@ impl Store {
         hold: bool,
     ) -> Result<Tx> {
         let encoded = checked(s.encode())?;
-        if self.read(&key(b'i', &s.request), 32)?.is_some() {
+        if self
+            .read(&self.publication_row_key(b'i', &s.request)?, 32)?
+            .is_some()
+        {
             return Err(Error::ImmutableConflict);
         }
         let (members, bytes, charge) = if hold {
@@ -726,8 +912,8 @@ impl Store {
             return Err(Error::Busy);
         }
         self.publication_fund_batch(b, f)?;
-        b.put(key(b'x', &id), encoded);
-        b.put(key(b'i', &s.request), id);
+        b.put(self.publication_row_key(b'x', &id)?, encoded);
+        b.put(self.publication_row_key(b'i', &s.request)?, id);
         Ok(Tx {
             records: [ZERO; 5],
             charge,
@@ -783,12 +969,99 @@ impl Store {
         }
         Ok(())
     }
+    /// Retained signed responses are historical DATA, even after selection.
+    /// This path cannot create a record, debit, head change or writer permit.
+    fn publication_historical_retry(
+        &self,
+        cap: &Capability12,
+        id: Id,
+        candidate: Option<&Statement>,
+        index: usize,
+        peers: &[(usize, Id)],
+        phase: Option<u8>,
+    ) -> Result<Option<Record>> {
+        if !self.migration_enabled()? {
+            return Ok(None);
+        }
+        let _guard = self.write.lock().map_err(|_| Error::StorageUnavailable)?;
+        let active = self.publication_scope()?;
+        for scope in self.publication_retained_scopes()? {
+            if scope.arrangement == active.arrangement {
+                continue;
+            }
+            let Some(raw) = self.read(&scope.row(b't', Some(&id)), 184)? else {
+                continue;
+            };
+            let stored = self.publication_statement_in(&id, &scope)?;
+            if candidate.is_some_and(|s| s != &stored) {
+                return Err(Error::ImmutableConflict);
+            }
+            let e = self.enrollment12()?;
+            let verified = Capability12::parse(cap.bytes(), &e.pin, &self.metrics)?;
+            let c = verified.fields();
+            if c.namespace != e.namespace
+                || c.account != e.account
+                || c.policy != e.policy
+                || c.lane != e.lane.lane
+                || c.config != e.lane.config
+            {
+                return Err(Error::Denied);
+            }
+            if c.right == j::RECOVERY {
+                self.authorize12(cap)?;
+            } else if c.right != j::WRITER
+                || stored.kind == wire::FENCE
+                || c.generation != stored.generation
+                || c.session != stored.session
+            {
+                return Err(Error::Denied);
+            }
+            if matches!((index, scope.domain), (2 | 4, 1) | (3, 0)) {
+                return Err(Error::Denied);
+            }
+            if phase == Some(wire::ABORT) && c.right != j::RECOVERY {
+                return Err(Error::Denied);
+            }
+            let tx = Tx::parse(&raw)?;
+            let index = if index == usize::MAX {
+                if (scope.domain == 0 && !peers.is_empty())
+                    || (scope.domain == 1 && peers.is_empty())
+                {
+                    return Err(Error::ImmutableConflict);
+                }
+                scope.domain
+            } else {
+                index
+            };
+            if tx.records[index] == ZERO
+                || peers
+                    .iter()
+                    .any(|(i, expected)| tx.records[*i] != *expected)
+            {
+                return Err(Error::ImmutableConflict);
+            }
+            let record = self.publication_record_in(&tx.records[index], &scope.pair, &scope)?;
+            if phase.is_some_and(|phase| record.fields().phase != phase) {
+                return Err(Error::ImmutableConflict);
+            }
+            self.audit_inner()?;
+            return Ok(Some(record));
+        }
+        Ok(None)
+    }
     pub fn publication_prepare(
         &self,
         cap: &Capability12,
         s: &Statement,
         peer: Option<&Record>,
     ) -> Result<Record> {
+        let id = checked(s.identity())?;
+        let peers = peer.map(|r| vec![(0, r.identity())]).unwrap_or_default();
+        if let Some(record) =
+            self.publication_historical_retry(cap, id, Some(s), usize::MAX, &peers, None)?
+        {
+            return Ok(record);
+        }
         self.publication_auth(
             cap,
             &[if s.kind == wire::FENCE {
@@ -812,7 +1085,7 @@ impl Store {
             )?;
             let (pair, domain) = self.publication_context()?;
             let id = checked(s.identity())?;
-            if let Some(raw) = self.read(&key(b't', &id), 184)? {
+            if let Some(raw) = self.read(&self.publication_row_key(b't', &id)?, 184)? {
                 let tx = Tx::parse(&raw)?;
                 let index = domain;
                 if (domain == 0 && peer.is_some())
@@ -825,7 +1098,17 @@ impl Store {
                 }
                 return Err(Error::ImmutableConflict);
             }
+            self.migration_check_write()?;
+            if self.migration_enabled()? {
+                self.publication_require_complete_history()?;
+            }
             let mut state = self.publication_state()?;
+            if self.publication_scope()?.arrangement.is_some()
+                && state.publication == ZERO
+                && s.kind != wire::FENCE
+            {
+                return Err(Error::Denied);
+            }
             self.publication_check_candidate(&pair, domain, s, &state)?;
             let peer_id = if domain == 0 {
                 if peer.is_some() {
@@ -858,8 +1141,8 @@ impl Store {
             tx.records[domain] = record.identity();
             state.pending = id;
             self.publication_save_record(&mut b, &record)?;
-            b.put(key(b't', &id), tx.encode());
-            b.put(STATE, state.encode());
+            b.put(self.publication_row_key(b't', &id)?, tx.encode());
+            b.put(self.publication_scope()?.row(b'w', None), state.encode());
             self.publication_write(b)?;
             self.audit_inner()?;
             Ok(record)
@@ -872,6 +1155,21 @@ impl Store {
         peer: Option<&Record>,
         commit: bool,
     ) -> Result<Record> {
+        let peers = if commit {
+            vec![(1, peer.map_or(ZERO, Record::identity))]
+        } else {
+            Vec::new()
+        };
+        if let Some(record) = self.publication_historical_retry(
+            cap,
+            id,
+            None,
+            2,
+            &peers,
+            Some(if commit { wire::COMMIT } else { wire::ABORT }),
+        )? {
+            return Ok(record);
+        }
         self.publication_auth(
             cap,
             if commit {
@@ -913,6 +1211,7 @@ impl Store {
                     Err(Error::ImmutableConflict)
                 };
             }
+            self.migration_check_write()?;
             let mut state = self.publication_state()?;
             if state.pending != id || tx.records[0] == ZERO {
                 return Err(Error::ImmutableConflict);
@@ -944,8 +1243,8 @@ impl Store {
                 self.publication_registry(&mut b, &s, domain, &state)?
             }
             self.publication_save_record(&mut b, &r)?;
-            b.put(key(b't', &id), tx.encode());
-            b.put(STATE, state.encode());
+            b.put(self.publication_row_key(b't', &id)?, tx.encode());
+            b.put(self.publication_scope()?.row(b'w', None), state.encode());
             self.publication_write(b)?;
             self.audit_inner()?;
             Ok(r)
@@ -958,6 +1257,16 @@ impl Store {
         prepare: &Record,
         decision: &Record,
     ) -> Result<Record> {
+        if let Some(record) = self.publication_historical_retry(
+            cap,
+            checked(s.identity())?,
+            Some(s),
+            3,
+            &[(0, prepare.identity()), (2, decision.identity())],
+            None,
+        )? {
+            return Ok(record);
+        }
         self.publication_auth(cap, &[j::WRITER, j::RECOVERY])?;
         let _g = self.write.lock().map_err(|_| Error::StorageUnavailable)?;
         self.guarded((|| {
@@ -979,7 +1288,7 @@ impl Store {
             checked(decision.matches(s, if commit { wire::COMMIT } else { wire::ABORT }))?;
             let mut state = self.publication_state()?;
             let mut b = WriteBatch::default();
-            let mut tx = if let Some(raw) = self.read(&key(b't', &id), 184)? {
+            let mut tx = if let Some(raw) = self.read(&self.publication_row_key(b't', &id)?, 184)? {
                 Tx::parse(&raw)?
             } else {
                 if commit || decision.fields().peer_record != prepare.identity() {
@@ -1005,6 +1314,7 @@ impl Store {
             if commit && (tx.records[1] == ZERO || decision.fields().peer_record != tx.records[1]) {
                 return Err(Error::Denied);
             }
+            self.migration_check_write()?;
             tx.records[0] = prepare.identity();
             tx.records[2] = decision.identity();
             self.publication_save_record(&mut b, prepare)?;
@@ -1032,14 +1342,19 @@ impl Store {
                 self.publication_release(&mut b, &mut tx)?
             }
             self.publication_save_record(&mut b, &r)?;
-            b.put(key(b't', &id), tx.encode());
-            b.put(STATE, state.encode());
+            b.put(self.publication_row_key(b't', &id)?, tx.encode());
+            b.put(self.publication_scope()?.row(b'w', None), state.encode());
             self.publication_write(b)?;
             self.audit_inner()?;
             Ok(r)
         })())
     }
     pub fn publication_settle(&self, cap: &Capability12, id: Id, peer: &Record) -> Result<Record> {
+        if let Some(record) =
+            self.publication_historical_retry(cap, id, None, 4, &[(3, peer.identity())], None)?
+        {
+            return Ok(record);
+        }
         self.publication_auth(cap, &[j::WRITER, j::RECOVERY])?;
         let _g = self.write.lock().map_err(|_| Error::StorageUnavailable)?;
         self.guarded((|| {
@@ -1062,6 +1377,7 @@ impl Store {
                     Err(Error::ImmutableConflict)
                 };
             }
+            self.migration_check_write()?;
             let mut state = self.publication_state()?;
             if state.pending != id || tx.records[2] == ZERO {
                 return Err(Error::ImmutableConflict);
@@ -1101,8 +1417,8 @@ impl Store {
             state.pending = ZERO;
             self.publication_release(&mut b, &mut tx)?;
             self.publication_save_record(&mut b, &r)?;
-            b.put(key(b't', &id), tx.encode());
-            b.put(STATE, state.encode());
+            b.put(self.publication_row_key(b't', &id)?, tx.encode());
+            b.put(self.publication_scope()?.row(b'w', None), state.encode());
             self.publication_write(b)?;
             self.audit_inner()?;
             Ok(r)
@@ -1130,10 +1446,21 @@ impl Store {
             generation: state.generation,
             right: j::WRITER,
         })?;
-        b.put(j::REGISTRY, cap.bytes());
+        b.put(self.publication_registry_key()?, cap.bytes());
         Ok(())
     }
     fn publication_ready(&self, state: &State, domain: usize) -> Result<bool> {
+        if self
+            .migration_publication_context()?
+            .is_some_and(|context| !context.ready)
+        {
+            return Ok(false);
+        }
+        match self.migration_check_write() {
+            Err(Error::Stale | Error::Busy) => return Ok(false),
+            Err(error) => return Err(error),
+            Ok(()) => (),
+        }
         if state.pending != ZERO || state.publication == ZERO {
             return Ok(false);
         }
@@ -1155,22 +1482,35 @@ impl Store {
         let _g = self.write.lock().map_err(|_| Error::StorageUnavailable)?;
         self.guarded((|| {
             self.audit_inner()?;
+            self.publication_auth(cap, &[j::READ, j::RECOVERY, j::WRITER])?;
+            // A durable migration tombstone is an authenticated stale epoch,
+            // distinct from ordinary expired protection's guarded snapshot.
+            // Historical GET continues to return the retained signed DATA.
+            match self.migration_check_write() {
+                Err(Error::Stale) => return Err(Error::Stale),
+                Err(Error::Busy) | Ok(()) => (),
+                Err(error) => return Err(error),
+            }
             let (pair, domain) = self.publication_context()?;
             let state = self.publication_state()?;
             let mut records = self.publication_local_records(&pair, domain)?;
-            if floor_revision > state.revision {
-                return Err(Error::ImmutableConflict);
-            }
-            let floor = if floor_revision == 0 {
-                checked(pair.identity())?
+            let floor = if floor_revision > state.revision {
+                None
+            } else if floor_revision == 0 {
+                Some(checked(pair.identity())?)
             } else {
-                records
-                    .iter()
-                    .find(|r| r.fields().revision == floor_revision)
-                    .ok_or(Error::IntegrityFailure)?
-                    .identity()
+                Some(
+                    records
+                        .iter()
+                        .find(|r| r.fields().revision == floor_revision)
+                        .ok_or(Error::IntegrityFailure)?
+                        .identity(),
+                )
             };
-            if floor != floor_cut {
+            if floor != Some(floor_cut) {
+                if self.publication_historical_cursor(&pair, floor_revision, floor_cut)? {
+                    return Err(Error::Stale);
+                }
                 return Err(Error::ImmutableConflict);
             }
             records.retain(|r| r.fields().revision > floor_revision);
@@ -1190,21 +1530,70 @@ impl Store {
             Ok(Observation { snapshot, records })
         })())
     }
+    /// Caller holds Store.write after authentication and the complete audit.
+    /// A cursor from a genuinely retained different pair is a stale epoch, not
+    /// a fork of the active pair. Never infer history from an unknown cut, and
+    /// never suppress a failed scope/state/record integrity check.
+    fn publication_historical_cursor(
+        &self,
+        current: &Pair,
+        revision: u64,
+        cut: Id,
+    ) -> Result<bool> {
+        if self.migration_publication_context()?.is_none() {
+            return Ok(false);
+        }
+        let current = checked(current.identity())?;
+        for scope in self.publication_retained_scopes()? {
+            let historical = checked(scope.pair.identity())?;
+            // Original legacy and S13 genesis row scopes can share one Pair.
+            // Their records cannot reclassify a malformed current-pair cursor.
+            if historical == current || revision > self.publication_state_in(&scope)?.revision {
+                continue;
+            }
+            if revision == 0 {
+                if cut == historical {
+                    return Ok(true);
+                }
+            } else if self
+                .publication_local_records_in(&scope.pair, scope.domain, &scope)?
+                .iter()
+                .any(|record| record.fields().revision == revision && record.identity() == cut)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
     pub fn publication_get(&self, cap: &Capability12, id: Id) -> Result<Transaction> {
         self.publication_auth(cap, &[j::READ, j::RECOVERY, j::WRITER])?;
         let _g = self.write.lock().map_err(|_| Error::StorageUnavailable)?;
         self.guarded((|| {
             self.audit_inner()?;
-            let (pair, _) = self.publication_context()?;
-            let statement = self.publication_statement(&id)?;
-            let tx = self.publication_tx(&id)?;
-            let mut records = Vec::new();
-            for id in tx.records {
-                if id != ZERO {
-                    records.push(self.publication_record(&id, &pair)?)
-                }
+            self.publication_auth(cap, &[j::READ, j::RECOVERY, j::WRITER])?;
+            let mut scopes = self.publication_retained_scopes()?;
+            let active = self.publication_scope()?;
+            if !scopes
+                .iter()
+                .any(|scope| scope.arrangement == active.arrangement)
+            {
+                scopes.push(active);
             }
-            Ok(Transaction { statement, records })
+            for scope in scopes {
+                let Some(raw) = self.read(&scope.row(b't', Some(&id)), 184)? else {
+                    continue;
+                };
+                let tx = Tx::parse(&raw)?;
+                let statement = self.publication_statement_in(&id, &scope)?;
+                let mut records = Vec::new();
+                for id in tx.records {
+                    if id != ZERO {
+                        records.push(self.publication_record_in(&id, &scope.pair, &scope)?);
+                    }
+                }
+                return Ok(Transaction { statement, records });
+            }
+            Err(Error::MissingObject)
         })())
     }
     pub fn publication_current(&self, cap: &Capability12) -> Result<Transaction> {
@@ -1212,6 +1601,7 @@ impl Store {
         let _g = self.write.lock().map_err(|_| Error::StorageUnavailable)?;
         self.guarded((|| {
             self.audit_inner()?;
+            self.publication_auth(cap, &[j::READ, j::RECOVERY, j::WRITER])?;
             let (pair, _) = self.publication_context()?;
             let state = self.publication_state()?;
             if state.publication == ZERO {
@@ -1237,8 +1627,10 @@ impl Store {
         let _g = self.write.lock().map_err(|_| Error::StorageUnavailable)?;
         self.guarded((|| {
             self.audit_inner()?;
+            self.publication_auth(cap, &[j::RECOVERY])?;
             let (pair, domain) = self.publication_context()?;
             let state = self.publication_state()?;
+            self.migration_check_write()?;
             let s = committed.statement();
             if s.kind != wire::FENCE
                 || s.pair != checked(pair.identity())?
@@ -1251,18 +1643,27 @@ impl Store {
                 return Err(Error::Denied);
             }
             j::Capability12::parse(
-                &self.required(j::REGISTRY, j::CAP_LEN12)?,
+                &self.required(&self.publication_registry_key()?, j::CAP_LEN12)?,
                 &self.signer.pin,
                 &self.metrics,
             )
         })())
     }
     fn publication_local_records(&self, pair: &Pair, domain: usize) -> Result<Vec<Record>> {
+        self.publication_local_records_in(pair, domain, &self.publication_scope()?)
+    }
+    fn publication_local_records_in(
+        &self,
+        pair: &Pair,
+        domain: usize,
+        scope: &PublicationScope,
+    ) -> Result<Vec<Record>> {
+        let prefix = scope.row(b'y', None);
         let mut it = self.db.raw_iterator();
-        it.seek(b"y\x01");
+        it.seek(&prefix);
         let mut rows = Vec::new();
         let mut seen = 0;
-        while it.valid() && it.key().is_some_and(|k| k.starts_with(b"y\x01")) {
+        while it.valid() && it.key().is_some_and(|k| k.starts_with(&prefix)) {
             seen += 1;
             if seen > wire::MAX_TRANSACTIONS * 5 {
                 return Err(Error::IntegrityFailure);
@@ -1281,7 +1682,19 @@ impl Store {
         Ok(rows)
     }
     pub(super) fn publication_key(&self, k: &[u8], v: &[u8]) -> bool {
-        (k == MARKER && v.len() <= 512)
+        (k.len() >= 34
+            && k[1] == 3
+            && match k[0] {
+                b'v' => k.len() == 34 && v.len() <= 1024,
+                b'w' => k.len() == 34 && v.len() == 208,
+                b'g' => k.len() == 34 && v.len() == j::CAP_LEN12,
+                b'x' => k.len() == 66 && v.len() <= wire::MAX_STATEMENT,
+                b'y' => k.len() == 66 && v.len() == RECORD_LEN,
+                b't' => k.len() == 66 && v.len() == 184,
+                b'i' => k.len() == 66 && v.len() == 32,
+                _ => false,
+            })
+            || (k == MARKER && v.len() <= 512)
             || (k == STATE && v.len() == 208)
             || (k == FUNDING && v.len() == 32)
             || (k.len() == 34
@@ -1308,31 +1721,295 @@ impl Store {
             }
             return it.status().map_err(|_| Error::IntegrityFailure);
         }
-        let (pair, domain) = self.publication_context()?;
-        let e = self.enrollment12()?;
-        let mut state = State::initial(&pair, &e)?;
+        let mut expected_keys = BTreeSet::new();
+        if self.read(FUNDING, 32)?.is_some() {
+            expected_keys.insert(FUNDING.to_vec());
+        }
+        let mut funding = Funding::default();
+        for scope in self.publication_retained_scopes()? {
+            let (f, keys) = self.publication_audit_scope(&scope)?;
+            funding.spent = funding
+                .spent
+                .checked_add(f.spent)
+                .ok_or(Error::IntegrityFailure)?;
+            funding.members = funding
+                .members
+                .checked_add(f.members)
+                .ok_or(Error::IntegrityFailure)?;
+            funding.bytes = funding
+                .bytes
+                .checked_add(f.bytes)
+                .ok_or(Error::IntegrityFailure)?;
+            funding.transactions = funding
+                .transactions
+                .checked_add(f.transactions)
+                .ok_or(Error::IntegrityFailure)?;
+            expected_keys.extend(keys);
+        }
+        if funding != self.publication_funding()?
+            || funding.transactions > wire::MAX_TRANSACTIONS as u64
+        {
+            return Err(Error::IntegrityFailure);
+        }
+        let mut actual = BTreeSet::new();
+        let mut bytes = 0usize;
+        let mut it = self.db.raw_iterator();
+        it.seek_to_first();
+        while it.valid() {
+            let k = it.key().ok_or(Error::IntegrityFailure)?;
+            let v = it.value().ok_or(Error::IntegrityFailure)?;
+            if self.publication_key(k, v) {
+                actual.insert(k.to_vec());
+                bytes = bytes
+                    .checked_add(k.len() + v.len())
+                    .ok_or(Error::IntegrityFailure)?;
+            }
+            it.next()
+        }
+        it.status().map_err(|_| Error::IntegrityFailure)?;
+        if actual != expected_keys || bytes > wire::RESERVED_METADATA {
+            return Err(Error::IntegrityFailure);
+        }
+        Ok(())
+    }
+    /// Caller holds Store.write. Maintenance authenticates independently and
+    /// receives historical DATA only, never a current-writer capability.
+    pub(super) fn publication_migration_binding(&self) -> Result<(Id, u64, Id, Id)> {
+        let state = self.publication_state()?;
+        Ok((state.head, state.generation, state.session, state.pending))
+    }
+    /// Complete active arrangement transaction history, ordered from its
+    /// independently enrolled genesis. Caller holds Store.write.
+    pub fn publication_history_data(&self) -> Result<Vec<Transaction>> {
+        let scope = self.publication_scope()?;
+        let mut rows = Vec::new();
+        let prefix = scope.row(b't', None);
+        let mut it = self.db.raw_iterator();
+        it.seek(&prefix);
+        while it.valid() && it.key().is_some_and(|k| k.starts_with(&prefix)) {
+            if rows.len() >= wire::MAX_TRANSACTIONS {
+                return Err(Error::IntegrityFailure);
+            }
+            let k = it.key().ok_or(Error::IntegrityFailure)?;
+            let id: Id = k
+                .get(prefix.len()..)
+                .ok_or(Error::IntegrityFailure)?
+                .try_into()
+                .map_err(|_| Error::IntegrityFailure)?;
+            let tx = Tx::parse(it.value().ok_or(Error::IntegrityFailure)?)?;
+            let statement = self.publication_statement_in(&id, &scope)?;
+            let mut records = Vec::new();
+            for id in tx.records {
+                if id != ZERO {
+                    records.push(self.publication_record_in(&id, &scope.pair, &scope)?);
+                }
+            }
+            rows.push(Transaction { statement, records });
+            it.next();
+        }
+        it.status().map_err(|_| Error::IntegrityFailure)?;
+        rows.sort_by_key(|tx| tx.records.first().map_or(u64::MAX, |r| r.fields().revision));
+        Ok(rows)
+    }
+    fn publication_require_complete_history(&self) -> Result<()> {
+        let scope = self.publication_scope()?;
+        let rows = self.publication_history_data()?;
+        let mut domains: [Vec<Record>; 2] = [Vec::new(), Vec::new()];
+        for tx in rows {
+            if !tx
+                .records
+                .iter()
+                .any(|r| matches!(r.fields().phase, wire::SETTLED_COMMIT | wire::SETTLED_ABORT))
+            {
+                return Err(Error::Busy);
+            }
+            for record in tx.records {
+                domains[record.fields().domain as usize].push(record);
+            }
+        }
+        for records in &mut domains {
+            records.sort_by_key(|r| r.fields().revision);
+            let mut revision = 0u64;
+            let mut cut = checked(scope.pair.identity())?;
+            for record in records {
+                if revision.checked_add(1) != Some(record.fields().revision)
+                    || record.fields().previous != cut
+                {
+                    return Err(Error::IntegrityFailure);
+                }
+                revision = record.fields().revision;
+                cut = record.identity();
+            }
+        }
+        Ok(())
+    }
+    /// Carry A's authentic settlement to B before another operation starts.
+    /// Exact retries remain available after FREEZE; new retained records obey
+    /// the barrier. No signing, head change, hold release, grant, debit or authority follows.
+    pub fn publication_retain_terminal(
+        &self,
+        cap: &Capability12,
+        terminal: &Transaction,
+    ) -> Result<()> {
+        self.publication_auth(cap, &[j::WRITER, j::RECOVERY])?;
+        let _guard = self.write.lock().map_err(|_| Error::StorageUnavailable)?;
+        self.guarded((|| {
+            self.audit_inner()?;
+            self.publication_auth(cap, &[j::WRITER, j::RECOVERY])?;
+            let scope = self.publication_scope()?;
+            let id = checked(terminal.statement.identity())?;
+            if terminal.statement.pair != checked(scope.pair.identity())? {
+                return Err(Error::Denied);
+            }
+            let stored = self.publication_statement(&id)?;
+            if checked(stored.encode())? != checked(terminal.statement.encode())? {
+                return Err(Error::ImmutableConflict);
+            }
+            let mut tx = self.publication_tx(&id)?;
+            let mut positions = [ZERO; 5];
+            for raw in &terminal.records {
+                let r = checked(Record::parse(raw.bytes(), &scope.pair))?;
+                checked(r.matches(&terminal.statement, r.fields().phase))?;
+                let i = match r.fields().phase {
+                    wire::PREPARED_A => 0,
+                    wire::PREPARED_B => 1,
+                    wire::COMMIT | wire::ABORT => 2,
+                    wire::RESOLVED_COMMIT | wire::RESOLVED_ABORT => 3,
+                    wire::SETTLED_COMMIT | wire::SETTLED_ABORT => 4,
+                    _ => return Err(Error::Denied),
+                };
+                if positions[i] != ZERO {
+                    return Err(Error::Invalid);
+                }
+                positions[i] = r.identity();
+            }
+            if positions[4] == ZERO || positions[..4] != tx.records[..4] {
+                return Err(Error::Denied);
+            }
+            if tx.records[4] != ZERO {
+                return if tx.records[4] == positions[4] {
+                    Ok(())
+                } else {
+                    Err(Error::ImmutableConflict)
+                };
+            }
+            self.migration_check_write()?;
+            if scope.domain != 1 || tx.records[3] == ZERO {
+                return Err(Error::Denied);
+            }
+            let settled = terminal
+                .records
+                .iter()
+                .find(|r| r.identity() == positions[4])
+                .ok_or(Error::Invalid)?;
+            let decision = self.publication_record(&tx.records[2], &scope.pair)?;
+            checked(settled.matches(
+                &stored,
+                if decision.fields().phase == wire::COMMIT {
+                    wire::SETTLED_COMMIT
+                } else {
+                    wire::SETTLED_ABORT
+                },
+            ))?;
+            if settled.fields().peer_record != tx.records[3]
+                || settled.fields().previous != tx.records[2]
+                || decision.fields().revision.checked_add(1) != Some(settled.fields().revision)
+            {
+                return Err(Error::Denied);
+            }
+            let mut batch = WriteBatch::default();
+            self.publication_save_record(&mut batch, settled)?;
+            tx.records[4] = settled.identity();
+            batch.put(self.publication_row_key(b't', &id)?, tx.encode());
+            self.publication_write(batch)?;
+            self.audit_inner()?;
+            Ok(())
+        })())
+    }
+    fn publication_retained_scopes(&self) -> Result<Vec<PublicationScope>> {
+        let mut scopes = Vec::new();
+        if self.publication_original_enrolled()? {
+            let (pair, domain) = self.publication_original_context()?;
+            scopes.push(PublicationScope {
+                initial: State::initial(&pair, &self.enrollment12()?)?,
+                pair,
+                domain,
+                arrangement: None,
+            });
+        }
+        let mut it = self.db.raw_iterator();
+        it.seek(b"v\x03");
+        while it.valid() && it.key().is_some_and(|k| k.starts_with(b"v\x03")) {
+            if scopes.len() >= 3 {
+                return Err(Error::IntegrityFailure);
+            }
+            let k = it.key().ok_or(Error::IntegrityFailure)?;
+            let arrangement: Id = k
+                .get(2..)
+                .ok_or(Error::IntegrityFailure)?
+                .try_into()
+                .map_err(|_| Error::IntegrityFailure)?;
+            let scope =
+                PublicationScope::parse(arrangement, it.value().ok_or(Error::IntegrityFailure)?)?;
+            let context = self.migration_publication_context_for(arrangement)?;
+            let e = self.enrollment12()?;
+            let d = &scope.pair.domains[scope.domain];
+            if context.arrangement != arrangement
+                || context.pair != scope.pair
+                || context.domain != scope.domain
+                || context.head != scope.initial.head
+                || context.generation != scope.initial.generation
+                || context.session != scope.initial.session
+                || d.service != *e.pin.service()
+                || d.key != *e.pin.public_key()
+                || d.enrollment != e.identity(&self.metrics)
+            {
+                return Err(Error::IntegrityFailure);
+            }
+            scopes.push(scope);
+            it.next();
+        }
+        it.status().map_err(|_| Error::IntegrityFailure)?;
+        Ok(scopes)
+    }
+    fn publication_audit_scope(
+        &self,
+        scope: &PublicationScope,
+    ) -> Result<(Funding, BTreeSet<Vec<u8>>)> {
+        let pair = &scope.pair;
+        let domain = scope.domain;
+        let mut state = scope.initial.clone();
         let mut transactions = BTreeMap::new();
         let mut expected_keys = BTreeSet::new();
-        for k in [MARKER, STATE, FUNDING] {
-            expected_keys.insert(k.to_vec());
+        if scope.arrangement.is_none() {
+            expected_keys.insert(MARKER.to_vec());
+            expected_keys.insert(STATE.to_vec());
+        } else if self.read(&scope.row(b'v', None), 1024)?.is_some() {
+            expected_keys.insert(scope.row(b'v', None));
+            expected_keys.insert(scope.row(b'w', None));
+        }
+        if scope.arrangement.is_some() && self.read(&scope.row(b'g', None), j::CAP_LEN12)?.is_some()
+        {
+            expected_keys.insert(scope.row(b'g', None));
         }
         let mut funding = Funding::default();
         let mut it = self.db.raw_iterator();
-        it.seek(b"t\x01");
-        while it.valid() && it.key().is_some_and(|k| k.starts_with(b"t\x01")) {
+        let prefix = scope.row(b't', None);
+        it.seek(&prefix);
+        while it.valid() && it.key().is_some_and(|k| k.starts_with(&prefix)) {
             if transactions.len() >= wire::MAX_TRANSACTIONS {
                 return Err(Error::IntegrityFailure);
             }
             let k = it.key().ok_or(Error::IntegrityFailure)?;
             let id: Id = k
-                .get(2..)
+                .get(prefix.len()..)
                 .ok_or(Error::IntegrityFailure)?
                 .try_into()
                 .map_err(|_| Error::IntegrityFailure)?;
             let tx = Tx::parse(it.value().ok_or(Error::IntegrityFailure)?)?;
-            let s = self.publication_statement(&id)?;
+            let s = self.publication_statement_in(&id, scope)?;
             if s.pair != checked(pair.identity())?
-                || self.required(&key(b'i', &s.request), 32)? != id
+                || self.required(&scope.row(b'i', Some(&s.request)), 32)? != id
             {
                 return Err(Error::IntegrityFailure);
             }
@@ -1382,15 +2059,15 @@ impl Store {
                 .ok_or(Error::IntegrityFailure)?;
             funding.transactions += 1;
             for prefix in [b't', b'x'] {
-                expected_keys.insert(key(prefix, &id));
+                expected_keys.insert(scope.row(prefix, Some(&id)));
             }
-            expected_keys.insert(key(b'i', &s.request));
+            expected_keys.insert(scope.row(b'i', Some(&s.request)));
             let phases = [wire::PREPARED_A, wire::PREPARED_B, 0, 0, 0];
             for (index, id) in tx.records.iter().enumerate() {
                 if *id == ZERO {
                     continue;
                 }
-                let r = self.publication_record(id, &pair)?;
+                let r = self.publication_record_in(id, pair, scope)?;
                 checked(r.matches(
                     &s,
                     if index == 2 {
@@ -1415,18 +2092,18 @@ impl Store {
                         phases[index]
                     },
                 ))?;
-                expected_keys.insert(key(b'y', id));
+                expected_keys.insert(scope.row(b'y', Some(id)));
             }
             for (index, previous) in [(1, 0), (3, 2), (4, 3)] {
                 if tx.records[index] != ZERO {
-                    let r = self.publication_record(&tx.records[index], &pair)?;
+                    let r = self.publication_record_in(&tx.records[index], pair, scope)?;
                     if r.fields().peer_record != tx.records[previous] {
                         return Err(Error::IntegrityFailure);
                     }
                 }
             }
             if tx.records[2] != ZERO {
-                let r = self.publication_record(&tx.records[2], &pair)?;
+                let r = self.publication_record_in(&tx.records[2], pair, scope)?;
                 if r.fields().peer_record
                     != tx.records[if r.fields().phase == wire::COMMIT {
                         1
@@ -1439,8 +2116,8 @@ impl Store {
             }
             for (old, new) in [(0, 2), (2, 4), (1, 3)] {
                 if tx.records[old] != ZERO && tx.records[new] != ZERO {
-                    let a = self.publication_record(&tx.records[old], &pair)?;
-                    let b = self.publication_record(&tx.records[new], &pair)?;
+                    let a = self.publication_record_in(&tx.records[old], pair, scope)?;
+                    let b = self.publication_record_in(&tx.records[new], pair, scope)?;
                     if b.fields().previous != a.identity()
                         || a.fields().revision.checked_add(1) != Some(b.fields().revision)
                     {
@@ -1452,7 +2129,7 @@ impl Store {
             it.next();
         }
         it.status().map_err(|_| Error::IntegrityFailure)?;
-        for r in self.publication_local_records(&pair, domain)? {
+        for r in self.publication_local_records_in(pair, domain, scope)? {
             let (s, tx) = transactions
                 .get(&r.fields().statement)
                 .ok_or(Error::IntegrityFailure)?;
@@ -1513,35 +2190,26 @@ impl Store {
             state.revision = r.fields().revision;
             state.cut = r.identity();
         }
-        if state != self.publication_state()? || funding != self.publication_funding()? {
+        if state != self.publication_state_in(scope)? {
             return Err(Error::IntegrityFailure);
         }
-        let cap = Capability12::parse(
-            &self.required(j::REGISTRY, j::CAP_LEN12)?,
-            &self.signer.pin,
-            &self.metrics,
-        )?;
-        self.publication_check_writer(&cap)?;
-        let mut actual = BTreeSet::new();
-        let mut bytes = 0usize;
-        let mut it = self.db.raw_iterator();
-        it.seek_to_first();
-        while it.valid() {
-            let k = it.key().ok_or(Error::IntegrityFailure)?;
-            let v = it.value().ok_or(Error::IntegrityFailure)?;
-            if self.publication_key(k, v) {
-                actual.insert(k.to_vec());
-                bytes = bytes
-                    .checked_add(k.len() + v.len())
-                    .ok_or(Error::IntegrityFailure)?;
+        if state.grant != ZERO {
+            let cap = Capability12::parse(
+                &self.required(&scope.row(b'g', None), j::CAP_LEN12)?,
+                &self.signer.pin,
+                &self.metrics,
+            )?;
+            let c = cap.fields();
+            if c.grant != state.grant
+                || c.generation != state.generation
+                || c.session != state.session
+            {
+                return Err(Error::IntegrityFailure);
             }
-            it.next()
-        }
-        it.status().map_err(|_| Error::IntegrityFailure)?;
-        if actual != expected_keys || bytes > wire::RESERVED_METADATA {
+        } else if !transactions.is_empty() && state.publication != ZERO {
             return Err(Error::IntegrityFailure);
         }
-        Ok(())
+        Ok((funding, expected_keys))
     }
     #[cfg(test)]
     pub fn test_publication_oracle(&self) -> Result<[u64; 8]> {
@@ -1600,7 +2268,7 @@ impl Header {
     ) -> Result<Self> {
         if raw.len() != HEADER
             || &raw[..9] != b"PNDRPUBQ\x01"
-            || !(PREPARE..=CURRENT).contains(&raw[9])
+            || !(PREPARE..=RETAIN_TERMINAL).contains(&raw[9])
         {
             return Err(Error::Invalid);
         }
@@ -1623,7 +2291,7 @@ impl Header {
     }
 }
 pub fn request(op: u8, cap: &Capability12, query: Id, body: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-    if !(PREPARE..=CURRENT).contains(&op) || body.len() > MAX_BODY {
+    if !(PREPARE..=RETAIN_TERMINAL).contains(&op) || body.len() > MAX_BODY {
         return Err(Error::Invalid);
     }
     let mut v = Zeroizing::new(((HEADER + body.len()) as u32).to_be_bytes().to_vec());
@@ -1672,12 +2340,34 @@ pub fn writer_body(c: &wire::Committed) -> Result<Vec<u8>> {
     Ok(v)
 }
 impl Store {
+    fn publication_request_pair(&self, op: u8, body: &[u8]) -> Result<Pair> {
+        let active = self.publication_scope()?;
+        if !self.migration_enabled()? {
+            return Ok(active.pair);
+        }
+        let mut c = Cursor::new(body);
+        let (statement_pair, id) = match op {
+            PREPARE | RESOLVE => (Some(checked(Statement::parse(c.blob()?))?.pair), None),
+            COMMIT | ABORT | SETTLE => (None, Some(c.id()?)),
+            _ => return Ok(active.pair),
+        };
+        for scope in self.publication_retained_scopes()? {
+            let matches_id = match id {
+                Some(id) => self.read(&scope.row(b't', Some(&id)), 184)?.is_some(),
+                None => false,
+            };
+            if statement_pair == Some(checked(scope.pair.identity())?) || matches_id {
+                return Ok(scope.pair);
+            }
+        }
+        Ok(active.pair)
+    }
     pub fn handle_publication(&self, h: &Header, body: &[u8]) -> Result<Vec<u8>> {
         if body.len() != h.length {
             return Err(Error::Invalid);
         }
         self.authorize_publication_header(&h.capability)?;
-        let (pair, _) = self.publication_context()?;
+        let pair = self.publication_request_pair(h.op, body)?;
         let mut r = Cursor::new(body);
         let out = match h.op {
             PREPARE => {
@@ -1752,6 +2442,11 @@ impl Store {
                     [raw[0], raw[1], raw[2], raw[3], raw[4]],
                 ))?;
                 self.publication_writer(&h.capability, &c)?.bytes().to_vec()
+            }
+            RETAIN_TERMINAL => {
+                let terminal = Transaction::parse(body, &pair)?;
+                self.publication_retain_terminal(&h.capability, &terminal)?;
+                Vec::new()
             }
             _ => return Err(Error::Invalid),
         };

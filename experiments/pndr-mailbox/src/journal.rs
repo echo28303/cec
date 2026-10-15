@@ -1312,8 +1312,8 @@ impl Store {
         if !cap.fields.enrolled(e) || cap.fields.right != WRITER {
             return Err(Error::IntegrityFailure);
         }
-        if self.publication_enrolled()? {
-            self.publication_check_writer(&cap)?;
+        if self.publication_original_enrolled()? {
+            self.publication_check_original_writer(&cap)?;
         } else if cap.fields.grant != replay.grant
             || cap.fields.session != replay.expected.session
             || cap.fields.generation != replay.expected.generation
@@ -1399,7 +1399,15 @@ impl Store {
         let registered = match cap.fields.right {
             READ => cap.bytes() == j.read.bytes(),
             RECOVERY => cap.bytes() == j.recovery.bytes(),
-            WRITER => self.guarded(self.required(REGISTRY, CAP_LEN12))? == cap.bytes(),
+            WRITER => {
+                let key = if self.publication_enrolled()? {
+                    self.publication_registry_key()?
+                } else {
+                    REGISTRY.to_vec()
+                };
+                self.guarded(self.read(&key, CAP_LEN12))?
+                    .is_some_and(|raw| raw == cap.bytes())
+            }
             _ => false,
         };
         if !registered {
@@ -1508,6 +1516,7 @@ impl Store {
             self.metrics.add(metric::EXACT_RETRY, 1);
             return Ok(out.to_vec());
         }
+        self.migration_check_original_write()?;
         let mut c = Cursor::new(body);
         let expected = Expected::read(&mut c)?;
         if expected != replay.expected {

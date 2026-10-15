@@ -1579,3 +1579,192 @@ fn authenticated_prepare_pauses_before_lock_and_fence_makes_it_stale() -> R {
     std::fs::remove_file(endpoint).map_err(|_| Error::StorageUnavailable)?;
     Ok(())
 }
+
+#[test]
+fn publication_terminal_replication_preserves_b_complete_history() -> R {
+    let mut f = Fixture::new("terminal-replication")?;
+    let first = f.bootstrap()?;
+    let first_id = wire(first.statement().identity())?;
+    let terminal = f
+        .s(0)?
+        .publication_get(&f.d[0].credentials.read, first_id)?;
+    need(terminal.records.len() == 5)?;
+    need(
+        f.s(1)?
+            .publication_get(&f.d[1].credentials.read, first_id)?
+            .records
+            .len()
+            == 4,
+    )?;
+    let before = f.s(1)?.test_publication_oracle()?;
+    f.s(1)?
+        .publication_retain_terminal(&f.d[1].credentials.recovery, &terminal)?;
+    need(f.s(1)?.test_publication_oracle()? == before)?;
+    f.s(1)?
+        .publication_retain_terminal(&f.d[1].credentials.recovery, &terminal)?;
+    f.reopen()?;
+    need(
+        f.s(1)?
+            .publication_get(&f.d[1].credentials.read, first_id)?
+            .encode()?
+            == terminal.encode()?,
+    )?;
+    let next = f.statement(w::PUBLISH)?;
+    f.commit(&next)?;
+    let history = f.s(1)?.publication_history_data()?;
+    need(history.len() == 2 && history[0].records.len() == 5 && history[1].records.len() == 4)?;
+    let wrong = f
+        .s(0)?
+        .publication_get(&f.d[0].credentials.read, wire(next.identity())?)?;
+    let mut foreign = v::Transaction {
+        statement: terminal.statement,
+        records: wrong.records,
+    };
+    need(
+        f.s(1)?
+            .publication_retain_terminal(&f.d[1].credentials.recovery, &foreign)
+            == Err(Error::ImmutableConflict),
+    )?;
+    foreign.records.clear();
+    need(
+        f.s(1)?
+            .publication_retain_terminal(&f.d[1].credentials.recovery, &foreign)
+            == Err(Error::Denied),
+    )?;
+    Ok(())
+}
+
+#[test]
+fn publication_legacy_enrollment_barrier_preserves_exact_marker_retry() -> R {
+    use ed25519_dalek::{Signer, SigningKey};
+    use mailbox::migration::{self as migration, pndr_directory as directory, wire as arrangement};
+    let f = Fixture::new("legacy-enrollment-barrier")?;
+    let committed = f.bootstrap()?;
+    let parent = f.d[0].root.parent().ok_or(Error::Invalid)?;
+    let mut extra = Vec::new();
+    for label in ["c", "d"] {
+        extra.push(Fixture::domain(
+            &parent.join(format!("pub-legacy-enrollment-barrier-{label}")),
+            *f.d[0].e.pin.network(),
+            f.d[0].e.lane.writer_session,
+            f.m.clone(),
+            f.clock.clone(),
+            false,
+        )?);
+    }
+    // A keeps its real historical A/B marker. C has no legacy marker and is
+    // independently provisioned before this additive A/C migration enrollment.
+    let domains = [&f.d[0], &extra[0], &f.d[1], &extra[1]];
+    let authority = SigningKey::from_bytes(&random()?);
+    let enrollment = arrangement::Enrollment {
+        original: f.pair.original,
+        network: *f.d[0].e.pin.network(),
+        directory_key: authority.verifying_key().to_bytes(),
+        domains: std::array::from_fn(|slot| w::Domain {
+            service: *domains[slot].e.pin.service(),
+            key: *domains[slot].e.pin.public_key(),
+            enrollment: domains[slot].e.identity(&f.m),
+        }),
+        namespaces: std::array::from_fn(|slot| domains[slot].e.namespace),
+        initial_slots: [0, 1],
+        retention_until: 130,
+        initial_native: committed.statement().native.clone(),
+        initial_writer_generation: f.d[0].e.lane.writer_generation,
+        initial_session: f.d[0].e.lane.writer_session,
+    };
+    let roster = directory::Roster {
+        network: enrollment.network,
+        directory_key: enrollment.directory_key,
+        generation: 1,
+        not_before: 99,
+        expires_at: 130,
+        services: std::array::from_fn(|slot| directory::Descriptor {
+            slot: slot as u8,
+            service: enrollment.domains[slot].service,
+            public_key: enrollment.domains[slot].key,
+            protocol: 1,
+            suite: 1,
+            operator: format!("operator-{slot}"),
+            failure_domain: format!("domain-{slot}"),
+            endpoint: format!("service-{slot}"),
+            limits: directory::Limits {
+                objects: 256,
+                bytes: 4194304,
+                object_bytes: 65536,
+                catalog_records: 4096,
+                control_records: 4096,
+                migration_records: 4096,
+                completion_objects: 8,
+                completion_bytes: 524288,
+                retention_seconds: 1000,
+            },
+        }),
+    };
+    let mut signed = roster.encode().map_err(|_| Error::Invalid)?;
+    signed.extend(
+        authority
+            .sign(&directory::signature_message(&signed).map_err(|_| Error::Invalid)?)
+            .to_bytes(),
+    );
+    let proof = arrangement::AnchorProof {
+        enrollment: enrollment.clone(),
+        directory: signed,
+        epochs: vec![arrangement::EpochProof {
+            history: Vec::new(),
+            transition: None,
+        }],
+    };
+    let mut credentials = Vec::new();
+    for (slot, domain) in domains.iter().enumerate() {
+        credentials.push(
+            domain
+                .store
+                .as_ref()
+                .ok_or(Error::Invalid)?
+                .enroll_migration(
+                    &enrollment,
+                    slot as u8,
+                    migration::MigrationProfile {
+                        metadata_bytes: migration::FINITE_METADATA_BYTES as u64,
+                        metadata_records: 4096,
+                    },
+                )?,
+        );
+    }
+    let current = arrangement::Arrangement::genesis(&enrollment).map_err(|_| Error::Invalid)?;
+    let current_pair = current.pair(&enrollment).map_err(|_| Error::Invalid)?;
+    for slot in 0..2 {
+        domains[slot]
+            .store
+            .as_ref()
+            .ok_or(Error::Invalid)?
+            .migration_activate(&credentials[slot].maintenance, &proof)?;
+    }
+    let c = domains[1].store.as_ref().ok_or(Error::Invalid)?;
+    let before = c.test_publication_metadata()?;
+    need(c.enroll_publication(&current_pair, 1, ZERO) == Err(Error::Stale))?;
+    need(c.test_publication_metadata()? == before)?;
+    f.s(0)?.enroll_publication(&f.pair, 0, ZERO)?;
+    let intent = arrangement::MigrationIntent {
+        enrollment: enrollment.identity().map_err(|_| Error::Invalid)?,
+        request: random()?,
+        new: current
+            .successor(&enrollment, [1, 3])
+            .map_err(|_| Error::Invalid)?,
+        old: current,
+        survivor: 1,
+        target: 3,
+        retention_until: 130,
+    };
+    let view = f
+        .s(0)?
+        .migration_drain_departing(&credentials[0].maintenance, &intent, &proof)?;
+    need(view.inventory.source == 0)?;
+    // This retry only returns the already durable, identical historical marker;
+    // it cannot bootstrap a replacement namespace or restore currentness.
+    f.s(0)?.enroll_publication(&f.pair, 0, ZERO)?;
+    need(f.s(0)?.enroll_publication(&current_pair, 0, ZERO) == Err(Error::ImmutableConflict))?;
+    f.s(0)?.audit()?;
+    c.audit()?;
+    Ok(())
+}

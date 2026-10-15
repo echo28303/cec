@@ -639,4 +639,28 @@ impl ServiceSigner {
         body.extend_from_slice(&sig.to_bytes());
         Ok(body)
     }
+
+    pub(crate) fn migration_record(
+        &self,
+        fields: super::migration::wire::RecordFields,
+        enrollment: &super::migration::wire::Enrollment,
+    ) -> Result<super::migration::wire::Record> {
+        let mut body = fields.body().map_err(|_| Error::Invalid)?;
+        let signature = self
+            .key
+            .sign(&super::migration::wire::signature_message(&body));
+        body.extend(signature.to_bytes());
+        self.metrics.add(metric::RECEIPT_SIGN, 1);
+        super::migration::wire::Record::parse(&body, enrollment)
+            .map_err(|_| Error::IntegrityFailure)
+    }
+
+    pub(crate) fn migration_capability(&self, body: &[u8]) -> Result<Vec<u8>> {
+        super::migration::validate_capability_body(body, &self.pin)?;
+        let signature = self.key.sign(&super::migration::capability_message(body));
+        let mut raw = body.to_vec();
+        raw.extend(signature.to_bytes());
+        self.metrics.add(metric::CAP_SIGN, 1);
+        Ok(raw)
+    }
 }

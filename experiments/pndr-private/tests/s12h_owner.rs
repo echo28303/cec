@@ -468,11 +468,78 @@ fn successor_actual_owner_refuses_changed_native_or_delivery_keys_with_fixed_pos
         2
     );
 }
+fn private_root(supplied: Option<&std::ffi::OsStr>) -> PathBuf {
+    const S13_W: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S13/attempt-01";
+    let root = supplied.map(PathBuf::from).unwrap_or_else(|| {
+        PathBuf::from("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S12h/attempt-01")
+    });
+    assert!(
+        root.is_absolute()
+            && (supplied.is_none() || (root.starts_with(S13_W) && root != Path::new(S13_W)))
+            && root.as_os_str().as_encoded_bytes().first() == Some(&b'/')
+            && root.as_os_str().as_encoded_bytes()[1..]
+                .split(|byte| *byte == b'/')
+                .all(|part| !part.is_empty()
+                    && part != b"."
+                    && part != b".."
+                    && !part.contains(&0)),
+        "OWNER_COMPONENT_PRIVATE_ROOT_PATH"
+    );
+    root
+}
 fn private_dir(stem: &str) -> PathBuf {
-    let p = PathBuf::from("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S12h/attempt-01")
-        .join(format!("{stem}-{}", std::process::id()));
-    fs::DirBuilder::new().mode(0o700).create(&p).unwrap();
+    let supplied = std::env::var_os("PNDR_S12H_PRIVATE_DIR");
+    let root = private_root(supplied.as_deref());
+    let metadata = fs::symlink_metadata(&root).expect("OWNER_COMPONENT_PRIVATE_ROOT_METADATA");
+    assert!(
+        metadata.is_dir()
+            && !metadata.file_type().is_symlink()
+            && metadata.uid() == unsafe { libc::geteuid() }
+            && metadata.mode() & 0o7777 == 0o700,
+        "OWNER_COMPONENT_PRIVATE_ROOT_OWNER_MODE"
+    );
+    for ancestor in root.ancestors() {
+        assert!(
+            !fs::symlink_metadata(ancestor)
+                .expect("OWNER_COMPONENT_PRIVATE_ROOT_ANCESTOR")
+                .file_type()
+                .is_symlink(),
+            "OWNER_COMPONENT_PRIVATE_ROOT_SYMLINK"
+        );
+    }
+    let p = root.join(format!("{stem}-{}", std::process::id()));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&p)
+        .expect("OWNER_COMPONENT_PRIVATE_DIRECTORY_CREATE");
     p
+}
+#[test]
+fn private_root_override_is_explicit_and_legacy_default_is_preserved() {
+    let legacy = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S12h/attempt-01";
+    assert_eq!(private_root(None), PathBuf::from(legacy));
+    let fresh =
+        "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S13/attempt-01/regression-owner";
+    assert_eq!(
+        private_root(Some(std::ffi::OsStr::new(fresh))),
+        PathBuf::from(fresh)
+    );
+    for invalid in [
+        "",
+        "relative",
+        "/",
+        "/tmp/private",
+        legacy,
+        "/a/../b",
+        "/a/./b",
+        "/a//b",
+        "/a/",
+        "/a\0b",
+    ] {
+        assert!(
+            std::panic::catch_unwind(|| private_root(Some(std::ffi::OsStr::new(invalid)))).is_err()
+        );
+    }
 }
 fn write(path: &Path, bytes: &[u8]) {
     let mut f = OpenOptions::new()
@@ -1037,10 +1104,12 @@ fn private_process_control_retry_keeps_exact_ciphertext_and_preimage() {
     let log = dir.join("log");
     let plan = make("first-plan", None, &cipher, &log);
     let invoke = |plan: &Path, name: &str| {
-        let output = Command::new(env!("CARGO_BIN_EXE_s12h-owner"))
-            .arg(plan)
-            .output()
-            .unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_s12h-owner"));
+        command.arg(plan);
+        if let Some(root) = std::env::var_os("PNDR_S12H_PRIVATE_DIR") {
+            command.env("PNDR_S12H_PRIVATE_DIR", root);
+        }
+        let output = command.output().unwrap();
         write(&dir.join(format!("{name}-stdout")), &output.stdout);
         write(&dir.join(format!("{name}-stderr")), &output.stderr);
         assert!(output.status.success(), "OWNER_COMPONENT_PROCESS_REFUSED");

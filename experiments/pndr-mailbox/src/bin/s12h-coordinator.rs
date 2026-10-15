@@ -92,12 +92,16 @@ fn bounded_child(
     let (status, timed_out) = loop {
         match child.try_wait().map_err(|_| Error::StorageUnavailable)? {
             Some(status) => break (status, false),
-            None if std::time::Instant::now() < deadline => {
+            None if std::time::Instant::now() < deadline && !STOP.load(Ordering::SeqCst) => {
                 std::thread::sleep(std::time::Duration::from_millis(25))
             }
             None => {
+                let timed_out = !STOP.load(Ordering::SeqCst);
                 child.kill().map_err(|_| Error::StorageUnavailable)?;
-                break (child.wait().map_err(|_| Error::StorageUnavailable)?, true);
+                break (
+                    child.wait().map_err(|_| Error::StorageUnavailable)?,
+                    timed_out,
+                );
             }
         }
     };
@@ -226,6 +230,8 @@ struct Service {
     funded: Vec<a::Permission>,
 }
 struct Coordinator {
+    // Explicit S13 owner adapter; legacy construction always leaves this absent.
+    s13: Option<s13::OwnerContext>,
     pair: w::Pair,
     services: [Service; 2],
     work: PathBuf,
@@ -1605,7 +1611,18 @@ impl Coordinator {
         // A writer credential is minted only after both exact FENCE effects
         // and Asettle. Neither a recovery capability nor a data capsule is one.
         for i in 0..2 {
-            let saved = self.work.join(format!("recovered-writer-{i}"));
+            let saved = self.work.join(if self.s13.is_some() {
+                format!(
+                    "recovered-writer-{}-{i}",
+                    proof
+                        .statement()
+                        .generation
+                        .checked_add(1)
+                        .ok_or(Error::Invalid)?
+                )
+            } else {
+                format!("recovered-writer-{i}")
+            });
             let raw = if saved.exists() {
                 l::read(&saved, j::CAP_LEN12)?.to_vec()
             } else {
@@ -1632,7 +1649,7 @@ impl Coordinator {
                         proof.statement().next_grants[i],
                     ),
             )?;
-            self.stable(&self.work.join(format!("recovered-writer-{i}")), &raw)?;
+            self.stable(&saved, &raw)?;
             self.services[i].writer = Some(writer);
         }
         let mut floors = [(0, [0; 32]); 2];
@@ -2089,6 +2106,9 @@ impl Coordinator {
     }
     fn ten(&self, i: usize, op: u8, cap: &a::Permission, q: p::Id, body: &[u8]) -> Result<Vec<u8>> {
         let request = a::request(op, cap, q, body)?;
+        if self.s13.is_some() {
+            return s13::admission(self, i, &request);
+        }
         let response = l::exchange(&self.services[i].endpoint, &request, 65536)?;
         Ok(a::response_body(&response, op, &q)?.to_vec())
     }
@@ -2202,10 +2222,14 @@ impl Coordinator {
         } else {
             80
         };
-        let until = now
-            .checked_add(duration)
-            .filter(|until| *until <= 1000)
-            .ok_or(Error::Invalid)?;
+        let until = if let Some(context) = &self.s13 {
+            l::need(context.retention_until > now && context.retention_until <= 1000)?;
+            context.retention_until
+        } else {
+            now.checked_add(duration)
+                .filter(|until| *until <= 1000)
+                .ok_or(Error::Invalid)?
+        };
         let fields = a::ProtectedFields {
             namespace: service.enrollment.namespace,
             account: service.enrollment.account,
@@ -2671,6 +2695,9 @@ impl Coordinator {
         Ok(tx)
     }
     fn owner(&mut self, role: u8, fields: &[u8]) -> Result<Vec<u8>> {
+        if self.s13.is_some() {
+            return s13::owner(self, role, fields);
+        }
         let id = self.serial;
         self.serial = self.serial.checked_add(1).ok_or(Error::Busy)?;
         let plan = self.work.join(format!("owner-{id:04}.plan"));
@@ -2889,6 +2916,9 @@ impl Coordinator {
                 .find(|r| r.fields().phase == w::PREPARED_A)
                 .ok_or(Error::IntegrityFailure)?,
             Err(Error::MissingObject) => {
+                if self.s13.is_some() {
+                    s13::retain_previous(self)?;
+                }
                 // Exact owner-authenticated Statement is already durable;
                 // no publication mutation has occurred before this hook.
                 self.pause(8, id, s.kind == w::PUBLISH && s.native.command_kind == 3)?;
@@ -2991,7 +3021,8 @@ impl Coordinator {
         if !already_settled {
             self.pause(7, id, s.kind == w::PUBLISH && s.native.command_kind == 3)?;
         }
-        self.get(0, id)
+        let tx = self.get(0, id)?;
+        Ok(tx)
     }
 }
 fn certificate(pair: &w::Pair, tx: &v::Transaction) -> Result<w::Committed> {
@@ -3421,6 +3452,7 @@ fn load(plan: &Path) -> Result<(Coordinator, PathBuf)> {
         l::need(serial <= 256)?;
     }
     let coordinator = Coordinator {
+        s13: None,
         pair,
         services: services.try_into().map_err(|_| Error::Invalid)?,
         work,
@@ -3805,4 +3837,11 @@ mod laboratory_option_tests {
         value.closure[0].members.push(encode_association(&a));
         l::need(value.encode().is_err())
     }
+}
+
+// Additive inactive S13 bridge. The historical parser and entry remain exact.
+#[path = "s13_coordinator/mod.rs"]
+mod s13;
+pub fn s13_main() {
+    s13::main()
 }

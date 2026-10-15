@@ -16,6 +16,8 @@ mod pndr_fixture;
 mod pndr_integration;
 #[cfg(all(test, feature = "pndr-recovery-candidate"))]
 mod pndr_key_metrics;
+#[cfg(all(test, feature = "pndr-recovery-candidate"))]
+mod pndr_s13_integration;
 mod runtime_actor;
 mod runtime_backend;
 #[cfg(test)]

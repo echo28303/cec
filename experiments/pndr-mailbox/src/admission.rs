@@ -804,6 +804,7 @@ struct Ledger {
     disabled: BTreeMap<Id, u64>,
     drain: u64,
     publication: super::publication::Funding,
+    migration_spent: u64,
 }
 impl Ledger {
     /// S10 never reclaims materialized protected O/I/R rows or memberships on
@@ -866,7 +867,11 @@ impl Ledger {
     }
     fn counts(&self) -> Result<[u64; 16]> {
         let mut n = [0u64; 16];
-        n[8] = self.publication.spent;
+        n[8] = self
+            .publication
+            .spent
+            .checked_add(self.migration_spent)
+            .ok_or(Error::IntegrityFailure)?;
         n[0] = self.stages.len() as u64;
         n[5] = self.sets.len() as u64;
         n[9] = self.renewals.len() as u64;
@@ -946,7 +951,7 @@ impl Store {
     pub fn funded(&self) -> bool {
         self.config.funded.is_some()
     }
-    fn fc(&self) -> Result<&FundedConfig> {
+    pub(super) fn fc(&self) -> Result<&FundedConfig> {
         self.config.funded.as_ref().ok_or(Error::Denied)
     }
     pub fn authorize10(&self, cap: &Permission) -> Result<()> {
@@ -975,9 +980,23 @@ impl Store {
         Ok(now)
     }
     fn budget(&self, l: &Ledger) -> Result<()> {
+        self.budget_with_migration_credit(l, (0, 0))
+    }
+    fn budget_with_migration_credit(&self, l: &Ledger, credit: (u64, u64)) -> Result<()> {
         let p = &self.fc()?.policy;
         let n = l.counts()?;
         let retained = l.protected_occupancy()?;
+        let holds = self.migration_remaining_hold()?;
+        let holds = (
+            holds
+                .0
+                .checked_sub(credit.0)
+                .ok_or(Error::IntegrityFailure)?,
+            holds
+                .1
+                .checked_sub(credit.1)
+                .ok_or(Error::IntegrityFailure)?,
+        );
         if n[0] > p.lifetime_reservations
             || n[1] + n[3] > p.stage_objects
             || n[2] + n[4] > p.stage_bytes
@@ -992,6 +1011,14 @@ impl Store {
             || l.publication.bytes > retained.1
             || n[1] + n[10] > u64::from(self.config.limits.objects) - p.completion_objects
             || n[2] + n[11] > self.config.limits.bytes - p.completion_bytes
+            || n[1]
+                .checked_add(n[10])
+                .and_then(|n| n.checked_add(holds.0))
+                .is_none_or(|n| n > self.config.limits.objects as u64)
+            || n[2]
+                .checked_add(n[11])
+                .and_then(|n| n.checked_add(holds.1))
+                .is_none_or(|n| n > self.config.limits.bytes)
         {
             return Err(Error::Busy);
         }
@@ -1032,13 +1059,14 @@ impl Store {
         let f = self.fc()?;
         let mut l = Ledger::default();
         l.publication = self.publication_funding()?;
+        l.migration_spent = self.migration_spent()?;
         let mut refs = BTreeSet::new();
         let mut it = self.db.raw_iterator();
         it.seek_to_first();
         let mut seen = 0;
         while it.valid() {
             seen += 1;
-            if seen > self.catalog_row_limit() {
+            if seen > self.catalog_row_limit()? {
                 return Err(Error::IntegrityFailure);
             }
             let k = it.key().ok_or(Error::IntegrityFailure)?;
@@ -1382,6 +1410,9 @@ impl Store {
         self.guarded(self.handle10_inner(h, body))
     }
     fn handle10_inner(&self, h: &Header10, body: &[u8]) -> Result<Vec<u8>> {
+        self.handle10_inner_scoped(h, body, false)
+    }
+    fn handle10_inner_scoped(&self, h: &Header10, body: &[u8], migration: bool) -> Result<Vec<u8>> {
         self.audit_inner()?;
         let mut l = self.ledger()?;
         let cap = &h.permission;
@@ -1410,6 +1441,9 @@ impl Store {
                     }
                     self.saved(&r.encode(), &k, TICKET_LEN + 16)?;
                     return Ok(r.ticket.raw.clone());
+                }
+                if !migration {
+                    self.migration_check_original_write()?;
                 }
                 self.enabled(&l, cap)?;
                 let now = self.now(&l)?;
@@ -1480,6 +1514,9 @@ impl Store {
                         self.saved(&r.encode(), &k, TICKET_LEN + 16)?;
                         return Ok(ticket.raw);
                     }
+                    if !migration {
+                        self.migration_check_original_write()?;
+                    }
                     self.enabled(&l, cap)?;
                     let now = self.now(&l)?;
                     if now < t.expires {
@@ -1512,6 +1549,9 @@ impl Store {
                     }
                     self.metrics.add(metric::EXACT_RETRY, 1);
                     return Ok(receipt.bytes().to_vec());
+                }
+                if !migration && !self.migration_allow_admitted_completion(cf.grant, h.request)? {
+                    self.migration_check_original_write()?;
                 }
                 self.enabled(&l, cap)?;
                 let now = self.now(&l)?;
@@ -1557,6 +1597,9 @@ impl Store {
                         return Err(Error::ImmutableConflict);
                     }
                     return self.saved(&r.raw, &k, MAX_PROTECTED);
+                }
+                if !migration {
+                    self.migration_check_original_write()?;
                 }
                 self.enabled(&l, cap)?;
                 let now = self.now(&l)?;
@@ -1643,6 +1686,9 @@ impl Store {
                 if cf.set_request != original_request {
                     return Err(Error::Denied);
                 }
+                if !migration {
+                    self.migration_check_original_write()?;
+                }
                 self.enabled(&l, cap)?;
                 let now = self.now(&l)?;
                 let origin = l
@@ -1715,6 +1761,7 @@ impl Store {
             if l.drain != 0 {
                 return self.barrier();
             }
+            self.migration_check_write()?;
             let now = self.now(&l)?;
             l.drain = now;
             let mut b = WriteBatch::default();
@@ -1736,6 +1783,7 @@ impl Store {
             if l.disabled.contains_key(&id) {
                 return self.barrier();
             }
+            self.migration_check_write()?;
             let now = self.now(&l)?;
             l.disabled.insert(id, now);
             let mut b = WriteBatch::default();
@@ -1788,4 +1836,418 @@ pub fn corrupt_funded_stopped(root: &Path, missing_dependency: bool) -> Result<(
 
 pub(super) fn initial_counts() -> Vec<u8> {
     encode_counts(Ledger::default().counts().expect("empty ledger"))
+}
+
+impl Store {
+    /// Called only under Store.write. Migration storage is charged by the same
+    /// sponsored policy and updates the independently reconstructed ledger.
+    /// Reserve no new obligation unless the unchanged S10 service can complete
+    /// the declared import and protect all outstanding local associations.
+    pub(super) fn migration_preflight_service(
+        &self,
+        new_objects: u64,
+        new_bytes: u64,
+        until: u64,
+        control_charge: u64,
+    ) -> Result<()> {
+        let ledger = self.ledger()?;
+        let funded = self.fc()?;
+        let policy = &funded.policy;
+        let counts = ledger.counts()?;
+        let now = self.now(&ledger)?;
+        let add = |a: u64, b: u64| a.checked_add(b).ok_or(Error::Busy);
+        if until <= now
+            || until > policy.max_funded_until
+            || until.checked_sub(now).is_none_or(|n| n < policy.drain)
+            || new_objects == 0 && new_bytes != 0
+            || new_objects != 0 && new_bytes < new_objects
+            || add(counts[0], new_objects)? > policy.lifetime_reservations
+        {
+            return Err(Error::Busy);
+        }
+
+        let mut stages = 0u64;
+        let mut qualified = 0u64;
+        let mut available_bytes = 0u64;
+        for grant in self.config.grants.iter().filter(|g| g.grant().right == 1) {
+            let grant = grant.grant();
+            stages = add(stages, 1)?;
+            // The real importer chooses the first fitting PUT grant. Every
+            // such grant must support an arbitrary admitted object and its
+            // subsequent genuine protection, including nonqualified grants.
+            let protection = funded.permissions.iter().any(|cap| {
+                cap.fields.right == 2
+                    && cap.fields.stage == grant.id
+                    && cap.fields.generation == grant.generation
+                    && !ledger.disabled.contains_key(&cap.fields.grant)
+            });
+            if new_objects != 0 && (grant.max_object as usize != MAX_OBJECT || !protection) {
+                return Err(Error::Busy);
+            }
+            let occupied = ledger
+                .stages
+                .values()
+                .filter(|row| row.ticket.fields.stage == grant.id)
+                .try_fold((0u64, 0u64), |(objects, bytes), row| {
+                    Ok::<_, Error>((
+                        add(objects, 1)?,
+                        add(bytes, u64::from(row.ticket.fields.length))?,
+                    ))
+                })?;
+            let free_objects = u64::from(grant.max_objects)
+                .checked_sub(occupied.0)
+                .ok_or(Error::Busy)?;
+            let free_bytes = grant.max_bytes.checked_sub(occupied.1).ok_or(Error::Busy)?;
+            if new_objects != 0 && free_objects >= new_objects {
+                qualified = add(qualified, 1)?;
+                available_bytes = add(available_bytes, free_bytes)?;
+            }
+        }
+        if new_objects != 0 {
+            // Each qualified grant has enough object slots for the entire
+            // envelope, so it cannot fill by object count before completion.
+            // First-fit can strand at most MAX_OBJECT-1 bytes at each earlier
+            // qualified grant. Other grants can only reduce the demand.
+            let waste = qualified
+                .saturating_sub(1)
+                .checked_mul(MAX_OBJECT as u64 - 1)
+                .ok_or(Error::Busy)?;
+            if qualified == 0
+                || available_bytes
+                    .checked_sub(waste)
+                    .is_none_or(|n| n < new_bytes)
+            {
+                return Err(Error::Busy);
+            }
+        }
+
+        // Existing short coverage is not silently upgraded or counted as
+        // funded through a later horizon. Exact existing retries bypass this
+        // new-obligation preflight in the migration state machine.
+        if ledger
+            .sets
+            .values()
+            .any(|set| ledger.latest(set).fields.until < until)
+        {
+            return Err(Error::Busy);
+        }
+        let mut members = new_objects;
+        let mut bytes = new_bytes;
+        // sum ceil(length/1024) <= floor((bytes+1023*objects)/1024).
+        let mut kib = add(new_bytes, new_objects.checked_mul(1023).ok_or(Error::Busy)?)? / 1024;
+        for row in ledger.stages.values().filter(|row| {
+            (row.materialized != 0 || row.expired == 0)
+                && !ledger.retained(&row.ticket.fields.object)
+        }) {
+            if row.ticket.fields.expires <= now
+                || !funded.permissions.iter().any(|cap| {
+                    cap.fields.right == 2
+                        && cap.fields.stage == row.ticket.fields.stage
+                        && cap.fields.generation == row.ticket.fields.generation
+                        && !ledger.disabled.contains_key(&cap.fields.grant)
+                })
+            {
+                return Err(Error::Busy);
+            }
+            members = add(members, 1)?;
+            let length = u64::from(row.ticket.fields.length);
+            bytes = add(bytes, length)?;
+            kib = add(kib, length.div_ceil(1024))?;
+        }
+        // Full global staging batches are flushed even when their members
+        // span PUT grants. Each batch creates at most one partial set per
+        // grant (or several full sets if the policy permits larger batches).
+        // Pending tickets keep their existing staging reservation throughout.
+        let slots = policy
+            .stage_objects
+            .checked_sub(counts[1])
+            .ok_or(Error::Busy)?;
+        let stage_bytes = policy
+            .stage_bytes
+            .checked_sub(counts[2])
+            .ok_or(Error::Busy)?;
+        let batch = slots.min(stage_bytes / MAX_OBJECT as u64).min(8);
+        let groups = if members == 0 {
+            0
+        } else if new_objects == 0 {
+            // Source obligations are already admitted: materializing a
+            // captured ticket swaps pending for unprotected occupancy without
+            // increasing staging. One final flush covers the whole pool.
+            members.div_ceil(8).checked_mul(stages).ok_or(Error::Busy)?
+        } else {
+            if batch == 0 || stages == 0 {
+                return Err(Error::Busy);
+            }
+            members
+                .div_ceil(batch)
+                .checked_mul(stages)
+                .ok_or(Error::Busy)?
+        };
+        if add(counts[5], groups)? > policy.protected_sets
+            || add(counts[6], members)? > policy.protected_members
+            || add(counts[7], bytes)? > policy.protected_bytes
+            || groups != 0 && (ledger.drain != 0 || now >= policy.new_admission_until)
+        {
+            return Err(Error::Busy);
+        }
+        let protection_charge = if groups == 0 {
+            0
+        } else {
+            cost(add(add(groups, members)?, kib)?, now, until).map_err(|_| Error::Busy)?
+        };
+        if add(add(counts[8], control_charge)?, protection_charge)? > policy.prepaid {
+            return Err(Error::Busy);
+        }
+        Ok(())
+    }
+    pub(super) fn migration_pending_allocation(&self) -> Result<(u64, u64)> {
+        let counts = self.ledger()?.counts()?;
+        Ok((counts[1], counts[2]))
+    }
+    pub(super) fn migration_charge(&self, batch: &mut WriteBatch, charge: u64) -> Result<()> {
+        let mut ledger = self.ledger()?;
+        ledger.migration_spent = ledger
+            .migration_spent
+            .checked_add(charge)
+            .ok_or(Error::Invalid)?;
+        self.budget(&ledger)?;
+        batch.put(
+            super::migration::SPENT_KEY,
+            ledger.migration_spent.to_be_bytes(),
+        );
+        batch.put(ACCOUNTING, encode_counts(ledger.counts()?));
+        Ok(())
+    }
+    pub(super) fn migration_materialize(
+        &self,
+        intent: Id,
+        source: &Receipt,
+        bytes: &[u8],
+        mapping_key: Vec<u8>,
+        until: u64,
+    ) -> Result<Receipt> {
+        let object = source.fields().object;
+        if let Some(_) = self.read(&key(b'O', &[&self.config.namespace, &object]), MAX_OBJECT)? {
+            let (receipt, stored) = self.association(&object)?;
+            if stored != bytes || receipt.fields().digest != source.fields().digest {
+                return Err(Error::ImmutableConflict);
+            }
+            let mut map = intent.to_vec();
+            super::migration::put_blob(&mut map, source.bytes())?;
+            super::migration::put_blob(&mut map, receipt.bytes())?;
+            let mut batch = WriteBatch::default();
+            batch.put(mapping_key, map);
+            self.migration_check_batch(&batch)?;
+            self.db
+                .write_opt(batch, &durability())
+                .map_err(|_| Error::PersistenceUncertain)?;
+            self.barrier()?;
+            return Ok(receipt);
+        }
+        let mut ledger = self.ledger()?;
+        let counts = ledger.counts()?;
+        let policy = &self.fc()?.policy;
+        if counts[1]
+            .checked_add(counts[3])
+            .and_then(|n| n.checked_add(1))
+            .is_none_or(|n| n > policy.stage_objects)
+            || counts[2]
+                .checked_add(counts[4])
+                .and_then(|n| n.checked_add(bytes.len() as u64))
+                .is_none_or(|n| n > policy.stage_bytes)
+        {
+            // A global eight-object staging batch may contain several grant
+            // partials. Protect those genuine associations before admitting
+            // another object instead of waiting for eight in one grant.
+            self.migration_protect(intent, until, true)?;
+            ledger = self.ledger()?;
+            let counts = ledger.counts()?;
+            if counts[1]
+                .checked_add(counts[3])
+                .and_then(|n| n.checked_add(1))
+                .is_none_or(|n| n > policy.stage_objects)
+                || counts[2]
+                    .checked_add(counts[4])
+                    .and_then(|n| n.checked_add(bytes.len() as u64))
+                    .is_none_or(|n| n > policy.stage_bytes)
+            {
+                return Err(Error::Busy);
+            }
+        }
+        let now = self.now(&ledger)?;
+        let policy = self.fc()?.policy.clone();
+        let grant = self
+            .config
+            .grants
+            .iter()
+            .filter(|grant| grant.grant().right == 1)
+            .find(|grant| {
+                let occupied = ledger
+                    .stages
+                    .values()
+                    .filter(|r| r.ticket.fields.stage == grant.grant().id)
+                    .fold((0u64, 0u64), |(count, length), r| {
+                        (count + 1, length + u64::from(r.ticket.fields.length))
+                    });
+                occupied.0 < u64::from(grant.grant().max_objects)
+                    && occupied.1 + bytes.len() as u64 <= grant.grant().max_bytes
+            })
+            .ok_or(Error::Busy)?
+            .clone();
+        let mut request_bytes = b"PNDR-S13-COPY-REQUEST\x01".to_vec();
+        request_bytes.extend(intent);
+        request_bytes.extend(object);
+        let request = super::migration::wire::digest(&request_bytes);
+        let ticket = self.signer.ticket(TicketFields {
+            namespace: self.config.namespace,
+            account: policy.account,
+            policy: policy.id,
+            stage: grant.grant().id,
+            request,
+            object,
+            digest: source.fields().digest,
+            generation: grant.grant().generation,
+            length: source.fields().length,
+            admitted_at: now,
+            expires: now
+                .checked_add(policy.stage_lifetime)
+                .ok_or(Error::Invalid)?,
+        })?;
+        let mut batch = WriteBatch::default();
+        let (receipt, _) = self.prepare_put(&mut batch, &grant, request, object, bytes)?;
+        let reservation = Reservation {
+            ticket,
+            materialized: now,
+            expired: 0,
+        };
+        let reservation_key = key(b'V', &[&grant.grant().id, &request]);
+        ledger
+            .stages
+            .insert(reservation_key.clone(), reservation.clone());
+        batch.put(reservation_key, reservation.encode());
+        self.catalog_append(&mut batch, 1, receipt.bytes())?;
+        let mut map = intent.to_vec();
+        super::migration::put_blob(&mut map, source.bytes())?;
+        super::migration::put_blob(&mut map, receipt.bytes())?;
+        batch.put(mapping_key, map);
+        self.budget_with_migration_credit(&ledger, (1, bytes.len() as u64))?;
+        batch.put(ACCOUNTING, encode_counts(ledger.counts()?));
+        self.migration_check_batch(&batch)?;
+        self.db
+            .write_opt(batch, &durability())
+            .map_err(|_| Error::PersistenceUncertain)?;
+        self.metrics.add(metric::SYNC_BATCH, 1);
+        self.barrier()?;
+        self.audit_inner()?;
+        let (readback, stored) = self.association(&object)?;
+        if stored != bytes || readback.bytes() != receipt.bytes() {
+            return Err(Error::PersistenceUncertain);
+        }
+        Ok(receipt)
+    }
+    /// Form genuine funded S10 protection sets from imported local associations.
+    /// At most eight members per set, grouped by the existing immutable stage.
+    pub(super) fn migration_protect(&self, intent: Id, until: u64, all: bool) -> Result<()> {
+        let ledger = self.ledger()?;
+        let mut groups: BTreeMap<Id, Vec<Association>> = BTreeMap::new();
+        for row in ledger.stages.values() {
+            if row.materialized == 0 || ledger.retained(&row.ticket.fields.object) {
+                continue;
+            }
+            let (receipt, _) = self.association(&row.ticket.fields.object)?;
+            groups
+                .entry(receipt.fields().put_grant)
+                .or_default()
+                .push(Association::from_receipt(&receipt));
+        }
+        for (stage, mut members) in groups {
+            members.sort_by_key(|a| a.object);
+            for chunk in members.chunks(8) {
+                if !all && chunk.len() < 8 {
+                    continue;
+                }
+                let cap = self
+                    .fc()?
+                    .permissions
+                    .iter()
+                    .find(|cap| {
+                        cap.fields.right == 2
+                            && cap.fields.stage == stage
+                            && cap.fields.generation == chunk[0].generation
+                            && !ledger.disabled.contains_key(&cap.fields.grant)
+                    })
+                    .ok_or(Error::Denied)?
+                    .clone();
+                let mut seed = b"PNDR-S13-COPY-PROTECTION\x01".to_vec();
+                seed.extend(intent);
+                for member in chunk {
+                    member.encode(&mut seed);
+                }
+                let request = super::migration::wire::digest(&seed);
+                let mut body = until.to_be_bytes().to_vec();
+                body.push(chunk.len() as u8);
+                for member in chunk {
+                    member.encode(&mut body);
+                }
+                let header = Header10 {
+                    op: 3,
+                    permission: cap,
+                    request,
+                    length: body.len(),
+                };
+                self.handle10_inner_scoped(&header, &body, true)?;
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn migration_admission_inner(&self, raw: &[u8]) -> Result<Vec<u8>> {
+        if raw.len() < 4 + HEADER {
+            return Err(Error::Invalid);
+        }
+        let declared =
+            u32::from_be_bytes(raw[..4].try_into().map_err(|_| Error::Invalid)?) as usize;
+        if declared != raw.len() - 4 {
+            return Err(Error::Invalid);
+        }
+        let header = Header10::parse(declared, &raw[4..4 + HEADER], &self.pin(), &self.metrics)?;
+        self.authorize10(&header.permission)?;
+        self.handle10_inner_scoped(&header, &raw[4 + HEADER..], true)
+    }
+}
+
+impl Store {
+    pub(super) fn migration_import_protected(
+        &self,
+        objects: &BTreeSet<Id>,
+        until: u64,
+    ) -> Result<()> {
+        let ledger = self.ledger()?;
+        for object in objects {
+            let covering = ledger
+                .sets
+                .values()
+                .find(|set| set.fields.members.iter().any(|a| &a.object == object))
+                .ok_or(Error::Denied)?;
+            if ledger.latest(covering).fields.until < until {
+                return Err(Error::Denied);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Store {
+    pub(super) fn migration_exact_completion(&self, raw: &[u8]) -> Result<bool> {
+        if raw.len() < 4 + HEADER {
+            return Err(Error::Invalid);
+        }
+        let declared =
+            u32::from_be_bytes(raw[..4].try_into().map_err(|_| Error::Invalid)?) as usize;
+        let header = Header10::parse(declared, &raw[4..4 + HEADER], &self.pin(), &self.metrics)?;
+        if header.op != 2 {
+            return Ok(false);
+        }
+        self.authorize10(&header.permission)?;
+        self.migration_allow_admitted_completion(header.permission.fields.grant, header.request)
+    }
 }

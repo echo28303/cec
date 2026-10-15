@@ -60,6 +60,7 @@ mod transport;
 use transport as j;
 use transport as p;
 const W: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S12h/attempt-01";
+const S13_W: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S13/attempt-01";
 const DRAFT_CAP: usize = 2 * 1024 * 1024;
 fn need(b: bool, e: Error) -> Result<()> {
     if b { Ok(()) } else { Err(e) }
@@ -119,10 +120,51 @@ impl<'a> R<'a> {
         Ok(p)
     }
 }
+fn root_path(supplied: Option<&std::ffi::OsStr>) -> Result<PathBuf> {
+    let Some(supplied) = supplied else {
+        return Ok(PathBuf::from(W));
+    };
+    let root = PathBuf::from(supplied);
+    let raw = supplied.as_encoded_bytes();
+    need(
+        root.is_absolute()
+            && root.starts_with(S13_W)
+            && root != Path::new(S13_W)
+            && raw.len() <= 1000
+            && raw.first() == Some(&b'/')
+            && raw[1..].split(|byte| *byte == b'/').all(|part| {
+                !part.is_empty() && part != b"." && part != b".." && !part.contains(&0)
+            }),
+        Error::Storage,
+    )?;
+    Ok(root)
+}
+fn selected_root() -> Result<PathBuf> {
+    let supplied = std::env::var_os("PNDR_S12H_PRIVATE_DIR");
+    let root = root_path(supplied.as_deref())?;
+    if supplied.is_some() {
+        for ancestor in root.ancestors() {
+            let metadata = fs::symlink_metadata(ancestor).map_err(|_| Error::Storage)?;
+            need(
+                metadata.is_dir() && !metadata.file_type().is_symlink(),
+                Error::Storage,
+            )?;
+            if ancestor.starts_with(S13_W) {
+                need(
+                    metadata.uid() == unsafe { libc::geteuid() }
+                        && metadata.mode() & 0o7777 == 0o700,
+                    Error::Storage,
+                )?;
+            }
+        }
+    }
+    Ok(root)
+}
 fn inside(path: &Path) -> Result<()> {
+    let root = selected_root()?;
     need(
         path.is_absolute()
-            && path.starts_with(W)
+            && path.starts_with(root)
             && path.components().all(|p| {
                 matches!(
                     p,
@@ -1441,5 +1483,36 @@ fn main() {
         };
         println!("X_OWNER_REFUSED_CLASS={code}");
         std::process::exit(10);
+    }
+}
+
+#[cfg(test)]
+mod root_tests {
+    use super::*;
+    #[test]
+    fn opt_in_root_is_s13_only_and_default_remains_legacy() {
+        assert_eq!(root_path(None).unwrap(), PathBuf::from(W));
+        let fresh = format!("{S13_W}/regression-owner");
+        assert_eq!(
+            root_path(Some(std::ffi::OsStr::new(&fresh))).unwrap(),
+            PathBuf::from(&fresh)
+        );
+        for invalid in [
+            "",
+            "/tmp/private",
+            W,
+            S13_W,
+            &format!("{S13_W}0/wrong"),
+            &format!("{S13_W}/../wrong"),
+            &format!("{S13_W}/./wrong"),
+            &format!("{S13_W}//wrong"),
+            &format!("{S13_W}/wrong/"),
+            &format!("{S13_W}/wrong\0"),
+        ] {
+            assert!(matches!(
+                root_path(Some(std::ffi::OsStr::new(invalid))),
+                Err(Error::Storage)
+            ));
+        }
     }
 }
