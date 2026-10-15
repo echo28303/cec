@@ -1247,6 +1247,136 @@ fn node_dispatch_classifies_authenticated_old_writer_before_body_allocation() ->
 }
 
 #[test]
+fn node_prelock_response_outlives_ten_seconds_and_fence_returns_stale() -> R {
+    use std::{
+        io::{Read, Write},
+        os::unix::{fs::PermissionsExt, net::UnixListener},
+        sync::atomic::AtomicBool,
+        time::{Duration, Instant},
+    };
+    let mut f = Fixture::new("w")?;
+    f.bootstrap()?;
+    let candidate = f.statement(w::PUBLISH)?;
+    let candidate_id = wire(candidate.identity())?;
+    let fence = f.statement(w::FENCE)?;
+    let parent = PathBuf::from(std::env::var_os("PNDR_S12H_PRIVATE_DIR").ok_or(Error::Invalid)?);
+    let barrier_endpoint = parent.join("pw.sock");
+    let listener = UnixListener::bind(&barrier_endpoint).map_err(|_| Error::StorageUnavailable)?;
+    std::fs::set_permissions(&barrier_endpoint, std::fs::Permissions::from_mode(0o600))
+        .map_err(|_| Error::StorageUnavailable)?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|_| Error::StorageUnavailable)?;
+    v::configure_s12h_prepare_pause(
+        *f.s(0)?.pin().service(),
+        barrier_endpoint.clone(),
+        candidate.request,
+    )?;
+    drop(f.d[0].store.take());
+    let node = mailbox::Node::open_with_clock(&f.d[0].root, f.m.clone(), f.clock.clone())?;
+    let a_store = node.test_store();
+    let endpoint = f.d[0].root.join("m.sock");
+    let stop = Arc::new(AtomicBool::new(false));
+    std::thread::scope(|scope| -> R {
+        let stopped = stop.clone();
+        let service = scope.spawn(move || node.serve(stopped));
+        let result = (|| -> R {
+            let worker = scope.spawn(|| -> R {
+                let query = random()?;
+                let request = v::request(
+                    v::PREPARE,
+                    &f.d[0].credentials.writer,
+                    query,
+                    &v::prepare_body(&candidate, None)?,
+                )?;
+                let response =
+                    mailbox::laboratory::exchange_s12h_prelock(&endpoint, &request, v::MAX_WIRE)?;
+                need(matches!(
+                    v::response_body(&response, v::PREPARE, &query),
+                    Err(Error::Stale)
+                ))
+            });
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut barrier = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(10))
+                    }
+                    Err(_) => return Err(Error::Busy),
+                }
+            };
+            barrier
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .map_err(|_| Error::StorageUnavailable)?;
+            let mut raw = Vec::new();
+            barrier
+                .read_to_end(&mut raw)
+                .map_err(|_| Error::StorageUnavailable)?;
+            let mut expected = b"PNDR-S12H-PROVIDER-PREPARE-BARRIER-v1\n".to_vec();
+            expected.extend(a_store.pin().service());
+            expected.extend(candidate.request);
+            expected.extend(candidate_id);
+            need(raw == expected)?;
+            // The real signed request remains in flight beyond the unchanged
+            // ordinary 10s timeout, with no Store.write lock held.
+            std::thread::sleep(Duration::from_secs(11));
+            let a = a_store.publication_prepare(&f.d[0].credentials.recovery, &fence, None)?;
+            let b = f
+                .s(1)?
+                .publication_prepare(&f.d[1].credentials.recovery, &fence, Some(&a))?;
+            let id = wire(fence.identity())?;
+            let decision =
+                a_store.publication_decide(&f.d[0].credentials.recovery, id, Some(&b), true)?;
+            let resolved =
+                f.s(1)?
+                    .publication_resolve(&f.d[1].credentials.recovery, &fence, &a, &decision)?;
+            let settled =
+                a_store.publication_settle(&f.d[0].credentials.recovery, id, &resolved)?;
+            wire(w::Committed::verify(
+                &f.pair,
+                fence.clone(),
+                [
+                    a.bytes(),
+                    b.bytes(),
+                    decision.bytes(),
+                    resolved.bytes(),
+                    settled.bytes(),
+                ],
+            ))?;
+            let before_release = a_store.test_publication_oracle()?;
+            barrier
+                .write_all(&[0])
+                .map_err(|_| Error::StorageUnavailable)?;
+            barrier
+                .shutdown(std::net::Shutdown::Write)
+                .map_err(|_| Error::StorageUnavailable)?;
+            worker.join().map_err(|_| Error::StorageUnavailable)??;
+            need(a_store.test_publication_oracle()? == before_release)?;
+            need(matches!(
+                a_store.publication_get(&f.d[0].credentials.read, candidate_id),
+                Err(Error::MissingObject)
+            ))?;
+            need(
+                a_store
+                    .publication_current(&f.d[0].credentials.read)?
+                    .statement
+                    == fence,
+            )
+        })();
+        stop.store(true, Ordering::SeqCst);
+        service.join().map_err(|_| Error::StorageUnavailable)??;
+        result
+    })?;
+    drop(listener);
+    std::fs::remove_file(barrier_endpoint).map_err(|_| Error::StorageUnavailable)?;
+    Ok(())
+}
+
+#[test]
 fn authenticated_prepare_pauses_before_lock_and_fence_makes_it_stale() -> R {
     use std::{
         io::{Read, Write},

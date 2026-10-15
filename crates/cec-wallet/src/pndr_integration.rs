@@ -1329,15 +1329,68 @@ fn refused_native_mutation(
     let position = authority
         .diagnostic_position()
         .map_err(|_| Failure::Authority)?;
+    let outcome = execute(&mut b, TypedRuntimeCommand::Receive { command_id: local });
+    println!("PNDR_NATIVE_MUTATION_COMMAND_OK={}", outcome.is_ok());
+    println!(
+        "PNDR_NATIVE_MUTATION_COMMAND_BACKEND_ERROR={}",
+        matches!(&outcome, Err(ActorError::Backend))
+    );
+    let receipt_query = authority.diagnostic_failure_since(position);
+    println!(
+        "PNDR_NATIVE_MUTATION_RECEIPT_QUERY_OK={}",
+        receipt_query.is_ok()
+    );
+    println!(
+        "PNDR_NATIVE_MUTATION_RECEIPT_PRESENT={}",
+        matches!(&receipt_query, Ok(Some(_)))
+    );
+    println!(
+        "PNDR_NATIVE_MUTATION_RECEIPT_QUERY_CLASS={}",
+        authority_class(receipt_query.as_ref().map(|_| ()).map_err(|e| *e))
+    );
+    if let Ok(Some(receipt)) = &receipt_query {
+        println!(
+            "PNDR_NATIVE_MUTATION_REFUSAL_CLASS={}",
+            authority_class(Err(receipt.error()))
+        );
+        println!(
+            "PNDR_NATIVE_MUTATION_REFUSAL_STAGE={}",
+            match receipt.stage() {
+                FailureStage::Current => 1,
+                FailureStage::Publish => 2,
+                FailureStage::BeforeMaterialize => 3,
+                FailureStage::AfterMaterialize => 4,
+                FailureStage::Activate => 5,
+                FailureStage::Open => 6,
+            }
+        );
+        println!(
+            "PNDR_NATIVE_MUTATION_REFUSAL_SEQUENCE={}",
+            receipt.sequence()
+        );
+        println!(
+            "PNDR_NATIVE_MUTATION_RECEIPT_CANDIDATE_PRESENT={}",
+            receipt.candidate().is_some()
+        );
+        println!(
+            "PNDR_NATIVE_MUTATION_RECEIPT_SOURCE_HEAD_MATCH={}",
+            receipt
+                .candidate()
+                .map_or(receipt.head() == before.native.head, |c| c.parent
+                    == before.native.head)
+        );
+        println!(
+            "PNDR_NATIVE_MUTATION_RECEIPT_CANDIDATE_PARENT_MATCH={}",
+            receipt
+                .candidate()
+                .is_some_and(|c| c.parent == before.native.head)
+        );
+    }
     need(
-        matches!(
-            execute(&mut b, TypedRuntimeCommand::Receive { command_id: local }),
-            Err(ActorError::Backend)
-        ),
+        matches!(outcome, Err(ActorError::Backend)),
         Failure::UnexpectedDenial,
     )?;
-    let receipt = authority
-        .diagnostic_failure_since(position)
+    let receipt = receipt_query
         .map_err(|_| Failure::Authority)?
         .ok_or(Failure::UnexpectedDenial)?;
     let expected = match cause {
@@ -1437,25 +1490,6 @@ fn refused_native_mutation(
         matches!(current_class, 1 | 2 | 3 | 8 | 9),
         Failure::UnexpectedDenial,
     )?;
-    println!(
-        "PNDR_NATIVE_MUTATION_REFUSAL_CLASS={}",
-        authority_class(Err(receipt.error()))
-    );
-    println!(
-        "PNDR_NATIVE_MUTATION_REFUSAL_STAGE={}",
-        match stage {
-            FailureStage::Current => 1,
-            FailureStage::Publish => 2,
-            FailureStage::BeforeMaterialize => 3,
-            FailureStage::AfterMaterialize => 4,
-            FailureStage::Activate => 5,
-            FailureStage::Open => 6,
-        }
-    );
-    println!(
-        "PNDR_NATIVE_MUTATION_REFUSAL_SEQUENCE={}",
-        receipt.sequence()
-    );
     println!(
         "PNDR_NATIVE_MUTATION_SELECTED_DATA_EQUAL={}",
         before.native == after.native

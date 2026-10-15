@@ -360,6 +360,60 @@ pub fn provision_pair(
 }
 /// Bounded owner-local transport; authentic fixed responses are parsed by callers.
 pub fn exchange(endpoint: &Path, request: &[u8], max: usize) -> Result<Zeroizing<Vec<u8>>> {
+    exchange_with_response_deadline(endpoint, request, max, None)
+}
+/// Explicit injected PREPARE only: the provider barrier is bounded at 120s.
+/// This adds the normal 10s response allowance, never decision authority.
+#[cfg(any(test, feature = "s12h-coordinator"))]
+pub fn exchange_s12h_prelock(
+    endpoint: &Path,
+    request: &[u8],
+    max: usize,
+) -> Result<Zeroizing<Vec<u8>>> {
+    need(
+        request.len() >= 4 + v::HEADER
+            && request.len() <= v::MAX_WIRE
+            && u32::from_be_bytes(request[..4].try_into().map_err(|_| Error::Invalid)?) as usize
+                == request.len() - 4
+            && &request[4..13] == b"PNDRPUBQ\x01"
+            && request[13] == v::PREPARE,
+    )?;
+    exchange_with_response_deadline(endpoint, request, max, Some(Duration::from_secs(130)))
+}
+fn read_exchange_response(
+    stream: &mut UnixStream,
+    buffer: &mut [u8],
+    deadline: Option<std::time::Instant>,
+) -> Result<()> {
+    let Some(deadline) = deadline else {
+        return stream
+            .read_exact(buffer)
+            .map_err(|_| Error::PersistenceUncertain);
+    };
+    let mut remaining = buffer;
+    while !remaining.is_empty() {
+        let left = deadline
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or(Error::PersistenceUncertain)?;
+        stream
+            .set_read_timeout(Some(left))
+            .map_err(|_| Error::StorageUnavailable)?;
+        match stream.read(remaining) {
+            Ok(0) => return Err(Error::PersistenceUncertain),
+            Ok(n) => remaining = &mut remaining[n..],
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => (),
+            Err(_) => return Err(Error::PersistenceUncertain),
+        }
+    }
+    Ok(())
+}
+fn exchange_with_response_deadline(
+    endpoint: &Path,
+    request: &[u8],
+    max: usize,
+    response_budget: Option<Duration>,
+) -> Result<Zeroizing<Vec<u8>>> {
     inside(endpoint)?;
     super::private_root(endpoint.parent().ok_or(Error::Denied)?)?;
     use std::os::unix::fs::MetadataExt;
@@ -390,16 +444,13 @@ pub fn exchange(endpoint: &Path, request: &[u8], max: usize) -> Result<Zeroizing
     stream
         .write_all(request)
         .map_err(|_| Error::PersistenceUncertain)?;
+    let deadline = response_budget.map(|d| std::time::Instant::now() + d);
     let mut size = [0; 4];
-    stream
-        .read_exact(&mut size)
-        .map_err(|_| Error::PersistenceUncertain)?;
+    read_exchange_response(&mut stream, &mut size, deadline)?;
     let size = u32::from_be_bytes(size) as usize;
     need(size <= max)?;
     let mut response = Zeroizing::new(vec![0; size]);
-    stream
-        .read_exact(&mut response)
-        .map_err(|_| Error::PersistenceUncertain)?;
+    read_exchange_response(&mut stream, &mut response, deadline)?;
     let mut framed = Zeroizing::new((size as u32).to_be_bytes().to_vec());
     framed.extend_from_slice(&response);
     Ok(framed)
@@ -484,6 +535,39 @@ pub fn observation_exchange(
 }
 #[cfg(test)]
 mod observation_error_tests {
+    #[test]
+    fn injected_response_deadline_covers_partial_prefix_and_body() -> super::Result<()> {
+        use std::{
+            io::Write,
+            os::unix::net::UnixStream,
+            time::{Duration, Instant},
+        };
+        let (mut reader, mut writer) =
+            UnixStream::pair().map_err(|_| super::Error::StorageUnavailable)?;
+        let deadline = Instant::now() + Duration::from_millis(200);
+        std::thread::scope(|scope| -> super::Result<()> {
+            let worker = scope.spawn(move || {
+                let _ = writer.write_all(&[0, 0]);
+                std::thread::sleep(Duration::from_millis(20));
+                let _ = writer.write_all(&[0, 2]);
+                std::thread::sleep(Duration::from_millis(50));
+                let _ = writer.write_all(&[1]);
+                std::thread::sleep(Duration::from_millis(300));
+                let _ = writer.write_all(&[2]);
+            });
+            let mut prefix = [0; 4];
+            super::read_exchange_response(&mut reader, &mut prefix, Some(deadline))?;
+            let mut body = [0; 2];
+            super::need(matches!(
+                super::read_exchange_response(&mut reader, &mut body, Some(deadline)),
+                Err(super::Error::PersistenceUncertain)
+            ))?;
+            worker
+                .join()
+                .map_err(|_| super::Error::StorageUnavailable)?;
+            Ok(())
+        })
+    }
     #[test]
     fn only_predispatch_absence_and_refusal_are_peer_unavailable() {
         use std::io::{Error, ErrorKind};

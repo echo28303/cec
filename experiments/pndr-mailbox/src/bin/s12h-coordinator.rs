@@ -2873,13 +2873,37 @@ impl Coordinator {
                 // Exact owner-authenticated Statement is already durable;
                 // no publication mutation has occurred before this hook.
                 self.pause(8, id, s.kind == w::PUBLISH && s.native.command_kind == 3)?;
-                record(self.call(
+                let completed = self.work.join("pause-8.done");
+                let completed = if self.pause_mask & 16 != 0
+                    && s.kind == w::PUBLISH
+                    && s.native.command_kind != 3
+                    && completed.exists()
+                {
+                    l::read(&completed, 32)?.to_vec()
+                } else {
+                    Vec::new()
+                };
+                let body = v::prepare_body(s, None)?;
+                let response = if prelock_response_budget(
+                    self.pause_mask,
                     0,
                     v::PREPARE,
-                    cap(0)?,
-                    s.request,
-                    &v::prepare_body(s, None)?,
-                )?)?
+                    s.kind,
+                    s.native.command_kind == 3,
+                    id,
+                    &completed,
+                ) {
+                    let request = v::request(v::PREPARE, cap(0)?, s.request, &body)?;
+                    let response = l::exchange_s12h_prelock(
+                        &self.services[0].endpoint,
+                        &request,
+                        v::MAX_WIRE,
+                    )?;
+                    v::response_body(&response, v::PREPARE, &s.request)?.to_vec()
+                } else {
+                    self.call(0, v::PREPARE, cap(0)?, s.request, &body)?
+                };
+                record(response)?
             }
             Err(e) => return Err(e),
         };
@@ -3004,6 +3028,22 @@ fn retrieval(raw: &[u8], selected: usize, pair: &w::Pair, m: &Metrics) -> Result
     }
     r.end()?;
     chosen.ok_or(Error::Invalid)
+}
+fn prelock_response_budget(
+    mask: u8,
+    domain: usize,
+    op: u8,
+    kind: u8,
+    bootstrap: bool,
+    statement: p::Id,
+    stage8_completed: &[u8],
+) -> bool {
+    mask & 16 != 0
+        && domain == 0
+        && op == v::PREPARE
+        && kind == w::PUBLISH
+        && !bootstrap
+        && stage8_completed == statement
 }
 fn path_blob(out: &mut Vec<u8>, p: &Path) -> Result<()> {
     l::blob(out, p.to_str().ok_or(Error::Invalid)?.as_bytes())
@@ -3566,6 +3606,33 @@ fn main() {
 #[cfg(test)]
 mod laboratory_option_tests {
     use super::*;
+    #[test]
+    fn extended_response_only_for_exact_injected_first_a_prepare() -> Result<()> {
+        let id = [1; 32];
+        l::need(prelock_response_budget(
+            16,
+            0,
+            v::PREPARE,
+            w::PUBLISH,
+            false,
+            id,
+            &id,
+        ))?;
+        for (mask, domain, op, kind, bootstrap, completed) in [
+            (0, 0, v::PREPARE, w::PUBLISH, false, id.as_slice()),
+            (16, 1, v::PREPARE, w::PUBLISH, false, id.as_slice()),
+            (16, 0, v::COMMIT, w::PUBLISH, false, id.as_slice()),
+            (16, 0, v::PREPARE, w::FENCE, false, id.as_slice()),
+            (16, 0, v::PREPARE, w::PUBLISH, true, id.as_slice()),
+            (16, 0, v::PREPARE, w::PUBLISH, false, &[]),
+            (16, 0, v::PREPARE, w::PUBLISH, false, &[2; 32]),
+        ] {
+            l::need(!prelock_response_budget(
+                mask, domain, op, kind, bootstrap, id, completed,
+            ))?;
+        }
+        Ok(())
+    }
     fn option_packet(mask: u8) -> Result<Vec<u8>> {
         let mut packet = b"PNDRS12O\x01".to_vec();
         l::blob(&mut packet, &[])?;
