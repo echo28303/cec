@@ -3,27 +3,30 @@
 //! controller supplies original owner-authenticated DATA, genuine public history
 //! and IPC instrumentation; no snapshot projection or currentness flag is input.
 use crate::{
-    Id, WalletError,
     cli::Config,
     runtime_actor::{ActorError, Apply, Backend, DeferReason, Pool, WorkJob, WorkerResult},
     runtime_backend::{RuntimeBackend, RuntimeBackendConfig},
     runtime_history,
     runtime_ipc::{CommandProgress, ResponseStatus, RuntimeRequest, TypedRuntimeCommand},
     wallet_store::{
-        WalletStore,
         pndr_recovery::{self, Original},
+        IntentState, WalletStore,
     },
     wallet_v2::WalletV2,
+    Id, WalletError,
 };
 use cec_abci::{
     genesis::ApplicationGenesis,
     incremental::VerifiedIncremental,
     joint_head::{Context, Error as HeadError, OpenedJointHead},
     pndr_archive::Verifier,
-    pndr_publication::{Authority, Error as AuthorityError, Floor},
+    pndr_publication::{
+        Authority, DiagnosticPosition, Error as AuthorityError, FailureStage, Floor, Observation,
+        Publication, Transport,
+    },
     pndr_transport::UnixTransport,
 };
-use cec_core::pndr_publication::Pair;
+use cec_core::pndr_publication::{NativeBinding, Pair};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -35,7 +38,7 @@ use std::{
         net::UnixStream,
     },
     path::{Path, PathBuf},
-    sync::{Arc, atomic::AtomicBool},
+    sync::{atomic::AtomicBool, Arc},
     time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
@@ -58,6 +61,8 @@ enum Failure {
     Proof,
     Barrier,
     UnexpectedDenial,
+    Forensic,
+    KeyMetrics,
     CurrentControl,
     HeadIo,
     HeadPermissions,
@@ -89,6 +94,8 @@ impl Failure {
             Self::Proof => "PNDR_INTEGRATION_PROOF",
             Self::Barrier => "PNDR_INTEGRATION_BARRIER",
             Self::UnexpectedDenial => "PNDR_INTEGRATION_UNEXPECTED_DENIAL",
+            Self::Forensic => "PNDR_INTEGRATION_FORENSIC",
+            Self::KeyMetrics => "PNDR_INTEGRATION_KEY_METRICS",
             Self::CurrentControl => "PNDR_INTEGRATION_CURRENT_CONTROL",
             Self::HeadIo => "PNDR_INTEGRATION_HEAD_IO",
             Self::HeadPermissions => "PNDR_INTEGRATION_HEAD_PERMISSIONS",
@@ -120,7 +127,11 @@ fn head_failure(error: HeadError) -> Failure {
     }
 }
 fn need(value: bool, failure: Failure) -> Result<()> {
-    if value { Ok(()) } else { Err(failure) }
+    if value {
+        Ok(())
+    } else {
+        Err(failure)
+    }
 }
 fn within(path: &Path) -> Result<()> {
     need(
@@ -282,6 +293,12 @@ struct AuthorityInputs {
 }
 impl AuthorityInputs {
     fn connect(&self) -> Result<(Arc<Authority>, Original)> {
+        self.connect_transport(None)
+    }
+    fn connect_transport(
+        &self,
+        capture: Option<Arc<std::sync::Mutex<Option<CapturedCandidate>>>>,
+    ) -> Result<(Arc<Authority>, Original)> {
         // Pair bytes originate in the independently owner-authenticated X
         // enrollment; all subsequent coordinator responses remain untrusted.
         let pair =
@@ -297,9 +314,16 @@ impl AuthorityInputs {
             )
             .map_err(|_| Failure::Authority)?,
         );
-        let transport = Arc::new(
+        let transport: Arc<dyn Transport> = Arc::new(
             UnixTransport::new(&self.coordinator_endpoint).map_err(|_| Failure::Authority)?,
         );
+        let transport: Arc<dyn Transport> = match capture {
+            Some(capture) => Arc::new(StageOnlyTransport {
+                inner: transport,
+                capture,
+            }),
+            None => transport,
+        };
         let floors = [
             Floor {
                 revision: self.floors[0].revision,
@@ -322,6 +346,53 @@ impl AuthorityInputs {
         Ok((Arc::new(authority), original))
     }
 }
+/// Explicit producer-only capture. Authority.publish has already consumed the
+/// immutable native helper's opaque archive result before entering this method.
+/// It never invokes provider publish or fabricates a decision/permit.
+struct CapturedCandidate {
+    binding: NativeBinding,
+    descriptor: Zeroizing<Vec<u8>>,
+    archive: Zeroizing<Vec<u8>>,
+}
+struct StageOnlyTransport {
+    inner: Arc<dyn Transport>,
+    capture: Arc<std::sync::Mutex<Option<CapturedCandidate>>>,
+}
+impl Transport for StageOnlyTransport {
+    fn observe(
+        &self,
+        challenge: Id,
+        floors: [Floor; 2],
+    ) -> [std::result::Result<Observation, AuthorityError>; 2] {
+        self.inner.observe(challenge, floors)
+    }
+    fn current_publication(&self) -> std::result::Result<Publication, AuthorityError> {
+        self.inner.current_publication()
+    }
+    fn before_materialize(
+        &self,
+        candidate: &NativeBinding,
+    ) -> std::result::Result<(), AuthorityError> {
+        self.inner.before_materialize(candidate)
+    }
+    fn publish(
+        &self,
+        candidate: &NativeBinding,
+        descriptor: &[u8],
+        archive: &[u8],
+    ) -> std::result::Result<Publication, AuthorityError> {
+        let mut capture = self.capture.lock().map_err(|_| AuthorityError::Guarded)?;
+        if capture.is_some() {
+            return Err(AuthorityError::Protocol);
+        }
+        *capture = Some(CapturedCandidate {
+            binding: candidate.clone(),
+            descriptor: Zeroizing::new(descriptor.to_vec()),
+            archive: Zeroizing::new(archive.to_vec()),
+        });
+        Err(AuthorityError::UnknownDecision)
+    }
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Plan {
@@ -334,6 +405,55 @@ struct Plan {
 #[derive(Deserialize)]
 #[serde(tag = "role", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
+    ConstructSiblingData {
+        original_file: PathBuf,
+        descriptor_file: PathBuf,
+        archive_file: PathBuf,
+        quarantine_b: PathBuf,
+        public_directory_b: PathBuf,
+        quarantine_a: PathBuf,
+        public_directory_a: PathBuf,
+        command_b: String,
+        command_a: String,
+        descriptor_b_out: PathBuf,
+        archive_b_out: PathBuf,
+        descriptor_a_out: PathBuf,
+        archive_a_out: PathBuf,
+        receipt_out: PathBuf,
+    },
+    ConstructMissingNativeDependency {
+        original_file: PathBuf,
+        descriptor_file: PathBuf,
+        archive_file: PathBuf,
+        quarantine: PathBuf,
+        public_directory: PathBuf,
+        bad_descriptor_out: PathBuf,
+        bad_archive_out: PathBuf,
+        receipt_out: PathBuf,
+        helper_request_out: PathBuf,
+        valid_helper_request_out: PathBuf,
+    },
+    ExpectRecoveryRefusal {
+        challenge: RecoveryRefusal,
+    },
+    RefusedNativeMutation {
+        location: Location,
+        local_command: String,
+        cause: MutationRefusal,
+    },
+    InspectObligation {
+        quarantine: PathBuf,
+        local_command: String,
+        expected: Obligation,
+    },
+    ActivateRefused {
+        original_file: PathBuf,
+        descriptor_file: PathBuf,
+        archive_file: PathBuf,
+        quarantine: PathBuf,
+        public_directory: PathBuf,
+        cause: ActivationRefusal,
+    },
     Bootstrap {
         configuration: PathBuf,
         original_file: PathBuf,
@@ -388,6 +508,9 @@ enum Action {
         location: Location,
         current_authority: AuthorityInputs,
     },
+    ProbePublication {
+        quarantine: PathBuf,
+    },
     PositiveNativeMutation {
         location: Location,
         local_command: String,
@@ -405,6 +528,68 @@ enum Action {
         phase: CommandPhase,
         pause_endpoint: Option<PathBuf>,
     },
+}
+#[derive(Deserialize)]
+#[serde(tag = "cause", rename_all = "snake_case", deny_unknown_fields)]
+enum RecoveryRefusal {
+    IncompatiblePreparedAncestry {
+        original_file: PathBuf,
+        current_descriptor_file: PathBuf,
+        current_archive_file: PathBuf,
+        candidate_descriptor_file: PathBuf,
+        candidate_archive_file: PathBuf,
+        current_quarantine: PathBuf,
+        candidate_quarantine: PathBuf,
+        current_public_directory: PathBuf,
+        candidate_public_directory: PathBuf,
+    },
+    IndependentNativeFloor {
+        original_file: PathBuf,
+        later_descriptor_file: PathBuf,
+        later_archive_file: PathBuf,
+        later_quarantine: PathBuf,
+        later_public_directory: PathBuf,
+        earlier_descriptor_file: PathBuf,
+        earlier_archive_file: PathBuf,
+        earlier_control_quarantine: PathBuf,
+        earlier_control_public_directory: PathBuf,
+        challenge_quarantine: PathBuf,
+        retained_floor_out: PathBuf,
+    },
+    HistoryEvidenceMismatch {
+        original_file: PathBuf,
+        descriptor_file: PathBuf,
+        archive_file: PathBuf,
+        quarantine: PathBuf,
+        public_directory: PathBuf,
+    },
+    MissingNativeDependency {
+        original_file: PathBuf,
+        descriptor_file: PathBuf,
+        archive_file: PathBuf,
+        quarantine: PathBuf,
+    },
+}
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum MutationRefusal {
+    Stale,
+    Historical,
+    UnknownDecision,
+}
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Obligation {
+    Held,
+    Unproved,
+    Submitted,
+}
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ActivationRefusal {
+    Unavailable,
+    Guarded,
+    Stale,
 }
 #[derive(Deserialize)]
 #[serde(tag = "layout", rename_all = "snake_case", deny_unknown_fields)]
@@ -425,6 +610,8 @@ enum CommandPhase {
     ProveDelayed,
     AdmissionDelayed,
     ReleaseDelayed,
+    ProtectionAdmissionDelayed,
+    ProtectionReleaseDelayed,
 }
 fn audit_dispatch(action: &Action, mode: Option<&std::ffi::OsStr>) -> Result<()> {
     need(
@@ -608,6 +795,680 @@ fn obsolete_reopen(
     println!("PNDR_NATIVE_OBSOLETE_SELECTION_RETAINED=true");
     Ok(())
 }
+fn forensic_paths(location: &Location) -> Result<(PathBuf, PathBuf)> {
+    let (data, keyring) = match location {
+        Location::Native { configuration } => {
+            within(configuration)?;
+            let c = Config::read(configuration).map_err(|_| Failure::Plan)?;
+            directory(&c.wallet_dir)?;
+            (c.wallet_dir.join("indexed-objects-v2"), c.keyring_dir)
+        }
+        Location::Recovered { quarantine, .. } => {
+            directory(quarantine)?;
+            (quarantine.join("data"), quarantine.join("keyring"))
+        }
+    };
+    directory(&data)?;
+    directory(&keyring)?;
+    directory(&data.join("objects"))?;
+    Ok((data, keyring))
+}
+fn open_forensic_store(
+    location: &Location,
+    g: &ApplicationGenesis,
+    original: &Original,
+) -> Result<WalletStore> {
+    let c = context(g);
+    need(
+        [c.network, c.config, c.profile, c.genesis]
+            .concat()
+            .as_slice()
+            == &original.0[..128],
+        Failure::Original,
+    )?;
+    let (data, keyring) = forensic_paths(location)?;
+    guard_refuses_normal_open(&keyring, &data.join("objects"), g, original)?;
+    let head =
+        OpenedJointHead::open_guarded(&keyring, &data.join("objects"), c, wallet_id(original))
+            .map_err(head_failure)?;
+    let mut store = WalletStore::open_joint(&data, head).map_err(|_| Failure::Forensic)?;
+    need(
+        matches!(
+            store.check_native_writable(),
+            Err(WalletError::PersistenceUncertain)
+        ),
+        Failure::Forensic,
+    )?;
+    Ok(store)
+}
+#[derive(PartialEq, Eq)]
+struct FinancialSnapshot {
+    native: pndr_recovery::NativeFinancialData,
+    command_phase: u8,
+    released: Option<bool>,
+    intent_class: u8,
+    intent_digest: Option<Id>,
+    locks: Vec<(Id, Id)>,
+    outbox: Option<(Id, u64, Id)>,
+}
+fn financial_snapshot(store: &mut WalletStore, intent: Id) -> Result<FinancialSnapshot> {
+    let native = pndr_recovery::selected_financial_data(store).map_err(|_| Failure::Forensic)?;
+    let (command_phase, released) = RuntimeBackend::protected_fixture_command_data(store, intent)
+        .map_err(|_| Failure::Forensic)?;
+    let state = store.intent_state(&intent).map_err(|_| Failure::Forensic)?;
+    let mut locks = Vec::new();
+    let mut intent_digest = None;
+    let intent_class = match &state {
+        None => 0,
+        Some(IntentState::Prepared) => 1,
+        Some(IntentState::Proved { .. }) => 2,
+    };
+    if state.is_some() {
+        let data = store.intent_data(&intent).map_err(|_| Failure::Forensic)?;
+        intent_digest =
+            Some(Sha256::digest(serde_json::to_vec(&data).map_err(|_| Failure::Forensic)?).into());
+        for nf in data.inputs {
+            let lock = store
+                .lock_data(&nf)
+                .map_err(|_| Failure::Forensic)?
+                .ok_or(Failure::Forensic)?;
+            locks.push((
+                nf,
+                Sha256::digest(serde_json::to_vec(&lock).map_err(|_| Failure::Forensic)?).into(),
+            ));
+        }
+    }
+    let outbox = if let Some(IntentState::Proved { tx }) = state {
+        let operation = store
+            .operation(&tx)
+            .map_err(|_| Failure::Forensic)?
+            .ok_or(Failure::Forensic)?;
+        let mut bytes = Zeroizing::new(Vec::with_capacity(cec_crypto::PAYMENT_BYTES));
+        store
+            .stream_blob(&operation.bytes, &mut *bytes)
+            .map_err(|_| Failure::Forensic)?;
+        Some((tx, bytes.len() as u64, Sha256::digest(&*bytes).into()))
+    } else {
+        None
+    };
+    Ok(FinancialSnapshot {
+        native,
+        command_phase,
+        released,
+        intent_class,
+        intent_digest,
+        locks,
+        outbox,
+    })
+}
+fn complete_refusal(
+    b: RuntimeBackend,
+    location: &Location,
+    g: &ApplicationGenesis,
+    original: &Original,
+    intent: Id,
+    before: FinancialSnapshot,
+    before_submissions: u64,
+) -> Result<()> {
+    let after_submissions = b.protected_fixture_submission_count();
+    println!("PNDR_NATIVE_REFUSAL_SUBMISSIONS_BEFORE={before_submissions}");
+    println!("PNDR_NATIVE_REFUSAL_SUBMISSIONS_AFTER={after_submissions}");
+    need(
+        before_submissions == 0 && after_submissions == before_submissions,
+        Failure::Forensic,
+    )?;
+    drop(b);
+    // The old enrolled capability intentionally cannot read through its stale
+    // epoch. Open the same retained state read-only, with no marker rewrite,
+    // history replacement or authority activation, to inspect actual DATA.
+    let mut store = open_forensic_store(location, g, original)?;
+    let after = financial_snapshot(&mut store, intent)?;
+    let selected_equal = before.native == after.native;
+    let locks_equal = before.locks == after.locks;
+    let outbox_equal = before.outbox == after.outbox;
+    need(before == after, Failure::Forensic)?;
+    println!("PNDR_NATIVE_REFUSAL_SELECTED_DATA_EQUAL={selected_equal}");
+    println!("PNDR_NATIVE_REFUSAL_LOCKS_EQUAL={locks_equal}");
+    println!("PNDR_NATIVE_REFUSAL_COMMAND_PHASE={}", after.command_phase);
+    println!("PNDR_NATIVE_REFUSAL_INTENT_CLASS={}", after.intent_class);
+    println!(
+        "PNDR_NATIVE_REFUSAL_PRIOR_OUTBOX_PRESENT={}",
+        after.outbox.is_some()
+    );
+    println!("PNDR_NATIVE_REFUSAL_PRIOR_OUTBOX_BYTES_EQUAL={outbox_equal}");
+    println!("PNDR_NATIVE_REFUSAL_FORENSIC_READ_ONLY=true");
+    Ok(())
+}
+fn authority_class(result: std::result::Result<(), AuthorityError>) -> u8 {
+    match result {
+        Ok(()) => 0,
+        Err(AuthorityError::Unavailable) => 1,
+        Err(AuthorityError::Guarded) => 2,
+        Err(AuthorityError::Stale) => 3,
+        Err(AuthorityError::Fork) => 4,
+        Err(AuthorityError::Protocol) => 5,
+        Err(AuthorityError::Permissions) => 6,
+        Err(AuthorityError::Io) => 7,
+        Err(AuthorityError::UnknownDecision) => 8,
+        Err(AuthorityError::Historical) => 9,
+    }
+}
+fn recovery_import(
+    original: &Original,
+    descriptor: &Path,
+    archive: &Path,
+    quarantine: &Path,
+) -> Result<pndr_recovery::GuardedJointRecovery> {
+    absent(quarantine)?;
+    let raw = read_private(descriptor, 4096)?;
+    within(archive)?;
+    directory(archive.parent().ok_or(Failure::Owner)?)?;
+    pndr_recovery::import_joint(original, &raw, archive, quarantine, None)
+        .map_err(|_| Failure::Archive)
+}
+fn history_bound(
+    original: &Original,
+    descriptor: &Path,
+    archive: &Path,
+    quarantine: &Path,
+    public_directory: &Path,
+    p: &PublicInputs,
+    g: &ApplicationGenesis,
+    deadline: Instant,
+) -> Result<pndr_recovery::HistoryBoundJointRecovery> {
+    absent(public_directory)?;
+    recovery_import(original, descriptor, archive, quarantine)?
+        .verify_history(
+            g,
+            public_directory,
+            &p.observer,
+            &p.engine_genesis,
+            &p.blocks,
+            Arc::new(AtomicBool::new(false)),
+            deadline,
+        )
+        .map_err(|_| Failure::History)
+}
+fn expect_recovery_refusal(
+    challenge: RecoveryRefusal,
+    enrolled: &Original,
+    p: &PublicInputs,
+    g: &ApplicationGenesis,
+    deadline: Instant,
+) -> Result<()> {
+    let class = match challenge {
+        RecoveryRefusal::IncompatiblePreparedAncestry {
+            original_file: kit,
+            current_descriptor_file,
+            current_archive_file,
+            candidate_descriptor_file,
+            candidate_archive_file,
+            current_quarantine,
+            candidate_quarantine,
+            current_public_directory,
+            candidate_public_directory,
+        } => {
+            let original = original_file(&kit, enrolled)?;
+            let mut current = history_bound(
+                &original,
+                &current_descriptor_file,
+                &current_archive_file,
+                &current_quarantine,
+                &current_public_directory,
+                p,
+                g,
+                deadline,
+            )?;
+            let mut candidate = history_bound(
+                &original,
+                &candidate_descriptor_file,
+                &candidate_archive_file,
+                &candidate_quarantine,
+                &candidate_public_directory,
+                p,
+                g,
+                deadline,
+            )?;
+            current
+                .audit_sibling_refusal(&mut candidate)
+                .map_err(|_| Failure::UnexpectedDenial)?;
+            println!("PNDR_NATIVE_PREPARED_SIBLING_CONTROL_COMPLETE=true");
+            println!("PNDR_NATIVE_PREPARED_ANCESTRY_REFUSED=true");
+            4
+        }
+        RecoveryRefusal::IndependentNativeFloor {
+            original_file: kit,
+            later_descriptor_file,
+            later_archive_file,
+            later_quarantine,
+            later_public_directory,
+            earlier_descriptor_file,
+            earlier_archive_file,
+            earlier_control_quarantine,
+            earlier_control_public_directory,
+            challenge_quarantine,
+            retained_floor_out,
+        } => {
+            let original = original_file(&kit, enrolled)?;
+            absent(&challenge_quarantine)?;
+            absent(&retained_floor_out)?;
+            // Establish an independently retained, genuine later native floor
+            // before even reading the challenged earlier descriptor.
+            let mut later = history_bound(
+                &original,
+                &later_descriptor_file,
+                &later_archive_file,
+                &later_quarantine,
+                &later_public_directory,
+                p,
+                g,
+                deadline,
+            )?;
+            let later_raw = read_private(&later_descriptor_file, 4096)?;
+            later
+                .check_descriptor_data(&original, &later_raw, &later_archive_file)
+                .map_err(|_| Failure::Archive)?;
+            let floor = later
+                .retained_selection_data()
+                .map_err(|_| Failure::Archive)?;
+            let mut record = Zeroizing::new(b"PNDR-NATIVE-INDEPENDENT-FLOOR-v1\n".to_vec());
+            record.extend(original.0);
+            record.extend(Sha256::digest(&*later_raw));
+            record.extend(
+                crate::indexed_store::pndr_native::archive_digest(&later_archive_file)
+                    .map_err(|_| Failure::Archive)?
+                    .0,
+            );
+            record.extend(Sha256::digest(&*floor.head));
+            record.extend(floor.generation.to_be_bytes());
+            record.extend((floor.head.len() as u32).to_be_bytes());
+            record.extend(&*floor.head);
+            write_private(&retained_floor_out, &record)?;
+            // The earlier challenge must itself be a complete valid native
+            // recovery when no independent later floor is supplied.
+            let mut earlier = history_bound(
+                &original,
+                &earlier_descriptor_file,
+                &earlier_archive_file,
+                &earlier_control_quarantine,
+                &earlier_control_public_directory,
+                p,
+                g,
+                deadline,
+            )?;
+            let old = earlier
+                .retained_selection_data()
+                .map_err(|_| Failure::Archive)?;
+            need(old.generation < floor.generation, Failure::UnexpectedDenial)?;
+            let raw = read_private(&earlier_descriptor_file, 4096)?;
+            earlier
+                .check_descriptor_data(&original, &raw, &earlier_archive_file)
+                .map_err(|_| Failure::Archive)?;
+            need(
+                matches!(
+                    pndr_recovery::import_joint(
+                        &original,
+                        &raw,
+                        &earlier_archive_file,
+                        &challenge_quarantine,
+                        Some((floor.generation, &floor.head))
+                    ),
+                    Err(WalletError::JournalRollback)
+                ),
+                Failure::UnexpectedDenial,
+            )?;
+            absent(&challenge_quarantine)?;
+            later.check_current().map_err(|_| Failure::Archive)?;
+            earlier.check_current().map_err(|_| Failure::Archive)?;
+            println!("PNDR_NATIVE_LATER_FLOOR_HISTORY_COMPLETE=true");
+            println!("PNDR_NATIVE_EARLIER_CONTROL_HISTORY_COMPLETE=true");
+            println!("PNDR_NATIVE_RETAINED_FLOOR_PERSISTED=true");
+            1
+        }
+        RecoveryRefusal::HistoryEvidenceMismatch {
+            original_file: kit,
+            descriptor_file,
+            archive_file,
+            quarantine,
+            public_directory,
+        } => {
+            let original = original_file(&kit, enrolled)?;
+            absent(&public_directory)?;
+            let guarded = recovery_import(&original, &descriptor_file, &archive_file, &quarantine)?;
+            let failure = match guarded.verify_history_classified(
+                g,
+                &public_directory,
+                &p.observer,
+                &p.engine_genesis,
+                &p.blocks,
+                Arc::new(AtomicBool::new(false)),
+                deadline,
+            ) {
+                Ok(_) => return Err(Failure::UnexpectedDenial),
+                Err(failure) => failure,
+            };
+            need(failure.evidence_root_mismatch(), Failure::UnexpectedDenial)?;
+            guard_refuses_normal_open(
+                &quarantine.join("keyring"),
+                &quarantine.join("data/objects"),
+                g,
+                &original,
+            )?;
+            println!("PNDR_NATIVE_HISTORY_REFUSAL_STAGE=144");
+            println!("PNDR_NATIVE_HISTORY_REFUSAL_CLASS=2");
+            2
+        }
+        RecoveryRefusal::MissingNativeDependency {
+            original_file: kit,
+            descriptor_file,
+            archive_file,
+            quarantine,
+        } => {
+            let original = original_file(&kit, enrolled)?;
+            absent(&quarantine)?;
+            let raw = read_private(&descriptor_file, 4096)?;
+            let descriptor = pndr_recovery::JointDescriptor::decode(&raw, &original)
+                .map_err(|_| Failure::Archive)?;
+            within(&archive_file)?;
+            directory(archive_file.parent().ok_or(Failure::Owner)?)?;
+            let before = crate::indexed_store::pndr_native::dependency_position()
+                .map_err(|_| Failure::Archive)?;
+            need(
+                matches!(
+                    pndr_recovery::import_joint(&original, &raw, &archive_file, &quarantine, None),
+                    Err(WalletError::Artifact)
+                ),
+                Failure::UnexpectedDenial,
+            )?;
+            let missing = crate::indexed_store::pndr_native::missing_manifest_since(before)
+                .map_err(|_| Failure::Archive)?;
+            need(
+                missing.is_some_and(|id| id != [0; 32]),
+                Failure::UnexpectedDenial,
+            )?;
+            // First-pass EOF refusal may leave only the guarded keyring; do not
+            // fabricate an object directory merely to alter its error class.
+            need(
+                read_private(&quarantine.join("keyring/pndr-publication-v1"), 512)?.as_slice()
+                    == b"PNDR-NATIVE-GUARDED-v1\n",
+                Failure::Guard,
+            )?;
+            need(
+                read_private(&quarantine.join("keyring/current-head"), 4096)?.as_slice()
+                    == descriptor.selected_head_data(),
+                Failure::Forensic,
+            )?;
+            need(
+                OpenedJointHead::open(
+                    &quarantine.join("keyring"),
+                    &quarantine.join("data/objects"),
+                    context(g),
+                    wallet_id(&original),
+                )
+                .is_err(),
+                Failure::Guard,
+            )?;
+            println!("PNDR_NATIVE_REQUIRED_MANIFEST_EOF_REFUSAL=true");
+            3
+        }
+    };
+    println!("PNDR_NATIVE_RECOVERY_REFUSAL_CLASS={class}");
+    println!("PNDR_NATIVE_RECOVERY_REFUSAL_NO_WRITER=true");
+    Ok(())
+}
+fn inspect_obligation(
+    quarantine: PathBuf,
+    local: String,
+    expected: Obligation,
+    g: &ApplicationGenesis,
+    original: &Original,
+) -> Result<()> {
+    let location = Location::Recovered {
+        quarantine,
+        public_directory: PathBuf::new(),
+    };
+    let mut store = open_forensic_store(&location, g, original)?;
+    let intent = RuntimeBackend::protected_fixture_retained_command_intent(&mut store, &local)
+        .map_err(|_| Failure::Forensic)?;
+    let before = financial_snapshot(&mut store, intent)?;
+    let valid = match expected {
+        Obligation::Held => {
+            before.command_phase == 3
+                && before.intent_class == 2
+                && before.released == Some(false)
+                && before.outbox.is_some()
+        }
+        Obligation::Unproved => {
+            before.command_phase == 2
+                && before.intent_class == 1
+                && before.released == Some(false)
+                && before.outbox.is_none()
+        }
+        Obligation::Submitted => {
+            before.command_phase == 3
+                && before.intent_class == 2
+                && before.released == Some(true)
+                && before.outbox.is_some()
+        }
+    };
+    need(valid && !before.locks.is_empty(), Failure::Forensic)?;
+    let after = financial_snapshot(&mut store, intent)?;
+    need(before == after, Failure::Forensic)?;
+    println!(
+        "PNDR_NATIVE_OBLIGATION_COMMAND_PHASE={}",
+        after.command_phase
+    );
+    println!("PNDR_NATIVE_OBLIGATION_INTENT_CLASS={}", after.intent_class);
+    println!(
+        "PNDR_NATIVE_OBLIGATION_RELEASED={}",
+        after.released.ok_or(Failure::Forensic)?
+    );
+    println!("PNDR_NATIVE_OBLIGATION_LOCK_COUNT={}", after.locks.len());
+    println!(
+        "PNDR_NATIVE_OBLIGATION_OUTBOX_PRESENT={}",
+        after.outbox.is_some()
+    );
+    println!("PNDR_NATIVE_OBLIGATION_SELECTED_DATA_EQUAL=true");
+    println!("PNDR_NATIVE_OBLIGATION_RUNTIME_CLOSURE_AUDITED=true");
+    Ok(())
+}
+fn runtime_data_digest(store: &mut WalletStore) -> Result<Id> {
+    let mut hash = Sha256::new();
+    hash.update(b"PNDR-NATIVE-FORENSIC-RUNTIME-v1\0");
+    let mut cursor: Option<Vec<u8>> = None;
+    loop {
+        let page = store
+            .runtime_page(cursor.as_deref(), 32)
+            .map_err(|_| Failure::Forensic)?;
+        if page.is_empty() {
+            break;
+        }
+        for (key, value) in &page {
+            need(
+                cursor.as_ref().is_none_or(|old| key > old),
+                Failure::Forensic,
+            )?;
+            hash.update((key.len() as u64).to_be_bytes());
+            hash.update(key);
+            hash.update((value.len() as u64).to_be_bytes());
+            hash.update(value);
+        }
+        cursor = Some(page.last().ok_or(Failure::Forensic)?.0.clone());
+    }
+    Ok(hash.finalize().into())
+}
+fn refused_native_mutation(
+    loc: Location,
+    local: String,
+    cause: MutationRefusal,
+    p: &PublicInputs,
+    g: Arc<ApplicationGenesis>,
+    original: &Original,
+    authority: Arc<Authority>,
+    deadline: Instant,
+) -> Result<()> {
+    let mut b = location(&loc, p, g.clone(), original, authority.clone(), deadline)?;
+    let before_submissions = b.protected_fixture_submission_count();
+    let intent = b
+        .protected_fixture_command_intent(&local)
+        .map_err(|_| Failure::Command)?;
+    let (before, runtime_before, source_private) = {
+        let (wallet, _) = b.protected_fixture_wallet_view();
+        let source = wallet
+            .store
+            .joint_head()
+            .map_err(|_| Failure::Forensic)?
+            .private_selection()
+            .map_err(head_failure)?;
+        (
+            financial_snapshot(&mut wallet.store, intent)?,
+            runtime_data_digest(&mut wallet.store)?,
+            source,
+        )
+    };
+    let position = authority
+        .diagnostic_position()
+        .map_err(|_| Failure::Authority)?;
+    need(
+        matches!(
+            execute(&mut b, TypedRuntimeCommand::Receive { command_id: local }),
+            Err(ActorError::Backend)
+        ),
+        Failure::UnexpectedDenial,
+    )?;
+    let receipt = authority
+        .diagnostic_failure_since(position)
+        .map_err(|_| Failure::Authority)?
+        .ok_or(Failure::UnexpectedDenial)?;
+    let expected = match cause {
+        MutationRefusal::Stale => AuthorityError::Stale,
+        MutationRefusal::Historical => AuthorityError::Historical,
+        MutationRefusal::UnknownDecision => AuthorityError::UnknownDecision,
+    };
+    need(receipt.error() == expected, Failure::UnexpectedDenial)?;
+    let stage = receipt.stage();
+    let materialized = stage == FailureStage::AfterMaterialize;
+    if let Some(candidate) = receipt.candidate() {
+        need(
+            candidate.parent == before.native.head
+                && candidate.head == receipt.head()
+                && candidate.command_kind == 1,
+            Failure::Forensic,
+        )?;
+        let mut command = b"CEC-PNDR-NATIVE-SELECT-v1\0".to_vec();
+        command.extend(candidate.parent);
+        command.extend(candidate.private_manifest);
+        command.extend(candidate.public_record);
+        command.push(1);
+        need(
+            candidate.command == <Id>::from(Sha256::digest(&command)),
+            Failure::Forensic,
+        )?;
+    } else {
+        need(
+            stage == FailureStage::Current
+                && receipt.head() == before.native.head
+                && matches!(cause, MutationRefusal::Stale),
+            Failure::Forensic,
+        )?;
+    }
+    need(
+        match cause {
+            MutationRefusal::Stale => !materialized,
+            MutationRefusal::Historical => matches!(
+                stage,
+                FailureStage::Publish | FailureStage::AfterMaterialize
+            ),
+            MutationRefusal::UnknownDecision => matches!(
+                stage,
+                FailureStage::Publish
+                    | FailureStage::BeforeMaterialize
+                    | FailureStage::AfterMaterialize
+            ),
+        },
+        Failure::UnexpectedDenial,
+    )?;
+    let after_submissions = b.protected_fixture_submission_count();
+    need(
+        before_submissions == 0 && after_submissions == before_submissions,
+        Failure::Forensic,
+    )?;
+    drop(b);
+    let mut store = open_forensic_store(&loc, &g, original)?;
+    let after = financial_snapshot(&mut store, intent)?;
+    need(
+        runtime_before == runtime_data_digest(&mut store)?,
+        Failure::Forensic,
+    )?;
+    if materialized {
+        let candidate = receipt.candidate().ok_or(Failure::Forensic)?;
+        need(
+            after.native.head == candidate.head
+                && after.native.generation
+                    == before
+                        .native
+                        .generation
+                        .checked_add(1)
+                        .ok_or(Failure::Forensic)?,
+            Failure::Forensic,
+        )?;
+        let actual = store.joint_head().map_err(|_| Failure::Forensic)?;
+        need(
+            actual.private_manifest_hash().map_err(head_failure)? == candidate.private_manifest
+                && actual.public_record_hash().map_err(head_failure)? == candidate.public_record,
+            Failure::Forensic,
+        )?;
+        pndr_recovery::audit_materialized_parent(&mut store, &source_private)
+            .map_err(|_| Failure::Forensic)?;
+        need(
+            before.command_phase == after.command_phase
+                && before.released == after.released
+                && before.intent_class == after.intent_class
+                && before.intent_digest == after.intent_digest
+                && before.locks == after.locks
+                && before.outbox == after.outbox,
+            Failure::Forensic,
+        )?;
+    } else {
+        need(before == after, Failure::Forensic)?;
+    }
+    let current_class = authority_class(authority.check_current(after.native.head));
+    need(
+        matches!(current_class, 1 | 2 | 3 | 8 | 9),
+        Failure::UnexpectedDenial,
+    )?;
+    println!(
+        "PNDR_NATIVE_MUTATION_REFUSAL_CLASS={}",
+        authority_class(Err(receipt.error()))
+    );
+    println!(
+        "PNDR_NATIVE_MUTATION_REFUSAL_STAGE={}",
+        match stage {
+            FailureStage::Current => 1,
+            FailureStage::Publish => 2,
+            FailureStage::BeforeMaterialize => 3,
+            FailureStage::AfterMaterialize => 4,
+            FailureStage::Activate => 5,
+            FailureStage::Open => 6,
+        }
+    );
+    println!(
+        "PNDR_NATIVE_MUTATION_REFUSAL_SEQUENCE={}",
+        receipt.sequence()
+    );
+    println!(
+        "PNDR_NATIVE_MUTATION_SELECTED_DATA_EQUAL={}",
+        before.native == after.native
+    );
+    println!("PNDR_NATIVE_MUTATION_CANDIDATE_MATERIALIZED={materialized}");
+    println!("PNDR_NATIVE_MUTATION_RUNTIME_DATA_EQUAL=true");
+    println!("PNDR_NATIVE_MUTATION_FINANCIAL_RETENTION_AUDITED=true");
+    println!("PNDR_NATIVE_MUTATION_CURRENT_CLASS={current_class}");
+    println!("PNDR_NATIVE_MUTATION_SUBMISSIONS_BEFORE={before_submissions}");
+    println!("PNDR_NATIVE_MUTATION_SUBMISSIONS_AFTER={after_submissions}");
+    println!("PNDR_NATIVE_MUTATION_NO_CURRENT_WRITER=true");
+    Ok(())
+}
 fn backend(
     store: WalletStore,
     view: VerifiedIncremental,
@@ -713,12 +1574,61 @@ fn barrier(endpoint: &Path, stage: u8, intent: Id, deadline: Instant) -> Result<
         Failure::Barrier,
     )
 }
-fn stale(a: &Authority, head: Id) -> Result<()> {
+fn refusal(a: &Authority, head: Id, protection: bool) -> Result<()> {
     // A parser/helper/availability fault is not relabelled as a fencing PASS.
     need(
-        matches!(a.check_current(head), Err(AuthorityError::Stale)),
+        if protection {
+            matches!(a.check_current(head), Err(AuthorityError::Guarded))
+        } else {
+            matches!(a.check_current(head), Err(AuthorityError::Stale))
+        },
         Failure::UnexpectedDenial,
     )
+}
+fn command_refusal_fields(
+    fields: Option<(FailureStage, AuthorityError, Id, bool)>,
+    head: Id,
+    protection: bool,
+) -> Result<()> {
+    let expected = if protection {
+        AuthorityError::Guarded
+    } else {
+        AuthorityError::Stale
+    };
+    need(
+        fields.is_some_and(|(stage, error, actual_head, candidate)| {
+            stage == FailureStage::Current && error == expected && actual_head == head && !candidate
+        }),
+        Failure::UnexpectedDenial,
+    )
+}
+fn command_refusal_receipt(
+    a: &Authority,
+    position: DiagnosticPosition<'_>,
+    head: Id,
+    protection: bool,
+) -> Result<()> {
+    // The independent precheck is outside this sequence interval. Only the
+    // actual backend's first native authority guard may establish its cause;
+    // local IO/poison/lease errors without a new receipt cannot pass.
+    let receipt = a
+        .diagnostic_failure_since(position)
+        .map_err(|_| Failure::UnexpectedDenial)?;
+    command_refusal_fields(
+        receipt
+            .as_ref()
+            .map(|r| (r.stage(), r.error(), r.head(), r.candidate().is_some())),
+        head,
+        protection,
+    )?;
+    let receipt = receipt.ok_or(Failure::UnexpectedDenial)?;
+    println!(
+        "PNDR_NATIVE_REFUSAL_CAUSAL_CLASS={}",
+        authority_class(Err(receipt.error()))
+    );
+    println!("PNDR_NATIVE_REFUSAL_CAUSAL_STAGE=1");
+    println!("PNDR_NATIVE_REFUSAL_CAUSAL_SEQUENCE={}", receipt.sequence());
+    Ok(())
 }
 fn run_command(
     mut b: RuntimeBackend,
@@ -729,11 +1639,22 @@ fn run_command(
     phase: CommandPhase,
     pause: Option<PathBuf>,
     deadline: Instant,
+    location: &Location,
+    g: &ApplicationGenesis,
+    original: &Original,
 ) -> Result<()> {
     let intent = b
         .protected_fixture_command_intent(&local)
         .map_err(|_| Failure::Command)?;
-    if matches!(phase, CommandPhase::ReleaseDelayed) {
+    let release = matches!(
+        phase,
+        CommandPhase::ReleaseDelayed | CommandPhase::ProtectionReleaseDelayed
+    );
+    let protection = matches!(
+        phase,
+        CommandPhase::ProtectionAdmissionDelayed | CommandPhase::ProtectionReleaseDelayed
+    );
+    if release {
         let held = execute(
             &mut b,
             TypedRuntimeCommand::CommandStatus {
@@ -755,28 +1676,46 @@ fn run_command(
     }
     if matches!(
         phase,
-        CommandPhase::AdmissionDelayed | CommandPhase::ReleaseDelayed
+        CommandPhase::AdmissionDelayed
+            | CommandPhase::ReleaseDelayed
+            | CommandPhase::ProtectionAdmissionDelayed
+            | CommandPhase::ProtectionReleaseDelayed
     ) {
-        let hash = {
+        let before_submissions = b.protected_fixture_submission_count();
+        let before = {
             let (w, _) = b.protected_fixture_wallet_view();
-            w.store
-                .joint_head()
-                .map_err(|_| Failure::Native)?
-                .selection_hash()
-                .map_err(|_| Failure::Native)?
+            if !release {
+                need(
+                    w.store
+                        .runtime_intent_unallocated(intent)
+                        .map_err(|_| Failure::Forensic)?,
+                    Failure::Forensic,
+                )?;
+            }
+            financial_snapshot(&mut w.store, intent)?
         };
+        need(
+            if release {
+                before.command_phase == 3
+                    && before.intent_class == 2
+                    && before.released == Some(false)
+                    && before.outbox.is_some()
+            } else {
+                before.command_phase == 0 && before.intent_class == 0 && before.outbox.is_none()
+            },
+            Failure::Forensic,
+        )?;
         barrier(
             pause.as_deref().ok_or(Failure::Plan)?,
-            if matches!(phase, CommandPhase::AdmissionDelayed) {
-                1
-            } else {
-                3
-            },
+            if !release { 1 } else { 3 },
             intent,
             deadline,
         )?;
-        stale(&a, hash)?;
-        let command = if matches!(phase, CommandPhase::ReleaseDelayed) {
+        refusal(&a, before.native.head, protection)?;
+        let position = a
+            .diagnostic_position()
+            .map_err(|_| Failure::UnexpectedDenial)?;
+        let command = if release {
             TypedRuntimeCommand::Release { command_id: local }
         } else {
             TypedRuntimeCommand::Prepare {
@@ -789,6 +1728,12 @@ fn run_command(
             matches!(execute(&mut b, command), Err(ActorError::Backend)),
             Failure::UnexpectedDenial,
         )?;
+        command_refusal_receipt(&a, position, before.native.head, protection)?;
+        refusal(&a, before.native.head, protection)?;
+        complete_refusal(b, location, g, original, intent, before, before_submissions)?;
+        if protection {
+            println!("PNDR_NATIVE_PROTECTION_COMMAND_REFUSED=true");
+        }
         println!("PNDR_NATIVE_OLD_COMMAND_REFUSED=true");
         return Ok(());
     }
@@ -819,20 +1764,27 @@ fn run_command(
             None => std::thread::sleep(Duration::from_millis(10)),
         }
     };
-    let current = {
-        let (w, _) = b.protected_fixture_wallet_view();
-        w.store
-            .joint_head()
-            .map_err(|_| Failure::Native)?
-            .selection_hash()
-            .map_err(|_| Failure::Native)?
-    };
     let proof = RuntimeBackend::prove(job);
     need(proof.is_ok(), Failure::Proof)?;
     println!("PNDR_NATIVE_GENUINE_PROOF_COMPLETED=true");
     if matches!(phase, CommandPhase::ProveDelayed) {
+        let before_submissions = b.protected_fixture_submission_count();
+        let before = {
+            let (w, _) = b.protected_fixture_wallet_view();
+            financial_snapshot(&mut w.store, intent)?
+        };
+        need(
+            before.command_phase == 2
+                && before.intent_class == 1
+                && before.released == Some(false)
+                && before.outbox.is_none(),
+            Failure::Forensic,
+        )?;
         barrier(pause.as_deref().ok_or(Failure::Plan)?, 2, intent, deadline)?;
-        stale(&a, current)?;
+        refusal(&a, before.native.head, false)?;
+        let position = a
+            .diagnostic_position()
+            .map_err(|_| Failure::UnexpectedDenial)?;
         need(
             matches!(
                 b.apply_result(ticket, WorkerResult::Proof(proof)),
@@ -840,6 +1792,9 @@ fn run_command(
             ),
             Failure::UnexpectedDenial,
         )?;
+        command_refusal_receipt(&a, position, before.native.head, false)?;
+        refusal(&a, before.native.head, false)?;
+        complete_refusal(b, location, g, original, intent, before, before_submissions)?;
         println!("PNDR_NATIVE_LATE_PROOF_REFUSED=true");
     } else {
         need(
@@ -860,6 +1815,7 @@ fn worker() -> Result<()> {
         &plan.action,
         std::env::var_os("PNDR_S12H_AUDIT_ONLY").as_deref(),
     )?;
+    let key_metrics_before = crate::pndr_key_metrics::snapshot();
     need(
         plan.schema == "cec-pndr-s12h-native-integration-plan-v1"
             && (30..=1800).contains(&plan.deadline_seconds),
@@ -883,6 +1839,420 @@ fn worker() -> Result<()> {
         )?;
     }
     match plan.action {
+        Action::ConstructSiblingData {
+            original_file: kit,
+            descriptor_file,
+            archive_file,
+            quarantine_b,
+            public_directory_b,
+            quarantine_a,
+            public_directory_a,
+            command_b,
+            command_a,
+            descriptor_b_out,
+            archive_b_out,
+            descriptor_a_out,
+            archive_a_out,
+            receipt_out,
+        } => {
+            for path in [
+                &descriptor_b_out,
+                &archive_b_out,
+                &descriptor_a_out,
+                &archive_a_out,
+                &receipt_out,
+            ] {
+                absent(path)?;
+            }
+            need(command_a != command_b, Failure::Plan)?;
+            let original = original_file(&kit, &enrolled)?;
+            let capture = Arc::new(std::sync::Mutex::new(None));
+            let (recording, recording_original) =
+                plan.authority.connect_transport(Some(capture.clone()))?;
+            need(recording_original.0 == original.0, Failure::Original)?;
+            let mut bound_b = history_bound(
+                &original,
+                &descriptor_file,
+                &archive_file,
+                &quarantine_b,
+                &public_directory_b,
+                &plan.public,
+                &g,
+                deadline,
+            )?;
+            let base_b = bound_b
+                .retained_selection_data()
+                .map_err(|_| Failure::Archive)?;
+            // Runtime construction may initialize META in an empty wallet.
+            // This producer requires actual retained META and cannot mistake a
+            // startup publication for the intended Receive candidate.
+            need(
+                bound_b
+                    .guarded_data()
+                    .map_err(|_| Failure::Archive)?
+                    .runtime_record(b"meta")
+                    .map_err(|_| Failure::Archive)?
+                    .is_some(),
+                Failure::Archive,
+            )?;
+            let (store_b, view_b) = bound_b
+                .into_authorized(recording.clone(), &g, &public_directory_b)
+                .map_err(|_| Failure::Authority)?;
+            let mut b = backend(
+                store_b,
+                view_b,
+                public_directory_b.clone(),
+                &plan.public,
+                g.clone(),
+                deadline,
+            )?;
+            let before_b = {
+                let (wallet, _) = b.protected_fixture_wallet_view();
+                let selected = pndr_recovery::selected_native_data(&mut wallet.store)
+                    .map_err(|_| Failure::Archive)?;
+                need(selected.same(&base_b), Failure::Forensic)?;
+                pndr_recovery::selected_financial_data(&mut wallet.store)
+                    .map_err(|_| Failure::Forensic)?
+            };
+            let position = recording
+                .diagnostic_position()
+                .map_err(|_| Failure::Authority)?;
+            need(
+                matches!(
+                    execute(
+                        &mut b,
+                        TypedRuntimeCommand::Receive {
+                            command_id: command_b
+                        }
+                    ),
+                    Err(ActorError::Backend)
+                ),
+                Failure::UnexpectedDenial,
+            )?;
+            let failure = recording
+                .diagnostic_failure_since(position)
+                .map_err(|_| Failure::Authority)?
+                .ok_or(Failure::UnexpectedDenial)?;
+            need(
+                failure.error() == AuthorityError::UnknownDecision
+                    && failure.stage() == FailureStage::Publish,
+                Failure::UnexpectedDenial,
+            )?;
+            let staged = capture
+                .lock()
+                .map_err(|_| Failure::Forensic)?
+                .take()
+                .ok_or(Failure::Forensic)?;
+            need(
+                failure
+                    .candidate()
+                    .is_some_and(|native| *native == staged.binding)
+                    && staged.binding.parent == before_b.head
+                    && staged.binding.command_kind == 1
+                    && staged.binding.head != before_b.head,
+                Failure::Forensic,
+            )?;
+            let submissions_b = b.protected_fixture_submission_count();
+            need(submissions_b == 0, Failure::Forensic)?;
+            drop(b); // Retain the poisoned B destination; never clear or reset it.
+            let loc_b = Location::Recovered {
+                quarantine: quarantine_b.clone(),
+                public_directory: PathBuf::new(),
+            };
+            let mut forensic_b = open_forensic_store(&loc_b, &g, &original)?;
+            need(
+                pndr_recovery::selected_financial_data(&mut forensic_b)
+                    .map_err(|_| Failure::Forensic)?
+                    == before_b,
+                Failure::Forensic,
+            )?;
+            drop(forensic_b);
+            authority
+                .verify_existing(before_b.head)
+                .map_err(|_| Failure::CurrentControl)?;
+            write_private(&descriptor_b_out, &staged.descriptor)?;
+            write_private(&archive_b_out, &staged.archive)?;
+            // A is restored from the complete same immutable base DATA in a
+            // separate absent guarded destination and genuinely re-authorized.
+            let mut bound_a = history_bound(
+                &original,
+                &descriptor_file,
+                &archive_file,
+                &quarantine_a,
+                &public_directory_a,
+                &plan.public,
+                &g,
+                deadline,
+            )?;
+            let base_a = bound_a
+                .retained_selection_data()
+                .map_err(|_| Failure::Archive)?;
+            need(base_a.same(&base_b), Failure::Forensic)?;
+            let (store_a, view_a) = bound_a
+                .into_authorized(authority.clone(), &g, &public_directory_a)
+                .map_err(|_| Failure::Authority)?;
+            let mut a = backend(
+                store_a,
+                view_a,
+                public_directory_a.clone(),
+                &plan.public,
+                g.clone(),
+                deadline,
+            )?;
+            {
+                let (wallet, _) = a.protected_fixture_wallet_view();
+                let selected = pndr_recovery::selected_native_data(&mut wallet.store)
+                    .map_err(|_| Failure::Archive)?;
+                need(selected.same(&base_b), Failure::Forensic)?;
+            }
+            let response = execute(
+                &mut a,
+                TypedRuntimeCommand::Receive {
+                    command_id: command_a,
+                },
+            )
+            .map_err(|_| Failure::Native)?;
+            need(
+                response.status == ResponseStatus::Observed && response.receive_address.is_some(),
+                Failure::Native,
+            )?;
+            let (selected_a, head_a) = {
+                let (wallet, _) = a.protected_fixture_wallet_view();
+                let selected = pndr_recovery::selected_native_data(&mut wallet.store)
+                    .map_err(|_| Failure::Archive)?;
+                let head = wallet
+                    .store
+                    .joint_head()
+                    .map_err(|_| Failure::Archive)?
+                    .selection_hash()
+                    .map_err(head_failure)?;
+                let d = pndr_recovery::export_joint(&mut wallet.store, &original, &archive_a_out)
+                    .map_err(|_| Failure::Archive)?;
+                write_private(
+                    &descriptor_a_out,
+                    &d.encode().map_err(|_| Failure::Archive)?,
+                )?;
+                (selected, head)
+            };
+            let d_b = pndr_recovery::JointDescriptor::decode(&staged.descriptor, &original)
+                .map_err(|_| Failure::Archive)?;
+            let head_b: Id = Sha256::digest(d_b.selected_head_data()).into();
+            let submissions_a = a.protected_fixture_submission_count();
+            need(
+                selected_a.generation
+                    == base_b.generation.checked_add(1).ok_or(Failure::Forensic)?
+                    && d_b.selected_generation_data() == selected_a.generation
+                    && staged.binding.head == head_b
+                    && head_a != head_b
+                    && submissions_a == 0,
+                Failure::Forensic,
+            )?;
+            authority
+                .verify_existing(head_a)
+                .map_err(|_| Failure::CurrentControl)?;
+            let mut receipt = Zeroizing::new(b"PNDR-NATIVE-SIBLING-DATA-v1\n".to_vec());
+            receipt.extend(original.0);
+            receipt.extend(before_b.head);
+            receipt.extend(head_a);
+            receipt.extend(head_b);
+            receipt.extend(Sha256::digest(&*read_private(&descriptor_a_out, 4096)?));
+            receipt.extend(Sha256::digest(&*staged.descriptor));
+            receipt.extend(
+                crate::indexed_store::pndr_native::archive_digest(&archive_a_out)
+                    .map_err(|_| Failure::Archive)?
+                    .0,
+            );
+            receipt.extend(Sha256::digest(&*staged.archive));
+            receipt.extend(base_b.generation.to_be_bytes());
+            receipt.extend(selected_a.generation.to_be_bytes());
+            write_private(&receipt_out, &receipt)?;
+            crate::pndr_key_metrics::snapshot()
+                .restored(key_metrics_before, "SIBLING_CONSTRUCTOR")
+                .map_err(|_| Failure::KeyMetrics)?;
+            println!("PNDR_NATIVE_SIBLING_STAGE_ONLY_CAPTURE=true");
+            println!("PNDR_NATIVE_SIBLING_BASE_SELECTION_RETAINED=true");
+            println!("PNDR_NATIVE_SIBLING_SELECTED_A_CURRENT=true");
+            println!("PNDR_NATIVE_SIBLING_DISTINCT_HEADS=true");
+            println!(
+                "PNDR_NATIVE_SIBLING_FINANCIAL_SUBMISSIONS={}",
+                submissions_a
+                    .checked_add(submissions_b)
+                    .ok_or(Failure::Forensic)?
+            );
+        }
+        Action::ConstructMissingNativeDependency {
+            original_file: kit,
+            descriptor_file,
+            archive_file,
+            quarantine,
+            public_directory,
+            bad_descriptor_out,
+            bad_archive_out,
+            receipt_out,
+            helper_request_out,
+            valid_helper_request_out,
+        } => {
+            for path in [
+                &bad_descriptor_out,
+                &bad_archive_out,
+                &receipt_out,
+                &helper_request_out,
+                &valid_helper_request_out,
+            ] {
+                absent(path)?;
+            }
+            let original = original_file(&kit, &enrolled)?;
+            let mut bound = history_bound(
+                &original,
+                &descriptor_file,
+                &archive_file,
+                &quarantine,
+                &public_directory,
+                &plan.public,
+                &g,
+                deadline,
+            )?;
+            let descriptor = read_private(&descriptor_file, 4096)?;
+            let archive = read_private(&archive_file, 64 * 1024 * 1024)?;
+            let altered = bound
+                .missing_dependency_data(&original, &descriptor, &archive)
+                .map_err(|_| Failure::Archive)?;
+            write_private(&bad_archive_out, &altered.archive)?;
+            write_private(&bad_descriptor_out, &altered.descriptor)?;
+            write_private(&receipt_out, &altered.receipt)?;
+            write_private(&helper_request_out, &altered.helper_request)?;
+            write_private(&valid_helper_request_out, &altered.valid_helper_request)?;
+            bound.check_current().map_err(|_| Failure::Archive)?;
+            crate::pndr_key_metrics::snapshot()
+                .restored(key_metrics_before, "ARCHIVE_FAULT_CONSTRUCTOR")
+                .map_err(|_| Failure::KeyMetrics)?;
+            println!("PNDR_NATIVE_ARCHIVE_FAULT_ORIGINAL_HISTORY_COMPLETE=true");
+            println!("PNDR_NATIVE_ARCHIVE_FAULT_REQUIRED_FRAME_OMITTED=1");
+            println!("PNDR_NATIVE_ARCHIVE_FAULT_ONLY_OUTER_STREAM_BINDING_CHANGED=true");
+            println!("PNDR_NATIVE_ARCHIVE_FAULT_DATA_ONLY=true");
+        }
+        Action::ExpectRecoveryRefusal { challenge } => {
+            expect_recovery_refusal(challenge, &enrolled, &plan.public, &g, deadline)?;
+            crate::pndr_key_metrics::snapshot()
+                .restored(key_metrics_before, "RECOVERY_REFUSAL")
+                .map_err(|_| Failure::KeyMetrics)?;
+        }
+        Action::RefusedNativeMutation {
+            location: loc,
+            local_command,
+            cause,
+        } => {
+            refused_native_mutation(
+                loc,
+                local_command,
+                cause,
+                &plan.public,
+                g,
+                &enrolled,
+                authority,
+                deadline,
+            )?;
+        }
+        Action::InspectObligation {
+            quarantine,
+            local_command,
+            expected,
+        } => {
+            inspect_obligation(quarantine, local_command, expected, &g, &enrolled)?;
+        }
+        Action::ActivateRefused {
+            original_file: kit,
+            descriptor_file,
+            archive_file,
+            quarantine,
+            public_directory,
+            cause,
+        } => {
+            let original = original_file(&kit, &enrolled)?;
+            absent(&public_directory)?;
+            let raw = read_private(&descriptor_file, 4096)?;
+            let guarded =
+                pndr_recovery::reopen_guarded_joint(&original, &raw, &archive_file, &quarantine)
+                    .map_err(|_| Failure::Archive)?;
+            let mut bound = guarded
+                .verify_history(
+                    &g,
+                    &public_directory,
+                    &plan.public.observer,
+                    &plan.public.engine_genesis,
+                    &plan.public.blocks,
+                    Arc::new(AtomicBool::new(false)),
+                    deadline,
+                )
+                .map_err(|_| Failure::History)?;
+            let before = pndr_recovery::selected_financial_data(
+                bound.guarded_data().map_err(|_| Failure::Forensic)?,
+            )
+            .map_err(|_| Failure::Forensic)?;
+            let marker = read_private(&quarantine.join("keyring/pndr-publication-v1"), 512)?;
+            need(
+                marker.as_slice() == b"PNDR-NATIVE-GUARDED-v1\n",
+                Failure::Guard,
+            )?;
+            let position = authority
+                .diagnostic_position()
+                .map_err(|_| Failure::Authority)?;
+            let error = match bound.into_authorized(authority.clone(), &g, &public_directory) {
+                Ok(_) => return Err(Failure::UnexpectedDenial),
+                Err(error) => error,
+            };
+            let receipt = authority
+                .diagnostic_failure_since(position)
+                .map_err(|_| Failure::Authority)?
+                .ok_or(Failure::UnexpectedDenial)?;
+            let expected = match cause {
+                ActivationRefusal::Unavailable => AuthorityError::Unavailable,
+                ActivationRefusal::Guarded => AuthorityError::Guarded,
+                ActivationRefusal::Stale => AuthorityError::Stale,
+            };
+            need(
+                receipt.stage() == FailureStage::Activate
+                    && receipt.head() == before.head
+                    && receipt.candidate().is_none()
+                    && receipt.error() == expected,
+                Failure::UnexpectedDenial,
+            )?;
+            need(
+                match cause {
+                    ActivationRefusal::Stale => matches!(error, WalletError::JournalRollback),
+                    _ => matches!(error, WalletError::PersistenceUncertain),
+                },
+                Failure::UnexpectedDenial,
+            )?;
+            let loc = Location::Recovered {
+                quarantine: quarantine.clone(),
+                public_directory: PathBuf::new(),
+            };
+            let mut store = open_forensic_store(&loc, &g, &original)?;
+            let after = pndr_recovery::selected_financial_data(&mut store)
+                .map_err(|_| Failure::Forensic)?;
+            need(
+                before == after
+                    && marker.as_slice()
+                        == read_private(&quarantine.join("keyring/pndr-publication-v1"), 512)?
+                            .as_slice(),
+                Failure::Forensic,
+            )?;
+            crate::pndr_key_metrics::snapshot()
+                .restored(key_metrics_before, "ACTIVATE_REFUSED")
+                .map_err(|_| Failure::KeyMetrics)?;
+            println!(
+                "PNDR_NATIVE_ACTIVATION_REFUSAL_CLASS={}",
+                authority_class(Err(receipt.error()))
+            );
+            println!(
+                "PNDR_NATIVE_ACTIVATION_REFUSAL_SEQUENCE={}",
+                receipt.sequence()
+            );
+            println!("PNDR_NATIVE_ACTIVATION_SELECTED_DATA_EQUAL=true");
+            println!("PNDR_NATIVE_ACTIVATION_GUARD_MARKER_EQUAL=true");
+            println!("PNDR_NATIVE_ACTIVATION_NO_WRITER=true");
+        }
         Action::AuditPrepared {
             original_file: kit,
             current_descriptor_file,
@@ -1108,6 +2478,9 @@ fn worker() -> Result<()> {
                 drop(v);
                 println!("PNDR_NATIVE_PRODUCER_RECOVERED_BOOTSTRAP_COMPLETE=true");
             } else if guarded_only {
+                crate::pndr_key_metrics::snapshot()
+                    .restored(key_metrics_before, "RESTORE_GUARDED")
+                    .map_err(|_| Failure::KeyMetrics)?;
                 println!("PNDR_NATIVE_RECOVERY_REMAINS_GUARDED=true");
             } else {
                 let (mut s, v) = bound
@@ -1117,6 +2490,9 @@ fn worker() -> Result<()> {
                 s.audit().map_err(|_| Failure::Archive)?;
                 let _ = WalletV2::from_store(s);
                 drop(v);
+                crate::pndr_key_metrics::snapshot()
+                    .restored(key_metrics_before, "RESTORE")
+                    .map_err(|_| Failure::KeyMetrics)?;
                 println!("PNDR_NATIVE_RECOVERY_ACTIVATED=true");
             }
         }
@@ -1152,8 +2528,34 @@ fn worker() -> Result<()> {
                 .map_err(|_| Failure::Authority)?;
             s.check_native_writable().map_err(|_| Failure::Authority)?;
             s.audit().map_err(|_| Failure::Archive)?;
+            let _ = WalletV2::from_store(s);
             drop(v);
+            crate::pndr_key_metrics::snapshot()
+                .restored(key_metrics_before, "ACTIVATE")
+                .map_err(|_| Failure::KeyMetrics)?;
             println!("PNDR_NATIVE_RECOVERY_ACTIVATED=true");
+        }
+        Action::ProbePublication { quarantine } => {
+            let loc = Location::Recovered {
+                quarantine,
+                public_directory: PathBuf::new(),
+            };
+            let mut store = open_forensic_store(&loc, &g, &enrolled)?;
+            let before = pndr_recovery::selected_financial_data(&mut store)
+                .map_err(|_| Failure::Forensic)?;
+            let class = authority_class(authority.check_current(before.head));
+            let after = pndr_recovery::selected_financial_data(&mut store)
+                .map_err(|_| Failure::Forensic)?;
+            need(before == after, Failure::Forensic)?;
+            need(
+                matches!(
+                    store.check_native_writable(),
+                    Err(WalletError::PersistenceUncertain)
+                ),
+                Failure::Forensic,
+            )?;
+            println!("PNDR_NATIVE_PUBLICATION_PROBE_CLASS={class}");
+            println!("PNDR_NATIVE_PUBLICATION_PROBE_READ_ONLY=true");
         }
         Action::Reopen {
             quarantine,
@@ -1323,7 +2725,7 @@ fn worker() -> Result<()> {
             let b = location(
                 &loc,
                 &plan.public,
-                g,
+                g.clone(),
                 &enrolled,
                 authority.clone(),
                 deadline,
@@ -1337,6 +2739,9 @@ fn worker() -> Result<()> {
                 phase,
                 pause_endpoint,
                 deadline,
+                &loc,
+                &g,
+                &enrolled,
             )?;
         }
     }
@@ -1371,4 +2776,103 @@ fn audit_only_dispatch_refuses_other_native_roles() {
     assert!(audit_dispatch(&audit, Some(std::ffi::OsStr::new("1"))).is_ok());
     assert!(audit_dispatch(&audit, Some(std::ffi::OsStr::new("0"))).is_err());
     assert!(audit_dispatch(&obsolete, None).is_ok());
+}
+
+#[test]
+fn publication_probe_preserves_authority_failure_classes() {
+    assert_eq!(authority_class(Ok(())), 0);
+    for (error, class) in [
+        (AuthorityError::Unavailable, 1),
+        (AuthorityError::Guarded, 2),
+        (AuthorityError::Stale, 3),
+        (AuthorityError::Fork, 4),
+        (AuthorityError::Protocol, 5),
+        (AuthorityError::Permissions, 6),
+        (AuthorityError::Io, 7),
+        (AuthorityError::UnknownDecision, 8),
+        (AuthorityError::Historical, 9),
+    ] {
+        assert_eq!(authority_class(Err(error)), class);
+    }
+}
+
+#[test]
+fn command_causal_receipt_accepts_exact_current_stale_and_guarded() {
+    for (error, protection) in [
+        (AuthorityError::Stale, false),
+        (AuthorityError::Guarded, true),
+    ] {
+        assert!(command_refusal_fields(
+            Some((FailureStage::Current, error, [1; 32], false)),
+            [1; 32],
+            protection
+        )
+        .is_ok());
+    }
+}
+#[test]
+fn command_causal_receipt_refuses_backend_error_without_new_receipt() {
+    assert!(command_refusal_fields(None, [1; 32], false).is_err());
+    assert!(command_refusal_fields(None, [1; 32], true).is_err());
+}
+#[test]
+fn command_causal_receipt_refuses_wrong_native_head() {
+    assert!(command_refusal_fields(
+        Some((FailureStage::Current, AuthorityError::Stale, [2; 32], false)),
+        [1; 32],
+        false
+    )
+    .is_err());
+}
+#[test]
+fn command_causal_receipt_refuses_other_publication_stage() {
+    for stage in [
+        FailureStage::Publish,
+        FailureStage::BeforeMaterialize,
+        FailureStage::AfterMaterialize,
+        FailureStage::Activate,
+        FailureStage::Open,
+    ] {
+        assert!(command_refusal_fields(
+            Some((stage, AuthorityError::Stale, [1; 32], false)),
+            [1; 32],
+            false
+        )
+        .is_err());
+    }
+}
+#[test]
+fn command_causal_receipt_refuses_candidate_bearing_failure() {
+    assert!(command_refusal_fields(
+        Some((FailureStage::Current, AuthorityError::Stale, [1; 32], true)),
+        [1; 32],
+        false
+    )
+    .is_err());
+}
+#[test]
+fn command_causal_receipt_refuses_wrong_class_and_unrelated_io() {
+    for error in [
+        AuthorityError::Unavailable,
+        AuthorityError::Guarded,
+        AuthorityError::Fork,
+        AuthorityError::Protocol,
+        AuthorityError::Permissions,
+        AuthorityError::Io,
+        AuthorityError::UnknownDecision,
+        AuthorityError::Historical,
+    ] {
+        assert!(command_refusal_fields(
+            Some((FailureStage::Current, error, [1; 32], false)),
+            [1; 32],
+            false
+        )
+        .is_err());
+    }
+    assert!(command_refusal_fields(
+        Some((FailureStage::Current, AuthorityError::Stale, [1; 32], false)),
+        [1; 32],
+        true
+    )
+    .is_err());
 }

@@ -404,6 +404,103 @@ pub fn exchange(endpoint: &Path, request: &[u8], max: usize) -> Result<Zeroizing
     framed.extend_from_slice(&response);
     Ok(framed)
 }
+/// Read-only observation distinguishes an absent peer BEFORE request dispatch.
+/// Disk/config/setup faults and post-dispatch ambiguity keep their old classes.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ObservationExchangeError {
+    Unavailable,
+    Fault(Error),
+}
+fn unavailable_connect(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+    )
+}
+pub fn observation_exchange(
+    endpoint: &Path,
+    request: &[u8],
+    max: usize,
+) -> std::result::Result<Zeroizing<Vec<u8>>, ObservationExchangeError> {
+    use ObservationExchangeError::{Fault, Unavailable};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    inside(endpoint).map_err(Fault)?;
+    super::private_root(endpoint.parent().ok_or(Fault(Error::Denied))?).map_err(Fault)?;
+    let meta = match std::fs::symlink_metadata(endpoint) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Unavailable),
+        Err(_) => return Err(Fault(Error::StorageUnavailable)),
+    };
+    need(
+        meta.file_type().is_socket()
+            && meta.uid() == unsafe { libc::geteuid() }
+            && meta.mode() & 0o777 == 0o600,
+    )
+    .map_err(Fault)?;
+    let mut stream = match UnixStream::connect(endpoint) {
+        Ok(stream) => stream,
+        Err(e) if unavailable_connect(&e) => return Err(Unavailable),
+        Err(_) => return Err(Fault(Error::StorageUnavailable)),
+    };
+    let mut peer: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    use std::os::fd::AsRawFd;
+    need(
+        unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut peer as *mut libc::ucred).cast(),
+                &mut len,
+            )
+        } == 0
+            && len as usize == std::mem::size_of::<libc::ucred>()
+            && peer.uid == unsafe { libc::geteuid() },
+    )
+    .map_err(Fault)?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .map_err(|_| Fault(Error::StorageUnavailable))?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .map_err(|_| Fault(Error::StorageUnavailable))?;
+    stream
+        .write_all(request)
+        .map_err(|_| Fault(Error::PersistenceUncertain))?;
+    let mut size = [0; 4];
+    stream
+        .read_exact(&mut size)
+        .map_err(|_| Fault(Error::PersistenceUncertain))?;
+    let size = u32::from_be_bytes(size) as usize;
+    need(size <= max).map_err(Fault)?;
+    let mut response = Zeroizing::new(vec![0; size]);
+    stream
+        .read_exact(&mut response)
+        .map_err(|_| Fault(Error::PersistenceUncertain))?;
+    let mut framed = Zeroizing::new((size as u32).to_be_bytes().to_vec());
+    framed.extend_from_slice(&response);
+    Ok(framed)
+}
+#[cfg(test)]
+mod observation_error_tests {
+    #[test]
+    fn only_predispatch_absence_and_refusal_are_peer_unavailable() {
+        use std::io::{Error, ErrorKind};
+        for kind in [ErrorKind::NotFound, ErrorKind::ConnectionRefused] {
+            assert!(super::unavailable_connect(&Error::from(kind)));
+        }
+        for kind in [
+            ErrorKind::PermissionDenied,
+            ErrorKind::TimedOut,
+            ErrorKind::ConnectionReset,
+            ErrorKind::UnexpectedEof,
+            ErrorKind::Other,
+        ] {
+            assert!(!super::unavailable_connect(&Error::from(kind)));
+        }
+    }
+}
 /// Explicit v2 cumulative admission. Both retained complete versions, root
 /// upper bounds, and every actual retained/planned control count together.
 /// This does not change the original X v1 per-packet admission formula.

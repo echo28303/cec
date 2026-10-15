@@ -185,7 +185,7 @@ worktrees, recursive spawning, and nested agent CLIs. Close finished children;
 preserve unintegrated work before deleting disposable workspaces. Independently
 review sensitive changes when available; unresolved findings block acceptance.
 
-Authorized Daybreak work uses a native Sol/High subagent under approved access.
+Authorized Daybreak work uses a native GPT-5.6-Sol/High subagent under approved access.
 Verify entitlement when available; do not retry refusals on other models or bypass
 restrictions. If delegation is unavailable, continue eligible ordinary work in
 the primary and report the Daybreak-dependent operation blocked.

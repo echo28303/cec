@@ -47,7 +47,11 @@ impl EncryptedStore {
         create_private_dir(keyring_dir)?;
         separate_locations(wallet_dir, keyring_dir)?;
         let lock = acquire_lock(keyring_dir, true)?;
+        #[cfg(all(test, feature = "pndr-recovery-candidate"))]
+        crate::pndr_key_metrics::record(crate::pndr_key_metrics::Event::WrappingAttempt);
         let identity = x25519::Identity::generate();
+        #[cfg(all(test, feature = "pndr-recovery-candidate"))]
+        crate::pndr_key_metrics::record(crate::pndr_key_metrics::Event::WrappingSuccess);
         let encoded = identity.to_string();
         write_new_sync(
             &keyring_dir.join("identity.txt"),

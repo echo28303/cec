@@ -463,7 +463,7 @@ impl Node {
                                     &store.pin(),
                                     &metrics,
                                 )?;
-                                store.authorize12(&h.capability)?;
+                                store.authorize_publication_header(&h.capability)?;
                                 metrics.add(metric::BODY_LIVE, h.length as u64);
                                 metrics
                                     .peak(metric::BODY_PEAK, metrics.snapshot()[metric::BODY_LIVE]);

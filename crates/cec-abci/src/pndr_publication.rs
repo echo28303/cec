@@ -79,6 +79,87 @@ struct State {
     floors: [Floor; 2],
     marker: Option<(PathBuf, u64, Id)>,
 }
+/// Non-authorizing observation of a failed native publication boundary.
+/// Diagnostics never invoke transport or alter the returned operation result.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FailureStage {
+    Current,
+    Publish,
+    BeforeMaterialize,
+    AfterMaterialize,
+    Activate,
+    Open,
+}
+pub struct DiagnosticPosition<'a> {
+    sequence: u64,
+    owner: &'a Mutex<Diagnostics>,
+}
+#[derive(Clone)]
+pub struct FailureReceipt {
+    sequence: u64,
+    stage: FailureStage,
+    error: Error,
+    head: Id,
+    candidate: Option<NativeBinding>,
+}
+impl FailureReceipt {
+    pub fn sequence(&self) -> u64 {
+        self.sequence
+    }
+    pub fn stage(&self) -> FailureStage {
+        self.stage
+    }
+    pub fn error(&self) -> Error {
+        self.error
+    }
+    pub fn head(&self) -> Id {
+        self.head
+    }
+    pub fn candidate(&self) -> Option<&NativeBinding> {
+        self.candidate.as_ref()
+    }
+}
+#[derive(Default)]
+struct Diagnostics {
+    sequence: u64,
+    disabled: bool,
+    failure: Option<FailureReceipt>,
+}
+impl Diagnostics {
+    fn record(
+        &mut self,
+        stage: FailureStage,
+        head: Id,
+        candidate: Option<&NativeBinding>,
+        error: Error,
+    ) {
+        let Some(sequence) = self.sequence.checked_add(1) else {
+            self.disabled = true;
+            self.failure = None;
+            return;
+        };
+        self.sequence = sequence;
+        self.failure = Some(FailureReceipt {
+            sequence,
+            stage,
+            error,
+            head,
+            candidate: candidate.cloned(),
+        });
+    }
+    fn since(&self, sequence: u64) -> Result<Option<FailureReceipt>> {
+        if self.disabled {
+            return Err(Error::Guarded);
+        }
+        if self.sequence == sequence {
+            return Ok(None);
+        }
+        if sequence.checked_add(1) != Some(self.sequence) {
+            return Err(Error::Guarded);
+        }
+        Ok(self.failure.clone())
+    }
+}
 pub struct Authority {
     pair: Pair,
     generation: u64,
@@ -86,6 +167,7 @@ pub struct Authority {
     transport: Arc<dyn Transport>,
     verifier: Arc<crate::pndr_archive::Verifier>,
     state: Mutex<State>,
+    diagnostics: Mutex<Diagnostics>,
 }
 impl Authority {
     /// The pair comes from original owner-authenticated enrollment; floors are
@@ -112,7 +194,44 @@ impl Authority {
                 floors,
                 marker: None,
             }),
+            diagnostics: Mutex::new(Diagnostics::default()),
         })
+    }
+    pub fn diagnostic_position(&self) -> Result<DiagnosticPosition<'_>> {
+        let d = self.diagnostics.lock().map_err(|_| Error::Guarded)?;
+        if d.disabled {
+            return Err(Error::Guarded);
+        }
+        Ok(DiagnosticPosition {
+            sequence: d.sequence,
+            owner: &self.diagnostics,
+        })
+    }
+    /// Exactly one new failed boundary is required; ambiguity fails closed.
+    pub fn diagnostic_failure_since(
+        &self,
+        before: DiagnosticPosition<'_>,
+    ) -> Result<Option<FailureReceipt>> {
+        if !std::ptr::eq(before.owner, &self.diagnostics) {
+            return Err(Error::Guarded);
+        }
+        let d = self.diagnostics.lock().map_err(|_| Error::Guarded)?;
+        d.since(before.sequence)
+    }
+    fn diagnostic_error(
+        &self,
+        stage: FailureStage,
+        head: Id,
+        candidate: Option<&NativeBinding>,
+        error: Option<Error>,
+    ) {
+        let Some(error) = error else {
+            return;
+        };
+        let Ok(mut d) = self.diagnostics.lock() else {
+            return;
+        };
+        d.record(stage, head, candidate, error);
     }
     pub fn pair_identity(&self) -> Result<Id> {
         self.pair.identity().map_err(|_| Error::Protocol)
@@ -299,7 +418,14 @@ impl Authority {
         publication.ok_or(Error::Guarded)
     }
     pub fn check_current(&self, head: Id) -> Result<()> {
-        self.observe(head).map(|_| ())
+        let result = self.observe(head).map(|_| ());
+        self.diagnostic_error(
+            FailureStage::Current,
+            head,
+            None,
+            result.as_ref().err().copied(),
+        );
+        result
     }
     /// Full certificate and current observations are both necessary for a new
     /// enrollment/recovered writer. A historical certificate alone is DATA.
@@ -324,32 +450,41 @@ impl Authority {
         &self,
         candidate: &NativeBinding,
         archive: &crate::pndr_archive::ProtectedArchive,
-    ) -> Result<()> {
-        archive.validate(
-            candidate,
-            &self.pair.original,
-            self.verifier.binary_identity(),
-        )?;
-        let committed = self.verified(self.transport.publish(
-            candidate,
-            archive.descriptor(),
-            archive.bytes(),
-        )?)?;
-        let s = committed.statement();
-        if s.kind != wire::PUBLISH
-            || s.generation != self.generation
-            || s.session != self.session
-            || s.native != *candidate
-        {
-            return Err(Error::Protocol);
-        }
-        // COMMIT was the shared linearization point. A later fence does not undo
-        // it, but a returning old process may not report current writer success.
-        match self.observe(candidate.head) {
-            Ok(id) if id == s.identity().map_err(|_| Error::Protocol)? => Ok(()),
-            Ok(_) | Err(Error::Stale) => Err(Error::Historical),
-            Err(e) => Err(e),
-        }
+    ) -> Result<Committed> {
+        let result = (|| {
+            archive.validate(
+                candidate,
+                &self.pair.original,
+                self.verifier.binary_identity(),
+            )?;
+            let committed = self.verified(self.transport.publish(
+                candidate,
+                archive.descriptor(),
+                archive.bytes(),
+            )?)?;
+            let s = committed.statement();
+            if s.kind != wire::PUBLISH
+                || s.generation != self.generation
+                || s.session != self.session
+                || s.native != *candidate
+            {
+                return Err(Error::Protocol);
+            }
+            // COMMIT was the shared linearization point. A later fence does not undo
+            // it, but a returning old process may not report current writer success.
+            match self.observe(candidate.head) {
+                Ok(id) if id == s.identity().map_err(|_| Error::Protocol)? => Ok(committed),
+                Ok(_) | Err(Error::Stale) => Err(Error::Historical),
+                Err(e) => Err(e),
+            }
+        })();
+        self.diagnostic_error(
+            FailureStage::Publish,
+            candidate.head,
+            Some(candidate),
+            result.as_ref().err().copied(),
+        );
+        result
     }
     pub(crate) fn verify_archive(
         &self,
@@ -371,7 +506,43 @@ impl Authority {
         )
     }
     pub(crate) fn before_materialize(&self, candidate: &NativeBinding) -> Result<()> {
-        self.transport.before_materialize(candidate)
+        let result = self.transport.before_materialize(candidate);
+        self.diagnostic_error(
+            FailureStage::BeforeMaterialize,
+            candidate.head,
+            Some(candidate),
+            result.as_ref().err().copied(),
+        );
+        result
+    }
+    /// The caller retains the genuine verified decision returned by publish.
+    /// A later fence preserves that historical decision without current-writer
+    /// success. The outward native-head error mapping remains unchanged.
+    pub(crate) fn after_materialize(
+        &self,
+        committed: &Committed,
+        candidate: &NativeBinding,
+    ) -> Result<()> {
+        let s = committed.statement();
+        let result = (|| {
+            if s.pair != self.pair_identity()? || s.kind != wire::PUBLISH || s.native != *candidate
+            {
+                return Err(Error::Protocol);
+            }
+            self.verify_epoch(s)?;
+            match self.observe(s.native.head) {
+                Ok(id) if id == s.identity().map_err(|_| Error::Protocol)? => Ok(()),
+                Ok(_) | Err(Error::Stale) => Err(Error::Historical),
+                Err(error) => Err(error),
+            }
+        })();
+        self.diagnostic_error(
+            FailureStage::AfterMaterialize,
+            s.native.head,
+            Some(&s.native),
+            result.as_ref().err().copied(),
+        );
+        result
     }
     fn marker_bytes(&self, floors: [Floor; 2]) -> Result<Vec<u8>> {
         let mut out = ENROLLED.to_vec();
@@ -386,6 +557,20 @@ impl Authority {
         Ok(out)
     }
     pub(crate) fn attach(&self, keyring: &Path, head: Id, allow_enroll: bool) -> Result<()> {
+        let result = self.attach_inner(keyring, head, allow_enroll);
+        self.diagnostic_error(
+            if allow_enroll {
+                FailureStage::Activate
+            } else {
+                FailureStage::Open
+            },
+            head,
+            None,
+            result.as_ref().err().copied(),
+        );
+        result
+    }
+    fn attach_inner(&self, keyring: &Path, head: Id, allow_enroll: bool) -> Result<()> {
         let path = keyring.join(MARKER);
         let old = read_marker(&path)?;
         if !allow_enroll {
@@ -546,6 +731,38 @@ fn replace_marker(path: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn diagnostic_one_failure_keeps_exact_stage_error_and_source() {
+        let mut d = Diagnostics::default();
+        d.record(FailureStage::Current, [3; 32], None, Error::Stale);
+        let r = d.since(0).unwrap().unwrap();
+        assert!(
+            r.sequence() == 1
+                && r.stage() == FailureStage::Current
+                && r.error() == Error::Stale
+                && r.head() == [3; 32]
+                && r.candidate().is_none()
+        );
+        assert!(d.since(1).unwrap().is_none());
+    }
+    #[test]
+    fn diagnostic_multiple_failures_refuse_ambiguous_attribution() {
+        let mut d = Diagnostics::default();
+        d.record(FailureStage::Current, [3; 32], None, Error::Stale);
+        d.record(FailureStage::Activate, [5; 32], None, Error::Unavailable);
+        assert!(matches!(d.since(0), Err(Error::Guarded)));
+    }
+    #[test]
+    fn diagnostic_overflow_disables_receipt_without_operation_authority() {
+        let mut d = Diagnostics {
+            sequence: u64::MAX,
+            disabled: false,
+            failure: None,
+        };
+        d.record(FailureStage::Publish, [7; 32], None, Error::UnknownDecision);
+        assert!(d.disabled && d.failure.is_none());
+        assert!(matches!(d.since(u64::MAX), Err(Error::Guarded)));
+    }
 
     #[test]
     fn enrolled_marker_preserves_pair_anchored_genesis_and_retained_floor() {

@@ -44,6 +44,25 @@ fn w03_g1_distinct_joint_descriptor_roundtrip() {
     assert!(Descriptor::decode(&raw, &d.original).is_err());
 }
 #[test]
+fn w03_fault_outer_rebind_keeps_all_semantic_descriptor_bytes() {
+    let mut d = descriptor();
+    let before = checked(d.encode());
+    let actual = b"structural malformed stream DATA";
+    checked(d.rebind_archive_data(actual));
+    let after = checked(d.encode());
+    assert!(before[..before.len() - 48] == after[..after.len() - 48]);
+    assert!(before[before.len() - 16..before.len() - 8] == after[after.len() - 16..after.len() - 8]);
+    assert!(after[after.len() - 48..after.len() - 16] == Sha256::digest(actual)[..]);
+    assert!(after[after.len() - 8..] == (actual.len() as u64).to_be_bytes());
+}
+#[test]
+fn w03_fault_empty_rebind_refuses_without_descriptor_change() {
+    let mut d = descriptor();
+    let before = checked(d.encode());
+    assert!(matches!(d.rebind_archive_data(&[]), Err(WalletError::Limit)));
+    assert!(checked(d.encode()) == before);
+}
+#[test]
 fn w03_g1_independent_enrollment_binding() {
     let d = descriptor();
     let raw = checked(d.encode());
@@ -235,6 +254,31 @@ fn w03_t04_runtime_comparison_refuses_actual_erased_namespace() {
     assert!(matches!(
         audit_prepared_runtime_unchanged(&mut current, &mut candidate),
         Err(WalletError::JournalRollback)
+    ));
+}
+
+#[test]
+fn w03_refusal_data_missing_command_is_actual_absence() {
+    let (mut current, _, _) = runtime_pair();
+    let (phase, released) = checked(
+        crate::runtime_backend::RuntimeBackend::protected_fixture_command_data(
+            &mut current,
+            [250; 32],
+        ),
+    );
+    assert_eq!(phase, 0);
+    assert!(released.is_none());
+}
+
+#[test]
+fn w03_refusal_data_malformed_command_is_not_authority_denial() {
+    let (mut current, _, _) = runtime_pair();
+    assert!(matches!(
+        crate::runtime_backend::RuntimeBackend::protected_fixture_command_data(
+            &mut current,
+            [39; 32],
+        ),
+        Err(WalletError::Artifact)
     ));
 }
 

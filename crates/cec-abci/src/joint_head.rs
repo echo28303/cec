@@ -1851,14 +1851,17 @@ impl OpenedJointHead {
             retained_files,
         )?;
         self.sync_directory(&self.keyring)?;
-        if let PublicationMode::Enrolled(authority) = &self.publication {
-            authority
+        let committed = if let PublicationMode::Enrolled(authority) = &self.publication {
+            let committed = authority
                 .publish(&binding, archive.as_ref().ok_or(Error::Poisoned)?)
                 .map_err(publication_error)?;
             authority
                 .before_materialize(&binding)
                 .map_err(publication_error)?;
-        }
+            Some(committed)
+        } else {
+            None
+        };
         fs::rename(&temporary, self.keyring.join("current-head")).map_err(|_| Error::Io)?;
         if let Some(p) = &permit {
             p.materialized(
@@ -1883,7 +1886,7 @@ impl OpenedJointHead {
             // A fence after the shared decision preserves this historical head
             // but may not turn delayed copying into current old-writer success.
             authority
-                .check_current(self.selected_hash)
+                .after_materialize(committed.as_ref().ok_or(Error::Poisoned)?, &binding)
                 .map_err(publication_error)?;
         }
         self.set_poisoned(false);

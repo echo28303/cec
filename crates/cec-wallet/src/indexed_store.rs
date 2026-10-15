@@ -1128,16 +1128,24 @@ impl IndexedStore {
         make_dir(keyring)?;
         locations(directory, keyring)?;
         let lock = lock(keyring, true)?;
+        #[cfg(all(test, feature = "pndr-recovery-candidate"))]
+        crate::pndr_key_metrics::record(crate::pndr_key_metrics::Event::WrappingAttempt);
         let identity = x25519::Identity::generate();
+        #[cfg(all(test, feature = "pndr-recovery-candidate"))]
+        crate::pndr_key_metrics::record(crate::pndr_key_metrics::Event::WrappingSuccess);
         write_new(
             &keyring.join("identity.txt"),
             identity.to_string().expose_secret().as_bytes(),
         )?;
         make_dir(&directory.join("objects"))?;
         let mut wallet = [0; 32];
+        #[cfg(all(test, feature = "pndr-recovery-candidate"))]
+        crate::pndr_key_metrics::record(crate::pndr_key_metrics::Event::WalletIdAttempt);
         OsRng
             .try_fill_bytes(&mut wallet)
             .map_err(|_| WalletError::Entropy)?;
+        #[cfg(all(test, feature = "pndr-recovery-candidate"))]
+        crate::pndr_key_metrics::record(crate::pndr_key_metrics::Event::WalletIdSuccess);
         let mut store = Self {
             directory: directory.to_path_buf(),
             keyring: keyring.to_path_buf(),
@@ -4042,11 +4050,12 @@ fn checked_restore_archive(
     if input.read(&mut tail).map_err(|_| WalletError::Artifact)? != 0 {
         return Err(WalletError::Artifact);
     }
-    let raw = decode_with_identity(
-        identity,
-        &manifest.ok_or(WalletError::Artifact)?,
-        MAX_OBJECT,
-    )?;
+    let manifest = manifest.ok_or_else(|| {
+        #[cfg(all(test, feature = "pndr-recovery-candidate"))]
+        pndr_native::record_missing_manifest(private.manifest_cipher_sha);
+        WalletError::Artifact
+    })?;
+    let raw = decode_with_identity(identity, &manifest, MAX_OBJECT)?;
     let envelope: Envelope = serde_json::from_slice(&raw).map_err(|_| WalletError::Artifact)?;
     if envelope.schema != SCHEMA || envelope.wallet != wallet || envelope.context != anchor.context
     {
@@ -6417,6 +6426,96 @@ pub(crate) fn runtime_fixture_archive_census(
 pub(crate) mod pndr_native {
     use super::*;
     pub(crate) const CAP: u64 = 128 * 1024 * 1024;
+    #[cfg(test)]
+    std::thread_local! {
+        static DEPENDENCY: std::cell::Cell<(u64, Option<Hash>)> = const { std::cell::Cell::new((0, None)) };
+    }
+    #[cfg(test)]
+    pub(crate) struct DependencyPosition(u64);
+    #[cfg(test)]
+    pub(crate) fn dependency_position() -> Result<DependencyPosition> {
+        DEPENDENCY.with(|d| {
+            let (sequence, _) = d.get();
+            if sequence == u64::MAX { Err(WalletError::Artifact) } else { Ok(DependencyPosition(sequence)) }
+        })
+    }
+    #[cfg(test)]
+    pub(super) fn record_missing_manifest(hash: Hash) {
+        DEPENDENCY.with(|d| {
+            let (sequence, _) = d.get();
+            match sequence.checked_add(1) {
+                Some(next) => d.set((next, Some(hash))),
+                None => d.set((u64::MAX, None)),
+            }
+        });
+    }
+    #[cfg(test)]
+    pub(crate) fn missing_manifest_since(before: DependencyPosition) -> Result<Option<Hash>> {
+        DEPENDENCY.with(|d| {
+            let (sequence, hash) = d.get();
+            if sequence == before.0 { return Ok(None); }
+            if sequence == u64::MAX || before.0.checked_add(1) != Some(sequence) { return Err(WalletError::Artifact); }
+            Ok(hash)
+        })
+    }
+    #[cfg(test)]
+    pub(crate) fn selected_parent_manifest(store: &mut IndexedStore) -> Result<Option<Hash>> {
+        store.check_current()?;
+        match store.read_object(store.anchor.manifest)? {
+            Object::Manifest { generation, previous, .. } if generation == store.anchor.generation => Ok(previous),
+            _ => Err(WalletError::Artifact),
+        }
+    }
+    /// DATA-only malformed fixture. Caller first holds a genuinely history-bound
+    /// guarded import; no publication or writer capability is returned here.
+    #[cfg(test)]
+    pub(crate) fn omit_selected_manifest_frame(store: &mut IndexedStore, archive: &[u8]) -> Result<(Zeroizing<Vec<u8>>, u64, u64)> {
+        let selection = capture_joint(store)?;
+        let mut input = std::io::Cursor::new(archive);
+        let mut magic = vec![0; JOINT_EXPORT.len()];
+        input.read_exact(&mut magic).map_err(|_| WalletError::Artifact)?;
+        if magic != JOINT_EXPORT || read_bounded_bytes(&mut input, 4096)? != *selection.head || read_u32(&mut input)? != 3 {
+            return Err(WalletError::Artifact);
+        }
+        for _ in 0..3 { read_hash(&mut input)?; read_bounded_bytes(&mut input, 1024 * 1024)?; }
+        let mut flag = [0];
+        input.read_exact(&mut flag).map_err(|_| WalletError::Artifact)?;
+        match flag[0] {
+            0 => (),
+            1 => {
+                read_hash(&mut input)?;
+                let mut length = [0; 8];
+                input.read_exact(&mut length).map_err(|_| WalletError::Artifact)?;
+                let length = u64::from_le_bytes(length);
+                if length == 0 || length > MAX_LEGACY_CIPHER { return Err(WalletError::Artifact); }
+                input.set_position(input.position().checked_add(length).ok_or(WalletError::Limit)?);
+                if input.position() > archive.len() as u64 { return Err(WalletError::Artifact); }
+            }
+            _ => return Err(WalletError::Artifact),
+        }
+        read_bounded_bytes(&mut input, 2048)?;
+        let mut removed = None;
+        loop {
+            let begin = input.position();
+            let hash = read_hash(&mut input)?;
+            let length = read_u32(&mut input)? as usize;
+            if hash == [0; 32] && length == 0 { break; }
+            if hash == [0; 32] || length == 0 || length > MAX_CIPHER { return Err(WalletError::Artifact); }
+            let mut bytes = Zeroizing::new(vec![0; length]);
+            input.read_exact(&mut bytes).map_err(|_| WalletError::Artifact)?;
+            if digest(&bytes) != hash { return Err(WalletError::Artifact); }
+            if hash == store.anchor.manifest {
+                if removed.is_some() { return Err(WalletError::Artifact); }
+                removed = Some((begin, input.position()));
+            }
+        }
+        if input.position() != archive.len() as u64 { return Err(WalletError::Artifact); }
+        let (begin, end) = removed.ok_or(WalletError::Artifact)?;
+        let mut altered = Zeroizing::new(Vec::with_capacity(archive.len() - (end - begin) as usize));
+        altered.extend_from_slice(&archive[..begin as usize]);
+        altered.extend_from_slice(&archive[end as usize..]);
+        Ok((altered, begin, end - begin))
+    }
     pub(crate) struct Selection {
         pub wallet: Hash,
         pub context: Hash,

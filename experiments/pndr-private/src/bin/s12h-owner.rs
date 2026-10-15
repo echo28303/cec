@@ -33,6 +33,10 @@
 //!   authenticated packed-root provenance. This role independently opens both
 //!   owner archives, checks complete key continuity/native bindings and writes
 //!   a379-byte PNDRS12A\x01 result bound to both exact U1 files. No adoption permit.
+//! 15 AUTHENTIC MIDDLE FORK ROOT (explicit producer laboratory role): backend,
+//!   kit,positive-draft,content-directory,associations,original-local-backend,
+//!   original-initial-owner-state,new-negative-root-out. One actual sibling
+//!   rotation; current owner/native inputs and oldest real record stay exact.
 use cec_crypto::pndr_contacts::ContactIssuer;
 use pndr_private::{
     self as x,
@@ -770,100 +774,110 @@ fn run(plan: &[u8]) -> Result<()> {
             println!("X_ROOT_BYTES={}", root.len());
         }
         5 => {
-            let rb = r.path()?;
-            let kp = r.path()?;
-            let rp = r.path()?;
-            let dir = r.path()?;
-            let ap = r.path()?;
-            let provider = r.byte()? as usize;
-            need(provider < 2, Error::Bounds)?;
-            let archive_out = r.path()?;
-            let descriptor_out = r.path()?;
-            let owner_out = r.path()?;
-            r.end()?;
-            outputs(&[
-                archive_out.clone(),
-                descriptor_out.clone(),
-                owner_out.clone(),
-            ])?;
             let before = v::metrics();
             let contact_before = cec_crypto::pndr_contacts::metrics();
-            let b = backend(&rb, &e, Route::Recovery)?;
-            let (k, original) = kit(&kp, &b, &e)?;
-            let (pins, grants) = original.packed_service_scopes()?;
-            let root = p::open_root(&b, &e, &read(&rp, p::ROOT_CAP)?, pins)?;
-            let (version, rows) = associations(&ap)?;
-            let fetched = objects(&dir)?;
-            let mut stream = Vec::new();
-            let mut owner = Vec::new();
-            root.reconstruct(
-                &pins[provider],
-                &fetched,
-                &rows[provider],
-                &mut stream,
-                &mut owner,
-            )?;
-            let canonical = p::PackedContent::pack(&stream, &owner)?;
-            p::ContentAssociations::from_association_bytes(pins, rows, &canonical)?
-                .check_original_grants(version, grants)?;
-            let recovered = c::open_recovery(
-                &b,
-                &e,
-                k.bootstrap_capsule(),
-                &c::PortableArchive::decode(&owner)?,
-                None,
-            )?;
-            let mut data = Zeroizing::new(b"PNDRS12U\x01".to_vec());
-            blob(&mut data, &owner)?;
-            let (inspection, expected_descriptor) = root.with_sidecars(|sidecars| {
-                let mut ir = R::new(sidecars[0]);
-                ir.tag(b"PNDRS12I\x01")?;
-                need(ir.take(160)? == e_bytes(&e), Error::Context)?;
-                need(
-                    ir.a::<32>()? == original.bootstrap_identity(),
-                    Error::Context,
+            // Scope the actual factories across every typed refusal as well as
+            // success. Main emits the existing refusal class after these deltas.
+            let recovered = (|| -> Result<()> {
+                let rb = r.path()?;
+                let kp = r.path()?;
+                let rp = r.path()?;
+                let dir = r.path()?;
+                let ap = r.path()?;
+                let provider = r.byte()? as usize;
+                need(provider < 2, Error::Bounds)?;
+                let archive_out = r.path()?;
+                let descriptor_out = r.path()?;
+                let owner_out = r.path()?;
+                r.end()?;
+                outputs(&[
+                    archive_out.clone(),
+                    descriptor_out.clone(),
+                    owner_out.clone(),
+                ])?;
+                let b = backend(&rb, &e, Route::Recovery)?;
+                let (k, original) = kit(&kp, &b, &e)?;
+                let (pins, grants) = original.packed_service_scopes()?;
+                let root = p::open_root(&b, &e, &read(&rp, p::ROOT_CAP)?, pins)?;
+                let (version, rows) = associations(&ap)?;
+                let fetched = objects(&dir)?;
+                let mut stream = Vec::new();
+                let mut owner = Vec::new();
+                root.reconstruct(
+                    &pins[provider],
+                    &fetched,
+                    &rows[provider],
+                    &mut stream,
+                    &mut owner,
                 )?;
-                let descriptor = ir.blob(4096)?;
-                ir.end()?;
-                let binding = native_binding(descriptor, &e)?;
-                need(
-                    binding.archive == recovered.selection().private_head
-                        && binding.head == recovered.selection().public_head,
-                    Error::Context,
+                let canonical = p::PackedContent::pack(&stream, &owner)?;
+                p::ContentAssociations::from_association_bytes(pins, rows, &canonical)?
+                    .check_original_grants(version, grants)?;
+                let recovered = c::open_recovery(
+                    &b,
+                    &e,
+                    k.bootstrap_capsule(),
+                    &c::PortableArchive::decode(&owner)?,
+                    None,
                 )?;
-                let line = RetainedDeliveryLineage::decode_owner_private(sidecars[1], &e)?;
-                let inspection = recovered.verify_retained_delivery(&line)?;
-                for part in sidecars {
-                    blob(&mut data, part)?;
-                }
-                Ok((inspection, Zeroizing::new(descriptor.to_vec())))
-            })?;
-            let authenticated = j::authenticate_to(
-                &b,
-                &e,
-                root.native_capsule(),
-                &mut Cursor::new(stream),
-                &archive_out,
-            )?;
-            authenticated.check_descriptor_binding(&expected_descriptor)?;
-            authenticated.write_descriptor_owner_private_new(&descriptor_out)?;
-            write(&owner_out, &data)?;
+                let mut data = Zeroizing::new(b"PNDRS12U\x01".to_vec());
+                blob(&mut data, &owner)?;
+                let (inspection, expected_descriptor) = root.with_sidecars(|sidecars| {
+                    let mut ir = R::new(sidecars[0]);
+                    ir.tag(b"PNDRS12I\x01")?;
+                    need(ir.take(160)? == e_bytes(&e), Error::Context)?;
+                    need(
+                        ir.a::<32>()? == original.bootstrap_identity(),
+                        Error::Context,
+                    )?;
+                    let descriptor = ir.blob(4096)?;
+                    ir.end()?;
+                    let binding = native_binding(descriptor, &e)?;
+                    need(
+                        binding.archive == recovered.selection().private_head
+                            && binding.head == recovered.selection().public_head,
+                        Error::Context,
+                    )?;
+                    let line = RetainedDeliveryLineage::decode_owner_private(sidecars[1], &e)?;
+                    let inspection = recovered.verify_retained_delivery(&line)?;
+                    for part in sidecars {
+                        blob(&mut data, part)?;
+                    }
+                    Ok((inspection, Zeroizing::new(descriptor.to_vec())))
+                })?;
+                let authenticated = j::authenticate_to(
+                    &b,
+                    &e,
+                    root.native_capsule(),
+                    &mut Cursor::new(stream),
+                    &archive_out,
+                )?;
+                authenticated.check_descriptor_binding(&expected_descriptor)?;
+                authenticated.write_descriptor_owner_private_new(&descriptor_out)?;
+                write(&owner_out, &data)?;
+                let after = v::metrics();
+                let contact_after = cec_crypto::pndr_contacts::metrics();
+                need(
+                    after.root_keygen == before.root_keygen
+                        && after.native_keygen == before.native_keygen
+                        && after.delivery_keygen == before.delivery_keygen
+                        && contact_before.keys == contact_after.keys,
+                    Error::Completeness,
+                )?;
+                println!(
+                    "X_RESTORE_NATIVE_KEYGEN={}",
+                    after.native_keygen - before.native_keygen
+                );
+                println!("X_RESTORED_DELIVERY_GENERATIONS={}", inspection.generations);
+                println!("X_RESTORED_ROTATIONS={}", inspection.rotations);
+                println!("X_OWNER_RECOVERY_GUARDED=true");
+                Ok(())
+            })();
             let after = v::metrics();
             let contact_after = cec_crypto::pndr_contacts::metrics();
-            need(
-                after.root_keygen == before.root_keygen
-                    && after.native_keygen == before.native_keygen
-                    && after.delivery_keygen == before.delivery_keygen
-                    && contact_before.keys == contact_after.keys,
-                Error::Completeness,
-            )?;
             println!(
                 "X_RESTORE_ROOT_KEYGEN={}",
                 after.root_keygen - before.root_keygen
-            );
-            println!(
-                "X_RESTORE_NATIVE_KEYGEN={}",
-                after.native_keygen - before.native_keygen
             );
             println!(
                 "X_RESTORE_DELIVERY_KEYGEN={}",
@@ -873,9 +887,7 @@ fn run(plan: &[u8]) -> Result<()> {
                 "X_RESTORE_CONTACT_KEYGEN={}",
                 contact_after.keys - contact_before.keys
             );
-            println!("X_RESTORED_DELIVERY_GENERATIONS={}", inspection.generations);
-            println!("X_RESTORED_ROTATIONS={}", inspection.rotations);
-            println!("X_OWNER_RECOVERY_GUARDED=true");
+            recovered?;
         }
         6 | 9 => {
             let wide = role == 9;
@@ -1266,6 +1278,142 @@ fn run(plan: &[u8]) -> Result<()> {
                 "X_COMPATIBILITY_CANDIDATE_DELIVERY_GENERATIONS={}",
                 compatible.candidate_generations
             );
+        }
+        15 => {
+            let rb = r.path()?;
+            let kp = r.path()?;
+            let dp = r.path()?;
+            let dir = r.path()?;
+            let ap = r.path()?;
+            let lb = r.path()?;
+            let initial_state = r.path()?;
+            let out = r.path()?;
+            r.end()?;
+            outputs(&[out.clone()])?;
+            let before = v::metrics();
+            let contact_before = cec_crypto::pndr_contacts::metrics();
+            let b = backend(&rb, &e, Route::Recovery)?;
+            let local = backend(&lb, &e, Route::Local)?;
+            let (kit, original) = kit(&kp, &b, &e)?;
+            let (pins, grants) = original.packed_service_scopes()?;
+            let draft = Draft::decode(&read(&dp, DRAFT_CAP)?)?;
+            let positive = c::open_recovery(
+                &b,
+                &e,
+                kit.bootstrap_capsule(),
+                &c::PortableArchive::decode(&draft.owner)?,
+                None,
+            )?;
+            let complete = RetainedDeliveryLineage::decode_owner_private(&draft.lineage, &e)?;
+            let (original_owner, _) = open_state(&initial_state, &b, &e, &kit)?;
+            positive.check_original_and_exact_material(
+                &original_owner,
+                &positive,
+                &complete,
+                &complete,
+            )?;
+            let initial = read_state(&initial_state)?;
+            let producer = c::open_local(
+                &local,
+                &e,
+                &c::RootCapsule::decode(&initial.local_boot)?,
+                &c::PortableArchive::decode(&initial.local)?,
+            )?;
+            need(
+                producer.owner().selection().required_delivery == [1, 2],
+                Error::Completeness,
+            )?;
+            let mut sibling_lineage = lineage(&local, &e, &initial.local_lineage)?;
+            let mut identity = R::new(&draft.identity);
+            identity.tag(b"PNDRS12I\x01")?;
+            need(identity.take(160)? == e_bytes(&e), Error::Context)?;
+            need(
+                identity.a::<32>()? == original.bootstrap_identity(),
+                Error::Context,
+            )?;
+            let descriptor = identity.blob(4096)?;
+            identity.end()?;
+            let native_binding = native_binding(descriptor, &e)?;
+            positive.check_native_descriptor_bytes(descriptor)?;
+            let sibling = producer.owner().next_snapshot(
+                selection(
+                    &e,
+                    &native_binding,
+                    Some(producer.owner().selection()),
+                    true,
+                )?,
+                descriptor,
+                true,
+                &mut sibling_lineage,
+                &b.sealing_grant()?,
+            )?;
+            let forked =
+                positive.conflicting_middle_fixture(&complete, &sibling, producer.issuer())?;
+            let forked = forked.encode_owner_private()?;
+            let packed = p::PackedContent::pack(&draft.stream, &draft.owner)?;
+            need(objects(&dir)? == packed.objects(), Error::Completeness)?;
+            let (version, rows) = associations(&ap)?;
+            let associations = p::ContentAssociations::from_association_bytes(pins, rows, &packed)?;
+            associations.check_original_grants(version, grants)?;
+            let native = j::Capsule::decode(&draft.native)?;
+            let root = p::seal_root(
+                &b.sealing_grant()?,
+                &packed,
+                &associations,
+                &native,
+                [&draft.identity, &forked, &draft.coordinator],
+            )?;
+            p::open_root(&b, &e, &root, pins)?.with_sidecars(|sidecars| {
+                need(
+                    sidecars[0] == draft.identity.as_slice()
+                        && sidecars[1] == forked.as_slice()
+                        && sidecars[2] == draft.coordinator.as_slice(),
+                    Error::Context,
+                )?;
+                let authenticated = RetainedDeliveryLineage::decode_owner_private(sidecars[1], &e)?;
+                need(
+                    matches!(
+                        positive.verify_retained_delivery(&authenticated),
+                        Err(Error::Fork)
+                    ),
+                    Error::Completeness,
+                )
+            })?;
+            positive.verify_retained_delivery(&complete)?;
+            p::admit(&[packed.footprint(root.len())?], &[])?;
+            let after = v::metrics();
+            let contact_after = cec_crypto::pndr_contacts::metrics();
+            let rotations = after
+                .delivery_keygen
+                .checked_sub(before.delivery_keygen)
+                .ok_or(Error::Bounds)?;
+            let rewraps = after
+                .domain_keygen
+                .checked_sub(before.domain_keygen)
+                .ok_or(Error::Bounds)?;
+            need(
+                rotations == 1
+                    && rewraps == 5
+                    && after.root_keygen == before.root_keygen
+                    && after.credential_random == before.credential_random
+                    && contact_after.keys == contact_before.keys,
+                Error::Completeness,
+            )?;
+            write(&out, &root)?;
+            println!("X_FORK_FIXTURE_PRODUCER_ROTATIONS={rotations}");
+            println!("X_FORK_FIXTURE_DOMAIN_REWRAPS={rewraps}");
+            println!(
+                "X_FORK_FIXTURE_CONTACT_KEYGEN_DELTA={}",
+                contact_after.keys - contact_before.keys
+            );
+            println!(
+                "X_FORK_FIXTURE_ROOT_KEYGEN_DELTA={}",
+                after.root_keygen - before.root_keygen
+            );
+            println!("X_FORK_FIXTURE_NATIVE_KEY_IDENTITY_UNCHANGED=true");
+            println!("X_FORK_FIXTURE_OLDEST_RECORD_UNCHANGED=true");
+            println!("X_FORK_FIXTURE_AUTHENTICATED_MIDDLE_RECORD=true");
+            println!("X_FORK_FIXTURE_EXPECTED_SEMANTIC_REFUSAL_CLASS=5");
         }
         _ => return Err(Error::Encoding),
     }

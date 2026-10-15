@@ -1607,6 +1607,70 @@ pub struct GuardedRecovered {
     pub(crate) owner: Owner,
 }
 impl GuardedRecovered {
+    /// Explicit producer-only laboratory fixture. Both records come from
+    /// authenticated owners; this deliberately creates a semantic overlap fork,
+    /// without editing a key, ciphertext, native payload or current owner.
+    pub fn conflicting_middle_fixture(
+        &self,
+        complete: &RetainedDeliveryLineage,
+        sibling: &Owner,
+    ) -> Result<RetainedDeliveryLineage> {
+        let positive = complete.verify_owner(&self.owner)?;
+        sibling.validate()?;
+        if positive.rotations != 2
+            || positive.generations != 4
+            || sibling.enrollment != self.owner.enrollment
+            || sibling.selection().required_delivery != [2, 3]
+        {
+            return Err(Error::Completeness);
+        }
+        for domain in [Domain::Spending, Domain::Viewing, Domain::Discovery] {
+            if self.grant(domain).payload()?.as_slice()
+                != sibling.grant(domain).payload()?.as_slice()
+            {
+                return Err(Error::Key);
+            }
+        }
+        let first = &complete.entries[0];
+        let oldest = delivery_keys(&self.owner.enrollment, &first.payload()?)?;
+        let middle = sibling.grant(Domain::Delivery);
+        let middle_keys = delivery_keys(&self.owner.enrollment, &middle.payload()?)?;
+        let active = delivery_keys(
+            &self.owner.enrollment,
+            &self.grant(Domain::Delivery).payload()?,
+        )?;
+        if [oldest[0].0, oldest[1].0] != [1, 2]
+            || [middle_keys[0].0, middle_keys[1].0] != [2, 3]
+            || oldest[1].1.seed.as_slice() != middle_keys[0].1.seed.as_slice()
+            || middle_keys[1].1.seed.as_slice() == active[0].1.seed.as_slice()
+        {
+            return Err(Error::Completeness);
+        }
+        let mixed = RetainedDeliveryLineage {
+            enrollment: complete.enrollment.clone(),
+            entries: vec![
+                DomainGrant {
+                    enrollment: first.enrollment.clone(),
+                    entry: Entry {
+                        descriptor: first.entry.descriptor.clone(),
+                        seed: first.entry.seed.copy(),
+                    },
+                    frame: first.frame.clone(),
+                },
+                middle,
+            ],
+        };
+        // Reopen both exact, genuine records independently before expecting the
+        // existing complete-owner overlap comparison to reject key3B vs key3A.
+        let checked = RetainedDeliveryLineage::decode_owner_private(
+            &mixed.encode_owner_private()?,
+            &self.owner.enrollment,
+        )?;
+        if !matches!(checked.verify_owner(&self.owner), Err(Error::Fork)) {
+            return Err(Error::Completeness);
+        }
+        Ok(checked)
+    }
     /// Compare actual authenticated recovered owners without an expected source
     /// fixture. No live signing/writer handle is released by a compatible result.
     pub fn check_successor_material(

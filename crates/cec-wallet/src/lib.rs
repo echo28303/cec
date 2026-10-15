@@ -14,6 +14,8 @@ pub mod pndr_archive_verifier;
 mod pndr_fixture;
 #[cfg(all(test, feature = "pndr-recovery-candidate"))]
 mod pndr_integration;
+#[cfg(all(test, feature = "pndr-recovery-candidate"))]
+mod pndr_key_metrics;
 mod runtime_actor;
 mod runtime_backend;
 #[cfg(test)]
@@ -74,6 +76,13 @@ const MAX_CONTRADICTION_BYTES: usize = secret_store::MAX_SECRET_BYTES / 4 - 128;
 /// This returns configured capacity, not utilization or an OS thread ceiling.
 pub fn current_proof_pool_threads() -> usize {
     rayon::current_num_threads()
+}
+
+#[inline]
+fn retained_viewing_key(spending: &SpendingKey) -> FullViewingKey {
+    #[cfg(all(test, feature = "pndr-recovery-candidate"))]
+    pndr_key_metrics::record(pndr_key_metrics::Event::RetainedFvk);
+    FullViewingKey::from(spending)
 }
 
 // The sole executor boundary deliberately excludes verifier gates, cache
@@ -326,9 +335,13 @@ impl Wallet {
     pub fn create(wallet_dir: &Path, keyring_dir: &Path, network: Id, profile: Id) -> Result<Self> {
         require_active_profile(&profile)?;
         let mut seed = Zeroizing::new([0; 32]);
+        #[cfg(all(test, feature = "pndr-recovery-candidate"))]
+        pndr_key_metrics::record(pndr_key_metrics::Event::SeedAttempt);
         OsRng
             .try_fill_bytes(seed.as_mut())
             .map_err(|_| WalletError::Entropy)?;
+        #[cfg(all(test, feature = "pndr-recovery-candidate"))]
+        pndr_key_metrics::record(pndr_key_metrics::Event::SeedSuccess);
         let disk = WalletDisk {
             version: VERSION.into(),
             recovery_v2: false,
@@ -1079,7 +1092,7 @@ impl Wallet {
             .collect();
         let chosen = choose_inputs(&available, required)?;
         let sk = self.spending_key()?;
-        let fvk = FullViewingKey::from(&sk);
+        let fvk = retained_viewing_key(&sk);
         let mut inputs = Vec::new();
         let mut input_nullifiers = Vec::new();
         let mut sum = 0u128;
@@ -1302,7 +1315,7 @@ impl Wallet {
             return Err(WalletError::Limit);
         }
         let sk = self.spending_key()?;
-        let fvk = FullViewingKey::from(&sk);
+        let fvk = retained_viewing_key(&sk);
         let mut inputs = Vec::with_capacity(survivor_inputs.len());
         let mut total = 0u128;
         for nf in &survivor_inputs {
@@ -1725,11 +1738,13 @@ impl Wallet {
         Ok(())
     }
     fn spending_key(&self) -> Result<SpendingKey> {
+        #[cfg(all(test, feature = "pndr-recovery-candidate"))]
+        pndr_key_metrics::record(pndr_key_metrics::Event::RetainedZip32);
         SpendingKey::from_zip32_seed(&self.disk.seed, 1, zip32::AccountId::ZERO)
             .map_err(|_| WalletError::Artifact)
     }
     fn viewing_key(&self) -> Result<FullViewingKey> {
-        Ok(FullViewingKey::from(&self.spending_key()?))
+        Ok(retained_viewing_key(&self.spending_key()?))
     }
     fn healthy(&self) -> Result<()> {
         self.persistence_known()?;

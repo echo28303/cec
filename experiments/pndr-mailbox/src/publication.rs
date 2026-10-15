@@ -535,6 +535,11 @@ impl Store {
         }
         Ok(())
     }
+    /// Authenticate the versioned header before reading or allocating its body.
+    /// Each operation still checks its own rights and repeats authorization.
+    pub(crate) fn authorize_publication_header(&self, cap: &Capability12) -> Result<()> {
+        self.publication_auth(cap, &[j::READ, j::WRITER, j::RECOVERY])
+    }
     pub(super) fn publication_check_writer(&self, cap: &Capability12) -> Result<()> {
         let s = self.publication_state()?;
         let c = cap.fields();
@@ -1671,7 +1676,7 @@ impl Store {
         if body.len() != h.length {
             return Err(Error::Invalid);
         }
-        self.publication_auth(&h.capability, &[j::READ, j::WRITER, j::RECOVERY])?;
+        self.authorize_publication_header(&h.capability)?;
         let (pair, _) = self.publication_context()?;
         let mut r = Cursor::new(body);
         let out = match h.op {

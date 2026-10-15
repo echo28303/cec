@@ -382,7 +382,7 @@ impl WalletV2 {
                     )? as u64,
                 )?;
                 let mut wallet = Self::from_store(store);
-                let fvk = FullViewingKey::from(&wallet.spending_key()?);
+                let fvk = crate::retained_viewing_key(&wallet.spending_key()?);
                 for cached in disk
                     .receipts
                     .iter()
@@ -785,7 +785,7 @@ impl WalletV2 {
         {
             return Err(WalletError::Receipt);
         }
-        let fvk = FullViewingKey::from(&self.spending_key()?);
+        let fvk = crate::retained_viewing_key(&self.spending_key()?);
         let mut notes = payment_notes(&payment, &fvk, None)?;
         for note in &mut notes {
             if let Some(old) = self.store.note_data(&note.nullifier)? {
@@ -936,7 +936,7 @@ impl WalletV2 {
             return Err(WalletError::Artifact);
         }
         let sk = self.spending_key()?;
-        let fvk = FullViewingKey::from(&sk);
+        let fvk = crate::retained_viewing_key(&sk);
         let mut inputs = Vec::with_capacity(2);
         let mut real = Vec::with_capacity(2);
         let mut witnesses = Vec::with_capacity(2);
@@ -1063,7 +1063,7 @@ impl WalletV2 {
         {
             return Err(WalletError::History);
         }
-        let fvk = FullViewingKey::from(&self.spending_key()?);
+        let fvk = crate::retained_viewing_key(&self.spending_key()?);
         let mut work_ids = Vec::with_capacity(page.rows.len());
         for id in page.rows {
             let seal = view
@@ -1271,7 +1271,7 @@ impl WalletV2 {
         {
             return Err(WalletError::Artifact);
         }
-        let fvk = FullViewingKey::from(&self.spending_key()?);
+        let fvk = crate::retained_viewing_key(&self.spending_key()?);
         for nf in &parent.owned_real_inputs {
             let Some(winner) = view.spend(nf).map_err(history)? else {
                 // Resolve/disposition alone never retires a surviving original.
@@ -1343,7 +1343,7 @@ impl WalletV2 {
                     return Err(WalletError::History);
                 }
             }
-            let fvk = FullViewingKey::from(&self.spending_key()?);
+            let fvk = crate::retained_viewing_key(&self.spending_key()?);
             for nf in &operation.owned_real_inputs {
                 let data = self.store.note_data(nf)?.ok_or(WalletError::Note)?;
                 let note = reconstruct(&data, &fvk)?;
@@ -1411,7 +1411,7 @@ impl WalletV2 {
         {
             return Err(WalletError::Artifact);
         }
-        let fvk = FullViewingKey::from(&self.spending_key()?);
+        let fvk = crate::retained_viewing_key(&self.spending_key()?);
         for (nf, spent) in owned_inputs.iter().zip(&data.consumed) {
             if spent.nullifier != *nf
                 || spent.spending_tx == tx
@@ -1539,7 +1539,7 @@ impl WalletV2 {
         {
             return Err(WalletError::Artifact);
         }
-        let fvk = FullViewingKey::from(&self.spending_key()?);
+        let fvk = crate::retained_viewing_key(&self.spending_key()?);
         let mut consumed = Vec::with_capacity(2);
         for nf in &operation.owned_real_inputs {
             let Some(spent) = self.checked_owned_spend(view, &fvk, *nf)? else {
@@ -1659,7 +1659,7 @@ impl WalletV2 {
         {
             return Err(WalletError::History);
         }
-        let fvk = FullViewingKey::from(&self.spending_key()?);
+        let fvk = crate::retained_viewing_key(&self.spending_key()?);
         let mut consumed = Vec::with_capacity(2);
         let mut values = Vec::with_capacity(2);
         for (nf, original_witness) in intent.inputs.iter().zip(&intent.witnesses) {
@@ -2133,7 +2133,7 @@ impl WalletV2 {
         {
             return Err(WalletError::Artifact);
         }
-        let fvk = FullViewingKey::from(&self.spending_key()?);
+        let fvk = crate::retained_viewing_key(&self.spending_key()?);
         let mut consumed = Vec::with_capacity(2);
         for nf in &operation.owned_real_inputs {
             let Some(winner) = completed.spend(nf).map_err(history)? else {
@@ -2317,7 +2317,7 @@ impl WalletV2 {
         if *payment.tx_id() != tx {
             return Err(WalletError::Artifact);
         }
-        let fvk = FullViewingKey::from(&self.spending_key()?);
+        let fvk = crate::retained_viewing_key(&self.spending_key()?);
         for received in payment_notes(&payment, &fvk, Some(row.first_position))? {
             if received.value == 0 {
                 continue;
@@ -2370,7 +2370,7 @@ impl WalletV2 {
         let Some(used) = self.store.receiver_assignment(&id)? else {
             return Ok(None);
         };
-        let fvk = FullViewingKey::from(&self.spending_key()?);
+        let fvk = crate::retained_viewing_key(&self.spending_key()?);
         let network = self.store.metadata()?.network;
         Ok(Some(address::encode_address(
             &network,
@@ -2381,7 +2381,7 @@ impl WalletV2 {
         if self.store.runtime_job_record(id)?.is_some() {
             return Err(WalletError::Artifact);
         }
-        let fvk = FullViewingKey::from(&self.spending_key()?);
+        let fvk = crate::retained_viewing_key(&self.spending_key()?);
         let network = self.store.metadata()?.network;
         let used = self.store.receiver_for_command(id)?;
         address::encode_address(
@@ -2390,7 +2390,7 @@ impl WalletV2 {
         )
     }
     pub(crate) fn receiver(&mut self) -> Result<String> {
-        let fvk = FullViewingKey::from(&self.spending_key()?);
+        let fvk = crate::retained_viewing_key(&self.spending_key()?);
         let network = self.store.metadata()?.network;
         let used = self.store.consume_counter(false)?;
         address::encode_address(
@@ -2421,7 +2421,7 @@ impl WalletV2 {
             .checked_add(u128::from(context.fee))
             .ok_or(WalletError::Arithmetic)?;
         let sk = self.spending_key()?;
-        let fvk = FullViewingKey::from(&sk);
+        let fvk = crate::retained_viewing_key(&sk);
         let receiver = request.receiver.to_raw_address_bytes();
         let continuation = self.selection.remove(&command).filter(|c| {
             c.command == command
@@ -2565,7 +2565,7 @@ impl WalletV2 {
         {
             return Err(WalletError::Artifact);
         }
-        let fvk = FullViewingKey::from(&self.spending_key()?);
+        let fvk = crate::retained_viewing_key(&self.spending_key()?);
         if selected.request.original.is_some() {
             let used = self.store.metadata()?.next_change;
             if selected.request.receiver
@@ -2608,7 +2608,7 @@ impl WalletV2 {
             return Err(WalletError::History);
         }
         let sk = self.spending_key()?;
-        let fvk = FullViewingKey::from(&sk);
+        let fvk = crate::retained_viewing_key(&sk);
         let mut inputs = Vec::with_capacity(request.inputs.len());
         for (nf, witness) in request.inputs.iter().zip(&request.witnesses) {
             if view.spend(nf).map_err(history)?.is_some()
@@ -2690,7 +2690,7 @@ impl WalletV2 {
                 return Err(WalletError::RecoveryGuarded);
             }
         }
-        let fvk = FullViewingKey::from(&self.spending_key()?);
+        let fvk = crate::retained_viewing_key(&self.spending_key()?);
         for nf in &intent.inputs {
             if view.spend(nf).map_err(history)?.is_some()
                 || (intent.original.is_none() && view.sealed_by(nf).map_err(history)?.is_some())
@@ -2953,7 +2953,7 @@ impl WalletV2 {
         let (metadata_ns, zip32_ns) = SPENDING_KEY_PROBE.with(|v| v.get());
         #[cfg(test)]
         let started = std::time::Instant::now();
-        let fvk = FullViewingKey::from(&sk);
+        let fvk = crate::retained_viewing_key(&sk);
         #[cfg(test)]
         SCAN_FVK_PROBE.with(|v| {
             let mut p = v.get();
@@ -2981,6 +2981,8 @@ impl WalletV2 {
             let seed = self.store.seed_copy()?;
             let metadata_ns = started.elapsed().as_nanos() as u64;
             let started = std::time::Instant::now();
+            #[cfg(feature = "pndr-recovery-candidate")]
+            crate::pndr_key_metrics::record(crate::pndr_key_metrics::Event::RetainedZip32);
             let sk = SpendingKey::from_zip32_seed(seed.as_ref(), 1, zip32::AccountId::ZERO)
                 .map_err(|_| WalletError::Artifact);
             let zip32_ns = started.elapsed().as_nanos() as u64;

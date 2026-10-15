@@ -40,6 +40,13 @@ Unix socket path. The runtime authenticates the peer UID and takes the original
 keyring writer lease. Private IPC responses contain owner information and belong
 outside routine logs and Git.
 
+The opt-in PNDR test driver can inspect an existing guarded quarantine without
+activating a writer or dispatching actor/network work. Its forensic `READ_ONLY`
+labels mean that selected native DATA and authority remain unchanged. Maintained
+audits can create scratch markers and retry directory synchronization; these
+labels do not claim zero filesystem writes. Failed imports keep their guarded
+partial destinations and never create a normal writable recovery store.
+
 Runtime requests use `cec-wallet-runtime-ipc-v1`. For example, an owner-local
 status request is:
 

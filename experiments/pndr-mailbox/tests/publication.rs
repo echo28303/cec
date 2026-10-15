@@ -1127,6 +1127,126 @@ fn laboratory_schedule_counts_expired_sets_and_strict_profile_boundaries() -> R 
 }
 
 #[test]
+fn node_dispatch_classifies_authenticated_old_writer_before_body_allocation() -> R {
+    use std::sync::atomic::AtomicBool;
+    let mut f = Fixture::new("n")?;
+    let initial = f.bootstrap()?;
+    let fence = f.statement(w::FENCE)?;
+    let fenced = f.commit(&fence)?;
+    let writers = [
+        f.s(0)?
+            .publication_writer(&f.d[0].credentials.recovery, &fenced)?,
+        f.s(1)?
+            .publication_writer(&f.d[1].credentials.recovery, &fenced)?,
+    ];
+    let old_id = wire(initial.statement().identity())?;
+    let stale_bodies = [
+        (v::PREPARE, v::prepare_body(initial.statement(), None)?),
+        (
+            v::COMMIT,
+            v::decide_body(old_id, Some(&initial.records()[1])),
+        ),
+        (
+            v::RESOLVE,
+            v::resolve_body(
+                initial.statement(),
+                &initial.records()[0],
+                &initial.records()[2],
+            )?,
+        ),
+        (v::SETTLE, v::settle_body(old_id, &initial.records()[3])),
+    ];
+    for domain in &mut f.d {
+        drop(domain.store.take());
+    }
+    for (i, writer) in writers.iter().enumerate() {
+        let node = mailbox::Node::open_with_clock(&f.d[i].root, f.m.clone(), f.clock.clone())?;
+        let store = node.test_store();
+        let endpoint = f.d[i].root.join("m.sock");
+        let stop = Arc::new(AtomicBool::new(false));
+        std::thread::scope(|scope| -> R {
+            let stopped = stop.clone();
+            let service = scope.spawn(move || node.serve(stopped));
+            let result = (|| -> R {
+                let before = store.test_publication_oracle()?;
+                let allocations = f.m.snapshot()[mailbox::metric::BODY_ALLOCS];
+                for (op, body) in &stale_bodies {
+                    let query = random()?;
+                    let request = v::request(*op, &f.d[i].credentials.writer, query, body)?;
+                    let response = mailbox::laboratory::exchange(&endpoint, &request, v::MAX_WIRE)?;
+                    need(matches!(
+                        v::response_body(&response, *op, &query),
+                        Err(Error::Stale)
+                    ))?;
+                }
+                // Send only the genuine signed header, leaving its declared
+                // body absent: stale classification must precede body reads.
+                let query = random()?;
+                let request = v::request(v::PREPARE, &f.d[i].credentials.writer, query, &[0])?;
+                let response = mailbox::laboratory::exchange(
+                    &endpoint,
+                    &request[..4 + v::HEADER],
+                    v::MAX_WIRE,
+                )?;
+                need(matches!(
+                    v::response_body(&response, v::PREPARE, &query),
+                    Err(Error::Stale)
+                ))?;
+                let mut invalid = v::request(v::PREPARE, &f.d[i].credentials.writer, query, &[0])?;
+                invalid[4 + 379] ^= 1;
+                let response = mailbox::laboratory::exchange(
+                    &endpoint,
+                    &invalid[..4 + v::HEADER],
+                    v::MAX_WIRE,
+                )?;
+                let error = v::response_body(&response, v::PREPARE, &query);
+                need(error.is_err() && !matches!(error, Err(Error::Stale)))?;
+                // The legacy P3 dispatcher retains its registered-writer denial.
+                let request = j::request(j::OBSERVE, &f.d[i].credentials.writer, query, &[])?;
+                let response = mailbox::laboratory::exchange(&endpoint, &request, j::MAX_WIRE)?;
+                need(matches!(
+                    j::response_body(&response, j::OBSERVE, &query),
+                    Err(Error::Denied)
+                ))?;
+                need(f.m.snapshot()[mailbox::metric::BODY_ALLOCS] == allocations)?;
+                for capability in [
+                    &f.d[i].credentials.read,
+                    &f.d[i].credentials.recovery,
+                    writer,
+                ] {
+                    let query = random()?;
+                    let request = v::request(v::CURRENT, capability, query, &[])?;
+                    let response = mailbox::laboratory::exchange(&endpoint, &request, v::MAX_WIRE)?;
+                    let current = v::Transaction::parse(
+                        v::response_body(&response, v::CURRENT, &query)?,
+                        &f.pair,
+                    )?;
+                    need(current.statement == fence)?;
+                }
+                let query = random()?;
+                let request = v::request(
+                    v::COMMIT,
+                    &f.d[i].credentials.read,
+                    query,
+                    &v::decide_body(old_id, None),
+                )?;
+                let response = mailbox::laboratory::exchange(&endpoint, &request, v::MAX_WIRE)?;
+                need(matches!(
+                    v::response_body(&response, v::COMMIT, &query),
+                    Err(Error::Denied)
+                ))?;
+                need(store.test_publication_oracle()? == before)
+            })();
+            stop.store(true, Ordering::SeqCst);
+            let terminal = service.join().map_err(|_| Error::StorageUnavailable)?;
+            terminal?;
+            result
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
 fn authenticated_prepare_pauses_before_lock_and_fence_makes_it_stale() -> R {
     use std::{
         io::{Read, Write},

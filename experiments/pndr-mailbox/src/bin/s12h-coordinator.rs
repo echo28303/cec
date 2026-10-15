@@ -4,9 +4,17 @@
 //! logical clock. All paths are u32BE UTF8 blobs. Recovery leaves both optional
 //! paths empty and uses only newly recovered owner-state, original scopes.
 //! Optional tail PNDRS12O\x01: native-worker executable blob, pause-endpoint
-//! optional path blob, pause-mask:u8: bits0..3 stages4..7 respectively:
+//! optional path blob, pause-mask:u8: bits0..4 stages4..8 respectively:
 //! before-materialize hook, bothPREPARE, Adecision, Asettle/before reply.
 //! Stages6/7 are v2 publication effects, never legacy P3 SELECT evidence.
+//! Stage8 is immediately before first actual Aprepare; its id is StatementID.
+//! Optional laboratory tail PNDRS12F\x01 after O: byte13 selects X root role13
+//! only local version0; X13 requires two genuine rotations/four generations.
+//! Optional PNDRS12E\x01 +u64BE(160), after O and optional F, selects
+//! finite expiry profile: v0 admission100, content/root160-term, Intent80-term.
+//! F\x02 +byte15+original-initial-owner path is producer-only authenticatedFork.
+//! Optional D\x01 +byte1 enables reader-only DATA_STAGE9/DATA_FETCH10.
+//! DATA uses no publication decision or native materialization permission.
 use pndr_mailbox::{
     Error, Metrics, Result, admission as a, catalog as c, journal as j, laboratory as l,
     protocol as p, publication as v,
@@ -108,6 +116,105 @@ fn bounded_child(
     child_exit_success(&raw)?;
     Ok(raw)
 }
+const DATA_TAG: &[u8] = b"PNDR-S12H-DATA-CLOSURE-v1\n";
+#[derive(Clone)]
+struct DataManifest {
+    pair: p::Id,
+    request: p::Id,
+    archive_digest: p::Id,
+    archive_length: u64,
+    descriptor_digest: p::Id,
+    closure: [w::Closure; 2],
+}
+impl DataManifest {
+    fn encode(&self) -> Result<Vec<u8>> {
+        l::need(
+            self.pair != [0; 32]
+                && self.request != [0; 32]
+                && self.archive_digest != [0; 32]
+                && self.descriptor_digest != [0; 32]
+                && self.archive_length > 0
+                && self.archive_length <= 1300000,
+        )?;
+        let mut out = DATA_TAG.to_vec();
+        out.extend(self.pair);
+        out.extend(self.request);
+        out.extend(self.archive_digest);
+        out.extend(self.archive_length.to_be_bytes());
+        out.extend(self.descriptor_digest);
+        for c in &self.closure {
+            l::need(
+                !c.members.is_empty()
+                    && c.members.len() < 54
+                    && !c.sets.is_empty()
+                    && c.sets.len() <= w::MAX_SETS
+                    && c.members.contains(&c.root),
+            )?;
+            let mut objects = std::collections::BTreeSet::new();
+            for m in &c.members {
+                decode_association(m)?;
+                l::need(objects.insert(m[..32].to_vec()))?;
+            }
+            let mut refs = std::collections::BTreeSet::new();
+            for r in &c.sets {
+                l::need(r[..32] != [0; 32] && r[32..] != [0; 32] && refs.insert(*r))?;
+            }
+            out.extend(c.root);
+            out.push(c.members.len() as u8);
+            for m in &c.members {
+                out.extend(m);
+            }
+            out.push(c.sets.len() as u8);
+            for r in &c.sets {
+                out.extend(r);
+            }
+        }
+        l::need(out.len() <= 24576)?;
+        Ok(out)
+    }
+    fn parse(raw: &[u8]) -> Result<Self> {
+        l::need(raw.len() <= 24576)?;
+        let mut r = l::Cursor::new(raw);
+        r.tag(DATA_TAG)?;
+        let pair = r.array()?;
+        let request = r.array()?;
+        let archive_digest = r.array()?;
+        let archive_length = u64::from_be_bytes(r.array()?);
+        let descriptor_digest = r.array()?;
+        let mut closures = Vec::new();
+        for _ in 0..2 {
+            let root = r.array()?;
+            let n = r.byte()?;
+            l::need(n > 0 && n < 54)?;
+            let mut members = Vec::new();
+            for _ in 0..n {
+                members.push(r.array()?);
+            }
+            let n = r.byte()?;
+            l::need(n > 0 && usize::from(n) <= w::MAX_SETS)?;
+            let mut sets = Vec::new();
+            for _ in 0..n {
+                sets.push(r.array()?);
+            }
+            closures.push(w::Closure {
+                root,
+                members,
+                sets,
+            });
+        }
+        r.end()?;
+        let value = Self {
+            pair,
+            request,
+            archive_digest,
+            archive_length,
+            descriptor_digest,
+            closure: closures.try_into().map_err(|_| Error::Invalid)?,
+        };
+        l::need(value.encode()? == raw)?;
+        Ok(value)
+    }
+}
 struct Service {
     endpoint: PathBuf,
     enrollment: j::Enrollment,
@@ -134,6 +241,10 @@ struct Coordinator {
     native_worker: Option<PathBuf>,
     pause_endpoint: Option<PathBuf>,
     pause_mask: u8,
+    fault_root: bool,
+    expiry_subset: bool,
+    fork_initial: Option<PathBuf>,
+    data_enabled: bool,
 }
 impl Coordinator {
     fn projected_controls(&self, dir: &Path, plain_bound: usize) -> Result<Vec<u64>> {
@@ -383,6 +494,14 @@ impl Coordinator {
             &dir.join("native-adoption-audit"),
             &l::read(audit_record, 1024)?,
         )?;
+        // Durable audited adoption obligation precedes every shared ABORT,
+        // FENCE and replacement publication. Ordinary op5 may never expose
+        // the older CURRENT capsule while this exact obligation is retained.
+        let mut adoption_intent = b"PNDR-S12H-ADOPTION-INTENT-v1\n".to_vec();
+        l::blob(&mut adoption_intent, &checked(candidate.encode())?)?;
+        adoption_intent.extend(p::hash(&l::read(audit_record, 1024)?, &self.m));
+        adoption_intent.extend(p::hash(&l::read(&owner_record, 379)?, &self.m));
+        self.stable(&self.work.join("adoption-intent"), &adoption_intent)?;
         let adopted = self.work.join("adopted-publication/statement");
         if adopted.exists() {
             let saved = checked(w::Statement::parse(&l::read(&adopted, w::MAX_STATEMENT)?))?;
@@ -561,6 +680,7 @@ impl Coordinator {
             5 => 2,
             6 => 4,
             7 => 8,
+            8 => 16,
             _ => return Err(Error::Invalid),
         };
         if bootstrap || self.pause_mask & bit == 0 {
@@ -632,12 +752,27 @@ impl Coordinator {
             &v::observe_body(0, checked(self.pair.identity())?),
         )?;
         let observation = v::Observation::parse(&raw, &self.pair)?;
-        checked(w::Snapshot::verify(
+        let snapshot = checked(w::Snapshot::verify(
             &observation.snapshot,
             &self.pair,
             challenge,
             provider as u8,
         ))?;
+        // Observed survivor DATA; the absent peer contributes only its original
+        // genesis floor, never independent rollback evidence or a writer cap.
+        let fields = snapshot.fields();
+        let pair_id = checked(self.pair.identity())?;
+        let mut floors = [(0, pair_id); 2];
+        floors[provider] = (fields.revision, fields.cut);
+        let mut scope = b"PNDR-S12H-DATA-SCOPE-v1\n".to_vec();
+        scope.extend(pair_id);
+        scope.extend(fields.generation.to_be_bytes());
+        scope.extend(fields.session);
+        for (revision, cut) in floors {
+            scope.extend(revision.to_be_bytes());
+            scope.extend(cut);
+        }
+        self.stable(&dir.join("data-only-scope"), &scope)?;
         let catalog = self.catalog(provider)?;
         let mut fetched = Vec::new();
         for (n, receipt) in catalog.objects().iter().enumerate() {
@@ -645,6 +780,7 @@ impl Coordinator {
             self.stable(&dir.join(format!("object-{n:03}")), &bytes)?;
             fetched.push(bytes);
         }
+        self.data_guard(&dir.join("controls"), &catalog, &fetched)?;
         let mut slots = std::collections::BTreeSet::new();
         let mut restored = Vec::new();
         for (n, bytes) in fetched.iter().enumerate() {
@@ -691,6 +827,603 @@ impl Coordinator {
         self.stable(&dir.join("guarded-data"), b"ORIGINAL_SURVIVOR_DATA_ONLY\n")?;
         Ok(result)
     }
+    fn private_dir(&self, path: &Path) -> Result<()> {
+        l::inside(path)?;
+        if !path.exists() {
+            std::fs::create_dir(path).map_err(|_| Error::StorageUnavailable)?;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+                .map_err(|_| Error::StorageUnavailable)?;
+        }
+        pndr_mailbox::private_root(path).map(drop)
+    }
+    fn catalog_bytes(&self, provider: usize) -> Result<(c::VerifiedCatalogPrefix, Vec<Vec<u8>>)> {
+        let prefix = self.catalog(provider)?;
+        let mut bytes = Vec::new();
+        for receipt in prefix.objects() {
+            bytes.push(self.fetch(provider, receipt)?);
+        }
+        Ok((prefix, bytes))
+    }
+    fn opened_controls(
+        &mut self,
+        dir: &Path,
+        prefix: &c::VerifiedCatalogPrefix,
+        bytes: &[Vec<u8>],
+    ) -> Result<Vec<(u8, Vec<u8>, Vec<u8>)>> {
+        self.private_dir(dir)?;
+        let mut controls = std::collections::BTreeMap::new();
+        for (n, cipher) in bytes.iter().enumerate() {
+            if !cipher.starts_with(b"PNDRS12V\x02") {
+                continue;
+            }
+            l::need(cipher.len() >= 17 && cipher[10] == 4 && cipher[11] < 6)?;
+            prefix.objects()[n].verify_bytes(cipher, &self.m)?;
+            let slot = cipher[11];
+            l::need(!controls.contains_key(&slot))?;
+            let cipher_path = dir.join(format!("control-{slot}.cipher"));
+            let plain_path = dir.join(format!("control-{slot}.plain"));
+            self.stable(&cipher_path, cipher)?;
+            if !plain_path.exists() {
+                let mut fields = Vec::new();
+                path_blob(&mut fields, &self.backend)?;
+                fields.push(slot);
+                path_blob(&mut fields, &cipher_path)?;
+                path_blob(&mut fields, &plain_path)?;
+                self.owner(10, &fields)?;
+            }
+            controls.insert(
+                slot,
+                (cipher.clone(), l::read(&plain_path, 32768)?.to_vec()),
+            );
+        }
+        Ok(controls
+            .into_iter()
+            .map(|(slot, (cipher, plain))| (slot, cipher, plain))
+            .collect())
+    }
+    fn data_guard(
+        &mut self,
+        dir: &Path,
+        prefix: &c::VerifiedCatalogPrefix,
+        bytes: &[Vec<u8>],
+    ) -> Result<()> {
+        for (_, _, plain) in self.opened_controls(dir, prefix, bytes)? {
+            if plain.starts_with(DATA_TAG) {
+                let manifest = DataManifest::parse(&plain)?;
+                l::need(manifest.pair == checked(self.pair.identity())?)?;
+                self.stable(
+                    &self.work.join("retained-data-obligation"),
+                    b"AUTHENTICATED_DATA_ONLY\n",
+                )?;
+                return Err(Error::Busy);
+            }
+        }
+        Ok(())
+    }
+    fn data_live(&self) -> Result<(v::Transaction, [w::Snapshot; 2], [Vec<u8>; 2])> {
+        let tx = self.current()?;
+        certificate(&self.pair, &tx)?;
+        let id = checked(tx.statement.identity())?;
+        let challenge = l::random()?;
+        let mut snapshots = Vec::new();
+        let mut signed = Vec::new();
+        for i in 0..2 {
+            let raw = self.call(
+                i,
+                v::OBSERVE,
+                &self.services[i].read,
+                challenge,
+                &v::observe_body(0, checked(self.pair.identity())?),
+            )?;
+            let observation = v::Observation::parse(&raw, &self.pair)?;
+            let snapshot = checked(w::Snapshot::verify(
+                &observation.snapshot,
+                &self.pair,
+                challenge,
+                i as u8,
+            ))?;
+            let f = snapshot.fields();
+            l::need(
+                f.pending == [0; 32]
+                    && f.ready
+                    && f.publication == id
+                    && f.head == tx.statement.native.head
+                    && f.generation == tx.statement.generation
+                    && f.session == tx.statement.session,
+            )?;
+            signed.push(observation.snapshot.clone());
+            snapshots.push(snapshot);
+        }
+        l::need(
+            snapshots[0].fields().generation == snapshots[1].fields().generation
+                && snapshots[0].fields().session == snapshots[1].fields().session,
+        )?;
+        Ok((
+            tx,
+            snapshots.try_into().map_err(|_| Error::Invalid)?,
+            signed.try_into().map_err(|_| Error::Invalid)?,
+        ))
+    }
+    fn data_stage(&mut self, descriptor: &[u8], archive: &[u8]) -> Result<Vec<u8>> {
+        l::need(
+            self.data_enabled
+                && self.local.is_none()
+                && self.services.iter().all(|s| s.writer.is_none()),
+        )?;
+        let (base, before, before_signed) = self.data_live()?;
+        l::need(
+            base.statement.kind == w::PUBLISH
+                && base
+                    .statement
+                    .closure
+                    .iter()
+                    .all(|c| c.members.len() == 25 && c.root == c.members[23]),
+        )?;
+        let dir = self.work.join("data-version-1");
+        self.private_dir(&dir)?;
+        self.stable(&dir.join("mode"), b"OWNER_AUTHENTICATED_DATA_ONLY\n")?;
+        self.stable(&dir.join("native-descriptor"), descriptor)?;
+        self.stable(&dir.join("native-archive"), archive)?;
+        self.stable(&dir.join("base-current"), &base.encode()?)?;
+        let mut before_bytes = Vec::new();
+        for snapshot in &before_signed {
+            l::blob(&mut before_bytes, snapshot)?;
+        }
+        // Challenge may differ on retries; stored initial observations are
+        // retained separately and every current identity is checked below.
+        if !dir.join("authority-before").exists() {
+            self.stable(&dir.join("authority-before"), &before_bytes)?;
+        }
+        let (prefix0, bytes0) = self.catalog_bytes(0)?;
+        let (prefix1, bytes1) = self.catalog_bytes(1)?;
+        let prefixes = [prefix0, prefix1];
+        let fetched = [bytes0, bytes1];
+        let controls = self.opened_controls(&dir.join("controls"), &prefixes[0], &fetched[0])?;
+        let request = self.id(&dir.join("data-request"))?;
+        for (_, _, plain) in &controls {
+            if plain.starts_with(DATA_TAG) {
+                l::need(DataManifest::parse(plain)?.request == request)?;
+            } else {
+                checked(w::Intent::parse(plain))?;
+            }
+        }
+        let mut log = b"PNDRS12T\x02".to_vec();
+        log.extend(self.pair.original);
+        log.push(0);
+        for (ordinal, (slot, cipher, _)) in controls.iter().enumerate() {
+            l::need(usize::from(*slot) == ordinal)?;
+            l::blob(&mut log, cipher)?;
+            log[169] = (ordinal + 1) as u8;
+            self.stable(&self.work.join(format!("control-log-{slot}")), &log)?;
+        }
+        let source = self.work.join("data-source");
+        let (_, _, owner_data) =
+            self.restore_candidate(&source, &base.statement, 0, &prefixes[0], &fetched[0])?;
+        let state = dir.join("owner-state");
+        if !state.exists() {
+            let mut fields = Vec::new();
+            for path in [
+                &self.backend,
+                &self.kit,
+                &owner_data,
+                &dir.join("native-descriptor"),
+                &state,
+            ] {
+                path_blob(&mut fields, path)?;
+            }
+            self.owner(11, &fields)?;
+        }
+        let sidecar = dir.join("data-binding");
+        let mut binding = b"PNDR-S12H-DATA-ARCHIVE-v1\n".to_vec();
+        binding.extend(p::hash(archive, &self.m));
+        binding.extend((archive.len() as u64).to_be_bytes());
+        binding.extend(p::hash(descriptor, &self.m));
+        self.stable(&sidecar, &binding)?;
+        let content = dir.join("content");
+        self.private_dir(&content)?;
+        let draft = dir.join("draft");
+        if !draft.exists() {
+            let mut fields = Vec::new();
+            for path in [
+                &self.backend,
+                &self.kit,
+                &state,
+                &dir.join("native-descriptor"),
+                &dir.join("native-archive"),
+                &sidecar,
+                &content,
+                &draft,
+            ] {
+                path_blob(&mut fields, path)?;
+            }
+            self.owner(3, &fields)?;
+        }
+        let mut lengths = vec![
+            base.statement.closure[0].members[..24]
+                .iter()
+                .map(|m| decode_association(m).map(|a| u64::from(a.length)))
+                .collect::<Result<Vec<_>>>()?,
+        ];
+        let mut next = Vec::new();
+        for n in 0..23 {
+            next.push(l::read(&content.join(format!("content-{n:02}")), 65536)?.len() as u64);
+        }
+        next.push(if dir.join("root").exists() {
+            l::read(&dir.join("root"), 65536)?.len() as u64
+        } else {
+            65536
+        });
+        lengths.push(next);
+        // Conservative exact layout bound: two root140/member counts49 plus
+        // actual retained+4 new set references; self association absentpreimage.
+        let plain_bound = DATA_TAG.len()
+            + 136
+            + 2 * (142 + 49 * 140 + 1)
+            + 64 * (base.statement.closure[0].sets.len()
+                + base.statement.closure[1].sets.len()
+                + 8);
+        let control_lengths = self.projected_controls(&dir, plain_bound)?;
+        l::cumulative_preflight(&lengths, &control_lengths)?;
+        let batches: Vec<Vec<usize>> =
+            vec![(0..8).collect(), (8..16).collect(), (16..24).collect()];
+        for i in 0..2 {
+            let mut planned = Vec::new();
+            for (batch, ordinals) in batches.iter().enumerate() {
+                planned.push(self.proposed_set(
+                    &dir,
+                    i,
+                    batch,
+                    grant_slot(1, ordinals[0]),
+                    ordinals.iter().map(|n| lengths[1][*n] as u32).collect(),
+                )?);
+            }
+            let predicted = dir.join("control-slot");
+            let mut control_length = *control_lengths.last().ok_or(Error::Invalid)? as u32;
+            if predicted.exists() {
+                let raw = l::read(&predicted, 1)?;
+                let slot = *raw.first().ok_or(Error::Invalid)?;
+                let path = dir.join(format!("control-{slot}.cipher"));
+                if path.exists() {
+                    control_length = l::read(&path, 38980)?.len() as u32;
+                }
+            }
+            planned.push(self.proposed_set(&dir, i, 3, 2, vec![control_length])?);
+            let mut reservations = 0;
+            let mut own = std::collections::BTreeSet::new();
+            for n in 0..25 {
+                let id = self.id(&dir.join(format!("request-{i}-{n:02}")))?;
+                own.insert(id);
+                if !prefixes[i]
+                    .objects()
+                    .iter()
+                    .any(|r| r.fields().object == id)
+                {
+                    reservations += 1;
+                }
+            }
+            l::need(prefixes[i].objects().len() + reservations <= 54)?;
+            for receipt in prefixes[i].objects() {
+                l::need(
+                    base.statement.closure[i]
+                        .members
+                        .contains(&encode_association(&a::Association::from_receipt(receipt)))
+                        || own.contains(&receipt.fields().object),
+                )?;
+            }
+            l::schedule_preflight(
+                &prefixes[i],
+                &planned,
+                u64::try_from(reservations).map_err(|_| Error::Invalid)?,
+            )?;
+        }
+        let mut rows: [Vec<a::Association>; 2] = [Vec::new(), Vec::new()];
+        let mut sets: [Vec<[u8; 64]>; 2] = [Vec::new(), Vec::new()];
+        for i in 0..2 {
+            for n in 0..23 {
+                rows[i].push(self.deposit(
+                    &dir,
+                    i,
+                    n,
+                    grant_slot(1, n),
+                    &l::read(&content.join(format!("content-{n:02}")), 65536)?,
+                )?);
+                if n == 7 || n == 15 {
+                    let batch = usize::from(n == 15);
+                    sets[i].push(self.protect(
+                        &dir,
+                        i,
+                        batch,
+                        grant_slot(1, n),
+                        &rows[i][batch * 8..batch * 8 + 8],
+                    )?);
+                }
+            }
+        }
+        let mut associations = b"PNDRS12Y\x01".to_vec();
+        associations.push(1);
+        for n in 0..23 {
+            for i in 0..2 {
+                rows[i][n].encode(&mut associations);
+            }
+        }
+        let association_path = dir.join("associations");
+        self.stable(&association_path, &associations)?;
+        let root = dir.join("root");
+        if !root.exists() {
+            let mut fields = Vec::new();
+            for path in [
+                &self.backend,
+                &self.kit,
+                &draft,
+                &content,
+                &association_path,
+                &root,
+            ] {
+                path_blob(&mut fields, path)?;
+            }
+            self.owner(4, &fields)?;
+        }
+        let root_bytes = l::read(&root, 65536)?;
+        lengths[1][23] = root_bytes.len() as u64;
+        l::cumulative_preflight(&lengths, &control_lengths)?;
+        for i in 0..2 {
+            rows[i].push(self.deposit(&dir, i, 23, 2, &root_bytes)?);
+            sets[i].push(self.protect(&dir, i, 2, 2, &rows[i][16..24])?);
+        }
+        let mut closure = base.statement.closure.clone();
+        for i in 0..2 {
+            closure[i].root = encode_association(&rows[i][23]);
+            for row in &rows[i] {
+                closure[i].members.push(encode_association(row));
+            }
+            closure[i].sets.extend(&sets[i]);
+            let (grant, request, _) = self.proposed_set(
+                &dir,
+                i,
+                3,
+                2,
+                vec![*control_lengths.last().ok_or(Error::Invalid)? as u32],
+            )?;
+            let mut reference = [0; 64];
+            reference[..32].copy_from_slice(&grant);
+            reference[32..].copy_from_slice(&request);
+            closure[i].sets.push(reference);
+        }
+        let manifest = DataManifest {
+            pair: checked(self.pair.identity())?,
+            request,
+            archive_digest: p::hash(archive, &self.m),
+            archive_length: archive.len() as u64,
+            descriptor_digest: p::hash(descriptor, &self.m),
+            closure,
+        };
+        let plain = manifest.encode()?;
+        l::need(plain.len() <= plain_bound)?;
+        let slot_path = dir.join("control-slot");
+        if !slot_path.exists() {
+            let slot = (0..6)
+                .find(|s| !self.work.join(format!("control-log-{s}")).exists())
+                .ok_or(Error::Busy)?;
+            l::write(&slot_path, &[slot])?;
+        }
+        let raw = l::read(&slot_path, 1)?;
+        let slot = *raw.first().ok_or(Error::Invalid)?;
+        let cipher = self.control(&dir, slot, &plain)?;
+        let cipher_bytes = l::read(&cipher, 38980)?;
+        let mut result = b"PNDR-S12H-DATA-STAGED-v1\n".to_vec();
+        result.extend(request);
+        for i in 0..2 {
+            let association = self.deposit(&dir, i, 24, 2, &cipher_bytes)?;
+            let reference = self.protect(&dir, i, 3, 2, std::slice::from_ref(&association))?;
+            l::need(manifest.closure[i].sets.last() == Some(&reference))?;
+            result.extend(encode_association(&rows[i][23]));
+            result.extend(encode_association(&association));
+            result.push(manifest.closure[i].sets.len() as u8);
+            for reference in &manifest.closure[i].sets {
+                result.extend(reference);
+            }
+        }
+        let (after, after_snapshots, after_signed) = self.data_live()?;
+        l::need(after.encode()? == base.encode()?)?;
+        for i in 0..2 {
+            let a = before[i].fields();
+            let b = after_snapshots[i].fields();
+            l::need(
+                a.generation == b.generation
+                    && a.session == b.session
+                    && a.head == b.head
+                    && a.publication == b.publication
+                    && a.revision == b.revision
+                    && a.cut == b.cut
+                    && a.pending == b.pending
+                    && a.ready == b.ready,
+            )?;
+        }
+        let mut after_bytes = Vec::new();
+        for snapshot in &after_signed {
+            l::blob(&mut after_bytes, snapshot)?;
+        }
+        if !dir.join("authority-after").exists() {
+            self.stable(&dir.join("authority-after"), &after_bytes)?;
+        }
+        self.stable(&dir.join("manifest"), &plain)?;
+        self.stable(&dir.join("staged"), &result)?;
+        Ok(result)
+    }
+    fn data_fetch(&mut self, provider: usize) -> Result<Vec<u8>> {
+        l::need(
+            self.data_enabled
+                && provider < 2
+                && self.local.is_none()
+                && self.services.iter().all(|s| s.writer.is_none()),
+        )?;
+        let dir = self.work.join(format!("data-fetch-{provider}"));
+        self.private_dir(&dir)?;
+        let (prefix, bytes) = self.catalog_bytes(provider)?;
+        let controls = self.opened_controls(&dir.join("controls"), &prefix, &bytes)?;
+        let challenge = l::random()?;
+        let raw = self.call(
+            provider,
+            v::OBSERVE,
+            &self.services[provider].read,
+            challenge,
+            &v::observe_body(0, checked(self.pair.identity())?),
+        )?;
+        let observation = v::Observation::parse(&raw, &self.pair)?;
+        let snapshot = checked(w::Snapshot::verify(
+            &observation.snapshot,
+            &self.pair,
+            challenge,
+            provider as u8,
+        ))?;
+        let mut scope = b"PNDR-S12H-DATA-SCOPE-v1\n".to_vec();
+        scope.extend(checked(self.pair.identity())?);
+        scope.extend(snapshot.fields().generation.to_be_bytes());
+        scope.extend(snapshot.fields().session);
+        for i in 0..2 {
+            if i == provider {
+                scope.extend(snapshot.fields().revision.to_be_bytes());
+                scope.extend(snapshot.fields().cut);
+            } else {
+                scope.extend(0u64.to_be_bytes());
+                scope.extend(checked(self.pair.identity())?);
+            }
+        }
+        self.stable(&dir.join("data-only-scope"), &scope)?;
+        let mut results = Vec::new();
+        for (slot, cipher, plain) in controls {
+            if !plain.starts_with(DATA_TAG) {
+                checked(w::Intent::parse(&plain))?;
+                continue;
+            }
+            let manifest = DataManifest::parse(&plain)?;
+            l::need(manifest.pair == checked(self.pair.identity())?)?;
+            let mut closure = manifest.closure[provider].clone();
+            let digest = p::hash(&cipher, &self.m);
+            let matching = prefix
+                .objects()
+                .iter()
+                .filter(|r| r.fields().digest == digest && r.fields().length == cipher.len() as u32)
+                .collect::<Vec<_>>();
+            l::need(matching.len() == 1)?;
+            let own = encode_association(&a::Association::from_receipt(matching[0]));
+            l::need(!closure.members.contains(&own))?;
+            closure.members.push(own);
+            l::need(closure.members.len() <= 54)?;
+            for member in &closure.members {
+                let n = prefix
+                    .objects()
+                    .iter()
+                    .position(|r| encode_association(&a::Association::from_receipt(r)) == *member)
+                    .ok_or(Error::Denied)?;
+                prefix.objects()[n].verify_bytes(&bytes[n], &self.m)?;
+            }
+            let mut covered = std::collections::BTreeSet::new();
+            for reference in &closure.sets {
+                let protected = prefix
+                    .retained_sets()
+                    .iter()
+                    .find(|p| {
+                        p.fields().original_grant == reference[..32]
+                            && p.fields().original_request == reference[32..]
+                    })
+                    .ok_or(Error::Denied)?;
+                let f = protected.fields();
+                let e = &self.services[provider].enrollment;
+                l::need(
+                    f.namespace == e.namespace && f.account == e.account && f.policy == e.policy,
+                )?;
+                for member in &f.members {
+                    let a = encode_association(member);
+                    l::need(closure.members.contains(&a))?;
+                    covered.insert(a);
+                }
+            }
+            l::need(covered.len() == closure.members.len())?;
+            let candidate = dir.join(format!("dataset-{slot}"));
+            self.private_dir(&candidate)?;
+            let content = candidate.join("content");
+            self.private_dir(&content)?;
+            let root_index = closure
+                .members
+                .iter()
+                .position(|m| *m == closure.root)
+                .ok_or(Error::Denied)?;
+            let start = root_index.checked_sub(23).ok_or(Error::Denied)?;
+            l::need(start == 25)?;
+            let mut associations = b"PNDRS12Y\x01".to_vec();
+            associations.push(1);
+            for n in 0..23 {
+                for i in 0..2 {
+                    let member = *manifest.closure[i]
+                        .members
+                        .get(start + n)
+                        .ok_or(Error::Denied)?;
+                    associations.extend(member);
+                    if i == provider {
+                        let index = prefix
+                            .objects()
+                            .iter()
+                            .position(|r| {
+                                encode_association(&a::Association::from_receipt(r)) == member
+                            })
+                            .ok_or(Error::Denied)?;
+                        self.stable(&content.join(format!("content-{n:02}")), &bytes[index])?;
+                    }
+                }
+            }
+            self.stable(&candidate.join("associations"), &associations)?;
+            let root_index = prefix
+                .objects()
+                .iter()
+                .position(|r| encode_association(&a::Association::from_receipt(r)) == closure.root)
+                .ok_or(Error::Denied)?;
+            self.stable(&candidate.join("root"), &bytes[root_index])?;
+            self.stable(&candidate.join("manifest"), &plain)?;
+            let archive = candidate.join("native-archive");
+            let descriptor = candidate.join("native-descriptor");
+            let owner = candidate.join("owner-data");
+            if !owner.exists() {
+                let mut fields = Vec::new();
+                for path in [
+                    &self.backend,
+                    &self.kit,
+                    &candidate.join("root"),
+                    &content,
+                    &candidate.join("associations"),
+                ] {
+                    path_blob(&mut fields, path)?;
+                }
+                fields.push(provider as u8);
+                for path in [&archive, &descriptor, &owner] {
+                    path_blob(&mut fields, path)?;
+                }
+                self.owner(5, &fields)?;
+            }
+            l::need(
+                l::read(&archive, 1300000)?.len() as u64 == manifest.archive_length
+                    && p::hash(&l::read(&archive, 1300000)?, &self.m) == manifest.archive_digest
+                    && p::hash(&l::read(&descriptor, 8192)?, &self.m) == manifest.descriptor_digest,
+            )?;
+            let mut record = Vec::new();
+            record.push(slot);
+            record.extend(manifest.request);
+            record.extend(manifest.archive_digest);
+            record.extend(manifest.archive_length.to_be_bytes());
+            record.extend(manifest.descriptor_digest);
+            path_blob(&mut record, &candidate)?;
+            results.push(record);
+        }
+        l::need(!results.is_empty() && results.len() <= 6)?;
+        let mut result = b"PNDR-S12H-DATA-FETCHED-v1\n".to_vec();
+        result.push(provider as u8);
+        l::blob(&mut result, &raw)?;
+        result.push(results.len() as u8);
+        for record in results {
+            l::blob(&mut result, &record)?;
+        }
+        Ok(result)
+    }
     fn fence(
         &mut self,
         current: &v::Transaction,
@@ -705,14 +1438,7 @@ impl Coordinator {
         }
         let statement_path = dir.join("statement");
         if statement_path.exists() {
-            let statement = checked(w::Statement::parse(&l::read(
-                &statement_path,
-                w::MAX_STATEMENT,
-            )?))?;
-            let tx = self.reconcile(&statement, false)?;
-            let proof = certificate(&self.pair, &tx)?;
-            self.install_writer(&proof)?;
-            return Ok(tx);
+            return self.resume_fence(true)?.ok_or(Error::IntegrityFailure);
         }
         certificate(&self.pair, current)?;
         let mut closure = retained.cloned().unwrap_or_else(|| old.closure.clone());
@@ -971,10 +1697,154 @@ impl Coordinator {
         l::need(actual.bytes() == receipt.bytes())?;
         Ok(bytes)
     }
+    /// Resume the exact durable FENCE operation before observing a new current
+    /// transaction. A different advanced authority fails closed, never creates
+    /// a second FENCE or overwrites the pre-FENCE restoration capsule.
+    fn resume_fence(&mut self, adoption: bool) -> Result<Option<v::Transaction>> {
+        if !adoption
+            && (self.work.join("adoption-intent").exists()
+                || self
+                    .work
+                    .join("recovered/unresolved-native-obligations")
+                    .exists())
+        {
+            return Err(Error::Busy);
+        }
+        let dir = self.work.join("recovery-fence");
+        let path = dir.join("statement");
+        if !path.exists() {
+            return Ok(None);
+        }
+        let saved = checked(w::Statement::parse(&l::read(&path, w::MAX_STATEMENT)?))?;
+        l::need(saved.kind == w::FENCE && saved.pair == checked(self.pair.identity())?)?;
+        let recovered = self.work.join("recovered");
+        let base = v::Transaction::parse(
+            &l::read(&recovered.join("current-transaction"), 32768)?,
+            &self.pair,
+        )?;
+        certificate(&self.pair, &base)?;
+        let mut expected_native = base.statement.native.clone();
+        expected_native.parent = expected_native.head;
+        let expected_generation = if base.statement.kind == w::FENCE {
+            base.statement
+                .generation
+                .checked_add(1)
+                .ok_or(Error::Invalid)?
+        } else {
+            base.statement.generation
+        };
+        let expected_session = if base.statement.kind == w::FENCE {
+            base.statement.next_session
+        } else {
+            base.statement.session
+        };
+        l::need(
+            saved.native == expected_native
+                && saved.generation == expected_generation
+                && saved.session == expected_session,
+        )?;
+        if !adoption {
+            let (prefix, bytes) = self.catalog_bytes(0)?;
+            self.data_guard(&dir.join("controls"), &prefix, &bytes)?;
+        }
+        let tx = self.reconcile(&saved, false)?;
+        let proof = certificate(&self.pair, &tx)?;
+        let id = checked(saved.identity())?;
+        let generation = saved.generation.checked_add(1).ok_or(Error::Invalid)?;
+        let challenge = l::random()?;
+        let catalogs = [self.catalog(0)?, self.catalog(1)?];
+        let mut fetched = [Vec::new(), Vec::new()];
+        for i in 0..2 {
+            let own = proof
+                .records()
+                .iter()
+                .filter(|r| r.fields().domain as usize == i)
+                .max_by_key(|r| r.fields().revision)
+                .ok_or(Error::Invalid)?;
+            let raw = self.call(
+                i,
+                v::OBSERVE,
+                &self.services[i].read,
+                challenge,
+                &v::observe_body(own.fields().revision, own.identity()),
+            )?;
+            let observation = v::Observation::parse(&raw, &self.pair)?;
+            let snapshot = checked(w::Snapshot::verify(
+                &observation.snapshot,
+                &self.pair,
+                challenge,
+                i as u8,
+            ))?;
+            let f = snapshot.fields();
+            if !f.ready
+                || f.pending != [0; 32]
+                || f.publication != id
+                || f.head != saved.native.head
+                || f.generation != generation
+                || f.session != saved.next_session
+                || f.revision != own.fields().revision
+                || f.cut != own.identity()
+            {
+                return Err(Error::Stale);
+            }
+            for receipt in catalogs[i].objects() {
+                fetched[i].push(self.fetch(i, receipt)?);
+            }
+            let closure = &saved.closure[i];
+            l::need(
+                closure.root == base.statement.closure[i].root
+                    && base.statement.closure[i]
+                        .members
+                        .iter()
+                        .all(|m| closure.members.contains(m)),
+            )?;
+            for member in &closure.members {
+                let index = catalogs[i]
+                    .objects()
+                    .iter()
+                    .position(|r| encode_association(&a::Association::from_receipt(r)) == *member)
+                    .ok_or(Error::Denied)?;
+                catalogs[i].objects()[index].verify_bytes(&fetched[i][index], &self.m)?;
+            }
+            let mut covered = std::collections::BTreeSet::new();
+            for reference in &closure.sets {
+                let protected = catalogs[i]
+                    .retained_sets()
+                    .iter()
+                    .find(|p| {
+                        p.fields().original_grant == reference[..32]
+                            && p.fields().original_request == reference[32..]
+                    })
+                    .ok_or(Error::Denied)?;
+                protected.current_at(self.now()?)?;
+                let f = protected.fields();
+                let e = &self.services[i].enrollment;
+                l::need(
+                    f.namespace == e.namespace && f.account == e.account && f.policy == e.policy,
+                )?;
+                for member in &f.members {
+                    let association = encode_association(member);
+                    l::need(closure.members.contains(&association))?;
+                    covered.insert(association);
+                }
+            }
+            l::need(covered.len() == closure.members.len())?;
+        }
+        let (_, _, owner_data) =
+            self.restore_candidate(&recovered, &base.statement, 0, &catalogs[0], &fetched[0])?;
+        self.stable(&dir.join("committed"), &tx.encode()?)?;
+        self.install_writer(&proof)?;
+        self.state = owner_data;
+        Ok(Some(tx))
+    }
     /// Fresh recovery consults both complete original-kit catalogs. It opens
     /// every retained owner-authenticated intent before resolving or fencing.
     fn recover(&mut self) -> Result<v::Transaction> {
-        l::need(self.local.is_none() && self.services.iter().all(|s| s.writer.is_none()))?;
+        l::need(self.local.is_none())?;
+        if let Some(tx) = self.resume_fence(false)? {
+            return Ok(tx);
+        }
+        l::need(self.services.iter().all(|s| s.writer.is_none()))?;
         let dir = self.work.join("recovered");
         if !dir.exists() {
             std::fs::create_dir(&dir).map_err(|_| Error::StorageUnavailable)?;
@@ -990,6 +1860,7 @@ impl Coordinator {
                 fetched[i].push(bytes);
             }
         }
+        self.data_guard(&dir.join("controls"), &catalogs[0], &fetched[0])?;
         let mut controls = std::collections::BTreeMap::new();
         let mut retained = Vec::new();
         for (n, bytes) in fetched[0].iter().enumerate() {
@@ -1325,8 +2196,14 @@ impl Coordinator {
         let mut members = members.to_vec();
         members.sort_by_key(|m| m.object);
         let units = a::set_units(&members)?;
+        let duration = if self.expiry_subset && dir == self.work.join("version-0") {
+            l::need(now == 100)?;
+            if batch < 3 { 160 } else { 80 }
+        } else {
+            80
+        };
         let until = now
-            .checked_add(80)
+            .checked_add(duration)
             .filter(|until| *until <= 1000)
             .ok_or(Error::Invalid)?;
         let fields = a::ProtectedFields {
@@ -1420,6 +2297,34 @@ impl Coordinator {
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
                 .map_err(|_| Error::StorageUnavailable)?;
         }
+        let root_role = if self.fault_root && version == 0 && self.local.is_some() {
+            13
+        } else {
+            4
+        };
+        let root_role = if version == 0 && self.local.is_some() && self.fork_initial.is_some() {
+            15
+        } else {
+            root_role
+        };
+        self.stable(&dir.join("root-role"), &[root_role])?;
+        if root_role == 15 {
+            let local = self.local.as_ref().ok_or(Error::Denied)?;
+            let initial = self.fork_initial.as_ref().ok_or(Error::Denied)?;
+            let mut binding = p::hash(&l::read(local, 100000)?, &self.m).to_vec();
+            binding.extend(p::hash(&l::read(initial, 100000)?, &self.m));
+            self.stable(&dir.join("fork-producer-inputs"), &binding)?;
+        }
+        let schedule = if self.expiry_subset && version == 0 {
+            [100u64, 160, 80]
+        } else {
+            [0u64, 80, 80]
+        };
+        let schedule_bytes = schedule
+            .into_iter()
+            .flat_map(u64::to_be_bytes)
+            .collect::<Vec<_>>();
+        self.stable(&dir.join("protection-schedule"), &schedule_bytes)?;
         self.stable(&dir.join("native-binding"), &binding.encode())?;
         self.stable(&dir.join("native-descriptor"), descriptor)?;
         self.stable(&dir.join("native-archive"), archive)?;
@@ -1445,7 +2350,7 @@ impl Coordinator {
                     path_blob(&mut fields, local)?;
                     path_blob(&mut fields, &self.state)?;
                     path_blob(&mut fields, &dir.join("native-descriptor"))?;
-                    fields.push(1);
+                    fields.push(0);
                     path_blob(&mut fields, &next)?;
                     self.owner(2, &fields)?;
                 } else {
@@ -1635,17 +2540,18 @@ impl Coordinator {
         let root = dir.join("root");
         if !root.exists() {
             let mut fields = Vec::new();
-            for path in [
-                &self.backend,
-                &self.kit,
-                &draft,
-                &content,
-                &assoc_path,
-                &root,
-            ] {
+            for path in [&self.backend, &self.kit, &draft, &content, &assoc_path] {
                 path_blob(&mut fields, path)?;
             }
-            self.owner(4, &fields)?;
+            if root_role == 15 {
+                path_blob(&mut fields, self.local.as_ref().ok_or(Error::Denied)?)?;
+                path_blob(
+                    &mut fields,
+                    self.fork_initial.as_ref().ok_or(Error::Denied)?,
+                )?;
+            }
+            path_blob(&mut fields, &root)?;
+            self.owner(root_role, &fields)?;
         }
         let root_bytes = l::read(&root, 65536)?;
         lengths[version][23] = root_bytes.len() as u64;
@@ -1826,36 +2732,119 @@ impl Coordinator {
     fn observe(&self, challenge: p::Id, floors: [(u64, p::Id); 2]) -> Vec<u8> {
         let mut out = Vec::new();
         for i in 0..2 {
-            let result = self
-                .call(
-                    i,
-                    v::OBSERVE,
-                    &self.services[i].read,
+            let result = v::request(
+                v::OBSERVE,
+                &self.services[i].read,
+                challenge,
+                &v::observe_body(floors[i].0, floors[i].1),
+            )
+            .map_err(l::ObservationExchangeError::Fault)
+            .and_then(|request| {
+                l::observation_exchange(&self.services[i].endpoint, &request, v::MAX_WIRE)
+            })
+            .and_then(|response| {
+                v::response_body(&response, v::OBSERVE, &challenge)
+                    .map(|raw| raw.to_vec())
+                    .map_err(l::ObservationExchangeError::Fault)
+            })
+            .and_then(|raw| {
+                let observation = v::Observation::parse(&raw, &self.pair)
+                    .map_err(l::ObservationExchangeError::Fault)?;
+                checked(w::Snapshot::verify(
+                    &observation.snapshot,
+                    &self.pair,
                     challenge,
-                    &v::observe_body(floors[i].0, floors[i].1),
-                )
-                .and_then(|raw| {
-                    let observation = v::Observation::parse(&raw, &self.pair)?;
-                    checked(w::Snapshot::verify(
-                        &observation.snapshot,
-                        &self.pair,
-                        challenge,
-                        i as u8,
-                    ))?;
-                    Ok(raw)
-                });
+                    i as u8,
+                ))
+                .map_err(l::ObservationExchangeError::Fault)?;
+                Ok(raw)
+            });
             match result {
                 Ok(raw) => {
                     out.push(0);
                     let _ = l::blob(&mut out, &raw);
                 }
                 Err(e) => {
-                    out.push(status(e));
+                    out.push(match e {
+                        l::ObservationExchangeError::Unavailable => 1,
+                        l::ObservationExchangeError::Fault(error) => status(error),
+                    });
                     let _ = l::blob(&mut out, &[]);
                 }
             }
         }
         out
+    }
+    /// Read-only measurements from complete authenticated original catalogs.
+    /// Funded ledger spend is not exposed by READ; its presence byte is UNKNOWN.
+    fn catalog_metrics(&self) -> Result<Vec<u8>> {
+        let now = self.now()?;
+        let pair_id = checked(self.pair.identity())?;
+        let mut result = b"PNDR-S12H-CATALOG-METRICS-v1\n".to_vec();
+        result.extend(now.to_be_bytes());
+        result.extend(pair_id);
+        for i in 0..2 {
+            let prefix = self.catalog(i)?;
+            let challenge = l::random()?;
+            let raw = self.call(
+                i,
+                v::OBSERVE,
+                &self.services[i].read,
+                challenge,
+                &v::observe_body(0, pair_id),
+            )?;
+            let observation = v::Observation::parse(&raw, &self.pair)?;
+            let snapshot = checked(w::Snapshot::verify(
+                &observation.snapshot,
+                &self.pair,
+                challenge,
+                i as u8,
+            ))?;
+            let mut stored = 0u64;
+            for receipt in prefix.objects() {
+                stored = stored
+                    .checked_add(u64::from(receipt.fields().length))
+                    .ok_or(Error::Invalid)?;
+            }
+            let mut members = 0u64;
+            let mut lifetime = 0u64;
+            let mut expired = 0u64;
+            for protected in prefix.retained_sets() {
+                let f = protected.fields();
+                l::need(now >= f.recorded_at)?;
+                members = members
+                    .checked_add(f.members.len() as u64)
+                    .ok_or(Error::Invalid)?;
+                for member in &f.members {
+                    lifetime = lifetime
+                        .checked_add(u64::from(member.length))
+                        .ok_or(Error::Invalid)?;
+                }
+                expired = expired
+                    .checked_add(u64::from(now >= f.until))
+                    .ok_or(Error::Invalid)?;
+            }
+            result.push(i as u8);
+            result.extend(prefix.count().to_be_bytes());
+            result.extend(prefix.tail());
+            for value in [
+                prefix.objects().len() as u64,
+                stored,
+                prefix.retained_sets().len() as u64,
+                members,
+                lifetime,
+                prefix.renewal_count(),
+                expired,
+            ] {
+                result.extend(value.to_be_bytes());
+            }
+            result.push(u8::from(snapshot.fields().ready));
+            result.push(0); // spent_known=0: UNKNOWN; no invented amount follows.
+            result.extend(challenge);
+            l::blob(&mut result, &observation.snapshot)?;
+        }
+        l::need(self.now()? == now)?;
+        Ok(result)
     }
     fn barrier(&self, native: &w::NativeBinding) -> Result<()> {
         // Instrumentation only. The maintained native commit path already
@@ -1880,13 +2869,18 @@ impl Coordinator {
                 .into_iter()
                 .find(|r| r.fields().phase == w::PREPARED_A)
                 .ok_or(Error::IntegrityFailure)?,
-            Err(Error::MissingObject) => record(self.call(
-                0,
-                v::PREPARE,
-                cap(0)?,
-                s.request,
-                &v::prepare_body(s, None)?,
-            )?)?,
+            Err(Error::MissingObject) => {
+                // Exact owner-authenticated Statement is already durable;
+                // no publication mutation has occurred before this hook.
+                self.pause(8, id, s.kind == w::PUBLISH && s.native.command_kind == 3)?;
+                record(self.call(
+                    0,
+                    v::PREPARE,
+                    cap(0)?,
+                    s.request,
+                    &v::prepare_body(s, None)?,
+                )?)?
+            }
             Err(e) => return Err(e),
         };
         let retained = self.get(0, id)?;
@@ -2120,6 +3114,71 @@ fn optional(r: &mut l::Cursor<'_>) -> Result<Option<PathBuf>> {
         Ok(Some(p))
     }
 }
+struct LaboratoryOptions {
+    native_worker: Option<PathBuf>,
+    pause_endpoint: Option<PathBuf>,
+    pause_mask: u8,
+    fault_root: bool,
+    expiry_subset: bool,
+    fork_initial: Option<PathBuf>,
+    data_enabled: bool,
+}
+fn laboratory_options(r: &mut l::Cursor<'_>) -> Result<LaboratoryOptions> {
+    let (native_worker, pause_endpoint, pause_mask) = if r.end().is_ok() {
+        (None, None, 0)
+    } else {
+        r.tag(b"PNDRS12O\x01")?;
+        let raw = r.blob(4096)?;
+        let worker = if raw.is_empty() {
+            None
+        } else {
+            let p = PathBuf::from(std::str::from_utf8(raw).map_err(|_| Error::Invalid)?);
+            l::need(p.is_absolute())?;
+            Some(p)
+        };
+        let endpoint = optional(r)?;
+        let mask = r.byte()?;
+        l::need(mask & !31 == 0 && (mask == 0 || endpoint.is_some()))?;
+        (worker, endpoint, mask)
+    };
+    let mut fault_root = false;
+    let mut expiry_subset = false;
+    let mut fork_initial = None;
+    let mut data_enabled = false;
+    let mut phase = 0;
+    while r.end().is_err() {
+        let tag = r.take(9)?;
+        if tag == b"PNDRS12F\x01" || tag == b"PNDRS12F\x02" {
+            l::need(phase == 0)?;
+            if tag == b"PNDRS12F\x01" {
+                l::need(r.byte()? == 13)?;
+                fault_root = true;
+            } else {
+                l::need(r.byte()? == 15)?;
+                fork_initial = Some(r.path()?);
+            }
+            phase = 1;
+        } else if tag == b"PNDRS12E\x01" {
+            l::need(phase <= 1 && !expiry_subset && u64::from_be_bytes(r.array()?) == 160)?;
+            expiry_subset = true;
+            phase = 2;
+        } else {
+            l::need(tag == b"PNDRS12D\x01" && phase <= 2 && !data_enabled && r.byte()? == 1)?;
+            data_enabled = true;
+            phase = 3;
+        }
+    }
+    r.end()?;
+    Ok(LaboratoryOptions {
+        native_worker,
+        pause_endpoint,
+        pause_mask,
+        fault_root,
+        expiry_subset,
+        fork_initial,
+        data_enabled,
+    })
+}
 fn load(plan: &Path) -> Result<(Coordinator, PathBuf)> {
     let raw = l::read(plan, 32768)?;
     let mut r = l::Cursor::new(&raw);
@@ -2137,24 +3196,18 @@ fn load(plan: &Path) -> Result<(Coordinator, PathBuf)> {
     let local = optional(&mut r)?;
     let writers = optional(&mut r)?;
     let clock = r.path()?;
-    let (native_worker, pause_endpoint, pause_mask) = if r.end().is_ok() {
-        (None, None, 0)
-    } else {
-        r.tag(b"PNDRS12O\x01")?;
-        let raw = r.blob(4096)?;
-        let worker = if raw.is_empty() {
-            None
-        } else {
-            let p = PathBuf::from(std::str::from_utf8(raw).map_err(|_| Error::Invalid)?);
-            l::need(p.is_absolute())?;
-            Some(p)
-        };
-        let endpoint = optional(&mut r)?;
-        let mask = r.byte()?;
-        l::need(mask & !15 == 0 && (mask == 0 || endpoint.is_some()))?;
-        (worker, endpoint, mask)
-    };
-    r.end()?;
+    let LaboratoryOptions {
+        native_worker,
+        pause_endpoint,
+        pause_mask,
+        fault_root,
+        expiry_subset,
+
+        fork_initial,
+        data_enabled,
+    } = laboratory_options(&mut r)?;
+    l::need(fork_initial.is_none() || (local.is_some() && writers.is_some() && !data_enabled))?;
+    l::need(!data_enabled || (local.is_none() && writers.is_none()))?;
     pndr_mailbox::private_root(&work)?;
     let pair = checked(w::Pair::parse(&l::read(&pairpath, 2048)?))?;
     l::need(l::read(&original, 160)?.as_slice() == pair.original)?;
@@ -2324,6 +3377,10 @@ fn load(plan: &Path) -> Result<(Coordinator, PathBuf)> {
         native_worker,
         pause_endpoint,
         pause_mask,
+        fault_root,
+        expiry_subset,
+        fork_initial,
+        data_enabled,
     };
     coordinator.stable(
         &coordinator.work.join("verified-pair"),
@@ -2336,6 +3393,11 @@ fn load(plan: &Path) -> Result<(Coordinator, PathBuf)> {
     Ok((coordinator, socket))
 }
 fn handle(c: &mut Coordinator, op: u8, body: &[u8]) -> Result<Vec<u8>> {
+    // Explicit DATA mode has no authority-changing or native-materialization
+    // operations, even before a DATA candidate has been staged/discovered.
+    if c.data_enabled && !matches!(op, 1 | 2 | 8 | 9 | 10) {
+        return Err(Error::Denied);
+    }
     let mut r = l::Cursor::new(body);
     match op {
         1 => {
@@ -2384,6 +3446,23 @@ fn handle(c: &mut Coordinator, op: u8, body: &[u8]) -> Result<Vec<u8>> {
             let record = r.path()?;
             r.end()?;
             c.adopt_prepared(&plan, &record)?.encode()
+        }
+        8 => {
+            r.end()?;
+            c.catalog_metrics()
+        }
+        9 => {
+            let descriptor = r.blob(8192)?;
+            let n = u64::from_be_bytes(r.array()?) as usize;
+            l::need(n > 0 && n <= 1300000)?;
+            let archive = r.take(n)?;
+            r.end()?;
+            c.data_stage(descriptor, archive)
+        }
+        10 => {
+            let provider = r.byte()? as usize;
+            r.end()?;
+            c.data_fetch(provider)
         }
         _ => Err(Error::Invalid),
     }
@@ -2481,5 +3560,137 @@ fn main() {
             eprintln!("S12H_COORDINATOR FAIL {}", e as u8);
             std::process::exit(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod laboratory_option_tests {
+    use super::*;
+    fn option_packet(mask: u8) -> Result<Vec<u8>> {
+        let mut packet = b"PNDRS12O\x01".to_vec();
+        l::blob(&mut packet, &[])?;
+        if mask == 0 {
+            l::blob(&mut packet, &[])?;
+        } else {
+            l::blob(&mut packet, format!("{}/pause.sock", l::PRIVATE).as_bytes())?;
+        }
+        packet.push(mask);
+        Ok(packet)
+    }
+    #[test]
+    fn legacy_option_absence_is_default_off() -> Result<()> {
+        let value = laboratory_options(&mut l::Cursor::new(&[]))?;
+        l::need(
+            value.native_worker.is_none()
+                && value.pause_endpoint.is_none()
+                && value.pause_mask == 0
+                && !value.fault_root
+                && !value.expiry_subset,
+        )
+    }
+    #[test]
+    fn exact_versioned_fault_expiry_and_stage8_options_parse() -> Result<()> {
+        let mut packet = option_packet(16)?;
+        packet.extend(b"PNDRS12F\x01");
+        packet.push(13);
+        packet.extend(b"PNDRS12E\x01");
+        packet.extend(160u64.to_be_bytes());
+        let value = laboratory_options(&mut l::Cursor::new(&packet))?;
+        l::need(value.pause_mask == 16 && value.fault_root && value.expiry_subset)?;
+        let mut packet = option_packet(0)?;
+        packet.extend(b"PNDRS12E\x01");
+        packet.extend(160u64.to_be_bytes());
+        let value = laboratory_options(&mut l::Cursor::new(&packet))?;
+        l::need(!value.fault_root && value.expiry_subset)
+    }
+    #[test]
+    fn unknown_flags_terms_roles_and_trailing_options_refuse() -> Result<()> {
+        let mut invalid = vec![option_packet(32)?];
+        let mut bad = option_packet(0)?;
+        bad.extend(b"PNDRS12F\x01");
+        bad.push(14);
+        invalid.push(bad);
+        let mut bad = option_packet(0)?;
+        bad.extend(b"PNDRS12E\x01");
+        bad.extend(161u64.to_be_bytes());
+        invalid.push(bad);
+        let mut bad = option_packet(0)?;
+        bad.extend(b"PNDRS12F\x01");
+        bad.push(13);
+        bad.extend(b"PNDRS12F\x01");
+        bad.push(13);
+        invalid.push(bad);
+        let mut bad = option_packet(0)?;
+        bad.push(255);
+        invalid.push(bad);
+        let mut bad = option_packet(0)?;
+        *bad.last_mut().ok_or(Error::Invalid)? = 16;
+        invalid.push(bad);
+        for packet in invalid {
+            l::need(laboratory_options(&mut l::Cursor::new(&packet)).is_err())?;
+        }
+        Ok(())
+    }
+    #[test]
+    fn data_and_fork_options_have_distinct_explicit_versions() -> Result<()> {
+        let mut packet = option_packet(0)?;
+        packet.extend(b"PNDRS12F\x02");
+        packet.push(15);
+        l::blob(
+            &mut packet,
+            format!("{}/initial-owner", l::PRIVATE).as_bytes(),
+        )?;
+        let value = laboratory_options(&mut l::Cursor::new(&packet))?;
+        l::need(value.fork_initial.is_some() && !value.fault_root && !value.data_enabled)?;
+        let mut packet = option_packet(0)?;
+        packet.extend(b"PNDRS12D\x01");
+        packet.push(1);
+        l::need(laboratory_options(&mut l::Cursor::new(&packet))?.data_enabled)?;
+        *packet.last_mut().ok_or(Error::Invalid)? = 2;
+        l::need(laboratory_options(&mut l::Cursor::new(&packet)).is_err())
+    }
+    #[test]
+    fn data_manifest_codec_is_strict_distinct_and_reserves_self_member() -> Result<()> {
+        let association = a::Association {
+            object: [5; 32],
+            length: 1,
+            digest: [6; 32],
+            grant: [7; 32],
+            request: [8; 32],
+            generation: 1,
+        };
+        let member = encode_association(&association);
+        let closure = w::Closure {
+            root: member,
+            members: vec![member],
+            sets: vec![[9; 64]],
+        };
+        let mut value = DataManifest {
+            pair: [1; 32],
+            request: [2; 32],
+            archive_digest: [3; 32],
+            archive_length: 1,
+            descriptor_digest: [4; 32],
+            closure: [closure.clone(), closure],
+        };
+        let raw = value.encode()?;
+        l::need(DataManifest::parse(&raw)?.encode()? == raw && w::Intent::parse(&raw).is_err())?;
+        let mut trailing = raw.clone();
+        trailing.push(0);
+        l::need(DataManifest::parse(&trailing).is_err())?;
+        value.closure[0].members.push(member);
+        l::need(value.encode().is_err())?;
+        value.closure[0].members.clear();
+        for n in 0..53 {
+            let mut a = association.clone();
+            a.object[0] = n;
+            value.closure[0].members.push(encode_association(&a));
+        }
+        value.closure[0].root = value.closure[0].members[0];
+        value.encode()?;
+        let mut a = association;
+        a.object[0] = 54;
+        value.closure[0].members.push(encode_association(&a));
+        l::need(value.encode().is_err())
     }
 }

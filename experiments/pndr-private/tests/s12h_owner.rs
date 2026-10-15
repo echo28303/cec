@@ -4,8 +4,8 @@ use cec_crypto::{FullViewingKey, PaymentContext, SpendingKey, pndr_private::publ
 use pndr_private::{self as x, authority_vault::*};
 use std::{
     fs::{self, OpenOptions},
-    io::Write,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    io::{Read, Write},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -491,6 +491,271 @@ fn blob(out: &mut Vec<u8>, bytes: &[u8]) {
 }
 fn path(out: &mut Vec<u8>, p: &Path) {
     blob(out, p.as_os_str().as_encoded_bytes());
+}
+#[test]
+#[ignore = "explicit original-credential-fed owner process component; no services/native qualification"]
+fn authentic_middle_fork_process_fixture() {
+    use pndr_private::authority_vault::recovery_contents as c;
+    use sha2::{Digest, Sha256};
+    let dir = private_dir("owner-authentic-fork-component");
+    let supplied = std::env::var_os("PNDR_W01_INPUT").expect("ORIGINAL_INPUT_REQUIRED");
+    let mut input = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(supplied)
+        .expect("ORIGINAL_INPUT_OPEN");
+    let meta = input.metadata().unwrap();
+    assert!(
+        meta.is_file()
+            && meta.uid() == unsafe { libc::geteuid() }
+            && meta.mode() & 0o7777 == 0o600
+            && meta.nlink() == 1
+            && meta.len() <= 16384
+    );
+    let mut carrier = Zeroizing::new(Vec::new());
+    Read::by_ref(&mut input)
+        .take(16385)
+        .read_to_end(&mut carrier)
+        .unwrap();
+    assert!((160..=16384).contains(&carrier.len()));
+    let original = dir.join("original");
+    write(&original, &carrier[..160]);
+    let e = Enrollment {
+        network: carrier[0..32].try_into().unwrap(),
+        config: carrier[32..64].try_into().unwrap(),
+        profile: carrier[64..96].try_into().unwrap(),
+        genesis: carrier[96..128].try_into().unwrap(),
+        vault: carrier[128..160].try_into().unwrap(),
+    };
+    let carried = dir.join("credential-carrier");
+    write(&carried, &carrier);
+    drop(carrier);
+    let native = vec![0x5d; 20000];
+    let mut descriptor = b"P4-JOINT-DATA-v1\0".to_vec();
+    for field in [e.network, e.config, e.profile, e.genesis, e.vault] {
+        descriptor.extend(field);
+    }
+    descriptor.extend(10u64.to_be_bytes());
+    descriptor.extend(7u64.to_be_bytes());
+    descriptor.extend([6; 32]);
+    blob(&mut descriptor, b"COMPONENT_HEAD");
+    blob(&mut descriptor, b"COMPONENT_IDENTITY");
+    descriptor.extend([7; 64]);
+    descriptor.extend(<[u8; 32]>::from(Sha256::digest(&native)));
+    descriptor.extend(12u64.to_be_bytes());
+    descriptor.extend((native.len() as u64).to_be_bytes());
+    let descriptor_path = dir.join("descriptor");
+    write(&descriptor_path, &descriptor);
+    let archive = dir.join("archive");
+    write(&archive, &native);
+    let seed = dir.join("original-component-seed");
+    write(&seed, native_seed().as_ref());
+    let backend = dir.join("recovery-backend");
+    let local = dir.join("local-backend");
+    let kit = dir.join("kit");
+    let initial = dir.join("initial-state");
+    let invoke = |role: u8, fields: Vec<u8>, label: &str| {
+        let mut plan = b"PNDRS12X\x01".to_vec();
+        plan.push(role);
+        path(&mut plan, &original);
+        plan.extend(fields);
+        let pp = dir.join(format!("{label}.plan"));
+        write(&pp, &plan);
+        let output = Command::new(env!("CARGO_BIN_EXE_s12h-owner"))
+            .arg(pp)
+            .output()
+            .unwrap();
+        assert!(output.stdout.len() <= 4096 && output.stderr.len() <= 4096);
+        output
+    };
+    let fields = |paths: &[&Path]| {
+        let mut b = Vec::new();
+        for p in paths {
+            path(&mut b, p);
+        }
+        b
+    };
+    assert!(
+        invoke(
+            1,
+            fields(&[
+                &carried,
+                &seed,
+                &descriptor_path,
+                &backend,
+                &local,
+                &kit,
+                &initial
+            ]),
+            "enroll"
+        )
+        .status
+        .success()
+    );
+    let first = dir.join("first-A");
+    let current = dir.join("current-A");
+    for (prior, next, label) in [
+        (&initial, &first, "rotate-A1"),
+        (&first, &current, "rotate-A2"),
+    ] {
+        let mut raw = fields(&[&backend, &local, prior, &descriptor_path]);
+        raw.push(1);
+        path(&mut raw, next);
+        assert!(invoke(2, raw, label).status.success());
+    }
+    let content = dir.join("content");
+    fs::DirBuilder::new().mode(0o700).create(&content).unwrap();
+    let draft = dir.join("draft");
+    let coordinator = dir.join("coordinator");
+    write(&coordinator, b"COMPONENT_COORDINATOR_ONLY");
+    assert!(
+        invoke(
+            3,
+            fields(&[
+                &backend,
+                &kit,
+                &current,
+                &descriptor_path,
+                &archive,
+                &coordinator,
+                &content,
+                &draft
+            ]),
+            "pack-A"
+        )
+        .status
+        .success()
+    );
+    let recovery = SoftwareBackend::read_owner_private(&backend, &e, Route::Recovery).unwrap();
+    let protected = c::ProtectedEnrollment::decode(&fs::read(&kit).unwrap()).unwrap();
+    let original_kit = c::open_protected_enrollment(&recovery, &e, &protected).unwrap();
+    let (_, grants) = original_kit.packed_service_scopes().unwrap();
+    let mut association = b"PNDRS12Y\x01".to_vec();
+    association.push(0);
+    for ordinal in 0..23 {
+        let ciphertext = fs::read(content.join(format!("content-{ordinal:02}"))).unwrap();
+        for (provider, provider_grants) in grants.iter().enumerate() {
+            association.extend([(provider * 32 + ordinal + 1) as u8; 32]);
+            association.extend((ciphertext.len() as u32).to_be_bytes());
+            association.extend(<[u8; 32]>::from(Sha256::digest(&ciphertext)));
+            association
+                .extend(provider_grants[c::packed_transport::grant_slot(0, ordinal).unwrap()]);
+            association.extend(1u64.to_be_bytes());
+            association.extend([ordinal as u8 + 1; 32]);
+        }
+    }
+    let associations = dir.join("associations");
+    write(&associations, &association);
+    let positive = dir.join("positive-root");
+    assert!(
+        invoke(
+            4,
+            fields(&[&backend, &kit, &draft, &content, &associations, &positive]),
+            "seal-positive"
+        )
+        .status
+        .success()
+    );
+    let positive_bytes = fs::read(&positive).unwrap();
+    let restore = |root: &Path, label: &str| {
+        let archive = dir.join(format!("{label}-archive"));
+        let descriptor = dir.join(format!("{label}-descriptor"));
+        let owner = dir.join(format!("{label}-owner"));
+        let mut raw = fields(&[&backend, &kit, root, &content, &associations]);
+        raw.push(0);
+        for p in [&archive, &descriptor, &owner] {
+            path(&mut raw, p);
+        }
+        (invoke(5, raw, label), [archive, descriptor, owner])
+    };
+    let (before, before_paths) = restore(&positive, "positive-before");
+    assert!(before.status.success());
+    let measured_once = |output: &std::process::Output| {
+        let text = std::str::from_utf8(&output.stdout).unwrap();
+        for label in [
+            "X_RESTORE_ROOT_KEYGEN",
+            "X_RESTORE_DELIVERY_KEYGEN",
+            "X_RESTORE_CONTACT_KEYGEN",
+        ] {
+            assert_eq!(
+                text.lines()
+                    .filter(|line| line.starts_with(&format!("{label}=")))
+                    .count(),
+                1
+            );
+            assert!(text.lines().any(|line| line == format!("{label}=0")));
+        }
+    };
+    measured_once(&before);
+    let fork = dir.join("fork-root");
+    let produced = invoke(
+        15,
+        fields(&[
+            &backend,
+            &kit,
+            &draft,
+            &content,
+            &associations,
+            &local,
+            &initial,
+            &fork,
+        ]),
+        "sibling-fork",
+    );
+    assert!(produced.status.success());
+    let output = std::str::from_utf8(&produced.stdout).unwrap();
+    assert!(
+        output
+            .lines()
+            .any(|l| l == "X_FORK_FIXTURE_PRODUCER_ROTATIONS=1")
+    );
+    assert!(
+        output
+            .lines()
+            .any(|l| l == "X_FORK_FIXTURE_DOMAIN_REWRAPS=5")
+    );
+    assert!(
+        output
+            .lines()
+            .any(|l| l == "X_FORK_FIXTURE_EXPECTED_SEMANTIC_REFUSAL_CLASS=5")
+    );
+    let (refused, absent) = restore(&fork, "fork-refused");
+    assert_eq!(refused.status.code(), Some(10));
+    assert_eq!(refused.stdout.as_slice(),
+        b"X_RESTORE_ROOT_KEYGEN=0\nX_RESTORE_DELIVERY_KEYGEN=0\nX_RESTORE_CONTACT_KEYGEN=0\nX_OWNER_REFUSED_CLASS=5\n");
+    measured_once(&refused);
+    assert!(absent.iter().all(|p| !p.exists()));
+    let missing = dir.join("missing-root");
+    assert!(
+        invoke(
+            13,
+            fields(&[&backend, &kit, &draft, &content, &associations, &missing]),
+            "missing-retained"
+        )
+        .status
+        .success()
+    );
+    let (missing_refused, missing_absent) = restore(&missing, "missing-refused");
+    assert_eq!(missing_refused.status.code(), Some(10));
+    assert_eq!(missing_refused.stdout.as_slice(),
+        b"X_RESTORE_ROOT_KEYGEN=0\nX_RESTORE_DELIVERY_KEYGEN=0\nX_RESTORE_CONTACT_KEYGEN=0\nX_OWNER_REFUSED_CLASS=7\n");
+    measured_once(&missing_refused);
+    assert!(missing_absent.iter().all(|p| !p.exists()));
+    assert!(fs::read(&positive).unwrap() == positive_bytes);
+    let (after, after_paths) = restore(&positive, "positive-after");
+    assert!(after.status.success());
+    measured_once(&after);
+    for (before, after) in before_paths.iter().zip(&after_paths) {
+        assert!(fs::read(before).unwrap() == fs::read(after).unwrap());
+    }
+    println!("FORK_COMPONENT_PRODUCER_ROTATIONS=1");
+    println!("FORK_COMPONENT_DOMAIN_REWRAPS=5");
+    println!("FORK_COMPONENT_FRESH_X5_REFUSAL_CLASS=5");
+    println!("FORK_COMPONENT_REFUSED_NATIVE_OUTPUTS=0");
+    println!("FORK_COMPONENT_UNCHANGED_POSITIVE_PASSES=2");
+    println!("FORK_COMPONENT_FAILED_RESTORE_METRIC_RECORDS=2");
+    println!("FORK_COMPONENT_FAILED_RESTORE_KEYFACTORY_DELTAS=0");
+    println!("FORK_COMPONENT_SYNTHETIC_ASSOCIATIONS=true");
 }
 #[test]
 fn original_backend_persists_without_new_keys_and_refuses_wrong_scope() {

@@ -1014,6 +1014,24 @@ pub struct GuardedPortable {
     contact_root: ContactPublicKey,
 }
 impl GuardedPortable {
+    /// Explicit producer fixture seam: the original issuer and genuine sibling
+    /// owner are supplied only to the laboratory role, never to fresh recovery.
+    pub fn conflicting_middle_fixture(
+        &self,
+        complete: &super::RetainedDeliveryLineage,
+        sibling: &Owner,
+        producer_issuer: &ContactIssuer,
+    ) -> Result<super::RetainedDeliveryLineage> {
+        if self.issuer.public_key() != producer_issuer.public_key()
+            || self.issuer.export_owner_recovery().owner_recovery_bytes()
+                != producer_issuer
+                    .export_owner_recovery()
+                    .owner_recovery_bytes()
+        {
+            return Err(Error::Key);
+        }
+        self.recovered.conflicting_middle_fixture(complete, sibling)
+    }
     /// Compatibility of two actual recovered owners. This has no expected
     /// fixture input and is not an adoption or native history permit.
     pub fn check_successor_material(

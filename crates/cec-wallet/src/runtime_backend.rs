@@ -5283,6 +5283,46 @@ impl RuntimeBackend {
     ) -> (&mut WalletV2, &mut VerifiedIncremental) {
         (&mut self.wallet, &mut self.view)
     }
+    /// Actual worker dispatch counter; unavailable reports cannot invent zero.
+    pub(crate) fn protected_fixture_submission_count(&self) -> u64 {
+        self.financial_submissions.load(Ordering::Acquire)
+    }
+    pub(crate) fn protected_fixture_retained_command_intent(store: &mut crate::wallet_store::WalletStore, local: &str) -> crate::Result<Id> {
+        let raw = store.runtime_record(META_KEY)?.ok_or(WalletError::Artifact)?;
+        let meta: Scheduler = decode(&raw).map_err(|_| WalletError::Artifact)?;
+        let local = local_id(local).map_err(|_| WalletError::Artifact)?;
+        Ok(expand_command(&meta.network, &meta.profile, &meta.wallet, &local))
+    }
+    /// Historical command DATA read through an owned store, including guarded
+    /// forensic opens. It does not refresh the backend or authorize dispatch.
+    pub(crate) fn protected_fixture_command_data(
+        store: &mut crate::wallet_store::WalletStore,
+        intent: Id,
+    ) -> crate::Result<(u8, Option<bool>)> {
+        let Some(raw) = store.runtime_record(&key(COMMAND_PREFIX, &intent))? else {
+            return Ok((0, None));
+        };
+        let row: CommandRow = decode(&raw).map_err(|_| WalletError::Artifact)?;
+        let meta: Scheduler = decode(
+            &store
+                .runtime_record(META_KEY)?
+                .ok_or(WalletError::Artifact)?,
+        )
+        .map_err(|_| WalletError::Artifact)?;
+        row.check(&meta).map_err(|_| WalletError::Artifact)?;
+        if row.intent != intent {
+            return Err(WalletError::Artifact);
+        }
+        let stage = match row.stage {
+            Stage::Queued => 1,
+            Stage::Reserved => 2,
+            Stage::Outbox => 3,
+            Stage::AuthenticatedFinal => 4,
+            Stage::CheckpointIncluded => 5,
+            Stage::Spendable => 6,
+        };
+        Ok((stage, Some(row.released)))
+    }
 
     /// Inspect only the actor-owned token table in explicit genuine fixtures.
     /// This neither constructs a cursor nor changes selected wallet authority.
