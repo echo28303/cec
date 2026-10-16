@@ -8,11 +8,11 @@ use std::{
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::{
-            fs::OpenOptionsExt,
+            fs::{MetadataExt, OpenOptionsExt},
             process::{CommandExt, ExitStatusExt},
         },
     },
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
@@ -20,12 +20,47 @@ use std::{
 pub(crate) const CHILD_TEST: &str = "pndr_s17_fixture::native_sender_crash_child";
 pub(crate) const MODE_ENV: &str = "CEC_PNDR_S17_KILL_MODE";
 pub(crate) const MARKER_ENV: &str = "CEC_PNDR_S17_KILL_RECEIPT_FD";
+pub(crate) const CONTEXT_ENV: &str = "CEC_PNDR_S17_KILL_CONTEXT";
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Boundary {
     SignedPrivate,
     Protected,
     SinkReceived,
+}
+
+/// The exact retained-context locator is inherited from the owned supervisor,
+/// never supplied through IPC. Decoding its private contents belongs to the
+/// parent fixture's checked rehydration path.
+pub(crate) fn inherited_context() -> Check<(Boundary, PathBuf)> {
+    let mode = std::env::var(MODE_ENV).map_err(|_| "KILL_MODE_REQUIRED")?;
+    let boundary = match mode.as_str() {
+        "SIGNED_PRIVATE" => Boundary::SignedPrivate,
+        "PROTECTED_BEFORE_ESCAPE" => Boundary::Protected,
+        "SINK_RECEIVED_BEFORE_REPLY" => Boundary::SinkReceived,
+        _ => return Err("KILL_MODE_REQUIRED"),
+    };
+    let path = PathBuf::from(std::env::var_os(CONTEXT_ENV).ok_or("KILL_CONTEXT_REQUIRED")?);
+    checked_context(&path)?;
+    Ok((boundary, path))
+}
+
+fn checked_context(path: &Path) -> Check {
+    need(path.is_absolute(), "KILL_CONTEXT_ABSOLUTE")?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| "KILL_CONTEXT_OPEN")?;
+    let m = file.metadata().map_err(|_| "KILL_CONTEXT_METADATA")?;
+    need(
+        m.is_file()
+            && m.uid() == unsafe { libc::geteuid() }
+            && m.mode() & 0o7777 == 0o600
+            && m.len() > 0
+            && m.len() <= 1024 * 1024,
+        "KILL_CONTEXT_METADATA",
+    )
 }
 impl Boundary {
     pub(crate) fn label(self) -> &'static str {
@@ -69,7 +104,12 @@ pub(crate) fn native_boundary(boundary: Boundary) -> Check {
     }
 }
 
-pub(crate) fn kill_at_native_boundary(boundary: Boundary, captures: &Path) -> Check {
+pub(crate) fn kill_at_native_boundary(
+    boundary: Boundary,
+    captures: &Path,
+    context: &Path,
+) -> Check {
+    checked_context(context)?;
     super::pndr_s17_fixture::new_dir(captures)?;
     let mut descriptors = [-1; 2];
     need(
@@ -82,9 +122,16 @@ pub(crate) fn kill_at_native_boundary(boundary: Boundary, captures: &Path) -> Ch
     let err = private_new(&captures.join("stderr"))?;
     let mut command = Command::new(std::env::current_exe().map_err(|_| "KILL_EXECUTABLE")?);
     command
-        .args(["--exact", CHILD_TEST, "--nocapture", "--test-threads=1"])
+        .args([
+            "--ignored",
+            "--exact",
+            CHILD_TEST,
+            "--nocapture",
+            "--test-threads=1",
+        ])
         .env(MODE_ENV, boundary.label())
         .env(MARKER_ENV, writer.as_raw_fd().to_string())
+        .env(CONTEXT_ENV, context)
         .stdin(Stdio::null())
         .stdout(Stdio::from(out))
         .stderr(Stdio::from(err));
@@ -124,8 +171,20 @@ pub(crate) fn kill_at_native_boundary(boundary: Boundary, captures: &Path) -> Ch
                 }
                 Err(_) => return Err("KILL_PIPE_READ"),
             }
+            // Observe termination without reaping: the leader must keep its
+            // process-group identity reserved until group cleanup is complete.
+            let mut observed: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let wait_result = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    child.id(),
+                    &mut observed,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            need(wait_result == 0, "KILL_CHILD_WAIT")?;
             need(
-                child.try_wait().map_err(|_| "KILL_CHILD_WAIT")?.is_none(),
+                unsafe { observed.si_pid() } == 0,
                 "KILL_CHILD_PREMATURE_EXIT",
             )?;
             need(Instant::now() < deadline, "KILL_BOUNDARY_TIMEOUT")?;
@@ -136,8 +195,8 @@ pub(crate) fn kill_at_native_boundary(boundary: Boundary, captures: &Path) -> Ch
             "KILL_EXACT_BOUNDARY",
         )
     })();
-    // The retained Child handle binds the kill to this owned child. Its process
-    // group is terminated for cleanup even when the expected marker is absent.
+    // No wait above reaps the leader. Its identity remains reserved until the
+    // owned group is terminated, including when the expected marker is absent.
     unsafe {
         libc::kill(-(child.id() as i32), libc::SIGKILL);
     }

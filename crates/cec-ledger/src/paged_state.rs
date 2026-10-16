@@ -655,14 +655,20 @@ impl PagedLedger {
     ) -> Result<()> {
         StateView::visit_swaps(self, v)
     }
-    fn stores(directory: &Path, context: Context, genesis: Id) -> Result<Vec<PageStore>> {
-        Self::stores_observed(directory, context, genesis, false)
+    fn stores(
+        directory: &Path,
+        context: Context,
+        genesis: Id,
+        access: page_store::ReadAccess,
+    ) -> Result<Vec<PageStore>> {
+        Self::stores_observed(directory, context, genesis, false, access)
     }
     fn stores_observed(
         directory: &Path,
         context: Context,
         genesis: Id,
         observed: bool,
+        access: page_store::ReadAccess,
     ) -> Result<Vec<PageStore>> {
         let pcontext = page_store::Context {
             network: context.network,
@@ -678,7 +684,7 @@ impl PagedLedger {
                 seed.extend(context.config);
                 seed.extend(name.as_bytes());
                 let store: Id = sha2::Sha256::digest(&seed).into();
-                PageStore::open_observed(
+                PageStore::open_observed_with_access(
                     &directory.join(name),
                     store,
                     pcontext,
@@ -689,13 +695,21 @@ impl PagedLedger {
                         Coverage::Sparse
                     },
                     observed,
+                    access,
                 )
                 .map_err(storage)
             })
             .collect()
     }
     pub fn import_genesis(directory: &Path, ledger: &Ledger) -> Result<Self> {
-        Self::rebuild_genesis(directory, ledger, false, None, None)
+        Self::rebuild_genesis(
+            directory,
+            ledger,
+            false,
+            None,
+            None,
+            page_store::ReadAccess::SharedReadOnly,
+        )
     }
     /// Explicit cold bootstrap/repair from an independently initialized genuine
     /// genesis Ledger. Existing immutable pages are merely reusable data; no
@@ -717,8 +731,25 @@ impl PagedLedger {
     pub fn import_genesis_reusing_objects_observed_budgeted(
         directory: &Path,
         ledger: &Ledger,
+        observation: Option<&mut GenesisImportObservation>,
+        publication: Option<page_store::PublicationBudget>,
+    ) -> Result<Self> {
+        Self::import_genesis_reusing_objects_observed_budgeted_with_access(
+            directory,
+            ledger,
+            observation,
+            publication,
+            page_store::ReadAccess::SharedReadOnly,
+        )
+    }
+    /// Explicit access applies before the first recomputed object publication.
+    /// It changes only newly created file modes, never canonical ledger data.
+    pub fn import_genesis_reusing_objects_observed_budgeted_with_access(
+        directory: &Path,
+        ledger: &Ledger,
         mut observation: Option<&mut GenesisImportObservation>,
         publication: Option<page_store::PublicationBudget>,
+        access: page_store::ReadAccess,
     ) -> Result<Self> {
         if let Some(value) = observation.as_deref_mut() {
             value.begin();
@@ -729,6 +760,7 @@ impl PagedLedger {
             true,
             observation.as_deref_mut(),
             publication,
+            access,
         );
         if let Some(value) = observation {
             value.finish(&result);
@@ -741,6 +773,7 @@ impl PagedLedger {
         reuse_objects: bool,
         mut observation: Option<&mut GenesisImportObservation>,
         publication: Option<page_store::PublicationBudget>,
+        access: page_store::ReadAccess,
     ) -> Result<Self> {
         if ledger.height() != 0 {
             return Err(LedgerError::Height);
@@ -753,6 +786,7 @@ impl PagedLedger {
                     ledger.context(),
                     ledger.genesis_hash(),
                     observed,
+                    access,
                 )?;
                 let roots: [Root; 12] = stores
                     .iter()
@@ -770,18 +804,20 @@ impl PagedLedger {
             Stage::TreeInitializationAndCommitmentCollection,
             |_| {
                 let tree = if reuse_objects {
-                    PagedCommitmentTree::rebuild_empty_reusing_objects_observed(
+                    PagedCommitmentTree::rebuild_empty_reusing_objects_observed_with_access(
                         &directory.join("orchard"),
                         8,
                         MAX_PAGED_APPEND,
                         observed,
+                        access,
                     )
                 } else {
-                    PagedCommitmentTree::create_observed(
+                    PagedCommitmentTree::create_observed_with_access(
                         &directory.join("orchard"),
                         8,
                         MAX_PAGED_APPEND,
                         observed,
+                        access,
                     )
                 }
                 .map_err(tree_error)?;
@@ -891,7 +927,12 @@ impl PagedLedger {
         descriptor_bytes: &[u8],
         head: &PagedStateDescriptor,
     ) -> Result<Self> {
-        Self::open_selected(directory, NetworkDescriptor::parse(descriptor_bytes)?, head)
+        Self::open_selected(
+            directory,
+            NetworkDescriptor::parse(descriptor_bytes)?,
+            head,
+            page_store::ReadAccess::SharedReadOnly,
+        )
     }
     /// Reopen under explicit offline policy. Default open never admits the candidate.
     #[cfg(feature = "pndr-ledger-candidate")]
@@ -904,12 +945,14 @@ impl PagedLedger {
             directory,
             NetworkDescriptor::parse_pndr_evaluation(descriptor_bytes)?,
             head,
+            page_store::ReadAccess::OwnerReadOnly,
         )
     }
     fn open_selected(
         directory: &Path,
         descriptor: NetworkDescriptor,
         head: &PagedStateDescriptor,
+        access: page_store::ReadAccess,
     ) -> Result<Self> {
         head.check_shape()?;
         if descriptor.network_id() != head.context.network
@@ -964,10 +1007,16 @@ impl PagedLedger {
         } else {
             None
         };
-        let stores = Self::stores(directory, head.context, head.genesis)?;
-        let tree =
-            PagedCommitmentTree::open(&directory.join("orchard"), &head.tree, 8, MAX_PAGED_APPEND)
-                .map_err(tree_error)?;
+        let stores = Self::stores(directory, head.context, head.genesis, access)?;
+        let tree = PagedCommitmentTree::open_observed_with_access(
+            &directory.join("orchard"),
+            &head.tree,
+            8,
+            MAX_PAGED_APPEND,
+            false,
+            access,
+        )
+        .map_err(tree_error)?;
         let mut ledger = Self {
             directory: directory.to_path_buf(),
             descriptor: Arc::new(descriptor),

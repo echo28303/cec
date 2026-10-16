@@ -43,6 +43,22 @@ pub type PublicationBudget = Arc<
         + Sync,
 >;
 
+/// Access for newly published immutable local objects; never root authority.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReadAccess {
+    #[default]
+    SharedReadOnly,
+    OwnerReadOnly,
+}
+impl ReadAccess {
+    pub const fn mode(self) -> u32 {
+        match self {
+            Self::SharedReadOnly => 0o444,
+            Self::OwnerReadOnly => 0o400,
+        }
+    }
+}
+
 /// Optional local observation fallback. A required operational callback always
 /// wins, including a dead/refused authority; instrumentation never substitutes.
 pub fn publication_budget(
@@ -545,10 +561,16 @@ pub struct PagedCommitmentTree {
     work: TreePageWork,
     observations: Option<Observations>,
     publication_budget: Option<PublicationBudget>,
+    read_access: ReadAccess,
     #[cfg(test)]
     fail_next_directory_sync: bool,
 }
 impl PagedCommitmentTree {
+    /// Validate only native object framing, shape and canonical Orchard fields.
+    /// This does not authenticate a selected root, context or monetary history.
+    pub fn validate_page_encoding(raw: &[u8]) -> Result<()> {
+        Page::decode(raw).map(|_| ())
+    }
     pub fn set_publication_budget(&mut self, budget: Option<PublicationBudget>) {
         self.publication_budget = budget;
     }
@@ -562,6 +584,21 @@ impl PagedCommitmentTree {
         append_limit: usize,
         observed: bool,
     ) -> Result<Self> {
+        Self::create_observed_with_access(
+            directory,
+            cache_limit,
+            append_limit,
+            observed,
+            ReadAccess::SharedReadOnly,
+        )
+    }
+    pub fn create_observed_with_access(
+        directory: &Path,
+        cache_limit: usize,
+        append_limit: usize,
+        observed: bool,
+        read_access: ReadAccess,
+    ) -> Result<Self> {
         if !(1..=MAX_CACHE).contains(&cache_limit)
             || !(1..=MAX_PAGED_APPEND).contains(&append_limit)
         {
@@ -570,12 +607,13 @@ impl PagedCommitmentTree {
         let parent = directory.parent().ok_or(TreePageError::UnsafePath)?;
         root_directory(parent)?;
         io(fs::create_dir(directory))?;
-        let mut tree = Self::open_observed(
+        let mut tree = Self::open_observed_with_access(
             directory,
             &TreePageDescriptor::empty(),
             cache_limit,
             append_limit,
             observed,
+            read_access,
         )?;
         // Both the empty directory inode and its name in the already-managed
         // parent must be durable before returning a usable tree handle.
@@ -600,6 +638,21 @@ impl PagedCommitmentTree {
         append_limit: usize,
         observed: bool,
     ) -> Result<Self> {
+        Self::rebuild_empty_reusing_objects_observed_with_access(
+            directory,
+            cache_limit,
+            append_limit,
+            observed,
+            ReadAccess::SharedReadOnly,
+        )
+    }
+    pub fn rebuild_empty_reusing_objects_observed_with_access(
+        directory: &Path,
+        cache_limit: usize,
+        append_limit: usize,
+        observed: bool,
+        read_access: ReadAccess,
+    ) -> Result<Self> {
         if !(1..=MAX_CACHE).contains(&cache_limit)
             || !(1..=MAX_PAGED_APPEND).contains(&append_limit)
         {
@@ -609,17 +662,24 @@ impl PagedCommitmentTree {
         root_directory(parent)?;
         match fs::symlink_metadata(directory) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Self::create_observed(directory, cache_limit, append_limit, observed);
+                return Self::create_observed_with_access(
+                    directory,
+                    cache_limit,
+                    append_limit,
+                    observed,
+                    read_access,
+                );
             }
             Err(error) => return Err(TreePageError::Io(error)),
             Ok(_) => {}
         }
-        let mut tree = Self::open_observed(
+        let mut tree = Self::open_observed_with_access(
             directory,
             &TreePageDescriptor::empty(),
             cache_limit,
             append_limit,
             observed,
+            read_access,
         )?;
         // An interrupted create may have made the directory visible without
         // durably binding its name. Re-establish both flushes before rebuilding.
@@ -642,6 +702,23 @@ impl PagedCommitmentTree {
         append_limit: usize,
         observed: bool,
     ) -> Result<Self> {
+        Self::open_observed_with_access(
+            directory,
+            descriptor,
+            cache_limit,
+            append_limit,
+            observed,
+            ReadAccess::SharedReadOnly,
+        )
+    }
+    pub fn open_observed_with_access(
+        directory: &Path,
+        descriptor: &TreePageDescriptor,
+        cache_limit: usize,
+        append_limit: usize,
+        observed: bool,
+        read_access: ReadAccess,
+    ) -> Result<Self> {
         if !(1..=MAX_CACHE).contains(&cache_limit)
             || !(1..=MAX_PAGED_APPEND).contains(&append_limit)
         {
@@ -658,6 +735,7 @@ impl PagedCommitmentTree {
             work: TreePageWork::default(),
             observations: observed.then(Default::default),
             publication_budget: None,
+            read_access,
             #[cfg(test)]
             fail_next_directory_sync: false,
         };
@@ -915,7 +993,7 @@ impl PagedCommitmentTree {
                             .map_err(|_| TreePageError::Limit)?;
                     }
                 }
-                io(file.set_permissions(fs::Permissions::from_mode(0o444)))?;
+                io(file.set_permissions(fs::Permissions::from_mode(this.read_access.mode())))?;
                 this.sync_file(&file)?;
                 match fs::hard_link(&temporary, &path) {
                     Ok(()) => {
@@ -1102,6 +1180,207 @@ mod tests {
             .unwrap();
             assert_eq!(actual.root(cmx), reference.root());
         }
+    }
+    #[test]
+    fn explicit_owner_readonly_preserves_tree_bytes_and_readers() {
+        let directory = Directory::fresh();
+        let shared = directory.0.join("shared");
+        let private = directory.0.join("private");
+        let mut shared_tree = PagedCommitmentTree::create(&shared, 4, 8).unwrap();
+        let mut private_tree = PagedCommitmentTree::create_observed_with_access(
+            &private,
+            4,
+            8,
+            false,
+            ReadAccess::OwnerReadOnly,
+        )
+        .unwrap();
+        let leaves = commitments(0, 2);
+        shared_tree.append(&leaves).unwrap();
+        private_tree.append(&leaves).unwrap();
+        assert_eq!(shared_tree.descriptor(), private_tree.descriptor());
+        let objects = |directory: &Path, mode| {
+            let mut out = std::collections::BTreeMap::new();
+            for entry in fs::read_dir(directory).unwrap() {
+                let entry = entry.unwrap();
+                let metadata = entry.metadata().unwrap();
+                assert_eq!(metadata.mode() & 0o777, mode);
+                assert_eq!(metadata.nlink(), 1);
+                let raw = fs::read(entry.path()).unwrap();
+                PagedCommitmentTree::validate_page_encoding(&raw).unwrap();
+                out.insert(entry.file_name(), raw);
+            }
+            assert_eq!(out.len(), 4);
+            out
+        };
+        assert_eq!(objects(&shared, 0o444), objects(&private, 0o400));
+        let descriptor = private_tree.descriptor();
+        drop(private_tree);
+        let mut reopened = PagedCommitmentTree::open(&private, &descriptor, 4, 8).unwrap();
+        let mut reference = CommitmentTree::default();
+        reference.append(&leaves).unwrap();
+        equivalent(&mut reopened, &reference, &[0, 1]);
+        assert_eq!(objects(&shared, 0o444), objects(&private, 0o400));
+        assert!(PagedCommitmentTree::validate_page_encoding(b"CECTREE1").is_err());
+    }
+    #[test]
+    #[ignore = "requires an independently captured S17 metadata packet"]
+    fn s17_validate_native_page_packet() {
+        unsafe extern "C" {
+            fn geteuid() -> u32;
+        }
+        let uid = unsafe { geteuid() };
+        let root = Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17");
+        let owned_path = |name| {
+            let p = std::env::var_os(name)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| panic!("TREE_PACKET_ARGUMENT"));
+            assert!(
+                p.is_absolute()
+                    && p.starts_with(root)
+                    && p.components()
+                        .all(|c| matches!(c, Component::RootDir | Component::Normal(_))),
+                "TREE_PACKET_SCOPE"
+            );
+            let parent = p.parent().unwrap_or_else(|| panic!("TREE_PACKET_SCOPE"));
+            assert!(
+                fs::canonicalize(parent).ok().as_deref() == Some(parent),
+                "TREE_PACKET_SCOPE"
+            );
+            for directory in parent.ancestors().take_while(|p| p.starts_with(root)) {
+                let m = fs::symlink_metadata(directory)
+                    .unwrap_or_else(|_| panic!("TREE_PACKET_DIRECTORY"));
+                assert!(
+                    m.is_dir() && m.uid() == uid && m.mode() & 0o7777 == 0o700,
+                    "TREE_PACKET_DIRECTORY"
+                );
+            }
+            p
+        };
+        let input = owned_path("CEC_PNDR_S17_TREE_PACKET");
+        let output = owned_path("CEC_PNDR_S17_TREE_PROOF");
+        let before = fs::symlink_metadata(&input).unwrap_or_else(|_| panic!("TREE_PACKET_INPUT"));
+        assert!(
+            before.is_file()
+                && before.uid() == uid
+                && before.nlink() == 1
+                && before.mode() & 0o7777 == 0o600
+                && (1..=2 * 1024 * 1024).contains(&before.len()),
+            "TREE_PACKET_INPUT"
+        );
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(0x20000)
+            .open(&input)
+            .unwrap_or_else(|_| panic!("TREE_PACKET_INPUT"));
+        let same = |a: &fs::Metadata, b: &fs::Metadata| {
+            a.dev() == b.dev()
+                && a.ino() == b.ino()
+                && a.uid() == b.uid()
+                && a.mode() == b.mode()
+                && a.nlink() == b.nlink()
+                && a.len() == b.len()
+                && a.mtime() == b.mtime()
+                && a.mtime_nsec() == b.mtime_nsec()
+                && a.ctime() == b.ctime()
+                && a.ctime_nsec() == b.ctime_nsec()
+        };
+        assert!(
+            same(
+                &before,
+                &file
+                    .metadata()
+                    .unwrap_or_else(|_| panic!("TREE_PACKET_INPUT"))
+            ),
+            "TREE_PACKET_INPUT"
+        );
+        let mut raw = Vec::new();
+        std::io::Read::by_ref(&mut file)
+            .take(2 * 1024 * 1024 + 1)
+            .read_to_end(&mut raw)
+            .unwrap_or_else(|_| panic!("TREE_PACKET_INPUT"));
+        assert!(
+            raw.len() as u64 == before.len()
+                && same(
+                    &before,
+                    &file
+                        .metadata()
+                        .unwrap_or_else(|_| panic!("TREE_PACKET_INPUT"))
+                )
+                && same(
+                    &before,
+                    &fs::symlink_metadata(&input).unwrap_or_else(|_| panic!("TREE_PACKET_INPUT"))
+                ),
+            "TREE_PACKET_INPUT"
+        );
+        let value: serde_json::Value =
+            serde_json::from_slice(&raw).unwrap_or_else(|_| panic!("TREE_PACKET_FORMAT"));
+        let mut canonical =
+            serde_json::to_vec(&value).unwrap_or_else(|_| panic!("TREE_PACKET_FORMAT"));
+        canonical.push(b'\n');
+        let fields = |v: &serde_json::Value, names: &[&str]| {
+            v.as_object()
+                .is_some_and(|o| o.len() == names.len() && names.iter().all(|k| o.contains_key(*k)))
+        };
+        assert!(
+            raw == canonical
+                && fields(&value, &["schema", "tree_source_sha256", "objects"])
+                && value["schema"] == "S17_TREE_NATIVE_PACKET_V1",
+            "TREE_PACKET_FORMAT"
+        );
+        let source = hex::encode(digest(include_bytes!("tree_pages.rs")));
+        assert!(value["tree_source_sha256"] == source, "TREE_PACKET_SOURCE");
+        let objects = value["objects"]
+            .as_array()
+            .unwrap_or_else(|| panic!("TREE_PACKET_FORMAT"));
+        assert!((1..=32).contains(&objects.len()), "TREE_PACKET_BOUND");
+        let mut seen = BTreeSet::new();
+        let mut proofs = Vec::new();
+        for object in objects {
+            assert!(
+                fields(object, &["sha256", "content_hex"]),
+                "TREE_PACKET_FORMAT"
+            );
+            let encoded = object["content_hex"]
+                .as_str()
+                .unwrap_or_else(|| panic!("TREE_PACKET_FORMAT"));
+            assert!(encoded.len() <= 2 * MAX_PAGE, "TREE_PACKET_BOUND");
+            let bytes = hex::decode(encoded).unwrap_or_else(|_| panic!("TREE_PACKET_FORMAT"));
+            let sha = hex::encode(digest(&bytes));
+            assert!(
+                hex::encode(&bytes) == encoded
+                    && object["sha256"] == sha
+                    && seen.insert(sha.clone()),
+                "TREE_PACKET_DIGEST"
+            );
+            assert!(Page::decode(&bytes).is_ok(), "TREE_PACKET_NATIVE_DECODE");
+            proofs.push(serde_json::json!({"sha256":sha,"bytes":bytes.len()}));
+        }
+        let proof = serde_json::json!({"schema":"S17_TREE_NATIVE_PROOF_V1",
+            "packet_sha256":hex::encode(digest(&raw)),"tree_source_sha256":source,"objects":proofs});
+        let mut encoded =
+            serde_json::to_vec(&proof).unwrap_or_else(|_| panic!("TREE_PACKET_OUTPUT"));
+        encoded.push(b'\n');
+        assert!(encoded.len() <= 16384, "TREE_PACKET_BOUND");
+        let mut out = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(0x20000)
+            .open(&output)
+            .unwrap_or_else(|_| panic!("TREE_PACKET_OUTPUT"));
+        out.write_all(&encoded)
+            .unwrap_or_else(|_| panic!("TREE_PACKET_OUTPUT"));
+        out.sync_all()
+            .unwrap_or_else(|_| panic!("TREE_PACKET_OUTPUT"));
+        File::open(
+            output
+                .parent()
+                .unwrap_or_else(|| panic!("TREE_PACKET_OUTPUT")),
+        )
+        .and_then(|f| f.sync_all())
+        .unwrap_or_else(|_| panic!("TREE_PACKET_OUTPUT"));
+        println!("TREE_PACKET_NATIVE_VALIDATION_COMPLETE");
     }
     #[test]
     fn observations_preserve_descriptor_work_and_genuine_witnesses() {

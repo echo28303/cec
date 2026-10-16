@@ -1,5 +1,5 @@
 //! Fresh S17 native-history fixture and fixed integrated case inventory.
-//! This module never uses retained S15/S17 private state.
+//! Fresh resumption fixtures remain separate from the stopped operation.
 pub(crate) type Check<T = ()> = std::result::Result<T, &'static str>;
 pub(crate) fn need(value: bool, class: &'static str) -> Check {
     if value { Ok(()) } else { Err(class) }
@@ -19,6 +19,11 @@ use std::{
     path::{Path, PathBuf},
 };
 use zeroize::Zeroizing;
+
+#[path = "pndr_s17_cases.rs"]
+mod cases;
+#[path = "pndr_s17_resume.rs"]
+mod resume;
 
 pub(crate) struct Fixture {
     pub(crate) source: PathBuf,
@@ -92,15 +97,20 @@ impl Fixture {
         let cases = cases_parent.join(name);
         let helper = env_path("CEC_PNDR_S17_HISTORY_HELPER")?;
         let worker_path = env_path("CEC_PNDR_S17_ENVELOPE_WORKER")?;
+        let allowed_root =
+            Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/resumption-01");
+        let canonical_scope = |path: &Path| {
+            path.is_absolute()
+                && path.starts_with(allowed_root)
+                && !path.components().any(|part| {
+                    matches!(
+                        part,
+                        std::path::Component::ParentDir | std::path::Component::CurDir
+                    )
+                })
+        };
         need(
-            source.is_absolute()
-                && cases.is_absolute()
-                && source.starts_with(
-                    "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/attempt-01",
-                )
-                && cases.starts_with(
-                    "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/attempt-01",
-                ),
+            canonical_scope(&source) && canonical_scope(&cases),
             "FIXTURE_SCOPE",
         )?;
         private_dir(&source)?;
@@ -273,8 +283,29 @@ impl OwnedPaths<'_> {
     }
 }
 thread_local! { static EVENTS:std::cell::RefCell<Option<fs::File>>=const{std::cell::RefCell::new(None)}; }
+thread_local! {
+    static FINAL_MODE:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
+    static CASE_PASSES:std::cell::Cell<u32>=const{std::cell::Cell::new(0)};
+}
 pub(crate) fn emit(line: &str) -> Check {
     use std::io::Write;
+    if FINAL_MODE.with(|v| v.get()) {
+        if let Some(name) = line
+            .strip_prefix("S17_CASE ")
+            .and_then(|v| v.strip_suffix(" PASS"))
+        {
+            let index = CASES
+                .iter()
+                .position(|v| *v == name)
+                .ok_or("FINAL_UNREGISTERED_CASE")?;
+            CASE_PASSES.with(|bits| -> Check {
+                let bit = 1u32 << index;
+                need(bits.get() & bit == 0, "FINAL_DUPLICATE_CASE_PASS")?;
+                bits.set(bits.get() | bit);
+                Ok(())
+            })?;
+        }
+    }
     EVENTS.with(|v| {
         let mut borrow = v.borrow_mut();
         let file = borrow.as_mut().ok_or("CASE_EVENT_CAPTURE")?;
@@ -1397,7 +1428,10 @@ impl crate::pndr_send_protection::EscapeAuthority for OwnedEscape {
     }
 }
 
-fn native_join() -> Check {
+fn native_join(final_mode: bool) -> Check {
+    native_join_order(final_mode, None)
+}
+fn native_join_order(final_mode: bool, fence_order: Option<cases::EscapePause>) -> Check {
     use crate::{
         pndr_send_protection::{
             self as protect, Dependency, Obligation, ProtectionSource, Role, Scope as OwnerScope,
@@ -1411,7 +1445,15 @@ fn native_join() -> Check {
         wallet_store::pndr_recovery::{CheckedSenderArchive, PinnedArchiveWorker},
     };
     use std::sync::{Arc, Mutex};
-    let f = Fixture::load_named("native-join")?;
+    FINAL_MODE.with(|v| v.set(final_mode));
+    CASE_PASSES.with(|v| v.set(0));
+    let case_root = match fence_order {
+        Some(cases::EscapePause::BeforeDecision) => "native-fence-before",
+        Some(cases::EscapePause::AfterDecision) => "native-fence-after",
+        None if final_mode => "native-final",
+        None => "native-join",
+    };
+    let f = Fixture::load_named(case_root)?;
     let session = f
         .cases
         .parent()
@@ -1450,7 +1492,7 @@ fn native_join() -> Check {
     drop(bob);
     let (provider_path, provider_hash) = role_env("CEC_PNDR_S17_PROVIDER_WORKER")?;
     let provider = ProviderProcess::start(
-        &session.join("p"),
+        &session.join(if final_mode { "f" } else { "p" }),
         &sender_recovery,
         &recipient_recovery,
         &provider_path,
@@ -1495,6 +1537,9 @@ fn native_join() -> Check {
         alice: mut alice,
         command,
     } = f.prepare_native_candidate(alice, &recipient, &sender, &sealer, None)?;
+    if final_mode {
+        alice = resume::signed_private_kill(&f, alice, command)?;
+    }
     let native = f.bootstrap_native_publication(
         &mut alice,
         &sender_recovery.original,
@@ -1632,8 +1677,16 @@ fn native_join() -> Check {
     obligation
         .identity()
         .map_err(|_| "COMPLETE_ACYCLIC_OBLIGATION")?;
-    let dispatch_path = session.join("dispatch.bin");
-    let export_path = session.join("export.bin");
+    let dispatch_path = session.join(if final_mode {
+        "final-dispatch.bin"
+    } else {
+        "dispatch.bin"
+    });
+    let export_path = session.join(if final_mode {
+        "final-export.bin"
+    } else {
+        "export.bin"
+    });
     let dispatch = Arc::new(Mutex::new(private_sink(&dispatch_path)?));
     let export = Arc::new(Mutex::new(private_sink(&export_path)?));
     let root = alice.root.clone();
@@ -1656,14 +1709,12 @@ fn native_join() -> Check {
         export_path: export_path.to_str().ok_or("OWNED_EXPORT_PATH")?.into(),
         successful_sinks: 0,
     }));
-    let actor = RuntimeActor::start(
-        &session.join("a.sock"),
-        PndrSendBackend::new(coordinator.clone()),
-    )
-    .map_err(|_| "NATIVE_ACTOR_START")?;
+    let actor_endpoint = session.join(if final_mode { "final.sock" } else { "a.sock" });
+    let actor = RuntimeActor::start(&actor_endpoint, PndrSendBackend::new(coordinator.clone()))
+        .map_err(|_| "NATIVE_ACTOR_START")?;
     let release = || {
         runtime_ipc::call(
-            &session.join("a.sock"),
+            &actor_endpoint,
             TypedRuntimeCommand::Release {
                 command_id: local_command.clone(),
             },
@@ -1732,13 +1783,20 @@ fn native_join() -> Check {
             let mut c = coordinator.lock().map_err(|_| "NATIVE_COORDINATOR_LOCK")?;
             encode_private(c.wallet.store.metadata().map_err(|_| "NATIVE_METADATA")?)?
         };
+        let response = release()?;
+        // Preserve the actual IPC outcome before the assertion. A lost or
+        // expired reply remains UNKNOWN; it is never inferred from sink size.
+        write_private_new(
+            &f.cases.join("recipient-gap-dispatch-response"),
+            &encode_private(&response)?,
+        )?;
         need(
-            release()?.status == ResponseStatus::Refused,
+            response.status == ResponseStatus::Refused,
             "RECIPIENT_GAP_DISPATCH_REFUSED",
         )?;
         need(
             runtime_ipc::call(
-                &session.join("a.sock"),
+                &actor_endpoint,
                 TypedRuntimeCommand::Export {
                     command_id: local_command.clone(),
                     path: export_path.to_str().ok_or("OWNED_EXPORT_PATH")?.into(),
@@ -1750,7 +1808,7 @@ fn native_join() -> Check {
             "RECIPIENT_GAP_EXPORT_REFUSED",
         )?;
         need(
-            runtime_ipc::call(&session.join("a.sock"), TypedRuntimeCommand::Resume)
+            runtime_ipc::call(&actor_endpoint, TypedRuntimeCommand::Resume)
                 .map_err(|_| "NATIVE_ACTOR_RESUME_CALL")?
                 .status
                 == ResponseStatus::Accepted,
@@ -1849,10 +1907,166 @@ fn native_join() -> Check {
         )?;
     }
     emit("S17_CASE T02.exact_signed_outbox_recoverable PASS")?;
+    if let Some(order) = fence_order {
+        let clock = provider.root.join("clock");
+        let checks = cases::ProtectionCases {
+            endpoint: &provider.endpoint,
+            enrollment: &enrollment,
+            obligation: &obligation,
+            archive: &archive,
+            clock: &clock,
+            until: 180,
+            actor: cases::ActorCases::new(&actor_endpoint, &coordinator, &local_command),
+        };
+        let name = match order {
+            cases::EscapePause::BeforeDecision => "T06.fence_before_escape_decision",
+            cases::EscapePause::AfterDecision => "T06.escape_decision_before_fence",
+        };
+        case(name, || checks.ordered_fence(order))?;
+    }
+    if final_mode {
+        let receiver = Option::<cec_crypto::Address>::from(
+            cec_crypto::Address::from_raw_address_bytes(&recipient.destination()),
+        )
+        .ok_or("FINAL_NATIVE_DESTINATION")?;
+        let request = crate::PaymentRequest {
+            network: f.genesis.ledger().context().network,
+            receiver,
+            amount: 500,
+        };
+        let clock = provider.root.join("clock");
+        let actor_cases = cases::ActorCases::new(&actor_endpoint, &coordinator, &local_command);
+        let protection_cases = cases::ProtectionCases {
+            endpoint: &provider.endpoint,
+            enrollment: &enrollment,
+            obligation: &obligation,
+            archive: &archive,
+            clock: &clock,
+            until: 180,
+            actor: cases::ActorCases::new(&actor_endpoint, &coordinator, &local_command),
+        };
+        case("T03.one_copy_or_same_domain_refused", || {
+            protection_cases.one_copy_and_same_domain()
+        })?;
+        case("T03.exact_receipt_intent", || {
+            protection_cases.exact_receipt_intent()
+        })?;
+        case("T04.missing_change_or_financial_state", || {
+            protection_cases.missing_change_and_financial()
+        })?;
+        case("T04.catalog_and_key_completeness", || {
+            protection_cases.catalog_and_key_completeness()
+        })?;
+        case("T04.readback_and_storage_uncertainty", || {
+            protection_cases.readback_and_lost_ack()
+        })?;
+        case("T05.manual_and_automatic_retry", || {
+            actor_cases.manual_and_automatic_retry()
+        })?;
+        case("T05.owner_signed_export", || {
+            actor_cases.owner_signed_export()
+        })?;
+        case("T05.helpers_and_route_coverage", || {
+            actor_cases.helper_serialization_and_cancel()
+        })?;
+        case("T06.unsupported_monetary_routes", || {
+            actor_cases.unsupported_routes(&request)
+        })?;
+        case("T07.repeated_confirm_no_regeneration", || {
+            actor_cases.repeated_confirm(&request, &recipient, &sender)
+        })?;
+        case("T08.errors_never_unlock", || {
+            actor_cases.genuine_not_found_retains()?;
+            let readonly = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&dispatch_path)
+                .map_err(|_| "FINAL_OWNED_READ_ONLY_SINK")?;
+            actor_cases.actual_sink_failure_retains(readonly)
+        })?;
+        case("T08.changed_dependency_requires_recheck", || {
+            protection_cases.changed_dependency_requires_recheck()
+        })?;
+    }
     actor.shutdown().map_err(|_| "NATIVE_ACTOR_SHUTDOWN")?;
-    let _ = root;
-    drop(coordinator);
+    if final_mode {
+        let context = resume::save_protected(
+            &f,
+            &root,
+            command,
+            &provider,
+            &sender_recovery,
+            &enrollment,
+            &obligation,
+            &dispatch_path,
+            &export_path,
+        )?;
+        let c = Arc::try_unwrap(coordinator)
+            .map_err(|_| "FINAL_EXCLUSIVE_COORDINATOR")?
+            .into_inner()
+            .map_err(|_| "FINAL_EXCLUSIVE_COORDINATOR")?;
+        let c = resume::protected_kill(
+            &f,
+            c,
+            &root,
+            &context,
+            crate::pndr_s17_kill_tests::Boundary::Protected,
+            &provider,
+            &enrollment,
+            &obligation,
+            &dispatch_path,
+            &export_path,
+        )?;
+        let c = resume::protected_kill(
+            &f,
+            c,
+            &root,
+            &context,
+            crate::pndr_s17_kill_tests::Boundary::SinkReceived,
+            &provider,
+            &enrollment,
+            &obligation,
+            &dispatch_path,
+            &export_path,
+        )?;
+        case("T06.restored_ordinary_outbox", || {
+            let c = resume::normal_archive_restore(
+                &f,
+                c,
+                &provider,
+                &sender_recovery,
+                &enrollment,
+                &obligation,
+                &archive_worker,
+            )?;
+            let coordinator = Arc::new(Mutex::new(c));
+            let actor =
+                RuntimeActor::start(&actor_endpoint, PndrSendBackend::new(coordinator.clone()))
+                    .map_err(|_| "FINAL_NORMAL_RESTORE_ACTOR")?;
+            let result = {
+                let checks = cases::ActorCases::new(&actor_endpoint, &coordinator, &local_command);
+                checks
+                    .authenticated_possible_exposure()
+                    .and_then(|_| checks.manual_and_automatic_retry())
+            };
+            // Reap the actor even when the real restored retry check refuses.
+            let shutdown = actor
+                .shutdown()
+                .map_err(|_| "FINAL_NORMAL_RESTORE_ACTOR_SHUTDOWN");
+            drop(coordinator);
+            result?;
+            shutdown
+        })?;
+    } else {
+        drop(coordinator);
+    }
     drop(provider);
+    if final_mode {
+        need(
+            CASE_PASSES.with(|v| v.get()) == u32::MAX,
+            "FINAL_FIXED32_INCOMPLETE",
+        )?;
+    }
     Ok(())
 }
 fn self_checked_crypto() -> Check<cec_crypto::NativeCrypto> {
@@ -1889,7 +2103,50 @@ impl<'a> PrivateCursor<'a> {
 #[ignore = "explicit fresh S17 native/provider fixture required"]
 fn native_protected_outbox_join() {
     std::panic::set_hook(Box::new(|_| eprintln!("S17_NATIVE_TEST FAIL PANIC")));
-    let result = native_join();
+    let result = native_join(false);
+    if let Err(class) = result {
+        let _ = emit(&format!("S17_NATIVE_TEST FAIL {class}"));
+    }
+    assert!(result.is_ok(), "S17_NATIVE_TEST_FAILED");
+}
+
+#[test]
+#[ignore = "explicit fresh S17 fixed32 qualification required"]
+fn native_protected_outbox_cases() {
+    std::panic::set_hook(Box::new(|_| eprintln!("S17_NATIVE_TEST FAIL PANIC")));
+    let result = native_join(true);
+    if let Err(class) = result {
+        let _ = emit(&format!("S17_NATIVE_TEST FAIL {class}"));
+    }
+    assert!(result.is_ok(), "S17_NATIVE_TEST_FAILED");
+}
+
+#[test]
+#[ignore = "owned S17 kill supervisor only"]
+fn native_sender_crash_child() {
+    std::panic::set_hook(Box::new(|_| eprintln!("S17_NATIVE_TEST FAIL PANIC")));
+    let result = resume::child();
+    if result.is_err() {
+        eprintln!("S17_NATIVE_TEST FAIL CRASH_CHILD_BOUNDARY");
+    }
+    assert!(result.is_ok(), "S17_NATIVE_TEST_FAILED");
+}
+
+#[test]
+#[ignore = "independently fresh funded S17 fence-before fixture required"]
+fn native_fence_before_escape() {
+    std::panic::set_hook(Box::new(|_| eprintln!("S17_NATIVE_TEST FAIL PANIC")));
+    let result = native_join_order(false, Some(cases::EscapePause::BeforeDecision));
+    if let Err(class) = result {
+        let _ = emit(&format!("S17_NATIVE_TEST FAIL {class}"));
+    }
+    assert!(result.is_ok(), "S17_NATIVE_TEST_FAILED");
+}
+#[test]
+#[ignore = "independently fresh funded S17 escape-before fixture required"]
+fn native_escape_before_fence() {
+    std::panic::set_hook(Box::new(|_| eprintln!("S17_NATIVE_TEST FAIL PANIC")));
+    let result = native_join_order(false, Some(cases::EscapePause::AfterDecision));
     if let Err(class) = result {
         let _ = emit(&format!("S17_NATIVE_TEST FAIL {class}"));
     }

@@ -360,7 +360,7 @@ pub struct Page {
 }
 
 pub use cec_crypto::tree_pages::{
-    PublicationBudget, PublicationGrowth, PublicationPermit, publication_budget,
+    PublicationBudget, PublicationGrowth, PublicationPermit, ReadAccess, publication_budget,
 };
 
 struct PendingObject {
@@ -375,6 +375,7 @@ pub struct PageStore {
     context: Context,
     namespace: String,
     coverage: Coverage,
+    read_access: ReadAccess,
     cache: BTreeMap<Id, (Object, usize)>,
     order: VecDeque<Id>,
     work: Work,
@@ -412,6 +413,26 @@ impl PageStore {
         namespace: &str,
         coverage: Coverage,
         observed: bool,
+    ) -> Result<Self> {
+        Self::open_observed_with_access(
+            directory,
+            store,
+            context,
+            namespace,
+            coverage,
+            observed,
+            ReadAccess::SharedReadOnly,
+        )
+    }
+    /// Explicit local ownership policy; existing objects are never chmodded.
+    pub fn open_observed_with_access(
+        directory: &Path,
+        store: Id,
+        context: Context,
+        namespace: &str,
+        coverage: Coverage,
+        observed: bool,
+        read_access: ReadAccess,
     ) -> Result<Self> {
         #[cfg(not(target_os = "linux"))]
         {
@@ -453,6 +474,7 @@ impl PageStore {
             context,
             namespace: namespace.to_owned(),
             coverage,
+            read_access,
             cache: BTreeMap::new(),
             order: VecDeque::new(),
             work,
@@ -1065,7 +1087,7 @@ impl PageStore {
         // and close alone provide neither durability nor writer revocation.
         #[cfg(test)]
         self.publication_event(PublicationStage::Permissions)?;
-        file.set_permissions(fs::Permissions::from_mode(0o444))
+        file.set_permissions(fs::Permissions::from_mode(self.read_access.mode()))
             .map_err(|_| Error::Io)?;
         #[cfg(test)]
         self.publication_event(PublicationStage::PermissionsSet)?;
@@ -1654,6 +1676,54 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+    #[test]
+    fn explicit_owner_readonly_preserves_canonical_bytes_and_readers() {
+        let shared = Fixture::new();
+        let private = Fixture::new();
+        let mut shared_store = shared.store(1, Coverage::Sparse);
+        let mut private_store = PageStore::open_observed_with_access(
+            &private.0,
+            [1; 32],
+            context(),
+            "committed-public-index",
+            Coverage::Sparse,
+            false,
+            ReadAccess::OwnerReadOnly,
+        )
+        .unwrap();
+        let changes = [Change::Put(vec![1], vec![9])];
+        let shared_root = shared_store
+            .apply(&shared_store.empty_root(), &changes, Budget::default())
+            .unwrap();
+        let private_root = private_store
+            .apply(&private_store.empty_root(), &changes, Budget::default())
+            .unwrap();
+        assert_eq!(shared_root.encode(), private_root.encode());
+        let objects = |store: &PageStore, mode| {
+            let mut out = BTreeMap::new();
+            for entry in fs::read_dir(&store.directory).unwrap() {
+                let entry = entry.unwrap();
+                let metadata = entry.metadata().unwrap();
+                assert_eq!(metadata.mode() & 0o777, mode);
+                assert_eq!(metadata.nlink(), 2);
+                if entry.file_name().len() == 64 {
+                    out.insert(entry.file_name(), fs::read(entry.path()).unwrap());
+                }
+            }
+            assert!(!out.is_empty());
+            out
+        };
+        assert_eq!(
+            objects(&shared_store, 0o444),
+            objects(&private_store, 0o400)
+        );
+        drop(private_store);
+        // The retained native reader contract accepts owner-only immutable
+        // objects, including when a caller uses the unchanged public default.
+        let mut reopened = private.store(1, Coverage::Sparse);
+        assert_eq!(reopened.get(&private_root, &[1]).unwrap(), Some(vec![9]));
+        assert_eq!(objects(&reopened, 0o400), objects(&shared_store, 0o444));
     }
     #[test]
     fn native_publication_precharge_refuses_before_any_path_and_reuse_is_free() {

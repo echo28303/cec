@@ -8,7 +8,10 @@ use std::{
     process::{Child, Command, Stdio},
     sync::Arc,
 };
+mod controls;
 mod delivery;
+#[cfg(test)]
+mod native_batch_tests;
 use delivery::RecipientDelivery;
 
 const TAG: &[u8] = b"PNDRS17D\x01";
@@ -30,6 +33,12 @@ struct Driver {
     publication_serial: u64,
     native_upload: [Upload; 2],
     native_copies: Vec<(u8, Vec<u8>)>,
+    evidence_fault: controls::EvidenceFault,
+    same_failure_domain: bool,
+    lose_escape_ack: bool,
+    omit_reply: bool,
+    upload_domains: u8,
+    skip_upload: Option<(u8, p::Id)>,
 }
 fn service(o: l::Original) -> Service {
     Service {
@@ -110,7 +119,7 @@ fn provision(
     owner_worker_path: PathBuf,
     owner_worker_hash: p::Id,
 ) -> Result<Driver> {
-    l::need(root.starts_with(l::PRIVATE_S17))?;
+    l::need(l::is_s17_path(root))?;
     pndr_mailbox::private_root(root)?;
     let originals: [Vec<u8>; 2] = [l::read(&alice, 160)?.to_vec(), l::read(&bob, 160)?.to_vec()];
     let network: [u8; 32] = originals[0][..32].try_into().map_err(|_| Error::Invalid)?;
@@ -214,6 +223,12 @@ fn provision(
             receipts: vec![],
         }),
         native_copies: vec![],
+        evidence_fault: controls::EvidenceFault::None,
+        same_failure_domain: false,
+        lose_escape_ack: false,
+        omit_reply: false,
+        upload_domains: 3,
+        skip_upload: None,
     };
     let mut enrolled = b"PNDRS17EN\x01".to_vec();
     l::blob(&mut enrolled, &checked(driver.sender.pair.encode())?)?;
@@ -283,6 +298,44 @@ fn provision(
     Ok(driver)
 }
 impl Driver {
+    fn declared_domain(&self, domain: usize) -> p::Id {
+        self.domains[if self.same_failure_domain { 0 } else { domain }]
+    }
+    fn original_enrollment(&self) -> Result<Vec<u8>> {
+        let mut out = b"PNDRS17EN\x01".to_vec();
+        l::blob(&mut out, &checked(self.sender.pair.encode())?)?;
+        l::blob(&mut out, &checked(self.recipient.pair.encode())?)?;
+        for domain in 0..2 {
+            enrollment(
+                &mut out,
+                &self.recipient.services[domain].catalog,
+                self.declared_domain(domain),
+            )?;
+            enrollment(
+                &mut out,
+                &self.sender.services[domain].catalog,
+                self.declared_domain(domain),
+            )?;
+        }
+        Ok(out)
+    }
+    fn fence_current(&mut self) -> Result<Vec<u8>> {
+        let current = self.sender.current()?;
+        certificate(&self.sender.pair, &current)?;
+        let intent = self.draft(&current.statement.native.encode(), true)?;
+        let dir = self.sender.work.join("fence");
+        self.invoke_owner(&dir, 4, &[&dir.join("intent"), &dir.join("control")])?;
+        self.invoke_owner(
+            &dir,
+            5,
+            &[&dir.join("control"), &dir.join("control-restored")],
+        )?;
+        l::need(l::read(&dir.join("control-restored"), 32768)?.as_slice() == intent)?;
+        let control = l::read(&dir.join("control"), 65536)?;
+        // Deliberately retain the old writer credential. A genuine committed
+        // fence must make it stale, not silently grant this actor a successor.
+        self.commit(&control)
+    }
     fn invoke_owner(&self, dir: &Path, role: u8, paths: &[&Path]) -> Result<()> {
         use std::os::{fd::AsRawFd, unix::process::CommandExt};
         let mut plan = b"PNDRS17A\x01".to_vec();
@@ -396,11 +449,16 @@ impl Driver {
                     && sets.len() + blobs.len().div_ceil(8) + 1 <= w::MAX_SETS,
             )?;
             let mut new = Vec::new();
-            for (ordinal, bytes) in blobs.iter().enumerate() {
-                new.push(self.sender.deposit(&dir, domain, ordinal, 1, bytes)?);
-            }
-            for (batch, chunk) in new.chunks(8).enumerate() {
-                let reference = self.sender.protect(&dir, domain, batch, 1, chunk)?;
+            // The original provider grants permit eight staged objects and
+            // 524288 staged bytes. Protection releases staging occupancy, so
+            // finish each bounded batch before admitting the next one.
+            for (batch, chunk) in blobs.chunks(8).enumerate() {
+                l::need(chunk.iter().map(Vec::len).sum::<usize>() <= 524288)?;
+                let first = new.len();
+                for (offset, bytes) in chunk.iter().enumerate() {
+                    new.push(self.sender.deposit(&dir, domain, first + offset, 1, bytes)?);
+                }
+                let reference = self.sender.protect(&dir, domain, batch, 1, &new[first..])?;
                 sets.push(reference);
                 self.native_upload[domain].sets.push(reference);
                 self.native_upload[domain].receipts.push((
@@ -522,6 +580,9 @@ impl Driver {
             }));
         }
         for domain in 0..2 {
+            if self.upload_domains & (1 << domain) == 0 {
+                continue;
+            }
             for scope in 0..2 {
                 let work = if scope == 0 {
                     &self.recipient.work
@@ -536,6 +597,12 @@ impl Driver {
                 let mut upload = self.upload.as_ref().ok_or(Error::MissingObject)?[index].clone();
                 let mut new = Vec::new();
                 for (slot, bytes) in &objects[scope] {
+                    if self.skip_upload.is_some_and(|(selected_scope, digest)| {
+                        selected_scope as usize == scope
+                            && p::hash(bytes, &self.sender.m) == digest
+                    }) {
+                        continue;
+                    }
                     if scope == 1
                         && self
                             .native_copies
@@ -597,7 +664,7 @@ impl Driver {
                     (&s.endpoint, &s.catalog, &self.sender.m)
                 };
                 out.push(scope);
-                enrollment(&mut out, e, self.domains[domain])?;
+                enrollment(&mut out, e, self.declared_domain(domain))?;
                 let original = &uploads[domain * 2 + scope as usize];
                 let mut combined = Upload {
                     members: original.members.clone(),
@@ -751,10 +818,29 @@ impl Driver {
         for i in 0..2 {
             let u = &uploads[i * 2 + 1];
             l::need(!u.members.is_empty())?;
-            let (mut sets, members) = (
-                u.sets.clone(),
-                u.members.iter().map(encode_association).collect::<Vec<_>>(),
-            );
+            let (mut sets, mut members) = if fence {
+                let current = c.current()?;
+                certificate(&c.pair, &current)?;
+                (
+                    current.statement.closure[i].sets.clone(),
+                    current.statement.closure[i].members.clone(),
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            for reference in &u.sets {
+                if !sets.contains(reference) {
+                    sets.push(*reference);
+                }
+            }
+            for member in u.members.iter().map(encode_association) {
+                if !members.contains(&member) {
+                    members.push(member);
+                }
+            }
+            l::need(
+                members.len() < w::MAX_MEMBERS && sets.len() < w::MAX_SETS,
+            )?;
             let proposal = c.proposed_set(&dir, i, 0, 2, vec![38980])?;
             let mut reference = [0; 64];
             reference[..32].copy_from_slice(&proposal.0);
@@ -770,12 +856,20 @@ impl Driver {
         if fence {
             for (i, s) in c.services.iter().enumerate() {
                 let mut b = Vec::new();
-                let initial = s.enrollment.initial(&c.m);
-                b.extend(initial.revision.to_be_bytes());
-                b.extend(initial.cut);
-                b.extend(initial.selected);
-                b.extend(initial.generation.to_be_bytes());
-                b.extend(initial.session);
+                let query = l::random()?;
+                let response = l::exchange(
+                    &s.endpoint,
+                    &j::request(j::OBSERVE, &s.read, query, &[])?,
+                    j::MAX_WIRE,
+                )?;
+                let raw = j::response_body(&response, j::OBSERVE, &query)?;
+                let observation = j::Observation::verify(raw, &s.enrollment, &query, None, &c.m)?;
+                let actual = observation.expected();
+                b.extend(actual.revision.to_be_bytes());
+                b.extend(actual.cut);
+                b.extend(actual.selected);
+                b.extend(actual.generation.to_be_bytes());
+                b.extend(actual.session);
                 expected[i] = b.try_into().map_err(|_| Error::Invalid)?;
             }
         }
@@ -859,7 +953,8 @@ impl Driver {
                     .writer
                     .as_ref()
                     .ok_or(Error::Denied)?;
-                self.sender
+                let response = self
+                    .sender
                     .call(
                         0,
                         v::ESCAPE,
@@ -867,7 +962,16 @@ impl Driver {
                         intent.identity().map_err(|_| Error::Invalid)?,
                         body,
                     )
-                    .inspect_err(|_| eprintln!("S17_ESCAPE_STAGE=4"))
+                    .inspect_err(|_| eprintln!("S17_ESCAPE_STAGE=4"))?;
+                if self.lose_escape_ack {
+                    self.lose_escape_ack = false;
+                    self.omit_reply = true;
+                    l::write(
+                        &self.sender.work.join("escape-ack-lost"),
+                        b"S17_ESCAPE_DURABLE_REPLY_OMITTED\n",
+                    )?;
+                }
+                Ok(response)
             }
             24 => {
                 l::need(body.is_empty())?;
@@ -896,9 +1000,53 @@ impl Driver {
                 let mut r = l::Cursor::new(body);
                 let challenges = [r.array()?, r.array()?, r.array()?, r.array()?];
                 r.end()?;
-                self.evidence(Some(&challenges))
+                self.evidence_fault.apply(self.evidence(Some(&challenges))?)
             }
             22 => self.draft(body, true),
+            25 => {
+                match body {
+                    [15, domains @ 1..=3] => self.upload_domains = *domains,
+                    [16, scope @ 0..=1, digest @ ..] if digest.len() == 32 => {
+                        self.skip_upload = Some((
+                            *scope,
+                            digest.try_into().map_err(|_| Error::Invalid)?,
+                        ));
+                    }
+                    _ => {
+                        controls::configure(
+                            &mut self.evidence_fault,
+                            &mut self.lose_escape_ack,
+                            &mut self.omit_reply,
+                            body,
+                        )?;
+                        if body == [0] {
+                            self.upload_domains = 3;
+                            self.skip_upload = None;
+                            self.same_failure_domain = false;
+                        }
+                    }
+                }
+                Ok(Vec::new())
+            }
+            26 => {
+                l::need(matches!(body, [0] | [1]))?;
+                self.same_failure_domain = body[0] == 1;
+                self.original_enrollment()
+            }
+            27 => {
+                l::need(body.is_empty())?;
+                self.fence_current()
+            }
+            28 => {
+                // Run capacity negatives before any candidate delivery upload.
+                // The result is fixture DATA and never a protection/escape grant.
+                l::need(self.upload.is_none())?;
+                controls::capacity_controls(
+                    &self.sender.work.join("capacity-profiles"),
+                    self.sender.pair.original[..32].try_into().map_err(|_| Error::Invalid)?,
+                    body,
+                )
+            }
             _ => Err(Error::Denied),
         }
     }
@@ -1042,6 +1190,11 @@ fn run() -> Result<()> {
             .read_exact(&mut body)
             .map_err(|_| Error::StorageUnavailable)?;
         let result = d.handle(op[0], &body);
+        if d.omit_reply {
+            d.omit_reply = false;
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            continue;
+        }
         let out = native_response(result.map_err(l::ObservationExchangeError::Fault));
         stream
             .write_all(&out)

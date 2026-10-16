@@ -31,6 +31,16 @@ fn page_context(genesis: &ApplicationGenesis) -> page_store::Context {
         genesis: genesis.ledger().genesis_hash(),
     }
 }
+/// Local file disclosure policy comes from independently initialized genesis,
+/// never from a received page or descriptor. Public callers retain shared mode.
+fn page_read_access(genesis: &ApplicationGenesis) -> page_store::ReadAccess {
+    #[cfg(feature = "pndr-ledger-candidate")]
+    if genesis.ledger().descriptor().is_pndr_public_candidate() {
+        return page_store::ReadAccess::OwnerReadOnly;
+    }
+    let _ = genesis;
+    page_store::ReadAccess::SharedReadOnly
+}
 /// The policy comes from the independently initialized genesis, never from a
 /// serialized page descriptor or incoming transaction. Normal loading still
 /// rejects the offline candidate descriptor.
@@ -64,12 +74,14 @@ fn evidence_store(
     digest.update(context.config);
     digest.update(context.genesis);
     digest.update(context.profile);
-    storage(PageStore::open(
+    storage(PageStore::open_observed_with_access(
         &directory.join("block-evidence"),
         digest.finalize().into(),
         context,
         "block_evidence",
         Coverage::DenseU64 { first: 1 },
+        false,
+        page_read_access(genesis),
     ))
 }
 fn evidence_at(
@@ -972,11 +984,12 @@ fn full_from_genesis(
     let mut cost = import_observation
         .as_ref()
         .map(|_| cec_ledger::genesis_import_observation::GenesisImportObservation::new());
-    let imported = PagedLedger::import_genesis_reusing_objects_observed_budgeted(
+    let imported = PagedLedger::import_genesis_reusing_objects_observed_budgeted_with_access(
         directory,
         genesis.ledger(),
         cost.as_mut(),
         publication.clone(),
+        page_read_access(genesis),
     );
     if let (Some(observation), Some(started)) = (import_observation, import_started) {
         *observation = Some(GenesisImportObservation {

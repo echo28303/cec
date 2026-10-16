@@ -11,7 +11,10 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-const ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/attempt-01";
+const ROOTS: [&str; 2] = [
+    "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/attempt-01",
+    "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/resumption-01",
+];
 const TAG: &[u8] = b"PNDRS17A\x01";
 const REQUEST_CAP: usize = 16384;
 const STREAM_CAP: usize = 1_500_000;
@@ -38,7 +41,7 @@ impl<'a> Request<'a> {
 }
 fn inside(path: &Path) -> Result<()> {
     let text = path.to_str().ok_or(Error::Storage)?;
-    need(path.is_absolute() && path.starts_with(ROOT) && text.len() <= 1000
+    need(path.is_absolute() && ROOTS.iter().any(|root| path.starts_with(root)) && text.len() <= 1000
         && text.split('/').skip(1).all(|part| !matches!(part, "" | "." | "..")), Error::Storage)
 }
 fn parent(path: &Path) -> Result<()> {
@@ -47,7 +50,7 @@ fn parent(path: &Path) -> Result<()> {
     for part in directory.ancestors() {
         let meta = fs::symlink_metadata(part).map_err(|_| Error::Storage)?;
         need(meta.is_dir() && !meta.file_type().is_symlink(), Error::Storage)?;
-        if part.starts_with(ROOT) {
+        if ROOTS.iter().any(|root| part.starts_with(root)) {
             need(meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o7777 == 0o700, Error::Storage)?;
         }
     }
@@ -223,8 +226,11 @@ mod tests {
             assert!(matches!(run(&raw),Err(Error::Permission)));
         }
         assert!(inside(Path::new("/tmp/owner")).is_err());
-        assert!(inside(Path::new(&format!("{ROOT}/../outside"))).is_err());
-        assert!(inside(Path::new(&format!("{ROOT}/private/owner"))).is_ok());
+        for root in ROOTS {
+            assert!(inside(Path::new(&format!("{root}/../outside"))).is_err());
+            assert!(inside(Path::new(&format!("{root}/private/owner"))).is_ok());
+            assert!(inside(Path::new(&format!("{root}-other/private/owner"))).is_err());
+        }
     }
     #[test]
     fn delivery_record_binds_original_context_generation_and_actual_key() {

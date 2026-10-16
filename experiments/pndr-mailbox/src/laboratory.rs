@@ -14,7 +14,29 @@ use std::{
 use zeroize::Zeroizing;
 pub const PRIVATE: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S12h/attempt-01";
 pub const PRIVATE_S17: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/attempt-01";
+pub const PRIVATE_S17_RESUMPTION: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/resumption-01";
 pub const PRIVATE_S13: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S13/attempt-01";
+pub fn is_s17_path(path: &Path) -> bool {
+    path.is_absolute()
+        && [PRIVATE_S17, PRIVATE_S17_RESUMPTION].iter().any(|root| path.starts_with(root))
+        && path.components().all(|part| matches!(part,
+            std::path::Component::Normal(_) | std::path::Component::RootDir))
+}
+#[cfg(test)]
+mod s17_scope_tests {
+    use super::*;
+    #[test]
+    fn only_explicit_attempt_and_resumption_roots_are_s17_paths() {
+        for root in [PRIVATE_S17, PRIVATE_S17_RESUMPTION] {
+            assert!(is_s17_path(Path::new(root)));
+            assert!(is_s17_path(&Path::new(root).join("runtime/fresh")));
+            assert!(!is_s17_path(Path::new(&format!("{root}-other/runtime"))));
+            assert!(!is_s17_path(Path::new(&format!("{root}/../outside"))));
+        }
+        assert!(!is_s17_path(Path::new("/tmp/s17")));
+        assert!(!is_s17_path(Path::new(PRIVATE_S13)));
+    }
+}
 pub fn need(b: bool) -> Result<()> {
     if b { Ok(()) } else { Err(Error::Invalid) }
 }
@@ -28,7 +50,7 @@ pub fn inside(path: &Path) -> Result<()> {
         path.is_absolute()
             && (path.starts_with(PRIVATE)
                 || path.starts_with(PRIVATE_S13)
-                || path.starts_with(PRIVATE_S17))
+                || is_s17_path(path))
             && path.components().all(|c| {
                 matches!(
                     c,
@@ -795,7 +817,7 @@ pub fn provision_s17_domain(
     seed: &[u8; 32],
     delivery_only: bool,
 ) -> Result<Original> {
-    need(root.starts_with(PRIVATE_S17) && clock_path.starts_with(PRIVATE_S17))?;
+    need(is_s17_path(root) && is_s17_path(clock_path))?;
     provision_domain(
         root,
         network,
