@@ -4,6 +4,8 @@ mod anchor_hint;
 #[cfg(feature = "pndr-private-candidate")]
 pub mod pndr_contacts;
 #[cfg(feature = "pndr-private-candidate")]
+pub mod pndr_nd1;
+#[cfg(feature = "pndr-private-candidate")]
 pub mod pndr_private;
 #[cfg(feature = "pndr-public-candidate")]
 pub mod pndr_public;

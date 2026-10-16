@@ -898,7 +898,12 @@ fn verify_recipe(
         let viewing = check(w.viewing_key(), "W02_VIEWING_KEY")?;
         for e in ledger.committed_payments() {
             check(
-                collect_payment(&mut notes, &viewing, e.payment(), Some(e.first_position())),
+                collect_payment(
+                    &mut notes,
+                    &viewing,
+                    e.payment().legacy().expect("LEGACY_FIXTURE_REQUIRED"),
+                    Some(e.first_position()),
+                ),
                 "W02_FINAL_DECRYPT",
             )?;
         }

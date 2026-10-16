@@ -10,13 +10,13 @@
 //! fixture supplies no v2 Seal/Resolve or genuine competing signed branch: those
 //! remain separate required tests, not successes inferred from this driver.
 use crate::{
+    PaymentRequest,
     cli::Config,
     indexed_store::{Failpoint, IndexedStore},
     runtime_client::RuntimeClient,
     runtime_daemon::{RuntimeEnvironment, RuntimeOpenOptions},
     wallet_store::{HistoryItem, HistoryKind, WalletStore},
     wallet_v2::{CommandStatus, ReservedSend, WalletV2},
-    PaymentRequest,
 };
 use cec_abci::{
     genesis::ApplicationGenesis,
@@ -28,7 +28,7 @@ use cec_core::Id;
 use cec_crypto::{FullViewingKey, Scope, SpendingKey};
 use cec_ledger::paged_state::{PagedLedger, PagedStateDescriptor};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
@@ -41,8 +41,8 @@ use std::{
     path::{Component, Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -612,7 +612,10 @@ fn compare(
     let fvk = FullViewingKey::from(&key);
     let mut positive = 0u64;
     for committed in ledger.committed_payments() {
-        let payment = committed.payment();
+        let payment = committed
+            .payment()
+            .legacy()
+            .expect("LEGACY_FIXTURE_REQUIRED");
         for scope in [Scope::External, Scope::Internal] {
             for received in payment.trial_decrypt(&fvk.to_ivk(scope)) {
                 if received.note.value().inner() == 0 {

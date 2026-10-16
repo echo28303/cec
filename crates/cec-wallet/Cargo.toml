@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
+pndr-note-import-candidate = ["pndr-ledger-candidate"]
 pndr-recovery-candidate = []
 pndr-ledger-candidate = ["cec-abci/pndr-ledger-candidate", "cec-core/pndr-ledger-candidate", "cec-crypto/pndr-ledger-candidate", "cec-ledger/pndr-ledger-candidate", "cec-store/pndr-ledger-candidate"]
 local-fault-tests = ["cec-swap-core/local-fault-tests", "cec-crypto/local-fault-tests"]
@@ -12,6 +13,10 @@ local-fault-tests = ["cec-swap-core/local-fault-tests", "cec-crypto/local-fault-
 [[example]]
 name = "pndr_s15_fixture"
 required-features = ["pndr-ledger-candidate"]
+
+[[example]]
+name = "pndr_s16_fixture"
+required-features = ["pndr-note-import-candidate"]
 
 [[bin]]
 name = "cec-wallet"

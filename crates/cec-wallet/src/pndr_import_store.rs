@@ -1,0 +1,252 @@
+//! ND1 delivery DATA in the existing encrypted native index. These records
+//! cannot authenticate an envelope, an accepted output, or a spendable balance.
+use super::*;
+
+const PROGRESS: &[u8] = b"nd1-progress/";
+const DELIVERY: &[u8] = b"p/nd1-delivery/";
+const STATE: &[u8] = b"nd1-delivery-state/";
+const RING: &[u8] = b"nd1-ring/";
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum ImportDisposition {
+    WaitingKey,
+    Pending,
+    Imported,
+    Refused,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DeliveryData {
+    pub sequence: u64,
+    pub cursor: Vec<u8>,
+    pub frame: Vec<u8>,
+    pub reference: Option<Vec<u8>>,
+}
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DeliveryState {
+    pub disposition: ImportDisposition,
+    pub next_payment: u64,
+    pub nullifier: Option<Id>,
+}
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ImportProgress {
+    pub delivered: u64,
+    pub reconciled: u64,
+    pub completed: u64,
+    pub cursor: Vec<u8>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct GrantData {
+    pub context: Vec<u8>,
+    pub seed_commitment: Id,
+    pub seed: Option<[u8; 32]>,
+}
+impl Drop for GrantData {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.seed.zeroize();
+    }
+}
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ImportAssociation {
+    pub network: Id,
+    pub genesis: Id,
+    pub profile: Id,
+    pub eid: Id,
+    pub tid: Id,
+    pub action: u8,
+    pub commitment: Id,
+    pub nullifier: Id,
+    pub position: u64,
+    pub accepted_height: u64,
+    pub accepted_state: Id,
+    pub memo: Vec<u8>,
+}
+fn state_key(sequence: u64) -> Result<CurrentIndexKey> {
+    CurrentIndexKey::new(&sequence_key(STATE, sequence))
+}
+
+impl WalletStore {
+    /// Negative guard fixture only. This does not install a note or mint public
+    /// authority, and no corresponding production mutation API exists.
+    #[cfg(test)]
+    pub(crate) fn pndr_test_guard(
+        &mut self,
+        seed_only: bool,
+        floor: Option<CursorData>,
+    ) -> Result<()> {
+        self.ensure_committed()?;
+        let mut batch = self.batch();
+        batch.metadata.seed_only_guard = seed_only;
+        if let Some(floor) = floor {
+            batch.metadata.observed_floor = Some(floor.clone());
+            batch.metadata.private_floor = Some(floor);
+        }
+        self.commit(batch)
+    }
+    pub(crate) fn pndr_progress(&mut self) -> Result<ImportProgress> {
+        self.ensure_committed()?;
+        Ok(self
+            .optional(CurrentIndexKey::new(PROGRESS)?.as_bytes())?
+            .unwrap_or_default())
+    }
+    pub(crate) fn pndr_ring(&mut self) -> Result<Vec<GrantData>> {
+        self.ensure_committed()?;
+        Ok(self
+            .optional(CurrentIndexKey::new(RING)?.as_bytes())?
+            .unwrap_or_default())
+    }
+    pub(crate) fn pndr_write_ring(&mut self, ring: &[GrantData]) -> Result<()> {
+        self.ensure_committed()?;
+        if ring.len() > 128 {
+            return Err(WalletError::Limit);
+        }
+        let mut batch = self.batch();
+        batch.current(CurrentIndexKey::new(RING)?, &ring)?;
+        self.commit(batch)
+    }
+    pub(crate) fn pndr_delivery(&mut self, sequence: u64) -> Result<DeliveryData> {
+        self.ensure_committed()?;
+        let data: DeliveryData = self.required(&sequence_key(DELIVERY, sequence))?;
+        if data.sequence != sequence {
+            return Err(WalletError::Artifact);
+        }
+        Ok(data)
+    }
+    pub(crate) fn pndr_delivery_state(&mut self, sequence: u64) -> Result<DeliveryState> {
+        self.ensure_committed()?;
+        self.required(state_key(sequence)?.as_bytes())
+    }
+    pub(crate) fn pndr_retain_delivery(
+        &mut self,
+        cursor: &[u8],
+        frame: &[u8],
+        reference: Option<&[u8]>,
+        disposition: ImportDisposition,
+    ) -> Result<u64> {
+        self.ensure_committed()?;
+        if cursor.len() > 512 || frame.len() != 1875 || reference.is_some_and(|r| r.len() != 1238) {
+            return Err(WalletError::Limit);
+        }
+        let mut progress = self.pndr_progress()?;
+        let sequence = progress
+            .delivered
+            .checked_add(1)
+            .ok_or(WalletError::Limit)?;
+        let data = DeliveryData {
+            sequence,
+            cursor: cursor.to_vec(),
+            frame: frame.to_vec(),
+            reference: reference.map(<[u8]>::to_vec),
+        };
+        let state = DeliveryState {
+            disposition,
+            next_payment: 0,
+            nullifier: None,
+        };
+        let mut batch = self.batch();
+        batch.retained(sequence_key(DELIVERY, sequence), &data)?;
+        batch.current(state_key(sequence)?, &state)?;
+        progress.delivered = sequence;
+        progress.cursor = cursor.to_vec();
+        batch.current(CurrentIndexKey::new(PROGRESS)?, &progress)?;
+        self.commit(batch)?;
+        Ok(sequence)
+    }
+    pub(crate) fn pndr_association(&mut self, nf: &Id) -> Result<Option<ImportAssociation>> {
+        self.ensure_committed()?;
+        self.optional(&key(b"p/nd1-native/", nf))
+    }
+    #[cfg(test)]
+    pub(crate) fn pndr_spent_association(&mut self, nf: &Id) -> Result<Option<OwnedSpendData>> {
+        self.ensure_committed()?;
+        self.optional(&key(b"p/nd1-spent/", nf))
+    }
+    /// Invoked only after actor validation and exact current-generation/selection
+    /// checks. Native note, association and local progress share ONE batch/head.
+    pub(crate) fn pndr_publish_import(
+        &mut self,
+        sequence: u64,
+        state: DeliveryState,
+        note: Option<NoteData>,
+        association: Option<ImportAssociation>,
+        spend: Option<OwnedSpendData>,
+    ) -> Result<ImportDisposition> {
+        self.ensure_committed()?;
+        let old = self.pndr_delivery_state(sequence)?;
+        let mut progress = self.pndr_progress()?;
+        if sequence == 0 || sequence > progress.delivered {
+            return Err(WalletError::Artifact);
+        }
+        let mut batch = self.batch();
+        if let (Some(note), Some(mut association)) = (note, association) {
+            if note.nullifier != association.nullifier
+                || note.commitment != association.commitment
+                || note.position != Some(association.position)
+            {
+                return Err(WalletError::Note);
+            }
+            // Native identity is nullifier-keyed, independent of wrapping, memo,
+            // profile provenance and accepted transaction labels.
+            if let Some(original) = self.pndr_association(&note.nullifier)? {
+                association.memo = original.memo.clone();
+                if original != association {
+                    return Err(WalletError::Note);
+                }
+                let current = self.note_data(&note.nullifier)?.ok_or(WalletError::Note)?;
+                if encode(&current)?.as_slice() != encode(&note)?.as_slice() {
+                    return Err(WalletError::Note);
+                }
+            } else {
+                let output = sequence_key(b"p/nd1-position/", association.position);
+                if self
+                    .optional::<Id>(&output)?
+                    .is_some_and(|nf| nf != note.nullifier)
+                {
+                    return Err(WalletError::Note);
+                }
+                self.stage_note(&mut batch, &note)?;
+                batch.retained(key(b"p/nd1-native/", &note.nullifier), &association)?;
+                batch.retained(output, &note.nullifier)?;
+            }
+            // A spent late note is never selected with an available-value row.
+            // Locks are checked by stage_note and remain immutable on redelivery.
+            if let Some(spent) = spend {
+                if spent.nullifier != note.nullifier {
+                    return Err(WalletError::Note);
+                }
+                batch.retained(key(b"p/nd1-spent/", &note.nullifier), &spent)?;
+                batch
+                    .removed
+                    .push(note_value_key(note.value, &note.nullifier)?);
+            }
+        } else if state.disposition == ImportDisposition::Imported {
+            // Cursor-only revisit of an already selected import whose old
+            // delivery key is currently unavailable. No financial write occurs.
+            let nf = state.nullifier.ok_or(WalletError::Artifact)?;
+            if old != state
+                || self.pndr_association(&nf)?.is_none()
+                || self.note_data(&nf)?.is_none()
+            {
+                return Err(WalletError::Artifact);
+            }
+        }
+        if old.disposition != ImportDisposition::Imported
+            && state.disposition == ImportDisposition::Imported
+        {
+            progress.completed = progress
+                .completed
+                .checked_add(1)
+                .ok_or(WalletError::Limit)?;
+        }
+        progress.reconciled = sequence;
+        batch.current(state_key(sequence)?, &state)?;
+        batch.current(CurrentIndexKey::new(PROGRESS)?, &progress)?;
+        self.commit(batch)?;
+        Ok(state.disposition)
+    }
+}

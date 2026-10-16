@@ -896,7 +896,7 @@ fn hydrate(wallet: &mut Wallet, crypto: &NativeCrypto, ledger: &Ledger) -> ScanR
             collect_payment(
                 &mut notes,
                 &viewing,
-                entry.payment(),
+                entry.payment().legacy().expect("LEGACY_FIXTURE_REQUIRED"),
                 Some(entry.first_position()),
             ),
             "SHAPE_FINAL_DECRYPT",

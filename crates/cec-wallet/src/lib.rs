@@ -10,14 +10,22 @@ mod migration_v2;
 pub mod note_shapes;
 #[cfg(feature = "pndr-recovery-candidate")]
 pub mod pndr_archive_verifier;
+#[cfg(feature = "pndr-note-import-candidate")]
+mod pndr_envelope;
 #[cfg(all(test, feature = "pndr-recovery-candidate"))]
 mod pndr_fixture;
+#[cfg(feature = "pndr-note-import-candidate")]
+mod pndr_import_history;
 #[cfg(all(test, feature = "pndr-recovery-candidate"))]
 mod pndr_integration;
 #[cfg(all(test, feature = "pndr-recovery-candidate"))]
 mod pndr_key_metrics;
 #[cfg(all(test, feature = "pndr-recovery-candidate"))]
 mod pndr_s13_integration;
+#[cfg(all(test, feature = "pndr-note-import-candidate"))]
+mod pndr_s16_fixture;
+#[cfg(all(test, feature = "pndr-note-import-candidate"))]
+mod pndr_s16_kill_tests;
 mod runtime_actor;
 mod runtime_backend;
 #[cfg(test)]

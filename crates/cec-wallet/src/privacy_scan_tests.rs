@@ -708,7 +708,7 @@ fn wallet_matchers(
             collect_payment(
                 &mut notes,
                 &viewing,
-                entry.payment(),
+                entry.payment().legacy().expect("LEGACY_FIXTURE_REQUIRED"),
                 Some(entry.first_position()),
             ),
             "OWNED_COMMITTED_NOTE_INVALID",

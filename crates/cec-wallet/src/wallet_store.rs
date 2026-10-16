@@ -733,6 +733,13 @@ struct Record<T> {
     schema: String,
     data: T,
 }
+#[cfg(feature = "pndr-note-import-candidate")]
+#[path = "pndr_import_store.rs"]
+pub(crate) mod pndr_import;
+#[cfg(feature = "pndr-note-import-candidate")]
+#[path = "pndr_import_init_store.rs"]
+mod pndr_import_init_store;
+
 struct Batch {
     metadata: Metadata,
     retained: Vec<(Vec<u8>, Zeroizing<Vec<u8>>)>,

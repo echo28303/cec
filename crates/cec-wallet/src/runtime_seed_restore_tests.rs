@@ -5,9 +5,9 @@
 //! cloned; failed restored state and fault evidence remain in a fresh sibling.
 use super::*;
 use crate::{
+    Wallet, WalletError,
     runtime_daemon::{PublicCacheState, RuntimeError},
     runtime_ipc::SyncPhase,
-    Wallet, WalletError,
 };
 use zeroize::Zeroizing;
 
@@ -238,7 +238,11 @@ fn exact_guarded_notes(
             "PUBLIC_PAYMENT_BECAME_PRIVATE_OPERATION",
         );
         for scope in [Scope::External, Scope::Internal] {
-            for owned in payment.trial_decrypt(&fvk.to_ivk(scope)) {
+            for owned in payment
+                .legacy()
+                .expect("LEGACY_FIXTURE_REQUIRED")
+                .trial_decrypt(&fvk.to_ivk(scope))
+            {
                 if owned.note.value().inner() == 0 {
                     continue;
                 }
@@ -2036,12 +2040,14 @@ mod warm_work_qualification {
             bytes: raw.len() as u64,
         };
         fs::write(&path, b"{\"public_config\":false}").unwrap();
-        assert!(std::panic::catch_unwind(|| verify_asset(
-            &pinned,
-            65536,
-            Instant::now() + Duration::from_secs(10)
-        ))
-        .is_err());
+        assert!(
+            std::panic::catch_unwind(|| verify_asset(
+                &pinned,
+                65536,
+                Instant::now() + Duration::from_secs(10)
+            ))
+            .is_err()
+        );
         fs::remove_file(alias).unwrap();
         fs::remove_file(path).unwrap();
         fs::remove_dir(directory).unwrap();

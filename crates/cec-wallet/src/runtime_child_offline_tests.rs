@@ -922,7 +922,7 @@ fn expected_notes(full: &VerifiedReplay, fvk: &FullViewingKey) -> BTreeMap<Id, c
             crate::collect_payment(
                 &mut notes,
                 fvk,
-                payment.payment(),
+                payment.payment().legacy().expect("LEGACY_FIXTURE_REQUIRED"),
                 Some(payment.first_position()),
             ),
             "COMPONENT_FULL_REFERENCE_PAYMENT_NOTES",

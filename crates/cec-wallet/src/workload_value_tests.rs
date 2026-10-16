@@ -568,7 +568,7 @@ fn verify_action(
                     collect_payment(
                         &mut other,
                         key,
-                        entry.payment(),
+                        entry.payment().legacy().expect("LEGACY_FIXTURE_REQUIRED"),
                         Some(entry.first_position()),
                     ),
                     "W01_NOTE",

@@ -31,6 +31,28 @@ fn page_context(genesis: &ApplicationGenesis) -> page_store::Context {
         genesis: genesis.ledger().genesis_hash(),
     }
 }
+/// The policy comes from the independently initialized genesis, never from a
+/// serialized page descriptor or incoming transaction. Normal loading still
+/// rejects the offline candidate descriptor.
+fn open_from_genesis(
+    directory: &Path,
+    genesis: &ApplicationGenesis,
+    descriptor: &PagedStateDescriptor,
+) -> Result<PagedLedger, ReplayError> {
+    #[cfg(feature = "pndr-ledger-candidate")]
+    if genesis.ledger().descriptor().is_pndr_public_candidate() {
+        return Ok(PagedLedger::open_pndr_evaluation(
+            directory,
+            genesis.ledger().descriptor().bytes(),
+            descriptor,
+        )?);
+    }
+    Ok(PagedLedger::open(
+        directory,
+        genesis.ledger().descriptor().bytes(),
+        descriptor,
+    )?)
+}
 fn evidence_store(
     directory: &Path,
     genesis: &ApplicationGenesis,
@@ -123,11 +145,7 @@ impl VerifiedIncremental {
         {
             return Err(ReplayError::ProtectedState);
         }
-        let ledger = PagedLedger::open(
-            directory,
-            genesis.ledger().descriptor().bytes(),
-            &descriptor,
-        )?;
+        let ledger = open_from_genesis(directory, genesis, &descriptor)?;
         let prefix = NativePrefix::from_protected(head, genesis)?;
         if data.height > 0
             && genesis.ledger().descriptor().swaps_enabled()
@@ -783,11 +801,7 @@ fn complete(
     // Reopen from exact generated descriptor and root before giving a seal to
     // joint_head. This checks durable root objects without scanning all history.
     let descriptor = PagedStateDescriptor::decode(&paged_descriptor)?;
-    PagedLedger::open(
-        directory,
-        genesis.ledger().descriptor().bytes(),
-        &descriptor,
-    )?;
+    open_from_genesis(directory, genesis, &descriptor)?;
     storage(evidence.page(&evidence_root, &[], None, 1))?;
     crate::native::check_control(&cancel, deadline)?;
     Ok(CompletedReplay {

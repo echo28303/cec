@@ -819,7 +819,7 @@ fn verify_action(
                 collect_payment(
                     &mut other,
                     &viewing,
-                    entry.payment(),
+                    entry.payment().legacy().expect("LEGACY_FIXTURE_REQUIRED"),
                     Some(entry.first_position()),
                 ),
                 "W05_NOTE",
@@ -1111,7 +1111,7 @@ fn terminal_inventory(
             collect_payment(
                 &mut notes,
                 &viewing,
-                entry.payment(),
+                entry.payment().legacy().expect("LEGACY_FIXTURE_REQUIRED"),
                 Some(entry.first_position()),
             ),
             "W05_TERMINAL_DECRYPT",
@@ -2001,7 +2001,7 @@ fn shared_recipient_inventory(
             collect_payment(
                 &mut notes,
                 &viewing,
-                entry.payment(),
+                entry.payment().legacy().expect("LEGACY_FIXTURE_REQUIRED"),
                 Some(entry.first_position()),
             ),
             "W05_RECIPIENT_DECRYPT",

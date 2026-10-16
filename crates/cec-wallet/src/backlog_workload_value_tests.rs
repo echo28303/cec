@@ -580,7 +580,7 @@ fn verify_action(
                     collect_payment(
                         &mut other,
                         key,
-                        entry.payment(),
+                        entry.payment().legacy().expect("LEGACY_FIXTURE_REQUIRED"),
                         Some(entry.first_position()),
                     ),
                     "BACKLOG_NOTE",
@@ -872,7 +872,7 @@ fn terminal_inventory(
             collect_payment(
                 &mut notes,
                 &viewing,
-                entry.payment(),
+                entry.payment().legacy().expect("LEGACY_FIXTURE_REQUIRED"),
                 Some(entry.first_position()),
             ),
             "BACKLOG_TERMINAL_DECRYPT",

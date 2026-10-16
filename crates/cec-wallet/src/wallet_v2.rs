@@ -23,6 +23,9 @@ use orchard::{
 use zeroize::Zeroizing;
 
 const SELECTION_ROWS: usize = 128;
+#[cfg(feature = "pndr-note-import-candidate")]
+#[path = "pndr_note_import.rs"]
+pub(crate) mod pndr_import;
 #[path = "swap_runtime.rs"]
 mod swap_runtime;
 pub(crate) use swap_runtime::{SwapProofIntent, SwapProofResult};
