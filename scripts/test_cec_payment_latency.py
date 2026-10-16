@@ -30,6 +30,17 @@ class Evidence(unittest.TestCase):
         self.assertEqual(spans, [dict(duration_ns=1, outcome='ERROR')])
         self.assertEqual(missing, 1)
 
+    def test_worker_exec_identity_is_narrow(self):
+        import sys
+        base = Path('/synthetic/private-run')
+        worker = [sys.executable, '-B', str(Path(m.__file__).resolve()), '--worker', str(base)]
+        record = dict(argv=['unshare','--user','--map-current-user','--keep-caps','--net', *worker],
+                      executable='/usr/bin/unshare')
+        exe = str(Path(sys.executable).resolve())
+        self.assertTrue(m.command_identity_matches(record, worker, exe, base))
+        self.assertFalse(m.command_identity_matches(record, [*worker[:-1], '/different-run'], exe, base))
+        self.assertFalse(m.command_identity_matches(record, worker, '/different-python', base))
+
 
 if __name__ == '__main__':
     unittest.main()

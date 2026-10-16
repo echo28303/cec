@@ -481,7 +481,11 @@ fn journal_payment(
             .find(|entry| *entry.payment().tx_id() == tx.tx)
             .ok_or("SCAN_JOURNAL_ID")?;
         need(committed.payment().bytes() == raw, "SCAN_JOURNAL_ID")?;
-        return Ok(committed.payment().clone());
+        return Ok(committed
+            .payment()
+            .legacy()
+            .ok_or("SCAN_UNSUPPORTED_PAYMENT_PROFILE")?
+            .clone());
     }
     if let Some(payment) = journal.get(&tx.tx) {
         need(payment.bytes() == raw, "SCAN_JOURNAL_ID")?;
@@ -716,6 +720,12 @@ fn execute(plan_path: &Path) -> ScanResult<Value> {
         profile.artifacts(),
     )
     .map_err(|_| "SCAN_GENESIS")?;
+    // This scanner inventories encrypted legacy notes. A ciphertext-free
+    // candidate requires its own export contract, including for empty history.
+    need(
+        !genesis.ledger().descriptor().is_pndr_public_candidate(),
+        "SCAN_UNSUPPORTED_PAYMENT_PROFILE",
+    )?;
     let replay = VerifiedReplay::replay(
         &genesis,
         &run.join("bin/cec-engine-observer"),
@@ -844,7 +854,11 @@ fn execute(plan_path: &Path) -> ScanResult<Value> {
                 note_patterns(
                     &mut patterns,
                     ledger,
-                    entry.payment().trial_decrypt(&ivk),
+                    entry
+                        .payment()
+                        .legacy()
+                        .ok_or("SCAN_UNSUPPORTED_PAYMENT_PROFILE")?
+                        .trial_decrypt(&ivk),
                     entry.first_position(),
                     &mut notes,
                     &mut witnesses,

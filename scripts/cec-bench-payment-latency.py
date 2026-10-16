@@ -34,6 +34,7 @@ def module(name, path):
 
 
 B = module('latency_payment100', ROOT / 'scripts/cec-bench-payment100.py')
+SCENARIO = module('latency_scenario', ROOT / 'scripts/cec-scenarios.py')
 NS, SECOND = time.monotonic_ns, 1_000_000_000
 TOTAL, WARMUP, PACE = 33, 3, 5
 STAGES = ('sender_preparation_ns', 'native_proof_ns', 'submission_to_receipt_ns',
@@ -73,12 +74,10 @@ def duration(start, end):
 
 def wallet_code(record):
     # Only fixed, secret-safe CLI error classes may leave the private directory.
-    raw = Path(record['directory'], 'stderr').read_text().strip()
-    allowed = {'INSUFFICIENT_SPENDABLE_NOTES', 'BUSY', 'NOT_READY', 'API_REJECTED',
-               'CONFIGURATION', 'NOT_SYNCHRONIZED', 'SPEND_GUARDED', 'EVIDENCE',
-               'HISTORY_REWIND', 'HISTORY_CONFLICT', 'IO', 'WALLET_IO', 'ARTIFACT',
-               'REQUEST', 'LIMIT', 'DEPENDENT_INPUT_NOT_CONSUMED', 'DEPENDENT_LINK'}
-    return raw if raw in allowed else 'UNCLASSIFIED_CHILD_ERROR'
+    raw = Path(record['directory'], 'stderr').read_bytes()
+    if raw in (b'DEPENDENT_INPUT_NOT_CONSUMED\n', b'DEPENDENT_LINK\n'):
+        return raw.decode().strip()
+    return SCENARIO.wallet_error_code(raw)
 
 
 def source():
@@ -217,6 +216,7 @@ def worker(base):
             prepared_value = B.sender_value(sent)
             if prepared_value.get('tx_id_hex'):
                 row['tx'] = prepared_value['tx_id_hex']
+            B.dump(base/'private-ledger.json', rows)
             value = checked(sent, 'SEND')
             row['tx'] = value['tx_id_hex']
             events = B.jsonl(Path(sent['directory'])/'wallet.jsonl')
@@ -229,6 +229,7 @@ def worker(base):
                 received = wallet(f'receive-{i+1:03}-{attempt}', recipient, 'receive', i+1,
                                  ('--request', request, '--tx-id', row['tx']), True)
                 row['receives'].append(received)
+                B.dump(base/'private-ledger.json', rows)
                 value = checked(received, 'RECEIVE')
                 require(value.get('receipt_independently_verified') is True, 'RECEIPT_NOT_VERIFIED')
                 if value.get('received_spendable') is True:
@@ -403,10 +404,12 @@ def export(base):
         '|---|---:|---:|---:|---:|---:|---:|']
     for phase, groups in summaries.items():
         for name, summary in groups.items():
+            if name not in STAGES:
+                continue
             values = ['null' if summary[k] is None else f'{summary[k]/SECOND:.6f}' for k in ('min_ns','median_ns','mean_ns','max_ns')]
             lines.append(f"| {phase} / {name} | {summary['n']} | {summary['missing']} | "+' | '.join(values)+' |')
     lines += ['', result['overhead'], '', result['exclusions'], '',
-        'Validator spans are per check, per validator; parallel validators are never summed into latency. Repeated checks and explicit interval cache counters are in JSON. Missing cold events do not establish cache hits.', '',
+        'Validator distributions in JSON are per check, per validator, and include paired ERROR spans with failed_checks reported separately; parallel validators are never summed into latency. payments_without_observed_check and unpaired_events report coverage separately from missing durations. Explicit interval cache counters distinguish hits and joins; missing cold events alone do not establish cache hits.', '',
         'Timing definitions:']
     lines += [f'- `{key}`: {value}' for key, value in BOUNDARIES.items()]
     lines += ['', 'Hardware, workers, exact source-file hashes, failures, missing values and artifact pins are in results.json. Fee/supply checks are private; exported status: '+outcome['fee_accounting']+'.', '',
@@ -450,7 +453,7 @@ def privacy_export(base, candidate):
 def cleanup_commands(base):
     """Only exact retained process identities; never kill by name or a stale PID."""
     boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
-    for path in (base/'commands').glob('*/active.json'):
+    for path in sorted((base/'commands').glob('*/active.json'), key=lambda p:p.parent.name != 'network-worker'):
         if (path.parent/'command.json').exists():
             continue
         record = B.read(path)
@@ -459,10 +462,9 @@ def cleanup_commands(base):
             fields = (process/'stat').read_text().rsplit(')', 1)[1].split()
             if record['boot_id'] != boot or fields[0] == 'Z' or fields[19] != record['start_ticks']:
                 continue
-            if str((process/'exe').resolve()) != record['executable']:
-                continue
             argv = [a.decode() for a in (process/'cmdline').read_bytes().split(b'\0') if a]
-            if argv != record['argv']:
+            executable = str((process/'exe').resolve())
+            if not command_identity_matches(record, argv, executable, base):
                 continue
             os.killpg(record['pid'], signal.SIGKILL)
             try:
@@ -471,6 +473,16 @@ def cleanup_commands(base):
                 pass
         except (FileNotFoundError, ProcessLookupError):
             pass
+
+
+def command_identity_matches(record, argv, executable, base):
+    if argv == record['argv'] and executable == record['executable']:
+        return True
+    # unshare execs its Python worker in the SAME retained PID/start-tick identity.
+    expected = [sys.executable, '-B', str(Path(__file__).resolve()), '--worker', str(base)]
+    launcher = ['unshare', '--user', '--map-current-user', '--keep-caps', '--net', *expected]
+    return (record['argv'] == launcher and argv == expected
+            and executable == str(Path(sys.executable).resolve()))
 
 
 def main():
