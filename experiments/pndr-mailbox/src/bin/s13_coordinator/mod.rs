@@ -115,25 +115,56 @@ fn retained_closure_references(
             candidates.push((reference, members, fields.until));
         }
     }
-    // Catalog order is canonical (original_grant, original_request). Remove
-    // a candidate only when every member retains other eligible protection
-    // through at least that candidate's authenticated term. Thus every member's
-    // maximum eligible horizon is preserved; equal-term ties prefer earlier
-    // canonical references. No row, membership, funding or obligation changes.
-    let mut retain = vec![true; candidates.len()];
-    for index in (0..candidates.len()).rev() {
-        let (_, members, until) = &candidates[index];
-        if members.iter().all(|member| {
-            candidates
-                .iter()
-                .enumerate()
-                .any(|(other, (_, covering, through))| {
-                    other != index && retain[other] && through >= until && covering.contains(member)
-                })
-        }) {
-            retain[index] = false;
+    // Preserve each member's maximum authenticated eligible horizon. Prefer
+    // the reference covering the most remaining members at their required
+    // horizons, with canonical reference ties. Deleting large covers before
+    // singleton references can otherwise exhaust the unchanged closure bound.
+    // This bounded greedy cover is not a minimum-cover proof. It changes no
+    // stored row, membership, funding or obligation, and still refuses a cover
+    // that leaves no room for the FENCE intent.
+    let mut remaining = std::collections::BTreeMap::<[u8; 140], u64>::new();
+    for (_, members, until) in &candidates {
+        for member in members {
+            let required = remaining.entry(*member).or_default();
+            *required = (*required).max(*until);
         }
     }
+    let mut retain = vec![false; candidates.len()];
+    while !remaining.is_empty() {
+        let mut best: Option<(usize, usize)> = None;
+        for (index, (reference, members, until)) in candidates.iter().enumerate() {
+            if retain[index] {
+                continue;
+            }
+            let score = members
+                .iter()
+                .filter(|member| {
+                    remaining
+                        .get(*member)
+                        .is_some_and(|required| until >= required)
+                })
+                .count();
+            if score > 0
+                && best.is_none_or(|(other, previous)| {
+                    score > previous || score == previous && reference < &candidates[other].0
+                })
+            {
+                best = Some((index, score));
+            }
+        }
+        let (index, _) = best.ok_or(Error::Invalid)?;
+        retain[index] = true;
+        let (_, members, until) = &candidates[index];
+        for member in members {
+            if remaining
+                .get(member)
+                .is_some_and(|required| until >= required)
+            {
+                remaining.remove(member);
+            }
+        }
+    }
+    // Preserve canonical output order independently of greedy selection order.
     let references = candidates
         .into_iter()
         .zip(retain)
@@ -2415,6 +2446,218 @@ mod tests {
         assert!(store.audit()? == before_counts);
         assert!(metadata(&prefix()?) == before_metadata);
         assert_eq!(catalog.retained_sets().len(), 25);
+        Ok(())
+    }
+    #[test]
+    fn retained_protection_references_fit_authentic_late_two_set_cover() -> Result<()> {
+        use pndr_mailbox::store::Store;
+        use std::os::unix::fs::DirBuilderExt;
+        use std::sync::Arc;
+
+        struct Clock;
+        impl a::Clock for Clock {
+            fn seconds(&self) -> Result<u64> {
+                Ok(100)
+            }
+        }
+        // Same explicitly supplied private fixture convention as C12; never use
+        // a historical wallet, mutable artifact, or an implicit temporary root.
+        let parent = PathBuf::from(std::env::var_os("PNDR_S13_PRIVATE_DIR").ok_or(Error::Invalid)?);
+        s13_path(&parent)?;
+        pndr_mailbox::private_root(&parent)?;
+        let nonce = l::random()?;
+        let suffix: String = nonce[..8].iter().map(|b| format!("{b:02x}")).collect();
+        let root = parent.join(format!("protection-late-cover-{suffix}"));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .map_err(|_| Error::StorageUnavailable)?;
+        let clock = root.join("clock");
+        l::write(&clock, &100u64.to_be_bytes())?;
+        let domain =
+            l::provision_s13_domain(&root.join("provider"), l::random()?, l::random()?, &clock)?;
+        let metrics = Arc::new(Metrics::default());
+        let store = Store::open_with_clock(&domain.root, metrics.clone(), Arc::new(Clock))?;
+        let reserve = domain
+            .permissions
+            .iter()
+            .find(|cap| cap.fields().right == 1)
+            .ok_or(Error::Invalid)?;
+        let protect = domain
+            .permissions
+            .iter()
+            .find(|cap| cap.fields().right == 2 && cap.fields().stage == reserve.fields().stage)
+            .ok_or(Error::Invalid)?;
+        let call = |operation, capability: &a::Permission, query, body: &[u8]| -> Result<Vec<u8>> {
+            let raw = a::request(operation, capability, query, body)?;
+            let header = a::Header10::parse(
+                raw.len() - 4,
+                &raw[4..4 + a::HEADER],
+                &store.pin(),
+                &metrics,
+            )?;
+            store.handle10(&header, &raw[4 + a::HEADER..])
+        };
+        let put = |byte| -> Result<[u8; 140]> {
+            let mut object = [0; 32];
+            object[30] = 1;
+            object[31] = byte;
+            let bytes = [byte];
+            let mut body = call(
+                1,
+                reserve,
+                object,
+                &a::reserve_body(object, 1, p::hash(&bytes, &metrics), 140),
+            )?;
+            body.extend(bytes);
+            let receipt = p::Receipt::verify(
+                &call(2, reserve, object, &body)?,
+                &domain.enrollment.pin,
+                &domain.enrollment.namespace,
+                &object,
+                &metrics,
+            )?;
+            receipt.verify_bytes(&bytes, &metrics)?;
+            Ok(encode_association(&a::Association::from_receipt(&receipt)))
+        };
+        let protect_members = |members: &[[u8; 140]], request: u8| -> Result<[u8; 64]> {
+            let mut query = [0; 32];
+            query[31] = request;
+            let mut associations = members
+                .iter()
+                .map(decode_association)
+                .collect::<Result<Vec<_>>>()?;
+            associations.sort_by_key(|member| member.object);
+            call(3, protect, query, &a::protect_body(1000, &associations)?)?;
+            let mut reference = [0; 64];
+            reference[..32].copy_from_slice(&protect.fields().grant);
+            reference[32..].copy_from_slice(&query);
+            Ok(reference)
+        };
+        let prefix = || -> Result<c::VerifiedCatalogPrefix> {
+            let enrollment = &domain.catalog;
+            let catalog_call = |operation, query, body: &[u8]| -> Result<Vec<u8>> {
+                let raw = c::request(operation, enrollment.discover(), query, body)?;
+                let header = c::Header11::parse(
+                    raw.len() - 4,
+                    &raw[4..4 + c::HEADER],
+                    &store.pin(),
+                    &metrics,
+                )?;
+                store.handle11(&header, &raw[4 + c::HEADER..])
+            };
+            let query = l::random()?;
+            let raw = catalog_call(1, query, &[])?;
+            let head = c::Head::verify(&raw, enrollment, &query, &metrics)?;
+            let mut verifier = c::Verifier::begin(enrollment.clone(), &raw, query, None, &metrics)
+                .map_err(|_| Error::Invalid)?;
+            let mut offset = 0;
+            while offset < head.count() {
+                let query = l::random()?;
+                let limit = enrollment.discover().max_page();
+                verifier
+                    .accept(
+                        &catalog_call(2, query, &c::page_body(&head, offset, limit))?,
+                        query,
+                        limit,
+                        &metrics,
+                    )
+                    .map_err(|_| Error::Invalid)?;
+                offset = (offset + u64::from(limit)).min(head.count());
+            }
+            verifier.finish().map_err(|_| Error::Invalid)
+        };
+        let metadata = |prefix: &c::VerifiedCatalogPrefix| {
+            (
+                prefix.count(),
+                prefix.tail(),
+                prefix
+                    .objects()
+                    .iter()
+                    .map(|row| row.bytes().to_vec())
+                    .collect::<Vec<_>>(),
+                prefix
+                    .retained_sets()
+                    .iter()
+                    .map(|row| row.bytes().to_vec())
+                    .collect::<Vec<_>>(),
+            )
+        };
+
+        // One authentic sponsor fixes canonical ordering independently of keys:
+        // early requests1..12 are singletons; later13/14 cover8+4 same members.
+        let mut members = Vec::new();
+        let mut singletons = Vec::new();
+        for ordinal in 1..=12 {
+            let member = put(ordinal)?;
+            singletons.push(protect_members(&[member], ordinal)?);
+            members.push(member);
+        }
+        let two_cover = [
+            protect_members(&members[..8], 13)?,
+            protect_members(&members[8..], 14)?,
+        ];
+        assert!(singletons.iter().all(|reference| *reference < two_cover[0]));
+        let catalog = prefix()?;
+        assert_eq!(catalog.objects().len(), 12);
+        assert_eq!(catalog.retained_sets().len(), 14);
+        assert_eq!(catalog.count(), 26);
+        let reference = |protected: &a::Protected| {
+            let fields = protected.fields();
+            let mut reference = [0; 64];
+            reference[..32].copy_from_slice(&fields.original_grant);
+            reference[32..].copy_from_slice(&fields.original_request);
+            reference
+        };
+        let required = members
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut authentic_two_coverage = std::collections::BTreeSet::new();
+        for expected in two_cover {
+            let protected = catalog
+                .retained_sets()
+                .iter()
+                .find(|protected| reference(protected) == expected)
+                .ok_or(Error::Invalid)?;
+            protected.current_at(100)?;
+            assert_eq!(protected.fields().until, 1000);
+            for member in &protected.fields().members {
+                let member = encode_association(member);
+                assert!(required.contains(&member));
+                authentic_two_coverage.insert(member);
+            }
+        }
+        assert!(authentic_two_coverage == required);
+        assert_eq!(closure_set_room(&two_cover), Ok(()));
+
+        let before_metadata = metadata(&catalog);
+        let before_counts = store.audit()?;
+        let before_metrics = metrics.snapshot_s12();
+        let (selected, covered) = retained_closure_references(&catalog, &members, || Ok(100))?;
+        assert!(covered == required);
+        assert!(metrics.snapshot_s12() == before_metrics);
+        assert!(store.audit()? == before_counts);
+        assert!(metadata(&prefix()?) == before_metadata);
+        // Baseline reverse deletion removes both later large protections,
+        // retains12 singleton references, and fails exactly this slot assertion.
+        assert_eq!(closure_set_room(&selected), Ok(()));
+        let mut selected_coverage = std::collections::BTreeSet::new();
+        for selected in selected {
+            let protected = catalog
+                .retained_sets()
+                .iter()
+                .find(|protected| reference(protected) == selected)
+                .ok_or(Error::Invalid)?;
+            protected.current_at(100)?;
+            assert_eq!(protected.fields().until, 1000);
+            for member in &protected.fields().members {
+                let member = encode_association(member);
+                assert!(required.contains(&member));
+                selected_coverage.insert(member);
+            }
+        }
+        assert!(selected_coverage == required);
         Ok(())
     }
     #[test]

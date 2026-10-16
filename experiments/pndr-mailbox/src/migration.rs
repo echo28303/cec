@@ -713,6 +713,40 @@ fn object_key(intent: &Id, item: &Id) -> Id {
     value.extend(item);
     wire::digest(&value)
 }
+pub(super) fn copy_request(intent: &Id, object: &Id) -> Id {
+    let mut value = b"PNDR-S13-COPY-REQUEST\x01".to_vec();
+    value.extend(intent);
+    value.extend(object);
+    wire::digest(&value)
+}
+impl Store {
+    /// Match an existing atomic copy mapping for the allocator's bounded hint.
+    /// This is not proof that an ordinary caller could not choose the same
+    /// request identity; allocation must still preserve earlier usable capacity.
+    pub(super) fn migration_has_copy_mapping(
+        &self,
+        intent: &Id,
+        receipt: &Receipt,
+    ) -> Result<bool> {
+        let object = receipt.fields().object;
+        let mut found = false;
+        for kind in [17, 41] {
+            if let Some(raw) = self.read(&mk(kind, &object_key(intent, &object)), 1024)? {
+                let mut reader = Reader::new(&raw);
+                let saved_intent = reader.id()?;
+                let source = reader.blob(318)?;
+                let destination = reader.blob(318)?;
+                reader.end()?;
+                if saved_intent != *intent || source.len() != 318 || destination != receipt.bytes()
+                {
+                    return Err(Error::IntegrityFailure);
+                }
+                found = true;
+            }
+        }
+        Ok(found)
+    }
+}
 /// Complete immutable frozen manifest, with original signed records untouched.
 #[derive(Clone)]
 pub struct FrozenPackage {

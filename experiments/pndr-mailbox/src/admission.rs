@@ -1872,7 +1872,7 @@ impl Store {
         for grant in self.config.grants.iter().filter(|g| g.grant().right == 1) {
             let grant = grant.grant();
             stages = add(stages, 1)?;
-            // The real importer chooses the first fitting PUT grant. Every
+            // The importer advances through configured PUT grants. Every
             // such grant must support an arbitrary admitted object and its
             // subsequent genuine protection, including nonqualified grants.
             let protection = funded.permissions.iter().any(|cap| {
@@ -1906,8 +1906,8 @@ impl Store {
         if new_objects != 0 {
             // Each qualified grant has enough object slots for the entire
             // envelope, so it cannot fill by object count before completion.
-            // First-fit can strand at most MAX_OBJECT-1 bytes at each earlier
-            // qualified grant. Other grants can only reduce the demand.
+            // Monotonic next-fit can strand at most MAX_OBJECT-1 bytes at each
+            // earlier qualified grant. Other grants can only reduce the demand.
             let waste = qualified
                 .saturating_sub(1)
                 .checked_mul(MAX_OBJECT as u64 - 1)
@@ -2076,28 +2076,75 @@ impl Store {
         }
         let now = self.now(&ledger)?;
         let policy = self.fc()?.policy.clone();
-        let grant = self
+        let add = |left: u64, right: u64| left.checked_add(right).ok_or(Error::Busy);
+        let grants = self
             .config
             .grants
             .iter()
             .filter(|grant| grant.grant().right == 1)
-            .find(|grant| {
-                let occupied = ledger
-                    .stages
-                    .values()
-                    .filter(|r| r.ticket.fields.stage == grant.grant().id)
-                    .fold((0u64, 0u64), |(count, length), r| {
-                        (count + 1, length + u64::from(r.ticket.fields.length))
-                    });
-                occupied.0 < u64::from(grant.grant().max_objects)
-                    && occupied.1 + bytes.len() as u64 <= grant.grant().max_bytes
-            })
-            .ok_or(Error::Busy)?
-            .clone();
-        let mut request_bytes = b"PNDR-S13-COPY-REQUEST\x01".to_vec();
-        request_bytes.extend(intent);
-        request_bytes.extend(object);
-        let request = super::migration::wire::digest(&request_bytes);
+            .collect::<Vec<_>>();
+        // Backfilling an earlier grant with later small objects repeatedly
+        // splits global staging flushes into disjoint partial protection sets.
+        // Prefer monotonic progress using durable copy-request associations.
+        // Most existing-object mappings, other intents and pending tickets do
+        // not move this hint. A caller can deliberately choose the same request
+        // for an earlier ordinary PUT, so the hint cannot justify skipping an
+        // earlier full-object slot or refusing an otherwise fitting tail. The
+        // atomic O/I/R, V ticket and mapping need no new persistent cursor row.
+        let mut first = 0;
+        for row in ledger.stages.values() {
+            let fields = &row.ticket.fields;
+            if row.materialized == 0
+                || fields.request != super::migration::copy_request(&intent, &fields.object)
+            {
+                continue;
+            }
+            let (receipt, _) = self.association(&fields.object)?;
+            if self.migration_has_copy_mapping(&intent, &receipt)? {
+                let index = grants
+                    .iter()
+                    .position(|grant| grant.grant().id == fields.stage)
+                    .ok_or(Error::IntegrityFailure)?;
+                first = first.max(index);
+            }
+        }
+        let mut available = Vec::new();
+        for grant in &grants {
+            let occupied = ledger
+                .stages
+                .values()
+                .filter(|row| row.ticket.fields.stage == grant.grant().id)
+                .try_fold((0u64, 0u64), |(count, length), row| {
+                    Ok::<_, Error>((
+                        add(count, 1)?,
+                        add(length, u64::from(row.ticket.fields.length))?,
+                    ))
+                })?;
+            available.push((
+                u64::from(grant.grant().max_objects)
+                    .saturating_sub(occupied.0),
+                grant
+                    .grant()
+                    .max_bytes
+                    .saturating_sub(occupied.1),
+            ));
+        }
+        if let Some(index) = available[..first]
+            .iter()
+            .position(|(objects, bytes)| *objects != 0 && *bytes >= MAX_OBJECT as u64)
+        {
+            first = index;
+        }
+        // Skipped tails are each smaller than MAX_OBJECT, exactly as charged
+        // by the unchanged packing bound. If later grants cannot fit, retain
+        // the ordinary allocator's ability to use an earlier tail, including
+        // the last qualified grant when a later unqualified grant is full.
+        let index = (first..grants.len())
+            .chain(0..first)
+            .find(|index| available[*index].0 != 0 && available[*index].1 >= bytes.len() as u64)
+            .ok_or(Error::Busy)?;
+        let grant = grants[index].clone();
+        let request = super::migration::copy_request(&intent, &object);
         let ticket = self.signer.ticket(TicketFields {
             namespace: self.config.namespace,
             account: policy.account,

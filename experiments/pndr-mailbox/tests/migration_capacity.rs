@@ -43,6 +43,7 @@ struct Fixture {
     owners: Vec<journal::Credentials>,
     journals: Vec<journal::Enrollment>,
     reads: Vec<p::Capability>,
+    catalogs: Vec<Option<catalog::Enrollment>>,
 }
 struct LocalDomain {
     root: PathBuf,
@@ -224,14 +225,17 @@ impl Fixture {
         let network = random()?;
         let session = random()?;
         let mut originals = Vec::new();
+        let mut catalogs = Vec::new();
         for slot in 0..4 {
             let path = root.join(format!("service-{slot}"));
             originals.push(
                 if let Some((funding, duplicate)) = custom.filter(|_| slot == 3) {
+                    catalogs.push(None);
                     custom_domain(&path, network, session, funding, duplicate)?
                 } else {
                     let value =
                         laboratory::provision_s13_domain(&path, network, session, &clock_path)?;
+                    catalogs.push(Some(value.catalog.clone()));
                     LocalDomain {
                         root: value.root,
                         enrollment: value.enrollment,
@@ -340,6 +344,7 @@ impl Fixture {
             clock,
             metrics,
             reads,
+            catalogs,
         })
     }
     fn store(&self, slot: usize) -> &Store {
@@ -739,6 +744,511 @@ fn native_quiescent_large_payload_migrates_with_original_limits() -> Result<()> 
     }
     assert_eq!(authenticated_audit(&f, 2)?, target);
     assert_eq!(wire(transition.intent.new.identity())?, target.arrangement);
+    f.store(1).audit()?;
+    f.store(2).audit()?;
+    Ok(())
+}
+#[test]
+fn native_quiescent_fragmented_import_preserves_publication_reference_room() -> Result<()> {
+    let f = Fixture::new("quiescent-reference-room", [full_profile(); 2])?;
+    let maximum = m::native_quiescent_import_maximum();
+    // Increasing genuine object/request IDs fix canonical inventory order.
+    // First-fit target grants plus eight-object staging form partial sets when
+    // small objects backfill earlier grants. Every payload has a unique digest.
+    let mut lengths = vec![60000usize; 16];
+    lengths.extend([60000, 28000, 60000, 60000, 60000, 60000, 60000, 1]);
+    for _ in 0..3 {
+        lengths.extend([1, 60000, 1, 60000, 1, 60000, 1, 60000]);
+    }
+    lengths.extend([1, 60000]);
+    assert_eq!(lengths.len(), 50);
+    assert_eq!(lengths.iter().sum::<usize>(), 2_128_014);
+    assert!(lengths.len() as u64 <= maximum.objects);
+    assert!(lengths.iter().sum::<usize>() as u64 <= maximum.bytes);
+    let mut retained = Vec::new();
+    for (index, length) in lengths.into_iter().enumerate() {
+        let bytes = vec![index as u8 + 1; length];
+        let cap = f.permissions[1]
+            .iter()
+            .filter(|cap| cap.fields().right == 1)
+            .nth((index / 16).min(2))
+            .ok_or(Error::Invalid)?;
+        let mut object = [0; 32];
+        object[31] = index as u8 + 1;
+        let call = |operation, body: &[u8]| -> Result<Vec<u8>> {
+            let raw = admission::request(operation, cap, object, body)?;
+            let header = admission::Header10::parse(
+                raw.len() - 4,
+                &raw[4..4 + admission::HEADER],
+                &f.store(1).pin(),
+                &f.metrics,
+            )?;
+            f.store(1).handle10(&header, &raw[4 + admission::HEADER..])
+        };
+        let mut body = call(
+            1,
+            &admission::reserve_body(object, length as u32, p::hash(&bytes, &f.metrics), 140),
+        )?;
+        body.extend(&bytes);
+        let receipt = p::Receipt::verify(
+            &call(2, &body)?,
+            &f.store(1).pin(),
+            &f.enrollment.namespaces[1],
+            &object,
+            &f.metrics,
+        )?;
+        receipt.verify_bytes(&bytes, &f.metrics)?;
+        retained.push((receipt, bytes));
+        if index % 8 == 7 || index == 49 {
+            // Source allocation uses sixteen-object grant blocks, so each
+            // source protection is a genuine single-stage batch of at most8.
+            let batch = retained[index / 8 * 8..]
+                .iter()
+                .map(|(receipt, _)| receipt.clone())
+                .collect::<Vec<_>>();
+            protect(&f, 1, &batch, 300)?;
+        }
+    }
+    for slot in [0, 1] {
+        f.store(slot)
+            .migration_activate(&f.credentials[slot].maintenance, &f.proof)?;
+    }
+    let arrangement = wire(w::Arrangement::genesis(&f.enrollment))?;
+    let source = authenticated_audit(&f, 1)?;
+    assert_eq!((source.objects, source.bytes), (50, 2_128_014));
+    assert_eq!(source.funded[5], 7);
+    mc::native_quiescent_preflight(&source, wire(arrangement.identity())?)?;
+    let proof = replace_component(&f, &f.proof, 1, 2, maximum)?;
+    let transition = proof.epochs[0].transition.as_ref().ok_or(Error::Invalid)?;
+    let enrolled = f.catalogs[2].as_ref().ok_or(Error::Invalid)?;
+    let prefix = || -> Result<catalog::VerifiedCatalogPrefix> {
+        let call = |operation, query, body: &[u8]| -> Result<Vec<u8>> {
+            let raw = catalog::request(operation, enrolled.discover(), query, body)?;
+            let header = catalog::Header11::parse(
+                raw.len() - 4,
+                &raw[4..4 + catalog::HEADER],
+                &f.store(2).pin(),
+                &f.metrics,
+            )?;
+            f.store(2).handle11(&header, &raw[4 + catalog::HEADER..])
+        };
+        let query = random()?;
+        let raw = call(1, query, &[])?;
+        let head = catalog::Head::verify(&raw, enrolled, &query, &f.metrics)?;
+        let mut verifier =
+            catalog::Verifier::begin(enrolled.clone(), &raw, query, None, &f.metrics)
+                .map_err(|_| Error::Invalid)?;
+        let mut offset = 0;
+        while offset < head.count() {
+            let query = random()?;
+            let limit = enrolled.discover().max_page();
+            verifier
+                .accept(
+                    &call(2, query, &catalog::page_body(&head, offset, limit))?,
+                    query,
+                    limit,
+                    &f.metrics,
+                )
+                .map_err(|_| Error::Invalid)?;
+            offset = (offset + u64::from(limit)).min(head.count());
+        }
+        verifier.finish().map_err(|_| Error::Invalid)
+    };
+    let catalog = prefix()?;
+    assert_eq!(catalog.objects().len(), 50);
+    let target = authenticated_audit(&f, 2)?;
+    assert_eq!((target.objects, target.bytes), (50, 2_128_014));
+    let mut required = std::collections::BTreeSet::new();
+    for (original, bytes) in &retained {
+        let (receipt, actual) = f.store(2).get(&f.reads[2], original.fields().object)?;
+        assert!(actual == *bytes);
+        receipt.verify_bytes(&actual, &f.metrics)?;
+        let association = admission::Association::from_receipt(&receipt);
+        let mut encoded = Vec::new();
+        association.encode(&mut encoded);
+        let encoded: [u8; 140] = encoded.try_into().map_err(|_| Error::Invalid)?;
+        assert!(required.insert(encoded));
+        assert!(
+            catalog
+                .objects()
+                .iter()
+                .any(|row| row.bytes() == receipt.bytes())
+        );
+        assert!(transition.translation.entries.iter().any(|mapping| {
+            mapping.source == original.bytes() && mapping.destination == receipt.bytes()
+        }));
+    }
+    let mut coverage = std::collections::BTreeMap::<[u8; 140], Vec<[u8; 64]>>::new();
+    let mut charges = 0u64;
+    let mut records = Vec::new();
+    for protected in catalog.retained_sets() {
+        protected.current_at(100)?;
+        let fields = protected.fields();
+        assert_eq!(fields.until, transition.intent.retention_until);
+        assert_eq!(
+            fields.charge,
+            admission::cost(fields.units, fields.admitted_at, fields.until)?
+        );
+        charges = charges.checked_add(fields.charge).ok_or(Error::Invalid)?;
+        let mut reference = [0; 64];
+        reference[..32].copy_from_slice(&fields.original_grant);
+        reference[32..].copy_from_slice(&fields.original_request);
+        for member in &fields.members {
+            let mut encoded = Vec::new();
+            member.encode(&mut encoded);
+            let encoded = encoded.try_into().map_err(|_| Error::Invalid)?;
+            assert!(required.contains(&encoded));
+            coverage.entry(encoded).or_default().push(reference);
+        }
+        records.push(protected.bytes().to_vec());
+    }
+    assert!(
+        coverage
+            .keys()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>()
+            == required
+    );
+    // Migration skips already retained objects; each genuine fresh destination
+    // member has exactly one eligible protector, at its maximum funded term.
+    assert!(coverage.values().all(|references| references.len() == 1));
+    let forced = coverage
+        .values()
+        .map(|references| references[0])
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(forced.len(), catalog.retained_sets().len());
+    assert_eq!(target.funded[5], records.len() as u64);
+    assert_eq!(target.funded[6], required.len() as u64);
+    assert_eq!(target.funded[7], 2_128_014);
+    assert_eq!(
+        target.funded[8],
+        target
+            .migration_spent
+            .checked_add(charges)
+            .ok_or(Error::Invalid)?
+    );
+    let (ready, translation) = f.store(2).migration_ready(
+        &f.credentials[2].maintenance,
+        wire(transition.intent.identity())?,
+    )?;
+    assert!(ready.bytes() == transition.records[2]);
+    assert!(wire(translation.identity())? == wire(transition.translation.identity())?);
+    let readback = prefix()?;
+    assert_eq!(readback.count(), catalog.count());
+    assert!(readback.tail() == catalog.tail());
+    assert!(
+        readback
+            .retained_sets()
+            .iter()
+            .map(|row| row.bytes().to_vec())
+            .collect::<Vec<_>>()
+            == records
+    );
+    assert!(authenticated_audit(&f, 2)? == target);
+    f.store(1).audit()?;
+    f.store(2).audit()?;
+    // The real publication wire keeps MAX_SETS12, and owner FENCE reserves one
+    // additional reference for its actual new intent. No reference can be
+    // omitted here: each is forced by an authenticated required member.
+    assert!(
+        forced.len() < publication::MAX_SETS,
+        "native publication reference room exhausted"
+    );
+    Ok(())
+}
+#[test]
+fn native_quiescent_import_reuse_does_not_advance_copy_frontier() -> Result<()> {
+    fn materialize_fixed(
+        f: &Fixture,
+        slot: usize,
+        ordinal: u8,
+        bytes: &[u8],
+        stage: usize,
+        request: Option<Id>,
+    ) -> Result<p::Receipt> {
+        let cap = f.permissions[slot]
+            .iter()
+            .filter(|cap| cap.fields().right == 1)
+            .nth(stage)
+            .ok_or(Error::Invalid)?;
+        let mut object = [0; 32];
+        object[31] = ordinal;
+        let request = request.unwrap_or(object);
+        let call = |operation, body: &[u8]| -> Result<Vec<u8>> {
+            let raw = admission::request(operation, cap, request, body)?;
+            let header = admission::Header10::parse(
+                raw.len() - 4,
+                &raw[4..4 + admission::HEADER],
+                &f.store(slot).pin(),
+                &f.metrics,
+            )?;
+            f.store(slot)
+                .handle10(&header, &raw[4 + admission::HEADER..])
+        };
+        let mut body = call(
+            1,
+            &admission::reserve_body(object, bytes.len() as u32, p::hash(bytes, &f.metrics), 140),
+        )?;
+        body.extend(bytes);
+        let receipt = p::Receipt::verify(
+            &call(2, &body)?,
+            &f.store(slot).pin(),
+            &f.enrollment.namespaces[slot],
+            &object,
+            &f.metrics,
+        )?;
+        receipt.verify_bytes(bytes, &f.metrics)?;
+        Ok(receipt)
+    }
+    fn prefix(f: &Fixture, slot: usize) -> Result<catalog::VerifiedCatalogPrefix> {
+        let enrollment = f.catalogs[slot].as_ref().ok_or(Error::Invalid)?;
+        let call = |operation, query, body: &[u8]| -> Result<Vec<u8>> {
+            let raw = catalog::request(operation, enrollment.discover(), query, body)?;
+            let header = catalog::Header11::parse(
+                raw.len() - 4,
+                &raw[4..4 + catalog::HEADER],
+                &f.store(slot).pin(),
+                &f.metrics,
+            )?;
+            f.store(slot).handle11(&header, &raw[4 + catalog::HEADER..])
+        };
+        let query = random()?;
+        let raw = call(1, query, &[])?;
+        let head = catalog::Head::verify(&raw, enrollment, &query, &f.metrics)?;
+        let mut verifier =
+            catalog::Verifier::begin(enrollment.clone(), &raw, query, None, &f.metrics)
+                .map_err(|_| Error::Invalid)?;
+        let mut offset = 0;
+        while offset < head.count() {
+            let query = random()?;
+            let limit = enrollment.discover().max_page();
+            verifier
+                .accept(
+                    &call(2, query, &catalog::page_body(&head, offset, limit))?,
+                    query,
+                    limit,
+                    &f.metrics,
+                )
+                .map_err(|_| Error::Invalid)?;
+            offset = (offset + u64::from(limit)).min(head.count());
+        }
+        verifier.finish().map_err(|_| Error::Invalid)
+    }
+    let mut f = Fixture::new("quiescent-reused-frontier", [full_profile(); 2])?;
+    let intent = f.intent(2)?;
+    let id = wire(intent.identity())?;
+    let mut reused_object = [0; 32];
+    reused_object[31] = 1;
+    let mut request_preimage = b"PNDR-S13-COPY-REQUEST\x01".to_vec();
+    request_preimage.extend(id);
+    request_preimage.extend(reused_object);
+    let copy_request = w::digest(&request_preimage);
+    // An ordinary S10 caller can choose the exact derived copy request before
+    // migration. Even matching request+mapping cannot establish import origin.
+    // This existing object is on the target's LAST configured PUT grant.
+    let old = materialize_fixed(&f, 2, 1, &[201], 2, Some(copy_request))?;
+    assert!(old.fields().object == reused_object);
+    assert!(old.fields().put_request == copy_request);
+    protect(&f, 2, &[old.clone()], 300)?;
+    let old_catalog = prefix(&f, 2)?;
+    assert_eq!(old_catalog.objects().len(), 1);
+    assert_eq!(old_catalog.retained_sets().len(), 1);
+    let old_protection = old_catalog.retained_sets()[0].bytes().to_vec();
+    assert_eq!(old_catalog.retained_sets()[0].fields().until, 300);
+    assert!(
+        old.fields().put_grant
+            == f.permissions[2]
+                .iter()
+                .filter(|cap| cap.fields().right == 1)
+                .nth(2)
+                .ok_or(Error::Invalid)?
+                .fields()
+                .stage
+    );
+    let source_old = materialize_fixed(&f, 1, 1, &[201], 0, None)?;
+    protect(&f, 1, &[source_old.clone()], 300)?;
+    let mut originals = vec![(source_old, vec![201])];
+    let mut batch = Vec::new();
+    for index in 0..17 {
+        let bytes = vec![index as u8 + 1; 65536];
+        let receipt = materialize_fixed(
+            &f,
+            1,
+            index as u8 + 2,
+            &bytes,
+            if index < 15 { 0 } else { 1 },
+            None,
+        )?;
+        batch.push(receipt.clone());
+        originals.push((receipt, bytes));
+        if index == 7 || index == 14 || index == 16 {
+            protect(&f, 1, &batch, 300)?;
+            batch.clear();
+        }
+    }
+    for slot in [0, 1] {
+        f.store(slot)
+            .migration_activate(&f.credentials[slot].maintenance, &f.proof)?;
+    }
+    // An exact admitted promise avoids demanding64 free slots on the partially
+    // occupied last grant. All limits stay within the native quiescent profile.
+    let maximum = w::Counts {
+        objects: 18,
+        bytes: 1 + 17 * 65536,
+        ..m::native_quiescent_import_maximum()
+    };
+    assert!(maximum.objects <= m::native_quiescent_import_maximum().objects);
+    assert!(maximum.bytes <= m::native_quiescent_import_maximum().bytes);
+    assert!(17 * 65536 > 1048576);
+    let reserved = f.reserve(2, &intent, maximum)?;
+    let package =
+        f.store(1)
+            .migration_freeze(&f.credentials[1].maintenance, &intent, &reserved, &f.proof)?;
+    f.store(2)
+        .migration_begin_import(&f.credentials[2].maintenance, &package)?;
+    let mut copied_objects = 0;
+    let mut new_receipts = Vec::new();
+    for index in 0..package.inventory.items.len() {
+        let (item, bytes) =
+            f.store(1)
+                .migration_export(&f.credentials[1].maintenance, id, index as u64)?;
+        if item.kind == w::OBJECT {
+            let receipt = f.store(2).migration_import_object(
+                &f.credentials[2].maintenance,
+                id,
+                item.key,
+                &bytes,
+            )?;
+            if copied_objects == 0 {
+                assert!(item.key == old.fields().object);
+                assert!(receipt.bytes() == old.bytes());
+            } else {
+                assert!(receipt.fields().put_grant != old.fields().put_grant);
+                new_receipts.push(receipt.clone());
+            }
+            copied_objects += 1;
+            if copied_objects == 1 || copied_objects == 9 || copied_objects == 17 {
+                // Reopen after8 and16 genuinely new materializations, then
+                // retry the exact last object against its durable mapping.
+                if copied_objects != 1 {
+                    f.reopen(2)?;
+                }
+                let before = authenticated_audit(&f, 2)?;
+                let retried = f.store(2).migration_import_object(
+                    &f.credentials[2].maintenance,
+                    id,
+                    item.key,
+                    &bytes,
+                )?;
+                assert!(retried.bytes() == receipt.bytes());
+                assert!(authenticated_audit(&f, 2)? == before);
+            }
+        } else {
+            f.store(2).migration_import_metadata(
+                &f.credentials[2].maintenance,
+                id,
+                item.kind,
+                item.key,
+                &bytes,
+            )?;
+        }
+    }
+    assert_eq!(copied_objects, 18);
+    assert_eq!(new_receipts.len(), 17);
+    let new_grants = new_receipts
+        .iter()
+        .map(|receipt| receipt.fields().put_grant)
+        .collect::<std::collections::BTreeSet<_>>();
+    let earlier_grants = f.permissions[2]
+        .iter()
+        .filter(|cap| cap.fields().right == 1)
+        .take(2)
+        .map(|cap| cap.fields().stage)
+        .collect::<std::collections::BTreeSet<_>>();
+    assert!(new_grants == earlier_grants);
+    let (ready, translation) = f
+        .store(2)
+        .migration_ready(&f.credentials[2].maintenance, id)?;
+    let selected =
+        f.store(1)
+            .migration_select(&f.credentials[1].maintenance, id, &ready, &translation)?;
+    let ack = f
+        .store(2)
+        .migration_ack(&f.credentials[2].maintenance, id, &selected)?;
+    let mut proof = f.proof.clone();
+    proof.epochs[0].transition = Some(w::TransitionProof {
+        intent,
+        inventory: package.inventory,
+        translation,
+        records: [
+            reserved.bytes().to_vec(),
+            package.freeze.bytes().to_vec(),
+            ready.bytes().to_vec(),
+            selected.bytes().to_vec(),
+            ack.bytes().to_vec(),
+        ],
+    });
+    proof.epochs.push(w::EpochProof {
+        history: Vec::new(),
+        transition: None,
+    });
+    for slot in [1, 2] {
+        f.store(slot)
+            .migration_activate(&f.credentials[slot].maintenance, &proof)?;
+    }
+    f.reopen(2)?;
+    let before_retry = authenticated_audit(&f, 2)?;
+    let retried = f.store(2).migration_import_object(
+        &f.credentials[2].maintenance,
+        id,
+        old.fields().object,
+        &[201],
+    )?;
+    assert!(retried.bytes() == old.bytes());
+    let (ready_retry, translation_retry) = f
+        .store(2)
+        .migration_ready(&f.credentials[2].maintenance, id)?;
+    assert!(ready_retry.bytes() == ready.bytes());
+    assert!(
+        wire(translation_retry.identity())?
+            == wire(
+                proof.epochs[0]
+                    .transition
+                    .as_ref()
+                    .ok_or(Error::Invalid)?
+                    .translation
+                    .identity()
+            )?
+    );
+    assert!(authenticated_audit(&f, 2)? == before_retry);
+    let restored = prefix(&f, 2)?;
+    assert_eq!(restored.objects().len(), 18);
+    assert!(
+        restored
+            .objects()
+            .iter()
+            .any(|receipt| receipt.bytes() == old.bytes())
+    );
+    assert!(
+        restored
+            .retained_sets()
+            .iter()
+            .any(|protected| protected.bytes() == old_protection)
+    );
+    for protected in restored.retained_sets() {
+        protected.current_at(100)?;
+        assert_eq!(protected.fields().until, 300);
+    }
+    assert_eq!((before_retry.objects, before_retry.bytes), (18, 1_114_113));
+    assert_eq!(
+        (before_retry.funded[6], before_retry.funded[7]),
+        (18, 1_114_113)
+    );
+    for (original, bytes) in originals {
+        let (receipt, actual) = f.store(2).get(&f.reads[2], original.fields().object)?;
+        assert!(actual == bytes);
+        receipt.verify_bytes(&actual, &f.metrics)?;
+    }
     f.store(1).audit()?;
     f.store(2).audit()?;
     Ok(())
