@@ -28,6 +28,63 @@ struct S13 {
     proof_serial: u64,
     restore_context: Option<Vec<u8>>,
 }
+// Diagnostic-only classifications: no payload, identity or caller-selected text.
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum FenceStep {
+    Restore = 1,
+    Anchor = 2,
+    Activation = 3,
+    Closure = 4,
+    Catalog = 5,
+    Grant = 6,
+    Protect = 7,
+    Proposal = 8,
+    Control = 9,
+    Deposit = 10,
+    IntentProtect = 11,
+    Associations = 12,
+    Statement = 13,
+    Reconcile = 14,
+    Record = 15,
+    Writer = 16,
+}
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum FenceDomain {
+    Whole = 0,
+    A = 1,
+    B = 2,
+    Unexpected = 3,
+}
+impl FenceDomain {
+    fn from_index(domain: usize) -> Self {
+        match domain {
+            0 => Self::A,
+            1 => Self::B,
+            _ => Self::Unexpected,
+        }
+    }
+}
+fn fence_result<T>(
+    output: &mut impl Write,
+    step: FenceStep,
+    domain: FenceDomain,
+    result: Result<T>,
+) -> Result<T> {
+    if let Err(error) = &result {
+        // Diagnostic output failure must not replace the operation's result.
+        let _ = writeln!(
+            output,
+            "S13_OWNER_FENCE_FAILURE step={} domain={} class={}",
+            step as u8, domain as u8, *error as u8,
+        );
+    }
+    result
+}
+fn fence_step<T>(step: FenceStep, domain: FenceDomain, result: Result<T>) -> Result<T> {
+    fence_result(&mut std::io::stderr().lock(), step, domain, result)
+}
 fn wire<T>(v: aw::Result<T>) -> Result<T> {
     v.map_err(|_| Error::Denied)
 }
@@ -939,7 +996,12 @@ impl S13 {
         domain: usize,
         closure: &mut w::Closure,
     ) -> Result<usize> {
-        let catalog = self.coordinator.catalog(domain)?;
+        let domain_tag = FenceDomain::from_index(domain);
+        let catalog = fence_step(
+            FenceStep::Catalog,
+            domain_tag,
+            self.coordinator.catalog(domain),
+        )?;
         let mut covered = std::collections::BTreeSet::new();
         let mut sets = Vec::new();
         for protected in catalog.retained_sets() {
@@ -963,21 +1025,26 @@ impl S13 {
         for member in &closure.members {
             if !covered.contains(member) {
                 let association = decode_association(member)?;
-                let slot = self.coordinator.services[domain]
-                    .puts
-                    .iter()
-                    .position(|put| put.grant().id == association.grant)
-                    .ok_or(Error::Denied)?;
+                let slot = fence_step(
+                    FenceStep::Grant,
+                    domain_tag,
+                    self.coordinator.services[domain]
+                        .puts
+                        .iter()
+                        .position(|put| put.grant().id == association.grant)
+                        .ok_or(Error::Denied),
+                )?;
                 groups.entry(slot).or_default().push(association);
             }
         }
         let mut batch = 0;
         for (slot, members) in groups {
             for members in members.chunks(8) {
-                sets.push(
-                    self.coordinator
-                        .protect(dir, domain, batch, slot, members)?,
-                );
+                sets.push(fence_step(
+                    FenceStep::Protect,
+                    domain_tag,
+                    self.coordinator.protect(dir, domain, batch, slot, members),
+                )?);
                 batch += 1;
             }
         }
@@ -1031,8 +1098,16 @@ impl S13 {
         let statement = if path.exists() {
             checked(w::Statement::parse(&l::read(&path, w::MAX_STATEMENT)?))?
         } else {
-            let verified = anchor(&self.proof, &self.enrollment, self.coordinator.now()?)?;
-            wire(verified.activation_state())?;
+            let verified = fence_step(
+                FenceStep::Anchor,
+                FenceDomain::Whole,
+                anchor(&self.proof, &self.enrollment, self.coordinator.now()?),
+            )?;
+            fence_step(
+                FenceStep::Activation,
+                FenceDomain::Whole,
+                wire(verified.activation_state()),
+            )?;
             let mut expected = [[0; 112]; 2];
             let mut batches = [0; 2];
             for i in 0..2 {
@@ -1047,10 +1122,18 @@ impl S13 {
                 raw.extend(f.generation.to_be_bytes());
                 raw.extend(f.session);
                 expected[i] = raw.try_into().map_err(|_| Error::Invalid)?;
-                batches[i] = self.protect_closure(&dir, i, &mut closure[i])?;
-                let proposal =
+                let domain_tag = FenceDomain::from_index(i);
+                batches[i] = fence_step(
+                    FenceStep::Closure,
+                    domain_tag,
+                    self.protect_closure(&dir, i, &mut closure[i]),
+                )?;
+                let proposal = fence_step(
+                    FenceStep::Proposal,
+                    domain_tag,
                     self.coordinator
-                        .proposed_set(&dir, i, batches[i], 2, vec![38980])?;
+                        .proposed_set(&dir, i, batches[i], 2, vec![38980]),
+                )?;
                 let mut reference = [0; 64];
                 reference[..32].copy_from_slice(&proposal.0);
                 reference[32..].copy_from_slice(&proposal.1);
@@ -1084,24 +1167,45 @@ impl S13 {
                         .exists()
                 })
                 .ok_or(Error::Busy)?;
-            let cipher = self.coordinator.control(&dir, slot, &preimage)?;
+            let cipher = fence_step(
+                FenceStep::Control,
+                FenceDomain::Whole,
+                self.coordinator.control(&dir, slot, &preimage),
+            )?;
             let bytes = l::read(&cipher, 38980)?;
             for i in 0..2 {
-                let association = self.coordinator.deposit(&dir, i, 24, 2, &bytes)?;
-                let reference = self.coordinator.protect(
-                    &dir,
-                    i,
-                    batches[i],
-                    2,
-                    std::slice::from_ref(&association),
+                let domain_tag = FenceDomain::from_index(i);
+                let association = fence_step(
+                    FenceStep::Deposit,
+                    domain_tag,
+                    self.coordinator.deposit(&dir, i, 24, 2, &bytes),
+                )?;
+                let reference = fence_step(
+                    FenceStep::IntentProtect,
+                    domain_tag,
+                    self.coordinator.protect(
+                        &dir,
+                        i,
+                        batches[i],
+                        2,
+                        std::slice::from_ref(&association),
+                    ),
                 )?;
                 l::need(statement.closure[i].sets.last() == Some(&reference))?;
                 statement.intents[i] = encode_association(&association);
                 statement.closure[i].members.push(statement.intents[i]);
             }
-            self.retain_associations(&dir, 24..25)?;
-            self.coordinator
-                .stable(&path, &checked(statement.encode())?)?;
+            fence_step(
+                FenceStep::Associations,
+                FenceDomain::Whole,
+                self.retain_associations(&dir, 24..25),
+            )?;
+            fence_step(
+                FenceStep::Statement,
+                FenceDomain::Whole,
+                self.coordinator
+                    .stable(&path, &checked(statement.encode())?),
+            )?;
             statement
         };
         if prepare_only {
@@ -1143,10 +1247,18 @@ impl S13 {
             self.persist_proof()?;
             return Ok(tx);
         }
-        let tx = self.coordinator.reconcile(&statement, false)?;
-        self.record(&tx)?;
-        self.coordinator
-            .install_writer(&certificate(&self.coordinator.pair, &tx)?)?;
+        let tx = fence_step(
+            FenceStep::Reconcile,
+            FenceDomain::Whole,
+            self.coordinator.reconcile(&statement, false),
+        )?;
+        fence_step(FenceStep::Record, FenceDomain::Whole, self.record(&tx))?;
+        fence_step(
+            FenceStep::Writer,
+            FenceDomain::Whole,
+            self.coordinator
+                .install_writer(&certificate(&self.coordinator.pair, &tx)?),
+        )?;
         Ok(tx)
     }
 }
@@ -1665,7 +1777,7 @@ impl S13 {
                             .as_ref()
                             .is_some_and(|context| context.as_slice() == body),
                 )?;
-                let closure = self.restored()?;
+                let closure = fence_step(FenceStep::Restore, FenceDomain::Whole, self.restored())?;
                 self.fence(closure)?.encode()
             }
             15 => {
@@ -2019,6 +2131,65 @@ pub(super) fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn owner_fence_diagnostic_preserves_results_and_exports_only_closed_classes() {
+        struct Sentinel {
+            private_payload: &'static str,
+        }
+        const PRIVATE: &str = "synthetic-owner-fence-private-sentinel";
+        let mut output = Vec::new();
+        let value = fence_result(
+            &mut output,
+            FenceStep::Restore,
+            FenceDomain::Whole,
+            Ok(Sentinel {
+                private_payload: PRIVATE,
+            }),
+        )
+        .unwrap_or_else(|_| panic!("success result changed"));
+        assert_eq!(value.private_payload, PRIVATE);
+        assert!(output.is_empty());
+        let refused = fence_result::<Sentinel>(
+            &mut output,
+            FenceStep::Grant,
+            FenceDomain::A,
+            Err(Error::Denied),
+        );
+        assert!(matches!(refused, Err(Error::Denied)));
+        assert_eq!(output, b"S13_OWNER_FENCE_FAILURE step=6 domain=1 class=1\n");
+        output.clear();
+        let unexpected = fence_result::<Sentinel>(
+            &mut output,
+            FenceStep::Catalog,
+            FenceDomain::from_index(usize::MAX),
+            Err(Error::IntegrityFailure),
+        );
+        assert!(matches!(unexpected, Err(Error::IntegrityFailure)));
+        assert_eq!(output, b"S13_OWNER_FENCE_FAILURE step=5 domain=3 class=6\n");
+        assert!(
+            !output
+                .windows(PRIVATE.len())
+                .any(|bytes| bytes == PRIVATE.as_bytes())
+        );
+        struct BrokenWriter;
+        impl Write for BrokenWriter {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        assert!(matches!(
+            fence_result::<Sentinel>(
+                &mut BrokenWriter,
+                FenceStep::Protect,
+                FenceDomain::B,
+                Err(Error::PersistenceUncertain),
+            ),
+            Err(Error::PersistenceUncertain),
+        ));
+    }
     #[test]
     fn s13_plan_and_paths_do_not_accept_legacy_or_cross_attempt_inputs() {
         let mut r = l::Cursor::new(b"PNDRS12C\x01");

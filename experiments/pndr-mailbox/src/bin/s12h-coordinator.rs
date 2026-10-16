@@ -27,6 +27,7 @@ use std::{
     },
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
 };
 use v::wire as w;
 use zeroize::Zeroizing;
@@ -228,6 +229,91 @@ struct Service {
     writer: Option<j::Capability12>,
     puts: Vec<p::Capability>,
     funded: Vec<a::Permission>,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PauseAckBudget {
+    LegacyPerRead(Duration),
+    S13Total(Duration),
+}
+fn pause_ack_budget(s13: bool) -> PauseAckBudget {
+    if s13 {
+        // Reuse the finite owner/native RPC ceiling for S13 migration holds.
+        // Earlier RPC work still consumes part of that caller's own budget.
+        PauseAckBudget::S13Total(Duration::from_secs(600))
+    } else {
+        PauseAckBudget::LegacyPerRead(Duration::from_secs(120))
+    }
+}
+fn pause_exchange(
+    stream: &mut UnixStream,
+    stage: u8,
+    id: p::Id,
+    budget: PauseAckBudget,
+) -> Result<()> {
+    let timeout = match budget {
+        PauseAckBudget::LegacyPerRead(timeout) | PauseAckBudget::S13Total(timeout) => timeout,
+    };
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|_| Error::StorageUnavailable)?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(120)))
+        .map_err(|_| Error::StorageUnavailable)?;
+    stream
+        .write_all(b"PNDR-NATIVE-INTEGRATION-BARRIER-v1\n")
+        .and_then(|_| stream.write_all(&[stage]))
+        .and_then(|_| stream.write_all(&id))
+        .map_err(|_| Error::PersistenceUncertain)?;
+    stream
+        .shutdown(std::net::Shutdown::Write)
+        .map_err(|_| Error::PersistenceUncertain)?;
+    let mut ack = [1];
+    let mut tail = [0];
+    match budget {
+        PauseAckBudget::LegacyPerRead(_) => {
+            // Preserve the legacy per-read timeout and exact error mappings.
+            stream
+                .read_exact(&mut ack)
+                .map_err(|_| Error::PersistenceUncertain)?;
+            l::need(
+                ack == [0]
+                    && stream
+                        .read(&mut tail)
+                        .map_err(|_| Error::PersistenceUncertain)?
+                        == 0,
+            )
+        }
+        PauseAckBudget::S13Total(timeout) => {
+            // ACK and mandatory EOF share one deadline, including interrupted
+            // reads. Expiry remains ambiguous DATA; it never decides a ledger.
+            let deadline = Instant::now().checked_add(timeout).ok_or(Error::Invalid)?;
+            let mut read = |out: &mut [u8; 1]| -> Result<usize> {
+                loop {
+                    let remaining = deadline
+                        .checked_duration_since(Instant::now())
+                        .filter(|duration| !duration.is_zero())
+                        .ok_or(Error::PersistenceUncertain)?;
+                    stream
+                        .set_read_timeout(Some(remaining))
+                        .map_err(|_| Error::StorageUnavailable)?;
+                    match stream.read(out) {
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                        result => {
+                            let count = result.map_err(|_| Error::PersistenceUncertain)?;
+                            if Instant::now() >= deadline {
+                                return Err(Error::PersistenceUncertain);
+                            }
+                            return Ok(count);
+                        }
+                    }
+                }
+            };
+            if read(&mut ack)? != 1 {
+                return Err(Error::PersistenceUncertain);
+            }
+            l::need(ack == [0] && read(&mut tail)? == 0)
+        }
+    }
 }
 struct Coordinator {
     // Explicit S13 owner adapter; legacy construction always leaves this absent.
@@ -707,32 +793,7 @@ impl Coordinator {
                 && meta.mode() & 0o777 == 0o600,
         )?;
         let mut stream = UnixStream::connect(endpoint).map_err(|_| Error::StorageUnavailable)?;
-        stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(120)))
-            .map_err(|_| Error::StorageUnavailable)?;
-        stream
-            .set_write_timeout(Some(std::time::Duration::from_secs(120)))
-            .map_err(|_| Error::StorageUnavailable)?;
-        stream
-            .write_all(b"PNDR-NATIVE-INTEGRATION-BARRIER-v1\n")
-            .and_then(|_| stream.write_all(&[stage]))
-            .and_then(|_| stream.write_all(&id))
-            .map_err(|_| Error::PersistenceUncertain)?;
-        stream
-            .shutdown(std::net::Shutdown::Write)
-            .map_err(|_| Error::PersistenceUncertain)?;
-        let mut ack = [1];
-        let mut tail = [0];
-        stream
-            .read_exact(&mut ack)
-            .map_err(|_| Error::PersistenceUncertain)?;
-        l::need(
-            ack == [0]
-                && stream
-                    .read(&mut tail)
-                    .map_err(|_| Error::PersistenceUncertain)?
-                    == 0,
-        )?;
+        pause_exchange(&mut stream, stage, id, pause_ack_budget(self.s13.is_some()))?;
         self.stable(&done, &id)
     }
     /// One authenticated original domain can recover DATA while its peer is
@@ -3666,6 +3727,178 @@ fn main() {
     }
 }
 
+#[cfg(test)]
+mod pause_tests {
+    use super::*;
+    fn pause_socket_control(
+        budget: PauseAckBudget,
+        action: impl FnOnce(&mut UnixStream, &std::sync::mpsc::Receiver<()>) -> Result<()>,
+    ) -> Result<(Result<()>, Result<()>)> {
+        let (mut coordinator, mut parent) =
+            UnixStream::pair().map_err(|_| Error::StorageUnavailable)?;
+        parent
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .and_then(|_| parent.set_write_timeout(Some(Duration::from_secs(2))))
+            .map_err(|_| Error::StorageUnavailable)?;
+        let (done, completed) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = pause_exchange(&mut coordinator, 5, [2; 32], budget);
+            drop(coordinator);
+            let _ = done.send(());
+            result
+        });
+        // Always close and join, including when a peer assertion fails.
+        let peer_result = (|| {
+            let mut expected = b"PNDR-NATIVE-INTEGRATION-BARRIER-v1\n".to_vec();
+            expected.push(5);
+            expected.extend([2; 32]);
+            let mut frame = vec![0; expected.len()];
+            parent
+                .read_exact(&mut frame)
+                .map_err(|_| Error::StorageUnavailable)?;
+            let mut tail = [1];
+            l::need(
+                frame == expected
+                    && parent
+                        .read(&mut tail)
+                        .map_err(|_| Error::StorageUnavailable)?
+                        == 0,
+            )?;
+            action(&mut parent, &completed)
+        })();
+        drop(parent);
+        let result = worker.join().map_err(|_| Error::StorageUnavailable)?;
+        Ok((result, peer_result))
+    }
+    fn release_pause(parent: &mut UnixStream, bytes: &[u8]) -> Result<()> {
+        parent
+            .write_all(bytes)
+            .and_then(|_| parent.shutdown(std::net::Shutdown::Write))
+            .map_err(|_| Error::StorageUnavailable)
+    }
+    #[test]
+    fn pause_ack_policy_keeps_legacy_120_and_s13_600() -> Result<()> {
+        l::need(
+            pause_ack_budget(false) == PauseAckBudget::LegacyPerRead(Duration::from_secs(120))
+                && pause_ack_budget(true) == PauseAckBudget::S13Total(Duration::from_secs(600)),
+        )
+    }
+    #[test]
+    fn pause_socket_ack_zero_and_eof_succeeds() -> Result<()> {
+        let (result, peer) = pause_socket_control(
+            PauseAckBudget::S13Total(Duration::from_secs(2)),
+            |parent, _| release_pause(parent, &[0]),
+        )?;
+        l::need(result.is_ok() && peer.is_ok())
+    }
+    #[test]
+    fn pause_socket_delayed_release_respects_short_and_long_budgets() -> Result<()> {
+        for (budget, success) in [(40, false), (2000, true)] {
+            let (result, peer) = pause_socket_control(
+                PauseAckBudget::S13Total(Duration::from_millis(budget)),
+                |parent, completed| {
+                    std::thread::sleep(Duration::from_millis(160));
+                    if !success {
+                        completed
+                            .recv_timeout(Duration::from_secs(2))
+                            .map_err(|_| Error::StorageUnavailable)?;
+                    }
+                    l::need(release_pause(parent, &[0]).is_ok() == success)
+                },
+            )?;
+            l::need(
+                peer.is_ok()
+                    && if success {
+                        result.is_ok()
+                    } else {
+                        matches!(result, Err(Error::PersistenceUncertain))
+                    },
+            )?;
+        }
+        Ok(())
+    }
+    #[test]
+    fn pause_socket_missing_ack_and_missing_eof_refuse() -> Result<()> {
+        for send_ack in [false, true] {
+            let (result, peer) = pause_socket_control(
+                PauseAckBudget::S13Total(Duration::from_millis(40)),
+                |parent, completed| {
+                    if send_ack {
+                        parent
+                            .write_all(&[0])
+                            .map_err(|_| Error::StorageUnavailable)?;
+                    }
+                    // Keep the write half open until the actual read expires.
+                    completed
+                        .recv_timeout(Duration::from_secs(2))
+                        .map_err(|_| Error::StorageUnavailable)
+                },
+            )?;
+            l::need(peer.is_ok() && matches!(result, Err(Error::PersistenceUncertain)))?;
+        }
+        Ok(())
+    }
+    #[test]
+    fn pause_socket_nonzero_ack_and_trailing_bytes_refuse() -> Result<()> {
+        for bytes in [&[1][..], &[0, 1][..]] {
+            let (result, peer) = pause_socket_control(
+                PauseAckBudget::S13Total(Duration::from_secs(2)),
+                |parent, _| {
+                    parent
+                        .write_all(bytes)
+                        .map_err(|_| Error::StorageUnavailable)?;
+                    // Invalid input may already have closed the peer before
+                    // this cleanup shutdown; only the receiver decides refusal.
+                    let _ = parent.shutdown(std::net::Shutdown::Write);
+                    Ok(())
+                },
+            )?;
+            l::need(peer.is_ok() && matches!(result, Err(Error::Invalid)))?;
+        }
+        Ok(())
+    }
+    #[test]
+    fn pause_socket_closed_peer_is_unknown_decision() -> Result<()> {
+        let (result, peer) =
+            pause_socket_control(PauseAckBudget::S13Total(Duration::from_secs(2)), |_, _| {
+                Ok(())
+            })?;
+        l::need(peer.is_ok() && matches!(result, Err(Error::PersistenceUncertain)))
+    }
+    fn delayed_ack_and_eof(budget: PauseAckBudget) -> Result<Result<()>> {
+        let (result, peer) = pause_socket_control(budget, |parent, completed| {
+            std::thread::sleep(Duration::from_millis(180));
+            parent
+                .write_all(&[0])
+                .map_err(|_| Error::StorageUnavailable)?;
+            std::thread::sleep(Duration::from_millis(180));
+            if matches!(budget, PauseAckBudget::S13Total(_)) {
+                completed
+                    .recv_timeout(Duration::from_secs(2))
+                    .map_err(|_| Error::StorageUnavailable)?;
+                let _ = parent.shutdown(std::net::Shutdown::Write);
+                Ok(())
+            } else {
+                release_pause(parent, &[])
+            }
+        })?;
+        l::need(peer.is_ok())?;
+        Ok(result)
+    }
+    #[test]
+    fn s13_pause_socket_ack_and_eof_share_one_deadline() -> Result<()> {
+        l::need(matches!(
+            delayed_ack_and_eof(PauseAckBudget::S13Total(Duration::from_millis(300)))?,
+            Err(Error::PersistenceUncertain)
+        ))
+    }
+    #[test]
+    fn legacy_pause_socket_ack_and_eof_keep_per_read_budget() -> Result<()> {
+        l::need(
+            delayed_ack_and_eof(PauseAckBudget::LegacyPerRead(Duration::from_millis(300)))?.is_ok(),
+        )
+    }
+}
 #[cfg(test)]
 mod laboratory_option_tests {
     use super::*;
