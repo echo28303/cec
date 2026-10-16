@@ -516,6 +516,11 @@ impl Wallet {
     }
 
     fn scan_verified(&mut self, crypto: &NativeCrypto, ledger: &Ledger) -> Result<()> {
+        // S16 owns private package import. Even an empty candidate history must
+        // not activate the legacy ciphertext scanner or bind a wallet to it.
+        if ledger.descriptor().is_pndr_public_candidate() {
+            return Err(WalletError::Artifact);
+        }
         let scan_started = bench_events::start("wallet_scan");
         self.check_history(ledger)?;
         self.healthy()?;
@@ -565,7 +570,12 @@ impl Wallet {
         }
         for committed in ledger.committed_payments() {
             let p = committed.payment();
-            collect_payment(&mut notes, &fvk, p, Some(committed.first_position()))?;
+            collect_payment(
+                &mut notes,
+                &fvk,
+                p.legacy().ok_or(WalletError::Artifact)?,
+                Some(committed.first_position()),
+            )?;
         }
         for released in ledger.committed_swap_releases() {
             let lock = crypto

@@ -282,22 +282,33 @@ where
     run_inner(config, create, wrap).await
 }
 
-async fn run_inner<App, Wrap>(config: Config, create: bool, wrap: Wrap) -> Result<()>
-where
-    App: cec_abci::NativeApplication,
-    Wrap: FnOnce(CecApplication) -> App,
-{
-    let profile = ProfileFiles::load(&config.profile_dir).map_err(|_| Code::SafetyHalt)?;
+/// Production startup's complete native-genesis and descriptor admission seam.
+/// No durable state, command queue, transport or listener is opened here.
+fn load_admitted_genesis(
+    config: &Config,
+    profile: cec_crypto::ProfileArtifacts<'_>,
+) -> Result<Arc<ApplicationGenesis>> {
     let genesis = Arc::new(
         ApplicationGenesis::load(
             &config.native_observer,
             &config.engine_genesis,
             cec_api::id(&config.engine_genesis_sha256_hex)?,
             cec_api::id(&config.config_hash_hex)?,
-            profile.artifacts(),
+            profile,
         )
         .map_err(|_| Code::SafetyHalt)?,
     );
+    crate::require_network_admission(genesis.ledger().descriptor())?;
+    Ok(genesis)
+}
+
+async fn run_inner<App, Wrap>(config: Config, create: bool, wrap: Wrap) -> Result<()>
+where
+    App: cec_abci::NativeApplication,
+    Wrap: FnOnce(CecApplication) -> App,
+{
+    let profile = ProfileFiles::load(&config.profile_dir).map_err(|_| Code::SafetyHalt)?;
+    let genesis = load_admitted_genesis(&config, profile.artifacts())?;
     // Reject incompatible readers before opening durable state or listeners.
     let engine_response_bytes = crate::engine::rpc_response_bytes(genesis.native_block_bytes())?;
     #[cfg(test)]
@@ -836,4 +847,59 @@ async fn queued_admissions_survive_pause_and_resume_without_other_traffic() {
         .is_err()
     );
     assert_eq!(receiver.len(), 2);
+}
+
+/// Uses only fresh S15-created public fixture inputs. The production loader must
+/// reject the candidate before opening identity/transport state or a listener.
+#[cfg(all(test, feature = "pndr-ledger-candidate"))]
+#[test]
+#[ignore = "requires explicitly selected fresh offline S15 fixture and pinned verifier"]
+fn pndr_runtime_startup_refuses_before_state_or_listener() {
+    use sha2::Digest;
+    let root =
+        PathBuf::from(std::env::var_os("CEC_PNDR_S15_FIXTURE_DIR").expect("S15_FIXTURE_INPUT"));
+    let helper = PathBuf::from(
+        std::env::var_os("CEC_PNDR_S15_NATIVE_VERIFIER").expect("S15_VERIFIER_INPUT"),
+    );
+    let engine = root.join("engine-genesis.json");
+    let bytes = fs::read(&engine).expect("S15_ENGINE_INPUT");
+    let expected: serde_json::Value = serde_json::from_slice(
+        &fs::read(root.join("cec-fixture.json")).expect("S15_CONTEXT_INPUT"),
+    )
+    .expect("S15_CONTEXT_SHAPE");
+    let forbidden = root.join("node-refusal-unopened");
+    assert!(!forbidden.exists(), "S15_FRESH_REFUSAL_DESTINATION");
+    let config: Config = serde_json::from_value(serde_json::json!({
+        "schema":"cec-node-config-v1",
+        "engine_genesis":engine,
+        "engine_genesis_sha256_hex":hex::encode(sha2::Sha256::digest(&bytes)),
+        "config_hash_hex":expected["config_hash_hex"],
+        "native_observer":helper,"profile_dir":"unused-embedded-profile",
+        "database":forbidden.join("database"),"identity":forbidden.join("identity"),
+        "transport_key":forbidden.join("transport"),"metrics_token":forbidden.join("metrics"),
+        "abci_address":"127.0.0.1:10101","api_address":"127.0.0.1:10102",
+        "engine_rpc":"127.0.0.1:10103","engine_node_id":"00".repeat(20),
+        "anchor_sync":{"run_id":"00".repeat(16),"guard_directory":forbidden.join("guard"),"sources":[]},
+        "routes":[],"verification_workers":1,"proof_threads":1,"collector_workers":1,
+        "max_pending":1,"max_per_peer":1,"request_timeout_ms":1000,
+        "minimum_free_disk_bytes":1
+    }))
+    .expect("S15_NODE_CONFIG_SHAPE");
+    // Establish the same native genesis/context is valid under the separately
+    // authorized evaluation factory; the negative cannot pass on a bad fixture.
+    let evaluation = ApplicationGenesis::load_pndr_evaluation(
+        &config.native_observer,
+        &config.engine_genesis,
+        cec_api::id(&config.engine_genesis_sha256_hex).expect("S15_ENGINE_ID"),
+        cec_api::id(&config.config_hash_hex).expect("S15_CONFIG_ID"),
+        cec_crypto::ProfileArtifacts::embedded(),
+    )
+    .unwrap_or_else(|_| panic!("S15_EVALUATION_POSITIVE"));
+    assert!(evaluation.ledger().descriptor().is_pndr_public_candidate());
+    let rejected = load_admitted_genesis(&config, cec_crypto::ProfileArtifacts::embedded());
+    assert!(
+        matches!(rejected, Err(Code::SafetyHalt)),
+        "S15_DEFAULT_NODE_REFUSAL"
+    );
+    assert!(!forbidden.exists(), "S15_REFUSAL_BEFORE_STATE_OPEN");
 }

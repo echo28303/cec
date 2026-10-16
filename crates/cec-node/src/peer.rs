@@ -20,6 +20,7 @@ pub fn response_body(status: u16, artifact: &[u8]) -> Result<Vec<u8>> {
     Ok(body)
 }
 pub fn status(node: &Node, tx: Id) -> Result<(u16, Vec<u8>)> {
+    node.require_network_admission()?;
     if node
         .writer
         .artifact("checkpoint_tx", &tx)
@@ -73,6 +74,7 @@ pub fn payment_kind(node: &Node, raw: &[u8]) -> Result<u8> {
     Ok(kind)
 }
 pub fn cheap_payment_for(node: &Node, raw: &[u8], kind: u8) -> Result<()> {
+    node.require_network_admission()?;
     cheap_payment_context(
         &node.context,
         node.descriptor.fee(),
@@ -123,6 +125,7 @@ fn vote(node: &Node, raw: &[u8], rc: Option<&[u8]>) -> Result<(u8, Vec<u8>)> {
     }
 }
 pub fn handle(node: Arc<Node>, bytes: &[u8]) -> Result<(u8, Vec<u8>)> {
+    node.require_network_admission()?;
     let limits = node.descriptor.limits();
     let frame = Frame::decode(bytes, &node.context, limits.max_frame_bytes).map_err(error::core)?;
     if node.descriptor.mode() == cec_ledger::Mode::BftControl
@@ -200,6 +203,7 @@ pub fn handle(node: Arc<Node>, bytes: &[u8]) -> Result<(u8, Vec<u8>)> {
 /// existing bounded worker. Receipt framing/certificates are checked before
 /// extracting its payment. This hint never changes the original rejection.
 pub fn unknown_anchor_hint(node: &Node, bytes: &[u8]) -> Option<Id> {
+    node.require_network_admission().ok()?;
     let limits = node.descriptor.limits();
     let frame = Frame::decode(bytes, &node.context, limits.max_frame_bytes).ok()?;
     let mut reader = Reader::new(frame.body, limits.max_frame_bytes).ok()?;

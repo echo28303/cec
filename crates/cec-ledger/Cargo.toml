@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+pndr-ledger-candidate = ["cec-core/pndr-ledger-candidate", "cec-crypto/pndr-ledger-candidate"]
+
 [dependencies]
 im.workspace = true
 cec-core = { path = "../cec-core", version = "=0.1.0" }

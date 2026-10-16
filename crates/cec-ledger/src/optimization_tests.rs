@@ -122,7 +122,7 @@ impl ReferenceState {
                 height,
                 index: i as u32,
                 first_position: self.commitments.len() as u64 + 2 * i as u64,
-                payment: p.clone(),
+                payment: p.clone().into(),
             });
         }
         next.history = hash("HISTORY", &[&self.history, &height.to_le_bytes(), &ids])?;

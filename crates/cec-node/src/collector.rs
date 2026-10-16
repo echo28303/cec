@@ -628,6 +628,7 @@ async fn collect_inner(node: Arc<Node>, payment: Vec<u8>) -> Result<()> {
 }
 
 pub async fn collect(node: Arc<Node>, payment: Vec<u8>) -> Result<()> {
+    node.require_network_admission()?;
     let started = Instant::now();
     let tx = cec_crypto::transaction_id(&payment);
     let diagnostic = Diagnostic::new(

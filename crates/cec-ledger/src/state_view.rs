@@ -6,7 +6,7 @@ use crate::{
     Reader, Receipt, Result, SealRecord, VerifiedPayment, ensure_capacity, hash,
 };
 use cec_core::recovery_v2::{Candidate, Control, Disposition, ENTRY_PREFIX, Resolve};
-use cec_crypto::{PaymentKind, RootMembership, unverified_anchor_hint};
+use cec_crypto::{PaymentKind, RootMembership};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -258,12 +258,19 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         let mut reader = Reader::new(raw, self.descriptor.limits().max_checkpoint_bytes)?;
         let framed = reader.bytes(self.descriptor.limits().max_checkpoint_bytes)?;
         reader.finish()?;
+        if self.descriptor.is_pndr_public_candidate()
+            && (framed.starts_with(cec_core::recovery_v2::ENTRY_PREFIX)
+                || framed.starts_with(cec_core::swap::ENTRY_PREFIX))
+        {
+            return Err(cec_core::Error::InvalidState.into());
+        }
         match self.descriptor.mode() {
-            Mode::Cec => Ok(Receipt::decode(
+            Mode::Cec => Ok(Receipt::decode_selected(
                 framed,
                 &self.context,
                 self.descriptor.roster(),
                 self.descriptor.limits().max_transaction_bytes,
+                self.descriptor.receipt_profile(),
             )?
             .payment),
             Mode::BftControl => {
@@ -294,9 +301,20 @@ impl<'a, V: StateView> Evaluator<'a, V> {
     }
     fn verify(&mut self, crypto: &NativeCrypto, raw: &[u8]) -> Result<VerifiedPayment> {
         let context = self.payment_context();
-        let root = unverified_anchor_hint(raw, &context)?.root();
+        let root = crypto.selected_anchor_hint(
+            raw,
+            &context,
+            &self.view.genesis_hash(),
+            self.descriptor.payment_profile(),
+        )?;
         let present = self.view.accepted_root(&root)?;
-        Ok(crypto.verify_payment(raw, &context, &PreloadedRoot { root, present })?)
+        Ok(crypto.verify_checked_payment(
+            raw,
+            &context,
+            &self.view.genesis_hash(),
+            &PreloadedRoot { root, present },
+            self.descriptor.payment_profile(),
+        )?)
     }
     pub(crate) fn unspent(&mut self, payment: &VerifiedPayment) -> Result<bool> {
         if self.view.applied(payment.tx_id())?.is_some() {
@@ -421,6 +439,12 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         let mut outer = Reader::new(raw, self.descriptor.limits().max_checkpoint_bytes)?;
         let body = outer.bytes(self.descriptor.limits().max_checkpoint_bytes)?;
         outer.finish()?;
+        if self.descriptor.is_pndr_public_candidate()
+            && (body.starts_with(cec_core::recovery_v2::ENTRY_PREFIX)
+                || body.starts_with(cec_core::swap::ENTRY_PREFIX))
+        {
+            return Err(cec_core::Error::InvalidState.into());
+        }
         if body.starts_with(cec_core::swap::ENTRY_PREFIX) {
             let control = cec_core::swap::Control::decode_entry(
                 raw,

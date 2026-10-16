@@ -49,6 +49,7 @@ pub struct NetworkDescriptor {
     network_id: Id,
     boot_id: Id,
     profile_id: Id,
+    pndr_evaluation: bool,
     mode: Mode,
     recovery_enabled: bool,
     recovery_v2_enabled: bool,
@@ -88,7 +89,19 @@ fn positive(v: &Value) -> Result<usize> {
 
 impl NetworkDescriptor {
     pub fn parse(raw: &[u8]) -> Result<Self> {
+        Self::parse_selected(raw, false)
+    }
+    /// Explicit offline evaluation only. Disk bytes and compilation alone never
+    /// authorize network admission or a transition of an existing network.
+    #[cfg(feature = "pndr-ledger-candidate")]
+    pub fn parse_pndr_evaluation(raw: &[u8]) -> Result<Self> {
+        Self::parse_selected(raw, true)
+    }
+    fn parse_selected(raw: &[u8], pndr_evaluation: bool) -> Result<Self> {
         let v = cj::parse(raw, MAX_DESCRIPTOR_BYTES)?;
+        if pndr_evaluation && v["schema_version"] != "cec-network-descriptor-pndr-public-v1" {
+            return Err(LedgerError::Descriptor);
+        }
         let recovery_enabled = v["schema_version"] == "cec-network-descriptor-v1";
         let swaps_enabled = v["schema_version"] == "cec-network-descriptor-v3";
         let recovery_v2_enabled =
@@ -104,6 +117,9 @@ impl NetworkDescriptor {
             "fixed_fee_atomic",
             "consensus_limits",
         ];
+        if pndr_evaluation {
+            fields.push("base_profile_id_hex");
+        }
         if recovery_enabled || recovery_v2_enabled {
             fields.push("recovery_contract");
         }
@@ -113,6 +129,7 @@ impl NetworkDescriptor {
         let m = cj::exact_fields(&v, &fields)?;
         if (!recovery_enabled
             && !recovery_v2_enabled
+            && !pndr_evaluation
             && m["schema_version"] != "cec-network-descriptor-v0")
             || m["protocol_version"] != 0
             || m["epoch"] != 0
@@ -135,7 +152,16 @@ impl NetworkDescriptor {
         };
         let nonce = hex_id(&m["network_nonce_hex"])?;
         let profile_id = hex_id(&m["profile_id_hex"])?;
-        if profile_id != reference_profile_id() {
+        if pndr_evaluation {
+            #[cfg(feature = "pndr-ledger-candidate")]
+            if profile_id != cec_crypto::pndr_public::descriptor_id()
+                || hex_id(&m["base_profile_id_hex"])? != reference_profile_id()
+            {
+                return Err(LedgerError::Profile);
+            }
+            #[cfg(not(feature = "pndr-ledger-candidate"))]
+            return Err(LedgerError::Profile);
+        } else if profile_id != reference_profile_id() {
             return Err(LedgerError::Profile);
         }
         let mode = match text(&m["mode"])? {
@@ -143,7 +169,7 @@ impl NetworkDescriptor {
             "bft-control" => Mode::BftControl,
             _ => return Err(LedgerError::Descriptor),
         };
-        if (recovery_enabled || recovery_v2_enabled) && mode != Mode::Cec {
+        if (recovery_enabled || recovery_v2_enabled || pndr_evaluation) && mode != Mode::Cec {
             return Err(LedgerError::Descriptor);
         }
         let fee = cj::decimal_amount(text(&m["fixed_fee_atomic"])?, i64::MAX as u64)?;
@@ -203,7 +229,29 @@ impl NetworkDescriptor {
             max_checkpoint_bytes: positive(&l["max_checkpoint_bytes"])?,
             max_checkpoint_transactions: positive(&l["max_checkpoint_transactions"])?,
         };
-        let max_receipt = PAYMENT_BYTES
+        let payment_bytes = {
+            #[cfg(feature = "pndr-ledger-candidate")]
+            {
+                if pndr_evaluation {
+                    cec_crypto::pndr_public::T_LEN
+                } else {
+                    PAYMENT_BYTES
+                }
+            }
+            #[cfg(not(feature = "pndr-ledger-candidate"))]
+            {
+                PAYMENT_BYTES
+            }
+        };
+        if pndr_evaluation
+            && (limits.max_transaction_bytes != payment_bytes
+                || limits.max_frame_bytes > 65536
+                || limits.max_checkpoint_bytes > 16 * 1024 * 1024
+                || limits.max_checkpoint_transactions > 1024)
+        {
+            return Err(LedgerError::Descriptor);
+        }
+        let max_receipt = payment_bytes
             .checked_add(
                 Certificate::max_size(&roster)?
                     .checked_mul(2)
@@ -214,11 +262,11 @@ impl NetworkDescriptor {
         let min_entry = if mode == Mode::Cec {
             max_receipt
         } else {
-            PAYMENT_BYTES
+            payment_bytes
         }
         .checked_add(4)
         .ok_or(LedgerError::Arithmetic)?;
-        if limits.max_transaction_bytes < PAYMENT_BYTES
+        if limits.max_transaction_bytes < payment_bytes
             || limits.max_frame_bytes
                 < max_receipt.checked_add(83).ok_or(LedgerError::Arithmetic)?
             || limits.max_checkpoint_bytes < min_entry
@@ -259,6 +307,7 @@ impl NetworkDescriptor {
             network_id: hash("NETWORK", &[&nonce])?,
             boot_id: hash("BOOT", &[raw])?,
             profile_id,
+            pndr_evaluation,
             mode,
             recovery_enabled,
             recovery_v2_enabled,
@@ -282,6 +331,47 @@ impl NetworkDescriptor {
     }
     pub fn profile_id(&self) -> Id {
         self.profile_id
+    }
+    pub fn is_pndr_public_candidate(&self) -> bool {
+        self.pndr_evaluation
+    }
+    pub fn network_admission_allowed(&self) -> bool {
+        !self.pndr_evaluation
+    }
+    pub fn base_profile_id(&self) -> Id {
+        reference_profile_id()
+    }
+    pub fn payment_bytes(&self) -> usize {
+        #[cfg(feature = "pndr-ledger-candidate")]
+        if self.pndr_evaluation {
+            return cec_crypto::pndr_public::T_LEN;
+        }
+        PAYMENT_BYTES
+    }
+    pub fn payment_id(&self, bytes: &[u8]) -> Result<Id> {
+        if bytes.len() != self.payment_bytes() {
+            return Err(cec_core::Error::InvalidState.into());
+        }
+        #[cfg(feature = "pndr-ledger-candidate")]
+        if self.pndr_evaluation {
+            cec_crypto::pndr_public::parse(bytes).map_err(|_| LedgerError::PublicStateCorrupt)?;
+            return Ok(cec_crypto::pndr_public::transaction_id(bytes));
+        }
+        Ok(hash("TX-ID", &[bytes])?)
+    }
+    pub fn payment_profile(&self) -> cec_crypto::PaymentProfile {
+        #[cfg(feature = "pndr-ledger-candidate")]
+        if self.pndr_evaluation {
+            return cec_crypto::PaymentProfile::PndrPublic;
+        }
+        cec_crypto::PaymentProfile::Legacy
+    }
+    pub fn receipt_profile(&self) -> cec_core::certificate::ReceiptProfile {
+        #[cfg(feature = "pndr-ledger-candidate")]
+        if self.pndr_evaluation {
+            return cec_core::certificate::ReceiptProfile::PndrPublic;
+        }
+        cec_core::certificate::ReceiptProfile::Legacy
     }
     pub fn mode(&self) -> Mode {
         self.mode

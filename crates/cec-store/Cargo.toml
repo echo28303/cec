@@ -20,3 +20,7 @@ sha2.workspace = true
 [dev-dependencies]
 hex.workspace = true
 libp2p-identity = { version = "=0.3.0", default-features = false, features = ["peerid", "ed25519", "rand"] }
+
+[features]
+default = []
+pndr-ledger-candidate = ["cec-ledger/pndr-ledger-candidate", "cec-crypto/pndr-ledger-candidate"]

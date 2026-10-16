@@ -16,8 +16,8 @@ use cec_core::{
     wire::{Context, Reader, hash, put_bytes},
 };
 use cec_crypto::{
-    CommitmentTree, GENESIS_BYTES, NativeCrypto, PaymentContext, PaymentOutput, RootMembership,
-    TREE_CAPACITY, VerifiedGenesis, VerifiedPayment,
+    CheckedPayment as VerifiedPayment, CommitmentTree, GENESIS_BYTES, NativeCrypto, PaymentContext,
+    PaymentOutput, RootMembership, TREE_CAPACITY, VerifiedGenesis,
 };
 pub use descriptor::{Limits, Mode, NetworkDescriptor, RosterMember};
 pub use descriptor::{RECOVERY_CONTRACT, RECOVERY_V2_CONTRACT};
@@ -441,10 +441,37 @@ impl Ledger {
         metadata: &[u8],
         encoded_bundles: &[u8],
     ) -> Result<Self> {
+        Self::initialize_selected(
+            crypto,
+            NetworkDescriptor::parse(descriptor_bytes)?,
+            metadata,
+            encoded_bundles,
+        )
+    }
+    #[cfg(feature = "pndr-ledger-candidate")]
+    pub fn initialize_pndr_evaluation(
+        crypto: &NativeCrypto,
+        descriptor_bytes: &[u8],
+        metadata: &[u8],
+        encoded_bundles: &[u8],
+    ) -> Result<Self> {
+        Self::initialize_selected(
+            crypto,
+            NetworkDescriptor::parse_pndr_evaluation(descriptor_bytes)?,
+            metadata,
+            encoded_bundles,
+        )
+    }
+    fn initialize_selected(
+        crypto: &NativeCrypto,
+        descriptor: NetworkDescriptor,
+        metadata: &[u8],
+        encoded_bundles: &[u8],
+    ) -> Result<Self> {
+        crypto.check_payment_profile(descriptor.payment_profile())?;
         if metadata.len() > MAX_BOOTSTRAP_BYTES || encoded_bundles.len() > MAX_BOOTSTRAP_BYTES {
             return Err(LedgerError::ResourceLimit);
         }
-        let descriptor = NetworkDescriptor::parse(descriptor_bytes)?;
         let value = cj::parse(metadata, MAX_BOOTSTRAP_BYTES)?;
         let m = cj::exact_fields(
             &value,
@@ -618,7 +645,35 @@ impl Ledger {
         if let Some(id) = self.control_entry_id(raw)? {
             return Ok(id);
         }
-        Ok(hash("TX-ID", &[self.entry_payment(raw)?])?)
+        let payment = self.entry_payment(raw)?;
+        #[cfg(feature = "pndr-ledger-candidate")]
+        if self.descriptor.is_pndr_public_candidate() {
+            return Ok(cec_crypto::pndr_public::transaction_id(payment));
+        }
+        Ok(hash("TX-ID", &[payment])?)
+    }
+    /// Verify exact public bytes against this committed snapshot, without effects.
+    pub fn verify_payment(&self, crypto: &NativeCrypto, bytes: &[u8]) -> Result<VerifiedPayment> {
+        Ok(crypto.verify_checked_payment(
+            bytes,
+            &self.payment_context(),
+            &self.genesis_hash(),
+            self.accepted_roots(),
+            self.descriptor.payment_profile(),
+        )?)
+    }
+    pub fn verify_payment_admission(
+        &self,
+        crypto: &NativeCrypto,
+        bytes: &[u8],
+    ) -> Result<VerifiedPayment> {
+        Ok(crypto.verify_checked_payment_admission(
+            bytes,
+            &self.payment_context(),
+            &self.genesis_hash(),
+            self.accepted_roots(),
+            self.descriptor.payment_profile(),
+        )?)
     }
     /// Bounded admission against committed state; no reservation or mutation.
     pub fn validate_entry(&self, crypto: &NativeCrypto, raw: &[u8]) -> Result<VerifiedPayment> {

@@ -6,6 +6,7 @@ license.workspace = true
 
 [features]
 local-fault-tests = []
+pndr-ledger-candidate = ["cec-core/pndr-ledger-candidate", "cec-crypto/pndr-ledger-candidate", "cec-ledger/pndr-ledger-candidate"]
 
 [dependencies]
 cec-core = { path = "../cec-core", version = "=0.1.0" }

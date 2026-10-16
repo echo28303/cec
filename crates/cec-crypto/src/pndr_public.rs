@@ -419,61 +419,164 @@ impl CheckedPolicy<'_> {
     /// Public monetary effects only. No private capture, mailbox, Bundle or key input.
     /// The existing bounded permit is used without the legacy payment cache.
     pub fn verify<Rt: RootMembership + ?Sized>(&self, bytes: &[u8], roots: &Rt) -> R<Verified> {
-        let c = parse(bytes)?;
-        let e = &c.effects;
-        let h = &e.header;
-        let expected = self.context.header_bytes().map_err(|_| Reject::Fee)?;
-        if h[2..34] != expected[2..34] {
-            return Err(Reject::Network);
+        verify_lane(
+            &self.profile.native,
+            &self.context,
+            &self.genesis,
+            bytes,
+            roots,
+            Lane::Admission,
+        )
+    }
+
+    /// Consensus verification waits for the existing priority permit; local
+    /// admission saturation cannot become a consensus-invalid payment.
+    #[cfg(feature = "pndr-ledger-candidate")]
+    pub fn verify_consensus<Rt: RootMembership + ?Sized>(
+        &self,
+        bytes: &[u8],
+        roots: &Rt,
+    ) -> R<Verified> {
+        verify_lane(
+            &self.profile.native,
+            &self.context,
+            &self.genesis,
+            bytes,
+            roots,
+            Lane::Consensus,
+        )
+    }
+}
+
+pub(crate) fn parse_context(
+    bytes: &[u8],
+    context: &PaymentContext,
+    genesis: &[u8; 32],
+) -> R<Candidate> {
+    if context.profile_id != descriptor_id() {
+        return Err(Reject::Profile);
+    }
+    let c = parse(bytes)?;
+    let e = &c.effects;
+    let h = &e.header;
+    let expected = context.header_bytes().map_err(|_| Reject::Fee)?;
+    if h[2..34] != expected[2..34] {
+        return Err(Reject::Network);
+    }
+    if h[34..66] != expected[34..66] || &e.genesis != genesis {
+        return Err(Reject::ConfigGenesis);
+    }
+    if h[66..98] != expected[66..98] {
+        return Err(Reject::Profile);
+    }
+    if h[106..114] != expected[106..114]
+        || e.balance < 0
+        || u64::try_from(e.balance).ok() != Some(context.fee)
+    {
+        return Err(Reject::Fee);
+    }
+    Ok(c)
+}
+
+pub(crate) fn verify_lane<Rt: RootMembership + ?Sized>(
+    native: &NativeCrypto,
+    context: &PaymentContext,
+    genesis: &[u8; 32],
+    bytes: &[u8],
+    roots: &Rt,
+    lane: Lane,
+) -> R<Verified> {
+    native.verification.request();
+    let c = parse_context(bytes, context, genesis)?;
+    let e = &c.effects;
+    native.verification.state_recheck();
+    if !roots.contains_root(&e.anchor) {
+        return Err(Reject::Anchor);
+    }
+    let _permit = native.verification.permit(lane).map_err(|e| {
+        if e == CryptoError::VerificationBusy {
+            Reject::Busy
+        } else {
+            Reject::Execution
         }
-        if h[34..66] != expected[34..66] || e.genesis != self.genesis {
-            return Err(Reject::ConfigGenesis);
+    })?;
+    let ad = c.digest();
+    for (i, a) in e.actions.iter().enumerate() {
+        let rk = redpallas::VerificationKey::<redpallas::SpendAuth>::try_from(a.rk)
+            .map_err(|_| Reject::Canonical)?;
+        native.verification.authorization_check();
+        let started = std::time::Instant::now();
+        let verified = rk.verify(&ad, &c.signatures[i].into());
+        native.verification.authorization_elapsed(started.elapsed());
+        verified.map_err(|_| Reject::ActionSignature(i))?;
+    }
+    let bvk = binding_key(e)?;
+    native.verification.authorization_check();
+    let started = std::time::Instant::now();
+    let verified = bvk.verify(&ad, &c.binding.into());
+    native.verification.authorization_elapsed(started.elapsed());
+    verified.map_err(|_| Reject::BindingSignature)?;
+    native.verification.proof_check();
+    let started = std::time::Instant::now();
+    let verified = direct_proof(e, &c.proof, &native.verifying_key);
+    native.verification.proof_elapsed(started.elapsed());
+    verified?;
+    Ok(Verified {
+        effects: c.effects,
+        tid: transaction_id(bytes),
+        #[cfg(feature = "pndr-ledger-candidate")]
+        bytes: std::sync::Arc::from(bytes),
+    })
+}
+
+#[cfg(feature = "pndr-ledger-candidate")]
+pub(crate) fn checked_descriptor() -> crate::Result<()> {
+    validate_descriptor(Some(DESCRIPTOR)).map_err(|_| CryptoError::ProfileMismatch)
+}
+
+#[cfg(feature = "pndr-ledger-candidate")]
+impl From<Reject> for CryptoError {
+    fn from(reject: Reject) -> Self {
+        match reject {
+            Reject::Network
+            | Reject::ConfigGenesis
+            | Reject::Profile
+            | Reject::Context
+            | Reject::Kind => Self::WrongContext,
+            Reject::Fee => Self::InvalidFee,
+            Reject::Anchor => Self::UnknownAnchor,
+            Reject::DuplicateNullifier => Self::DuplicateNullifier,
+            Reject::ActionSignature(_) | Reject::BindingSignature => Self::InvalidAuthorization,
+            Reject::Proof => Self::InvalidProof,
+            Reject::Busy => Self::VerificationBusy,
+            Reject::Execution => Self::VerificationExecution,
+            _ => Self::Malformed("PNDR public framing"),
         }
-        if h[66..98] != expected[66..98] {
-            return Err(Reject::Profile);
-        }
-        if h[106..114] != expected[106..114]
-            || e.balance < 0
-            || u64::try_from(e.balance).ok() != Some(self.context.fee)
-        {
-            return Err(Reject::Fee);
-        }
-        if !roots.contains_root(&e.anchor) {
-            return Err(Reject::Anchor);
-        }
-        let _permit = self
-            .profile
-            .native
-            .verification
-            .permit(Lane::Admission)
-            .map_err(|e| {
-                if e == CryptoError::VerificationBusy {
-                    Reject::Busy
-                } else {
-                    Reject::Execution
-                }
-            })?;
-        let ad = c.digest();
-        for (i, a) in e.actions.iter().enumerate() {
-            let rk = redpallas::VerificationKey::<redpallas::SpendAuth>::try_from(a.rk)
-                .map_err(|_| Reject::Canonical)?;
-            rk.verify(&ad, &c.signatures[i].into())
-                .map_err(|_| Reject::ActionSignature(i))?;
-        }
-        binding_key(e)?
-            .verify(&ad, &c.binding.into())
-            .map_err(|_| Reject::BindingSignature)?;
-        direct_proof(e, &c.proof, &self.profile.native.verifying_key)?;
-        Ok(Verified {
-            effects: c.effects,
-            tid: transaction_id(bytes),
+    }
+}
+
+#[cfg(feature = "pndr-ledger-candidate")]
+impl From<Verified> for crate::CheckedPayment {
+    fn from(verified: Verified) -> Self {
+        let effects = verified.effects;
+        Self::PndrPublic(crate::CheckedPublicPayment {
+            tx_id: verified.tid,
+            nullifiers: effects.actions.each_ref().map(|action| action.nf),
+            commitments: effects.actions.each_ref().map(|action| action.cmx),
+            anchor: effects.anchor,
+            // Complete native verification checked the nonnegative fixed fee.
+            fee: effects.balance.unsigned_abs(),
+            bytes: verified.bytes,
         })
     }
 }
 
 /// A component validity result. It grants no finality, spent-set, delivery or wallet credit.
-/// No conversion into the active profile's VerifiedPayment exists.
+/// Conversion into the common effect remains public-only; no legacy Bundle is constructed.
+#[derive(Clone)]
 pub struct Verified {
+    #[cfg(feature = "pndr-ledger-candidate")]
+    bytes: std::sync::Arc<[u8]>,
     effects: Effects,
     tid: [u8; 32],
 }
@@ -492,3 +595,20 @@ impl Verified {
 #[cfg(test)]
 #[path = "pndr_public_tests.rs"]
 mod tests;
+
+#[cfg(all(test, feature = "pndr-ledger-candidate"))]
+mod ledger_startup_tests {
+    use crate::{CryptoError, NativeCrypto, PaymentProfile};
+
+    #[test]
+    fn pndr_ledger_evaluation_requires_checked_base_startup() {
+        // Building native keys alone is insufficient; no proof is generated.
+        let native = NativeCrypto::new();
+        assert_eq!(native.check_payment_profile(PaymentProfile::Legacy), Ok(()));
+        assert_eq!(
+            native.check_payment_profile(PaymentProfile::PndrPublic),
+            Err(CryptoError::ProfileMismatch)
+        );
+        assert!(native.checked_public_descriptor.get().is_none());
+    }
+}

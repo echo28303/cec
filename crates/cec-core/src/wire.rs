@@ -13,6 +13,8 @@ pub const TAGS: &[&str] = &[
     "WALLET-AUTH",
     "GENESIS-AUTH",
     "TX-ID",
+    #[cfg(feature = "pndr-ledger-candidate")]
+    "PNDR-PUBLIC-TXID-v1",
     "HISTORY",
     "STATE",
     "KEY-POSSESSION",

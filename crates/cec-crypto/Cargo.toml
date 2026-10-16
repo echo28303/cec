@@ -7,6 +7,7 @@ license.workspace = true
 [features]
 pndr-private-candidate = []
 pndr-public-candidate = ["pndr-private-candidate"]
+pndr-ledger-candidate = ["pndr-public-candidate"]
 local-fault-tests = []
 
 [dependencies]

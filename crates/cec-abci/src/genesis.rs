@@ -4,8 +4,8 @@
 //! establish monetary/genesis validity. The ledger must verify the decoded
 //! descriptors and native bundles and match the advertised configuration hash.
 
-use cec_core::{cj, Id};
-use cec_crypto::{reference_profile_id, NativeCrypto, ProfileArtifacts};
+use cec_core::{Id, cj};
+use cec_crypto::{NativeCrypto, ProfileArtifacts, reference_profile_id};
 use cec_ledger::Ledger;
 use prost::Message;
 use serde::{Deserialize, Serialize};
@@ -13,12 +13,15 @@ use std::{
     collections::BTreeMap,
     ffi::OsStr,
     path::Path,
-    sync::{atomic::AtomicBool, Arc},
+    sync::{Arc, atomic::AtomicBool},
     time::Instant,
 };
 use tendermint_proto::v0_38::{abci::RequestInitChain, crypto::public_key::Sum};
 
-use crate::native::{check_control, NativeError, NativeProcess, VerifierPinWork};
+use crate::native::{NativeError, NativeProcess, VerifierPinWork, check_control};
+
+type LedgerInitializer =
+    fn(&NativeCrypto, &[u8], &[u8], &[u8]) -> Result<Ledger, cec_ledger::LedgerError>;
 
 pub const APP_STATE_SCHEMA: &str = "cec-engine-app-state-v0";
 pub const MAX_APPLICATION_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -172,6 +175,71 @@ impl ApplicationGenesis {
         cancel: Arc<AtomicBool>,
         deadline: Instant,
     ) -> Result<Self, BootstrapError> {
+        Self::load_selected_with_cancel(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            profile,
+            (cancel, deadline),
+            Ledger::initialize,
+        )
+    }
+
+    /// Explicit OFFLINE ordinary-PNDR evaluation route. Compiling the candidate
+    /// never changes normal `load`/`load_with_cancel` profile admission. This uses
+    /// the same native genesis contract, base crypto and common initialization;
+    /// only the checked descriptor policy is selected explicitly by the caller.
+    #[cfg(feature = "pndr-ledger-candidate")]
+    pub fn load_pndr_evaluation(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        profile: ProfileArtifacts<'_>,
+    ) -> Result<Self, BootstrapError> {
+        Self::load_pndr_evaluation_with_cancel(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            profile,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + crate::native::DEFAULT_NATIVE_WAIT,
+        )
+    }
+
+    #[cfg(feature = "pndr-ledger-candidate")]
+    pub fn load_pndr_evaluation_with_cancel(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        profile: ProfileArtifacts<'_>,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, BootstrapError> {
+        Self::load_selected_with_cancel(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            profile,
+            (cancel, deadline),
+            Ledger::initialize_pndr_evaluation,
+        )
+    }
+
+    fn load_selected_with_cancel(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        profile: ProfileArtifacts<'_>,
+        control: (Arc<AtomicBool>, Instant),
+        initialize: LedgerInitializer,
+    ) -> Result<Self, BootstrapError> {
+        let (cancel, deadline) = control;
         check_control(&cancel, deadline)?;
         let crypto = Arc::new(NativeCrypto::checked_with_profile(
             profile,
@@ -211,7 +279,7 @@ impl ApplicationGenesis {
         let app_state =
             EngineAppState::decode(&expected.app_state_bytes, expected_profile, limits)?;
         check_control(&cancel, deadline)?;
-        let ledger = Ledger::initialize(
+        let ledger = initialize(
             &crypto,
             &app_state.network_descriptor,
             &app_state.genesis_metadata,
@@ -450,6 +518,26 @@ mod tests {
     #[test]
     fn cancelled_load_refuses_before_profile_or_native_start_without_paths_in_error() {
         let error = ApplicationGenesis::load_with_cancel(
+            Path::new("SYNTHETIC_PRIVATE_HELPER_CANARY"),
+            Path::new("SYNTHETIC_PRIVATE_GENESIS_CANARY"),
+            [0; 32],
+            [0; 32],
+            missing_profile(),
+            Arc::new(AtomicBool::new(true)),
+            Instant::now() + crate::native::DEFAULT_NATIVE_WAIT,
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(
+            &error,
+            BootstrapError::Native(NativeError::Cancelled)
+        ));
+        assert_eq!(error.to_string(), "NATIVE_VERIFIER_CANCELLED");
+    }
+    #[cfg(feature = "pndr-ledger-candidate")]
+    #[test]
+    fn cancelled_pndr_evaluation_load_refuses_before_profile_or_native_start() {
+        let error = ApplicationGenesis::load_pndr_evaluation_with_cancel(
             Path::new("SYNTHETIC_PRIVATE_HELPER_CANARY"),
             Path::new("SYNTHETIC_PRIVATE_GENESIS_CANARY"),
             [0; 32],

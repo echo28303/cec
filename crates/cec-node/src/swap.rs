@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 
 pub(crate) fn enabled(node: &Node) -> Result<()> {
+    node.require_network_admission()?;
     if !node.descriptor.swaps_enabled() {
         return Err(Code::FastPathDisabled);
     }

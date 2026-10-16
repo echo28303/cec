@@ -6,7 +6,7 @@ use cec_core::{
     certificate::{Certificate, Receipt, VerifiedCertificate},
     wire::{Context, Phase},
 };
-use cec_crypto::{NativeCrypto, PaymentKind, VerifiedPayment};
+use cec_crypto::{CheckedPayment, NativeCrypto, PaymentKind};
 use cec_ledger::{Ledger, PreparedCheckpoint};
 #[cfg(test)]
 use std::sync::{Condvar, Mutex};
@@ -14,7 +14,7 @@ use std::sync::{Condvar, Mutex};
 pub(crate) struct Validated {
     pub event: Event,
     pub context: Context,
-    pub payment: Option<VerifiedPayment>,
+    pub payment: Option<CheckedPayment>,
     pub reserve: Option<VerifiedCertificate>,
     pub final_certificate: Option<VerifiedCertificate>,
     pub prepared: Option<PreparedCheckpoint>,
@@ -36,6 +36,14 @@ impl Validated {
         event: &Event,
         admission: bool,
     ) -> Result<Self, StoreError> {
+        if ledger.descriptor().is_pndr_public_candidate()
+            && matches!(
+                event,
+                Event::Reserve(_) | Event::Publish { .. } | Event::Recover(_)
+            )
+        {
+            return Err(StoreError::FastPathDisabled);
+        }
         let mut v = Self {
             event: event.clone(),
             context: ledger.context(),
@@ -49,13 +57,14 @@ impl Validated {
                 return Err(StoreError::Limit);
             }
             Ok(if admission {
-                crypto.verify_payment_admission(
-                    raw,
-                    &ledger.payment_context(),
-                    ledger.accepted_roots(),
-                )?
+                ledger
+                    .verify_payment_admission(crypto, raw)
+                    .map_err(|error| match error {
+                        cec_ledger::LedgerError::Crypto(error) => StoreError::from(error),
+                        error => StoreError::from(error),
+                    })?
             } else {
-                crypto.verify_payment(raw, &ledger.payment_context(), ledger.accepted_roots())?
+                ledger.verify_payment(crypto, raw)?
             })
         };
         match event {
@@ -85,11 +94,12 @@ impl Validated {
                 v.reserve = Some(rc);
             }
             Event::Receipt(raw) => {
-                let receipt = Receipt::decode(
+                let receipt = Receipt::decode_selected(
                     raw,
                     &ledger.context(),
                     ledger.descriptor().roster(),
                     ledger.descriptor().limits().max_transaction_bytes,
+                    ledger.descriptor().receipt_profile(),
                 )?;
                 let payment = native(receipt.payment)?;
                 if receipt.is_recovery() != (payment.kind() == PaymentKind::Recovery)

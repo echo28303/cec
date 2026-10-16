@@ -23,6 +23,7 @@ const REPORT_BUNDLE_PREFIX: &[u8] = b"CEC-RCV2-REPORT-BUNDLE-v1\0";
 const PAGE_LIMIT: u16 = 8;
 
 pub(crate) fn enabled(node: &Node) -> Result<()> {
+    node.require_network_admission()?;
     if !node.descriptor.recovery_v2_enabled() {
         return Err(Code::FastPathDisabled);
     }
@@ -82,6 +83,7 @@ pub(crate) fn encode_report_artifact(
     node: &Node,
     artifact: &RecoveryReportArtifact,
 ) -> Result<Vec<u8>> {
+    enabled(node)?;
     if artifact.candidates.len() > 2 {
         return Err(Code::Malformed);
     }
@@ -351,6 +353,7 @@ async fn fetch_report(
     Ok::<_, Code>(artifact)
 }
 pub(crate) async fn collect(node: Arc<Node>, seal_id: Id) -> Result<(Vec<Report>, Vec<Candidate>)> {
+    enabled(&node)?;
     let q = node.descriptor.roster().quorum();
     let n = node.descriptor.roster().len();
     collect_validated(n, q, move |signer| {

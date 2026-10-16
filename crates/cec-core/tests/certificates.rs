@@ -152,3 +152,160 @@ fn rejects_bad_key_signature_bitmap_phase_context_and_order() {
     assert!(Roster::from_keys(&[key, key]).is_err());
     assert!(Roster::from_keys(&[]).is_err());
 }
+
+#[cfg(feature = "pndr-ledger-candidate")]
+#[test]
+fn pndr_selected_receipt_preserves_identity_and_refuses_wrong_context_or_framing() {
+    use cec_core::{Error, certificate::ReceiptProfile, pndr_public_framing as framing};
+    // Existing reviewed public S14 vector, independent of runtime/private fixtures.
+    let vector: serde_json::Value = serde_json::from_slice(include_bytes!(
+        "../../../artifacts/pndr-public-v1/vector-1.json"
+    ))
+    .unwrap();
+    let payment = hex::decode(vector["public_candidate_hex"].as_str().unwrap()).unwrap();
+
+    let descriptor: serde_json::Value = serde_json::from_slice(include_bytes!(
+        "../../../artifacts/pndr-public-v1/profile.json"
+    ))
+    .unwrap();
+    assert_eq!(payment.len(), framing::TRANSACTION_BYTES);
+    assert_eq!(
+        descriptor["encoding"]["transaction_bytes"],
+        framing::TRANSACTION_BYTES
+    );
+    assert_eq!(
+        descriptor["encoding"]["effects_bytes"],
+        framing::EFFECTS_BYTES
+    );
+    assert_eq!(descriptor["native"]["proof_bytes"], framing::PROOF_BYTES);
+    assert_eq!(descriptor["native"]["flags"], framing::FLAGS);
+    assert_eq!(descriptor["native"]["actions"], framing::ACTION_COUNT);
+    assert_eq!(descriptor["native"]["selector"], framing::NATIVE_SELECTOR);
+    let (_, keys, roster) = setup();
+    let header =
+        &payment[framing::HEADER_OFFSET..framing::HEADER_OFFSET + cec_core::wire::HEADER_SIZE];
+    let context = Context {
+        network: header[2..34].try_into().unwrap(),
+        config: header[34..66].try_into().unwrap(),
+        profile: header[66..98].try_into().unwrap(),
+    };
+    let certify = |payment: &[u8], context: &Context, phase: Phase| {
+        let tx = hash("PNDR-PUBLIC-TXID-v1", &[payment]).unwrap();
+        Certificate::collect(
+            context,
+            &roster,
+            phase,
+            tx,
+            &votes(context, &keys, phase, tx, &[0, 1, 2]),
+        )
+        .unwrap()
+    };
+    let reserve = certify(&payment, &context, Phase::Reserve);
+    let publish = certify(&payment, &context, Phase::Publish);
+    let raw = Receipt::encode(&payment, &reserve, &publish).unwrap();
+    macro_rules! decode {
+        ($raw:expr) => {
+            Receipt::decode_selected(
+                $raw,
+                &context,
+                &roster,
+                payment.len(),
+                ReceiptProfile::PndrPublic,
+            )
+        };
+    }
+    let parsed = decode!(&raw).unwrap();
+    assert_eq!(parsed.payment, payment);
+    assert_eq!(
+        Receipt::encode(
+            parsed.payment,
+            parsed.reserve.certificate(),
+            parsed.publish.certificate()
+        )
+        .unwrap(),
+        raw
+    );
+    assert!(Receipt::decode(&raw, &context, &roster, payment.len()).is_err());
+    for end in [0, 4, raw.len() - 1] {
+        assert!(decode!(&raw[..end]).is_err());
+    }
+    let mut trailing = raw.clone();
+    trailing.push(0);
+    assert!(decode!(&trailing).is_err());
+    let mut overflow = raw.clone();
+    overflow[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(matches!(decode!(&overflow), Err(Error::LimitExceeded)));
+    for field in [0, 2, 34, 66, 98, 114] {
+        let mut changed = payment.clone();
+        changed[framing::HEADER_OFFSET + field] ^= 1;
+        let r = certify(&changed, &context, Phase::Reserve);
+        let p = certify(&changed, &context, Phase::Publish);
+        let raw = Receipt::encode(&changed, &r, &p).unwrap();
+        assert!(decode!(&raw).is_err());
+    }
+    let mut wrong_context = context;
+    wrong_context.network[0] ^= 1;
+    assert!(
+        Receipt::decode_selected(
+            &raw,
+            &wrong_context,
+            &roster,
+            payment.len(),
+            ReceiptProfile::PndrPublic
+        )
+        .is_err()
+    );
+    let recovery = certify(&payment, &context, Phase::Recover);
+    assert!(decode!(&Receipt::encode(&payment, &recovery, &recovery).unwrap()).is_err());
+    // A recognized PNDR body claiming Recovery kind is still refused when
+    // genuine quorum Recover signatures certify its exact recomputed TID.
+    // Use generic receipt framing: encode_recovery is intentionally legacy.
+    let mut recovery_payment = payment.clone();
+    recovery_payment[framing::HEADER_OFFSET + cec_core::wire::HEADER_SIZE - 1] = 2;
+    let recovery = certify(&recovery_payment, &context, Phase::Recover);
+    recovery.verify(&context, &roster).unwrap();
+    assert!(Receipt::encode_recovery(&recovery_payment, &recovery).is_err());
+    let raw_recovery = Receipt::encode(&recovery_payment, &recovery, &recovery).unwrap();
+    assert!(decode!(&raw_recovery).is_err());
+    let wrong_id = hash("TX-ID", &[&payment]).unwrap();
+    let reserve_wrong = Certificate::collect(
+        &context,
+        &roster,
+        Phase::Reserve,
+        wrong_id,
+        &votes(&context, &keys, Phase::Reserve, wrong_id, &[0, 1, 2]),
+    )
+    .unwrap();
+    assert!(decode!(&Receipt::encode(&payment, &reserve_wrong, &publish).unwrap()).is_err());
+    let mut nested = payment.clone();
+    let proof_length = framing::PROOF_LENGTH_OFFSET;
+    nested[proof_length..proof_length + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    let r = certify(&nested, &context, Phase::Reserve);
+    let p = certify(&nested, &context, Phase::Publish);
+    assert!(decode!(&Receipt::encode(&nested, &r, &p).unwrap()).is_err());
+    for (offset, value) in [
+        (framing::FLAGS_OFFSET, framing::FLAGS ^ 1),
+        (framing::ACTION_COUNT_OFFSET, 1),
+    ] {
+        let mut changed = payment.clone();
+        changed[offset] = value;
+        let r = certify(&changed, &context, Phase::Reserve);
+        let p = certify(&changed, &context, Phase::Publish);
+        assert!(decode!(&Receipt::encode(&changed, &r, &p).unwrap()).is_err());
+    }
+    // A fully re-signed container with a shorter, internally consistent proof
+    // must still refuse the exact registered profile's framing boundary.
+    let mut shorter = payment.clone();
+    shorter.remove(framing::PROOF_LENGTH_OFFSET + 4);
+    shorter[framing::PROOF_LENGTH_OFFSET..framing::PROOF_LENGTH_OFFSET + 4]
+        .copy_from_slice(&((framing::PROOF_BYTES - 1) as u32).to_le_bytes());
+    let r = certify(&shorter, &context, Phase::Reserve);
+    let p = certify(&shorter, &context, Phase::Publish);
+    assert!(decode!(&Receipt::encode(&shorter, &r, &p).unwrap()).is_err());
+    // Malformed framing is rejected before any certificate cryptography/cache
+    // work, even with real certificates that name a different transaction.
+    let bad_cert = Receipt::encode(&shorter, &reserve, &publish).unwrap();
+    let before = roster.verification_metrics();
+    assert!(matches!(decode!(&bad_cert), Err(Error::Malformed)));
+    assert_eq!(roster.verification_metrics(), before);
+}

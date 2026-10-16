@@ -90,6 +90,23 @@ fn descriptor_exactness_identity_separation_and_limits() {
 }
 
 #[test]
+fn production_descriptor_refuses_pndr_even_when_compiled() {
+    let mut value: serde_json::Value = serde_json::from_slice(&descriptor(Mode::Cec)).unwrap();
+    value["schema_version"] = json!("cec-network-descriptor-pndr-public-v1");
+    value["base_profile_id_hex"] = json!(hex::encode(cec_crypto::reference_profile_id()));
+    let vector: serde_json::Value = serde_json::from_slice(include_bytes!(
+        "../../../artifacts/pndr-public-v1/vector-1.json"
+    ))
+    .unwrap();
+    value["profile_id_hex"] = vector["profile_hex"].clone();
+    value["consensus_limits"]["max_transaction_bytes"] = json!(7936);
+    let bytes = cj::encode(&value).unwrap();
+    assert!(NetworkDescriptor::parse(&bytes).is_err());
+    #[cfg(feature = "pndr-ledger-candidate")]
+    assert!(NetworkDescriptor::parse_pndr_evaluation(&bytes).is_ok());
+}
+
+#[test]
 fn recovery_descriptor_is_explicit_bound_and_legacy_cannot_opt_in_silently() {
     let raw = descriptor(Mode::Cec);
     let legacy = NetworkDescriptor::parse(&raw).unwrap();
@@ -348,6 +365,8 @@ fn genuine_genesis_receipts_historical_roots_respend_and_replay() {
         assert!(committed.activate(&one).is_err());
         assert!(committed.validate_entry(&crypto, &e1).is_err());
         let received = one.payments()[0]
+            .legacy()
+            .unwrap()
             .trial_decrypt(&rf.to_ivk(Scope::External))
             .remove(0);
         assert_eq!(received.note.value().inner(), 60);

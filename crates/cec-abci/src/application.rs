@@ -196,6 +196,12 @@ impl CecApplication {
         writer: Arc<DurableWriter>,
         genesis: Arc<ApplicationGenesis>,
     ) -> Result<Self, cec_store::StoreError> {
+        // The explicit evaluation genesis factory authorizes offline replay,
+        // never a live ABCI application. Refuse before consulting its writer or
+        // creating proposal caches and any reachable actionable callbacks.
+        if !genesis.ledger().descriptor().network_admission_allowed() {
+            return Err(cec_store::StoreError::Configuration);
+        }
         let snapshot = writer.snapshot()?;
         if snapshot.context() != genesis.ledger().context()
             || snapshot.genesis_hash() != genesis.ledger().genesis_hash()
@@ -225,7 +231,8 @@ impl CecApplication {
         crypto: Arc<cec_crypto::NativeCrypto>,
         binding: (cec_core::wire::Context, Id),
     ) -> Result<Self, cec_store::StoreError> {
-        if snapshot.context() != genesis.ledger().context()
+        if !genesis.ledger().descriptor().network_admission_allowed()
+            || snapshot.context() != genesis.ledger().context()
             || snapshot.genesis_hash() != genesis.ledger().genesis_hash()
             || snapshot.context() != binding.0
             || snapshot.genesis_hash() != binding.1

@@ -12,12 +12,12 @@ use crate::{
 use cec_core::block_context::{BlockContext, ConsensusTime};
 use cec_core::{
     Id,
-    certificate::{Certificate, Vote},
+    certificate::{Certificate, Receipt, Vote},
     protocol::{LocalState, Outcome, PaymentFacts},
     recovery_v2::{Candidate, Report},
     wire::{Phase, Reader},
 };
-use cec_crypto::{NativeCrypto, PaymentKind, ProfileArtifacts, VerifiedPayment};
+use cec_crypto::{CheckedPayment, NativeCrypto, PaymentKind, ProfileArtifacts};
 use cec_ledger::{CheckpointDelta, Ledger, Mode, PreparedCheckpoint};
 use ed25519_dalek::{Signer, SigningKey};
 use im::{OrdMap, OrdSet};
@@ -539,7 +539,7 @@ fn recovery_bounds(
         slots,
     })
 }
-fn facts(p: &VerifiedPayment) -> PaymentFacts {
+fn facts(p: &CheckedPayment) -> PaymentFacts {
     PaymentFacts {
         tx: *p.tx_id(),
         nullifiers: *p.nullifiers(),
@@ -1050,7 +1050,7 @@ impl State {
             && !self.local.halted()
             && (!self.recovery_enabled() || self.local.signing_permitted(phase, tx))
     }
-    fn retain_candidate(&mut self, payment: &VerifiedPayment, rc: &[u8]) -> Result<(), StoreError> {
+    fn retain_candidate(&mut self, payment: &CheckedPayment, rc: &[u8]) -> Result<(), StoreError> {
         if !self.ledger.descriptor().recovery_v2_enabled()
             || payment.kind() != PaymentKind::Ordinary
         {
@@ -1220,7 +1220,9 @@ impl State {
         assert_eq!(self.pending_intent_count, expected_count);
     }
     fn require_fast_path(&self) -> Result<(), StoreError> {
-        if self.ledger.descriptor().mode() != Mode::Cec {
+        if !self.ledger.descriptor().network_admission_allowed()
+            || self.ledger.descriptor().mode() != Mode::Cec
+        {
             return Err(StoreError::FastPathDisabled);
         }
         if self.integrity_halt || self.local.halted() {
@@ -1661,12 +1663,16 @@ impl State {
                         {
                             continue;
                         }
-                        let mut reader = Reader::new(receipt, limits.max_frame_bytes)?;
-                        let payment = reader.bytes(limits.max_transaction_bytes)?;
-                        let tx = cec_crypto::transaction_id(payment);
-                        let rc = reader
-                            .bytes(Certificate::max_size(self.ledger.descriptor().roster())?)?;
-                        records.push(Record::new("rc", keyed_variant(tx, rc), rc));
+                        let decoded = Receipt::decode_selected(
+                            receipt,
+                            &self.ledger.context(),
+                            self.ledger.descriptor().roster(),
+                            limits.max_transaction_bytes,
+                            self.ledger.descriptor().receipt_profile(),
+                        )?;
+                        let tx = decoded.reserve.tx_id();
+                        let rc = decoded.reserve.certificate().encode()?;
+                        records.push(Record::new("rc", keyed_variant(tx, &rc), rc));
                         records.push(Record::new("receipts", keyed_variant(tx, receipt), receipt));
                     }
                 }
@@ -2079,6 +2085,9 @@ impl Inner {
         phase: Phase,
         tx: Id,
     ) -> Result<VoteOutcome, StoreError> {
+        if !self.state.ledger.descriptor().network_admission_allowed() {
+            return Err(StoreError::FastPathDisabled);
+        }
         if self.failed || self.state.integrity_halt || self.state.local.halted() {
             return Ok(VoteOutcome::SafetyHalt);
         }
@@ -2241,7 +2250,7 @@ impl DurableWriter {
             return Err(StoreError::Exists);
         }
         let mut checked_crypto =
-            NativeCrypto::checked_with_profile(profile, &genesis.context().profile)?;
+            NativeCrypto::checked_with_profile(profile, &genesis.descriptor().base_profile_id())?;
         checked_crypto
             .configure_verification(resources.proof_workers, resources.queued_verifications)?;
         let crypto = Arc::new(checked_crypto);
@@ -2344,7 +2353,7 @@ impl DurableWriter {
         let metrics = Arc::new(PerformanceMetrics::from_env());
         let (database, directory) = normalized_paths(&config)?;
         let mut checked_crypto =
-            NativeCrypto::checked_with_profile(profile, &genesis.context().profile)?;
+            NativeCrypto::checked_with_profile(profile, &genesis.descriptor().base_profile_id())?;
         checked_crypto
             .configure_verification(resources.proof_workers, resources.queued_verifications)?;
         let crypto = Arc::new(checked_crypto);
@@ -2560,6 +2569,19 @@ impl DurableWriter {
     pub fn storage_metrics(&self) -> Result<StorageMetricsSnapshot, StoreError> {
         self.lock()?.store.storage_metrics()
     }
+    /// Offline evaluation does not authorize reservation, signing or relaying.
+    fn require_network_admission(&self) -> Result<(), StoreError> {
+        if !self
+            .lock()?
+            .state
+            .ledger
+            .descriptor()
+            .network_admission_allowed()
+        {
+            return Err(StoreError::FastPathDisabled);
+        }
+        Ok(())
+    }
     fn prevalidate(&self, event: &Event) -> Result<Validated, StoreError> {
         let snapshot = self.snapshot()?;
         Validated::admission(&snapshot, &self.crypto, event)
@@ -2573,6 +2595,7 @@ impl DurableWriter {
         Ok(())
     }
     pub fn reserve(&self, payment: &[u8]) -> Result<VoteOutcome, StoreError> {
+        self.require_network_admission()?;
         self.check_request_size(payment.len(), 0)?;
         {
             let g = self.lock()?;
@@ -2606,6 +2629,7 @@ impl DurableWriter {
         g.sign(&self.crypto, Phase::Reserve, tx)
     }
     pub fn publish(&self, payment: &[u8], rc: &[u8]) -> Result<VoteOutcome, StoreError> {
+        self.require_network_admission()?;
         self.check_request_size(payment.len(), rc.len())?;
         let event = Event::Publish {
             payment: payment.to_vec(),
@@ -2629,6 +2653,7 @@ impl DurableWriter {
     /// Genuine owner-authorized recovery: durable atomic fences and exact
     /// unsigned intent precede signing, using the ordinary continuity guard.
     pub fn recover(&self, payment: &[u8]) -> Result<VoteOutcome, StoreError> {
+        self.require_network_admission()?;
         self.check_request_size(payment.len(), 0)?;
         let event = Event::Recover(payment.to_vec());
         let validated = self.prevalidate(&event)?;
@@ -2704,6 +2729,7 @@ impl DurableWriter {
     /// Recover durable unsigned intents after a crash. Each returned vote has
     /// itself passed the complete WAL+sync+external-commit path.
     pub fn resume_pending_votes(&self) -> Result<Vec<PendingVote>, StoreError> {
+        self.require_network_admission()?;
         let mut g = self.lock()?;
         if g.failed || g.state.integrity_halt || g.state.local.halted() {
             return Err(StoreError::SigningHalted);
@@ -2869,6 +2895,14 @@ impl DurableWriter {
             return Err(StoreError::Configuration);
         }
         let g = self.lock()?;
+        if g.state.ledger.descriptor().is_pndr_public_candidate()
+            && matches!(
+                family,
+                "reserve_history" | "reserve_votes" | "publish_votes" | "evidence"
+            )
+        {
+            return Err(StoreError::FastPathDisabled);
+        }
         if g.failed && matches!(family, "reserve_votes" | "publish_votes") {
             return Err(StoreError::SigningHalted);
         }
@@ -2899,6 +2933,14 @@ impl DurableWriter {
             return Err(StoreError::Limit);
         }
         let g = self.lock()?;
+        if g.state.ledger.descriptor().is_pndr_public_candidate()
+            && matches!(
+                kind,
+                ArtifactKind::ReserveVote | ArtifactKind::PublishVote | ArtifactKind::RecoverVote
+            )
+        {
+            return Err(StoreError::FastPathDisabled);
+        }
         if g.failed
             && matches!(
                 kind,
@@ -3201,6 +3243,7 @@ impl DurableWriter {
         after: Option<Id>,
         limit: usize,
     ) -> Result<PendingCheckpointPage, StoreError> {
+        self.require_network_admission()?;
         if !(1..=64).contains(&limit) {
             return Err(StoreError::Limit);
         }
@@ -3233,6 +3276,7 @@ impl DurableWriter {
         limit: usize,
     ) -> Result<PendingPublicationPage, StoreError> {
         use std::ops::Bound::{Excluded, Included};
+        self.require_network_admission()?;
         if !(1..=64).contains(&limit) {
             return Err(StoreError::Limit);
         }

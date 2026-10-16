@@ -250,7 +250,7 @@ fn payment_encode(height: u64, index: u32, first: u64, p: &VerifiedPayment) -> R
         &json!({"schema":"cec-public-payment-v1","height":height,"index":index,"first_position":first,"tx":hex::encode(p.tx_id()),"payment":hex::encode(p.bytes())}),
     )
 }
-fn payment_decode(raw: &[u8]) -> Result<PublicPaymentRow> {
+fn payment_decode(raw: &[u8], descriptor: &NetworkDescriptor) -> Result<PublicPaymentRow> {
     let v = decode(raw, 1024 * 1024)?;
     fields(
         &v,
@@ -266,8 +266,9 @@ fn payment_decode(raw: &[u8]) -> Result<PublicPaymentRow> {
     if v["schema"] != "cec-public-payment-v1" {
         return corrupt();
     }
-    let payment = bytes(&v["payment"], cec_crypto::PAYMENT_BYTES)?;
-    if payment.len() != cec_crypto::PAYMENT_BYTES {
+    let expected_len = descriptor.payment_bytes();
+    let payment = bytes(&v["payment"], expected_len)?;
+    if payment.len() != expected_len {
         return corrupt();
     }
     Ok(PublicPaymentRow {
@@ -890,8 +891,27 @@ impl PagedLedger {
         descriptor_bytes: &[u8],
         head: &PagedStateDescriptor,
     ) -> Result<Self> {
+        Self::open_selected(directory, NetworkDescriptor::parse(descriptor_bytes)?, head)
+    }
+    /// Reopen under explicit offline policy. Default open never admits the candidate.
+    #[cfg(feature = "pndr-ledger-candidate")]
+    pub fn open_pndr_evaluation(
+        directory: &Path,
+        descriptor_bytes: &[u8],
+        head: &PagedStateDescriptor,
+    ) -> Result<Self> {
+        Self::open_selected(
+            directory,
+            NetworkDescriptor::parse_pndr_evaluation(descriptor_bytes)?,
+            head,
+        )
+    }
+    fn open_selected(
+        directory: &Path,
+        descriptor: NetworkDescriptor,
+        head: &PagedStateDescriptor,
+    ) -> Result<Self> {
         head.check_shape()?;
-        let descriptor = NetworkDescriptor::parse(descriptor_bytes)?;
         if descriptor.network_id() != head.context.network
             || descriptor.profile_id() != head.context.profile
         {
@@ -1484,6 +1504,42 @@ impl PagedLedger {
         }
         Ok(())
     }
+    /// Explicit bounded offline storage audit. This walks every selected index
+    /// object and tree witness; it grants no authenticated-history capability
+    /// and does not replace common monetary replay. The caller supplies a finite
+    /// row budget before any traversal.
+    #[cfg(feature = "pndr-ledger-candidate")]
+    pub fn audit_public_storage(&mut self, max_rows: u64) -> Result<()> {
+        if !self.descriptor.is_pndr_public_candidate() {
+            return Err(LedgerError::Profile);
+        }
+        let rows = self
+            .head
+            .roots
+            .iter()
+            .try_fold(self.tree_size(), |sum, root| {
+                sum.checked_add(root.count()).ok_or(LedgerError::Arithmetic)
+            })?;
+        if rows > max_rows {
+            return Err(LedgerError::ResourceLimit);
+        }
+        for index in 0..NAMES.len() {
+            self.visit(index, &mut |_, _| Ok(()))?;
+        }
+        for position in 0..self.tree_size() {
+            self.witness(position)?;
+        }
+        for index in 0..self.head.summary.applied_count {
+            self.payment(index)?;
+        }
+        for index in 0..self.head.summary.root_count {
+            let root = self.root_at(index)?;
+            if !self.accepted_root(&root)? {
+                return corrupt();
+            }
+        }
+        Ok(())
+    }
     pub fn payment(&mut self, index: u64) -> Result<PublicPaymentRow> {
         if index >= self.head.summary.applied_count {
             return Err(LedgerError::Height);
@@ -1491,7 +1547,10 @@ impl PagedLedger {
         let raw = self
             .lookup(PAYMENTS, &key_u64(index))?
             .ok_or(LedgerError::PublicStateCorrupt)?;
-        let row = payment_decode(&raw)?;
+        let row = payment_decode(&raw, &self.descriptor)?;
+        if self.descriptor.payment_id(&row.payment)? != row.tx {
+            return corrupt();
+        }
         if row.height == 0
             || row.height > self.height()
             || (!self.descriptor.swaps_enabled()

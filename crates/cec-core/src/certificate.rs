@@ -325,6 +325,13 @@ impl Certificate {
 
 /// This is certificate/framing validation only. The native adapter must also
 /// validate `payment` before an application reports a final receipt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReceiptProfile {
+    Legacy,
+    #[cfg(feature = "pndr-ledger-candidate")]
+    PndrPublic,
+}
+
 pub struct Receipt<'a> {
     pub payment: &'a [u8],
     pub reserve: VerifiedCertificate,
@@ -337,6 +344,18 @@ impl<'a> Receipt<'a> {
         roster: &Roster,
         max_payment: usize,
     ) -> Result<Self> {
+        Self::decode_selected(raw, context, roster, max_payment, ReceiptProfile::Legacy)
+    }
+
+    /// The trusted descriptor selects the format; bytes never trigger fallback.
+    /// This authenticates certificates and framing only, not monetary validity.
+    pub fn decode_selected(
+        raw: &'a [u8],
+        context: &Context,
+        roster: &Roster,
+        max_payment: usize,
+        profile: ReceiptProfile,
+    ) -> Result<Self> {
         let max_cert = Certificate::max_size(roster)?;
         let max = max_payment
             .checked_add(max_cert.checked_mul(2).ok_or(Error::LimitExceeded)?)
@@ -344,11 +363,35 @@ impl<'a> Receipt<'a> {
             .ok_or(Error::LimitExceeded)?;
         let mut r = Reader::new(raw, max)?;
         let payment = r.bytes(max_payment)?;
-        let reserve = Certificate::decode(r.bytes(max_cert)?, roster)?.verify(context, roster)?;
-        let publish = Certificate::decode(r.bytes(max_cert)?, roster)?.verify(context, roster)?;
-        r.finish()?;
-        let id = hash("TX-ID", &[payment])?;
-        let kind = *payment.get(HEADER_SIZE - 1).ok_or(Error::Malformed)?;
+        let (reserve, publish, id, kind) = match profile {
+            ReceiptProfile::Legacy => {
+                // Preserve established legacy parsing/error precedence.
+                let reserve =
+                    Certificate::decode(r.bytes(max_cert)?, roster)?.verify(context, roster)?;
+                let publish =
+                    Certificate::decode(r.bytes(max_cert)?, roster)?.verify(context, roster)?;
+                r.finish()?;
+                (
+                    reserve,
+                    publish,
+                    hash("TX-ID", &[payment])?,
+                    *payment.get(HEADER_SIZE - 1).ok_or(Error::Malformed)?,
+                )
+            }
+            #[cfg(feature = "pndr-ledger-candidate")]
+            ReceiptProfile::PndrPublic => {
+                let reserve_bytes = r.bytes(max_cert)?;
+                let publish_bytes = r.bytes(max_cert)?;
+                r.finish()?;
+                // Fail exact framing before certificate crypto/cache work.
+                let id = crate::pndr_public_framing::receipt_identity(payment, context)?;
+                let reserve =
+                    Certificate::decode(reserve_bytes, roster)?.verify(context, roster)?;
+                let publish =
+                    Certificate::decode(publish_bytes, roster)?.verify(context, roster)?;
+                (reserve, publish, id, 1)
+            }
+        };
         let phases_valid = match kind {
             1 => reserve.phase() == Phase::Reserve && publish.phase() == Phase::Publish,
             2 => {

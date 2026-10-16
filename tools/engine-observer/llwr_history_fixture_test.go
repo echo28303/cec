@@ -435,6 +435,16 @@ func llwrDriverDigest(path string) (string, error) {
 }
 
 func llwrRunDriver(path, expected, directory string, seconds int) error {
+	return llwrRunDriverObserved(path, expected, directory, seconds, "")
+}
+
+// An optional private receipt preserves the observed child's own exit before
+// fixture assertions can replace it with a fixed runner failure class. Existing
+// callers retain their original API and lifecycle behavior.
+func llwrRunDriverObserved(path, expected, directory string, seconds int, receiptPath string) error {
+	if receiptPath != "" && receiptPath != filepath.Join(directory, "driver-command.json") {
+		return errors.New("LLWR_DRIVER_RECEIPT_PATH")
+	}
 	imageDigest, err := llwrDriverDigest(path)
 	if err != nil || len(expected) != 64 || imageDigest != expected {
 		return errors.New("LLWR_DRIVER_IDENTITY")
@@ -465,8 +475,32 @@ func llwrRunDriver(path, expected, directory string, seconds int) error {
 	if _, _, errno := syscall.Syscall6(syscall.SYS_PRCTL, 36, 1, 0, 0, 0, 0); errno != 0 {
 		return errors.New("LLWR_CHILD_SUBREAPER")
 	}
+	started := time.Now()
 	if err = command.Start(); err != nil {
 		return errors.New("LLWR_DRIVER_START")
+	}
+	var observationErr error
+	observeWait := func(reason string) {
+		if receiptPath == "" {
+			return
+		}
+		var exitCode, signal *int
+		class := "CHILD_WAIT_UNKNOWN"
+		if command.ProcessState != nil {
+			if status, ok := command.ProcessState.Sys().(syscall.WaitStatus); ok {
+				exitCode, signal, class = llwrDriverWaitOutcome(status)
+			}
+		}
+		raw, encodeErr := json.Marshal(map[string]interface{}{
+			"schema": "cec-offline-fixture-child-command-v1", "exit_code": exitCode,
+			"signal": signal, "fixed_class": class, "wait_reason": reason,
+			"elapsed_seconds": time.Since(started).Seconds(),
+		})
+		if encodeErr != nil {
+			observationErr = encodeErr
+			return
+		}
+		observationErr = llwrWrite(receiptPath, raw)
 	}
 	finished := make(chan error, 1)
 	go func() { finished <- command.Wait() }()
@@ -479,6 +513,7 @@ waiting:
 	for {
 		select {
 		case err = <-finished:
+			observeWait("COMPLETED")
 			if err != nil {
 				result = errors.New("LLWR_DRIVER_FAILED")
 			}
@@ -486,6 +521,7 @@ waiting:
 		case <-timer.C:
 			syscall.Kill(-command.Process.Pid, syscall.SIGKILL)
 			<-finished
+			observeWait("DEADLINE")
 			result = errors.New("LLWR_DRIVER_DEADLINE")
 			break waiting
 		case <-ticker.C:
@@ -494,6 +530,7 @@ waiting:
 			if e1 != nil || e2 != nil || left.Size()+right.Size() > 64*1024*1024 {
 				syscall.Kill(-command.Process.Pid, syscall.SIGKILL)
 				<-finished
+				observeWait("LOG_BOUND")
 				result = errors.New("LLWR_DRIVER_LOG_BOUND")
 				break waiting
 			}
@@ -520,7 +557,26 @@ waiting:
 			time.Sleep(10 * time.Millisecond)
 		}
 	}
+	if observationErr != nil {
+		return errors.New("LLWR_DRIVER_RECEIPT")
+	}
 	return result
+}
+
+func llwrDriverWaitOutcome(status syscall.WaitStatus) (*int, *int, string) {
+	if status.Exited() {
+		exit := status.ExitStatus()
+		class := "CHILD_EXIT_NONZERO"
+		if exit == 0 {
+			class = "CHILD_EXIT_ZERO"
+		}
+		return &exit, nil, class
+	}
+	if status.Signaled() {
+		signal := int(status.Signal())
+		return nil, &signal, "CHILD_SIGNALED"
+	}
+	return nil, nil, "CHILD_WAIT_UNKNOWN"
 }
 
 func llwrBuildExternalFixture(directory, driver, driverSHA string, seconds int) error {

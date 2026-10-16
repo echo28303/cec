@@ -1,20 +1,21 @@
 //! Fixed Ironwood V3 adapter for CEC. No alternate verifier or mock mode.
 //! Wallet secrets are native objects and deliberately excluded from Debug and Serde.
+mod anchor_hint;
+#[cfg(feature = "pndr-private-candidate")]
+pub mod pndr_contacts;
 #[cfg(feature = "pndr-private-candidate")]
 pub mod pndr_private;
 #[cfg(feature = "pndr-public-candidate")]
 pub mod pndr_public;
-#[cfg(feature = "pndr-private-candidate")]
-pub mod pndr_contacts;
-mod anchor_hint;
-mod timings;
 pub mod swap;
+mod timings;
 pub mod tree_pages;
 mod verification;
-pub use anchor_hint::{unverified_anchor_hint, UnverifiedAnchorHint};
+pub use anchor_hint::{UnverifiedAnchorHint, unverified_anchor_hint};
 use incrementalmerkletree::{Hashable, Level};
 use nonempty::NonEmpty;
 use orchard::{
+    Action, Bundle, Proof,
     builder::{Builder, BundleType},
     bundle::{Authorization, Authorized, BundleVersion, Flags},
     circuit::{ProvingKey, VerifyingKey},
@@ -24,7 +25,6 @@ use orchard::{
     primitives::redpallas,
     tree::MerkleHashOrchard,
     value::{NoteValue, ValueCommitment},
-    Action, Bundle, Proof,
 };
 use rand_core::{OsRng, RngCore as _};
 use rand_core_10::{CryptoRng, Rng, UnwrapErr};
@@ -37,9 +37,9 @@ pub use verification::{RootMembership, VerificationStats};
 use zeroize::Zeroizing;
 
 pub use orchard::{
+    Address, Note,
     keys::{FullViewingKey, IncomingViewingKey, Scope, SpendingKey},
     tree::{Anchor, MerklePath},
-    Address, Note,
 };
 
 pub const ACTIONS: usize = 2;
@@ -319,6 +319,100 @@ pub struct VerifiedPayment {
     bytes: Arc<[u8]>,
     bundle: Arc<Bundle<Authorized, i64>>,
 }
+
+/// A descriptor-selected, fully verified monetary effect. This enum adds no
+/// decryption facade to ciphertext-free payments and carries no finality claim.
+#[derive(Clone)]
+pub enum CheckedPayment {
+    Legacy(VerifiedPayment),
+    #[cfg(feature = "pndr-ledger-candidate")]
+    PndrPublic(CheckedPublicPayment),
+}
+
+/// Opaque public-only effect; only the native PNDR verifier can construct it.
+#[cfg(feature = "pndr-ledger-candidate")]
+#[derive(Clone)]
+pub struct CheckedPublicPayment {
+    tx_id: [u8; 32],
+    nullifiers: [[u8; 32]; ACTIONS],
+    commitments: [[u8; 32]; ACTIONS],
+    anchor: [u8; 32],
+    fee: u64,
+    bytes: Arc<[u8]>,
+}
+
+impl From<VerifiedPayment> for CheckedPayment {
+    fn from(payment: VerifiedPayment) -> Self {
+        Self::Legacy(payment)
+    }
+}
+
+impl CheckedPayment {
+    pub fn legacy(&self) -> Option<&VerifiedPayment> {
+        match self {
+            Self::Legacy(payment) => Some(payment),
+            #[cfg(feature = "pndr-ledger-candidate")]
+            Self::PndrPublic(_) => None,
+        }
+    }
+    pub fn tx_id(&self) -> &[u8; 32] {
+        match self {
+            Self::Legacy(payment) => payment.tx_id(),
+            #[cfg(feature = "pndr-ledger-candidate")]
+            Self::PndrPublic(payment) => &payment.tx_id,
+        }
+    }
+    pub fn nullifiers(&self) -> &[[u8; 32]; ACTIONS] {
+        match self {
+            Self::Legacy(payment) => payment.nullifiers(),
+            #[cfg(feature = "pndr-ledger-candidate")]
+            Self::PndrPublic(payment) => &payment.nullifiers,
+        }
+    }
+    pub fn commitments(&self) -> &[[u8; 32]; ACTIONS] {
+        match self {
+            Self::Legacy(payment) => payment.commitments(),
+            #[cfg(feature = "pndr-ledger-candidate")]
+            Self::PndrPublic(payment) => &payment.commitments,
+        }
+    }
+    pub fn anchor(&self) -> &[u8; 32] {
+        match self {
+            Self::Legacy(payment) => payment.anchor(),
+            #[cfg(feature = "pndr-ledger-candidate")]
+            Self::PndrPublic(payment) => &payment.anchor,
+        }
+    }
+    pub fn fee(&self) -> u64 {
+        match self {
+            Self::Legacy(payment) => payment.fee(),
+            #[cfg(feature = "pndr-ledger-candidate")]
+            Self::PndrPublic(payment) => payment.fee,
+        }
+    }
+    pub fn kind(&self) -> PaymentKind {
+        match self {
+            Self::Legacy(payment) => payment.kind(),
+            #[cfg(feature = "pndr-ledger-candidate")]
+            Self::PndrPublic(_) => PaymentKind::Ordinary,
+        }
+    }
+    pub fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Legacy(payment) => payment.bytes(),
+            #[cfg(feature = "pndr-ledger-candidate")]
+            Self::PndrPublic(payment) => &payment.bytes,
+        }
+    }
+}
+
+/// Trusted evaluation selection; never inferred from incoming payment bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaymentProfile {
+    Legacy,
+    #[cfg(feature = "pndr-ledger-candidate")]
+    PndrPublic,
+}
 impl VerifiedPayment {
     pub fn tx_id(&self) -> &[u8; 32] {
         &self.tx_id
@@ -427,6 +521,10 @@ pub struct NativeCrypto {
     proving_key: ProvingKey,
     verifying_key: VerifyingKey,
     verification: VerificationService,
+    #[cfg(feature = "pndr-ledger-candidate")]
+    checked_base: bool,
+    #[cfg(feature = "pndr-ledger-candidate")]
+    checked_public_descriptor: std::sync::OnceLock<Result<()>>,
 }
 impl Default for NativeCrypto {
     fn default() -> Self {
@@ -442,6 +540,10 @@ impl NativeCrypto {
             proving_key,
             verifying_key,
             verification: VerificationService::default(),
+            #[cfg(feature = "pndr-ledger-candidate")]
+            checked_base: false,
+            #[cfg(feature = "pndr-ledger-candidate")]
+            checked_public_descriptor: std::sync::OnceLock::new(),
         }
     }
     /// Startup check against embedded public fixtures produced by the unmodified native
@@ -520,6 +622,11 @@ impl NativeCrypto {
         verify_profile_artifacts(artifacts, expected_profile_id)?;
         let c = Self::new();
         c.verify_known_answers()?;
+        #[cfg(feature = "pndr-ledger-candidate")]
+        let c = Self {
+            checked_base: true,
+            ..c
+        };
         Ok(c)
     }
     /// Configure the shared bounded CPU service before sharing this checked instance.
@@ -536,6 +643,112 @@ impl NativeCrypto {
     }
     pub fn verification_stats(&self) -> VerificationStats {
         self.verification.stats()
+    }
+
+    #[cfg(feature = "pndr-ledger-candidate")]
+    fn check_public_profile(&self) -> Result<()> {
+        if !self.checked_base {
+            return Err(CryptoError::ProfileMismatch);
+        }
+        self.checked_public_descriptor
+            .get_or_init(pndr_public::checked_descriptor)
+            .clone()
+    }
+
+    /// Evaluation-factory preflight, before genesis or persistent-state work.
+    /// Legacy startup behavior is retained; candidate composition requires the
+    /// successful checked native startup and exact embedded S14 descriptor.
+    pub fn check_payment_profile(&self, profile: PaymentProfile) -> Result<()> {
+        match profile {
+            PaymentProfile::Legacy => Ok(()),
+            #[cfg(feature = "pndr-ledger-candidate")]
+            PaymentProfile::PndrPublic => self.check_public_profile(),
+        }
+    }
+
+    /// Bounded, context-checked advisory parsing before committed-root lookup.
+    /// This never verifies proof/signatures or authorizes any ledger mutation.
+    pub fn selected_anchor_hint(
+        &self,
+        bytes: &[u8],
+        context: &PaymentContext,
+        genesis: &[u8; 32],
+        profile: PaymentProfile,
+    ) -> Result<[u8; 32]> {
+        #[cfg(not(feature = "pndr-ledger-candidate"))]
+        let _ = genesis;
+        match profile {
+            PaymentProfile::Legacy => Ok(unverified_anchor_hint(bytes, context)?.root()),
+            #[cfg(feature = "pndr-ledger-candidate")]
+            PaymentProfile::PndrPublic => {
+                self.check_public_profile()?;
+                Ok(pndr_public::parse_context(bytes, context, genesis)?
+                    .effects
+                    .anchor)
+            }
+        }
+    }
+
+    pub fn verify_checked_payment<R: RootMembership + ?Sized>(
+        &self,
+        bytes: &[u8],
+        context: &PaymentContext,
+        genesis: &[u8; 32],
+        accepted_roots: &R,
+        profile: PaymentProfile,
+    ) -> Result<CheckedPayment> {
+        self.verify_checked_payment_lane(
+            bytes,
+            context,
+            genesis,
+            accepted_roots,
+            profile,
+            Lane::Consensus,
+        )
+    }
+
+    /// Bounded evaluation admission; this grants no network-admission authority.
+    pub fn verify_checked_payment_admission<R: RootMembership + ?Sized>(
+        &self,
+        bytes: &[u8],
+        context: &PaymentContext,
+        genesis: &[u8; 32],
+        accepted_roots: &R,
+        profile: PaymentProfile,
+    ) -> Result<CheckedPayment> {
+        self.verify_checked_payment_lane(
+            bytes,
+            context,
+            genesis,
+            accepted_roots,
+            profile,
+            Lane::Admission,
+        )
+    }
+
+    fn verify_checked_payment_lane<R: RootMembership + ?Sized>(
+        &self,
+        bytes: &[u8],
+        context: &PaymentContext,
+        genesis: &[u8; 32],
+        accepted_roots: &R,
+        profile: PaymentProfile,
+        lane: Lane,
+    ) -> Result<CheckedPayment> {
+        #[cfg(not(feature = "pndr-ledger-candidate"))]
+        let _ = genesis;
+        match profile {
+            PaymentProfile::Legacy => self
+                .verify_payment_lane(bytes, context, accepted_roots, lane)
+                .map(Into::into),
+            #[cfg(feature = "pndr-ledger-candidate")]
+            PaymentProfile::PndrPublic => {
+                self.check_public_profile()?;
+                pndr_public::verify_lane(self, context, genesis, bytes, accepted_roots, lane)
+                    .map(Into::into)
+                    .map_err(Into::into)
+            }
+        }
     }
     /// Compatibility entry point: complete consensus verification, with a correct
     /// cold path under local cache/queue pressure. Root membership is always current.

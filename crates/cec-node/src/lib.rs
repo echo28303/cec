@@ -67,12 +67,17 @@ pub struct Node {
     anchor_sync: Arc<anchor_sync::Shared>,
 }
 impl Node {
+    /// Candidate evaluation never authorizes a node API, queue or network path.
+    pub(crate) fn require_network_admission(&self) -> Result<()> {
+        require_network_admission(&self.descriptor)
+    }
     /// Called only on bounded blocking workers. This is an operational
     /// admission threshold, never an input to checkpoint validity.
     pub(crate) fn reservation_space(&self) -> Result<()> {
         health::reservation_space(&self.database, self.minimum_free_disk_bytes)
     }
     pub fn require_ready(&self) -> Result<()> {
+        self.require_network_admission()?;
         metrics::readiness(self.ready.load(Ordering::Acquire), || {
             self.anchor_sync.admission.paused()
         })
@@ -231,6 +236,7 @@ impl Node {
         self.submit_kind(payment_b64, 1).await
     }
     async fn submit_kind(self: &Arc<Self>, payment_b64: String, kind: u8) -> Result<Value> {
+        self.require_network_admission()?;
         let request_started = self.metrics.bench_timestamp();
         let mut tx = None;
         let mut tx_bytes = None;
@@ -408,6 +414,7 @@ impl Node {
         request: Request,
         authorization: Option<String>,
     ) -> Result<Value> {
+        self.require_network_admission()?;
         match request {
             Request::GetSwapCapabilities => Ok(swap::capabilities(self)),
             Request::SubmitSwapSeal { lock_b64 } => swap::seal(self.clone(), lock_b64).await,
@@ -568,5 +575,49 @@ impl Node {
                 Response::error(code)
             }
         }
+    }
+}
+
+/// Shared production policy guard, checked before action or API projection.
+pub fn require_network_admission(descriptor: &NetworkDescriptor) -> Result<()> {
+    if !descriptor.network_admission_allowed() {
+        return Err(Code::FastPathDisabled);
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "pndr-ledger-candidate"))]
+#[test]
+fn pndr_evaluation_descriptor_never_authorizes_node_consumers() {
+    let mut descriptor: Value = serde_json::from_slice(include_bytes!(
+        "../../../artifacts/ledger-vectors/network-descriptor.json"
+    ))
+    .unwrap();
+    descriptor["schema_version"] = "cec-network-descriptor-pndr-public-v1".into();
+    descriptor["profile_id_hex"] = hex::encode(cec_crypto::pndr_public::descriptor_id()).into();
+    descriptor["base_profile_id_hex"] = hex::encode(cec_crypto::reference_profile_id()).into();
+    descriptor["consensus_limits"]["max_transaction_bytes"] = cec_crypto::pndr_public::T_LEN.into();
+    let bytes = cec_core::cj::encode(&descriptor).unwrap();
+    assert!(NetworkDescriptor::parse(&bytes).is_err());
+    let evaluation = NetworkDescriptor::parse_pndr_evaluation(&bytes).unwrap();
+    // This is the exact production guard used before node startup, request
+    // dispatch, peer framing, queues, control work and API projections.
+    assert_eq!(
+        require_network_admission(&evaluation),
+        Err(Code::FastPathDisabled)
+    );
+    let legacy = NetworkDescriptor::parse(include_bytes!(
+        "../../../artifacts/ledger-vectors/network-descriptor.json"
+    ))
+    .unwrap();
+    assert_eq!(require_network_admission(&legacy), Ok(()));
+    // These unsupported routes are refused by the actual strict API parser,
+    // before an operation or owned-note/ciphertext lookup can be constructed.
+    for raw in [
+        br#"{"operation":"get_owned_notes"}"#.as_slice(),
+        br#"{"operation":"get_ciphertext"}"#.as_slice(),
+        br#"{"operation":"get_artifact","tx_id_hex":"","kind":"ciphertext"}"#.as_slice(),
+    ] {
+        assert!(serde_json::from_slice::<cec_api::Request>(raw).is_err());
     }
 }

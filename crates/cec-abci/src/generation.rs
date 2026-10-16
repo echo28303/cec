@@ -60,6 +60,9 @@ fn check_run(run: &Path) -> CliResult<()> {
 }
 
 fn checkpoint_entry(writer: &DurableWriter, ledger: &Ledger, payment: &[u8]) -> CliResult<Vec<u8>> {
+    if ledger.descriptor().is_pndr_public_candidate() {
+        return Err("CEC_FIXTURE_LEGACY_ONLY".into());
+    }
     let mut entry = Vec::new();
     if ledger.descriptor().mode() == Mode::BftControl {
         put_bytes(&mut entry, payment)?;
@@ -275,13 +278,22 @@ pub fn build_replay_spend(
         config,
         profile.artifacts(),
     )?;
+    // This historical fixture path decrypts ciphertext-bearing legacy notes.
+    // PNDR public replay has no wallet import authority or decryption fallback.
+    if genesis.ledger().descriptor().is_pndr_public_candidate() {
+        return Err("CEC_FIXTURE_LEGACY_ONLY".into());
+    }
     let replay = VerifiedReplay::replay(&genesis, helper, engine_genesis, blocks, height)?;
     let recipient = read_spending_key(&run.join("wallets/recipient.key"))?;
     let receiver = read_spending_key(&run.join("wallets/alice.key"))?;
     let ivk = FullViewingKey::from(&recipient).to_ivk(Scope::External);
     let mut owned = None;
     for committed in replay.ledger().committed_payments() {
-        for note in committed.payment().trial_decrypt(&ivk) {
+        let legacy = committed
+            .payment()
+            .legacy()
+            .ok_or("CEC_FIXTURE_LEGACY_ONLY")?;
+        for note in legacy.trial_decrypt(&ivk) {
             if owned
                 .as_ref()
                 .is_none_or(|(old, _): &(cec_crypto::ReceivedNote, u64)| {
