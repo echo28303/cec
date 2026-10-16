@@ -1,7 +1,7 @@
 //! Paged complete PUBLIC ledger state. Selected descriptors are DATA, not
 //! independently authenticated native history. Only the observer's protected
 //! joint head may supply this state to a wallet's verified replay capability.
-use crate::genesis_import_observation::{GenesisImportObservation, Stage, measure};
+use crate::genesis_import_observation::{measure, GenesisImportObservation, Stage};
 use crate::page_store::{self, Budget, Change, Coverage, Cursor, PageStore, Root};
 use crate::state_view::{
     self, Evaluation, Evaluator, MemoryView, SealData, StateSummary, StateView,
@@ -11,9 +11,9 @@ use crate::{
 };
 use cec_core::{cj, recovery_v2::Disposition};
 use cec_crypto::tree_pages::{
-    MAX_PAGED_APPEND, PagedCommitmentTree, TreePageDescriptor, TreePageWork,
+    PagedCommitmentTree, TreePageDescriptor, TreePageWork, MAX_PAGED_APPEND,
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -558,6 +558,7 @@ pub struct PagedLedger {
     swap_store: Option<PageStore>,
     work: PagedLedgerWork,
     tree: PagedCommitmentTree,
+    read_access: page_store::ReadAccess,
     previous_selected_tree_work: TreePageWork,
     selected_tree_work_unknown_attempts: u64,
     last_candidate_tree_work: Option<TreePageWork>,
@@ -915,6 +916,7 @@ impl PagedLedger {
                 swap_store,
                 work: PagedLedgerWork::default(),
                 tree,
+                read_access: access,
                 previous_selected_tree_work: TreePageWork::default(),
                 selected_tree_work_unknown_attempts: 0,
                 last_candidate_tree_work: None,
@@ -1025,6 +1027,7 @@ impl PagedLedger {
             swap_store,
             work: PagedLedgerWork::default(),
             tree,
+            read_access: access,
             previous_selected_tree_work: TreePageWork::default(),
             selected_tree_work_unknown_attempts: 0,
             last_candidate_tree_work: None,
@@ -1304,11 +1307,13 @@ impl PagedLedger {
             self.head.recovery_digest
         };
         self.last_candidate_tree_work = None;
-        let mut tree = PagedCommitmentTree::open(
+        let mut tree = PagedCommitmentTree::open_observed_with_access(
             &self.directory.join("orchard"),
             &self.head.tree,
             8,
             MAX_PAGED_APPEND,
+            false,
+            self.read_access,
         )
         .map_err(tree_error)?;
         tree.set_publication_budget(self.publication_budget.clone());
@@ -1487,11 +1492,13 @@ impl PagedLedger {
             return Err(LedgerError::Height);
         }
         let previous_work = self.tree_work()?;
-        let opened = PagedCommitmentTree::open(
+        let opened = PagedCommitmentTree::open_observed_with_access(
             &self.directory.join("orchard"),
             &prepared.next.tree,
             8,
             MAX_PAGED_APPEND,
+            false,
+            self.read_access,
         );
         let mut tree = match opened {
             Ok(tree) => tree,
@@ -2030,12 +2037,10 @@ mod tests {
         .unwrap();
         assert_eq!(expected, rebuilt.descriptor().encode().unwrap());
         assert_eq!(rebuilt.tree_work().unwrap().pages_written, 0);
-        assert!(
-            rebuilt
-                .index_work()
-                .iter()
-                .all(|work| work.object_writes == 0)
-        );
+        assert!(rebuilt
+            .index_work()
+            .iter()
+            .all(|work| work.object_writes == 0));
         assert_eq!(trace.snapshot()["spans"].as_array().unwrap().len(), 13);
     }
     #[test]
@@ -2079,11 +2084,9 @@ mod tests {
         for (nf, tx) in memory.spends() {
             assert_eq!(old_view.spend(nf).unwrap(), Some(*tx));
         }
-        assert!(
-            old_view
-                .root_at(memory.accepted_roots().len() as u64)
-                .is_err()
-        );
+        assert!(old_view
+            .root_at(memory.accepted_roots().len() as u64)
+            .is_err());
         let before_retry = old_view.stores[ROOTS].work();
         let prepared = old_view
             .prepare(&crypto, 1, std::slice::from_ref(&entry))
@@ -2154,6 +2157,79 @@ mod tests {
             b"corrupt matching immutable object"
         );
     }
+    #[test]
+    #[ignore = "genuine public fixture; optimized private page policy regression"]
+    fn explicit_owner_readonly_survives_materialize_activate_and_reopen() {
+        use std::os::unix::fs::PermissionsExt;
+        let (crypto, mut memory, entry) = fixture();
+        let shared_dir = Directory::new();
+        let private_dir = Directory::new();
+        let mut shared = PagedLedger::import_genesis(&shared_dir.0, &memory).unwrap();
+        let mut private =
+            PagedLedger::import_genesis_reusing_objects_observed_budgeted_with_access(
+                &private_dir.0,
+                &memory,
+                None,
+                None,
+                page_store::ReadAccess::OwnerReadOnly,
+            )
+            .unwrap();
+        let objects = |directory: &Path, mode: u32| {
+            let mut pages = std::collections::BTreeMap::new();
+            for entry in std::fs::read_dir(directory.join("orchard")).unwrap() {
+                let entry = entry.unwrap();
+                let metadata = std::fs::symlink_metadata(entry.path()).unwrap();
+                assert!(metadata.is_file() && !metadata.file_type().is_symlink());
+                assert_eq!(metadata.permissions().mode() & 0o7777, mode);
+                pages.insert(entry.file_name(), std::fs::read(entry.path()).unwrap());
+            }
+            pages
+        };
+        let genesis_pages = objects(&private_dir.0, 0o400).len();
+        assert_eq!(
+            objects(&shared_dir.0, 0o444),
+            objects(&private_dir.0, 0o400)
+        );
+        for (height, entries) in [(1, vec![entry]), (2, vec![])] {
+            let expected = memory.prepare(&crypto, height, &entries).unwrap();
+            let public = shared.prepare(&crypto, height, &entries).unwrap();
+            let owner = private.prepare(&crypto, height, &entries).unwrap();
+            assert_eq!(owner.state_hash(), expected.state_hash());
+            assert_eq!(owner.root(), expected.root());
+            assert_eq!(owner.state_hash(), public.state_hash());
+            // The first real monetary checkpoint must create new tree pages;
+            // checking genesis files alone would miss the default-open bug.
+            if height == 1 {
+                assert!(objects(&private_dir.0, 0o400).len() > genesis_pages);
+            }
+            assert_eq!(
+                objects(&shared_dir.0, 0o444),
+                objects(&private_dir.0, 0o400)
+            );
+            shared.activate(&public).unwrap();
+            private.activate(&owner).unwrap();
+            memory.activate(&expected).unwrap();
+            assert_eq!(private.state_hash(), memory.state_hash());
+            assert_eq!(
+                private.descriptor().encode().unwrap(),
+                shared.descriptor().encode().unwrap()
+            );
+            assert_eq!(
+                objects(&shared_dir.0, 0o444),
+                objects(&private_dir.0, 0o400)
+            );
+            let selected = private.descriptor();
+            drop(private);
+            private = PagedLedger::open_selected(
+                &private_dir.0,
+                memory.descriptor().clone(),
+                &selected,
+                page_store::ReadAccess::OwnerReadOnly,
+            )
+            .unwrap();
+        }
+    }
+
     #[test]
     #[ignore = "genuine native public fixture; run optimized component slot"]
     fn ordinary_full_memory_paged_differential_empty_duplicates_reopen_and_suffix() {
@@ -2231,7 +2307,7 @@ mod tests {
     fn genuine_v2_seal_resolve_paged_memory_exact_hash_fee_scope_and_raw_proof_reopen() {
         use cec_core::recovery_v2::{Report, Seal};
         use cec_crypto::{
-            FullViewingKey, PaymentOutput, Scope, SpendInput, SpendingKey, generate_spending_key,
+            generate_spending_key, FullViewingKey, PaymentOutput, Scope, SpendInput, SpendingKey,
         };
         use ed25519_dalek::{Signer, SigningKey};
         use libp2p_identity::Keypair;
@@ -2428,13 +2504,11 @@ mod tests {
         paged.activate(&b).unwrap();
         assert!(paged.unresolved_seals(None, 16).unwrap().rows.is_empty());
         for nf in &scope {
-            assert!(
-                paged
-                    .unresolved_seals_for_nullifier(nf, None, 16)
-                    .unwrap()
-                    .rows
-                    .is_empty()
-            );
+            assert!(paged
+                .unresolved_seals_for_nullifier(nf, None, 16)
+                .unwrap()
+                .rows
+                .is_empty());
             assert_eq!(paged.sealed_by(nf).unwrap(), Some(seal_id));
         }
         // Old rooted DATA remains readable; deleting current refs deletes no
