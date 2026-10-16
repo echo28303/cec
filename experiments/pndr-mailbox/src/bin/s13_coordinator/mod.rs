@@ -48,6 +48,7 @@ enum FenceStep {
     Reconcile = 14,
     Record = 15,
     Writer = 16,
+    Bounds = 17,
 }
 #[derive(Clone, Copy)]
 #[repr(u8)]
@@ -85,6 +86,66 @@ fn fence_result<T>(
 fn fence_step<T>(step: FenceStep, domain: FenceDomain, result: Result<T>) -> Result<T> {
     fence_result(&mut std::io::stderr().lock(), step, domain, result)
 }
+// Input is a complete authenticated catalog prefix; references remain DATA.
+// Preserve the existing eligibility and covered union, independently per domain.
+fn retained_closure_references(
+    catalog: &c::VerifiedCatalogPrefix,
+    closure_members: &[[u8; 140]],
+    mut now: impl FnMut() -> Result<u64>,
+) -> Result<(Vec<[u8; 64]>, std::collections::BTreeSet<[u8; 140]>)> {
+    let mut covered = std::collections::BTreeSet::new();
+    let mut candidates = Vec::new();
+    for protected in catalog.retained_sets() {
+        let fields = protected.fields();
+        if protected.current_at(now()?).is_ok()
+            && fields
+                .members
+                .iter()
+                .all(|m| closure_members.contains(&encode_association(m)))
+        {
+            let members = fields
+                .members
+                .iter()
+                .map(encode_association)
+                .collect::<Vec<_>>();
+            covered.extend(members.iter().copied());
+            let mut reference = [0; 64];
+            reference[..32].copy_from_slice(&fields.original_grant);
+            reference[32..].copy_from_slice(&fields.original_request);
+            candidates.push((reference, members, fields.until));
+        }
+    }
+    // Catalog order is canonical (original_grant, original_request). Remove
+    // a candidate only when every member retains other eligible protection
+    // through at least that candidate's authenticated term. Thus every member's
+    // maximum eligible horizon is preserved; equal-term ties prefer earlier
+    // canonical references. No row, membership, funding or obligation changes.
+    let mut retain = vec![true; candidates.len()];
+    for index in (0..candidates.len()).rev() {
+        let (_, members, until) = &candidates[index];
+        if members.iter().all(|member| {
+            candidates
+                .iter()
+                .enumerate()
+                .any(|(other, (_, covering, through))| {
+                    other != index && retain[other] && through >= until && covering.contains(member)
+                })
+        }) {
+            retain[index] = false;
+        }
+    }
+    let references = candidates
+        .into_iter()
+        .zip(retain)
+        .filter_map(|((reference, _, _), retain)| retain.then_some(reference))
+        .collect();
+    Ok((references, covered))
+}
+fn closure_set_room(sets: &[[u8; 64]]) -> Result<()> {
+    // The unchanged bound reserves one reference for the new FENCE intent.
+    l::need(sets.len() < w::MAX_SETS)
+}
+
 fn wire<T>(v: aw::Result<T>) -> Result<T> {
     v.map_err(|_| Error::Denied)
 }
@@ -1002,25 +1063,8 @@ impl S13 {
             domain_tag,
             self.coordinator.catalog(domain),
         )?;
-        let mut covered = std::collections::BTreeSet::new();
-        let mut sets = Vec::new();
-        for protected in catalog.retained_sets() {
-            let fields = protected.fields();
-            if protected.current_at(self.coordinator.now()?).is_ok()
-                && fields
-                    .members
-                    .iter()
-                    .all(|m| closure.members.contains(&encode_association(m)))
-            {
-                for member in &fields.members {
-                    covered.insert(encode_association(member));
-                }
-                let mut reference = [0; 64];
-                reference[..32].copy_from_slice(&fields.original_grant);
-                reference[32..].copy_from_slice(&fields.original_request);
-                sets.push(reference);
-            }
-        }
+        let (mut sets, covered) =
+            retained_closure_references(&catalog, &closure.members, || self.coordinator.now())?;
         let mut groups = std::collections::BTreeMap::<usize, Vec<a::Association>>::new();
         for member in &closure.members {
             if !covered.contains(member) {
@@ -1048,7 +1092,7 @@ impl S13 {
                 batch += 1;
             }
         }
-        l::need(sets.len() < w::MAX_SETS)?;
+        fence_step(FenceStep::Bounds, domain_tag, closure_set_room(&sets))?;
         closure.sets = sets;
         Ok(batch)
     }
@@ -2132,6 +2176,248 @@ pub(super) fn main() {
 mod tests {
     use super::*;
     #[test]
+    fn retained_protection_references_remove_only_real_catalog_redundancy() -> Result<()> {
+        use pndr_mailbox::store::Store;
+        use std::os::unix::fs::DirBuilderExt;
+        use std::sync::Arc;
+
+        struct Clock;
+        impl a::Clock for Clock {
+            fn seconds(&self) -> Result<u64> {
+                Ok(100)
+            }
+        }
+        // Same explicitly supplied private fixture convention as C12; never use
+        // a historical wallet, mutable artifact, or an implicit temporary root.
+        let parent = PathBuf::from(std::env::var_os("PNDR_S13_PRIVATE_DIR").ok_or(Error::Invalid)?);
+        s13_path(&parent)?;
+        pndr_mailbox::private_root(&parent)?;
+        let nonce = l::random()?;
+        let suffix: String = nonce[..8].iter().map(|b| format!("{b:02x}")).collect();
+        let root = parent.join(format!("protection-references-{suffix}"));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .map_err(|_| Error::StorageUnavailable)?;
+        let clock = root.join("clock");
+        l::write(&clock, &100u64.to_be_bytes())?;
+        let domain =
+            l::provision_s13_domain(&root.join("provider"), l::random()?, l::random()?, &clock)?;
+        let metrics = Arc::new(Metrics::default());
+        let store = Store::open_with_clock(&domain.root, metrics.clone(), Arc::new(Clock))?;
+        let reserve = domain
+            .permissions
+            .iter()
+            .find(|cap| cap.fields().right == 1)
+            .ok_or(Error::Invalid)?;
+        let protect = domain
+            .permissions
+            .iter()
+            .find(|cap| cap.fields().right == 2 && cap.fields().stage == reserve.fields().stage)
+            .ok_or(Error::Invalid)?;
+        let call = |operation, capability: &a::Permission, query, body: &[u8]| -> Result<Vec<u8>> {
+            let raw = a::request(operation, capability, query, body)?;
+            let header = a::Header10::parse(
+                raw.len() - 4,
+                &raw[4..4 + a::HEADER],
+                &store.pin(),
+                &metrics,
+            )?;
+            store.handle10(&header, &raw[4 + a::HEADER..])
+        };
+        let put = |byte| -> Result<[u8; 140]> {
+            let object = l::random()?;
+            let bytes = [byte];
+            let mut body = call(
+                1,
+                reserve,
+                object,
+                &a::reserve_body(object, 1, p::hash(&bytes, &metrics), 140),
+            )?;
+            body.extend(bytes);
+            let receipt = p::Receipt::verify(
+                &call(2, reserve, object, &body)?,
+                &domain.enrollment.pin,
+                &domain.enrollment.namespace,
+                &object,
+                &metrics,
+            )?;
+            receipt.verify_bytes(&bytes, &metrics)?;
+            Ok(encode_association(&a::Association::from_receipt(&receipt)))
+        };
+        let protect_one = |member: &[u8; 140], request: u8, until: u64| -> Result<[u8; 64]> {
+            let mut query = [0; 32];
+            query[31] = request;
+            call(
+                3,
+                protect,
+                query,
+                &a::protect_body(until, &[decode_association(member)?])?,
+            )?;
+            let mut reference = [0; 64];
+            reference[..32].copy_from_slice(&protect.fields().grant);
+            reference[32..].copy_from_slice(&query);
+            Ok(reference)
+        };
+        let prefix = || -> Result<c::VerifiedCatalogPrefix> {
+            let enrollment = &domain.catalog;
+            let catalog_call = |operation, query, body: &[u8]| -> Result<Vec<u8>> {
+                let raw = c::request(operation, enrollment.discover(), query, body)?;
+                let header = c::Header11::parse(
+                    raw.len() - 4,
+                    &raw[4..4 + c::HEADER],
+                    &store.pin(),
+                    &metrics,
+                )?;
+                store.handle11(&header, &raw[4 + c::HEADER..])
+            };
+            let query = l::random()?;
+            let raw = catalog_call(1, query, &[])?;
+            let head = c::Head::verify(&raw, enrollment, &query, &metrics)?;
+            let mut verifier = c::Verifier::begin(enrollment.clone(), &raw, query, None, &metrics)
+                .map_err(|_| Error::Invalid)?;
+            let mut offset = 0;
+            while offset < head.count() {
+                let query = l::random()?;
+                let limit = enrollment.discover().max_page();
+                verifier
+                    .accept(
+                        &catalog_call(2, query, &c::page_body(&head, offset, limit))?,
+                        query,
+                        limit,
+                        &metrics,
+                    )
+                    .map_err(|_| Error::Invalid)?;
+                offset = (offset + u64::from(limit)).min(head.count());
+            }
+            verifier.finish().map_err(|_| Error::Invalid)
+        };
+        let metadata = |prefix: &c::VerifiedCatalogPrefix| {
+            (
+                prefix.count(),
+                prefix.tail(),
+                prefix
+                    .objects()
+                    .iter()
+                    .map(|row| row.bytes().to_vec())
+                    .collect::<Vec<_>>(),
+                prefix
+                    .retained_sets()
+                    .iter()
+                    .map(|row| row.bytes().to_vec())
+                    .collect::<Vec<_>>(),
+            )
+        };
+
+        let member = put(7)?;
+        for request in 1..=12 {
+            protect_one(&member, request, 1000)?;
+        }
+        let catalog = prefix()?;
+        assert_eq!(catalog.objects().len(), 1);
+        assert_eq!(catalog.retained_sets().len(), 12);
+        let before_metadata = metadata(&catalog);
+        let before_counts = store.audit()?;
+        let before_metrics = metrics.snapshot_s12();
+        let (sets, covered) = retained_closure_references(&catalog, &[member], || Ok(100))?;
+        // Baseline extraction returns12: this is the required pre-fix failure.
+        assert_eq!(closure_set_room(&sets), Ok(()));
+        assert_eq!(sets.len(), 1);
+        assert_eq!(covered, std::collections::BTreeSet::from([member]));
+        let expected = catalog
+            .retained_sets()
+            .iter()
+            .map(|row| {
+                let fields = row.fields();
+                let mut reference = [0; 64];
+                reference[..32].copy_from_slice(&fields.original_grant);
+                reference[32..].copy_from_slice(&fields.original_request);
+                reference
+            })
+            .min()
+            .ok_or(Error::Invalid)?;
+        assert!(sets == vec![expected]);
+        assert!(metrics.snapshot_s12() == before_metrics);
+        assert!(store.audit()? == before_counts);
+        assert!(metadata(&prefix()?) == before_metadata);
+        assert_eq!(catalog.retained_sets().len(), 12);
+
+        let mut members = vec![member];
+        for (index, byte) in (8..19).enumerate() {
+            let member = put(byte)?;
+            protect_one(&member, 13 + index as u8, 1000)?;
+            members.push(member);
+        }
+        let catalog = prefix()?;
+        assert_eq!(catalog.objects().len(), 12);
+        assert_eq!(catalog.retained_sets().len(), 23);
+        let before_metadata = metadata(&catalog);
+        let before_counts = store.audit()?;
+        let before_metrics = metrics.snapshot_s12();
+        let (sets, covered) = retained_closure_references(&catalog, &members, || Ok(100))?;
+        assert_eq!(sets.len(), w::MAX_SETS);
+        assert!(
+            covered
+                == members
+                    .iter()
+                    .copied()
+                    .collect::<std::collections::BTreeSet<_>>()
+        );
+        assert_eq!(closure_set_room(&sets), Err(Error::Invalid));
+        // Outside-closure and expired references never enter the chosen cover.
+        let (subset, covered) = retained_closure_references(&catalog, &[member], || Ok(100))?;
+        assert_eq!(subset.len(), 1);
+        assert_eq!(covered, std::collections::BTreeSet::from([member]));
+        let (expired, covered) = retained_closure_references(&catalog, &members, || Ok(1000))?;
+        assert!(expired.is_empty() && covered.is_empty());
+        assert!(matches!(
+            retained_closure_references(&catalog, &members, || Err(Error::StorageUnavailable)),
+            Err(Error::StorageUnavailable)
+        ));
+        assert!(metrics.snapshot_s12() == before_metrics);
+        assert!(store.audit()? == before_counts);
+        assert!(metadata(&prefix()?) == before_metadata);
+        // Legal policy terms are now+drain=120 and max_funded_until=1000:
+        // unchanged laboratory drain20, now100, admission cutoff200. Requests
+        // 24 then25 share the same sponsor, forcing canonical short-before-long.
+        let horizon_member = put(31)?;
+        let short = protect_one(&horizon_member, 24, 120)?;
+        let long = protect_one(&horizon_member, 25, 1000)?;
+        assert!(short < long);
+        let catalog = prefix()?;
+        assert_eq!(catalog.objects().len(), 13);
+        assert_eq!(catalog.retained_sets().len(), 25);
+        let horizon_sets = catalog
+            .retained_sets()
+            .iter()
+            .filter(|row| {
+                row.fields()
+                    .members
+                    .iter()
+                    .any(|association| encode_association(association) == horizon_member)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(horizon_sets.len(), 2);
+        assert_eq!(horizon_sets[0].fields().until, 120);
+        assert_eq!(horizon_sets[1].fields().until, 1000);
+        let before_metadata = metadata(&catalog);
+        let before_counts = store.audit()?;
+        let before_metrics = metrics.snapshot_s12();
+        for now in [100, 120, 999] {
+            let (sets, covered) =
+                retained_closure_references(&catalog, &[horizon_member], || Ok(now))?;
+            closure_set_room(&sets)?;
+            assert_eq!(sets.len(), 1);
+            assert!(sets[0] == long);
+            assert_eq!(covered, std::collections::BTreeSet::from([horizon_member]));
+        }
+        assert!(metrics.snapshot_s12() == before_metrics);
+        assert!(store.audit()? == before_counts);
+        assert!(metadata(&prefix()?) == before_metadata);
+        assert_eq!(catalog.retained_sets().len(), 25);
+        Ok(())
+    }
+    #[test]
     fn owner_fence_diagnostic_preserves_results_and_exports_only_closed_classes() {
         struct Sentinel {
             private_payload: &'static str,
@@ -2166,6 +2452,23 @@ mod tests {
         );
         assert!(matches!(unexpected, Err(Error::IntegrityFailure)));
         assert_eq!(output, b"S13_OWNER_FENCE_FAILURE step=5 domain=3 class=6\n");
+        assert!(
+            !output
+                .windows(PRIVATE.len())
+                .any(|bytes| bytes == PRIVATE.as_bytes())
+        );
+        output.clear();
+        let bounds = fence_result::<Sentinel>(
+            &mut output,
+            FenceStep::Bounds,
+            FenceDomain::B,
+            Err(Error::Invalid),
+        );
+        assert!(matches!(bounds, Err(Error::Invalid)));
+        assert_eq!(
+            output,
+            b"S13_OWNER_FENCE_FAILURE step=17 domain=2 class=2\n"
+        );
         assert!(
             !output
                 .windows(PRIVATE.len())
