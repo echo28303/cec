@@ -532,7 +532,7 @@ fn eligible(r: &mut Receiver, nf: [u8; 32]) -> bool {
 }
 
 fn native_cases() -> Check {
-    use crate::pndr_envelope;
+    use crate::pndr_envelope::{self, ErrorKind};
     use std::time::Duration;
     let f = Fixture::load()?;
     let parent_nf = f.expected_nf(0, 0, 1)?;
@@ -557,14 +557,20 @@ fn native_cases() -> Check {
         )?;
         let context = f.grant(1, 1, Purpose::Note)?.context().clone();
         need(
-            open(&frame, &DeliveryGrant::new([0; 32], context)).is_err(),
+            matches!(
+                open(&frame, &DeliveryGrant::new([0; 32], context)),
+                Err(error) if error.kind() == ErrorKind::Authentication
+            ),
             "WRONG_KEY_NO_TOKEN",
         )?;
         let mut corrupt = frame.to_vec();
         let last = corrupt.len() - 1;
         corrupt[last] ^= 1;
         need(
-            open(&corrupt, &f.grant(1, 1, Purpose::Note)?).is_err(),
+            matches!(
+                open(&corrupt, &f.grant(1, 1, Purpose::Note)?),
+                Err(error) if error.kind() == ErrorKind::Authentication
+            ),
             "WRONG_TAG_NO_TOKEN",
         )
     })?;
@@ -576,21 +582,26 @@ fn native_cases() -> Check {
             "foreign-genesis",
         ] {
             need(
-                open(
-                    &f.raw(&format!("package-0-0-{label}-frame.bin"))?,
-                    &f.grant(1, 1, Purpose::Note)?,
-                )
-                .is_err(),
+                matches!(
+                    open(
+                        &f.raw(&format!("package-0-0-{label}-frame.bin"))?,
+                        &f.grant(1, 1, Purpose::Note)?,
+                    ),
+                    Err(error) if error.kind() == ErrorKind::Authentication
+                ),
                 "FOREIGN_TRUSTED_DOMAIN_REFUSED",
             )?;
         }
         let frame = f.raw("package-0-0-frame.bin")?;
-        for grant in [
-            f.grant(2, 1, Purpose::Note)?,
-            f.grant(1, 2, Purpose::Note)?,
-            f.grant(1, 1, Purpose::LaterReference)?,
+        for (grant, expected) in [
+            (f.grant(2, 1, Purpose::Note)?, ErrorKind::Authentication),
+            (f.grant(1, 2, Purpose::Note)?, ErrorKind::Authentication),
+            (f.grant(1, 1, Purpose::LaterReference)?, ErrorKind::Input),
         ] {
-            need(open(&frame, &grant).is_err(), "TRUSTED_SCOPE_REFUSED")?;
+            need(
+                matches!(open(&frame, &grant), Err(error) if error.kind() == expected),
+                "TRUSTED_SCOPE_REFUSED",
+            )?;
         }
         need(
             open(&frame, &f.grant(1, 1, Purpose::Note)?).is_ok(),
@@ -680,10 +691,16 @@ fn native_cases() -> Check {
         ] {
             let frame = f.raw(&format!("{stem}-frame.bin"))?;
             need(
-                primary
-                    .wallet
-                    .pndr_intake(&mut primary.view, b"bad-material", &frame, None, &f.worker)
-                    .is_err(),
+                matches!(
+                    primary.wallet.pndr_intake(
+                        &mut primary.view,
+                        b"bad-material",
+                        &frame,
+                        None,
+                        &f.worker,
+                    ),
+                    Err(crate::WalletError::Note)
+                ),
                 "AUTHENTICATED_SEMANTIC_REFUSAL",
             )?;
             need(note_count(&mut primary)? == 0, "SEMANTIC_NO_CREDIT")?;
@@ -709,16 +726,16 @@ fn native_cases() -> Check {
         let frame = f.raw("package-1-1-wrong-eid-frame.bin")?;
         let reference = f.raw("package-1-1-reference-frame.bin")?;
         need(
-            primary
-                .wallet
-                .pndr_intake(
+            matches!(
+                primary.wallet.pndr_intake(
                     &mut primary.view,
                     b"wrong-eid",
                     &frame,
                     Some(&reference),
                     &f.worker,
-                )
-                .is_err(),
+                ),
+                Err(crate::WalletError::Note)
+            ),
             "ACCEPTED_EID_REFUSED",
         )?;
         let original_events = primary
@@ -1030,7 +1047,10 @@ fn native_cases() -> Check {
             .map_err(|_| "STALE_IMPORT_PREPARE")?;
         enroll(&f, &mut before, 1, 2)?;
         need(
-            before.wallet.pndr_commit(plan).is_err(),
+            matches!(
+                before.wallet.pndr_commit(plan),
+                Err(crate::WalletError::JournalRollback)
+            ),
             "STALE_PRIVATE_SELECTION_REFUSED",
         )?;
         let plan = before
@@ -1039,7 +1059,10 @@ fn native_cases() -> Check {
             .map_err(|_| "STALE_IMPORT_PREPARE")?;
         f.advance(&mut before, 4)?;
         need(
-            before.wallet.pndr_commit(plan).is_err(),
+            matches!(
+                before.wallet.pndr_commit(plan),
+                Err(crate::WalletError::JournalRollback)
+            ),
             "STALE_PUBLIC_SELECTION_REFUSED",
         )?;
         need(
@@ -1157,16 +1180,16 @@ fn native_cases() -> Check {
         let note = f.raw("package-1-1-frame.bin")?;
         let wrong = f.raw("package-1-1-wrong-reference-frame.bin")?;
         need(
-            r.wallet
-                .pndr_intake(
+            matches!(
+                r.wallet.pndr_intake(
                     &mut r.view,
                     b"wrong-before-valid",
                     &note,
                     Some(&wrong),
                     &f.worker,
-                )
-                .is_err()
-                && note_count(&mut r)? == 0,
+                ),
+                Err(crate::WalletError::Note)
+            ) && note_count(&mut r)? == 0,
             "WRONG_REFERENCE_CANNOT_POISON",
         )?;
         imported(&f, &mut r, "package-1-1", "package-1-1-reference")?;
