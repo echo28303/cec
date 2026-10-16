@@ -739,6 +739,9 @@ pub(crate) mod pndr_import;
 #[cfg(feature = "pndr-note-import-candidate")]
 #[path = "pndr_import_init_store.rs"]
 mod pndr_import_init_store;
+#[cfg(feature = "pndr-send-candidate")]
+#[path = "pndr_send_store.rs"]
+pub(crate) mod pndr_send_store;
 
 struct Batch {
     metadata: Metadata,
@@ -1408,6 +1411,8 @@ impl WalletStore {
         store.audit()?;
         audit_export_engine(&mut store.engine)?;
         pndr_recovery::audit_joint_keys(&mut store)?;
+        #[cfg(feature = "pndr-send-candidate")]
+        store.audit_pndr_send()?;
         crate::runtime_backend::audit_pndr_runtime_data(&mut store, wallet)?;
         Ok(store.engine)
     }
@@ -2388,7 +2393,7 @@ impl WalletStore {
             if record.tx != *tx
                 || record.sequence == 0
                 || record.sequence > self.metadata.operation_count
-                || record.bytes.length != cec_crypto::PAYMENT_BYTES as u64
+                || record.bytes.length != selected_payment_length(&self.metadata.profile) as u64
                 || record.owned_real_inputs.is_empty()
                 || record.owned_real_inputs.len() > 2
                 || (record.owned_real_inputs.len() == 2
@@ -2469,12 +2474,34 @@ impl WalletStore {
         active: bool,
         reservation: Option<Id>,
     ) -> Result<bool> {
+        self.retain_operation_with_extra(
+            tx,
+            bytes,
+            owned,
+            candidate_scope,
+            original,
+            active,
+            reservation,
+            None,
+        )
+    }
+    fn retain_operation_with_extra(
+        &mut self,
+        tx: Id,
+        bytes: &[u8],
+        owned: &[Id],
+        candidate_scope: [Id; 2],
+        original: Option<Id>,
+        active: bool,
+        reservation: Option<Id>,
+        extra: Option<(Vec<u8>, Zeroizing<Vec<u8>>)>,
+    ) -> Result<bool> {
         self.metadata()?;
         if self.metadata.seed_only_guard || self.metadata.contradiction_guard {
             return Err(WalletError::RecoveryGuarded);
         }
-        if bytes.len() != cec_crypto::PAYMENT_BYTES
-            || cec_crypto::transaction_id(bytes) != tx
+        if bytes.len() != selected_payment_length(&self.metadata.profile)
+            || selected_transaction_id(&self.metadata.profile, bytes) != tx
             || owned.is_empty()
             || owned.len() > 2
             || (owned.len() == 2 && owned[0] == owned[1])
@@ -2497,7 +2524,7 @@ impl WalletStore {
                     cec_crypto::PaymentKind::Ordinary
                 })
                 .map_err(|_| WalletError::Artifact)?;
-            if bytes[..cec_crypto::HEADER_BYTES] != header {
+            if selected_payment_header(&self.metadata.profile, bytes)? != header {
                 return Err(WalletError::Network);
             }
         }
@@ -2661,6 +2688,9 @@ impl WalletStore {
             batch.event(EventData::IntentProved { intent, tx })?;
         }
         batch.metadata.operation_count = sequence;
+        if let Some((key, raw)) = extra {
+            batch.retained.push((key, raw));
+        }
         #[cfg(test)]
         if self
             .final_operation_failure
@@ -4009,8 +4039,16 @@ impl WalletStore {
     }
     pub(crate) fn reserve_intent_budget(
         &mut self,
+        intent: IntentData,
+        receipt_limit: u64,
+    ) -> Result<IntentData> {
+        self.reserve_intent_with_extra(intent, receipt_limit, None)
+    }
+    fn reserve_intent_with_extra(
+        &mut self,
         mut intent: IntentData,
         receipt_limit: u64,
+        extra: Option<(Vec<u8>, Zeroizing<Vec<u8>>)>,
     ) -> Result<IntentData> {
         self.ensure_committed()?;
         self.metadata()?;
@@ -4110,6 +4148,9 @@ impl WalletStore {
         batch.current(current_key(b"active-intent/", &intent.id)?, &intent.id)?;
         batch.event(EventData::Intent { intent: intent.id })?;
         batch.metadata.intent_count = intent.sequence;
+        if let Some((key, raw)) = extra {
+            batch.retained.push((key, raw));
+        }
         if intent.original.is_some() {
             batch.metadata.active_recovery += 1;
         } else {
@@ -4517,6 +4558,29 @@ impl WalletStore {
         self.metadata()?;
         let recovery = original.is_some();
         let mut credit = completion_credit(id, recovery, receipt_limit, false)?;
+        #[cfg(feature = "pndr-send-candidate")]
+        if self.metadata.profile == cec_crypto::pndr_public::descriptor_id() {
+            // S17 keeps four individually durable frames backed until authentic
+            // terminal inclusion. Shared ESCAPE decisions are charged by the
+            // actual finite provider profile, not native acknowledgements.
+            // No receipt/status can
+            // release this conservative reserve early.
+            const SEND_COMMITS: u64 = 6;
+            credit.objects[2] = credit.objects[2]
+                .checked_add(
+                    SEND_COMMITS
+                        .checked_mul(CREDIT_ROW_OBJECT * 2 + CREDIT_MANIFEST_OBJECT)
+                        .ok_or(WalletError::Arithmetic)?,
+                )
+                .ok_or(WalletError::Arithmetic)?;
+            credit.heads[2] = credit.heads[2]
+                .checked_add(
+                    SEND_COMMITS
+                        .checked_mul(CREDIT_HEAD_COMMIT)
+                        .ok_or(WalletError::Arithmetic)?,
+                )
+                .ok_or(WalletError::Arithmetic)?;
+        }
         let ledger = &self.metadata.completion;
         if if recovery {
             ledger.recovery_open >= self.metadata.admission.recovery_reserve
@@ -7591,7 +7655,7 @@ pub(crate) fn audit_export_engine(engine: &mut IndexedStore) -> Result<()> {
                         let op: OperationRecord = decode(&record)?;
                         if op.owned_real_inputs.is_empty()
                             || op.owned_real_inputs.len() > 2
-                            || op.bytes.length != cec_crypto::PAYMENT_BYTES as u64
+                            || op.bytes.length != selected_payment_length(&metadata.profile) as u64
                             || op.candidate_scope[0] == op.candidate_scope[1]
                         {
                             return Err(WalletError::Artifact);
@@ -7702,3 +7766,35 @@ mod codec_tests;
 #[cfg(test)]
 #[path = "populated_migration_tests.rs"]
 mod populated_migration_tests;
+
+// Format selection is explicit; legacy decoders never reinterpret S14 bytes.
+fn selected_payment_length(profile: &Id) -> usize {
+    #[cfg(feature = "pndr-send-candidate")]
+    if *profile == cec_crypto::pndr_public::descriptor_id() {
+        return cec_crypto::pndr_public::T_LEN;
+    }
+    let _ = profile;
+    cec_crypto::PAYMENT_BYTES
+}
+fn selected_transaction_id(profile: &Id, bytes: &[u8]) -> Id {
+    #[cfg(feature = "pndr-send-candidate")]
+    if *profile == cec_crypto::pndr_public::descriptor_id() {
+        return cec_crypto::pndr_public::transaction_id(bytes);
+    }
+    let _ = profile;
+    cec_crypto::transaction_id(bytes)
+}
+fn selected_payment_header(profile: &Id, bytes: &[u8]) -> Result<[u8; cec_crypto::HEADER_BYTES]> {
+    #[cfg(feature = "pndr-send-candidate")]
+    if *profile == cec_crypto::pndr_public::descriptor_id() {
+        return cec_crypto::pndr_public::parse(bytes)
+            .map(|p| p.effects.header)
+            .map_err(|_| WalletError::Artifact);
+    }
+    let _ = profile;
+    bytes
+        .get(..cec_crypto::HEADER_BYTES)
+        .ok_or(WalletError::Artifact)?
+        .try_into()
+        .map_err(|_| WalletError::Artifact)
+}

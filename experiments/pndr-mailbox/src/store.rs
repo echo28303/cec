@@ -288,7 +288,7 @@ impl Store {
         metrics: Arc<Metrics>,
     ) -> Result<(Provisioned, Option<admission::FundedConfig>)> {
         Self::provision_inner_all(
-            root, network, namespace, limits, grants, funding, discovery, None, metrics,
+            root, network, namespace, limits, grants, funding, discovery, None, None, metrics,
         )
     }
     fn provision_inner_all(
@@ -300,6 +300,7 @@ impl Store {
         funding: Option<(admission::Policy, Vec<admission::PermissionFields>)>,
         discovery: Option<(catalog::DiscoverFields, u64)>,
         journal_lane: Option<journal::LaneFields>,
+        service_seed: Option<&[u8; 32]>,
         metrics: Arc<Metrics>,
     ) -> Result<(Provisioned, Option<admission::FundedConfig>)> {
         limits.validate()?;
@@ -320,8 +321,12 @@ impl Store {
         parent.sync_all().map_err(|_| Error::PersistenceUncertain)?;
         metrics.add(metric::FS_SYNC, 1);
         let mut seed = Zeroizing::new([0; 32]);
-        getrandom::fill(&mut *seed).map_err(|_| Error::StorageUnavailable)?;
-        metrics.add(metric::KEY_GENERATION, 1);
+        if let Some(selected) = service_seed {
+            seed.copy_from_slice(selected);
+        } else {
+            getrandom::fill(&mut *seed).map_err(|_| Error::StorageUnavailable)?;
+            metrics.add(metric::KEY_GENERATION, 1);
+        }
         let signer = ServiceSigner::from_seed(&seed, network, metrics.clone())?;
         let mut raw = Zeroizing::new(
             if funding.is_some() && discovery.is_none() {

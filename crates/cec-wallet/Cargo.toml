@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
+pndr-send-candidate = ["pndr-note-import-candidate", "pndr-recovery-candidate"]
 pndr-note-import-candidate = ["pndr-ledger-candidate"]
 pndr-recovery-candidate = []
 pndr-ledger-candidate = ["cec-abci/pndr-ledger-candidate", "cec-core/pndr-ledger-candidate", "cec-crypto/pndr-ledger-candidate", "cec-ledger/pndr-ledger-candidate", "cec-store/pndr-ledger-candidate"]
@@ -17,6 +18,10 @@ required-features = ["pndr-ledger-candidate"]
 [[example]]
 name = "pndr_s16_fixture"
 required-features = ["pndr-note-import-candidate"]
+
+[[example]]
+name = "pndr_s17_fixture"
+required-features = ["pndr-send-candidate"]
 
 [[bin]]
 name = "cec-wallet"
@@ -46,6 +51,8 @@ zip32 = "=0.3.0"
 zeroize = "=1.9.0"
 libc = "=0.2.189"
 rand_core = { version = "=0.6.4", features = ["getrandom"] }
+rand_core_10 = { package = "rand_core", version = "=0.10.1", default-features = false }
+rand_10 = { package = "rand", version = "=0.10.2", default-features = false, features = ["sys_rng"] }
 sha2.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
@@ -54,7 +61,5 @@ hex.workspace = true
 
 [dev-dependencies]
 cec-store = { path = "../cec-store", version = "=0.1.0" }
-rand_core_10 = { package = "rand_core", version = "=0.10.1", default-features = false }
-rand_10 = { package = "rand", version = "=0.10.2", default-features = false, features = ["sys_rng"] }
 ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "zeroize"] }
 libp2p-identity = { version = "=0.3.0", default-features = false, features = ["ed25519", "peerid", "rand"] }

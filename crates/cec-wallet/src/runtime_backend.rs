@@ -1570,6 +1570,11 @@ impl RuntimeBackend {
         config: RuntimeBackendConfig,
         crypto: Arc<NativeCrypto>,
     ) -> Result<Self, ActorError> {
+        // The default-off S17 coordinator has its own explicitly offline
+        // factory. The legacy runtime must refuse a candidate profile before
+        // installing scheduler rows, queueing work or selecting any outbox.
+        crate::require_active_profile(&config.genesis.ledger().context().profile)
+            .map_err(wallet_error)?;
         config.validate()?;
         wallet.refresh_view(&mut view).map_err(wallet_error)?;
         let (status, wallet_id, _) = wallet.runtime_status().map_err(wallet_error)?;

@@ -26,6 +26,9 @@ const SELECTION_ROWS: usize = 128;
 #[cfg(feature = "pndr-note-import-candidate")]
 #[path = "pndr_note_import.rs"]
 pub(crate) mod pndr_import;
+#[cfg(feature = "pndr-send-candidate")]
+#[path = "pndr_send.rs"]
+pub(crate) mod pndr_send;
 #[path = "swap_runtime.rs"]
 mod swap_runtime;
 pub(crate) use swap_runtime::{SwapProofIntent, SwapProofResult};
@@ -2414,6 +2417,15 @@ impl WalletV2 {
         request: &PaymentRequest,
     ) -> Result<SelectedIntent> {
         let context = self.check_view(view)?;
+        self.select_payment_context(view, command, request, context)
+    }
+    fn select_payment_context(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        command: Id,
+        request: &PaymentRequest,
+        context: PaymentContext,
+    ) -> Result<SelectedIntent> {
         if request.network != context.network_id {
             return Err(WalletError::Network);
         }

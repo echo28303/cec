@@ -31,7 +31,10 @@ struct OpenedDelivery {
 }
 
 impl WalletV2 {
-    fn pndr_context(&mut self, view: &mut VerifiedIncremental) -> Result<PaymentContext> {
+    pub(super) fn pndr_context(
+        &mut self,
+        view: &mut VerifiedIncremental,
+    ) -> Result<PaymentContext> {
         self.store.check_joint_selection(view.selection_hash())?;
         let meta = self.store.metadata()?;
         let binding = meta.binding.as_ref().ok_or(WalletError::NotSynchronized)?;

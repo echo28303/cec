@@ -541,7 +541,103 @@ fn equal_inspection(a: &Inspection, b: &Inspection) -> bool {
 }
 fn audit_joint_runtime(store: &mut WalletStore) -> Result<()> {
     audit_joint_keys(store)?;
-    crate::runtime_backend::audit_pndr_recovered_runtime(store)
+    #[cfg(feature = "pndr-note-import-candidate")]
+    audit_joint_deliveries(store)?;
+    crate::runtime_backend::audit_pndr_recovered_runtime(store)?;
+    #[cfg(feature = "pndr-send-candidate")]
+    store.audit_pndr_send()?;
+    Ok(())
+}
+/// Validate the retained S16 domains with the normal archive import. This is a
+/// closure audit, not envelope authentication or a replacement for genuine
+/// history verification. Missing selected generations remain explicitly absent.
+#[cfg(feature = "pndr-note-import-candidate")]
+fn audit_joint_deliveries(store: &mut WalletStore) -> Result<()> {
+    use crate::wallet_store::pndr_import::{DeliveryData, DeliveryState, ImportAssociation, ImportDisposition};
+    use cec_crypto::pndr_nd1::{self as nd1, Context, Purpose};
+    let m = store.metadata()?.clone();
+    let binding = m.binding.as_ref().ok_or(WalletError::Network)?;
+    let progress = store.pndr_progress()?;
+    if progress.reconciled > progress.delivered || progress.completed > progress.delivered || progress.cursor.len() > 512 {
+        return Err(WalletError::Artifact);
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for grant in store.pndr_ring()? {
+        let context = Context::decode(&grant.context).map_err(|_| WalletError::Artifact)?;
+        if !seen.insert(grant.context.clone()) || seen.len() > 128
+            || context.network() != m.network || context.config() != binding.config
+            || context.profile() != m.profile || context.genesis() != binding.genesis
+        { return Err(WalletError::Artifact); }
+        if let Some(seed) = grant.seed {
+            let mut hash = Sha256::new();
+            hash.update(b"CEC-ND1-LOCAL-GRANT-v1");
+            hash.update(seed);
+            hash.update(&grant.context);
+            if <Id>::from(hash.finalize()) != grant.seed_commitment { return Err(WalletError::Note); }
+        }
+    }
+    let mut cursor = None;
+    let mut delivered = 0u64;
+    let mut imported = 0u64;
+    let mut last_cursor = Vec::new();
+    loop {
+        let page = store.engine.prefix(b"p/nd1-delivery/", cursor.as_ref(), 32, crate::indexed_store::MAX_PAGE_BYTES)?;
+        for (row, raw) in page.rows {
+            delivered = delivered.checked_add(1).ok_or(WalletError::Limit)?;
+            let delivery: DeliveryData = decode(&raw)?;
+            let state = store.pndr_delivery_state(delivered)?;
+            if row != sequence_key(b"p/nd1-delivery/", delivered) || delivery.sequence != delivered || delivery.cursor.len() > 512
+                || state.next_payment > m.public_scan_count
+            { return Err(WalletError::Artifact); }
+            nd1::parse_frame(&delivery.frame, Purpose::Note).map_err(|_| WalletError::Artifact)?;
+            if let Some(reference) = &delivery.reference {
+                nd1::parse_frame(reference, Purpose::LaterReference).map_err(|_| WalletError::Artifact)?;
+            }
+            if state.disposition == ImportDisposition::Imported {
+                let nf = state.nullifier.ok_or(WalletError::Note)?;
+                if store.pndr_association(&nf)?.is_none() || store.note_data(&nf)?.is_none() { return Err(WalletError::Note); }
+                imported = imported.checked_add(1).ok_or(WalletError::Limit)?;
+            } else if state.nullifier.is_some() { return Err(WalletError::Artifact); }
+            last_cursor = delivery.cursor;
+        }
+        cursor = page.next;
+        if cursor.is_none() { break; }
+    }
+    if delivered != progress.delivered || imported != progress.completed || last_cursor != progress.cursor {
+        return Err(WalletError::Artifact);
+    }
+    // Reject orphan current-state records as well as missing states above.
+    let mut cursor = None;
+    let mut states = 0u64;
+    let state_prefix = CurrentIndexKey::new(b"nd1-delivery-state/")?;
+    loop {
+        let page = store.engine.prefix(state_prefix.as_bytes(), cursor.as_ref(), 32, crate::indexed_store::MAX_PAGE_BYTES)?;
+        for (row, raw) in page.rows {
+            states = states.checked_add(1).ok_or(WalletError::Limit)?;
+            let _: DeliveryState = decode(&raw)?;
+            if row != CurrentIndexKey::new(&sequence_key(b"nd1-delivery-state/", states))?.as_bytes() { return Err(WalletError::Artifact); }
+        }
+        cursor = page.next;
+        if cursor.is_none() { break; }
+    }
+    if states != delivered { return Err(WalletError::Artifact); }
+    let mut cursor = None;
+    loop {
+        let page = store.engine.prefix(b"p/nd1-native/", cursor.as_ref(), 32, crate::indexed_store::MAX_PAGE_BYTES)?;
+        for (row, raw) in page.rows {
+            let a: ImportAssociation = decode(&raw)?;
+            let note = store.note_data(&a.nullifier)?.ok_or(WalletError::Note)?;
+            let indexed: Id = store.required(&sequence_key(b"p/nd1-position/", a.position))?;
+            if row != key(b"p/nd1-native/", &a.nullifier) || indexed != a.nullifier
+                || a.network != m.network || a.profile != m.profile || a.genesis != binding.genesis
+                || a.action > 1 || a.memo.len() != 512 || note.origin != a.tid || note.action != a.action
+                || note.commitment != a.commitment || note.position != Some(a.position)
+            { return Err(WalletError::Note); }
+        }
+        cursor = page.next;
+        if cursor.is_none() { break; }
+    }
+    Ok(())
 }
 /// Private native verifier seam. This returns no store, writer or replay token
 /// and cannot substitute caller-supplied rows for the maintained import audit.
@@ -678,6 +774,8 @@ fn audit_joint_financial_history(
         fee: genesis.ledger().descriptor().fee(),
     };
     let crypto = genesis.crypto();
+    let profile = genesis.ledger().descriptor().payment_profile();
+    let genesis_hash = genesis.ledger().genesis_hash();
     for kind in [HistoryKind::Operations, HistoryKind::Receipts] {
         let mut cursor = None;
         loop {
@@ -707,16 +805,19 @@ fn audit_joint_financial_history(
                         &bytes,
                         &native,
                         genesis.ledger().descriptor().roster(),
-                        cec_crypto::PAYMENT_BYTES,
+                        genesis.ledger().descriptor().payment_bytes(),
                     )
                     .map_err(|_| WalletError::Receipt)?;
                     receipt.payment
                 } else {
                     bytes.as_slice()
                 };
-                let root = cec_crypto::unverified_anchor_hint(raw, &context)
-                    .map_err(|_| WalletError::Artifact)?
-                    .root();
+                // Select the parser from the independently checked genesis,
+                // never from the recovered bytes. PNDR's ciphertext-free S14
+                // bytes deliberately have no legacy Orchard interpretation.
+                let root = crypto
+                    .selected_anchor_hint(raw, &context, &genesis_hash, profile)
+                    .map_err(|_| WalletError::Artifact)?;
                 if !replay
                     .accepted_root(&root)
                     .map_err(|_| WalletError::History)?
@@ -724,7 +825,7 @@ fn audit_joint_financial_history(
                     return Err(WalletError::History);
                 }
                 let payment = crypto
-                    .verify_payment(raw, &context, &[root])
+                    .verify_checked_payment(raw, &context, &genesis_hash, &[root], profile)
                     .map_err(|_| WalletError::Crypto)?;
                 if payment.tx_id() != &tx || payment.nullifiers() != &scope {
                     return Err(WalletError::Artifact);
@@ -862,6 +963,17 @@ fn audit_prepared_runtime_unchanged(
 impl GuardedJointRecovery {
     pub(crate) fn inspection(&self) -> &Inspection {
         &self.inspection
+    }
+    /// Original archive restoration may reconcile authenticated possible
+    /// exposure while remaining permanently guarded. An absent decision never
+    /// becomes an inferred abort or supplies a writer/history capability.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn pndr_recovered_exposure(
+        &mut self,
+        command: &Id,
+        native: &cec_abci::pndr_publication::Authority,
+    ) -> Result<crate::wallet_store::pndr_send_store::ExposureObservation> {
+        self.store.pndr_recovered_exposure(command,native)
     }
     pub(crate) fn verify_history(
         self,
@@ -1412,6 +1524,393 @@ pub(crate) fn reopen_guarded_joint(
         store,
         inspection: inspected,
     })
+}
+
+/// Exact owner ciphertext coverage obtained only after a source-bound hybrid
+/// sealing/opening round trip and the maintained native archive import. No DATA
+/// decoder or public status flag constructs this value.
+#[cfg(feature = "pndr-send-candidate")]
+#[derive(Clone)]
+pub(crate) struct CheckedSenderArchive {
+    command: Id,
+    candidate: Id,
+    local_state: Id,
+    objects: Vec<Vec<u8>>,
+    digests: Vec<Id>,
+}
+/// Receiver-side original enrollment result. Its ciphertext digest is placed
+/// in the independently authenticated S08 locator before payment preparation.
+#[cfg(feature = "pndr-send-candidate")]
+pub(crate) struct CheckedRecoveryKey {
+    ciphertext: Vec<u8>,
+    delivery_public: Vec<u8>,
+    recovery_public: Vec<u8>,
+}
+/// Intended receiver's restored scoped ND1 authority. No raw-seed accessor,
+/// serialization or conversion into a sender/public-history capability exists.
+#[cfg(feature = "pndr-send-candidate")]
+pub(crate) struct RecoveredDeliveryKey {
+    seed: Zeroizing<[u8;32]>,
+    note: cec_crypto::pndr_nd1::Context,
+    reference: cec_crypto::pndr_nd1::Context,
+    public: Vec<u8>,
+}
+#[cfg(feature = "pndr-send-candidate")]
+impl RecoveredDeliveryKey {
+    pub(crate) fn grant(&self,purpose:cec_crypto::pndr_nd1::Purpose)->crate::pndr_envelope::DeliveryGrant {
+        let context=match purpose {cec_crypto::pndr_nd1::Purpose::Note=>&self.note,cec_crypto::pndr_nd1::Purpose::LaterReference=>&self.reference};
+        crate::pndr_envelope::DeliveryGrant::new(*self.seed,context.clone())
+    }
+    pub(crate) fn delivery_public(&self)->&[u8] {&self.public}
+}
+#[cfg(feature = "pndr-send-candidate")]
+impl CheckedRecoveryKey {
+    pub(crate) fn ciphertext(&self)->&[u8] {&self.ciphertext}
+    pub(crate) fn digest(&self)->Id {Sha256::digest(&self.ciphertext).into()}
+    pub(crate) fn delivery_public(&self)->&[u8] {&self.delivery_public}
+    pub(crate) fn recovery_public(&self)->&[u8] {&self.recovery_public}
+}
+#[cfg(feature = "pndr-send-candidate")]
+impl CheckedSenderArchive {
+    pub(crate) fn command(&self) -> Id { self.command }
+    pub(crate) fn candidate(&self) -> Id { self.candidate }
+    pub(crate) fn local_state(&self) -> Id { self.local_state }
+    pub(crate) fn objects(&self) -> &[Vec<u8>] { &self.objects }
+    pub(crate) fn archive_digests(&self) -> &[Id] { &self.digests }
+}
+
+/// Reviewed immutable original-kit owner executable. It has no provider
+/// credentials or network transport. Each invocation has a private capture and
+/// finite deadline; all children are reaped even when the protocol fails.
+#[cfg(feature = "pndr-send-candidate")]
+pub(crate) struct PinnedArchiveWorker { executable: File }
+#[cfg(feature = "pndr-send-candidate")]
+impl PinnedArchiveWorker {
+    pub(crate) fn pin(path: &Path, expected: Id) -> Result<Self> {
+        use std::{io::Read, os::unix::fs::{MetadataExt, OpenOptionsExt}};
+        let mut executable = std::fs::OpenOptions::new().read(true)
+            .custom_flags(libc::O_NOFOLLOW).open(path).map_err(|_| WalletError::Permissions)?;
+        let m = executable.metadata().map_err(|_| WalletError::Io)?;
+        if !m.is_file() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o222 != 0
+            || m.mode() & 0o111 == 0 || m.mode() & 0o7000 != 0 || m.len() == 0 || m.len() > 2*1024*1024*1024
+        { return Err(WalletError::Permissions); }
+        let mut hash = Sha256::new();
+        let mut buffer = [0;65536];
+        loop { let n=executable.read(&mut buffer).map_err(|_|WalletError::Io)?; if n==0 {break;} hash.update(&buffer[..n]); }
+        if <Id>::from(hash.finalize()) != expected { return Err(WalletError::Artifact); }
+        Ok(Self { executable })
+    }
+    fn invoke(&self, root: &Path, role: u8, paths: &[&Path]) -> Result<()> {
+        use std::{io::Write,os::{fd::AsRawFd,unix::{fs::OpenOptionsExt,process::CommandExt}},process::{Command,Stdio},time::{Duration,Instant}};
+        let mut request=b"PNDRS17A\x01".to_vec(); request.push(role);
+        for path in paths {
+            let raw=path.to_str().ok_or(WalletError::Permissions)?.as_bytes();
+            if raw.len()>1000 { return Err(WalletError::Limit); }
+            request.extend((raw.len() as u32).to_be_bytes()); request.extend(raw);
+        }
+        let prefix=format!("owner-role-{role}");
+        let request_path=root.join(format!("{prefix}.request"));
+        let stdout_path=root.join(format!("{prefix}.stdout"));
+        let stderr_path=root.join(format!("{prefix}.stderr"));
+        let new=|path:&Path| std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open(path).map_err(|_|WalletError::Io);
+        let mut input=new(&request_path)?; input.write_all(&request).and_then(|_|input.sync_all()).map_err(|_|WalletError::Io)?;
+        let stdout=new(&stdout_path)?; let stderr=new(&stderr_path)?;
+        let fd=self.executable.as_raw_fd();
+        let mut command=Command::new(format!("/proc/self/fd/{fd}"));
+        command.arg(&request_path).env_clear().stdin(Stdio::null()).stdout(stdout).stderr(stderr);
+        unsafe { command.pre_exec(move || {
+            if libc::setpgid(0,0)!=0 {return Err(std::io::Error::last_os_error());}
+            libc::umask(0o077);
+            let core=libc::rlimit {rlim_cur:0,rlim_max:0};
+            let output=libc::rlimit {rlim_cur:2*1024*1024,rlim_max:2*1024*1024};
+            if libc::setrlimit(libc::RLIMIT_CORE,&core)!=0 || libc::setrlimit(libc::RLIMIT_FSIZE,&output)!=0 {return Err(std::io::Error::last_os_error());}
+            if libc::close_range(3,u32::MAX,libc::CLOSE_RANGE_CLOEXEC as libc::c_int)!=0 || libc::fcntl(fd,libc::F_SETFD,0)<0 {return Err(std::io::Error::last_os_error());}
+            Ok(())
+        }); }
+        let mut child=command.spawn().map_err(|_|WalletError::Io)?;
+        let deadline=Instant::now()+Duration::from_secs(60);
+        let outcome=loop {
+            let mut info:libc::siginfo_t=unsafe{std::mem::zeroed()};
+            let observed=unsafe{libc::waitid(libc::P_PID,child.id(),&mut info,libc::WEXITED|libc::WNOHANG|libc::WNOWAIT)};
+            if observed==0 && unsafe{info.si_pid()}!=0 {
+                // Keep the exited leader unreaped until descendant cleanup so
+                // its process-group identity cannot be recycled under us.
+                unsafe{libc::kill(-(child.id() as i32),libc::SIGKILL);}
+                break child.wait().map_err(|_|WalletError::Io);
+            }
+            if observed!=0 || Instant::now()>=deadline {
+                unsafe{libc::kill(-(child.id() as i32),libc::SIGKILL);}let _=child.kill();let _=child.wait();break Err(WalletError::RecoveryGuarded);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }?;
+        let stdout=crate::secret_store::read_private(&stdout_path,4096)?;
+        let stderr=crate::secret_store::read_private(&stderr_path,4096)?;
+        if outcome.code()==Some(10) && stderr.is_empty() && stdout==b"S17_ARCHIVE_OWNER_REFUSED_CLASS=6\n" {
+            return Err(WalletError::Encryption);
+        }
+        if outcome.code()!=Some(0) || !stderr.is_empty() || stdout!=format!("S17_ARCHIVE_OWNER_COMPLETE={role}\n").as_bytes() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(())
+    }
+    pub(crate) fn enroll_original(&self, original: &Original, backend: &Path, private_root: &Path) -> Result<()> {
+        let root=self.new_root(private_root)?;
+        let original_path=root.join("original");
+        self.write_private(&original_path,&original.0)?;
+        self.invoke(&root,1,&[&original_path,backend])
+    }
+    pub(crate) fn recovery_public_key(&self,original:&Original,backend:&Path,private_root:&Path)->Result<Vec<u8>> {
+        let root=self.new_root(private_root)?;
+        let original_path=root.join("original"); self.write_private(&original_path,&original.0)?;
+        let output=root.join("recovery-public");
+        self.invoke(&root,6,&[&original_path,backend,&output])?;
+        let public=crate::secret_store::read_private(&output,1216)?;
+        if public.len()!=1216 {return Err(WalletError::Artifact);}
+        Ok(public)
+    }
+    /// Seal and independently reopen the exact canonical owner control/data
+    /// bytes. The publication protocol must still parse its own native Intent;
+    /// this method authenticates transport, never supplies publication truth.
+    pub(crate) fn protect_owner_record(&self,original:&Original,backend:&Path,plain:&[u8],private_root:&Path)->Result<Vec<u8>> {
+        if plain.is_empty() || plain.len()>32768 {return Err(WalletError::Limit);}
+        let root=self.new_root(private_root)?;
+        let original_path=root.join("original"); self.write_private(&original_path,&original.0)?;
+        let input=root.join("owner-plain"); self.write_private(&input,plain)?;
+        let cipher=root.join("owner-cipher");
+        self.invoke(&root,4,&[&original_path,backend,&input,&cipher])?;
+        let recovered=root.join("owner-recovered");
+        self.invoke(&root,5,&[&original_path,backend,&cipher,&recovered])?;
+        let reopened=Zeroizing::new(crate::secret_store::read_private(&recovered,32768)?);
+        if reopened.as_slice()!=plain {return Err(WalletError::Artifact);}
+        crate::secret_store::read_private(&cipher,65536)
+    }
+    pub(crate) fn open_owner_record(&self,original:&Original,backend:&Path,cipher:&[u8],private_root:&Path)->Result<Zeroizing<Vec<u8>>> {
+        if cipher.is_empty() || cipher.len()>65536 {return Err(WalletError::Limit);}
+        let root=self.new_root(private_root)?;
+        let original_path=root.join("original");self.write_private(&original_path,&original.0)?;
+        let input=root.join("owner-cipher");self.write_private(&input,cipher)?;
+        let output=root.join("owner-recovered");
+        self.invoke(&root,5,&[&original_path,backend,&input,&output])?;
+        Ok(Zeroizing::new(crate::secret_store::read_private(&output,32768)?))
+    }
+    /// Typed recipient-side provisioning. The isolated worker reconstructs the
+    /// actual X-Wing delivery public key from the retained seed, checks both
+    /// ND1 contexts against original owner enrollment, seals, then independently
+    /// restores and rechecks the same material through the original backend.
+    pub(crate) fn protect_delivery_key(&self,original:&Original,backend:&Path,note:&cec_crypto::pndr_nd1::Context,reference:&cec_crypto::pndr_nd1::Context,seed:&[u8;32],private_root:&Path)->Result<CheckedRecoveryKey> {
+        let root=self.new_root(private_root)?;
+        let original_path=root.join("original"); self.write_private(&original_path,&original.0)?;
+        let mut plain=Zeroizing::new(b"PNDRS17K\x01".to_vec());
+        plain.extend_from_slice(&note.encode());plain.extend_from_slice(&reference.encode());plain.extend(seed);
+        let input=root.join("delivery-key.source");self.write_private(&input,&plain)?;
+        let cipher=root.join("delivery-key.cipher");let public=root.join("delivery-key.public");
+        self.invoke(&root,7,&[&original_path,backend,&input,&cipher,&public])?;
+        let recovered=root.join("delivery-key.recovered");let restored_public=root.join("delivery-key.restored-public");
+        self.invoke(&root,8,&[&original_path,backend,&cipher,&recovered,&restored_public])?;
+        let restored=Zeroizing::new(crate::secret_store::read_private(&recovered,1024)?);
+        let delivery_public=crate::secret_store::read_private(&public,1216)?;
+        if restored.as_slice()!=plain.as_slice() || delivery_public.len()!=1216
+            || delivery_public!=crate::secret_store::read_private(&restored_public,1216)?
+        {return Err(WalletError::Artifact);}
+        let recovery_public=self.recovery_public_key(original,backend,private_root)?;
+        let ciphertext=crate::secret_store::read_private(&cipher,65536)?;
+        Ok(CheckedRecoveryKey{ciphertext,delivery_public,recovery_public})
+    }
+    pub(crate) fn recover_delivery_key(&self,original:&Original,backend:&Path,cipher:&[u8],private_root:&Path)->Result<RecoveredDeliveryKey> {
+        use cec_crypto::pndr_nd1::{Context,Purpose,INFO_LEN};
+        if cipher.is_empty() || cipher.len()>65536 {return Err(WalletError::Limit);}
+        let root=self.new_root(private_root)?;
+        let original_path=root.join("original");self.write_private(&original_path,&original.0)?;
+        let input=root.join("delivery-key.cipher");self.write_private(&input,cipher)?;
+        let record=root.join("delivery-key.recovered");let public=root.join("delivery-key.public");
+        self.invoke(&root,8,&[&original_path,backend,&input,&record,&public])?;
+        let raw=Zeroizing::new(crate::secret_store::read_private(&record,1024)?);
+        if raw.len()!=9+2*INFO_LEN+32 || !raw.starts_with(b"PNDRS17K\x01") {return Err(WalletError::Artifact);}
+        let note=Context::decode(&raw[9..9+INFO_LEN]).map_err(|_|WalletError::Artifact)?;
+        let reference=Context::decode(&raw[9+INFO_LEN..9+2*INFO_LEN]).map_err(|_|WalletError::Artifact)?;
+        if note.purpose()!=Purpose::Note || reference.purpose()!=Purpose::LaterReference || note.role()!=reference.role() || note.generation()!=reference.generation() {
+            return Err(WalletError::Artifact);
+        }
+        let seed=Zeroizing::new(raw[9+2*INFO_LEN..].try_into().map_err(|_|WalletError::Artifact)?);
+        let public=crate::secret_store::read_private(&public,1216)?;
+        if public.len()!=1216 {return Err(WalletError::Artifact);}
+        Ok(RecoveredDeliveryKey{seed,note,reference,public})
+    }
+    fn write_private(&self,path:&Path,raw:&[u8])->Result<()> {
+        use std::{io::Write,os::unix::fs::OpenOptionsExt};
+        let mut file=std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open(path).map_err(|_|WalletError::Io)?;
+        file.write_all(raw).and_then(|_|file.sync_all()).map_err(|_|WalletError::Io)?;
+        File::open(path.parent().ok_or(WalletError::Permissions)?).and_then(|f|f.sync_all()).map_err(|_|WalletError::Io)
+    }
+    fn new_root(&self,parent:&Path)->Result<std::path::PathBuf> {
+        use std::os::unix::fs::{DirBuilderExt,MetadataExt};
+        let m=std::fs::symlink_metadata(parent).map_err(|_|WalletError::Permissions)?;
+        if !m.is_dir() || m.uid()!=unsafe{libc::geteuid()} || m.mode()&0o7777!=0o700
+            || parent.canonicalize().map_err(|_|WalletError::Permissions)?!=parent
+        {return Err(WalletError::Permissions);}
+        for _ in 0..8 {
+            let mut nonce=[0;16]; OsRng.try_fill_bytes(&mut nonce).map_err(|_|WalletError::Crypto)?;
+            let path=parent.join(format!("archive-owner-{}",hex::encode(nonce)));
+            match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(())=>return Ok(path),
+                Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>(),
+                Err(_)=>return Err(WalletError::Io),
+            }
+        }
+        Err(WalletError::Io)
+    }
+    pub(crate) fn protect_sender_archive(&self,store:&mut WalletStore,original:&Original,backend:&Path,command:Id,private_root:&Path)->Result<CheckedSenderArchive> {
+        let local_state=store.pndr_send_local_state(&command)?;
+        let outbox=store.pndr_outbox(&command)?.ok_or(WalletError::Artifact)?;
+        let request=store.pndr_send_request(&command)?.ok_or(WalletError::Artifact)?;
+        let change_context=cec_crypto::pndr_nd1::Context::decode(&request.change_context).map_err(|_|WalletError::Artifact)?;
+        // This root is the already accepted immutable request's retained S08
+        // trust anchor; no newly fetched bundle establishes recipient identity.
+        let contact_root=request.sender_policy.get(11..43).ok_or(WalletError::Artifact)?.try_into().map_err(|_|WalletError::Artifact)?;
+        let sender=crate::pndr_send_contact::CheckedReceivingPolicy::verify(&request.sender_policy,contact_root,&change_context,request.checked_at)?;
+        if self.recovery_public_key(original,backend,private_root)?.as_slice()!=sender.recovery_key() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let root=self.new_root(private_root)?;
+        let original_path=root.join("original"); self.write_private(&original_path,&original.0)?;
+        let exported=root.join("native.export");
+        let descriptor=export_joint(store,original,&exported)?.encode()?;
+        // The maintained export uses a verified hard-link publication. The
+        // owner worker deliberately accepts singly owned input files only.
+        let archive=root.join("native.source");
+        let native_bytes=Zeroizing::new(crate::secret_store::read_private(&exported,1_300_000)?);
+        self.write_private(&archive,&native_bytes)?;
+        let descriptor_path=root.join("descriptor.source"); self.write_private(&descriptor_path,&descriptor)?;
+        let capsule=root.join("capsule"); let stream=root.join("stream");
+        self.invoke(&root,2,&[&original_path,backend,&descriptor_path,&archive,&capsule,&stream])?;
+        let reopened_archive=root.join("native.recovered"); let reopened_descriptor=root.join("descriptor.recovered");
+        self.invoke(&root,3,&[&original_path,backend,&capsule,&stream,&reopened_archive,&reopened_descriptor])?;
+        let recovered_descriptor=Zeroizing::new(crate::secret_store::read_private(&reopened_descriptor,DESCRIPTOR_CAP)?);
+        if recovered_descriptor.as_slice()!=descriptor.as_slice() {return Err(WalletError::Artifact);}
+        let mut recovered=import_joint(original,&recovered_descriptor,&reopened_archive,&root.join("quarantine"),None)?;
+        if recovered.store.pndr_send_local_state(&command)?!=local_state
+            || recovered.store.pndr_outbox(&command)?.is_none_or(|r|r.tx!=outbox.tx || r.bytes!=outbox.bytes)
+            || store.pndr_send_local_state(&command)?!=local_state
+        {return Err(WalletError::JournalRollback);}
+        let mut objects=vec![crate::secret_store::read_private(&capsule,5623)?];
+        let stream=crate::secret_store::read_private(&stream,1_500_000)?;
+        objects.extend(stream.chunks(65536).map(|part|part.to_vec()));
+        let digests=objects.iter().map(|b|Sha256::digest(b).into()).collect();
+        Ok(CheckedSenderArchive{command,candidate:Sha256::digest(&outbox.bytes).into(),local_state,objects,digests})
+    }
+    /// Audit an already published exact native version instead of generating a
+    /// redundant wrapper. Original-kit opening and equality with the actual
+    /// selected native store remain mandatory even after provider readback.
+    pub(crate) fn audit_existing_sender_archive(
+        &self, store:&mut WalletStore, original:&Original, backend:&Path,
+        command:Id, capsule:&[u8], stream_parts:&[Vec<u8>], private_root:&Path,
+    )->Result<CheckedSenderArchive> {
+        if capsule.is_empty() || capsule.len()>5623 || stream_parts.is_empty() || stream_parts.len()>23 {
+            return Err(WalletError::Limit);
+        }
+        let local_state=store.pndr_send_local_state(&command)?;
+        let outbox=store.pndr_outbox(&command)?.ok_or(WalletError::Artifact)?;
+        let selected=pndr_native::capture_joint(&mut store.engine)?;
+        let request=store.pndr_send_request(&command)?.ok_or(WalletError::Artifact)?;
+        let change_context=cec_crypto::pndr_nd1::Context::decode(&request.change_context).map_err(|_|WalletError::Artifact)?;
+        let contact_root=request.sender_policy.get(11..43).ok_or(WalletError::Artifact)?.try_into().map_err(|_|WalletError::Artifact)?;
+        let sender=crate::pndr_send_contact::CheckedReceivingPolicy::verify(&request.sender_policy,contact_root,&change_context,request.checked_at)?;
+        if self.recovery_public_key(original,backend,private_root)?.as_slice()!=sender.recovery_key() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let mut stream=Vec::new();
+        for (index,part) in stream_parts.iter().enumerate() {
+            if part.is_empty() || part.len()>65536 || (index+1!=stream_parts.len() && part.len()!=65536) {
+                return Err(WalletError::Artifact);
+            }
+            stream.extend_from_slice(part);
+        }
+        if stream.len()>1_500_000 {return Err(WalletError::Limit);}
+        let root=self.new_root(private_root)?;
+        let original_path=root.join("original");self.write_private(&original_path,&original.0)?;
+        let capsule_path=root.join("capsule");self.write_private(&capsule_path,capsule)?;
+        let stream_path=root.join("stream");self.write_private(&stream_path,&stream)?;
+        let archive_path=root.join("native.recovered");let descriptor_path=root.join("descriptor.recovered");
+        self.invoke(&root,3,&[&original_path,backend,&capsule_path,&stream_path,&archive_path,&descriptor_path])?;
+        let descriptor=Zeroizing::new(crate::secret_store::read_private(&descriptor_path,DESCRIPTOR_CAP)?);
+        if !JointDescriptor::decode(&descriptor,original)?.selection.same(&selected) {
+            return Err(WalletError::JournalRollback);
+        }
+        let mut recovered=import_joint(original,&descriptor,&archive_path,&root.join("quarantine"),None)?;
+        if recovered.store.pndr_send_local_state(&command)?!=local_state
+            || recovered.store.pndr_outbox(&command)?.is_none_or(|r|r.tx!=outbox.tx || r.bytes!=outbox.bytes)
+            || store.pndr_send_local_state(&command)?!=local_state
+            || !pndr_native::capture_joint(&mut store.engine)?.same(&selected)
+        {return Err(WalletError::JournalRollback);}
+        let mut objects=vec![capsule.to_vec()];objects.extend_from_slice(stream_parts);
+        let digests=objects.iter().map(|b|Sha256::digest(b).into()).collect();
+        Ok(CheckedSenderArchive{command,candidate:Sha256::digest(&outbox.bytes).into(),local_state,objects,digests})
+    }
+    /// Recover the selected outgoing archive from original-enrollment discovery
+    /// readback. No local list of uploaded ciphertexts or latest private locator
+    /// is accepted. The discovery worker must authenticate its original saved
+    /// service/catalog/read contexts before handing these bounded GET results
+    /// to this owner-side audit. Both domains independently supply every member.
+    pub(crate) fn audit_discovered_sender_archive(
+        &self, store:&mut WalletStore, original:&Original, backend:&Path,
+        command:Id, pair:&cec_core::pndr_publication::Pair,
+        providers:[&[([u8;140],Vec<u8>)];2], private_root:&Path,
+    )->Result<CheckedSenderArchive> {
+        use cec_core::pndr_publication::{Intent,PUBLISH};
+        if providers.iter().any(|p|p.is_empty() || p.len()>256) {return Err(WalletError::Limit);}
+        let mut maps=[std::collections::BTreeMap::new(),std::collections::BTreeMap::new()];
+        for (domain,objects) in providers.iter().enumerate() {
+            for (association,bytes) in *objects {
+                let length=u32::from_be_bytes(association[32..36].try_into().map_err(|_|WalletError::Artifact)?) as usize;
+                if bytes.len()!=length || length==0 || length>65536
+                    || Sha256::digest(bytes).as_slice()!=&association[36..68]
+                {return Err(WalletError::Artifact);}
+                if maps[domain].insert(*association,bytes).is_some_and(|old|old!=bytes) {
+                    return Err(WalletError::Artifact);
+                }
+            }
+        }
+        let selected=store.joint_head()?.selection_hash().map_err(|_|WalletError::History)?;
+        let pair_identity=pair.identity().map_err(|_|WalletError::Network)?;
+        let mut found:Option<Vec<Vec<u8>>>=None;
+        let mut controls=0usize;
+        let mut seen_controls=std::collections::BTreeSet::new();
+        for (_,cipher) in providers[0] {
+            if !cipher.starts_with(b"PNDRS12V\x02") {continue;}
+            if !seen_controls.insert(<Id>::from(Sha256::digest(cipher))) {continue;}
+            controls+=1;
+            if controls>64 {return Err(WalletError::Limit);}
+            let plain=match self.open_owner_record(original,backend,cipher,private_root) {
+                Ok(plain)=>plain,
+                // Other authenticated owner domains and records do not become
+                // publication controls by sharing an outer packet version.
+                Err(WalletError::Encryption)=>continue,
+                Err(error)=>return Err(error),
+            };
+            let intent=match Intent::parse(&plain) {Ok(intent)=>intent,Err(_)=>continue};
+            let template=intent.template();
+            if template.pair!=pair_identity || template.kind!=PUBLISH || template.native.head!=selected {continue;}
+            let mut groups=[Vec::new(),Vec::new()];
+            for domain in 0..2 {
+                let closure=&template.closure[domain];
+                let locations=closure.members.iter().enumerate().filter(|(_,a)|**a==closure.root).map(|(i,_)|i).collect::<Vec<_>>();
+                if locations.len()!=1 {return Err(WalletError::Artifact);}
+                for association in &closure.members[locations[0]..] {
+                    groups[domain].push((*maps[domain].get(association).ok_or(WalletError::Artifact)?).clone());
+                }
+            }
+            if groups[0]!=groups[1] || groups[0].len()<2 || !groups[0][0].starts_with(b"PNDRS12R\x03") {return Err(WalletError::Artifact);}
+            // The identical owner-authenticated control itself must also be
+            // discoverable from the second original enrollment, not only A.
+            if !providers[1].iter().any(|(_,bytes)|bytes==cipher) {return Err(WalletError::Artifact);}
+            if found.as_ref().is_some_and(|old|old!=&groups[0]) {return Err(WalletError::JournalRollback);}
+            found=Some(groups[0].clone());
+        }
+        let objects=found.ok_or(WalletError::RecoveryGuarded)?;
+        self.audit_existing_sender_archive(store,original,backend,command,&objects[0],&objects[1..],private_root)
+    }
 }
 
 #[cfg(test)]

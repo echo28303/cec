@@ -2,6 +2,7 @@
 # Private state retained by ETH package-local qualification tests.
 /crates/cec-swap-eth/.local/
 /target/
+/experiments/pndr-mailbox/target/
 **/__pycache__/
 *.pyc
 /fuzz/target/

@@ -664,3 +664,23 @@ impl ServiceSigner {
         Ok(raw)
     }
 }
+
+impl ServiceSigner {
+    pub(crate) fn escape_record(
+        &self,
+        intent: &crate::store::publication::send_wire::EscapeIntent,
+        now: u64,
+    ) -> Result<Vec<u8>> {
+        let mut body =
+            crate::store::publication::send_wire::record_body(intent, *self.pin.service(), now)
+                .map_err(|_| Error::Invalid)?;
+        let sig = self
+            .key
+            .sign(&crate::store::publication::send_wire::signature_message(
+                &body,
+            ));
+        self.metrics.add(metric::RECEIPT_SIGN, 1);
+        body.extend(sig.to_bytes());
+        Ok(body)
+    }
+}

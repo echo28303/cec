@@ -9,6 +9,7 @@ pub mod pndr_directory;
 #[cfg(feature = "pndr-ledger-candidate")]
 pub mod pndr_public_framing;
 pub mod pndr_publication;
+pub mod pndr_send_protection;
 pub mod pndr_terminal;
 pub mod protocol;
 pub mod recovery;

@@ -318,6 +318,10 @@ pub struct ProtectedFields {
     pub members: Vec<Association>,
 }
 impl ProtectedFields {
+    /// Canonical independently saved request expectation; grants no signature.
+    pub fn expected_body(&self, pin: &Pin) -> Result<Vec<u8>> {
+        self.encode(pin)
+    }
     pub(crate) fn encode(&self, pin: &Pin) -> Result<Vec<u8>> {
         canonical(&self.members)?;
         if self.generation == 0
@@ -369,6 +373,18 @@ pub struct Protected {
     fields: ProtectedFields,
 }
 impl Protected {
+    pub fn verify_saved_body(
+        raw: &[u8],
+        pin: &Pin,
+        expected_body: &[u8],
+        m: &Metrics,
+    ) -> Result<Self> {
+        let parsed = Self::parse(raw, pin, m)?;
+        if raw.len() != expected_body.len() + 64 || raw[..expected_body.len()] != *expected_body {
+            return Err(Error::Denied);
+        }
+        Ok(parsed)
+    }
     pub fn bytes(&self) -> &[u8] {
         &self.raw
     }
@@ -2121,12 +2137,8 @@ impl Store {
                     ))
                 })?;
             available.push((
-                u64::from(grant.grant().max_objects)
-                    .saturating_sub(occupied.0),
-                grant
-                    .grant()
-                    .max_bytes
-                    .saturating_sub(occupied.1),
+                u64::from(grant.grant().max_objects).saturating_sub(occupied.0),
+                grant.grant().max_bytes.saturating_sub(occupied.1),
             ));
         }
         if let Some(index) = available[..first]

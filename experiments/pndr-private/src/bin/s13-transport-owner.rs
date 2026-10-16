@@ -22,7 +22,14 @@ use zeroize::Zeroizing;
 #[path = "../owner_transport.rs"]
 mod transport;
 
-const ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S13/attempt-01";
+// The separately compiled S17 adapter reuses the reviewed owner protocol while
+// keeping its path authority disjoint from the sealed S13 evidence tree. This
+// is a compiler-selected role, never an argv/environment path override.
+const ROOT: &str = if matches!(env!("CARGO_BIN_NAME").as_bytes(), b"s17-transport-owner") {
+    "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/attempt-01"
+} else {
+    "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S13/attempt-01"
+};
 const TAG: &[u8] = b"PNDRS13Y\x01";
 
 fn need(ok: bool, error: Error) -> Result<()> {
@@ -734,7 +741,7 @@ fn refusal_class(error: Error) -> u8 {
         _ => 9,
     }
 }
-fn main() {
+pub(crate) fn main() {
     std::panic::set_hook(Box::new(|_| eprintln!("S13_TRANSPORT_OWNER_PANIC")));
     let before = v::metrics();
     let contact_before = cec_crypto::pndr_contacts::metrics();

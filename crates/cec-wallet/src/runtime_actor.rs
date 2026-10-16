@@ -1251,3 +1251,7 @@ mod shutdown_race_tests {
 #[cfg(test)]
 #[path = "runtime_scan_progress_tests.rs"]
 mod scan_progress_tests;
+
+#[cfg(feature = "pndr-send-candidate")]
+#[path = "pndr_send_actor.rs"]
+pub(crate) mod pndr_send_actor;

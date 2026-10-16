@@ -709,3 +709,6 @@ impl Node {
         }
     }
 }
+
+// Shared inactive S17 wire uses the exact existing publication types.
+pub use store::publication::wire as pndr_publication;

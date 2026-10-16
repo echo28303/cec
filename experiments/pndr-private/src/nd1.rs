@@ -118,6 +118,27 @@ pub fn run_worker() -> Result<()> {
     std::io::stdout().flush().map_err(|_| Error::Io)
 }
 
+/// Product seal-only entrypoint. Its accepted grammar has no private key or
+/// operation selector; fixture generation and S16 opening remain separate roles.
+pub fn run_seal_worker() -> Result<()> {
+    let mut raw = Zeroizing::new(Vec::new());
+    std::io::stdin()
+        .take((codec::INPUT_CAP + 1) as u64)
+        .read_to_end(&mut raw)
+        .map_err(|_| Error::Io)?;
+    let response = seal_worker_output(&raw)?;
+    std::io::stdout()
+        .write_all(&response)
+        .map_err(|_| Error::Io)?;
+    std::io::stdout().flush().map_err(|_| Error::Io)
+}
+fn seal_worker_output(raw: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    let request = codec::SealRequest::decode(raw).map_err(|_| Error::Input)?;
+    let frame = seal(&request.public_key, &request.plaintext, &request.context)?;
+    codec::encode_seal_response(codec::request_binding(raw), &frame, &request.context)
+        .map_err(|_| Error::Codec)
+}
+
 /// Separate fixture target protocol; it never runs in the open-only worker.
 /// Q = PNDRND1F/version1 + op1; R = raw32 seed + X-Wing public key.
 /// Q = PNDRND1F/version1 + op2 + raw32 seed + INFO156 + canonical plaintext;
@@ -353,5 +374,75 @@ mod tests {
         assert!(fixture_output(&request[..request.len() - 1]).is_err());
         request.push(0);
         assert!(fixture_output(&request).is_err());
+    }
+    #[test]
+    fn seal_only_codec_worker_and_role_controls() {
+        let key = DeliveryKey::generate().expect("SEAL_TEST_KEY");
+        for (c, plain) in [
+            (
+                context(Purpose::Note, 1, 1),
+                package().encode().expect("SEAL_TEST_PACKAGE"),
+            ),
+            (
+                context(Purpose::LaterReference, 1, 1),
+                Reference {
+                    tid: [8; 32],
+                    eid: [9; 32],
+                    slot: 1,
+                }
+                .encode()
+                .expect("SEAL_TEST_REFERENCE"),
+            ),
+        ] {
+            let request = codec::SealRequest {
+                association: [3; 32],
+                context: c.clone(),
+                public_key: key.public_key().try_into().expect("SEAL_TEST_PUBLIC"),
+                plaintext: plain.clone(),
+            }
+            .encode()
+            .expect("SEAL_TEST_REQUEST");
+            let response = seal_worker_output(&request).expect("SEAL_TEST_WORKER");
+            let binding = codec::request_binding(&request);
+            let frame =
+                codec::decode_seal_response(&response, &binding, &c).expect("SEAL_TEST_RESPONSE");
+            let opened = open(&key, frame, &c).expect("SEAL_TEST_OPEN");
+            assert!(opened.as_slice() == plain.as_slice(), "SEAL_TEST_PLAINTEXT");
+            assert!(codec::decode_seal_response(&response, &[4; 32], &c).is_err());
+            assert!(codec::OpenRequest::decode(&request).is_err());
+            assert!(fixture_output(&request).is_err());
+            for n in [0, 14, 46, request.len() - 1] {
+                assert!(codec::SealRequest::decode(&request[..n]).is_err());
+            }
+            let mut extra = request.to_vec();
+            extra.push(0);
+            assert!(seal_worker_output(&extra).is_err());
+            for n in [0, 14, 46, response.len() - 1] {
+                assert!(codec::decode_seal_response(&response[..n], &binding, &c).is_err());
+            }
+            let mut extra = response.to_vec();
+            extra.push(0);
+            assert!(codec::decode_seal_response(&extra, &binding, &c).is_err());
+            let open_request = codec::OpenRequest {
+                association: [3; 32],
+                context: c.clone(),
+                seed: Zeroizing::new(*key.seed()),
+                frame: frame.to_vec(),
+            }
+            .encode()
+            .expect("SEAL_TEST_OPEN_REQUEST");
+            assert!(seal_worker_output(&open_request).is_err());
+            assert!(seal_worker_output(b"PNDRND1F\x01\x01").is_err());
+            let wrong = codec::SealRequest {
+                association: [3; 32],
+                context: context(c.purpose(), 2, 2),
+                public_key: key.public_key().try_into().expect("SEAL_TEST_PUBLIC"),
+                plaintext: plain,
+            }
+            .encode();
+            if c.purpose() == Purpose::Note {
+                assert!(wrong.is_err());
+            }
+        }
     }
 }

@@ -1,0 +1,1062 @@
+//! S17's finite owner-local join. Provider children host both independently
+//! granted owner namespaces; all writes still cross the actual mailbox API.
+use super::*;
+use pndr_mailbox::{Node, store::Store};
+use std::{
+    fs::{File, OpenOptions},
+    os::unix::{fs::OpenOptionsExt, process::ExitStatusExt},
+    process::{Child, Command, Stdio},
+    sync::Arc,
+};
+mod delivery;
+use delivery::RecipientDelivery;
+
+const TAG: &[u8] = b"PNDRS17D\x01";
+#[derive(Clone)]
+struct Upload {
+    members: Vec<a::Association>,
+    sets: Vec<[u8; 64]>,
+    receipts: Vec<(Vec<u8>, Vec<u8>)>,
+}
+struct Driver {
+    sender: Coordinator,
+    recipient: RecipientDelivery,
+    domains: [p::Id; 2],
+    children: Vec<Child>,
+    upload: Option<[Upload; 4]>,
+    draft: Option<w::Statement>,
+    owner_backend: PathBuf,
+    owner_worker: File,
+    publication_serial: u64,
+    native_upload: [Upload; 2],
+    native_copies: Vec<(u8, Vec<u8>)>,
+}
+fn service(o: l::Original) -> Service {
+    Service {
+        endpoint: o.root.join("m.sock"),
+        enrollment: o.enrollment,
+        catalog: o.catalog,
+        read: o.credentials.read,
+        recovery: o.credentials.recovery,
+        writer: Some(o.credentials.writer),
+        puts: o.puts,
+        funded: o.permissions,
+    }
+}
+fn coordinator(
+    pair: w::Pair,
+    services: [Service; 2],
+    work: PathBuf,
+    original: PathBuf,
+    clock: PathBuf,
+) -> Coordinator {
+    Coordinator {
+        s13: None,
+        pair,
+        services,
+        work,
+        original,
+        backend: PathBuf::new(),
+        kit: PathBuf::new(),
+        owner: PathBuf::new(),
+        state: PathBuf::new(),
+        local: None,
+        clock,
+        m: Metrics::default(),
+        serial: 0,
+        native_worker: None,
+        pause_endpoint: None,
+        pause_mask: 0,
+        fault_root: false,
+        expiry_subset: false,
+        fork_initial: None,
+        data_enabled: false,
+    }
+}
+fn pair(original: [u8; 160], a: &l::Original, b: &l::Original, m: &Metrics) -> w::Pair {
+    w::Pair {
+        original,
+        domains: [a, b].map(|o| w::Domain {
+            service: *o.enrollment.pin.service(),
+            key: *o.enrollment.pin.public_key(),
+            enrollment: o.enrollment.identity(m),
+        }),
+    }
+}
+fn enrollment(out: &mut Vec<u8>, e: &c::Enrollment, domain: p::Id) -> Result<()> {
+    for id in [
+        e.pin().network(),
+        e.pin().service(),
+        e.pin().public_key(),
+        &domain,
+        e.namespace(),
+        e.account(),
+        e.policy(),
+        e.catalog(),
+        e.config_digest(),
+    ] {
+        out.extend(id);
+    }
+    out.extend(e.max_events().to_be_bytes());
+    Ok(())
+}
+fn provision(
+    root: &Path,
+    alice: PathBuf,
+    bob: PathBuf,
+    clock: PathBuf,
+    exe: &Path,
+    owner_backend: PathBuf,
+    owner_worker_path: PathBuf,
+    owner_worker_hash: p::Id,
+) -> Result<Driver> {
+    l::need(root.starts_with(l::PRIVATE_S17))?;
+    pndr_mailbox::private_root(root)?;
+    let originals: [Vec<u8>; 2] = [l::read(&alice, 160)?.to_vec(), l::read(&bob, 160)?.to_vec()];
+    let network: [u8; 32] = originals[0][..32].try_into().map_err(|_| Error::Invalid)?;
+    // Both enrolled owners refer to the same offline native network.
+    l::need(originals[1][..32] == network)?;
+    let sessions = [l::random()?, l::random()?];
+    let seeds = [
+        zeroize::Zeroizing::new(l::random()?),
+        zeroize::Zeroizing::new(l::random()?),
+    ];
+    let roots = [
+        root.join("sa"),
+        root.join("ra"),
+        root.join("sb"),
+        root.join("rb"),
+    ];
+    let mut a = l::provision_s17_domain(&roots[0], network, sessions[0], &clock, &seeds[0], false)?;
+    let mut ar = l::provision_s17_domain(&roots[1], network, sessions[1], &clock, &seeds[0], true)?;
+    let mut b = l::provision_s17_domain(&roots[2], network, sessions[0], &clock, &seeds[1], false)?;
+    let mut br = l::provision_s17_domain(&roots[3], network, sessions[1], &clock, &seeds[1], true)?;
+    if a.enrollment.pin.public_key() > b.enrollment.pin.public_key() {
+        std::mem::swap(&mut a, &mut b);
+        std::mem::swap(&mut ar, &mut br);
+    }
+    let m = Arc::new(Metrics::default());
+    let sender_pair = pair(
+        originals[0]
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::Invalid)?,
+        &a,
+        &b,
+        &m,
+    );
+    let recipient_pair = pair(
+        originals[1]
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::Invalid)?,
+        &ar,
+        &br,
+        &m,
+    );
+    for (i, o) in [&a, &b].iter().enumerate() {
+        Store::open_with_clock(&o.root, m.clone(), Arc::new(l::LogicalClock(clock.clone())))?
+            .enroll_publication(&sender_pair, i as u8, [0; 32])?;
+    }
+    let groups = [
+        [a.root.clone(), ar.root.clone()],
+        [b.root.clone(), br.root.clone()],
+    ];
+    let sender = coordinator(
+        sender_pair,
+        [service(a), service(b)],
+        root.join("send"),
+        alice,
+        clock.clone(),
+    );
+    let recipient =
+        RecipientDelivery::new(recipient_pair, [ar, br], root.join("recv"), clock.clone())?;
+    sender.private_dir(&sender.work)?;
+    delivery::save_original(
+        &root.join("sender-original"),
+        [
+            (&sender.services[0].endpoint, &sender.services[0].catalog),
+            (&sender.services[1].endpoint, &sender.services[1].catalog),
+        ],
+    )?;
+    delivery::save_original(
+        &root.join("recipient-original"),
+        [
+            (
+                &recipient.services[0].endpoint,
+                &recipient.services[0].catalog,
+            ),
+            (
+                &recipient.services[1].endpoint,
+                &recipient.services[1].catalog,
+            ),
+        ],
+    )?;
+    l::need(immutable_executable_hash(&owner_worker_path)? == owner_worker_hash)?;
+    let owner_worker = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&owner_worker_path)
+        .map_err(|_| Error::Denied)?;
+    let mut driver = Driver {
+        sender,
+        recipient,
+        domains: [l::random()?, l::random()?],
+        children: vec![],
+        upload: None,
+        draft: None,
+        owner_backend,
+        owner_worker,
+        publication_serial: 0,
+        native_upload: std::array::from_fn(|_| Upload {
+            members: vec![],
+            sets: vec![],
+            receipts: vec![],
+        }),
+        native_copies: vec![],
+    };
+    let mut enrolled = b"PNDRS17EN\x01".to_vec();
+    l::blob(&mut enrolled, &checked(driver.sender.pair.encode())?)?;
+    l::blob(&mut enrolled, &checked(driver.recipient.pair.encode())?)?;
+    for i in 0..2 {
+        enrollment(
+            &mut enrolled,
+            &driver.recipient.services[i].catalog,
+            driver.domains[i],
+        )?;
+        enrollment(
+            &mut enrolled,
+            &driver.sender.services[i].catalog,
+            driver.domains[i],
+        )?;
+    }
+    l::write(&root.join("enrollment"), &enrolled)?;
+    let writer = driver.sender.services[0]
+        .writer
+        .as_ref()
+        .ok_or(Error::Denied)?
+        .fields();
+    let mut writer_context = writer.generation.to_be_bytes().to_vec();
+    writer_context.extend(writer.session);
+    l::write(&root.join("writer-context"), &writer_context)?;
+    for (i, group) in groups.iter().enumerate() {
+        let plan = root.join(format!("provider-{i}.plan"));
+        let mut bytes = TAG.to_vec();
+        bytes.push(2);
+        for path in [group[0].as_path(), group[1].as_path(), clock.as_path()] {
+            path_blob(&mut bytes, path)?;
+        }
+        l::write(&plan, &bytes)?;
+        let logs = |name: &str| {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(root.join(name))
+                .map_err(|_| Error::StorageUnavailable)
+        };
+        let child = Command::new(exe)
+            .arg(&plan)
+            .stdin(Stdio::null())
+            .stdout(logs(&format!("provider-{i}.stdout"))?)
+            .stderr(logs(&format!("provider-{i}.stderr"))?)
+            .spawn()
+            .map_err(|_| Error::StorageUnavailable)?;
+        driver.children.push(child);
+    }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if driver.sender.services.iter().all(|s| s.endpoint.exists())
+            && driver
+                .recipient
+                .services
+                .iter()
+                .all(|s| s.endpoint.exists())
+        {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::StorageUnavailable);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(driver)
+}
+impl Driver {
+    fn invoke_owner(&self, dir: &Path, role: u8, paths: &[&Path]) -> Result<()> {
+        use std::os::{fd::AsRawFd, unix::process::CommandExt};
+        let mut plan = b"PNDRS17A\x01".to_vec();
+        plan.push(role);
+        path_blob(&mut plan, &self.sender.original)?;
+        path_blob(&mut plan, &self.owner_backend)?;
+        for path in paths {
+            path_blob(&mut plan, path)?;
+        }
+        let name = format!("owner-{role}");
+        let input = dir.join(format!("{name}.request"));
+        l::write(&input, &plan)?;
+        let log = |suffix: &str| {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(dir.join(format!("{name}.{suffix}")))
+                .map_err(|_| Error::StorageUnavailable)
+        };
+        let fd = self.owner_worker.as_raw_fd();
+        let mut command = Command::new(format!("/proc/self/fd/{fd}"));
+        command
+            .arg(input)
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(log("stdout")?)
+            .stderr(log("stderr")?);
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                libc::umask(0o077);
+                let limit = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                if libc::setrlimit(libc::RLIMIT_CORE, &limit) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        bounded_child(&mut command, 120, &dir.join(format!("{name}.exit")))?;
+        l::need(
+            l::read(&dir.join(format!("{name}.stderr")), 4096)?.is_empty()
+                && l::read(&dir.join(format!("{name}.stdout")), 4096)?.as_slice()
+                    == format!("S17_ARCHIVE_OWNER_COMPLETE={role}\n").as_bytes(),
+        )
+    }
+    fn native_publish(&mut self, body: &[u8]) -> Result<Vec<u8>> {
+        let mut r = l::Cursor::new(body);
+        let binding = checked(w::NativeBinding::parse(r.take(201)?))?;
+        let descriptor = r.blob(24576)?;
+        let n = u64::from_be_bytes(r.array()?) as usize;
+        l::need(n > 0 && n <= 4 * 1024 * 1024)?;
+        let archive = r.take(n)?;
+        r.end()?;
+        self.publication_serial = self.publication_serial.checked_add(1).ok_or(Error::Busy)?;
+        let dir = self
+            .sender
+            .work
+            .join(format!("native-{}", self.publication_serial));
+        self.sender.private_dir(&dir)?;
+        l::write(&dir.join("descriptor"), descriptor)?;
+        l::write(&dir.join("archive"), archive)?;
+        self.invoke_owner(
+            &dir,
+            2,
+            &[
+                &dir.join("descriptor"),
+                &dir.join("archive"),
+                &dir.join("capsule"),
+                &dir.join("stream"),
+            ],
+        )?;
+        self.invoke_owner(
+            &dir,
+            3,
+            &[
+                &dir.join("capsule"),
+                &dir.join("stream"),
+                &dir.join("restored-archive"),
+                &dir.join("restored-descriptor"),
+            ],
+        )?;
+        l::need(
+            l::read(&dir.join("restored-archive"), 4 * 1024 * 1024)?.as_slice() == archive
+                && l::read(&dir.join("restored-descriptor"), 24576)?.as_slice() == descriptor,
+        )?;
+        let mut blobs = vec![l::read(&dir.join("capsule"), 65536)?.to_vec()];
+        let stream = l::read(&dir.join("stream"), 4 * 1024 * 1024)?;
+        for chunk in stream.chunks(65536) {
+            blobs.push(chunk.to_vec());
+        }
+        let mut closures = Vec::new();
+        for domain in 0..2 {
+            let mut members = Vec::new();
+            let mut sets = Vec::new();
+            if binding.parent != [0; 32] {
+                let current = self.sender.current()?;
+                certificate(&self.sender.pair, &current)?;
+                l::need(current.statement.native.head == binding.parent)?;
+                members = current.statement.closure[domain].members.clone();
+                sets = current.statement.closure[domain].sets.clone();
+            }
+            l::need(
+                members.len() + blobs.len() + 1 <= w::MAX_MEMBERS
+                    && sets.len() + blobs.len().div_ceil(8) + 1 <= w::MAX_SETS,
+            )?;
+            let mut new = Vec::new();
+            for (ordinal, bytes) in blobs.iter().enumerate() {
+                new.push(self.sender.deposit(&dir, domain, ordinal, 1, bytes)?);
+            }
+            for (batch, chunk) in new.chunks(8).enumerate() {
+                let reference = self.sender.protect(&dir, domain, batch, 1, chunk)?;
+                sets.push(reference);
+                self.native_upload[domain].sets.push(reference);
+                self.native_upload[domain].receipts.push((
+                    l::read(
+                        &dir.join(format!("expected-{domain}-{batch}")),
+                        a::MAX_PROTECTED,
+                    )?
+                    .to_vec(),
+                    l::read(
+                        &dir.join(format!("protected-{domain}-{batch}")),
+                        a::MAX_PROTECTED,
+                    )?
+                    .to_vec(),
+                ));
+            }
+            self.native_upload[domain]
+                .members
+                .extend(new.iter().cloned());
+            let root = encode_association(&new[0]);
+            members.extend(new.iter().map(encode_association));
+            let proposal = self
+                .sender
+                .proposed_set(&dir, domain, 127, 2, vec![38980])?;
+            let mut reference = [0; 64];
+            reference[..32].copy_from_slice(&proposal.0);
+            reference[32..].copy_from_slice(&proposal.1);
+            sets.push(reference);
+            closures.push(w::Closure {
+                root,
+                members,
+                sets,
+            });
+        }
+        let writer = self.sender.services[0]
+            .writer
+            .as_ref()
+            .ok_or(Error::Denied)?
+            .fields();
+        let mut statement = w::Statement {
+            pair: checked(self.sender.pair.identity())?,
+            request: self.sender.id(&dir.join("publication-request"))?,
+            kind: w::PUBLISH,
+            generation: writer.generation,
+            session: writer.session,
+            native: binding,
+            intents: [[0; 140]; 2],
+            closure: closures.try_into().map_err(|_| Error::Invalid)?,
+            expected: [[0; 112]; 2],
+            next_session: [0; 32],
+            next_grants: [[0; 32]; 2],
+        };
+        let intent = checked(checked(w::Intent::new(statement.clone()))?.encode())?;
+        l::write(&dir.join("intent"), &intent)?;
+        self.native_copies.extend(
+            blobs
+                .iter()
+                .enumerate()
+                .map(|(index, bytes)| (if index == 0 { 0 } else { 1 }, bytes.clone())),
+        );
+        self.invoke_owner(&dir, 4, &[&dir.join("intent"), &dir.join("control")])?;
+        self.invoke_owner(
+            &dir,
+            5,
+            &[&dir.join("control"), &dir.join("control-restored")],
+        )?;
+        l::need(l::read(&dir.join("control-restored"), 32768)?.as_slice() == intent)?;
+        let control = l::read(&dir.join("control"), 65536)?;
+        for domain in 0..2 {
+            let member = self.sender.deposit(&dir, domain, 127, 2, &control)?;
+            let reference =
+                self.sender
+                    .protect(&dir, domain, 127, 2, std::slice::from_ref(&member))?;
+            l::need(statement.closure[domain].sets.last() == Some(&reference))?;
+            self.native_upload[domain].members.push(member.clone());
+            self.native_upload[domain].sets.push(reference);
+            self.native_upload[domain].receipts.push((
+                l::read(
+                    &dir.join(format!("expected-{domain}-127")),
+                    a::MAX_PROTECTED,
+                )?
+                .to_vec(),
+                l::read(
+                    &dir.join(format!("protected-{domain}-127")),
+                    a::MAX_PROTECTED,
+                )?
+                .to_vec(),
+            ));
+            statement.intents[domain] = encode_association(&member);
+            statement.closure[domain]
+                .members
+                .push(statement.intents[domain]);
+        }
+        self.native_copies.push((2, control.to_vec()));
+        l::write(&dir.join("statement"), &checked(statement.encode())?)?;
+        let tx = self.sender.reconcile(&statement, false)?;
+        certificate(&self.sender.pair, &tx)?;
+        l::write(&dir.join("committed"), &tx.encode()?)?;
+        tx.encode()
+    }
+    fn objects(&mut self, body: &[u8]) -> Result<Vec<u8>> {
+        let mut r = l::Cursor::new(body);
+        let n = r.byte()? as usize;
+        l::need(n > 0 && n <= 54)?;
+        let mut objects: [std::collections::BTreeMap<usize, Vec<u8>>; 2] =
+            std::array::from_fn(|_| std::collections::BTreeMap::new());
+        for _ in 0..n {
+            let scope = r.byte()? as usize;
+            let slot = r.byte()? as usize;
+            l::need(scope < 2 && slot < if scope == 0 { 3 } else { 54 })?;
+            let bytes = r.blob(65536)?;
+            l::need(!bytes.is_empty() && objects[scope].insert(slot, bytes.to_vec()).is_none())?;
+        }
+        r.end()?;
+        if self.upload.is_none() {
+            self.upload = Some(std::array::from_fn(|_| Upload {
+                members: vec![],
+                sets: vec![],
+                receipts: vec![],
+            }));
+        }
+        for domain in 0..2 {
+            for scope in 0..2 {
+                let work = if scope == 0 {
+                    &self.recipient.work
+                } else {
+                    &self.sender.work
+                };
+                // Admission IDs are stable across partial repair and exact retry.
+                // Missing objects never shift the slots of existing objects.
+                let dir = work.join("admitted-delivery");
+                self.sender.private_dir(&dir)?;
+                let index = domain * 2 + scope;
+                let mut upload = self.upload.as_ref().ok_or(Error::MissingObject)?[index].clone();
+                let mut new = Vec::new();
+                for (slot, bytes) in &objects[scope] {
+                    if scope == 1
+                        && self
+                            .native_copies
+                            .iter()
+                            .any(|(_, existing)| existing == bytes)
+                    {
+                        continue;
+                    }
+                    let member = if scope == 0 {
+                        self.recipient.deposit(&dir, domain, *slot, bytes)?
+                    } else {
+                        self.sender.deposit(&dir, domain, *slot, 0, bytes)?
+                    };
+                    if let Some(existing) =
+                        upload.members.iter().find(|m| m.object == member.object)
+                    {
+                        l::need(existing == &member)?;
+                    } else {
+                        new.push(member);
+                    }
+                }
+                for chunk in new.chunks(8) {
+                    let batch = upload.receipts.len();
+                    let reference = if scope == 0 {
+                        self.recipient.protect(&dir, domain, batch, chunk)?
+                    } else {
+                        self.sender.protect(&dir, domain, batch, 0, chunk)?
+                    };
+                    let expected = l::read(
+                        &dir.join(format!("expected-{domain}-{batch}")),
+                        a::MAX_PROTECTED,
+                    )?
+                    .to_vec();
+                    let receipt = l::read(
+                        &dir.join(format!("protected-{domain}-{batch}")),
+                        a::MAX_PROTECTED,
+                    )?
+                    .to_vec();
+                    upload.members.extend(chunk.iter().cloned());
+                    upload.sets.push(reference);
+                    upload.receipts.push((expected, receipt));
+                    self.upload.as_mut().ok_or(Error::MissingObject)?[index] = upload.clone();
+                }
+            }
+        }
+        self.evidence(None)
+    }
+    fn evidence(&self, challenges: Option<&[p::Id; 4]>) -> Result<Vec<u8>> {
+        let uploads = self.upload.as_ref().ok_or(Error::MissingObject)?;
+        let mut out = b"PNDRS17CV\x01".to_vec();
+        l::blob(&mut out, &checked(self.sender.pair.encode())?)?;
+        for domain in 0..2 {
+            for scope in 0..2u8 {
+                let (endpoint, e, m) = if scope == 0 {
+                    let s = &self.recipient.services[domain];
+                    (&s.endpoint, &s.catalog, &self.recipient.m)
+                } else {
+                    let s = &self.sender.services[domain];
+                    (&s.endpoint, &s.catalog, &self.sender.m)
+                };
+                out.push(scope);
+                enrollment(&mut out, e, self.domains[domain])?;
+                let original = &uploads[domain * 2 + scope as usize];
+                let mut combined = Upload {
+                    members: original.members.clone(),
+                    sets: original.sets.clone(),
+                    receipts: original.receipts.clone(),
+                };
+                if scope == 1 {
+                    combined
+                        .members
+                        .extend(self.native_upload[domain].members.clone());
+                    combined
+                        .sets
+                        .extend(self.native_upload[domain].sets.clone());
+                    combined
+                        .receipts
+                        .extend(self.native_upload[domain].receipts.clone());
+                }
+                let u = &combined;
+                l::need(u.members.len() <= 54 && u.receipts.len() <= 12)?;
+                let q = if let Some(challenges) = challenges {
+                    challenges[domain * 2 + scope as usize]
+                } else {
+                    l::random()?
+                };
+                let response = l::exchange(
+                    endpoint,
+                    &c::request(1, e.discover(), q, &[])?,
+                    c::MAX_RESPONSE11,
+                )?;
+                let head_bytes = c::response_body(&response, 1, &q)?;
+                let head = c::Head::verify(head_bytes, e, &q, m)?;
+                out.extend(q);
+                l::blob(&mut out, head_bytes)?;
+                out.extend((head.count() as u16).to_be_bytes());
+                let mut at = 0;
+                let mut verifier = c::Verifier::begin(e.clone(), head_bytes, q, None, m)
+                    .map_err(|_| Error::Denied)?;
+                while at < head.count() {
+                    let query = l::random()?;
+                    let limit = e.discover().max_page();
+                    let response = l::exchange(
+                        endpoint,
+                        &c::request(2, e.discover(), query, &c::page_body(&head, at, limit))?,
+                        c::MAX_RESPONSE11,
+                    )?;
+                    let raw = c::response_body(&response, 2, &query)?;
+                    verifier
+                        .accept(raw, query, limit, m)
+                        .map_err(|_| Error::Denied)?;
+                    let mut page = l::Cursor::new(raw);
+                    page.take(9 + 32 + 32 + 8 + 1)?;
+                    let count = page.byte()?;
+                    page.take(8 + 1)?;
+                    for _ in 0..count {
+                        l::blob(&mut out, page.blob(c::MAX_EVENT)?)?;
+                    }
+                    at += u64::from(count);
+                }
+                verifier.finish().map_err(|_| Error::Denied)?;
+                out.push(u.receipts.len() as u8);
+                for (expected, receipt) in &u.receipts {
+                    let protected = a::Protected::verify_saved_body(receipt, e.pin(), expected, m)?;
+                    protected.current_at(self.sender.now()?)?;
+                    l::blob(&mut out, expected)?;
+                    l::blob(&mut out, receipt)?;
+                }
+                out.push(u.members.len() as u8);
+                for member in &u.members {
+                    let query = l::random()?;
+                    let raw = l::exchange(
+                        endpoint,
+                        &p::request(2, e.read(), query, member.object, &[])?,
+                        p::MAX_RESPONSE + 4,
+                    )?;
+                    let (receipt, bytes) =
+                        p::verify_get(&raw, &query, e.namespace(), &member.object, e.pin(), m)?;
+                    l::need(a::Association::from_receipt(&receipt) == *member)?;
+                    out.extend(encode_association(member));
+                    l::blob(&mut out, &bytes)?;
+                }
+            }
+        }
+        Ok(out)
+    }
+    fn coverage_digest(&self, obligation: p::Id, until: u64) -> Result<p::Id> {
+        let raw = self.evidence(None)?;
+        let mut r = l::Cursor::new(&raw);
+        r.tag(b"PNDRS17CV\x01")?;
+        r.blob(4096)?;
+        let mut coverage = b"PNDRS17-COVERAGE\x01".to_vec();
+        coverage.extend(obligation);
+        for domain in 0..2 {
+            for scope in 0..2 {
+                l::need(r.byte()? == scope)?;
+                r.take(32 * 9 + 8)?;
+                r.take(32)?;
+                let head = r.blob(307)?;
+                l::need(head.len() == 307)?;
+                let mut body = head[..243].to_vec();
+                body[169..201].fill(0);
+                coverage.extend(p::hash(&body, &self.sender.m));
+                let count = u16::from_be_bytes(r.array()?) as usize;
+                for _ in 0..count {
+                    r.blob(c::MAX_EVENT)?;
+                }
+                let count = r.byte()?;
+                for _ in 0..count {
+                    r.blob(a::MAX_PROTECTED)?;
+                    let receipt = r.blob(a::MAX_PROTECTED)?;
+                    let e = if scope == 0 {
+                        &self.recipient.services[domain].catalog
+                    } else {
+                        &self.sender.services[domain].catalog
+                    };
+                    // Historical/catalog signature verification completed in evidence.
+                    l::need(
+                        receipt.len() >= 379
+                            && u64::from_be_bytes(
+                                receipt[355..363].try_into().map_err(|_| Error::Invalid)?,
+                            ) >= until,
+                    )?;
+                    l::need(receipt[43..75] == *e.pin().service())?;
+                    coverage.extend(p::hash(receipt, &self.sender.m));
+                }
+                let count = r.byte()?;
+                for _ in 0..count {
+                    r.take(140)?;
+                    r.blob(65536)?;
+                }
+            }
+        }
+        r.end()?;
+        Ok(p::hash(&coverage, &self.sender.m))
+    }
+    fn draft(&mut self, body: &[u8], fence: bool) -> Result<Vec<u8>> {
+        let uploads = self.upload.as_ref().ok_or(Error::MissingObject)?;
+        let mut native = checked(w::NativeBinding::parse(body))?;
+        let c = &self.sender;
+        let (generation, session) = if fence {
+            let current = c.current()?;
+            native = current.statement.native.clone();
+            native.parent = native.head;
+            (current.statement.generation, current.statement.session)
+        } else {
+            let f = c.services[0].writer.as_ref().ok_or(Error::Denied)?.fields();
+            (f.generation, f.session)
+        };
+        let dir = c.work.join(if fence { "fence" } else { "publication" });
+        c.private_dir(&dir)?;
+        let mut closure = Vec::new();
+        for i in 0..2 {
+            let u = &uploads[i * 2 + 1];
+            l::need(!u.members.is_empty())?;
+            let (mut sets, members) = (
+                u.sets.clone(),
+                u.members.iter().map(encode_association).collect::<Vec<_>>(),
+            );
+            let proposal = c.proposed_set(&dir, i, 0, 2, vec![38980])?;
+            let mut reference = [0; 64];
+            reference[..32].copy_from_slice(&proposal.0);
+            reference[32..].copy_from_slice(&proposal.1);
+            sets.push(reference);
+            closure.push(w::Closure {
+                root: members[0],
+                members,
+                sets,
+            });
+        }
+        let mut expected = [[0; 112]; 2];
+        if fence {
+            for (i, s) in c.services.iter().enumerate() {
+                let mut b = Vec::new();
+                let initial = s.enrollment.initial(&c.m);
+                b.extend(initial.revision.to_be_bytes());
+                b.extend(initial.cut);
+                b.extend(initial.selected);
+                b.extend(initial.generation.to_be_bytes());
+                b.extend(initial.session);
+                expected[i] = b.try_into().map_err(|_| Error::Invalid)?;
+            }
+        }
+        let statement = w::Statement {
+            pair: checked(c.pair.identity())?,
+            request: c.id(&dir.join("publication-request"))?,
+            kind: if fence { w::FENCE } else { w::PUBLISH },
+            generation,
+            session,
+            native,
+            intents: [[0; 140]; 2],
+            closure: closure.try_into().map_err(|_| Error::Invalid)?,
+            expected,
+            next_session: if fence {
+                c.id(&dir.join("next-session"))?
+            } else {
+                [0; 32]
+            },
+            next_grants: if fence {
+                [
+                    c.id(&dir.join("next-grant-0"))?,
+                    c.id(&dir.join("next-grant-1"))?,
+                ]
+            } else {
+                [[0; 32]; 2]
+            },
+        };
+        let intent = checked(checked(w::Intent::new(statement.clone()))?.encode())?;
+        c.stable(&dir.join("intent"), &intent)?;
+        self.draft = Some(statement);
+        Ok(intent)
+    }
+    fn commit(&mut self, cipher: &[u8]) -> Result<Vec<u8>> {
+        l::need(!cipher.is_empty() && cipher.len() <= 65536)?;
+        let mut statement = self.draft.take().ok_or(Error::MissingObject)?;
+        let c = &self.sender;
+        let dir = c.work.join(if statement.kind == w::FENCE {
+            "fence"
+        } else {
+            "publication"
+        });
+        for i in 0..2 {
+            let a = c.deposit(&dir, i, 0, 2, cipher)?;
+            let reference = c.protect(&dir, i, 0, 2, std::slice::from_ref(&a))?;
+            l::need(statement.closure[i].sets.last() == Some(&reference))?;
+            statement.intents[i] = encode_association(&a);
+            statement.closure[i].members.push(statement.intents[i]);
+        }
+        c.stable(&dir.join("statement"), &checked(statement.encode())?)?;
+        let tx = c.reconcile(&statement, false)?;
+        certificate(&c.pair, &tx)?;
+        c.stable(&dir.join("committed"), &tx.encode()?)?;
+        tx.encode()
+    }
+    fn handle(&mut self, op: u8, body: &[u8]) -> Result<Vec<u8>> {
+        match op {
+            1 => handle(&mut self.sender, op, body),
+            3 => self.native_publish(body),
+            4 => {
+                let binding = checked(w::NativeBinding::parse(body))?;
+                self.sender.barrier(&binding)?;
+                Ok(Vec::new())
+            }
+            2 => self.sender.public_current(body).map_err(|e| match e {
+                l::ObservationExchangeError::Fault(error) => error,
+                l::ObservationExchangeError::Unavailable => Error::StorageUnavailable,
+            }),
+            17 => {
+                let intent = v::send_wire::EscapeIntent::parse(body).map_err(|_| {
+                    eprintln!("S17_ESCAPE_STAGE=1");
+                    Error::Invalid
+                })?;
+                let coverage = self
+                    .coverage_digest(intent.obligation, intent.until)
+                    .inspect_err(|_| eprintln!("S17_ESCAPE_STAGE=2"))?;
+                if coverage != intent.coverage {
+                    eprintln!("S17_ESCAPE_STAGE=3");
+                    return Err(Error::ImmutableConflict);
+                }
+                let writer = self.sender.services[0]
+                    .writer
+                    .as_ref()
+                    .ok_or(Error::Denied)?;
+                self.sender
+                    .call(
+                        0,
+                        v::ESCAPE,
+                        writer,
+                        intent.identity().map_err(|_| Error::Invalid)?,
+                        body,
+                    )
+                    .inspect_err(|_| eprintln!("S17_ESCAPE_STAGE=4"))
+            }
+            24 => {
+                l::need(body.is_empty())?;
+                l::need(self.native_copies.len() <= 54)?;
+                let mut out = vec![self.native_copies.len() as u8];
+                for (kind, bytes) in &self.native_copies {
+                    out.push(*kind);
+                    l::blob(&mut out, bytes)?;
+                }
+                Ok(out)
+            }
+            23 => {
+                l::need(body.len() == 64)?;
+                self.sender.call(
+                    0,
+                    v::GET_ESCAPE_FOR,
+                    &self.sender.services[0].recovery,
+                    l::random()?,
+                    body,
+                )
+            }
+            18 => self.objects(body),
+            19 => self.draft(body, false),
+            20 => self.commit(body),
+            21 => {
+                let mut r = l::Cursor::new(body);
+                let challenges = [r.array()?, r.array()?, r.array()?, r.array()?];
+                r.end()?;
+                self.evidence(Some(&challenges))
+            }
+            22 => self.draft(body, true),
+            _ => Err(Error::Denied),
+        }
+    }
+}
+impl Drop for Driver {
+    fn drop(&mut self) {
+        for (i, child) in self.children.iter_mut().enumerate() {
+            unsafe {
+                libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+            }
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break Some(status),
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(20))
+                    }
+                    _ => {
+                        let _ = child.kill();
+                        break child.wait().ok();
+                    }
+                }
+            };
+            if let Some(status) = status {
+                let _ = l::write(
+                    &self
+                        .sender
+                        .work
+                        .parent()
+                        .unwrap()
+                        .join(format!("provider-{i}.exit")),
+                    &status.into_raw().to_be_bytes(),
+                );
+            }
+        }
+    }
+}
+fn provider(r: &mut l::Cursor<'_>) -> Result<()> {
+    let roots = [r.path()?, r.path()?];
+    let clock = r.path()?;
+    r.end()?;
+    unsafe {
+        libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t);
+    }
+    let flag = Arc::new(AtomicBool::new(false));
+    let mut threads = Vec::new();
+    for root in roots {
+        let n = Node::open_with_clock(
+            &root,
+            Arc::new(Metrics::default()),
+            Arc::new(l::LogicalClock(clock.clone())),
+        )?;
+        let f = flag.clone();
+        threads.push(std::thread::spawn(move || n.serve(f)));
+    }
+    while !STOP.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    flag.store(true, Ordering::SeqCst);
+    for t in threads {
+        t.join().map_err(|_| Error::StorageUnavailable)??;
+    }
+    Ok(())
+}
+fn run() -> Result<()> {
+    let args: Vec<_> = std::env::args_os().collect();
+    l::need(args.len() == 2)?;
+    let raw = l::read(Path::new(&args[1]), 8192)?;
+    let mut r = l::Cursor::new(&raw);
+    r.tag(TAG)?;
+    let role = r.byte()?;
+    if role == 2 {
+        return provider(&mut r);
+    }
+    if role == 3 {
+        return delivery::retrieve_original(&mut r);
+    }
+    l::need(role == 1)?;
+    let root = r.path()?;
+    let alice = r.path()?;
+    let bob = r.path()?;
+    let clock = r.path()?;
+    let owner_backend = r.path()?;
+    let owner_worker_path =
+        PathBuf::from(std::str::from_utf8(r.blob(1000)?).map_err(|_| Error::Invalid)?);
+    let owner_worker_hash = r.array()?;
+    r.end()?;
+    let exe = std::env::current_exe().map_err(|_| Error::StorageUnavailable)?;
+    let mut d = provision(
+        &root,
+        alice,
+        bob,
+        clock,
+        &exe,
+        owner_backend,
+        owner_worker_path,
+        owner_worker_hash,
+    )?;
+    let socket = root.join("c.sock");
+    l::need(socket.as_os_str().len() <= 100)?;
+    let listener = UnixListener::bind(&socket).map_err(|_| Error::StorageUnavailable)?;
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
+        .map_err(|_| Error::StorageUnavailable)?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|_| Error::StorageUnavailable)?;
+    unsafe {
+        libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t);
+    }
+    while !STOP.load(Ordering::SeqCst) {
+        let (mut stream, _) = match listener.accept() {
+            Ok(v) => v,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            _ => return Err(Error::StorageUnavailable),
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(120)))
+            .map_err(|_| Error::StorageUnavailable)?;
+        stream
+            .set_write_timeout(Some(Duration::from_secs(120)))
+            .map_err(|_| Error::StorageUnavailable)?;
+        let mut magic = [0; b"PNDR-NATIVE-COORD-v1\n".len()];
+        stream
+            .read_exact(&mut magic)
+            .map_err(|_| Error::StorageUnavailable)?;
+        l::need(&magic == b"PNDR-NATIVE-COORD-v1\n")?;
+        let mut op = [0];
+        let mut len = [0; 8];
+        stream
+            .read_exact(&mut op)
+            .and_then(|_| stream.read_exact(&mut len))
+            .map_err(|_| Error::StorageUnavailable)?;
+        let n = u64::from_be_bytes(len) as usize;
+        l::need(n <= 8 * 1024 * 1024)?;
+        let mut body = zeroize::Zeroizing::new(vec![0; n]);
+        stream
+            .read_exact(&mut body)
+            .map_err(|_| Error::StorageUnavailable)?;
+        let result = d.handle(op[0], &body);
+        let out = native_response(result.map_err(l::ObservationExchangeError::Fault));
+        stream
+            .write_all(&out)
+            .map_err(|_| Error::PersistenceUncertain)?;
+    }
+    drop(listener);
+    std::fs::remove_file(&socket).map_err(|_| Error::StorageUnavailable)?;
+    Ok(())
+}
+pub(super) fn main() {
+    match run() {
+        Ok(()) => println!("S17_MAILBOX_DRIVER PASS"),
+        Err(e) => {
+            eprintln!("S17_MAILBOX_DRIVER FAIL {}", e as u8);
+            std::process::exit(1)
+        }
+    }
+}

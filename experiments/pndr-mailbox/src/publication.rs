@@ -1,5 +1,7 @@
 //! Inactive original-pair publication authority. All mutations share Store.write
 //! and its synchronous WAL batch; a permission precheck is never a commit permit.
+#[path = "../../../crates/cec-core/src/pndr_send_protection.rs"]
+pub mod send_wire;
 #[path = "../../../crates/cec-core/src/pndr_publication.rs"]
 pub mod wire;
 use super::super::{Error, Result, metric};
@@ -26,6 +28,10 @@ pub const WRITER: u8 = 8;
 pub const CURRENT: u8 = 9;
 /// Replicate authentic terminal DATA; never signs a new decision.
 pub const RETAIN_TERMINAL: u8 = 10;
+/// S17 exact-byte escape, ordered with publication and writer FENCE.
+pub const ESCAPE: u8 = 11;
+pub const GET_ESCAPE: u8 = 12;
+pub const GET_ESCAPE_FOR: u8 = 13;
 pub const HEADER: usize = 416;
 pub const MAX_BODY: usize = 32768;
 pub const MAX_WIRE: usize = 65536;
@@ -1705,6 +1711,8 @@ impl Store {
                 b'g' => k.len() == 34 && v.len() == j::CAP_LEN12,
                 b'x' => k.len() == 66 && v.len() <= wire::MAX_STATEMENT,
                 b'y' => k.len() == 66 && v.len() == RECORD_LEN,
+                b'z' => k.len() == 66 && v.len() == send_wire::RECORD_LEN,
+                b'd' => k.len() == 66 && v.len() <= wire::MAX_TRANSACTIONS * 32,
                 b't' => k.len() == 66 && v.len() == 184,
                 b'i' => k.len() == 66 && v.len() == 32,
                 _ => false,
@@ -1716,6 +1724,8 @@ impl Store {
                 && match k[0] {
                     b'x' => v.len() <= wire::MAX_STATEMENT,
                     b'y' => v.len() == RECORD_LEN,
+                    b'z' => v.len() == send_wire::RECORD_LEN,
+                    b'd' => v.len() <= wire::MAX_TRANSACTIONS * 32,
                     b't' => v.len() == 184,
                     b'i' => v.len() == 32,
                     _ => false,
@@ -2224,6 +2234,70 @@ impl Store {
         } else if !transactions.is_empty() && state.publication != ZERO {
             return Err(Error::IntegrityFailure);
         }
+        let escape_prefix = scope.row(b'z', None);
+        let mut escaped = self.db.raw_iterator();
+        escaped.seek(&escape_prefix);
+        let mut escape_count = 0usize;
+        let mut escape_indices: BTreeMap<Vec<u8>, BTreeSet<Id>> = BTreeMap::new();
+        while escaped.valid()
+            && escaped
+                .key()
+                .is_some_and(|key| key.starts_with(&escape_prefix))
+        {
+            escape_count += 1;
+            if escape_count > wire::MAX_TRANSACTIONS {
+                return Err(Error::IntegrityFailure);
+            }
+            let key = escaped.key().ok_or(Error::IntegrityFailure)?;
+            let raw = escaped.value().ok_or(Error::IntegrityFailure)?;
+            let intent = send_wire::EscapeIntent::parse(
+                raw.get(9..9 + send_wire::INTENT_LEN)
+                    .ok_or(Error::IntegrityFailure)?,
+            )
+            .map_err(|_| Error::IntegrityFailure)?;
+            let id = intent.identity().map_err(|_| Error::IntegrityFailure)?;
+            if key != scope.row(b'z', Some(&id)) || domain != 0 {
+                return Err(Error::IntegrityFailure);
+            }
+            send_wire::EscapeDecision::verify(raw, pair, &intent)
+                .map_err(|_| Error::IntegrityFailure)?;
+            let native = self.publication_statement_in(&intent.publication, scope)?;
+            if native.native.head != intent.native_head
+                || native.generation != intent.generation
+                || native.session != intent.session
+            {
+                return Err(Error::IntegrityFailure);
+            }
+            funding.spent = funding
+                .spent
+                .checked_add(2)
+                .ok_or(Error::IntegrityFailure)?;
+            funding.transactions = funding
+                .transactions
+                .checked_add(1)
+                .ok_or(Error::IntegrityFailure)?;
+            let mut lookup = intent.command.to_vec();
+            lookup.extend(intent.candidate);
+            let lookup_key = scope.row(b'd', Some(&send_wire::digest(&lookup)));
+            escape_indices.entry(lookup_key).or_default().insert(id);
+            expected_keys.insert(key.to_vec());
+            escaped.next();
+        }
+        escaped.status().map_err(|_| Error::IntegrityFailure)?;
+        for (key, expected) in escape_indices {
+            let raw = self.required(&key, wire::MAX_TRANSACTIONS * 32)?;
+            if raw.is_empty() || raw.len() % 32 != 0 {
+                return Err(Error::IntegrityFailure);
+            }
+            let ids: BTreeSet<Id> = raw
+                .chunks_exact(32)
+                .map(|v| v.try_into().unwrap())
+                .collect();
+            if ids != expected || ids.len() * 32 != raw.len() {
+                return Err(Error::IntegrityFailure);
+            }
+            expected_keys.insert(key);
+        }
         Ok((funding, expected_keys))
     }
     #[cfg(test)]
@@ -2283,7 +2357,7 @@ impl Header {
     ) -> Result<Self> {
         if raw.len() != HEADER
             || &raw[..9] != b"PNDRPUBQ\x01"
-            || !(PREPARE..=RETAIN_TERMINAL).contains(&raw[9])
+            || !(PREPARE..=GET_ESCAPE_FOR).contains(&raw[9])
         {
             return Err(Error::Invalid);
         }
@@ -2306,7 +2380,7 @@ impl Header {
     }
 }
 pub fn request(op: u8, cap: &Capability12, query: Id, body: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-    if !(PREPARE..=RETAIN_TERMINAL).contains(&op) || body.len() > MAX_BODY {
+    if !(PREPARE..=GET_ESCAPE_FOR).contains(&op) || body.len() > MAX_BODY {
         return Err(Error::Invalid);
     }
     let mut v = Zeroizing::new(((HEADER + body.len()) as u32).to_be_bytes().to_vec());
@@ -2458,6 +2532,42 @@ impl Store {
                 ))?;
                 self.publication_writer(&h.capability, &c)?.bytes().to_vec()
             }
+            ESCAPE => {
+                let intent = send_wire::EscapeIntent::parse(body).map_err(|_| Error::Invalid)?;
+                self.publication_escape(&h.capability, &intent)?
+            }
+            GET_ESCAPE_FOR => {
+                let command = r.id()?;
+                let candidate = r.id()?;
+                r.end()?;
+                self.publication_auth(&h.capability, &[j::READ, j::RECOVERY])?;
+                let _guard = self.write.lock().map_err(|_| Error::StorageUnavailable)?;
+                self.audit_inner()?;
+                let mut lookup = command.to_vec();
+                lookup.extend(candidate);
+                let ids = self.required(
+                    &self.publication_row_key(b'd', &send_wire::digest(&lookup))?,
+                    wire::MAX_TRANSACTIONS * 32,
+                )?;
+                if ids.is_empty() || ids.len() % 32 != 0 {
+                    return Err(Error::IntegrityFailure);
+                }
+                let mut out = vec![(ids.len() / 32) as u8];
+                for id in ids.chunks_exact(32) {
+                    let record = self.required(
+                        &self.publication_row_key(b'z', &id.try_into().unwrap())?,
+                        send_wire::RECORD_LEN,
+                    )?;
+                    blob(&mut out, &record);
+                }
+                out
+            }
+            GET_ESCAPE => {
+                let id = r.id()?;
+                r.end()?;
+                self.publication_auth(&h.capability, &[j::READ, j::RECOVERY])?;
+                self.required(&self.publication_row_key(b'z', &id)?, send_wire::RECORD_LEN)?
+            }
             RETAIN_TERMINAL => {
                 let terminal = Transaction::parse(body, &pair)?;
                 self.publication_retain_terminal(&h.capability, &terminal)?;
@@ -2503,4 +2613,78 @@ pub fn response_body<'a>(raw: &'a [u8], op: u8, query: &Id) -> Result<&'a [u8]> 
         });
     }
     Ok(&raw[47..])
+}
+
+impl Store {
+    /// A's synchronous escape batch is the authoritative release decision. It
+    /// uses the SAME mutation mutex, writer capability, pending flag, native
+    /// head and committed publication as PUBLISH/FENCE. No precheck grants it.
+    pub fn publication_escape(
+        &self,
+        cap: &Capability12,
+        intent: &send_wire::EscapeIntent,
+    ) -> Result<Vec<u8>> {
+        self.publication_auth(cap, &[j::WRITER])?;
+        let _guard = self.write.lock().map_err(|_| Error::StorageUnavailable)?;
+        self.guarded((|| {
+            self.audit_inner()?;
+            self.publication_auth(cap, &[j::WRITER])?;
+            self.migration_check_write()?;
+            let (pair, domain) = self.publication_context()?;
+            let state = self.publication_state()?;
+            if domain != 0
+                || state.pending != ZERO
+                || intent.pair != checked(pair.identity())?
+                || state.head != intent.native_head
+                || state.publication != intent.publication
+                || state.generation != intent.generation
+                || state.session != intent.session
+            {
+                return Err(Error::ImmutableConflict);
+            }
+            let now = self.clock.seconds()?;
+            if now == 0 || now >= intent.until {
+                return Err(Error::Denied);
+            }
+            // The exact current native archive/closure remains authenticated,
+            // retained, catalogued and protected through its funded horizon.
+            let published = self.publication_statement(&state.publication)?;
+            self.publication_validate_closure(&published, domain, true)?;
+            let id = intent.identity().map_err(|_| Error::Invalid)?;
+            let key = self.publication_row_key(b'z', &id)?;
+            if let Some(old) = self.read(&key, send_wire::RECORD_LEN)? {
+                send_wire::EscapeDecision::verify(&old, &pair, intent)
+                    .map_err(|_| Error::IntegrityFailure)?;
+                self.barrier()?;
+                return Ok(old);
+            }
+            let record = self.signer.escape_record(intent, now)?;
+            let mut batch = WriteBatch::default();
+            let mut funding = self.publication_funding()?;
+            funding.spent = funding.spent.checked_add(2).ok_or(Error::Invalid)?;
+            funding.transactions = funding.transactions.checked_add(1).ok_or(Error::Invalid)?;
+            if funding.transactions > wire::MAX_TRANSACTIONS as u64 {
+                return Err(Error::Busy);
+            }
+            self.publication_fund_batch(&mut batch, funding)?;
+            batch.put(&key, &record);
+            let mut lookup = intent.command.to_vec();
+            lookup.extend(intent.candidate);
+            let lookup_key = self.publication_row_key(b'd', &send_wire::digest(&lookup))?;
+            let mut lookup_ids = self
+                .read(&lookup_key, wire::MAX_TRANSACTIONS * 32)?
+                .unwrap_or_default();
+            if lookup_ids.len() % 32 != 0 || lookup_ids.len() >= wire::MAX_TRANSACTIONS * 32 {
+                return Err(Error::Busy);
+            }
+            lookup_ids.extend(id);
+            batch.put(lookup_key, lookup_ids);
+            self.publication_write(batch)?;
+            if self.required(&key, send_wire::RECORD_LEN)? != record {
+                return Err(Error::PersistenceUncertain);
+            }
+            self.audit_inner()?;
+            Ok(record)
+        })())
+    }
 }

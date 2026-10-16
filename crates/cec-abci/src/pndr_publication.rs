@@ -71,6 +71,11 @@ pub trait Transport: Send + Sync {
         descriptor: &[u8],
         archive: &[u8],
     ) -> Result<Publication>;
+    /// Separate S17 decision serialized by the genuine publication/fence store.
+    fn escape(&self, _intent: &cec_core::pndr_send_protection::EscapeIntent) -> Result<Vec<u8>> {
+        Err(Error::Unavailable)
+    }
+    fn lookup_escapes(&self,_command:Id,_candidate:Id)->Result<Vec<Vec<u8>>>{Err(Error::Unavailable)}
     /// Optional owned crash/pause instrumentation at the actual native boundary.
     /// It supplies no publication authority and cannot replace verification.
     fn before_materialize(&self, _candidate: &NativeBinding) -> Result<()> {
@@ -499,6 +504,45 @@ impl Authority {
     }
     /// Return only head DATA after the same full certificate, epoch and both
     /// independently challenged provider checks used by an enrolled reopen.
+    /// Original-enrollment recovery lookup uses durable command and exact-byte
+    /// candidate identity. No caller supplies a lost latest/private decision ID.
+    pub fn lookup_escapes(&self,command:Id,candidate:Id)->Result<Vec<cec_core::pndr_send_protection::EscapeDecision>>{
+        self.transport.lookup_escapes(command,candidate)?.into_iter().map(|raw|{
+            let decision=cec_core::pndr_send_protection::EscapeDecision::authenticate(&raw,&self.pair).map_err(|_|Error::Protocol)?;
+            if decision.intent().command!=command || decision.intent().candidate!=candidate{return Err(Error::Protocol)}
+            Ok(decision)
+        }).collect()
+    }
+    /// Fresh authenticated context only; this is deliberately not a release.
+    pub fn escape_context(&self, head: Id) -> Result<(Id, u64, Id)> {
+        let committed = self.verified(self.transport.current_publication()?)?;
+        let statement = committed.statement();
+        self.verify_epoch(statement)?;
+        let publication = statement.identity().map_err(|_| Error::Protocol)?;
+        if statement.native.head != head || self.observe(head)? != publication {
+            return Err(Error::Stale);
+        }
+        Ok((publication, self.generation, self.session))
+    }
+    /// Only an exact signed durable decision from the real shared store grants
+    /// escape. A later fence preserves this historical decision and its bytes.
+    pub fn commit_escape(
+        &self,
+        intent: &cec_core::pndr_send_protection::EscapeIntent,
+    ) -> Result<cec_core::pndr_send_protection::EscapeDecision> {
+        if intent.pair != self.pair_identity()?
+            || intent.generation != self.generation
+            || intent.session != self.session
+        {
+            return Err(Error::Stale);
+        }
+        if self.escape_context(intent.native_head)?.0 != intent.publication {
+            return Err(Error::Stale);
+        }
+        let raw = self.transport.escape(intent)?;
+        cec_core::pndr_send_protection::EscapeDecision::verify(&raw, &self.pair, intent)
+            .map_err(|_| Error::Protocol)
+    }
     pub fn verified_current_head(&self) -> Result<Id> {
         let committed = self.verified(self.transport.current_publication()?)?;
         let s = committed.statement();

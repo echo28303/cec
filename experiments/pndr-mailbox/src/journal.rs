@@ -1209,6 +1209,37 @@ impl Store {
         lane: LaneFields,
         metrics: Arc<Metrics>,
     ) -> Result<(FundedProvisioned, Enrollment, Credentials)> {
+        Self::provision_journal_service(
+            root,
+            network,
+            namespace,
+            limits,
+            grants,
+            policy,
+            permissions,
+            discover,
+            catalog_reserved,
+            lane,
+            None,
+            metrics,
+        )
+    }
+    /// Scoped original service provisioning for a second independent owner
+    /// namespace hosted by the SAME service actor. There is no wire enrollment.
+    pub fn provision_journal_service(
+        root: &Path,
+        network: Id,
+        namespace: Id,
+        limits: Limits,
+        grants: Vec<Grant>,
+        policy: Policy,
+        permissions: Vec<PermissionFields>,
+        discover: DiscoverFields,
+        catalog_reserved: u64,
+        lane: LaneFields,
+        service_seed: Option<&[u8; 32]>,
+        metrics: Arc<Metrics>,
+    ) -> Result<(FundedProvisioned, Enrollment, Credentials)> {
         let (legacy, f) = Self::provision_inner_all(
             root,
             network,
@@ -1218,6 +1249,7 @@ impl Store {
             Some((policy, permissions)),
             Some((discover, catalog_reserved)),
             Some(lane),
+            service_seed,
             metrics.clone(),
         )?;
         let f = f.ok_or(Error::IntegrityFailure)?;

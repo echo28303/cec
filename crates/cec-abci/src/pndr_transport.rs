@@ -1,7 +1,7 @@
 //! Bounded owner-only IPC to the source-bound separate-graph coordinator.
 //! All returned data is still untrusted until Authority verifies both domains.
 use crate::pndr_publication::{Error, Floor, Observation, Publication, Result, Transport};
-use cec_core::pndr_publication::{Id, NativeBinding, MAX_STATEMENT};
+use cec_core::pndr_publication::{Id, MAX_STATEMENT, NativeBinding};
 use std::{
     fs,
     io::{Read, Write},
@@ -39,7 +39,7 @@ impl UnixTransport {
             .set_write_timeout(Some(Duration::from_secs(600)))
             .map_err(|_| Error::Io)?;
         let ambiguous = || {
-            if op == 3 {
+            if op == 3 || op == 17 {
                 Error::UnknownDecision
             } else {
                 Error::Unavailable
@@ -135,6 +135,13 @@ impl Transport for UnixTransport {
             }
         }
         result
+    }
+    fn escape(&self, intent: &cec_core::pndr_send_protection::EscapeIntent) -> Result<Vec<u8>> {
+        self.request(17, &intent.encode().map_err(|_| Error::Protocol)?)
+    }
+    fn lookup_escapes(&self,command:Id,candidate:Id)->Result<Vec<Vec<u8>>>{
+        let mut body=command.to_vec();body.extend(candidate);let raw=self.request(23,&body)?;let mut r=Reader::new(&raw);let n=r.byte()? as usize;
+        if n==0 || n>16{return Err(Error::Protocol)}let records=(0..n).map(|_|r.blob(1024).map(|v|v.to_vec())).collect::<Result<Vec<_>>>()?;r.end()?;Ok(records)
     }
     fn before_materialize(&self, candidate: &NativeBinding) -> Result<()> {
         if !self.request(4, &candidate.encode())?.is_empty() {

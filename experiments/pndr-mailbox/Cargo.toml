@@ -56,3 +56,8 @@ required-features = ["s12h-coordinator"]
 name = "s13-coordinator"
 path = "src/bin/s13-coordinator.rs"
 required-features = ["s13-coordinator"]
+
+[[bin]]
+name = "s17-coordinator"
+path = "src/bin/s17-coordinator.rs"
+required-features = ["s13-coordinator"]

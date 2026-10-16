@@ -1,0 +1,867 @@
+//! S17 complete two-copy gate. No public Boolean or deserialized status grants
+//! release. Evidence is checked against the immutable independently saved plan.
+use cec_core::pndr_publication::{Id, Pair};
+pub use cec_core::pndr_send_protection::{EscapeDecision, EscapeIntent};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Incomplete,
+    Receipt,
+    Readback,
+    Catalog,
+    Retention,
+    Domain,
+    Changed,
+    Authority,
+}
+pub type Result<T> = std::result::Result<T, Error>;
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Scope {
+    Recipient,
+    Sender,
+}
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Role {
+    Note,
+    FinalReference,
+    RecoveryKey,
+    FinancialArchive,
+    OwnerCapsule,
+    OwnerControl,
+}
+/// Nodes contain ciphertext associations only. Secret authority never enters
+/// this verifier. Every node dependency is a lower index: finite, acyclic graph.
+#[derive(Clone)]
+pub struct Dependency {
+    pub scope: Scope,
+    pub role: Role,
+    pub digest: Id,
+    pub length: u32,
+    pub generation: u64,
+    pub ancestors: Vec<usize>,
+}
+#[derive(Clone)]
+pub struct Obligation {
+    pub command: Id,
+    pub candidate: Id,
+    pub local_state: Id,
+    pub nodes: Vec<Dependency>,
+}
+impl Obligation {
+    pub fn identity(&self) -> Result<Id> {
+        if self.command == [0; 32]
+            || self.candidate == [0; 32]
+            || self.local_state == [0; 32]
+            || self.nodes.is_empty()
+            || self.nodes.len() > 54
+        {
+            return Err(Error::Incomplete);
+        }
+        let mut roles = BTreeSet::new();
+        let mut bytes = b"PNDRS17-OBLIGATION\x01".to_vec();
+        bytes.extend(self.command);
+        bytes.extend(self.candidate);
+        bytes.extend(self.local_state);
+        for (i, n) in self.nodes.iter().enumerate() {
+            if n.digest == [0; 32]
+                || n.length == 0
+                || n.length > 65536
+                || n.generation == 0
+                || n.ancestors.len() > 54
+                || n.ancestors.windows(2).any(|p| p[0] >= p[1])
+                || n.ancestors
+                    .iter()
+                    .any(|a| *a >= i || self.nodes[*a].scope != n.scope)
+            {
+                return Err(Error::Incomplete);
+            }
+            if matches!(n.role, Role::Note | Role::FinalReference)
+                && !n.ancestors.iter().any(|a| {
+                    self.nodes[*a].role == Role::RecoveryKey
+                        && self.nodes[*a].generation == n.generation
+                })
+            {
+                return Err(Error::Incomplete);
+            }
+            roles.insert((n.scope, n.role));
+            bytes.extend([n.scope as u8, n.role as u8]);
+            bytes.extend(n.digest);
+            bytes.extend(n.length.to_be_bytes());
+            bytes.extend(n.generation.to_be_bytes());
+            bytes.push(n.ancestors.len() as u8);
+            for a in &n.ancestors {
+                bytes.push(*a as u8)
+            }
+        }
+        for role in [Role::Note, Role::FinalReference, Role::RecoveryKey] {
+            if !roles.contains(&(Scope::Recipient, role)) {
+                return Err(Error::Incomplete);
+            }
+        }
+        if !roles.contains(&(Scope::Sender, Role::RecoveryKey))
+            || roles.contains(&(Scope::Sender, Role::Note))
+                != roles.contains(&(Scope::Sender, Role::FinalReference))
+        {
+            return Err(Error::Incomplete);
+        }
+        // The actual native outbox/frame join independently requires both
+        // sender Note and FinalReference exactly when internal change exists.
+
+        for role in [Role::FinancialArchive, Role::OwnerCapsule] {
+            if !roles.contains(&(Scope::Sender, role)) {
+                return Err(Error::Incomplete);
+            }
+        }
+        Ok(hash(&bytes))
+    }
+}
+/// Independently enrolled S11 context, never installed from the response.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CatalogEnrollment {
+    pub network: Id,
+    pub service: Id,
+    pub key: Id,
+    pub failure_domain: Id,
+    pub namespace: Id,
+    pub account: Id,
+    pub policy: Id,
+    pub catalog: Id,
+    pub config: Id,
+    pub max_events: u64,
+}
+/// Exact S10 protection BODY retained before dispatch. It includes the complete
+/// intended namespace/grant/request/member/retention/cost fields.
+pub struct SetReadback {
+    pub expected_body: Vec<u8>,
+    pub receipt: Vec<u8>,
+}
+pub struct ScopeEvidence {
+    pub scope: Scope,
+    pub enrollment: CatalogEnrollment,
+    pub challenge: Id,
+    pub head: Vec<u8>,
+    pub events: Vec<Vec<u8>>,
+    pub sets: Vec<SetReadback>,
+    pub objects: Vec<([u8; 140], Vec<u8>)>,
+}
+pub struct ProviderEvidence {
+    pub scopes: Vec<ScopeEvidence>,
+}
+pub struct CheckedProtection {
+    obligation: Obligation,
+    identity: Id,
+    coverage: Id,
+    until: u64,
+    pair: Pair,
+    contact_references: [EnrolledContactReferences; 2],
+}
+impl CheckedProtection {
+    pub(crate) fn verify(
+        obligation: Obligation,
+        pair: Pair,
+        providers: [ProviderEvidence; 2],
+        now: u64,
+        required_until: u64,
+        archive: &crate::wallet_store::pndr_recovery::CheckedSenderArchive,
+        contact_references: [EnrolledContactReferences; 2],
+    ) -> Result<Self> {
+        let identity = obligation.identity()?;
+        if archive.command() != obligation.command
+            || archive.candidate() != obligation.candidate
+            || archive.local_state() != obligation.local_state
+        {
+            return Err(Error::Changed);
+        }
+        for (index, digest) in archive.archive_digests().iter().enumerate() {
+            let bytes = &archive.objects()[index];
+            if !obligation.nodes.iter().any(|n| {
+                n.scope == Scope::Sender
+                    && n.role
+                        == if index == 0 {
+                            Role::OwnerCapsule
+                        } else {
+                            Role::FinancialArchive
+                        }
+                    && n.digest == *digest
+                    && n.length as usize == bytes.len()
+            }) {
+                return Err(Error::Incomplete);
+            }
+        }
+        if now == 0 || required_until <= now {
+            return Err(Error::Retention);
+        }
+        let mut domains = BTreeSet::new();
+        let mut services = BTreeSet::new();
+        let mut coverage = b"PNDRS17-COVERAGE\x01".to_vec();
+        coverage.extend(identity);
+        for (i, p) in providers.iter().enumerate() {
+            if p.scopes.len() != 2 {
+                return Err(Error::Incomplete);
+            }
+            let mut scopes = BTreeSet::new();
+            let mut provider_service = None;
+            let mut provider_domain = None;
+            for s in &p.scopes {
+                if !scopes.insert(s.scope) {
+                    return Err(Error::Incomplete);
+                }
+                let e = &s.enrollment;
+                if (e.service != pair.domains[i].service || e.key != pair.domains[i].key)
+                    || e.failure_domain == [0; 32]
+                    || provider_domain.is_some_and(|v| v != e.failure_domain)
+                {
+                    return Err(Error::Domain);
+                }
+                if s.scope == Scope::Sender {
+                    provider_service = Some(e.service);
+                }
+                provider_domain = Some(e.failure_domain);
+                verify_scope(s, &obligation, now, required_until)?;
+                coverage.extend(catalog_binding(&s.head)?);
+                for set in &s.sets {
+                    coverage.extend(hash(&set.receipt));
+                }
+            }
+            if !domains.insert(provider_domain.ok_or(Error::Domain)?)
+                || !services.insert(provider_service.ok_or(Error::Domain)?)
+            {
+                return Err(Error::Domain);
+            }
+        }
+        Ok(Self {
+            obligation,
+            identity,
+            coverage: hash(&coverage),
+            until: required_until,
+            pair,
+            contact_references,
+        })
+    }
+    pub(crate) fn contact_references(&self, scope: Scope) -> &EnrolledContactReferences {
+        &self.contact_references[match scope {
+            Scope::Recipient => 0,
+            Scope::Sender => 1,
+        }]
+    }
+    pub fn escape_intent(
+        &self,
+        native_head: Id,
+        publication: Id,
+        generation: u64,
+        session: Id,
+    ) -> Result<EscapeIntent> {
+        let intent = EscapeIntent {
+            pair: self.pair.identity().map_err(|_| Error::Authority)?,
+            command: self.obligation.command,
+            candidate: self.obligation.candidate,
+            local_state: self.obligation.local_state,
+            native_head,
+            publication,
+            obligation: self.identity,
+            coverage: self.coverage,
+            generation,
+            session,
+            until: self.until,
+        };
+        intent.encode().map_err(|_| Error::Authority)?;
+        Ok(intent)
+    }
+    pub fn pair(&self) -> &Pair {
+        &self.pair
+    }
+    pub fn obligation(&self) -> &Obligation {
+        &self.obligation
+    }
+    pub fn identity(&self) -> Id {
+        self.identity
+    }
+}
+fn hash(bytes: &[u8]) -> Id {
+    Sha256::digest(bytes).into()
+}
+fn id(bytes: &[u8], at: usize) -> Result<Id> {
+    bytes
+        .get(at..at + 32)
+        .ok_or(Error::Receipt)?
+        .try_into()
+        .map_err(|_| Error::Receipt)
+}
+fn number(bytes: &[u8], at: usize) -> Result<u64> {
+    Ok(u64::from_be_bytes(
+        bytes
+            .get(at..at + 8)
+            .ok_or(Error::Receipt)?
+            .try_into()
+            .map_err(|_| Error::Receipt)?,
+    ))
+}
+fn verify_signature(key: Id, prefix: &[u8], kind: u8, body: &[u8], signature: &[u8]) -> Result<()> {
+    // Core's existing strict verifier is shared through its publication wire.
+    cec_core::pndr_send_protection::verify_service_signature(key, prefix, kind, body, signature)
+        .map_err(|_| Error::Receipt)
+}
+fn verify_scope(s: &ScopeEvidence, o: &Obligation, now: u64, until: u64) -> Result<()> {
+    let e = &s.enrollment;
+    if e.max_events == 0
+        || e.max_events > 256
+        || s.events.len() > e.max_events as usize
+        || s.sets.is_empty()
+        || s.sets.len() > 12
+        || s.objects.len() > 54
+    {
+        return Err(Error::Incomplete);
+    }
+    if s.head.len() != 307 || !s.head.starts_with(b"PNDRS11H\x01") || s.challenge == [0; 32] {
+        return Err(Error::Catalog);
+    }
+    for (at, want) in [
+        (9, e.network),
+        (41, e.service),
+        (73, e.namespace),
+        (105, e.catalog),
+        (137, e.config),
+        (169, s.challenge),
+    ] {
+        if id(&s.head, at)? != want {
+            return Err(Error::Catalog);
+        }
+    }
+    verify_signature(
+        e.key,
+        b"CEC-PNDR-S11-AUTH\x01",
+        2,
+        &s.head[..243],
+        &s.head[243..],
+    )?;
+    if number(&s.head, 201)? != s.events.len() as u64 || s.head[241..243] != [1, 1] {
+        return Err(Error::Catalog);
+    }
+    let mut anchor = b"CEC-PNDR-S11-EMPTY\x01".to_vec();
+    for v in [e.network, e.service, e.namespace, e.catalog, e.config] {
+        anchor.extend(v)
+    }
+    let mut previous = hash(&anchor);
+    let mut catalog = BTreeSet::new();
+    for (index, event) in s.events.iter().enumerate() {
+        if event.len() < 54
+            || event.len() > 1619
+            || !event.starts_with(b"PNDRS11E\x01")
+            || number(event, 9)? != index as u64 + 1
+            || id(event, 17)? != previous
+            || !matches!(event[49], 1..=3)
+        {
+            return Err(Error::Catalog);
+        }
+        let n = u32::from_be_bytes(event[50..54].try_into().unwrap()) as usize;
+        if event.len() != 54 + n {
+            return Err(Error::Catalog);
+        }
+        catalog.insert(event[54..].to_vec());
+        let mut b = b"CEC-PNDR-S11-ENTRY\x01".to_vec();
+        b.extend((event.len() as u32).to_be_bytes());
+        b.extend(event);
+        previous = hash(&b);
+    }
+    if id(&s.head, 209)? != previous {
+        return Err(Error::Catalog);
+    }
+    let mut expected = BTreeMap::new();
+    for n in o.nodes.iter().filter(|n| n.scope == s.scope) {
+        if expected.insert((n.digest, n.length), false).is_some() {
+            return Err(Error::Incomplete);
+        }
+    }
+    let mut associations = BTreeSet::new();
+    for (a, bytes) in &s.objects {
+        let length = u32::from_be_bytes(a[32..36].try_into().unwrap());
+        let digest = id(a, 36)?;
+        if bytes.len() != length as usize
+            || hash(bytes) != digest
+            || !expected.contains_key(&(digest, length))
+            || !associations.insert(*a)
+        {
+            return Err(Error::Readback);
+        }
+        *expected.get_mut(&(digest, length)).unwrap() = true;
+    }
+    if expected.values().any(|v| !*v) {
+        return Err(Error::Incomplete);
+    }
+    let mut covered = BTreeSet::new();
+    for set in &s.sets {
+        let body = &set.expected_body;
+        if set.receipt.len() != body.len() + 64
+            || set.receipt[..body.len()] != *body
+            || body.len() < 381 + 140
+            || !body.starts_with(b"PNDRS10P\x01\x02\x01")
+            || !catalog.contains(&set.receipt)
+        {
+            return Err(Error::Receipt);
+        }
+        for (at, want) in [
+            (11, e.network),
+            (43, e.service),
+            (75, e.namespace),
+            (107, e.account),
+            (139, e.policy),
+        ] {
+            if id(body, at)? != want {
+                return Err(Error::Receipt);
+            }
+        }
+        let recorded = number(body, 347)?;
+        let term = number(body, 355)?;
+        if now < recorded || now >= term || term < until {
+            return Err(Error::Retention);
+        }
+        verify_signature(
+            e.key,
+            b"CEC-PNDR-S10-AUTH\x01",
+            3,
+            body,
+            &set.receipt[body.len()..],
+        )?;
+        let count = *body.get(380).ok_or(Error::Receipt)? as usize;
+        if count == 0 || count > 8 || body.len() != 381 + count * 140 {
+            return Err(Error::Receipt);
+        }
+        for a in body[381..].chunks_exact(140) {
+            let a: [u8; 140] = a.try_into().unwrap();
+            if !associations.contains(&a) {
+                return Err(Error::Incomplete);
+            }
+            covered.insert(a);
+        }
+    }
+    if covered != associations {
+        return Err(Error::Incomplete);
+    }
+    Ok(())
+}
+/// Implementations must commit against the genuine shared publication writer
+/// fence. A precheck or status query is not an implementation of this trait.
+pub trait EscapeAuthority {
+    fn commit_escape(
+        &mut self,
+        protection: &CheckedProtection,
+        intent: &EscapeIntent,
+    ) -> Result<EscapeDecision>;
+}
+
+/// Actual shared-authority adapter. This type has no caller-controlled permit.
+pub struct NativeEscapeAuthority<'a> {
+    pub authority: &'a cec_abci::pndr_publication::Authority,
+}
+impl NativeEscapeAuthority<'_> {
+    pub fn intent(&self, protection: &CheckedProtection, native_head: Id) -> Result<EscapeIntent> {
+        let (publication, generation, session) = self
+            .authority
+            .escape_context(native_head)
+            .map_err(|_| Error::Authority)?;
+        protection.escape_intent(native_head, publication, generation, session)
+    }
+}
+impl EscapeAuthority for NativeEscapeAuthority<'_> {
+    fn commit_escape(
+        &mut self,
+        protection: &CheckedProtection,
+        intent: &EscapeIntent,
+    ) -> Result<EscapeDecision> {
+        if intent.command != protection.obligation.command
+            || intent.candidate != protection.obligation.candidate
+            || intent.local_state != protection.obligation.local_state
+            || intent.obligation != protection.identity
+            || intent.coverage != protection.coverage
+            || intent.until != protection.until
+        {
+            return Err(Error::Changed);
+        }
+        self.authority
+            .commit_escape(intent)
+            .map_err(|_| Error::Authority)
+    }
+}
+
+fn catalog_binding(head: &[u8]) -> Result<Id> {
+    if head.len() != 307 {
+        return Err(Error::Catalog);
+    }
+    let mut body = head[..243].to_vec();
+    body[169..201].fill(0);
+    Ok(hash(&body))
+}
+/// The coordinator asks this source for newly challenged complete evidence on
+/// every outward attempt. A cached successful object never implements freshness.
+pub(crate) trait ProtectionSource: Send {
+    fn refresh(&mut self) -> Result<CheckedProtection>;
+}
+pub(crate) struct SocketProtectionSource {
+    endpoint: std::path::PathBuf,
+    pair: Pair,
+    enrollments: Vec<CatalogEnrollment>,
+    obligation: Obligation,
+    archive: crate::wallet_store::pndr_recovery::CheckedSenderArchive,
+    clock: std::path::PathBuf,
+    until: u64,
+    floors: [Option<(u64, Id)>; 4],
+    contact_references: [EnrolledContactReferences; 2],
+}
+impl SocketProtectionSource {
+    pub(crate) fn enrolled(
+        endpoint: std::path::PathBuf,
+        original_enrollment: &[u8],
+        obligation: Obligation,
+        archive: crate::wallet_store::pndr_recovery::CheckedSenderArchive,
+        clock: std::path::PathBuf,
+        until: u64,
+    ) -> Result<Self> {
+        let (_, recipient_refs, sender_refs) = enrollment_context(original_enrollment)?;
+        let mut r = EvidenceReader {
+            bytes: original_enrollment,
+            at: 0,
+        };
+        r.tag(b"PNDRS17EN\x01")?;
+        let pair = Pair::parse(r.blob(4096)?).map_err(|_| Error::Domain)?;
+        Pair::parse(r.blob(4096)?).map_err(|_| Error::Domain)?;
+        let mut enrollments = Vec::new();
+        for _ in 0..4 {
+            enrollments.push(r.enrollment()?);
+        }
+        r.end()?;
+        Ok(Self {
+            endpoint,
+            pair,
+            enrollments,
+            obligation,
+            archive,
+            clock,
+            until,
+            floors: [None; 4],
+            contact_references: [recipient_refs, sender_refs],
+        })
+    }
+}
+impl ProtectionSource for SocketProtectionSource {
+    fn refresh(&mut self) -> Result<CheckedProtection> {
+        use std::io::Read;
+        let mut challenges = [[0; 32]; 4];
+        let mut entropy = std::fs::File::open("/dev/urandom").map_err(|_| Error::Authority)?;
+        for challenge in &mut challenges {
+            entropy
+                .read_exact(challenge)
+                .map_err(|_| Error::Authority)?;
+        }
+        let request = challenges.concat();
+        let raw = coordinator_request(&self.endpoint, 21, &request)?;
+        let providers = decode_evidence(&raw, &self.pair, &self.enrollments, &challenges)?;
+        let mut next = self.floors;
+        for (domain, provider) in providers.iter().enumerate() {
+            for (scope, evidence) in provider.scopes.iter().enumerate() {
+                let i = domain * 2 + scope;
+                if let Some((count, tail)) = self.floors[i] {
+                    if evidence.events.len() < (count as usize) {
+                        return Err(Error::Catalog);
+                    }
+                    if count > 0 {
+                        let event = &evidence.events[count as usize - 1];
+                        let mut bytes = b"CEC-PNDR-S11-ENTRY\x01".to_vec();
+                        bytes.extend((event.len() as u32).to_be_bytes());
+                        bytes.extend(event);
+                        if hash(&bytes) != tail {
+                            return Err(Error::Catalog);
+                        }
+                    }
+                }
+                next[i] = Some((number(&evidence.head, 201)?, id(&evidence.head, 209)?));
+            }
+        }
+        let checked = CheckedProtection::verify(
+            self.obligation.clone(),
+            self.pair.clone(),
+            providers,
+            {
+                let raw = crate::secret_store::read_private(&self.clock, 8)
+                    .map_err(|_| Error::Authority)?;
+                u64::from_be_bytes(raw.as_slice().try_into().map_err(|_| Error::Authority)?)
+            },
+            self.until,
+            &self.archive,
+            self.contact_references,
+        )?;
+        self.floors = next;
+        Ok(checked)
+    }
+}
+struct EvidenceReader<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+impl<'a> EvidenceReader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        let end = self.at.checked_add(n).ok_or(Error::Incomplete)?;
+        let out = self.bytes.get(self.at..end).ok_or(Error::Incomplete)?;
+        self.at = end;
+        Ok(out)
+    }
+    fn tag(&mut self, tag: &[u8]) -> Result<()> {
+        if self.take(tag.len())? != tag {
+            return Err(Error::Incomplete);
+        }
+        Ok(())
+    }
+    fn byte(&mut self) -> Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+    fn id(&mut self) -> Result<Id> {
+        self.take(32)?.try_into().map_err(|_| Error::Incomplete)
+    }
+    fn number(&mut self) -> Result<u64> {
+        Ok(u64::from_be_bytes(
+            self.take(8)?.try_into().map_err(|_| Error::Incomplete)?,
+        ))
+    }
+    fn blob(&mut self, max: usize) -> Result<&'a [u8]> {
+        let n =
+            u32::from_be_bytes(self.take(4)?.try_into().map_err(|_| Error::Incomplete)?) as usize;
+        if n > max {
+            return Err(Error::Incomplete);
+        }
+        self.take(n)
+    }
+    fn enrollment(&mut self) -> Result<CatalogEnrollment> {
+        Ok(CatalogEnrollment {
+            network: self.id()?,
+            service: self.id()?,
+            key: self.id()?,
+            failure_domain: self.id()?,
+            namespace: self.id()?,
+            account: self.id()?,
+            policy: self.id()?,
+            catalog: self.id()?,
+            config: self.id()?,
+            max_events: self.number()?,
+        })
+    }
+    fn end(&self) -> Result<()> {
+        if self.at != self.bytes.len() {
+            Err(Error::Incomplete)
+        } else {
+            Ok(())
+        }
+    }
+}
+fn decode_evidence(
+    raw: &[u8],
+    pair: &Pair,
+    enrollments: &[CatalogEnrollment],
+    challenges: &[Id; 4],
+) -> Result<[ProviderEvidence; 2]> {
+    if enrollments.len() != 4 {
+        return Err(Error::Domain);
+    }
+    let mut r = EvidenceReader { bytes: raw, at: 0 };
+    r.tag(b"PNDRS17CV\x01")?;
+    if &Pair::parse(r.blob(4096)?).map_err(|_| Error::Domain)? != pair {
+        return Err(Error::Domain);
+    }
+    let mut providers = Vec::new();
+    for domain in 0..2 {
+        let mut scopes = Vec::new();
+        for scope in 0..2 {
+            if r.byte()? != scope {
+                return Err(Error::Domain);
+            }
+            let enrollment = r.enrollment()?;
+            if enrollment != enrollments[domain * 2 + scope as usize] {
+                return Err(Error::Domain);
+            }
+            let challenge = r.id()?;
+            if challenge != challenges[domain * 2 + scope as usize] {
+                return Err(Error::Catalog);
+            }
+            let head = r.blob(307)?.to_vec();
+            let count =
+                u16::from_be_bytes(r.take(2)?.try_into().map_err(|_| Error::Catalog)?) as usize;
+            if count > 256 {
+                return Err(Error::Catalog);
+            }
+            let mut events = Vec::new();
+            for _ in 0..count {
+                events.push(r.blob(1619)?.to_vec())
+            }
+            let count = r.byte()? as usize;
+            if count > 12 {
+                return Err(Error::Incomplete);
+            }
+            let mut sets = Vec::new();
+            for _ in 0..count {
+                sets.push(SetReadback {
+                    expected_body: r.blob(1500)?.to_vec(),
+                    receipt: r.blob(1619)?.to_vec(),
+                })
+            }
+            let count = r.byte()? as usize;
+            if count > 54 {
+                return Err(Error::Incomplete);
+            }
+            let mut objects = Vec::new();
+            for _ in 0..count {
+                let a = r.take(140)?.try_into().map_err(|_| Error::Readback)?;
+                objects.push((a, r.blob(65536)?.to_vec()))
+            }
+            scopes.push(ScopeEvidence {
+                scope: if scope == 0 {
+                    Scope::Recipient
+                } else {
+                    Scope::Sender
+                },
+                enrollment,
+                challenge,
+                head,
+                events,
+                sets,
+                objects,
+            });
+        }
+        providers.push(ProviderEvidence { scopes });
+    }
+    r.end()?;
+    providers.try_into().map_err(|_| Error::Incomplete)
+}
+pub(crate) fn coordinator_request(
+    endpoint: &std::path::Path,
+    op: u8,
+    body: &[u8],
+) -> Result<Vec<u8>> {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    cec_abci::pndr_transport::UnixTransport::new(endpoint).map_err(|_| Error::Authority)?;
+    if body.len() > 8 * 1024 * 1024 {
+        return Err(Error::Incomplete);
+    }
+    let mut stream = UnixStream::connect(endpoint).map_err(|_| Error::Authority)?;
+    let timeout = Some(std::time::Duration::from_secs(120));
+    stream
+        .set_read_timeout(timeout)
+        .and_then(|_| stream.set_write_timeout(timeout))
+        .map_err(|_| Error::Authority)?;
+    stream
+        .write_all(b"PNDR-NATIVE-COORD-v1\n")
+        .and_then(|_| stream.write_all(&[op]))
+        .and_then(|_| stream.write_all(&(body.len() as u64).to_be_bytes()))
+        .and_then(|_| stream.write_all(body))
+        .and_then(|_| stream.shutdown(std::net::Shutdown::Write))
+        .map_err(|_| Error::Authority)?;
+    let mut magic = [0; b"PNDR-NATIVE-COORD-RESULT-v1\n".len()];
+    stream
+        .read_exact(&mut magic)
+        .map_err(|_| Error::Authority)?;
+    if &magic != b"PNDR-NATIVE-COORD-RESULT-v1\n" {
+        return Err(Error::Authority);
+    }
+    let mut status = [0];
+    let mut len = [0; 8];
+    stream
+        .read_exact(&mut status)
+        .and_then(|_| stream.read_exact(&mut len))
+        .map_err(|_| Error::Authority)?;
+    let n = u64::from_be_bytes(len) as usize;
+    if status[0] != 0 || n > 16 * 1024 * 1024 {
+        return Err(Error::Authority);
+    }
+    let mut raw = vec![0; n];
+    stream.read_exact(&mut raw).map_err(|_| Error::Authority)?;
+    let mut extra = [0];
+    if stream.read(&mut extra).map_err(|_| Error::Authority)? != 0 {
+        return Err(Error::Authority);
+    }
+    Ok(raw)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct EnrolledContactReferences {
+    pub directory: Id,
+    pub arrangement: Id,
+    pub policy: Id,
+}
+pub(crate) fn enrollment_context(
+    raw: &[u8],
+) -> Result<(Pair, EnrolledContactReferences, EnrolledContactReferences)> {
+    let mut r = EvidenceReader { bytes: raw, at: 0 };
+    r.tag(b"PNDRS17EN\x01")?;
+    let sender = Pair::parse(r.blob(4096)?).map_err(|_| Error::Domain)?;
+    let recipient = Pair::parse(r.blob(4096)?).map_err(|_| Error::Domain)?;
+    let mut contexts = Vec::new();
+    for _ in 0..4 {
+        contexts.push(r.enrollment()?)
+    }
+    r.end()?;
+    for domain in 0..2 {
+        for scope in 0..2 {
+            let e = &contexts[domain * 2 + scope];
+            if e.service != sender.domains[domain].service
+                || e.key != sender.domains[domain].key
+                || e.service != recipient.domains[domain].service
+                || e.key != recipient.domains[domain].key
+            {
+                return Err(Error::Domain);
+            }
+        }
+        if contexts[domain * 2].namespace == contexts[domain * 2 + 1].namespace {
+            return Err(Error::Domain);
+        }
+    }
+    let references = |scope: usize, pair: &Pair| -> Result<EnrolledContactReferences> {
+        let mut directory = b"PNDRS17-CONTACT-DIRECTORY\x01".to_vec();
+        let mut policy = b"PNDRS17-CONTACT-POLICY\x01".to_vec();
+        for domain in 0..2 {
+            let e = &contexts[domain * 2 + scope];
+            for id in [
+                e.network,
+                e.service,
+                e.key,
+                e.failure_domain,
+                e.namespace,
+                e.account,
+                e.policy,
+                e.catalog,
+                e.config,
+            ] {
+                directory.extend(id)
+            }
+            directory.extend(e.max_events.to_be_bytes());
+            for id in [e.account, e.policy, e.config] {
+                policy.extend(id)
+            }
+            policy.extend(e.max_events.to_be_bytes());
+        }
+        Ok(EnrolledContactReferences {
+            directory: hash(&directory),
+            arrangement: pair.identity().map_err(|_| Error::Domain)?,
+            policy: hash(&policy),
+        })
+    };
+    let recip = references(0, &recipient)?;
+    let send = references(1, &sender)?;
+    Ok((sender, recip, send))
+}
+
+/// Owned real shared-authority adapter used by the actual actor coordinator.
+pub(crate) struct SharedNativeEscapeAuthority {
+    pub authority: std::sync::Arc<cec_abci::pndr_publication::Authority>,
+}
+impl EscapeAuthority for SharedNativeEscapeAuthority {
+    fn commit_escape(
+        &mut self,
+        protection: &CheckedProtection,
+        intent: &EscapeIntent,
+    ) -> Result<EscapeDecision> {
+        NativeEscapeAuthority {
+            authority: &self.authority,
+        }
+        .commit_escape(protection, intent)
+    }
+}

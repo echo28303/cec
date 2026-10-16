@@ -385,6 +385,12 @@ impl SoftwareBackend {
             route: self.route,
         })
     }
+    /// Original recovery enrollment public key only. This does not export the
+    /// root seed, MAC authority, a native key or a decryption grant.
+    pub fn recovery_public_key(&self) -> Result<Vec<u8>> {
+        if self.route != Route::Recovery { return Err(Error::Permission); }
+        self.seed.public()
+    }
     /// Original software recovery credential in an opaque owner-only file.
     /// OS ownership protects this root secret; this is not encryption at rest.
     pub fn write_owner_private_new(&self, path: &Path) -> Result<()> {

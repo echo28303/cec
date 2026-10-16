@@ -2319,6 +2319,7 @@ impl Coordinator {
             )],
             0,
         )?;
+        self.stable(&dir.join(format!("expected-{i}-{batch}")), &fields.expected_body(&service.enrollment.pin)?)?;
         let response = self.ten(i, 3, sponsor, q, &a::protect_body(until, &fields.members)?)?;
         a::Protected::verify(&response, &service.enrollment.pin, &fields, &self.m)?;
         self.stable(&dir.join(format!("protected-{i}-{batch}")), &response)?;
@@ -4087,3 +4088,7 @@ mod s13;
 pub fn s13_main() {
     s13::main()
 }
+
+#[path = "s17_coordinator/mod.rs"]
+mod s17;
+pub fn s17_main() {s17::main()}

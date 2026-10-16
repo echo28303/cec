@@ -1,0 +1,822 @@
+//! Default-off genuine sender. Signed-private results have no Submission or raw
+//! byte conversion; only the fenced coordinator may expose retained bytes.
+use super::*;
+use crate::wallet_store::pndr_send_store::{SendRequestData, SignedOutboxData};
+use crate::{
+    pndr_seal::{self, PinnedSealWorker},
+    pndr_send_contact::CheckedReceivingPolicy,
+};
+use cec_crypto::{pndr_nd1 as nd1, pndr_public as public};
+use orchard::{
+    builder::{Builder, BundleType},
+    circuit::ProvingKey,
+    keys::{OutgoingViewingKey, SpendAuthorizingKey},
+};
+use rand_core::{OsRng, RngCore};
+use rand_core_10::UnwrapErr;
+use std::time::Duration;
+use zeroize::Zeroize;
+
+pub(crate) enum PndrBegin {
+    Proof(PndrProofIntent),
+    Retained,
+}
+pub(crate) struct PndrProofIntent {
+    request: IntentData,
+    inputs: Vec<SpendInput>,
+    outputs: Vec<PaymentOutput>,
+    context: PaymentContext,
+    genesis: Id,
+    generations: [u64; 2],
+}
+pub(crate) struct PndrProofResult {
+    row: SignedOutboxData,
+    context: PaymentContext,
+    genesis: Id,
+    inputs: Vec<Id>,
+    snapshot: CursorData,
+}
+impl PndrProofIntent {
+    pub(crate) fn command_id(&self) -> Id {
+        self.request.id
+    }
+    pub(crate) fn prove(self, crypto: &NativeCrypto) -> Result<PndrProofResult> {
+        if self.request.original.is_some()
+            || self.inputs.is_empty()
+            || self.inputs.len() > 2
+            || self.context.profile_id != public::descriptor_id()
+        {
+            return Err(WalletError::Network);
+        }
+        let anchor = Option::<Anchor>::from(Anchor::from_bytes(self.request.anchor))
+            .ok_or(WalletError::Note)?;
+        let mut temporary = Zeroizing::new([0u8; 32]);
+        OsRng
+            .try_fill_bytes(temporary.as_mut())
+            .map_err(|_| WalletError::Crypto)?;
+        let ovk = OutgoingViewingKey::from(*temporary);
+        let mut builder = Builder::new(
+            BundleType::Transactional {
+                bundle_required: true,
+                pad_to_minimum: Some(2),
+            },
+            cec_crypto::VERSION,
+            cec_crypto::PAYMENT_FLAGS,
+            anchor,
+        )
+        .map_err(|_| WalletError::Crypto)?;
+        for input in &self.inputs {
+            builder
+                .add_spend(
+                    FullViewingKey::from(&input.spending_key),
+                    input.note,
+                    input.path.clone(),
+                )
+                .map_err(|_| WalletError::Note)?;
+        }
+        for output in &self.outputs {
+            builder
+                .add_output(
+                    Some(ovk.clone()),
+                    output.address,
+                    NoteValue::from_raw(output.value),
+                    output.memo,
+                )
+                .map_err(|_| WalletError::Note)?;
+        }
+        let mut rng = UnwrapErr(rand_10::rngs::SysRng);
+        let (unsigned, metadata) = builder
+            .build::<i64>(&mut rng)
+            .map_err(|_| WalletError::Crypto)?
+            .ok_or(WalletError::Crypto)?;
+        if unsigned.actions().len() != 2
+            || unsigned.circuit_version() != cec_crypto::VERSION.circuit_version()
+        {
+            return Err(WalletError::Crypto);
+        }
+        let effects = public::Effects {
+            native_version: 3,
+            header: self
+                .context
+                .header_bytes()
+                .map_err(|_| WalletError::Network)?,
+            genesis: self.genesis,
+            flags: unsigned.flag_byte(),
+            count: 2,
+            balance: *unsigned.value_balance(),
+            anchor: unsigned.anchor().to_bytes(),
+            actions: std::array::from_fn(|i| {
+                let a = &unsigned.actions()[i];
+                public::Action {
+                    cv: a.cv_net().to_bytes(),
+                    nf: a.nullifier().to_bytes(),
+                    rk: a.rk().into(),
+                    cmx: a.cmx().to_bytes(),
+                }
+            }),
+        };
+        if effects.balance < 0
+            || effects.balance as u64 != self.context.fee
+            || self
+                .request
+                .inputs
+                .iter()
+                .any(|nf| !effects.actions.iter().any(|a| a.nf == *nf))
+        {
+            return Err(WalletError::Note);
+        }
+        let eid = effects.id();
+        let mut packages = Vec::with_capacity(self.outputs.len());
+        let mut slots = Vec::with_capacity(self.outputs.len());
+        for (i, output) in self.outputs.iter().enumerate() {
+            let slot = metadata.output_action_index(i).ok_or(WalletError::Crypto)?;
+            if slot > 1 || slots.contains(&slot) {
+                return Err(WalletError::Crypto);
+            }
+            slots.push(slot);
+            let (note, address, mut memo) = unsigned
+                .recover_output_with_ovk(slot, &ovk)
+                .ok_or(WalletError::Crypto)?;
+            let cmx = ExtractedNoteCommitment::from(note.commitment()).to_bytes();
+            if address != output.address
+                || note.recipient() != address
+                || note.value().inner() != output.value
+                || memo != output.memo
+                || note.version() != NoteVersion::V3
+                || cmx != effects.actions[slot].cmx
+                || note.rho().to_bytes() != effects.actions[slot].nf
+            {
+                memo.zeroize();
+                return Err(WalletError::Note);
+            }
+            let opening = cec_crypto::pndr_private::Opening {
+                version: 3,
+                cmx,
+                address: address.to_raw_address_bytes(),
+                value: note.value().inner(),
+                rho: note.rho().to_bytes(),
+                rseed: *note.rseed().as_bytes(),
+                memo,
+            };
+            memo.zeroize();
+            // Reconstruct the native commitment independently of the recovered Note.
+            let rho =
+                Option::<Rho>::from(Rho::from_bytes(&opening.rho)).ok_or(WalletError::Note)?;
+            let seed = Option::<RandomSeed>::from(RandomSeed::from_bytes(opening.rseed, &rho))
+                .ok_or(WalletError::Note)?;
+            let rebuilt = Option::<Note>::from(Note::from_parts(
+                address,
+                NoteValue::from_raw(opening.value),
+                rho,
+                seed,
+                NoteVersion::V3,
+            ))
+            .ok_or(WalletError::Note)?;
+            if ExtractedNoteCommitment::from(rebuilt.commitment()).to_bytes() != cmx {
+                return Err(WalletError::Note);
+            }
+            let package = nd1::Package {
+                role: (i + 1) as u8,
+                eid,
+                slot: slot as u8,
+                generation: self.generations[i],
+                opening,
+            };
+            packages.push(
+                package
+                    .encode()
+                    .map_err(|_| WalletError::Artifact)?
+                    .to_vec(),
+            );
+        }
+        drop(ovk);
+        temporary.zeroize();
+        // All inputs reached this job only after the encrypted native reservation.
+        let pk = ProvingKey::build(cec_crypto::VERSION.circuit_version());
+        let proven = unsigned
+            .create_proof(&pk, &mut rng)
+            .map_err(|_| WalletError::Crypto)?;
+        let keys = self
+            .inputs
+            .iter()
+            .map(|i| SpendAuthorizingKey::from(&i.spending_key))
+            .collect::<Vec<_>>();
+        let preview = proven
+            .clone()
+            .apply_signatures(&mut rng, [0; 32], &keys)
+            .map_err(|_| WalletError::Crypto)?;
+        let digest =
+            public::authorization_digest(&effects, preview.authorization().proof().as_ref());
+        let signed = proven
+            .apply_signatures(&mut rng, digest, &keys)
+            .map_err(|_| WalletError::Crypto)?;
+        let bytes = public::Candidate {
+            effects,
+            proof: signed
+                .authorization()
+                .proof()
+                .as_ref()
+                .try_into()
+                .map_err(|_| WalletError::Crypto)?,
+            signatures: std::array::from_fn(|i| signed.actions()[i].authorization().into()),
+            binding: signed.authorization().binding_signature().into(),
+        }
+        .encode();
+        let verified = crypto
+            .verify_checked_payment(
+                &bytes,
+                &self.context,
+                &self.genesis,
+                &SelectedRoot(self.request.anchor),
+                cec_crypto::PaymentProfile::PndrPublic,
+            )
+            .map_err(|_| WalletError::Crypto)?;
+        let tx = *verified.tx_id();
+        let references = packages
+            .iter()
+            .map(|raw| {
+                let p = nd1::Package::decode(raw).map_err(|_| WalletError::Artifact)?;
+                nd1::Reference {
+                    tid: tx,
+                    eid,
+                    slot: p.slot,
+                }
+                .encode()
+                .map(|v| v.to_vec())
+                .map_err(|_| WalletError::Artifact)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(PndrProofResult { row:SignedOutboxData{command:self.request.id,tx,eid,bytes,packages,references,exposure:crate::wallet_store::pndr_send_store::ExposurePresumption::PotentialExternalExposure},context:self.context,genesis:self.genesis,inputs:self.request.inputs,snapshot:self.request.snapshot })
+    }
+}
+
+impl WalletV2 {
+    /// The local IPC identifier is independently generated and durably joined
+    /// to the full native command in the pre-signing reservation. Reopen reads
+    /// this same mapping; no native hash prefix can select a different command.
+    pub(crate) fn pndr_local_command_id(&mut self, command: Id) -> Result<String> {
+        let request = self
+            .store
+            .pndr_send_request(&command)?
+            .ok_or(WalletError::UnknownOperation)?;
+        if request.command != command || request.local_command == [0; 16] {
+            return Err(WalletError::Artifact);
+        }
+        Ok(hex::encode(request.local_command))
+    }
+    pub(crate) fn pndr_begin_send(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        command: Id,
+        request: &PaymentRequest,
+        recipient: &CheckedReceivingPolicy,
+        sender: &CheckedReceivingPolicy,
+    ) -> Result<PndrBegin> {
+        let context = self.pndr_context(view)?;
+        if request.amount == 0
+            || request.network != context.network_id
+            || request.receiver.to_raw_address_bytes() != recipient.destination()
+        {
+            return Err(WalletError::Request);
+        }
+        for policy in [recipient, sender] {
+            let c = policy.context();
+            if c.network() != context.network_id
+                || c.config() != context.config_hash
+                || c.profile() != context.profile_id
+                || c.genesis() != view.genesis_hash()
+                || c.purpose() != nd1::Purpose::Note
+            {
+                return Err(WalletError::Network);
+            }
+        }
+        if recipient.context().role() != 1 || sender.context().role() != 2 {
+            return Err(WalletError::Request);
+        }
+        let retained = self.store.pndr_send_request(&command)?;
+        let local_command = if let Some(old) = &retained {
+            old.local_command
+        } else {
+            let mut local = [0u8; 16];
+            OsRng
+                .try_fill_bytes(&mut local)
+                .map_err(|_| WalletError::Entropy)?;
+            if local == [0; 16] {
+                return Err(WalletError::Entropy);
+            }
+            local
+        };
+        let mut data = SendRequestData {
+            command,
+            local_command,
+            recipient_policy: recipient.signed_bundle().to_vec(),
+            sender_policy: sender.signed_bundle().to_vec(),
+            recipient_key: recipient.delivery_key().to_vec(),
+            sender_key: sender.delivery_key().to_vec(),
+            recipient_context: recipient.context().encode().to_vec(),
+            change_context: sender.context().encode().to_vec(),
+            amount: request.amount,
+            fee: context.fee,
+            checked_at: recipient.trusted_now().max(sender.trusted_now()),
+            recipient_until: recipient.valid_until(),
+            sender_until: sender.valid_until(),
+            recipient_directory: recipient.directory_root(),
+            recipient_arrangement: recipient.arrangement_root(),
+            recipient_receiving_policy: recipient.policy_commitment(),
+            sender_directory: sender.directory_root(),
+            sender_arrangement: sender.arrangement_root(),
+            sender_receiving_policy: sender.policy_commitment(),
+            recipient_recovery_locator: recipient.locator(),
+            sender_recovery_locator: sender.locator(),
+            completion_reserve: 32768,
+        };
+        if let Some(old) = retained {
+            // Fresh authentication time is an observation, not a new command.
+            // Keep the original durable observation while comparing all exact
+            // semantic command, signed-policy and native-context bytes.
+            data.checked_at = old.checked_at;
+            if old != data {
+                return Err(WalletError::Request);
+            }
+            return Ok(PndrBegin::Retained);
+        }
+        let selected = self.select_payment_context(view, command, request, context)?;
+        let fvk = crate::retained_viewing_key(&self.spending_key()?);
+        let enrolled_owner = Option::<cec_crypto::Address>::from(
+            cec_crypto::Address::from_raw_address_bytes(&sender.destination()),
+        )
+        .ok_or(WalletError::Request)?;
+        if fvk.scope_for_address(&enrolled_owner).is_none() {
+            return Err(WalletError::Request);
+        }
+        if self.store.generation() != selected.expected_private_generation {
+            return Err(WalletError::JournalRollback);
+        }
+        self.store
+            .check_joint_selection(selected.request.selection_hash)?;
+        let intent =
+            self.store
+                .pndr_reserve_send(selected.request, &data, selected.receipt_limit)?;
+        let fvk = crate::retained_viewing_key(&self.spending_key()?);
+        let outputs = outputs(&intent, &fvk)?;
+        Ok(PndrBegin::Proof(PndrProofIntent {
+            request: intent,
+            inputs: selected.inputs,
+            outputs,
+            context: selected.context,
+            genesis: view.genesis_hash(),
+            generations: [
+                recipient.context().generation(),
+                sender.context().generation(),
+            ],
+        }))
+    }
+    pub(crate) fn pndr_commit_signed(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        crypto: &NativeCrypto,
+        result: PndrProofResult,
+    ) -> Result<Id> {
+        let context = self.pndr_context(view)?;
+        let intent = self.store.intent_data(&result.row.command)?;
+        if result.context != context
+            || result.genesis != view.genesis_hash()
+            || result.inputs != intent.inputs
+            || result.snapshot != intent.snapshot
+            || intent.original.is_some()
+        {
+            return Err(WalletError::Artifact);
+        }
+        let parsed = public::parse(&result.row.bytes).map_err(|_| WalletError::Artifact)?;
+        let root = parsed.effects.anchor;
+        if root != intent.anchor || !view.accepted_root(&root).map_err(history)? {
+            return Err(WalletError::History);
+        }
+        let checked = crypto
+            .verify_checked_payment(
+                &result.row.bytes,
+                &context,
+                &view.genesis_hash(),
+                &SelectedRoot(root),
+                view.network_descriptor().payment_profile(),
+            )
+            .map_err(|_| WalletError::Crypto)?;
+        if *checked.tx_id() != result.row.tx
+            || checked.kind() != PaymentKind::Ordinary
+            || intent
+                .inputs
+                .iter()
+                .any(|nf| !checked.nullifiers().contains(nf))
+            || view.applied(checked.tx_id()).map_err(history)?.is_some()
+        {
+            return Err(WalletError::Artifact);
+        }
+        for nf in &intent.inputs {
+            if view.spend(nf).map_err(history)?.is_some()
+                || view.sealed_by(nf).map_err(history)?.is_some()
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        self.store.check_joint_selection(view.selection_hash())?;
+        self.store
+            .pndr_finish_send(&result.row, *checked.nullifiers())?;
+        #[cfg(test)]
+        maybe_native_boundary(crate::pndr_s17_kill_tests::Boundary::SignedPrivate)?;
+        Ok(result.row.tx)
+    }
+    pub(crate) fn pndr_seal_outbox(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        command: Id,
+        worker: &PinnedSealWorker,
+        timeout: Duration,
+    ) -> Result<()> {
+        self.pndr_context(view)?;
+        if self.store.pndr_frames(&command)?.is_some() {
+            return Ok(());
+        }
+        let row = self
+            .store
+            .pndr_outbox(&command)?
+            .ok_or(WalletError::UnknownOperation)?;
+        let request = self
+            .store
+            .pndr_send_request(&command)?
+            .ok_or(WalletError::Artifact)?;
+        for (i, (package, reference)) in row.packages.iter().zip(&row.references).enumerate() {
+            let raw = if i == 0 {
+                &request.recipient_context
+            } else {
+                &request.change_context
+            };
+            let context = nd1::Context::decode(raw).map_err(|_| WalletError::Artifact)?;
+            let public_key = if i == 0 {
+                &request.recipient_key
+            } else {
+                &request.sender_key
+            };
+            if self
+                .store
+                .pndr_frame(&command, i, nd1::Purpose::Note)?
+                .is_none()
+            {
+                let note = pndr_seal::seal(worker, public_key, package, &context, timeout)
+                    .map_err(|_| WalletError::Crypto)?;
+                self.store.check_joint_selection(view.selection_hash())?;
+                self.store
+                    .pndr_retain_frame(command, i, nd1::Purpose::Note, note.frame())?;
+                self.refresh_view(view)?;
+            }
+            if self
+                .store
+                .pndr_frame(&command, i, nd1::Purpose::LaterReference)?
+                .is_none()
+            {
+                let reference_context = nd1::Context::new(
+                    context.network(),
+                    context.config(),
+                    context.profile(),
+                    context.genesis(),
+                    nd1::Purpose::LaterReference,
+                    context.role(),
+                    context.generation(),
+                )
+                .map_err(|_| WalletError::Artifact)?;
+                let later =
+                    pndr_seal::seal(worker, public_key, reference, &reference_context, timeout)
+                        .map_err(|_| WalletError::Crypto)?;
+                self.store.check_joint_selection(view.selection_hash())?;
+                self.store.pndr_retain_frame(
+                    command,
+                    i,
+                    nd1::Purpose::LaterReference,
+                    later.frame(),
+                )?;
+                self.refresh_view(view)?;
+            }
+        }
+        self.store
+            .pndr_frames(&command)?
+            .ok_or(WalletError::Artifact)?;
+        Ok(())
+    }
+}
+
+impl WalletV2 {
+    /// Shared signed-byte boundary. A checked protection token alone is not
+    /// sufficient: this joins it to the selected exact native candidate, actual
+    /// frames and authenticated owner-archive recovery before writer commit.
+    pub(crate) fn pndr_release_to(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        crypto: &NativeCrypto,
+        command: Id,
+        protection: &crate::pndr_send_protection::CheckedProtection,
+        archive: &crate::wallet_store::pndr_recovery::CheckedSenderArchive,
+        native: &cec_abci::pndr_publication::Authority,
+        authority: &mut dyn crate::pndr_send_protection::EscapeAuthority,
+        sink: &mut dyn std::io::Write,
+    ) -> Result<()> {
+        use crate::pndr_send_protection::{Role, Scope as ProtectedScope};
+        use sha2::{Digest, Sha256};
+        let context = self.pndr_context(view)?;
+        self.store.check_native_writable()?;
+        self.store.audit_pndr_send()?;
+        let row = self
+            .store
+            .pndr_outbox(&command)?
+            .ok_or(WalletError::UnknownOperation)?;
+        let request = self
+            .store
+            .pndr_send_request(&command)?
+            .ok_or(WalletError::Artifact)?;
+        let frames = self
+            .store
+            .pndr_frames(&command)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let intent = self.store.intent_data(&command)?;
+        if view.applied(&row.tx).map_err(history)?.is_some() {
+            return Err(WalletError::TerminalOperation);
+        }
+        let parsed = public::parse(&row.bytes).map_err(|_| WalletError::Artifact)?;
+        let root = parsed.effects.anchor;
+        if !view.accepted_root(&root).map_err(history)? {
+            return Err(WalletError::History);
+        }
+        let payment = crypto
+            .verify_checked_payment(
+                &row.bytes,
+                &context,
+                &view.genesis_hash(),
+                &SelectedRoot(root),
+                view.network_descriptor().payment_profile(),
+            )
+            .map_err(|_| WalletError::Crypto)?;
+        if payment.kind() != PaymentKind::Ordinary || *payment.tx_id() != row.tx {
+            return Err(WalletError::Artifact);
+        }
+        for nf in &intent.inputs {
+            if view.spend(nf).map_err(history)?.is_some()
+                || view.sealed_by(nf).map_err(history)?.is_some()
+                || self
+                    .store
+                    .lock_data(nf)?
+                    .is_none_or(|l| l.original != row.tx || l.current_child.is_some())
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        let candidate: Id = Sha256::digest(&row.bytes).into();
+        let local_state = self.store.pndr_send_local_state(&command)?;
+        if protection
+            .pair()
+            .identity()
+            .map_err(|_| WalletError::RecoveryGuarded)?
+            != native
+                .pair_identity()
+                .map_err(|_| WalletError::RecoveryGuarded)?
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        for (scope, directory, arrangement, policy) in [
+            (
+                ProtectedScope::Recipient,
+                request.recipient_directory,
+                request.recipient_arrangement,
+                request.recipient_receiving_policy,
+            ),
+            (
+                ProtectedScope::Sender,
+                request.sender_directory,
+                request.sender_arrangement,
+                request.sender_receiving_policy,
+            ),
+        ] {
+            let enrolled = protection.contact_references(scope);
+            if enrolled.directory != directory
+                || enrolled.arrangement != arrangement
+                || enrolled.policy != policy
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        let obligation = protection.obligation();
+        if obligation.command != command
+            || obligation.candidate != candidate
+            || obligation.local_state != local_state
+            || archive.command() != command
+            || archive.candidate() != candidate
+            || archive.local_state() != local_state
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let mut expected_frames = Vec::new();
+        for (i, frame) in frames.iter().enumerate() {
+            let c = nd1::Context::decode(if i == 0 {
+                &request.recipient_context
+            } else {
+                &request.change_context
+            })
+            .map_err(|_| WalletError::Artifact)?;
+            let scope = if i == 0 {
+                ProtectedScope::Recipient
+            } else {
+                ProtectedScope::Sender
+            };
+            for (role, bytes) in [
+                (Role::Note, &frame.note),
+                (Role::FinalReference, &frame.reference),
+            ] {
+                let digest: Id = Sha256::digest(bytes).into();
+                expected_frames.push((scope, role, digest, bytes.len() as u32, c.generation()));
+            }
+        }
+        for (scope, role, digest, length, generation) in &expected_frames {
+            if obligation
+                .nodes
+                .iter()
+                .filter(|n| {
+                    n.scope == *scope
+                        && n.role == *role
+                        && n.digest == *digest
+                        && n.length == *length
+                        && n.generation == *generation
+                })
+                .count()
+                != 1
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        for node in obligation
+            .nodes
+            .iter()
+            .filter(|n| matches!(n.role, Role::Note | Role::FinalReference))
+        {
+            if !expected_frames.contains(&(
+                node.scope,
+                node.role,
+                node.digest,
+                node.length,
+                node.generation,
+            )) {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        for (index, (digest, object)) in archive
+            .archive_digests()
+            .iter()
+            .zip(archive.objects())
+            .enumerate()
+        {
+            let role = if index == 0 {
+                Role::OwnerCapsule
+            } else {
+                Role::FinancialArchive
+            };
+            if obligation
+                .nodes
+                .iter()
+                .filter(|n| {
+                    n.scope == ProtectedScope::Sender
+                        && n.role == role
+                        && n.digest == *digest
+                        && n.length == object.len() as u32
+                })
+                .count()
+                != 1
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        for (scope, locator, raw) in [
+            (
+                ProtectedScope::Recipient,
+                request.recipient_recovery_locator,
+                &request.recipient_context,
+            ),
+            (
+                ProtectedScope::Sender,
+                request.sender_recovery_locator,
+                &request.change_context,
+            ),
+        ] {
+            let c = nd1::Context::decode(raw).map_err(|_| WalletError::Artifact)?;
+            if obligation
+                .nodes
+                .iter()
+                .filter(|n| {
+                    n.scope == scope
+                        && n.role == Role::RecoveryKey
+                        && n.digest == locator
+                        && n.generation == c.generation()
+                })
+                .count()
+                != 1
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        // No serialized preparation or remembered allow flag can substitute for
+        // freshly challenged current shared writer/publication context.
+        self.store.check_joint_selection(view.selection_hash())?;
+        let native_selection = view.selection_hash();
+        let native_generation = self.store.generation();
+        let (publication, generation, session) = native
+            .escape_context(native_selection)
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        let escape = protection
+            .escape_intent(native_selection, publication, generation, session)
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        let decision = authority
+            .commit_escape(protection, &escape)
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        if decision.intent() != &escape
+            || decision.recorded_at() < request.checked_at
+            || decision.recorded_at() >= request.recipient_until
+            || decision.recorded_at() >= request.sender_until
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        if self.store.generation() != native_generation {
+            return Err(WalletError::JournalRollback);
+        }
+        self.store.check_joint_selection(native_selection)?;
+        // The actual shared provider ESCAPE record is the authoritative durable
+        // decision under the same native writer fence. Immutable native C was
+        // already durably PotentialExternalExposure and supplies the original
+        // command/candidate recovery lookup. No recursive local acknowledgement
+        // publication is required. Any sink error stays possibly exposed and
+        // never changes locks, fees, counters, candidate or retained frames.
+        sink.write_all(&row.bytes).map_err(|_| WalletError::Io)?;
+        sink.flush().map_err(|_| WalletError::Io)?;
+        Ok(())
+    }
+    pub(crate) fn pndr_inspect_inclusion(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        crypto: &NativeCrypto,
+        command: Id,
+    ) -> Result<CheckedInclusion> {
+        let context = self.pndr_context(view)?;
+        let row = self
+            .store
+            .pndr_outbox(&command)?
+            .ok_or(WalletError::UnknownOperation)?;
+        let operation = self
+            .store
+            .operation(&row.tx)?
+            .ok_or(WalletError::Artifact)?;
+        if view.applied(&row.tx).map_err(history)?.is_none() {
+            return Err(WalletError::NotSynchronized);
+        }
+        let parsed = public::parse(&row.bytes).map_err(|_| WalletError::Artifact)?;
+        if !view
+            .accepted_root(&parsed.effects.anchor)
+            .map_err(history)?
+        {
+            return Err(WalletError::History);
+        }
+        let payment = crypto
+            .verify_checked_payment(
+                &row.bytes,
+                &context,
+                &view.genesis_hash(),
+                &SelectedRoot(parsed.effects.anchor),
+                view.network_descriptor().payment_profile(),
+            )
+            .map_err(|_| WalletError::Crypto)?;
+        if *payment.tx_id() != row.tx
+            || *payment.nullifiers() != operation.candidate_scope
+            || operation.original.is_some()
+        {
+            return Err(WalletError::Artifact);
+        }
+        for nf in &operation.owned_real_inputs {
+            if view.spend(nf).map_err(history)? != Some(row.tx) {
+                return Err(WalletError::History);
+            }
+        }
+        Ok(CheckedInclusion {
+            tx: row.tx,
+            original: None,
+            consumed: operation.owned_real_inputs,
+            late_child: None,
+            selection_hash: view.selection_hash(),
+            expected_private_generation: self.store.generation(),
+        })
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn maybe_native_boundary(boundary: crate::pndr_s17_kill_tests::Boundary) -> Result<()> {
+    if std::env::var(crate::pndr_s17_kill_tests::MODE_ENV)
+        .ok()
+        .as_deref()
+        == Some(boundary.label())
+    {
+        crate::pndr_s17_kill_tests::native_boundary(boundary).map_err(|_| WalletError::Artifact)?;
+    }
+    Ok(())
+}

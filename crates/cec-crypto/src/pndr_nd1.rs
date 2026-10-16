@@ -445,6 +445,97 @@ pub fn decode_response<'a>(
     context.validate_plaintext(plaintext)?;
     Ok(OpenResponse::Authenticated(plaintext))
 }
+/// S17 seal-only IPC. This role accepts a public delivery key, never a delivery
+/// seed, wallet key, filesystem path, or an open operation. Existing ND1 wire
+/// frames and the S16 open protocol retain their exact representations.
+pub const DELIVERY_PUBLIC_KEY_LEN: usize = 1216;
+const SEAL_REQUEST_TAG: &[u8] = b"CEC-ND1-SEAL-Q\x01";
+const SEAL_RESPONSE_TAG: &[u8] = b"CEC-ND1-SEAL-R\x01";
+pub struct SealRequest {
+    pub association: [u8; 32],
+    pub context: Context,
+    pub public_key: [u8; DELIVERY_PUBLIC_KEY_LEN],
+    pub plaintext: Zeroizing<Vec<u8>>,
+}
+impl SealRequest {
+    pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>> {
+        self.context.validate_plaintext(&self.plaintext)?;
+        let mut out = Zeroizing::new(SEAL_REQUEST_TAG.to_vec());
+        out.extend(self.association);
+        out.extend(self.context.encode().as_slice());
+        out.extend(self.public_key);
+        out.extend((self.plaintext.len() as u32).to_be_bytes());
+        out.extend(self.plaintext.as_slice());
+        if out.len() > INPUT_CAP {
+            return Err(Reject::Length);
+        }
+        Ok(out)
+    }
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > INPUT_CAP {
+            return Err(Reject::Length);
+        }
+        let mut r = Reader::new(bytes);
+        if r.take(SEAL_REQUEST_TAG.len())? != SEAL_REQUEST_TAG {
+            return Err(Reject::Tag);
+        }
+        let association = r.array()?;
+        let context = Context::decode(r.take(INFO_LEN)?)?;
+        let public_key = r.array()?;
+        let n = u32::from_be_bytes(r.array()?) as usize;
+        if n != context.purpose().plaintext_len() {
+            return Err(Reject::Length);
+        }
+        let plaintext = r.take(n)?;
+        r.end()?;
+        context.validate_plaintext(plaintext)?;
+        Ok(Self {
+            association,
+            context,
+            public_key,
+            plaintext: Zeroizing::new(plaintext.to_vec()),
+        })
+    }
+}
+pub fn encode_seal_response(
+    binding: [u8; 32],
+    frame: &[u8],
+    context: &Context,
+) -> Result<Zeroizing<Vec<u8>>> {
+    parse_frame(frame, context.purpose())?;
+    let mut out = Zeroizing::new(SEAL_RESPONSE_TAG.to_vec());
+    out.extend(binding);
+    out.extend((frame.len() as u32).to_be_bytes());
+    out.extend(frame);
+    Ok(out)
+}
+/// Returns DATA only. Authority requires the native pinned caller's successful
+/// child completion, full EOF, empty diagnostics, and exact request binding.
+pub fn decode_seal_response<'a>(
+    bytes: &'a [u8],
+    binding: &[u8; 32],
+    context: &Context,
+) -> Result<&'a [u8]> {
+    if bytes.len() > OUTPUT_CAP {
+        return Err(Reject::Length);
+    }
+    let mut r = Reader::new(bytes);
+    if r.take(SEAL_RESPONSE_TAG.len())? != SEAL_RESPONSE_TAG {
+        return Err(Reject::Tag);
+    }
+    if &r.array::<32>()? != binding {
+        return Err(Reject::Binding);
+    }
+    let n = u32::from_be_bytes(r.array()?) as usize;
+    if n != context.purpose().frame_len() {
+        return Err(Reject::Length);
+    }
+    let frame = r.take(n)?;
+    r.end()?;
+    parse_frame(frame, context.purpose())?;
+    Ok(frame)
+}
+
 struct Reader<'a> {
     bytes: &'a [u8],
     pos: usize,

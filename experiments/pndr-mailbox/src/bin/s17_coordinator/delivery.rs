@@ -1,0 +1,357 @@
+//! Delivery-scoped capabilities. This type cannot hold journal writer, read,
+//! or recovery credentials. Each recipient namespace is dedicated to the three
+//! admitted objects: the enrolled key record, note, and final reference.
+use super::*;
+
+pub(super) struct DeliveryService {
+    pub endpoint: PathBuf,
+    pub catalog: c::Enrollment,
+    put: p::Capability,
+    stage: a::Permission,
+    sponsor: a::Permission,
+}
+pub(super) struct RecipientDelivery {
+    pub pair: w::Pair,
+    pub services: [DeliveryService; 2],
+    pub work: PathBuf,
+    clock: PathBuf,
+    pub m: Metrics,
+}
+impl DeliveryService {
+    pub fn from_original(o: l::Original) -> Result<Self> {
+        let put = o.puts.first().ok_or(Error::Denied)?.clone();
+        l::need(put.grant().max_objects == 3 && put.grant().max_bytes == 3 * 65536)?;
+        let stage = o
+            .permissions
+            .iter()
+            .find(|p| p.fields().right == 1 && p.fields().grant == put.grant().id)
+            .ok_or(Error::Denied)?
+            .clone();
+        let sponsor = o
+            .permissions
+            .iter()
+            .find(|p| p.fields().right == 2 && p.fields().stage == put.grant().id)
+            .ok_or(Error::Denied)?
+            .clone();
+        // All journal credentials and unrelated stage capabilities are dropped
+        // with o. They are not fields of the sender's delivery runtime.
+        Ok(Self {
+            endpoint: o.root.join("m.sock"),
+            catalog: o.catalog,
+            put,
+            stage,
+            sponsor,
+        })
+    }
+}
+impl RecipientDelivery {
+    pub fn new(
+        pair: w::Pair,
+        originals: [l::Original; 2],
+        work: PathBuf,
+        clock: PathBuf,
+    ) -> Result<Self> {
+        let [a, b] = originals;
+        std::fs::create_dir(&work).map_err(|_| Error::StorageUnavailable)?;
+        std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o700))
+            .map_err(|_| Error::StorageUnavailable)?;
+        pndr_mailbox::private_root(&work)?;
+        Ok(Self {
+            pair,
+            services: [
+                DeliveryService::from_original(a)?,
+                DeliveryService::from_original(b)?,
+            ],
+            work,
+            clock,
+            m: Metrics::default(),
+        })
+    }
+    fn now(&self) -> Result<u64> {
+        Ok(u64::from_be_bytes(
+            l::read(&self.clock, 8)?
+                .as_slice()
+                .try_into()
+                .map_err(|_| Error::Invalid)?,
+        ))
+    }
+    fn stable(path: &Path, bytes: &[u8]) -> Result<()> {
+        if !path.exists() {
+            l::write(path, bytes)?;
+        }
+        l::need(l::read(path, 65536)?.as_slice() == bytes)
+    }
+    fn id(path: &Path) -> Result<p::Id> {
+        if !path.exists() {
+            l::write(path, &l::random()?)?;
+        }
+        l::read(path, 32)?
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::Invalid)
+    }
+    fn ten(
+        &self,
+        i: usize,
+        op: u8,
+        permission: &a::Permission,
+        q: p::Id,
+        body: &[u8],
+    ) -> Result<Vec<u8>> {
+        let response = l::exchange(
+            &self.services[i].endpoint,
+            &a::request(op, permission, q, body)?,
+            65536,
+        )?;
+        Ok(a::response_body(&response, op, &q)?.to_vec())
+    }
+    pub fn deposit(
+        &self,
+        dir: &Path,
+        i: usize,
+        ordinal: usize,
+        bytes: &[u8],
+    ) -> Result<a::Association> {
+        l::need(ordinal < 3 && !bytes.is_empty() && bytes.len() <= 65536)?;
+        let s = &self.services[i];
+        let q = Self::id(&dir.join(format!("request-{i}-{ordinal:02}")))?;
+        let receipt_path = dir.join(format!("receipt-{i}-{ordinal:02}"));
+        let receipt = if receipt_path.exists() {
+            l::read(&receipt_path, p::RECEIPT_LEN)?.to_vec()
+        } else {
+            let time_path = dir.join(format!("admission-{i}-{ordinal:02}"));
+            if !time_path.exists() {
+                l::write(&time_path, &self.now()?.to_be_bytes())?;
+            }
+            let now = u64::from_be_bytes(
+                l::read(&time_path, 8)?
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| Error::Invalid)?,
+            );
+            let expiry = now.checked_add(40).ok_or(Error::Invalid)?;
+            let digest = p::hash(bytes, &self.m);
+            let fields = a::TicketFields {
+                namespace: *s.catalog.namespace(),
+                account: *s.catalog.account(),
+                policy: *s.catalog.policy(),
+                stage: s.stage.fields().grant,
+                request: q,
+                object: q,
+                digest,
+                generation: 1,
+                length: u32::try_from(bytes.len()).map_err(|_| Error::Invalid)?,
+                admitted_at: now,
+                expires: expiry,
+            };
+            let ticket = a::Ticket::verify(
+                &self.ten(
+                    i,
+                    1,
+                    &s.stage,
+                    q,
+                    &a::reserve_body(q, fields.length, digest, expiry),
+                )?,
+                s.catalog.pin(),
+                &fields,
+                &self.m,
+            )?;
+            let mut body = ticket.bytes().to_vec();
+            body.extend(bytes);
+            let raw = self.ten(i, 2, &s.stage, q, &body)?;
+            let checked =
+                p::Receipt::verify(&raw, s.catalog.pin(), s.catalog.namespace(), &q, &self.m)?;
+            checked.verify_bytes(bytes, &self.m)?;
+            l::write(&receipt_path, &raw)?;
+            raw
+        };
+        let checked = p::Receipt::verify(
+            &receipt,
+            s.catalog.pin(),
+            s.catalog.namespace(),
+            &q,
+            &self.m,
+        )?;
+        checked.verify_bytes(bytes, &self.m)?;
+        l::need(checked.fields().put_grant == s.put.grant().id)?;
+        Ok(a::Association::from_receipt(&checked))
+    }
+    pub fn protect(
+        &self,
+        dir: &Path,
+        i: usize,
+        batch: usize,
+        members: &[a::Association],
+    ) -> Result<[u8; 64]> {
+        l::need(batch < 3 && !members.is_empty() && members.len() <= 3)?;
+        let s = &self.services[i];
+        l::need(members.iter().all(|m| m.grant == s.put.grant().id))?;
+        let q = Self::id(&dir.join(format!("set-{i}-{batch}")))?;
+        let time = dir.join(format!("set-time-{i}-{batch}"));
+        if !time.exists() {
+            l::write(&time, &self.now()?.to_be_bytes())?;
+        }
+        let now = u64::from_be_bytes(
+            l::read(&time, 8)?
+                .as_slice()
+                .try_into()
+                .map_err(|_| Error::Invalid)?,
+        );
+        let until = now
+            .checked_add(80)
+            .filter(|n| *n <= 1000)
+            .ok_or(Error::Invalid)?;
+        let mut members = members.to_vec();
+        members.sort_by_key(|m| m.object);
+        let units = a::set_units(&members)?;
+        let fields = a::ProtectedFields {
+            namespace: *s.catalog.namespace(),
+            account: *s.catalog.account(),
+            policy: *s.catalog.policy(),
+            original_grant: s.sponsor.fields().grant,
+            original_request: q,
+            operation_grant: s.sponsor.fields().grant,
+            operation_request: q,
+            previous: [0; 32],
+            generation: 1,
+            admitted_at: now,
+            recorded_at: now,
+            until,
+            charge: a::cost(units, now, until)?,
+            units,
+            step: 0,
+            members,
+        };
+        let prefix = catalog(&s.endpoint, &s.catalog, &self.m)?;
+        l::schedule_preflight(
+            &prefix,
+            &[(
+                s.sponsor.fields().grant,
+                q,
+                fields.members.iter().map(|m| m.length).collect(),
+            )],
+            0,
+        )?;
+        Self::stable(
+            &dir.join(format!("expected-{i}-{batch}")),
+            &fields.expected_body(s.catalog.pin())?,
+        )?;
+        let raw = self.ten(
+            i,
+            3,
+            &s.sponsor,
+            q,
+            &a::protect_body(until, &fields.members)?,
+        )?;
+        a::Protected::verify(&raw, s.catalog.pin(), &fields, &self.m)?;
+        Self::stable(&dir.join(format!("protected-{i}-{batch}")), &raw)?;
+        let mut reference = [0; 64];
+        reference[..32].copy_from_slice(&s.sponsor.fields().grant);
+        reference[32..].copy_from_slice(&q);
+        Ok(reference)
+    }
+}
+
+fn catalog(endpoint: &Path, e: &c::Enrollment, m: &Metrics) -> Result<c::VerifiedCatalogPrefix> {
+    let challenge = l::random()?;
+    let response = l::exchange(
+        endpoint,
+        &c::request(1, e.discover(), challenge, &[])?,
+        c::MAX_RESPONSE11,
+    )?;
+    let raw = c::response_body(&response, 1, &challenge)?;
+    let head = c::Head::verify(raw, e, &challenge, m)?;
+    let mut verifier =
+        c::Verifier::begin(e.clone(), raw, challenge, None, m).map_err(|_| Error::Denied)?;
+    let mut offset = 0;
+    while offset < head.count() {
+        let q = l::random()?;
+        let limit = e.discover().max_page();
+        let response = l::exchange(
+            endpoint,
+            &c::request(2, e.discover(), q, &c::page_body(&head, offset, limit))?,
+            c::MAX_RESPONSE11,
+        )?;
+        verifier
+            .accept(c::response_body(&response, 2, &q)?, q, limit, m)
+            .map_err(|_| Error::Denied)?;
+        offset = (offset + u64::from(limit)).min(head.count());
+    }
+    verifier.finish().map_err(|_| Error::Denied)
+}
+
+/// Saved before the send. Contains only original scoped catalog/read authority,
+/// never a current object locator or the sender's later upload inventory.
+pub(super) fn save_original(path: &Path, scopes: [(&Path, &c::Enrollment); 2]) -> Result<()> {
+    let mut out = zeroize::Zeroizing::new(b"PNDRS17RK\x01".to_vec());
+    for (endpoint, e) in scopes {
+        path_blob(&mut out, endpoint)?;
+        for id in [
+            e.pin().network(),
+            e.pin().public_key(),
+            e.namespace(),
+            e.catalog(),
+            e.config_digest(),
+            e.account(),
+            e.policy(),
+        ] {
+            out.extend(id);
+        }
+        out.extend(e.max_events().to_be_bytes());
+        out.extend(e.generation().to_be_bytes());
+        out.extend(e.discover().bytes());
+        out.extend(e.read().bytes());
+    }
+    l::write(path, &out)
+}
+
+pub(super) fn retrieve_original(r: &mut l::Cursor<'_>) -> Result<()> {
+    let kit = r.path()?;
+    let output = r.path()?;
+    r.end()?;
+    let raw = l::read(&kit, 4096)?;
+    let mut r = l::Cursor::new(&raw);
+    r.tag(b"PNDRS17RK\x01")?;
+    let m = Metrics::default();
+    let mut out = zeroize::Zeroizing::new(b"PNDRS17RD\x01".to_vec());
+    for _ in 0..2 {
+        let endpoint = r.path()?;
+        let pin = p::Pin::new(r.array()?, r.array()?, &m)?;
+        let namespace = r.array()?;
+        let cat = r.array()?;
+        let config = r.array()?;
+        let account = r.array()?;
+        let policy = r.array()?;
+        let max = u64::from_be_bytes(r.array()?);
+        let generation = u64::from_be_bytes(r.array()?);
+        let discover = c::Discover::parse(r.take(c::CAP_LEN11)?, &pin, &m)?;
+        let read = p::Capability::parse(r.take(p::CAP_LEN)?, &pin, &m)?;
+        let e = c::Enrollment::new(
+            pin, namespace, cat, config, max, account, policy, generation, discover, read, &m,
+        )?;
+        let prefix = catalog(&endpoint, &e, &m)?;
+        l::need(prefix.objects().len() <= 54)?;
+        out.push(prefix.objects().len() as u8);
+        for receipt in prefix.objects() {
+            let q = l::random()?;
+            let response = l::exchange(
+                &endpoint,
+                &p::request(2, e.read(), q, receipt.fields().object, &[])?,
+                p::MAX_RESPONSE + 4,
+            )?;
+            let (actual, bytes) = p::verify_get(
+                &response,
+                &q,
+                e.namespace(),
+                &receipt.fields().object,
+                e.pin(),
+                &m,
+            )?;
+            l::need(actual.bytes() == receipt.bytes())?;
+            out.extend(encode_association(&a::Association::from_receipt(&actual)));
+            l::blob(&mut out, &bytes)?;
+        }
+    }
+    r.end()?;
+    l::write(&output, &out)
+}

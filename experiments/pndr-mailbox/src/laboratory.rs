@@ -13,6 +13,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 pub const PRIVATE: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S12h/attempt-01";
+pub const PRIVATE_S17: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/attempt-01";
 pub const PRIVATE_S13: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S13/attempt-01";
 pub fn need(b: bool) -> Result<()> {
     if b { Ok(()) } else { Err(Error::Invalid) }
@@ -25,7 +26,9 @@ pub fn random() -> Result<p::Id> {
 pub fn inside(path: &Path) -> Result<()> {
     need(
         path.is_absolute()
-            && (path.starts_with(PRIVATE) || path.starts_with(PRIVATE_S13))
+            && (path.starts_with(PRIVATE)
+                || path.starts_with(PRIVATE_S13)
+                || path.starts_with(PRIVATE_S17))
             && path.components().all(|c| {
                 matches!(
                     c,
@@ -163,6 +166,8 @@ fn provision_domain(
     m: Arc<Metrics>,
     clock: Arc<LogicalClock>,
     s13: bool,
+    service_seed: Option<&[u8; 32]>,
+    delivery_only: bool,
 ) -> Result<Original> {
     inside(root)?;
     let namespace = random()?;
@@ -174,8 +179,8 @@ fn provision_domain(
             id: stage,
             right: 1,
             max_object: 65536,
-            max_bytes: 1048576,
-            max_objects: 64,
+            max_bytes: if delivery_only { 3 * 65536 } else { 1048576 },
+            max_objects: if delivery_only { 3 } else { 64 },
             generation: 1,
         });
     }
@@ -247,7 +252,7 @@ fn provision_domain(
         read_grant: random()?,
         recovery_grant: random()?,
     };
-    let (funded, enrollment, credentials) = Store::provision_journal(
+    let (funded, enrollment, credentials) = Store::provision_journal_service(
         root,
         network,
         namespace,
@@ -261,6 +266,7 @@ fn provision_domain(
         discover,
         c::reserved_metadata(&policy)?,
         lane,
+        service_seed,
         m.clone(),
     )?;
     let readcap = funded
@@ -304,6 +310,8 @@ pub fn provision_s13_domain(
         Arc::new(Metrics::default()),
         Arc::new(LogicalClock(clock_path.to_owned())),
         true,
+        None,
+        false,
     )
 }
 /// Creates one fresh pair and its complete original encrypted-kit input carrier.
@@ -325,8 +333,26 @@ pub fn provision_pair(
     let m = Arc::new(Metrics::default());
     let clock = Arc::new(LogicalClock(clock_path.to_path_buf()));
     let mut domains = [
-        provision_domain(&roots[0], network, session, m.clone(), clock.clone(), false)?,
-        provision_domain(&roots[1], network, session, m.clone(), clock.clone(), false)?,
+        provision_domain(
+            &roots[0],
+            network,
+            session,
+            m.clone(),
+            clock.clone(),
+            false,
+            None,
+            false,
+        )?,
+        provision_domain(
+            &roots[1],
+            network,
+            session,
+            m.clone(),
+            clock.clone(),
+            false,
+            None,
+            false,
+        )?,
     ];
     domains.sort_by_key(|d| *d.catalog.pin().public_key());
     let pair = v::wire::Pair {
@@ -757,4 +783,27 @@ pub fn configure_prepare_pause(
         Arc::new(LogicalClock(clock.to_path_buf())),
     )?;
     v::configure_s12h_prepare_pause(*store.pin().service(), endpoint, request)
+}
+
+/// Finite S17 scope: two owner namespaces share exactly one enrolled provider
+/// identity. The service seed stays inside owner-only provisioning/process state.
+pub fn provision_s17_domain(
+    root: &Path,
+    network: p::Id,
+    session: p::Id,
+    clock_path: &Path,
+    seed: &[u8; 32],
+    delivery_only: bool,
+) -> Result<Original> {
+    need(root.starts_with(PRIVATE_S17) && clock_path.starts_with(PRIVATE_S17))?;
+    provision_domain(
+        root,
+        network,
+        session,
+        Arc::new(Metrics::default()),
+        Arc::new(LogicalClock(clock_path.to_owned())),
+        false,
+        Some(seed),
+        delivery_only,
+    )
 }
