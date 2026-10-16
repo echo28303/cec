@@ -2900,6 +2900,15 @@ impl Coordinator {
     /// Every phase is retried only as the exact same retained statement. A lost
     /// response is reconciled from signed records rather than elapsed time.
     fn reconcile(&self, s: &w::Statement, abort: bool) -> Result<v::Transaction> {
+        self.reconcile_with_abort_peer(s, abort, None)
+    }
+    fn reconcile_with_abort_peer(
+        &self,
+        s: &w::Statement,
+        abort: bool,
+        abort_peer: Option<&w::Record>,
+    ) -> Result<v::Transaction> {
+        l::need(abort || abort_peer.is_none())?;
         let id = checked(s.identity())?;
         let cap = |i: usize| -> Result<&j::Capability12> {
             if s.kind == w::FENCE {
@@ -2977,7 +2986,7 @@ impl Coordinator {
                 v::ABORT,
                 &self.services[0].recovery,
                 id,
-                &v::decide_body(id, None),
+                &v::decide_body(id, abort_peer),
             )?)?
         } else {
             let b = match self.get(1, id) {

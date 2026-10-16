@@ -1635,6 +1635,167 @@ fn publication_terminal_replication_preserves_b_complete_history() -> R {
 }
 
 #[test]
+fn publication_abort_preserves_optional_b_prepare_complete_terminal_history() -> R {
+    use mailbox::migration::pndr_terminal::{TerminalFloor, TerminalPhase, TerminalPrefix};
+
+    for prepared_b in [false, true] {
+        let mut f = Fixture::new(if prepared_b {
+            "abort-with-b"
+        } else {
+            "abort-without-b"
+        })?;
+        f.bootstrap()?;
+        // Independent actual per-domain floors precede this operation. They
+        // must not be reconstructed from the candidate ABORT proof itself.
+        let snapshots = [f.snapshot(0)?, f.snapshot(1)?];
+        let floors = snapshots.map(|snapshot| TerminalFloor {
+            revision: snapshot.revision,
+            cut: snapshot.cut,
+        });
+        let statement = f.statement(w::PUBLISH)?;
+        let id = wire(statement.identity())?;
+        let a = f
+            .s(0)?
+            .publication_prepare(f.cap(0, &statement), &statement, None)?;
+        let b = if prepared_b {
+            Some(
+                f.s(1)?
+                    .publication_prepare(f.cap(1, &statement), &statement, Some(&a))?,
+            )
+        } else {
+            None
+        };
+        // Exercise the actual authenticated wire dispatcher, including the
+        // already supported optional peer field of the ABORT body.
+        let body = v::decide_body(id, b.as_ref());
+        let abort = wire(w::Record::parse(
+            &request_publication(
+                f.s(0)?,
+                &f.m,
+                v::ABORT,
+                &f.d[0].credentials.recovery,
+                id,
+                &body,
+            )?,
+            &f.pair,
+        ))?;
+        need(abort.fields().phase == w::ABORT && abort.fields().peer_record == a.identity())?;
+        let resolved =
+            f.s(1)?
+                .publication_resolve(&f.d[1].credentials.recovery, &statement, &a, &abort)?;
+        f.s(0)?
+            .publication_settle(&f.d[0].credentials.recovery, id, &resolved)?;
+        let terminal = f.s(0)?.publication_get(&f.d[0].credentials.read, id)?;
+        let records: Vec<_> = terminal
+            .records
+            .iter()
+            .map(|record| record.bytes())
+            .collect();
+        let prefix = TerminalPrefix::verify(&f.pair, statement.clone(), floors, &records);
+        assert!(
+            prefix.is_ok(),
+            "ABORT proof must retain every authentic per-domain predecessor"
+        );
+        need(prefix.map_err(|_| Error::Invalid)?.phase() == TerminalPhase::AbortSettled)?;
+        need(terminal.records.len() == if prepared_b { 5 } else { 4 })?;
+        let before = [
+            f.s(0)?.test_publication_oracle()?,
+            f.s(1)?.test_publication_oracle()?,
+        ];
+        need(
+            request_publication(
+                f.s(0)?,
+                &f.m,
+                v::ABORT,
+                &f.d[0].credentials.recovery,
+                id,
+                &body,
+            )? == abort.bytes(),
+        )?;
+        if prepared_b {
+            // Dropping an admitted peer is a different request, not permission
+            // to return or rewrite the original retained ABORT response.
+            need(matches!(
+                request_publication(
+                    f.s(0)?,
+                    &f.m,
+                    v::ABORT,
+                    &f.d[0].credentials.recovery,
+                    id,
+                    &v::decide_body(id, None),
+                ),
+                Err(Error::ImmutableConflict)
+            ))?;
+        }
+        let terminal_body = terminal.encode()?;
+        for _ in 0..2 {
+            need(
+                request_publication(
+                    f.s(1)?,
+                    &f.m,
+                    v::RETAIN_TERMINAL,
+                    &f.d[1].credentials.recovery,
+                    id,
+                    &terminal_body,
+                )?
+                .is_empty(),
+            )?;
+        }
+        need(
+            f.s(0)?.test_publication_oracle()? == before[0]
+                && f.s(1)?.test_publication_oracle()? == before[1],
+        )?;
+        f.reopen()?;
+        need(
+            request_publication(
+                f.s(1)?,
+                &f.m,
+                v::RETAIN_TERMINAL,
+                &f.d[1].credentials.recovery,
+                id,
+                &terminal_body,
+            )?
+            .is_empty(),
+        )?;
+        need(
+            f.s(0)?.test_publication_oracle()? == before[0]
+                && f.s(1)?.test_publication_oracle()? == before[1],
+        )?;
+        for index in 0..2 {
+            let stored = f
+                .s(index)?
+                .publication_get(&f.d[index].credentials.read, id)?;
+            need(stored.encode()? == terminal.encode()?)?;
+            let discovered = f.s(index)?.publication_history_data()?;
+            let retained = discovered
+                .iter()
+                .find(|tx| tx.statement == statement)
+                .ok_or(Error::Invalid)?;
+            need(retained.encode()? == terminal.encode()?)?;
+            let records: Vec<_> = retained
+                .records
+                .iter()
+                .map(|record| record.bytes())
+                .collect();
+            let prefix = TerminalPrefix::verify(&f.pair, statement.clone(), floors, &records)
+                .map_err(|_| Error::Invalid)?;
+            need(prefix.phase() == TerminalPhase::AbortSettled)?;
+            need(
+                request_publication(
+                    f.s(0)?,
+                    &f.m,
+                    v::ABORT,
+                    &f.d[0].credentials.recovery,
+                    id,
+                    &body,
+                )? == abort.bytes(),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn publication_legacy_enrollment_barrier_preserves_exact_marker_retry() -> R {
     use ed25519_dalek::{Signer, SigningKey};
     use mailbox::migration::{self as migration, pndr_directory as directory, wire as arrangement};

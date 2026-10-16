@@ -1155,11 +1155,10 @@ impl Store {
         peer: Option<&Record>,
         commit: bool,
     ) -> Result<Record> {
-        let peers = if commit {
-            vec![(1, peer.map_or(ZERO, Record::identity))]
-        } else {
-            Vec::new()
-        };
+        // An optional genuine B preparation is retained DATA on ABORT. Its
+        // presence and exact identity are part of the immutable request too;
+        // historical retries must not add, remove or replace that predecessor.
+        let peers = vec![(1, peer.map_or(ZERO, Record::identity))];
         if let Some(record) = self.publication_historical_retry(
             cap,
             id,
@@ -1204,6 +1203,7 @@ impl Store {
             if tx.records[2] != ZERO {
                 let r = self.publication_record(&tx.records[2], &pair)?;
                 return if r.fields().phase == if commit { wire::COMMIT } else { wire::ABORT }
+                    && tx.records[1] == peer.map_or(ZERO, Record::identity)
                     && (!commit || peer.map(Record::identity) == Some(r.fields().peer_record))
                 {
                     Ok(r)
@@ -1211,22 +1211,37 @@ impl Store {
                     Err(Error::ImmutableConflict)
                 };
             }
+            let authenticated_peer = peer
+                .map(|p| checked(Record::parse(p.bytes(), &pair)))
+                .transpose()?;
+            if let Some(p) = &authenticated_peer {
+                checked(p.matches(&s, wire::PREPARED_B))?;
+                if p.fields().peer_record != tx.records[0] {
+                    return Err(Error::Denied);
+                }
+            }
             self.migration_check_write()?;
             let mut state = self.publication_state()?;
             if state.pending != id || tx.records[0] == ZERO {
                 return Err(Error::ImmutableConflict);
             }
             let mut b = WriteBatch::default();
-            let peer_id = if commit {
-                let p = peer.ok_or(Error::Invalid)?;
-                checked(p.matches(&s, wire::PREPARED_B))?;
-                if p.fields().peer_record != tx.records[0] {
-                    return Err(Error::Denied);
+            if let Some(p) = &authenticated_peer {
+                if tx.records[1] != ZERO && tx.records[1] != p.identity() {
+                    return Err(Error::ImmutableConflict);
                 }
                 self.publication_save_record(&mut b, p)?;
                 tx.records[1] = p.identity();
-                p.identity()
+            } else if tx.records[1] != ZERO {
+                return Err(Error::ImmutableConflict);
+            }
+            let peer_id = if commit {
+                authenticated_peer
+                    .as_ref()
+                    .ok_or(Error::Invalid)?
+                    .identity()
             } else {
+                // ABORT always links A PREPARED, whether B has prepared or not.
                 tx.records[0]
             };
             let r = self.publication_new_record(

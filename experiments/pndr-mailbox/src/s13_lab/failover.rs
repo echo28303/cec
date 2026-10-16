@@ -36,6 +36,121 @@ fn now(rt: &Runtime) -> Result<u64> {
             .map_err(|_| Error::Invalid)?,
     ))
 }
+// Only the lab clock is mutable. Evidence and service-state writes retain
+// their existing create-new semantics.
+fn advance_clock(path: &Path, expected: u64, next: u64) -> Result<()> {
+    inside(path)?;
+    need(path.file_name().is_some_and(|name| name == "t"))?;
+    let parent = pndr_mailbox::private_root(path.parent().ok_or(Error::Denied)?)?;
+    advance_clock_at(&parent, expected, next)
+}
+fn advance_clock_at(parent: &std::fs::File, expected: u64, next: u64) -> Result<()> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    let owner = unsafe { libc::geteuid() };
+    let directory = parent.metadata().map_err(|_| Error::StorageUnavailable)?;
+    need(directory.is_dir() && directory.uid() == owner && directory.mode() & 0o7777 == 0o700)?;
+    need(next > expected)?;
+    let open_clock = || -> Result<std::fs::File> {
+        let fd = unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                c"t".as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            )
+        };
+        if fd < 0 {
+            return Err(Error::StorageUnavailable);
+        }
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let metadata = file.metadata().map_err(|_| Error::StorageUnavailable)?;
+        need(
+            metadata.is_file()
+                && metadata.uid() == owner
+                && metadata.mode() & 0o7777 == 0o600
+                && metadata.nlink() == 1
+                && metadata.len() == 8,
+        )?;
+        Ok(file)
+    };
+    let mut current = open_clock()?;
+    let original = current.metadata().map_err(|_| Error::StorageUnavailable)?;
+    let mut bytes = [0; 8];
+    current
+        .read_exact(&mut bytes)
+        .map_err(|_| Error::StorageUnavailable)?;
+    need(u64::from_be_bytes(bytes) == expected)?;
+    // A fixed, exclusive temporary name also makes a retained interrupted
+    // update a refusal instead of silently replacing its evidence.
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            c"t.next".as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        return Err(Error::StorageUnavailable);
+    }
+    let mut temporary = unsafe { std::fs::File::from_raw_fd(fd) };
+    temporary
+        .set_permissions(std::fs::Permissions::from_mode(0o600))
+        .map_err(|_| Error::StorageUnavailable)?;
+    temporary
+        .write_all(&next.to_be_bytes())
+        .map_err(|_| Error::PersistenceUncertain)?;
+    temporary
+        .sync_all()
+        .map_err(|_| Error::PersistenceUncertain)?;
+    let replacement = temporary
+        .metadata()
+        .map_err(|_| Error::StorageUnavailable)?;
+    need(
+        replacement.is_file()
+            && replacement.uid() == owner
+            && replacement.mode() & 0o7777 == 0o600
+            && replacement.nlink() == 1
+            && replacement.len() == 8,
+    )?;
+    let target = open_clock()?
+        .metadata()
+        .map_err(|_| Error::StorageUnavailable)?;
+    need(target.dev() == original.dev() && target.ino() == original.ino())?;
+    let mut named: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe {
+        libc::fstatat(
+            parent.as_raw_fd(),
+            c"t.next".as_ptr(),
+            &mut named,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(Error::StorageUnavailable);
+    }
+    need(
+        named.st_dev == replacement.dev()
+            && named.st_ino == replacement.ino()
+            && named.st_nlink == 1
+            && named.st_mode & libc::S_IFMT == libc::S_IFREG
+            && named.st_uid == owner
+            && named.st_mode & 0o7777 == 0o600
+            && named.st_size == 8,
+    )?;
+    if unsafe {
+        libc::renameat(
+            parent.as_raw_fd(),
+            c"t.next".as_ptr(),
+            parent.as_raw_fd(),
+            c"t".as_ptr(),
+        )
+    } != 0
+    {
+        return Err(Error::StorageUnavailable);
+    }
+    parent.sync_all().map_err(|_| Error::PersistenceUncertain)
+}
 fn maximum() -> w::Counts {
     m::finite_import_maximum()
 }
@@ -1173,7 +1288,7 @@ fn retention_accounting(rt: &mut Runtime) -> Result<Observation> {
         Err(Error::Busy)
     ))?;
     audit_equal(&charged, &audit(rt, 2)?)?;
-    l::write(&clock, &1001u64.to_be_bytes())?;
+    advance_clock(&clock, 101, 1001)?;
     need(matches!(
         clients[3].reserve(&intent(&old, 1, 3)?, maximum(), &old),
         Err(Error::Denied)
@@ -1471,5 +1586,172 @@ pub fn run(schedule: &str, rt: &mut Runtime) -> Result<Observation> {
         "T07.retention_accounting/main" => retention_accounting(rt),
         "T07.retirement_message_only/main" => retirement_message_only(rt),
         _ => Err(Error::Denied),
+    }
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+    use std::os::unix::fs::{DirBuilderExt, symlink};
+
+    struct ClockFixture(PathBuf);
+    impl ClockFixture {
+        fn new() -> Self {
+            static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let path = PathBuf::from("/tmp").join(format!(
+                "cec-s13-clock-{}-{}",
+                std::process::id(),
+                SEQUENCE.fetch_add(1, Ordering::SeqCst),
+            ));
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&path)
+                .unwrap();
+            let fixture = Self(path);
+            fixture.clock(&101u64.to_be_bytes());
+            fixture
+        }
+        fn clock(&self, bytes: &[u8]) {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(self.0.join("t"))
+                .unwrap();
+            file.write_all(bytes).unwrap();
+        }
+        fn parent(&self) -> std::fs::File {
+            pndr_mailbox::private_root(&self.0).unwrap()
+        }
+        fn assert_original(&self, bytes: &[u8]) {
+            assert_eq!(std::fs::read(self.0.join("t")).unwrap(), bytes);
+            assert!(!self.0.join("t.next").exists());
+        }
+    }
+    impl Drop for ClockFixture {
+        fn drop(&mut self) {
+            // Only entries created by these tests, in an exclusively created
+            // synthetic directory; never a genuine S13 fixture.
+            for name in ["t", "t.next", "alias"] {
+                let _ = std::fs::remove_file(self.0.join(name));
+            }
+            let _ = std::fs::remove_dir(&self.0);
+        }
+    }
+
+    #[test]
+    fn clock_advance_atomicity_mode_and_old_descriptor() {
+        let fixture = ClockFixture::new();
+        let parent = fixture.parent();
+        let mut old = std::fs::File::open(fixture.0.join("t")).unwrap();
+        let old_metadata = old.metadata().unwrap();
+        let finished = AtomicBool::new(false);
+        let ready = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let observer = scope.spawn(|| {
+                assert_eq!(
+                    std::fs::read(fixture.0.join("t")).unwrap(),
+                    101u64.to_be_bytes()
+                );
+                ready.wait();
+                while !finished.load(Ordering::SeqCst) {
+                    let bytes = std::fs::read(fixture.0.join("t")).unwrap();
+                    assert!(bytes == 101u64.to_be_bytes() || bytes == 1001u64.to_be_bytes());
+                }
+            });
+            ready.wait();
+            let result = advance_clock_at(&parent, 101, 1001);
+            finished.store(true, Ordering::SeqCst);
+            observer.join().unwrap();
+            result.unwrap();
+        });
+        let current = std::fs::metadata(fixture.0.join("t")).unwrap();
+        assert_ne!(current.ino(), old_metadata.ino());
+        assert_eq!(current.mode() & 0o7777, 0o600);
+        assert_eq!(current.uid(), unsafe { libc::geteuid() });
+        assert_eq!(current.nlink(), 1);
+        assert_eq!(
+            std::fs::read(fixture.0.join("t")).unwrap(),
+            1001u64.to_be_bytes()
+        );
+        let mut bytes = Vec::new();
+        old.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, 101u64.to_be_bytes());
+        assert!(!fixture.0.join("t.next").exists());
+    }
+
+    #[test]
+    fn clock_advance_refuses_malformed_nonmonotonic_and_aliases() {
+        let fixture = ClockFixture::new();
+        let parent = fixture.parent();
+        for (expected, next) in [(101, 101), (101, 100), (100, 1001)] {
+            assert!(advance_clock_at(&parent, expected, next).is_err());
+            fixture.assert_original(&101u64.to_be_bytes());
+        }
+        for length in [7, 9] {
+            std::fs::remove_file(fixture.0.join("t")).unwrap();
+            fixture.clock(&vec![0; length]);
+            assert!(advance_clock_at(&parent, 101, 1001).is_err());
+            fixture.assert_original(&vec![0; length]);
+        }
+        std::fs::remove_file(fixture.0.join("t")).unwrap();
+        fixture.clock(&101u64.to_be_bytes());
+        std::fs::set_permissions(fixture.0.join("t"), std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        assert!(advance_clock_at(&parent, 101, 1001).is_err());
+        fixture.assert_original(&101u64.to_be_bytes());
+        std::fs::set_permissions(fixture.0.join("t"), std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+        std::fs::hard_link(fixture.0.join("t"), fixture.0.join("alias")).unwrap();
+        assert!(advance_clock_at(&parent, 101, 1001).is_err());
+        fixture.assert_original(&101u64.to_be_bytes());
+        std::fs::remove_file(fixture.0.join("t")).unwrap();
+        symlink("alias", fixture.0.join("t")).unwrap();
+        assert!(advance_clock_at(&parent, 101, 1001).is_err());
+        fixture.assert_original(&101u64.to_be_bytes());
+        assert!(
+            std::fs::symlink_metadata(fixture.0.join("t"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read(fixture.0.join("alias")).unwrap(),
+            101u64.to_be_bytes()
+        );
+    }
+
+    #[test]
+    fn clock_advance_preserves_temporary_collisions() {
+        let fixture = ClockFixture::new();
+        let parent = fixture.parent();
+        std::fs::write(fixture.0.join("t.next"), b"retained collision").unwrap();
+        assert!(advance_clock_at(&parent, 101, 1001).is_err());
+        assert_eq!(
+            std::fs::read(fixture.0.join("t.next")).unwrap(),
+            b"retained collision"
+        );
+        assert_eq!(
+            std::fs::read(fixture.0.join("t")).unwrap(),
+            101u64.to_be_bytes()
+        );
+        std::fs::remove_file(fixture.0.join("t.next")).unwrap();
+        std::fs::write(fixture.0.join("alias"), b"retained alias").unwrap();
+        symlink("alias", fixture.0.join("t.next")).unwrap();
+        assert!(advance_clock_at(&parent, 101, 1001).is_err());
+        assert!(
+            std::fs::symlink_metadata(fixture.0.join("t.next"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read(fixture.0.join("alias")).unwrap(),
+            b"retained alias"
+        );
+        assert_eq!(
+            std::fs::read(fixture.0.join("t")).unwrap(),
+            101u64.to_be_bytes()
+        );
     }
 }

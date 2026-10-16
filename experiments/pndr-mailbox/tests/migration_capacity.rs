@@ -4,6 +4,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use pndr_mailbox::{
     Error, Metrics, Result, admission, catalog, journal, laboratory,
     migration::{self as m, pndr_directory as d, wire as w},
+    migration_client as mc,
     protocol::{self as p, Id},
     publication::{self as v, wire as publication},
     store::{Limits, Store},
@@ -41,12 +42,14 @@ struct Fixture {
     permissions: Vec<Vec<admission::Permission>>,
     owners: Vec<journal::Credentials>,
     journals: Vec<journal::Enrollment>,
+    reads: Vec<p::Capability>,
 }
 struct LocalDomain {
     root: PathBuf,
     enrollment: journal::Enrollment,
     permissions: Vec<admission::Permission>,
     owner: journal::Credentials,
+    read: p::Capability,
 }
 fn custom_domain(
     root: &std::path::Path,
@@ -156,6 +159,12 @@ fn custom_domain(
         enrollment,
         permissions: funded.permissions,
         owner,
+        read: funded
+            .legacy
+            .capabilities
+            .into_iter()
+            .find(|cap| cap.grant().right == 2)
+            .ok_or(Error::Invalid)?,
     })
 }
 impl Fixture {
@@ -228,6 +237,7 @@ impl Fixture {
                         enrollment: value.enrollment,
                         permissions: value.permissions,
                         owner: value.credentials,
+                        read: value.catalog.read().clone(),
                     }
                 },
             );
@@ -316,6 +326,7 @@ impl Fixture {
         }
         let owners = originals.iter().map(|o| o.owner.clone()).collect();
         let journals = originals.iter().map(|o| o.enrollment.clone()).collect();
+        let reads = originals.iter().map(|o| o.read.clone()).collect();
         let permissions = originals.into_iter().map(|o| o.permissions).collect();
         Ok(Self {
             permissions,
@@ -328,6 +339,7 @@ impl Fixture {
             roots,
             clock,
             metrics,
+            reads,
         })
     }
     fn store(&self, slot: usize) -> &Store {
@@ -395,6 +407,341 @@ fn unchanged_promise(before: &m::Audit13, after: &m::Audit13) {
         (before.hold_objects, before.hold_bytes)
     );
     assert_eq!(after.funded, before.funded);
+}
+fn dispatch13(
+    f: &Fixture,
+    slot: usize,
+    operation: u8,
+    query: Id,
+    body: &[u8],
+    maintenance: bool,
+) -> Result<Vec<u8>> {
+    let credentials = &f.credentials[slot];
+    let cap = if maintenance {
+        &credentials.maintenance
+    } else {
+        &credentials.discovery
+    };
+    let frame = m::request(operation, cap, query, body)?;
+    let header = m::Header13::parse(
+        frame.len() - 4,
+        &frame[4..4 + m::HEADER],
+        &f.store(slot).pin(),
+    )?;
+    f.store(slot).handle13(&header, &frame[4 + m::HEADER..])
+}
+fn authenticated_audit(f: &Fixture, slot: usize) -> Result<m::Audit13> {
+    m::Audit13::parse(&dispatch13(f, slot, m::AUDIT, random()?, &[], false)?)
+}
+fn authenticated_reserve(
+    f: &Fixture,
+    slot: usize,
+    intent: &w::MigrationIntent,
+    maximum: w::Counts,
+) -> Result<w::Record> {
+    let mut body = Vec::new();
+    laboratory::blob(&mut body, &wire(intent.encode())?)?;
+    for value in [
+        maximum.objects,
+        maximum.bytes,
+        maximum.records,
+        maximum.metadata_bytes,
+        maximum.completion_objects,
+        maximum.completion_bytes,
+    ] {
+        body.extend(value.to_be_bytes());
+    }
+    laboratory::blob(&mut body, &wire(f.proof.encode())?)?;
+    wire(w::Record::parse(
+        &dispatch13(
+            f,
+            slot,
+            m::RESERVE_IMPORT,
+            wire(intent.identity())?,
+            &body,
+            true,
+        )?,
+        &f.enrollment,
+    ))
+}
+fn authenticated_freeze(
+    f: &Fixture,
+    intent: &w::MigrationIntent,
+    reserved: &w::Record,
+) -> Result<m::FrozenPackage> {
+    let mut body = Vec::new();
+    laboratory::blob(&mut body, &wire(intent.encode())?)?;
+    laboratory::blob(&mut body, reserved.bytes())?;
+    laboratory::blob(&mut body, &wire(f.proof.encode())?)?;
+    m::FrozenPackage::parse(
+        &dispatch13(
+            f,
+            intent.survivor as usize,
+            m::FREEZE,
+            wire(intent.identity())?,
+            &body,
+            true,
+        )?,
+        &f.enrollment,
+    )
+}
+
+#[test]
+fn native_quiescent_preflight_and_freeze_preserve_unfinished_tickets() -> Result<()> {
+    for expired in [false, true] {
+        let f = Fixture::new("quiescent-tickets", [full_profile(); 2])?;
+        let arrangement = wire(w::Arrangement::genesis(&f.enrollment))?;
+        let arrangement_id = wire(arrangement.identity())?;
+        for slot in [0, 1] {
+            f.store(slot)
+                .migration_activate(&f.credentials[slot].maintenance, &f.proof)?;
+        }
+        let initial = authenticated_audit(&f, 1)?;
+        mc::native_quiescent_preflight(&initial, arrangement_id)?;
+        assert!(matches!(
+            mc::native_quiescent_preflight(&initial, random()?),
+            Err(Error::Denied)
+        ));
+        let target_before = authenticated_audit(&f, 2)?;
+        let permission = f.permissions[1]
+            .iter()
+            .find(|cap| cap.fields().right == 1)
+            .ok_or(Error::Invalid)?;
+        let dispatch = |op, request, body: &[u8]| -> Result<Vec<u8>> {
+            let frame = admission::request(op, permission, request, body)?;
+            let mut body = arrangement_id.to_vec();
+            laboratory::blob(&mut body, &frame)?;
+            dispatch13(&f, 1, m::ADMISSION, request, &body, false)
+        };
+        let request = random()?;
+        let object = random()?;
+        let bytes = b"quiescent-audit-race";
+        let body =
+            admission::reserve_body(object, bytes.len() as u32, p::hash(bytes, &f.metrics), 140);
+        let ticket = dispatch(1, request, &body)?;
+        let pending = authenticated_audit(&f, 1)?;
+        assert_eq!(
+            (pending.funded[1], pending.funded[2]),
+            (1, bytes.len() as u64)
+        );
+        assert!(matches!(
+            mc::native_quiescent_preflight(&pending, arrangement_id),
+            Err(Error::Busy)
+        ));
+        assert_eq!(authenticated_audit(&f, 2)?, target_before);
+        if expired {
+            f.clock.0.store(141, Ordering::SeqCst);
+            assert_eq!(dispatch(6, request, &ticket)?, ticket);
+            let audit = authenticated_audit(&f, 1)?;
+            assert_eq!(
+                (audit.funded[1], audit.funded[2], audit.funded[12]),
+                (0, 0, 1)
+            );
+            assert_ne!(audit.funded[0], audit.funded[10]);
+            assert!(matches!(
+                mc::native_quiescent_preflight(&audit, arrangement_id),
+                Err(Error::Busy)
+            ));
+            assert_eq!(authenticated_audit(&f, 2)?, target_before);
+        }
+        // The earlier empty AUDIT cannot authorize a cut after this new ticket.
+        let intent = f.intent(2)?;
+        let reserved = authenticated_reserve(&f, 2, &intent, m::native_quiescent_import_maximum())?;
+        let accepted = authenticated_audit(&f, 2)?;
+        let source_before = authenticated_audit(&f, 1)?;
+        assert!(matches!(
+            authenticated_freeze(&f, &intent, &reserved),
+            Err(Error::Busy)
+        ));
+        assert_eq!(authenticated_audit(&f, 1)?, source_before);
+        assert_eq!(authenticated_audit(&f, 2)?, accepted);
+        // A new reservation still succeeds: the failed cut did not write DRAIN.
+        let next_request = random()?;
+        let next_object = random()?;
+        // The unchanged fixture policy allows at most forty seconds from the
+        // current clock, including the branch that explicitly expired a ticket.
+        let next_expiry = f
+            .clock
+            .0
+            .load(Ordering::SeqCst)
+            .checked_add(40)
+            .ok_or(Error::Invalid)?;
+        let next_body =
+            admission::reserve_body(next_object, 1, p::hash(&[91], &f.metrics), next_expiry);
+        let mut next = dispatch(1, next_request, &next_body)?;
+        next.push(91);
+        let raw = dispatch(2, next_request, &next)?;
+        let receipt = p::Receipt::verify(
+            &raw,
+            &f.store(1).pin(),
+            &f.enrollment.namespaces[1],
+            &next_object,
+            &f.metrics,
+        )?;
+        receipt.verify_bytes(&[91], &f.metrics)?;
+        let mut completion = ticket.clone();
+        completion.extend(bytes);
+        if expired {
+            assert!(matches!(
+                dispatch(2, request, &completion),
+                Err(Error::Busy)
+            ));
+            assert!(matches!(
+                authenticated_freeze(&f, &intent, &reserved),
+                Err(Error::Busy)
+            ));
+            assert_eq!(authenticated_audit(&f, 2)?, accepted);
+        } else {
+            let raw = dispatch(2, request, &completion)?;
+            let receipt = p::Receipt::verify(
+                &raw,
+                &f.store(1).pin(),
+                &f.enrollment.namespaces[1],
+                &object,
+                &f.metrics,
+            )?;
+            receipt.verify_bytes(bytes, &f.metrics)?;
+            mc::native_quiescent_preflight(&authenticated_audit(&f, 1)?, arrangement_id)?;
+            authenticated_freeze(&f, &intent, &reserved)?;
+        }
+        f.store(1).audit()?;
+        f.store(2).audit()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn native_quiescent_grant_packing_exact_bound_refuses_before_debit() -> Result<()> {
+    let mut f = Fixture::new("quiescent-packing", [full_profile(); 2])?;
+    let maximum = w::Counts {
+        bytes: 3_014_658,
+        ..m::native_quiescent_import_maximum()
+    };
+    let intent = f.intent(2)?;
+    let reserved = authenticated_reserve(&f, 2, &intent, maximum)?;
+    let accepted = authenticated_audit(&f, 2)?;
+    assert_eq!(
+        (accepted.hold_objects, accepted.hold_bytes),
+        (64, 3_014_658)
+    );
+    assert_eq!(
+        authenticated_reserve(&f, 2, &intent, maximum)?.bytes(),
+        reserved.bytes()
+    );
+    assert_eq!(authenticated_audit(&f, 2)?, accepted);
+    f.reopen(2)?;
+    assert_eq!(
+        authenticated_reserve(&f, 2, &intent, maximum)?.bytes(),
+        reserved.bytes()
+    );
+    assert_eq!(authenticated_audit(&f, 2)?, accepted);
+    let before = authenticated_audit(&f, 3)?;
+    let refused_intent = f.intent(3)?;
+    let oversized = w::Counts {
+        bytes: 3_014_659,
+        ..maximum
+    };
+    assert!(matches!(
+        authenticated_reserve(&f, 3, &refused_intent, oversized),
+        Err(Error::Busy)
+    ));
+    // Authenticating the supplied Anchor retains its signed directory floor
+    // before service-capacity preflight. Permit exactly that one metadata row:
+    // mk(31, ZERO) is 35 bytes and its value is the exact signed roster. All
+    // other accounting, including debit, holds and payload, must be unchanged.
+    let mut expected = before.clone();
+    expected.metadata_records += 1;
+    expected.metadata_bytes += 35 + f.proof.directory.len() as u64;
+    assert_eq!(authenticated_audit(&f, 3)?, expected);
+    // Repeating the refusal cannot retain any additional row or change debit.
+    assert!(matches!(
+        authenticated_reserve(&f, 3, &refused_intent, oversized),
+        Err(Error::Busy)
+    ));
+    assert_eq!(authenticated_audit(&f, 3)?, expected);
+    Ok(())
+}
+
+#[test]
+fn native_quiescent_large_payload_migrates_with_original_limits() -> Result<()> {
+    let f = Fixture::new("quiescent-payload", [full_profile(); 2])?;
+    let maximum = m::native_quiescent_import_maximum();
+    let now = f.clock.0.load(Ordering::SeqCst);
+    let mut trust = d::DirectoryTrust::new(f.enrollment.network, f.enrollment.directory_key)
+        .map_err(|_| Error::Invalid)?;
+    let directory = trust
+        .verify(&f.proof.directory, now)
+        .map_err(|_| Error::Invalid)?;
+    assert_eq!(directory.network(), &f.enrollment.network);
+    assert_eq!(directory.directory_key(), &f.enrollment.directory_key);
+    let requirements = mc::native_quiescent_requirements(
+        f.enrollment
+            .retention_until
+            .checked_sub(now)
+            .ok_or(Error::Invalid)?,
+    );
+    let survivor = &f.enrollment.domains[1].service;
+    let target = &f.enrollment.domains[2].service;
+    directory
+        .qualifying_pair(survivor, target, now, &requirements)
+        .map_err(|_| Error::Invalid)?;
+    // Directory declarations retain positive completion capability requirements
+    // even though the accepted quiescent reservation carries no future work.
+    assert_eq!(
+        (maximum.completion_objects, maximum.completion_bytes),
+        (0, 0)
+    );
+    for zero_objects in [true, false] {
+        let mut invalid = requirements.clone();
+        if zero_objects {
+            invalid.completion_objects = 0;
+        } else {
+            invalid.completion_bytes = 0;
+        }
+        assert!(matches!(
+            directory.qualifying_pair(survivor, target, now, &invalid),
+            Err(d::Error::Capacity)
+        ));
+    }
+    let mut retained = Vec::new();
+    for index in 0..46 {
+        let bytes = vec![index as u8 + 1; 65536];
+        let receipt = materialize_grant(&f, 1, &bytes, None, index / 16)?;
+        retained.push((receipt, bytes));
+        if index % 8 == 7 || index == 45 {
+            let start = index / 8 * 8;
+            let batch: Vec<_> = retained[start..]
+                .iter()
+                .map(|(receipt, _)| receipt.clone())
+                .collect();
+            protect(&f, 1, &batch, 300)?;
+        }
+    }
+    for slot in [0, 1] {
+        f.store(slot)
+            .migration_activate(&f.credentials[slot].maintenance, &f.proof)?;
+    }
+    let arrangement = wire(w::Arrangement::genesis(&f.enrollment))?;
+    let source = authenticated_audit(&f, 1)?;
+    assert_eq!((source.objects, source.bytes), (46, 3_014_656));
+    assert!(source.bytes > 2_490_370 && source.bytes <= maximum.bytes);
+    mc::native_quiescent_preflight(&source, wire(arrangement.identity())?)?;
+    let proof = replace_component(&f, &f.proof, 1, 2, maximum)?;
+    let transition = proof.epochs[0].transition.as_ref().ok_or(Error::Invalid)?;
+    let target = authenticated_audit(&f, 2)?;
+    assert_eq!((target.objects, target.bytes), (46, 3_014_656));
+    for (original, bytes) in retained {
+        let (receipt, actual) = f.store(2).get(&f.reads[2], original.fields().object)?;
+        assert_eq!(actual, bytes);
+        receipt.verify_bytes(&actual, &f.metrics)?;
+        assert_eq!(receipt.fields().object, original.fields().object);
+        assert_eq!(receipt.fields().namespace, f.enrollment.namespaces[2]);
+    }
+    assert_eq!(authenticated_audit(&f, 2)?, target);
+    assert_eq!(wire(transition.intent.new.identity())?, target.arrangement);
+    f.store(1).audit()?;
+    f.store(2).audit()?;
+    Ok(())
 }
 #[test]
 fn reservation_control_profile_exact_bound_and_one_byte_below() -> Result<()> {
@@ -1432,5 +1779,168 @@ fn historical_observe_cursor_is_stale_only_for_exact_different_pair() -> Result<
     assert!(f.store(0).publication_get(cap, old_id)?.encode()? == retained);
     f.store(0).audit()?;
     assert!(f.accounting(0)?.encode() == before);
+    Ok(())
+}
+
+#[test]
+fn drain_preserves_exact_reservation_and_completion_until_frozen_cut() -> Result<()> {
+    // Exercise the real departing actor first, then the common-survivor cut.
+    // Both dispatch through actual authenticated S13 ADMISSION frames and S10.
+    for departing in [true, false] {
+        let f = Fixture::new("drain-retries", [full_profile(); 2])?;
+        let arrangement = wire(w::Arrangement::genesis(&f.enrollment))?;
+        let arrangement_id = wire(arrangement.identity())?;
+        for slot in [0, 1] {
+            f.store(slot)
+                .migration_activate(&f.credentials[slot].maintenance, &f.proof)?;
+        }
+        let actor = if departing { 0 } else { 1 };
+        let store = f.store(actor);
+        let permission = f.permissions[actor]
+            .iter()
+            .find(|cap| cap.fields().right == 1)
+            .ok_or(Error::Invalid)?;
+        let dispatch = |op, request, body: &[u8], wrapped| -> Result<Vec<u8>> {
+            let frame = admission::request(op, permission, request, body)?;
+            if wrapped {
+                let mut body = arrangement_id.to_vec();
+                body.extend((frame.len() as u32).to_be_bytes());
+                body.extend(frame.as_slice());
+                let frame = m::request(
+                    m::ADMISSION,
+                    &f.credentials[actor].discovery,
+                    request,
+                    &body,
+                )?;
+                let header =
+                    m::Header13::parse(frame.len() - 4, &frame[4..4 + m::HEADER], &store.pin())?;
+                store.handle13(&header, &frame[4 + m::HEADER..])
+            } else {
+                let header = admission::Header10::parse(
+                    frame.len() - 4,
+                    &frame[4..4 + admission::HEADER],
+                    &store.pin(),
+                    &f.metrics,
+                )?;
+                store.handle10(&header, &frame[4 + admission::HEADER..])
+            }
+        };
+        let bytes = b"pre-drain-obligation";
+        let request = random()?;
+        let object = random()?;
+        let body =
+            admission::reserve_body(object, bytes.len() as u32, p::hash(bytes, &f.metrics), 140);
+        let ticket = dispatch(1, request, &body, true)?;
+        assert!(ticket.len() == admission::TICKET_LEN);
+        let intent = f.intent(2)?;
+        let reservation = if departing {
+            None
+        } else {
+            Some(f.reserve(2, &intent, m::finite_import_maximum())?)
+        };
+        let draining = if departing {
+            store
+                .migration_drain_departing(&f.credentials[actor].maintenance, &intent, &f.proof)
+                .map(|_| ())
+        } else {
+            store
+                .migration_freeze(
+                    &f.credentials[actor].maintenance,
+                    &intent,
+                    reservation.as_ref().ok_or(Error::Invalid)?,
+                    &f.proof,
+                )
+                .map(|_| ())
+        };
+        assert!(matches!(draining, Err(Error::Busy)));
+        let before = f.accounting(actor)?.encode();
+        // This exact pre-DRAIN reservation already exists. Returning its old
+        // ticket must precede the new-admission barrier, just as in S10.
+        assert!(dispatch(1, request, &body, true)? == ticket);
+        let mut changed = body.clone();
+        changed[0] ^= 1;
+        assert!(matches!(
+            dispatch(1, request, &changed, true),
+            Err(Error::ImmutableConflict)
+        ));
+        assert!(matches!(
+            dispatch(1, random()?, &body, true),
+            Err(Error::Stale)
+        ));
+        assert!(matches!(
+            dispatch(6, request, &ticket, true),
+            Err(Error::Stale)
+        ));
+        assert!(f.accounting(actor)?.encode() == before);
+        let mut materialize = ticket.clone();
+        materialize.extend(bytes);
+        let completed = dispatch(2, request, &materialize, true)?;
+        let receipt = p::Receipt::verify(
+            &completed,
+            &store.pin(),
+            &f.enrollment.namespaces[actor],
+            &object,
+            &f.metrics,
+        )?;
+        receipt.verify_bytes(bytes, &f.metrics)?;
+        let completed_accounting = f.accounting(actor)?.encode();
+        assert!(dispatch(1, request, &body, true)? == ticket);
+        assert!(dispatch(2, request, &materialize, true)? == completed);
+        assert!(f.accounting(actor)?.encode() == completed_accounting);
+        let inventory = if departing {
+            store
+                .migration_drain_departing(&f.credentials[actor].maintenance, &intent, &f.proof)?
+                .inventory
+        } else {
+            store
+                .migration_freeze(
+                    &f.credentials[actor].maintenance,
+                    &intent,
+                    reservation.as_ref().ok_or(Error::Invalid)?,
+                    &f.proof,
+                )?
+                .inventory
+        };
+        assert!(
+            inventory
+                .items
+                .iter()
+                .any(|entry| entry.kind == w::OBJECT && entry.key == object)
+        );
+        assert!(wire(inventory.counts())?.completion_objects == 0);
+        let frozen_accounting = f.accounting(actor)?.encode();
+        assert!(matches!(
+            dispatch(1, request, &body, true),
+            Err(Error::Stale)
+        ));
+        assert!(matches!(
+            dispatch(1, request, &changed, true),
+            Err(Error::Stale)
+        ));
+        assert!(matches!(
+            dispatch(1, random()?, &body, true),
+            Err(Error::Stale)
+        ));
+        assert!(matches!(
+            dispatch(2, random()?, &materialize, true),
+            Err(Error::Stale)
+        ));
+        if departing {
+            // Existing completed-receipt retrieval after a departing own view
+            // already works and cannot materialize a new object after the cut.
+            assert!(dispatch(2, request, &materialize, true)? == completed);
+        } else {
+            assert!(matches!(
+                dispatch(2, request, &materialize, true),
+                Err(Error::Stale)
+            ));
+        }
+        // Preserve the existing legacy exact-retry ordering for retained DATA;
+        // only the S13 arrangement dispatch is fenced at the final cut.
+        assert!(dispatch(1, request, &body, false)? == ticket);
+        assert!(dispatch(2, request, &materialize, false)? == completed);
+        store.audit()?;
+        assert!(f.accounting(actor)?.encode() == frozen_accounting);
+    }
     Ok(())
 }

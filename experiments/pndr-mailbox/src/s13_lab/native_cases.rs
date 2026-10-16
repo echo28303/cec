@@ -304,27 +304,23 @@ fn replace(rt: &Runtime, proof: &w::AnchorProof, survivor: u8) -> Result<mc::Tra
             .try_into()
             .map_err(|_| Error::Invalid)?,
     );
-    let maximum = m::finite_import_maximum();
-    let required = d::Requirements {
-        objects: maximum.objects + maximum.completion_objects,
-        bytes: maximum.bytes + maximum.completion_bytes,
-        object_bytes: 65536,
-        catalog_records: maximum.records,
-        control_records: maximum.records,
-        migration_records: maximum.records,
-        completion_objects: maximum.completion_objects,
-        completion_bytes: maximum.completion_bytes,
-        retention_seconds: rt
-            .fixture
+    let maximum = m::native_quiescent_import_maximum();
+    let required = mc::native_quiescent_requirements(
+        rt.fixture
             .enrollment
             .retention_until
             .checked_sub(now)
             .ok_or(Error::Busy)?,
-    };
+    );
     let mut trust = directory(d::DirectoryTrust::new(
         rt.fixture.enrollment.network,
         rt.fixture.enrollment.directory_key,
     ))?;
+    let anchor = checked(proof.verify(&rt.fixture.enrollment, &mut trust, now))?;
+    let discovery = rt.discovery_clients();
+    let source = discovery.get(survivor as usize).ok_or(Error::Denied)?;
+    let audit = m::Audit13::parse(&source.call(m::AUDIT, &[])?)?;
+    mc::native_quiescent_preflight(&audit, anchor.arrangement_identity())?;
     let directory = directory(trust.verify(&proof.directory, now))?;
     let clients = rt.maintenance_clients();
     mc::replace(
@@ -764,14 +760,17 @@ fn boundary_race(rt: &mut Runtime, committed: bool) -> Result<Observation> {
         },
         None,
     )?;
-    let held = pause.wait(&mut old, Some(if committed { 4 } else { 5 }))?;
+    let held = stage(
+        "WAIT_BARRIER",
+        pause.wait(&mut old, Some(if committed { 4 } else { 5 })),
+    )?;
     let mut recovery = fresh_actor(rt, "r")?;
     if !committed {
         // A real owner RECOVERY request resolves exactly this genuine pending
         // A/B preparation. No timeout, directory generation, fixture state or
         // survivor vote supplies the absent issuer's decision.
-        let response = recovery.call(16, &held.id)?;
-        let proof = recovery.discover()?;
+        let response = stage("OWNER_ABORT", recovery.call(16, &held.id))?;
+        let proof = stage("DISCOVER_ABORT", recovery.discover())?;
         let pair = proof
             .epochs
             .last()
@@ -797,16 +796,19 @@ fn boundary_race(rt: &mut Runtime, committed: bool) -> Result<Observation> {
                 .any(|r| r.fields().phase == pndr_mailbox::publication::wire::SETTLED_ABORT),
         )?;
     }
-    let proof = recovery.discover()?;
-    replace(rt, &proof, 1)?;
+    let proof = stage("DISCOVER_BEFORE_REPLACE", recovery.discover())?;
+    stage("REPLACE", replace(rt, &proof, 1))?;
     // Release promptly after durable selection; a historical COMMIT is locally
     // materialized once, whereas undecided prepared work cannot become COMMIT.
-    held.release()?;
-    old.finish()?;
+    stage("RELEASE", held.release())?;
+    stage("FINISH_OLD", old.finish())?;
     // The retained prepared/committed candidate already consumes the second
     // finite packed version. Genuine recovery + current owner FENCE + protected
     // reopen is the positive control; do not invent a third packed mutation.
-    NativeChild::start(rt, recovery.endpoint(), "initialized", None)?.finish()?;
+    stage(
+        "RECOVERY_POSITIVE",
+        (|| NativeChild::start(rt, recovery.endpoint(), "initialized", None)?.finish())(),
+    )?;
     Ok(observation(
         "native.publication_materialization_barrier",
         if committed { 2 } else { 1 },

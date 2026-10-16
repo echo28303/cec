@@ -57,6 +57,19 @@ pub fn finite_import_maximum() -> wire::Counts {
     }
 }
 
+/// Closed native payloads use the existing funded budget without reserving
+/// future completions. FREEZE rechecks unfinished tickets under Store's mutex.
+/// The byte promise is two bytes below the unchanged three-grant packing bound.
+pub fn native_quiescent_import_maximum() -> wire::Counts {
+    wire::Counts {
+        objects: 64,
+        bytes: 46 * 65536,
+        completion_objects: 0,
+        completion_bytes: 0,
+        ..finite_import_maximum()
+    }
+}
+
 /// Explicit inactive finite metadata profile: three proofs, two complete frozen
 /// packages, two departing-copy packages (old and selected proofs), incoming
 /// metadata, two translation tables and bounded row overhead.
@@ -82,6 +95,88 @@ fn mk(kind: u8, id: &Id) -> Vec<u8> {
     let mut key = vec![b'm', 1, kind];
     key.extend(id);
     key
+}
+
+enum FreezeStage {
+    ReservationEligibility,
+    PreflightInventory,
+    AnticipatedEnvelope,
+    ServicePreflight,
+    RowPlan,
+    DrainBegin,
+    PendingObligation,
+    Protect,
+    FinalInventory,
+    FinalEligibility,
+    FinalEnvelope,
+}
+impl FreezeStage {
+    #[cfg(feature = "s13-coordinator")]
+    fn label(&self) -> &'static str {
+        match self {
+            Self::ReservationEligibility => "RESERVATION_ELIGIBILITY",
+            Self::PreflightInventory => "PREFLIGHT_INVENTORY",
+            Self::AnticipatedEnvelope => "ANTICIPATED_ENVELOPE",
+            Self::ServicePreflight => "SERVICE_PREFLIGHT",
+            Self::RowPlan => "ROW_PLAN",
+            Self::DrainBegin => "DRAIN_BEGIN",
+            Self::PendingObligation => "PENDING_OBLIGATION",
+            Self::Protect => "PROTECT",
+            Self::FinalInventory => "FINAL_INVENTORY",
+            Self::FinalEligibility => "FINAL_ELIGIBILITY",
+            Self::FinalEnvelope => "FINAL_ENVELOPE",
+        }
+    }
+}
+fn freeze_stage<T>(stage: FreezeStage, result: Result<T>) -> Result<T> {
+    #[cfg(feature = "s13-coordinator")]
+    if let Err(error) = &result {
+        eprintln!(
+            "S13_MIGRATION_FREEZE_{}_CLASS={}",
+            stage.label(),
+            *error as u8
+        );
+    }
+    #[cfg(not(feature = "s13-coordinator"))]
+    let _ = stage;
+    result
+}
+fn freeze_envelope_failure<T>(
+    stage: FreezeStage,
+    limit: wire::Counts,
+    used: wire::Counts,
+) -> Result<T> {
+    #[cfg(feature = "s13-coordinator")]
+    {
+        let label = stage.label();
+        eprintln!(
+            "S13_MIGRATION_FREEZE_{label}_OBJECTS_EXCEEDED={}",
+            u8::from(used.objects > limit.objects)
+        );
+        eprintln!(
+            "S13_MIGRATION_FREEZE_{label}_BYTES_EXCEEDED={}",
+            u8::from(used.bytes > limit.bytes)
+        );
+        eprintln!(
+            "S13_MIGRATION_FREEZE_{label}_RECORDS_EXCEEDED={}",
+            u8::from(used.records > limit.records)
+        );
+        eprintln!(
+            "S13_MIGRATION_FREEZE_{label}_METADATA_BYTES_EXCEEDED={}",
+            u8::from(used.metadata_bytes > limit.metadata_bytes)
+        );
+        eprintln!(
+            "S13_MIGRATION_FREEZE_{label}_COMPLETION_OBJECTS_EXCEEDED={}",
+            u8::from(used.completion_objects > limit.completion_objects)
+        );
+        eprintln!(
+            "S13_MIGRATION_FREEZE_{label}_COMPLETION_BYTES_EXCEEDED={}",
+            u8::from(used.completion_bytes > limit.completion_bytes)
+        );
+    }
+    #[cfg(not(feature = "s13-coordinator"))]
+    let _ = (limit, used);
+    freeze_stage(stage, Err(Error::Busy))
 }
 fn check<T>(result: wire::Result<T>) -> Result<T> {
     result.map_err(|_| Error::Denied)
@@ -1530,7 +1625,19 @@ impl Store {
             {
                 return Err(Error::Denied);
             }
-            self.migration_eligible(intent, reserved.fields().counts, proof)?;
+            // A zero-completion promise may not capture any unfinished V row,
+            // including an expired one. This check shares the admission mutex
+            // with new tickets and precedes the irreversible DRAIN write.
+            if fields.counts.completion_objects == 0
+                && fields.counts.completion_bytes == 0
+                && self.migration_has_unfinished_tickets()?
+            {
+                return freeze_stage(FreezeStage::PendingObligation, Err(Error::Busy));
+            }
+            freeze_stage(
+                FreezeStage::ReservationEligibility,
+                self.migration_eligible(intent, reserved.fields().counts, proof),
+            )?;
             let drained = self
                 .read(&mk(36, &check(intent.old.identity())?), 32)?
                 .is_some();
@@ -1538,10 +1645,12 @@ impl Store {
                 // The first exact DRAIN already accepted the complete future
                 // envelope. Completions/protection now consume that envelope;
                 // retry must not reserve those same future rows a second time.
-                self.migration_row_plan(id, 2, 1)?
+                freeze_stage(FreezeStage::RowPlan, self.migration_row_plan(id, 2, 1))?
             } else {
-                let (preflight, _) =
-                    self.migration_inventory(&config, &anchor, (intent, FREEZE))?;
+                let (preflight, _) = freeze_stage(
+                    FreezeStage::PreflightInventory,
+                    self.migration_inventory(&config, &anchor, (intent, FREEZE)),
+                )?;
                 let initial = check(preflight.counts())?;
                 // Exact serialized upper bounds: O/I/R/catalog descriptors per
                 // admitted completion, and singleton P/C/M protection metadata.
@@ -1572,30 +1681,51 @@ impl Store {
                     completion_bytes: 0,
                 };
                 if !reserved.fields().counts.covers(anticipated) {
-                    return Err(Error::Busy);
+                    return freeze_envelope_failure(
+                        FreezeStage::AnticipatedEnvelope,
+                        reserved.fields().counts,
+                        anticipated,
+                    );
                 }
-                self.migration_preflight_service(0, 0, intent.retention_until, 0)?;
-                self.migration_row_plan(
-                    id,
-                    2,
-                    anticipated
-                        .records
-                        .checked_add(ROW_PHASE_CONTROL)
-                        .ok_or(Error::Busy)?,
+                freeze_stage(
+                    FreezeStage::ServicePreflight,
+                    self.migration_preflight_service(0, 0, intent.retention_until, 0),
+                )?;
+                freeze_stage(
+                    FreezeStage::RowPlan,
+                    self.migration_row_plan(
+                        id,
+                        2,
+                        anticipated
+                            .records
+                            .checked_add(ROW_PHASE_CONTROL)
+                            .ok_or(Error::Busy)?,
+                    ),
                 )?
             };
             let mut binding = check(proof.encode())?;
             binding.extend(reservation.bytes());
-            if self.migration_drain_begin(intent, wire::digest(&binding), plan)? {
-                return Err(Error::Busy);
+            if freeze_stage(
+                FreezeStage::DrainBegin,
+                self.migration_drain_begin(intent, wire::digest(&binding), plan),
+            )? {
+                return freeze_stage(FreezeStage::PendingObligation, Err(Error::Busy));
             }
-            self.migration_protect(id, intent.retention_until, true)?;
-            let (inventory, payloads) =
-                self.migration_inventory(&config, &anchor, (intent, FREEZE))?;
-            self.migration_eligible(intent, check(inventory.counts())?, proof)?;
+            freeze_stage(
+                FreezeStage::Protect,
+                self.migration_protect(id, intent.retention_until, true),
+            )?;
+            let (inventory, payloads) = freeze_stage(
+                FreezeStage::FinalInventory,
+                self.migration_inventory(&config, &anchor, (intent, FREEZE)),
+            )?;
+            freeze_stage(
+                FreezeStage::FinalEligibility,
+                self.migration_eligible(intent, check(inventory.counts())?, proof),
+            )?;
             let counts = check(inventory.counts())?;
             if !fields.counts.covers(counts) {
-                return Err(Error::Busy);
+                return freeze_envelope_failure(FreezeStage::FinalEnvelope, fields.counts, counts);
             }
             let mut fields = record_fields(
                 intent,
@@ -2847,6 +2977,9 @@ impl Store {
             self.migration_write(batch)?;
             self.migration_pause(5, id)?;
         }
+        self.migration_has_unfinished_tickets()
+    }
+    fn migration_has_unfinished_tickets(&self) -> Result<bool> {
         let mut pending = false;
         let mut iterator = self.db.raw_iterator();
         iterator.seek(b"V\x01");
@@ -2869,6 +3002,21 @@ impl Store {
         grant: Id,
         request: Id,
     ) -> Result<bool> {
+        self.migration_allow_admitted_retry(grant, request, false)
+    }
+    pub(super) fn migration_allow_admitted_reservation(
+        &self,
+        grant: Id,
+        request: Id,
+    ) -> Result<bool> {
+        self.migration_allow_admitted_retry(grant, request, true)
+    }
+    fn migration_allow_admitted_retry(
+        &self,
+        grant: Id,
+        request: Id,
+        reservation: bool,
+    ) -> Result<bool> {
         let Some(config) = self.migration_config()? else {
             return Ok(false);
         };
@@ -2876,10 +3024,21 @@ impl Store {
             Some(id) => id.try_into().map_err(|_| Error::IntegrityFailure)?,
             None => check(check(wire::Arrangement::genesis(&config.enrollment))?.identity())?,
         };
-        if self.read(&mk(14, &current), 32)?.is_some()
-            || self.read(&mk(36, &current), 32)?.is_none()
-        {
+        let drain = self.read(&mk(36, &current), 32)?;
+        if self.read(&mk(14, &current), 32)?.is_some() || drain.is_none() {
             return Ok(false);
+        }
+        if reservation {
+            // A departing own-view cut is keyed by the intent stored in DRAIN,
+            // not by the current arrangement. Preserve its op1 Stale boundary
+            // without changing existing op2 completed-receipt retrieval.
+            let intent: Id = drain
+                .ok_or(Error::IntegrityFailure)?
+                .try_into()
+                .map_err(|_| Error::IntegrityFailure)?;
+            if self.read(&mk(37, &intent), MAX_PACKAGE)?.is_some() {
+                return Ok(false);
+            }
         }
         // New reservations cannot cross DRAIN. An existing exact V ticket was
         // necessarily admitted before the barrier under the same Store mutex.

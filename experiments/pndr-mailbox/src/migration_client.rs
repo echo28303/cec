@@ -19,6 +19,77 @@ pub fn exchange_count() -> u64 {
     EXCHANGES.load(Ordering::SeqCst)
 }
 
+/// Validate a freshly authenticated source AUDIT before a quiescent reservation.
+/// FREEZE separately closes the AUDIT-to-reservation race under Store's mutex.
+pub fn native_quiescent_preflight(
+    audit: &m::Audit13,
+    expected_arrangement: super::protocol::Id,
+) -> Result<()> {
+    if audit.arrangement != expected_arrangement {
+        return Err(Error::Denied);
+    }
+    let maximum = m::native_quiescent_import_maximum();
+    if audit.funded[1] != 0
+        || audit.funded[2] != 0
+        || audit.funded[12] != 0
+        || audit.funded[0] != audit.funded[10]
+        || audit.objects > maximum.objects
+        || audit.bytes > maximum.bytes
+    {
+        return Err(Error::Busy);
+    }
+    Ok(())
+}
+
+/// Directory capability bounds for the closed native payload profile. Positive
+/// advertised completion support remains required, but the actual quiescent
+/// reservation promises no future completions and keeps its payload totals.
+pub fn native_quiescent_requirements(retention_seconds: u64) -> m::pndr_directory::Requirements {
+    let payload = m::native_quiescent_import_maximum();
+    let ordinary = m::finite_import_maximum();
+    m::pndr_directory::Requirements {
+        objects: payload.objects,
+        bytes: payload.bytes,
+        object_bytes: 65536,
+        catalog_records: payload.records,
+        control_records: payload.records,
+        migration_records: payload.records,
+        completion_objects: ordinary.completion_objects,
+        completion_bytes: ordinary.completion_bytes,
+        retention_seconds,
+    }
+}
+
+enum CompletionStage {
+    Freeze,
+    Install,
+    Copy,
+    Ready,
+    Select,
+    Acknowledge,
+    ActivateSurvivor,
+    ActivateTarget,
+}
+fn completion_stage<T>(stage: CompletionStage, result: Result<T>) -> Result<T> {
+    #[cfg(feature = "s13-coordinator")]
+    if let Err(error) = &result {
+        let label = match stage {
+            CompletionStage::Freeze => "FREEZE",
+            CompletionStage::Install => "INSTALL",
+            CompletionStage::Copy => "COPY",
+            CompletionStage::Ready => "READY",
+            CompletionStage::Select => "SELECT",
+            CompletionStage::Acknowledge => "ACKNOWLEDGE",
+            CompletionStage::ActivateSurvivor => "ACTIVATE_SURVIVOR",
+            CompletionStage::ActivateTarget => "ACTIVATE_TARGET",
+        };
+        eprintln!("S13_MIGRATION_COMPLETE_{label}_CLASS={}", *error as u8);
+    }
+    #[cfg(not(feature = "s13-coordinator"))]
+    let _ = stage;
+    result
+}
+
 fn wire<T>(value: w::Result<T>) -> Result<T> {
     value.map_err(|_| Error::Denied)
 }
@@ -414,18 +485,25 @@ pub fn complete(
     wire(intent.verify(original))?;
     let source = &clients[intent.survivor as usize];
     let target = &clients[intent.target as usize];
-    let package = source.freeze(intent, reservation, old)?;
+    let package = completion_stage(
+        CompletionStage::Freeze,
+        source.freeze(intent, reservation, old),
+    )?;
     progress(Progress::Frozen, intent, reservation)?;
-    target.install(&package)?;
+    completion_stage(CompletionStage::Install, target.install(&package))?;
     for index in 0..package.inventory.items.len() {
-        source.copy_entry(target, &package, index)?;
+        completion_stage(
+            CompletionStage::Copy,
+            source.copy_entry(target, &package, index),
+        )?;
         if package.inventory.items[index].kind == w::OBJECT {
             progress(Progress::ObjectPersisted, intent, reservation)?;
         }
     }
     progress(Progress::CopyComplete, intent, reservation)?;
     let id = wire(intent.identity())?;
-    let (ready, translation) = target.ready(id, original)?;
+    let (ready, translation) =
+        completion_stage(CompletionStage::Ready, target.ready(id, original))?;
     wire(translation.verify(original, intent, &package.inventory))?;
     if ready.fields().kind != w::READY
         || ready.fields().actor != intent.target
@@ -436,9 +514,15 @@ pub fn complete(
         return Err(Error::IntegrityFailure);
     }
     progress(Progress::Ready, intent, reservation)?;
-    let selected = source.select(id, &ready, &translation, original)?;
+    let selected = completion_stage(
+        CompletionStage::Select,
+        source.select(id, &ready, &translation, original),
+    )?;
     progress(Progress::Selected, intent, reservation)?;
-    let ack = target.acknowledge(id, &selected, original)?;
+    let ack = completion_stage(
+        CompletionStage::Acknowledge,
+        target.acknowledge(id, &selected, original),
+    )?;
     progress(Progress::Acknowledged, intent, reservation)?;
     let transition = w::TransitionProof {
         intent: intent.clone(),
@@ -462,8 +546,10 @@ pub fn complete(
         history: Vec::new(),
         transition: None,
     });
-    let selected_id = source.activate(&proof)?;
-    if target.activate(&proof)? != selected_id || selected_id != wire(intent.new.identity())? {
+    let selected_id = completion_stage(CompletionStage::ActivateSurvivor, source.activate(&proof))?;
+    if completion_stage(CompletionStage::ActivateTarget, target.activate(&proof))? != selected_id
+        || selected_id != wire(intent.new.identity())?
+    {
         return Err(Error::IntegrityFailure);
     }
     progress(Progress::Activated, intent, reservation)?;

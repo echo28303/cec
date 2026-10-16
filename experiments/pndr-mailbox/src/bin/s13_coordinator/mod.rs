@@ -1704,9 +1704,20 @@ impl S13 {
                             .iter()
                             .any(|record| record.fields().phase == w::PREPARED_B),
                 )?;
+                // This actual B response was already authenticated above. Carry
+                // its preparation into A's immutable ABORT request so terminal
+                // discovery cannot omit a real per-domain predecessor. The
+                // generic legacy recovery path does not add a peer lookup.
+                let prepared_b = actual_b
+                    .records
+                    .iter()
+                    .find(|record| record.fields().phase == w::PREPARED_B)
+                    .ok_or(Error::IntegrityFailure)?;
                 let mask = self.coordinator.pause_mask;
                 self.coordinator.pause_mask = 0;
-                let result = self.coordinator.reconcile(&statement, true);
+                let result =
+                    self.coordinator
+                        .reconcile_with_abort_peer(&statement, true, Some(prepared_b));
                 self.coordinator.pause_mask = mask;
                 let tx = result?;
                 let bytes = checked(tx.statement.encode())?;
@@ -1722,6 +1733,17 @@ impl S13 {
                 }
                 let verified = anchor(&self.proof, &self.enrollment, self.coordinator.now()?)?;
                 wire(verified.activation_state())?;
+                // Retain the issuer's authentic settlement on the actual B
+                // actor before returning this complete recovery result. ABORT
+                // is terminal DATA and does not require a COMMIT certificate.
+                let retained = self.coordinator.call(
+                    1,
+                    v::RETAIN_TERMINAL,
+                    &self.coordinator.services[1].recovery,
+                    id,
+                    &tx.encode()?,
+                )?;
+                l::need(retained.is_empty())?;
                 self.persist_proof()?;
                 tx.encode()
             }

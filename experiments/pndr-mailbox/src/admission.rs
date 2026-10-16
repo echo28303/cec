@@ -2244,10 +2244,19 @@ impl Store {
         let declared =
             u32::from_be_bytes(raw[..4].try_into().map_err(|_| Error::Invalid)?) as usize;
         let header = Header10::parse(declared, &raw[4..4 + HEADER], &self.pin(), &self.metrics)?;
-        if header.op != 2 {
+        if !matches!(header.op, 1 | 2) {
             return Ok(false);
         }
         self.authorize10(&header.permission)?;
-        self.migration_allow_admitted_completion(header.permission.fields.grant, header.request)
+        if header.op == 1 {
+            // This only admits an existing pre-DRAIN reservation to S10's
+            // immutable full-body comparison and saved-ticket return.
+            self.migration_allow_admitted_reservation(
+                header.permission.fields.grant,
+                header.request,
+            )
+        } else {
+            self.migration_allow_admitted_completion(header.permission.fields.grant, header.request)
+        }
     }
 }
