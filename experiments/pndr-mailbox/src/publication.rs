@@ -2340,6 +2340,38 @@ impl Store {
         iterator.status().map_err(|_| Error::IntegrityFailure)?;
         Ok([rows, bytes])
     }
+    #[cfg(test)]
+    pub fn test_corrupt_escape_index(
+        &self,
+        command: Id,
+        candidate: Id,
+        corruption: EscapeIndexCorruption,
+    ) -> Result<()> {
+        let _guard = self.write.lock().map_err(|_| Error::StorageUnavailable)?;
+        self.audit_inner()?;
+        let mut lookup = command.to_vec();
+        lookup.extend(candidate);
+        let key = self.publication_row_key(b'd', &send_wire::digest(&lookup))?;
+        let existing = self.required(&key, wire::MAX_TRANSACTIONS * 32)?;
+        if existing.is_empty() || existing.len() % 32 != 0 {
+            return Err(Error::IntegrityFailure);
+        }
+        let mut batch = WriteBatch::default();
+        match corruption {
+            EscapeIndexCorruption::Missing => batch.delete(&key),
+            EscapeIndexCorruption::Empty => batch.put(&key, b""),
+            EscapeIndexCorruption::Malformed => batch.put(&key, [0u8; 31]),
+        }
+        self.db.write_opt(batch, &durability()).map_err(|_| Error::PersistenceUncertain)
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub enum EscapeIndexCorruption {
+    Missing,
+    Empty,
+    Malformed,
 }
 
 pub struct Header {

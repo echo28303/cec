@@ -250,3 +250,88 @@ fn validate_endpoint(path: &Path) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        os::unix::{fs::{DirBuilderExt, PermissionsExt}, net::UnixListener},
+        sync::atomic::{AtomicU64, Ordering},
+        time::Instant,
+    };
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(self.0.join("c.sock"));
+            let _ = fs::remove_dir(&self.0);
+        }
+    }
+
+    fn lookup_reply(status: u8, bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
+        let root = std::env::temp_dir().canonicalize().map_err(|_| Error::Io)?
+            .join(format!("pndr-lookup-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        fs::DirBuilder::new().mode(0o700).create(&root).map_err(|_| Error::Io)?;
+        let scratch = Scratch(root);
+        let endpoint = scratch.0.join("c.sock");
+        let listener = UnixListener::bind(&endpoint).map_err(|_| Error::Io)?;
+        fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600)).map_err(|_| Error::Io)?;
+        listener.set_nonblocking(true).map_err(|_| Error::Io)?;
+        let bytes = bytes.to_vec();
+        let server = std::thread::spawn(move || -> Result<()> {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                        std::thread::sleep(Duration::from_millis(5)),
+                    Err(_) => return Err(Error::Io),
+                }
+            };
+            stream.set_read_timeout(Some(Duration::from_secs(2))).map_err(|_| Error::Io)?;
+            stream.set_write_timeout(Some(Duration::from_secs(2))).map_err(|_| Error::Io)?;
+            let mut magic = vec![0; REQUEST.len()];
+            let mut op = [0];
+            let mut length = [0; 8];
+            let mut body = [0; 64];
+            stream.read_exact(&mut magic).map_err(|_| Error::Io)?;
+            stream.read_exact(&mut op).map_err(|_| Error::Io)?;
+            stream.read_exact(&mut length).map_err(|_| Error::Io)?;
+            stream.read_exact(&mut body).map_err(|_| Error::Io)?;
+            let mut expected = [1; 64];
+            expected[32..].fill(2);
+            let mut tail = [0];
+            if magic != REQUEST || op != [23] || u64::from_be_bytes(length) != 64 || body != expected
+                || stream.read(&mut tail).map_err(|_| Error::Io)? != 0 {
+                return Err(Error::Protocol);
+            }
+            stream.write_all(RESPONSE).map_err(|_| Error::Io)?;
+            stream.write_all(&[status]).map_err(|_| Error::Io)?;
+            stream.write_all(&(bytes.len() as u64).to_be_bytes()).map_err(|_| Error::Io)?;
+            stream.write_all(&bytes).map_err(|_| Error::Io)?;
+            Ok(())
+        });
+        let result = UnixTransport::new(&endpoint).and_then(|transport| transport.lookup_escapes([1; 32], [2; 32]));
+        server.join().map_err(|_| Error::Io)??;
+        result
+    }
+
+    #[test]
+    fn escape_lookup_empty_and_nonempty_reply_frames() -> Result<()> {
+        assert!(lookup_reply(0, &[0])?.is_empty());
+        assert_eq!(lookup_reply(0, &[1, 0, 0, 0, 3, 7, 8, 9])?, vec![vec![7, 8, 9]]);
+        Ok(())
+    }
+
+    #[test]
+    fn escape_lookup_rejects_malformed_and_error_frames() {
+        for raw in [&[][..], &[0, 9], &[17], &[1, 0, 0, 0, 4, 7], &[1, 0, 0, 4, 1]] {
+            assert!(matches!(lookup_reply(0, raw), Err(Error::Protocol)));
+        }
+        for status in 1..=9 {
+            assert!(matches!((lookup_reply(status, &[0]), status_error(status)), (Err(actual), Ok(expected)) if actual == expected));
+        }
+        assert!(matches!(lookup_reply(255, &[0]), Err(Error::Protocol)));
+    }
+}

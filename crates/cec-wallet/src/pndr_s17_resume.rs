@@ -272,6 +272,139 @@ pub(super) fn normal_archive_restore(
     })
 }
 
+/// Cold DATA-only reopen after the genuine fence. Releasing the original
+/// wallet/view/authority first proves the native keyring is reopened, while the
+/// existing guarded marker prevents this observer from reviving a writer.
+pub(super) fn fenced_cold_reopen(
+    f: &Fixture,
+    root: &Path,
+    c: crate::runtime_actor::pndr_send_actor::Coordinator,
+    before: cases::NativeSnapshot,
+    provider: &ProviderProcess,
+    enrollment: &[u8],
+    obligation: &Obligation,
+) -> Check {
+    use crate::wallet_store::pndr_send_store::ExposureObservation;
+    use cec_abci::joint_head::{Context as NativeContext, OpenedJointHead};
+    use cec_abci::pndr_publication::{Authority, Floor};
+
+    need(
+        c.command == obligation.command && root == f.cases.join("alice"),
+        "FENCE_COLD_OPERATION_BINDING",
+    )?;
+    let dispatch = c.dispatch.clone();
+    let export = c.export.clone();
+    let dispatch_before = cases::sink_bytes(&dispatch)?;
+    let export_before = cases::sink_bytes(&export)?;
+    let mut decisions_before = c
+        .native
+        .lookup_escapes(c.command, obligation.candidate)
+        .map_err(|_| "FENCE_COLD_BEFORE_ORIGINAL_LOOKUP")?
+        .into_iter()
+        .map(|d| d.bytes().to_vec())
+        .collect::<Vec<_>>();
+    decisions_before.sort();
+    need(
+        !decisions_before.is_empty(),
+        "FENCE_COLD_PRIOR_EXPOSURE_REQUIRED",
+    )?;
+    // This consumes every old wallet/view/authority reference in the coordinator.
+    // Only owner ciphertext snapshots and already-owned sink handles survive.
+    drop(c);
+
+    let indexed = root.join("wallet/indexed-objects-v2");
+    let keyring = root.join("keyring");
+    let identity = read_private(&keyring.join("llwr-wallet-id"), 32)?;
+    let context = f.genesis.ledger().context();
+    let head = OpenedJointHead::open_guarded(
+        &keyring,
+        &indexed.join("objects"),
+        NativeContext {
+            network: context.network,
+            config: context.config,
+            genesis: f.genesis.ledger().genesis_hash(),
+            profile: context.profile,
+        },
+        identity
+            .as_slice()
+            .try_into()
+            .map_err(|_| "FENCE_COLD_IDENTITY")?,
+    )
+    .map_err(|_| "FENCE_COLD_GUARDED_REOPEN")?;
+    need(
+        matches!(
+            head.check_writable(),
+            Err(cec_abci::joint_head::Error::Poisoned)
+        ),
+        "FENCE_COLD_NO_WRITER_AUTHORITY",
+    )?;
+    let store = crate::wallet_store::WalletStore::open_joint(&indexed, head)
+        .map_err(|_| "FENCE_COLD_NATIVE_STORE")?;
+    let mut wallet = WalletV2::from_store(store);
+    before.matches(&mut wallet, obligation.command)?;
+
+    let saved = read_private(&provider.root.join("enrollment"), 16384)?;
+    need(
+        saved.as_slice() == enrollment,
+        "FENCE_COLD_ORIGINAL_ENROLLMENT",
+    )?;
+    let pair = protect::enrollment_context(&saved)
+        .map_err(|_| "FENCE_COLD_ORIGINAL_PAIR")?
+        .0;
+    let writer = read_private(&provider.root.join("writer-context"), 40)?;
+    need(writer.len() == 40, "FENCE_COLD_ORIGINAL_WRITER")?;
+    let generation = u64::from_be_bytes(
+        writer[..8]
+            .try_into()
+            .map_err(|_| "FENCE_COLD_ORIGINAL_WRITER")?,
+    );
+    let session = writer[8..]
+        .try_into()
+        .map_err(|_| "FENCE_COLD_ORIGINAL_WRITER")?;
+    let (path, hash) = role_env("CEC_PNDR_S17_ARCHIVE_VERIFIER")?;
+    let verifier_root = f.cases.join("fence-cold-verifier");
+    new_dir(&verifier_root)?;
+    let verifier = Arc::new(
+        cec_abci::pndr_archive::Verifier::pin(&path, hash, &verifier_root, 60)
+            .map_err(|_| "FENCE_COLD_VERIFIER_PIN")?,
+    );
+    let floor = Floor::genesis(&pair).map_err(|_| "FENCE_COLD_ORIGINAL_FLOOR")?;
+    let transport = Arc::new(
+        cec_abci::pndr_transport::UnixTransport::new(&provider.endpoint)
+            .map_err(|_| "FENCE_COLD_ORIGINAL_TRANSPORT")?,
+    );
+    // A fresh original-enrollment observer, not a remembered escape permit.
+    let native = Authority::connect(pair, generation, session, [floor; 2], transport, verifier)
+        .map_err(|_| "FENCE_COLD_ORIGINAL_AUTHORITY")?;
+    let mut decisions_after = native
+        .lookup_escapes(obligation.command, obligation.candidate)
+        .map_err(|_| "FENCE_COLD_AUTHENTICATED_GET_ESCAPE_FOR")?
+        .into_iter()
+        .map(|d| d.bytes().to_vec())
+        .collect::<Vec<_>>();
+    decisions_after.sort();
+    need(
+        decisions_after == decisions_before,
+        "FENCE_COLD_EXACT_DURABLE_DECISIONS",
+    )?;
+    need(
+        matches!(wallet.store.pndr_recovered_exposure(&obligation.command, &native),
+        Ok(ExposureObservation::AuthenticatedPossible { decisions })
+            if decisions == decisions_before.len()),
+        "FENCE_COLD_POSSIBLE_EXPOSURE",
+    )?;
+    need(
+        wallet.store.check_native_writable().is_err(),
+        "FENCE_COLD_REMAINS_GUARDED",
+    )?;
+    before.matches(&mut wallet, obligation.command)?;
+    need(
+        cases::sink_bytes(&dispatch)? == dispatch_before
+            && cases::sink_bytes(&export)? == export_before,
+        "FENCE_COLD_ZERO_NEW_EGRESS",
+    )
+}
+
 pub(super) fn open_published(
     f: &Fixture,
     root: &Path,
@@ -496,8 +629,8 @@ fn authority(
 
 pub(super) fn child() -> Check {
     use crate::runtime_actor::{
-        Backend,
         pndr_send_actor::{Coordinator, PndrSendBackend},
+        Backend,
     };
     use crate::runtime_ipc::{RuntimeRequest, TypedRuntimeCommand};
     let (boundary, path) = kills::inherited_context()?;
@@ -664,4 +797,439 @@ pub(super) fn child() -> Check {
         })
         .map_err(|_| "CRASH_ACTUAL_RELEASE")?;
     Err("CRASH_EXPECTED_BOUNDARY_NOT_REACHED")
+}
+
+/// Final-only bridge to the existing OFFLINE evaluator/native signer roles.
+/// The manifest is readiness data only. Production replay and opaque inclusion,
+/// rather than its contents or a supervisor exit, grant all monetary authority.
+pub(super) fn terminal_reconciliation(
+    f: &Fixture,
+    mut c: crate::runtime_actor::pndr_send_actor::Coordinator,
+    provider: &ProviderProcess,
+    recipient: &RecoveryEnrollment,
+    worker: &PinnedArchiveWorker,
+) -> Check {
+    use cec_core::certificate::{Receipt, ReceiptProfile};
+    use cec_crypto::{pndr_private, pndr_public as public};
+    use std::time::{Duration, Instant};
+
+    need(c.view.height() == 3, "TERMINAL_ORIGINAL_HISTORY_REQUIRED")?;
+    let before = cases::NativeSnapshot::take(&mut c.wallet, c.command)?;
+    let outbox = c
+        .wallet
+        .store
+        .pndr_outbox(&c.command)
+        .map_err(|_| "TERMINAL_OUTBOX")?
+        .ok_or("TERMINAL_OUTBOX")?;
+    let frames = c
+        .wallet
+        .store
+        .pndr_frames(&c.command)
+        .map_err(|_| "TERMINAL_FRAMES")?
+        .ok_or("TERMINAL_FRAMES")?;
+    need(
+        frames.len() == 2 && outbox.packages.len() == 2,
+        "TERMINAL_TWO_OUTPUTS",
+    )?;
+    let dispatched = cases::sink_bytes(&c.dispatch)?;
+    need(
+        !dispatched.is_empty()
+            && dispatched.len() % public::T_LEN == 0
+            && dispatched
+                .chunks_exact(public::T_LEN)
+                .all(|chunk| chunk == outbox.bytes.as_slice()),
+        "TERMINAL_ACTUAL_EXACT_RELEASE_REQUIRED",
+    )?;
+    // These outputs belong to this fresh history, not a prior terminal run.
+    for name in [
+        "terminal-schedule.jsonl",
+        "released-receipt.bin",
+        "terminal-context.json",
+        "terminal-blocks",
+        "terminal-manifest.json",
+    ] {
+        match fs::symlink_metadata(f.source.join(name)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            _ => return Err("TERMINAL_FRESH_SUFFIX_REQUIRED"),
+        }
+    }
+    let mut prefix = Vec::new();
+    for height in 1..=3 {
+        for stem in ["block", "commit"] {
+            let name = format!("{stem}-{height}.json");
+            let bytes = read_private(&f.source.join("blocks").join(&name), 32 * 1024 * 1024)?;
+            prefix.push((name, <crate::Id>::from(Sha256::digest(bytes.as_slice()))));
+        }
+    }
+    let engine_before: crate::Id = Sha256::digest(
+        read_private(&f.source.join("engine-genesis.json"), 32 * 1024 * 1024)?.as_slice(),
+    )
+    .into();
+    // The parent observes this exclusive private artifact, then invokes ONLY
+    // the pinned --finalize and native terminal-history roles under the existing
+    // owned supervisor. It contains one chunk actually received by the sink.
+    write_private_new(
+        &f.source.join("terminal-candidate.bin"),
+        &dispatched[..public::T_LEN],
+    )?;
+    let manifest = f.source.join("terminal-manifest.json");
+    let deadline = Instant::now() + Duration::from_secs(420);
+    loop {
+        match fs::symlink_metadata(&manifest) {
+            Ok(_) => {
+                let bytes = read_private(&manifest, 1024 * 1024)?;
+                // llwrWrite creates exclusively before writing. Wait for its
+                // complete JSON rather than racing a partially written file.
+                if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    need(
+                        value["schema"].as_str()
+                            == Some("cec-pndr-s17-terminal-signed-history-fixture-v1"),
+                        "TERMINAL_MANIFEST_SCHEMA",
+                    )?;
+                    break;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            _ => return Err("TERMINAL_MANIFEST_READINESS"),
+        }
+        need(Instant::now() < deadline, "TERMINAL_BRIDGE_TIMEOUT")?;
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    need(
+        <crate::Id>::from(Sha256::digest(
+            read_private(&f.source.join("engine-genesis.json"), 32 * 1024 * 1024)?.as_slice(),
+        )) == engine_before,
+        "TERMINAL_ORIGINAL_GENESIS_UNCHANGED",
+    )?;
+    for (name, expected) in prefix {
+        let original = read_private(&f.source.join("blocks").join(&name), 32 * 1024 * 1024)?;
+        let terminal = read_private(
+            &f.source.join("terminal-blocks").join(&name),
+            32 * 1024 * 1024,
+        )?;
+        need(
+            <crate::Id>::from(Sha256::digest(original.as_slice())) == expected
+                && original.as_slice() == terminal.as_slice(),
+            "TERMINAL_ORIGINAL_SIGNED_PREFIX_UNCHANGED",
+        )?;
+    }
+    before.matches(&mut c.wallet, c.command)?;
+    let receipt_bytes = read_private(&f.source.join("released-receipt.bin"), 32768)?;
+    let receipt = Receipt::decode_selected(
+        &receipt_bytes,
+        &c.view.context(),
+        c.view.network_descriptor().roster(),
+        public::T_LEN,
+        ReceiptProfile::PndrPublic,
+    )
+    .map_err(|_| "TERMINAL_REAL_RECEIPT_CERTIFICATES")?;
+    need(
+        receipt.payment == outbox.bytes.as_slice(),
+        "TERMINAL_EXACT_RELEASED_RECEIPT",
+    )?;
+    need(
+        matches!(
+            c.wallet
+                .pndr_inspect_inclusion(&mut c.view, &c.crypto, c.command),
+            Err(crate::WalletError::NotSynchronized)
+        ),
+        "TERMINAL_RECEIPT_IS_NOT_CHECKPOINT",
+    )?;
+    before.matches(&mut c.wallet, c.command)?;
+
+    // Bob opens his ORIGINAL enrollment and original-provider discoveries only.
+    // The sender does not receive this key or authenticate Bob's import for him.
+    let discovered =
+        provider.discover_original(true, &f.cases.join("terminal-recipient-original-discovery"))?;
+    let expected_key = recipient.protected_key.ciphertext();
+    for objects in &discovered {
+        need(
+            objects.len() == 3
+                && [
+                    expected_key,
+                    frames[0].note.as_slice(),
+                    frames[0].reference.as_slice(),
+                ]
+                .iter()
+                .all(|expected| {
+                    objects
+                        .iter()
+                        .filter(|(_, value)| value.as_slice() == *expected)
+                        .count()
+                        == 1
+                }),
+            "TERMINAL_RECIPIENT_TWO_ORIGINAL_COMPLETE_COPIES",
+        )?;
+    }
+    let key_cipher = discovered[0]
+        .iter()
+        .find(|(_, value)| value.as_slice() == expected_key)
+        .ok_or("TERMINAL_ORIGINAL_RECOVERY_KEY")?;
+    let recovered = worker
+        .recover_delivery_key(
+            &recipient.original,
+            &recipient.backend,
+            &key_cipher.1,
+            &f.cases,
+        )
+        .map_err(|_| "TERMINAL_ORIGINAL_DELIVERY_KEY_OPEN")?;
+    need(
+        recovered.delivery_public() == recipient.protected_key.delivery_public(),
+        "TERMINAL_ORIGINAL_DELIVERY_PUBLIC_BINDING",
+    )?;
+    let root = f.cases.join("bob");
+    let (wallet, view) = pndr_import_history::reopen(
+        &root.join("wallet"),
+        &root.join("keyring"),
+        &f.genesis,
+        &root.join("public-pages"),
+    )
+    .map_err(|_| "TERMINAL_ORIGINAL_RECIPIENT_REOPEN")?;
+    let mut bob = Receiver { wallet, view, root };
+    need(
+        bob.view.height() == 3 && note_count(&mut bob)? == 0,
+        "TERMINAL_RECIPIENT_PRECHECKPOINT_EMPTY",
+    )?;
+    let note_grant = recovered.grant(Purpose::Note);
+    let reference_grant = recovered.grant(Purpose::LaterReference);
+    for grant in [&note_grant, &reference_grant] {
+        bob.wallet
+            .pndr_enroll_delivery(&mut bob.view, grant)
+            .map_err(|_| "TERMINAL_ORIGINAL_DELIVERY_ENROLLMENT")?;
+    }
+    let opened = crate::pndr_envelope::open(
+        &f.worker,
+        &note_grant,
+        &frames[0].note,
+        Duration::from_secs(30),
+    )
+    .map_err(|_| "TERMINAL_RECIPIENT_NOTE_OPEN")?;
+    let package = opened.package().map_err(|_| "TERMINAL_RECIPIENT_PACKAGE")?;
+    let candidate = public::parse(&outbox.bytes).map_err(|_| "TERMINAL_CANDIDATE_PARSE")?;
+    let recipient_slot = package.slot;
+    let slot = usize::from(recipient_slot);
+    need(
+        package.role == 1
+            && slot < 2
+            && package.eid == outbox.eid
+            && opened.plaintext() == outbox.packages[0].as_slice(),
+        "TERMINAL_RECIPIENT_EXACT_OUTPUT",
+    )?;
+    let seed = bob
+        .wallet
+        .store
+        .seed_copy()
+        .map_err(|_| "TERMINAL_RECIPIENT_RETAINED_SEED")?;
+    let sk = cec_crypto::SpendingKey::from_zip32_seed(seed.as_ref(), 1, zip32::AccountId::ZERO)
+        .map_err(|_| "TERMINAL_RECIPIENT_RETAINED_KEY")?;
+    let fvk = crate::retained_viewing_key(&sk);
+    drop(seed);
+    let address = fvk.address_at(0u32, Scope::External);
+    let action = &candidate.effects.actions[slot];
+    let opening_action = pndr_private::public::Action {
+        cv: action.cv,
+        nf: action.nf,
+        rk: action.rk,
+        cmx: action.cmx,
+    };
+    let reconstructed = pndr_private::reconstruct(
+        &package.opening,
+        &opening_action,
+        &pndr_private::OwnerExpectation {
+            address,
+            scope: Scope::External,
+        },
+        &fvk,
+    )
+    .map_err(|_| "TERMINAL_RECIPIENT_NATIVE_OWNERSHIP")?;
+    let nf = reconstructed.future_nullifier();
+    let delivery = bob
+        .wallet
+        .pndr_intake(
+            &mut bob.view,
+            b"s17-actual-released-candidate",
+            &frames[0].note,
+            Some(&frames[0].reference),
+            &f.worker,
+        )
+        .map_err(|_| "TERMINAL_RECIPIENT_INTAKE")?;
+    need(
+        publish(f, &mut bob, delivery)? == ImportDisposition::Pending
+            && note_count(&mut bob)? == 0
+            && matches!(
+                bob.wallet.pndr_eligible(&mut bob.view, nf),
+                Err(crate::WalletError::Note)
+            ),
+        "TERMINAL_RECEIPT_ONLY_NOTE_NOT_SPENDABLE",
+    )?;
+
+    let engine = f.source.join("engine-genesis.json");
+    let blocks = f.source.join("terminal-blocks");
+    let pages = f.cases.join("normal-archive-restore/public-pages");
+    c.view = pndr_import_history::advance(
+        &mut c.wallet,
+        &f.genesis,
+        &HistoryPaths {
+            helper: &f.helper,
+            engine_genesis: &engine,
+            blocks: &blocks,
+            pages: &pages,
+        },
+        6,
+    )
+    .map_err(|_| "TERMINAL_GENUINE_SENDER_HISTORY")?;
+    need(
+        c.view
+            .applied(&outbox.tx)
+            .map_err(|_| "TERMINAL_APPLIED_LOOKUP")?
+            .is_some_and(|(height, _)| height == 4),
+        "TERMINAL_ACTUAL_C_HEIGHT",
+    )?;
+    cases::authentic_terminal_reconciliation(&mut c.wallet, &mut c.view, &c.crypto, c.command)?;
+    c.wallet
+        .refresh_view(&mut c.view)
+        .map_err(|_| "TERMINAL_SENDER_VIEW_REFRESH")?;
+    let count = c
+        .wallet
+        .store
+        .metadata()
+        .map_err(|_| "TERMINAL_METADATA")?
+        .active_ordinary;
+    let generation = c.wallet.store.generation();
+    let again = c
+        .wallet
+        .pndr_inspect_inclusion(&mut c.view, &c.crypto, c.command)
+        .map_err(|_| "TERMINAL_DUPLICATE_CHECKED_INCLUSION")?;
+    need(
+        !c.wallet
+            .apply_inclusion(again)
+            .map_err(|_| "TERMINAL_DUPLICATE_RETIREMENT")?
+            && c.wallet
+                .store
+                .metadata()
+                .map_err(|_| "TERMINAL_METADATA")?
+                .active_ordinary
+                == count
+            && c.wallet.store.generation() == generation,
+        "TERMINAL_RETIREMENT_IDEMPOTENT",
+    )?;
+    let dispatched_before = cases::sink_bytes(&c.dispatch)?;
+    let exported_before = cases::sink_bytes(&c.export)?;
+    let protection = c
+        .protection
+        .as_ref()
+        .ok_or("TERMINAL_RETAINED_CHECKED_PROTECTION")?;
+    let archive = c
+        .archive
+        .as_ref()
+        .ok_or("TERMINAL_RETAINED_CHECKED_ARCHIVE")?;
+    let retry = {
+        let mut sink = c.dispatch.lock().map_err(|_| "TERMINAL_SINK_LOCK")?;
+        c.wallet.pndr_release_to(
+            &mut c.view,
+            &c.crypto,
+            c.command,
+            protection,
+            archive,
+            &c.native,
+            &mut *c.escape,
+            &mut *sink,
+        )
+    };
+    need(
+        matches!(retry, Err(crate::WalletError::TerminalOperation))
+            && c.wallet.store.generation() == generation
+            && cases::sink_bytes(&c.dispatch)? == dispatched_before
+            && cases::sink_bytes(&c.export)? == exported_before,
+        "TERMINAL_CHECKPOINTED_RETRY_IS_NOT_NEW_PAYMENT",
+    )?;
+
+    let pages = bob.root.join("public-pages");
+    bob.view = pndr_import_history::advance(
+        &mut bob.wallet,
+        &f.genesis,
+        &HistoryPaths {
+            helper: &f.helper,
+            engine_genesis: &engine,
+            blocks: &blocks,
+            pages: &pages,
+        },
+        6,
+    )
+    .map_err(|_| "TERMINAL_GENUINE_RECIPIENT_HISTORY")?;
+    need(
+        publish(f, &mut bob, delivery)? == ImportDisposition::Imported,
+        "TERMINAL_S16_ACTUAL_RELEASED_NOTE_IMPORTED",
+    )?;
+    let state = bob
+        .wallet
+        .store
+        .pndr_delivery_state(delivery)
+        .map_err(|_| "TERMINAL_RECIPIENT_STATE")?;
+    let association = bob
+        .wallet
+        .store
+        .pndr_association(&nf)
+        .map_err(|_| "TERMINAL_RECIPIENT_ASSOCIATION")?
+        .ok_or("TERMINAL_RECIPIENT_ASSOCIATION")?;
+    let note = bob
+        .wallet
+        .store
+        .note_data(&nf)
+        .map_err(|_| "TERMINAL_RECIPIENT_NOTE")?
+        .ok_or("TERMINAL_RECIPIENT_NOTE")?;
+    need(
+        note_count(&mut bob)? == 1
+            && state.nullifier == Some(nf)
+            && association.tid == outbox.tx
+            && association.action == recipient_slot
+            && association.accepted_height == 4
+            && note.origin == outbox.tx
+            && note.value == 500
+            && bob.wallet.pndr_eligible(&mut bob.view, nf).is_ok(),
+        "TERMINAL_S16_EXACT_NOTE_NATIVE_ELIGIBILITY",
+    )?;
+    let financial_before = encode_private(
+        &bob.wallet
+            .store
+            .inspection_notes_and_locks()
+            .map_err(|_| "TERMINAL_RECIPIENT_FINANCIAL_INSPECTION")?,
+    )?;
+    let duplicate = bob
+        .wallet
+        .pndr_intake(
+            &mut bob.view,
+            b"s17-released-candidate-redelivery",
+            &frames[0].note,
+            Some(&frames[0].reference),
+            &f.worker,
+        )
+        .map_err(|_| "TERMINAL_RECIPIENT_REDELIVERY")?;
+    need(
+        publish(f, &mut bob, duplicate)? == ImportDisposition::Imported
+            && bob
+                .wallet
+                .store
+                .pndr_delivery_state(duplicate)
+                .map_err(|_| "TERMINAL_DUPLICATE_STATE")?
+                .nullifier
+                == Some(nf)
+            && bob
+                .wallet
+                .store
+                .pndr_association(&nf)
+                .map_err(|_| "TERMINAL_DUPLICATE_ASSOCIATION")?
+                .as_ref()
+                == Some(&association)
+            && note_count(&mut bob)? == 1
+            && encode_private(
+                &bob.wallet
+                    .store
+                    .inspection_notes_and_locks()
+                    .map_err(|_| "TERMINAL_RECIPIENT_FINANCIAL_INSPECTION")?,
+            )? == financial_before
+            && bob.wallet.pndr_eligible(&mut bob.view, nf).is_ok(),
+        "TERMINAL_REDELIVERY_EXACTLY_ONE_NATIVE_CREDIT",
+    )?;
+    Ok(())
 }

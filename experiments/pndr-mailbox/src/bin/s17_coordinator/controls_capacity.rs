@@ -238,6 +238,9 @@ impl Funded {
         Ok(a::Association::from_receipt(&receipt))
     }
     fn protect(&self, member: &a::Association) -> Result<a::Protected> {
+        self.protect_until(member, 180)
+    }
+    fn protect_until(&self, member: &a::Association, until: u64) -> Result<a::Protected> {
         let query = l::random()?;
         let members = vec![member.clone()];
         let units = a::set_units(&members)?;
@@ -253,8 +256,8 @@ impl Funded {
             generation: 1,
             admitted_at: 100,
             recorded_at: 100,
-            until: 180,
-            charge: a::cost(units, 100, 180)?,
+            until,
+            charge: a::cost(units, 100, until)?,
             units,
             step: 0,
             members,
@@ -263,7 +266,7 @@ impl Funded {
             3,
             &self.protect,
             query,
-            &a::protect_body(180, &expected.members)?,
+            &a::protect_body(until, &expected.members)?,
         )?;
         a::Protected::verify(&raw, &self.enrollment.pin, &expected, &self.metrics)
     }
@@ -271,6 +274,33 @@ impl Funded {
         let (receipt, actual) = self.store.get(&self.read, member.object)?;
         receipt.verify_bytes(bytes, &self.metrics)?;
         l::need(a::Association::from_receipt(&receipt) == *member && actual == bytes)
+    }
+    fn copy_record(
+        &self,
+        state: u8,
+        member: &a::Association,
+        bytes: &[u8],
+        protected: Option<&a::Protected>,
+    ) -> Result<Vec<u8>> {
+        let (receipt, actual) = self.store.get(&self.read, member.object)?;
+        receipt.verify_bytes(bytes, &self.metrics)?;
+        l::need(a::Association::from_receipt(&receipt) == *member && actual == bytes)?;
+        let mut out = vec![state];
+        for id in [
+            self.enrollment.pin.network(),
+            self.enrollment.pin.service(),
+            self.enrollment.pin.public_key(),
+            &self.enrollment.namespace,
+        ] {
+            out.extend(id);
+        }
+        // This association was already authenticated against the independently
+        // saved pre-dispatch ticket/PUT intent, not installed from this GET.
+        out.extend(encode_association(member));
+        l::blob(&mut out, receipt.bytes())?;
+        l::blob(&mut out, &actual)?;
+        l::blob(&mut out, protected.map_or(&[][..], |record| record.bytes()))?;
+        Ok(out)
     }
     fn mutation_mark(&self) -> [u64; 4] {
         let m = self.metrics.snapshot_s12();
@@ -386,15 +416,26 @@ pub(super) fn run_capacity(root: &Path, network: p::Id, target: &[u8]) -> Result
     let positive_prior = positive.deposit(&prior)?;
     positive.protect(&positive_prior)?;
     let positive_target = positive.deposit(target)?;
-    positive.protect(&positive_target)?;
+    let positive_protection = positive.protect(&positive_target)?;
     positive.readback(&positive_prior, &prior)?;
     positive.readback(&positive_target, target)?;
     // All original negative-profile obligations remain intact after every case.
     byte_service.readback(&prior_bytes, &prior)?;
     member_service.readback(&prior_member, &prior)?;
     member_service.readback(&target_member, target)?;
-    let mut out = b"PNDRS17CAP\x01".to_vec();
+    // Version2 inventories every additional stored candidate ciphertext copy.
+    // The failed byte reservation stored no target; these are the only two.
+    let mut out = b"PNDRS17CAP\x02".to_vec();
     out.extend([1u8; 5]);
+    out.push(2);
+    l::blob(
+        &mut out,
+        &member_service.copy_record(0, &target_member, target, None)?,
+    )?;
+    l::blob(
+        &mut out,
+        &positive.copy_record(1, &positive_target, target, Some(&positive_protection))?,
+    )?;
     Ok(out)
 }
 
@@ -412,8 +453,84 @@ mod tests {
         // Public synthetic packet for the isolated provider component check.
         // The integrated op28 caller instead supplies its actual retained frame.
         let response = run_capacity(&parent.join("capacity-facets"), [19; 32], &[23; 1875])?;
-        let mut expected = b"PNDRS17CAP\x01".to_vec();
-        expected.extend([1u8; 5]);
-        l::need(response == expected)
+        let mut r = l::Cursor::new(&response);
+        r.tag(b"PNDRS17CAP\x02")?;
+        l::need(r.take(5)? == [1u8; 5] && r.byte()? == 2)?;
+        for _ in 0..2 {
+            l::need(!r.blob(70000)?.is_empty())?;
+        }
+        r.end()
+    }
+
+    #[test]
+    #[ignore = "requires a fresh private S17 component parent"]
+    fn actual_short_delivery_term_preserves_native_window() -> Result<()> {
+        let parent =
+            PathBuf::from(std::env::var_os("CEC_PNDR_S17_PRIVATE_DIR").ok_or(Error::Invalid)?);
+        l::need(l::is_s17_path(&parent))?;
+        pndr_mailbox::private_root(&parent)?;
+        let root = parent.join("delivery-timing");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .map_err(|_| Error::StorageUnavailable)?;
+        pndr_mailbox::private_root(&root)?;
+        let clock = root.join("clock");
+        l::write(&clock, &100u64.to_be_bytes())?;
+        let bytes = [23u8; 1875];
+        let prior = [0xa5u8];
+        // Same bounded funded Profile and unchanged original drain/max term.
+        let recipient = Funded::open(
+            &root.join("recipient"),
+            Profile::new([19; 32], bytes.len())?,
+            &clock,
+        )?;
+        let native = Funded::open(
+            &root.join("native"),
+            Profile::new([19; 32], bytes.len())?,
+            &clock,
+        )?;
+        l::need(
+            recipient.policy.drain == 20
+                && native.policy.drain == 20
+                && recipient.policy.max_funded_until == 1000
+                && native.policy.max_funded_until == 1000,
+        )?;
+        let rp = recipient.deposit(&prior)?;
+        let rp_proof = recipient.protect(&rp)?;
+        let rt = recipient.deposit(&bytes)?;
+        // This reaches the original normal S10 drain check, not a helper
+        // constants assertion. Invalid term19 cannot consume a WAL/membership.
+        let before = recipient.mutation_mark();
+        l::need(matches!(
+            recipient.protect_until(&rt, 119),
+            Err(Error::Invalid)
+        ))?;
+        l::need(recipient.mutation_mark() == before)?;
+        let short = recipient.protect_until(&rt, 140)?;
+        let np = native.deposit(&prior)?;
+        let np_proof = native.protect(&np)?;
+        let nt = native.deposit(&bytes)?;
+        let long = native.protect(&nt)?;
+        short.current_at(139)?;
+        long.current_at(139)?;
+        let marks = (recipient.mutation_mark(), native.mutation_mark());
+        // Actual shared provider clock advances once; never restore100.
+        let next = root.join("clock-next");
+        l::write(&next, &140u64.to_be_bytes())?;
+        std::fs::rename(&next, &clock).map_err(|_| Error::StorageUnavailable)?;
+        std::fs::File::open(&root)
+            .and_then(|f| f.sync_all())
+            .map_err(|_| Error::StorageUnavailable)?;
+        l::need(l::read(&clock, 8)?.as_slice() == 140u64.to_be_bytes())?;
+        l::need(matches!(short.current_at(140), Err(Error::Denied)))?;
+        long.current_at(140)?;
+        rp_proof.current_at(140)?;
+        np_proof.current_at(140)?;
+        recipient.readback(&rp, &prior)?;
+        recipient.readback(&rt, &bytes)?;
+        native.readback(&np, &prior)?;
+        native.readback(&nt, &bytes)?;
+        l::need(marks == (recipient.mutation_mark(), native.mutation_mark()))
     }
 }

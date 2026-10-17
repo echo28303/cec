@@ -102,10 +102,16 @@ impl Backend for PndrSendBackend {
     ) -> std::result::Result<RuntimeResponse, ActorError> {
         let mut c = self.coordinator.lock().map_err(|_| ActorError::Backend)?;
         let command = c.command;
-        let exact = c
-            .wallet
-            .pndr_local_command_id(command)
-            .map_err(|_| ActorError::Backend)?;
+        let exact = match c.wallet.pndr_local_command_id(command) {
+            Ok(exact) => exact,
+            // Stale checked identity authorizes nothing, and is not itself
+            // proof of a FENCE. Preserve an explicit refusal for both routes.
+            Err(WalletError::JournalRollback | WalletError::RecoveryGuarded) => {
+                return Ok(RuntimeResponse::refused(ResponseCode::AuthorityGuarded));
+            }
+            // Arbitrary I/O/corruption never passes the fence negative.
+            Err(_) => return Err(ActorError::Backend),
+        };
         let result = match request.command {
             TypedRuntimeCommand::Release { command_id } if command_id == exact => c.dispatch(false),
             TypedRuntimeCommand::Export { command_id, path }

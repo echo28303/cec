@@ -699,7 +699,7 @@ fn decode_evidence(
             let mut sets = Vec::new();
             for _ in 0..count {
                 sets.push(SetReadback {
-                    expected_body: r.blob(1500)?.to_vec(),
+                    expected_body: r.blob(381 + 8 * 140)?.to_vec(),
                     receipt: r.blob(1619)?.to_vec(),
                 })
             }
@@ -863,5 +863,140 @@ impl EscapeAuthority for SharedNativeEscapeAuthority {
             authority: &self.authority,
         }
         .commit_escape(protection, intent)
+    }
+}
+
+#[cfg(test)]
+mod evidence_wire_tests {
+    use super::*;
+    use cec_core::pndr_publication::Domain;
+
+    // These public synthetic values test the wire decoder only. No signature,
+    // object readback, or complete-protection authority is asserted here.
+    fn packet(body_length: usize) -> (Vec<u8>, Pair, Vec<CatalogEnrollment>, [Id; 4]) {
+        let keys = [7u8, 8u8].map(|seed| {
+            ed25519_dalek::SigningKey::from_bytes(&[seed; 32])
+                .verifying_key()
+                .to_bytes()
+        });
+        let pair = Pair {
+            original: [9; 160],
+            domains: [
+                Domain {
+                    service: [1; 32],
+                    key: keys[0],
+                    enrollment: [3; 32],
+                },
+                Domain {
+                    service: [2; 32],
+                    key: keys[1],
+                    enrollment: [4; 32],
+                },
+            ],
+        };
+        let encoded_pair = pair.encode().unwrap();
+        assert!(Pair::parse(&encoded_pair).unwrap() == pair);
+        let challenges = [[81; 32], [82; 32], [83; 32], [84; 32]];
+        let mut enrollments = Vec::new();
+        let mut raw = b"PNDRS17CV\x01".to_vec();
+        fn blob(raw: &mut Vec<u8>, bytes: &[u8]) {
+            raw.extend((bytes.len() as u32).to_be_bytes());
+            raw.extend(bytes);
+        }
+        blob(&mut raw, &encoded_pair);
+        for domain in 0..2 {
+            for scope in 0..2 {
+                let index = domain * 2 + scope;
+                let enrollment = CatalogEnrollment {
+                    network: [11; 32],
+                    service: pair.domains[domain].service,
+                    key: pair.domains[domain].key,
+                    failure_domain: [20 + domain as u8; 32],
+                    namespace: [30 + scope as u8; 32],
+                    account: [40 + index as u8; 32],
+                    policy: [50; 32],
+                    catalog: [60 + index as u8; 32],
+                    config: [70; 32],
+                    max_events: 256,
+                };
+                raw.push(scope as u8);
+                for id in [
+                    enrollment.network,
+                    enrollment.service,
+                    enrollment.key,
+                    enrollment.failure_domain,
+                    enrollment.namespace,
+                    enrollment.account,
+                    enrollment.policy,
+                    enrollment.catalog,
+                    enrollment.config,
+                ] {
+                    raw.extend(id);
+                }
+                raw.extend(enrollment.max_events.to_be_bytes());
+                raw.extend(challenges[index]);
+                blob(&mut raw, &[0; 307]);
+                raw.extend(0u16.to_be_bytes()); // No catalog events in this decoder-only packet.
+                raw.push(1);
+                let mut body = vec![0; body_length];
+                body[..11].copy_from_slice(b"PNDRS10P\x01\x02\x01");
+                let grant = [91; 32];
+                let request = [92; 32];
+                for (field, value) in body[11..331].chunks_exact_mut(32).zip([
+                    enrollment.network,
+                    enrollment.service,
+                    enrollment.namespace,
+                    enrollment.account,
+                    enrollment.policy,
+                    grant,
+                    request,
+                    grant,
+                    request,
+                    [0; 32],
+                ]) {
+                    field.copy_from_slice(&value);
+                }
+                for (index, value) in [1u64, 100, 100, 180, 1360, 17].into_iter().enumerate() {
+                    body[331 + index * 8..339 + index * 8].copy_from_slice(&value.to_be_bytes());
+                }
+                body[379] = 0;
+                body[380] = 8;
+                for (index, member) in body[381..381 + 8 * 140].chunks_exact_mut(140).enumerate() {
+                    member.fill(index as u8 + 1);
+                    member[32..36].copy_from_slice(&1u32.to_be_bytes());
+                    member[100..108].copy_from_slice(&1u64.to_be_bytes());
+                }
+                blob(&mut raw, &body);
+                let mut receipt = body;
+                receipt.extend([0; 64]); // Deliberately unsigned; verify_scope is not bypassed.
+                blob(&mut raw, &receipt);
+                raw.push(0);
+                enrollments.push(enrollment);
+            }
+        }
+        (raw, pair, enrollments, challenges)
+    }
+
+    #[test]
+    fn canonical_limit_eight_member_body_decodes() {
+        let (raw, pair, enrollments, challenges) = packet(381 + 8 * 140);
+        let decoded = decode_evidence(&raw, &pair, &enrollments, &challenges).unwrap();
+        for provider in decoded {
+            assert_eq!(provider.scopes.len(), 2);
+            for scope in provider.scopes {
+                assert_eq!(scope.sets.len(), 1);
+                assert_eq!(scope.sets[0].expected_body.len(), 1501);
+                assert_eq!(scope.sets[0].receipt.len(), 1565);
+            }
+        }
+    }
+
+    #[test]
+    fn protection_body_above_canonical_eight_member_limit_refuses() {
+        let (raw, pair, enrollments, challenges) = packet(1502);
+        assert!(matches!(
+            decode_evidence(&raw, &pair, &enrollments, &challenges),
+            Err(Error::Incomplete)
+        ));
     }
 }

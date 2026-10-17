@@ -210,21 +210,23 @@ pub(super) struct ActorCases<'a> {
     endpoint: &'a Path,
     coordinator: &'a Arc<Mutex<Coordinator>>,
     local_command: &'a str,
+    observations: &'a crate::pndr_s17_observed_actor::Observer,
 }
 impl<'a> ActorCases<'a> {
     pub(super) fn new(
         endpoint: &'a Path,
         coordinator: &'a Arc<Mutex<Coordinator>>,
         local_command: &'a str,
+        observations: &'a crate::pndr_s17_observed_actor::Observer,
     ) -> Self {
         Self {
             endpoint,
             coordinator,
             local_command,
+            observations,
         }
     }
     pub(super) fn start_paused_release(&self, phase: EscapePause) -> Check<PausedRelease> {
-        use crate::runtime_actor::Backend;
         let (arrived_tx, arrived) = std::sync::mpsc::sync_channel(1);
         let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(1);
         {
@@ -239,19 +241,18 @@ impl<'a> ActorCases<'a> {
                 resume: resume_rx,
             });
         }
-        let coordinator = self.coordinator.clone();
+        let observations = self.observations.clone();
+        let endpoint = self.endpoint.to_path_buf();
         let command = self.local_command.to_owned();
         let worker = std::thread::spawn(move || {
-            let mut backend =
-                crate::runtime_actor::pndr_send_actor::PndrSendBackend::new(coordinator);
-            backend
-                .execute(crate::runtime_ipc::RuntimeRequest {
-                    schema: runtime_ipc::SCHEMA.into(),
-                    command: TypedRuntimeCommand::Release {
+            observations
+                .call(
+                    &endpoint,
+                    TypedRuntimeCommand::Release {
                         command_id: command,
                     },
-                })
-                .map_err(|_| "FENCE_ACTUAL_NATIVE_RELEASE")
+                )
+                .map(|reply| reply.backend)
         });
         Ok(PausedRelease {
             arrived,
@@ -272,8 +273,14 @@ impl<'a> ActorCases<'a> {
             successes: c.successful_sinks,
         })
     }
+    fn observed(
+        &self,
+        command: TypedRuntimeCommand,
+    ) -> Check<crate::pndr_s17_observed_actor::ObservedReply> {
+        self.observations.call(self.endpoint, command)
+    }
     fn request(&self, command: TypedRuntimeCommand) -> Check<crate::runtime_ipc::RuntimeResponse> {
-        runtime_ipc::call(self.endpoint, command).map_err(|_| "CASE_ACTUAL_ACTOR_CALL")
+        self.observed(command).map(|reply| reply.backend)
     }
     fn release(&self) -> TypedRuntimeCommand {
         TypedRuntimeCommand::Release {
@@ -374,17 +381,50 @@ impl<'a> ActorCases<'a> {
     }
     /// The caller installs a real incomplete/expired/uncertain source. Refusal
     /// must originate at the real actor with its fixed guarded error class.
-    pub(super) fn guarded_manual_and_export(&self) -> Check {
+    pub(super) fn guarded_manual_and_export(
+        &self,
+        expected: Option<crate::pndr_send_protection::Error>,
+    ) -> Check {
         let before = self.snapshot()?;
         for command in [self.release(), self.export()?] {
-            let reply = self.request(command)?;
+            let reply = self.observed(command)?;
             need(
-                reply.status == ResponseStatus::Refused
-                    && reply.error_code == Some(ResponseCode::AuthorityGuarded),
+                reply.backend.status == ResponseStatus::Refused
+                    && reply.backend.error_code == Some(ResponseCode::AuthorityGuarded),
                 "CASE_EXACT_GUARDED_REFUSAL",
             )?;
+            if let Some(expected) = expected {
+                reply.protection_error(expected)?;
+            }
         }
         self.unchanged(&before)
+    }
+    pub(super) fn guarded_automatic_retry(
+        &self,
+        expected: crate::pndr_send_protection::Error,
+    ) -> Check {
+        let before = self.snapshot()?;
+        let reply = self.observed(TypedRuntimeCommand::Resume)?;
+        need(
+            reply.backend.status == ResponseStatus::Accepted,
+            "CASE_RESUME_ACCEPTED",
+        )?;
+        self.observations.automatic_error(&reply, expected)?;
+        self.unchanged(&before)
+    }
+    /// No encrypted-native read occurs through the now-fenced live lease.
+    /// Native records are compared only after the caller's cold guarded reopen.
+    fn unchanged_sinks(&self, before: &ActorSnapshot) -> Check {
+        let c = self
+            .coordinator
+            .lock()
+            .map_err(|_| "FENCE_COORDINATOR_LOCK")?;
+        need(
+            c.successful_sinks == before.successes
+                && sink_bytes(&c.dispatch)? == before.dispatch
+                && sink_bytes(&c.export)? == before.export,
+            "FENCE_ZERO_NEW_EXACT_SINK_BYTES",
+        )
     }
     pub(super) fn unsupported_routes(&self, request: &crate::PaymentRequest) -> Check {
         let before = self.snapshot()?;
@@ -694,7 +734,7 @@ pub(super) fn run_three_crashes(
     captures: &Path,
     mut after_kill: impl FnMut(crate::pndr_s17_kill_tests::Boundary) -> Check,
 ) -> Check {
-    use crate::pndr_s17_kill_tests::{Boundary, kill_at_native_boundary};
+    use crate::pndr_s17_kill_tests::{kill_at_native_boundary, Boundary};
     for (name, boundary, component) in [
         (
             "T07.kill_signed_private",
@@ -758,7 +798,7 @@ impl ProtectionCases<'_> {
             .coordinator
             .lock()
             .map_err(|_| "CASE_COORDINATOR_LOCK")?
-            .protection_source = Some(Box::new(source));
+            .protection_source = Some(self.actor.observations.source(Box::new(source)));
         Ok(())
     }
     fn exact_source_error(
@@ -783,7 +823,7 @@ impl ProtectionCases<'_> {
                 self.source(self.enrollment, self.until)
                     .map_err(|_| "CASE_ORIGINAL_SOURCE_CONSTRUCTION")?,
             )?;
-            self.actor.guarded_manual_and_export()
+            self.actor.guarded_manual_and_export(Some(expected))
         })();
         let cleared = self.control(&[0]);
         // Restoring a genuine source does not authorize any release by itself.
@@ -894,7 +934,9 @@ impl ProtectionCases<'_> {
             .map_err(|_| "CASE_RETENTION_SOURCE_CONSTRUCTION")?;
         self.exact_source_error(&mut source, crate::pndr_send_protection::Error::Retention)?;
         self.install(source)?;
-        let result = self.actor.guarded_manual_and_export();
+        let result = self
+            .actor
+            .guarded_manual_and_export(Some(crate::pndr_send_protection::Error::Retention));
         let restored = self
             .source(self.enrollment, self.until)
             .map_err(|_| "CASE_ORIGINAL_SOURCE_CONSTRUCTION")
@@ -929,7 +971,7 @@ impl ProtectionCases<'_> {
     /// The parent supplies the actual competing ordered operation; this helper
     /// verifies genuine terminal FENCE bytes and subsequent gate refusal.
     fn actual_fence_certificate(&self) -> Check {
-        use cec_core::pndr_publication::{Committed, FENCE, Statement};
+        use cec_core::pndr_publication::{Committed, Statement, FENCE};
         let terminal = crate::pndr_send_protection::coordinator_request(self.endpoint, 27, &[])
             .map_err(|_| "CASE_ACTUAL_PUBLICATION_FENCE")?;
         let pair = crate::pndr_send_protection::enrollment_context(self.enrollment)
@@ -958,10 +1000,10 @@ impl ProtectionCases<'_> {
     pub(super) fn fence_then_refuse(&self) -> Check {
         let before = self.actor.snapshot()?;
         self.actual_fence_certificate()?;
-        self.actor.guarded_manual_and_export()?;
+        self.actor.guarded_manual_and_export(None)?;
         self.actor.unchanged(&before)
     }
-    pub(super) fn ordered_fence(&self, phase: EscapePause) -> Check {
+    pub(super) fn ordered_fence(&self, phase: EscapePause) -> Check<NativeSnapshot> {
         let before = self.actor.snapshot()?;
         let (native, command) = {
             let c = self
@@ -986,7 +1028,7 @@ impl ProtectionCases<'_> {
                         && reply.error_code == Some(ResponseCode::AuthorityGuarded),
                     "FENCE_PRECEDES_REAL_ESCAPE_REFUSAL",
                 )?;
-                self.actor.unchanged(&before)?;
+                self.actor.unchanged_sinks(&before)?;
                 need(
                     native
                         .lookup_escapes(command, self.obligation.candidate)
@@ -1006,7 +1048,7 @@ impl ProtectionCases<'_> {
                         && reply.error_code == Some(ResponseCode::AuthorityGuarded),
                     "REAL_ESCAPE_PRECEDES_FENCE_RETAINED_GUARDED",
                 )?;
-                self.actor.unchanged(&before)?;
+                self.actor.unchanged_sinks(&before)?;
                 need(
                     native
                         .lookup_escapes(command, self.obligation.candidate)
@@ -1017,7 +1059,27 @@ impl ProtectionCases<'_> {
                 )?;
             }
         }
-        self.actor.guarded_manual_and_export()?;
-        self.actor.authenticated_possible_exposure()
+        // Observe each new real completion for this exact typed route. The
+        // fenced native identity guard precedes refresh, so do not invent a
+        // protection-error attestation for this native authority refusal.
+        for command in [self.actor.release(), self.actor.export()?] {
+            let response = self.actor.observed(command)?;
+            need(
+                response.backend.status == ResponseStatus::Refused
+                    && response.backend.error_code == Some(ResponseCode::AuthorityGuarded),
+                "FENCE_STALE_ROUTE_EXACT_GUARDED",
+            )?;
+        }
+        self.actor.unchanged_sinks(&before)?;
+        let expected_count = count + usize::from(matches!(phase, EscapePause::AfterDecision));
+        need(
+            native
+                .lookup_escapes(command, self.obligation.candidate)
+                .map_err(|_| "FENCE_FINAL_ORIGINAL_LOOKUP")?
+                .len()
+                == expected_count,
+            "FENCE_NO_SECOND_STALE_DECISION",
+        )?;
+        Ok(before.native)
     }
 }

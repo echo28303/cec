@@ -37,6 +37,8 @@ mod pndr_s17_fixture;
 #[cfg(all(test, feature = "pndr-send-candidate"))]
 mod pndr_s17_kill_tests;
 #[cfg(all(test, feature = "pndr-send-candidate"))]
+mod pndr_s17_observed_actor;
+#[cfg(all(test, feature = "pndr-send-candidate"))]
 mod pndr_s17_sender_controls;
 mod runtime_actor;
 mod runtime_backend;

@@ -15,6 +15,7 @@ pub(super) struct RecipientDelivery {
     pub services: [DeliveryService; 2],
     pub work: PathBuf,
     clock: PathBuf,
+    protection_seconds: u64,
     pub m: Metrics,
 }
 impl DeliveryService {
@@ -64,8 +65,20 @@ impl RecipientDelivery {
             ],
             work,
             clock,
+            protection_seconds: 80,
             m: Metrics::default(),
         })
+    }
+    // Only the dedicated case16 op28 caller selects this before any delivery
+    // admission. It requests a real shorter funded term; no check is bypassed.
+    pub fn configure_capacity_expiry(&mut self) -> Result<()> {
+        l::need(
+            self.protection_seconds == 80
+                && self.now()? == 100
+                && !self.work.join("admitted-delivery").exists(),
+        )?;
+        self.protection_seconds = 40;
+        Ok(())
     }
     fn now(&self) -> Result<u64> {
         Ok(u64::from_be_bytes(
@@ -198,7 +211,7 @@ impl RecipientDelivery {
                 .map_err(|_| Error::Invalid)?,
         );
         let until = now
-            .checked_add(80)
+            .checked_add(self.protection_seconds)
             .filter(|n| *n <= 1000)
             .ok_or(Error::Invalid)?;
         let mut members = members.to_vec();

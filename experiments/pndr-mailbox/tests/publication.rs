@@ -14,6 +14,8 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
+// The path-included mailbox is nested; shared wire source imports this crate-root alias.
+use mailbox::pndr_publication;
 use v::wire as w;
 type R<T = ()> = mailbox::Result<T>;
 const ZERO: [u8; 32] = [0; 32];
@@ -88,6 +90,9 @@ impl Fixture {
     fn profile(label: &str, full: bool) -> R<Self> {
         let parent =
             PathBuf::from(std::env::var_os("PNDR_S12H_PRIVATE_DIR").ok_or(Error::Invalid)?);
+        Self::profile_at(&parent, label, full)
+    }
+    fn profile_at(parent: &Path, label: &str, full: bool) -> R<Self> {
         let m = Arc::new(Metrics::default());
         let clock = Arc::new(Clock(AtomicU64::new(100)));
         let network = random()?;
@@ -564,6 +569,89 @@ impl Fixture {
         }
         Ok(())
     }
+}
+
+fn escape_lookup_fixture(label: &str) -> R<Fixture> {
+    let parent = PathBuf::from(std::env::var_os("CEC_PNDR_S17_PRIVATE_DIR").ok_or(Error::Invalid)?);
+    mailbox::private_root(&parent)?;
+    Fixture::profile_at(&parent, label, false)
+}
+
+fn escape_intent(f: &Fixture, committed: &w::Committed) -> R<v::send_wire::EscapeIntent> {
+    let statement = committed.statement();
+    Ok(v::send_wire::EscapeIntent {
+        pair: wire(f.pair.identity())?, command: random()?, candidate: random()?, local_state: random()?,
+        native_head: statement.native.head, publication: wire(statement.identity())?,
+        obligation: random()?, coverage: random()?, generation: statement.generation,
+        session: statement.session, until: 120,
+    })
+}
+
+fn escape_lookup(f: &Fixture, intent: &v::send_wire::EscapeIntent) -> R<Vec<u8>> {
+    let mut body = intent.command.to_vec();
+    body.extend(intent.candidate);
+    request_publication(f.s(0)?, &f.m, v::GET_ESCAPE_FOR, &f.d[0].credentials.recovery, random()?, &body)
+}
+
+fn create_escape(f: &Fixture, intent: &v::send_wire::EscapeIntent) -> R<Vec<u8>> {
+    let encoded = intent.encode().map_err(|_| Error::Invalid)?;
+    let raw = request_publication(f.s(0)?, &f.m, v::ESCAPE, &f.d[0].credentials.writer, random()?, &encoded)?;
+    v::send_wire::EscapeDecision::verify(&raw, &f.pair, intent).map_err(|_| Error::Invalid)?;
+    Ok(raw)
+}
+
+#[test]
+#[ignore = "S17 requires a fresh private component parent"]
+fn escape_lookup_before_first_decision_is_empty_advisory_data() -> R {
+    let f = escape_lookup_fixture("escape-lookup-empty")?;
+    let committed = f.bootstrap()?;
+    let intent = escape_intent(&f, &committed)?;
+    let before = f.s(0)?.test_publication_oracle()?;
+    let metadata = f.s(0)?.test_publication_metadata()?;
+    need(escape_lookup(&f, &intent)? == [0])?;
+    let mut body = intent.command.to_vec(); body.extend(intent.candidate);
+    need(matches!(request_publication(f.s(0)?, &f.m, v::GET_ESCAPE_FOR,
+        &f.d[0].credentials.writer, random()?, &body), Err(Error::Denied)))?;
+    need(f.s(0)?.test_publication_oracle()? == before && f.s(0)?.test_publication_metadata()? == metadata)
+}
+
+#[test]
+#[ignore = "S17 requires a fresh private component parent"]
+fn escape_lookup_returns_retained_signed_decision_after_fence() -> R {
+    let f = escape_lookup_fixture("escape-lookup-signed")?;
+    let committed = f.bootstrap()?;
+    let intent = escape_intent(&f, &committed)?;
+    let decision = create_escape(&f, &intent)?;
+    let expected = {
+        let mut bytes = vec![1];
+        bytes.extend((decision.len() as u32).to_be_bytes()); bytes.extend(&decision); bytes
+    };
+    need(escape_lookup(&f, &intent)? == expected)?;
+    let fence = f.statement(w::FENCE)?;
+    f.commit(&fence)?;
+    let before = f.s(0)?.test_publication_oracle()?;
+    need(escape_lookup(&f, &intent)? == expected)?;
+    v::send_wire::EscapeDecision::verify(&decision, &f.pair, &intent).map_err(|_| Error::Invalid)?;
+    need(f.s(0)?.test_publication_oracle()? == before)
+}
+
+#[test]
+#[ignore = "S17 requires a fresh private component parent"]
+fn escape_lookup_refuses_missing_or_corrupt_retained_index() -> R {
+    for (label, corruption) in [
+        ("escape-index-missing", v::EscapeIndexCorruption::Missing),
+        ("escape-index-empty", v::EscapeIndexCorruption::Empty),
+        ("escape-index-malformed", v::EscapeIndexCorruption::Malformed),
+    ] {
+        let f = escape_lookup_fixture(label)?;
+        let committed = f.bootstrap()?;
+        let intent = escape_intent(&f, &committed)?;
+        let decision = create_escape(&f, &intent)?;
+        need(!decision.is_empty() && escape_lookup(&f, &intent)?.first() == Some(&1))?;
+        f.s(0)?.test_corrupt_escape_index(intent.command, intent.candidate, corruption)?;
+        need(matches!(escape_lookup(&f, &intent), Err(Error::IntegrityFailure)))?;
+    }
+    Ok(())
 }
 
 #[test]

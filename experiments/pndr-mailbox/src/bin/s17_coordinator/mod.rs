@@ -1,7 +1,7 @@
 //! S17's finite owner-local join. Provider children host both independently
 //! granted owner namespaces; all writes still cross the actual mailbox API.
 use super::*;
-use pndr_mailbox::{Node, store::Store};
+use pndr_mailbox::{store::Store, Node};
 use std::{
     fs::{File, OpenOptions},
     os::unix::{fs::OpenOptionsExt, process::ExitStatusExt},
@@ -456,7 +456,10 @@ impl Driver {
                 l::need(chunk.iter().map(Vec::len).sum::<usize>() <= 524288)?;
                 let first = new.len();
                 for (offset, bytes) in chunk.iter().enumerate() {
-                    new.push(self.sender.deposit(&dir, domain, first + offset, 1, bytes)?);
+                    new.push(
+                        self.sender
+                            .deposit(&dir, domain, first + offset, 1, bytes)?,
+                    );
                 }
                 let reference = self.sender.protect(&dir, domain, batch, 1, &new[first..])?;
                 sets.push(reference);
@@ -598,8 +601,7 @@ impl Driver {
                 let mut new = Vec::new();
                 for (slot, bytes) in &objects[scope] {
                     if self.skip_upload.is_some_and(|(selected_scope, digest)| {
-                        selected_scope as usize == scope
-                            && p::hash(bytes, &self.sender.m) == digest
+                        selected_scope as usize == scope && p::hash(bytes, &self.sender.m) == digest
                     }) {
                         continue;
                     }
@@ -727,7 +729,9 @@ impl Driver {
                 out.push(u.receipts.len() as u8);
                 for (expected, receipt) in &u.receipts {
                     let protected = a::Protected::verify_saved_body(receipt, e.pin(), expected, m)?;
-                    protected.current_at(self.sender.now()?)?;
+                    protected.current_at(self.sender.now()?).inspect_err(|_| {
+                        eprintln!("S17_EXPIRED_ASSURANCE_REFUSED");
+                    })?;
                     l::blob(&mut out, expected)?;
                     l::blob(&mut out, receipt)?;
                 }
@@ -838,9 +842,7 @@ impl Driver {
                     members.push(member);
                 }
             }
-            l::need(
-                members.len() < w::MAX_MEMBERS && sets.len() < w::MAX_SETS,
-            )?;
+            l::need(members.len() < w::MAX_MEMBERS && sets.len() < w::MAX_SETS)?;
             let proposal = c.proposed_set(&dir, i, 0, 2, vec![38980])?;
             let mut reference = [0; 64];
             reference[..32].copy_from_slice(&proposal.0);
@@ -1007,10 +1009,8 @@ impl Driver {
                 match body {
                     [15, domains @ 1..=3] => self.upload_domains = *domains,
                     [16, scope @ 0..=1, digest @ ..] if digest.len() == 32 => {
-                        self.skip_upload = Some((
-                            *scope,
-                            digest.try_into().map_err(|_| Error::Invalid)?,
-                        ));
+                        self.skip_upload =
+                            Some((*scope, digest.try_into().map_err(|_| Error::Invalid)?));
                     }
                     _ => {
                         controls::configure(
@@ -1041,11 +1041,17 @@ impl Driver {
                 // Run capacity negatives before any candidate delivery upload.
                 // The result is fixture DATA and never a protection/escape grant.
                 l::need(self.upload.is_none())?;
-                controls::capacity_controls(
+                let result = controls::capacity_controls(
                     &self.sender.work.join("capacity-profiles"),
-                    self.sender.pair.original[..32].try_into().map_err(|_| Error::Invalid)?,
+                    self.sender.pair.original[..32]
+                        .try_into()
+                        .map_err(|_| Error::Invalid)?,
                     body,
-                )
+                )?;
+                // Fresh dedicated16 configuration: actual recipient assurance
+                // expires before the unchanged native publication proof.
+                self.recipient.configure_capacity_expiry()?;
+                Ok(result)
             }
             _ => Err(Error::Denied),
         }
