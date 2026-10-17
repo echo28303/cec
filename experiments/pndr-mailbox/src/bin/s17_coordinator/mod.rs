@@ -40,6 +40,68 @@ struct Driver {
     upload_domains: u8,
     skip_upload: Option<(u8, p::Id)>,
 }
+
+// Catalog receipts are lifetime consumption, including expired protection.
+// This is admission planning only: outstanding unreceipted reservations remain
+// the provider ledger's authority and a failed deposit is never rerouted.
+fn native_archive_slot(
+    puts: &[p::Capability],
+    receipts: &[p::Receipt],
+    blobs: &[Vec<u8>],
+) -> Result<usize> {
+    const CONTROL_BYTES: u64 = 38980;
+    l::need(puts.len() == 3 && !blobs.is_empty())?;
+    let mut used = [(0u64, 0u64); 3];
+    for receipt in receipts {
+        let fields = receipt.fields();
+        for (slot, put) in puts.iter().enumerate() {
+            if fields.put_grant == put.grant().id {
+                used[slot].0 = used[slot].0.checked_add(1).ok_or(Error::Busy)?;
+                used[slot].1 = used[slot]
+                    .1
+                    .checked_add(u64::from(fields.length))
+                    .ok_or(Error::Busy)?;
+            }
+        }
+    }
+    let control = puts[2].grant();
+    l::need(
+        u64::from(control.max_object) >= CONTROL_BYTES
+            && used[2]
+                .0
+                .checked_add(1)
+                .is_some_and(|n| n <= u64::from(control.max_objects))
+            && used[2]
+                .1
+                .checked_add(CONTROL_BYTES)
+                .is_some_and(|n| n <= control.max_bytes),
+    )?;
+    let bytes = blobs.iter().try_fold(0u64, |total, blob| {
+        total.checked_add(blob.len() as u64).ok_or(Error::Busy)
+    })?;
+    for slot in [1, 0, 2] {
+        let grant = puts[slot].grant();
+        let reserved_objects = u64::from(slot == 2);
+        let reserved_bytes = if slot == 2 { CONTROL_BYTES } else { 0 };
+        if blobs
+            .iter()
+            .all(|blob| blob.len() <= grant.max_object as usize)
+            && used[slot]
+                .0
+                .checked_add(blobs.len() as u64)
+                .and_then(|n| n.checked_add(reserved_objects))
+                .is_some_and(|n| n <= u64::from(grant.max_objects))
+            && used[slot]
+                .1
+                .checked_add(bytes)
+                .and_then(|n| n.checked_add(reserved_bytes))
+                .is_some_and(|n| n <= grant.max_bytes)
+        {
+            return Ok(slot);
+        }
+    }
+    Err(Error::Busy)
+}
 fn service(o: l::Original) -> Service {
     Service {
         endpoint: o.root.join("m.sock"),
@@ -433,21 +495,42 @@ impl Driver {
         for chunk in stream.chunks(65536) {
             blobs.push(chunk.to_vec());
         }
-        let mut closures = Vec::new();
+        // Preflight both complete authenticated catalogs and retained closure
+        // bounds before admitting any part of this whole archive in either
+        // domain. Grant limits and the proposed control allocation stay fixed.
+        let current = if binding.parent == [0; 32] {
+            None
+        } else {
+            let current = self.sender.current()?;
+            certificate(&self.sender.pair, &current)?;
+            l::need(current.statement.native.head == binding.parent)?;
+            Some(current)
+        };
+        let mut plans = Vec::with_capacity(2);
         for domain in 0..2 {
-            let mut members = Vec::new();
-            let mut sets = Vec::new();
-            if binding.parent != [0; 32] {
-                let current = self.sender.current()?;
-                certificate(&self.sender.pair, &current)?;
-                l::need(current.statement.native.head == binding.parent)?;
-                members = current.statement.closure[domain].members.clone();
-                sets = current.statement.closure[domain].sets.clone();
-            }
+            let (members, sets) = current.as_ref().map_or_else(
+                || (Vec::new(), Vec::new()),
+                |current| {
+                    (
+                        current.statement.closure[domain].members.clone(),
+                        current.statement.closure[domain].sets.clone(),
+                    )
+                },
+            );
             l::need(
                 members.len() + blobs.len() + 1 <= w::MAX_MEMBERS
                     && sets.len() + blobs.len().div_ceil(8) + 1 <= w::MAX_SETS,
             )?;
+            let catalog = self.sender.catalog(domain)?;
+            let slot = native_archive_slot(
+                &self.sender.services[domain].puts,
+                catalog.objects(),
+                &blobs,
+            )?;
+            plans.push((members, sets, slot));
+        }
+        let mut closures = Vec::new();
+        for (domain, (mut members, mut sets, slot)) in plans.into_iter().enumerate() {
             let mut new = Vec::new();
             // The original provider grants permit eight staged objects and
             // 524288 staged bytes. Protection releases staging occupancy, so
@@ -458,10 +541,12 @@ impl Driver {
                 for (offset, bytes) in chunk.iter().enumerate() {
                     new.push(
                         self.sender
-                            .deposit(&dir, domain, first + offset, 1, bytes)?,
+                            .deposit(&dir, domain, first + offset, slot, bytes)?,
                     );
                 }
-                let reference = self.sender.protect(&dir, domain, batch, 1, &new[first..])?;
+                let reference = self
+                    .sender
+                    .protect(&dir, domain, batch, slot, &new[first..])?;
                 sets.push(reference);
                 self.native_upload[domain].sets.push(reference);
                 self.native_upload[domain].receipts.push((

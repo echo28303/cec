@@ -9,6 +9,91 @@ use crate::wallet_store::pndr_recovery::{Original, PinnedArchiveWorker};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 
+/// Diagnose the retained terminal suffix without authorizing a writer, staging
+/// a wallet update, or replacing selected financial state. The guarded handle
+/// takes the existing lease; replay may append unselected public cache objects.
+pub(super) fn retained_terminal_public_replay() -> Check {
+    use cec_abci::joint_head::{Context, OpenedJointHead};
+    use cec_abci::observer::ReplayError;
+    fn class(error: ReplayError) -> &'static str {
+        match error {
+            ReplayError::Native(_) => "TERMINAL_REPLAY_NATIVE",
+            ReplayError::Ledger(_) => "TERMINAL_REPLAY_LEDGER",
+            ReplayError::Evidence => "TERMINAL_REPLAY_EVIDENCE",
+            ReplayError::ProtectedState => "TERMINAL_REPLAY_PROTECTED_STATE",
+            ReplayError::PagedAttempt { .. } => "TERMINAL_REPLAY_PAGED_ATTEMPT",
+            ReplayError::Observed { source, .. } => class(*source),
+        }
+    }
+    let f = Fixture::load_existing_named("native-final")?;
+    let root = f.cases.join("normal-archive-restore");
+    let keyring = root.join("quarantine/keyring");
+    // A recovered quarantine deliberately has no current-device identity file.
+    // Use only the original recovery invocation's retained descriptor/material.
+    let mut recovered = Vec::new();
+    for entry in fs::read_dir(&root)
+        .map_err(|_| "TERMINAL_REPLAY_RECOVERY_INPUTS")?
+        .take(16)
+    {
+        let path = entry.map_err(|_| "TERMINAL_REPLAY_RECOVERY_INPUTS")?.path();
+        if path.join("descriptor.recovered").exists() {
+            private_dir(&path)?;
+            recovered.push(path);
+        }
+    }
+    need(recovered.len() == 1, "TERMINAL_REPLAY_RECOVERY_INPUTS")?;
+    let original = read_private(&recovered[0].join("original"), 160)?;
+    let original = Original(
+        original
+            .as_slice()
+            .try_into()
+            .map_err(|_| "TERMINAL_REPLAY_IDENTITY")?,
+    );
+    let raw = read_private(&recovered[0].join("descriptor.recovered"), 1024 * 1024)?;
+    let descriptor = crate::wallet_store::pndr_recovery::JointDescriptor::decode(&raw, &original)
+        .map_err(|_| "TERMINAL_REPLAY_DESCRIPTOR")?;
+    let context = f.genesis.ledger().context();
+    let head = OpenedJointHead::open_guarded(
+        &keyring,
+        &root.join("quarantine/data/objects"),
+        Context {
+            network: context.network,
+            config: context.config,
+            genesis: f.genesis.ledger().genesis_hash(),
+            profile: context.profile,
+        },
+        descriptor.selected_wallet_data(),
+    )
+    .map_err(|_| "TERMINAL_REPLAY_GUARDED_HEAD")?;
+    let before = head
+        .selection_hash()
+        .map_err(|_| "TERMINAL_REPLAY_SELECTED_HEAD")?;
+    need(
+        head.replay_height()
+            .map_err(|_| "TERMINAL_REPLAY_SELECTED_HEAD")?
+            == 3,
+        "TERMINAL_REPLAY_SOURCE_NO_LONGER_THREE",
+    )?;
+    let completed = cec_abci::incremental::replay_suffix(
+        &f.genesis,
+        &head,
+        &root.join("public-pages"),
+        &f.helper,
+        &f.source.join("engine-genesis.json"),
+        &f.source.join("terminal-blocks"),
+        6,
+    )
+    .map_err(class)?;
+    need(
+        completed.height() == 6
+            && head
+                .selection_hash()
+                .map_err(|_| "TERMINAL_REPLAY_SELECTED_HEAD")?
+                == before,
+        "TERMINAL_REPLAY_UNCHANGED_SELECTED_HEAD",
+    )
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SavedNode {
@@ -283,6 +368,7 @@ pub(super) fn fenced_cold_reopen(
     provider: &ProviderProcess,
     enrollment: &[u8],
     obligation: &Obligation,
+    phase: cases::EscapePause,
 ) -> Check {
     use crate::wallet_store::pndr_send_store::ExposureObservation;
     use cec_abci::joint_head::{Context as NativeContext, OpenedJointHead};
@@ -305,8 +391,8 @@ pub(super) fn fenced_cold_reopen(
         .collect::<Vec<_>>();
     decisions_before.sort();
     need(
-        !decisions_before.is_empty(),
-        "FENCE_COLD_PRIOR_EXPOSURE_REQUIRED",
+        decisions_before.len() == usize::from(matches!(phase, cases::EscapePause::AfterDecision)),
+        "FENCE_COLD_EXPECTED_DECISION_ORDER",
     )?;
     // This consumes every old wallet/view/authority reference in the coordinator.
     // Only owner ciphertext snapshots and already-owned sink handles survive.
@@ -387,11 +473,18 @@ pub(super) fn fenced_cold_reopen(
         decisions_after == decisions_before,
         "FENCE_COLD_EXACT_DURABLE_DECISIONS",
     )?;
+    let exposure = wallet
+        .store
+        .pndr_recovered_exposure(&obligation.command, &native);
     need(
-        matches!(wallet.store.pndr_recovered_exposure(&obligation.command, &native),
-        Ok(ExposureObservation::AuthenticatedPossible { decisions })
-            if decisions == decisions_before.len()),
-        "FENCE_COLD_POSSIBLE_EXPOSURE",
+        match phase {
+            cases::EscapePause::BeforeDecision => {
+                matches!(exposure, Ok(ExposureObservation::Unknown))
+            }
+            cases::EscapePause::AfterDecision => matches!(exposure,
+            Ok(ExposureObservation::AuthenticatedPossible { decisions }) if decisions == 1),
+        },
+        "FENCE_COLD_CONSERVATIVE_EXPOSURE",
     )?;
     need(
         wallet.store.check_native_writable().is_err(),
@@ -484,11 +577,15 @@ pub(super) fn protected_kill(
         .map_err(|_| "CRASH_BEFORE_OUTBOX")?
         .ok_or("CRASH_BEFORE_OUTBOX")?;
     let exact = Zeroizing::new(row.bytes.clone());
-    let decision_count = c
+    let mut decisions_before = c
         .native
         .lookup_escapes(c.command, obligation.candidate)
         .map_err(|_| "CRASH_BEFORE_ESCAPE_LOOKUP")?
-        .len();
+        .into_iter()
+        .map(|d| d.bytes().to_vec())
+        .collect::<Vec<_>>();
+    decisions_before.sort();
+    let decision_count = decisions_before.len();
     let Coordinator {
         wallet,
         view,
@@ -530,13 +627,17 @@ pub(super) fn protected_kill(
             cases::sink_bytes(&export)? == before_export,
             "CRASH_EXPORT_UNCHANGED",
         )?;
-        let count = native
+        let mut decisions_after = native
             .lookup_escapes(command, obligation.candidate)
             .map_err(|_| "CRASH_AFTER_ESCAPE_LOOKUP")?
-            .len();
+            .into_iter()
+            .map(|d| d.bytes().to_vec())
+            .collect::<Vec<_>>();
+        decisions_after.sort();
+        let count = decisions_after.len();
         if boundary == Boundary::Protected {
             need(
-                after == before_sink && count == decision_count,
+                after == before_sink && decisions_after == decisions_before,
                 "CRASH_PROTECTED_ZERO_EGRESS_OR_DECISION",
             )?;
         } else {
@@ -544,7 +645,11 @@ pub(super) fn protected_kill(
                 after.len() == before_sink.len() + exact.len()
                     && after.starts_with(before_sink.as_slice())
                     && after[before_sink.len()..] == exact[..]
-                    && count == decision_count + 1,
+                    // Exact retries reuse the authenticated durable decision;
+                    // a new decision is not required for another exact write.
+                    && decision_count > 0
+                    && count == decision_count
+                    && decisions_before == decisions_after,
                 "CRASH_REAL_SINK_AND_AUTHENTIC_DURABLE_DECISION",
             )?;
             need(
@@ -629,8 +734,8 @@ fn authority(
 
 pub(super) fn child() -> Check {
     use crate::runtime_actor::{
-        pndr_send_actor::{Coordinator, PndrSendBackend},
         Backend,
+        pndr_send_actor::{Coordinator, PndrSendBackend},
     };
     use crate::runtime_ipc::{RuntimeRequest, TypedRuntimeCommand};
     let (boundary, path) = kills::inherited_context()?;
@@ -1077,7 +1182,17 @@ pub(super) fn terminal_reconciliation(
         },
         6,
     )
-    .map_err(|_| "TERMINAL_GENUINE_SENDER_HISTORY")?;
+    .map_err(|error| match error {
+        crate::WalletError::History => "TERMINAL_SENDER_HISTORY_VERIFICATION",
+        crate::WalletError::JournalRollback => "TERMINAL_SENDER_HISTORY_JOURNAL",
+        crate::WalletError::RecoveryGuarded => "TERMINAL_SENDER_HISTORY_GUARDED",
+        crate::WalletError::PersistenceUncertain => "TERMINAL_SENDER_HISTORY_PERSISTENCE",
+        crate::WalletError::Limit => "TERMINAL_SENDER_HISTORY_CAPACITY",
+        crate::WalletError::Io => "TERMINAL_SENDER_HISTORY_IO",
+        crate::WalletError::Permissions => "TERMINAL_SENDER_HISTORY_PERMISSIONS",
+        crate::WalletError::Artifact => "TERMINAL_SENDER_HISTORY_ARTIFACT",
+        _ => "TERMINAL_GENUINE_SENDER_HISTORY",
+    })?;
     need(
         c.view
             .applied(&outbox.tx)

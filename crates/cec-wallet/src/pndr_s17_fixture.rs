@@ -2,11 +2,7 @@
 //! Fresh resumption fixtures remain separate from the stopped operation.
 pub(crate) type Check<T = ()> = std::result::Result<T, &'static str>;
 pub(crate) fn need(value: bool, class: &'static str) -> Check {
-    if value {
-        Ok(())
-    } else {
-        Err(class)
-    }
+    if value { Ok(()) } else { Err(class) }
 }
 use crate::{
     pndr_envelope::{DeliveryGrant, PinnedWorker},
@@ -455,6 +451,38 @@ fn required_main_case_mask() -> Check<u32> {
     Ok(mask)
 }
 
+/// A terminal diagnostic retains its actual 13 cases. These independent
+/// negatives/crashes are omitted and therefore remain NOT_RUN in the reader;
+/// this mask never substitutes for the unchanged full-main28 requirement.
+fn required_terminal_case_mask() -> Check<u32> {
+    let mut mask = required_main_case_mask()?;
+    for name in [
+        "T03.one_copy_or_same_domain_refused",
+        "T03.exact_receipt_intent",
+        "T03.missing_recipient_dependency",
+        "T04.missing_change_or_financial_state",
+        "T04.catalog_and_key_completeness",
+        "T04.readback_and_storage_uncertainty",
+        "T05.manual_and_automatic_retry",
+        "T05.owner_signed_export",
+        "T05.helpers_and_route_coverage",
+        "T06.unsupported_monetary_routes",
+        "T07.kill_signed_private",
+        "T07.kill_protected_before_escape",
+        "T07.kill_after_sink_before_reply",
+        "T08.errors_never_unlock",
+        "T08.changed_dependency_requires_recheck",
+    ] {
+        let index = CASES
+            .iter()
+            .position(|case| *case == name)
+            .ok_or("FINAL_UNREGISTERED_CASE")?;
+        mask &= !(1u32 << index);
+    }
+    need(mask.count_ones() == 13, "TERMINAL_FOCUSED_DECLARATION")?;
+    Ok(mask)
+}
+
 pub(crate) fn write_private_new(path: &Path, bytes: &[u8]) -> Check {
     use std::io::Write;
     let mut file = fs::OpenOptions::new()
@@ -519,7 +547,7 @@ impl Fixture {
         now: u64,
         until: u64,
     ) -> Check<crate::pndr_send_contact::CheckedReceivingPolicy> {
-        use cec_crypto::pndr_contacts::{ContactIssuer, BUNDLE_BODY_LEN};
+        use cec_crypto::pndr_contacts::{BUNDLE_BODY_LEN, ContactIssuer};
         need(
             delivery.len() == 1216
                 && [refs.directory, refs.arrangement, refs.policy, refs.locator]
@@ -692,7 +720,7 @@ impl Fixture {
         sealer: &crate::pndr_seal::PinnedSealWorker,
         authority: Option<std::sync::Arc<cec_abci::pndr_publication::Authority>>,
     ) -> Check<NativeCandidate> {
-        use crate::{wallet_v2::pndr_send::PndrBegin, PaymentRequest, WalletError};
+        use crate::{PaymentRequest, WalletError, wallet_v2::pndr_send::PndrBegin};
         use rand_core::{OsRng, RngCore};
         let mut command = [0; 32];
         OsRng.fill_bytes(&mut command);
@@ -1460,12 +1488,13 @@ fn native_join(final_mode: bool) -> Check {
     native_join_order(final_mode, None)
 }
 fn native_join_order(final_mode: bool, fence_order: Option<cases::EscapePause>) -> Check {
-    native_join_scenario(final_mode, fence_order, false)
+    native_join_scenario(final_mode, fence_order, false, false)
 }
 fn native_join_scenario(
     final_mode: bool,
     fence_order: Option<cases::EscapePause>,
     capacity_mode: bool,
+    terminal_focus: bool,
 ) -> Check {
     use crate::{
         pndr_send_protection::{
@@ -1473,8 +1502,8 @@ fn native_join_scenario(
             SocketProtectionSource,
         },
         runtime_actor::{
-            pndr_send_actor::{Coordinator, PndrSendBackend},
             RuntimeActor,
+            pndr_send_actor::{Coordinator, PndrSendBackend},
         },
         runtime_ipc::{self, ResponseStatus, TypedRuntimeCommand},
         wallet_store::pndr_recovery::{CheckedSenderArchive, PinnedArchiveWorker},
@@ -1578,7 +1607,7 @@ fn native_join_scenario(
             alice: mut alice,
             command,
         } = f.prepare_native_candidate(alice, &recipient, &sender, &sealer, None)?;
-        if final_mode {
+        if final_mode && !terminal_focus {
             alice = resume::signed_private_kill(&f, alice, command)?;
         }
         let native = f.bootstrap_native_publication(
@@ -1818,68 +1847,69 @@ fn native_join_scenario(
                 &archive_worker,
             )?;
         }
-        protect::coordinator_request(&provider.endpoint, 18, &upload_bytes(true))
-            .map_err(|_| "PARTIAL_RECIPIENT_DURABLE_UPLOAD")?;
-        let mut partial_source = SocketProtectionSource::enrolled(
-            provider.endpoint.clone(),
-            &enrollment,
-            obligation.clone(),
-            archive.clone(),
-            provider.root.join("clock"),
-            assurance_until,
-        )
-        .map_err(|_| "ORIGINAL_PROTECTION_SOURCE")?;
-        case("T03.missing_recipient_dependency", || {
-            need(
-                matches!(partial_source.refresh(), Err(protect::Error::Incomplete)),
-                "RECIPIENT_DEPENDENCY_EXACT_INCOMPLETE",
-            )?;
-            coordinator
-                .lock()
-                .map_err(|_| "NATIVE_COORDINATOR_LOCK")?
-                .protection_source = Some(observations.source(Box::new(partial_source)));
-            let before = {
-                let mut c = coordinator.lock().map_err(|_| "NATIVE_COORDINATOR_LOCK")?;
-                encode_private(c.wallet.store.metadata().map_err(|_| "NATIVE_METADATA")?)?
-            };
-            let response = release()?;
-            // This remains the actual IPC response, including Unknown. The separate
-            // observer journal captures the exact new real backend completion.
-            write_private_new(
-                &f.cases.join("recipient-gap-dispatch-response"),
-                &encode_private(&response.ipc)?,
-            )?;
-            response.protection_error(protect::Error::Incomplete)?;
-            let exported = observations.call(
-                &actor_endpoint,
-                TypedRuntimeCommand::Export {
-                    command_id: local_command.clone(),
-                    path: export_path.to_str().ok_or("OWNED_EXPORT_PATH")?.into(),
-                },
-            )?;
-            exported.protection_error(protect::Error::Incomplete)?;
-            let resumed = observations.call(&actor_endpoint, TypedRuntimeCommand::Resume)?;
-            need(
-                resumed.backend.status == ResponseStatus::Accepted,
-                "AUTOMATIC_RETRY_TRIGGER_ACCEPTED",
-            )?;
-            observations.automatic_error(&resumed, protect::Error::Incomplete)?;
-            let mut c = coordinator.lock().map_err(|_| "NATIVE_COORDINATOR_LOCK")?;
-            need(
-                c.successful_sinks == 0
-                    && encode_private(c.wallet.store.metadata().map_err(|_| "NATIVE_METADATA")?)?
-                        == before
-                    && fs::metadata(&dispatch_path)
-                        .map_err(|_| "OWNED_SINK_METADATA")?
-                        .len()
-                        == 0
-                    && fs::metadata(&export_path)
-                        .map_err(|_| "OWNED_SINK_METADATA")?
-                        .len()
-                        == 0,
-                "RECIPIENT_GAP_ZERO_EGRESS_OR_NATIVE_MUTATION",
+        if !terminal_focus {
+            protect::coordinator_request(&provider.endpoint, 18, &upload_bytes(true))
+                .map_err(|_| "PARTIAL_RECIPIENT_DURABLE_UPLOAD")?;
+            let mut partial_source = SocketProtectionSource::enrolled(
+                provider.endpoint.clone(),
+                &enrollment,
+                obligation.clone(),
+                archive.clone(),
+                provider.root.join("clock"),
+                assurance_until,
             )
-        })?;
+            .map_err(|_| "ORIGINAL_PROTECTION_SOURCE")?;
+            case("T03.missing_recipient_dependency", || {
+                need(
+                    matches!(partial_source.refresh(), Err(protect::Error::Incomplete)),
+                    "RECIPIENT_DEPENDENCY_EXACT_INCOMPLETE",
+                )?;
+                coordinator
+                    .lock()
+                    .map_err(|_| "NATIVE_COORDINATOR_LOCK")?
+                    .protection_source = Some(observations.source(Box::new(partial_source)));
+                let before = {
+                    let mut c = coordinator.lock().map_err(|_| "NATIVE_COORDINATOR_LOCK")?;
+                    cases::NativeSnapshot::take(&mut c.wallet, command)?
+                };
+                let response = release()?;
+                // This remains the actual IPC response, including Unknown. The separate
+                // observer journal captures the exact new real backend completion.
+                write_private_new(
+                    &f.cases.join("recipient-gap-dispatch-response"),
+                    &encode_private(&response.ipc)?,
+                )?;
+                response.protection_error(protect::Error::Incomplete)?;
+                let exported = observations.call(
+                    &actor_endpoint,
+                    TypedRuntimeCommand::Export {
+                        command_id: local_command.clone(),
+                        path: export_path.to_str().ok_or("OWNED_EXPORT_PATH")?.into(),
+                    },
+                )?;
+                exported.protection_error(protect::Error::Incomplete)?;
+                let resumed = observations.call(&actor_endpoint, TypedRuntimeCommand::Resume)?;
+                need(
+                    resumed.backend.status == ResponseStatus::Accepted,
+                    "AUTOMATIC_RETRY_TRIGGER_ACCEPTED",
+                )?;
+                observations.automatic_error(&resumed, protect::Error::Incomplete)?;
+                let mut c = coordinator.lock().map_err(|_| "NATIVE_COORDINATOR_LOCK")?;
+                before.matches(&mut c.wallet, command)?;
+                need(
+                    c.successful_sinks == 0
+                        && fs::metadata(&dispatch_path)
+                            .map_err(|_| "OWNED_SINK_METADATA")?
+                            .len()
+                            == 0
+                        && fs::metadata(&export_path)
+                            .map_err(|_| "OWNED_SINK_METADATA")?
+                            .len()
+                            == 0,
+                    "RECIPIENT_GAP_ZERO_EGRESS_OR_NATIVE_MUTATION",
+                )
+            })?;
+        }
         // Stop/reap the earlier Resume-enabled actor before complete protection can
         // make an automatic turn eligible for this operation's first escape.
         actor
@@ -1921,8 +1951,23 @@ fn native_join_scenario(
                 "MISSING_KEY_ANCESTOR_EXACT_REFUSAL",
             )
         })?;
+        // An actual absent provider index stays UNKNOWN through the native
+        // recovery API. It cannot rewrite the retained payment or its locks.
+        {
+            let mut c = coordinator.lock().map_err(|_| "NATIVE_COORDINATOR_LOCK")?;
+            let before = cases::NativeSnapshot::take(&mut c.wallet, command)?;
+            let native = c.native.clone();
+            need(
+                matches!(
+                    c.wallet.store.pndr_recovered_exposure(&command, &native),
+                    Ok(crate::wallet_store::pndr_send_store::ExposureObservation::Unknown)
+                ),
+                "EMPTY_PROVIDER_LOOKUP_REMAINS_UNKNOWN",
+            )?;
+            before.matches(&mut c.wallet, command)?;
+        }
         // The genuine second crash occurs before this operation's FIRST decision.
-        let (coordinator, protected_context) = if final_mode {
+        let (coordinator, protected_context) = if final_mode && !terminal_focus {
             let context = resume::save_protected(
                 &f,
                 &root,
@@ -1938,14 +1983,45 @@ fn native_join_scenario(
                 .map_err(|_| "PROTECTED_PRE_ESCAPE_EXCLUSIVE_COORDINATOR")?
                 .into_inner()
                 .map_err(|_| "PROTECTED_PRE_ESCAPE_EXCLUSIVE_COORDINATOR")?;
+            // This controlled fresh operation has not requested an escape with
+            // complete coverage. Empty lookup DATA does not prove global absence
+            // or clear the native candidate's conservative possible exposure.
             need(
                 cases::sink_bytes(&c.dispatch)?.is_empty()
                     && cases::sink_bytes(&c.export)?.is_empty()
                     && c.native
                         .lookup_escapes(command, obligation.candidate)
-                        .map_err(|_| "PROTECTED_PRE_ESCAPE_ORIGINAL_LOOKUP")?
+                        .map_err(|error| match error {
+                            cec_abci::pndr_publication::Error::Unavailable => {
+                                "PROTECTED_PRE_ESCAPE_LOOKUP_UNAVAILABLE"
+                            }
+                            cec_abci::pndr_publication::Error::Guarded => {
+                                "PROTECTED_PRE_ESCAPE_LOOKUP_GUARDED"
+                            }
+                            cec_abci::pndr_publication::Error::Stale => {
+                                "PROTECTED_PRE_ESCAPE_LOOKUP_STALE"
+                            }
+                            cec_abci::pndr_publication::Error::Fork => {
+                                "PROTECTED_PRE_ESCAPE_LOOKUP_FORK"
+                            }
+                            cec_abci::pndr_publication::Error::Protocol => {
+                                "PROTECTED_PRE_ESCAPE_LOOKUP_PROTOCOL"
+                            }
+                            cec_abci::pndr_publication::Error::Permissions => {
+                                "PROTECTED_PRE_ESCAPE_LOOKUP_PERMISSIONS"
+                            }
+                            cec_abci::pndr_publication::Error::Io => {
+                                "PROTECTED_PRE_ESCAPE_LOOKUP_IO"
+                            }
+                            cec_abci::pndr_publication::Error::UnknownDecision => {
+                                "PROTECTED_PRE_ESCAPE_LOOKUP_UNKNOWN_DECISION"
+                            }
+                            cec_abci::pndr_publication::Error::Historical => {
+                                "PROTECTED_PRE_ESCAPE_LOOKUP_HISTORICAL"
+                            }
+                        })?
                         .is_empty(),
-                "PROTECTED_PRE_ESCAPE_NO_PRIOR_EXPOSURE",
+                "PROTECTED_PRE_ESCAPE_NO_RECORDED_DECISION_OR_SINK",
             )?;
             let c = resume::protected_kill(
                 &f,
@@ -1983,24 +2059,28 @@ fn native_join_scenario(
                 },
             )
         };
-        case("T03.two_provider_complete_positive", || {
-            case("T05.normal_dispatch", || {
-                need(
-                    release()?.backend.status == ResponseStatus::Accepted,
-                    "NATIVE_GATE_RELEASE_POSITIVE",
-                )?;
-                let got = read_private(&dispatch_path, cec_crypto::pndr_public::T_LEN)?;
-                need(
-                    got.as_slice() == outbox.bytes.as_slice(),
-                    "NATIVE_GATE_EXACT_SINK",
-                )?;
-                let state = coordinator.lock().map_err(|_| "NATIVE_COORDINATOR_LOCK")?;
-                need(state.successful_sinks == 1, "ONE_REAL_ACTOR_SINK")
-            })
-        })?;
+        // Isolated fence orderings must race this operation's FIRST decision.
+        // The shared main fixture independently establishes the normal positive.
+        if fence_order.is_none() {
+            case("T03.two_provider_complete_positive", || {
+                case("T05.normal_dispatch", || {
+                    need(
+                        release()?.backend.status == ResponseStatus::Accepted,
+                        "NATIVE_GATE_RELEASE_POSITIVE",
+                    )?;
+                    let got = read_private(&dispatch_path, cec_crypto::pndr_public::T_LEN)?;
+                    need(
+                        got.as_slice() == outbox.bytes.as_slice(),
+                        "NATIVE_GATE_EXACT_SINK",
+                    )?;
+                    let state = coordinator.lock().map_err(|_| "NATIVE_COORDINATOR_LOCK")?;
+                    need(state.successful_sinks == 1, "ONE_REAL_ACTOR_SINK")
+                })
+            })?;
+        }
         // The same genuine post-positive change/journal negative runs in development
         // and final qualification; it contributes this fixed case exactly once.
-        if fence_order.is_none() {
+        if fence_order.is_none() && !terminal_focus {
             let clock = provider.root.join("clock");
             let checks = cases::ProtectionCases {
                 endpoint: &provider.endpoint,
@@ -2107,6 +2187,7 @@ fn native_join_scenario(
                     &provider,
                     &enrollment,
                     &obligation,
+                    order,
                 )
             })?;
             drop(provider);
@@ -2143,30 +2224,32 @@ fn native_join_scenario(
                     &observations,
                 ),
             };
-            case("T03.one_copy_or_same_domain_refused", || {
-                protection_cases.one_copy_and_same_domain()
-            })?;
-            case("T03.exact_receipt_intent", || {
-                protection_cases.exact_receipt_intent()
-            })?;
-            case("T04.catalog_and_key_completeness", || {
-                protection_cases.catalog_and_key_completeness()
-            })?;
-            case("T04.readback_and_storage_uncertainty", || {
-                protection_cases.readback_and_lost_ack()
-            })?;
-            case("T05.manual_and_automatic_retry", || {
-                actor_cases.manual_and_automatic_retry()
-            })?;
-            case("T05.owner_signed_export", || {
-                actor_cases.owner_signed_export()
-            })?;
-            case("T05.helpers_and_route_coverage", || {
-                actor_cases.helper_serialization_and_cancel()
-            })?;
-            case("T06.unsupported_monetary_routes", || {
-                actor_cases.unsupported_routes(&request)
-            })?;
+            if !terminal_focus {
+                case("T03.one_copy_or_same_domain_refused", || {
+                    protection_cases.one_copy_and_same_domain()
+                })?;
+                case("T03.exact_receipt_intent", || {
+                    protection_cases.exact_receipt_intent()
+                })?;
+                case("T04.catalog_and_key_completeness", || {
+                    protection_cases.catalog_and_key_completeness()
+                })?;
+                case("T04.readback_and_storage_uncertainty", || {
+                    protection_cases.readback_and_lost_ack()
+                })?;
+                case("T05.manual_and_automatic_retry", || {
+                    actor_cases.manual_and_automatic_retry()
+                })?;
+                case("T05.owner_signed_export", || {
+                    actor_cases.owner_signed_export()
+                })?;
+                case("T05.helpers_and_route_coverage", || {
+                    actor_cases.helper_serialization_and_cancel()
+                })?;
+                case("T06.unsupported_monetary_routes", || {
+                    actor_cases.unsupported_routes(&request)
+                })?;
+            }
             // Completion also requires one native recipient credit after genuine
             // inclusion. Keep this case unfinished until the terminal phase below.
             emit("S17_CASE T07.repeated_confirm_no_regeneration START")?;
@@ -2176,38 +2259,44 @@ fn native_join_scenario(
                 ))?;
                 return Err(class);
             }
-            case("T08.errors_never_unlock", || {
-                actor_cases.genuine_not_found_retains()?;
-                let readonly = fs::OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_NOFOLLOW)
-                    .open(&dispatch_path)
-                    .map_err(|_| "FINAL_OWNED_READ_ONLY_SINK")?;
-                actor_cases.actual_sink_failure_retains(readonly)
-            })?;
-            case("T08.changed_dependency_requires_recheck", || {
-                protection_cases.changed_dependency_requires_recheck()
-            })?;
+            if !terminal_focus {
+                case("T08.errors_never_unlock", || {
+                    actor_cases.genuine_not_found_retains()?;
+                    let readonly = fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_NOFOLLOW)
+                        .open(&dispatch_path)
+                        .map_err(|_| "FINAL_OWNED_READ_ONLY_SINK")?;
+                    actor_cases.actual_sink_failure_retains(readonly)
+                })?;
+                case("T08.changed_dependency_requires_recheck", || {
+                    protection_cases.changed_dependency_requires_recheck()
+                })?;
+            }
         }
         actor.shutdown().map_err(|_| "NATIVE_ACTOR_SHUTDOWN")?;
         if final_mode {
-            let context = protected_context.ok_or("PROTECTED_PRE_ESCAPE_CONTEXT_REQUIRED")?;
             let c = Arc::try_unwrap(coordinator)
                 .map_err(|_| "FINAL_EXCLUSIVE_COORDINATOR")?
                 .into_inner()
                 .map_err(|_| "FINAL_EXCLUSIVE_COORDINATOR")?;
-            let c = resume::protected_kill(
-                &f,
-                c,
-                &root,
-                &context,
-                crate::pndr_s17_kill_tests::Boundary::SinkReceived,
-                &provider,
-                &enrollment,
-                &obligation,
-                &dispatch_path,
-                &export_path,
-            )?;
+            let c = if terminal_focus {
+                c
+            } else {
+                let context = protected_context.ok_or("PROTECTED_PRE_ESCAPE_CONTEXT_REQUIRED")?;
+                resume::protected_kill(
+                    &f,
+                    c,
+                    &root,
+                    &context,
+                    crate::pndr_s17_kill_tests::Boundary::SinkReceived,
+                    &provider,
+                    &enrollment,
+                    &obligation,
+                    &dispatch_path,
+                    &export_path,
+                )?
+            };
             let c = case("T06.restored_ordinary_outbox", || {
                 let c = resume::normal_archive_restore(
                     &f,
@@ -2271,7 +2360,12 @@ fn native_join_scenario(
             drop(coordinator);
         }
         drop(provider);
-        if final_mode {
+        if terminal_focus {
+            need(
+                CASE_PASSES.with(|v| v.get()) == required_terminal_case_mask()?,
+                "TERMINAL_FOCUSED_CASES_INCOMPLETE",
+            )?;
+        } else if final_mode {
             need(
                 CASE_PASSES.with(|v| v.get()) == required_main_case_mask()?,
                 "FINAL_MAIN28_INCOMPLETE",
@@ -2335,6 +2429,29 @@ fn native_protected_outbox_cases() {
     let result = native_join(true);
     if let Err(class) = result {
         let _ = emit(&format!("S17_NATIVE_TEST FAIL {class}"));
+    }
+    assert!(result.is_ok(), "S17_NATIVE_TEST_FAILED");
+}
+
+#[test]
+#[ignore = "fresh S17 terminal diagnostic only; independent omitted cases remain NOT_RUN"]
+fn native_terminal_reconciliation() {
+    std::panic::set_hook(Box::new(|_| eprintln!("S17_NATIVE_TEST FAIL PANIC")));
+    // A fresh exclusive parent uses the same native-final layout and pins.
+    let result = native_join_scenario(true, None, false, true);
+    if let Err(class) = result {
+        let _ = emit(&format!("S17_NATIVE_TEST FAIL {class}"));
+    }
+    assert!(result.is_ok(), "S17_NATIVE_TEST_FAILED");
+}
+
+#[test]
+#[ignore = "retained S17 terminal suffix diagnostic; no writer or financial mutation"]
+fn retained_terminal_public_replay() {
+    std::panic::set_hook(Box::new(|_| eprintln!("S17_NATIVE_TEST FAIL PANIC")));
+    let result = resume::retained_terminal_public_replay();
+    if let Err(class) = result {
+        eprintln!("S17_NATIVE_TEST FAIL {class}");
     }
     assert!(result.is_ok(), "S17_NATIVE_TEST_FAILED");
 }
@@ -2497,7 +2614,7 @@ impl ProviderProcess {
 #[ignore = "independently fresh genesis/keys/providers for complete S17 case16 required"]
 fn native_capacity_and_expired_assurance() {
     std::panic::set_hook(Box::new(|_| eprintln!("S17_NATIVE_TEST FAIL PANIC")));
-    let result = native_join_scenario(false, None, true);
+    let result = native_join_scenario(false, None, true, false);
     if let Err(class) = result {
         let _ = emit(&format!("S17_NATIVE_TEST FAIL {class}"));
     }

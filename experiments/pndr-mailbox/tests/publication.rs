@@ -15,7 +15,7 @@ use std::{
     },
 };
 // The path-included mailbox is nested; shared wire source imports this crate-root alias.
-use mailbox::pndr_publication;
+use mailbox::{pndr_publication, store};
 use v::wire as w;
 type R<T = ()> = mailbox::Result<T>;
 const ZERO: [u8; 32] = [0; 32];

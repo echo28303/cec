@@ -51,7 +51,9 @@ fn w03_fault_outer_rebind_keeps_all_semantic_descriptor_bytes() {
     checked(d.rebind_archive_data(actual));
     let after = checked(d.encode());
     assert!(before[..before.len() - 48] == after[..after.len() - 48]);
-    assert!(before[before.len() - 16..before.len() - 8] == after[after.len() - 16..after.len() - 8]);
+    assert!(
+        before[before.len() - 16..before.len() - 8] == after[after.len() - 16..after.len() - 8]
+    );
     assert!(after[after.len() - 48..after.len() - 16] == Sha256::digest(actual)[..]);
     assert!(after[after.len() - 8..] == (actual.len() as u64).to_be_bytes());
 }
@@ -59,7 +61,10 @@ fn w03_fault_outer_rebind_keeps_all_semantic_descriptor_bytes() {
 fn w03_fault_empty_rebind_refuses_without_descriptor_change() {
     let mut d = descriptor();
     let before = checked(d.encode());
-    assert!(matches!(d.rebind_archive_data(&[]), Err(WalletError::Limit)));
+    assert!(matches!(
+        d.rebind_archive_data(&[]),
+        Err(WalletError::Limit)
+    ));
     assert!(checked(d.encode()) == before);
 }
 #[test]

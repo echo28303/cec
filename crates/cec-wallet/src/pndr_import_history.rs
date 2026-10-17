@@ -178,6 +178,25 @@ pub(crate) fn advance_completed(
     check_completed(&mut wallet.store, genesis, &completed)?;
     wallet.store.begin_coherent_update()?;
     if let Err(error) = stage_public_effects(&mut wallet.store, genesis, completed, pages) {
+        #[cfg(all(test, feature = "pndr-send-candidate"))]
+        {
+            // Fixed classes only; retain the original stage failure even if
+            // the conservative abort below must report an uncertain journal.
+            let class = match error {
+                WalletError::History => "TERMINAL_STAGE_HISTORY",
+                WalletError::JournalRollback => "TERMINAL_STAGE_JOURNAL",
+                WalletError::RecoveryGuarded => "TERMINAL_STAGE_GUARDED",
+                WalletError::PersistenceUncertain => "TERMINAL_STAGE_PERSISTENCE",
+                WalletError::Limit => "TERMINAL_STAGE_CAPACITY",
+                WalletError::Io => "TERMINAL_STAGE_IO",
+                WalletError::Permissions => "TERMINAL_STAGE_PERMISSIONS",
+                WalletError::Artifact => "TERMINAL_STAGE_ARTIFACT",
+                WalletError::NotSynchronized => "TERMINAL_STAGE_NOT_SYNCHRONIZED",
+                WalletError::Busy => "TERMINAL_STAGE_BUSY",
+                _ => "TERMINAL_STAGE_OTHER",
+            };
+            eprintln!("S17_NATIVE_TEST FAIL {class}");
+        }
         // abort_coherent_update validates the actual selected head; an uncertain
         // publication stays a hard failure and cannot be reported as rollback.
         wallet

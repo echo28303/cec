@@ -141,7 +141,7 @@ impl Transport for UnixTransport {
     }
     fn lookup_escapes(&self,command:Id,candidate:Id)->Result<Vec<Vec<u8>>>{
         let mut body=command.to_vec();body.extend(candidate);let raw=self.request(23,&body)?;let mut r=Reader::new(&raw);let n=r.byte()? as usize;
-        if n==0 || n>16{return Err(Error::Protocol)}let records=(0..n).map(|_|r.blob(1024).map(|v|v.to_vec())).collect::<Result<Vec<_>>>()?;r.end()?;Ok(records)
+        if n>16{return Err(Error::Protocol)}let records=(0..n).map(|_|r.blob(1024).map(|v|v.to_vec())).collect::<Result<Vec<_>>>()?;r.end()?;Ok(records)
     }
     fn before_materialize(&self, candidate: &NativeBinding) -> Result<()> {
         if !self.request(4, &candidate.encode())?.is_empty() {

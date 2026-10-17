@@ -2577,10 +2577,15 @@ impl Store {
                 self.audit_inner()?;
                 let mut lookup = command.to_vec();
                 lookup.extend(candidate);
-                let ids = self.required(
+                let ids = match self.read(
                     &self.publication_row_key(b'd', &send_wire::digest(&lookup))?,
                     wire::MAX_TRANSACTIONS * 32,
-                )?;
+                )? {
+                    Some(ids) => ids,
+                    // Advisory DATA from this audited store point only. It is
+                    // neither a negative escape certificate nor release authority.
+                    None => return Ok(vec![0]),
+                };
                 if ids.is_empty() || ids.len() % 32 != 0 {
                     return Err(Error::IntegrityFailure);
                 }

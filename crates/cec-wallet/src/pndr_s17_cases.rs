@@ -52,7 +52,7 @@ impl crate::pndr_send_protection::EscapeAuthority for PausingEscape {
 pub(super) struct PausedRelease {
     arrived: std::sync::mpsc::Receiver<()>,
     resume: Option<std::sync::mpsc::SyncSender<()>>,
-    worker: Option<std::thread::JoinHandle<Check<crate::runtime_ipc::RuntimeResponse>>>,
+    worker: Option<std::thread::JoinHandle<Check<crate::pndr_s17_observed_actor::ObservedReply>>>,
 }
 impl PausedRelease {
     pub(super) fn wait_boundary(&self) -> Check {
@@ -60,7 +60,7 @@ impl PausedRelease {
             .recv_timeout(Duration::from_secs(120))
             .map_err(|_| "FENCE_REAL_ESCAPE_BOUNDARY")
     }
-    pub(super) fn finish(mut self) -> Check<crate::runtime_ipc::RuntimeResponse> {
+    pub(super) fn finish(mut self) -> Check<crate::pndr_s17_observed_actor::ObservedReply> {
         self.resume
             .take()
             .ok_or("FENCE_RESUME_ONCE")?
@@ -245,14 +245,12 @@ impl<'a> ActorCases<'a> {
         let endpoint = self.endpoint.to_path_buf();
         let command = self.local_command.to_owned();
         let worker = std::thread::spawn(move || {
-            observations
-                .call(
-                    &endpoint,
-                    TypedRuntimeCommand::Release {
-                        command_id: command,
-                    },
-                )
-                .map(|reply| reply.backend)
+            observations.call(
+                &endpoint,
+                TypedRuntimeCommand::Release {
+                    command_id: command,
+                },
+            )
         });
         Ok(PausedRelease {
             arrived,
@@ -734,7 +732,7 @@ pub(super) fn run_three_crashes(
     captures: &Path,
     mut after_kill: impl FnMut(crate::pndr_s17_kill_tests::Boundary) -> Check,
 ) -> Check {
-    use crate::pndr_s17_kill_tests::{kill_at_native_boundary, Boundary};
+    use crate::pndr_s17_kill_tests::{Boundary, kill_at_native_boundary};
     for (name, boundary, component) in [
         (
             "T07.kill_signed_private",
@@ -813,12 +811,23 @@ impl ProtectionCases<'_> {
         }
     }
     fn fault(&self, body: &[u8], expected: crate::pndr_send_protection::Error) -> Check {
-        self.control(body)?;
+        self.fault_with_actor(body, expected, true)
+    }
+    fn fault_with_actor(
+        &self,
+        body: &[u8],
+        expected: crate::pndr_send_protection::Error,
+        check_actor: bool,
+    ) -> Check {
         let result = (|| {
+            self.control(body)?;
             let mut source = self
                 .source(self.enrollment, self.until)
                 .map_err(|_| "CASE_ORIGINAL_SOURCE_CONSTRUCTION")?;
             self.exact_source_error(&mut source, expected)?;
+            if !check_actor {
+                return Ok(());
+            }
             self.install(
                 self.source(self.enrollment, self.until)
                     .map_err(|_| "CASE_ORIGINAL_SOURCE_CONSTRUCTION")?,
@@ -869,7 +878,13 @@ impl ProtectionCases<'_> {
     }
     pub(super) fn exact_receipt_intent(&self) -> Check {
         for field in 0..=6 {
-            self.fault(&[4, field], crate::pndr_send_protection::Error::Receipt)?;
+            // Every mismatched field reaches the real source verifier. One
+            // representative also observes both actual guarded actor routes.
+            self.fault_with_actor(
+                &[4, field],
+                crate::pndr_send_protection::Error::Receipt,
+                field == 0,
+            )?;
         }
         Ok(())
     }
@@ -965,13 +980,18 @@ impl ProtectionCases<'_> {
                     && n.role == crate::pndr_send_protection::Role::Note
             })
             .ok_or("CASE_REAL_RECIPIENT_NOTE_REQUIRED")?;
-        self.omit(node)
+        self.omit(node)?;
+        // A held positive check cannot satisfy a newly required retention
+        // horizon. Reuse the real source's retention gate and compare the
+        // original candidate, frames, locks and financial counters across
+        // both actor refusals before restoring its original exact coverage.
+        self.retention_refused()
     }
     /// Invoked on a separately selected writer epoch for each required order.
     /// The parent supplies the actual competing ordered operation; this helper
     /// verifies genuine terminal FENCE bytes and subsequent gate refusal.
     fn actual_fence_certificate(&self) -> Check {
-        use cec_core::pndr_publication::{Committed, Statement, FENCE};
+        use cec_core::pndr_publication::{Committed, FENCE, Statement};
         let terminal = crate::pndr_send_protection::coordinator_request(self.endpoint, 27, &[])
             .map_err(|_| "CASE_ACTUAL_PUBLICATION_FENCE")?;
         let pair = crate::pndr_send_protection::enrollment_context(self.enrollment)
@@ -1017,15 +1037,32 @@ impl ProtectionCases<'_> {
             .lookup_escapes(command, self.obligation.candidate)
             .map_err(|_| "FENCE_ORIGINAL_LOOKUP")?
             .len();
+        need(
+            count == 0
+                && before.successes == 0
+                && before.dispatch.is_empty()
+                && before.export.is_empty(),
+            "FENCE_FIRST_ESCAPE_REQUIRED",
+        )?;
         let pending = self.actor.start_paused_release(phase)?;
         pending.wait_boundary()?;
+        if matches!(phase, EscapePause::BeforeDecision) {
+            // The actual runtime IPC actor wait is 800ms. Keep the real gate
+            // in flight beyond that deadline without changing its operation.
+            std::thread::sleep(Duration::from_millis(1100));
+        }
         self.actual_fence_certificate()?;
         let reply = pending.finish()?;
         match phase {
             EscapePause::BeforeDecision => {
                 need(
-                    reply.status == ResponseStatus::Refused
-                        && reply.error_code == Some(ResponseCode::AuthorityGuarded),
+                    reply.ipc.status == ResponseStatus::Unknown
+                        && reply.ipc.error_code == Some(ResponseCode::QueryCommand),
+                    "FENCE_ACTUAL_IPC_TIMEOUT_UNKNOWN",
+                )?;
+                need(
+                    reply.backend.status == ResponseStatus::Refused
+                        && reply.backend.error_code == Some(ResponseCode::AuthorityGuarded),
                     "FENCE_PRECEDES_REAL_ESCAPE_REFUSAL",
                 )?;
                 self.actor.unchanged_sinks(&before)?;
@@ -1044,8 +1081,8 @@ impl ProtectionCases<'_> {
                 // sink, so a fence in this exact pause window conservatively
                 // refuses delivery while retaining possible exposure.
                 need(
-                    reply.status == ResponseStatus::Refused
-                        && reply.error_code == Some(ResponseCode::AuthorityGuarded),
+                    reply.backend.status == ResponseStatus::Refused
+                        && reply.backend.error_code == Some(ResponseCode::AuthorityGuarded),
                     "REAL_ESCAPE_PRECEDES_FENCE_RETAINED_GUARDED",
                 )?;
                 self.actor.unchanged_sinks(&before)?;

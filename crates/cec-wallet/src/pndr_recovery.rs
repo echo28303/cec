@@ -352,6 +352,10 @@ fn joint_context_hash(original: &Original) -> Result<Id> {
 }
 impl JointDescriptor {
     #[cfg(test)]
+    pub(crate) fn selected_wallet_data(&self) -> Id {
+        self.selection.wallet
+    }
+    #[cfg(test)]
     pub(crate) fn selected_head_data(&self) -> &[u8] {
         &self.selection.head
     }
