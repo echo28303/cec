@@ -339,10 +339,24 @@ def require_generated_profile(run: Path, identity: dict) -> dict:
     descriptor = read_json(run / "network-descriptor.json")
     app_state = read_json(run / "app-state.json", 64 * 1024 * 1024)
     require(type(generated) is dict and type(descriptor) is dict and type(app_state) is dict
-            and generated.get("profile_id_hex") == identity["profile_id_hex"]
-            and descriptor.get("profile_id_hex") == identity["profile_id_hex"]
             and app_state.get("crypto_profile_descriptor_hex")
                 == profile_file(run / "profile/crypto-profile.json").hex(), "RUN_ACTIVE_PROFILE_IDENTITY_MISMATCH")
+    if generated.get("pndr_local_authorization") is True:
+        plan = read_json(run / "normalized-plan.json")
+        require(plan.get("pndr_local_authorization") is True
+                and descriptor.get("schema_version") == "cec-network-descriptor-pndr-public-v1"
+                and descriptor.get("base_profile_id_hex") == identity["profile_id_hex"]
+                and generated.get("base_profile_id_hex") == identity["profile_id_hex"]
+                and generated.get("profile_id_hex") == generated.get("payment_profile_id_hex")
+                == descriptor.get("profile_id_hex")
+                and type(generated.get("payment_profile_id_hex")) is str
+                and re.fullmatch("[0-9a-f]{64}", generated["payment_profile_id_hex"]) is not None,
+                "RUN_PNDR_LOCAL_PROFILE_IDENTITY_MISMATCH")
+    else:
+        require(generated.get("pndr_local_authorization") is None
+                and generated.get("profile_id_hex") == identity["profile_id_hex"]
+                and descriptor.get("profile_id_hex") == identity["profile_id_hex"],
+                "RUN_ACTIVE_PROFILE_IDENTITY_MISMATCH")
     return generated
 
 
@@ -905,12 +919,20 @@ class Run:
         require(profile_artifact_hashes(ROOT / "artifacts", ROOT / "Cargo.lock") == expected,
                 "REFERENCE_PROFILE_ARTIFACT_CHANGED")
         generated = require_generated_profile(self.path, identity)
-        require(self.manifest.get("profile_id_hex") == identity["profile_id_hex"]
+        require(self.manifest.get("profile_id_hex") == generated["profile_id_hex"]
                 and generated.get("config_hash_hex") == self.manifest["config_hash_hex"]
                 and self.manifest.get("driver_sha256") == identity["driver_sha256"]
                 and self.manifest["binaries"].get("driver", {}).get("sha256") == identity["driver_sha256"]
                 and digest(Path(self.binary("driver"))) == identity["driver_sha256"],
                 "RUN_ACTIVE_PROFILE_IDENTITY_MISMATCH")
+        if generated.get("pndr_local_authorization") is True:
+            relative = "pndr-local-authorization.json"
+            require(self.manifest.get("pndr_local_authorization") == relative
+                    and self.manifest["immutable_files_sha256"].get(relative)
+                    == digest(immutable_file(self.path, relative)), "RUN_PNDR_LOCAL_AUTHORIZATION_PIN")
+        else:
+            require("pndr_local_authorization" not in self.manifest,
+                    "RUN_PNDR_LOCAL_SELECTION_REQUIRED")
 
     def validate_anchor_sync(self) -> None:
         # Re-read the fixed run files before any child/launch observation. A
@@ -1673,6 +1695,9 @@ def initialize(args) -> dict:
         commands.append(command([generator, "__plan", str(run / "input-plan.json"), str(run / "normalized-plan.json")],
                                 run / "logs/plan-validation.log", 30))
         plan = read_json(run / "normalized-plan.json")
+        pndr_local = plan.get("pndr_local_authorization") is True
+        require(not pndr_local or not getattr(args, "native_peer_proxies", False),
+                "PNDR_LOCAL_DIRECT_NATIVE_ROUTES_REQUIRED")
         # The plan pins its width, including the legacy schema's default8.
         # Policy is an admission ceiling; retained plans are never rewritten.
         select_threads(resource_policy, "initializer_proof_threads", initializer_proof_threads(plan))
@@ -1816,11 +1841,38 @@ def initialize(args) -> dict:
                 "bound_files": after, "genesis_sha256": genesis_hash, "native_config_sha256": digest(configuration)}))
             config = fresh_node_config(run, run_id, validator, native_roster, plan["local"],
                                        genesis_hash, generated["config_hash_hex"], routes)
+            if pndr_local:
+                config["pndr_local_authorization"] = str(run / "pndr-local-authorization.json")
             write_new(directory / "node.json", encoded(config))
             nodes.append({"operator_id": name, "node_config": f"validators/{name}/node.json", "engine_home": f"validators/{name}/comet-home",
                           "api_address": config["api_address"], "abci_address": config["abci_address"], "engine_rpc": config["engine_rpc"],
                           "engine_node_id": node_ids[index]})
             nodes[-1]["native_guard_directory"] = f"validators/{name}/native-guard"
+        if pndr_local:
+            authorization_nodes = []
+            for public, node, native in zip(generated["validators"], nodes, native_roster):
+                configuration = run / "validators" / node["operator_id"] / "comet-home/config/config.toml"
+                authorization_nodes.append({
+                    "cec_public_key_hex": public["cec_public_key_hex"],
+                    "comet_public_key_hex": public["comet_public_key_hex"],
+                    "transport_peer_id": public["libp2p_peer_id"],
+                    "engine_node_id": node["engine_node_id"],
+                    "api_address": node["api_address"], "abci_address": node["abci_address"],
+                    "engine_rpc": node["engine_rpc"], "engine_p2p_address": native["engine_p2p"],
+                    "transport_address": public["listen_multiaddress"],
+                    "engine_config_path": str(configuration),
+                    "engine_config_sha256_hex": digest(configuration),
+                })
+            authorization = {
+                "schema_version": "cec-pndr-local-network-authorization-v1", "run_id": run_id,
+                "network_id_hex": generated["network_id_hex"], "config_hash_hex": generated["config_hash_hex"],
+                "genesis_hash_hex": generated["genesis_hash_hex"], "engine_genesis_sha256_hex": genesis_hash,
+                "base_profile_id_hex": generated["base_profile_id_hex"],
+                "payment_profile_id_hex": generated["payment_profile_id_hex"], "nodes": authorization_nodes,
+            }
+            # The ledger's strict CJ decoder accepts canonical bytes only.
+            write_new(run / "pndr-local-authorization.json", json.dumps(
+                authorization, sort_keys=True, separators=(",", ":"), allow_nan=False).encode())
         for name in generated["wallet_names"]:
             config = {"schema": "cec-wallet-cli-v1", "wallet_dir": str(run / "wallets" / name), "keyring_dir": str(run / "keyrings" / name),
                 "api_address": nodes[0]["api_address"], "engine_genesis_file": str(run / "engine-genesis.json"),
@@ -1838,6 +1890,8 @@ def initialize(args) -> dict:
         public_files += [str(p.relative_to(run)) for p in sorted((run / "profile").iterdir())]
         public_files += [f"validators/{n['operator_id']}/comet-home/config/{name}" for n in nodes for name in ["genesis.json", "config.toml"]]
         public_files += ["guarded-engine-provenance.json", "original-engine-lock.json"]
+        if pndr_local:
+            public_files.append("pndr-local-authorization.json")
         if native_proxies is not None:
             public_files.append("native-peer-proxies.json")
         immutable = public_files + ["input-plan.json", "normalized-plan.json", "generation-request.json", "resolved-network-input.json"]
@@ -1857,6 +1911,8 @@ def initialize(args) -> dict:
             "wallet_protection": "age-encrypted seeds/journal; separate plaintext owner-only wrapping identities excluded from reports",
             "schema_source_sha256": provenance["sha256"], "driver_sha256": digest(Path(__file__))}
         manifest["network_id_hex"] = generated_network_identity(run, manifest)
+        if pndr_local:
+            manifest["pndr_local_authorization"] = "pndr-local-authorization.json"
         manifest["native_signing_guard_version"] = 1
         manifest["guarded_engine"] = guarded_engine_provenance()
         if native_proxies is not None:

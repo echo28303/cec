@@ -435,41 +435,12 @@ impl WalletV2 {
                 Ok((wallet, fvk, resumed_scan_count))
             })?;
         measure_wallet(trace, Stage::GenesisNoteDiscovery, || {
-            for (index, entry) in genesis.ledger().genesis_entries().iter().enumerate() {
-                let mut notes = Vec::with_capacity(4);
-                for scope in [Scope::External, Scope::Internal] {
-                    for received in entry.trial_decrypt(&fvk.to_ivk(scope)) {
-                        notes.push(received_data(
-                            *entry.entry_id(),
-                            entry.commitments(),
-                            received,
-                            &fvk,
-                            scope,
-                            Some(
-                                (index as u64)
-                                    .checked_mul(2)
-                                    .ok_or(WalletError::Arithmetic)?,
-                            ),
-                        )?);
-                    }
-                }
-                let mut spent = Vec::with_capacity(notes.len());
-                for note in &notes {
-                    if completed
-                        .commitment(note.position.ok_or(WalletError::Note)?)
-                        .map_err(history)?
-                        != note.commitment
-                    {
-                        return Err(WalletError::Note);
-                    }
-                    if completed.spend(&note.nullifier).map_err(history)?.is_some() {
-                        spent.push(note.nullifier);
-                    }
-                }
-                wallet
-                    .store
-                    .stage_scan_chunk(&notes, &spent, resumed_scan_count)?;
-            }
+            wallet.stage_verified_genesis_notes(
+                genesis,
+                &mut completed,
+                &fvk,
+                resumed_scan_count,
+            )?;
             Ok(())
         })?;
         let scan_owner = wallet
@@ -540,6 +511,52 @@ impl WalletV2 {
         })?;
         Ok((wallet, view))
     }
+    /// Reuse authenticated genesis note discovery for migration and the bounded
+    /// local-network lab initializer. Every position is checked against replay.
+    pub(crate) fn stage_verified_genesis_notes(
+        &mut self,
+        genesis: &cec_abci::genesis::ApplicationGenesis,
+        completed: &mut cec_abci::incremental::CompletedReplay,
+        fvk: &FullViewingKey,
+        resumed_scan_count: u64,
+    ) -> Result<()> {
+        for (index, entry) in genesis.ledger().genesis_entries().iter().enumerate() {
+            let mut notes = Vec::with_capacity(4);
+            for scope in [Scope::External, Scope::Internal] {
+                for received in entry.trial_decrypt(&fvk.to_ivk(scope)) {
+                    notes.push(received_data(
+                        *entry.entry_id(),
+                        entry.commitments(),
+                        received,
+                        &fvk,
+                        scope,
+                        Some(
+                            (index as u64)
+                                .checked_mul(2)
+                                .ok_or(WalletError::Arithmetic)?,
+                        ),
+                    )?);
+                }
+            }
+            let mut spent = Vec::with_capacity(notes.len());
+            for note in &notes {
+                if completed
+                    .commitment(note.position.ok_or(WalletError::Note)?)
+                    .map_err(history)?
+                    != note.commitment
+                {
+                    return Err(WalletError::Note);
+                }
+                if completed.spend(&note.nullifier).map_err(history)?.is_some() {
+                    spent.push(note.nullifier);
+                }
+            }
+            self.store
+                .stage_scan_chunk(&notes, &spent, resumed_scan_count)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn from_store(store: WalletStore) -> Self {
         Self {
             store,

@@ -138,6 +138,9 @@ pub struct Plan {
     pub swap_contract: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swap_fee_policy_id_hex: Option<String>,
+    /// Explicit local-only selection; compiling the feature never selects it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pndr_local_authorization: Option<bool>,
 }
 fn identifier(value: &str) -> bool {
     !value.is_empty()
@@ -162,6 +165,39 @@ impl Plan {
     pub fn validate(&self) -> Result<()> {
         let limits = &self.consensus_limits;
         let local = &self.local;
+        if let Some(selected) = self.pndr_local_authorization {
+            if !selected
+                || !cfg!(feature = "pndr-local-network-candidate")
+                || self.mode != "cec"
+                || self.validator_count != 4
+                || self.recovery_contract.is_some()
+                || self.swap_contract.is_some()
+                || self.swap_fee_policy_id_hex.is_some()
+                || self.wallets.len() != 3
+                || !["alice", "bob", "carol"]
+                    .iter()
+                    .all(|name| self.wallets.iter().any(|wallet| wallet.name == *name))
+                || self.wallets.iter().any(|wallet| {
+                    if wallet.name == "alice" {
+                        wallet.allocations_atomic.is_empty()
+                            || wallet.allocations_atomic.iter().any(|value| {
+                                !cj::decimal_amount(value, i64::MAX as u64)
+                                    .is_ok_and(|amount| amount > 0)
+                            })
+                    } else {
+                        !wallet.allocations_atomic.is_empty()
+                    }
+                })
+            {
+                return Err("LAB_PNDR_LOCAL_SELECTION".into());
+            }
+            #[cfg(feature = "pndr-local-network-candidate")]
+            if limits.max_transaction_bytes != cec_crypto::pndr_public::T_LEN
+                || limits.max_frame_bytes > 65536
+            {
+                return Err("LAB_PNDR_LOCAL_CAPACITY".into());
+            }
+        }
         if self.schema != "cec-lab-plan-v0"
             || !matches!(self.mode.as_str(), "cec" | "bft-control")
             || !(1..=16).contains(&self.validator_count)
@@ -386,7 +422,9 @@ fn with_created_wallet<T>(
         &run.join("wallets").join(&plan.name),
         &run.join("keyrings").join(&plan.name),
         network.network_id(),
-        network.profile_id(),
+        // This setup-only encrypted seed container uses the unchanged base
+        // wallet format. Candidate funding is imported by its explicit adapter.
+        network.base_profile_id(),
     )?;
     work(&mut wallet)
 }
@@ -521,8 +559,25 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
         descriptor_value["swap_contract"] = json!(contract);
         descriptor_value["swap_fee_policy_id_hex"] = json!(plan.swap_fee_policy_id_hex);
     }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    if plan.pndr_local_authorization == Some(true) {
+        descriptor_value["schema_version"] = json!("cec-network-descriptor-pndr-public-v1");
+        descriptor_value["profile_id_hex"] =
+            json!(hex::encode(cec_crypto::pndr_public::descriptor_id()));
+        descriptor_value["base_profile_id_hex"] =
+            json!(hex::encode(cec_crypto::reference_profile_id()));
+    }
     let descriptor = cj::encode(&descriptor_value)?;
-    let network = NetworkDescriptor::parse(&descriptor)?;
+    let network = {
+        #[cfg(feature = "pndr-local-network-candidate")]
+        if plan.pndr_local_authorization == Some(true) {
+            NetworkDescriptor::parse_pndr_evaluation(&descriptor)?
+        } else {
+            NetworkDescriptor::parse(&descriptor)?
+        }
+        #[cfg(not(feature = "pndr-local-network-candidate"))]
+        NetworkDescriptor::parse(&descriptor)?
+    };
     network.roster().verify_possession(nonce, &possession)?;
     json_new(
         &run.join("key-possession.json"),
@@ -557,16 +612,37 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
     let wallet_creation_end_ns = timestamp()?;
     let genesis_funding_start_ns = timestamp()?;
     let artifacts = generate_genesis(&crypto, &network, &allocations)?;
-    let ledger = Ledger::initialize(
-        &crypto,
-        &descriptor,
-        &artifacts.metadata,
-        &artifacts.bundles,
-    )?;
+    let ledger = {
+        #[cfg(feature = "pndr-local-network-candidate")]
+        if plan.pndr_local_authorization == Some(true) {
+            Ledger::initialize_pndr_evaluation(
+                &crypto,
+                &descriptor,
+                &artifacts.metadata,
+                &artifacts.bundles,
+            )?
+        } else {
+            Ledger::initialize(
+                &crypto,
+                &descriptor,
+                &artifacts.metadata,
+                &artifacts.bundles,
+            )?
+        }
+        #[cfg(not(feature = "pndr-local-network-candidate"))]
+        Ledger::initialize(
+            &crypto,
+            &descriptor,
+            &artifacts.metadata,
+            &artifacts.bundles,
+        )?
+    };
     let genesis_funding_end_ns = timestamp()?;
     let genesis_scan_start_ns = timestamp()?;
-    for wallet_plan in &plan.wallets {
-        with_initialized_wallet(run, wallet_plan, &crypto, &ledger, |_| Ok(()))?;
+    if plan.pndr_local_authorization.is_none() {
+        for wallet_plan in &plan.wallets {
+            with_initialized_wallet(run, wallet_plan, &crypto, &ledger, |_| Ok(()))?;
+        }
     }
     let genesis_scan_end_ns = timestamp()?;
     let profile = ProfileArtifacts::embedded();
@@ -628,7 +704,7 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
         &run.join("resolved-network-input.json"),
         &cj::encode(&resolved)?,
     )?;
-    let public = json!({"schema":"cec-lab-generated-v0","mode":plan.mode,"network_id_hex":hex::encode(ledger.context().network),
+    let mut public = json!({"schema":"cec-lab-generated-v0","mode":plan.mode,"network_id_hex":hex::encode(ledger.context().network),
         "config_hash_hex":hex::encode(ledger.context().config),"profile_id_hex":hex::encode(ledger.context().profile),
         "genesis_hash_hex":hex::encode(ledger.genesis_hash()),"genesis_state_hash_hex":hex::encode(ledger.state_hash()),
         "genesis_root_hex":hex::encode(ledger.root()),"issued_atomic":ledger.issued().to_string(),
@@ -638,7 +714,7 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
             "initializer_proof_threads_requested":plan.local.initializer_proof_threads,
             "initializer_proof_threads_actual":initializer_threads,
             "certificate_max_bytes":Certificate::max_size(ledger.descriptor().roster())?,
-            "payment_bytes":cec_crypto::PAYMENT_BYTES,
+            "payment_bytes":network.payment_bytes(),
             "swap_lock_bytes":cec_crypto::swap::SWAP_LOCK_BYTES,
             "swaps_enabled":network.swaps_enabled(),
             "quorum":network.roster().quorum(),
@@ -647,6 +723,13 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
             "genesis_allocation_count":allocations.len(),
             "wallet_count":plan.wallets.len(),
             "max_wallets":MAX_WALLETS,"max_allocations":MAX_ALLOCATIONS}});
+    if plan.pndr_local_authorization == Some(true) {
+        public["pndr_local_authorization"] = json!(true);
+        public["base_profile_id_hex"] = json!(hex::encode(cec_crypto::reference_profile_id()));
+        public["payment_profile_id_hex"] = json!(hex::encode(network.profile_id()));
+        public["wallet_initialization"] =
+            json!("fresh-encrypted-seeds-only; explicit PNDR wallet adapter required");
+    }
     json_new(&run.join("generated-public.json"), &public)?;
     if let Some(path) = timings_path {
         json_new(
@@ -674,6 +757,38 @@ pub fn load_genesis(run: &Path) -> Result<ApplicationGenesis> {
     let manifest: Value = read_json(&run.join("manifest.json"))?;
     let generated: Value = read_json(&run.join("generated-public.json"))?;
     let profile = ProfileFiles::load(&run.join("profile"))?;
+    if let Some(relative) = manifest.get("pndr_local_authorization") {
+        if relative.as_str() != Some("pndr-local-authorization.json")
+            || generated.get("pndr_local_authorization") != Some(&json!(true))
+        {
+            return Err("LAB_PNDR_LOCAL_MANIFEST".into());
+        }
+        let authorization_path = run.join("pndr-local-authorization.json");
+        if fs::symlink_metadata(&authorization_path)?
+            .file_type()
+            .is_symlink()
+            || fs::metadata(&authorization_path)?.len() > MAX_INPUT
+            || manifest["immutable_files_sha256"]["pndr-local-authorization.json"].as_str()
+                != Some(sha256(&authorization_path)?.as_str())
+        {
+            return Err("LAB_PNDR_LOCAL_AUTHORIZATION_PIN".into());
+        }
+        #[cfg(feature = "pndr-local-network-candidate")]
+        return Ok(ApplicationGenesis::load_pndr_local_candidate(
+            &run.join("bin/cec-engine-observer"),
+            &run.join("engine-genesis.json"),
+            id(manifest["engine_genesis_sha256"]
+                .as_str()
+                .ok_or("LAB_MANIFEST")?)?,
+            id(generated["config_hash_hex"]
+                .as_str()
+                .ok_or("LAB_MANIFEST")?)?,
+            profile.artifacts(),
+            &fs::read(&authorization_path)?,
+        )?);
+        #[cfg(not(feature = "pndr-local-network-candidate"))]
+        return Err("LAB_PNDR_LOCAL_FEATURE_REQUIRED".into());
+    }
     Ok(ApplicationGenesis::load(
         &run.join("bin/cec-engine-observer"),
         &run.join("engine-genesis.json"),
@@ -914,12 +1029,20 @@ pub fn replay_identity(run: &Path, blocks: &Path, height: u64) -> Result<Value> 
             "block_file_sha256":hex::encode(evidence.block_file_sha256),"commit_file_sha256":hex::encode(evidence.commit_file_sha256)}));
     }
     let ledger = history.ledger();
-    Ok(
-        json!({"schema":"cec-authenticated-prefix-v1","summary":replay_summary(&history),"blocks":identities,
+    let result = json!({"schema":"cec-authenticated-prefix-v1","summary":replay_summary(&history),"blocks":identities,
         "context":{"engine_genesis_sha256":hex::encode(history.engine_genesis_sha256()),"chain_id":ledger.chain_id(),
         "network_id_hex":hex::encode(ledger.context().network),"config_hash_hex":hex::encode(ledger.context().config),
-        "profile_id_hex":hex::encode(ledger.context().profile),"genesis_hash_hex":hex::encode(ledger.genesis_hash())}}),
-    )
+        "profile_id_hex":hex::encode(ledger.context().profile),"genesis_hash_hex":hex::encode(ledger.genesis_hash())}});
+    #[cfg(feature = "pndr-local-network-candidate")]
+    let result = if ledger.descriptor().is_pndr_public_candidate() {
+        let mut result = result;
+        result["accepted_ordinary_tx_ids"] =
+            json!(ledger.applied().keys().map(hex::encode).collect::<Vec<_>>());
+        result
+    } else {
+        result
+    };
+    Ok(result)
 }
 pub fn sha256(path: &Path) -> Result<String> {
     Ok(hex::encode(Sha256::digest(fs::read(path)?)))
@@ -1019,6 +1142,44 @@ mod tests {
             }))
             .collect();
         plan
+    }
+
+    #[test]
+    fn pndr_local_plan_requires_explicit_feature_and_only_alice_funding() {
+        let mut plan = benchmark_plan();
+        assert!(plan.pndr_local_authorization.is_none());
+        assert!(
+            serde_json::to_value(&plan)
+                .unwrap()
+                .get("pndr_local_authorization")
+                .is_none()
+        );
+        plan.pndr_local_authorization = Some(true);
+        plan.validator_count = 4;
+        plan.wallets = ["alice", "bob", "carol"]
+            .into_iter()
+            .map(|name| WalletPlan {
+                name: name.into(),
+                allocations_atomic: if name == "alice" {
+                    vec!["1000".into()]
+                } else {
+                    vec![]
+                },
+            })
+            .collect();
+        #[cfg(feature = "pndr-local-network-candidate")]
+        {
+            plan.consensus_limits.max_transaction_bytes = cec_crypto::pndr_public::T_LEN;
+            plan.consensus_limits.max_frame_bytes = 65536;
+            plan.validate().unwrap();
+        }
+        #[cfg(not(feature = "pndr-local-network-candidate"))]
+        assert!(plan.validate().is_err());
+        plan.wallets[1].allocations_atomic.push("1".into());
+        assert!(plan.validate().is_err());
+        plan.wallets[1].allocations_atomic.clear();
+        plan.pndr_local_authorization = Some(false);
+        assert!(plan.validate().is_err());
     }
 
     #[test]

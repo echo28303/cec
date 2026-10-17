@@ -50,6 +50,9 @@ pub struct NetworkDescriptor {
     boot_id: Id,
     profile_id: Id,
     pndr_evaluation: bool,
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub(crate) local_authorization:
+        Option<std::sync::Arc<crate::local_authorization::LocalPndrAuthorization>>,
     mode: Mode,
     recovery_enabled: bool,
     recovery_v2_enabled: bool,
@@ -308,6 +311,8 @@ impl NetworkDescriptor {
             boot_id: hash("BOOT", &[raw])?,
             profile_id,
             pndr_evaluation,
+            #[cfg(feature = "pndr-local-network-candidate")]
+            local_authorization: None,
             mode,
             recovery_enabled,
             recovery_v2_enabled,
@@ -336,7 +341,17 @@ impl NetworkDescriptor {
         self.pndr_evaluation
     }
     pub fn network_admission_allowed(&self) -> bool {
+        #[cfg(feature = "pndr-local-network-candidate")]
+        if self.pndr_evaluation && self.local_authorization.is_some() {
+            return true;
+        }
         !self.pndr_evaluation
+    }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn local_pndr_authorization(
+        &self,
+    ) -> Option<&crate::local_authorization::LocalPndrAuthorization> {
+        self.local_authorization.as_deref()
     }
     pub fn base_profile_id(&self) -> Id {
         reference_profile_id()

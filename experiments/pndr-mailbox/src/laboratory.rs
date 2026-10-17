@@ -15,10 +15,17 @@ use zeroize::Zeroizing;
 pub const PRIVATE: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S12h/attempt-01";
 pub const PRIVATE_S17: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/attempt-01";
 pub const PRIVATE_S17_RESUMPTION: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/resumption-01";
+pub const PRIVATE_S18: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S18/attempt-01";
 pub const PRIVATE_S13: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S13/attempt-01";
 pub fn is_s17_path(path: &Path) -> bool {
     path.is_absolute()
         && [PRIVATE_S17, PRIVATE_S17_RESUMPTION].iter().any(|root| path.starts_with(root))
+        && path.components().all(|part| matches!(part,
+            std::path::Component::Normal(_) | std::path::Component::RootDir))
+}
+pub fn is_s18_path(path: &Path) -> bool {
+    path.is_absolute()
+        && path.starts_with(PRIVATE_S18)
         && path.components().all(|part| matches!(part,
             std::path::Component::Normal(_) | std::path::Component::RootDir))
 }
@@ -35,6 +42,15 @@ mod s17_scope_tests {
         }
         assert!(!is_s17_path(Path::new("/tmp/s17")));
         assert!(!is_s17_path(Path::new(PRIVATE_S13)));
+        assert!(!is_s17_path(Path::new(PRIVATE_S18)));
+    }
+    #[test]
+    fn s18_is_a_separate_exact_scope() {
+        assert!(is_s18_path(Path::new(PRIVATE_S18)));
+        assert!(is_s18_path(&Path::new(PRIVATE_S18).join("hop-0/send")));
+        assert!(!is_s18_path(Path::new(PRIVATE_S17)));
+        assert!(!is_s18_path(Path::new(&format!("{PRIVATE_S18}-other"))));
+        assert!(!is_s18_path(Path::new(&format!("{PRIVATE_S18}/../outside"))));
     }
 }
 pub fn need(b: bool) -> Result<()> {
@@ -50,7 +66,8 @@ pub fn inside(path: &Path) -> Result<()> {
         path.is_absolute()
             && (path.starts_with(PRIVATE)
                 || path.starts_with(PRIVATE_S13)
-                || is_s17_path(path))
+                || is_s17_path(path)
+                || is_s18_path(path))
             && path.components().all(|c| {
                 matches!(
                     c,
@@ -828,4 +845,89 @@ pub fn provision_s17_domain(
         Some(seed),
         delivery_only,
     )
+}
+
+/// S18 reuses provider authentication and quotas under its own bounded root.
+/// Recipient delivery and sender recovery are independent namespaces; sharing
+/// the native owner's identity does not transfer a journal writer capability.
+pub fn provision_s18_domain(
+    root: &Path,
+    network: p::Id,
+    session: p::Id,
+    clock_path: &Path,
+    seed: &[u8; 32],
+    delivery_only: bool,
+) -> Result<Original> {
+    need(is_s18_path(root) && is_s18_path(clock_path))?;
+    provision_domain(
+        root,
+        network,
+        session,
+        Arc::new(Metrics::default()),
+        Arc::new(LogicalClock(clock_path.to_owned())),
+        false,
+        Some(seed),
+        delivery_only,
+    )
+}
+
+/// Reopen the exact original S18 namespace, retaining every signed capability.
+/// Store open verifies the persisted configuration, signing seed, and ledger;
+/// this path never provisions or signs replacement credentials.
+pub fn reopen_s18_domain(root: &Path, clock_path: &Path) -> Result<Original> {
+    need(is_s18_path(root) && is_s18_path(clock_path))?;
+    for name in ["config", "seed", "db"] {
+        match std::fs::symlink_metadata(root.join(name)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(Error::MissingObject),
+            Err(_) => return Err(Error::StorageUnavailable),
+            Ok(_) => (),
+        }
+    }
+    let m = Arc::new(Metrics::default());
+    let store = Store::open_with_clock(
+        root, m.clone(), Arc::new(LogicalClock(clock_path.to_owned())),
+    )?;
+    let pin = store.pin();
+    let raw = read_config(root)?;
+    let (base11, journal_raw) = j::config_sections(&raw)?;
+    let (base, funding, _) = c::config_sections(base11)?;
+    let mut r = Cursor::new(base);
+    r.tag(b"PNDRS09N\x01")?;
+    need(r.array::<32>()? == *pin.network())?;
+    let namespace = r.array()?;
+    need(r.array::<32>()? == *pin.public_key())?;
+    let limits = Limits {
+        objects: u32::from_be_bytes(r.array()?),
+        bytes: u64::from_be_bytes(r.array()?),
+    };
+    let n = usize::from(r.byte()?);
+    need((2..=8).contains(&n))?;
+    let mut capabilities = Vec::new();
+    for _ in 0..n {
+        capabilities.push(p::Capability::parse(r.take(p::CAP_LEN)?, &pin, &m)?);
+    }
+    r.end()?;
+    let seed = super::private_read(root, "seed", 32)?;
+    let mut fixed = Zeroizing::new([0; 32]);
+    need(seed.len() == fixed.len())?;
+    fixed.copy_from_slice(&seed);
+    let signer = p::ServiceSigner::from_seed(&fixed, *pin.network(), m.clone())?;
+    need(signer.pin.public_key() == pin.public_key())?;
+    let funded = a::FundedConfig::parse(&funding, &signer, &capabilities, limits, &m)?;
+    let journal = j::JournalConfig::parse(
+        journal_raw, base11, namespace, &funded.policy, &signer, &m,
+    )?;
+    need(journal.enrollment.encode() == store.enrollment12()?.encode())?;
+    let readcap = capabilities.iter().find(|cap| cap.grant().right == 2)
+        .ok_or(Error::IntegrityFailure)?.clone();
+    let catalog = catalog_from_config(root, &funded.policy, pin, readcap, &m)?;
+    need(read_config(root)?.as_slice() == raw.as_slice())?;
+    Ok(Original {
+        root: root.to_owned(), catalog, enrollment: journal.enrollment,
+        credentials: j::Credentials {
+            writer: journal.writer, read: journal.read, recovery: journal.recovery,
+        },
+        puts: capabilities.into_iter().filter(|cap| cap.grant().right == 1).collect(),
+        permissions: funded.permissions,
+    })
 }

@@ -216,7 +216,7 @@ pub(super) fn wrap_config(
     }
     Ok(v)
 }
-pub(super) fn config_sections(raw: &[u8]) -> Result<(&[u8], &[u8], &[u8])> {
+pub(crate) fn config_sections(raw: &[u8]) -> Result<(&[u8], &[u8], &[u8])> {
     if raw.len() > MAX_CONFIG || raw.len() < 9 || &raw[..9] != b"PNDRS11N\x01" {
         return Err(Error::IntegrityFailure);
     }

@@ -46,6 +46,29 @@ impl DeliveryService {
     }
 }
 impl RecipientDelivery {
+    pub fn catalog(&self, domain: usize) -> Result<c::VerifiedCatalogPrefix> {
+        let service = self.services.get(domain).ok_or(Error::Invalid)?;
+        catalog(&service.endpoint, &service.catalog, &self.m)
+    }
+
+    pub fn reopen(
+        pair: w::Pair,
+        originals: [l::Original; 2],
+        work: PathBuf,
+        clock: PathBuf,
+    ) -> Result<Self> {
+        let [a, b] = originals;
+        pndr_mailbox::private_root(&work)?;
+        Ok(Self {
+            pair,
+            services: [DeliveryService::from_original(a)?, DeliveryService::from_original(b)?],
+            work,
+            clock,
+            protection_seconds: 80,
+            m: Metrics::default(),
+        })
+    }
+
     pub fn new(
         pair: w::Pair,
         originals: [l::Original; 2],

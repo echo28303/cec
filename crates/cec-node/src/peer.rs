@@ -69,12 +69,34 @@ pub fn cheap_payment(node: &Node, raw: &[u8]) -> Result<()> {
 /// Public header kinds choose a protocol path only; native verification still
 /// authenticates the complete bytes before signing or ledger acceptance.
 pub fn payment_kind(node: &Node, raw: &[u8]) -> Result<u8> {
+    if node.descriptor.is_pndr_public_candidate() {
+        cheap_payment_for(node, raw, 1)?;
+        return Ok(1);
+    }
     let kind = *raw.get(114).ok_or(Code::Malformed)?;
     cheap_payment_for(node, raw, kind)?;
     Ok(kind)
 }
 pub fn cheap_payment_for(node: &Node, raw: &[u8], kind: u8) -> Result<()> {
     node.require_network_admission()?;
+    if node.descriptor.is_pndr_public_candidate() {
+        if kind != 1 {
+            return Err(Code::FastPathDisabled);
+        }
+        if raw.len() > node.descriptor.limits().max_transaction_bytes {
+            return Err(Code::Malformed);
+        }
+        node.writer
+            .crypto()
+            .selected_anchor_hint(
+                raw,
+                &node.genesis.ledger().payment_context(),
+                &node.genesis.ledger().genesis_hash(),
+                node.descriptor.payment_profile(),
+            )
+            .map_err(error::crypto)?;
+        return Ok(());
+    }
     cheap_payment_context(
         &node.context,
         node.descriptor.fee(),
@@ -219,20 +241,27 @@ pub fn unknown_anchor_hint(node: &Node, bytes: &[u8]) -> Option<Id> {
             payment
         }
         5 => {
-            Receipt::decode(
+            Receipt::decode_selected(
                 frame.body,
                 &node.context,
                 node.descriptor.roster(),
                 limits.max_transaction_bytes,
+                node.descriptor.receipt_profile(),
             )
             .ok()?
             .payment
         }
         _ => return None,
     };
-    cec_crypto::unverified_anchor_hint(payment, &node.genesis.ledger().payment_context())
+    node.writer
+        .crypto()
+        .selected_anchor_hint(
+            payment,
+            &node.genesis.ledger().payment_context(),
+            &node.genesis.ledger().genesis_hash(),
+            node.descriptor.payment_profile(),
+        )
         .ok()
-        .map(|hint| hint.root())
 }
 pub fn parse_vote(
     node: &Node,

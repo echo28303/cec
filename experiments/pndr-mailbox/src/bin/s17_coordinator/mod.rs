@@ -10,6 +10,7 @@ use std::{
 };
 mod controls;
 mod delivery;
+mod s18;
 #[cfg(test)]
 mod native_batch_tests;
 use delivery::RecipientDelivery;
@@ -26,6 +27,7 @@ struct Driver {
     recipient: RecipientDelivery,
     domains: [p::Id; 2],
     children: Vec<Child>,
+    child_receipt_root: PathBuf,
     upload: Option<[Upload; 4]>,
     draft: Option<w::Statement>,
     owner_backend: PathBuf,
@@ -171,41 +173,20 @@ fn enrollment(out: &mut Vec<u8>, e: &c::Enrollment, domain: p::Id) -> Result<()>
     out.extend(e.max_events().to_be_bytes());
     Ok(())
 }
-fn provision(
+fn assemble_driver(
     root: &Path,
     alice: PathBuf,
-    bob: PathBuf,
     clock: PathBuf,
-    exe: &Path,
     owner_backend: PathBuf,
     owner_worker_path: PathBuf,
     owner_worker_hash: p::Id,
+    originals: [Vec<u8>; 2],
+    a: l::Original,
+    ar: l::Original,
+    b: l::Original,
+    br: l::Original,
+    domains: [p::Id; 2],
 ) -> Result<Driver> {
-    l::need(l::is_s17_path(root))?;
-    pndr_mailbox::private_root(root)?;
-    let originals: [Vec<u8>; 2] = [l::read(&alice, 160)?.to_vec(), l::read(&bob, 160)?.to_vec()];
-    let network: [u8; 32] = originals[0][..32].try_into().map_err(|_| Error::Invalid)?;
-    // Both enrolled owners refer to the same offline native network.
-    l::need(originals[1][..32] == network)?;
-    let sessions = [l::random()?, l::random()?];
-    let seeds = [
-        zeroize::Zeroizing::new(l::random()?),
-        zeroize::Zeroizing::new(l::random()?),
-    ];
-    let roots = [
-        root.join("sa"),
-        root.join("ra"),
-        root.join("sb"),
-        root.join("rb"),
-    ];
-    let mut a = l::provision_s17_domain(&roots[0], network, sessions[0], &clock, &seeds[0], false)?;
-    let mut ar = l::provision_s17_domain(&roots[1], network, sessions[1], &clock, &seeds[0], true)?;
-    let mut b = l::provision_s17_domain(&roots[2], network, sessions[0], &clock, &seeds[1], false)?;
-    let mut br = l::provision_s17_domain(&roots[3], network, sessions[1], &clock, &seeds[1], true)?;
-    if a.enrollment.pin.public_key() > b.enrollment.pin.public_key() {
-        std::mem::swap(&mut a, &mut b);
-        std::mem::swap(&mut ar, &mut br);
-    }
     let m = Arc::new(Metrics::default());
     let sender_pair = pair(
         originals[0]
@@ -229,10 +210,6 @@ fn provision(
         Store::open_with_clock(&o.root, m.clone(), Arc::new(l::LogicalClock(clock.clone())))?
             .enroll_publication(&sender_pair, i as u8, [0; 32])?;
     }
-    let groups = [
-        [a.root.clone(), ar.root.clone()],
-        [b.root.clone(), br.root.clone()],
-    ];
     let sender = coordinator(
         sender_pair,
         [service(a), service(b)],
@@ -269,11 +246,12 @@ fn provision(
         .custom_flags(libc::O_NOFOLLOW)
         .open(&owner_worker_path)
         .map_err(|_| Error::Denied)?;
-    let mut driver = Driver {
+    let driver = Driver {
         sender,
         recipient,
-        domains: [l::random()?, l::random()?],
+        domains,
         children: vec![],
+        child_receipt_root: root.to_path_buf(),
         upload: None,
         draft: None,
         owner_backend,
@@ -316,6 +294,51 @@ fn provision(
     let mut writer_context = writer.generation.to_be_bytes().to_vec();
     writer_context.extend(writer.session);
     l::write(&root.join("writer-context"), &writer_context)?;
+    Ok(driver)
+}
+fn provision(
+    root: &Path,
+    alice: PathBuf,
+    bob: PathBuf,
+    clock: PathBuf,
+    exe: &Path,
+    owner_backend: PathBuf,
+    owner_worker_path: PathBuf,
+    owner_worker_hash: p::Id,
+) -> Result<Driver> {
+    l::need(l::is_s17_path(root))?;
+    pndr_mailbox::private_root(root)?;
+    let originals: [Vec<u8>; 2] = [l::read(&alice, 160)?.to_vec(), l::read(&bob, 160)?.to_vec()];
+    let network: [u8; 32] = originals[0][..32].try_into().map_err(|_| Error::Invalid)?;
+    // Both enrolled owners refer to the same offline native network.
+    l::need(originals[1][..32] == network)?;
+    let sessions = [l::random()?, l::random()?];
+    let seeds = [
+        zeroize::Zeroizing::new(l::random()?),
+        zeroize::Zeroizing::new(l::random()?),
+    ];
+    let roots = [
+        root.join("sa"),
+        root.join("ra"),
+        root.join("sb"),
+        root.join("rb"),
+    ];
+    let mut a = l::provision_s17_domain(&roots[0], network, sessions[0], &clock, &seeds[0], false)?;
+    let mut ar = l::provision_s17_domain(&roots[1], network, sessions[1], &clock, &seeds[0], true)?;
+    let mut b = l::provision_s17_domain(&roots[2], network, sessions[0], &clock, &seeds[1], false)?;
+    let mut br = l::provision_s17_domain(&roots[3], network, sessions[1], &clock, &seeds[1], true)?;
+    if a.enrollment.pin.public_key() > b.enrollment.pin.public_key() {
+        std::mem::swap(&mut a, &mut b);
+        std::mem::swap(&mut ar, &mut br);
+    }
+    let groups = [
+        [a.root.clone(), ar.root.clone()],
+        [b.root.clone(), br.root.clone()],
+    ];
+    let mut driver = assemble_driver(
+        root, alice, clock.clone(), owner_backend, owner_worker_path,
+        owner_worker_hash, originals, a, ar, b, br, [l::random()?, l::random()?],
+    )?;
     for (i, group) in groups.iter().enumerate() {
         let plan = root.join(format!("provider-{i}.plan"));
         let mut bytes = TAG.to_vec();
@@ -1163,12 +1186,7 @@ impl Drop for Driver {
             };
             if let Some(status) = status {
                 let _ = l::write(
-                    &self
-                        .sender
-                        .work
-                        .parent()
-                        .unwrap()
-                        .join(format!("provider-{i}.exit")),
+                    &self.child_receipt_root.join(format!("provider-{i}.exit")),
                     &status.into_raw().to_be_bytes(),
                 );
             }
@@ -1207,6 +1225,9 @@ fn run() -> Result<()> {
     let args: Vec<_> = std::env::args_os().collect();
     l::need(args.len() == 2)?;
     let raw = l::read(Path::new(&args[1]), 8192)?;
+    if raw.starts_with(s18::TAG) {
+        return s18::run(&raw);
+    }
     let mut r = l::Cursor::new(&raw);
     r.tag(TAG)?;
     let role = r.byte()?;

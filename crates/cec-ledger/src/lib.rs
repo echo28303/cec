@@ -1,6 +1,8 @@
 //! Deterministic, native-verified CEC genesis and checkpoint transitions.
 //! No network, database, clock, local reservations, worker cache or peer fetch.
 pub mod descriptor;
+#[cfg(feature = "pndr-local-network-candidate")]
+pub mod local_authorization;
 pub mod genesis_import_observation;
 pub mod page_store;
 pub mod paged_state;

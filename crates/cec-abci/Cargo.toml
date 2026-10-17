@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
+pndr-local-network-candidate = ["pndr-ledger-candidate", "cec-ledger/pndr-local-network-candidate", "cec-store/pndr-local-network-candidate"]
 local-fault-tests = []
 pndr-ledger-candidate = ["cec-core/pndr-ledger-candidate", "cec-crypto/pndr-ledger-candidate", "cec-ledger/pndr-ledger-candidate"]
 

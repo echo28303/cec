@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
+pndr-local-network-candidate = ["pndr-send-candidate"]
 pndr-send-candidate = ["pndr-note-import-candidate", "pndr-recovery-candidate"]
 pndr-note-import-candidate = ["pndr-ledger-candidate"]
 pndr-recovery-candidate = []

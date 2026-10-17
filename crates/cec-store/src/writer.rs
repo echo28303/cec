@@ -2085,7 +2085,10 @@ impl Inner {
         phase: Phase,
         tx: Id,
     ) -> Result<VoteOutcome, StoreError> {
-        if !self.state.ledger.descriptor().network_admission_allowed() {
+        if !self.state.ledger.descriptor().network_admission_allowed()
+            || (self.state.ledger.descriptor().is_pndr_public_candidate()
+                && phase == Phase::Recover)
+        {
             return Err(StoreError::FastPathDisabled);
         }
         if self.failed || self.state.integrity_halt || self.state.local.halted() {
@@ -2599,7 +2602,11 @@ impl DurableWriter {
         self.check_request_size(payment.len(), 0)?;
         {
             let g = self.lock()?;
-            let tx = cec_crypto::transaction_id(payment);
+            let tx = if g.state.ledger.descriptor().is_pndr_public_candidate() {
+                g.state.ledger.descriptor().payment_id(payment)?
+            } else {
+                cec_crypto::transaction_id(payment)
+            };
             if !g.state.intents.contains(&(Phase::Reserve, tx)) {
                 g.check_new_intent()?;
             }
@@ -2646,7 +2653,11 @@ impl DurableWriter {
             Outcome::NewIntent | Outcome::ExistingIntent => g.sign(
                 &self.crypto,
                 Phase::Publish,
-                cec_crypto::transaction_id(payment),
+                *validated
+                    .payment
+                    .as_ref()
+                    .ok_or(StoreError::Integrity)?
+                    .tx_id(),
             ),
         }
     }
@@ -2895,7 +2906,7 @@ impl DurableWriter {
             return Err(StoreError::Configuration);
         }
         let g = self.lock()?;
-        if g.state.ledger.descriptor().is_pndr_public_candidate()
+        if !g.state.ledger.descriptor().network_admission_allowed()
             && matches!(
                 family,
                 "reserve_history" | "reserve_votes" | "publish_votes" | "evidence"
@@ -2933,11 +2944,16 @@ impl DurableWriter {
             return Err(StoreError::Limit);
         }
         let g = self.lock()?;
-        if g.state.ledger.descriptor().is_pndr_public_candidate()
+        if !g.state.ledger.descriptor().network_admission_allowed()
             && matches!(
                 kind,
                 ArtifactKind::ReserveVote | ArtifactKind::PublishVote | ArtifactKind::RecoverVote
             )
+        {
+            return Err(StoreError::FastPathDisabled);
+        }
+        if g.state.ledger.descriptor().is_pndr_public_candidate()
+            && kind == ArtifactKind::RecoverVote
         {
             return Err(StoreError::FastPathDisabled);
         }

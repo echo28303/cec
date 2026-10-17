@@ -107,7 +107,14 @@ impl WalletV2 {
             if old.seed_commitment != commitment {
                 return Err(WalletError::Note);
             }
-            old.seed = Some(*seed);
+            match old.seed.as_ref() {
+                // The original grant is already selected and available. The
+                // authority check above remains mandatory for this read-only
+                // result; no new private head or provider publication is needed.
+                Some(retained) if *retained == *seed => return Ok(()),
+                Some(_) => return Err(WalletError::Note),
+                None => old.seed = Some(*seed),
+            }
         } else {
             ring.push(GrantData {
                 context: encoded.to_vec(),
@@ -257,20 +264,47 @@ impl WalletV2 {
         reference: Option<&[u8]>,
         worker: &PinnedWorker,
     ) -> Result<u64> {
-        self.pndr_context(view)?;
+        self.pndr_context(view).map_err(|error| {
+            #[cfg(all(test, feature = "pndr-local-network-candidate"))]
+            eprintln!("S18_INTAKE_STAGE CONTEXT {error}");
+            error
+        })?;
         if cursor.len() > 512 {
             return Err(WalletError::Limit);
         }
-        let disposition = if self.pndr_open(view, frame, reference, worker)?.is_some() {
+        let disposition = if self
+            .pndr_open(view, frame, reference, worker)
+            .map_err(|error| {
+                #[cfg(all(test, feature = "pndr-local-network-candidate"))]
+                eprintln!("S18_INTAKE_STAGE OPEN {error}");
+                error
+            })?
+            .is_some()
+        {
             ImportDisposition::Pending
         } else {
             ImportDisposition::WaitingKey
         };
-        self.store.check_joint_selection(view.selection_hash())?;
+        self.store
+            .check_joint_selection(view.selection_hash())
+            .map_err(|error| {
+                #[cfg(all(test, feature = "pndr-local-network-candidate"))]
+                eprintln!("S18_INTAKE_STAGE SELECTION {error}");
+                error
+            })?;
         let sequence = self
             .store
-            .pndr_retain_delivery(cursor, frame, reference, disposition)?;
-        self.refresh_view(view)?;
+            .pndr_retain_delivery(cursor, frame, reference, disposition)
+            .map_err(|error| {
+                #[cfg(all(test, feature = "pndr-local-network-candidate"))]
+                eprintln!("S18_INTAKE_STAGE RETAIN {error}");
+                error
+            })?;
+        self.refresh_view(view).map_err(|error| {
+            #[cfg(all(test, feature = "pndr-local-network-candidate"))]
+            eprintln!("S18_INTAKE_STAGE REFRESH {error}");
+            error
+        })?;
         Ok(sequence)
     }
     pub(crate) fn pndr_prepare(

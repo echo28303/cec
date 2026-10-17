@@ -34,6 +34,8 @@ mod pndr_s16_fixture;
 mod pndr_s16_kill_tests;
 #[cfg(all(test, feature = "pndr-send-candidate"))]
 mod pndr_s17_fixture;
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+mod pndr_s18_local_network;
 #[cfg(all(test, feature = "pndr-send-candidate"))]
 mod pndr_s17_kill_tests;
 #[cfg(all(test, feature = "pndr-send-candidate"))]

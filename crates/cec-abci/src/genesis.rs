@@ -120,6 +120,30 @@ fn native_validators(request: &RequestInitChain) -> Result<BTreeMap<Id, i64>, Bo
 }
 
 impl ApplicationGenesis {
+    /// Explicit S18 local candidate route. Ordinary `load` still rejects its
+    /// descriptor. The permit is checked against real native genesis and never
+    /// accepted as a caller-provided verified flag.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn load_pndr_local_candidate(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        profile: ProfileArtifacts<'_>,
+        authorization: &[u8],
+    ) -> Result<Self, BootstrapError> {
+        let mut genesis = Self::load_pndr_evaluation(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            profile,
+        )?;
+        genesis
+            .ledger
+            .authorize_pndr_local(authorization, expected_engine_sha256)?;
+        Ok(genesis)
+    }
     /// Component callback injection only: the supplied ledger and crypto have
     /// already passed real native verification. This does not authenticate a
     /// CometBFT executable/genesis or enable native engine startup.

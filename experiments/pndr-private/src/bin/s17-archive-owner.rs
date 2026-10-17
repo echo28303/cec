@@ -1,4 +1,4 @@
-//! S17 owner-only original-kit J3 archive transport. Providers receive only
+//! S17/S18 owner-only original-kit J3 archive transport. Providers receive only
 //! the resulting hybrid capsule and stream, never this worker or its backend.
 use pndr_private::authority_vault::{
     recovery_contents::financial_journal::joint_v3 as j3, *,
@@ -11,9 +11,10 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-const ROOTS: [&str; 2] = [
+const ROOTS: [&str; 3] = [
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/attempt-01",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/resumption-01",
+    "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S18/attempt-01",
 ];
 const TAG: &[u8] = b"PNDRS17A\x01";
 const REQUEST_CAP: usize = 16384;
@@ -226,6 +227,7 @@ mod tests {
             assert!(matches!(run(&raw),Err(Error::Permission)));
         }
         assert!(inside(Path::new("/tmp/owner")).is_err());
+        assert!(inside(Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S18/resumption-01/owner")).is_err());
         for root in ROOTS {
             assert!(inside(Path::new(&format!("{root}/../outside"))).is_err());
             assert!(inside(Path::new(&format!("{root}/private/owner"))).is_ok());

@@ -1,0 +1,307 @@
+//! Local-only launch configuration preflight. Validate the actual pinned engine
+//! configuration files, not merely fields advertised by a launcher.
+use crate::runtime::Config;
+use cec_abci::genesis::ApplicationGenesis;
+use cec_api::{Code, Result};
+use libp2p::identity;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    path::Path,
+};
+
+fn text(value: &Value) -> Result<&str> {
+    value.as_str().ok_or(Code::WrongNetwork)
+}
+
+/// A deliberately narrow reader for the single-line Comet configuration emitted
+/// by the maintained launcher. No generic TOML interpretation or silent fallback:
+/// multiline strings, quoted/dotted keys/tables and duplicate keys are refused.
+/// This prevents text inside a multiline value from impersonating a checked key.
+fn settings(raw: &[u8]) -> Result<BTreeMap<(String, String), String>> {
+    let raw = std::str::from_utf8(raw).map_err(|_| Code::WrongNetwork)?;
+    if raw.contains("\"\"\"") || raw.contains("'''") {
+        return Err(Code::WrongNetwork);
+    }
+    let mut table = String::new();
+    let mut result = BTreeMap::new();
+    for line in raw.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') {
+            let inner = line
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .ok_or(Code::WrongNetwork)?;
+            if inner.is_empty()
+                || !inner
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                return Err(Code::WrongNetwork);
+            }
+            table = inner.into();
+            continue;
+        }
+        let (key, value) = line.split_once('=').ok_or(Code::WrongNetwork)?;
+        let key = key.trim();
+        if key.is_empty()
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            || result
+                .insert((table.clone(), key.into()), value.trim().into())
+                .is_some()
+        {
+            return Err(Code::WrongNetwork);
+        }
+    }
+    Ok(result)
+}
+
+/// Pure preflight, also callable by focused tests and launcher preparation.
+pub fn validate_engine_configuration(raw: &[u8], nodes: &[Value], own: usize) -> Result<()> {
+    let node = nodes.get(own).ok_or(Code::WrongNetwork)?;
+    let values = settings(raw)?;
+    let peers = nodes
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != own)
+        .map(|(_, n)| {
+            Ok(format!(
+                "{}@{}",
+                text(&n["engine_node_id"])?,
+                text(&n["engine_p2p_address"])?
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?
+        .join(",");
+    let required = [
+        (
+            "",
+            "proxy_app",
+            serde_json::json!(format!("tcp://{}", text(&node["abci_address"])?)).to_string(),
+        ),
+        ("", "priv_validator_laddr", "\"\"".into()),
+        (
+            "rpc",
+            "laddr",
+            serde_json::json!(format!("tcp://{}", text(&node["engine_rpc"])?)).to_string(),
+        ),
+        ("rpc", "grpc_laddr", "\"\"".into()),
+        ("rpc", "pprof_laddr", "\"\"".into()),
+        ("rpc", "unsafe", "false".into()),
+        ("rpc", "cors_allowed_origins", "[]".into()),
+        (
+            "p2p",
+            "laddr",
+            serde_json::json!(format!("tcp://{}", text(&node["engine_p2p_address"])?)).to_string(),
+        ),
+        (
+            "p2p",
+            "persistent_peers",
+            serde_json::json!(peers).to_string(),
+        ),
+        ("p2p", "external_address", "\"\"".into()),
+        ("p2p", "seeds", "\"\"".into()),
+        ("p2p", "pex", "false".into()),
+        ("p2p", "seed_mode", "false".into()),
+        ("statesync", "enable", "false".into()),
+        ("statesync", "rpc_servers", "\"\"".into()),
+        ("instrumentation", "prometheus", "false".into()),
+        (
+            "instrumentation",
+            "prometheus_listen_addr",
+            "\"127.0.0.1:0\"".into(),
+        ),
+    ];
+    for (table, key, expected) in required {
+        if values.get(&(table.into(), key.into())) != Some(&expected) {
+            return Err(Code::WrongNetwork);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_configuration(config: &Config, genesis: &ApplicationGenesis) -> Result<()> {
+    let descriptor = genesis.ledger().descriptor();
+    let manifest = descriptor
+        .local_pndr_authorization()
+        .ok_or(Code::FastPathDisabled)?
+        .manifest();
+    let nodes = manifest["nodes"].as_array().ok_or(Code::WrongNetwork)?;
+    if text(&manifest["run_id"])? != config.anchor_sync.run_id {
+        return Err(Code::WrongNetwork);
+    }
+    let own = nodes
+        .iter()
+        .position(|n| n["engine_node_id"] == config.engine_node_id)
+        .ok_or(Code::WrongNetwork)?;
+    let node = &nodes[own];
+    if text(&node["api_address"])? != config.api_address.to_string()
+        || text(&node["abci_address"])? != config.abci_address.to_string()
+        || text(&node["engine_rpc"])? != config.engine_rpc.to_string()
+    {
+        return Err(Code::WrongNetwork);
+    }
+    let routes = config
+        .routes
+        .iter()
+        .map(|r| (r.peer_id.as_str(), r.address.as_str()))
+        .collect::<BTreeSet<_>>();
+    let expected = nodes
+        .iter()
+        .map(|n| {
+            Ok((
+                text(&n["transport_peer_id"])?,
+                text(&n["transport_address"])?,
+            ))
+        })
+        .collect::<Result<BTreeSet<_>>>()?;
+    if routes.len() != 4 || config.routes.len() != 4 || routes != expected {
+        return Err(Code::WrongNetwork);
+    }
+    let key = identity::Keypair::from_protobuf_encoding(&super::runtime::private(
+        &config.transport_key,
+        4096,
+    )?)
+    .map_err(|_| Code::WrongNetwork)?;
+    if key.public().to_peer_id().to_string() != text(&node["transport_peer_id"])? {
+        return Err(Code::WrongNetwork);
+    }
+    let expected_sources = nodes
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != own)
+        .map(|(_, n)| Ok((text(&n["engine_node_id"])?, text(&n["engine_rpc"])?)))
+        .collect::<Result<BTreeSet<_>>>()?;
+    let sources = config
+        .anchor_sync
+        .sources
+        .iter()
+        .map(|s| (s.node_id.as_str(), s.rpc.to_string()))
+        .collect::<Vec<_>>();
+    let actual_sources = sources
+        .iter()
+        .map(|(id, a)| (*id, a.as_str()))
+        .collect::<BTreeSet<_>>();
+    if sources.len() != 3 || actual_sources != expected_sources {
+        return Err(Code::WrongNetwork);
+    }
+    for (index, node) in nodes.iter().enumerate() {
+        let path = Path::new(text(&node["engine_config_path"])?);
+        let meta = fs::symlink_metadata(path).map_err(|_| Code::WrongNetwork)?;
+        if !meta.is_file()
+            || meta.file_type().is_symlink()
+            || meta.len() > 1024 * 1024
+            || meta.permissions().mode() & 0o022 != 0
+            || meta.uid() != rustix::process::geteuid().as_raw()
+            || path.canonicalize().map_err(|_| Code::WrongNetwork)? != path
+        {
+            return Err(Code::WrongNetwork);
+        }
+        let raw = fs::read(path).map_err(|_| Code::WrongNetwork)?;
+        if hex::encode(Sha256::digest(&raw)) != text(&node["engine_config_sha256_hex"])? {
+            return Err(Code::WrongNetwork);
+        }
+        validate_engine_configuration(&raw, nodes, index)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn guarded_settings_refuse_ambiguous_toml() {
+        for raw in [
+            "[rpc]\nladdr=\"a\"\nladdr=\"b\"",
+            "[\"rpc\"]\nladdr=\"a\"",
+            "x=\"\"\"\n[rpc]\nladdr=\"a\"\n\"\"\"",
+            "rpc.laddr=\"a\"",
+        ] {
+            assert!(settings(raw.as_bytes()).is_err());
+        }
+        assert!(settings(b"[rpc]\nexperimental-disable-websocket = false\n").is_ok());
+        assert!(
+            settings(b"proxy_app = \"tcp://127.0.0.1:1\"\n[rpc]\nladdr = \"tcp://127.0.0.1:2\"\n")
+                .is_ok()
+        );
+    }
+    #[test]
+    fn explicit_engine_preflight_positive_and_external_transport_negatives() {
+        let nodes = (0..4)
+            .map(|i| {
+                serde_json::json!({
+                    "engine_node_id":format!("{:040x}", i+1),
+                    "abci_address":format!("127.0.0.1:{}",41000+i*3),
+                    "engine_rpc":format!("127.0.0.1:{}",41001+i*3),
+                    "engine_p2p_address":format!("127.0.0.1:{}",41002+i*3),
+                })
+            })
+            .collect::<Vec<_>>();
+        let peers = nodes
+            .iter()
+            .skip(1)
+            .map(|n| {
+                format!(
+                    "{}@{}",
+                    n["engine_node_id"].as_str().unwrap(),
+                    n["engine_p2p_address"].as_str().unwrap()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let raw = format!(
+            r#"proxy_app = "tcp://127.0.0.1:41000"
+priv_validator_laddr = ""
+[rpc]
+laddr = "tcp://127.0.0.1:41001"
+grpc_laddr = ""
+pprof_laddr = ""
+unsafe = false
+cors_allowed_origins = []
+[p2p]
+laddr = "tcp://127.0.0.1:41002"
+persistent_peers = "{peers}"
+external_address = ""
+seeds = ""
+pex = false
+seed_mode = false
+[statesync]
+enable = false
+rpc_servers = ""
+[instrumentation]
+prometheus = false
+prometheus_listen_addr = "127.0.0.1:0"
+"#
+        );
+        assert_eq!(
+            validate_engine_configuration(raw.as_bytes(), &nodes, 0),
+            Ok(())
+        );
+        for (from, to) in [
+            ("tcp://127.0.0.1:41001", "tcp://0.0.0.0:41001"),
+            ("pex = false", "pex = true"),
+            ("seed_mode = false", "seed_mode = true"),
+            ("enable = false", "enable = true"),
+            (
+                "rpc_servers = \"\"",
+                "rpc_servers = \"http://198.51.100.1:26657\"",
+            ),
+            ("seeds = \"\"", "seeds = \"external\""),
+        ] {
+            let wrong = raw.replace(from, to);
+            assert_ne!(wrong, raw);
+            assert_eq!(
+                validate_engine_configuration(wrong.as_bytes(), &nodes, 0),
+                Err(Code::WrongNetwork)
+            );
+        }
+    }
+}

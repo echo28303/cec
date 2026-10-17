@@ -38,6 +38,9 @@ pub struct Route {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    /// Explicit local S18 opt-in. Absent for every ordinary production config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pndr_local_authorization: Option<PathBuf>,
     pub schema: String,
     pub engine_genesis: PathBuf,
     pub engine_genesis_sha256_hex: String,
@@ -176,7 +179,7 @@ pub fn read_config(path: &Path) -> Result<Config> {
     )?;
     Ok(config)
 }
-fn private(path: &Path, max: u64) -> Result<Vec<u8>> {
+pub(crate) fn private(path: &Path, max: u64) -> Result<Vec<u8>> {
     let m = fs::symlink_metadata(path).map_err(|_| Code::StorageFailure)?;
     let status = fs::read_to_string("/proc/self/status").map_err(|_| Code::StorageFailure)?;
     let uid = status
@@ -264,6 +267,13 @@ fn outbox_id(node: &Node, kind: u8, body: &[u8]) -> Option<u64> {
         .find(|p| p.vote == vote)
         .map(|p| p.id)
 }
+/// Read-only startup admission check; opens no writer, queues or listeners.
+pub fn preflight(config: &Config) -> Result<()> {
+    let profile = ProfileFiles::load(&config.profile_dir).map_err(|_| Code::SafetyHalt)?;
+    load_admitted_genesis(config, profile.artifacts())?;
+    Ok(())
+}
+
 pub async fn run(config: Config, create: bool) -> Result<()> {
     run_inner(config, create, |application| application).await
 }
@@ -288,6 +298,30 @@ fn load_admitted_genesis(
     config: &Config,
     profile: cec_crypto::ProfileArtifacts<'_>,
 ) -> Result<Arc<ApplicationGenesis>> {
+    if let Some(path) = &config.pndr_local_authorization {
+        #[cfg(feature = "pndr-local-network-candidate")]
+        {
+            let authorization = private(path, cec_ledger::descriptor::MAX_DESCRIPTOR_BYTES as u64)?;
+            let genesis = Arc::new(
+                ApplicationGenesis::load_pndr_local_candidate(
+                    &config.native_observer,
+                    &config.engine_genesis,
+                    cec_api::id(&config.engine_genesis_sha256_hex)?,
+                    cec_api::id(&config.config_hash_hex)?,
+                    profile,
+                    &authorization,
+                )
+                .map_err(|_| Code::SafetyHalt)?,
+            );
+            crate::local_authorization::validate_configuration(config, &genesis)?;
+            return Ok(genesis);
+        }
+        #[cfg(not(feature = "pndr-local-network-candidate"))]
+        {
+            let _ = path;
+            return Err(Code::FastPathDisabled);
+        }
+    }
     let genesis = Arc::new(
         ApplicationGenesis::load(
             &config.native_observer,
@@ -644,7 +678,7 @@ where
             Some(payment)=next_queued_payment(&mut submitted, &node.ready,
                 || node.anchor_sync.admission.paused()),if collectors.len()<config.collector_workers=>{
                 let node=node.clone();collectors.spawn(async move {
-                    let tx=cec_crypto::transaction_id(&payment);let result=collector::collect(node.clone(),payment).await;
+                    let Ok(tx)=node.payment_id(&payment) else {return;};let result=collector::collect(node.clone(),payment).await;
                     if let Ok(mut pending)=node.collecting.lock(){pending.remove(&tx);}
                     if let Ok(mut failed)=node.failures.lock(){if let Err(code)=result{if failed.len()>=128{failed.pop_first();}failed.insert(tx,code);}else{failed.remove(&tx);}}
                 });

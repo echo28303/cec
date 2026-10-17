@@ -49,6 +49,48 @@ pub(crate) fn create_fresh(
     paths: &HistoryPaths<'_>,
     end_height: u64,
 ) -> Result<(WalletV2, VerifiedIncremental)> {
+    create_fresh_inner(
+        wallet_dir,
+        keyring_dir,
+        seed,
+        genesis,
+        paths,
+        end_height,
+        false,
+    )
+}
+
+/// Fresh local-network adapter: same protected bootstrap, with the existing
+/// native verified-genesis scanner enabled for lab genesis funding only.
+#[cfg(feature = "pndr-local-network-candidate")]
+pub(crate) fn create_fresh_local_network(
+    wallet_dir: &Path,
+    keyring_dir: &Path,
+    seed: Zeroizing<[u8; 32]>,
+    genesis: &ApplicationGenesis,
+    paths: &HistoryPaths<'_>,
+    end_height: u64,
+) -> Result<(WalletV2, VerifiedIncremental)> {
+    create_fresh_inner(
+        wallet_dir,
+        keyring_dir,
+        seed,
+        genesis,
+        paths,
+        end_height,
+        true,
+    )
+}
+
+fn create_fresh_inner(
+    wallet_dir: &Path,
+    keyring_dir: &Path,
+    seed: Zeroizing<[u8; 32]>,
+    genesis: &ApplicationGenesis,
+    paths: &HistoryPaths<'_>,
+    end_height: u64,
+    discover_genesis: bool,
+) -> Result<(WalletV2, VerifiedIncremental)> {
     let descriptor = genesis.ledger().descriptor();
     if !descriptor.is_pndr_public_candidate()
         || descriptor.recovery_enabled()
@@ -100,7 +142,7 @@ pub(crate) fn create_fresh(
     .map_err(|_| WalletError::JournalRollback)?;
     // Only this factory creates the completion; no raw Ledger, booleans or
     // deserialized root data can replace it at the selected-head boundary.
-    let completed = incremental::bootstrap(
+    let mut completed = incremental::bootstrap(
         genesis,
         &head,
         paths.pages,
@@ -113,6 +155,14 @@ pub(crate) fn create_fresh(
     let engine = IndexedStore::stage_joint_migration(&indexed, head, &ciphertext)?;
     let mut store = WalletStore::stage_pndr_fresh(engine, *seed, genesis)?;
     store.begin_legacy_scan()?;
+    if discover_genesis {
+        let sk = cec_crypto::SpendingKey::from_zip32_seed(seed.as_ref(), 1, zip32::AccountId::ZERO)
+            .map_err(|_| WalletError::Crypto)?;
+        let fvk = crate::retained_viewing_key(&sk);
+        let mut wallet = WalletV2::from_store(store);
+        wallet.stage_verified_genesis_notes(genesis, &mut completed, &fvk, 0)?;
+        store = wallet.store;
+    }
     stage_public_effects(&mut store, genesis, completed, paths.pages)?;
     let view = VerifiedIncremental::restore(genesis, store.joint_head()?, paths.pages)
         .map_err(|_| WalletError::History)?;

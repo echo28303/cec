@@ -5,6 +5,8 @@ mod collector;
 pub mod engine;
 mod error;
 mod health;
+#[cfg(feature = "pndr-local-network-candidate")]
+pub mod local_authorization;
 mod metrics;
 mod peer;
 mod publication;
@@ -68,6 +70,12 @@ pub struct Node {
 }
 impl Node {
     /// Candidate evaluation never authorizes a node API, queue or network path.
+    pub(crate) fn payment_id(&self, payment: &[u8]) -> Result<Id> {
+        if !self.descriptor.is_pndr_public_candidate() {
+            return Ok(cec_crypto::transaction_id(payment));
+        }
+        self.descriptor.payment_id(payment).map_err(error::ledger)
+    }
     pub(crate) fn require_network_admission(&self) -> Result<()> {
         require_network_admission(&self.descriptor)
     }
@@ -90,9 +98,15 @@ impl Node {
     /// Parsing yields only an advisory root, never a verified-payment token.
     fn anchor_result<T>(&self, payment: &[u8], result: Result<T>) -> (Result<T>, Option<Id>) {
         let hint = if matches!(&result, Err(Code::UnknownAnchor)) {
-            cec_crypto::unverified_anchor_hint(payment, &self.genesis.ledger().payment_context())
+            self.writer
+                .crypto()
+                .selected_anchor_hint(
+                    payment,
+                    &self.genesis.ledger().payment_context(),
+                    &self.genesis.ledger().genesis_hash(),
+                    self.descriptor.payment_profile(),
+                )
                 .ok()
-                .map(|hint| hint.root())
         } else {
             None
         };
@@ -149,7 +163,7 @@ impl Node {
         let started = Instant::now();
         let observation = self.metrics.bench_enabled().then(|| {
             let mut event = Diagnostic::new(
-                Some(cec_crypto::transaction_id(&payment)),
+                self.payment_id(&payment).ok(),
                 Stage::ValidationWorker,
                 Origin::Validation,
                 Outcome::Started,
@@ -174,28 +188,35 @@ impl Node {
                     if let Some(event) = crypto_event {
                         node.metrics.bench_event(event);
                     }
-                    let verified = node
-                        .writer
-                        .crypto()
-                        .verify_payment_admission_observed(
-                            &payment,
-                            &ledger.payment_context(),
-                            ledger.accepted_roots(),
-                            |started, success| {
-                                if let Some(mut event) = crypto_event {
-                                    event.stage = Stage::ColdVerification;
-                                    event.outcome = if started {
-                                        Outcome::Started
-                                    } else if success {
-                                        Outcome::Success
-                                    } else {
-                                        Outcome::Error
-                                    };
-                                    node.metrics.bench_event(event);
-                                }
-                            },
-                        )
-                        .map_err(error::crypto);
+                    let verified: Result<cec_crypto::CheckedPayment> =
+                        if ledger.descriptor().is_pndr_public_candidate() {
+                            ledger
+                                .verify_payment_admission(&node.writer.crypto(), &payment)
+                                .map_err(error::ledger)
+                        } else {
+                            node.writer
+                                .crypto()
+                                .verify_payment_admission_observed(
+                                    &payment,
+                                    &ledger.payment_context(),
+                                    ledger.accepted_roots(),
+                                    |started, success| {
+                                        if let Some(mut event) = crypto_event {
+                                            event.stage = Stage::ColdVerification;
+                                            event.outcome = if started {
+                                                Outcome::Started
+                                            } else if success {
+                                                Outcome::Success
+                                            } else {
+                                                Outcome::Error
+                                            };
+                                            node.metrics.bench_event(event);
+                                        }
+                                    },
+                                )
+                                .map(Into::into)
+                                .map_err(error::crypto)
+                        };
                     if let Some(event) = crypto_event {
                         node.metrics.bench_event(event.result(&verified));
                     }
@@ -248,7 +269,9 @@ impl Node {
             let payment =
                 cec_api::decode(&payment_b64, self.descriptor.limits().max_transaction_bytes)
                     .map_err(|code| (code, Origin::Decode))?;
-            let id = cec_crypto::transaction_id(&payment);
+            let id = self
+                .payment_id(&payment)
+                .map_err(|code| (code, Origin::Decode))?;
             tx = Some(id);
             tx_bytes = Some(payment.len());
             let mut request = Diagnostic::new(
@@ -330,7 +353,7 @@ impl Node {
         if matches!(&result, Err((Code::NotReady, _))) {
             tx = cec_api::decode(&payment_b64, self.descriptor.limits().max_transaction_bytes)
                 .ok()
-                .map(|payment| cec_crypto::transaction_id(&payment));
+                .and_then(|payment| self.payment_id(&payment).ok());
         }
         // Rejected before decoding still has a handler timestamp; correlation
         // is unknown unless the original bounded readiness diagnostic found it.

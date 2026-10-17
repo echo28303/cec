@@ -236,7 +236,7 @@ pub struct Credentials {
     pub read: Capability12,
     pub recovery: Capability12,
 }
-pub(super) struct JournalConfig {
+pub(crate) struct JournalConfig {
     pub enrollment: Enrollment,
     pub writer: Capability12,
     pub read: Capability12,
@@ -292,7 +292,7 @@ impl JournalConfig {
         }
         v
     }
-    pub(super) fn parse(
+    pub(crate) fn parse(
         raw: &[u8],
         base: &[u8],
         namespace: Id,
@@ -358,7 +358,7 @@ pub(super) fn wrap_config(base: &[u8], section: &[u8]) -> Result<Zeroizing<Vec<u
     }
     Ok(v)
 }
-pub(super) fn config_sections(raw: &[u8]) -> Result<(&[u8], &[u8])> {
+pub(crate) fn config_sections(raw: &[u8]) -> Result<(&[u8], &[u8])> {
     if raw.len() > MAX_CONFIG12 || !raw.starts_with(b"PNDRJ12F\x01") {
         return Err(Error::IntegrityFailure);
     }

@@ -1,0 +1,1452 @@
+//! Thin, default-off process phases for the genuine local-network scenario.
+//! This module owns no consensus, discovery catalog, payment or history substitute.
+use crate::{
+    pndr_envelope::PinnedWorker,
+    pndr_import_history::{self, HistoryPaths},
+    pndr_s17_fixture::{
+        Check, EnrollmentRefs, Fixture, Receiver, need, new_dir, private_dir, read_private,
+        write_private_new,
+    },
+    pndr_send_contact::CheckedReceivingPolicy,
+    pndr_send_protection::{
+        self as protect, Dependency, Obligation, ProtectionSource, Role, Scope,
+        SocketProtectionSource,
+    },
+    wallet_store::pndr_recovery::{self, Original, PinnedArchiveWorker},
+    wallet_v2::pndr_send::PndrBegin,
+};
+use cec_abci::genesis::ApplicationGenesis;
+use cec_crypto::{
+    FullViewingKey, Scope as KeyScope,
+    pndr_nd1::{Context, Purpose},
+};
+use rand_core::{OsRng, RngCore};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::{Read, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use zeroize::Zeroizing;
+
+#[path = "pndr_s18_public_inspection.rs"]
+mod public_inspection;
+
+fn wallet_error(stage: &'static str, error: crate::WalletError) -> &'static str {
+    // WalletError is a closed, payload-free enum with fixed Display labels.
+    eprintln!("S18_WALLET_ERROR {stage} {error}");
+    stage
+}
+
+fn env_path(name: &str) -> Check<PathBuf> {
+    std::env::var_os(name)
+        .map(PathBuf::from)
+        .ok_or("S18_ENVIRONMENT")
+}
+fn env_hash(name: &str) -> Check<[u8; 32]> {
+    hex::decode(std::env::var(name).map_err(|_| "S18_ENVIRONMENT")?)
+        .map_err(|_| "S18_HASH")?
+        .try_into()
+        .map_err(|_| "S18_HASH")
+}
+fn role(name: &str) -> Check<(PathBuf, [u8; 32])> {
+    Ok((env_path(name)?, env_hash(&format!("{name}_SHA256"))?))
+}
+fn context(f: &Fixture, purpose: Purpose, role: u8) -> Check<Context> {
+    let c = f.genesis.ledger().context();
+    Context::new(
+        c.network,
+        c.config,
+        c.profile,
+        f.genesis.ledger().genesis_hash(),
+        purpose,
+        role,
+        1,
+    )
+    .map_err(|_| "S18_CONTEXT")
+}
+struct Adapter {
+    f: Fixture,
+    lab: PathBuf,
+    providers: PathBuf,
+    blocks: PathBuf,
+    engine: PathBuf,
+    archive: PinnedArchiveWorker,
+    initial_height: u64,
+}
+impl Adapter {
+    fn load() -> Check<Self> {
+        let root = env_path("CEC_PNDR_S18_ROOT")?;
+        need(
+            root.is_absolute()
+                && root.starts_with(
+                    "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S18/attempt-01",
+                )
+                && root.canonicalize().map_err(|_| "S18_SCOPE")? == root,
+            "S18_SCOPE",
+        )?;
+        private_dir(&root)?;
+        let helper = env_path("CEC_PNDR_S18_HISTORY_HELPER")?;
+        let engine = env_path("CEC_PNDR_S18_ENGINE_GENESIS")?;
+        let engine_bytes = read_private(&engine, 32 * 1024 * 1024)?;
+        let genesis = ApplicationGenesis::load_pndr_evaluation(
+            &helper,
+            &engine,
+            Sha256::digest(&*engine_bytes).into(),
+            env_hash("CEC_PNDR_S18_CONFIG_SHA256")?,
+            cec_crypto::ProfileArtifacts::embedded(),
+        )
+        .map_err(|_| "S18_AUTHENTIC_GENESIS")?;
+        let (worker, hash) = role("CEC_PNDR_S18_ENVELOPE_WORKER")?;
+        let (archive, ah) = role("CEC_PNDR_S18_ARCHIVE_WORKER")?;
+        let initial_height = std::env::var("CEC_PNDR_S18_INITIAL_HEIGHT")
+            .map_err(|_| "S18_INITIAL_HEIGHT")?
+            .parse::<u64>()
+            .map_err(|_| "S18_INITIAL_HEIGHT")?;
+        need(initial_height > 0, "S18_INITIAL_HEIGHT")?;
+        Ok(Self {
+            f: Fixture {
+                source: engine.parent().ok_or("S18_ENGINE")?.to_path_buf(),
+                cases: root,
+                helper,
+                genesis,
+                worker: PinnedWorker::pin(&worker, hash).map_err(|_| "S18_ENVELOPE_PIN")?,
+            },
+            lab: env_path("CEC_PNDR_S18_LAB_RUN")?,
+            providers: env_path("CEC_PNDR_S18_PROVIDERS")?,
+            blocks: env_path("CEC_PNDR_S18_BLOCKS")?,
+            engine,
+            archive: PinnedArchiveWorker::pin(&archive, ah).map_err(|_| "S18_ARCHIVE_PIN")?,
+            initial_height,
+        })
+    }
+    fn owner(&self, n: usize) -> PathBuf {
+        self.f.cases.join(format!("owner-{n}"))
+    }
+    fn hop(&self, h: usize) -> PathBuf {
+        self.providers.join(format!("hop-{h}"))
+    }
+    fn original(&self, n: usize) -> Check<Original> {
+        Ok(Original(
+            read_private(&self.owner(n).join("original"), 160)?
+                .as_slice()
+                .try_into()
+                .map_err(|_| "S18_ORIGINAL")?,
+        ))
+    }
+    fn backend(&self, n: usize) -> PathBuf {
+        self.owner(n).join("recovery/original-recovery-backend")
+    }
+    fn open(&self, n: usize) -> Check<Receiver> {
+        let root = self.owner(n);
+        let (wallet, view) = pndr_import_history::reopen(
+            &root.join("wallet"),
+            &root.join("keyring"),
+            &self.f.genesis,
+            &root.join("public-pages"),
+        )
+        .map_err(|_| "S18_ORIGINAL_REOPEN")?;
+        Ok(Receiver { wallet, view, root })
+    }
+    fn advance(&self, r: &mut Receiver, height: u64) -> Check {
+        r.view = pndr_import_history::advance(
+            &mut r.wallet,
+            &self.f.genesis,
+            &HistoryPaths {
+                helper: &self.f.helper,
+                engine_genesis: &self.engine,
+                blocks: &self.blocks,
+                pages: &r.root.join("public-pages"),
+            },
+            height,
+        )
+        .map_err(|_| "S18_VERIFIED_HISTORY")?;
+        Ok(())
+    }
+    fn enroll(&self) -> Check {
+        for (n, name) in [(1, "alice"), (2, "bob"), (3, "carol")] {
+            let root = self.owner(n);
+            new_dir(&root)?;
+            // The lab's original encrypted seed container is opened only by enrollment.
+            let legacy = crate::Wallet::open(
+                &self.lab.join("wallets").join(name),
+                &self.lab.join("keyrings").join(name),
+            )
+            .map_err(|_| "S18_LAB_SEED_OPEN")?;
+            need(
+                legacy.disk.network == self.f.genesis.ledger().context().network,
+                "S18_LAB_NETWORK",
+            )?;
+            let seed = Zeroizing::new(legacy.disk.seed);
+            drop(legacy);
+            let (wallet, view) = pndr_import_history::create_fresh_local_network(
+                &root.join("wallet"),
+                &root.join("keyring"),
+                seed,
+                &self.f.genesis,
+                &HistoryPaths {
+                    helper: &self.f.helper,
+                    engine_genesis: &self.engine,
+                    blocks: &self.blocks,
+                    pages: &root.join("public-pages"),
+                },
+                self.initial_height,
+            )
+            .map_err(|_| "S18_FRESH_V2")?;
+            let mut r = Receiver {
+                wallet,
+                view,
+                root: root.clone(),
+            };
+            let mut privacy_values = vec![
+                r.wallet
+                    .store
+                    .seed_copy()
+                    .map_err(|_| "S18_PRIVACY_OWNER_SEED")?
+                    .as_slice()
+                    .to_vec(),
+            ];
+            let original = pndr_recovery::joint_enrollment(&mut r.wallet.store)
+                .map_err(|e| wallet_error("S18_ORIGINAL_ENROLLMENT", e))?;
+            r.wallet
+                .refresh_view(&mut r.view)
+                .map_err(|e| wallet_error("S18_ORIGINAL_ENROLLMENT_REFRESH", e))?;
+            write_private_new(&root.join("original"), &original.0)?;
+            new_dir(&root.join("recovery"))?;
+            self.archive
+                .enroll_original(&original, &self.backend(n), &root.join("recovery"))
+                .map_err(|_| "S18_ORIGINAL_RECOVERY_ENROLLMENT")?;
+            for role in if n == 1 {
+                vec![2]
+            } else if n == 2 {
+                vec![1, 2]
+            } else {
+                vec![1]
+            } {
+                let keyroot = root.join(format!("role-{role}"));
+                new_dir(&keyroot)?;
+                let mut seed = Zeroizing::new([0u8; 32]);
+                OsRng.fill_bytes(seed.as_mut());
+                let key = self
+                    .archive
+                    .protect_delivery_key(
+                        &original,
+                        &self.backend(n),
+                        &context(&self.f, Purpose::Note, role)?,
+                        &context(&self.f, Purpose::LaterReference, role)?,
+                        &seed,
+                        &keyroot,
+                    )
+                    .map_err(|_| "S18_ORIGINAL_DELIVERY_PROTECTION")?;
+                write_private_new(&keyroot.join("key.cipher"), key.ciphertext())?;
+                write_private_new(&keyroot.join("delivery.public"), key.delivery_public())?;
+                write_private_new(&keyroot.join("recovery.public"), key.recovery_public())?;
+                // Original receiver-side grants are enrolled before any sender proof.
+                for purpose in [Purpose::Note, Purpose::LaterReference] {
+                    let grant = crate::pndr_envelope::DeliveryGrant::new(
+                        *seed,
+                        context(&self.f, purpose, role)?,
+                    );
+                    r.wallet
+                        .pndr_enroll_delivery(&mut r.view, &grant)
+                        .map_err(|e| wallet_error("S18_ORIGINAL_GRANT_ENROLLMENT", e))?;
+                    let generation = r.wallet.store.generation();
+                    let selection = r.view.selection_hash();
+                    r.wallet
+                        .pndr_enroll_delivery(&mut r.view, &grant)
+                        .map_err(|e| wallet_error("S18_ORIGINAL_GRANT_REPEAT", e))?;
+                    need(
+                        r.wallet.store.generation() == generation
+                            && r.view.selection_hash() == selection,
+                        "S18_ORIGINAL_GRANT_IDEMPOTENT",
+                    )?;
+                }
+
+                privacy_values.extend([
+                    seed.as_slice().to_vec(),
+                    context(&self.f, Purpose::Note, role)?.encode().to_vec(),
+                    context(&self.f, Purpose::LaterReference, role)?
+                        .encode()
+                        .to_vec(),
+                    key.ciphertext().to_vec(),
+                    key.delivery_public().to_vec(),
+                    key.recovery_public().to_vec(),
+                ]);
+            }
+            public_inspection::capture_enrollment(
+                &root.join("privacy-enrollment.json"),
+                privacy_values,
+            )?;
+            let notes = r
+                .wallet
+                .store
+                .inspection_notes_and_locks()
+                .map_err(|_| "S18_NOTE_INSPECTION")?
+                .0;
+            need(
+                if n == 1 {
+                    !notes.is_empty()
+                } else {
+                    notes.is_empty()
+                },
+                "S18_GENESIS_FUNDING",
+            )?;
+        }
+        Ok(())
+    }
+    fn contacts(&self) -> Check {
+        for h in 0..2 {
+            let hop = self.hop(h);
+            let enrollment = read_private(&hop.join("enrollment"), 16384)?;
+            let (_, recipient, sender) = protect::enrollment_context(&enrollment)
+                .map_err(|_| "S18_ORIGINAL_SERVICE_ENROLLMENT")?;
+            for (owner, role, refs, name) in [
+                (h + 1, 2, sender, "sender-contact"),
+                (h + 2, 1, recipient, "recipient-contact"),
+            ] {
+                // This enrollment-only phase signs originals before any send process.
+                let root = self.owner(owner).join(format!("role-{role}"));
+                let seed = crate::Wallet::open(
+                    &self
+                        .lab
+                        .join("wallets")
+                        .join(["alice", "bob", "carol"][owner - 1]),
+                    &self
+                        .lab
+                        .join("keyrings")
+                        .join(["alice", "bob", "carol"][owner - 1]),
+                )
+                .map_err(|_| "S18_CONTACT_OWNER_OPEN")?;
+                let refs = EnrollmentRefs {
+                    recovery_key: read_private(&root.join("recovery.public"), 1216)?
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| "S18_RECOVERY_KEY")?,
+                    directory: refs.directory,
+                    arrangement: refs.arrangement,
+                    policy: refs.policy,
+                    locator: Sha256::digest(
+                        read_private(&root.join("key.cipher"), 65536)?.as_slice(),
+                    )
+                    .into(),
+                };
+                // Original enrollment signs the exact public destination and service refs.
+                let domain = self.f.genesis.ledger().context();
+                let sk = cec_crypto::SpendingKey::from_zip32_seed(
+                    &seed.disk.seed,
+                    1,
+                    zip32::AccountId::ZERO,
+                )
+                .map_err(|_| "S18_CONTACT_OWNER")?;
+                drop(seed);
+                let destination = FullViewingKey::from(&sk)
+                    .address_at(
+                        0u32,
+                        if role == 2 {
+                            KeyScope::Internal
+                        } else {
+                            KeyScope::External
+                        },
+                    )
+                    .to_raw_address_bytes();
+                let issuer = cec_crypto::pndr_contacts::ContactIssuer::generate()
+                    .map_err(|_| "S18_CONTACT_ISSUER")?;
+                let pk = issuer.public_key().contact_exchange_bytes();
+                let mut body = b"PNDRS08B\x01".to_vec();
+                body.extend(1u16.to_be_bytes());
+                body.extend(pk);
+                for d in [
+                    domain.network,
+                    domain.config,
+                    domain.profile,
+                    self.f.genesis.ledger().genesis_hash(),
+                ] {
+                    body.extend(d)
+                }
+                body.extend(1u64.to_be_bytes());
+                body.extend([0u8; 32]);
+                body.extend(100u64.to_be_bytes());
+                body.extend(900u64.to_be_bytes());
+                body.push(3);
+                body.extend(destination);
+                body.extend(1u64.to_be_bytes());
+                body.extend(read_private(&root.join("delivery.public"), 1216)?.as_slice());
+                body.extend(1u64.to_be_bytes());
+                body.extend(refs.recovery_key);
+                body.push(0);
+                for s in [0x647au16, 1, 3] {
+                    body.extend(s.to_be_bytes())
+                }
+                for r in [refs.directory, refs.arrangement, refs.policy, refs.locator] {
+                    body.extend(r)
+                }
+                body.push(1);
+                need(
+                    body.len() == cec_crypto::pndr_contacts::BUNDLE_BODY_LEN,
+                    "S18_CONTACT_BODY",
+                )?;
+                body.extend(issuer.sign_bundle(&body).map_err(|_| "S18_CONTACT_SIGN")?);
+                let target = hop.join(name);
+                new_dir(&target)?;
+                write_private_new(&target.join("independent-root.bin"), &pk)?;
+                write_private_new(&target.join("signed-original-bundle.bin"), &body)?;
+            }
+        }
+        Ok(())
+    }
+    fn policy(&self, h: usize, sender: bool) -> Check<CheckedReceivingPolicy> {
+        let root = self.hop(h).join(if sender {
+            "sender-contact"
+        } else {
+            "recipient-contact"
+        });
+        CheckedReceivingPolicy::verify(
+            &read_private(&root.join("signed-original-bundle.bin"), 8192)?,
+            read_private(&root.join("independent-root.bin"), 32)?
+                .as_slice()
+                .try_into()
+                .map_err(|_| "S18_CONTACT_ROOT")?,
+            &context(&self.f, Purpose::Note, if sender { 2 } else { 1 })?,
+            100,
+        )
+        .map_err(|_| "S18_ORIGINAL_CONTACT_VERIFY")
+    }
+    fn bootstrap(
+        &self,
+        r: &mut Receiver,
+        h: usize,
+    ) -> Check<Arc<cec_abci::pndr_publication::Authority>> {
+        use cec_abci::pndr_publication::{Authority, Floor};
+        let hop = self.hop(h);
+        let enrollment = read_private(&hop.join("enrollment"), 16384)?;
+        let (pair, _, _) =
+            protect::enrollment_context(&enrollment).map_err(|_| "S18_ENROLLMENT")?;
+        let writer = read_private(&hop.join("writer-context"), 40)?;
+        need(writer.len() == 40, "S18_WRITER_CONTEXT")?;
+        let root = r.root.join("native-verifier");
+        new_dir(&root)?;
+        let (path, hash) = role("CEC_PNDR_S18_ARCHIVE_VERIFIER")?;
+        let verifier = Arc::new(
+            cec_abci::pndr_archive::Verifier::pin(&path, hash, &root, 60)
+                .map_err(|_| "S18_VERIFIER_PIN")?,
+        );
+        let floor = Floor::genesis(&pair).map_err(|_| "S18_FLOOR")?;
+        let authority = Arc::new(
+            Authority::connect(
+                pair,
+                u64::from_be_bytes(writer[..8].try_into().map_err(|_| "S18_WRITER_CONTEXT")?),
+                writer[8..].try_into().map_err(|_| "S18_WRITER_CONTEXT")?,
+                [floor; 2],
+                Arc::new(
+                    cec_abci::pndr_transport::UnixTransport::new(&hop.join("c.sock"))
+                        .map_err(|_| "S18_NATIVE_TRANSPORT")?,
+                ),
+                verifier,
+            )
+            .map_err(|_| "S18_NATIVE_AUTHORITY")?,
+        );
+        let archive = r.root.join("initial-native.archive");
+        pndr_recovery::export_joint(&mut r.wallet.store, &self.original(h + 1)?, &archive)
+            .map_err(|_| "S18_BOOTSTRAP_ARCHIVE")?;
+        r.wallet
+            .store
+            .bootstrap_pndr_publication(
+                authority.clone(),
+                read_private(&archive, 1_300_000)?.to_vec(),
+            )
+            .map_err(|e| wallet_error("S18_NATIVE_BOOTSTRAP", e))?;
+        r.wallet
+            .refresh_view(&mut r.view)
+            .map_err(|_| "S18_REFRESH")?;
+        Ok(authority)
+    }
+    // Retained-state diagnosis only: no proof generation, release or network.
+    fn inspect_failed_send(&self) -> Check {
+        let mut r = self.open(1)?;
+        let (_, locks) = r
+            .wallet
+            .store
+            .inspection_notes_and_locks()
+            .map_err(|_| "S18_RETAINED_LOCK_INSPECTION")?;
+        need(locks.len() == 1, "S18_RETAINED_LOCK_COUNT")?;
+        for (_, lock) in &locks {
+            need(lock.current_child.is_none(), "S18_RETAINED_CHILD")?;
+            let intent = r
+                .wallet
+                .store
+                .intent_data(&lock.original)
+                .map_err(|_| "S18_RETAINED_INTENT")?;
+            need(intent.original.is_none(), "S18_RETAINED_UNSIGNED_INTENT")?;
+            need(
+                r.wallet
+                    .store
+                    .pndr_send_request(&lock.original)
+                    .map_err(|_| "S18_RETAINED_REQUEST")?
+                    .is_some(),
+                "S18_RETAINED_REQUEST",
+            )?;
+            need(
+                r.wallet
+                    .store
+                    .pndr_outbox(&lock.original)
+                    .map_err(|_| "S18_RETAINED_OUTBOX")?
+                    .is_none(),
+                "S18_RETAINED_OUTBOX_PRESENT",
+            )?;
+        }
+        write_private_new(&self.f.cases.join("failed-send-inspection.json"),
+            br#"{"schema":"cec-pndr-s18-failed-send-v1","retained_reservations":1,"signed_outboxes":0,"proof_regenerated":false,"release_attempted":false}"#)?;
+        Ok(())
+    }
+    fn send(&self, h: usize) -> Check {
+        let mut r = self.open(h + 1)?;
+        let initial_notes = r
+            .wallet
+            .store
+            .inspection_notes_and_locks()
+            .map_err(|_| "S18_INITIAL_ACCOUNTING")?
+            .0;
+        let initial_balance = initial_notes.iter().try_fold(0u64, |sum, note| {
+            sum.checked_add(note.value).ok_or("S18_ACCOUNTING_OVERFLOW")
+        })?;
+
+        let hop = self.hop(h);
+        let recipient = self.policy(h, false)?;
+        let sender = self.policy(h, true)?;
+        let mut command = [0u8; 32];
+        OsRng.fill_bytes(&mut command);
+        let amount = if h == 0 { 500 } else { 300 };
+        let request = crate::PaymentRequest {
+            network: self.f.genesis.ledger().context().network,
+            receiver: Option::<cec_crypto::Address>::from(
+                cec_crypto::Address::from_raw_address_bytes(&recipient.destination()),
+            )
+            .ok_or("S18_DESTINATION")?,
+            amount,
+        };
+        let proof = match r
+            .wallet
+            .pndr_begin_send(&mut r.view, command, &request, &recipient, &sender)
+            .map_err(|e| wallet_error("S18_BEGIN_SEND", e))?
+        {
+            PndrBegin::Proof(p) => p,
+            PndrBegin::Retained => return Err("S18_FRESH_COMMAND_REQUIRED"),
+        };
+        r.wallet
+            .refresh_view(&mut r.view)
+            .map_err(|_| "S18_RESERVATION_REFRESH")?;
+        let intent = r
+            .wallet
+            .store
+            .intent_data(&command)
+            .map_err(|_| "S18_INTENT")?;
+        let fee = self.f.genesis.ledger().descriptor().fee();
+        need(
+            intent.amount == amount
+                && intent
+                    .change
+                    .checked_add(amount)
+                    .and_then(|v| v.checked_add(fee))
+                    == Some(initial_balance),
+            "S18_INPUT_OUTPUT_FEE_ACCOUNTING",
+        )?;
+        if h == 1 {
+            let nf = read_private(&r.root.join("received-nullifier"), 32)?;
+            let nf: [u8; 32] = nf.as_slice().try_into().map_err(|_| "S18_RECEIVED_NF")?;
+            need(
+                intent.inputs == vec![nf],
+                "S18_EXACT_RECEIVED_NOTE_CONSUMPTION",
+            )?;
+        }
+        println!("S18_OPERATION PROOF START");
+        let signed = proof
+            .prove(&self.f.genesis.crypto())
+            .map_err(|_| "S18_NATIVE_PROOF")?;
+        println!("S18_OPERATION PROOF PASS");
+        let tx = r
+            .wallet
+            .pndr_commit_signed(&mut r.view, &self.f.genesis.crypto(), signed)
+            .map_err(|e| wallet_error("S18_COMMIT_SIGNED", e))?;
+        r.wallet
+            .refresh_view(&mut r.view)
+            .map_err(|_| "S18_SIGNED_REFRESH")?;
+        let (seal, hash) = role("CEC_PNDR_S18_SEAL_WORKER")?;
+        let seal =
+            crate::pndr_seal::PinnedSealWorker::pin(&seal, hash).map_err(|_| "S18_SEAL_PIN")?;
+        r.wallet
+            .pndr_seal_outbox(&mut r.view, command, &seal, Duration::from_secs(30))
+            .map_err(|e| wallet_error("S18_SEAL_OUTBOX", e))?;
+        let native = self.bootstrap(&mut r, h)?;
+        let endpoint = hop.join("c.sock");
+        let copies =
+            protect::coordinator_request(&endpoint, 24, &[]).map_err(|_| "S18_NATIVE_COPIES")?;
+        let mut cursor = Cursor::new(&copies);
+        let count = cursor.byte()? as usize;
+        need(count > 0 && count <= 54, "S18_NATIVE_COPY_BOUND")?;
+        let mut native_copies = Vec::new();
+        for _ in 0..count {
+            let kind = cursor.byte()?;
+            need(kind <= 2, "S18_NATIVE_COPY_KIND")?;
+            native_copies.push((kind, cursor.blob(65536)?.to_vec()));
+        }
+        cursor.end()?;
+        let latest = native_copies
+            .iter()
+            .rposition(|(k, _)| *k == 0)
+            .ok_or("S18_CAPSULE")?;
+        let stream = native_copies
+            .iter()
+            .skip(latest + 1)
+            .take_while(|(k, _)| *k == 1)
+            .map(|(_, v)| v.clone())
+            .collect::<Vec<_>>();
+        need(!stream.is_empty(), "S18_ARCHIVE_STREAM")?;
+        let archive = self
+            .archive
+            .audit_existing_sender_archive(
+                &mut r.wallet.store,
+                &self.original(h + 1)?,
+                &self.backend(h + 1),
+                command,
+                &native_copies[latest].1,
+                &stream,
+                &r.root,
+            )
+            .map_err(|e| wallet_error("S18_NATIVE_ARCHIVE_AUDIT", e))?;
+        let outbox = r
+            .wallet
+            .store
+            .pndr_outbox(&command)
+            .map_err(|_| "S18_OUTBOX")?
+            .ok_or("S18_OUTBOX")?;
+        let frames = r
+            .wallet
+            .store
+            .pndr_frames(&command)
+            .map_err(|_| "S18_FRAMES")?
+            .ok_or("S18_FRAMES")?;
+        public_inspection::capture_sender(self, &mut r, h, command)?;
+        let mut nodes = Vec::new();
+        let mut objects = Vec::new();
+        let mut add = |scope: Scope, role: Role, bytes: &[u8], ancestors: Vec<usize>| {
+            let i = nodes.len();
+            nodes.push(Dependency {
+                scope,
+                role,
+                digest: Sha256::digest(bytes).into(),
+                length: bytes.len() as u32,
+                generation: 1,
+                ancestors,
+            });
+            objects.push((scope, bytes.to_vec()));
+            i
+        };
+        for (i, owner, role, scope) in [
+            (0, h + 2, 1, Scope::Recipient),
+            (1, h + 1, 2, Scope::Sender),
+        ] {
+            let cipher = read_private(
+                &self.owner(owner).join(format!("role-{role}/key.cipher")),
+                65536,
+            )?;
+            let key = add(scope, Role::RecoveryKey, &cipher, vec![]);
+            add(scope, Role::Note, &frames[i].note, vec![key]);
+            add(scope, Role::FinalReference, &frames[i].reference, vec![key]);
+        }
+        for (kind, bytes) in &native_copies {
+            add(
+                Scope::Sender,
+                match kind {
+                    0 => Role::OwnerCapsule,
+                    1 => Role::FinancialArchive,
+                    2 => Role::OwnerControl,
+                    _ => return Err("S18_COPY_KIND"),
+                },
+                bytes,
+                vec![],
+            );
+        }
+        let obligation = Obligation {
+            command,
+            candidate: Sha256::digest(&outbox.bytes).into(),
+            local_state: archive.local_state(),
+            nodes,
+        };
+        obligation.identity().map_err(|_| "S18_OBLIGATION")?;
+        let mut upload = vec![objects.len() as u8];
+        let mut slots = [0u8; 2];
+        for (scope, bytes) in &objects {
+            let owner = if *scope == Scope::Recipient { 0 } else { 1 };
+            upload.extend([owner as u8, slots[owner]]);
+            slots[owner] += 1;
+            upload.extend((bytes.len() as u32).to_be_bytes());
+            upload.extend(bytes);
+        }
+        protect::coordinator_request(&endpoint, 18, &upload).map_err(|_| "S18_PROVIDER_UPLOAD")?;
+        let enrollment = read_private(&hop.join("enrollment"), 16384)?;
+        let mut source = SocketProtectionSource::enrolled(
+            endpoint,
+            &enrollment,
+            obligation,
+            archive.clone(),
+            env_path("CEC_PNDR_S18_CLOCK")?,
+            180,
+        )
+        .map_err(|_| "S18_PROTECTION_SOURCE")?;
+        let checked = source.refresh().map_err(|_| "S18_COMPLETE_PROTECTION")?;
+        let sink_path = env_path("CEC_PNDR_S18_RELEASE_SINK")?;
+        let mut sink = fs::OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&sink_path)
+            .map_err(|_| "S18_POST_GATE_SINK")?;
+        let mut authority = protect::NativeEscapeAuthority { authority: &native };
+        r.wallet
+            .pndr_release_to(
+                &mut r.view,
+                &self.f.genesis.crypto(),
+                command,
+                &checked,
+                &archive,
+                &native,
+                &mut authority,
+                &mut sink,
+            )
+            .map_err(|e| wallet_error("S18_POST_GATE_RELEASE", e))?;
+        sink.sync_all().map_err(|_| "S18_RELEASE_SYNC")?;
+        drop(sink);
+        need(
+            read_private(&sink_path, 32768)?.as_slice() == outbox.bytes.as_slice(),
+            "S18_EXACT_RELEASED_BYTES",
+        )?;
+        write_private_new(&hop.join("released-complete"), b"S18_RELEASE_COMPLETE\n")?;
+        println!("S18_PHASE RELEASE PASS");
+        // The relay writes this only after exporting the real network's signed
+        // blocks. Height is DATA; advance independently authenticates every block.
+        let ready = hop.join("final-height");
+        let deadline = Instant::now() + Duration::from_secs(240);
+        while !ready.exists() {
+            need(Instant::now() < deadline, "S18_FINAL_HISTORY_TIMEOUT")?;
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let raw = read_private(&ready, 8)?;
+        let height = u64::from_be_bytes(raw.as_slice().try_into().map_err(|_| "S18_FINAL_HEIGHT")?);
+        need(height > r.view.height(), "S18_FINAL_ADVANCE")?;
+        self.advance(&mut r, height)?;
+        let included = r
+            .wallet
+            .pndr_inspect_inclusion(&mut r.view, &self.f.genesis.crypto(), command)
+            .map_err(|e| wallet_error("S18_AUTHENTIC_INCLUSION", e))?;
+        r.wallet
+            .apply_inclusion(included)
+            .map_err(|e| wallet_error("S18_TERMINAL_RETIREMENT", e))?;
+        r.wallet
+            .refresh_view(&mut r.view)
+            .map_err(|_| "S18_TERMINAL_REFRESH")?;
+        need(
+            r.view
+                .applied(&tx)
+                .map_err(|_| "S18_APPLIED_QUERY")?
+                .is_some(),
+            "S18_NETWORK_CHECKPOINTED",
+        )?;
+        if h == 1 {
+            need(
+                r.view
+                    .spend(&intent.inputs[0])
+                    .map_err(|_| "S18_SPEND_QUERY")?
+                    == Some(tx),
+                "S18_RECEIVED_NOTE_GENUINELY_SPENT",
+            )?;
+        }
+        self.finish_sender_change(&mut r, h, command)
+    }
+    /// Resume only the already checkpointed Alice operation selected from the
+    /// authenticated native history. No transaction or command is caller input.
+    fn resume_alice_terminal_change(&self) -> Check {
+        use crate::{
+            wallet_store::{EventData, HistoryItem, HistoryKind, WalletStore},
+            wallet_v2::WalletV2,
+        };
+        use cec_abci::{
+            incremental::VerifiedIncremental,
+            joint_head::{Context as JointContext, OpenedJointHead},
+            pndr_publication::{Authority, Floor},
+        };
+        let root = self.owner(1);
+        let hop = self.hop(0);
+        need(
+            !hop.join("sender-complete")
+                .try_exists()
+                .map_err(|_| "S18_RETAINED_COMPLETION_METADATA")?,
+            "S18_RETAINED_ALREADY_COMPLETE",
+        )?;
+        private_dir(&root)?;
+        let enrollment = read_private(&hop.join("enrollment"), 16384)?;
+        let (pair, _, _) =
+            protect::enrollment_context(&enrollment).map_err(|_| "S18_RETAINED_ENROLLMENT")?;
+        let writer = read_private(&hop.join("writer-context"), 40)?;
+        need(writer.len() == 40, "S18_RETAINED_WRITER_CONTEXT")?;
+        let verifier_root = root.join("native-verifier");
+        private_dir(&verifier_root)?;
+        let (path, hash) = role("CEC_PNDR_S18_ARCHIVE_VERIFIER")?;
+        let verifier = Arc::new(
+            cec_abci::pndr_archive::Verifier::pin(&path, hash, &verifier_root, 60)
+                .map_err(|_| "S18_RETAINED_VERIFIER_PIN")?,
+        );
+        let floor = Floor::genesis(&pair).map_err(|_| "S18_RETAINED_FLOOR")?;
+        let native = Arc::new(
+            Authority::connect(
+                pair,
+                u64::from_be_bytes(
+                    writer[..8]
+                        .try_into()
+                        .map_err(|_| "S18_RETAINED_WRITER_CONTEXT")?,
+                ),
+                writer[8..]
+                    .try_into()
+                    .map_err(|_| "S18_RETAINED_WRITER_CONTEXT")?,
+                [floor; 2],
+                Arc::new(
+                    cec_abci::pndr_transport::UnixTransport::new(&hop.join("c.sock"))
+                        .map_err(|_| "S18_RETAINED_TRANSPORT")?,
+                ),
+                verifier,
+            )
+            .map_err(|_| "S18_RETAINED_AUTHORITY")?,
+        );
+        let keyring = root.join("keyring");
+        native
+            .check_retained_epoch(&keyring)
+            .map_err(|_| "S18_RETAINED_EXACT_EPOCH")?;
+        let identity = read_private(&keyring.join("llwr-wallet-id"), 32)?;
+        let c = self.f.genesis.ledger().context();
+        let indexed = root.join("wallet/indexed-objects-v2");
+        // Same maintained publication-aware open, index and view restore calls
+        // used by the existing S17 reopen_with_authority path. The enrolled
+        // marker restores its retained anti-rewind floors during native attach.
+        let head = OpenedJointHead::open_publication(
+            &keyring,
+            &indexed.join("objects"),
+            JointContext {
+                network: c.network,
+                config: c.config,
+                genesis: self.f.genesis.ledger().genesis_hash(),
+                profile: c.profile,
+            },
+            identity
+                .as_slice()
+                .try_into()
+                .map_err(|_| "S18_RETAINED_IDENTITY")?,
+            native,
+        )
+        .map_err(|_| "S18_RETAINED_NATIVE_REOPEN")?;
+        let mut store = WalletStore::open_joint(&indexed, head)
+            .map_err(|e| wallet_error("S18_RETAINED_INDEX_REOPEN", e))?;
+        let metadata = store
+            .metadata()
+            .map_err(|e| wallet_error("S18_RETAINED_METADATA", e))?;
+        need(
+            metadata.operation_count == 1
+                && metadata.intent_count == 1
+                && metadata.event_count <= 256,
+            "S18_RETAINED_SINGLE_OPERATION_INVENTORY",
+        )?;
+        let operations = store
+            .history(HistoryKind::Operations, None, 2)
+            .map_err(|e| wallet_error("S18_RETAINED_OPERATION_INVENTORY", e))?;
+        need(
+            operations.items.len() == 1 && operations.next.is_none(),
+            "S18_RETAINED_SINGLE_OPERATION",
+        )?;
+        let tx = match &operations.items[0] {
+            HistoryItem::Operation(op) if op.original.is_none() => op.tx,
+            _ => return Err("S18_RETAINED_ORDINARY_OPERATION"),
+        };
+        let mut cursor = None;
+        let mut commands = Vec::new();
+        let mut seen = 0usize;
+        loop {
+            let page = store
+                .history(HistoryKind::Events, cursor.as_ref(), 32)
+                .map_err(|e| wallet_error("S18_RETAINED_EVENT_INVENTORY", e))?;
+            seen += page.items.len();
+            need(seen <= 256, "S18_RETAINED_EVENT_BOUND")?;
+            for item in page.items {
+                if let HistoryItem::Event(event) = item {
+                    if let EventData::IntentProved { intent, tx: proved } = event.data {
+                        need(proved == tx, "S18_RETAINED_EVENT_TRANSACTION")?;
+                        commands.push(intent);
+                    }
+                } else {
+                    return Err("S18_RETAINED_EVENT_KIND");
+                }
+            }
+            cursor = page.next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        need(commands.len() == 1, "S18_RETAINED_SINGLE_SIGNED_INTENT")?;
+        let command = commands[0];
+        let outbox = store
+            .pndr_outbox(&command)
+            .map_err(|e| wallet_error("S18_RETAINED_SIGNED_OUTBOX", e))?
+            .ok_or("S18_RETAINED_SIGNED_OUTBOX")?;
+        need(outbox.tx == tx, "S18_RETAINED_OUTBOX_TRANSACTION")?;
+        let view = VerifiedIncremental::restore(
+            &self.f.genesis,
+            store
+                .joint_head()
+                .map_err(|e| wallet_error("S18_RETAINED_HEAD", e))?,
+            &root.join("public-pages"),
+        )
+        .map_err(|_| "S18_RETAINED_VIEW_RESTORE")?;
+        let mut r = Receiver {
+            wallet: WalletV2::from_store(store),
+            view,
+            root,
+        };
+        let sink = read_private(&env_path("CEC_PNDR_S18_RELEASE_SINK")?, 32768)?;
+        need(
+            sink.as_slice() == outbox.bytes.as_slice(),
+            "S18_RETAINED_EXACT_RELEASED_BYTES",
+        )?;
+        let height = u64::from_be_bytes(
+            read_private(&hop.join("final-height"), 8)?
+                .as_slice()
+                .try_into()
+                .map_err(|_| "S18_RETAINED_FINAL_HEIGHT")?,
+        );
+        need(
+            r.view.height() >= height && height > self.initial_height,
+            "S18_RETAINED_TERMINAL_HISTORY",
+        )?;
+        self.finish_sender_change(&mut r, 0, command)
+    }
+    fn finish_sender_change(&self, r: &mut Receiver, h: usize, command: [u8; 32]) -> Check {
+        let hop = self.hop(h);
+        let outbox = r
+            .wallet
+            .store
+            .pndr_outbox(&command)
+            .map_err(|e| wallet_error("S18_RETAINED_OUTBOX", e))?
+            .ok_or("S18_RETAINED_OUTBOX")?;
+        let intent = r
+            .wallet
+            .store
+            .intent_data(&command)
+            .map_err(|e| wallet_error("S18_RETAINED_INTENT", e))?;
+        let frames = r
+            .wallet
+            .store
+            .pndr_frames(&command)
+            .map_err(|e| wallet_error("S18_RETAINED_FRAMES", e))?
+            .ok_or("S18_RETAINED_FRAMES")?;
+        need(
+            frames.len() == 2 && intent.original.is_none(),
+            "S18_RETAINED_EXACT_ORDINARY",
+        )?;
+        let tx = outbox.tx;
+        let fee = self.f.genesis.ledger().descriptor().fee();
+        need(
+            r.wallet
+                .store
+                .state_data(&tx)
+                .map_err(|e| wallet_error("S18_RETAINED_STATE", e))?
+                .is_some_and(|s| s.state == crate::wallet_store::CurrentState::Checkpointed),
+            "S18_RETAINED_CHECKPOINTED_STATE",
+        )?;
+        need(
+            r.view
+                .applied(&tx)
+                .map_err(|_| "S18_RETAINED_APPLIED")?
+                .is_some(),
+            "S18_RETAINED_AUTHENTIC_INCLUSION",
+        )?;
+        for input in &intent.inputs {
+            need(
+                r.view.spend(input).map_err(|_| "S18_RETAINED_SPEND")? == Some(tx),
+                "S18_RETAINED_EXACT_SPENT_INPUTS",
+            )?;
+        }
+        // Import the actual native change using the original sender key and the
+        // ordinary S16 intake/prepare/commit path, after real checkpoint finality.
+        let key = read_private(&r.root.join("role-2/key.cipher"), 65536)?;
+        let recovered = self
+            .archive
+            .recover_delivery_key(&self.original(h + 1)?, &self.backend(h + 1), &key, &r.root)
+            .map_err(|_| "S18_CHANGE_KEY_RECOVERY")?;
+        for purpose in [Purpose::Note, Purpose::LaterReference] {
+            r.wallet
+                .pndr_enroll_delivery(&mut r.view, &recovered.grant(purpose))
+                .map_err(|e| wallet_error("S18_CHANGE_KEY_ENROLLMENT", e))?;
+        }
+        let progress = r
+            .wallet
+            .store
+            .pndr_progress()
+            .map_err(|e| wallet_error("S18_RETAINED_DELIVERY_PROGRESS", e))?;
+        let predecessor_count = h as u64;
+        need(
+            progress.delivered >= predecessor_count && progress.delivered <= predecessor_count + 1,
+            "S18_RETAINED_DELIVERY_COUNT",
+        )?;
+        if h == 1 {
+            let predecessor = r
+                .wallet
+                .store
+                .pndr_delivery_state(1)
+                .map_err(|e| wallet_error("S18_RETAINED_PREDECESSOR", e))?;
+            let received: [u8; 32] = read_private(&r.root.join("received-nullifier"), 32)?
+                .as_slice()
+                .try_into()
+                .map_err(|_| "S18_RETAINED_PREDECESSOR_NF")?;
+            need(
+                predecessor.disposition
+                    == crate::wallet_store::pndr_import::ImportDisposition::Imported
+                    && predecessor.nullifier == Some(received),
+                "S18_RETAINED_ORIGINAL_PREDECESSOR",
+            )?;
+        }
+        let sequence = predecessor_count + 1;
+        let delivery = if progress.delivered == sequence {
+            let retained = r
+                .wallet
+                .store
+                .pndr_delivery(sequence)
+                .map_err(|e| wallet_error("S18_RETAINED_DELIVERY", e))?;
+            need(
+                retained.cursor == b"s18-original-sender-change"
+                    && retained.frame == frames[1].note
+                    && retained.reference.as_ref() == Some(&frames[1].reference),
+                "S18_RETAINED_EXACT_CHANGE_DELIVERY",
+            )?;
+            let state = r
+                .wallet
+                .store
+                .pndr_delivery_state(sequence)
+                .map_err(|e| wallet_error("S18_RETAINED_DELIVERY_STATE", e))?;
+            need(
+                matches!(
+                    state.disposition,
+                    crate::wallet_store::pndr_import::ImportDisposition::Pending
+                        | crate::wallet_store::pndr_import::ImportDisposition::Imported
+                ),
+                "S18_RETAINED_DELIVERY_DISPOSITION",
+            )?;
+            sequence
+        } else {
+            r.wallet
+                .pndr_intake(
+                    &mut r.view,
+                    b"s18-original-sender-change",
+                    &frames[1].note,
+                    Some(&frames[1].reference),
+                    &self.f.worker,
+                )
+                .map_err(|e| wallet_error("S18_CHANGE_INTAKE", e))?
+        };
+        let disposition = r
+            .wallet
+            .store
+            .pndr_delivery_state(delivery)
+            .map_err(|e| wallet_error("S18_CHANGE_STATE_BEFORE_COMMIT", e))?
+            .disposition;
+        if disposition != crate::wallet_store::pndr_import::ImportDisposition::Imported {
+            let plan = r
+                .wallet
+                .pndr_prepare(
+                    &mut r.view,
+                    delivery,
+                    &self.f.worker,
+                    &self.f.genesis.crypto(),
+                )
+                .map_err(|e| wallet_error("S18_CHANGE_PREPARE", e))?;
+            need(
+                r.wallet
+                    .pndr_commit(plan)
+                    .map_err(|e| wallet_error("S18_CHANGE_COMMIT", e))?
+                    == crate::wallet_store::pndr_import::ImportDisposition::Imported,
+                "S18_CHANGE_IMPORTED",
+            )?;
+            r.wallet
+                .refresh_view(&mut r.view)
+                .map_err(|_| "S18_CHANGE_REFRESH")?;
+        }
+        let nf = r
+            .wallet
+            .store
+            .pndr_delivery_state(delivery)
+            .map_err(|_| "S18_CHANGE_STATE")?
+            .nullifier
+            .ok_or("S18_CHANGE_NF")?;
+        let note = r
+            .wallet
+            .store
+            .note_data(&nf)
+            .map_err(|_| "S18_CHANGE_NOTE")?
+            .ok_or("S18_CHANGE_NOTE")?;
+        need(
+            note.origin == tx && note.internal && note.value == intent.change,
+            "S18_EXACT_NATIVE_CHANGE",
+        )?;
+        r.wallet
+            .pndr_eligible(&mut r.view, nf)
+            .map_err(|_| "S18_CHANGE_SPENDABILITY")?;
+        for input in &intent.inputs {
+            need(
+                r.view.spend(input).map_err(|_| "S18_INPUT_FINAL_SPEND")? == Some(tx),
+                "S18_ALL_INPUTS_CONSUMED",
+            )?;
+        }
+        let public =
+            cec_crypto::pndr_public::parse(&outbox.bytes).map_err(|_| "S18_ACCOUNTING_PARSE")?;
+        need(
+            public.effects.balance == fee as i64,
+            "S18_ACTUAL_NETWORK_FEE",
+        )?;
+        let accounting = serde_json::json!({"schema":"cec-pndr-s18-wallet-accounting-v1","recipient_credit_matches":true,"change_value_matches":true,"fee_matches":true,"input_count":intent.inputs.len(),"all_inputs_checkpoint_spent":true,"change_native_eligible":true});
+        write_private_new(
+            &hop.join("wallet-accounting.json"),
+            &serde_json::to_vec(&accounting).map_err(|_| "S18_ACCOUNTING_ENCODE")?,
+        )?;
+        write_private_new(&hop.join("sender-complete"), b"S18_SENDER_COMPLETE\n")?;
+        Ok(())
+    }
+    fn receive(&self, h: usize) -> Check {
+        let hop = self.hop(h);
+        need(
+            read_private(&hop.join("sender-complete"), 64)?.as_slice() == b"S18_SENDER_COMPLETE\n",
+            "S18_SENDER_PHASE_COMPLETE",
+        )?;
+        let owner = h + 2;
+        let mut r = self.open(owner)?;
+        need(
+            r.wallet
+                .store
+                .inspection_notes_and_locks()
+                .map_err(|_| "S18_RECIPIENT_NOTES")?
+                .0
+                .is_empty(),
+            "S18_ORIGINAL_RECIPIENT_EMPTY",
+        )?;
+        let captures = r.root.join("original-discovery");
+        new_dir(&captures)?;
+        let output = captures.join("objects");
+        let mut request = b"PNDRS17D\x01".to_vec();
+        request.push(3);
+        for p in [hop.join("recipient-original"), output.clone()] {
+            let b = p.to_str().ok_or("S18_DISCOVERY_PATH")?.as_bytes();
+            request.extend((b.len() as u32).to_be_bytes());
+            request.extend(b)
+        }
+        let request_path = captures.join("request");
+        write_private_new(&request_path, &request)?;
+        invoke_provider(&request_path, &captures)?;
+        let bytes = read_private(&output, 8 * 1024 * 1024)?;
+        let mut c = Cursor::new(&bytes);
+        need(
+            c.take(10)? == b"PNDRS17RD\x01",
+            "S18_ORIGINAL_DISCOVERY_TAG",
+        )?;
+        let mut copies = Vec::new();
+        for _ in 0..2 {
+            let n = c.byte()? as usize;
+            need(n == 3, "S18_RECIPIENT_COPY_COUNT")?;
+            let mut values = Vec::new();
+            for _ in 0..n {
+                c.take(140)?;
+                values.push(c.blob(65536)?.to_vec());
+            }
+            copies.push(values)
+        }
+        c.end()?;
+        need(
+            copies[0].len() == copies[1].len()
+                && copies[0]
+                    .iter()
+                    .all(|v| copies[1].iter().filter(|w| *w == v).count() == 1),
+            "S18_TWO_COMPLETE_ORIGINAL_COPIES",
+        )?;
+        // The original key locator identifies only the enrolled key dependency.
+        // Both payment frames themselves arrive exclusively from original discovery.
+        let key = read_private(&r.root.join("role-1/key.cipher"), 65536)?;
+        let index = copies[0]
+            .iter()
+            .position(|v| v.as_slice() == key.as_slice())
+            .ok_or("S18_ORIGINAL_KEY_DEPENDENCY")?;
+        let recovered = self
+            .archive
+            .recover_delivery_key(
+                &self.original(owner)?,
+                &self.backend(owner),
+                &copies[0][index],
+                &r.root,
+            )
+            .map_err(|_| "S18_ORIGINAL_DELIVERY_RECOVERY")?;
+        for purpose in [Purpose::Note, Purpose::LaterReference] {
+            r.wallet
+                .pndr_enroll_delivery(&mut r.view, &recovered.grant(purpose))
+                .map_err(|e| wallet_error("S18_ORIGINAL_KEY_ENROLLMENT", e))?;
+        }
+        let remaining = copies[0]
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != index)
+            .map(|(_, v)| v)
+            .collect::<Vec<_>>();
+        let mut note = None;
+        let mut reference = None;
+        for frame in remaining {
+            if let Ok(opened) = crate::pndr_envelope::open(
+                &self.f.worker,
+                &recovered.grant(Purpose::Note),
+                frame,
+                Duration::from_secs(30),
+            ) {
+                need(
+                    opened.package().map_err(|_| "S18_NOTE_PACKAGE")?.role == 1,
+                    "S18_RECIPIENT_ROLE",
+                )?;
+                note = Some(frame);
+            } else if crate::pndr_envelope::open(
+                &self.f.worker,
+                &recovered.grant(Purpose::LaterReference),
+                frame,
+                Duration::from_secs(30),
+            )
+            .is_ok()
+            {
+                reference = Some(frame)
+            } else {
+                return Err("S18_ORIGINAL_DISCOVERY_FRAME");
+            }
+        }
+        let note = note.ok_or("S18_DISCOVERED_NOTE")?;
+        let reference = reference.ok_or("S18_DISCOVERED_REFERENCE")?;
+        let height = u64::from_be_bytes(
+            read_private(&hop.join("final-height"), 8)?
+                .as_slice()
+                .try_into()
+                .map_err(|_| "S18_FINAL_HEIGHT")?,
+        );
+        self.advance(&mut r, height)?;
+        let id = r
+            .wallet
+            .pndr_intake(
+                &mut r.view,
+                b"s18-original-provider-discovery",
+                note,
+                Some(reference),
+                &self.f.worker,
+            )
+            .map_err(|e| wallet_error("S18_S16_INTAKE", e))?;
+        let plan = r
+            .wallet
+            .pndr_prepare(&mut r.view, id, &self.f.worker, &self.f.genesis.crypto())
+            .map_err(|e| wallet_error("S18_S16_PREPARE", e))?;
+        need(
+            r.wallet
+                .pndr_commit(plan)
+                .map_err(|e| wallet_error("S18_S16_COMMIT", e))?
+                == crate::wallet_store::pndr_import::ImportDisposition::Imported,
+            "S18_S16_IMPORTED",
+        )?;
+        r.wallet
+            .refresh_view(&mut r.view)
+            .map_err(|_| "S18_RECIPIENT_REFRESH")?;
+        let state = r
+            .wallet
+            .store
+            .pndr_delivery_state(id)
+            .map_err(|_| "S18_DELIVERY_STATE")?;
+        let nf = state.nullifier.ok_or("S18_DELIVERY_NULLIFIER")?;
+        let notes = r
+            .wallet
+            .store
+            .inspection_notes_and_locks()
+            .map_err(|_| "S18_IMPORTED_NOTES")?
+            .0;
+        need(notes.len() == 1, "S18_EXACTLY_ONE_RECEIVED_NOTE")?;
+        r.wallet
+            .pndr_eligible(&mut r.view, nf)
+            .map_err(|_| "S18_EXACT_RECEIVED_NOTE_ELIGIBLE")?;
+        let association = r
+            .wallet
+            .store
+            .pndr_association(&nf)
+            .map_err(|_| "S18_ASSOCIATION")?
+            .ok_or("S18_ASSOCIATION")?;
+        let owned = r
+            .wallet
+            .store
+            .note_data(&nf)
+            .map_err(|_| "S18_OWNED_NOTE")?
+            .ok_or("S18_OWNED_NOTE")?;
+        need(
+            owned.origin == association.tid && owned.value == if h == 0 { 500 } else { 300 },
+            "S18_RECEIVED_VALUE_AND_ORIGIN",
+        )?;
+        write_private_new(&r.root.join("received-nullifier"), &nf)?;
+        write_private_new(&r.root.join("receive-accounting.json"), &serde_json::to_vec(&serde_json::json!({"schema":"cec-pndr-s18-recipient-accounting-v1","received_note_count":1,"value_matches":true,"origin_matches":true,"native_eligible":true})).map_err(|_| "S18_RECEIVE_ACCOUNTING")?)?;
+
+        Ok(())
+    }
+}
+struct Cursor<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+impl<'a> Cursor<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, at: 0 }
+    }
+    fn take(&mut self, n: usize) -> Check<&'a [u8]> {
+        let end = self.at.checked_add(n).ok_or("S18_WIRE_BOUND")?;
+        let v = self.bytes.get(self.at..end).ok_or("S18_WIRE_BOUND")?;
+        self.at = end;
+        Ok(v)
+    }
+    fn byte(&mut self) -> Check<u8> {
+        Ok(self.take(1)?[0])
+    }
+    fn blob(&mut self, max: usize) -> Check<&'a [u8]> {
+        let n =
+            u32::from_be_bytes(self.take(4)?.try_into().map_err(|_| "S18_WIRE_BOUND")?) as usize;
+        need(n <= max, "S18_WIRE_BOUND")?;
+        self.take(n)
+    }
+    fn end(&self) -> Check {
+        need(self.at == self.bytes.len(), "S18_WIRE_TRAILING")
+    }
+}
+fn invoke_provider(request: &Path, captures: &Path) -> Check {
+    use std::{
+        os::{
+            fd::AsRawFd,
+            unix::process::{CommandExt, ExitStatusExt},
+        },
+        process::{Command, Stdio},
+    };
+    let (path, expected) = role("CEC_PNDR_S18_PROVIDER_WORKER")?;
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| "S18_PROVIDER_PIN")?;
+    let m = file.metadata().map_err(|_| "S18_PROVIDER_PIN")?;
+    need(
+        m.is_file()
+            && m.uid() == unsafe { libc::geteuid() }
+            && m.mode() & 0o222 == 0
+            && m.mode() & 0o111 != 0,
+        "S18_PROVIDER_PIN",
+    )?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0u8; 65536];
+    loop {
+        let n = file.read(&mut buffer).map_err(|_| "S18_PROVIDER_PIN")?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buffer[..n]);
+    }
+    need(
+        <[u8; 32]>::from(hash.finalize()) == expected,
+        "S18_PROVIDER_HASH",
+    )?;
+    let capture = |name: &str| {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(captures.join(name))
+            .map_err(|_| "S18_DISCOVERY_CAPTURE")
+    };
+    let fd = file.as_raw_fd();
+    let mut command = Command::new(format!("/proc/self/fd/{fd}"));
+    command
+        .arg(request)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(capture("stdout")?)
+        .stderr(capture("stderr")?);
+    unsafe {
+        command.pre_exec(move || {
+            if libc::setsid() < 0
+                || libc::close_range(3, u32::MAX, libc::CLOSE_RANGE_CLOEXEC as libc::c_int) != 0
+                || libc::fcntl(fd, libc::F_SETFD, 0) < 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            libc::umask(0o077);
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().map_err(|_| "S18_DISCOVERY_SPAWN")?;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            _ => {
+                unsafe {
+                    libc::kill(-(child.id() as i32), libc::SIGKILL);
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("S18_DISCOVERY_TIMEOUT");
+            }
+        }
+    };
+    write_private_new(
+        &captures.join("wait.json"),
+        &serde_json::to_vec(
+            &serde_json::json!({"actual_exit":status.code(),"actual_signal":status.signal()}),
+        )
+        .map_err(|_| "S18_DISCOVERY_WAIT")?,
+    )?;
+    need(
+        status.code() == Some(0)
+            && read_private(&captures.join("stderr"), 4096)?.is_empty()
+            && read_private(&captures.join("stdout"), 4096)?.as_slice()
+                == b"S17_MAILBOX_DRIVER PASS\n",
+        "S18_ORIGINAL_DISCOVERY_RESULT",
+    )
+}
+#[test]
+#[ignore = "fresh S18 lab network, original providers, pinned workers and phase supervisor required"]
+fn native_local_network_phase() {
+    std::panic::set_hook(Box::new(|_| eprintln!("S18_PHASE FAIL PANIC")));
+    let result = (|| -> Check {
+        let a = Adapter::load()?;
+        match std::env::var("CEC_PNDR_S18_PHASE")
+            .map_err(|_| "S18_PHASE")?
+            .as_str()
+        {
+            "enroll" => a.enroll(),
+            "contacts" => a.contacts(),
+            "inspect-public" => public_inspection::inspect(&a),
+            "inspect-failed-send" => a.inspect_failed_send(),
+            "alice-send" => a.send(0),
+            "alice-resume" => a.resume_alice_terminal_change(),
+            "bob-receive" => a.receive(0),
+            "bob-send" => a.send(1),
+            "carol-receive" => a.receive(1),
+            _ => Err("S18_PHASE"),
+        }
+    })();
+    match result {
+        Ok(()) => println!("S18_PHASE PASS"),
+        Err(class) => eprintln!("S18_PHASE FAIL {class}"),
+    };
+    assert!(result.is_ok(), "S18_PHASE_FAILED");
+}

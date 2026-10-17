@@ -143,13 +143,14 @@ async fn retained(node: Arc<Node>, tx: Id, kind: u8) -> Option<Vec<u8>> {
                 .and_then(|c| c.verify(&node.context, node.descriptor.roster()))
                 .is_ok_and(|c| c.tx_id() == tx && c.phase() == Phase::Reserve)
         } else {
-            Receipt::decode(
+            Receipt::decode_selected(
                 &raw,
                 &node.context,
                 node.descriptor.roster(),
                 node.descriptor.limits().max_transaction_bytes,
+                node.descriptor.receipt_profile(),
             )
-            .is_ok_and(|r| cec_crypto::transaction_id(r.payment) == tx)
+            .is_ok_and(|r| node.payment_id(r.payment) == Ok(tx))
         };
         diagnostic.outcome = if valid {
             Outcome::Success
@@ -177,7 +178,7 @@ async fn phase(
     attempt: u8,
 ) -> Result<Certificate> {
     let started = Instant::now();
-    let tx = cec_crypto::transaction_id(&payment);
+    let tx = node.payment_id(&payment)?;
     let stage = match phase {
         Phase::Reserve => Stage::Reserve,
         Phase::Publish => Stage::Publish,
@@ -383,11 +384,12 @@ async fn publish_receipt(node: Arc<Node>, tx: Id, receipt: Vec<u8>) -> Result<()
             // here before worker completion, anchor handling, relay or engine IO.
             admission.metrics.bench_event(retention.result(&result));
             let hint = if matches!(&result, Err(Code::UnknownAnchor)) {
-                Receipt::decode(
+                Receipt::decode_selected(
                     &retained,
                     &admission.context,
                     admission.descriptor.roster(),
                     admission.descriptor.limits().max_transaction_bytes,
+                    admission.descriptor.receipt_profile(),
                 )
                 .ok()
                 .and_then(|receipt| {
@@ -502,7 +504,7 @@ fn receipt_ack(node: &Node, raw: &[u8], receipt: &[u8]) -> Result<()> {
     r.finish().map_err(error::core)
 }
 async fn collect_inner(node: Arc<Node>, payment: Vec<u8>) -> Result<()> {
-    let tx = cec_crypto::transaction_id(&payment);
+    let tx = node.payment_id(&payment)?;
     let recovery = peer::payment_kind(&node, &payment)? == 2;
     if node.descriptor.mode() == Mode::BftControl {
         let mut entry = Vec::new();
@@ -630,7 +632,7 @@ async fn collect_inner(node: Arc<Node>, payment: Vec<u8>) -> Result<()> {
 pub async fn collect(node: Arc<Node>, payment: Vec<u8>) -> Result<()> {
     node.require_network_admission()?;
     let started = Instant::now();
-    let tx = cec_crypto::transaction_id(&payment);
+    let tx = node.payment_id(&payment)?;
     let diagnostic = Diagnostic::new(
         Some(tx),
         Stage::Collector,

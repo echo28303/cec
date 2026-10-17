@@ -6,6 +6,7 @@ license.workspace = true
 
 [features]
 local-fault-tests = ["cec-wallet/local-fault-tests"]
+pndr-local-network-candidate = ["cec-node/pndr-local-network-candidate", "cec-abci/pndr-local-network-candidate", "cec-store/pndr-local-network-candidate", "cec-ledger/pndr-local-network-candidate"]
 
 [dependencies]
 cec-core = { path = "../cec-core", version = "=0.1.0" }

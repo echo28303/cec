@@ -5,15 +5,20 @@ fn main() {
             return Err(cec_api::Code::Malformed);
         }
         let path = arguments.next().ok_or(cec_api::Code::Malformed)?;
-        let create = match arguments.next().as_deref() {
-            None => false,
-            Some("--create") => true,
+        let mode = match arguments.next().as_deref() {
+            None => "open",
+            Some("--create") => "create",
+            Some("--preflight") => "preflight",
             _ => return Err(cec_api::Code::Malformed),
         };
         if arguments.next().is_some() {
             return Err(cec_api::Code::Malformed);
         }
         let config = cec_node::runtime::read_config(std::path::Path::new(&path))?;
+        if mode == "preflight" {
+            return cec_node::runtime::preflight(&config);
+        }
+        let create = mode == "create";
         rayon::ThreadPoolBuilder::new()
             .num_threads(config.proof_threads)
             .build_global()

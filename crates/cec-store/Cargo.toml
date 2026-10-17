@@ -23,4 +23,5 @@ libp2p-identity = { version = "=0.3.0", default-features = false, features = ["p
 
 [features]
 default = []
+pndr-local-network-candidate = ["pndr-ledger-candidate", "cec-ledger/pndr-local-network-candidate"]
 pndr-ledger-candidate = ["cec-ledger/pndr-ledger-candidate", "cec-crypto/pndr-ledger-candidate"]

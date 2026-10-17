@@ -593,7 +593,7 @@ pub struct FundedProvisioned {
     pub permissions: Vec<Permission>,
     pub policy: Policy,
 }
-pub(super) struct FundedConfig {
+pub(crate) struct FundedConfig {
     pub policy: Policy,
     pub permissions: Vec<Permission>,
 }
@@ -607,7 +607,7 @@ impl FundedConfig {
         }
         v
     }
-    pub(super) fn parse(
+    pub(crate) fn parse(
         raw: &[u8],
         signer: &ServiceSigner,
         legacy: &[Capability],
