@@ -658,6 +658,7 @@ fn run() -> Check {
                 &request,
                 &recipient_policy,
                 &sender_policy,
+                100,
             )
             .map_err(|_| "OFFLINE_CAPACITY_REAL_BEGIN")?
         {
@@ -681,8 +682,10 @@ fn run() -> Check {
                 "OFFLINE_CAPACITY_BOB_EXACT_RECEIVED_INPUT",
             )?;
         }
-        let signed = proof
-            .prove(&f.genesis.crypto())
+        let signed = sender
+            .receiver
+            .wallet
+            .pndr_prove_current(&mut sender.receiver.view, &f.genesis.crypto(), proof, 100)
             .map_err(|_| "OFFLINE_CAPACITY_REAL_PROOF")?;
         let tx = sender
             .receiver
@@ -702,6 +705,7 @@ fn run() -> Check {
                 command,
                 &sealer,
                 Duration::from_secs(30),
+                100,
             )
             .map_err(|_| "OFFLINE_CAPACITY_REAL_SEAL")?;
         let outbox = sender

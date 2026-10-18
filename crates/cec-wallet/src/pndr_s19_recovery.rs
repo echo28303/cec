@@ -1191,7 +1191,8 @@ fn changed_request_refuses(receiver: &mut Receiver, command: [u8; 32]) -> Check 
                 command,
                 &changed,
                 &recipient,
-                &sender
+                &sender,
+                request.checked_at
             ),
             Err(crate::WalletError::Request)
         ),

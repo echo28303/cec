@@ -631,7 +631,14 @@ impl Adapter {
         };
         let proof = match r
             .wallet
-            .pndr_begin_send(&mut r.view, command, &request, &recipient, &sender)
+            .pndr_begin_send(
+                &mut r.view,
+                command,
+                &request,
+                &recipient,
+                &sender,
+                recipient.trusted_now().max(sender.trusted_now()),
+            )
             .map_err(|e| wallet_error("S18_BEGIN_SEND", e))?
         {
             PndrBegin::Proof(p) => p,
@@ -664,8 +671,14 @@ impl Adapter {
             )?;
         }
         println!("S18_OPERATION PROOF START");
-        let signed = proof
-            .prove(&self.f.genesis.crypto())
+        let signed = r
+            .wallet
+            .pndr_prove_current(
+                &mut r.view,
+                &self.f.genesis.crypto(),
+                proof,
+                recipient.trusted_now().max(sender.trusted_now()),
+            )
             .map_err(|_| "S18_NATIVE_PROOF")?;
         println!("S18_OPERATION PROOF PASS");
         let tx = r
@@ -679,7 +692,13 @@ impl Adapter {
         let seal =
             crate::pndr_seal::PinnedSealWorker::pin(&seal, hash).map_err(|_| "S18_SEAL_PIN")?;
         r.wallet
-            .pndr_seal_outbox(&mut r.view, command, &seal, Duration::from_secs(30))
+            .pndr_seal_outbox(
+                &mut r.view,
+                command,
+                &seal,
+                Duration::from_secs(30),
+                recipient.trusted_now().max(sender.trusted_now()),
+            )
             .map_err(|e| wallet_error("S18_SEAL_OUTBOX", e))?;
         let native = self.bootstrap(&mut r, h)?;
         let endpoint = hop.join("c.sock");

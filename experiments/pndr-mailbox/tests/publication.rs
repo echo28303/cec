@@ -2173,6 +2173,7 @@ fn publication_legacy_enrollment_barrier_preserves_exact_marker_retry() -> R {
         namespaces: std::array::from_fn(|slot| domains[slot].e.namespace),
         initial_slots: [0, 1],
         retention_until: 130,
+        capacity: w::Capacity::Legacy,
         initial_native: committed.statement().native.clone(),
         initial_writer_generation: f.d[0].e.lane.writer_generation,
         initial_session: f.d[0].e.lane.writer_session,

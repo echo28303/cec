@@ -449,6 +449,19 @@ impl ContactState {
         ContactFloor(self.clone())
     }
     pub fn plan_update(&self, record: &[u8], trusted_now: u64) -> Result<PlannedUpdate> {
+        self.plan_update_inner(record, trusted_now, false)
+    }
+    /// Historical authentication/linkage only. Expired records remain evidence;
+    /// this does not grant current creation authority or change the host clock.
+    pub fn plan_history_update(&self, record: &[u8], trusted_now: u64) -> Result<PlannedUpdate> {
+        self.plan_update_inner(record, trusted_now, true)
+    }
+    fn plan_update_inner(
+        &self,
+        record: &[u8],
+        trusted_now: u64,
+        historical: bool,
+    ) -> Result<PlannedUpdate> {
         if self.conflict {
             return Err(Error::Conflict);
         }
@@ -469,7 +482,16 @@ impl ContactState {
             state.conflict = true;
             return Ok(PlannedUpdate::Conflict(state));
         }
-        v.time(trusted_now, self.highwater)?;
+        if historical {
+            if trusted_now < self.highwater {
+                return Err(Error::ClockRollback);
+            }
+            if trusted_now < v.body.issued_at {
+                return Err(Error::Future);
+            }
+        } else {
+            v.time(trusted_now, self.highwater)?;
+        }
         if v.body.generation != self.generation {
             if self.generation.checked_add(1) != Some(v.body.generation) || v.body.parent != self.id
             {
@@ -794,4 +816,299 @@ pub fn verify_private_statement(
     Ok(VerifiedContactStatement {
         local_label: expected_sender.local_label.clone(),
     })
+}
+
+/// S21 bounded authenticated-history role. Its result is IPC data only; the
+/// native wallet independently checks ND1 fields and persists protected floors.
+/// Historical replay never calls the current-send authorization path.
+pub fn run_history_worker() -> Result<()> {
+    use std::io::{Read, Write};
+    const INPUT_CAP: usize = 32768;
+    let mut raw = Zeroizing::new(Vec::new());
+    std::io::stdin()
+        .take((INPUT_CAP + 1) as u64)
+        .read_to_end(&mut raw)
+        .map_err(|_| Error::Bounds)?;
+    let response = history_worker_output(&raw)?;
+    std::io::stdout()
+        .write_all(&response)
+        .map_err(|_| Error::Bounds)?;
+    std::io::stdout().flush().map_err(|_| Error::Bounds)
+}
+fn history_worker_output(raw: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    const INPUT_CAP: usize = 32768;
+    const MAX_RECORDS: usize = 4;
+    if raw.len() > INPUT_CAP {
+        return Err(Error::Bounds);
+    }
+    let mut r = Reader::new(raw);
+    if r.take(b"CEC-S21-CONTACTQ\x01".len())? != b"CEC-S21-CONTACTQ\x01" {
+        return Err(Error::Encoding);
+    }
+    let _: [u8; 32] = r.array()?;
+    let root = r.array()?;
+    let context = TrustedContext::decode(&mut r)?;
+    let now = r.u64()?;
+    let highwater = r.u64()?;
+    if now < highwater {
+        return Err(Error::ClockRollback);
+    }
+    let read_chain = |r: &mut Reader<'_>| -> Result<Vec<Vec<u8>>> {
+        let count = r.u8()? as usize;
+        if count > MAX_RECORDS {
+            return Err(Error::Bounds);
+        }
+        let mut records = Vec::with_capacity(count);
+        for _ in 0..count {
+            records.push(r.take(BUNDLE_LEN)?.to_vec());
+        }
+        Ok(records)
+    };
+    let saved = read_chain(&mut r)?;
+    let supplied = read_chain(&mut r)?;
+    let delivery_seed = match r.u8()? {
+        0 => None,
+        1 => Some(Zeroizing::new(r.array::<32>()?)),
+        _ => return Err(Error::Encoding),
+    };
+    r.end()?;
+    if supplied.is_empty() {
+        return Err(Error::MissingState);
+    }
+    let initial = OwnerTrustEvent::independently_verified_exchange([1; 16], b"S21", root, context)?;
+    let replay = |records: &[Vec<u8>]| -> Result<ContactState> {
+        let mut state = initial.clone();
+        for record in records {
+            state = match state.plan_history_update(record, now)? {
+                PlannedUpdate::Accepted(p) => p.into_state(),
+                PlannedUpdate::Conflict(_) => return Err(Error::Conflict),
+            };
+        }
+        Ok(state)
+    };
+    let previous = replay(&saved)?;
+    let common = saved
+        .iter()
+        .zip(&supplied)
+        .take_while(|(a, b)| a.get(..BUNDLE_BODY_LEN) == b.get(..BUNDLE_BODY_LEN))
+        .count();
+    let conflict = if common < saved.len().min(supplied.len()) {
+        let prefix = replay(&saved[..common])?;
+        let accepted = match prefix.plan_history_update(&saved[common], now)? {
+            PlannedUpdate::Accepted(p) => p.into_state(),
+            PlannedUpdate::Conflict(_) => return Err(Error::Conflict),
+        };
+        match accepted.plan_history_update(&supplied[common], now)? {
+            PlannedUpdate::Conflict(_) => true,
+            PlannedUpdate::Accepted(_) => return Err(Error::Generation),
+        }
+    } else {
+        if supplied.len() < saved.len() {
+            return Err(Error::Generation);
+        }
+        let current = replay(&supplied)?;
+        previous.retained_floor().check(&current)?;
+        false
+    };
+    if !conflict {
+        if let Some(seed) = delivery_seed {
+            let key = crate::nd1::DeliveryKey::from_seed(*seed).map_err(|_| Error::Key)?;
+            let selected = SignedBundle::parse(supplied.last().ok_or(Error::MissingState)?)?;
+            if key.public_key() != selected.body.delivery_key {
+                return Err(Error::Key);
+            }
+        }
+    }
+    let mut response = Zeroizing::new(b"CEC-S21-CONTACTR\x01".to_vec());
+    response.extend(Sha256::digest(raw));
+    response.push(u8::from(conflict));
+    Ok(response)
+}
+
+#[cfg(test)]
+mod s21_history_tests {
+    use super::*;
+    use cec_crypto::{FullViewingKey, Scope, SpendingKey};
+    fn body(issuer: &ContactIssuer) -> BundleBody {
+        let sk = Option::<SpendingKey>::from(SpendingKey::from_bytes([7; 32]))
+            .expect("CONTACT_HISTORY_NATIVE_KEY");
+        let destination = FullViewingKey::from(&sk)
+            .address_at(0u32, Scope::External)
+            .to_raw_address_bytes();
+        let key =
+            crate::nd1::DeliveryKey::from_seed([8; 32]).expect("CONTACT_HISTORY_DELIVERY_KEY");
+        let recovery =
+            crate::nd1::DeliveryKey::from_seed([9; 32]).expect("CONTACT_HISTORY_RECOVERY_KEY");
+        BundleBody {
+            authentication_suite: 1,
+            root: issuer.public_key(),
+            context: TrustedContext {
+                network: [1; 32],
+                config: [2; 32],
+                profile: [3; 32],
+                genesis: [4; 32],
+            },
+            generation: 1,
+            parent: [0; 32],
+            issued_at: 100,
+            new_send_until: 200,
+            destination,
+            delivery_generation: 1,
+            delivery_key: key.public_key().try_into().expect("CONTACT_HISTORY_PUBLIC"),
+            recovery_generation: 1,
+            recovery_key: recovery
+                .public_key()
+                .try_into()
+                .expect("CONTACT_HISTORY_PUBLIC"),
+            mode: 0,
+            kem: 0x647a,
+            kdf: 1,
+            aead: 3,
+            directory_root: [5; 32],
+            arrangement_root: [6; 32],
+            policy_commitment: [7; 32],
+            locator: [8; 32],
+            authority: 1,
+        }
+    }
+    fn accepted(result: Result<PlannedUpdate>) -> ContactState {
+        match result {
+            Ok(PlannedUpdate::Accepted(p)) => p.into_state(),
+            _ => panic!("CONTACT_HISTORY_EXPECTED_ACCEPT"),
+        }
+    }
+    #[test]
+    fn expired_intermediate_is_authentic_history_but_never_current_send() {
+        let issuer = ContactIssuer::generate().expect("CONTACT_HISTORY_ISSUER");
+        let first = body(&issuer);
+        let record = first
+            .issue_for_contact_sharing(&issuer)
+            .expect("CONTACT_HISTORY_SIGN");
+        let initial = OwnerTrustEvent::independently_verified_exchange(
+            [1; 16],
+            b"contact",
+            issuer.public_key().contact_exchange_bytes(),
+            first.context.clone(),
+        )
+        .expect("CONTACT_HISTORY_TRUST");
+        assert!(matches!(
+            initial.plan_update(&record, 300),
+            Err(Error::NeedsAuthenticatedRefresh)
+        ));
+        let retained = accepted(initial.plan_history_update(&record, 300));
+        assert!(matches!(
+            retained.plan_update(&record, 300),
+            Err(Error::NeedsAuthenticatedRefresh)
+        ));
+        let mut second = first.clone();
+        second.generation = 2;
+        second.parent = SignedBundle::parse(&record)
+            .expect("CONTACT_HISTORY_PARSE")
+            .body_id();
+        second.issued_at = 250;
+        second.new_send_until = 500;
+        second.delivery_generation = 2;
+        let key =
+            crate::nd1::DeliveryKey::from_seed([10; 32]).expect("CONTACT_HISTORY_ROTATED_KEY");
+        second.delivery_key = key.public_key().try_into().expect("CONTACT_HISTORY_PUBLIC");
+        let new_record = second
+            .issue_for_contact_sharing(&issuer)
+            .expect("CONTACT_HISTORY_SIGN");
+        let current = accepted(retained.plan_update(&new_record, 300));
+        assert_eq!(current.generation(), 2);
+        assert!(matches!(
+            current.plan_update(&record, 300),
+            Err(Error::Generation)
+        ));
+        let mut wrong = second.clone();
+        wrong.parent = [77; 32];
+        let wrong_record = wrong
+            .issue_for_contact_sharing(&issuer)
+            .expect("CONTACT_HISTORY_SIGN");
+        assert!(matches!(
+            retained.plan_history_update(&wrong_record, 300),
+            Err(Error::NeedsHistory)
+        ));
+        let mut equivocation = second;
+        equivocation.locator = [99; 32];
+        let disputed = equivocation
+            .issue_for_contact_sharing(&issuer)
+            .expect("CONTACT_HISTORY_SIGN");
+        assert!(matches!(
+            current.plan_history_update(&disputed, 300),
+            Ok(PlannedUpdate::Conflict(_))
+        ));
+        assert!(matches!(
+            current.plan_history_update(&new_record, 299),
+            Err(Error::ClockRollback)
+        ));
+    }
+    fn request(
+        first: &BundleBody,
+        saved: &[Vec<u8>],
+        supplied: &[Vec<u8>],
+        seed: Option<[u8; 32]>,
+    ) -> Zeroizing<Vec<u8>> {
+        let mut raw = Zeroizing::new(b"CEC-S21-CONTACTQ\x01".to_vec());
+        raw.extend([11; 32]);
+        raw.extend(first.root.contact_exchange_bytes());
+        first.context.encode(&mut raw);
+        raw.extend(300u64.to_be_bytes());
+        raw.extend(150u64.to_be_bytes());
+        for chain in [saved, supplied] {
+            raw.push(chain.len() as u8);
+            for record in chain {
+                raw.extend(record);
+            }
+        }
+        match seed {
+            None => raw.push(0),
+            Some(seed) => {
+                raw.push(1);
+                raw.extend(seed);
+            }
+        }
+        raw
+    }
+    #[test]
+    fn bounded_worker_authenticates_resigned_history_and_real_seed_without_permit_flags() {
+        let issuer = ContactIssuer::generate().expect("CONTACT_HISTORY_ISSUER");
+        let first = body(&issuer);
+        let old = first
+            .issue_for_contact_sharing(&issuer)
+            .expect("CONTACT_HISTORY_SIGN");
+        let resigned = first
+            .issue_for_contact_sharing(&issuer)
+            .expect("CONTACT_HISTORY_SIGN");
+        let raw = request(&first, &[old.clone()], &[resigned], Some([8; 32]));
+        let response = history_worker_output(&raw).expect("CONTACT_HISTORY_WORKER");
+        let tag = b"CEC-S21-CONTACTR\x01";
+        assert_eq!(&response[..tag.len()], tag);
+        assert!(response[tag.len()..tag.len() + 32] == Sha256::digest(raw.as_slice())[..]);
+        assert_eq!(response[tag.len() + 32], 0);
+        assert!(matches!(
+            history_worker_output(&request(
+                &first,
+                &[old.clone()],
+                &[old.clone()],
+                Some([99; 32])
+            )),
+            Err(Error::Key)
+        ));
+        let mut equivocation = first.clone();
+        equivocation.locator = [98; 32];
+        let changed = equivocation
+            .issue_for_contact_sharing(&issuer)
+            .expect("CONTACT_HISTORY_SIGN");
+        let conflicted = history_worker_output(&request(&first, &[old.clone()], &[changed], None))
+            .expect("CONTACT_HISTORY_CONFLICT");
+        assert_eq!(conflicted[tag.len() + 32], 1);
+        let mut bad = request(&first, &[], &[old], None);
+        bad.push(0);
+        assert!(matches!(history_worker_output(&bad), Err(Error::Encoding)));
+        assert!(matches!(
+            history_worker_output(&vec![0; 32769]),
+            Err(Error::Bounds)
+        ));
+    }
 }

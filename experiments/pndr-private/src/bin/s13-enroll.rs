@@ -26,6 +26,7 @@ use std::{
 use zeroize::Zeroizing;
 
 const ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S13/attempt-01";
+const S21_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S21/attempt-01";
 const S20_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S20/attempt-01";
 const TAG: &[u8] = b"PNDRS13Q\x01";
 
@@ -74,7 +75,9 @@ fn inside(path: &Path) -> Result<()> {
     let text = path.to_str().ok_or(Error::Encoding)?;
     need(
         path.is_absolute()
-            && [ROOT, S20_ROOT].iter().any(|root| path.starts_with(root))
+            && [ROOT, S20_ROOT, S21_ROOT]
+                .iter()
+                .any(|root| path.starts_with(root))
             && text.len() <= 1000
             && !text.contains('\0')
             && text
@@ -92,7 +95,7 @@ fn directory(path: &Path) -> Result<()> {
             meta.is_dir() && !meta.file_type().is_symlink(),
             Error::Storage,
         )?;
-        if [ROOT, S20_ROOT]
+        if [ROOT, S20_ROOT, S21_ROOT]
             .iter()
             .any(|root| ancestor.starts_with(root))
         {
@@ -292,7 +295,10 @@ fn run(plan: Plan) -> Result<u8> {
             baseline,
             delivery_public,
         ] {
-            need(path.starts_with(S20_ROOT), Error::Permission)?;
+            need(
+                path.starts_with(S20_ROOT) || path.starts_with(S21_ROOT),
+                Error::Permission,
+            )?;
         }
         outputs(&[
             plan.backend.clone(),
@@ -334,7 +340,7 @@ fn run(plan: Plan) -> Result<u8> {
             outputs(&[output.clone()])?;
             let kit = read(&legacy, v::recovery_contents::PROTECTED_ENROLLMENT_CAP)?;
             let baseline = read(&baseline, s13_enrollment::BASELINE_CAP)?;
-            let canonical = read(&canonical, s13_enrollment::CORE_BYTES)?;
+            let canonical = read(&canonical, s13_enrollment::MAX_CORE_BYTES)?;
             let scopes = read(&scopes, s13_enrollment::SCOPE_CAP)?;
             let sealed = s13_enrollment::seal_prospective(
                 &backend, &e, &canonical, &scopes, &kit, &baseline,
@@ -605,7 +611,7 @@ mod tests {
     }
     #[test]
     fn only_canonical_s13_and_s20_paths_are_admitted() {
-        for root in [ROOT, S20_ROOT] {
+        for root in [ROOT, S20_ROOT, S21_ROOT] {
             assert!(inside(Path::new(&format!("{root}/e/original"))).is_ok());
         }
         for path in [

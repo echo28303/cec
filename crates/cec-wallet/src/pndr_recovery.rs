@@ -598,6 +598,8 @@ fn audit_joint_runtime(store: &mut WalletStore) -> Result<()> {
     crate::runtime_backend::audit_pndr_recovered_runtime(store)?;
     #[cfg(feature = "pndr-send-candidate")]
     store.audit_pndr_send()?;
+    #[cfg(feature = "pndr-send-candidate")]
+    store.audit_pndr_contacts()?;
     Ok(())
 }
 /// Validate the retained S16 domains with the normal archive import. This is a

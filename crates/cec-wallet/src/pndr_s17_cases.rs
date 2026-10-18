@@ -625,7 +625,14 @@ impl<'a> ActorCases<'a> {
             for _ in 0..2 {
                 need(
                     matches!(
-                        wallet.pndr_begin_send(view, *command, request, recipient, sender),
+                        wallet.pndr_begin_send(
+                            view,
+                            *command,
+                            request,
+                            recipient,
+                            sender,
+                            recipient.trusted_now().max(sender.trusted_now())
+                        ),
                         Ok(crate::wallet_v2::pndr_send::PndrBegin::Retained)
                     ),
                     "CASE_REPEATED_CONFIRM_RETAINED",

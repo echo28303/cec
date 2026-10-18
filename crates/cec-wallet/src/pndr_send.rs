@@ -14,6 +14,7 @@ use orchard::{
 };
 use rand_core::{OsRng, RngCore};
 use rand_core_10::UnwrapErr;
+use sha2::{Digest, Sha256};
 use std::time::Duration;
 use zeroize::Zeroize;
 
@@ -40,7 +41,7 @@ impl PndrProofIntent {
     pub(crate) fn command_id(&self) -> Id {
         self.request.id
     }
-    pub(crate) fn prove(self, crypto: &NativeCrypto) -> Result<PndrProofResult> {
+    fn prove(self, crypto: &NativeCrypto) -> Result<PndrProofResult> {
         if self.request.original.is_some()
             || self.inputs.is_empty()
             || self.inputs.len() > 2
@@ -251,6 +252,93 @@ impl PndrProofIntent {
 }
 
 impl WalletV2 {
+    /// One authenticated 1->2 local rotation selects the new contact floor and
+    /// both delivery purposes in a single native private-index publication.
+    pub(crate) fn pndr_rotate_contact_with_grants(
+        &mut self,
+        worker: &crate::pndr_send_contact::PinnedContactWorker,
+        view: &mut VerifiedIncremental,
+        root: Id,
+        expected_context: &nd1::Context,
+        records: &[Vec<u8>],
+        grants: &[crate::pndr_envelope::DeliveryGrant],
+        trusted_now: u64,
+    ) -> Result<CheckedReceivingPolicy> {
+        let native = self.pndr_context(view)?;
+        if grants.len() != 2
+            || self.pndr_contact_generation(root)? != 1
+            || expected_context.network() != native.network_id
+            || expected_context.config() != native.config_hash
+            || expected_context.profile() != native.profile_id
+            || expected_context.genesis() != view.genesis_hash()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let seed = grants[0].seed_copy();
+        if grants[1].seed_copy().as_slice() != seed.as_slice() {
+            return Err(WalletError::Request);
+        }
+        let (data, policy) = self.pndr_prepare_contact_history(
+            worker,
+            root,
+            expected_context,
+            records,
+            trusted_now,
+            Some(&seed),
+        )?;
+        policy.valid_at(trusted_now)?;
+        if data.history.len() != 2 || policy.context().generation() != 2 {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        policy.pndr_rotation_preserves_original(&data.history[0])?;
+        let mut purposes = std::collections::BTreeSet::new();
+        let mut ring = self.store.pndr_ring()?;
+        for grant in grants {
+            let c = grant.context();
+            let p = policy.context();
+            if c.network() != p.network()
+                || c.config() != p.config()
+                || c.profile() != p.profile()
+                || c.genesis() != p.genesis()
+                || c.role() != p.role()
+                || c.generation() != p.generation()
+                || !purposes.insert(c.purpose() as u8)
+            {
+                return Err(WalletError::Request);
+            }
+            let encoded = c.encode();
+            let mut hash = Sha256::new();
+            hash.update(b"CEC-ND1-LOCAL-GRANT-v1");
+            hash.update(seed.as_slice());
+            hash.update(encoded.as_slice());
+            let commitment: Id = hash.finalize().into();
+            if let Some(old) = ring.iter_mut().find(|r| r.context == *encoded) {
+                if old.seed_commitment != commitment
+                    || old.seed.as_ref().is_some_and(|s| s != &*seed)
+                {
+                    return Err(WalletError::Note);
+                }
+                old.seed = Some(*seed);
+            } else {
+                ring.push(crate::wallet_store::pndr_import::GrantData {
+                    context: encoded.to_vec(),
+                    seed_commitment: commitment,
+                    seed: Some(*seed),
+                });
+            }
+        }
+        if purposes
+            != [nd1::Purpose::Note as u8, nd1::Purpose::LaterReference as u8]
+                .into_iter()
+                .collect()
+        {
+            return Err(WalletError::Request);
+        }
+        self.store.check_joint_selection(view.selection_hash())?;
+        self.store.pndr_save_contact_with_ring(&data, Some(&ring))?;
+        self.refresh_view(view)?;
+        Ok(policy)
+    }
     /// The local IPC identifier is independently generated and durably joined
     /// to the full native command in the pre-signing reservation. Reopen reads
     /// this same mapping; no native hash prefix can select a different command.
@@ -271,6 +359,7 @@ impl WalletV2 {
         request: &PaymentRequest,
         recipient: &CheckedReceivingPolicy,
         sender: &CheckedReceivingPolicy,
+        trusted_now: u64,
     ) -> Result<PndrBegin> {
         let context = self.pndr_context(view)?;
         if request.amount == 0
@@ -317,7 +406,7 @@ impl WalletV2 {
             change_context: sender.context().encode().to_vec(),
             amount: request.amount,
             fee: context.fee,
-            checked_at: recipient.trusted_now().max(sender.trusted_now()),
+            checked_at: trusted_now,
             recipient_until: recipient.valid_until(),
             sender_until: sender.valid_until(),
             recipient_directory: recipient.directory_root(),
@@ -340,6 +429,11 @@ impl WalletV2 {
             }
             return Ok(PndrBegin::Retained);
         }
+        // Exact retained retries above preserve their original signed policy and
+        // frames. Fresh creation must re-read current protected floors and time.
+        self.pndr_validate_current_creation(recipient, trusted_now)?;
+        self.pndr_validate_current_creation(sender, trusted_now)?;
+        self.refresh_view(view)?;
         let selected = self.select_payment_context(view, command, request, context)?;
         let fvk = crate::retained_viewing_key(&self.spending_key()?);
         let enrolled_owner = Option::<cec_crypto::Address>::from(
@@ -370,6 +464,30 @@ impl WalletV2 {
                 sender.context().generation(),
             ],
         }))
+    }
+    /// Synchronous proof/signing owns the actor borrow while current persisted
+    /// contact floors/time are checked; detached intents cannot sign themselves.
+    pub(crate) fn pndr_prove_current(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        crypto: &NativeCrypto,
+        intent: PndrProofIntent,
+        trusted_now: u64,
+    ) -> Result<PndrProofResult> {
+        let context = self.pndr_context(view)?;
+        let request = self
+            .store
+            .pndr_send_request(&intent.request.id)?
+            .ok_or(WalletError::Artifact)?;
+        if context != intent.context
+            || intent.genesis != view.genesis_hash()
+            || self.store.pndr_outbox(&intent.request.id)?.is_some()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.pndr_validate_saved_creation(&request, trusted_now)?;
+        self.refresh_view(view)?;
+        intent.prove(crypto)
     }
     pub(crate) fn pndr_commit_signed(
         &mut self,
@@ -431,6 +549,7 @@ impl WalletV2 {
         command: Id,
         worker: &PinnedSealWorker,
         timeout: Duration,
+        trusted_now: u64,
     ) -> Result<()> {
         self.pndr_context(view)?;
         if self.store.pndr_frames(&command)?.is_some() {
@@ -444,6 +563,10 @@ impl WalletV2 {
             .store
             .pndr_send_request(&command)?
             .ok_or(WalletError::Artifact)?;
+        // A partial retained frame set may be retransmitted exactly, but any
+        // missing frame is fresh encryption and needs current policy/time.
+        self.pndr_validate_saved_creation(&request, trusted_now)?;
+        self.refresh_view(view)?;
         for (i, (package, reference)) in row.packages.iter().zip(&row.references).enumerate() {
             let raw = if i == 0 {
                 &request.recipient_context

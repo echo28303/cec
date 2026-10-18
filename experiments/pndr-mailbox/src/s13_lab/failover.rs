@@ -280,7 +280,9 @@ fn first_object(proof: &w::AnchorProof, slot: u8) -> Result<p::Id> {
         .iter()
         .rev()
     {
-        let statement = pw::Statement::parse(&history.statement).map_err(|_| Error::Denied)?;
+        let statement =
+            pw::Statement::parse_for_capacity(&history.statement, proof.enrollment.capacity)
+                .map_err(|_| Error::Denied)?;
         if let Some(member) = statement.closure[domain].members.first() {
             return member[..32].try_into().map_err(|_| Error::Invalid);
         }
@@ -1949,8 +1951,18 @@ fn s20_retention_horizon(rt: &mut Runtime) -> Result<Observation> {
     Ok(observed)
 }
 
-fn s20_replacement_retirement(rt: &mut Runtime) -> Result<Observation> {
+fn replacement_retirement(rt: &mut Runtime, rotation: bool) -> Result<Observation> {
     need(rt.config.native.nd1_worker.is_some())?;
+    if rotation {
+        need(rt.config.native.rotation.is_some() && now(rt)? == 101)?;
+        // Bootstrap has already admitted/protected the genuine generation-one
+        // pending native archive. The new key is generated only in this child.
+        advance_clock(&rt.fixture.clock, 101, 201)?;
+        stage(
+            "S21_AUTHENTICATED_ROTATION",
+            native_cases::s21_rotate_delivery(rt),
+        )?;
+    }
     let original = stage(
         "S20_ORIGINAL_NATIVE",
         recovered_native_data(&rt.coordinator),
@@ -2112,7 +2124,12 @@ fn s20_replacement_retirement(rt: &mut Runtime) -> Result<Observation> {
     // restoring coordinator receives no baseline, transfer proof or object list.
     rt.coordinator.stop(false)?;
     rt.services.stop(0, false)?;
-    let mut restorer = actor::Actor::spawn(actor::Inputs {
+    if rotation {
+        // Logical seconds only: return after the old creation cutoff900, inside
+        // the explicit funded endpoint1000. No host clock change or long sleep.
+        advance_clock(&rt.fixture.clock, 201, 950)?;
+    }
+    let inputs = actor::Inputs {
         executable: rt.config.coordinator.clone(),
         enrollment_helper: Executable {
             path: rt.config.bootstrap.helper.clone(),
@@ -2128,7 +2145,20 @@ fn s20_replacement_retirement(rt: &mut Runtime) -> Result<Observation> {
         roster: rt.work.join("roster"),
         pause: None,
         pause_mask: 0,
-    })?;
+    };
+    let mut restorer = if rotation {
+        let spec = isolation::cold_actor_spec(
+            rt,
+            &inputs.work,
+            vec![
+                rt.fixture.roots[1].join("m.sock"),
+                rt.fixture.roots[2].join("m.sock"),
+            ],
+        )?;
+        actor::Actor::spawn_isolated(inputs, spec)?
+    } else {
+        actor::Actor::spawn(inputs)?
+    };
     let restored = stage(
         "S20_ORIGINAL_ONLY_RESTORE",
         recovered_native_data(&restorer),
@@ -2136,13 +2166,314 @@ fn s20_replacement_retirement(rt: &mut Runtime) -> Result<Observation> {
     need(restored == original)?;
     let mut observation = stage(
         "S20_ND1_IMPORT",
-        native_cases::s20_note_import(rt, restorer.endpoint()),
+        if rotation {
+            native_cases::s21_note_import(rt, restorer.endpoint())
+        } else {
+            native_cases::s20_note_import(rt, restorer.endpoint())
+        },
     )?;
+    if rotation {
+        // End-of-service refuses a new discovery assurance; immutable financial
+        // bytes and funding/retirement accounting are retained across reopen.
+        let before = [audit(rt, 1)?, audit(rt, 2)?];
+        advance_clock(&rt.fixture.clock, 950, 1001)?;
+        need(matches!(restorer.discover(), Err(Error::Denied)))?;
+        for (index, expected) in before.iter().enumerate() {
+            let slot = index + 1;
+            audit_equal(expected, &audit(rt, slot)?)?;
+            need(rt.services.stop(slot, false)? == 0)?;
+            rt.services.restart(slot, &rt.fixture.clock)?;
+            audit_equal(expected, &audit(rt, slot)?)?;
+        }
+    }
     restorer.stop(false)?;
-    observation.refusal_layer = S20_RETIREMENT_LAYER;
-    observation.positive_controls = Some(4);
-    observation.intended_refusals = Some(4);
+    observation.refusal_layer = if rotation {
+        S21_ROTATION_LAYER
+    } else {
+        S20_RETIREMENT_LAYER
+    };
+    // Nested native assertions and horizon checks have their own typed evidence.
+    // Do not reuse the predecessor control denominator for this joined route.
+    observation.positive_controls = if rotation { None } else { Some(4) };
+    observation.intended_refusals = if rotation { None } else { Some(4) };
     observation.child_interruptions = Some(1);
+    if rotation {
+        observation.native_mutations = Some(2);
+        observation.native_reopens = Some(2);
+    }
+    Ok(observation)
+}
+
+pub(super) const S21_ROTATION_LAYER: &str = "node.rotation_initial_enrollment_native_restore";
+
+fn prior_exit(raw: &[u8], tag: &[u8], status: i32, timed: bool, elapsed: bool) -> Result<()> {
+    let mut reader = Cursor { raw, at: 0 };
+    reader.tag(tag)?;
+    need(i32::from_be_bytes(reader.take(4)?.try_into().map_err(|_| Error::Invalid)?) == status)?;
+    if elapsed {
+        reader.take(8)?;
+    }
+    need(reader.take(1)? == [u8::from(timed)])?;
+    reader.end()
+}
+fn retained_line(path: &Path, expected: &[u8]) -> Result<()> {
+    need(
+        read(path, 65536)?
+            .split(|v| *v == b'\n')
+            .any(|line| line == expected),
+    )
+}
+fn cold_entry(
+    clock: &[u8],
+    actor_exists: bool,
+    native_exists: bool,
+    captures_exist: bool,
+) -> Result<()> {
+    need(clock == 950u64.to_be_bytes() && !actor_exists && !native_exists && !captures_exist)
+}
+/// This exact continuation is admissible only after the preserved f02 prefix.
+/// A clock value by itself is not evidence of rotation, migration or retirement.
+fn cold_prefix(ctx: &ColdContext) -> Result<()> {
+    need(
+        ctx.work.file_name().is_some_and(|v| v == "f02m")
+            && ctx.config.work == ctx.work
+            && l::is_s21_path(&ctx.work)
+            && ctx.config.native.rotation.is_some()
+            && ctx.clock == ctx.work.join("clock/t")
+            && ctx.envelope == ctx.work.join("original-kit")
+            && ctx.actor_work == ctx.work.join("u2")
+            && ctx.native_work == ctx.work.join("cold-native2")
+            && ctx.roots
+                == std::array::from_fn(|slot| {
+                    ctx.work.join(format!("{}", (b'a' + slot as u8) as char))
+                }),
+    )?;
+    cold_entry(
+        &read(&ctx.clock, 8)?,
+        ctx.actor_work.exists(),
+        ctx.native_work.exists(),
+        ctx.work.join("k").exists(),
+    )?;
+    for (index, label) in [
+        (0, b"S13_NATIVE_INITIALIZED=true".as_slice()),
+        (1, b"S21_NATIVE_ROTATION_REOPEN=true".as_slice()),
+    ] {
+        let work = ctx.work.join(format!("n{index}"));
+        prior_exit(
+            &read(&work.join("exit"), 128)?,
+            b"PNDRS13-NATIVE-CHILD-EXIT\x01",
+            0,
+            false,
+            true,
+        )?;
+        retained_line(&work.join("stdout"), label)?;
+    }
+    for label in [
+        b"S21_NATIVE_AUTHENTICATED_ROTATION_AND_CREATION=true".as_slice(),
+        b"S21_NATIVE_CONTACT_FLOOR_AND_CONFLICT_REOPEN_REFUSED=true".as_slice(),
+        b"S21_NATIVE_FIRST_SEAL_EXPIRED_TIME_REFUSED=true".as_slice(),
+        b"S21_NATIVE_GENERATION_TWO_FRESH_ENCRYPTION=true".as_slice(),
+        b"S21_NATIVE_STALE_GENERATION_ONE_CREATION_REFUSED=true".as_slice(),
+        b"S21_NATIVE_STALE_RESERVED_INTENT_SIGNING_REFUSED=true".as_slice(),
+    ] {
+        retained_line(&ctx.work.join("n1/stdout"), label)?;
+    }
+    for (slot, generation, status, crash) in [
+        (0, 0, 0, false),
+        (0, 1, 0, false),
+        (1, 0, 0, false),
+        (2, 0, libc::SIGKILL, true),
+        (2, 1, 0, false),
+        (3, 0, 0, false),
+    ] {
+        prior_exit(
+            &read(
+                &ctx.work.join(format!("service-{slot}-{generation}-exit")),
+                128,
+            )?,
+            b"PNDRS13-SERVICE-EXIT\x01",
+            status,
+            crash,
+            false,
+        )?;
+    }
+    prior_exit(
+        &read(&ctx.work.join("o/actor-0-exit"), 128)?,
+        b"PNDRS13-COORDINATOR-EXIT\x01",
+        0,
+        false,
+        true,
+    )?;
+    prior_exit(
+        &read(&ctx.work.join("u/actor-0-exit"), 128)?,
+        b"PNDRS13-COORDINATOR-EXIT\x01",
+        1 << 8,
+        false,
+        true,
+    )?;
+    retained_line(
+        &ctx.work.join("u/actor-0-stderr"),
+        b"S13_COORDINATOR_INITIAL_DISCOVERY_CLASS=1",
+    )?;
+    // The original cold start failed before a native import was allocated.
+    need(
+        std::fs::read_dir(ctx.work.join("cold-native"))
+            .map_err(|_| Error::StorageUnavailable)?
+            .next()
+            .is_none(),
+    )?;
+    // This retained request is DATA used only to bind the completed prefix;
+    // continuation never resubmits it or executes another migration.
+    need(!read(&ctx.work.join("s20-exact-handoff"), 65536)?.is_empty())?;
+    Ok(())
+}
+
+/// Complete the cold tail against the exact retained B/C stores. The preserved
+/// original command remains FAIL; this emits a separate continuation result.
+pub fn cold_continuation(ctx: &ColdContext) -> Result<Observation> {
+    stage("S21_RETAINED_PREFIX", cold_prefix(ctx))?;
+    let captures = ctx.work.join("k");
+    std::fs::create_dir(&captures).map_err(|_| Error::StorageUnavailable)?;
+    std::fs::set_permissions(&captures, std::fs::Permissions::from_mode(0o700))
+        .map_err(|_| Error::StorageUnavailable)?;
+    let original = stage(
+        "S21_ORIGINAL_KIT",
+        bootstrap::open_original_recovery(ctx, &captures),
+    )?;
+    let retained = read(&ctx.work.join("s20-exact-handoff"), 65536)?;
+    let mut transition = Cursor {
+        raw: &retained,
+        at: 0,
+    };
+    transition.tag(b"PNDRS13-EXACT-TRANSITION\x01")?;
+    let intent = checked(w::MigrationIntent::parse(transition.blob(4096)?))?;
+    checked(intent.verify(&original.enrollment))?;
+    let reservation = checked(w::Record::parse(
+        transition.blob(451)?,
+        &original.enrollment,
+    ))?;
+    transition.end()?;
+    need(
+        intent.survivor == 1
+            && intent.target == 2
+            && reservation.fields().kind == w::RESERVED
+            && reservation.fields().actor == 2
+            && reservation.fields().intent == checked(intent.identity())?
+            && reservation.fields().old == checked(intent.old.identity())?
+            && reservation.fields().new == checked(intent.new.identity())?,
+    )?;
+    // Fixed original-coordinator proof sequence, authenticated against the
+    // independently opened kit. Neither its paths nor its binding enter a child.
+    let mut expected = None;
+    for serial in 0..8 {
+        let proof = checked(w::AnchorProof::parse(&read(
+            &ctx.work.join(format!("o/discovered-proof-{serial:04}")),
+            w::MAX_PROOF_BYTES,
+        )?))?;
+        let mut trust = directory(d::DirectoryTrust::new(
+            original.enrollment.network,
+            original.enrollment.directory_key,
+        ))?;
+        let anchor = checked(proof.verify(&original.enrollment, &mut trust, 950))?;
+        expected = Some((
+            anchor.native_binding().encode(),
+            anchor.arrangement_identity(),
+            proof,
+        ));
+    }
+    need(!ctx.work.join("o/discovered-proof-0008").exists())?;
+    let expected = expected.ok_or(Error::Invalid)?;
+    need(
+        expected.1 == checked(intent.old.identity())?
+            && expected.0 != original.enrollment.initial_native.encode()
+            && expected.2.epochs.len() == 1
+            && expected.2.epochs[0].transition.is_none(),
+    )?;
+    let mut services = stage(
+        "S21_EXISTING_BC",
+        Services::start_existing_bc(ctx, &captures),
+    )?;
+    let inputs = actor::Inputs {
+        executable: ctx.config.coordinator.clone(),
+        enrollment_helper: Executable {
+            path: ctx.config.bootstrap.helper.clone(),
+            sha256: ctx.config.bootstrap.helper_hash,
+        },
+        owner_transport: ctx.config.owner_transport.clone(),
+        work: ctx.actor_work.clone(),
+        original: ctx.config.bootstrap.original.clone(),
+        backend: ctx.config.bootstrap.backend.clone(),
+        kit: ctx.envelope.clone(),
+        baseline: None,
+        clock: ctx.clock.clone(),
+        roster: ctx.work.join("roster"),
+        pause: None,
+        pause_mask: 0,
+    };
+    let sockets = vec![ctx.roots[1].join("m.sock"), ctx.roots[2].join("m.sock")];
+    let spec = isolation::cold_actor_context(ctx, &ctx.actor_work, sockets)?;
+    let mut restorer = stage("S21_COLD_START", actor::Actor::spawn_isolated(inputs, spec))?;
+    // Independently restored DATA and authenticated proof must select the same
+    // previously published binding. No invented historical byte tuple is used.
+    let raw = restorer.call(13, &[])?;
+    let mut response = Cursor { raw: &raw, at: 0 };
+    response.tag(b"PNDRS13D\x01")?;
+    let proof = checked(w::AnchorProof::parse(response.blob(w::MAX_PROOF_BYTES)?))?;
+    let archive = response.path()?;
+    let descriptor = response.path()?;
+    response.path()?;
+    response.end()?;
+    let mut trust = directory(d::DirectoryTrust::new(
+        original.enrollment.network,
+        original.enrollment.directory_key,
+    ))?;
+    let anchor = checked(proof.verify(&original.enrollment, &mut trust, 950))?;
+    // The old coordinator last discovered before the manual B-to-C migration.
+    // The independently discovered successor must preserve that authenticated
+    // history prefix and carry the exact retained signed reservation/intent.
+    // Full proof verification above derives and advances the floors itself.
+    need(proof.epochs.len() == 2)?;
+    let previous = &proof.epochs[0];
+    let transition = previous.transition.as_ref().ok_or(Error::Denied)?;
+    need(
+        anchor.native_binding().encode() == expected.0
+            && anchor.arrangement_identity() == checked(intent.new.identity())?
+            && anchor.contains_arrangement(expected.1, intent.old.generation)
+            && previous.history.starts_with(&expected.2.epochs[0].history)
+            && transition.intent == intent
+            && transition.records[0] == reservation.bytes()
+            && proof.epochs[1].transition.is_none(),
+    )?;
+    let archive = read(&archive, 1_300_000)?;
+    need(
+        archive.len() as u64 == anchor.native_binding().archive_length
+            && p::hash(&archive, &Metrics::default()) == anchor.native_binding().archive_digest
+            && !read(&descriptor, 4096)?.is_empty(),
+    )?;
+    let mut observation = stage(
+        "S21_COLD_NATIVE_IMPORT",
+        native_cases::s21_note_import_context(ctx, restorer.endpoint()),
+    )?;
+    let audit = |slot: usize| m::Audit13::parse(&original.discovery[slot].call(15, &[])?);
+    let before = [audit(1)?, audit(2)?];
+    advance_clock(&ctx.clock, 950, 1001)?;
+    need(matches!(restorer.discover(), Err(Error::Denied)))?;
+    for (index, expected) in before.iter().enumerate() {
+        let slot = index + 1;
+        audit_equal(expected, &audit(slot)?)?;
+        need(services.stop(slot, false)? == 0)?;
+        services.restart(slot, &ctx.clock)?;
+        audit_equal(expected, &audit(slot)?)?;
+    }
+    restorer.stop(false)?;
+    observation.refusal_layer = "node.initial_enrollment_cold_continuation";
+    observation.positive_controls = None;
+    observation.intended_refusals = None;
+    observation.child_interruptions = Some(0);
+    // This command performs only the independent native import/reopen; the
+    // preserved rotation and READY interruption belong to the earlier command.
+    observation.native_mutations = Some(1);
+    observation.native_reopens = Some(1);
     Ok(observation)
 }
 
@@ -2151,7 +2482,8 @@ pub(super) const S20_RETIREMENT_LAYER: &str = "node.durable_retirement_original_
 pub fn run(schedule: &str, rt: &mut Runtime) -> Result<Observation> {
     match schedule {
         "S20.retention_horizon/main" => s20_retention_horizon(rt),
-        "S20.replacement_retirement/main" => s20_replacement_retirement(rt),
+        "S20.replacement_retirement/main" => replacement_retirement(rt, false),
+        "S21.rotation_migration/main" => replacement_retirement(rt, true),
         "T03.distinct_domains/main" => distinct_domains(rt),
         "T03.admission_failover/main" => admission_failover(rt),
         "T03.capacity_and_terms/main" => capacity_and_terms(rt),
@@ -2173,6 +2505,55 @@ pub fn run(schedule: &str, rt: &mut Runtime) -> Result<Observation> {
 mod clock_tests {
     use super::*;
     use std::os::unix::fs::{DirBuilderExt, symlink};
+
+    #[test]
+    fn cold_continuation_requires_exact_terminal_receipts() {
+        let tag = b"PNDRS13-NATIVE-CHILD-EXIT\x01";
+        let mut raw = tag.to_vec();
+        raw.extend(0i32.to_be_bytes());
+        raw.extend(12u64.to_be_bytes());
+        raw.push(0);
+        assert!(prior_exit(&raw, tag, 0, false, true).is_ok());
+        for expected in [libc::SIGKILL, 1 << 8] {
+            assert!(prior_exit(&raw, tag, expected, false, true).is_err());
+        }
+        assert!(prior_exit(&raw, tag, 0, true, true).is_err());
+        assert!(prior_exit(&raw[..raw.len() - 1], tag, 0, false, true).is_err());
+        raw.push(0);
+        assert!(prior_exit(&raw, tag, 0, false, true).is_err());
+        raw[0] ^= 1;
+        assert!(prior_exit(&raw, tag, 0, false, true).is_err());
+        let mut service = b"PNDRS13-SERVICE-EXIT\x01".to_vec();
+        service.extend(libc::SIGKILL.to_be_bytes());
+        service.push(1);
+        assert!(
+            prior_exit(
+                &service,
+                b"PNDRS13-SERVICE-EXIT\x01",
+                libc::SIGKILL,
+                true,
+                false
+            )
+            .is_ok()
+        );
+        assert!(prior_exit(&service, b"PNDRS13-SERVICE-EXIT\x01", 0, false, false).is_err());
+    }
+
+    #[test]
+    fn cold_continuation_refuses_wrong_clock_and_existing_outputs() {
+        assert!(cold_entry(&950u64.to_be_bytes(), false, false, false).is_ok());
+        for clock in [201u64, 949, 951, 1001] {
+            assert!(cold_entry(&clock.to_be_bytes(), false, false, false).is_err());
+        }
+        assert!(cold_entry(&[0; 7], false, false, false).is_err());
+        for flags in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            assert!(cold_entry(&950u64.to_be_bytes(), flags.0, flags.1, flags.2).is_err());
+        }
+    }
 
     struct ClockFixture(PathBuf);
     impl ClockFixture {

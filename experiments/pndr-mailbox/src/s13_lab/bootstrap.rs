@@ -27,6 +27,71 @@ pub struct Fixture {
     pub clock: PathBuf,
     pub roots: [PathBuf; 4],
 }
+pub struct OriginalRecovery {
+    pub enrollment: w::Enrollment,
+    pub discovery: [pndr_mailbox::migration_client::Client; 4],
+}
+/// Authenticate the original sealed enrollment for controller-only AUDITs.
+/// No persisted provider configuration or signing material is opened here.
+pub fn open_original_recovery(ctx: &ColdContext, output: &Path) -> Result<OriginalRecovery> {
+    need(output == ctx.work.join("k"))?;
+    let enrollment_path = output.join("original-enrollment");
+    let legacy = output.join("original-legacy");
+    let scopes = output.join("original-scopes");
+    helper(
+        output,
+        "original-kit-open",
+        &ctx.config.bootstrap,
+        2,
+        &[
+            &ctx.config.bootstrap.original,
+            &ctx.config.bootstrap.backend,
+            &ctx.envelope,
+            &enrollment_path,
+            &legacy,
+            &scopes,
+        ],
+    )?;
+    let enrollment = checked(w::Enrollment::parse(&read(
+        &enrollment_path,
+        w::MAX_ENROLLMENT_BYTES,
+    )?))?;
+    let raw = Zeroizing::new(read(&scopes, 65536)?);
+    let mut reader = Cursor { raw: &raw, at: 0 };
+    reader.tag(b"PNDRS13P\x01")?;
+    need(reader.take(32)? == checked(enrollment.identity())?)?;
+    let mut discovery = Vec::new();
+    for slot in 0..4 {
+        need(reader.take(1)? == [slot as u8])?;
+        let endpoint = reader.path()?;
+        need(endpoint == ctx.roots[slot].join("m.sock"))?;
+        reader.blob(2048)?; // original catalog scope
+        reader.blob(2048)?; // original journal READ scope
+        reader.blob(2048)?; // original journal RECOVERY scope
+        reader.blob(8192)?; // original bounded admission scope
+        let pin = pndr_mailbox::protocol::Pin::new(
+            enrollment.network,
+            enrollment.domains[slot].key,
+            &Metrics::default(),
+        )?;
+        let credentials = m::MigrationCredentials::parse(reader.blob(2048)?, &pin)?;
+        need(
+            credentials.slot == slot as u8
+                && credentials.enrollment == checked(enrollment.identity())?
+                && credentials.namespace == enrollment.namespaces[slot]
+                && *pin.service() == enrollment.domains[slot].service,
+        )?;
+        discovery.push(pndr_mailbox::migration_client::Client {
+            endpoint,
+            capability: credentials.discovery,
+        });
+    }
+    reader.end()?;
+    Ok(OriginalRecovery {
+        enrollment,
+        discovery: discovery.try_into().map_err(|_| Error::Invalid)?,
+    })
+}
 fn checked<T>(value: w::Result<T>) -> Result<T> {
     value.map_err(|_| Error::Denied)
 }
@@ -213,7 +278,15 @@ pub fn create(work: &Path, inputs: &Inputs) -> Result<Fixture> {
     let network = original[..32].try_into().map_err(|_| Error::Invalid)?;
     let native = native_baseline(&inputs.baseline)?;
     let session = l::random()?;
-    let clock = work.join("t");
+    let clock = if l::is_s21_path(work) {
+        let directory = work.join("clock");
+        std::fs::create_dir(&directory).map_err(|_| Error::StorageUnavailable)?;
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))
+            .map_err(|_| Error::StorageUnavailable)?;
+        directory.join("t")
+    } else {
+        work.join("t")
+    };
     write(&clock, &101u64.to_be_bytes())?;
     let roots: [PathBuf; 4] =
         std::array::from_fn(|slot| work.join(format!("{}", (b'a' + slot as u8) as char)));
@@ -233,6 +306,7 @@ pub fn create(work: &Path, inputs: &Inputs) -> Result<Fixture> {
     let signed = sign(&roster, &authority)?;
     write(&work.join("roster"), &signed)?;
     let enrollment = w::Enrollment {
+        capacity: l::s13_capacity(work),
         original,
         network,
         directory_key: roster.directory_key,
@@ -309,7 +383,7 @@ pub fn create(work: &Path, inputs: &Inputs) -> Result<Fixture> {
         ],
     )?;
     need(
-        read(&canonical_out, w::ENROLLMENT_BYTES)? == enrollment_raw
+        read(&canonical_out, w::MAX_ENROLLMENT_BYTES)? == enrollment_raw
             && read(&scopes_out, 65536)?.as_slice() == scope_bytes.as_slice()
             && read(&legacy_out, 262144)? == read(&inputs.legacy_kit, 262144)?,
     )?;

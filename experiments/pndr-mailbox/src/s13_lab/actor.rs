@@ -9,7 +9,11 @@ pub fn exchange_count() -> u64 {
 use std::{
     os::{
         fd::AsRawFd,
-        unix::{fs::FileTypeExt, net::UnixStream, process::ExitStatusExt},
+        unix::{
+            fs::FileTypeExt,
+            net::UnixStream,
+            process::{CommandExt, ExitStatusExt},
+        },
     },
     process::{Child, Command, Stdio},
 };
@@ -30,6 +34,7 @@ pub struct Inputs {
 }
 pub struct Actor {
     inputs: Inputs,
+    isolation: Option<isolation::Spec>,
     socket: PathBuf,
     child: Option<Child>,
     generation: u64,
@@ -74,6 +79,18 @@ fn path_blob(raw: &mut Vec<u8>, path: &Path) -> Result<()> {
 }
 impl Actor {
     pub fn spawn(inputs: Inputs) -> Result<Self> {
+        Self::spawn_with_view(inputs, None)
+    }
+    pub fn spawn_isolated(inputs: Inputs, spec: isolation::Spec) -> Result<Self> {
+        need(
+            l::is_s21_path(&inputs.work)
+                && inputs.baseline.is_none()
+                && inputs.pause.is_none()
+                && inputs.pause_mask == 0,
+        )?;
+        Self::spawn_with_view(inputs, Some(spec))
+    }
+    fn spawn_with_view(inputs: Inputs, isolation: Option<isolation::Spec>) -> Result<Self> {
         inside(&inputs.work)?;
         let socket = inputs.work.join("c.sock");
         need(socket.as_os_str().len() <= 100)?;
@@ -86,6 +103,7 @@ impl Actor {
         need(inputs.pause_mask & !31 == 0)?;
         let mut actor = Self {
             inputs,
+            isolation,
             socket,
             child: None,
             generation: 0,
@@ -170,8 +188,17 @@ impl Actor {
             );
         }
         self.started = Instant::now();
-        let child = Command::new(&self.inputs.executable.path)
-            .arg(&plan)
+        let mut command = if let Some(spec) = &self.isolation {
+            spec.command(&self.inputs.executable.path, &[plan.as_os_str().to_owned()])?
+        } else {
+            let mut command = Command::new(&self.inputs.executable.path);
+            command.arg(&plan);
+            command
+        };
+        if self.isolation.is_some() {
+            command.process_group(0);
+        }
+        let child = command
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("RUST_BACKTRACE", "0")
@@ -185,11 +212,12 @@ impl Actor {
         // retirement closure before binding its socket. Give this bounded lab
         // startup the same budget as an ordinary coordinator operation; this
         // does not alter any provider terms, protocol limits or verification.
-        let startup_seconds = if self.inputs.work.starts_with(l::PRIVATE_S20) {
-            600
-        } else {
-            30
-        };
+        let startup_seconds =
+            if self.inputs.work.starts_with(l::PRIVATE_S20) || l::is_s21_path(&self.inputs.work) {
+                600
+            } else {
+                30
+            };
         let deadline = Instant::now() + Duration::from_secs(startup_seconds);
         loop {
             if let Some(status) = self
@@ -247,7 +275,17 @@ impl Actor {
                 status
             } else {
                 let signal = if crash { libc::SIGKILL } else { libc::SIGTERM };
-                if unsafe { libc::kill(child.id() as i32, signal) } != 0 {
+                if unsafe {
+                    libc::kill(
+                        if self.isolation.is_some() {
+                            -(child.id() as i32)
+                        } else {
+                            child.id() as i32
+                        },
+                        signal,
+                    )
+                } != 0
+                {
                     return Err(Error::StorageUnavailable);
                 }
                 let deadline = Instant::now() + Duration::from_secs(15);
@@ -256,7 +294,13 @@ impl Actor {
                         break status;
                     }
                     if Instant::now() >= deadline {
-                        child.kill().map_err(|_| Error::StorageUnavailable)?;
+                        if self.isolation.is_some() {
+                            unsafe {
+                                libc::kill(-(child.id() as i32), libc::SIGKILL);
+                            }
+                        } else {
+                            child.kill().map_err(|_| Error::StorageUnavailable)?;
+                        }
                         break child.wait().map_err(|_| Error::StorageUnavailable)?;
                     }
                     std::thread::sleep(Duration::from_millis(20));

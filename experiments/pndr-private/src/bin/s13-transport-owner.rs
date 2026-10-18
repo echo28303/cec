@@ -30,6 +30,7 @@ const ROOT: &str = if matches!(env!("CARGO_BIN_NAME").as_bytes(), b"s17-transpor
 } else {
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S13/attempt-01"
 };
+const S21_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S21/attempt-01";
 const S20_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S20/attempt-01";
 const TAG: &[u8] = b"PNDRS13Y\x01";
 
@@ -83,7 +84,7 @@ fn inside(path: &Path) -> Result<()> {
         path.is_absolute()
             && (path.starts_with(ROOT)
                 || (!matches!(env!("CARGO_BIN_NAME").as_bytes(), b"s17-transport-owner")
-                    && path.starts_with(S20_ROOT)))
+                    && (path.starts_with(S20_ROOT) || path.starts_with(S21_ROOT))))
             && text.len() <= 1000
             && !text.contains('\0')
             && text
@@ -101,7 +102,10 @@ fn directory(path: &Path) -> Result<()> {
             meta.is_dir() && !meta.file_type().is_symlink(),
             Error::Storage,
         )?;
-        if (ancestor.starts_with(ROOT) || ancestor.starts_with(S20_ROOT)) {
+        if (ancestor.starts_with(ROOT)
+            || ancestor.starts_with(S20_ROOT)
+            || ancestor.starts_with(S21_ROOT))
+        {
             need(
                 meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o7777 == 0o700,
                 Error::Storage,
@@ -253,11 +257,22 @@ fn selected(
     e: &Enrollment,
 ) -> Result<Selected> {
     let mut r = Reader::new(raw);
-    r.tag(b"PNDRPUBP\x01")?;
+    if opened.s21_expanded() {
+        r.tag(b"PNDRPUBP\x02")?;
+        let expected = s13_enrollment::s21_capacity_id();
+        need(r.take(32)? == expected.as_slice(), Error::Context)?;
+    } else {
+        r.tag(b"PNDRPUBP\x01")?;
+    }
     need(r.take(160)? == enrollment_bytes(e), Error::Context)?;
     let canonical = opened.canonical_enrollment();
     need(
-        canonical.len() == s13_enrollment::CORE_BYTES,
+        canonical.len()
+            == if opened.s21_expanded() {
+                s13_enrollment::S21_CORE_BYTES
+            } else {
+                s13_enrollment::CORE_BYTES
+            },
         Error::Encoding,
     )?;
     let mut pins = [[0; 32]; 2];
@@ -280,7 +295,11 @@ fn selected(
         )?;
         for grant in &mut grants[i] {
             let mut cap = Reader::new(a.take(226)?);
-            cap.tag(b"PNDRS09C\x01")?;
+            cap.tag(if opened.s21_expanded() {
+                b"PNDRS09C\x02"
+            } else {
+                b"PNDRS09C\x01"
+            })?;
             need(
                 cap.take(32)? == e.network && cap.take(32)? == &domain[..32],
                 Error::Context,
@@ -390,19 +409,19 @@ fn content_paths(path: &Path) -> Result<Vec<PathBuf>> {
         .map(|n| path.join(format!("content-{n:02}")))
         .collect())
 }
-fn associations(path: &Path) -> Result<(usize, [Vec<Vec<u8>>; 2])> {
+fn associations(path: &Path, expanded: bool) -> Result<(usize, [Vec<Vec<u8>>; 2])> {
     let raw = read(path, 6500)?;
     let mut r = Reader::new(&raw);
     r.tag(b"PNDRS12Y\x01")?;
     let version = r.byte()? as usize;
-    need(version < 2, Error::Bounds)?;
+    need(version < if expanded { 3 } else { 2 }, Error::Bounds)?;
     let mut rows = [Vec::new(), Vec::new()];
     for _ in 0..23 {
         rows[0].push(r.take(140)?.to_vec());
         rows[1].push(r.take(140)?.to_vec());
     }
     r.end()?;
-    Ok((version, rows))
+    Ok((if expanded { 0 } else { version }, rows))
 }
 fn legacy(
     backend: &SoftwareBackend,
@@ -524,7 +543,7 @@ fn run(raw: &[u8]) -> Result<u8> {
                     Error::Completeness,
                 )?;
             }
-            let (version, rows) = associations(&association_path)?;
+            let (version, rows) = associations(&association_path, opened.s21_expanded())?;
             let associations =
                 transport::ContentAssociations::from_association_bytes(pair.pins, rows, &packed)?;
             associations.check_original_grants(version, pair.grants)?;
@@ -559,7 +578,7 @@ fn run(raw: &[u8]) -> Result<u8> {
                 &read(&root_path, transport::ROOT_CAP)?,
                 pair.pins,
             )?;
-            let (version, rows) = associations(&association_path)?;
+            let (version, rows) = associations(&association_path, opened.s21_expanded())?;
             let fetched = content_paths(&content)?
                 .iter()
                 .map(|path| read(path, 65536).map(|b| b.to_vec()))
@@ -646,18 +665,32 @@ fn run(raw: &[u8]) -> Result<u8> {
                 need(count <= 6, Error::Bounds)?;
                 for ordinal in 0..count {
                     let cipher = p.blob(65536)?.to_vec();
-                    backend.open_owner_coordinator_packet(ordinal, &cipher)?;
+                    if opened.s21_expanded() {
+                        backend.open_owner_coordinator_packet_s18(ordinal, &cipher)?;
+                    } else {
+                        backend.open_owner_coordinator_packet(ordinal, &cipher)?;
+                    }
                     records.push(cipher);
                 }
                 p.end()?;
             }
-            let plain = read(&plain_path, 32768)?;
+            let plain = read(
+                &plain_path,
+                if opened.s21_expanded() {
+                    S18_CONTROL_PLAIN_CAP
+                } else {
+                    32768
+                },
+            )?;
             let cipher = if (slot as usize) < records.len() {
                 let retained = &records[slot as usize];
                 need(
-                    backend
-                        .open_owner_coordinator_packet(slot, retained)?
-                        .as_slice()
+                    (if opened.s21_expanded() {
+                        backend.open_owner_coordinator_packet_s18(slot, retained)
+                    } else {
+                        backend.open_owner_coordinator_packet(slot, retained)
+                    })?
+                    .as_slice()
                         == plain.as_slice(),
                     Error::Fork,
                 )?;
@@ -667,7 +700,11 @@ fn run(raw: &[u8]) -> Result<u8> {
                     slot as usize == records.len() && records.len() < 6,
                     Error::Bounds,
                 )?;
-                let cipher = backend.seal_owner_coordinator_packet(slot, &plain)?;
+                let cipher = if opened.s21_expanded() {
+                    backend.seal_owner_coordinator_packet_s18(slot, &plain)?
+                } else {
+                    backend.seal_owner_coordinator_packet(slot, &plain)?
+                };
                 records.push(cipher.clone());
                 cipher
             };
@@ -685,7 +722,12 @@ fn run(raw: &[u8]) -> Result<u8> {
             let cipher = r.path()?;
             let output = r.path()?;
             r.end()?;
-            let plain = backend.open_owner_coordinator_packet(slot, &read(&cipher, 65536)?)?;
+            let bytes = read(&cipher, 65536)?;
+            let plain = if opened.s21_expanded() {
+                backend.open_owner_coordinator_packet_s18(slot, &bytes)?
+            } else {
+                backend.open_owner_coordinator_packet(slot, &bytes)?
+            };
             write(&output, &plain)?;
         }
         11 => {

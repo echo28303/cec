@@ -11,6 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const MAX_REPLACEMENTS: u64 = 2;
 pub const ENROLLMENT_BYTES: usize = 996;
+/// Explicit fresh S21 enrollment: unchanged v1 body plus reviewed capacity ID.
+pub const S21_ENROLLMENT_BYTES: usize = ENROLLMENT_BYTES + 32;
+pub const MAX_ENROLLMENT_BYTES: usize = S21_ENROLLMENT_BYTES;
 pub const MAX_RECORDS: usize = 4096;
 pub const MAX_OBJECTS: u64 = 256;
 pub const MAX_TRANSLATIONS: usize = MAX_OBJECTS as usize * 4;
@@ -78,6 +81,7 @@ pub fn signature_message(body: &[u8]) -> Vec<u8> {
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Enrollment {
+    pub capacity: publication::Capacity,
     pub original: [u8; 160],
     pub network: Id,
     pub directory_key: Id,
@@ -118,7 +122,10 @@ impl Enrollment {
                 return Err(Error::Context);
             }
         }
-        let mut v = b"PNDRS13E\x01".to_vec();
+        let mut v = match self.capacity {
+            publication::Capacity::Legacy => b"PNDRS13E\x01".to_vec(),
+            publication::Capacity::S18LabV1 => b"PNDRS13E\x02".to_vec(),
+        };
         v.extend(self.original);
         v.extend(self.network);
         v.extend(self.directory_key);
@@ -135,14 +142,21 @@ impl Enrollment {
         v.extend(self.initial_native.encode());
         v.extend(self.initial_writer_generation.to_be_bytes());
         v.extend(self.initial_session);
+        if self.capacity != publication::Capacity::Legacy {
+            v.extend(self.capacity.identity());
+        }
         Ok(v)
     }
     pub fn parse(raw: &[u8]) -> Result<Self> {
-        if raw.len() != ENROLLMENT_BYTES {
+        if !matches!(raw.len(), ENROLLMENT_BYTES | S21_ENROLLMENT_BYTES) {
             return Err(Error::Bounds);
         }
         let mut r = Reader::new(raw);
-        r.tag(b"PNDRS13E\x01")?;
+        let capacity = match r.take(9)? {
+            b"PNDRS13E\x01" if raw.len() == ENROLLMENT_BYTES => publication::Capacity::Legacy,
+            b"PNDRS13E\x02" if raw.len() == S21_ENROLLMENT_BYTES => publication::Capacity::S18LabV1,
+            _ => return Err(Error::Encoding),
+        };
         let original = r.array()?;
         let network = r.array()?;
         let directory_key = r.array()?;
@@ -156,6 +170,7 @@ impl Enrollment {
         let domains = [domain()?, domain()?, domain()?, domain()?];
         let namespaces = [r.array()?, r.array()?, r.array()?, r.array()?];
         let value = Self {
+            capacity,
             original,
             network,
             directory_key,
@@ -169,6 +184,9 @@ impl Enrollment {
             initial_writer_generation: r.u64()?,
             initial_session: r.array()?,
         };
+        if capacity != publication::Capacity::Legacy && r.array::<32>()? != capacity.identity() {
+            return Err(Error::Context);
+        }
         r.end()?;
         if value.encode()? != raw {
             return Err(Error::Encoding);
@@ -258,7 +276,7 @@ impl Arrangement {
             return Err(Error::Context);
         }
         let p = Pair {
-            capacity: publication::Capacity::Legacy,
+            capacity: e.capacity,
             original: e.original,
             domains: self.slots.map(|s| e.domains[s as usize].clone()),
         };
@@ -903,7 +921,7 @@ impl AnchorProof {
             }
             v.push(epoch.history.len() as u8);
             for history in &epoch.history {
-                if history.statement.len() > publication::MAX_STATEMENT
+                if history.statement.len() > self.enrollment.capacity.max_statement()
                     || history.records.is_empty()
                     || history.records.len() > 5
                 {
@@ -942,7 +960,13 @@ impl AnchorProof {
         }
         let mut r = Reader::new(raw);
         r.tag(b"PNDRS13P\x01")?;
-        let enrollment = Enrollment::parse(r.take(ENROLLMENT_BYTES)?)?;
+        // Enrollment is an exact self-describing prefix, never a guessed size.
+        let enrollment_length = match raw.get(r.at..r.at + 9) {
+            Some(b"PNDRS13E\x01") => ENROLLMENT_BYTES,
+            Some(b"PNDRS13E\x02") => S21_ENROLLMENT_BYTES,
+            _ => return Err(Error::Encoding),
+        };
+        let enrollment = Enrollment::parse(r.take(enrollment_length)?)?;
         let directory = r.blob(directory::MAX_ROSTER_BYTES)?;
         let n = r.byte()? as usize;
         if n == 0 || n > 3 {
@@ -956,7 +980,7 @@ impl AnchorProof {
             }
             let mut history = Vec::with_capacity(count);
             for _ in 0..count {
-                let statement = r.blob(publication::MAX_STATEMENT)?;
+                let statement = r.blob(enrollment.capacity.max_statement())?;
                 let records_count = r.byte()? as usize;
                 if records_count == 0 || records_count > 5 {
                     return Err(Error::Bounds);
@@ -1015,7 +1039,10 @@ impl AnchorProof {
         let mut anchor = NativeAnchor::genesis(expected.clone(), directory, now)?;
         for epoch in &self.epochs {
             for history in &epoch.history {
-                let statement = context(publication::Statement::parse(&history.statement))?;
+                let statement = context(publication::Statement::parse_for_capacity(
+                    &history.statement,
+                    expected.capacity,
+                ))?;
                 let records: Vec<_> = history.records.iter().map(Vec::as_slice).collect();
                 let prefix = context(TerminalPrefix::verify(
                     anchor.pair(),
@@ -1570,6 +1597,7 @@ mod tests {
         let signature = key(1).sign(&directory::signature_message(&raw).unwrap());
         raw.extend(signature.to_bytes());
         let enrollment = Enrollment {
+            capacity: publication::Capacity::Legacy,
             original: {
                 let mut original = [8; 160];
                 original[..32].copy_from_slice(&roster.network);
@@ -1687,6 +1715,47 @@ mod tests {
         )
     }
 
+    #[test]
+    fn s21_enrollment_capacity_is_explicit_and_authenticated() {
+        let (legacy, directory) = fixture();
+        let legacy_bytes = legacy.encode().unwrap();
+        let mut expanded = legacy.clone();
+        expanded.capacity = publication::Capacity::S18LabV1;
+        let bytes = expanded.encode().unwrap();
+        assert_eq!(legacy_bytes.len(), 996);
+        assert_eq!(bytes.len(), 1028);
+        assert_eq!(&bytes[9..996], &legacy_bytes[9..]);
+        assert_eq!(
+            Enrollment::parse(&legacy_bytes).unwrap().capacity,
+            publication::Capacity::Legacy
+        );
+        assert_eq!(
+            Enrollment::parse(&bytes).unwrap().capacity,
+            publication::Capacity::S18LabV1
+        );
+        assert_ne!(legacy.identity().unwrap(), expanded.identity().unwrap());
+        assert!(Enrollment::parse(&bytes[..996]).is_err());
+        let mut unknown = bytes.clone();
+        unknown[1027] ^= 1;
+        assert!(Enrollment::parse(&unknown).is_err());
+        unknown = bytes.clone();
+        unknown[8] = 3;
+        assert!(Enrollment::parse(&unknown).is_err());
+        let proof = AnchorProof {
+            enrollment: expanded.clone(),
+            directory,
+            epochs: vec![EpochProof {
+                history: vec![],
+                transition: None,
+            }],
+        };
+        let decoded = AnchorProof::parse(&proof.encode().unwrap()).unwrap();
+        let anchor = decoded
+            .verify(&expanded, &mut trust(&expanded), 150)
+            .unwrap();
+        assert_eq!(anchor.pair().capacity, publication::Capacity::S18LabV1);
+        assert!(decoded.verify(&legacy, &mut trust(&legacy), 150).is_err());
+    }
     #[test]
     fn enrollment_exact_layout_and_original_genesis_proof() {
         let (e, raw) = fixture();

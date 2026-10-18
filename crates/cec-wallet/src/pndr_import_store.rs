@@ -133,6 +133,19 @@ impl WalletStore {
             return Err(WalletError::Limit);
         }
         let mut progress = self.pndr_progress()?;
+        // Exact replay of the current delivery cursor is idempotent. Reusing a
+        // cursor for different bytes is not silently accepted; a genuinely new
+        // cursor remains a new delivery observation, even for the same note.
+        if progress.delivered != 0 && progress.cursor == cursor {
+            let retained = self.pndr_delivery(progress.delivered)?;
+            if retained.cursor != cursor
+                || retained.frame != frame
+                || retained.reference.as_deref() != reference
+            {
+                return Err(WalletError::Artifact);
+            }
+            return Ok(progress.delivered);
+        }
         let sequence = progress
             .delivered
             .checked_add(1)
@@ -234,6 +247,18 @@ impl WalletStore {
             {
                 return Err(WalletError::Artifact);
             }
+        }
+        // Native ownership, note identity and association were revalidated
+        // above. An identical unspent import needs no new private head or remote
+        // publication; changed spent/history/progress data still commits below.
+        if state.disposition == ImportDisposition::Imported
+            && old == state
+            && progress.reconciled == sequence
+            && batch.retained.is_empty()
+            && batch.current.is_empty()
+            && batch.removed.is_empty()
+        {
+            return Ok(state.disposition);
         }
         if old.disposition != ImportDisposition::Imported
             && state.disposition == ImportDisposition::Imported

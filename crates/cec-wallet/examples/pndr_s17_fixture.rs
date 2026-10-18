@@ -736,7 +736,7 @@ fn seal_fixture(worker: &Path, hash: [u8; 32], out: &Path) -> Check {
     use cec_crypto::pndr_nd1::Context;
     private_directory(out)?;
     let mut worker = SealWorker::pin(worker, hash, out)?;
-    let (seed1, _) = worker.generate_pair()?;
+    let (seed1, public1) = worker.generate_pair()?;
     for owner in ["sender", "recipient"] {
         let (seed, public) = worker.generate_pair()?;
         write_new(
@@ -749,6 +749,7 @@ fn seal_fixture(worker: &Path, hash: [u8; 32], out: &Path) -> Check {
         &out.join("delivery-generation-1-seed.bin"),
         seed1.as_slice(),
     )?;
+    write_new(&out.join("delivery-generation-1-public.bin"), &public1)?;
     for payment in 0..1 {
         for role in 0..2 {
             let stem = format!("package-{payment}-{role}");

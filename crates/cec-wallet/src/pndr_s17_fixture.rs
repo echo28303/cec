@@ -99,6 +99,20 @@ impl Fixture {
             Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S20/attempt-01"),
         )
     }
+    pub(crate) fn load_s21_enrollment() -> Check<Self> {
+        Self::load_mode_in_scope(
+            "native-enrollment",
+            false,
+            Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S21/attempt-01"),
+        )
+    }
+    pub(crate) fn load_s21_rotation() -> Check<Self> {
+        Self::load_mode_in_scope(
+            "native-rotation",
+            false,
+            Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S21/attempt-01"),
+        )
+    }
     pub(crate) fn load_existing_named(name: &str) -> Check<Self> {
         Self::load_mode(name, true)
     }
@@ -780,7 +794,14 @@ impl Fixture {
         let (proof, reopened) = case("T01.command_and_intent", || {
             let proof = match alice
                 .wallet
-                .pndr_begin_send(&mut alice.view, command, &request, recipient, sender)
+                .pndr_begin_send(
+                    &mut alice.view,
+                    command,
+                    &request,
+                    recipient,
+                    sender,
+                    recipient.trusted_now().max(sender.trusted_now()),
+                )
                 .map_err(|_| "NATIVE_BEGIN_SEND")?
             {
                 PndrBegin::Proof(proof) => proof,
@@ -889,7 +910,8 @@ impl Fixture {
                             command,
                             &changed,
                             recipient,
-                            sender
+                            sender,
+                            recipient.trusted_now().max(sender.trusted_now())
                         ),
                         Err(WalletError::Request)
                     ),
@@ -921,7 +943,8 @@ impl Fixture {
                         command,
                         &request,
                         &changed_policy,
-                        sender
+                        sender,
+                        recipient.trusted_now().max(sender.trusted_now())
                     ),
                     Err(WalletError::Request)
                 ),
@@ -948,7 +971,10 @@ impl Fixture {
                         command,
                         &request,
                         &recipient_later,
-                        &sender_later
+                        &sender_later,
+                        recipient_later
+                            .trusted_now()
+                            .max(sender_later.trusted_now())
                     ),
                     Ok(PndrBegin::Retained)
                 ),
@@ -961,7 +987,8 @@ impl Fixture {
                         command,
                         &request,
                         recipient,
-                        sender
+                        sender,
+                        recipient.trusted_now().max(sender.trusted_now())
                     ),
                     Ok(PndrBegin::Retained)
                 ) && encode_private(
@@ -1013,7 +1040,8 @@ impl Fixture {
                         blocked,
                         &request,
                         recipient,
-                        sender
+                        sender,
+                        recipient.trusted_now().max(sender.trusted_now())
                     ),
                     Err(WalletError::Insufficient)
                 ),
@@ -1027,8 +1055,14 @@ impl Fixture {
                 .refresh_view(&mut alice.view)
                 .map_err(|_| "NATIVE_VIEW_REFRESH")?;
             emit("S17_OPERATION PROOF START")?;
-            let result = proof
-                .prove(&self.genesis.crypto())
+            let result = alice
+                .wallet
+                .pndr_prove_current(
+                    &mut alice.view,
+                    &self.genesis.crypto(),
+                    proof,
+                    recipient.trusted_now().max(sender.trusted_now()),
+                )
                 .map_err(|_| "NATIVE_PROOF_JOB")?;
             emit("S17_OPERATION PROOF PASS")?;
             let tx = alice
@@ -1113,6 +1147,7 @@ impl Fixture {
                     command,
                     sealer,
                     std::time::Duration::from_secs(30),
+                    recipient.trusted_now().max(sender.trusted_now()),
                 )
                 .map_err(|_| "NATIVE_PRODUCT_SEAL")?;
             let first = alice
@@ -1193,6 +1228,7 @@ impl Fixture {
                     command,
                     sealer,
                     std::time::Duration::from_secs(30),
+                    recipient.trusted_now().max(sender.trusted_now()),
                 )
                 .map_err(|_| "NATIVE_EXACT_SEAL_RETRY")?;
             need(

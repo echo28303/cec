@@ -457,8 +457,20 @@ impl Protected {
     }
 }
 
+/// The S21 funding profile changes no payload, staging or migration envelope.
+pub const S21_MIGRATION_UNITS: u64 =
+    1 + (super::migration::FINITE_METADATA_BYTES as u64).div_ceil(1024) + 256 + 4096;
+pub const S21_MIGRATION_RESERVE: u64 = 2 * S21_MIGRATION_UNITS * 999;
+pub const S21_PREPAID: u64 = 32_000_000 + S21_MIGRATION_RESERVE;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FundedProfile {
+    Legacy,
+    S18LabV1,
+    S21MigrationV1,
+}
 #[derive(Clone)]
 pub struct Policy {
+    profile: FundedProfile,
     pub capacity: Capacity,
     pub account: Id,
     pub id: Id,
@@ -481,6 +493,7 @@ pub struct Policy {
 impl Policy {
     pub fn laboratory(account: Id, id: Id) -> Self {
         Self {
+            profile: FundedProfile::Legacy,
             capacity: Capacity::Legacy,
             account,
             id,
@@ -505,6 +518,7 @@ impl Policy {
     /// bind this capacity to the signed service configuration.
     pub fn s18_laboratory(account: Id, id: Id) -> Self {
         Self {
+            profile: FundedProfile::S18LabV1,
             capacity: Capacity::S18LabV1,
             prepaid: 32_000_000,
             stage_bytes: 524288,
@@ -517,6 +531,30 @@ impl Policy {
             completion_bytes: 524288,
             ..Self::laboratory(account, id)
         }
+    }
+    /// Explicit fresh S21 service funding, including two unchanged finite
+    /// migration metadata reservations and the declared return-time admission.
+    pub fn s21_laboratory(account: Id, id: Id) -> Self {
+        Self {
+            profile: FundedProfile::S21MigrationV1,
+            prepaid: S21_PREPAID,
+            new_admission_until: 980,
+            ..Self::s18_laboratory(account, id)
+        }
+    }
+    pub fn is_s21_laboratory(&self) -> bool {
+        self.profile == FundedProfile::S21MigrationV1
+    }
+    pub fn s21_laboratory_identity() -> Id {
+        let mut bytes = b"CEC-PNDR-S21-FUNDED-MIGRATION-v1\0".to_vec();
+        bytes.extend(Capacity::S18LabV1.identity());
+        bytes.extend((super::migration::FINITE_METADATA_BYTES as u64).to_be_bytes());
+        bytes.extend(S21_MIGRATION_UNITS.to_be_bytes());
+        bytes.extend(2u64.to_be_bytes());
+        for value in Self::s21_laboratory([0; 32], [0; 32]).numbers() {
+            bytes.extend(value.to_be_bytes());
+        }
+        super::publication::wire::digest(&bytes)
     }
     fn numbers(&self) -> [u64; 16] {
         [
@@ -544,7 +582,15 @@ impl Policy {
         let reservations_cap = if s18 { 160 } else { 128 };
         if n.iter().any(|x| *x == 0)
             || self.lifetime_reservations > reservations_cap
-            || (s18 && n != Self::s18_laboratory(self.account, self.id).numbers())
+            || match self.profile {
+                FundedProfile::Legacy => self.capacity != Capacity::Legacy,
+                FundedProfile::S18LabV1 => {
+                    !s18 || n != Self::s18_laboratory(self.account, self.id).numbers()
+                }
+                FundedProfile::S21MigrationV1 => {
+                    !s18 || n != Self::s21_laboratory(self.account, self.id).numbers()
+                }
+            }
             || self.protected_sets > 32
             || self.protected_members > 256
             || self.protected_members > self.protected_sets * 8
@@ -570,11 +616,16 @@ impl Policy {
         Ok(())
     }
     fn encode(&self, v: &mut Vec<u8>) {
-        if self.capacity == Capacity::Legacy {
-            v.extend_from_slice(b"PNDRS10F\x01");
-        } else {
-            v.extend_from_slice(b"PNDRS10F\x02");
-            v.extend_from_slice(&self.capacity.identity());
+        match self.profile {
+            FundedProfile::Legacy => v.extend_from_slice(b"PNDRS10F\x01"),
+            FundedProfile::S18LabV1 => {
+                v.extend_from_slice(b"PNDRS10F\x02");
+                v.extend_from_slice(&Capacity::S18LabV1.identity());
+            }
+            FundedProfile::S21MigrationV1 => {
+                v.extend_from_slice(b"PNDRS10F\x03");
+                v.extend_from_slice(&Self::s21_laboratory_identity());
+            }
         }
         v.extend_from_slice(&self.account);
         v.extend_from_slice(&self.id);
@@ -583,13 +634,19 @@ impl Policy {
         }
     }
     fn read(c: &mut Cursor<'_>) -> Result<Self> {
-        let capacity = match c.take(9)? {
-            b"PNDRS10F\x01" => Capacity::Legacy,
+        let (capacity, profile) = match c.take(9)? {
+            b"PNDRS10F\x01" => (Capacity::Legacy, FundedProfile::Legacy),
             b"PNDRS10F\x02" => {
                 if c.id()? != Capacity::S18LabV1.identity() {
                     return Err(Error::Invalid);
                 }
-                Capacity::S18LabV1
+                (Capacity::S18LabV1, FundedProfile::S18LabV1)
+            }
+            b"PNDRS10F\x03" => {
+                if c.id()? != Self::s21_laboratory_identity() {
+                    return Err(Error::Invalid);
+                }
+                (Capacity::S18LabV1, FundedProfile::S21MigrationV1)
             }
             _ => return Err(Error::Invalid),
         };
@@ -603,6 +660,7 @@ impl Policy {
             return Err(Error::Invalid);
         }
         Ok(Self {
+            profile,
             capacity,
             account,
             id,
@@ -2368,6 +2426,60 @@ impl Store {
 #[cfg(test)]
 mod capacity_tests {
     use super::*;
+
+    #[test]
+    fn s21_funded_profile_authenticates_exact_reserve_and_horizon() {
+        let limits = Limits {
+            objects: 256,
+            bytes: 17 * 1048576,
+        };
+        let policy = Policy::s21_laboratory([1; 32], [2; 32]);
+        policy.validate(limits).unwrap();
+        assert_eq!(
+            policy.prepaid,
+            32_000_000 + 2 * cost(S21_MIGRATION_UNITS, 1, 1000).unwrap()
+        );
+        assert_eq!(policy.new_admission_until, 980);
+        assert_eq!(
+            policy.new_admission_until + policy.drain,
+            policy.max_funded_until
+        );
+        assert_eq!(policy.max_funded_until, 1000);
+        let mut bytes = Vec::new();
+        policy.encode(&mut bytes);
+        assert_eq!(&bytes[..9], b"PNDRS10F\x03");
+        assert_eq!(&bytes[9..41], Policy::s21_laboratory_identity());
+        let mut cursor = Cursor::new(&bytes);
+        let parsed = Policy::read(&mut cursor).unwrap();
+        cursor.end().unwrap();
+        parsed.validate(limits).unwrap();
+        assert!(parsed.is_s21_laboratory());
+        assert_eq!(parsed.numbers(), policy.numbers());
+        let mut changed = policy.clone();
+        changed.prepaid += 1;
+        assert!(changed.validate(limits).is_err());
+        changed = policy.clone();
+        changed.new_admission_until = 981;
+        assert!(changed.validate(limits).is_err());
+        changed = policy.clone();
+        changed.profile = FundedProfile::S18LabV1;
+        assert!(changed.validate(limits).is_err());
+        changed = policy.clone();
+        changed.capacity = Capacity::Legacy;
+        assert!(changed.validate(limits).is_err());
+        let mut downgraded = bytes.clone();
+        downgraded[8] = 2;
+        downgraded[9..41].copy_from_slice(&Capacity::S18LabV1.identity());
+        let mut cursor = Cursor::new(&downgraded);
+        assert!(Policy::read(&mut cursor).unwrap().validate(limits).is_err());
+        let mut unknown = bytes.clone();
+        unknown[9] ^= 1;
+        assert!(Policy::read(&mut Cursor::new(&unknown)).is_err());
+        unknown = bytes;
+        unknown[8] = 4;
+        assert!(Policy::read(&mut Cursor::new(&unknown)).is_err());
+        assert!(policy.validate(Limits::default()).is_err());
+    }
 
     #[test]
     fn legacy_policy_bytes_and_reservation_ceiling_are_unchanged() {

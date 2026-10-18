@@ -179,8 +179,30 @@ fn retained_closure_references(
     Ok((references, covered))
 }
 fn closure_set_room(sets: &[[u8; 64]]) -> Result<()> {
-    // The unchanged bound reserves one reference for the new FENCE intent.
-    l::need(sets.len() < w::MAX_SETS)
+    closure_set_room_for_capacity(sets, w::Capacity::Legacy)
+}
+fn closure_set_room_for_capacity(sets: &[[u8; 64]], capacity: w::Capacity) -> Result<()> {
+    l::need(sets.len() < capacity.max_sets())
+}
+fn archive_limit(expanded: bool, capacity: w::Capacity) -> Result<usize> {
+    l::need(!expanded || capacity == w::Capacity::S18LabV1)?;
+    Ok(if expanded { 3 } else { 2 })
+}
+fn s13_intent_bound(members: [usize; 2], sets: [usize; 2], capacity: w::Capacity) -> Result<usize> {
+    l::need(
+        members.iter().all(|n| *n < capacity.max_members())
+            && sets.iter().all(|n| *n <= capacity.max_sets()),
+    )?;
+    let n = 919usize
+        + if capacity == w::Capacity::Legacy {
+            0
+        } else {
+            32
+        }
+        + 140 * (members[0] + members[1])
+        + 64 * (sets[0] + sets[1]);
+    l::need(n <= capacity.max_statement())?;
+    Ok(n)
 }
 
 fn wire<T>(v: aw::Result<T>) -> Result<T> {
@@ -206,7 +228,9 @@ fn s13_path(path: &Path) -> Result<()> {
     l::inside(path)?;
     let text = path.to_str().ok_or(Error::Invalid)?;
     l::need(
-        (path.starts_with(l::PRIVATE_S13) || path.starts_with(l::PRIVATE_S20))
+        (path.starts_with(l::PRIVATE_S13)
+            || path.starts_with(l::PRIVATE_S20)
+            || l::is_s21_path(path))
             && text
                 .split('/')
                 .skip(1)
@@ -397,7 +421,12 @@ fn scopes(
         l::need(n == 3)?;
         let mut puts = Vec::new();
         for _ in 0..n {
-            puts.push(p::Capability::parse(a.take(226)?, &pin, metrics)?);
+            puts.push(p::Capability::parse_for_capacity(
+                a.take(226)?,
+                &pin,
+                metrics,
+                e.capacity,
+            )?);
         }
         let n = a.byte()?;
         l::need(n > 0 && n <= 8)?;
@@ -945,7 +974,10 @@ impl S13 {
         let mut selected = None;
         for epoch in &self.proof.epochs {
             for history in &epoch.history {
-                let statement = checked(w::Statement::parse(&history.statement))?;
+                let statement = checked(w::Statement::parse_for_capacity(
+                    &history.statement,
+                    self.enrollment.capacity,
+                ))?;
                 let records: Vec<_> = history.records.iter().map(Vec::as_slice).collect();
                 let prefix = m13::pndr_terminal::TerminalPrefix::verify(
                     &pair,
@@ -1077,7 +1109,10 @@ impl S13 {
                 })
                 .collect::<Result<_>>()?;
             for history in &epoch.history {
-                let retained = checked(w::Statement::parse(&history.statement))?;
+                let retained = checked(w::Statement::parse_for_capacity(
+                    &history.statement,
+                    self.enrollment.capacity,
+                ))?;
                 for target in 0..2 {
                     let mut found = None;
                     for origin in 0..2 {
@@ -1106,7 +1141,9 @@ impl S13 {
                             translated[target].members.push(member);
                         }
                     }
-                    l::need(translated[target].members.len() < w::MAX_MEMBERS)?;
+                    l::need(
+                        translated[target].members.len() < self.enrollment.capacity.max_members(),
+                    )?;
                 }
             }
             if let Some(t) = &epoch.transition {
@@ -1263,7 +1300,11 @@ impl S13 {
                 batch += 1;
             }
         }
-        fence_step(FenceStep::Bounds, domain_tag, closure_set_room(&sets))?;
+        fence_step(
+            FenceStep::Bounds,
+            domain_tag,
+            closure_set_room_for_capacity(&sets, self.enrollment.capacity),
+        )?;
         closure.sets = sets;
         Ok(batch)
     }
@@ -1311,7 +1352,10 @@ impl S13 {
         private_dir(&dir)?;
         let path = dir.join("statement");
         let statement = if path.exists() {
-            checked(w::Statement::parse(&l::read(&path, w::MAX_STATEMENT)?))?
+            checked(w::Statement::parse_for_capacity(
+                &l::read(&path, self.enrollment.capacity.max_statement())?,
+                self.enrollment.capacity,
+            ))?
         } else {
             let verified = fence_step(
                 FenceStep::Anchor,
@@ -1346,8 +1390,13 @@ impl S13 {
                 let proposal = fence_step(
                     FenceStep::Proposal,
                     domain_tag,
-                    self.coordinator
-                        .proposed_set(&dir, i, batches[i], 2, vec![38980]),
+                    self.coordinator.proposed_set(
+                        &dir,
+                        i,
+                        batches[i],
+                        2,
+                        vec![self.control_limit()],
+                    ),
                 )?;
                 let mut reference = [0; 64];
                 reference[..32].copy_from_slice(&proposal.0);
@@ -1357,7 +1406,7 @@ impl S13 {
             let mut native = verified.native_binding().clone();
             native.parent = native.head;
             let mut statement = w::Statement {
-                capacity: w::Capacity::Legacy,
+                capacity: self.enrollment.capacity,
                 pair: checked(self.coordinator.pair.identity())?,
                 request: self.coordinator.id(&dir.join("publication-request"))?,
                 kind: w::FENCE,
@@ -1388,7 +1437,7 @@ impl S13 {
                 FenceDomain::Whole,
                 self.coordinator.control(&dir, slot, &preimage),
             )?;
-            let bytes = l::read(&cipher, 38980)?;
+            let bytes = l::read(&cipher, self.control_limit() as usize)?;
             for i in 0..2 {
                 let domain_tag = FenceDomain::from_index(i);
                 let association = fence_step(
@@ -1501,6 +1550,90 @@ impl S13 {
         }
         Ok(())
     }
+    fn expanded(&self) -> bool {
+        l::is_s21_path(&self.coordinator.work)
+    }
+    fn archive_limit(&self) -> Result<usize> {
+        archive_limit(self.expanded(), self.enrollment.capacity)
+    }
+    fn control_limit(&self) -> u32 {
+        if self.enrollment.capacity == w::Capacity::S18LabV1 {
+            61129
+        } else {
+            38980
+        }
+    }
+    fn archive_bindings(&self) -> Result<Vec<w::NativeBinding>> {
+        let mut bindings = vec![self.enrollment.initial_native.clone()];
+        for epoch in &self.proof.epochs {
+            for history in &epoch.history {
+                let statement = checked(w::Statement::parse_for_capacity(
+                    &history.statement,
+                    self.enrollment.capacity,
+                ))?;
+                if statement.kind == w::PUBLISH {
+                    if let Some(old) = bindings
+                        .iter()
+                        .find(|old| old.head == statement.native.head)
+                    {
+                        l::need(old == &statement.native)?;
+                    } else {
+                        bindings.push(statement.native);
+                    }
+                }
+            }
+        }
+        l::need(bindings.len() <= self.archive_limit()?)?;
+        Ok(bindings)
+    }
+    fn publication_version(&self, binding: &w::NativeBinding) -> Result<usize> {
+        let bindings = self.archive_bindings()?;
+        let version = match bindings.iter().position(|old| old.head == binding.head) {
+            Some(index) => {
+                l::need(bindings[index] == *binding)?;
+                index
+            }
+            None => bindings.len(),
+        };
+        l::need(version > 0 && version < self.archive_limit()?)?;
+        Ok(version)
+    }
+    fn prior_archive_lengths(&self, version: usize) -> Result<Vec<Vec<u64>>> {
+        let bindings = self.archive_bindings()?;
+        let mut versions = Vec::new();
+        for binding in bindings.iter().take(version) {
+            let mut found = None;
+            for epoch in &self.proof.epochs {
+                for history in &epoch.history {
+                    let statement = checked(w::Statement::parse_for_capacity(
+                        &history.statement,
+                        self.enrollment.capacity,
+                    ))?;
+                    if statement.native.head == binding.head {
+                        let root_at = statement.closure[0]
+                            .members
+                            .iter()
+                            .position(|m| m == &statement.closure[0].root)
+                            .ok_or(Error::Denied)?;
+                        let start = root_at.checked_sub(23).ok_or(Error::Denied)?;
+                        found = Some(
+                            statement.closure[0].members[start..=root_at]
+                                .iter()
+                                .map(|m| decode_association(m).map(|a| u64::from(a.length)))
+                                .collect::<Result<Vec<_>>>()?,
+                        );
+                        break;
+                    }
+                }
+                if found.is_some() {
+                    break;
+                }
+            }
+            versions.push(found.ok_or(Error::MissingObject)?);
+        }
+        l::need(versions.len() == version)?;
+        Ok(versions)
+    }
     fn packed(
         &mut self,
         binding: &w::NativeBinding,
@@ -1509,7 +1642,7 @@ impl S13 {
         version: usize,
     ) -> Result<[w::Closure; 2]> {
         l::need(
-            version < 2
+            version < self.archive_limit()?
                 && archive.len() as u64 == binding.archive_length
                 && p::hash(archive, &self.coordinator.m) == binding.archive_digest,
         )?;
@@ -1562,7 +1695,8 @@ impl S13 {
         }
         let mut rows: [Vec<a::Association>; 2] = [Vec::new(), Vec::new()];
         let mut sets: [Vec<[u8; 64]>; 2] = [Vec::new(), Vec::new()];
-        let batches: Vec<Vec<usize>> = if version == 0 {
+        let allocation_version = if self.expanded() { 0 } else { version };
+        let batches: Vec<Vec<usize>> = if allocation_version == 0 {
             vec![
                 (0..8).collect(),
                 (15..23).collect(),
@@ -1583,22 +1717,7 @@ impl S13 {
         // Freeze the complete allocation plan before admitting the first new
         // provider obligation. Actual S10 tickets and funded protection remain
         // the service-side accounting authority.
-        let mut versions = Vec::new();
-        if version == 1 {
-            let (_, previous) = self.statement_source(true)?;
-            let root_at = previous.closure[0]
-                .members
-                .iter()
-                .position(|m| m == &previous.closure[0].root)
-                .ok_or(Error::Denied)?;
-            let start = root_at.checked_sub(23).ok_or(Error::Denied)?;
-            versions.push(
-                previous.closure[0].members[start..=root_at]
-                    .iter()
-                    .map(|m| decode_association(m).map(|a| u64::from(a.length)))
-                    .collect::<Result<Vec<_>>>()?,
-            );
-        }
+        let mut versions = self.prior_archive_lengths(version)?;
         versions.push(lengths.clone());
         let (prior_members, prior_sets) = if version == 0 {
             ([0usize; 2], [0usize; 2])
@@ -1615,12 +1734,17 @@ impl S13 {
                 ],
             )
         };
-        let plain_bound = intent_bound(
+        let plain_bound = s13_intent_bound(
             [prior_members[0] + 24, prior_members[1] + 24],
             [prior_sets[0] + 4, prior_sets[1] + 4],
+            self.enrollment.capacity,
         )?;
         let control_lengths = self.coordinator.projected_controls(&dir, plain_bound)?;
-        l::cumulative_preflight(&versions, &control_lengths)?;
+        l::cumulative_preflight_for_capacity(
+            &versions,
+            &control_lengths,
+            self.enrollment.capacity,
+        )?;
         let new_control = *control_lengths.last().ok_or(Error::Invalid)? as u32;
         for i in 0..2 {
             let prefix = self.coordinator.catalog(i)?;
@@ -1630,7 +1754,7 @@ impl S13 {
                     &dir,
                     i,
                     batch,
-                    grant_slot(version, ordinals[0]),
+                    grant_slot(allocation_version, ordinals[0]),
                     ordinals.iter().map(|n| lengths[*n] as u32).collect(),
                 )?);
             }
@@ -1647,10 +1771,15 @@ impl S13 {
                     missing += 1;
                 }
             }
-            l::schedule_preflight(&prefix, &planned, missing)?;
+            l::schedule_preflight_for_capacity(
+                &prefix,
+                &planned,
+                missing,
+                self.enrollment.capacity,
+            )?;
         }
         for i in 0..2 {
-            let order: Vec<usize> = if version == 0 {
+            let order: Vec<usize> = if allocation_version == 0 {
                 (0..8).chain(15..23).chain(8..15).collect()
             } else {
                 (0..23).collect()
@@ -1658,11 +1787,13 @@ impl S13 {
             let mut pending = vec![None; 23];
             for n in order {
                 let bytes = l::read(&content.join(format!("content-{n:02}")), 65536)?;
-                pending[n] =
-                    Some(
-                        self.coordinator
-                            .deposit(&dir, i, n, grant_slot(version, n), &bytes)?,
-                    );
+                pending[n] = Some(self.coordinator.deposit(
+                    &dir,
+                    i,
+                    n,
+                    grant_slot(allocation_version, n),
+                    &bytes,
+                )?);
                 for (batch, ordinals) in batches[..2].iter().enumerate() {
                     if ordinals.last() == Some(&n) {
                         let members = ordinals
@@ -1673,7 +1804,7 @@ impl S13 {
                             &dir,
                             i,
                             batch,
-                            grant_slot(version, n),
+                            grant_slot(allocation_version, n),
                             &members,
                         )?);
                     }
@@ -1710,10 +1841,13 @@ impl S13 {
         }
         let bytes = l::read(&root, 65536)?;
         for i in 0..2 {
-            rows[i].push(
-                self.coordinator
-                    .deposit(&dir, i, 23, grant_slot(version, 23), &bytes)?,
-            );
+            rows[i].push(self.coordinator.deposit(
+                &dir,
+                i,
+                23,
+                grant_slot(allocation_version, 23),
+                &bytes,
+            )?);
             let members = batches[2]
                 .iter()
                 .map(|n| rows[i][*n].clone())
@@ -1722,7 +1856,7 @@ impl S13 {
                 &dir,
                 i,
                 2,
-                grant_slot(version, 23),
+                grant_slot(allocation_version, 23),
                 &members,
             )?);
         }
@@ -1855,8 +1989,37 @@ impl S13 {
         l::need(self.coordinator.services.iter().all(|s| s.writer.is_some()))?;
         let current = self.coordinator.current()?;
         certificate(&self.coordinator.pair, &current)?;
+        l::need(
+            binding.archive_length == archive.len() as u64
+                && binding.archive_digest == p::hash(archive, &self.coordinator.m),
+        )?;
+        let version = self.publication_version(&binding)?;
+        let dir = self.coordinator.work.join(if self.expanded() {
+            format!("s13-publication-{version}")
+        } else {
+            "s13-publication".to_owned()
+        });
+        private_dir(&dir)?;
+        let path = dir.join("statement");
+        if path.exists() {
+            let retained = checked(w::Statement::parse_for_capacity(
+                &l::read(&path, self.enrollment.capacity.max_statement())?,
+                self.enrollment.capacity,
+            ))?;
+            l::need(retained.native == binding)?;
+            let version_dir = self.coordinator.work.join(format!("s13-version-{version}"));
+            self.coordinator
+                .stable(&version_dir.join("native-binding"), &binding.encode())?;
+            self.coordinator
+                .stable(&version_dir.join("native-descriptor"), descriptor)?;
+            self.coordinator
+                .stable(&version_dir.join("native-archive"), archive)?;
+            let tx = self.coordinator.reconcile(&retained, false)?;
+            self.record(&tx)?;
+            return Ok(tx);
+        }
         l::need(binding.parent == current.statement.native.head)?;
-        let mut closure = self.packed(&binding, descriptor, archive, 1)?;
+        let mut closure = self.packed(&binding, descriptor, archive, version)?;
         for i in 0..2 {
             let mut members = current.statement.closure[i].members.clone();
             for member in &closure[i].members {
@@ -1873,11 +2036,11 @@ impl S13 {
             closure[i].members = members;
             closure[i].sets = sets;
         }
-        let dir = self.coordinator.work.join("s13-publication");
-        private_dir(&dir)?;
-        let path = dir.join("statement");
         let statement = if path.exists() {
-            let s = checked(w::Statement::parse(&l::read(&path, w::MAX_STATEMENT)?))?;
+            let s = checked(w::Statement::parse_for_capacity(
+                &l::read(&path, self.enrollment.capacity.max_statement())?,
+                self.enrollment.capacity,
+            ))?;
             l::need(s.native == binding)?;
             s
         } else {
@@ -1888,14 +2051,16 @@ impl S13 {
                 .fields();
             let expected = [[0; 112]; 2];
             for i in 0..2 {
-                let proposal = self.coordinator.proposed_set(&dir, i, 0, 2, vec![38980])?;
+                let proposal =
+                    self.coordinator
+                        .proposed_set(&dir, i, 0, 2, vec![self.control_limit()])?;
                 let mut reference = [0; 64];
                 reference[..32].copy_from_slice(&proposal.0);
                 reference[32..].copy_from_slice(&proposal.1);
                 closure[i].sets.push(reference);
             }
             let mut s = w::Statement {
-                capacity: w::Capacity::Legacy,
+                capacity: self.enrollment.capacity,
                 pair: checked(self.coordinator.pair.identity())?,
                 request: self.coordinator.id(&dir.join("publication-request"))?,
                 kind: w::PUBLISH,
@@ -1919,7 +2084,7 @@ impl S13 {
                 })
                 .ok_or(Error::Busy)?;
             let cipher = self.coordinator.control(&dir, slot, &preimage)?;
-            let bytes = l::read(&cipher, 38980)?;
+            let bytes = l::read(&cipher, self.control_limit() as usize)?;
             for i in 0..2 {
                 let a = self.coordinator.deposit(&dir, i, 24, 2, &bytes)?;
                 let reference =
@@ -2147,6 +2312,7 @@ fn load(plan: &Path) -> Result<(S13, PathBuf)> {
             transition: None,
         }],
     };
+    l::need(enrollment.capacity == l::s13_capacity(&work))?;
     let verified = historical_anchor(&proof, &enrollment)?;
     let pair = verified.pair().clone();
     let pair_path = work.join("original-pair");
@@ -2361,6 +2527,16 @@ pub(super) fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn s21_archive_and_control_bounds_preserve_legacy_refusals() {
+        assert_eq!(archive_limit(false, w::Capacity::Legacy), Ok(2));
+        assert_eq!(archive_limit(true, w::Capacity::S18LabV1), Ok(3));
+        assert!(archive_limit(true, w::Capacity::Legacy).is_err());
+        assert!(s13_intent_bound([73; 2], [13; 2], w::Capacity::Legacy).is_err());
+        assert!(s13_intent_bound([73; 2], [13; 2], w::Capacity::S18LabV1).is_ok());
+        assert!(s13_intent_bound([160; 2], [13; 2], w::Capacity::S18LabV1).is_err());
+        assert!(closure_set_room_for_capacity(&[[1; 64]; 32], w::Capacity::S18LabV1).is_err());
+    }
     #[test]
     fn retained_protection_references_remove_only_real_catalog_redundancy() -> Result<()> {
         use pndr_mailbox::store::Store;

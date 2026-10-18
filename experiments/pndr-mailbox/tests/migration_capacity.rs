@@ -272,6 +272,7 @@ impl Fixture {
             initial_slots: [0, 1],
             retention_until: 900,
             // An opaque component enrollment binding, never a native proof.
+            capacity: publication::Capacity::Legacy,
             initial_native: publication::NativeBinding {
                 parent: random()?,
                 head: random()?,

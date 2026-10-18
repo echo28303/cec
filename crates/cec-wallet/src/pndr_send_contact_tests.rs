@@ -280,3 +280,78 @@ fn signed_suite_time_rotation_and_destination_refusals() {
     substituted[DESTINATION..DESTINATION + 43].copy_from_slice(&alternative);
     request(verify(&substituted, root, &c, NOW));
 }
+
+#[test]
+fn protected_history_checks_expired_parent_link_key_floors_and_equivocation() {
+    let issuer = good(ContactIssuer::generate());
+    let root = issuer.public_key().contact_exchange_bytes();
+    let first = signed(&issuer, &unsigned_body(&issuer));
+    let old = good(verify(&first, root, &context(), NOW));
+    let mut body2 = unsigned_body(&issuer);
+    body2[GENERATION..GENERATION + 8].copy_from_slice(&2u64.to_be_bytes());
+    body2[PARENT..PARENT + 32].copy_from_slice(&old.bundle_id());
+    body2[ISSUED..ISSUED + 8].copy_from_slice(&250u64.to_be_bytes());
+    body2[UNTIL..UNTIL + 8].copy_from_slice(&500u64.to_be_bytes());
+    body2[DELIVERY_GENERATION..DELIVERY_GENERATION + 8].copy_from_slice(&2u64.to_be_bytes());
+    body2[DELIVERY_KEY..DELIVERY_KEY + 1216].fill(11);
+    let second = signed(&issuer, &body2);
+    let c2 = good(Context::new(
+        [1; 32],
+        [2; 32],
+        [3; 32],
+        [4; 32],
+        Purpose::Note,
+        1,
+        2,
+    ));
+    guarded(verify(&second, root, &c2, 300));
+    let data = ContactData {
+        root,
+        context: base_context(&context()),
+        history: vec![first.to_vec(), second.to_vec()],
+        highwater: 300,
+        conflict: None,
+    };
+    assert!(
+        audit_contact_data(&data).is_ok(),
+        "CONTACT_HISTORY_EXPIRED_INTERMEDIATE_AUTHENTIC"
+    );
+    let parsed = good(audit_chain(&data, &data.history));
+    assert!(
+        matches!(parsed[0].valid_at(300), Err(WalletError::RecoveryGuarded)),
+        "CONTACT_HISTORY_OLD_NEVER_PERMIT"
+    );
+    assert!(
+        parsed[1].valid_at(300).is_ok(),
+        "CONTACT_HISTORY_CURRENT_WINDOW"
+    );
+    let mut changed = data.clone();
+    let mut wrong = body2.to_vec();
+    wrong[PARENT] ^= 1;
+    changed.history[1] = signed(&issuer, &wrong).to_vec();
+    assert!(
+        audit_contact_data(&changed).is_err(),
+        "CONTACT_HISTORY_WRONG_PARENT"
+    );
+    let mut same_generation_key = body2.to_vec();
+    same_generation_key[DELIVERY_GENERATION..DELIVERY_GENERATION + 8]
+        .copy_from_slice(&1u64.to_be_bytes());
+    changed.history[1] = signed(&issuer, &same_generation_key).to_vec();
+    assert!(
+        audit_contact_data(&changed).is_err(),
+        "CONTACT_HISTORY_KEY_FLOOR"
+    );
+    let mut disputed = body2.to_vec();
+    disputed[DIRECTORY + 96] ^= 1;
+    changed = data.clone();
+    changed.conflict = Some(vec![first.to_vec(), signed(&issuer, &disputed).to_vec()]);
+    assert!(
+        audit_contact_data(&changed).is_ok(),
+        "CONTACT_HISTORY_AUTHENTIC_CONFLICT_RETAINED"
+    );
+    changed.conflict = Some(data.history.clone());
+    assert!(
+        audit_contact_data(&changed).is_err(),
+        "CONTACT_HISTORY_CONFLICT_FLAG_NOT_EVIDENCE"
+    );
+}

@@ -260,6 +260,26 @@ pub fn seal(
     })
 }
 
+/// Bounded shared local IPC transport. The contact-history role has its own
+/// pinned wrapper and grammar; this returns bytes, never a live authorization.
+pub(crate) fn exchange_bounded(
+    worker: &PinnedSealWorker,
+    raw: &[u8],
+    timeout: Duration,
+) -> Result<Zeroizing<Vec<u8>>> {
+    if raw.is_empty()
+        || raw.len() > codec::INPUT_CAP
+        || timeout.is_zero()
+        || timeout > Duration::from_secs(120)
+    {
+        return Err(SealError::new(ErrorKind::Input));
+    }
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| SealError::new(ErrorKind::Input))?;
+    Ok(exchange(worker, raw, deadline)?.stdout)
+}
+
 /// One bounded pipe exchange, also used by sentinel tests. Success requires both
 /// output EOFs and a reaped normal exit, not merely a complete-looking response.
 fn exchange(worker: &PinnedSealWorker, raw: &[u8], deadline: Instant) -> Result<SealError> {

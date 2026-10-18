@@ -1,0 +1,113 @@
+//! Protected S21 contact history DATA, in the ordinary encrypted wallet index.
+//! Retained observations and the selected floor travel with full wallet recovery.
+use super::*;
+const PREFIX: &[u8] = b"nd1-contact/";
+const RETAINED: &[u8] = b"p/nd1-contact-observation/";
+pub(crate) const MAX_CONTACT_RECORDS: usize = 4;
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ContactData {
+    pub root: Id,
+    pub context: Vec<u8>,
+    pub history: Vec<Vec<u8>>,
+    pub highwater: u64,
+    pub conflict: Option<Vec<Vec<u8>>>,
+}
+impl WalletStore {
+    pub(crate) fn pndr_contact(&mut self, root: &Id) -> Result<Option<ContactData>> {
+        self.ensure_committed()?;
+        let value: Option<ContactData> = self.optional(current_key(PREFIX, root)?.as_bytes())?;
+        if let Some(value) = &value {
+            if value.root != *root {
+                return Err(WalletError::Artifact);
+            }
+            crate::pndr_send_contact::audit_contact_data(value)?;
+        }
+        Ok(value)
+    }
+    pub(crate) fn pndr_save_contact(&mut self, value: &ContactData) -> Result<()> {
+        self.pndr_save_contact_with_ring(value, None)
+    }
+    pub(crate) fn pndr_save_contact_with_ring(
+        &mut self,
+        value: &ContactData,
+        ring: Option<&[super::pndr_import::GrantData]>,
+    ) -> Result<()> {
+        self.ensure_committed()?;
+        crate::pndr_send_contact::audit_contact_data(value)?;
+        self.check_contact_wallet_context(value)?;
+        if let Some(old) = self.pndr_contact(&value.root)? {
+            if ring.is_none() && &old == value {
+                return Ok(());
+            }
+            if value.context != old.context
+                || value.highwater < old.highwater
+                || !value.history.starts_with(&old.history)
+                || (old.conflict.is_some() && value.conflict != old.conflict)
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        } else if self.pndr_contact_roots()?.len() >= 128 {
+            return Err(WalletError::Limit);
+        }
+        let encoded = encode(value)?;
+        let mut digest = Sha256::new();
+        digest.update(b"CEC-PNDR-S21-CONTACT-OBSERVATION\x01");
+        digest.update(encoded.as_slice());
+        let id: Id = digest.finalize().into();
+        let mut batch = self.batch();
+        batch.retained(key(RETAINED, &id), value)?;
+        batch.current(current_key(PREFIX, &value.root)?, value)?;
+        if let Some(ring) = ring {
+            if ring.len() > 128 {
+                return Err(WalletError::Limit);
+            }
+            // The existing ND1 ring is selected together with the contact floor;
+            // no intermediate selected head can advertise an unavailable key.
+            batch.current(CurrentIndexKey::new(b"nd1-ring/")?, &ring)?;
+        }
+        self.commit(batch)
+    }
+    fn check_contact_wallet_context(&self, value: &ContactData) -> Result<()> {
+        let m = &self.metadata;
+        let binding = m.binding.as_ref().ok_or(WalletError::NotSynchronized)?;
+        let expected = [m.network, binding.config, m.profile, binding.genesis].concat();
+        if value.context != expected {
+            return Err(WalletError::Network);
+        }
+        Ok(())
+    }
+    pub(crate) fn pndr_contact_roots(&mut self) -> Result<Vec<Id>> {
+        self.ensure_committed()?;
+        let prefix = CurrentIndexKey::new(PREFIX)?;
+        let mut cursor = None;
+        let mut roots = Vec::new();
+        loop {
+            let page = self.engine.prefix(
+                prefix.as_bytes(),
+                cursor.as_ref(),
+                16,
+                indexed_store::MAX_PAGE_BYTES,
+            )?;
+            for (k, raw) in page.rows {
+                let value: ContactData = decode(&raw)?;
+                if k != current_key(PREFIX, &value.root)?.as_bytes() {
+                    return Err(WalletError::Artifact);
+                }
+                crate::pndr_send_contact::audit_contact_data(&value)?;
+                self.check_contact_wallet_context(&value)?;
+                roots.push(value.root);
+                if roots.len() > 128 {
+                    return Err(WalletError::Limit);
+                }
+            }
+            cursor = page.next;
+            if cursor.is_none() {
+                return Ok(roots);
+            }
+        }
+    }
+    pub(crate) fn audit_pndr_contacts(&mut self) -> Result<()> {
+        self.pndr_contact_roots().map(|_| ())
+    }
+}

@@ -45,6 +45,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+const S21_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S21/attempt-01";
 const S20_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S20/attempt-01";
 const ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S13/attempt-01";
 type Result<T> = std::result::Result<T, Failure>;
@@ -130,7 +131,7 @@ fn inside(path: &Path) -> Result<()> {
     let text = path.to_str().ok_or(Failure::Plan)?;
     need(
         path.is_absolute()
-            && (path.starts_with(ROOT) || path.starts_with(S20_ROOT))
+            && (path.starts_with(ROOT) || path.starts_with(S20_ROOT) || path.starts_with(S21_ROOT))
             && text.len() <= 1000
             && text
                 .split('/')
@@ -147,7 +148,10 @@ fn directory(path: &Path) -> Result<()> {
             meta.is_dir() && !meta.file_type().is_symlink(),
             Failure::Owner,
         )?;
-        if (ancestor.starts_with(ROOT) || ancestor.starts_with(S20_ROOT)) {
+        if (ancestor.starts_with(ROOT)
+            || ancestor.starts_with(S20_ROOT)
+            || ancestor.starts_with(S21_ROOT))
+        {
             need(
                 meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o7777 == 0o700,
                 Failure::Owner,
@@ -337,7 +341,7 @@ impl PublicInputs {
             cargo_lock: Some(&cargo),
         };
         #[cfg(feature = "pndr-ledger-candidate")]
-        if self.engine_genesis.starts_with(S20_ROOT) {
+        if self.engine_genesis.starts_with(S20_ROOT) || self.engine_genesis.starts_with(S21_ROOT) {
             let genesis = ApplicationGenesis::load_pndr_evaluation_with_cancel(
                 &self.observer,
                 &self.engine_genesis,
@@ -498,6 +502,8 @@ enum Expectation {
     RefusedPublish,
     HistoricalAfterMaterialize,
     S20NoteImport,
+    S21RotateDelivery,
+    S21NoteImport,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -527,6 +533,9 @@ struct Plan {
     pause_before_command: Option<PathBuf>,
     #[serde(default)]
     nd1_worker: Option<WorkerPin>,
+    #[cfg(feature = "pndr-send-candidate")]
+    #[serde(default)]
+    s21: Option<crate::pndr_s21_lifecycle::Config>,
 }
 struct Reader<'a> {
     bytes: &'a [u8],
@@ -870,13 +879,39 @@ fn s20_note_observation(
 ) -> Result<()> {
     use crate::wallet_store::pndr_import::ImportDisposition;
     need(
-        plan.owner.original_file.starts_with(S20_ROOT),
+        plan.owner.original_file.starts_with(S20_ROOT)
+            || plan.owner.original_file.starts_with(S21_ROOT),
         Failure::Plan,
     )?;
     let pin = plan.nd1_worker.as_ref().ok_or(Failure::Plan)?;
     let worker = crate::pndr_envelope::PinnedWorker::pin(&pin.path, pin.sha256)
         .map_err(|_| Failure::Native)?;
     let mut wallet = WalletV2::from_store(store);
+    #[cfg(feature = "pndr-send-candidate")]
+    if let Some(config) = &plan.s21 {
+        need(
+            plan.owner.original_file.starts_with(S21_ROOT),
+            Failure::Plan,
+        )?;
+        let now = u64::from_be_bytes(
+            read(&plan.clock_file, 8, true)?
+                .as_slice()
+                .try_into()
+                .map_err(|_| Failure::Plan)?,
+        );
+        crate::pndr_s21_lifecycle::verify_protected_contact(
+            &mut wallet,
+            g,
+            config,
+            now,
+            if matches!(plan.expectation, Expectation::S21NoteImport) {
+                2
+            } else {
+                1
+            },
+        )
+        .map_err(|_| Failure::Native)?;
+    }
     let before =
         pndr_recovery::selected_native_data(&mut wallet.store).map_err(|_| Failure::Native)?;
     let (sequence, readback) = s20_note_readback(&mut wallet.store, g, &worker)?;
@@ -889,7 +924,28 @@ fn s20_note_observation(
     )?;
     // Prepare authenticates native ownership and accepted history, but does not
     // publish the note. Initialization deliberately retains Pending state.
-    if import {
+    let rotation = matches!(plan.expectation, Expectation::S21RotateDelivery);
+    if rotation {
+        drop(prepared);
+        #[cfg(feature = "pndr-send-candidate")]
+        {
+            let config = plan.s21.as_ref().ok_or(Failure::Plan)?;
+            let now = u64::from_be_bytes(
+                read(&plan.clock_file, 8, true)?
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| Failure::Plan)?,
+            );
+            crate::pndr_s21_lifecycle::rotate(&mut wallet, &mut view, g, config, now).map_err(
+                |class| {
+                    eprintln!("{class}");
+                    Failure::Native
+                },
+            )?;
+        }
+        #[cfg(not(feature = "pndr-send-candidate"))]
+        return Err(Failure::Plan);
+    } else if import {
         need(
             wallet.pndr_commit(prepared).map_err(|_| Failure::Native)?
                 == ImportDisposition::Imported,
@@ -920,7 +976,7 @@ fn s20_note_observation(
     let after =
         pndr_recovery::selected_native_data(&mut wallet.store).map_err(|_| Failure::Native)?;
     need(
-        if import {
+        if import || rotation {
             !before.same(&after)
         } else {
             before.same(&after)
@@ -943,6 +999,28 @@ fn s20_note_observation(
             },
         Failure::Reopen,
     )?;
+    #[cfg(feature = "pndr-send-candidate")]
+    if let Some(config) = &plan.s21 {
+        let now = u64::from_be_bytes(
+            read(&plan.clock_file, 8, true)?
+                .as_slice()
+                .try_into()
+                .map_err(|_| Failure::Plan)?,
+        );
+        let mut wallet = WalletV2::from_store(reopened);
+        crate::pndr_s21_lifecycle::verify_protected_contact(
+            &mut wallet,
+            g,
+            config,
+            now,
+            if import || rotation { 2 } else { 1 },
+        )
+        .map_err(|_| Failure::Reopen)?;
+        reopened = wallet.store;
+        let unchanged =
+            pndr_recovery::selected_native_data(&mut reopened).map_err(|_| Failure::Reopen)?;
+        need(unchanged.same(&after), Failure::Reopen)?;
+    }
     if import {
         let mut view = VerifiedIncremental::restore(
             g,
@@ -954,7 +1032,60 @@ fn s20_note_observation(
         wallet
             .pndr_eligible(&mut view, state.nullifier.ok_or(Failure::Reopen)?)
             .map_err(|_| Failure::Reopen)?;
-        println!("S20_NATIVE_ND1_IMPORT_REOPEN=true");
+        if matches!(plan.expectation, Expectation::S21NoteImport) {
+            let delivery = wallet
+                .store
+                .pndr_delivery(sequence)
+                .map_err(|_| Failure::Native)?;
+            let duplicate = wallet
+                .pndr_intake(
+                    &mut view,
+                    &delivery.cursor,
+                    &delivery.frame,
+                    delivery.reference.as_deref(),
+                    &worker,
+                )
+                .map_err(|_| Failure::Native)?;
+            need(duplicate == sequence, Failure::Outcome)?;
+            let duplicate_plan = wallet
+                .pndr_prepare(&mut view, duplicate, &worker, &g.crypto())
+                .map_err(|_| Failure::Native)?;
+            need(
+                wallet
+                    .pndr_commit(duplicate_plan)
+                    .map_err(|_| Failure::Native)?
+                    == ImportDisposition::Imported,
+                Failure::Outcome,
+            )?;
+            wallet
+                .refresh_view(&mut view)
+                .map_err(|_| Failure::Native)?;
+            let duplicate_state = pndr_recovery::selected_native_data(&mut wallet.store)
+                .map_err(|_| Failure::Native)?;
+            need(
+                duplicate_state.same(&after)
+                    && wallet
+                        .store
+                        .pndr_progress()
+                        .map_err(|_| Failure::Native)?
+                        .completed
+                        == 1
+                    && wallet
+                        .store
+                        .inspection_notes_and_locks()
+                        .map_err(|_| Failure::Native)?
+                        .0
+                        .len()
+                        == 1,
+                Failure::Outcome,
+            )?;
+            println!("S21_NATIVE_DUPLICATE_NO_CREDIT=true");
+            println!("S21_NATIVE_ND1_IMPORT_REOPEN=true");
+        } else {
+            println!("S20_NATIVE_ND1_IMPORT_REOPEN=true");
+        }
+    } else if rotation {
+        println!("S21_NATIVE_ROTATION_REOPEN=true");
     } else {
         println!("S13_NATIVE_INITIALIZED=true");
     }
@@ -975,6 +1106,48 @@ fn worker() -> Result<()> {
         Failure::Plan,
     )?;
     need(valid_command_id(&plan.command_id), Failure::CommandId)?;
+    #[cfg(feature = "pndr-send-candidate")]
+    {
+        if matches!(
+            plan.expectation,
+            Expectation::S21RotateDelivery | Expectation::S21NoteImport
+        ) {
+            need(
+                plan.s21.is_some() && plan.nd1_worker.is_some(),
+                Failure::Plan,
+            )?;
+        }
+        if let Some(config) = &plan.s21 {
+            need(
+                plan.owner.original_file.starts_with(S21_ROOT),
+                Failure::Plan,
+            )?;
+            if matches!(plan.expectation, Expectation::S21RotateDelivery) {
+                let issuer = config.issuer_file.as_ref().ok_or(Failure::Plan)?;
+                inside(issuer)?;
+                need(issuer.starts_with(S21_ROOT), Failure::Plan)?;
+                directory(issuer.parent().ok_or(Failure::Plan)?)?;
+                need(
+                    config.fixture_worker.is_some()
+                        && config.seal_worker.is_some()
+                        && config.rotation_until.is_some(),
+                    Failure::Plan,
+                )?;
+            } else {
+                // Fresh restoration accepts original enrollment and ordinary
+                // protected recovery only. Issuer/updated-secret paths are not
+                // even meaningful fields for this process role.
+                need(
+                    config.issuer_file.is_none()
+                        && config.fixture_worker.is_none()
+                        && config.seal_worker.is_none()
+                        && config.rotation_until.is_none(),
+                    Failure::Plan,
+                )?;
+            }
+        }
+    }
+
     let deadline = Instant::now() + Duration::from_secs(plan.deadline_seconds);
     let public = plan.public.resolve()?;
     absent(&plan.quarantine)?;
@@ -1121,8 +1294,10 @@ fn worker() -> Result<()> {
         .into_authorized(authority.clone(), &g, &plan.public_directory)
         .map_err(|_| Failure::Authority)?;
     let before = pndr_recovery::selected_native_data(&mut store).map_err(|_| Failure::Native)?;
-    if matches!(plan.expectation, Expectation::S20NoteImport)
-        || (matches!(plan.expectation, Expectation::Initialized) && plan.nd1_worker.is_some())
+    if matches!(
+        plan.expectation,
+        Expectation::S20NoteImport | Expectation::S21RotateDelivery | Expectation::S21NoteImport
+    ) || (matches!(plan.expectation, Expectation::Initialized) && plan.nd1_worker.is_some())
     {
         #[cfg(feature = "pndr-note-import-candidate")]
         return s20_note_observation(
@@ -1132,7 +1307,10 @@ fn worker() -> Result<()> {
             authority,
             store,
             view,
-            matches!(plan.expectation, Expectation::S20NoteImport),
+            matches!(
+                plan.expectation,
+                Expectation::S20NoteImport | Expectation::S21NoteImport
+            ),
         );
         #[cfg(not(feature = "pndr-note-import-candidate"))]
         return Err(Failure::Plan);
@@ -1319,7 +1497,9 @@ fn worker() -> Result<()> {
                 Expectation::Current
                 | Expectation::Initialized
                 | Expectation::RefusedUnknownDecision
-                | Expectation::S20NoteImport => false,
+                | Expectation::S20NoteImport
+                | Expectation::S21RotateDelivery
+                | Expectation::S21NoteImport => false,
             };
             if !correct {
                 let expected = match expectation {

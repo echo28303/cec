@@ -126,7 +126,10 @@ impl WalletV2 {
         self.store.pndr_write_ring(&ring)?;
         self.refresh_view(view)
     }
-    pub(crate) fn pndr_remove_delivery_key(
+    /// Fault injection only: simulate a missing required key without exposing
+    /// key retirement through the normal wallet API. Rotation retains old keys.
+    #[cfg(test)]
+    pub(crate) fn pndr_test_remove_delivery_key(
         &mut self,
         view: &mut VerifiedIncremental,
         role: u8,

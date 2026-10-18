@@ -44,6 +44,8 @@ mod pndr_s18_local_network;
 mod pndr_s19_recovery;
 #[cfg(all(test, feature = "pndr-send-candidate"))]
 mod pndr_s20_lifecycle;
+#[cfg(all(test, feature = "pndr-send-candidate"))]
+mod pndr_s21_lifecycle;
 #[cfg(feature = "pndr-send-candidate")]
 pub(crate) mod pndr_seal;
 #[cfg(feature = "pndr-send-candidate")]

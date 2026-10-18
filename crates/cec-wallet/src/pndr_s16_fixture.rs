@@ -991,7 +991,7 @@ fn native_cases() -> Check {
         enroll(&f, &mut r, 1, 1)?;
         enroll(&f, &mut r, 2, 1)?;
         r.wallet
-            .pndr_remove_delivery_key(&mut r.view, 2, 1)
+            .pndr_test_remove_delivery_key(&mut r.view, 2, 1)
             .map_err(|_| "SCOPED_KEY_UNAVAILABLE")?;
         let head = (
             r.view.height(),
@@ -1734,7 +1734,7 @@ fn review_regressions() -> Check {
     let old = imported(&f, &mut removed, "package-0-0", "package-0-0-reference")?;
     removed
         .wallet
-        .pndr_remove_delivery_key(&mut removed.view, 1, 1)
+        .pndr_test_remove_delivery_key(&mut removed.view, 1, 1)
         .map_err(|_| "IMPORTED_KEY_REMOVAL")?;
     enroll(&f, &mut removed, 2, 2)?;
     let later = intake(

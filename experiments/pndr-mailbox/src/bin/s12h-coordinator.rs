@@ -364,7 +364,11 @@ impl Coordinator {
             let n = r.byte()?;
             l::need(n <= 6)?;
             for _ in 0..n {
-                let cipher = r.blob(38980)?;
+                let cipher = r.blob(if self.pair.capacity == w::Capacity::S18LabV1 {
+                    61129
+                } else {
+                    38980
+                })?;
                 l::need(!cipher.is_empty())?;
                 lengths.push(cipher.len() as u64);
             }

@@ -94,9 +94,14 @@ fn capture(path: &Path) -> Result<File> {
         .open(path)
         .map_err(|_| Error::StorageUnavailable)
 }
-fn fresh_work(rt: &Runtime) -> Result<PathBuf> {
+fn fresh_work(ctx: &ColdContext, cold: bool) -> Result<PathBuf> {
+    let parent = if cold {
+        ctx.native_work.clone()
+    } else {
+        ctx.work.clone()
+    };
     for index in 0..32 {
-        let path = rt.work.join(format!("n{index}"));
+        let path = parent.join(format!("n{index}"));
         match std::fs::symlink_metadata(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 mkdir(&path)?;
@@ -121,7 +126,16 @@ impl NativeChild {
         expectation: &'static str,
         pause: Option<&Path>,
     ) -> Result<Self> {
-        let work = fresh_work(rt)?;
+        Self::start_context(&ColdContext::from_runtime(rt), endpoint, expectation, pause)
+    }
+    fn start_context(
+        ctx: &ColdContext,
+        endpoint: &Path,
+        expectation: &'static str,
+        pause: Option<&Path>,
+    ) -> Result<Self> {
+        let cold = expectation == "s21_note_import";
+        let work = fresh_work(ctx, cold)?;
         let owner = work.join("o");
         let verifier = work.join("v");
         mkdir(&owner)?;
@@ -134,7 +148,7 @@ impl NativeChild {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
-        let nd1_worker = match &rt.config.native.nd1_worker {
+        let nd1_worker = match &ctx.config.native.nd1_worker {
             Some(worker) => format!(
                 "{{\"path\":{},\"sha256\":{}}}",
                 path_json(&worker.path)?,
@@ -142,35 +156,68 @@ impl NativeChild {
             ),
             None => "null".to_owned(),
         };
+        let pin_json = |worker: &Executable| -> Result<String> {
+            Ok(format!(
+                "{{\"path\":{},\"sha256\":{}}}",
+                path_json(&worker.path)?,
+                id_json(&worker.sha256)
+            ))
+        };
+        let s21 = if let Some(rotation) = &ctx.config.native.rotation {
+            if expectation == "s21_rotate_delivery" {
+                format!(
+                    "{{\"contact_worker\":{},\"fixture_worker\":{},\"seal_worker\":{},\"issuer_file\":{},\"rotation_until\":1000}}",
+                    pin_json(&rotation.contact_worker)?,
+                    pin_json(&rotation.fixture_worker)?,
+                    pin_json(&rotation.seal_worker)?,
+                    path_json(&rotation.issuer_file)?
+                )
+            } else {
+                format!(
+                    "{{\"contact_worker\":{}}}",
+                    pin_json(&rotation.contact_worker)?
+                )
+            }
+        } else {
+            "null".to_owned()
+        };
         let raw = zeroize::Zeroizing::new(format!(concat!(
             "{{\"schema\":\"cec-pndr-s13-native-plan-v1\",\"deadline_seconds\":1800,",
             "\"public\":{{\"trust_request\":{},\"blocks\":{}}},",
             "\"owner\":{{\"helper_file\":{},\"helper_sha256\":{},\"original_file\":{},\"backend_file\":{},\"kit_file\":{},\"output_directory\":{}}},",
             "\"directory_floor\":{},\"directory_floor_out\":{},\"clock_file\":{},\"quarantine\":{},\"public_directory\":{},",
             "\"verifier_file\":{},\"verifier_sha256\":{},\"verifier_private_root\":{},\"verifier_seconds\":600,",
-            "\"coordinator_endpoint\":{},\"command_id\":{},\"expectation\":{},\"pause_before_command\":{},\"nd1_worker\":{}}}"),
-            path_json(&rt.config.native.trust_request)?, path_json(&rt.config.native.history)?,
-            path_json(&rt.config.bootstrap.helper)?, id_json(&rt.config.bootstrap.helper_hash),
-            path_json(&rt.config.bootstrap.original)?, path_json(&rt.config.bootstrap.backend)?,
-            path_json(&rt.fixture.envelope)?, path_json(&owner)?, path_json(&rt.work.join("roster"))?,
-            path_json(&work.join("directory-floor"))?, path_json(&rt.fixture.clock)?,
+            "\"coordinator_endpoint\":{},\"command_id\":{},\"expectation\":{},\"pause_before_command\":{},\"nd1_worker\":{},\"s21\":{}}}"),
+            path_json(&ctx.config.native.trust_request)?, path_json(&ctx.config.native.history)?,
+            path_json(&ctx.config.bootstrap.helper)?, id_json(&ctx.config.bootstrap.helper_hash),
+            path_json(&ctx.config.bootstrap.original)?, path_json(&ctx.config.bootstrap.backend)?,
+            path_json(&ctx.envelope)?, path_json(&owner)?, path_json(&ctx.work.join("roster"))?,
+            path_json(&work.join("directory-floor"))?, path_json(&ctx.clock)?,
             path_json(&work.join("q"))?, path_json(&work.join("p"))?,
-            path_json(&rt.config.native.verifier.path)?, id_json(&rt.config.native.verifier.sha256), path_json(&verifier)?,
-            path_json(endpoint)?, json(&command_id), json(expectation), pause, nd1_worker,
+            path_json(&ctx.config.native.verifier.path)?, id_json(&ctx.config.native.verifier.sha256), path_json(&verifier)?,
+            path_json(endpoint)?, json(&command_id), json(expectation), pause, nd1_worker, s21,
         ).into_bytes());
         need(raw.len() <= 65536)?;
         write(&work.join("plan"), &raw)?;
-        let executable = immutable(&rt.config.native.driver)?;
+        let executable = immutable(&ctx.config.native.driver)?;
         use std::os::fd::AsRawFd;
         let started = Instant::now();
-        let mut command = Command::new(format!("/proc/self/fd/{}", executable.as_raw_fd()));
+        let arguments = [
+            "--exact",
+            "pndr_s13_integration::native_successor_driver",
+            "--ignored",
+            "--nocapture",
+        ]
+        .map(std::ffi::OsString::from);
+        let mut command = if cold {
+            isolation::cold_native_context(ctx, &work, endpoint)?
+                .command(&ctx.config.native.driver.path, &arguments)?
+        } else {
+            let mut command = Command::new(format!("/proc/self/fd/{}", executable.as_raw_fd()));
+            command.args(&arguments);
+            command
+        };
         command
-            .args([
-                "--exact",
-                "pndr_s13_integration::native_successor_driver",
-                "--ignored",
-                "--nocapture",
-            ])
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("RUST_BACKTRACE", "0")
@@ -178,6 +225,31 @@ impl NativeChild {
             .stdout(capture(&work.join("stdout"))?)
             .stderr(capture(&work.join("stderr"))?)
             .process_group(0);
+        if expectation == "s21_rotate_delivery" {
+            let rotation = ctx.config.native.rotation.as_ref().ok_or(Error::Invalid)?;
+            let envelope = ctx
+                .config
+                .native
+                .nd1_worker
+                .as_ref()
+                .ok_or(Error::Invalid)?;
+            // Old-device construction inputs are given only to this authorized
+            // rotation child, never the fresh original-input-only restorer.
+            let _helper_pin = immutable(&rotation.history_helper)?;
+            let digest = |v: &[u8; 32]| v.iter().map(|b| format!("{b:02x}")).collect::<String>();
+            command
+                .env(
+                    "CEC_PNDR_S17_FIXTURE_DIRECTORY",
+                    &rotation.fixture_directory,
+                )
+                .env("CEC_PNDR_S17_CASE_DIRECTORY", &rotation.case_directory)
+                .env("CEC_PNDR_S17_HISTORY_HELPER", &rotation.history_helper.path)
+                .env("CEC_PNDR_S17_ENVELOPE_WORKER", &envelope.path)
+                .env(
+                    "CEC_PNDR_S17_ENVELOPE_WORKER_SHA256",
+                    digest(&envelope.sha256),
+                );
+        }
         let child = command.spawn().map_err(|_| Error::StorageUnavailable)?;
         let mut child = Self {
             child: Some(child),
@@ -186,6 +258,8 @@ impl NativeChild {
             label: match expectation {
                 "initialized" => b"S13_NATIVE_INITIALIZED=true",
                 "current" => b"S13_NATIVE_CURRENT_MUTATION_REOPEN=true",
+                "s21_rotate_delivery" => b"S21_NATIVE_ROTATION_REOPEN=true",
+                "s21_note_import" => b"S21_NATIVE_ND1_IMPORT_REOPEN=true",
                 "s20_note_import" => b"S20_NATIVE_ND1_IMPORT_REOPEN=true",
                 _ => b"S13_NATIVE_EXPECTED_BOUNDARY_REFUSAL=true",
             },
@@ -281,14 +355,38 @@ pub fn initialize(rt: &mut Runtime) -> Result<()> {
 /// The cold native process receives only the original recovery inputs and its
 /// authenticated coordinator. Expected content is compared by this controller
 /// only after its normal note import and reopen have completed.
+pub fn s21_rotate_delivery(rt: &Runtime) -> Result<()> {
+    need(rt.config.native.rotation.is_some())?;
+    NativeChild::start(rt, rt.coordinator.endpoint(), "s21_rotate_delivery", None)?.finish()
+}
+pub fn s21_note_import(rt: &Runtime, endpoint: &Path) -> Result<Observation> {
+    s21_note_import_context(&ColdContext::from_runtime(rt), endpoint)
+}
+/// Same-state cold continuation carries no old native wallet or actor handle.
+/// Its context selects fresh output roots; expected plaintext is used only by
+/// this parent after the independently isolated native import has succeeded.
+pub fn s21_note_import_context(ctx: &ColdContext, endpoint: &Path) -> Result<Observation> {
+    need(ctx.config.native.rotation.is_some())?;
+    note_import_context(ctx, endpoint, "s21_note_import")
+}
 pub fn s20_note_import(rt: &Runtime, endpoint: &Path) -> Result<Observation> {
-    need(rt.config.native.nd1_worker.is_some())?;
-    let child = NativeChild::start(rt, endpoint, "s20_note_import", None)?;
+    note_import(rt, endpoint, "s20_note_import")
+}
+fn note_import(rt: &Runtime, endpoint: &Path, expectation: &'static str) -> Result<Observation> {
+    note_import_context(&ColdContext::from_runtime(rt), endpoint, expectation)
+}
+fn note_import_context(
+    ctx: &ColdContext,
+    endpoint: &Path,
+    expectation: &'static str,
+) -> Result<Observation> {
+    need(ctx.config.native.nd1_worker.is_some())?;
+    let child = NativeChild::start_context(ctx, endpoint, expectation, None)?;
     let work = child.work.clone();
     child.finish()?;
     need(
         read(&work.join("o/s20-note-readback"), 16384)?
-            == read(&rt.work.join("s20-original-note-readback"), 16384)?,
+            == read(&ctx.work.join("s20-original-note-readback"), 16384)?,
     )?;
     Ok(observation("native.nd1_import_reopen", 1, 0, 0, 1, 1))
 }

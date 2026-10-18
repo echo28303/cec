@@ -733,6 +733,9 @@ struct Record<T> {
     schema: String,
     data: T,
 }
+#[cfg(feature = "pndr-send-candidate")]
+#[path = "pndr_contact_store.rs"]
+pub(crate) mod pndr_contact_store;
 #[cfg(feature = "pndr-note-import-candidate")]
 #[path = "pndr_import_store.rs"]
 pub(crate) mod pndr_import;
@@ -1413,6 +1416,8 @@ impl WalletStore {
         pndr_recovery::audit_joint_keys(&mut store)?;
         #[cfg(feature = "pndr-send-candidate")]
         store.audit_pndr_send()?;
+        #[cfg(feature = "pndr-send-candidate")]
+        store.audit_pndr_contacts()?;
         crate::runtime_backend::audit_pndr_runtime_data(&mut store, wallet)?;
         Ok(store.engine)
     }

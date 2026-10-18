@@ -17,6 +17,18 @@ use std::collections::BTreeSet;
 use zeroize::Zeroizing;
 
 pub const CORE_BYTES: usize = 996;
+pub const S21_CORE_BYTES: usize = CORE_BYTES + 32;
+pub const MAX_CORE_BYTES: usize = S21_CORE_BYTES;
+const S18_CAPACITY_BODY: &[u8] = b"CEC-PNDR-S18-LAB-CAPACITY-v1\0members=160;sets=32;statement=51200;body=65116;transactions=16;metadata=2097152";
+/// Exact core publication digest framing, shared by both independent readers.
+/// This graph does not import the core Cargo graph or replace its identity.
+pub fn s21_capacity_id() -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"CEC-PNDR-PUBLICATION-v1\0");
+    hash.update((S18_CAPACITY_BODY.len() as u64).to_be_bytes());
+    hash.update(S18_CAPACITY_BODY);
+    hash.finalize().into()
+}
 // Header41 + 4*(slot1 + route104 + 3*role2052 + admission8196 + migration2052).
 pub const SCOPE_CAP: usize = 66077;
 pub const BASELINE_CAP: usize = 100000;
@@ -94,9 +106,16 @@ struct Core {
     until: u64,
 }
 fn core(bytes: &[u8], e: &Enrollment) -> Result<Core> {
-    need(bytes.len() == CORE_BYTES, Error::Bounds)?;
+    need(
+        matches!(bytes.len(), CORE_BYTES | S21_CORE_BYTES),
+        Error::Bounds,
+    )?;
     let mut r = Reader::new(bytes);
-    r.tag(b"PNDRS13E\x01")?;
+    let expanded = match r.take(9)? {
+        b"PNDRS13E\x01" if bytes.len() == CORE_BYTES => false,
+        b"PNDRS13E\x02" if bytes.len() == S21_CORE_BYTES => true,
+        _ => return Err(Error::Encoding),
+    };
     need(
         r.take(160)? == original_bytes(e) && r.array::<32>()? == e.network,
         Error::Context,
@@ -139,6 +158,9 @@ fn core(bytes: &[u8], e: &Enrollment) -> Result<Core> {
         Error::Context,
     )?;
     need(r.u64()? != 0 && r.array::<32>()? != [0; 32], Error::Context)?;
+    if expanded {
+        need(r.array::<32>()? == s21_capacity_id(), Error::Context)?;
+    }
     r.end()?;
     let mut identity = b"CEC-PNDR-S13-ARRANGEMENT-ID\x01".to_vec();
     identity.extend((bytes.len() as u64).to_be_bytes());
@@ -309,6 +331,10 @@ pub struct OpenedEnrollment {
     original: Enrollment,
 }
 impl OpenedEnrollment {
+    /// The capacity comes only from the authenticated exact enrollment format.
+    pub fn s21_expanded(&self) -> bool {
+        self.core.len() == S21_CORE_BYTES && self.core.starts_with(b"PNDRS13E\x02")
+    }
     pub fn canonical_enrollment(&self) -> &[u8] {
         &self.core
     }
@@ -492,7 +518,7 @@ pub fn open_original(
     let mut r = Reader::new(&plain);
     r.tag(BODY_TAG)?;
     need(r.byte()? == 1, Error::Encoding)?;
-    let canonical = r.blob(CORE_BYTES)?.to_vec();
+    let canonical = r.blob(MAX_CORE_BYTES)?.to_vec();
     let role_scopes = Zeroizing::new(r.blob(SCOPE_CAP)?.to_vec());
     let legacy = Zeroizing::new(r.blob(c::PROTECTED_ENROLLMENT_CAP)?.to_vec());
     let baseline = Zeroizing::new(r.blob(BASELINE_CAP)?.to_vec());
@@ -515,6 +541,48 @@ pub fn open_original(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn s21_capacity_matches_independent_core_publication_vector() {
+        // Independently calculated SHA-256(domain || u64BE(length) || body)
+        // from cec-core pndr_publication::Capacity::identity and digest.
+        const EXPECTED: [u8; 32] = [
+            0xb0, 0xd1, 0x52, 0x5e, 0x5e, 0xf8, 0x4f, 0x79, 0x36, 0x3c, 0x03, 0xff, 0x4e, 0x08,
+            0xa4, 0x8d, 0x3c, 0x41, 0x9f, 0xc2, 0x02, 0x98, 0xa1, 0x49, 0x83, 0x9d, 0x0a, 0x60,
+            0x1f, 0x6c, 0x3e, 0x10,
+        ];
+        assert_eq!(s21_capacity_id(), EXPECTED);
+        let (e, mut encoded) = fixture();
+        encoded[8] = 2;
+        encoded.extend(EXPECTED);
+        assert!(core(&encoded, &e).is_ok());
+        let bare = hash(S18_CAPACITY_BODY);
+        assert_ne!(bare, EXPECTED);
+        encoded[CORE_BYTES..].copy_from_slice(&bare);
+        assert!(core(&encoded, &e).is_err());
+    }
+    #[test]
+    fn s21_capacity_requires_exact_version_length_and_identity() {
+        let (e, legacy) = fixture();
+        assert!(core(&legacy, &e).is_ok());
+        let mut expanded = legacy.clone();
+        expanded[8] = 2;
+        assert!(core(&expanded, &e).is_err());
+        expanded.extend(s21_capacity_id());
+        assert_eq!(expanded.len(), 1028);
+        assert!(core(&expanded, &e).is_ok());
+        assert_ne!(
+            core(&expanded, &e).unwrap().id,
+            core(&legacy, &e).unwrap().id
+        );
+        expanded[1027] ^= 1;
+        assert!(core(&expanded, &e).is_err());
+        expanded[1027] ^= 1;
+        expanded[8] = 3;
+        assert!(core(&expanded, &e).is_err());
+        let mut legacy_extra = legacy;
+        legacy_extra.extend(s21_capacity_id());
+        assert!(core(&legacy_extra, &e).is_err());
+    }
     fn fixture() -> (Enrollment, Vec<u8>) {
         let e = Enrollment {
             network: [1; 32],

@@ -11,6 +11,8 @@ mod bootstrap;
 mod copy_cases;
 #[path = "../s13_lab/failover.rs"]
 mod failover;
+#[path = "../s13_lab/isolation.rs"]
+mod isolation;
 #[path = "../s13_lab/native_cases.rs"]
 mod native_cases;
 #[path = "../s13_lab/roles.rs"]
@@ -21,7 +23,19 @@ pub struct Executable {
     pub sha256: [u8; 32],
 }
 #[derive(Clone)]
+pub struct RotationInputs {
+    pub contact_worker: Executable,
+    pub fixture_worker: Executable,
+    pub seal_worker: Executable,
+    pub issuer_file: PathBuf,
+    pub fixture_directory: PathBuf,
+    pub case_directory: PathBuf,
+    pub history_helper: Executable,
+    pub recovery_inputs: PathBuf,
+}
+#[derive(Clone)]
 pub struct NativeInputs {
+    pub rotation: Option<RotationInputs>,
     pub nd1_worker: Option<Executable>,
     pub pending_archive: Option<PathBuf>,
     pub driver: Executable,
@@ -43,6 +57,31 @@ pub struct Runtime {
     pub work: PathBuf,
     pub coordinator: actor::Actor,
     pub config: LabConfig,
+}
+/// Only the inputs needed by a new original-enrollment recovery process.
+/// This carries neither the old coordinator nor a directory/service signer.
+#[derive(Clone)]
+pub struct ColdContext {
+    pub config: LabConfig,
+    pub work: PathBuf,
+    pub clock: PathBuf,
+    pub envelope: PathBuf,
+    pub roots: [PathBuf; 4],
+    pub actor_work: PathBuf,
+    pub native_work: PathBuf,
+}
+impl ColdContext {
+    pub fn from_runtime(rt: &Runtime) -> Self {
+        Self {
+            config: rt.config.clone(),
+            work: rt.work.clone(),
+            clock: rt.fixture.clock.clone(),
+            envelope: rt.fixture.envelope.clone(),
+            roots: rt.fixture.roots.clone(),
+            actor_work: rt.work.join("u"),
+            native_work: rt.work.join("cold-native"),
+        }
+    }
 }
 pub struct Observation {
     pub scope: &'static str,
@@ -149,7 +188,9 @@ fn directory<T>(value: d::Result<T>) -> Result<T> {
 fn inside(path: &Path) -> Result<()> {
     need(
         path.is_absolute()
-            && (path.starts_with(W) || path.starts_with(l::PRIVATE_S20))
+            && (path.starts_with(W)
+                || path.starts_with(l::PRIVATE_S20)
+                || path.starts_with(l::PRIVATE_S21))
             && path.components().all(|p| {
                 matches!(
                     p,
@@ -286,13 +327,37 @@ pub struct Services {
     children: Vec<Option<std::process::Child>>,
     roots: [PathBuf; 4],
     generations: [u64; 4],
+    captures: PathBuf,
 }
 impl Services {
+    /// Reopen only the surviving original stores; all new evidence goes into
+    /// an exclusive continuation directory rather than an old service capture.
+    fn start_existing_bc(ctx: &ColdContext, captures: &Path) -> Result<Self> {
+        need(l::is_s21_path(&ctx.work) && captures == ctx.work.join("k"))?;
+        pndr_mailbox::private_root(captures)?;
+        let mut services = Self {
+            children: (0..4).map(|_| None).collect(),
+            roots: ctx.roots.clone(),
+            generations: [0; 4],
+            captures: captures.to_owned(),
+        };
+        for slot in [1, 2] {
+            for name in ["config", "seed", "db"] {
+                let metadata = std::fs::symlink_metadata(ctx.roots[slot].join(name))
+                    .map_err(|_| Error::StorageUnavailable)?;
+                need(!metadata.file_type().is_symlink())?;
+            }
+            services.reopen(slot, &ctx.clock, None)?;
+        }
+        Ok(services)
+    }
     fn start(roots: [PathBuf; 4], clock: &Path) -> Result<Self> {
+        let captures = roots[0].parent().ok_or(Error::Invalid)?.to_owned();
         let mut services = Self {
             children: Vec::new(),
             roots,
             generations: [0; 4],
+            captures,
         };
         let executable = std::env::current_exe().map_err(|_| Error::StorageUnavailable)?;
         for (slot, root) in services.roots.iter().enumerate() {
@@ -393,9 +458,8 @@ impl Services {
         receipt.extend(raw.to_be_bytes());
         receipt.push(u8::from(crash));
         write(
-            &self.roots[slot]
-                .parent()
-                .ok_or(Error::Invalid)?
+            &self
+                .captures
                 .join(format!("service-{slot}-{}-exit", self.generations[slot])),
             &receipt,
         )?;
@@ -420,16 +484,11 @@ impl Services {
         raw.extend(text);
         raw.push(stage);
         raw.extend(intent);
-        let path = self
-            .roots
-            .get(slot)
-            .ok_or(Error::Invalid)?
-            .parent()
-            .ok_or(Error::Invalid)?
-            .join(format!(
-                "service-{slot}-{}-pause",
-                self.generations[slot] + 1
-            ));
+        need(slot < 4)?;
+        let path = self.captures.join(format!(
+            "service-{slot}-{}-pause",
+            self.generations[slot] + 1
+        ));
         write(&path, &raw)?;
         self.reopen(slot, clock, Some(&path))
     }
@@ -447,7 +506,7 @@ impl Services {
             std::fs::remove_file(&socket).map_err(|_| Error::StorageUnavailable)?;
         }
         let executable = std::env::current_exe().map_err(|_| Error::StorageUnavailable)?;
-        let work = root.parent().ok_or(Error::Invalid)?;
+        let work = &self.captures;
         self.generations[slot] = self.generations[slot]
             .checked_add(1)
             .ok_or(Error::Invalid)?;
@@ -712,7 +771,8 @@ fn run_plan(path: &Path) -> Result<()> {
         version == b"PNDRS13F\x01"
             || version == b"PNDRS13F\x02"
             || version == b"PNDRS13F\x03"
-            || version == b"PNDRS13F\x04",
+            || version == b"PNDRS13F\x04"
+            || version == b"PNDRS13F\x05",
     )?;
     let work = config.path()?;
     let original = config.path()?;
@@ -741,20 +801,40 @@ fn run_plan(path: &Path) -> Result<()> {
         let sha256 = cursor.take(32)?.try_into().map_err(|_| Error::Invalid)?;
         Ok(Executable { path, sha256 })
     }
-    let full_config = if version == b"PNDRS13F\x03" || version == b"PNDRS13F\x04" {
+    let full_config = if matches!(
+        version.as_slice(),
+        b"PNDRS13F\x03" | b"PNDRS13F\x04" | b"PNDRS13F\x05"
+    ) {
         let coordinator = executable(&mut config)?;
         let owner_transport = executable(&mut config)?;
         let driver = executable(&mut config)?;
         let verifier = executable(&mut config)?;
         let trust_request = config.path()?;
         let history = config.path()?;
-        let nd1_worker = if version == b"PNDRS13F\x04" {
+        let nd1_worker = if matches!(version.as_slice(), b"PNDRS13F\x04" | b"PNDRS13F\x05") {
             Some(executable(&mut config)?)
         } else {
             None
         };
-        let pending_archive = if version == b"PNDRS13F\x04" {
+        let pending_archive = if matches!(version.as_slice(), b"PNDRS13F\x04" | b"PNDRS13F\x05") {
             Some(config.path()?)
+        } else {
+            None
+        };
+        let rotation = if version == b"PNDRS13F\x05" {
+            need(work.starts_with(
+                "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S21/attempt-01",
+            ))?;
+            Some(RotationInputs {
+                contact_worker: executable(&mut config)?,
+                fixture_worker: executable(&mut config)?,
+                seal_worker: executable(&mut config)?,
+                issuer_file: config.path()?,
+                fixture_directory: config.path()?,
+                case_directory: config.path()?,
+                history_helper: executable(&mut config)?,
+                recovery_inputs: config.path()?,
+            })
         } else {
             None
         };
@@ -764,6 +844,7 @@ fn run_plan(path: &Path) -> Result<()> {
             coordinator,
             owner_transport,
             native: NativeInputs {
+                rotation,
                 nd1_worker,
                 pending_archive,
                 driver,
@@ -776,6 +857,28 @@ fn run_plan(path: &Path) -> Result<()> {
         None
     };
     config.end()?;
+    if schedule == "S21.cold_restore_continuation/main" {
+        need(version == b"PNDRS13F\x05" && work.file_name().is_some_and(|v| v == "f02m"))?;
+        let config = full_config.ok_or(Error::Invalid)?;
+        let ctx = ColdContext {
+            config,
+            work: work.clone(),
+            clock: work.join("clock/t"),
+            envelope: work.join("original-kit"),
+            roots: std::array::from_fn(|slot| {
+                work.join(format!("{}", (b'a' + slot as u8) as char))
+            }),
+            actor_work: work.join("u2"),
+            native_work: work.join("cold-native2"),
+        };
+        let calls_before =
+            pndr_mailbox::migration_client::exchange_count() + actor::exchange_count();
+        let mut observation = stage("S21_COLD_CONTINUATION", failover::cold_continuation(&ctx))?;
+        let calls_after =
+            pndr_mailbox::migration_client::exchange_count() + actor::exchange_count();
+        observation.service_calls = calls_after.checked_sub(calls_before);
+        return emit(&schedule, &observation);
+    }
     need(!work.exists())?;
     std::fs::create_dir(&work).map_err(|_| Error::StorageUnavailable)?;
     std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o700))
@@ -829,7 +932,8 @@ fn run_plan(path: &Path) -> Result<()> {
             let observed = if schedule.starts_with("T02.") {
                 roles::run(&schedule, &mut runtime)
             } else if (schedule == "S20.replacement_retirement/main"
-                || schedule == "S20.retention_horizon/main")
+                || schedule == "S20.retention_horizon/main"
+                || schedule == "S21.rotation_migration/main")
                 || schedule.starts_with("T03.")
                 || schedule.starts_with("T04.")
                 || schedule.starts_with("T07.")
@@ -924,7 +1028,7 @@ fn integrated_directory(schedule: &str, fixture: &bootstrap::Fixture, work: &Pat
         calls += 1;
         let mut cursor = Cursor { raw: &raw, at: 0 };
         need(
-            cursor.blob(m::wire::ENROLLMENT_BYTES)?
+            cursor.blob(m::wire::MAX_ENROLLMENT_BYTES)?
                 == fixture.enrollment.encode().map_err(|_| Error::Invalid)?,
         )?;
         need(cursor.blob(m::wire::MAX_PROOF_BYTES)?.is_empty())?;
@@ -1019,16 +1123,19 @@ fn integrated_directory(schedule: &str, fixture: &bootstrap::Fixture, work: &Pat
 // Fresh S20 bootstrap only: enroll idle legacy scope carriers using the
 // maintained provisioner. No service starts, deposit or financial execution.
 fn s20_enrollment_carrier(plan: &Path) -> Result<()> {
-    need(plan.starts_with(l::PRIVATE_S20))?;
+    let scope = if plan.starts_with(l::PRIVATE_S21) {
+        l::PRIVATE_S21
+    } else {
+        l::PRIVATE_S20
+    };
+    need(plan.starts_with(scope))?;
     let raw = read(plan, 4096)?;
     let mut cursor = Cursor { raw: &raw, at: 0 };
     cursor.tag(b"PNDRS20P\x01")?;
     let work = cursor.path()?;
     let original = cursor.path()?;
     cursor.end()?;
-    need(
-        work.starts_with(l::PRIVATE_S20) && original.starts_with(l::PRIVATE_S20) && !work.exists(),
-    )?;
+    need(work.starts_with(scope) && original.starts_with(scope) && !work.exists())?;
     std::fs::create_dir(&work).map_err(|_| Error::StorageUnavailable)?;
     std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o700))
         .map_err(|_| Error::StorageUnavailable)?;
@@ -1090,6 +1197,10 @@ mod tests {
         ));
         observation.refusal_layer = failover::S20_RETIREMENT_LAYER;
         assert!(emit("formatter.unit/main", &observation).is_ok());
+        observation.refusal_layer = failover::S21_ROTATION_LAYER;
+        assert!(emit("S21.rotation_migration/main", &observation).is_ok());
+        observation.refusal_layer = "node.initial_enrollment_cold_continuation";
+        assert!(emit("S21.cold_restore_continuation/main", &observation).is_ok());
     }
 
     #[test]

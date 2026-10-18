@@ -20,6 +20,7 @@ pub const PRIVATE_S18: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PN
 pub const PRIVATE_S18_NEXT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S18/attempt-02";
 pub const PRIVATE_S19: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S19/attempt-01";
+pub const PRIVATE_S21: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S21/attempt-01";
 pub const PRIVATE_S20: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S20/attempt-01";
 pub const PRIVATE_S13: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S13/attempt-01";
 pub fn is_s17_path(path: &Path) -> bool {
@@ -46,6 +47,24 @@ pub fn is_s18_path(path: &Path) -> bool {
             )
         })
 }
+pub fn is_s21_path(path: &Path) -> bool {
+    path.is_absolute()
+        && path.starts_with(PRIVATE_S21)
+        && path.components().all(|part| {
+            matches!(
+                part,
+                std::path::Component::Normal(_) | std::path::Component::RootDir
+            )
+        })
+}
+/// Fresh-enrollment choice; service capabilities and the owner envelope independently bind it.
+pub fn s13_capacity(path: &Path) -> v::wire::Capacity {
+    if is_s21_path(path) {
+        v::wire::Capacity::S18LabV1
+    } else {
+        v::wire::Capacity::Legacy
+    }
+}
 pub fn is_s19_path(path: &Path) -> bool {
     path.is_absolute()
         && path.starts_with(PRIVATE_S19)
@@ -59,6 +78,139 @@ pub fn is_s19_path(path: &Path) -> bool {
 #[cfg(test)]
 mod s17_scope_tests {
     use super::*;
+    #[test]
+    fn s21_service_policy_requires_fresh_scope_and_matching_capacity() {
+        let policy = service_policy(
+            Path::new(PRIVATE_S21),
+            true,
+            v::wire::Capacity::S18LabV1,
+            [1; 32],
+            [2; 32],
+        )
+        .unwrap();
+        assert!(policy.is_s21_laboratory());
+        assert!(
+            service_policy(
+                Path::new(PRIVATE_S21),
+                true,
+                v::wire::Capacity::Legacy,
+                [1; 32],
+                [2; 32]
+            )
+            .is_err()
+        );
+        assert!(
+            service_policy(
+                Path::new(PRIVATE_S20),
+                true,
+                v::wire::Capacity::S18LabV1,
+                [1; 32],
+                [2; 32]
+            )
+            .is_err()
+        );
+        assert!(
+            !service_policy(
+                Path::new(PRIVATE_S20),
+                true,
+                v::wire::Capacity::Legacy,
+                [1; 32],
+                [2; 32]
+            )
+            .unwrap()
+            .is_s21_laboratory()
+        );
+        // The original native-owner carrier remains independent Legacy data.
+        assert!(
+            !service_policy(
+                Path::new(PRIVATE_S21),
+                false,
+                v::wire::Capacity::Legacy,
+                [1; 32],
+                [2; 32]
+            )
+            .unwrap()
+            .is_s21_laboratory()
+        );
+    }
+    #[test]
+    #[ignore = "explicit fresh S21 service provisioning component; no native financial fixture"]
+    fn s21_funded_service_provisions_and_reopens() {
+        fn run() -> Result<()> {
+            use std::os::unix::fs::DirBuilderExt;
+            let parent =
+                PathBuf::from(std::env::var_os("PNDR_S13_PRIVATE_DIR").ok_or(Error::Invalid)?);
+            need(is_s21_path(&parent))?;
+            super::super::private_root(&parent)?;
+            let nonce = random()?[..4]
+                .iter()
+                .map(|v| format!("{v:02x}"))
+                .collect::<String>();
+            let root = parent.join(format!("funding-{nonce}"));
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&root)
+                .map_err(|_| Error::StorageUnavailable)?;
+            let clock = root.join("t");
+            write(&clock, &101u64.to_be_bytes())?;
+            let original = provision_s13_domain(&root.join("a"), random()?, random()?, &clock)?;
+            need(
+                original.puts.len() == 3
+                    && original
+                        .puts
+                        .iter()
+                        .all(|cap| cap.grant().capacity == v::wire::Capacity::S18LabV1),
+            )?;
+            let reopened = Store::open_with_clock(
+                &original.root,
+                Arc::new(Metrics::default()),
+                Arc::new(LogicalClock(clock)),
+            )?;
+            reopened.audit()?;
+            need(
+                reopened.funded()
+                    && reopened.enrollment12()?.identity(&Metrics::default())
+                        == original.enrollment.identity(&Metrics::default()),
+            )
+        }
+        assert!(run().is_ok(), "S21_FUNDED_SERVICE_PROVISION_FAILED");
+    }
+    #[test]
+    fn s21_three_archive_profile_is_explicit_and_bounded() {
+        assert_eq!(
+            s13_capacity(Path::new(PRIVATE_S20)),
+            v::wire::Capacity::Legacy
+        );
+        assert_eq!(
+            s13_capacity(Path::new(PRIVATE_S21)),
+            v::wire::Capacity::S18LabV1
+        );
+        assert!(!is_s21_path(Path::new(&format!("{PRIVATE_S21}-other"))));
+        assert!(!is_s21_path(Path::new(&format!(
+            "{PRIVATE_S21}/../outside"
+        ))));
+        let modest = vec![vec![30000; 24]; 2];
+        assert!(cumulative_preflight(&modest, &[30000]).is_ok());
+        let three = vec![vec![64000; 24]; 3];
+        assert!(cumulative_preflight(&three, &[30000]).is_err());
+        assert!(
+            cumulative_preflight_for_capacity(&three, &[61129; 6], v::wire::Capacity::S18LabV1)
+                .is_ok()
+        );
+        let four = vec![vec![30000; 24]; 4];
+        assert!(
+            cumulative_preflight_for_capacity(&four, &[30000], v::wire::Capacity::S18LabV1)
+                .is_err()
+        );
+        assert!(
+            cumulative_preflight_for_capacity(&three, &[61130], v::wire::Capacity::S18LabV1)
+                .is_err()
+        );
+        assert!(
+            cumulative_preflight_for_capacity(&three, &[30000; 7], v::wire::Capacity::S18LabV1)
+                .is_err()
+        );
+    }
     #[test]
     fn only_explicit_attempt_and_resumption_roots_are_s17_paths() {
         for root in [PRIVATE_S17, PRIVATE_S17_RESUMPTION] {
@@ -104,6 +256,7 @@ pub fn inside(path: &Path) -> Result<()> {
             && (path.starts_with(PRIVATE)
                 || path.starts_with(PRIVATE_S13)
                 || path.starts_with(PRIVATE_S20)
+                || is_s21_path(path)
                 || is_s17_path(path)
                 || is_s18_path(path)
                 || is_s19_path(path))
@@ -237,6 +390,24 @@ pub(crate) fn catalog_from_config(
 fn read_config(root: &Path) -> Result<Zeroizing<Vec<u8>>> {
     super::private_read(root, "config", j::MAX_CONFIG12)
 }
+fn service_policy(
+    root: &Path,
+    s13: bool,
+    capacity: v::wire::Capacity,
+    account: p::Id,
+    id: p::Id,
+) -> Result<a::Policy> {
+    let s21 = s13 && is_s21_path(root);
+    need(!s21 || capacity == v::wire::Capacity::S18LabV1)?;
+    need(!s13 || capacity == v::wire::Capacity::Legacy || s21)?;
+    Ok(if s21 {
+        a::Policy::s21_laboratory(account, id)
+    } else if capacity == v::wire::Capacity::S18LabV1 {
+        a::Policy::s18_laboratory(account, id)
+    } else {
+        a::Policy::laboratory(account, id)
+    })
+}
 fn provision_domain(
     root: &Path,
     network: p::Id,
@@ -250,7 +421,9 @@ fn provision_domain(
 ) -> Result<Original> {
     inside(root)?;
     let expanded = capacity == v::wire::Capacity::S18LabV1;
-    need(!expanded || root.starts_with(PRIVATE_S18_NEXT) || is_s19_path(root))?;
+    need(
+        !expanded || root.starts_with(PRIVATE_S18_NEXT) || is_s19_path(root) || is_s21_path(root),
+    )?;
     let namespace = random()?;
     let stages = [random()?, random()?, random()?];
     let mut grants = Vec::new();
@@ -288,13 +461,12 @@ fn provision_domain(
         max_objects: if expanded { 256 } else { 64 },
         generation: 1,
     });
-    let mut policy = if expanded {
-        a::Policy::s18_laboratory(random()?, random()?)
-    } else {
-        a::Policy::laboratory(random()?, random()?)
-    };
-    policy.prepaid = if expanded { 32000000 } else { 16000000 };
-    if s13 {
+    let mut policy = service_policy(root, s13, capacity, random()?, random()?)?;
+    let s21 = policy.is_s21_laboratory();
+    if !s21 {
+        policy.prepaid = if expanded { 32000000 } else { 16000000 };
+    }
+    if s13 && !s21 {
         // Explicit finite operator-sponsored profile. The two possible imports
         // reserve all proof/control bytes through the unchanged policy horizon;
         // legacy S12 funding and all payload/storage quotas are untouched.
@@ -407,7 +579,7 @@ pub fn provision_s13_domain(
     clock_path: &Path,
 ) -> Result<Original> {
     need(
-        [PRIVATE_S13, PRIVATE_S20]
+        [PRIVATE_S13, PRIVATE_S20, PRIVATE_S21]
             .iter()
             .any(|scope| root.starts_with(scope) && clock_path.starts_with(scope)),
     )?;
@@ -420,7 +592,7 @@ pub fn provision_s13_domain(
         true,
         None,
         false,
-        v::wire::Capacity::Legacy,
+        s13_capacity(root),
     )
 }
 /// Creates one fresh pair and its complete original encrypted-kit input carrier.
@@ -762,8 +934,19 @@ mod observation_error_tests {
 /// upper bounds, and every actual retained/planned control count together.
 /// This does not change the original X v1 per-packet admission formula.
 pub fn cumulative_preflight(versions: &[Vec<u64>], controls: &[u64]) -> Result<[u64; 5]> {
+    cumulative_preflight_for_capacity(versions, controls, v::wire::Capacity::Legacy)
+}
+pub fn cumulative_preflight_for_capacity(
+    versions: &[Vec<u64>],
+    controls: &[u64],
+    capacity: v::wire::Capacity,
+) -> Result<[u64; 5]> {
+    let expanded = capacity == v::wire::Capacity::S18LabV1;
     need(
-        !versions.is_empty() && versions.len() <= 2 && !controls.is_empty() && controls.len() <= 6,
+        !versions.is_empty()
+            && versions.len() <= if expanded { 3 } else { 2 }
+            && !controls.is_empty()
+            && controls.len() <= 6,
     )?;
     let mut grants = [0u64; 3];
     let mut count = [0u64; 3];
@@ -772,7 +955,7 @@ pub fn cumulative_preflight(versions: &[Vec<u64>], controls: &[u64]) -> Result<[
         need(objects.len() == 24)?;
         for (ordinal, size) in objects.iter().copied().enumerate() {
             need(size > 0 && size <= 65536)?;
-            let slot = if version == 0 {
+            let slot = if expanded || version == 0 {
                 if ordinal < 15 || ordinal == 23 { 0 } else { 1 }
             } else if ordinal < 8 {
                 1
@@ -785,13 +968,27 @@ pub fn cumulative_preflight(versions: &[Vec<u64>], controls: &[u64]) -> Result<[
         }
     }
     for size in controls.iter().copied() {
-        need(size > 0 && size <= 38980)?;
+        need(size > 0 && size <= if expanded { 61129 } else { 38980 })?;
         grants[2] = grants[2].checked_add(size).ok_or(Error::Invalid)?;
         count[2] += 1;
         total = total.checked_add(size).ok_or(Error::Invalid)?;
     }
     need(
-        grants.iter().all(|n| *n <= 1048576) && count.iter().all(|n| *n <= 64) && total <= 3145728,
+        grants.iter().enumerate().all(|(i, n)| {
+            *n <= if expanded && i < 2 {
+                8 * 1048576
+            } else {
+                1048576
+            }
+        }) && count.iter().enumerate().all(|(i, n)| {
+            *n <= if expanded && i < 2 {
+                128
+            } else if expanded {
+                16
+            } else {
+                64
+            }
+        }) && total <= if expanded { 10 * 1048576 } else { 3145728 },
     )?;
     // Worst protected interval999; per-object reservation/deposit and ceil
     // storage charges plus every set charge are charged by actual S10 ledger.
@@ -806,7 +1003,7 @@ pub fn cumulative_preflight(versions: &[Vec<u64>], controls: &[u64]) -> Result<[
         .checked_mul(999)
         .and_then(|n| n.checked_add(128 * 42 + 32 * 999))
         .ok_or(Error::Invalid)?;
-    need(bound <= 16000000)?;
+    need(bound <= if expanded { 32000000 } else { 16000000 })?;
     Ok([grants[0], grants[1], grants[2], total, bound])
 }
 /// Project the fixed S12h original profile against its authenticated lifetime
