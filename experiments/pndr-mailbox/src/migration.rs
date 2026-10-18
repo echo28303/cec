@@ -1219,6 +1219,9 @@ impl Store {
             let fields = record_fields(intent, wire::RESERVED, config.slot, ZERO, maximum)?;
             let body = check(fields.body())?;
             let pending = self.read(&mk(45, &id), 387)?;
+            if pending.is_none() {
+                self.check_host_admission_disk()?;
+            }
             if let Some(saved) = &pending {
                 if saved != &body
                     || self.read(&mk(42, &id), 32)?.as_deref() != Some(proof_id.as_slice())
@@ -3615,6 +3618,7 @@ impl Store {
                 Err(Error::ImmutableConflict)
             };
         }
+        self.check_host_admission_disk()?;
         let mut missing = (0u64, 0u64);
         for item in view
             .inventory

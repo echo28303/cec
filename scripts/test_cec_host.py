@@ -1,0 +1,360 @@
+"""Focused role-manifest and real child-boundary checks; no financial network."""
+import hashlib
+import contextlib
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+import uuid
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+import cec_host as host
+
+
+class HostTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.root.chmod(0o700)
+        self.state = self.root / "controller"
+        self.mailbox = self.root / "mailbox"
+        self.opposite = self.root / "validator"
+        for p in (self.state, self.mailbox, self.opposite):
+            p.mkdir(mode=0o700)
+        self.write(self.mailbox / "seed", b"m" * 32)
+        self.secret = self.opposite / "key"
+        self.write(self.secret, b"synthetic-private-canary")
+        self.exe = self.root / "public-executable"
+        self.write(self.exe, Path("/usr/bin/true").read_bytes(), mode=0o500)
+        self.cpus = sorted(os.sched_getaffinity(0))
+        self.value = {"schema": "cec-host-v1", "enabled": False, "state_directory": str(self.state),
+                      "disk_floor_bytes": 1024**3, "bounded_new_bytes": 16 * 1024**2,
+                      "roles": {"mailbox": {"root": str(self.mailbox), "control": str(self.mailbox / "c.sock"),
+                      "clock_file": None, "executable": {"path": str(self.exe), "sha256": hashlib.sha256(self.exe.read_bytes()).hexdigest()},
+                      "budget": {"cpus": [self.cpus[0]], "memory_bytes": 256 * 1024**2,
+                                 "tasks": 32, "file_descriptors": 128}}}}
+
+    def write(self, path, raw, mode=0o600):
+        path.write_bytes(raw)
+        path.chmod(mode)
+
+    def manifest(self):
+        path = self.state / "manifest.json"
+        self.write(path, json.dumps(self.value).encode())
+        return host.Manifest(path)
+
+    def test_port_preflight_accepts_closed_server_time_wait_but_rejects_listener(self):
+        import errno
+        with socket.socket() as server:
+            server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            server.bind(("127.0.0.1", 0))
+            server.listen(1)
+            port = server.getsockname()[1]
+            with self.assertRaises(OSError) as active:
+                host.check_loopback_port_available(port)
+            self.assertEqual(active.exception.errno, errno.EADDRINUSE)
+            with socket.create_connection(("127.0.0.1", port), timeout=2) as client:
+                accepted, _ = server.accept()
+                accepted.close()
+                self.assertEqual(client.recv(1), b"")
+        # A closed listener leaves accepted server connections in TIME_WAIT.
+        # This is not a conflicting listener and must not prevent safe rejoin.
+        with socket.socket() as plain:
+            with self.assertRaises(OSError) as stale:
+                plain.bind(("127.0.0.1", port))
+            self.assertEqual(stale.exception.errno, errno.EADDRINUSE)
+        host.check_loopback_port_available(port)
+
+    def test_default_off_and_absent_validator_needs_no_credentials(self):
+        manifest = self.manifest()
+        self.assertEqual(set(manifest.preflight("mailbox-only")), {"mailbox"})
+        with self.assertRaisesRegex(host.Refused, "HOST_DISABLED"):
+            host.Host(manifest).change("mailbox-only")
+        with self.assertRaisesRegex(host.Refused, "HOST_ROLE_MISSING"):
+            manifest.preflight("combined")
+
+    def test_single_role_cannot_mount_controller_state(self):
+        self.value["roles"]["mailbox"]["root"] = str(self.state)
+        with self.assertRaisesRegex(host.Refused, "HOST_ROLE_PATH_OVERLAP"):
+            self.manifest()
+
+    def test_cross_role_cpu_and_path_overlap_refuse_before_secrets(self):
+        self.value["roles"]["validator"] = {"run": str(self.opposite), "operator_index": 0,
+            "manifest_sha256": "0" * 64, "budget": dict(self.value["roles"]["mailbox"]["budget"])}
+        with self.assertRaisesRegex(host.Refused, "HOST_CPU_OVERLAP"):
+            self.manifest()
+        self.value["roles"]["validator"]["budget"]["cpus"] = [self.cpus[1]]
+        self.value["roles"]["validator"]["run"] = str(self.mailbox / "nested")
+        with self.assertRaisesRegex(host.Refused, "HOST_ROLE_PATH_OVERLAP"):
+            self.manifest()
+
+    def test_private_hardlinks_and_symlinks_refuse(self):
+        alias = self.mailbox / "alias"
+        os.link(self.secret, alias)
+        with self.assertRaisesRegex(host.Refused, "HOST_PRIVATE_ALIAS"):
+            self.manifest().preflight("mailbox-only")
+        alias.unlink()
+        alias.symlink_to(self.secret)
+        with self.assertRaisesRegex(host.Refused, "HOST_STATE_OWNER"):
+            self.manifest().preflight("mailbox-only")
+
+    def test_private_fifo_refuses_without_waiting_for_writer(self):
+        fifo = self.state / "fifo"
+        os.mkfifo(fifo, 0o600)
+        with self.assertRaisesRegex(host.Refused, "HOST_PRIVATE_FILE"):
+            host.private_file(fifo)
+
+    def test_mutable_executable_and_changed_pin_refuse(self):
+        self.exe.chmod(0o700)
+        with self.assertRaisesRegex(host.Refused, "HOST_EXECUTABLE_PIN"):
+            self.manifest().preflight("mailbox-only")
+        self.exe.chmod(0o500)
+        self.value["roles"]["mailbox"]["executable"]["sha256"] = "0" * 64
+        with self.assertRaisesRegex(host.Refused, "HOST_EXECUTABLE_PIN"):
+            self.manifest().preflight("mailbox-only")
+
+    def test_mailbox_status_is_typed_and_never_echoes_peer_bytes(self):
+        raw = bytearray(72)
+        raw[:8] = b"CECMBOX1"
+        raw[8:11] = bytes([1, 1, 1])
+        raw[64:72] = (1024**3).to_bytes(8, "big")
+        result = host.decode_mailbox_status(raw)
+        self.assertEqual(result["state"], "DRAINING")
+        self.assertFalse(result["disable_complete"])
+        for mutation in (bytes(raw) + b"x", b"private-invalid-reply", bytes(raw[:11]) + b"x" + bytes(raw[12:])):
+            with self.assertRaises(host.Refused):
+                host.decode_mailbox_status(mutation)
+
+    def test_failed_role_launch_stops_new_unit(self):
+        self.value["enabled"] = True
+        manager = host.Host(self.manifest())
+        with mock.patch.object(manager, "role_status", return_value={"state": "STOPPED"}), \
+             mock.patch.object(host, "start_scope", side_effect=host.Refused("FIXTURE_START_FAILURE")), \
+             mock.patch.object(host, "systemctl") as control:
+            with self.assertRaisesRegex(host.Refused, "FIXTURE_START_FAILURE"):
+                manager.change("mailbox-only")
+            self.assertEqual(control.call_count, 1)
+            self.assertEqual(control.call_args.args[0], "stop")
+
+    def test_retirement_failure_does_not_skip_other_children(self):
+        children = [mock.Mock(), mock.Mock()]
+        for child in children:
+            child.poll.return_value = None
+        with mock.patch.object(host, "terminate_application", side_effect=[host.Refused("FIXTURE_IDENTITY"), None]) as terminate:
+            self.assertTrue(host.retire_children(children, [{"pid": 1}, {"pid": 2}]))
+        self.assertEqual(terminate.call_count, 2)
+        for child in children:
+            child.wait.assert_called_once_with(timeout=15)
+
+    def test_pidfd_exit_race_is_already_stopped(self):
+        with mock.patch("cec_host_validator.process_alive", return_value=True), \
+             mock.patch.object(host.os, "pidfd_open", side_effect=ProcessLookupError):
+            host.terminate_application({"pid": 1})
+
+    def test_real_lab_lock_contention_waits_without_serializing_peer_readiness(self):
+        from cec_host_validator import load_lab
+        lab = load_lab()
+        run = object.__new__(lab.Run)
+        run.path = self.root
+        self.write(self.root / "operation.lock", b"")
+        def contender():
+            with host.validator_operation_lock(run, seconds=1):
+                return "ACQUIRED"
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with run.lock():
+                result = pool.submit(contender)
+                time.sleep(.1)
+                self.assertFalse(result.done())
+            self.assertEqual(result.result(timeout=1), "ACQUIRED")
+        with run.lock():
+            with self.assertRaisesRegex(host.Refused, "HOST_VALIDATOR_LOCK_DEADLINE"):
+                with host.validator_operation_lock(run, seconds=.01):
+                    self.fail("LOCK_WAS_BYPASSED")
+
+    def test_collected_scope_requires_exact_observed_stop(self):
+        manifest = self.manifest()
+        manager = host.Host(manifest)
+        unit = "cec-host-" + uuid.uuid4().hex + "-mailbox.service"
+        manager.state["roles"]["mailbox"] = {"unit": unit}
+        runtime = self.state / "mailbox.runtime.json"
+        record = {"manifest": manifest.pin, "unit": unit, "state": "STOPPED", "scope_children_gone": True,
+                  "scope": "/sys/fs/cgroup/cec-test-missing-" + uuid.uuid4().hex}
+        host.write_json(runtime, record)
+        with mock.patch.object(host, "properties", return_value={"LoadState": "not-found"}):
+            self.assertEqual(manager.role_status("mailbox"), {"state": "STOPPED"})
+            record["scope_children_gone"] = False
+            host.write_json(runtime, record)
+            with self.assertRaisesRegex(host.Refused, "HOST_STOP_UNOBSERVED"):
+                manager.role_status("mailbox")
+
+    def test_explicit_failed_stop_acknowledgment_preserves_receipt_and_requires_empty_scope(self):
+        self.value["roles"]["validator"] = {"run": str(self.opposite), "operator_index": 0,
+            "manifest_sha256": "0" * 64, "budget": {**self.value["roles"]["mailbox"]["budget"], "cpus": [self.cpus[1]]}}
+        manifest = self.manifest()
+        manager = host.Host(manifest, retained_limit=2)
+        unit = "cec-host-" + uuid.uuid4().hex + "-validator.service"
+        manager.state["roles"]["validator"] = {"unit": unit}
+        runtime = self.state / "validator.runtime.json"
+        record = {"manifest": manifest.pin, "unit": unit, "state": "REFUSED", "scope_children_gone": True,
+                  "scope": "/sys/fs/cgroup/cec-fixture-missing", "process_records": [{}, {}]}
+        host.write_json(runtime, record)
+        original = runtime.read_bytes()
+        with mock.patch.object(host, "recorded_scope_empty", return_value=False):
+            with self.assertRaisesRegex(host.Refused, "HOST_FAILURE_NOT_STOPPED"):
+                manager.acknowledge_stopped_validator_failure()
+        adapter = mock.Mock()
+        adapter.run.lock.return_value = contextlib.nullcontext()
+        adapter.lab.read_json.return_value = {"engine_may_have_signed": False, "event": "observed_owned_host_stop"}
+        with mock.patch.object(host, "recorded_scope_empty", return_value=True), \
+             mock.patch.object(host, "properties", return_value={"ActiveState": "failed", "Result": "exit-code"}), \
+             mock.patch("cec_host_validator.process_alive", return_value=False), \
+             mock.patch.object(host, "Validator", return_value=adapter):
+            manager.acknowledge_stopped_validator_failure()
+            self.assertEqual(manager.role_status("validator"), {"state": "STOPPED"})
+        self.assertEqual(runtime.read_bytes(), original)
+        self.assertEqual((self.state / (unit + ".failed-runtime.json")).read_bytes(), original)
+        self.assertEqual(manager.state["retained_starts"], 0)
+
+    def test_actual_transient_scope_enforces_cpu_memory_and_tasks(self):
+        unit = "cec-host-" + uuid.uuid4().hex + "-mailbox.service"
+        selected = {"cpus": [self.cpus[0]], "memory_bytes": 128 * 1024**2, "tasks": 16}
+        result = subprocess.run(["/usr/bin/systemd-run", "--user", "--quiet", "--unit=" + unit,
+            "--service-type=exec", "--property=AllowedCPUs=" + str(self.cpus[0]),
+            "--property=CPUAffinity=" + str(self.cpus[0]), "--property=MemoryMax=" + str(selected["memory_bytes"]),
+            "--property=TasksMax=16", "--property=RuntimeMaxSec=30s", "--property=StandardOutput=null",
+            "--property=StandardError=null", "--property=SystemCallFilter=~sched_setaffinity",
+            "--property=SystemCallErrorNumber=EPERM", "/usr/bin/sleep", "25"],
+            env=host.systemd_environment(), capture_output=True, close_fds=True, timeout=10)
+        try:
+            self.assertEqual(result.returncode, 0, "RESOURCE_SCOPE_START_FAILED")
+            self.assertTrue(host.cgroup_readback(unit, selected)["verified"])
+        finally:
+            host.systemctl("stop", unit)
+        observed = host.properties(unit)
+        self.assertIn(observed.get("ActiveState"), (None, "inactive"))
+
+    def test_actual_child_cannot_open_opposite_store_socket_or_inherited_fd(self):
+        sock = socket.socket(socket.AF_UNIX)
+        self.addCleanup(sock.close)
+        endpoint = self.opposite / "fixture.sock"
+        sock.bind(str(endpoint))
+        endpoint.chmod(0o600)
+        sock.listen(1)
+        secret_fd = os.open(self.secret, os.O_RDONLY)
+        self.addCleanup(os.close, secret_fd)
+        os.set_inheritable(secret_fd, True)
+        code = '''import os,socket,sys
+assert set(os.sched_getaffinity(0))=={int(sys.argv[4])}
+try: os.sched_setaffinity(0,{int(sys.argv[4])})
+except PermissionError: pass
+else: raise RuntimeError('AFFINITY_NOT_LOCKED')
+for path in sys.argv[1:3]:
+ try: fd=os.open(path,os.O_RDONLY)
+ except OSError: pass
+ else: os.close(fd);raise RuntimeError('CROSS_ROLE_PATH_VISIBLE')
+s=socket.socket(socket.AF_UNIX)
+try: s.connect(sys.argv[3])
+except OSError: pass
+else: raise RuntimeError('CROSS_ROLE_SOCKET_VISIBLE')
+for fd in range(3,256):
+ try: target=os.readlink('/proc/self/fd/'+str(fd))
+ except OSError: continue
+ assert sys.argv[1] not in target and sys.argv[2] not in target
+assert not any(k.startswith('CEC_TEST_SECRET') for k in os.environ)
+print('CHILD_BOUNDARY_PASS')
+'''
+        mounts = self.manifest().preflight("mailbox-only")["mailbox"]
+        command = ["/usr/bin/python3", "-c", code, str(self.secret), str(self.state / "manifest.json"), str(endpoint), str(self.cpus[0])]
+        with host.sandbox(mounts, command, [self.cpus[0]]) as (argv, fds):
+            result = subprocess.run(argv, pass_fds=fds, close_fds=True, capture_output=True,
+                                    timeout=15, env={"CEC_TEST_SECRET": "fixture"})
+        self.assertEqual(result.returncode, 0, "REAL_SANDBOX_PROBE_FAILED")
+        self.assertEqual(result.stdout, b"CHILD_BOUNDARY_PASS\n")
+
+    def test_same_role_namespace_preserves_positive_peer_pid_without_cross_role_access(self):
+        from cec_host_validator import process_identity
+        mounts = self.manifest().preflight("mailbox-only")["mailbox"]
+        server_code = '''import socket,struct,os,json,time,sys
+from pathlib import Path
+p=Path(sys.argv[1]);s=socket.socket(socket.AF_UNIX);s.bind(str(p/'auth.sock'));s.listen(2)
+(p/'ready').write_text('READY');rows=[]
+for _ in range(2):
+ c,_=s.accept();c.recv(1);pid,uid,gid=struct.unpack('3i',c.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
+ rows.append({'positive_pid':pid>0,'same_uid':uid==os.getuid()});c.sendall(b'OK');c.close()
+(p/'observed').write_text(json.dumps(rows))
+while not (p/'stop').exists(): time.sleep(.02)
+'''
+        client_code = '''import socket,os,sys,signal
+try: os.open(sys.argv[2],os.O_RDONLY)
+except OSError: pass
+else: raise RuntimeError('CROSS_ROLE_PATH_VISIBLE')
+for fd in range(3,256):
+ try: target=os.readlink('/proc/self/fd/'+str(fd))
+ except OSError: continue
+ assert not target.startswith(('user:[','pid:[')), 'NAMESPACE_FD_LEAK'
+s=socket.socket(socket.AF_UNIX);s.connect(sys.argv[1]);s.sendall(b'X');assert s.recv(2)==b'OK','SOCKET_ACK'
+signal.signal(signal.SIGTERM,lambda *_:sys.exit(0));os.kill(os.getpid(),signal.SIGTERM)
+'''
+        info = self.state / "namespace-info"
+        self.write(info, b"")
+        fd = os.open(info, os.O_WRONLY)
+        log = tempfile.TemporaryFile()
+        self.addCleanup(log.close)
+        server = None
+        try:
+            with host.sandbox(mounts, ["/usr/bin/python3", "-c", server_code, str(self.mailbox)], [self.cpus[0]]) as (argv, fds):
+                at = argv.index("/usr/bin/bwrap") + 1
+                argv[at:at] = ["--info-fd", str(fd)]
+                server = subprocess.Popen(argv, pass_fds=(*fds, fd), close_fds=True, stdout=log, stderr=log)
+            os.close(fd)
+            fd = None
+            deadline = time.monotonic() + 5
+            while not (self.mailbox / "ready").exists():
+                self.assertIsNone(server.poll(), "NAMESPACE_SERVER_FAILED")
+                self.assertLess(time.monotonic(), deadline, "NAMESPACE_SERVER_DEADLINE")
+                time.sleep(.02)
+            pid = json.loads(info.read_bytes())["child-pid"]
+            peer = process_identity(pid, (Path("/proc") / str(pid) / "exe").resolve(strict=True))
+            for selected in (None, peer):
+                with host.sandbox(mounts, ["/usr/bin/python3", "-c", client_code,
+                                  str(self.mailbox / "auth.sock"), str(self.secret)], [self.cpus[0]],
+                                  peer_process=selected) as (argv, fds):
+                    result = subprocess.run(argv, pass_fds=fds, close_fds=True, stdout=log, stderr=log, timeout=5)
+                if result.returncode != 0:
+                    log.seek(0)
+                    diagnostic = log.read()
+                    fixed = {"permission_denied": b"Permission denied" in diagnostic,
+                             "operation_not_permitted": b"Operation not permitted" in diagnostic,
+                             "invalid_argument": b"Invalid argument" in diagnostic,
+                             "child_assertion": b"AssertionError" in diagnostic,
+                             "namespace_fd_leak": b"NAMESPACE_FD_LEAK" in diagnostic,
+                             "socket_ack": b"SOCKET_ACK" in diagnostic}
+                    self.fail("NAMESPACE_CLIENT_FAILED " + json.dumps(fixed, sort_keys=True))
+                self.assertIsNone(server.poll(), "JOINED_CHILD_STOP_KILLED_SERVER")
+            rows = json.loads((self.mailbox / "observed").read_bytes())
+            self.assertEqual(rows, [{"positive_pid": False, "same_uid": True}, {"positive_pid": True, "same_uid": True}])
+            self.write(self.mailbox / "stop", b"STOP")
+            self.assertEqual(server.wait(timeout=5), 0)
+            with self.assertRaisesRegex(host.Refused, "HOST_NAMESPACE_PEER"):
+                with host.sandbox(mounts, ["/usr/bin/true"], [self.cpus[0]], peer_process=peer):
+                    self.fail("STALE_NAMESPACE_ACCEPTED")
+        finally:
+            if fd is not None:
+                os.close(fd)
+            if server is not None and server.poll() is None:
+                server.terminate()
+                try:
+                    server.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    server.wait(timeout=3)
+
+
+if __name__ == "__main__":
+    unittest.main()

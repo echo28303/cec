@@ -1146,6 +1146,7 @@ impl Store {
                 }
                 return Err(Error::ImmutableConflict);
             }
+            self.check_host_admission_disk()?;
             self.migration_check_write()?;
             if self.migration_enabled()? {
                 self.publication_require_complete_history()?;

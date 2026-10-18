@@ -358,7 +358,26 @@ pub struct Node {
     socket: PathBuf,
     metrics: Arc<Metrics>,
 }
+/// Narrow owner-local administration. This grants no protocol capability or
+/// signing-key access and does not permit deleting or re-enabling obligations.
+#[derive(Clone)]
+pub struct Control {
+    store: Arc<store::Store>,
+}
+impl Control {
+    pub fn close_admission(&self) -> Result<()> {
+        self.store.close_admission()
+    }
+    pub fn status(&self) -> Result<admission::ServiceStatus> {
+        self.store.service_status()
+    }
+}
 impl Node {
+    pub fn control(&self) -> Control {
+        Control {
+            store: self.store.clone(),
+        }
+    }
     pub fn open(root: &Path, metrics: Arc<Metrics>) -> Result<Self> {
         Self::open_with_clock(root, metrics, Arc::new(admission::HostClock))
     }
@@ -367,7 +386,20 @@ impl Node {
         metrics: Arc<Metrics>,
         clock: Arc<dyn admission::Clock>,
     ) -> Result<Self> {
-        let store = Arc::new(store::Store::open_with_clock(root, metrics.clone(), clock)?);
+        Self::open_with_clock_and_admission_floor(root, metrics, clock, 0)
+    }
+    pub fn open_with_clock_and_admission_floor(
+        root: &Path,
+        metrics: Arc<Metrics>,
+        clock: Arc<dyn admission::Clock>,
+        admission_free_bytes: u64,
+    ) -> Result<Self> {
+        let store = Arc::new(store::Store::open_with_clock_and_admission_floor(
+            root,
+            metrics.clone(),
+            clock,
+            admission_free_bytes,
+        )?);
         let socket = root.join("m.sock");
         if socket.as_os_str().len() > 100 || fs::symlink_metadata(&socket).is_ok() {
             return Err(Error::StorageUnavailable);

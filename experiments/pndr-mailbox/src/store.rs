@@ -9,6 +9,7 @@ use rocksdb::{BlockBasedOptions, Cache, DB, DBRecoveryMode, Options, WriteBatch,
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    os::fd::AsRawFd,
     os::unix::fs::PermissionsExt,
     path::Path,
     sync::{
@@ -305,6 +306,8 @@ pub struct Store {
     signer: ServiceSigner,
     write: Mutex<()>,
     clock: Arc<dyn admission::Clock>,
+    // Local host admission floor, additive to the unchanged signed policy.
+    admission_free_bytes: u64,
     poisoned: AtomicBool,
     metrics: Arc<Metrics>,
     #[cfg(test)]
@@ -524,6 +527,7 @@ impl Store {
             signer,
             write: Mutex::new(()),
             clock: Arc::new(admission::HostClock),
+            admission_free_bytes: 0,
             poisoned: AtomicBool::new(false),
             metrics,
             #[cfg(test)]
@@ -539,6 +543,14 @@ impl Store {
         root: &Path,
         metrics: Arc<Metrics>,
         clock: Arc<dyn admission::Clock>,
+    ) -> Result<Self> {
+        Self::open_with_clock_and_admission_floor(root, metrics, clock, 0)
+    }
+    pub fn open_with_clock_and_admission_floor(
+        root: &Path,
+        metrics: Arc<Metrics>,
+        clock: Arc<dyn admission::Clock>,
+        admission_free_bytes: u64,
     ) -> Result<Self> {
         private_root(root)?;
         let raw = private_read(root, "config", journal::MAX_CONFIG12)?;
@@ -580,6 +592,7 @@ impl Store {
             signer,
             write: Mutex::new(()),
             clock,
+            admission_free_bytes,
             poisoned: AtomicBool::new(false),
             metrics,
             #[cfg(test)]
@@ -587,6 +600,24 @@ impl Store {
         };
         store.audit_inner()?;
         Ok(store)
+    }
+    /// Reject fresh admissions before they borrow the host's reserved free disk.
+    /// The host includes its full remaining bounded write/DB overhead allowance
+    /// above the validator floor. This cannot exclude unrelated external writers.
+    pub(crate) fn check_host_admission_disk(&self) -> Result<()> {
+        if self.admission_free_bytes == 0 {
+            return Ok(());
+        }
+        let directory = private_root(&self.root)?;
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatvfs(directory.as_raw_fd(), &mut stat) } != 0 {
+            return Err(Error::StorageUnavailable);
+        }
+        let available = u128::from(stat.f_bavail) * u128::from(stat.f_frsize);
+        if available < u128::from(self.admission_free_bytes) {
+            return Err(Error::Busy);
+        }
+        Ok(())
     }
     pub fn pin(&self) -> Pin {
         self.signer.pin.clone()
@@ -792,6 +823,7 @@ impl Store {
             if self.funded() {
                 return Err(Error::Denied);
             }
+            self.check_host_admission_disk()?;
             let mut batch = WriteBatch::default();
             let (receipt, total) = self.prepare_put(&mut batch, cap, request, object, bytes)?;
             let q = self

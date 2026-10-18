@@ -18,6 +18,16 @@ pub const ACCOUNTING: &[u8] = b"A\x01";
 pub const DRAIN: &[u8] = b"Z\x01";
 pub const CONFIG_MAX: usize = 512 + 8 * PERMISSION_LEN;
 
+/// Coarse local operator state, without namespace, object, account or key data.
+/// Retained obligations are conservative; false is not permission to erase state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServiceStatus {
+    pub funded: bool,
+    pub draining: bool,
+    pub retained_obligations: bool,
+    pub admission_free_bytes: u64,
+}
+
 pub trait Clock: Send + Sync {
     fn seconds(&self) -> Result<u64>;
 }
@@ -1500,6 +1510,7 @@ impl Store {
             self.persist(b, l, 0)?;
             return Err(Error::Busy);
         }
+        self.check_host_admission_disk()?;
         Ok(())
     }
     fn saved(&self, bytes: &[u8], k: &[u8], max: usize) -> Result<Vec<u8>> {
@@ -1869,6 +1880,34 @@ impl Store {
         }
     }
     /// Local administration only, with no refund/erase/re-enable operation.
+    pub fn service_status(&self) -> Result<ServiceStatus> {
+        let _g = self.write.lock().map_err(|_| Error::StorageUnavailable)?;
+        if self.poisoned.load(Ordering::SeqCst) {
+            return Err(Error::StorageUnavailable);
+        }
+        self.audit_inner()?;
+        if !self.funded() {
+            return Ok(ServiceStatus {
+                funded: false,
+                draining: false,
+                retained_obligations: self.counts(T)?.objects != 0,
+                admission_free_bytes: self.admission_free_bytes,
+            });
+        }
+        let l = self.ledger()?;
+        Ok(ServiceStatus {
+            funded: true,
+            draining: l.drain != 0,
+            retained_obligations: !l.stages.is_empty()
+                || !l.sets.is_empty()
+                || !l.renewals.is_empty()
+                || l.publication.transactions != 0
+                || l.migration_spent != 0
+                || self.migration_remaining_hold()? != (0, 0),
+            admission_free_bytes: self.admission_free_bytes,
+        })
+    }
+    /// Persist DRAINING without refund, erase, listener shutdown or re-enable.
     pub fn close_admission(&self) -> Result<()> {
         if self.poisoned.load(Ordering::SeqCst) {
             return Err(Error::StorageUnavailable);
