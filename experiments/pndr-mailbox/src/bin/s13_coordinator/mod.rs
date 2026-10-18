@@ -1217,6 +1217,7 @@ impl S13 {
             let mut native = verified.native_binding().clone();
             native.parent = native.head;
             let mut statement = w::Statement {
+                capacity: w::Capacity::Legacy,
                 pair: checked(self.coordinator.pair.identity())?,
                 request: self.coordinator.id(&dir.join("publication-request"))?,
                 kind: w::FENCE,
@@ -1754,6 +1755,7 @@ impl S13 {
                 closure[i].sets.push(reference);
             }
             let mut s = w::Statement {
+                capacity: w::Capacity::Legacy,
                 pair: checked(self.coordinator.pair.identity())?,
                 request: self.coordinator.id(&dir.join("publication-request"))?,
                 kind: w::PUBLISH,
@@ -1937,7 +1939,10 @@ impl S13 {
             17 => {
                 let intent = v::send_wire::EscapeIntent::parse(body).map_err(|_| Error::Invalid)?;
                 let id = intent.identity().map_err(|_| Error::Invalid)?;
-                let writer = self.coordinator.services[0].writer.as_ref().ok_or(Error::Denied)?;
+                let writer = self.coordinator.services[0]
+                    .writer
+                    .as_ref()
+                    .ok_or(Error::Denied)?;
                 self.coordinator.call(0, v::ESCAPE, writer, id, body)
             }
             1 | 2 | 4 | 8 => handle(&mut self.coordinator, op, body),

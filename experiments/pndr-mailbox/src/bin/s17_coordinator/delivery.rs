@@ -61,7 +61,10 @@ impl RecipientDelivery {
         pndr_mailbox::private_root(&work)?;
         Ok(Self {
             pair,
-            services: [DeliveryService::from_original(a)?, DeliveryService::from_original(b)?],
+            services: [
+                DeliveryService::from_original(a)?,
+                DeliveryService::from_original(b)?,
+            ],
             work,
             clock,
             protection_seconds: 80,
@@ -259,7 +262,7 @@ impl RecipientDelivery {
             members,
         };
         let prefix = catalog(&s.endpoint, &s.catalog, &self.m)?;
-        l::schedule_preflight(
+        l::schedule_preflight_for_capacity(
             &prefix,
             &[(
                 s.sponsor.fields().grant,
@@ -267,6 +270,7 @@ impl RecipientDelivery {
                 fields.members.iter().map(|m| m.length).collect(),
             )],
             0,
+            self.pair.capacity,
         )?;
         Self::stable(
             &dir.join(format!("expected-{i}-{batch}")),
@@ -350,6 +354,7 @@ pub(super) fn retrieve_original(r: &mut l::Cursor<'_>) -> Result<()> {
     r.tag(b"PNDRS17RK\x01")?;
     let m = Metrics::default();
     let mut out = zeroize::Zeroizing::new(b"PNDRS17RD\x01".to_vec());
+    let mut capacity = None;
     for _ in 0..2 {
         let endpoint = r.path()?;
         let pin = p::Pin::new(r.array()?, r.array()?, &m)?;
@@ -365,8 +370,11 @@ pub(super) fn retrieve_original(r: &mut l::Cursor<'_>) -> Result<()> {
         let e = c::Enrollment::new(
             pin, namespace, cat, config, max, account, policy, generation, discover, read, &m,
         )?;
+        let selected = e.read().grant().capacity;
+        l::need(capacity.is_none_or(|prior| prior == selected))?;
+        capacity = Some(selected);
         let prefix = catalog(&endpoint, &e, &m)?;
-        l::need(prefix.objects().len() <= 54)?;
+        l::need(prefix.objects().len() <= selected.max_members())?;
         out.push(prefix.objects().len() as u8);
         for receipt in prefix.objects() {
             let q = l::random()?;
@@ -389,5 +397,7 @@ pub(super) fn retrieve_original(r: &mut l::Cursor<'_>) -> Result<()> {
         }
     }
     r.end()?;
+    let limit = 10 + 2 * (1 + capacity.ok_or(Error::Denied)?.max_members() * (140 + 4 + 65536));
+    l::need(out.len() <= limit)?;
     l::write(&output, &out)
 }

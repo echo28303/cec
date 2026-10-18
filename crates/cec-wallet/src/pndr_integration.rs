@@ -3,17 +3,17 @@
 //! controller supplies original owner-authenticated DATA, genuine public history
 //! and IPC instrumentation; no snapshot projection or currentness flag is input.
 use crate::{
+    Id, WalletError,
     cli::Config,
     runtime_actor::{ActorError, Apply, Backend, DeferReason, Pool, WorkJob, WorkerResult},
     runtime_backend::{RuntimeBackend, RuntimeBackendConfig},
     runtime_history,
     runtime_ipc::{CommandProgress, ResponseStatus, RuntimeRequest, TypedRuntimeCommand},
     wallet_store::{
-        pndr_recovery::{self, Original},
         IntentState, WalletStore,
+        pndr_recovery::{self, Original},
     },
     wallet_v2::WalletV2,
-    Id, WalletError,
 };
 use cec_abci::{
     genesis::ApplicationGenesis,
@@ -38,7 +38,7 @@ use std::{
         net::UnixStream,
     },
     path::{Path, PathBuf},
-    sync::{atomic::AtomicBool, Arc},
+    sync::{Arc, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
@@ -127,11 +127,7 @@ fn head_failure(error: HeadError) -> Failure {
     }
 }
 fn need(value: bool, failure: Failure) -> Result<()> {
-    if value {
-        Ok(())
-    } else {
-        Err(failure)
-    }
+    if value { Ok(()) } else { Err(failure) }
 }
 fn within(path: &Path) -> Result<()> {
     need(
@@ -301,8 +297,8 @@ impl AuthorityInputs {
     ) -> Result<(Arc<Authority>, Original)> {
         // Pair bytes originate in the independently owner-authenticated X
         // enrollment; all subsequent coordinator responses remain untrusted.
-        let pair =
-            Pair::parse(&read_private(&self.pair_file, 4096)?).map_err(|_| Failure::Original)?;
+        let pair = Pair::parse_any(&read_private(&self.pair_file, 4096)?)
+            .map_err(|_| Failure::Original)?;
         let original = Original(pair.original);
         directory(&self.verifier_private_root)?;
         let verifier = Arc::new(
@@ -315,7 +311,8 @@ impl AuthorityInputs {
             .map_err(|_| Failure::Authority)?,
         );
         let transport: Arc<dyn Transport> = Arc::new(
-            UnixTransport::new(&self.coordinator_endpoint).map_err(|_| Failure::Authority)?,
+            UnixTransport::new_for_capacity(&self.coordinator_endpoint, pair.capacity)
+                .map_err(|_| Failure::Authority)?,
         );
         let transport: Arc<dyn Transport> = match capture {
             Some(capture) => Arc::new(StageOnlyTransport {
@@ -2881,12 +2878,14 @@ fn command_causal_receipt_accepts_exact_current_stale_and_guarded() {
         (AuthorityError::Stale, false),
         (AuthorityError::Guarded, true),
     ] {
-        assert!(command_refusal_fields(
-            Some((FailureStage::Current, error, [1; 32], false)),
-            [1; 32],
-            protection
-        )
-        .is_ok());
+        assert!(
+            command_refusal_fields(
+                Some((FailureStage::Current, error, [1; 32], false)),
+                [1; 32],
+                protection
+            )
+            .is_ok()
+        );
     }
 }
 #[test]
@@ -2896,12 +2895,14 @@ fn command_causal_receipt_refuses_backend_error_without_new_receipt() {
 }
 #[test]
 fn command_causal_receipt_refuses_wrong_native_head() {
-    assert!(command_refusal_fields(
-        Some((FailureStage::Current, AuthorityError::Stale, [2; 32], false)),
-        [1; 32],
-        false
-    )
-    .is_err());
+    assert!(
+        command_refusal_fields(
+            Some((FailureStage::Current, AuthorityError::Stale, [2; 32], false)),
+            [1; 32],
+            false
+        )
+        .is_err()
+    );
 }
 #[test]
 fn command_causal_receipt_refuses_other_publication_stage() {
@@ -2912,22 +2913,26 @@ fn command_causal_receipt_refuses_other_publication_stage() {
         FailureStage::Activate,
         FailureStage::Open,
     ] {
-        assert!(command_refusal_fields(
-            Some((stage, AuthorityError::Stale, [1; 32], false)),
-            [1; 32],
-            false
-        )
-        .is_err());
+        assert!(
+            command_refusal_fields(
+                Some((stage, AuthorityError::Stale, [1; 32], false)),
+                [1; 32],
+                false
+            )
+            .is_err()
+        );
     }
 }
 #[test]
 fn command_causal_receipt_refuses_candidate_bearing_failure() {
-    assert!(command_refusal_fields(
-        Some((FailureStage::Current, AuthorityError::Stale, [1; 32], true)),
-        [1; 32],
-        false
-    )
-    .is_err());
+    assert!(
+        command_refusal_fields(
+            Some((FailureStage::Current, AuthorityError::Stale, [1; 32], true)),
+            [1; 32],
+            false
+        )
+        .is_err()
+    );
 }
 #[test]
 fn command_causal_receipt_refuses_wrong_class_and_unrelated_io() {
@@ -2941,17 +2946,21 @@ fn command_causal_receipt_refuses_wrong_class_and_unrelated_io() {
         AuthorityError::UnknownDecision,
         AuthorityError::Historical,
     ] {
-        assert!(command_refusal_fields(
-            Some((FailureStage::Current, error, [1; 32], false)),
-            [1; 32],
-            false
-        )
-        .is_err());
+        assert!(
+            command_refusal_fields(
+                Some((FailureStage::Current, error, [1; 32], false)),
+                [1; 32],
+                false
+            )
+            .is_err()
+        );
     }
-    assert!(command_refusal_fields(
-        Some((FailureStage::Current, AuthorityError::Stale, [1; 32], false)),
-        [1; 32],
-        true
-    )
-    .is_err());
+    assert!(
+        command_refusal_fields(
+            Some((FailureStage::Current, AuthorityError::Stale, [1; 32], false)),
+            [1; 32],
+            true
+        )
+        .is_err()
+    );
 }

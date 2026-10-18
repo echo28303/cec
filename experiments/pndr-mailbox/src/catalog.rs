@@ -229,7 +229,7 @@ pub(crate) fn config_sections(raw: &[u8]) -> Result<(&[u8], &[u8], &[u8])> {
     let cat = c.take(n)?;
     c.end()?;
     if base.len() < 118
-        || &base[..9] != b"PNDRS09N\x01"
+        || super::namespace_config_capacity(base).is_err()
         || funding.len() > admission::CONFIG_MAX
         || cat.len() != SECTION_LEN
         || *wrap_config(base, funding, cat)? != raw

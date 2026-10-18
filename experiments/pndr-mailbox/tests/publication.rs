@@ -93,26 +93,36 @@ impl Fixture {
         Self::profile_at(&parent, label, full)
     }
     fn profile_at(parent: &Path, label: &str, full: bool) -> R<Self> {
+        Self::profile_at_with_config_binding(parent, label, full, false)
+    }
+    fn profile_at_with_config_binding(
+        parent: &Path,
+        label: &str,
+        full: bool,
+        forward_binding: bool,
+    ) -> R<Self> {
         let m = Arc::new(Metrics::default());
         let clock = Arc::new(Clock(AtomicU64::new(100)));
         let network = random()?;
         let session = random()?;
         let d = [
-            Self::domain(
+            Self::domain_with_config_binding(
                 &parent.join(format!("pub-{label}-a")),
                 network,
                 session,
                 m.clone(),
                 clock.clone(),
                 full,
+                forward_binding,
             )?,
-            Self::domain(
+            Self::domain_with_config_binding(
                 &parent.join(format!("pub-{label}-b")),
                 network,
                 session,
                 m.clone(),
                 clock.clone(),
                 full,
+                forward_binding,
             )?,
         ];
         let mut original = [0; 160];
@@ -121,6 +131,7 @@ impl Fixture {
             chunk.copy_from_slice(&random()?)
         }
         let pair = w::Pair {
+            capacity: w::Capacity::Legacy,
             original,
             domains: [
                 w::Domain {
@@ -149,6 +160,17 @@ impl Fixture {
         clock: Arc<Clock>,
         full: bool,
     ) -> R<Domain> {
+        Self::domain_with_config_binding(root, network, session, m, clock, full, false)
+    }
+    fn domain_with_config_binding(
+        root: &Path,
+        network: p::Id,
+        session: p::Id,
+        m: Arc<Metrics>,
+        clock: Arc<Clock>,
+        full: bool,
+        forward_binding: bool,
+    ) -> R<Domain> {
         let namespace = random()?;
         let stage = random()?;
         let protected_request = random()?;
@@ -156,6 +178,7 @@ impl Fixture {
             .into_iter()
             .map(|right| {
                 Ok(p::Grant {
+                    capacity: p::Capacity::Legacy,
                     namespace,
                     id: if right == 1 { stage } else { random()? },
                     right,
@@ -201,9 +224,14 @@ impl Fixture {
             .collect::<R<Vec<_>>>()?;
         let discover = c::DiscoverFields::new(namespace, random()?, random()?, 1, 2)?;
         let reserved = c::reserved_metadata(&policy)?;
+        let lane_id = random()?;
         let lane = j::LaneFields {
-            lane: random()?,
-            config: random()?,
+            lane: lane_id,
+            config: if forward_binding {
+                w::s18_config_binding(namespace, policy.account, policy.id, lane_id)
+            } else {
+                random()?
+            },
             writer_generation: 1,
             writer_session: session,
             writer_grant: random()?,
@@ -241,6 +269,23 @@ impl Fixture {
             &m,
         )?;
         let store = Store::open_with_clock(root, m.clone(), clock)?;
+        if forward_binding {
+            let original = mailbox::laboratory::Original {
+                root: root.to_owned(),
+                catalog: catalog.clone(),
+                enrollment: e.clone(),
+                credentials: credentials.clone(),
+                puts: funded
+                    .legacy
+                    .capabilities
+                    .iter()
+                    .filter(|cap| cap.grant().right == 1)
+                    .cloned()
+                    .collect(),
+                permissions: funded.permissions.clone(),
+            };
+            need(mailbox::laboratory::original_capacity(&original) == w::Capacity::Legacy)?;
+        }
         let stage = &funded.permissions[0];
         let sponsor = &funded.permissions[1];
         let mut members = Vec::new();
@@ -466,6 +511,7 @@ impl Fixture {
             }
         }
         let s = w::Statement {
+            capacity: w::Capacity::Legacy,
             pair: wire(self.pair.identity())?,
             request: random()?,
             kind,
@@ -580,22 +626,43 @@ fn escape_lookup_fixture(label: &str) -> R<Fixture> {
 fn escape_intent(f: &Fixture, committed: &w::Committed) -> R<v::send_wire::EscapeIntent> {
     let statement = committed.statement();
     Ok(v::send_wire::EscapeIntent {
-        pair: wire(f.pair.identity())?, command: random()?, candidate: random()?, local_state: random()?,
-        native_head: statement.native.head, publication: wire(statement.identity())?,
-        obligation: random()?, coverage: random()?, generation: statement.generation,
-        session: statement.session, until: 120,
+        pair: wire(f.pair.identity())?,
+        command: random()?,
+        candidate: random()?,
+        local_state: random()?,
+        native_head: statement.native.head,
+        publication: wire(statement.identity())?,
+        obligation: random()?,
+        coverage: random()?,
+        generation: statement.generation,
+        session: statement.session,
+        until: 120,
     })
 }
 
 fn escape_lookup(f: &Fixture, intent: &v::send_wire::EscapeIntent) -> R<Vec<u8>> {
     let mut body = intent.command.to_vec();
     body.extend(intent.candidate);
-    request_publication(f.s(0)?, &f.m, v::GET_ESCAPE_FOR, &f.d[0].credentials.recovery, random()?, &body)
+    request_publication(
+        f.s(0)?,
+        &f.m,
+        v::GET_ESCAPE_FOR,
+        &f.d[0].credentials.recovery,
+        random()?,
+        &body,
+    )
 }
 
 fn create_escape(f: &Fixture, intent: &v::send_wire::EscapeIntent) -> R<Vec<u8>> {
     let encoded = intent.encode().map_err(|_| Error::Invalid)?;
-    let raw = request_publication(f.s(0)?, &f.m, v::ESCAPE, &f.d[0].credentials.writer, random()?, &encoded)?;
+    let raw = request_publication(
+        f.s(0)?,
+        &f.m,
+        v::ESCAPE,
+        &f.d[0].credentials.writer,
+        random()?,
+        &encoded,
+    )?;
     v::send_wire::EscapeDecision::verify(&raw, &f.pair, intent).map_err(|_| Error::Invalid)?;
     Ok(raw)
 }
@@ -609,10 +676,23 @@ fn escape_lookup_before_first_decision_is_empty_advisory_data() -> R {
     let before = f.s(0)?.test_publication_oracle()?;
     let metadata = f.s(0)?.test_publication_metadata()?;
     need(escape_lookup(&f, &intent)? == [0])?;
-    let mut body = intent.command.to_vec(); body.extend(intent.candidate);
-    need(matches!(request_publication(f.s(0)?, &f.m, v::GET_ESCAPE_FOR,
-        &f.d[0].credentials.writer, random()?, &body), Err(Error::Denied)))?;
-    need(f.s(0)?.test_publication_oracle()? == before && f.s(0)?.test_publication_metadata()? == metadata)
+    let mut body = intent.command.to_vec();
+    body.extend(intent.candidate);
+    need(matches!(
+        request_publication(
+            f.s(0)?,
+            &f.m,
+            v::GET_ESCAPE_FOR,
+            &f.d[0].credentials.writer,
+            random()?,
+            &body
+        ),
+        Err(Error::Denied)
+    ))?;
+    need(
+        f.s(0)?.test_publication_oracle()? == before
+            && f.s(0)?.test_publication_metadata()? == metadata,
+    )
 }
 
 #[test]
@@ -624,14 +704,17 @@ fn escape_lookup_returns_retained_signed_decision_after_fence() -> R {
     let decision = create_escape(&f, &intent)?;
     let expected = {
         let mut bytes = vec![1];
-        bytes.extend((decision.len() as u32).to_be_bytes()); bytes.extend(&decision); bytes
+        bytes.extend((decision.len() as u32).to_be_bytes());
+        bytes.extend(&decision);
+        bytes
     };
     need(escape_lookup(&f, &intent)? == expected)?;
     let fence = f.statement(w::FENCE)?;
     f.commit(&fence)?;
     let before = f.s(0)?.test_publication_oracle()?;
     need(escape_lookup(&f, &intent)? == expected)?;
-    v::send_wire::EscapeDecision::verify(&decision, &f.pair, &intent).map_err(|_| Error::Invalid)?;
+    v::send_wire::EscapeDecision::verify(&decision, &f.pair, &intent)
+        .map_err(|_| Error::Invalid)?;
     need(f.s(0)?.test_publication_oracle()? == before)
 }
 
@@ -641,15 +724,22 @@ fn escape_lookup_refuses_missing_or_corrupt_retained_index() -> R {
     for (label, corruption) in [
         ("escape-index-missing", v::EscapeIndexCorruption::Missing),
         ("escape-index-empty", v::EscapeIndexCorruption::Empty),
-        ("escape-index-malformed", v::EscapeIndexCorruption::Malformed),
+        (
+            "escape-index-malformed",
+            v::EscapeIndexCorruption::Malformed,
+        ),
     ] {
         let f = escape_lookup_fixture(label)?;
         let committed = f.bootstrap()?;
         let intent = escape_intent(&f, &committed)?;
         let decision = create_escape(&f, &intent)?;
         need(!decision.is_empty() && escape_lookup(&f, &intent)?.first() == Some(&1))?;
-        f.s(0)?.test_corrupt_escape_index(intent.command, intent.candidate, corruption)?;
-        need(matches!(escape_lookup(&f, &intent), Err(Error::IntegrityFailure)))?;
+        f.s(0)?
+            .test_corrupt_escape_index(intent.command, intent.candidate, corruption)?;
+        need(matches!(
+            escape_lookup(&f, &intent),
+            Err(Error::IntegrityFailure)
+        ))?;
     }
     Ok(())
 }
@@ -1087,6 +1177,121 @@ fn publication_full_closure_missing_membership_cannot_consume_hold() -> R {
     // The identical original profile and fully covered closure remain usable.
     f.commit(&f.statement(w::PUBLISH)?)?;
     need(f.snapshot(0)?.ready && f.snapshot(1)?.ready)
+}
+
+#[test]
+fn legacy_forwardhash_config_remains_legacy_after_reopen() -> R {
+    let parent = PathBuf::from(std::env::var_os("PNDR_S12H_PRIVATE_DIR").ok_or(Error::Invalid)?);
+    let mut f =
+        Fixture::profile_at_with_config_binding(&parent, "legacy-forwardhash", false, true)?;
+    let pair_bytes = wire(f.pair.encode())?;
+    need(
+        pair_bytes.starts_with(b"PNDRPUBP\x01")
+            && wire(w::Pair::parse(&pair_bytes))?.capacity == w::Capacity::Legacy,
+    )?;
+    for i in 0..2 {
+        let e = &f.d[i].e;
+        need(
+            e.lane.config == w::s18_config_binding(e.namespace, e.account, e.policy, e.lane.lane)
+                && f.s(i)?.publication_capacity()? == w::Capacity::Legacy
+                && f.d[i].catalog.read().grant().capacity == w::Capacity::Legacy,
+        )?;
+    }
+    // Genuine old-wire publication still works with the future-looking opaque
+    // legacy lane value; it does not acquire the selected profile's budgets.
+    let committed = f.bootstrap()?;
+    f.reopen()?;
+    for i in 0..2 {
+        need(f.s(i)?.publication_capacity()? == w::Capacity::Legacy)?;
+        let tx = f.s(i)?.publication_current(&f.d[i].credentials.read)?;
+        let statement = wire(tx.statement.encode())?;
+        need(
+            statement.starts_with(b"PNDRPUBT\x01")
+                && wire(w::Statement::parse(&statement))?.capacity == w::Capacity::Legacy
+                && statement.len() <= w::Capacity::Legacy.max_statement(),
+        )?;
+        need(statement == wire(committed.statement().encode())?)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn selected_capacity_still_rejects_missing_or_wrong_lane_binding() -> R {
+    let parent = PathBuf::from(std::env::var_os("PNDR_S12H_PRIVATE_DIR").ok_or(Error::Invalid)?);
+    let m = Arc::new(Metrics::default());
+    for missing in [true, false] {
+        let namespace = random()?;
+        let stage = random()?;
+        let policy = a::Policy::s18_laboratory(random()?, random()?);
+        let grants = [1, 2]
+            .into_iter()
+            .map(|right| {
+                Ok(p::Grant {
+                    capacity: w::Capacity::S18LabV1,
+                    namespace,
+                    id: if right == 1 { stage } else { random()? },
+                    right,
+                    max_object: 65536,
+                    max_bytes: if right == 1 {
+                        8 * 1048576
+                    } else {
+                        17 * 1048576
+                    },
+                    max_objects: if right == 1 { 128 } else { 256 },
+                    generation: 1,
+                })
+            })
+            .collect::<R<Vec<_>>>()?;
+        let permissions = (1..=3)
+            .map(|right| {
+                Ok(a::PermissionFields {
+                    namespace,
+                    grant: if right == 1 { stage } else { random()? },
+                    account: policy.account,
+                    policy: policy.id,
+                    stage,
+                    set_request: if right == 3 { random()? } else { ZERO },
+                    generation: 1,
+                    right,
+                })
+            })
+            .collect::<R<Vec<_>>>()?;
+        let lane_id = random()?;
+        let mut wrong = w::s18_config_binding(namespace, policy.account, policy.id, lane_id);
+        wrong[0] ^= 1;
+        let lane = j::LaneFields {
+            lane: lane_id,
+            config: if missing { ZERO } else { wrong },
+            writer_generation: 1,
+            writer_session: random()?,
+            writer_grant: random()?,
+            read_grant: random()?,
+            recovery_grant: random()?,
+        };
+        let root = parent.join(if missing {
+            "selected-missing-binding"
+        } else {
+            "selected-wrong-binding"
+        });
+        let result = Store::provision_journal(
+            &root,
+            random()?,
+            namespace,
+            Limits {
+                objects: 256,
+                bytes: 17 * 1048576,
+            },
+            grants,
+            policy.clone(),
+            permissions,
+            c::DiscoverFields::new(namespace, random()?, random()?, 1, 2)?,
+            c::reserved_metadata(&policy)?,
+            lane,
+            m.clone(),
+        );
+        need(matches!(result, Err(Error::Invalid)) && !root.exists())?;
+    }
+    Ok(())
 }
 
 #[test]

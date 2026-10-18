@@ -4,6 +4,7 @@
 //! Enrollment encoding here is a helper-local getter encoding, not a Y API.
 #[path = "../src/lib.rs"]
 mod mailbox;
+use mailbox::pndr_publication;
 
 use mailbox::{
     Metrics, admission as a, catalog as c, metric, protocol as p,
@@ -182,6 +183,7 @@ fn provision(root: &str, network: p::Id, metrics: Arc<Metrics>) -> Result<(Recor
     let stage = random()?;
     let grants = vec![
         p::Grant {
+            capacity: p::Capacity::Legacy,
             namespace,
             id: stage,
             right: 1,
@@ -191,6 +193,7 @@ fn provision(root: &str, network: p::Id, metrics: Arc<Metrics>) -> Result<(Recor
             generation: 1,
         },
         p::Grant {
+            capacity: p::Capacity::Legacy,
             namespace,
             id: random()?,
             right: 2,

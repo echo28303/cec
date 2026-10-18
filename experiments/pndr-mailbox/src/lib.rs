@@ -498,11 +498,12 @@ impl Node {
                                 read_deadline(&mut stream, &mut fixed[9..], deadline, &metrics)?;
                                 op = fixed[9];
                                 query.copy_from_slice(&fixed[380..412]);
-                                let h = publication::Header::parse(
+                                let h = publication::Header::parse_for_capacity(
                                     declared,
                                     &fixed[..],
                                     &store.pin(),
                                     &metrics,
+                                    store.publication_capacity()?,
                                 )?;
                                 store.authorize_publication_header(&h.capability)?;
                                 metrics.add(metric::BODY_LIVE, h.length as u64);

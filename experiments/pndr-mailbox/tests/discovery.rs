@@ -3,6 +3,7 @@
 //! New supervisors retain actual wait status on normal, error and Drop paths.
 #[path = "../src/lib.rs"]
 mod mailbox;
+use mailbox::pndr_publication;
 use mailbox::{
     Error, Metrics, Node, Stage, admission as a, catalog as c, metric, protocol as p,
     store::{Limits, Provisioned, Store},
@@ -684,6 +685,7 @@ impl Fixture {
         let mut grants = vec![];
         for right in [1, 1, 2] {
             grants.push(p::Grant {
+                capacity: p::Capacity::Legacy,
                 namespace,
                 id: random()?,
                 right,

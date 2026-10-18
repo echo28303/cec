@@ -2,6 +2,7 @@
 //! cfg(test) adds inherited-pipe barriers and stopped-fixture corruption access.
 #[path = "../src/lib.rs"]
 mod mailbox;
+use mailbox::pndr_publication;
 use mailbox::{
     Error, Metrics, Node, Stage, admission as a, metric, protocol as p,
     store::{Limits, Provisioned, Store},
@@ -562,6 +563,7 @@ impl Fixture {
         let mut grants = vec![];
         for right in [1, 1, 2] {
             grants.push(p::Grant {
+                capacity: p::Capacity::Legacy,
                 namespace,
                 id: random()?,
                 right,

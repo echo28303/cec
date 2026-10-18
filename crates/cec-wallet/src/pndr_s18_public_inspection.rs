@@ -171,6 +171,10 @@ fn scan_json(value: &serde_json::Value, values: &[Vec<u8>]) -> Check {
                             | "witnesses"
                             | "notepackage"
                             | "privateopening"
+                            | "recoverycapacity"
+                            | "recoverycapacityprofile"
+                            | "publicationstatement"
+                            | "publicationintent"
                     ),
                     "S18_PRIVATE_FIELD_IN_PUBLIC_SCHEMA",
                 )?;
@@ -227,6 +231,39 @@ pub(super) fn inspect(a: &Adapter) -> Check {
             )?;
         }
         values.extend(corpus.values);
+    }
+    // Inspect the actually selected new recovery context as well as the
+    // original payment corpus. Exact bounded current-run paths only; prefixes
+    // keep ciphertext comparisons finite without exporting private controls.
+    for h in 0..2 {
+        let enrollment = read_private(&a.hop(h).join("enrollment"), 16384)?;
+        let (pair, _, _) = protect::enrollment_context(&enrollment)
+            .map_err(|_| "S18_PUBLIC_RECOVERY_ENROLLMENT")?;
+        if pair.capacity == cec_core::pndr_publication::Capacity::S18LabV1 {
+            values.push(pair.capacity.identity().to_vec());
+            for tag in [
+                b"PNDRPUBP\x02",
+                b"PNDRPUBT\x02",
+                b"PNDRPUBI\x02",
+                b"PNDRS12V\x03",
+            ] {
+                values.push(tag.to_vec());
+            }
+            for serial in 1..=6 {
+                let path = a.hop(h).join(format!("send/native-{serial}/control"));
+                match fs::symlink_metadata(&path) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(_) => return Err("S18_PUBLIC_CONTROL_METADATA"),
+                    Ok(_) => (),
+                }
+                let control = read_private(&path, 61129)?;
+                need(
+                    control.len() >= 32 && control.starts_with(b"PNDRS12V\x03"),
+                    "S18_PUBLIC_SELECTED_CONTROL",
+                )?;
+                values.push(control[..32].to_vec());
+            }
+        }
     }
     let mut total = 0usize;
     for h in 0..2 {

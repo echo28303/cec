@@ -2,6 +2,7 @@
 //! These tests do not establish native payment or global journal authority.
 #[path = "../src/lib.rs"]
 mod mailbox;
+use mailbox::pndr_publication;
 use mailbox::store::journal as j;
 use mailbox::{
     Error, Metrics, Node, Stage, admission as a, catalog as c, metric, protocol as p,
@@ -651,6 +652,7 @@ impl Fixture {
         let mut grants = vec![];
         for right in [1, 1, 2] {
             grants.push(p::Grant {
+                capacity: p::Capacity::Legacy,
                 namespace,
                 id: random()?,
                 right,
@@ -2378,6 +2380,7 @@ fn run(parent: &Path, m: Arc<Metrics>) -> R {
         let stage_id = random()?;
         let grants = vec![
             p::Grant {
+                capacity: p::Capacity::Legacy,
                 namespace,
                 id: stage_id,
                 right: 1,
@@ -2387,6 +2390,7 @@ fn run(parent: &Path, m: Arc<Metrics>) -> R {
                 generation: 1,
             },
             p::Grant {
+                capacity: p::Capacity::Legacy,
                 namespace,
                 id: random()?,
                 right: 2,

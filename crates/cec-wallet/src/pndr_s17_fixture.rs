@@ -87,7 +87,32 @@ impl Fixture {
     pub(crate) fn load_existing_named(name: &str) -> Check<Self> {
         Self::load_mode(name, true)
     }
+    pub(crate) fn load_s18_capacity() -> Check<Self> {
+        Self::load_mode_in_scope(
+            "lifecycle",
+            false,
+            Path::new(
+                "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S18/attempt-02/offline-07",
+            ),
+        )
+    }
+    pub(crate) fn load_existing_s18_capacity() -> Check<Self> {
+        Self::load_mode_in_scope(
+            "lifecycle",
+            true,
+            Path::new(
+                "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S18/attempt-02/offline-06",
+            ),
+        )
+    }
     fn load_mode(name: &str, existing: bool) -> Check<Self> {
+        Self::load_mode_in_scope(
+            name,
+            existing,
+            Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/resumption-01"),
+        )
+    }
+    fn load_mode_in_scope(name: &str, existing: bool, allowed_root: &Path) -> Check<Self> {
         let env_path = |name: &str| {
             std::env::var_os(name)
                 .map(PathBuf::from)
@@ -99,8 +124,6 @@ impl Fixture {
         let cases = cases_parent.join(name);
         let helper = env_path("CEC_PNDR_S17_HISTORY_HELPER")?;
         let worker_path = env_path("CEC_PNDR_S17_ENVELOPE_WORKER")?;
-        let allowed_root =
-            Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/resumption-01");
         let canonical_scope = |path: &Path| {
             path.is_absolute()
                 && path.starts_with(allowed_root)
@@ -1409,10 +1432,18 @@ impl Fixture {
         receiver: Receiver,
         authority: std::sync::Arc<cec_abci::pndr_publication::Authority>,
     ) -> Check<Receiver> {
-        use crate::wallet_store::WalletStore;
-        use cec_abci::joint_head::{Context as NativeContext, OpenedJointHead};
         let Receiver { wallet, view, root } = receiver;
         drop((view, wallet));
+        self.open_with_authority(root, authority)
+    }
+    pub(crate) fn open_with_authority(
+        &self,
+        root: PathBuf,
+        authority: std::sync::Arc<cec_abci::pndr_publication::Authority>,
+    ) -> Check<Receiver> {
+        use crate::wallet_store::WalletStore;
+        use cec_abci::joint_head::{Context as NativeContext, OpenedJointHead};
+        private_dir(&root)?;
         let indexed = root.join("wallet/indexed-objects-v2");
         let keyring = root.join("keyring");
         let identity = read_private(&keyring.join("llwr-wallet-id"), 32)?;
@@ -2497,117 +2528,189 @@ impl ProviderProcess {
         recipient: bool,
         captures: &Path,
     ) -> Check<[DiscoveredObjects; 2]> {
-        use std::{
-            io::Write,
-            os::{
-                fd::AsRawFd,
-                unix::process::{CommandExt, ExitStatusExt},
-            },
-            process::{Command, Stdio},
-            time::{Duration, Instant},
-        };
-        new_dir(captures)?;
-        let kit = self.root.join(if recipient {
-            "recipient-original"
-        } else {
-            "sender-original"
-        });
-        let output = captures.join("objects");
-        let mut request = b"PNDRS17D\x01".to_vec();
-        request.push(3);
-        for path in [&kit, &output] {
-            let bytes = path.to_str().ok_or("ORIGINAL_DISCOVERY_PATH")?.as_bytes();
-            request.extend((bytes.len() as u32).to_be_bytes());
-            request.extend(bytes);
-        }
-        let request_path = captures.join("request");
-        write_private_new(&request_path, &request)?;
-        let private_new = |p: &Path| {
-            fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(p)
-                .map_err(|_| "ORIGINAL_DISCOVERY_CAPTURE")
-        };
-        let stdout = private_new(&captures.join("stdout"))?;
-        let stderr = private_new(&captures.join("stderr"))?;
-        let fd = self.executable.as_raw_fd();
-        let mut command = Command::new(format!("/proc/self/fd/{fd}"));
-        command
-            .arg(&request_path)
-            .env_clear()
-            .stdin(Stdio::null())
-            .stdout(stdout)
-            .stderr(stderr);
-        unsafe {
-            command.pre_exec(move || {
-                if libc::setsid() < 0
-                    || libc::close_range(3, u32::MAX, libc::CLOSE_RANGE_CLOEXEC as libc::c_int) != 0
-                    || libc::fcntl(fd, libc::F_SETFD, 0) < 0
-                {
-                    return Err(std::io::Error::last_os_error());
-                }
-                libc::umask(0o077);
-                Ok(())
-            });
-        }
-        let mut child = command.spawn().map_err(|_| "ORIGINAL_DISCOVERY_SPAWN")?;
-        let deadline = Instant::now() + Duration::from_secs(120);
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(s)) => break s,
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(10))
-                }
-                _ => {
-                    unsafe {
-                        libc::kill(-(child.id() as i32), libc::SIGKILL);
-                    }
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err("ORIGINAL_DISCOVERY_TIMEOUT");
-                }
-            }
-        };
-        let mut wait = private_new(&captures.join("wait.json"))?;
-        wait.write_all(
-            &serde_json::to_vec(
-                &serde_json::json!({"actual_exit":status.code(),"actual_signal":status.signal()}),
-            )
-            .map_err(|_| "ORIGINAL_DISCOVERY_WAIT")?,
+        self.discover_original_for_capacity(
+            recipient,
+            captures,
+            cec_core::pndr_publication::Capacity::Legacy,
         )
-        .and_then(|_| wait.sync_all())
-        .map_err(|_| "ORIGINAL_DISCOVERY_WAIT")?;
-        need(
-            status.code() == Some(0)
-                && read_private(&captures.join("stderr"), 4096)?.is_empty()
-                && read_private(&captures.join("stdout"), 4096)?.as_slice()
-                    == b"S17_MAILBOX_DRIVER PASS\n",
-            "ORIGINAL_DISCOVERY_CHILD_RESULT",
-        )?;
-        let bytes = read_private(&output, 8 * 1024 * 1024)?;
-        let mut r = PrivateCursor::new(&bytes);
-        need(r.take(10)? == b"PNDRS17RD\x01", "ORIGINAL_DISCOVERY_TAG")?;
-        let mut providers = Vec::new();
-        for _ in 0..2 {
-            let n = r.byte()? as usize;
-            need(n <= 54, "ORIGINAL_DISCOVERY_BOUND")?;
-            let mut objects = Vec::new();
-            for _ in 0..n {
-                let association = r
-                    .take(140)?
-                    .try_into()
-                    .map_err(|_| "ORIGINAL_DISCOVERY_ASSOCIATION")?;
-                let value = r.blob(65536)?.to_vec();
-                objects.push((association, value));
-            }
-            providers.push(objects);
-        }
-        r.end()?;
-        providers.try_into().map_err(|_| "ORIGINAL_DISCOVERY_BOUND")
     }
+    pub(crate) fn discover_original_for_capacity(
+        &self,
+        recipient: bool,
+        captures: &Path,
+        capacity: cec_core::pndr_publication::Capacity,
+    ) -> Check<[DiscoveredObjects; 2]> {
+        discover_original_pinned(&self.executable, &self.root, recipient, captures, capacity)
+    }
+    pub(crate) fn discover_original_with_worker_for_capacity(
+        worker_path: &Path,
+        expected: [u8; 32],
+        original_root: &Path,
+        recipient: bool,
+        captures: &Path,
+        capacity: cec_core::pndr_publication::Capacity,
+    ) -> Check<[DiscoveredObjects; 2]> {
+        use std::io::Read;
+        let mut executable = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(worker_path)
+            .map_err(|_| "ORIGINAL_DISCOVERY_WORKER_PIN")?;
+        let metadata = executable
+            .metadata()
+            .map_err(|_| "ORIGINAL_DISCOVERY_WORKER_PIN")?;
+        need(
+            metadata.is_file()
+                && metadata.uid() == unsafe { libc::geteuid() }
+                && metadata.mode() & 0o222 == 0
+                && metadata.mode() & 0o111 != 0
+                && metadata.mode() & 0o7000 == 0
+                && metadata.len() > 0
+                && metadata.len() <= 2 * 1024 * 1024 * 1024,
+            "ORIGINAL_DISCOVERY_WORKER_PIN",
+        )?;
+        let mut hash = Sha256::new();
+        let mut buffer = [0; 65536];
+        loop {
+            let n = executable
+                .read(&mut buffer)
+                .map_err(|_| "ORIGINAL_DISCOVERY_WORKER_PIN")?;
+            if n == 0 {
+                break;
+            }
+            hash.update(&buffer[..n]);
+        }
+        need(
+            <[u8; 32]>::from(hash.finalize()) == expected,
+            "ORIGINAL_DISCOVERY_WORKER_PIN",
+        )?;
+        discover_original_pinned(&executable, original_root, recipient, captures, capacity)
+    }
+}
+fn discover_original_pinned(
+    executable: &fs::File,
+    original_root: &Path,
+    recipient: bool,
+    captures: &Path,
+    capacity: cec_core::pndr_publication::Capacity,
+) -> Check<[DiscoveredObjects; 2]> {
+    use std::{
+        io::Write,
+        os::{
+            fd::AsRawFd,
+            unix::process::{CommandExt, ExitStatusExt},
+        },
+        process::{Command, Stdio},
+        time::{Duration, Instant},
+    };
+    new_dir(captures)?;
+    let kit = original_root.join(if recipient {
+        "recipient-original"
+    } else {
+        "sender-original"
+    });
+    let output = captures.join("objects");
+    let mut request = b"PNDRS17D\x01".to_vec();
+    request.push(3);
+    for path in [&kit, &output] {
+        let bytes = path.to_str().ok_or("ORIGINAL_DISCOVERY_PATH")?.as_bytes();
+        request.extend((bytes.len() as u32).to_be_bytes());
+        request.extend(bytes);
+    }
+    let request_path = captures.join("request");
+    write_private_new(&request_path, &request)?;
+    let private_new = |p: &Path| {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(p)
+            .map_err(|_| "ORIGINAL_DISCOVERY_CAPTURE")
+    };
+    let stdout = private_new(&captures.join("stdout"))?;
+    let stderr = private_new(&captures.join("stderr"))?;
+    let fd = executable.as_raw_fd();
+    let mut command = Command::new(format!("/proc/self/fd/{fd}"));
+    command
+        .arg(&request_path)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(stdout)
+        .stderr(stderr);
+    unsafe {
+        command.pre_exec(move || {
+            if libc::setsid() < 0
+                || libc::close_range(3, u32::MAX, libc::CLOSE_RANGE_CLOEXEC as libc::c_int) != 0
+                || libc::fcntl(fd, libc::F_SETFD, 0) < 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            libc::umask(0o077);
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().map_err(|_| "ORIGINAL_DISCOVERY_SPAWN")?;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            _ => {
+                unsafe {
+                    libc::kill(-(child.id() as i32), libc::SIGKILL);
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("ORIGINAL_DISCOVERY_TIMEOUT");
+            }
+        }
+    };
+    let mut wait = private_new(&captures.join("wait.json"))?;
+    wait.write_all(
+        &serde_json::to_vec(
+            &serde_json::json!({"actual_exit":status.code(),"actual_signal":status.signal()}),
+        )
+        .map_err(|_| "ORIGINAL_DISCOVERY_WAIT")?,
+    )
+    .and_then(|_| wait.sync_all())
+    .map_err(|_| "ORIGINAL_DISCOVERY_WAIT")?;
+    need(
+        status.code() == Some(0)
+            && read_private(&captures.join("stderr"), 4096)?.is_empty()
+            && read_private(&captures.join("stdout"), 4096)?.as_slice()
+                == b"S17_MAILBOX_DRIVER PASS\n",
+        "ORIGINAL_DISCOVERY_CHILD_RESULT",
+    )?;
+    let limit = 10 + 2 * (1 + capacity.max_members() * (140 + 4 + 65536));
+    let bytes = read_private(&output, limit)?;
+    decode_original_discovery_for_capacity(&bytes, capacity)
+}
+pub(crate) fn decode_original_discovery_for_capacity(
+    bytes: &[u8],
+    capacity: cec_core::pndr_publication::Capacity,
+) -> Check<[DiscoveredObjects; 2]> {
+    let limit = 10 + 2 * (1 + capacity.max_members() * (140 + 4 + 65536));
+    need(bytes.len() <= limit, "ORIGINAL_DISCOVERY_BOUND")?;
+    let mut r = PrivateCursor::new(bytes);
+    need(r.take(10)? == b"PNDRS17RD\x01", "ORIGINAL_DISCOVERY_TAG")?;
+    let mut providers = Vec::new();
+    for _ in 0..2 {
+        let n = r.byte()? as usize;
+        need(n <= capacity.max_members(), "ORIGINAL_DISCOVERY_BOUND")?;
+        let mut objects = Vec::new();
+        for _ in 0..n {
+            let association = r
+                .take(140)?
+                .try_into()
+                .map_err(|_| "ORIGINAL_DISCOVERY_ASSOCIATION")?;
+            let value = r.blob(65536)?.to_vec();
+            objects.push((association, value));
+        }
+        providers.push(objects);
+    }
+    r.end()?;
+    providers.try_into().map_err(|_| "ORIGINAL_DISCOVERY_BOUND")
 }
 
 #[test]

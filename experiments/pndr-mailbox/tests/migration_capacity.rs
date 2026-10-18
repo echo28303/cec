@@ -64,6 +64,7 @@ fn custom_domain(
     let mut grants = Vec::new();
     for stage in stages {
         grants.push(p::Grant {
+            capacity: p::Capacity::Legacy,
             namespace,
             id: stage,
             right: 1,
@@ -74,6 +75,7 @@ fn custom_domain(
         });
     }
     grants.push(p::Grant {
+        capacity: p::Capacity::Legacy,
         namespace,
         id: random()?,
         right: 2,
@@ -2045,6 +2047,7 @@ fn cursor_publication(
         }
     }
     let statement = publication::Statement {
+        capacity: publication::Capacity::Legacy,
         pair: pair.identity().map_err(|_| Error::Invalid)?,
         request: random()?,
         kind,

@@ -20,6 +20,11 @@ use zeroize::{Zeroize, Zeroizing};
 pub const PLAINTEXT_CAP: usize = 8192;
 pub const FRAME_CAP: usize = 16384;
 pub const ARCHIVE_CAP: usize = 65536;
+/// Explicit S18 lab control profile; the legacy packet API remains capped at 32KiB.
+pub const S18_CONTROL_PLAIN_CAP: usize = 51200;
+/// 17-byte header plus eight chunks, each with 1239 bytes of framing/authentication.
+pub const S18_CONTROL_OBJECT_CAP: usize = 61129;
+const S18_CONTROL_INFO: &[u8] = b"CEC-PNDR-S18-LAB-OWNER-CONTROL-v1\0plain=51200;chunk=7000";
 const PREFIX: &[u8; 16] = b"PNDRS07E\x01\x00\x64\x7a\x00\x01\x00\x03";
 const HEADER: usize = 1142;
 type Sk = <XWing as Kem>::PrivateKey;
@@ -388,7 +393,9 @@ impl SoftwareBackend {
     /// Original recovery enrollment public key only. This does not export the
     /// root seed, MAC authority, a native key or a decryption grant.
     pub fn recovery_public_key(&self) -> Result<Vec<u8>> {
-        if self.route != Route::Recovery { return Err(Error::Permission); }
+        if self.route != Route::Recovery {
+            return Err(Error::Permission);
+        }
         self.seed.public()
     }
     /// Original software recovery credential in an opaque owner-only file.
@@ -504,12 +511,30 @@ impl SoftwareBackend {
     /// existing64KiB object cap; service funding/reserves must admit its actual
     /// bytes separately. The v1 4KiB control decoder never accepts this packet.
     pub fn seal_owner_coordinator_packet(&self, ordinal: u8, plain: &[u8]) -> Result<Vec<u8>> {
-        if ordinal >= 6 || plain.is_empty() || plain.len() > 32768 {
+        self.seal_owner_coordinator_packet_profile(ordinal, plain, false)
+    }
+    /// Explicit finite S18 lab profile. Selection alone grants no provider authority.
+    pub fn seal_owner_coordinator_packet_s18(&self, ordinal: u8, plain: &[u8]) -> Result<Vec<u8>> {
+        self.seal_owner_coordinator_packet_profile(ordinal, plain, true)
+    }
+    fn seal_owner_coordinator_packet_profile(
+        &self,
+        ordinal: u8,
+        plain: &[u8],
+        s18: bool,
+    ) -> Result<Vec<u8>> {
+        let cap = if s18 { S18_CONTROL_PLAIN_CAP } else { 32768 };
+        if ordinal >= 6 || plain.is_empty() || plain.len() > cap {
             return Err(Error::Bounds);
         }
         let count = plain.len().div_ceil(7000);
         let whole = digest(plain);
-        let mut out = b"PNDRS12V\x02".to_vec();
+        let mut out = if s18 {
+            b"PNDRS12V\x03"
+        } else {
+            b"PNDRS12V\x02"
+        }
+        .to_vec();
         out.extend([self.route as u8, 4, ordinal]);
         out.extend((plain.len() as u32).to_be_bytes());
         out.push(count as u8);
@@ -520,9 +545,19 @@ impl SoftwareBackend {
                 OwnerDataPurpose::CoordinatorPacket,
                 ordinal,
             );
+            if s18 {
+                info.extend_from_slice(S18_CONTROL_INFO);
+            }
             info.extend((plain.len() as u32).to_be_bytes());
             info.extend([count as u8, index as u8]);
-            let mut p = Zeroizing::new(b"PNDRS12C\x02".to_vec());
+            let mut p = Zeroizing::new(
+                if s18 {
+                    b"PNDRS12C\x03"
+                } else {
+                    b"PNDRS12C\x02"
+                }
+                .to_vec(),
+            );
             p.extend(whole);
             blob(&mut p, bytes);
             let frame = encrypt(&self.seed.public()?, &p, &info)?;
@@ -530,7 +565,8 @@ impl SoftwareBackend {
             blob(&mut out, &frame);
             out.extend(mac);
         }
-        if out.len() > 65536 {
+        let object_cap = if s18 { S18_CONTROL_OBJECT_CAP } else { 65536 };
+        if out.len() > object_cap {
             return Err(Error::Bounds);
         }
         Ok(out)
@@ -540,17 +576,38 @@ impl SoftwareBackend {
         ordinal: u8,
         raw: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>> {
-        if ordinal >= 6 || raw.len() > 65536 {
+        self.open_owner_coordinator_packet_profile(ordinal, raw, false)
+    }
+    pub fn open_owner_coordinator_packet_s18(
+        &self,
+        ordinal: u8,
+        raw: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        self.open_owner_coordinator_packet_profile(ordinal, raw, true)
+    }
+    fn open_owner_coordinator_packet_profile(
+        &self,
+        ordinal: u8,
+        raw: &[u8],
+        s18: bool,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        let cap = if s18 { S18_CONTROL_PLAIN_CAP } else { 32768 };
+        let object_cap = if s18 { S18_CONTROL_OBJECT_CAP } else { 65536 };
+        if ordinal >= 6 || raw.len() > object_cap {
             return Err(Error::Bounds);
         }
         let mut r = Reader::new(raw);
-        r.tag(b"PNDRS12V\x02")?;
+        r.tag(if s18 {
+            b"PNDRS12V\x03"
+        } else {
+            b"PNDRS12V\x02"
+        })?;
         if r.byte()? != self.route as u8 || r.byte()? != 4 || r.byte()? != ordinal {
             return Err(Error::Domain);
         }
         let total = u32::from_be_bytes(r.array()?) as usize;
         let count = r.byte()? as usize;
-        if total == 0 || total > 32768 || count != total.div_ceil(7000) {
+        if total == 0 || total > cap || count != total.div_ceil(7000) {
             return Err(Error::Bounds);
         }
         let mut out = Zeroizing::new(Vec::with_capacity(total));
@@ -564,12 +621,19 @@ impl SoftwareBackend {
                 OwnerDataPurpose::CoordinatorPacket,
                 ordinal,
             );
+            if s18 {
+                info.extend_from_slice(S18_CONTROL_INFO);
+            }
             info.extend((total as u32).to_be_bytes());
             info.extend([count as u8, index as u8]);
             verify_tag(&self.mac, &info, frame, &mac)?;
             let p = decrypt(&self.seed, frame, &info)?;
             let mut chunk = Reader::new(&p);
-            chunk.tag(b"PNDRS12C\x02")?;
+            chunk.tag(if s18 {
+                b"PNDRS12C\x03"
+            } else {
+                b"PNDRS12C\x02"
+            })?;
             let hash = chunk.array::<32>()?;
             if whole.is_some_and(|prior| prior != hash) {
                 return Err(Error::Completeness);
@@ -1835,3 +1899,102 @@ pub fn recover(
 
 #[path = "recovery_contents.rs"]
 pub mod recovery_contents;
+
+#[cfg(test)]
+mod s18_control_tests {
+    use super::*;
+
+    #[test]
+    fn s18_full_control_packet_preserves_legacy_bounds_and_authenticates_chunks() {
+        let enrollment = Enrollment {
+            network: [1; 32],
+            config: [2; 32],
+            profile: [3; 32],
+            genesis: [4; 32],
+            vault: [5; 32],
+        };
+        let backend = SoftwareBackend::enroll(enrollment, Route::Recovery).unwrap();
+        let plain = vec![0x63; S18_CONTROL_PLAIN_CAP];
+        assert!(backend.seal_owner_coordinator_packet(0, &plain).is_err());
+        let cipher = backend
+            .seal_owner_coordinator_packet_s18(0, &plain)
+            .unwrap();
+        assert_eq!(cipher.len(), S18_CONTROL_OBJECT_CAP);
+        assert!(cipher.len() <= 65536);
+        assert_eq!(
+            backend
+                .open_owner_coordinator_packet_s18(0, &cipher)
+                .unwrap()
+                .as_slice(),
+            plain
+        );
+        assert!(backend.open_owner_coordinator_packet(0, &cipher).is_err());
+        assert!(
+            backend
+                .seal_owner_coordinator_packet_s18(0, &vec![0; S18_CONTROL_PLAIN_CAP + 1])
+                .is_err()
+        );
+        assert!(
+            backend
+                .seal_owner_coordinator_packet_s18(6, b"bounded")
+                .is_err()
+        );
+        assert!(
+            backend
+                .open_owner_coordinator_packet_s18(1, &cipher)
+                .is_err()
+        );
+
+        let legacy = backend
+            .seal_owner_coordinator_packet(0, b"same DATA")
+            .unwrap();
+        assert!(
+            backend
+                .open_owner_coordinator_packet_s18(0, &legacy)
+                .is_err()
+        );
+        let mut relabeled = legacy.clone();
+        relabeled[8] = 3;
+        assert!(
+            backend
+                .open_owner_coordinator_packet_s18(0, &relabeled)
+                .is_err()
+        );
+        let mut relabeled = cipher.clone();
+        relabeled[8] = 2;
+        assert!(
+            backend
+                .open_owner_coordinator_packet(0, &relabeled)
+                .is_err()
+        );
+
+        let first = u32::from_be_bytes(cipher[17..21].try_into().unwrap()) as usize + 36;
+        let mut reordered = cipher.clone();
+        reordered[17..17 + first].copy_from_slice(&cipher[17 + first..17 + 2 * first]);
+        reordered[17 + first..17 + 2 * first].copy_from_slice(&cipher[17..17 + first]);
+        assert!(
+            backend
+                .open_owner_coordinator_packet_s18(0, &reordered)
+                .is_err()
+        );
+        let mut missing = cipher.clone();
+        missing.drain(17..17 + first);
+        assert!(
+            backend
+                .open_owner_coordinator_packet_s18(0, &missing)
+                .is_err()
+        );
+        let mut corrupt = cipher.clone();
+        corrupt[21] ^= 1;
+        assert!(
+            backend
+                .open_owner_coordinator_packet_s18(0, &corrupt)
+                .is_err()
+        );
+        assert!(
+            backend
+                .open_owner_coordinator_packet_s18(0, &cipher[..cipher.len() - 1])
+                .is_err()
+        );
+    }
+}

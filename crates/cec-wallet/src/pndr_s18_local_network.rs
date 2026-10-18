@@ -82,9 +82,12 @@ impl Adapter {
         let root = env_path("CEC_PNDR_S18_ROOT")?;
         need(
             root.is_absolute()
-                && root.starts_with(
+                && [
                     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S18/attempt-01",
-                )
+                    "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S18/attempt-02",
+                ]
+                .iter()
+                .any(|allowed| root.starts_with(allowed))
                 && root.canonicalize().map_err(|_| "S18_SCOPE")? == root,
             "S18_SCOPE",
         )?;
@@ -434,6 +437,7 @@ impl Adapter {
                 .map_err(|_| "S18_VERIFIER_PIN")?,
         );
         let floor = Floor::genesis(&pair).map_err(|_| "S18_FLOOR")?;
+        let capacity = pair.capacity;
         let authority = Arc::new(
             Authority::connect(
                 pair,
@@ -441,8 +445,11 @@ impl Adapter {
                 writer[8..].try_into().map_err(|_| "S18_WRITER_CONTEXT")?,
                 [floor; 2],
                 Arc::new(
-                    cec_abci::pndr_transport::UnixTransport::new(&hop.join("c.sock"))
-                        .map_err(|_| "S18_NATIVE_TRANSPORT")?,
+                    cec_abci::pndr_transport::UnixTransport::new_for_capacity(
+                        &hop.join("c.sock"),
+                        capacity,
+                    )
+                    .map_err(|_| "S18_NATIVE_TRANSPORT")?,
                 ),
                 verifier,
             )
@@ -581,11 +588,18 @@ impl Adapter {
             .map_err(|e| wallet_error("S18_SEAL_OUTBOX", e))?;
         let native = self.bootstrap(&mut r, h)?;
         let endpoint = hop.join("c.sock");
-        let copies =
-            protect::coordinator_request(&endpoint, 24, &[]).map_err(|_| "S18_NATIVE_COPIES")?;
+        let enrollment = read_private(&hop.join("enrollment"), 16384)?;
+        let (pair, _, _) =
+            protect::enrollment_context(&enrollment).map_err(|_| "S18_ENROLLMENT")?;
+        let capacity = pair.capacity;
+        let copies = protect::coordinator_request_for_capacity(&endpoint, 24, &[], capacity)
+            .map_err(|_| "S18_NATIVE_COPIES")?;
         let mut cursor = Cursor::new(&copies);
         let count = cursor.byte()? as usize;
-        need(count > 0 && count <= 54, "S18_NATIVE_COPY_BOUND")?;
+        need(
+            count > 0 && count <= capacity.max_members(),
+            "S18_NATIVE_COPY_BOUND",
+        )?;
         let mut native_copies = Vec::new();
         for _ in 0..count {
             let kind = cursor.byte()?;
@@ -675,7 +689,9 @@ impl Adapter {
             local_state: archive.local_state(),
             nodes,
         };
-        obligation.identity().map_err(|_| "S18_OBLIGATION")?;
+        obligation
+            .identity_for_capacity(capacity)
+            .map_err(|_| "S18_OBLIGATION")?;
         let mut upload = vec![objects.len() as u8];
         let mut slots = [0u8; 2];
         for (scope, bytes) in &objects {
@@ -685,7 +701,8 @@ impl Adapter {
             upload.extend((bytes.len() as u32).to_be_bytes());
             upload.extend(bytes);
         }
-        protect::coordinator_request(&endpoint, 18, &upload).map_err(|_| "S18_PROVIDER_UPLOAD")?;
+        protect::coordinator_request_for_capacity(&endpoint, 18, &upload, capacity)
+            .map_err(|_| "S18_PROVIDER_UPLOAD")?;
         let enrollment = read_private(&hop.join("enrollment"), 16384)?;
         let mut source = SocketProtectionSource::enrolled(
             endpoint,
@@ -801,6 +818,7 @@ impl Adapter {
                 .map_err(|_| "S18_RETAINED_VERIFIER_PIN")?,
         );
         let floor = Floor::genesis(&pair).map_err(|_| "S18_RETAINED_FLOOR")?;
+        let capacity = pair.capacity;
         let native = Arc::new(
             Authority::connect(
                 pair,
@@ -814,8 +832,11 @@ impl Adapter {
                     .map_err(|_| "S18_RETAINED_WRITER_CONTEXT")?,
                 [floor; 2],
                 Arc::new(
-                    cec_abci::pndr_transport::UnixTransport::new(&hop.join("c.sock"))
-                        .map_err(|_| "S18_RETAINED_TRANSPORT")?,
+                    cec_abci::pndr_transport::UnixTransport::new_for_capacity(
+                        &hop.join("c.sock"),
+                        capacity,
+                    )
+                    .map_err(|_| "S18_RETAINED_TRANSPORT")?,
                 ),
                 verifier,
             )

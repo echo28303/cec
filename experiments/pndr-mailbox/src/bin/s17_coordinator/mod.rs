@@ -1,7 +1,7 @@
 //! S17's finite owner-local join. Provider children host both independently
 //! granted owner namespaces; all writes still cross the actual mailbox API.
 use super::*;
-use pndr_mailbox::{store::Store, Node};
+use pndr_mailbox::{Node, store::Store};
 use std::{
     fs::{File, OpenOptions},
     os::unix::{fs::OpenOptionsExt, process::ExitStatusExt},
@@ -10,9 +10,9 @@ use std::{
 };
 mod controls;
 mod delivery;
-mod s18;
 #[cfg(test)]
 mod native_batch_tests;
+mod s18;
 use delivery::RecipientDelivery;
 
 const TAG: &[u8] = b"PNDRS17D\x01";
@@ -47,11 +47,12 @@ struct Driver {
 // This is admission planning only: outstanding unreceipted reservations remain
 // the provider ledger's authority and a failed deposit is never rerouted.
 fn native_archive_slot(
+    capacity: w::Capacity,
     puts: &[p::Capability],
     receipts: &[p::Receipt],
     blobs: &[Vec<u8>],
 ) -> Result<usize> {
-    const CONTROL_BYTES: u64 = 38980;
+    let control_bytes = control_bytes(capacity);
     l::need(puts.len() == 3 && !blobs.is_empty())?;
     let mut used = [(0u64, 0u64); 3];
     for receipt in receipts {
@@ -68,23 +69,28 @@ fn native_archive_slot(
     }
     let control = puts[2].grant();
     l::need(
-        u64::from(control.max_object) >= CONTROL_BYTES
+        u64::from(control.max_object) >= control_bytes
             && used[2]
                 .0
                 .checked_add(1)
                 .is_some_and(|n| n <= u64::from(control.max_objects))
             && used[2]
                 .1
-                .checked_add(CONTROL_BYTES)
+                .checked_add(control_bytes)
                 .is_some_and(|n| n <= control.max_bytes),
     )?;
     let bytes = blobs.iter().try_fold(0u64, |total, blob| {
         total.checked_add(blob.len() as u64).ok_or(Error::Busy)
     })?;
-    for slot in [1, 0, 2] {
+    let slots: &[usize] = if capacity == w::Capacity::S18LabV1 {
+        &[1, 0]
+    } else {
+        &[1, 0, 2]
+    };
+    for &slot in slots {
         let grant = puts[slot].grant();
         let reserved_objects = u64::from(slot == 2);
-        let reserved_bytes = if slot == 2 { CONTROL_BYTES } else { 0 };
+        let reserved_bytes = if slot == 2 { control_bytes } else { 0 };
         if blobs
             .iter()
             .all(|blob| blob.len() <= grant.max_object as usize)
@@ -104,6 +110,58 @@ fn native_archive_slot(
     }
     Err(Error::Busy)
 }
+// All framing bounds come from the independently retained original Pair.
+// A request cannot negotiate capacity through its body or declared length.
+fn upload_object_limit(capacity: w::Capacity) -> usize {
+    match capacity {
+        w::Capacity::Legacy => 54,
+        w::Capacity::S18LabV1 => 3 + capacity.max_members(),
+    }
+}
+fn upload_object_count_allowed(capacity: w::Capacity, count: usize) -> bool {
+    count > 0 && count <= upload_object_limit(capacity)
+}
+fn coordinator_request_limit(capacity: w::Capacity) -> usize {
+    (1 + upload_object_limit(capacity) * (65536 + 6)).max(8 * 1024 * 1024)
+}
+fn coordinator_request_length_allowed(capacity: w::Capacity, length: usize) -> bool {
+    length <= coordinator_request_limit(capacity)
+}
+fn coordinator_response_limit(capacity: w::Capacity) -> usize {
+    // Two providers, each with recipient triplet and complete sender closure.
+    // Four bounded authenticated catalogs and protection-receipt sections.
+    (2 * (3 + capacity.max_members()) * (65536 + 144)
+        + 4 * (4096 + 256 * (c::MAX_EVENT + 4) + capacity.max_sets() * 3130))
+        .max(16 * 1024 * 1024)
+}
+fn coordinator_response_length_allowed(capacity: w::Capacity, length: usize) -> bool {
+    length <= coordinator_response_limit(capacity)
+}
+fn bounded_native_response(capacity: w::Capacity, result: Result<Vec<u8>>) -> Vec<u8> {
+    native_response(
+        result
+            .and_then(|body| {
+                l::need(coordinator_response_length_allowed(capacity, body.len()))?;
+                Ok(body)
+            })
+            .map_err(l::ObservationExchangeError::Fault),
+    )
+}
+
+fn control_bytes(capacity: w::Capacity) -> u64 {
+    match capacity {
+        w::Capacity::Legacy => 38980,
+        w::Capacity::S18LabV1 => 61129,
+    }
+}
+
+fn control_plain_bytes(capacity: w::Capacity) -> usize {
+    match capacity {
+        w::Capacity::Legacy => 32768,
+        w::Capacity::S18LabV1 => 51200,
+    }
+}
+
 fn service(o: l::Original) -> Service {
     Service {
         endpoint: o.root.join("m.sock"),
@@ -148,6 +206,7 @@ fn coordinator(
 }
 fn pair(original: [u8; 160], a: &l::Original, b: &l::Original, m: &Metrics) -> w::Pair {
     w::Pair {
+        capacity: l::original_capacity(a),
         original,
         domains: [a, b].map(|o| w::Domain {
             service: *o.enrollment.pin.service(),
@@ -336,8 +395,18 @@ fn provision(
         [b.root.clone(), br.root.clone()],
     ];
     let mut driver = assemble_driver(
-        root, alice, clock.clone(), owner_backend, owner_worker_path,
-        owner_worker_hash, originals, a, ar, b, br, [l::random()?, l::random()?],
+        root,
+        alice,
+        clock.clone(),
+        owner_backend,
+        owner_worker_path,
+        owner_worker_hash,
+        originals,
+        a,
+        ar,
+        b,
+        br,
+        [l::random()?, l::random()?],
     )?;
     for (i, group) in groups.iter().enumerate() {
         let plan = root.join(format!("provider-{i}.plan"));
@@ -415,7 +484,14 @@ impl Driver {
             5,
             &[&dir.join("control"), &dir.join("control-restored")],
         )?;
-        l::need(l::read(&dir.join("control-restored"), 32768)?.as_slice() == intent)?;
+        l::need(
+            l::read(
+                &dir.join("control-restored"),
+                control_plain_bytes(self.sender.pair.capacity),
+            )?
+            .as_slice()
+                == intent,
+        )?;
         let control = l::read(&dir.join("control"), 65536)?;
         // Deliberately retain the old writer credential. A genuine committed
         // fence must make it stale, not silently grant this actor a successor.
@@ -423,7 +499,11 @@ impl Driver {
     }
     fn invoke_owner(&self, dir: &Path, role: u8, paths: &[&Path]) -> Result<()> {
         use std::os::{fd::AsRawFd, unix::process::CommandExt};
-        let mut plan = b"PNDRS17A\x01".to_vec();
+        let mut plan = if self.sender.pair.capacity == w::Capacity::S18LabV1 {
+            b"PNDRS17A\x02".to_vec()
+        } else {
+            b"PNDRS17A\x01".to_vec()
+        };
         plan.push(role);
         path_blob(&mut plan, &self.sender.original)?;
         path_blob(&mut plan, &self.owner_backend)?;
@@ -482,6 +562,9 @@ impl Driver {
         let archive = r.take(n)?;
         r.end()?;
         self.publication_serial = self.publication_serial.checked_add(1).ok_or(Error::Busy)?;
+        l::need(
+            self.sender.pair.capacity != w::Capacity::S18LabV1 || self.publication_serial <= 6,
+        )?;
         let dir = self
             .sender
             .work
@@ -515,6 +598,10 @@ impl Driver {
         )?;
         let mut blobs = vec![l::read(&dir.join("capsule"), 65536)?.to_vec()];
         let stream = l::read(&dir.join("stream"), 4 * 1024 * 1024)?;
+        l::need(
+            self.sender.pair.capacity != w::Capacity::S18LabV1
+                || (stream.len() <= 1_500_000 && blobs[0].len() <= 5623),
+        )?;
         for chunk in stream.chunks(65536) {
             blobs.push(chunk.to_vec());
         }
@@ -541,14 +628,39 @@ impl Driver {
                 },
             );
             l::need(
-                members.len() + blobs.len() + 1 <= w::MAX_MEMBERS
-                    && sets.len() + blobs.len().div_ceil(8) + 1 <= w::MAX_SETS,
+                members.len() + blobs.len() + 1 <= self.sender.pair.capacity.max_members()
+                    && sets.len() + blobs.len().div_ceil(8) + 1
+                        <= self.sender.pair.capacity.max_sets(),
             )?;
             let catalog = self.sender.catalog(domain)?;
             let slot = native_archive_slot(
+                self.sender.pair.capacity,
                 &self.sender.services[domain].puts,
                 catalog.objects(),
                 &blobs,
+            )?;
+            let mut planned = Vec::new();
+            for (batch, chunk) in blobs.chunks(8).enumerate() {
+                planned.push(self.sender.proposed_set(
+                    &dir,
+                    domain,
+                    batch,
+                    slot,
+                    chunk.iter().map(|b| b.len() as u32).collect(),
+                )?);
+            }
+            planned.push(self.sender.proposed_set(
+                &dir,
+                domain,
+                127,
+                2,
+                vec![control_bytes(self.sender.pair.capacity) as u32],
+            )?);
+            l::schedule_preflight_for_capacity(
+                &catalog,
+                &planned,
+                (blobs.len() + 1) as u64,
+                self.sender.pair.capacity,
             )?;
             plans.push((members, sets, slot));
         }
@@ -590,9 +702,13 @@ impl Driver {
                 .extend(new.iter().cloned());
             let root = encode_association(&new[0]);
             members.extend(new.iter().map(encode_association));
-            let proposal = self
-                .sender
-                .proposed_set(&dir, domain, 127, 2, vec![38980])?;
+            let proposal = self.sender.proposed_set(
+                &dir,
+                domain,
+                127,
+                2,
+                vec![control_bytes(self.sender.pair.capacity) as u32],
+            )?;
             let mut reference = [0; 64];
             reference[..32].copy_from_slice(&proposal.0);
             reference[32..].copy_from_slice(&proposal.1);
@@ -609,6 +725,7 @@ impl Driver {
             .ok_or(Error::Denied)?
             .fields();
         let mut statement = w::Statement {
+            capacity: self.sender.pair.capacity,
             pair: checked(self.sender.pair.identity())?,
             request: self.sender.id(&dir.join("publication-request"))?,
             kind: w::PUBLISH,
@@ -635,7 +752,14 @@ impl Driver {
             5,
             &[&dir.join("control"), &dir.join("control-restored")],
         )?;
-        l::need(l::read(&dir.join("control-restored"), 32768)?.as_slice() == intent)?;
+        l::need(
+            l::read(
+                &dir.join("control-restored"),
+                control_plain_bytes(self.sender.pair.capacity),
+            )?
+            .as_slice()
+                == intent,
+        )?;
         let control = l::read(&dir.join("control"), 65536)?;
         for domain in 0..2 {
             let member = self.sender.deposit(&dir, domain, 127, 2, &control)?;
@@ -672,13 +796,21 @@ impl Driver {
     fn objects(&mut self, body: &[u8]) -> Result<Vec<u8>> {
         let mut r = l::Cursor::new(body);
         let n = r.byte()? as usize;
-        l::need(n > 0 && n <= 54)?;
+        l::need(upload_object_count_allowed(self.sender.pair.capacity, n))?;
         let mut objects: [std::collections::BTreeMap<usize, Vec<u8>>; 2] =
             std::array::from_fn(|_| std::collections::BTreeMap::new());
         for _ in 0..n {
             let scope = r.byte()? as usize;
             let slot = r.byte()? as usize;
-            l::need(scope < 2 && slot < if scope == 0 { 3 } else { 54 })?;
+            l::need(
+                scope < 2
+                    && slot
+                        < if scope == 0 {
+                            3
+                        } else {
+                            self.sender.pair.capacity.max_members()
+                        },
+            )?;
             let bytes = r.blob(65536)?;
             l::need(!bytes.is_empty() && objects[scope].insert(slot, bytes.to_vec()).is_none())?;
         }
@@ -793,7 +925,15 @@ impl Driver {
                         .extend(self.native_upload[domain].receipts.clone());
                 }
                 let u = &combined;
-                l::need(u.members.len() <= 54 && u.receipts.len() <= 12)?;
+                l::need(
+                    u.members.len()
+                        <= if scope == 0 && self.sender.pair.capacity == w::Capacity::S18LabV1 {
+                            3
+                        } else {
+                            self.sender.pair.capacity.max_members()
+                        }
+                        && u.receipts.len() <= self.sender.pair.capacity.max_sets(),
+                )?;
                 let q = if let Some(challenges) = challenges {
                     challenges[domain * 2 + scope as usize]
                 } else {
@@ -859,6 +999,10 @@ impl Driver {
                 }
             }
         }
+        l::need(coordinator_response_length_allowed(
+            self.sender.pair.capacity,
+            out.len(),
+        ))?;
         Ok(out)
     }
     fn coverage_digest(&self, obligation: p::Id, until: u64) -> Result<p::Id> {
@@ -950,8 +1094,12 @@ impl Driver {
                     members.push(member);
                 }
             }
-            l::need(members.len() < w::MAX_MEMBERS && sets.len() < w::MAX_SETS)?;
-            let proposal = c.proposed_set(&dir, i, 0, 2, vec![38980])?;
+            l::need(
+                members.len() < c.pair.capacity.max_members()
+                    && sets.len() < c.pair.capacity.max_sets(),
+            )?;
+            let proposal =
+                c.proposed_set(&dir, i, 0, 2, vec![control_bytes(c.pair.capacity) as u32])?;
             let mut reference = [0; 64];
             reference[..32].copy_from_slice(&proposal.0);
             reference[32..].copy_from_slice(&proposal.1);
@@ -984,6 +1132,7 @@ impl Driver {
             }
         }
         let statement = w::Statement {
+            capacity: c.pair.capacity,
             pair: checked(c.pair.identity())?,
             request: c.id(&dir.join("publication-request"))?,
             kind: if fence { w::FENCE } else { w::PUBLISH },
@@ -1085,7 +1234,7 @@ impl Driver {
             }
             24 => {
                 l::need(body.is_empty())?;
-                l::need(self.native_copies.len() <= 54)?;
+                l::need(self.native_copies.len() <= self.sender.pair.capacity.max_members())?;
                 let mut out = vec![self.native_copies.len() as u8];
                 for (kind, bytes) in &self.native_copies {
                     out.push(*kind);
@@ -1225,7 +1374,7 @@ fn run() -> Result<()> {
     let args: Vec<_> = std::env::args_os().collect();
     l::need(args.len() == 2)?;
     let raw = l::read(Path::new(&args[1]), 8192)?;
-    if raw.starts_with(s18::TAG) {
+    if raw.starts_with(s18::TAG) || raw.starts_with(s18::CAPACITY_TAG) {
         return s18::run(&raw);
     }
     let mut r = l::Cursor::new(&raw);
@@ -1296,7 +1445,10 @@ fn run() -> Result<()> {
             .and_then(|_| stream.read_exact(&mut len))
             .map_err(|_| Error::StorageUnavailable)?;
         let n = u64::from_be_bytes(len) as usize;
-        l::need(n <= 8 * 1024 * 1024)?;
+        l::need(coordinator_request_length_allowed(
+            d.sender.pair.capacity,
+            n,
+        ))?;
         let mut body = zeroize::Zeroizing::new(vec![0; n]);
         stream
             .read_exact(&mut body)
@@ -1307,7 +1459,7 @@ fn run() -> Result<()> {
             let _ = stream.shutdown(std::net::Shutdown::Both);
             continue;
         }
-        let out = native_response(result.map_err(l::ObservationExchangeError::Fault));
+        let out = bounded_native_response(d.sender.pair.capacity, result);
         stream
             .write_all(&out)
             .map_err(|_| Error::PersistenceUncertain)?;

@@ -10,7 +10,7 @@ use super::journal::{self as j, Capability12};
 use super::{Store, durability};
 use rocksdb::WriteBatch;
 use std::collections::{BTreeMap, BTreeSet};
-use wire::{Id, Pair, Record, Statement};
+use wire::{Capacity, Id, Pair, Record, Statement};
 use zeroize::Zeroizing;
 
 const MARKER: &[u8] = b"v\x01";
@@ -213,10 +213,14 @@ fn key(prefix: u8, id: &Id) -> Vec<u8> {
 struct Cursor<'a> {
     b: &'a [u8],
     p: usize,
+    capacity: Capacity,
 }
 impl<'a> Cursor<'a> {
     fn new(b: &'a [u8]) -> Self {
-        Self { b, p: 0 }
+        Self::with_capacity(b, Capacity::Legacy)
+    }
+    fn with_capacity(b: &'a [u8], capacity: Capacity) -> Self {
+        Self { b, p: 0, capacity }
     }
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         let e = self.p.checked_add(n).ok_or(Error::Invalid)?;
@@ -237,7 +241,7 @@ impl<'a> Cursor<'a> {
     }
     fn blob(&mut self) -> Result<&'a [u8]> {
         let n = u32::from_be_bytes(self.take(4)?.try_into().map_err(|_| Error::Invalid)?) as usize;
-        if n > MAX_BODY {
+        if n > self.capacity.max_body() {
             return Err(Error::Invalid);
         }
         self.take(n)
@@ -379,9 +383,9 @@ impl PublicationScope {
         out.extend(self.initial.encode());
         Ok(out)
     }
-    fn parse(arrangement: Id, raw: &[u8]) -> Result<Self> {
+    fn parse(arrangement: Id, raw: &[u8], capacity: Capacity) -> Result<Self> {
         let mut c = Cursor::new(raw);
-        let pair = checked(Pair::parse(c.blob()?))?;
+        let pair = checked(Pair::parse_for_capacity(c.blob()?, capacity))?;
         let domain = c.byte()? as usize;
         let initial = State::parse(c.take(208)?)?;
         c.end()?;
@@ -449,14 +453,17 @@ impl Transaction {
         for r in &self.records {
             blob(&mut v, r.bytes())
         }
-        if v.len() > MAX_BODY {
+        if v.len() > self.statement.capacity.max_body() {
             return Err(Error::Invalid);
         }
         Ok(v)
     }
     pub fn parse(raw: &[u8], pair: &Pair) -> Result<Self> {
-        let mut c = Cursor::new(raw);
-        let statement = checked(Statement::parse(c.blob()?))?;
+        if raw.len() > pair.capacity.max_body() {
+            return Err(Error::Invalid);
+        }
+        let mut c = Cursor::with_capacity(raw, pair.capacity);
+        let statement = checked(Statement::parse_for_capacity(c.blob()?, pair.capacity))?;
         let n = c.byte()? as usize;
         if n > 5 {
             return Err(Error::Invalid);
@@ -507,6 +514,20 @@ impl Observation {
 }
 
 impl Store {
+    /// Profile authority comes from original enrollment configuration, whose
+    /// digest is also bound by the signed journal capabilities.
+    pub fn publication_capacity(&self) -> Result<Capacity> {
+        let e = self.enrollment12()?;
+        let capacity = self.config.capacity;
+        if self.fc()?.policy.capacity != capacity
+            || (capacity == Capacity::S18LabV1
+                && e.lane.config
+                    != wire::s18_config_binding(e.namespace, e.account, e.policy, e.lane.lane))
+        {
+            return Err(Error::Denied);
+        }
+        Ok(capacity)
+    }
     pub(super) fn publication_enrolled(&self) -> Result<bool> {
         Ok(
             self.publication_original_enrolled()?
@@ -519,7 +540,10 @@ impl Store {
     fn publication_original_context(&self) -> Result<(Pair, usize)> {
         let raw = self.required(MARKER, 512)?;
         let mut r = Cursor::new(&raw);
-        let pair = checked(Pair::parse(r.blob()?))?;
+        let pair = checked(Pair::parse_for_capacity(
+            r.blob()?,
+            self.publication_capacity()?,
+        ))?;
         let domain = r.byte()? as usize;
         r.end()?;
         if domain > 1 {
@@ -553,6 +577,7 @@ impl Store {
             if d.service != *e.pin.service()
                 || d.key != *e.pin.public_key()
                 || d.enrollment != e.identity(&self.metrics)
+                || context.pair.capacity != self.publication_capacity()?
                 || context.anchor == ZERO
             {
                 return Err(Error::Denied);
@@ -574,7 +599,11 @@ impl Store {
                 initial,
             };
             if let Some(raw) = self.read(&scope.row(b'v', None), 1024)? {
-                let retained = PublicationScope::parse(context.arrangement, &raw)?;
+                let retained = PublicationScope::parse(
+                    context.arrangement,
+                    &raw,
+                    self.publication_capacity()?,
+                )?;
                 if retained.encode()? != scope.encode()? {
                     return Err(Error::IntegrityFailure);
                 }
@@ -638,9 +667,12 @@ impl Store {
     }
     fn publication_statement_in(&self, id: &Id, scope: &PublicationScope) -> Result<Statement> {
         let raw = self
-            .read(&scope.row(b'x', Some(id)), wire::MAX_STATEMENT)?
+            .read(
+                &scope.row(b'x', Some(id)),
+                scope.pair.capacity.max_statement(),
+            )?
             .ok_or(Error::MissingObject)?;
-        let s = checked(Statement::parse(&raw))?;
+        let s = checked(Statement::parse_for_capacity(&raw, scope.pair.capacity))?;
         if checked(s.identity())? != *id {
             return Err(Error::IntegrityFailure);
         }
@@ -732,7 +764,7 @@ impl Store {
         let _g = self.write.lock().map_err(|_| Error::StorageUnavailable)?;
         self.guarded((|| {
             self.audit_inner()?;
-            if domain > 1 || initial_head != ZERO {
+            if domain > 1 || initial_head != ZERO || pair.capacity != self.publication_capacity()? {
                 return Err(Error::Invalid);
             }
             let mut marker = Vec::new();
@@ -804,6 +836,12 @@ impl Store {
         phase: u8,
         peer: Id,
     ) -> Result<Record> {
+        if s.capacity != pair.capacity
+            || pair.capacity != self.publication_capacity()?
+            || s.pair != checked(pair.identity())?
+        {
+            return Err(Error::Denied);
+        }
         let record = self.signer.publication_record(
             wire::RecordFields {
                 pair: checked(pair.identity())?,
@@ -896,6 +934,9 @@ impl Store {
         domain: usize,
         hold: bool,
     ) -> Result<Tx> {
+        if s.capacity != self.publication_capacity()? {
+            return Err(Error::Denied);
+        }
         let encoded = checked(s.encode())?;
         if self
             .read(&self.publication_row_key(b'i', &s.request)?, 32)?
@@ -949,7 +990,8 @@ impl Store {
         s: &Statement,
         state: &State,
     ) -> Result<()> {
-        if s.pair != checked(pair.identity())?
+        if s.capacity != pair.capacity
+            || s.pair != checked(pair.identity())?
             || s.generation != state.generation
             || s.session != state.session
             || s.native.parent != state.head
@@ -1703,13 +1745,17 @@ impl Store {
         Ok(rows)
     }
     pub(super) fn publication_key(&self, k: &[u8], v: &[u8]) -> bool {
+        let maximum = self
+            .publication_capacity()
+            .unwrap_or(Capacity::Legacy)
+            .max_statement();
         (k.len() >= 34
             && k[1] == 3
             && match k[0] {
                 b'v' => k.len() == 34 && v.len() <= 1024,
                 b'w' => k.len() == 34 && v.len() == 208,
                 b'g' => k.len() == 34 && v.len() == j::CAP_LEN12,
-                b'x' => k.len() == 66 && v.len() <= wire::MAX_STATEMENT,
+                b'x' => k.len() == 66 && v.len() <= maximum,
                 b'y' => k.len() == 66 && v.len() == RECORD_LEN,
                 b'z' => k.len() == 66 && v.len() == send_wire::RECORD_LEN,
                 b'd' => k.len() == 66 && v.len() <= wire::MAX_TRANSACTIONS * 32,
@@ -1722,7 +1768,7 @@ impl Store {
             || (k == FUNDING && v.len() == 32)
             || (k.len() == 34
                 && match k[0] {
-                    b'x' => v.len() <= wire::MAX_STATEMENT,
+                    b'x' => v.len() <= maximum,
                     b'y' => v.len() == RECORD_LEN,
                     b'z' => v.len() == send_wire::RECORD_LEN,
                     b'd' => v.len() <= wire::MAX_TRANSACTIONS * 32,
@@ -1792,7 +1838,7 @@ impl Store {
             it.next()
         }
         it.status().map_err(|_| Error::IntegrityFailure)?;
-        if actual != expected_keys || bytes > wire::RESERVED_METADATA {
+        if actual != expected_keys || bytes > self.publication_capacity()?.reserved_metadata() {
             return Err(Error::IntegrityFailure);
         }
         Ok(())
@@ -1974,8 +2020,11 @@ impl Store {
                 .ok_or(Error::IntegrityFailure)?
                 .try_into()
                 .map_err(|_| Error::IntegrityFailure)?;
-            let scope =
-                PublicationScope::parse(arrangement, it.value().ok_or(Error::IntegrityFailure)?)?;
+            let scope = PublicationScope::parse(
+                arrangement,
+                it.value().ok_or(Error::IntegrityFailure)?,
+                self.publication_capacity()?,
+            )?;
             let context = self.migration_publication_context_for(arrangement)?;
             let e = self.enrollment12()?;
             let d = &scope.pair.domains[scope.domain];
@@ -1988,6 +2037,7 @@ impl Store {
                 || d.service != *e.pin.service()
                 || d.key != *e.pin.public_key()
                 || d.enrollment != e.identity(&self.metrics)
+                || scope.pair.capacity != self.publication_capacity()?
             {
                 return Err(Error::IntegrityFailure);
             }
@@ -2362,7 +2412,9 @@ impl Store {
             EscapeIndexCorruption::Empty => batch.put(&key, b""),
             EscapeIndexCorruption::Malformed => batch.put(&key, [0u8; 31]),
         }
-        self.db.write_opt(batch, &durability()).map_err(|_| Error::PersistenceUncertain)
+        self.db
+            .write_opt(batch, &durability())
+            .map_err(|_| Error::PersistenceUncertain)
     }
 }
 
@@ -2387,6 +2439,17 @@ impl Header {
         pin: &super::super::protocol::Pin,
         m: &super::super::Metrics,
     ) -> Result<Self> {
+        Self::parse_for_capacity(declared, raw, pin, m, Capacity::Legacy)
+    }
+    /// Call with capacity derived from the provider's original enrollment before
+    /// allocating a body. A request or capability payload cannot select it.
+    pub fn parse_for_capacity(
+        declared: usize,
+        raw: &[u8],
+        pin: &super::super::protocol::Pin,
+        m: &super::super::Metrics,
+        capacity: Capacity,
+    ) -> Result<Self> {
         if raw.len() != HEADER
             || &raw[..9] != b"PNDRPUBQ\x01"
             || !(PREPARE..=GET_ESCAPE_FOR).contains(&raw[9])
@@ -2395,7 +2458,7 @@ impl Header {
         }
         let length =
             u32::from_be_bytes(raw[412..416].try_into().map_err(|_| Error::Invalid)?) as usize;
-        if length > MAX_BODY
+        if length > capacity.max_body()
             || HEADER.checked_add(length) != Some(declared)
             || declared + 4 > MAX_WIRE
         {
@@ -2412,7 +2475,22 @@ impl Header {
     }
 }
 pub fn request(op: u8, cap: &Capability12, query: Id, body: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-    if !(PREPARE..=GET_ESCAPE_FOR).contains(&op) || body.len() > MAX_BODY {
+    request_for_capacity(op, cap, query, body, Capacity::Legacy)
+}
+pub fn request_for_capacity(
+    op: u8,
+    cap: &Capability12,
+    query: Id,
+    body: &[u8],
+    capacity: Capacity,
+) -> Result<Zeroizing<Vec<u8>>> {
+    if !(PREPARE..=GET_ESCAPE_FOR).contains(&op)
+        || body.len() > capacity.max_body()
+        || HEADER
+            .checked_add(body.len())
+            .and_then(|n| n.checked_add(4))
+            .is_none_or(|n| n > MAX_WIRE)
+    {
         return Err(Error::Invalid);
     }
     let mut v = Zeroizing::new(((HEADER + body.len()) as u32).to_be_bytes().to_vec());
@@ -2466,9 +2544,13 @@ impl Store {
         if !self.migration_enabled()? {
             return Ok(active.pair);
         }
-        let mut c = Cursor::new(body);
+        let capacity = self.publication_capacity()?;
+        let mut c = Cursor::with_capacity(body, capacity);
         let (statement_pair, id) = match op {
-            PREPARE | RESOLVE => (Some(checked(Statement::parse(c.blob()?))?.pair), None),
+            PREPARE | RESOLVE => (
+                Some(checked(Statement::parse_for_capacity(c.blob()?, capacity))?.pair),
+                None,
+            ),
             COMMIT | ABORT | SETTLE => (None, Some(c.id()?)),
             _ => return Ok(active.pair),
         };
@@ -2484,15 +2566,16 @@ impl Store {
         Ok(active.pair)
     }
     pub fn handle_publication(&self, h: &Header, body: &[u8]) -> Result<Vec<u8>> {
-        if body.len() != h.length {
+        if body.len() != h.length || body.len() > self.publication_capacity()?.max_body() {
             return Err(Error::Invalid);
         }
         self.authorize_publication_header(&h.capability)?;
         let pair = self.publication_request_pair(h.op, body)?;
-        let mut r = Cursor::new(body);
+        let capacity = self.publication_capacity()?;
+        let mut r = Cursor::with_capacity(body, capacity);
         let out = match h.op {
             PREPARE => {
-                let s = checked(Statement::parse(r.blob()?))?;
+                let s = checked(Statement::parse_for_capacity(r.blob()?, capacity))?;
                 let p = r.blob()?;
                 let peer = if p.is_empty() {
                     None
@@ -2518,7 +2601,7 @@ impl Store {
                     .to_vec()
             }
             RESOLVE => {
-                let s = checked(Statement::parse(r.blob()?))?;
+                let s = checked(Statement::parse_for_capacity(r.blob()?, capacity))?;
                 let a = checked(Record::parse(r.blob()?, &pair))?;
                 let d = checked(Record::parse(r.blob()?, &pair))?;
                 r.end()?;
@@ -2551,7 +2634,7 @@ impl Store {
                 self.publication_current(&h.capability)?.encode()?
             }
             WRITER => {
-                let s = checked(Statement::parse(r.blob()?))?;
+                let s = checked(Statement::parse_for_capacity(r.blob()?, capacity))?;
                 let mut raw = Vec::new();
                 for _ in 0..5 {
                     raw.push(r.blob()?)
@@ -2629,8 +2712,17 @@ pub(crate) fn response(op: u8, query: &Id, value: Result<Vec<u8>>) -> Zeroizing<
     v
 }
 pub fn response_body<'a>(raw: &'a [u8], op: u8, query: &Id) -> Result<&'a [u8]> {
+    response_body_for_capacity(raw, op, query, Capacity::Legacy)
+}
+pub fn response_body_for_capacity<'a>(
+    raw: &'a [u8],
+    op: u8,
+    query: &Id,
+    capacity: Capacity,
+) -> Result<&'a [u8]> {
     if raw.len() < 47
-        || raw.len() > MAX_BODY + 47
+        || raw.len() > capacity.max_body() + 47
+        || raw.len() > MAX_WIRE
         || u32::from_be_bytes(raw[..4].try_into().map_err(|_| Error::Invalid)?) as usize
             != raw.len() - 4
         || &raw[4..13] != b"PNDRPUBR\x01"

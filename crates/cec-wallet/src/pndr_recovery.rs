@@ -474,30 +474,59 @@ pub(crate) fn export_joint(
     original: &Original,
     path: &Path,
 ) -> Result<JointDescriptor> {
+    export_joint_staged(store, original, path, &mut "START")
+}
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+pub(crate) fn diagnose_joint_export(
+    store: &mut WalletStore,
+    original: &Original,
+    path: &Path,
+) -> (Result<JointDescriptor>, &'static str) {
+    let mut stage = "START";
+    let result = export_joint_staged(store, original, path, &mut stage);
+    (result, stage)
+}
+fn export_joint_staged(
+    store: &mut WalletStore,
+    original: &Original,
+    path: &Path,
+    stage: &mut &'static str,
+) -> Result<JointDescriptor> {
+    *stage = "ENSURE_COMMITTED";
     store.ensure_committed()?;
+    *stage = "CAPTURE_JOINT";
     let selected = pndr_native::capture_joint(&mut store.engine)?;
     // Mutable actor backup jobs are outside the selected financial archive.
     // A live job must finish or remain explicitly guarded; it is never omitted
     // and silently promoted as a completed recovery closure.
+    *stage = "CHECK_RUNTIME_JOBS";
     if !store.runtime_job_active(None, 1)?.is_empty() {
         return Err(WalletError::RecoveryGuarded);
     }
+    *stage = "READ_METADATA_FEE";
     let fee = store
         .metadata()?
         .binding
         .as_ref()
         .ok_or(WalletError::Network)?
         .fee;
+    *stage = "CHECK_RECOVERED_BINDING";
     store.check_recovered_joint_binding(&joint_context(original), fee)?;
+    *stage = "CHECK_ORIGINAL_CONTEXT";
     if selected.wallet != original.0[128..] || selected.context != joint_context_hash(original)? {
         return Err(WalletError::Network);
     }
+    *stage = "AUDIT_STORE";
     store.audit()?;
+    *stage = "AUDIT_EXPORT_ENGINE";
     audit_export_engine(&mut store.engine)?;
+    *stage = "AUDIT_ANCESTRY";
     pndr_native::ancestry(&mut store.engine)?;
+    *stage = "AUDIT_RUNTIME";
     audit_joint_runtime(store)?;
+    *stage = "WRITE_BOUNDED_ARCHIVE";
     pndr_native::export_joint_bounded(&mut store.engine, path)?;
-    describe_joint_archive(store, original, path)
+    describe_joint_archive_staged(store, original, path, stage)
 }
 /// Construct actual owner DATA from one already materialized native archive
 /// and its owned store. No second export, source path or expected projection
@@ -507,20 +536,36 @@ pub(crate) fn describe_joint_archive(
     original: &Original,
     path: &Path,
 ) -> Result<JointDescriptor> {
+    describe_joint_archive_staged(store, original, path, &mut "START")
+}
+fn describe_joint_archive_staged(
+    store: &mut WalletStore,
+    original: &Original,
+    path: &Path,
+    stage: &mut &'static str,
+) -> Result<JointDescriptor> {
+    *stage = "DESCRIPTOR_ENSURE_COMMITTED";
     store.ensure_committed()?;
+    *stage = "DESCRIPTOR_CAPTURE_JOINT";
     let selected = pndr_native::capture_joint(&mut store.engine)?;
+    *stage = "DESCRIPTOR_METADATA_FEE";
     let fee = store
         .metadata()?
         .binding
         .as_ref()
         .ok_or(WalletError::Network)?
         .fee;
+    *stage = "DESCRIPTOR_RECOVERED_BINDING";
     store.check_recovered_joint_binding(&joint_context(original), fee)?;
+    *stage = "DESCRIPTOR_ORIGINAL_CONTEXT";
     if selected.wallet != original.0[128..] || selected.context != joint_context_hash(original)? {
         return Err(WalletError::Network);
     }
+    *stage = "DESCRIPTOR_INSPECTION";
     let inspected = inspection(store, path)?;
+    *stage = "DESCRIPTOR_ARCHIVE_DIGEST";
     let (archive, archive_length) = pndr_native::archive_digest(path)?;
+    *stage = "DESCRIPTOR_ARCHIVE_MATCH";
     if archive != inspected.archive {
         return Err(WalletError::Artifact);
     }
@@ -531,9 +576,12 @@ pub(crate) fn describe_joint_archive(
         inspection: inspected,
         archive_length,
     };
+    *stage = "DESCRIPTOR_CHECK_STORE";
     d.check_store(store)?;
     // A descriptor that cannot fit the versioned protocol is never published.
+    *stage = "DESCRIPTOR_ENCODE";
     let _ = d.encode()?;
+    *stage = "COMPLETE";
     Ok(d)
 }
 fn equal_inspection(a: &Inspection, b: &Inspection) -> bool {
@@ -1714,6 +1762,20 @@ impl PinnedArchiveWorker {
         Ok(Self { executable })
     }
     fn invoke(&self, root: &Path, role: u8, paths: &[&Path]) -> Result<()> {
+        self.invoke_for_capacity(
+            root,
+            role,
+            paths,
+            cec_core::pndr_publication::Capacity::Legacy,
+        )
+    }
+    fn invoke_for_capacity(
+        &self,
+        root: &Path,
+        role: u8,
+        paths: &[&Path],
+        capacity: cec_core::pndr_publication::Capacity,
+    ) -> Result<()> {
         use std::{
             io::Write,
             os::{
@@ -1723,7 +1785,13 @@ impl PinnedArchiveWorker {
             process::{Command, Stdio},
             time::{Duration, Instant},
         };
-        let mut request = b"PNDRS17A\x01".to_vec();
+        let mut request = match capacity {
+            cec_core::pndr_publication::Capacity::Legacy => b"PNDRS17A\x01".to_vec(),
+            cec_core::pndr_publication::Capacity::S18LabV1 if matches!(role, 4 | 5) => {
+                b"PNDRS17A\x02".to_vec()
+            }
+            _ => return Err(WalletError::Artifact),
+        };
         request.push(role);
         for path in paths {
             let raw = path.to_str().ok_or(WalletError::Permissions)?.as_bytes();
@@ -1872,7 +1940,27 @@ impl PinnedArchiveWorker {
         plain: &[u8],
         private_root: &Path,
     ) -> Result<Vec<u8>> {
-        if plain.is_empty() || plain.len() > 32768 {
+        self.protect_owner_record_for_capacity(
+            original,
+            backend,
+            plain,
+            private_root,
+            cec_core::pndr_publication::Capacity::Legacy,
+        )
+    }
+    pub(crate) fn protect_owner_record_for_capacity(
+        &self,
+        original: &Original,
+        backend: &Path,
+        plain: &[u8],
+        private_root: &Path,
+        capacity: cec_core::pndr_publication::Capacity,
+    ) -> Result<Vec<u8>> {
+        let limit = match capacity {
+            cec_core::pndr_publication::Capacity::Legacy => 32768,
+            cec_core::pndr_publication::Capacity::S18LabV1 => capacity.max_statement(),
+        };
+        if plain.is_empty() || plain.len() > limit {
             return Err(WalletError::Limit);
         }
         let root = self.new_root(private_root)?;
@@ -1881,10 +1969,20 @@ impl PinnedArchiveWorker {
         let input = root.join("owner-plain");
         self.write_private(&input, plain)?;
         let cipher = root.join("owner-cipher");
-        self.invoke(&root, 4, &[&original_path, backend, &input, &cipher])?;
+        self.invoke_for_capacity(
+            &root,
+            4,
+            &[&original_path, backend, &input, &cipher],
+            capacity,
+        )?;
         let recovered = root.join("owner-recovered");
-        self.invoke(&root, 5, &[&original_path, backend, &cipher, &recovered])?;
-        let reopened = Zeroizing::new(crate::secret_store::read_private(&recovered, 32768)?);
+        self.invoke_for_capacity(
+            &root,
+            5,
+            &[&original_path, backend, &cipher, &recovered],
+            capacity,
+        )?;
+        let reopened = Zeroizing::new(crate::secret_store::read_private(&recovered, limit)?);
         if reopened.as_slice() != plain {
             return Err(WalletError::Artifact);
         }
@@ -1897,6 +1995,22 @@ impl PinnedArchiveWorker {
         cipher: &[u8],
         private_root: &Path,
     ) -> Result<Zeroizing<Vec<u8>>> {
+        self.open_owner_record_for_capacity(
+            original,
+            backend,
+            cipher,
+            private_root,
+            cec_core::pndr_publication::Capacity::Legacy,
+        )
+    }
+    pub(crate) fn open_owner_record_for_capacity(
+        &self,
+        original: &Original,
+        backend: &Path,
+        cipher: &[u8],
+        private_root: &Path,
+        capacity: cec_core::pndr_publication::Capacity,
+    ) -> Result<Zeroizing<Vec<u8>>> {
         if cipher.is_empty() || cipher.len() > 65536 {
             return Err(WalletError::Limit);
         }
@@ -1906,9 +2020,18 @@ impl PinnedArchiveWorker {
         let input = root.join("owner-cipher");
         self.write_private(&input, cipher)?;
         let output = root.join("owner-recovered");
-        self.invoke(&root, 5, &[&original_path, backend, &input, &output])?;
+        self.invoke_for_capacity(
+            &root,
+            5,
+            &[&original_path, backend, &input, &output],
+            capacity,
+        )?;
+        let limit = match capacity {
+            cec_core::pndr_publication::Capacity::Legacy => 32768,
+            cec_core::pndr_publication::Capacity::S18LabV1 => capacity.max_statement(),
+        };
         Ok(Zeroizing::new(crate::secret_store::read_private(
-            &output, 32768,
+            &output, limit,
         )?))
     }
     /// Typed recipient-side provisioning. The isolated worker reconstructs the
@@ -2371,7 +2494,13 @@ impl PinnedArchiveWorker {
         private_root: &Path,
     ) -> Result<CheckedSenderArchive> {
         use cec_core::pndr_publication::{Intent, PUBLISH};
-        if providers.iter().any(|p| p.is_empty() || p.len() > 256) {
+        if pair.original != original.0 {
+            return Err(WalletError::Network);
+        }
+        if providers
+            .iter()
+            .any(|p| p.is_empty() || p.len() > pair.capacity.max_members())
+        {
             return Err(WalletError::Limit);
         }
         let mut maps = [
@@ -2409,7 +2538,11 @@ impl PinnedArchiveWorker {
         let mut controls = 0usize;
         let mut seen_controls = std::collections::BTreeSet::new();
         for (_, cipher) in providers[0] {
-            if !cipher.starts_with(b"PNDRS12V\x02") {
+            let control_tag: &[u8] = match pair.capacity {
+                cec_core::pndr_publication::Capacity::Legacy => b"PNDRS12V\x02",
+                cec_core::pndr_publication::Capacity::S18LabV1 => b"PNDRS12V\x03",
+            };
+            if !cipher.starts_with(control_tag) {
                 continue;
             }
             if !seen_controls.insert(<Id>::from(Sha256::digest(cipher))) {
@@ -2419,14 +2552,20 @@ impl PinnedArchiveWorker {
             if controls > 64 {
                 return Err(WalletError::Limit);
             }
-            let plain = match self.open_owner_record(original, backend, cipher, private_root) {
+            let plain = match self.open_owner_record_for_capacity(
+                original,
+                backend,
+                cipher,
+                private_root,
+                pair.capacity,
+            ) {
                 Ok(plain) => plain,
                 // Other authenticated owner domains and records do not become
                 // publication controls by sharing an outer packet version.
                 Err(WalletError::Encryption) => continue,
                 Err(error) => return Err(error),
             };
-            let intent = match Intent::parse(&plain) {
+            let intent = match Intent::parse_for_capacity(&plain, pair.capacity) {
                 Ok(intent) => intent,
                 Err(_) => continue,
             };
@@ -2449,6 +2588,11 @@ impl PinnedArchiveWorker {
                     .collect::<Vec<_>>();
                 if locations.len() != 1 {
                     return Err(WalletError::Artifact);
+                }
+                // Authenticate availability of every dependency in both closures,
+                // including prior control/archive members preceding the current root.
+                for association in &closure.members {
+                    maps[domain].get(association).ok_or(WalletError::Artifact)?;
                 }
                 for association in &closure.members[locations[0]..] {
                     groups[domain].push(

@@ -1,4 +1,5 @@
 //! Canonical, bounded S09 service authentication. No financial authority.
+pub use super::publication::wire::Capacity;
 use super::{Error, Metrics, Result, metric};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
@@ -86,7 +87,10 @@ impl ServiceSigner {
     }
     pub(crate) fn capability(&self, grant: Grant) -> Result<Capability> {
         grant.validate()?;
-        let mut raw = Zeroizing::new(b"PNDRS09C\x01".to_vec());
+        let mut raw = Zeroizing::new(match grant.capacity {
+            Capacity::Legacy => b"PNDRS09C\x01".to_vec(),
+            Capacity::S18LabV1 => b"PNDRS09C\x02".to_vec(),
+        });
         raw.extend_from_slice(&self.pin.network);
         raw.extend_from_slice(&self.pin.service);
         grant.encode(&mut raw);
@@ -121,6 +125,7 @@ impl ServiceSigner {
 }
 #[derive(Clone, PartialEq, Eq)]
 pub struct Grant {
+    pub capacity: Capacity,
     pub namespace: Id,
     pub id: Id,
     pub right: u8,
@@ -131,14 +136,20 @@ pub struct Grant {
 }
 impl Grant {
     pub fn validate(&self) -> Result<()> {
+        let (max_objects, max_bytes) = match (self.capacity, self.right) {
+            (Capacity::Legacy, _) => (64, 1048576),
+            (Capacity::S18LabV1, 1) => (128, 8 * 1048576),
+            (Capacity::S18LabV1, 2) => (256, 17 * 1048576),
+            _ => return Err(Error::Invalid),
+        };
         if !matches!(self.right, 1 | 2)
             || self.generation == 0
             || self.max_object == 0
             || self.max_object as usize > MAX_OBJECT
             || self.max_objects == 0
-            || self.max_objects > 64
+            || self.max_objects > max_objects
             || self.max_bytes == 0
-            || self.max_bytes > 1048576
+            || self.max_bytes > max_bytes
             || u64::from(self.max_object) > self.max_bytes
         {
             return Err(Error::Invalid);
@@ -169,14 +180,20 @@ impl Capability {
         &self.raw
     }
     pub fn parse(raw: &[u8], pin: &Pin, metrics: &Metrics) -> Result<Self> {
-        if raw.len() != CAP_LEN || &raw[..9] != b"PNDRS09C\x01" {
+        if raw.len() != CAP_LEN {
             return Err(Error::Denied);
         }
+        let capacity = match &raw[..9] {
+            b"PNDRS09C\x01" => Capacity::Legacy,
+            b"PNDRS09C\x02" => Capacity::S18LabV1,
+            _ => return Err(Error::Denied),
+        };
         if raw[9..41] != pin.network || raw[41..73] != pin.service {
             return Err(Error::Denied);
         }
         pin.verify(1, &raw[..CAP_BODY], &raw[CAP_BODY..], metrics)?;
         let grant = Grant {
+            capacity,
             namespace: raw[73..105].try_into().unwrap(),
             id: raw[105..137].try_into().unwrap(),
             right: raw[137],
@@ -190,6 +207,19 @@ impl Capability {
             raw: Zeroizing::new(raw.to_vec()),
             grant,
         })
+    }
+    /// Parse signed DATA, then match the capacity independently retained by the caller.
+    pub fn parse_for_capacity(
+        raw: &[u8],
+        pin: &Pin,
+        metrics: &Metrics,
+        capacity: Capacity,
+    ) -> Result<Self> {
+        let parsed = Self::parse(raw, pin, metrics)?;
+        if parsed.grant.capacity != capacity {
+            return Err(Error::Denied);
+        }
+        Ok(parsed)
     }
 }
 #[derive(Clone)]
@@ -668,19 +698,93 @@ impl ServiceSigner {
 impl ServiceSigner {
     pub(crate) fn escape_record(
         &self,
-        intent: &crate::store::publication::send_wire::EscapeIntent,
+        intent: &super::store::publication::send_wire::EscapeIntent,
         now: u64,
     ) -> Result<Vec<u8>> {
         let mut body =
-            crate::store::publication::send_wire::record_body(intent, *self.pin.service(), now)
+            super::store::publication::send_wire::record_body(intent, *self.pin.service(), now)
                 .map_err(|_| Error::Invalid)?;
         let sig = self
             .key
-            .sign(&crate::store::publication::send_wire::signature_message(
+            .sign(&super::store::publication::send_wire::signature_message(
                 &body,
             ));
         self.metrics.add(metric::RECEIPT_SIGN, 1);
         body.extend(sig.to_bytes());
         Ok(body)
+    }
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::*;
+
+    fn grant(capacity: Capacity) -> Grant {
+        Grant {
+            capacity,
+            namespace: [1; 32],
+            id: [2; 32],
+            right: 1,
+            max_object: 65536,
+            max_bytes: 8 * 1048576,
+            max_objects: 128,
+            generation: 1,
+        }
+    }
+
+    #[test]
+    fn signed_s18_grants_require_explicit_version_bounds_and_expected_capacity() {
+        let metrics = Arc::new(Metrics::default());
+        let signer = ServiceSigner::from_seed(&[3; 32], [4; 32], metrics.clone()).unwrap();
+        let expanded = grant(Capacity::S18LabV1);
+        let cap = signer.capability(expanded.clone()).unwrap();
+        assert_eq!(cap.bytes().len(), CAP_LEN);
+        assert_eq!(&cap.bytes()[..9], b"PNDRS09C\x02");
+        let parsed =
+            Capability::parse_for_capacity(cap.bytes(), &signer.pin, &metrics, Capacity::S18LabV1)
+                .unwrap();
+        assert!(parsed.grant() == &expanded);
+        assert!(
+            Capability::parse_for_capacity(cap.bytes(), &signer.pin, &metrics, Capacity::Legacy)
+                .is_err()
+        );
+        let foreign = Pin::new([5; 32], *signer.pin.public_key(), &metrics).unwrap();
+        assert!(Capability::parse(cap.bytes(), &foreign, &metrics).is_err());
+        let mut tampered = cap.bytes().to_vec();
+        tampered[8] = 1;
+        assert!(Capability::parse(&tampered, &signer.pin, &metrics).is_err());
+        // Correctly signed legacy bytes still cannot admit enlarged quotas.
+        let signature = signer.key.sign(&signed_message(1, &tampered[..CAP_BODY]));
+        tampered[CAP_BODY..].copy_from_slice(&signature.to_bytes());
+        assert!(Capability::parse(&tampered, &signer.pin, &metrics).is_err());
+        assert!(signer.capability(grant(Capacity::Legacy)).is_err());
+        let mut too_large = expanded;
+        too_large.max_objects += 1;
+        assert!(signer.capability(too_large).is_err());
+    }
+
+    #[test]
+    fn legacy_signed_grant_bytes_and_limits_are_preserved() {
+        let metrics = Arc::new(Metrics::default());
+        let signer = ServiceSigner::from_seed(&[3; 32], [4; 32], metrics.clone()).unwrap();
+        let mut legacy = grant(Capacity::Legacy);
+        legacy.max_objects = 64;
+        legacy.max_bytes = 1048576;
+        let cap = signer.capability(legacy.clone()).unwrap();
+        assert_eq!(&cap.bytes()[..9], b"PNDRS09C\x01");
+        assert_eq!(cap.bytes().len(), CAP_LEN);
+        assert!(
+            Capability::parse_for_capacity(cap.bytes(), &signer.pin, &metrics, Capacity::Legacy)
+                .unwrap()
+                .grant()
+                == &legacy
+        );
+        assert!(
+            Capability::parse_for_capacity(cap.bytes(), &signer.pin, &metrics, Capacity::S18LabV1)
+                .is_err()
+        );
+        let mut tampered = cap.bytes().to_vec();
+        tampered[8] = 2;
+        assert!(Capability::parse(&tampered, &signer.pin, &metrics).is_err());
     }
 }

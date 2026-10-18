@@ -31,6 +31,85 @@ const INTENT: &[u8] = b"PNDRPUBI\x01";
 const RECORD: &[u8] = b"PNDRPUBR\x01";
 const SNAPSHOT: &[u8] = b"PNDRPUBO\x01";
 
+/// Finite publication limits. Selecting a value is DATA, not enrollment authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Capacity {
+    Legacy,
+    S18LabV1,
+}
+impl Capacity {
+    pub const fn max_members(self) -> usize {
+        match self {
+            Self::Legacy => MAX_MEMBERS,
+            Self::S18LabV1 => 160,
+        }
+    }
+    pub const fn max_sets(self) -> usize {
+        match self {
+            Self::Legacy => MAX_SETS,
+            Self::S18LabV1 => 32,
+        }
+    }
+    pub const fn max_statement(self) -> usize {
+        match self {
+            Self::Legacy => MAX_STATEMENT,
+            Self::S18LabV1 => 50 * 1024,
+        }
+    }
+    pub const fn max_body(self) -> usize {
+        match self {
+            Self::Legacy => 32768,
+            Self::S18LabV1 => 65536 - 420,
+        }
+    }
+    pub const fn reserved_metadata(self) -> usize {
+        match self {
+            Self::Legacy => RESERVED_METADATA,
+            Self::S18LabV1 => 2 * 1024 * 1024,
+        }
+    }
+    pub fn identity(self) -> Id {
+        match self {
+            Self::Legacy => [0; 32],
+            Self::S18LabV1 => digest(b"CEC-PNDR-S18-LAB-CAPACITY-v1\0members=160;sets=32;statement=51200;body=65116;transactions=16;metadata=2097152"),
+        }
+    }
+    fn prefix(self, legacy: &[u8]) -> Vec<u8> {
+        let mut out = legacy.to_vec();
+        if self != Self::Legacy {
+            *out.last_mut().expect("nonempty wire tag") = 2;
+            out.extend(self.identity());
+        }
+        out
+    }
+    fn read(r: &mut Reader<'_>, legacy: &[u8]) -> Result<Self> {
+        let tag = r.take(legacy.len())?;
+        if tag == legacy {
+            return Ok(Self::Legacy);
+        }
+        let mut extended = legacy.to_vec();
+        *extended.last_mut().ok_or(Error::Encoding)? = 2;
+        if tag != extended {
+            return Err(Error::Encoding);
+        }
+        if r.array::<32>()? != Self::S18LabV1.identity() {
+            return Err(Error::Context);
+        }
+        Ok(Self::S18LabV1)
+    }
+}
+
+/// Bind the S18 profile to original service configuration and signed grants.
+/// Callers must compare the result to independently retained enrollment fields.
+pub fn s18_config_binding(namespace: Id, account: Id, policy: Id, lane: Id) -> Id {
+    let mut bytes = b"CEC-PNDR-S18-LAB-SERVICE-CONFIG-v1\0".to_vec();
+    bytes.extend(Capacity::S18LabV1.identity());
+    for id in [namespace, account, policy, lane] {
+        bytes.extend(id);
+    }
+    digest(&bytes)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Encoding,
@@ -111,6 +190,7 @@ pub struct Domain {
 }
 #[derive(Clone, PartialEq, Eq)]
 pub struct Pair {
+    pub capacity: Capacity,
     pub original: [u8; 160],
     pub domains: [Domain; 2],
 }
@@ -122,7 +202,7 @@ impl Pair {
         {
             return Err(Error::Context);
         }
-        let mut v = PAIR.to_vec();
+        let mut v = self.capacity.prefix(PAIR);
         v.extend(self.original);
         for d in &self.domains {
             let key = VerifyingKey::from_bytes(&d.key).map_err(|_| Error::Signature)?;
@@ -141,8 +221,19 @@ impl Pair {
         Ok(v)
     }
     pub fn parse(raw: &[u8]) -> Result<Self> {
+        Self::parse_for_capacity(raw, Capacity::Legacy)
+    }
+    pub fn parse_for_capacity(raw: &[u8], capacity: Capacity) -> Result<Self> {
+        let pair = Self::parse_any(raw)?;
+        if pair.capacity != capacity {
+            return Err(Error::Context);
+        }
+        Ok(pair)
+    }
+    /// Parse bounded DATA only. The encoded capacity never authorizes its use.
+    pub fn parse_any(raw: &[u8]) -> Result<Self> {
         let mut r = Reader::new(raw);
-        r.tag(PAIR)?;
+        let capacity = Capacity::read(&mut r, PAIR)?;
         let original = r.array()?;
         let mut domain = || -> Result<Domain> {
             Ok(Domain {
@@ -153,7 +244,11 @@ impl Pair {
         };
         let domains = [domain()?, domain()?];
         r.end()?;
-        let p = Self { original, domains };
+        let p = Self {
+            capacity,
+            original,
+            domains,
+        };
         if p.encode()? != raw {
             return Err(Error::Encoding);
         }
@@ -173,11 +268,13 @@ pub struct Closure {
     pub sets: Vec<[u8; 64]>,
 }
 impl Closure {
-    fn encode_to(&self, v: &mut Vec<u8>) -> Result<()> {
+    fn encode_to(&self, v: &mut Vec<u8>, capacity: Capacity) -> Result<()> {
         if self.members.is_empty()
-            || self.members.len() > MAX_MEMBERS
+            || self.members.len() > capacity.max_members()
+            || self.members.len() > u8::MAX as usize
             || self.sets.is_empty()
-            || self.sets.len() > MAX_SETS
+            || self.sets.len() > capacity.max_sets()
+            || self.sets.len() > u8::MAX as usize
             || !self.members.contains(&self.root)
             || self.members.iter().collect::<BTreeSet<_>>().len() != self.members.len()
             || self.sets.iter().collect::<BTreeSet<_>>().len() != self.sets.len()
@@ -195,15 +292,15 @@ impl Closure {
         }
         Ok(())
     }
-    fn read(r: &mut Reader<'_>) -> Result<Self> {
+    fn read(r: &mut Reader<'_>, capacity: Capacity) -> Result<Self> {
         let root = r.array()?;
         let n = r.byte()? as usize;
-        if n == 0 || n > MAX_MEMBERS {
+        if n == 0 || n > capacity.max_members() {
             return Err(Error::Bounds);
         }
         let members = (0..n).map(|_| r.array()).collect::<Result<Vec<_>>>()?;
         let n = r.byte()? as usize;
-        if n == 0 || n > MAX_SETS {
+        if n == 0 || n > capacity.max_sets() {
             return Err(Error::Bounds);
         }
         let sets = (0..n).map(|_| r.array()).collect::<Result<Vec<_>>>()?;
@@ -270,6 +367,7 @@ impl NativeBinding {
 }
 #[derive(Clone, PartialEq, Eq)]
 pub struct Statement {
+    pub capacity: Capacity,
     pub pair: Id,
     pub request: Id,
     pub kind: u8,
@@ -319,9 +417,9 @@ impl Statement {
             return Err(Error::Encoding);
         }
         let mut v = if preimage {
-            INTENT.to_vec()
+            self.capacity.prefix(INTENT)
         } else {
-            STATEMENT.to_vec()
+            self.capacity.prefix(STATEMENT)
         };
         v.extend(self.pair);
         v.extend(self.request);
@@ -340,13 +438,15 @@ impl Statement {
         }
         for (i, c) in self.closure.iter().enumerate() {
             if preimage {
-                if c.members.len() >= MAX_MEMBERS || c.members.contains(&[0; MEMBER_BYTES]) {
+                if c.members.len() >= self.capacity.max_members()
+                    || c.members.contains(&[0; MEMBER_BYTES])
+                {
                     return Err(Error::Bounds);
                 }
             } else if c.members.last() != Some(&self.intents[i]) {
                 return Err(Error::Context);
             }
-            c.encode_to(&mut v)?;
+            c.encode_to(&mut v, self.capacity)?;
         }
         for e in self.expected {
             v.extend(e);
@@ -355,20 +455,41 @@ impl Statement {
         for g in self.next_grants {
             v.extend(g);
         }
-        if v.len() > MAX_STATEMENT {
+        if v.len() > self.capacity.max_statement() {
             return Err(Error::Bounds);
         }
         Ok(v)
     }
     pub fn parse(raw: &[u8]) -> Result<Self> {
+        Self::parse_for_capacity(raw, Capacity::Legacy)
+    }
+    pub fn parse_for_capacity(raw: &[u8], capacity: Capacity) -> Result<Self> {
+        if raw.len() > capacity.max_statement() {
+            return Err(Error::Bounds);
+        }
+        let mut reader = Reader::new(raw);
+        if Capacity::read(&mut reader, STATEMENT)? != capacity {
+            return Err(Error::Context);
+        }
+        let statement = Self::parse_inner(raw, false)?;
+        if statement.capacity != capacity {
+            return Err(Error::Context);
+        }
+        Ok(statement)
+    }
+    /// Parse bounded DATA only; authenticate the enrollment before applying it.
+    pub fn parse_any(raw: &[u8]) -> Result<Self> {
         Self::parse_inner(raw, false)
     }
     fn parse_inner(raw: &[u8], preimage: bool) -> Result<Self> {
-        if raw.len() > MAX_STATEMENT {
+        if raw.len() > Capacity::S18LabV1.max_statement() {
             return Err(Error::Bounds);
         }
         let mut r = Reader::new(raw);
-        r.tag(if preimage { INTENT } else { STATEMENT })?;
+        let capacity = Capacity::read(&mut r, if preimage { INTENT } else { STATEMENT })?;
+        if raw.len() > capacity.max_statement() {
+            return Err(Error::Bounds);
+        }
         let pair = r.array()?;
         let request = r.array()?;
         let kind = r.byte()?;
@@ -380,12 +501,16 @@ impl Statement {
         } else {
             [r.array()?, r.array()?]
         };
-        let closure = [Closure::read(&mut r)?, Closure::read(&mut r)?];
+        let closure = [
+            Closure::read(&mut r, capacity)?,
+            Closure::read(&mut r, capacity)?,
+        ];
         let expected = [r.array()?, r.array()?];
         let next_session = r.array()?;
         let next_grants = [r.array()?, r.array()?];
         r.end()?;
         let s = Self {
+            capacity,
             pair,
             request,
             kind,
@@ -436,6 +561,24 @@ impl Intent {
         Ok(Self { template })
     }
     pub fn parse(raw: &[u8]) -> Result<Self> {
+        Self::parse_for_capacity(raw, Capacity::Legacy)
+    }
+    pub fn parse_for_capacity(raw: &[u8], capacity: Capacity) -> Result<Self> {
+        if raw.len() > capacity.max_statement() {
+            return Err(Error::Bounds);
+        }
+        let mut reader = Reader::new(raw);
+        if Capacity::read(&mut reader, INTENT)? != capacity {
+            return Err(Error::Context);
+        }
+        let intent = Self::parse_any(raw)?;
+        if intent.template.capacity != capacity {
+            return Err(Error::Context);
+        }
+        Ok(intent)
+    }
+    /// Parse bounded DATA only; the profile must come from original enrollment.
+    pub fn parse_any(raw: &[u8]) -> Result<Self> {
         Ok(Self {
             template: Statement::parse_inner(raw, true)?,
         })
@@ -552,7 +695,7 @@ pub struct Committed {
 }
 impl Committed {
     pub fn verify(pair: &Pair, statement: Statement, raw: [&[u8]; 5]) -> Result<Self> {
-        if statement.pair != pair.identity()? {
+        if statement.capacity != pair.capacity || statement.pair != pair.identity()? {
             return Err(Error::Context);
         }
         let records = [
@@ -683,5 +826,143 @@ impl Snapshot {
     }
     pub fn fields(&self) -> &SnapshotFields {
         &self.fields
+    }
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::*;
+    use ed25519_dalek::SigningKey;
+
+    fn statement(capacity: Capacity, members: usize, sets: usize) -> Statement {
+        let closure = |domain: u8| {
+            let members: Vec<_> = (0..members)
+                .map(|i| {
+                    let mut member = [domain; MEMBER_BYTES];
+                    member[..8].copy_from_slice(&(i as u64).to_be_bytes());
+                    member
+                })
+                .collect();
+            Closure {
+                root: members[0],
+                members,
+                sets: (0..sets).map(|i| [i as u8; 64]).collect(),
+            }
+        };
+        let closure = [closure(1), closure(2)];
+        Statement {
+            capacity,
+            pair: [1; 32],
+            request: [2; 32],
+            kind: PUBLISH,
+            generation: 1,
+            session: [3; 32],
+            native: NativeBinding {
+                parent: [0; 32],
+                head: [4; 32],
+                private_manifest: [5; 32],
+                public_record: [6; 32],
+                command: [7; 32],
+                command_kind: 1,
+                archive_digest: [8; 32],
+                archive_length: 1,
+            },
+            intents: [
+                *closure[0].members.last().unwrap(),
+                *closure[1].members.last().unwrap(),
+            ],
+            closure,
+            expected: [[0; 112]; 2],
+            next_session: [0; 32],
+            next_grants: [[0; 32]; 2],
+        }
+    }
+
+    #[test]
+    fn legacy_wire_bytes_and_profile_refusals() {
+        let legacy = statement(Capacity::Legacy, MAX_MEMBERS, MAX_SETS);
+        let raw = legacy.encode().unwrap();
+        assert!(Statement::parse(&raw).unwrap() == legacy);
+        let mut extended = legacy.clone();
+        extended.capacity = Capacity::S18LabV1;
+        let new = extended.encode().unwrap();
+        // Existing v1 payload, digest input and signed record meaning are
+        // unchanged; the additive profile occupies a distinct tag and ID.
+        assert_eq!(&raw[..9], STATEMENT);
+        assert_eq!(&new[41..], &raw[9..]);
+        assert_ne!(legacy.identity().unwrap(), extended.identity().unwrap());
+        assert!(Statement::parse(&new).is_err());
+        assert!(Statement::parse_for_capacity(&raw, Capacity::S18LabV1).is_err());
+        assert!(Statement::parse_for_capacity(&new, Capacity::S18LabV1).unwrap() == extended);
+        let intent = extended.intent().unwrap().encode().unwrap();
+        assert!(Intent::parse(&intent).is_err());
+        assert!(Intent::parse_for_capacity(&intent, Capacity::S18LabV1).is_ok());
+        let mut unknown = new;
+        unknown[9] ^= 1;
+        assert!(Statement::parse_any(&unknown).is_err());
+    }
+
+    #[test]
+    fn finite_extended_boundaries_and_reserved_intent_member() {
+        let capacity = Capacity::S18LabV1;
+        let maximum = statement(capacity, capacity.max_members(), capacity.max_sets());
+        let raw = maximum.encode().unwrap();
+        assert_eq!(raw.len(), 1199 + 32 + 2 * 160 * MEMBER_BYTES + 2 * 32 * 64);
+        assert!(raw.len() <= capacity.max_statement());
+        assert!(Statement::parse(&raw).is_err());
+        assert!(Statement::parse_for_capacity(&raw, capacity).unwrap() == maximum);
+        assert!(maximum.intent().unwrap().finish(maximum.intents).unwrap() == maximum);
+        assert!(
+            statement(capacity, capacity.max_members() + 1, 1)
+                .encode()
+                .is_err()
+        );
+        assert!(
+            statement(capacity, 2, capacity.max_sets() + 1)
+                .encode()
+                .is_err()
+        );
+        let mut full_template = maximum;
+        full_template.intents = [[0; MEMBER_BYTES]; 2];
+        assert!(Intent::new(full_template).is_err());
+        assert!(
+            Statement::parse_for_capacity(&vec![0; capacity.max_statement() + 1], capacity)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn original_pair_and_service_configuration_bind_profile() {
+        let pair = Pair {
+            capacity: Capacity::Legacy,
+            original: [1; 160],
+            domains: std::array::from_fn(|i| Domain {
+                service: [i as u8 + 1; 32],
+                key: SigningKey::from_bytes(&[i as u8 + 3; 32])
+                    .verifying_key()
+                    .to_bytes(),
+                enrollment: [i as u8 + 5; 32],
+            }),
+        };
+        let legacy = pair.encode().unwrap();
+        let mut extended = pair.clone();
+        extended.capacity = Capacity::S18LabV1;
+        let raw = extended.encode().unwrap();
+        assert_eq!(&raw[41..], &legacy[9..]);
+        assert!(Pair::parse(&raw).is_err());
+        assert!(Pair::parse_for_capacity(&raw, Capacity::S18LabV1).unwrap() == extended);
+        assert_ne!(pair.identity().unwrap(), extended.identity().unwrap());
+        let mut wrong = statement(Capacity::Legacy, 2, 1);
+        wrong.pair = extended.identity().unwrap();
+        assert!(Committed::verify(&extended, wrong, [&[]; 5]).is_err());
+        let config = s18_config_binding([1; 32], [2; 32], [3; 32], [4; 32]);
+        for changed in 0..4 {
+            let mut fields = [[1; 32], [2; 32], [3; 32], [4; 32]];
+            fields[changed][0] ^= 1;
+            assert_ne!(
+                config,
+                s18_config_binding(fields[0], fields[1], fields[2], fields[3])
+            );
+        }
     }
 }

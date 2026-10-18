@@ -2,6 +2,7 @@
 //! cfg(test) adds inherited-pipe barriers and stopped-fixture corruption access.
 #[path = "../src/lib.rs"]
 mod mailbox;
+use mailbox::pndr_publication;
 use mailbox::{
     Error, Metrics, Node, Stage, metric, protocol as p,
     store::{self, Corruption, Limits, Provisioned, Store},
@@ -576,6 +577,7 @@ impl Fixture {
                 id[..27].copy_from_slice(b"S09_PRIVATE_BEARER_SENTINEL");
             }
             grants.push(p::Grant {
+                capacity: p::Capacity::Legacy,
                 namespace,
                 id,
                 right,

@@ -9,12 +9,69 @@
 use super::*;
 
 pub(super) const TAG: &[u8] = b"PNDRS18D\x01";
+pub(super) const CAPACITY_TAG: &[u8] = b"PNDRS18D\x02";
 
+fn plan_capacity(raw: &[u8]) -> Result<w::Capacity> {
+    if raw.starts_with(TAG) {
+        Ok(w::Capacity::Legacy)
+    } else if raw.starts_with(CAPACITY_TAG) {
+        Ok(w::Capacity::S18LabV1)
+    } else {
+        Err(Error::Denied)
+    }
+}
+fn plan_tag(capacity: w::Capacity) -> &'static [u8] {
+    if capacity == w::Capacity::S18LabV1 {
+        CAPACITY_TAG
+    } else {
+        TAG
+    }
+}
+
+fn capacity_fixture_root(root: &Path) -> bool {
+    ["offline-05", "offline-06", "offline-07"]
+        .iter()
+        .any(|name| root == Path::new(l::PRIVATE_S18_NEXT).join(name))
+}
+fn plan_root_matches(root: &Path, capacity: w::Capacity) -> bool {
+    coordinator_root(root)
+        && if capacity == w::Capacity::S18LabV1 {
+            root == Path::new(l::PRIVATE_S18_NEXT) || capacity_fixture_root(root)
+        } else {
+            root != Path::new(l::PRIVATE_S18_NEXT) && !capacity_fixture_root(root)
+        }
+}
 fn coordinator_root(root: &Path) -> bool {
-    root == Path::new(l::PRIVATE_S18)
+    root == Path::new(l::PRIVATE_S18_NEXT)
+        || capacity_fixture_root(root)
+        || root == Path::new(l::PRIVATE_S18)
         || ["x3", "x4"]
             .iter()
             .any(|attempt| root == Path::new(l::PRIVATE_S18).join(attempt))
+}
+
+fn provision_domain_for_capacity(
+    root: &Path,
+    network: p::Id,
+    session: p::Id,
+    clock: &Path,
+    seed: &[u8; 32],
+    delivery_only: bool,
+    capacity: w::Capacity,
+) -> Result<l::Original> {
+    if capacity == w::Capacity::S18LabV1 {
+        l::provision_s18_capacity_domain(
+            root,
+            network,
+            session,
+            clock,
+            seed,
+            delivery_only,
+            capacity,
+        )
+    } else {
+        l::provision_s18_domain(root, network, session, clock, seed, delivery_only)
+    }
 }
 
 fn original_network(originals: &[Vec<u8>; 3]) -> Result<p::Id> {
@@ -36,6 +93,39 @@ fn private_dir(path: &Path) -> Result<()> {
         .map_err(|_| Error::StorageUnavailable)?;
     pndr_mailbox::private_root(path)?;
     Ok(())
+}
+
+// Each retained restart gets a fresh, exclusive capture directory. Existing
+// captures and child exits are evidence and are never reused or removed.
+fn resume_receipt_root(root: &Path) -> Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    l::need(l::is_s18_path(root))?;
+    let parent = pndr_mailbox::private_root(root)?;
+    let captures = root.join("coordinator-resume");
+    match std::fs::DirBuilder::new().mode(0o700).create(&captures) {
+        Ok(()) => parent.sync_all().map_err(|_| Error::PersistenceUncertain)?,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (),
+        Err(_) => return Err(Error::StorageUnavailable),
+    }
+    let captures_dir = pndr_mailbox::private_root(&captures)?;
+    for slot in 1..=32 {
+        let attempt = captures.join(format!("attempt-{slot:02}"));
+        match std::fs::DirBuilder::new().mode(0o700).create(&attempt) {
+            Ok(()) => {
+                pndr_mailbox::private_root(&attempt)?;
+                captures_dir
+                    .sync_all()
+                    .map_err(|_| Error::PersistenceUncertain)?;
+                return Ok(attempt);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Refuse conflicting files, symlinks, owners or permissions.
+                pndr_mailbox::private_root(&attempt)?;
+            }
+            Err(_) => return Err(Error::StorageUnavailable),
+        }
+    }
+    Err(Error::Busy)
 }
 
 fn consistent(ok: bool) -> Result<()> {
@@ -88,12 +178,13 @@ fn reopen_drivers(
     worker: &Path,
     worker_hash: p::Id,
     originals: &[Vec<u8>; 3],
+    capacity: w::Capacity,
 ) -> Result<([Vec<PathBuf>; 2], Vec<Driver>, bool)> {
     let mut groups: [Vec<PathBuf>; 2] = std::array::from_fn(|_| Vec::new());
     for (i, group) in groups.iter_mut().enumerate() {
         let raw = retained(&root.join(format!("provider-{i}.plan")), 8192)?;
         let mut r = l::Cursor::new(&raw);
-        r.tag(TAG)?;
+        r.tag(plan_tag(capacity))?;
         consistent(r.byte()? == 2)?;
         for _ in 0..4 {
             group.push(r.path()?);
@@ -117,8 +208,8 @@ fn reopen_drivers(
         l::blob(&mut original_enrollment, &enrolled)?;
         let mut r = l::Cursor::new(&enrolled);
         r.tag(b"PNDRS17EN\x01")?;
-        let sender_pair = checked(w::Pair::parse(r.blob(4096)?))?;
-        let recipient_pair = checked(w::Pair::parse(r.blob(4096)?))?;
+        let sender_pair = checked(w::Pair::parse_for_capacity(r.blob(4096)?, capacity))?;
+        let recipient_pair = checked(w::Pair::parse_for_capacity(r.blob(4096)?, capacity))?;
         consistent(
             sender_pair.original.as_slice() == originals[hop]
                 && recipient_pair.original.as_slice() == originals[hop + 1],
@@ -255,11 +346,12 @@ fn native_serial_count(serials: &[usize]) -> Result<u64> {
 
 // Offline projection only. It never opens a Store or invokes transport/owners.
 fn diagnostic_counts(original: &[u8]) -> Result<()> {
+    let capacity = plan_capacity(original)?;
     let mut r = l::Cursor::new(original);
-    r.tag(TAG)?;
+    r.tag(plan_tag(capacity))?;
     consistent(r.byte()? == 1)?;
     let root = r.path()?;
-    consistent(coordinator_root(&root))?;
+    consistent(plan_root_matches(&root, capacity))?;
     let alice = r.path()?;
     for _ in 0..5 {
         r.path()?;
@@ -271,8 +363,8 @@ fn diagnostic_counts(original: &[u8]) -> Result<()> {
     let enrolled = retained(&hop.join("enrollment"), 8192)?;
     let mut r = l::Cursor::new(&enrolled);
     r.tag(b"PNDRS17EN\x01")?;
-    let pair = checked(w::Pair::parse(r.blob(4096)?))?;
-    checked(w::Pair::parse(r.blob(4096)?))?;
+    let pair = checked(w::Pair::parse_for_capacity(r.blob(4096)?, capacity))?;
+    checked(w::Pair::parse_for_capacity(r.blob(4096)?, capacity))?;
     r.take(4 * (32 * 9 + 8))?;
     r.end()?;
     consistent(retained(&alice, 160)?.as_slice() == pair.original.as_slice())?;
@@ -283,14 +375,14 @@ fn diagnostic_counts(original: &[u8]) -> Result<()> {
     for serial in 1..count {
         retained(
             &send.join(format!("native-{serial}/committed")),
-            v::MAX_BODY,
+            capacity.max_body(),
         )?;
     }
     let failed = send.join(format!("native-{count}"));
     consistent(!failed.join("committed").exists())?;
     let latest = retained(
         &send.join(format!("native-{}/committed", count - 1)),
-        v::MAX_BODY,
+        capacity.max_body(),
     )?;
     let tx = v::Transaction::parse(&latest, &pair)?;
     certificate(&pair, &tx)?;
@@ -336,8 +428,10 @@ fn diagnostic_counts(original: &[u8]) -> Result<()> {
         chunks,
         new_members,
         new_sets,
-        members.iter().all(|n| n + new_members <= w::MAX_MEMBERS),
-        sets.iter().all(|n| n + new_sets <= w::MAX_SETS),
+        members
+            .iter()
+            .all(|n| n + new_members <= capacity.max_members()),
+        sets.iter().all(|n| n + new_sets <= capacity.max_sets()),
         deposits[0],
         deposits[1],
         protections[0],
@@ -370,6 +464,12 @@ fn indices(dir: &Path, prefix: &str, padded: bool) -> Result<Vec<usize>> {
     Ok(values.into_iter().collect())
 }
 
+// Diagnostics carry fixed source stages only. Actual failures and all original
+// authentication, equality, completeness and byte bounds propagate unchanged.
+fn hydration_stage<T>(stage: &'static str, result: Result<T>) -> Result<T> {
+    result.inspect_err(|_| eprintln!("S18_HYDRATION_STAGE={stage}"))
+}
+
 struct HydratedUpload {
     upload: Upload,
     bytes: std::collections::BTreeMap<usize, Vec<u8>>,
@@ -385,65 +485,118 @@ fn hydrate_upload(
 ) -> Result<HydratedUpload> {
     let mut upload = empty_upload();
     let mut bytes = std::collections::BTreeMap::new();
-    let ordinals = indices(dir, &format!("receipt-{domain}-"), true)?;
-    if ordinals != indices(dir, &format!("request-{domain}-"), true)? {
-        return Err(Error::MissingObject);
+    let ordinals = hydration_stage(
+        "UPLOAD_RECEIPT_INDEX",
+        indices(dir, &format!("receipt-{domain}-"), true),
+    )?;
+    if ordinals
+        != hydration_stage(
+            "UPLOAD_REQUEST_INDEX",
+            indices(dir, &format!("request-{domain}-"), true),
+        )?
+    {
+        return hydration_stage(
+            "UPLOAD_REQUEST_RECEIPT_COMPLETENESS",
+            Err(Error::MissingObject),
+        );
     }
     for ordinal in ordinals {
-        let q: p::Id = retained(&dir.join(format!("request-{domain}-{ordinal:02}")), 32)?
-            .as_slice()
-            .try_into()
-            .map_err(|_| Error::IntegrityFailure)?;
-        let raw = retained(
-            &dir.join(format!("receipt-{domain}-{ordinal:02}")),
-            p::RECEIPT_LEN,
+        let q: p::Id = hydration_stage(
+            "UPLOAD_REQUEST_READ",
+            retained(&dir.join(format!("request-{domain}-{ordinal:02}")), 32),
+        )?
+        .as_slice()
+        .try_into()
+        .map_err(|_| Error::IntegrityFailure)?;
+        let raw = hydration_stage(
+            "UPLOAD_RECEIPT_READ",
+            retained(
+                &dir.join(format!("receipt-{domain}-{ordinal:02}")),
+                p::RECEIPT_LEN,
+            ),
         )?;
-        let receipt = p::Receipt::verify(&raw, e.pin(), e.namespace(), &q, m)?;
-        consistent(
-            receipt.fields().put_request == q
-                && prefix.objects().iter().any(|r| r.bytes() == raw.as_slice()),
+        let receipt = hydration_stage(
+            "UPLOAD_RECEIPT_AUTH",
+            p::Receipt::verify(&raw, e.pin(), e.namespace(), &q, m),
+        )?;
+        hydration_stage(
+            "UPLOAD_RECEIPT_CATALOG",
+            consistent(
+                receipt.fields().put_request == q
+                    && prefix.objects().iter().any(|r| r.bytes() == raw.as_slice()),
+            ),
         )?;
         let query = l::random()?;
-        let response = l::exchange(
-            endpoint,
-            &p::request(2, e.read(), query, q, &[])?,
-            p::MAX_RESPONSE + 4,
+        let request =
+            hydration_stage("UPLOAD_GET_REQUEST", p::request(2, e.read(), query, q, &[]))?;
+        let response = hydration_stage(
+            "UPLOAD_GET_EXCHANGE",
+            l::exchange(endpoint, &request, p::MAX_RESPONSE + 4),
         )?;
-        let (actual, object) = p::verify_get(&response, &query, e.namespace(), &q, e.pin(), m)?;
-        consistent(actual.bytes() == receipt.bytes())?;
+        let (actual, object) = hydration_stage(
+            "UPLOAD_GET_AUTH",
+            p::verify_get(&response, &query, e.namespace(), &q, e.pin(), m),
+        )?;
+        hydration_stage(
+            "UPLOAD_GET_RECEIPT_MATCH",
+            consistent(actual.bytes() == receipt.bytes()),
+        )?;
         upload.members.push(a::Association::from_receipt(&receipt));
         bytes.insert(ordinal, object.to_vec());
     }
-    let batches = indices(dir, &format!("protected-{domain}-"), false)?;
-    if batches != indices(dir, &format!("expected-{domain}-"), false)? {
-        return Err(Error::MissingObject);
+    let batches = hydration_stage(
+        "UPLOAD_PROTECTED_INDEX",
+        indices(dir, &format!("protected-{domain}-"), false),
+    )?;
+    if batches
+        != hydration_stage(
+            "UPLOAD_EXPECTED_INDEX",
+            indices(dir, &format!("expected-{domain}-"), false),
+        )?
+    {
+        return hydration_stage("UPLOAD_PROTECTION_COMPLETENESS", Err(Error::MissingObject));
     }
     let mut covered = std::collections::BTreeMap::new();
     for batch in batches {
-        let expected = retained(
-            &dir.join(format!("expected-{domain}-{batch}")),
-            a::MAX_PROTECTED,
+        let expected = hydration_stage(
+            "UPLOAD_EXPECTED_READ",
+            retained(
+                &dir.join(format!("expected-{domain}-{batch}")),
+                a::MAX_PROTECTED,
+            ),
         )?;
-        let raw = retained(
-            &dir.join(format!("protected-{domain}-{batch}")),
-            a::MAX_PROTECTED,
+        let raw = hydration_stage(
+            "UPLOAD_PROTECTED_READ",
+            retained(
+                &dir.join(format!("protected-{domain}-{batch}")),
+                a::MAX_PROTECTED,
+            ),
         )?;
-        let protected = a::Protected::verify_saved_body(&raw, e.pin(), &expected, m)?;
+        let protected = hydration_stage(
+            "UPLOAD_PROTECTION_AUTH",
+            a::Protected::verify_saved_body(&raw, e.pin(), &expected, m),
+        )?;
         let fields = protected.fields();
-        consistent(
-            fields.namespace == *e.namespace()
-                && fields.account == *e.account()
-                && fields.policy == *e.policy()
-                && fields.step == 0
-                && prefix
-                    .retained_sets()
-                    .iter()
-                    .any(|p| p.bytes() == raw.as_slice()),
+        hydration_stage(
+            "UPLOAD_PROTECTION_CONTEXT_CATALOG",
+            consistent(
+                fields.namespace == *e.namespace()
+                    && fields.account == *e.account()
+                    && fields.policy == *e.policy()
+                    && fields.step == 0
+                    && prefix
+                        .retained_sets()
+                        .iter()
+                        .any(|p| p.bytes() == raw.as_slice()),
+            ),
         )?;
         for member in &fields.members {
-            consistent(
-                upload.members.contains(member)
-                    && covered.insert(member.object, member.clone()).is_none(),
+            hydration_stage(
+                "UPLOAD_PROTECTED_MEMBER",
+                consistent(
+                    upload.members.contains(member)
+                        && covered.insert(member.object, member.clone()).is_none(),
+                ),
             )?;
         }
         let mut reference = [0; 64];
@@ -452,7 +605,10 @@ fn hydrate_upload(
         upload.sets.push(reference);
         upload.receipts.push((expected.to_vec(), raw.to_vec()));
     }
-    consistent(covered.len() == upload.members.len())?;
+    hydration_stage(
+        "UPLOAD_ALL_MEMBERS_COVERED",
+        consistent(covered.len() == upload.members.len()),
+    )?;
     Ok(HydratedUpload { upload, bytes })
 }
 
@@ -469,94 +625,229 @@ fn merge_upload(target: &mut Upload, source: &Upload) -> Result<()> {
     Ok(())
 }
 
+// A retains the complete settled certificate. B normally retains Aprepare,
+// Bprepare, Acommit and Bresolve; an authentically replicated Asettled is optional.
+// The retained full certificate remains mandatory authority for BOTH readbacks.
+fn current_matches_retained(
+    current: &v::Transaction,
+    committed: &w::Committed,
+    snapshot: &w::SnapshotFields,
+    domain: usize,
+) -> Result<()> {
+    consistent(domain < 2 && current.statement == *committed.statement())?;
+    let minimum = if domain == 0 { 5 } else { 4 };
+    consistent(current.records.len() >= minimum && current.records.len() <= 5)?;
+    for (actual, retained) in current.records.iter().zip(committed.records()) {
+        consistent(actual.bytes() == retained.bytes())?;
+    }
+    let terminal = &committed.records()[if domain == 0 { 4 } else { 3 }];
+    consistent(
+        snapshot.publication == checked(committed.statement().identity())?
+            && snapshot.head == committed.statement().native.head
+            && snapshot.revision == terminal.fields().revision
+            && snapshot.cut == terminal.identity(),
+    )
+}
+
+// OBSERVE was requested from the original genesis cursor. Authenticate its
+// complete bounded local chain against the challenge-verified snapshot.
+fn observed_history_matches_snapshot(
+    pair: &w::Pair,
+    records: &[w::Record],
+    snapshot: &w::SnapshotFields,
+    domain: usize,
+) -> Result<()> {
+    consistent(domain < 2 && records.len() <= w::MAX_TRANSACTIONS * 5)?;
+    let mut revision = 0u64;
+    let mut cut = checked(pair.identity())?;
+    for record in records {
+        let fields = record.fields();
+        consistent(
+            fields.domain as usize == domain
+                && fields.previous == cut
+                && revision.checked_add(1) == Some(fields.revision),
+        )?;
+        revision = fields.revision;
+        cut = record.identity();
+    }
+    consistent(snapshot.revision == revision && snapshot.cut == cut)
+}
+
 fn hydrate(driver: &mut Driver, require_native: bool) -> Result<()> {
     let m = &driver.sender.m;
-    let send_prefix = [driver.sender.catalog(0)?, driver.sender.catalog(1)?];
-    let recv_prefix = [driver.recipient.catalog(0)?, driver.recipient.catalog(1)?];
+    let send_prefix = [
+        hydration_stage("SENDER_CATALOG_A", driver.sender.catalog(0))?,
+        hydration_stage("SENDER_CATALOG_B", driver.sender.catalog(1))?,
+    ];
+    let recv_prefix = [
+        hydration_stage("RECIPIENT_CATALOG_A", driver.recipient.catalog(0))?,
+        hydration_stage("RECIPIENT_CATALOG_B", driver.recipient.catalog(1))?,
+    ];
+    let capacity = driver.sender.pair.capacity;
     let mut accounted: [Upload; 4] = std::array::from_fn(|_| empty_upload());
-    let serials = indices(&driver.sender.work, "native-", false)?;
-    let publication_serial = native_serial_count(&serials)?;
+    let serials = hydration_stage(
+        "NATIVE_SERIAL_INDEX",
+        indices(&driver.sender.work, "native-", false),
+    )?;
+    let publication_serial =
+        hydration_stage("NATIVE_SERIAL_CONTIGUITY", native_serial_count(&serials))?;
     if require_native {
         consistent(!serials.is_empty())?;
     } else {
         consistent(serials.is_empty())?;
     }
     let mut last_native = None;
+    let mut latest_certificate = None;
     for serial in &serials {
-        let dir = driver.sender.work.join(format!("native-{serial}"));
-        let committed = retained(&dir.join("committed"), v::MAX_BODY)?;
-        let transaction = v::Transaction::parse(&committed, &driver.sender.pair)?;
-        certificate(&driver.sender.pair, &transaction)?;
-        consistent(transaction.statement.native.parent == last_native.unwrap_or([0; 32]))?;
-        let statement = retained(&dir.join("statement"), v::MAX_BODY)?;
-        consistent(checked(transaction.statement.encode())? == statement.as_slice())?;
-        let archive = retained(&dir.join("archive"), 4 * 1024 * 1024)?;
-        let descriptor = retained(&dir.join("descriptor"), 24576)?;
-        consistent(
-            transaction.statement.native.archive_length == archive.len() as u64
-                && transaction.statement.native.archive_digest == p::hash(&archive, m)
-                && retained(&dir.join("restored-archive"), 4 * 1024 * 1024)?.as_slice()
-                    == archive.as_slice()
-                && retained(&dir.join("restored-descriptor"), 24576)?.as_slice()
-                    == descriptor.as_slice(),
-        )?;
-        let capsule = retained(&dir.join("capsule"), 65536)?;
-        let stream = retained(&dir.join("stream"), 4 * 1024 * 1024)?;
-        let control = retained(&dir.join("control"), 65536)?;
-        let intent = retained(&dir.join("intent"), 32768)?;
-        consistent(
-            retained(&dir.join("control-restored"), 32768)?.as_slice() == intent.as_slice(),
-        )?;
-        let template = checked(w::Intent::parse(&intent))?;
-        consistent(
-            checked(checked(template.finish(transaction.statement.intents))?.encode())?
-                == statement.as_slice(),
-        )?;
-        for role in [2, 3, 4, 5] {
-            child_exit_success(&retained(&dir.join(format!("owner-{role}.exit")), 64)?)?;
+        let result = (|| -> Result<()> {
+            let dir = driver.sender.work.join(format!("native-{serial}"));
+            let committed = hydration_stage(
+                "NATIVE_COMMITTED_READ",
+                retained(&dir.join("committed"), capacity.max_body()),
+            )?;
+            let transaction = hydration_stage(
+                "NATIVE_TRANSACTION_PARSE",
+                v::Transaction::parse(&committed, &driver.sender.pair),
+            )?;
+            let committed = hydration_stage(
+                "NATIVE_CERTIFICATE",
+                certificate(&driver.sender.pair, &transaction),
+            )?;
+            hydration_stage(
+                "NATIVE_PARENT_LINK",
+                consistent(transaction.statement.native.parent == last_native.unwrap_or([0; 32])),
+            )?;
+            let statement = hydration_stage(
+                "NATIVE_STATEMENT_READ",
+                retained(&dir.join("statement"), capacity.max_body()),
+            )?;
+            hydration_stage(
+                "NATIVE_STATEMENT_MATCH",
+                consistent(checked(transaction.statement.encode())? == statement.as_slice()),
+            )?;
+            let archive = hydration_stage(
+                "NATIVE_ARCHIVE_READ",
+                retained(&dir.join("archive"), 4 * 1024 * 1024),
+            )?;
+            let descriptor = hydration_stage(
+                "NATIVE_DESCRIPTOR_READ",
+                retained(&dir.join("descriptor"), 24576),
+            )?;
             consistent(
-                retained(&dir.join(format!("owner-{role}.stderr")), 4096)?.is_empty()
-                    && retained(&dir.join(format!("owner-{role}.stdout")), 4096)?.as_slice()
-                        == format!("S17_ARCHIVE_OWNER_COMPLETE={role}\n").as_bytes(),
+                transaction.statement.native.archive_length == archive.len() as u64
+                    && transaction.statement.native.archive_digest == p::hash(&archive, m)
+                    && hydration_stage(
+                        "NATIVE_RESTORED_ARCHIVE_READ",
+                        retained(&dir.join("restored-archive"), 4 * 1024 * 1024),
+                    )?
+                    .as_slice()
+                        == archive.as_slice()
+                    && hydration_stage(
+                        "NATIVE_RESTORED_DESCRIPTOR_READ",
+                        retained(&dir.join("restored-descriptor"), 24576),
+                    )?
+                    .as_slice()
+                        == descriptor.as_slice(),
             )?;
-        }
-        let mut blobs = vec![capsule.to_vec()];
-        blobs.extend(stream.chunks(65536).map(<[u8]>::to_vec));
-        consistent(blobs.len() < 54 && !stream.is_empty())?;
-        for domain in 0..2 {
-            let service = &driver.sender.services[domain];
-            let restored = hydrate_upload(
-                &dir,
-                domain,
-                &service.endpoint,
-                &service.catalog,
-                &send_prefix[domain],
-                m,
+            let capsule =
+                hydration_stage("NATIVE_CAPSULE_READ", retained(&dir.join("capsule"), 65536))?;
+            let stream = hydration_stage(
+                "NATIVE_STREAM_READ",
+                retained(&dir.join("stream"), 4 * 1024 * 1024),
             )?;
-            consistent(restored.bytes.len() == blobs.len() + 1)?;
-            for (ordinal, blob) in blobs.iter().enumerate() {
-                consistent(restored.bytes.get(&ordinal) == Some(blob))?;
+            let control =
+                hydration_stage("NATIVE_CONTROL_READ", retained(&dir.join("control"), 65536))?;
+            let intent = hydration_stage(
+                "NATIVE_INTENT_READ",
+                retained(&dir.join("intent"), control_plain_bytes(capacity)),
+            )?;
+            consistent(
+                hydration_stage(
+                    "NATIVE_RESTORED_CONTROL_READ",
+                    retained(&dir.join("control-restored"), control_plain_bytes(capacity)),
+                )?
+                .as_slice()
+                    == intent.as_slice(),
+            )?;
+            let template = hydration_stage(
+                "NATIVE_INTENT_PARSE",
+                checked(w::Intent::parse_for_capacity(&intent, capacity)),
+            )?;
+            consistent(
+                checked(checked(template.finish(transaction.statement.intents))?.encode())?
+                    == statement.as_slice(),
+            )?;
+            for role in [2, 3, 4, 5] {
+                let owner = (|| -> Result<()> {
+                    let exit = hydration_stage(
+                        "NATIVE_OWNER_EXIT_READ",
+                        retained(&dir.join(format!("owner-{role}.exit")), 64),
+                    )?;
+                    hydration_stage("NATIVE_OWNER_EXIT", child_exit_success(&exit))?;
+                    let stderr = hydration_stage(
+                        "NATIVE_OWNER_STDERR_READ",
+                        retained(&dir.join(format!("owner-{role}.stderr")), 4096),
+                    )?;
+                    hydration_stage(
+                        "NATIVE_OWNER_COMPLETION",
+                        consistent(
+                            stderr.is_empty()
+                                && hydration_stage(
+                                    "NATIVE_OWNER_STDOUT_READ",
+                                    retained(&dir.join(format!("owner-{role}.stdout")), 4096),
+                                )?
+                                .as_slice()
+                                    == format!("S17_ARCHIVE_OWNER_COMPLETE={role}\n").as_bytes(),
+                        ),
+                    )
+                })();
+                owner.inspect_err(|_| eprintln!("S18_HYDRATION_NATIVE_OWNER_ROLE={role}"))?;
             }
-            consistent(
-                restored.bytes.get(&127).map(Vec::as_slice) == Some(control.as_slice())
-                    && restored.upload.members.iter().all(|member| {
-                        transaction.statement.closure[domain]
-                            .members
-                            .contains(&encode_association(member))
-                    }),
-            )?;
-            merge_upload(&mut driver.native_upload[domain], &restored.upload)?;
-            merge_upload(&mut accounted[domain * 2 + 1], &restored.upload)?;
-        }
-        driver.native_copies.push((0, capsule.to_vec()));
-        driver
-            .native_copies
-            .extend(stream.chunks(65536).map(|bytes| (1, bytes.to_vec())));
-        driver.native_copies.push((2, control.to_vec()));
-        last_native = Some(transaction.statement.native.head);
+            let mut blobs = vec![capsule.to_vec()];
+            blobs.extend(stream.chunks(65536).map(<[u8]>::to_vec));
+            consistent(blobs.len() < capacity.max_members() && !stream.is_empty())?;
+            for domain in 0..2 {
+                let service = &driver.sender.services[domain];
+                let restored = hydrate_upload(
+                    &dir,
+                    domain,
+                    &service.endpoint,
+                    &service.catalog,
+                    &send_prefix[domain],
+                    m,
+                )
+                .inspect_err(|_| eprintln!("S18_HYDRATION_NATIVE_UPLOAD_DOMAIN={domain}"))?;
+                hydration_stage(
+                    "NATIVE_UPLOAD_BYTE_COUNT",
+                    consistent(restored.bytes.len() == blobs.len() + 1),
+                )?;
+                for (ordinal, blob) in blobs.iter().enumerate() {
+                    consistent(restored.bytes.get(&ordinal) == Some(blob))?;
+                }
+                consistent(
+                    restored.bytes.get(&127).map(Vec::as_slice) == Some(control.as_slice())
+                        && restored.upload.members.iter().all(|member| {
+                            transaction.statement.closure[domain]
+                                .members
+                                .contains(&encode_association(member))
+                        }),
+                )?;
+                merge_upload(&mut driver.native_upload[domain], &restored.upload)?;
+                merge_upload(&mut accounted[domain * 2 + 1], &restored.upload)?;
+            }
+            driver.native_copies.push((0, capsule.to_vec()));
+            driver
+                .native_copies
+                .extend(stream.chunks(65536).map(|bytes| (1, bytes.to_vec())));
+            driver.native_copies.push((2, control.to_vec()));
+            last_native = Some(transaction.statement.native.head);
+            latest_certificate = Some(committed);
+            Ok(())
+        })();
+        result.inspect_err(|_| eprintln!("S18_HYDRATION_NATIVE_SERIAL={serial}"))?;
     }
     driver.publication_serial = publication_serial;
-    consistent(driver.native_copies.len() <= 54)?;
+    consistent(driver.native_copies.len() <= capacity.max_members())?;
     let mut uploads = std::array::from_fn(|_| empty_upload());
     let mut any_delivery = false;
     for domain in 0..2 {
@@ -581,7 +872,10 @@ fn hydrate(driver: &mut Driver, require_native: bool) -> Result<()> {
             let dir = work.join("admitted-delivery");
             if dir.exists() {
                 any_delivery = true;
-                let restored = hydrate_upload(&dir, domain, endpoint, e, prefix, m)?;
+                let restored =
+                    hydrate_upload(&dir, domain, endpoint, e, prefix, m).inspect_err(|_| {
+                        eprintln!("S18_HYDRATION_DELIVERY_DOMAIN={domain} SCOPE={scope}")
+                    })?;
                 consistent(!restored.upload.members.is_empty())?;
                 merge_upload(&mut accounted[domain * 2 + scope], &restored.upload)?;
                 uploads[domain * 2 + scope] = restored.upload;
@@ -594,12 +888,25 @@ fn hydrate(driver: &mut Driver, require_native: bool) -> Result<()> {
     }
     let publication = driver.sender.work.join("publication");
     if publication.exists() {
-        let raw = retained(&publication.join("committed"), v::MAX_BODY)?;
-        let tx = v::Transaction::parse(&raw, &driver.sender.pair)?;
-        certificate(&driver.sender.pair, &tx)?;
+        let raw = hydration_stage(
+            "PUBLICATION_COMMITTED_READ",
+            retained(&publication.join("committed"), capacity.max_body()),
+        )?;
+        let tx = hydration_stage(
+            "PUBLICATION_TRANSACTION_PARSE",
+            v::Transaction::parse(&raw, &driver.sender.pair),
+        )?;
+        hydration_stage(
+            "PUBLICATION_CERTIFICATE",
+            certificate(&driver.sender.pair, &tx),
+        )?;
         consistent(
             checked(tx.statement.encode())?
-                == retained(&publication.join("statement"), v::MAX_BODY)?.as_slice(),
+                == hydration_stage(
+                    "PUBLICATION_STATEMENT_READ",
+                    retained(&publication.join("statement"), capacity.max_body()),
+                )?
+                .as_slice(),
         )?;
         for domain in 0..2 {
             let s = &driver.sender.services[domain];
@@ -610,7 +917,8 @@ fn hydrate(driver: &mut Driver, require_native: bool) -> Result<()> {
                 &s.catalog,
                 &send_prefix[domain],
                 m,
-            )?;
+            )
+            .inspect_err(|_| eprintln!("S18_HYDRATION_PUBLICATION_UPLOAD_DOMAIN={domain}"))?;
             consistent(
                 restored.upload.members.len() == 1
                     && encode_association(&restored.upload.members[0])
@@ -623,14 +931,21 @@ fn hydrate(driver: &mut Driver, require_native: bool) -> Result<()> {
     for domain in 0..2 {
         let s = &driver.sender.services[domain];
         let query = l::random()?;
-        let raw = driver.sender.call(
-            domain,
-            v::OBSERVE,
-            &s.read,
-            query,
-            &v::observe_body(0, checked(driver.sender.pair.identity())?),
+        let raw = hydration_stage(
+            "CURRENT_OBSERVE_RPC",
+            driver.sender.call(
+                domain,
+                v::OBSERVE,
+                &s.read,
+                query,
+                &v::observe_body(0, checked(driver.sender.pair.identity())?),
+            ),
+        )
+        .inspect_err(|_| eprintln!("S18_HYDRATION_CURRENT_DOMAIN={domain}"))?;
+        let observation = hydration_stage(
+            "CURRENT_OBSERVATION_PARSE",
+            v::Observation::parse(&raw, &driver.sender.pair),
         )?;
-        let observation = v::Observation::parse(&raw, &driver.sender.pair)?;
         let snapshot = checked(w::Snapshot::verify(
             &observation.snapshot,
             &driver.sender.pair,
@@ -638,6 +953,15 @@ fn hydrate(driver: &mut Driver, require_native: bool) -> Result<()> {
             domain as u8,
         ))?;
         let fields = snapshot.fields();
+        hydration_stage(
+            "CURRENT_OBSERVED_HISTORY",
+            observed_history_matches_snapshot(
+                &driver.sender.pair,
+                &observation.records,
+                fields,
+                domain,
+            ),
+        )?;
         let writer = s.writer.as_ref().ok_or(Error::IntegrityFailure)?.fields();
         consistent(
             fields.pending == [0; 32]
@@ -648,10 +972,22 @@ fn hydrate(driver: &mut Driver, require_native: bool) -> Result<()> {
             let current = v::Transaction::parse(
                 &driver
                     .sender
-                    .call(domain, v::CURRENT, &s.read, l::random()?, &[])?,
+                    .call(domain, v::CURRENT, &s.read, l::random()?, &[])
+                    .inspect_err(|_| {
+                        eprintln!("S18_HYDRATION_STAGE=CURRENT_RPC DOMAIN={domain}")
+                    })?,
                 &driver.sender.pair,
             )?;
-            certificate(&driver.sender.pair, &current)?;
+            hydration_stage(
+                "CURRENT_RETAINED_CERTIFICATE",
+                current_matches_retained(
+                    &current,
+                    latest_certificate.as_ref().ok_or(Error::IntegrityFailure)?,
+                    fields,
+                    domain,
+                ),
+            )
+            .inspect_err(|_| eprintln!("S18_HYDRATION_CURRENT_DOMAIN={domain}"))?;
             consistent(current.statement.native.head == head && fields.head == head)?;
             consistent(
                 accounted[domain * 2 + 1].members.iter().all(|member| {
@@ -663,14 +999,6 @@ fn hydrate(driver: &mut Driver, require_native: bool) -> Result<()> {
                     .iter()
                     .all(|reference| current.statement.closure[domain].sets.contains(reference)),
             )?;
-            let latest = retained(
-                &driver
-                    .sender
-                    .work
-                    .join(format!("native-{}/committed", serials.len())),
-                v::MAX_BODY,
-            )?;
-            consistent(current.encode()?.as_slice() == latest.as_slice())?;
         } else {
             consistent(
                 fields.head == [0; 32]
@@ -704,11 +1032,17 @@ fn hydrate(driver: &mut Driver, require_native: bool) -> Result<()> {
     Ok(())
 }
 
-fn provider18(r: &mut l::Cursor<'_>) -> Result<()> {
+fn provider18(r: &mut l::Cursor<'_>, capacity: w::Capacity) -> Result<()> {
     let roots = [r.path()?, r.path()?, r.path()?, r.path()?];
     let clock = r.path()?;
     r.end()?;
-    l::need(l::is_s18_path(&clock) && roots.iter().all(|p| l::is_s18_path(p)))?;
+    l::need(
+        l::is_s18_path(&clock)
+            && roots.iter().all(|p| l::is_s18_path(p))
+            && (capacity != w::Capacity::S18LabV1
+                || (clock.starts_with(l::PRIVATE_S18_NEXT)
+                    && roots.iter().all(|p| p.starts_with(l::PRIVATE_S18_NEXT)))),
+    )?;
     let mut unique = std::collections::BTreeSet::new();
     l::need(roots.iter().all(|p| unique.insert(p.clone())))?;
     unsafe {
@@ -726,6 +1060,7 @@ fn provider18(r: &mut l::Cursor<'_>) -> Result<()> {
             Arc::new(Metrics::default()),
             Arc::new(l::LogicalClock(clock.clone())),
         )?;
+        l::need(store.publication_capacity()? == capacity)?;
         let id = *store.pin().service();
         l::need(service.is_none_or(|original| original == id))?;
         service = Some(id);
@@ -784,7 +1119,10 @@ fn serve_request(
         .map_err(|_| Error::StorageUnavailable)?;
     l::need(magic.as_slice() == QUERY)?;
     let n = usize::try_from(u64::from_be_bytes(length)).map_err(|_| Error::Invalid)?;
-    l::need(n <= 8 * 1024 * 1024)?;
+    l::need(coordinator_request_length_allowed(
+        driver.sender.pair.capacity,
+        n,
+    ))?;
     let mut body = zeroize::Zeroizing::new(vec![0; n]);
     stream
         .read_exact(&mut body)
@@ -802,21 +1140,24 @@ fn serve_request(
         driver.handle(op[0], &body)
     };
     stream
-        .write_all(&native_response(
-            result.map_err(l::ObservationExchangeError::Fault),
+        .write_all(&bounded_native_response(
+            driver.sender.pair.capacity,
+            result,
         ))
         .map_err(|_| Error::PersistenceUncertain)?;
     Ok(None)
 }
 
 pub(super) fn run(raw: &[u8]) -> Result<()> {
+    let capacity = plan_capacity(raw)?;
     let mut r = l::Cursor::new(raw);
-    r.tag(TAG)?;
+    r.tag(plan_tag(capacity))?;
     let role = r.byte()?;
     if matches!(role, 4 | 5) {
         let original_plan = r.path()?;
         r.end()?;
         let original = retained(&original_plan, 8192)?;
+        consistent(plan_capacity(&original)? == capacity)?;
         if role == 5 {
             diagnostic_counts(&original)?;
             std::io::stdout()
@@ -832,14 +1173,15 @@ pub(super) fn run(raw: &[u8]) -> Result<()> {
 }
 
 fn run_plan(raw: &[u8], resume: bool) -> Result<()> {
+    let capacity = plan_capacity(raw)?;
     let mut r = l::Cursor::new(raw);
-    r.tag(TAG)?;
+    r.tag(plan_tag(capacity))?;
     let role = r.byte()?;
     if resume {
         consistent(role == 1)?;
     }
     match role {
-        2 => return provider18(&mut r),
+        2 => return provider18(&mut r, capacity),
         3 => return delivery::retrieve_original(&mut r),
         1 => (),
         _ => return Err(Error::Denied),
@@ -852,12 +1194,12 @@ fn run_plan(raw: &[u8], resume: bool) -> Result<()> {
     let worker_hash = r.array()?;
     r.end()?;
     l::need(
-        coordinator_root(&root)
+        plan_root_matches(&root, capacity)
             && l::is_s18_path(&clock)
-            && owners
-                .iter()
-                .chain(backends.iter())
-                .all(|p| l::is_s18_path(p))
+            && (capacity != w::Capacity::S18LabV1 || clock.starts_with(&root))
+            && owners.iter().chain(backends.iter()).all(|p| {
+                l::is_s18_path(p) && (capacity != w::Capacity::S18LabV1 || p.starts_with(&root))
+            })
             && owners[0] != owners[1]
             && owners[1] != owners[2]
             && owners[0] != owners[2]
@@ -884,6 +1226,7 @@ fn run_plan(raw: &[u8], resume: bool) -> Result<()> {
             &worker,
             worker_hash,
             &originals,
+            capacity,
         )
         .inspect_err(|_| eprintln!("S18_RESUME_STAGE=ORIGINAL_SCOPES"))?
     } else {
@@ -899,37 +1242,41 @@ fn run_plan(raw: &[u8], resume: bool) -> Result<()> {
             let hop_root = root.join(format!("hop-{hop}"));
             private_dir(&hop_root)?;
             let sessions = [l::random()?, l::random()?];
-            let mut a = l::provision_s18_domain(
+            let mut a = provision_domain_for_capacity(
                 &hop_root.join("sa"),
                 network,
                 sessions[0],
                 &clock,
                 &seeds[0],
                 false,
+                capacity,
             )?;
-            let mut ar = l::provision_s18_domain(
+            let mut ar = provision_domain_for_capacity(
                 &hop_root.join("ra"),
                 network,
                 sessions[1],
                 &clock,
                 &seeds[0],
                 true,
+                capacity,
             )?;
-            let mut b = l::provision_s18_domain(
+            let mut b = provision_domain_for_capacity(
                 &hop_root.join("sb"),
                 network,
                 sessions[0],
                 &clock,
                 &seeds[1],
                 false,
+                capacity,
             )?;
-            let mut br = l::provision_s18_domain(
+            let mut br = provision_domain_for_capacity(
                 &hop_root.join("rb"),
                 network,
                 sessions[1],
                 &clock,
                 &seeds[1],
                 true,
+                capacity,
             )?;
             l::need(a.enrollment.pin.public_key() != b.enrollment.pin.public_key())?;
             if a.enrollment.pin.public_key() > b.enrollment.pin.public_key() {
@@ -967,9 +1314,8 @@ fn run_plan(raw: &[u8], resume: bool) -> Result<()> {
         (groups, drivers, false)
     };
     let receipt_root = if resume {
-        let path = root.join("coordinator-resume");
-        private_dir(&path)?;
-        path
+        resume_receipt_root(&root)
+            .inspect_err(|_| eprintln!("S18_RESUME_STAGE=CAPTURE_ALLOCATION"))?
     } else {
         root.clone()
     };
@@ -979,7 +1325,7 @@ fn run_plan(raw: &[u8], resume: bool) -> Result<()> {
     let exe = std::env::current_exe().map_err(|_| Error::StorageUnavailable)?;
     for (i, group) in groups.iter().enumerate() {
         let plan = root.join(format!("provider-{i}.plan"));
-        let mut bytes = TAG.to_vec();
+        let mut bytes = plan_tag(capacity).to_vec();
         bytes.push(2);
         for path in group.iter().chain(std::iter::once(&clock)) {
             path_blob(&mut bytes, path)?;
@@ -995,7 +1341,7 @@ fn run_plan(raw: &[u8], resume: bool) -> Result<()> {
                 .create_new(true)
                 .mode(0o600)
                 .custom_flags(libc::O_NOFOLLOW)
-                .open(root.join(if resume {
+                .open(receipt_root.join(if resume {
                     format!("provider-{i}.resume.{suffix}")
                 } else {
                     format!("provider-{i}.{suffix}")
@@ -1139,6 +1485,209 @@ mod tests {
             assert!(!coordinator_root(&original.join(refused)));
         }
         assert!(!coordinator_root(Path::new(l::PRIVATE_S17)));
+    }
+
+    #[test]
+    fn capacity_plan_is_prospective_and_cannot_downgrade() -> Result<()> {
+        let legacy = Path::new(l::PRIVATE_S18);
+        let fresh = Path::new(l::PRIVATE_S18_NEXT);
+        l::need(
+            plan_capacity(TAG)? == w::Capacity::Legacy
+                && plan_capacity(CAPACITY_TAG)? == w::Capacity::S18LabV1
+                && plan_root_matches(legacy, w::Capacity::Legacy)
+                && !plan_root_matches(legacy, w::Capacity::S18LabV1)
+                && plan_root_matches(fresh, w::Capacity::S18LabV1)
+                && !plan_root_matches(fresh, w::Capacity::Legacy)
+                && !plan_root_matches(&fresh.join("x3"), w::Capacity::S18LabV1),
+        )
+    }
+
+    #[test]
+    #[ignore = "explicit fresh S18 private test directory required"]
+    fn resume_capture_retries_preserve_evidence_and_refuse_conflicting_paths() -> Result<()> {
+        let parent =
+            PathBuf::from(std::env::var_os("CEC_PNDR_S18_PRIVATE_DIR").ok_or(Error::Invalid)?);
+        l::need(l::is_s18_path(&parent))?;
+        pndr_mailbox::private_root(&parent)?;
+        let token = l::random()?;
+        let suffix = token[..8]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        let root = parent.join(format!("resume-capture-{suffix}"));
+        private_dir(&root)?;
+        let first = resume_receipt_root(&root)?;
+        l::write(
+            &first.join("provider-0.resume.stdout"),
+            b"retained-first-failure\n",
+        )?;
+        let second = resume_receipt_root(&root)?;
+        consistent(
+            first != second && first.ends_with("attempt-01") && second.ends_with("attempt-02"),
+        )?;
+        for _ in 3..=32 {
+            resume_receipt_root(&root)?;
+        }
+        consistent(matches!(resume_receipt_root(&root), Err(Error::Busy)))?;
+        consistent(
+            l::read(&first.join("provider-0.resume.stdout"), 128)?.as_slice()
+                == b"retained-first-failure\n",
+        )?;
+        let conflicting = root.join("conflicting");
+        private_dir(&conflicting)?;
+        l::write(
+            &conflicting.join("coordinator-resume"),
+            b"retained-conflict\n",
+        )?;
+        consistent(matches!(
+            resume_receipt_root(&conflicting),
+            Err(Error::Denied)
+        ))?;
+        consistent(
+            l::read(&conflicting.join("coordinator-resume"), 128)?.as_slice()
+                == b"retained-conflict\n",
+        )?;
+        let linked = root.join("linked");
+        private_dir(&linked)?;
+        std::os::unix::fs::symlink(&first, linked.join("coordinator-resume"))
+            .map_err(|_| Error::StorageUnavailable)?;
+        consistent(matches!(resume_receipt_root(&linked), Err(Error::Denied)))
+    }
+
+    #[test]
+    fn current_readback_requires_full_retained_proof_and_exact_domain_coverage() -> Result<()> {
+        use ed25519_dalek::{Signer, SigningKey};
+        let keys = [
+            SigningKey::from_bytes(&[11; 32]),
+            SigningKey::from_bytes(&[12; 32]),
+        ];
+        let pair = w::Pair {
+            capacity: w::Capacity::S18LabV1,
+            original: [19; 160],
+            domains: std::array::from_fn(|i| w::Domain {
+                service: [21 + i as u8; 32],
+                key: keys[i].verifying_key().to_bytes(),
+                enrollment: [31 + i as u8; 32],
+            }),
+        };
+        let intents = [[41; 140], [42; 140]];
+        let statement = w::Statement {
+            capacity: pair.capacity,
+            pair: checked(pair.identity())?,
+            request: [2; 32],
+            kind: w::PUBLISH,
+            generation: 1,
+            session: [3; 32],
+            native: w::NativeBinding {
+                parent: [0; 32],
+                head: [4; 32],
+                private_manifest: [5; 32],
+                public_record: [6; 32],
+                command: [7; 32],
+                command_kind: 3,
+                archive_digest: [8; 32],
+                archive_length: 1,
+            },
+            intents,
+            closure: std::array::from_fn(|i| w::Closure {
+                root: [51 + i as u8; 140],
+                members: vec![[51 + i as u8; 140], intents[i]],
+                sets: vec![[61 + i as u8; 64]],
+            }),
+            expected: [[0; 112]; 2],
+            next_session: [0; 32],
+            next_grants: [[0; 32]; 2],
+        };
+        let phases = [
+            w::PREPARED_A,
+            w::PREPARED_B,
+            w::COMMIT,
+            w::RESOLVED_COMMIT,
+            w::SETTLED_COMMIT,
+        ];
+        let mut records: Vec<w::Record> = Vec::new();
+        let mut local = [(0u64, checked(pair.identity())?); 2];
+        for (i, phase) in phases.into_iter().enumerate() {
+            let domain = usize::from(matches!(phase, w::PREPARED_B | w::RESOLVED_COMMIT));
+            let fields = w::RecordFields {
+                pair: checked(pair.identity())?,
+                request: statement.request,
+                statement: checked(statement.identity())?,
+                revision: local[domain].0 + 1,
+                previous: local[domain].1,
+                peer_record: records.last().map_or([0; 32], w::Record::identity),
+                phase,
+                domain: domain as u8,
+            };
+            let mut raw = checked(fields.body())?;
+            raw.extend(keys[domain].sign(&w::signature_message(&raw)).to_bytes());
+            let record = checked(w::Record::parse(&raw, &pair))?;
+            local[domain] = (record.fields().revision, record.identity());
+            records.push(record);
+            consistent(records.len() == i + 1)?;
+        }
+        let committed = checked(w::Committed::verify(
+            &pair,
+            statement.clone(),
+            records
+                .iter()
+                .map(w::Record::bytes)
+                .collect::<Vec<_>>()
+                .try_into()
+                .map_err(|_| Error::Invalid)?,
+        ))?;
+        for domain in 0..2 {
+            // Snapshot fields are supplied only after signature/challenge verification
+            // in hydrate; this unit exercises the subsequent exact anchoring checks.
+            let snapshot = w::SnapshotFields {
+                pair: checked(pair.identity())?,
+                challenge: [71; 32],
+                generation: 1,
+                session: statement.session,
+                head: statement.native.head,
+                publication: checked(statement.identity())?,
+                revision: local[domain].0,
+                cut: local[domain].1,
+                pending: [0; 32],
+                ready: true,
+                domain: domain as u8,
+            };
+            let local_records = records
+                .iter()
+                .filter(|r| r.fields().domain as usize == domain)
+                .cloned()
+                .collect::<Vec<_>>();
+            observed_history_matches_snapshot(&pair, &local_records, &snapshot, domain)?;
+            consistent(
+                observed_history_matches_snapshot(&pair, &local_records[1..], &snapshot, domain)
+                    .is_err(),
+            )?;
+            let mut current = v::Transaction {
+                statement: statement.clone(),
+                records: records.clone(),
+            };
+            current_matches_retained(&current, &committed, &snapshot, domain)?;
+            current.records.pop();
+            consistent(
+                current_matches_retained(&current, &committed, &snapshot, domain).is_ok()
+                    == (domain == 1),
+            )?;
+            current.records.remove(0);
+            consistent(current_matches_retained(&current, &committed, &snapshot, domain).is_err())?;
+            current.records = records.clone();
+            current.records[2] = records[1].clone();
+            consistent(current_matches_retained(&current, &committed, &snapshot, domain).is_err())?;
+            current.records = records.clone();
+            current.statement.native.head[0] ^= 1;
+            consistent(current_matches_retained(&current, &committed, &snapshot, domain).is_err())?;
+            current.statement = statement.clone();
+            let mut wrong_cut = snapshot.clone();
+            wrong_cut.cut[0] ^= 1;
+            consistent(
+                current_matches_retained(&current, &committed, &wrong_cut, domain).is_err(),
+            )?;
+        }
+        Ok(())
     }
 
     #[test]

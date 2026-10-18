@@ -339,6 +339,12 @@ struct Coordinator {
     data_enabled: bool,
 }
 impl Coordinator {
+    fn parse_statement(&self, raw: &[u8]) -> w::Result<w::Statement> {
+        w::Statement::parse_for_capacity(raw, self.pair.capacity)
+    }
+    fn parse_intent(&self, raw: &[u8]) -> w::Result<w::Intent> {
+        w::Intent::parse_for_capacity(raw, self.pair.capacity)
+    }
     fn projected_controls(&self, dir: &Path, plain_bound: usize) -> Result<Vec<u64>> {
         let mut latest = None;
         for slot in 0..6 {
@@ -373,7 +379,11 @@ impl Coordinator {
                 }
             }
         }
-        l::need(lengths.len() < 6 && plain_bound > 0 && plain_bound <= w::MAX_STATEMENT)?;
+        l::need(
+            lengths.len() < 6
+                && plain_bound > 0
+                && plain_bound <= self.pair.capacity.max_statement(),
+        )?;
         lengths.push((17 + plain_bound + plain_bound.div_ceil(7000) * 1239) as u64);
         Ok(lengths)
     }
@@ -495,7 +505,9 @@ impl Coordinator {
             if !path.exists() {
                 continue;
             }
-            let statement = checked(w::Statement::parse(&l::read(&path, w::MAX_STATEMENT)?))?;
+            let statement = checked(
+                self.parse_statement(&l::read(&path, self.pair.capacity.max_statement())?),
+            )?;
             l::need(statement.pair == checked(self.pair.identity())?)?;
             let already_committed = match self.get(0, checked(statement.identity())?) {
                 Ok(tx) => tx.records.iter().any(|r| r.fields().phase == w::COMMIT),
@@ -596,11 +608,13 @@ impl Coordinator {
         self.stable(&self.work.join("adoption-intent"), &adoption_intent)?;
         let adopted = self.work.join("adopted-publication/statement");
         if adopted.exists() {
-            let saved = checked(w::Statement::parse(&l::read(&adopted, w::MAX_STATEMENT)?))?;
+            let saved = checked(
+                self.parse_statement(&l::read(&adopted, self.pair.capacity.max_statement())?),
+            )?;
             l::need(saved.native == candidate.native)?;
-            let fence_statement = checked(w::Statement::parse(&l::read(
+            let fence_statement = checked(self.parse_statement(&l::read(
                 &self.work.join("recovery-fence/statement"),
-                w::MAX_STATEMENT,
+                self.pair.capacity.max_statement(),
             )?))?;
             let fence = self.get(0, checked(fence_statement.identity())?)?;
             let proof = certificate(&self.pair, &fence)?;
@@ -649,7 +663,9 @@ impl Coordinator {
         }
         let saved = dir.join("statement");
         if saved.exists() {
-            let statement = checked(w::Statement::parse(&l::read(&saved, w::MAX_STATEMENT)?))?;
+            let statement = checked(
+                self.parse_statement(&l::read(&saved, self.pair.capacity.max_statement())?),
+            )?;
             l::need(statement.native == candidate.native)?;
             let tx = self.reconcile(&statement, false)?;
             certificate(&self.pair, &tx)?;
@@ -681,6 +697,7 @@ impl Coordinator {
             .ok_or(Error::Denied)?
             .fields();
         let mut statement = w::Statement {
+            capacity: self.pair.capacity,
             pair: checked(self.pair.identity())?,
             request: self.id(&dir.join("publication-request"))?,
             kind: w::PUBLISH,
@@ -866,7 +883,7 @@ impl Coordinator {
                 path_blob(&mut fields, &plain)?;
                 self.owner(10, &fields)?;
             }
-            let intent = checked(w::Intent::parse(&l::read(&plain, 32768)?))?;
+            let intent = checked(self.parse_intent(&l::read(&plain, 32768)?))?;
             let statement = intent.template();
             l::need(statement.pair == checked(self.pair.identity())?)?;
             for member in &statement.closure[provider].members {
@@ -1051,7 +1068,7 @@ impl Coordinator {
             if plain.starts_with(DATA_TAG) {
                 l::need(DataManifest::parse(plain)?.request == request)?;
             } else {
-                checked(w::Intent::parse(plain))?;
+                checked(self.parse_intent(plain))?;
             }
         }
         let mut log = b"PNDRS12T\x02".to_vec();
@@ -1360,7 +1377,7 @@ impl Coordinator {
         let mut results = Vec::new();
         for (slot, cipher, plain) in controls {
             if !plain.starts_with(DATA_TAG) {
-                checked(w::Intent::parse(&plain))?;
+                checked(self.parse_intent(&plain))?;
                 continue;
             }
             let manifest = DataManifest::parse(&plain)?;
@@ -1629,6 +1646,7 @@ impl Coordinator {
         let mut native = old.native.clone();
         native.parent = native.head;
         let mut statement = w::Statement {
+            capacity: self.pair.capacity,
             pair: checked(self.pair.identity())?,
             request,
             kind: w::FENCE,
@@ -1793,7 +1811,8 @@ impl Coordinator {
         if !path.exists() {
             return Ok(None);
         }
-        let saved = checked(w::Statement::parse(&l::read(&path, w::MAX_STATEMENT)?))?;
+        let saved =
+            checked(self.parse_statement(&l::read(&path, self.pair.capacity.max_statement())?))?;
         l::need(saved.kind == w::FENCE && saved.pair == checked(self.pair.identity())?)?;
         let recovered = self.work.join("recovered");
         let base = v::Transaction::parse(
@@ -1958,7 +1977,7 @@ impl Coordinator {
                 path_blob(&mut fields, &plain)?;
                 self.owner(10, &fields)?;
             }
-            let intent = checked(w::Intent::parse(&l::read(&plain, 32768)?))?;
+            let intent = checked(self.parse_intent(&l::read(&plain, 32768)?))?;
             let digest = p::hash(bytes, &self.m);
             let mut associations = [[0; 140]; 2];
             for i in 0..2 {
@@ -2310,7 +2329,7 @@ impl Coordinator {
             members,
         };
         let prefix = self.catalog(i)?;
-        l::schedule_preflight(
+        l::schedule_preflight_for_capacity(
             &prefix,
             &[(
                 sponsor.fields().grant,
@@ -2318,8 +2337,12 @@ impl Coordinator {
                 fields.members.iter().map(|m| m.length).collect(),
             )],
             0,
+            self.pair.capacity,
         )?;
-        self.stable(&dir.join(format!("expected-{i}-{batch}")), &fields.expected_body(&service.enrollment.pin)?)?;
+        self.stable(
+            &dir.join(format!("expected-{i}-{batch}")),
+            &fields.expected_body(&service.enrollment.pin)?,
+        )?;
         let response = self.ten(i, 3, sponsor, q, &a::protect_body(until, &fields.members)?)?;
         a::Protected::verify(&response, &service.enrollment.pin, &fields, &self.m)?;
         self.stable(&dir.join(format!("protected-{i}-{batch}")), &response)?;
@@ -2416,9 +2439,9 @@ impl Coordinator {
         self.stable(&dir.join("native-archive"), archive)?;
         let statement_path = dir.join("statement");
         if statement_path.exists() {
-            let statement = checked(w::Statement::parse(&l::read(
+            let statement = checked(self.parse_statement(&l::read(
                 &statement_path,
-                w::MAX_STATEMENT,
+                self.pair.capacity.max_statement(),
             )?))?;
             l::need(statement.native == binding)?;
             let tx = self.reconcile(&statement, false)?;
@@ -2715,6 +2738,7 @@ impl Coordinator {
             });
         }
         let mut statement = w::Statement {
+            capacity: self.pair.capacity,
             pair: checked(self.pair.identity())?,
             request,
             kind: w::PUBLISH,
@@ -2802,9 +2826,9 @@ impl Coordinator {
         q: p::Id,
         body: &[u8],
     ) -> Result<Vec<u8>> {
-        let request = v::request(op, cap, q, body)?;
+        let request = v::request_for_capacity(op, cap, q, body, self.pair.capacity)?;
         let response = l::exchange(&self.services[i].endpoint, &request, v::MAX_WIRE)?;
-        Ok(v::response_body(&response, op, &q)?.to_vec())
+        Ok(v::response_body_for_capacity(&response, op, &q, self.pair.capacity)?.to_vec())
     }
     fn get(&self, i: usize, id: p::Id) -> Result<v::Transaction> {
         v::Transaction::parse(
@@ -2827,10 +2851,18 @@ impl Coordinator {
         use l::ObservationExchangeError::Fault;
         l::need(body.is_empty()).map_err(Fault)?;
         let query = l::random().map_err(Fault)?;
-        let request = v::request(v::CURRENT, &self.services[0].read, query, &[]).map_err(Fault)?;
+        let request = v::request_for_capacity(
+            v::CURRENT,
+            &self.services[0].read,
+            query,
+            &[],
+            self.pair.capacity,
+        )
+        .map_err(Fault)?;
         let response = l::observation_exchange(&self.services[0].endpoint, &request, v::MAX_WIRE)?;
         let tx = v::Transaction::parse(
-            v::response_body(&response, v::CURRENT, &query).map_err(Fault)?,
+            v::response_body_for_capacity(&response, v::CURRENT, &query, self.pair.capacity)
+                .map_err(Fault)?,
             &self.pair,
         )
         .map_err(Fault)?;
@@ -4091,4 +4123,6 @@ pub fn s13_main() {
 
 #[path = "s17_coordinator/mod.rs"]
 mod s17;
-pub fn s17_main() {s17::main()}
+pub fn s17_main() {
+    s17::main()
+}

@@ -859,6 +859,110 @@ fn finalize(helper: &Path, out: &Path, released: &Path) -> Check {
     Ok(())
 }
 
+fn finalize_next(helper: &Path, out: &Path, released: &Path, hop: u8) -> Check {
+    use cec_abci::{genesis::ApplicationGenesis, observer::VerifiedReplay};
+    private_directory(out)?;
+    need(
+        hop <= 1
+            && out
+                == Path::new(
+                    "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S18/attempt-02/offline-07/source",
+                )
+            && released == out.join(format!("offline-hop-{hop}-candidate.bin")),
+        "OFFLINE_CAPACITY_SCOPE",
+    )?;
+    let before_height = 3 + u64::from(hop) * 3;
+    let prefix_blocks = if hop == 0 {
+        out.join("blocks")
+    } else {
+        out.join("offline-hop-0-blocks")
+    };
+    let prefix_schedule = if hop == 0 {
+        out.join("schedule.jsonl")
+    } else {
+        out.join("offline-hop-0-schedule.jsonl")
+    };
+    let expected = read_json(&out.join("cec-fixture.json"))?;
+    let engine = out.join("engine-genesis.json");
+    let engine_bytes = fs::read(&engine).map_err(|_| "ENGINE_GENESIS_READ")?;
+    let genesis = std::sync::Arc::new(
+        ApplicationGenesis::load_pndr_evaluation(
+            helper,
+            &engine,
+            Sha256::digest(&engine_bytes).into(),
+            id(&expected["config_hash_hex"])?,
+            ProfileArtifacts::embedded(),
+        )
+        .map_err(|_| "AUTHENTIC_GENESIS")?,
+    );
+    let replay = VerifiedReplay::replay_until(
+        &genesis,
+        helper,
+        &engine,
+        &prefix_blocks,
+        before_height,
+        Instant::now() + Duration::from_secs(120),
+    )
+    .map_err(|_| "AUTHENTIC_HISTORY")?;
+    let mut memory = replay.ledger().clone();
+    let payment = fs::read(released).map_err(|_| "RELEASED_CANDIDATE_READ")?;
+    need(
+        payment.len() == public::T_LEN && memory.burned() == 1 + u128::from(hop),
+        "RELEASED_CANDIDATE_BOUND",
+    )?;
+    let mut keys = Vec::new();
+    for i in 0..4 {
+        let seed = Zeroizing::new(
+            fs::read(out.join(format!("cec-identity-{i}/cec-signing-key.bin")))
+                .map_err(|_| "CEC_FIXTURE_KEY")?,
+        );
+        keys.push(SigningKey::from_bytes(
+            &seed.as_slice().try_into().map_err(|_| "CEC_FIXTURE_KEY")?,
+        ));
+    }
+    let released_receipt = receipt(&memory, &keys, &payment)?;
+    let mut schedule = fs::read(prefix_schedule).map_err(|_| "FIXTURE_READ")?;
+    for height in before_height + 1..=before_height + 3 {
+        let entries = if height == before_height + 1 {
+            vec![entry(&released_receipt)?]
+        } else {
+            vec![]
+        };
+        let prepared = memory
+            .prepare(&genesis.crypto(), height, &entries)
+            .map_err(|_| "RELEASED_NATIVE_EVALUATION")?;
+        let row = json!({"schema":"cec-llwr-signed-schedule-row-v1","height":height,
+            "header_app_hash_hex":hex::encode(prepared.previous_hash()),"post_app_hash_hex":hex::encode(prepared.state_hash()),
+            "entries_hex":prepared.entries().iter().map(hex::encode).collect::<Vec<_>>()});
+        schedule.extend(serde_json::to_vec(&row).map_err(|_| "SCHEDULE_JSON")?);
+        schedule.push(b'\n');
+        memory
+            .activate(&prepared)
+            .map_err(|_| "RELEASED_NATIVE_ACTIVATE")?;
+    }
+    need(
+        memory.burned() == 2 + u128::from(hop),
+        "RELEASED_NATIVE_ACCOUNTING",
+    )?;
+    write_new(
+        &out.join(format!("offline-hop-{hop}-schedule.jsonl")),
+        &schedule,
+    )?;
+    write_new(
+        &out.join(format!("offline-hop-{hop}-receipt.bin")),
+        &released_receipt,
+    )?;
+    json_new(
+        &out.join(format!("offline-hop-{hop}-context.json")),
+        &json!({"schema":"cec-pndr-s18-offline-terminal-context-v1",
+        "hop":hop,"height":before_height+3,"checkpoint_height":before_height+2,"monetary_height":before_height+1,
+        "expected_final_state_hash_hex":hex::encode(memory.state_hash()),
+        "expected_final_root_hex":hex::encode(memory.root())}),
+    )?;
+    println!("S18_OFFLINE_FIXTURE TERMINAL_EVALUATION PASS");
+    Ok(())
+}
+
 fn main() {
     // Panic formatting never exposes a private value or upstream error object.
     std::panic::set_hook(Box::new(|_| eprintln!("S17_FIXTURE FAIL PANIC")));
@@ -868,7 +972,16 @@ fn main() {
             .find(|w| w[0] == name)
             .map(|w| PathBuf::from(&w[1]))
     };
-    let result = if args.iter().any(|a| a == "--finalize") {
+    let result = if args.iter().any(|a| a == "--finalize-next") {
+        let hop = args
+            .windows(2)
+            .find(|w| w[0] == "--hop")
+            .and_then(|w| w[1].parse::<u8>().ok());
+        match (arg("--helper"), arg("--out"), arg("--released"), hop) {
+            (Some(h), Some(o), Some(r), Some(hop @ 0..=1)) => finalize_next(&h, &o, &r, hop),
+            _ => Err("ARGUMENT_CONTRACT"),
+        }
+    } else if args.iter().any(|a| a == "--finalize") {
         match (arg("--helper"), arg("--out"), arg("--released")) {
             (Some(h), Some(o), Some(r)) => finalize(&h, &o, &r),
             _ => Err("ARGUMENT_CONTRACT"),

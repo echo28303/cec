@@ -3,6 +3,7 @@
 #[allow(dead_code)]
 #[path = "../src/lib.rs"]
 mod mailbox;
+use mailbox::pndr_publication;
 use mailbox::{
     Error, Metrics, admission as a, catalog as c, protocol as p,
     store::{Limits, Store, journal as j},
@@ -119,6 +120,7 @@ fn provision(root: &Path, network: p::Id, m: Arc<Metrics>) -> R<Original> {
         .into_iter()
         .map(|right| {
             Ok(p::Grant {
+                capacity: p::Capacity::Legacy,
                 namespace,
                 id: if right == 1 { stage } else { random()? },
                 right,

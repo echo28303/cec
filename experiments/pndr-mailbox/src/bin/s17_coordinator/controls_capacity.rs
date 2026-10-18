@@ -41,6 +41,7 @@ impl Profile {
         };
         let grants = vec![
             p::Grant {
+                capacity: w::Capacity::Legacy,
                 namespace,
                 id: stage,
                 right: 1,
@@ -50,6 +51,7 @@ impl Profile {
                 generation: 1,
             },
             p::Grant {
+                capacity: w::Capacity::Legacy,
                 namespace,
                 id: l::random()?,
                 right: 2,

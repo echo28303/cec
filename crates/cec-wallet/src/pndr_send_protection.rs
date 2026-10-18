@@ -1,6 +1,6 @@
 //! S17 complete two-copy gate. No public Boolean or deserialized status grants
 //! release. Evidence is checked against the immutable independently saved plan.
-use cec_core::pndr_publication::{Id, Pair};
+use cec_core::pndr_publication::{Capacity, Id, Pair};
 pub use cec_core::pndr_send_protection::{EscapeDecision, EscapeIntent};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -51,11 +51,34 @@ pub struct Obligation {
 }
 impl Obligation {
     pub fn identity(&self) -> Result<Id> {
+        self.identity_for_capacity(Capacity::Legacy)
+    }
+    pub fn identity_for_capacity(&self, capacity: Capacity) -> Result<Id> {
         if self.command == [0; 32]
             || self.candidate == [0; 32]
             || self.local_state == [0; 32]
             || self.nodes.is_empty()
-            || self.nodes.len() > 54
+            || self.nodes.len()
+                > if capacity == Capacity::Legacy {
+                    54
+                } else {
+                    capacity.max_members() + 3
+                }
+        {
+            return Err(Error::Incomplete);
+        }
+        if self
+            .nodes
+            .iter()
+            .filter(|n| n.scope == Scope::Recipient)
+            .count()
+            > 3
+            || self
+                .nodes
+                .iter()
+                .filter(|n| n.scope == Scope::Sender)
+                .count()
+                > capacity.max_members()
         {
             return Err(Error::Incomplete);
         }
@@ -69,7 +92,7 @@ impl Obligation {
                 || n.length == 0
                 || n.length > 65536
                 || n.generation == 0
-                || n.ancestors.len() > 54
+                || n.ancestors.len() > capacity.max_members()
                 || n.ancestors.windows(2).any(|p| p[0] >= p[1])
                 || n.ancestors
                     .iter()
@@ -167,7 +190,7 @@ impl CheckedProtection {
         archive: &crate::wallet_store::pndr_recovery::CheckedSenderArchive,
         contact_references: [EnrolledContactReferences; 2],
     ) -> Result<Self> {
-        let identity = obligation.identity()?;
+        let identity = obligation.identity_for_capacity(pair.capacity)?;
         if archive.command() != obligation.command
             || archive.candidate() != obligation.candidate
             || archive.local_state() != obligation.local_state
@@ -219,7 +242,7 @@ impl CheckedProtection {
                     provider_service = Some(e.service);
                 }
                 provider_domain = Some(e.failure_domain);
-                verify_scope(s, &obligation, now, required_until)?;
+                verify_scope(s, &obligation, now, required_until, pair.capacity)?;
                 coverage.extend(catalog_binding(&s.head)?);
                 for set in &s.sets {
                     coverage.extend(hash(&set.receipt));
@@ -303,14 +326,25 @@ fn verify_signature(key: Id, prefix: &[u8], kind: u8, body: &[u8], signature: &[
     cec_core::pndr_send_protection::verify_service_signature(key, prefix, kind, body, signature)
         .map_err(|_| Error::Receipt)
 }
-fn verify_scope(s: &ScopeEvidence, o: &Obligation, now: u64, until: u64) -> Result<()> {
+fn verify_scope(
+    s: &ScopeEvidence,
+    o: &Obligation,
+    now: u64,
+    until: u64,
+    capacity: Capacity,
+) -> Result<()> {
     let e = &s.enrollment;
     if e.max_events == 0
         || e.max_events > 256
         || s.events.len() > e.max_events as usize
         || s.sets.is_empty()
-        || s.sets.len() > 12
-        || s.objects.len() > 54
+        || s.sets.len() > capacity.max_sets()
+        || s.objects.len()
+            > if s.scope == Scope::Recipient {
+                3
+            } else {
+                capacity.max_members()
+            }
     {
         return Err(Error::Incomplete);
     }
@@ -524,8 +558,8 @@ impl SocketProtectionSource {
             at: 0,
         };
         r.tag(b"PNDRS17EN\x01")?;
-        let pair = Pair::parse(r.blob(4096)?).map_err(|_| Error::Domain)?;
-        Pair::parse(r.blob(4096)?).map_err(|_| Error::Domain)?;
+        let pair = Pair::parse_any(r.blob(4096)?).map_err(|_| Error::Domain)?;
+        Pair::parse_any(r.blob(4096)?).map_err(|_| Error::Domain)?;
         let mut enrollments = Vec::new();
         for _ in 0..4 {
             enrollments.push(r.enrollment()?);
@@ -555,7 +589,8 @@ impl ProtectionSource for SocketProtectionSource {
                 .map_err(|_| Error::Authority)?;
         }
         let request = challenges.concat();
-        let raw = coordinator_request(&self.endpoint, 21, &request)?;
+        let raw =
+            coordinator_request_for_capacity(&self.endpoint, 21, &request, self.pair.capacity)?;
         let providers = decode_evidence(&raw, &self.pair, &self.enrollments, &challenges)?;
         let mut next = self.floors;
         for (domain, provider) in providers.iter().enumerate() {
@@ -664,7 +699,7 @@ fn decode_evidence(
     }
     let mut r = EvidenceReader { bytes: raw, at: 0 };
     r.tag(b"PNDRS17CV\x01")?;
-    if &Pair::parse(r.blob(4096)?).map_err(|_| Error::Domain)? != pair {
+    if &Pair::parse_for_capacity(r.blob(4096)?, pair.capacity).map_err(|_| Error::Domain)? != pair {
         return Err(Error::Domain);
     }
     let mut providers = Vec::new();
@@ -693,7 +728,7 @@ fn decode_evidence(
                 events.push(r.blob(1619)?.to_vec())
             }
             let count = r.byte()? as usize;
-            if count > 12 {
+            if count > pair.capacity.max_sets() {
                 return Err(Error::Incomplete);
             }
             let mut sets = Vec::new();
@@ -704,7 +739,13 @@ fn decode_evidence(
                 })
             }
             let count = r.byte()? as usize;
-            if count > 54 {
+            if count
+                > if scope == 0 {
+                    3
+                } else {
+                    pair.capacity.max_members()
+                }
+            {
                 return Err(Error::Incomplete);
             }
             let mut objects = Vec::new();
@@ -736,10 +777,19 @@ pub(crate) fn coordinator_request(
     op: u8,
     body: &[u8],
 ) -> Result<Vec<u8>> {
+    coordinator_request_for_capacity(endpoint, op, body, Capacity::Legacy)
+}
+pub(crate) fn coordinator_request_for_capacity(
+    endpoint: &std::path::Path,
+    op: u8,
+    body: &[u8],
+    capacity: Capacity,
+) -> Result<Vec<u8>> {
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
     cec_abci::pndr_transport::UnixTransport::new(endpoint).map_err(|_| Error::Authority)?;
-    if body.len() > 8 * 1024 * 1024 {
+    let request_limit = ((3 + capacity.max_members()) * (65536 + 6) + 1).max(8 * 1024 * 1024);
+    if body.len() > request_limit {
         return Err(Error::Incomplete);
     }
     let mut stream = UnixStream::connect(endpoint).map_err(|_| Error::Authority)?;
@@ -769,7 +819,11 @@ pub(crate) fn coordinator_request(
         .and_then(|_| stream.read_exact(&mut len))
         .map_err(|_| Error::Authority)?;
     let n = u64::from_be_bytes(len) as usize;
-    if status[0] != 0 || n > 16 * 1024 * 1024 {
+    // Includes both domains, recipient objects, sender closure, and bounded catalog/set metadata.
+    let response_limit = (2 * (3 + capacity.max_members()) * (65536 + 144)
+        + 4 * (4096 + 256 * 1623 + capacity.max_sets() * 3130))
+        .max(16 * 1024 * 1024);
+    if status[0] != 0 || n > response_limit {
         return Err(Error::Authority);
     }
     let mut raw = vec![0; n];
@@ -792,8 +846,8 @@ pub(crate) fn enrollment_context(
 ) -> Result<(Pair, EnrolledContactReferences, EnrolledContactReferences)> {
     let mut r = EvidenceReader { bytes: raw, at: 0 };
     r.tag(b"PNDRS17EN\x01")?;
-    let sender = Pair::parse(r.blob(4096)?).map_err(|_| Error::Domain)?;
-    let recipient = Pair::parse(r.blob(4096)?).map_err(|_| Error::Domain)?;
+    let sender = Pair::parse_any(r.blob(4096)?).map_err(|_| Error::Domain)?;
+    let recipient = Pair::parse_any(r.blob(4096)?).map_err(|_| Error::Domain)?;
     let mut contexts = Vec::new();
     for _ in 0..4 {
         contexts.push(r.enrollment()?)
@@ -874,12 +928,20 @@ mod evidence_wire_tests {
     // These public synthetic values test the wire decoder only. No signature,
     // object readback, or complete-protection authority is asserted here.
     fn packet(body_length: usize) -> (Vec<u8>, Pair, Vec<CatalogEnrollment>, [Id; 4]) {
+        packet_for_capacity(body_length, Capacity::Legacy, [0, 0])
+    }
+    fn packet_for_capacity(
+        body_length: usize,
+        capacity: Capacity,
+        object_counts: [usize; 2],
+    ) -> (Vec<u8>, Pair, Vec<CatalogEnrollment>, [Id; 4]) {
         let keys = [7u8, 8u8].map(|seed| {
             ed25519_dalek::SigningKey::from_bytes(&[seed; 32])
                 .verifying_key()
                 .to_bytes()
         });
         let pair = Pair {
+            capacity,
             original: [9; 160],
             domains: [
                 Domain {
@@ -895,7 +957,7 @@ mod evidence_wire_tests {
             ],
         };
         let encoded_pair = pair.encode().unwrap();
-        assert!(Pair::parse(&encoded_pair).unwrap() == pair);
+        assert!(Pair::parse_for_capacity(&encoded_pair, capacity).unwrap() == pair);
         let challenges = [[81; 32], [82; 32], [83; 32], [84; 32]];
         let mut enrollments = Vec::new();
         let mut raw = b"PNDRS17CV\x01".to_vec();
@@ -970,11 +1032,48 @@ mod evidence_wire_tests {
                 let mut receipt = body;
                 receipt.extend([0; 64]); // Deliberately unsigned; verify_scope is not bypassed.
                 blob(&mut raw, &receipt);
-                raw.push(0);
+                raw.push(object_counts[scope] as u8);
+                for index in 0..object_counts[scope] {
+                    let mut association = [0; 140];
+                    association[0] = index as u8;
+                    raw.extend(association);
+                    blob(&mut raw, &[1]);
+                }
                 enrollments.push(enrollment);
             }
         }
         (raw, pair, enrollments, challenges)
+    }
+
+    #[test]
+    fn sender_object_limits_require_original_selected_capacity() {
+        for (capacity, count, accepted) in [
+            (Capacity::Legacy, 54, true),
+            (Capacity::Legacy, 55, false),
+            (Capacity::S18LabV1, 160, true),
+            (Capacity::S18LabV1, 161, false),
+        ] {
+            let (raw, pair, enrollments, challenges) =
+                packet_for_capacity(1501, capacity, [3, count]);
+            assert_eq!(
+                decode_evidence(&raw, &pair, &enrollments, &challenges).is_ok(),
+                accepted
+            );
+            if capacity == Capacity::S18LabV1 {
+                let mut legacy = pair.clone();
+                legacy.capacity = Capacity::Legacy;
+                assert!(matches!(
+                    decode_evidence(&raw, &legacy, &enrollments, &challenges),
+                    Err(Error::Domain)
+                ));
+            }
+        }
+        let (raw, pair, enrollments, challenges) =
+            packet_for_capacity(1501, Capacity::S18LabV1, [4, 1]);
+        assert!(matches!(
+            decode_evidence(&raw, &pair, &enrollments, &challenges),
+            Err(Error::Incomplete)
+        ));
     }
 
     #[test]

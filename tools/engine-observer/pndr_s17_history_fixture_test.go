@@ -258,6 +258,30 @@ func TestPNDRS17BuildTerminalHistory(t *testing.T) {
 }
 
 func pndrS17BuildTerminal(directory string) error {
+	return pndrBuildBoundedTerminal(directory, "terminal-schedule.jsonl", "terminal-blocks", "terminal-manifest.json", 6, "blocks", 3, []int{1, 4})
+}
+
+// Two explicit offline suffixes exercise S18 capacity without starting validators.
+func TestPNDRS18BuildCapacityTerminal(t *testing.T) {
+	directory := os.Getenv("CEC_PNDR_S18_OFFLINE_FIXTURE")
+	hop := os.Getenv("CEC_PNDR_S18_OFFLINE_HOP")
+	if directory == "" && hop == "" {
+		t.Skip("explicit offline S18 capacity job not selected")
+	}
+	if directory != "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S18/attempt-02/offline-07/source" || (hop != "0" && hop != "1") {
+		t.Fatal("PNDR_S18_CAPACITY_SCOPE")
+	}
+	height, prefix, prefixHeight, monetary := int64(6), "blocks", 3, []int{1, 4}
+	if hop == "1" {
+		height, prefix, prefixHeight, monetary = 9, "offline-hop-0-blocks", 6, []int{1, 4, 7}
+	}
+	stem := "offline-hop-" + hop
+	if err := pndrBuildBoundedTerminal(directory, stem+"-schedule.jsonl", stem+"-blocks", stem+"-manifest.json", height, prefix, prefixHeight, monetary); err != nil {
+		t.Fatal("PNDR_S18_CAPACITY_TERMINAL_FAILED")
+	}
+}
+
+func pndrBuildBoundedTerminal(directory, scheduleName, blocksName, manifestName string, heights int64, prefixBlocks string, prefixHeights int, monetary []int) error {
 	if !filepath.IsAbs(directory) || filepath.Clean(directory) != directory || llwrCanonical(directory, false) != nil {
 		return errors.New("PNDR_S17_TERMINAL_PATH")
 	}
@@ -301,20 +325,22 @@ func pndrS17BuildTerminal(directory string) error {
 		}
 		keys[string(validator.Address)] = key
 	}
-	rows, err := llwrReadSchedule(filepath.Join(directory, "terminal-schedule.jsonl"), genesis.AppHash, 6, false)
+	rows, err := llwrReadSchedule(filepath.Join(directory, scheduleName), genesis.AppHash, heights, false)
 	if err != nil {
 		return err
 	}
 	for index, row := range rows {
 		count := 0
-		if index == 0 || index == 3 {
-			count = 1
+		for _, height := range monetary {
+			if index+1 == height {
+				count = 1
+			}
 		}
 		if len(row.EntriesHex) != count {
 			return errors.New("PNDR_S17_TERMINAL_MONETARY_SCHEDULE")
 		}
 	}
-	blocks := filepath.Join(directory, "terminal-blocks")
+	blocks := filepath.Join(directory, blocksName)
 	if os.Mkdir(blocks, 0700) != nil {
 		return errors.New("PNDR_S17_TERMINAL_FRESH_DIRECTORY")
 	}
@@ -323,10 +349,10 @@ func pndrS17BuildTerminal(directory string) error {
 		return err
 	}
 	// The pre-release prefix is immutable and must remain byte-identical.
-	for height := 1; height <= pndrS17Heights; height++ {
+	for height := 1; height <= prefixHeights; height++ {
 		for _, stem := range []string{"block", "commit"} {
 			name := fmt.Sprintf("%s-%d.json", stem, height)
-			before, err := llwrRead(filepath.Join(directory, "blocks", name), maxFileBytes)
+			before, err := llwrRead(filepath.Join(directory, prefixBlocks, name), maxFileBytes)
 			if err != nil {
 				return err
 			}
@@ -337,10 +363,10 @@ func pndrS17BuildTerminal(directory string) error {
 		}
 	}
 	manifest["schema"] = "cec-pndr-s17-terminal-signed-history-fixture-v1"
-	manifest["monetary_heights"] = []int{1, 4}
+	manifest["monetary_heights"] = monetary
 	raw, err := json.Marshal(manifest)
 	if err != nil {
 		return errors.New("PNDR_S17_TERMINAL_MANIFEST")
 	}
-	return llwrWrite(filepath.Join(directory, "terminal-manifest.json"), raw)
+	return llwrWrite(filepath.Join(directory, manifestName), raw)
 }

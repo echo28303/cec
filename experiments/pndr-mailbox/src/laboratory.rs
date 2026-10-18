@@ -14,20 +14,35 @@ use std::{
 use zeroize::Zeroizing;
 pub const PRIVATE: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S12h/attempt-01";
 pub const PRIVATE_S17: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/attempt-01";
-pub const PRIVATE_S17_RESUMPTION: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/resumption-01";
+pub const PRIVATE_S17_RESUMPTION: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/resumption-01";
 pub const PRIVATE_S18: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S18/attempt-01";
+pub const PRIVATE_S18_NEXT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S18/attempt-02";
 pub const PRIVATE_S13: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S13/attempt-01";
 pub fn is_s17_path(path: &Path) -> bool {
     path.is_absolute()
-        && [PRIVATE_S17, PRIVATE_S17_RESUMPTION].iter().any(|root| path.starts_with(root))
-        && path.components().all(|part| matches!(part,
-            std::path::Component::Normal(_) | std::path::Component::RootDir))
+        && [PRIVATE_S17, PRIVATE_S17_RESUMPTION]
+            .iter()
+            .any(|root| path.starts_with(root))
+        && path.components().all(|part| {
+            matches!(
+                part,
+                std::path::Component::Normal(_) | std::path::Component::RootDir
+            )
+        })
 }
 pub fn is_s18_path(path: &Path) -> bool {
     path.is_absolute()
-        && path.starts_with(PRIVATE_S18)
-        && path.components().all(|part| matches!(part,
-            std::path::Component::Normal(_) | std::path::Component::RootDir))
+        && [PRIVATE_S18, PRIVATE_S18_NEXT]
+            .iter()
+            .any(|root| path.starts_with(root))
+        && path.components().all(|part| {
+            matches!(
+                part,
+                std::path::Component::Normal(_) | std::path::Component::RootDir
+            )
+        })
 }
 #[cfg(test)]
 mod s17_scope_tests {
@@ -48,9 +63,19 @@ mod s17_scope_tests {
     fn s18_is_a_separate_exact_scope() {
         assert!(is_s18_path(Path::new(PRIVATE_S18)));
         assert!(is_s18_path(&Path::new(PRIVATE_S18).join("hop-0/send")));
+        assert!(is_s18_path(Path::new(PRIVATE_S18_NEXT)));
+        assert!(is_s18_path(&Path::new(PRIVATE_S18_NEXT).join("hop-0/send")));
+        assert!(!is_s18_path(Path::new(&format!(
+            "{PRIVATE_S18_NEXT}-other"
+        ))));
+        assert!(!is_s18_path(Path::new(&format!(
+            "{PRIVATE_S18_NEXT}/../outside"
+        ))));
         assert!(!is_s18_path(Path::new(PRIVATE_S17)));
         assert!(!is_s18_path(Path::new(&format!("{PRIVATE_S18}-other"))));
-        assert!(!is_s18_path(Path::new(&format!("{PRIVATE_S18}/../outside"))));
+        assert!(!is_s18_path(Path::new(&format!(
+            "{PRIVATE_S18}/../outside"
+        ))));
     }
 }
 pub fn need(b: bool) -> Result<()> {
@@ -207,33 +232,54 @@ fn provision_domain(
     s13: bool,
     service_seed: Option<&[u8; 32]>,
     delivery_only: bool,
+    capacity: v::wire::Capacity,
 ) -> Result<Original> {
     inside(root)?;
+    let expanded = capacity == v::wire::Capacity::S18LabV1;
+    need(!expanded || root.starts_with(PRIVATE_S18_NEXT))?;
     let namespace = random()?;
     let stages = [random()?, random()?, random()?];
     let mut grants = Vec::new();
-    for stage in stages {
+    for (slot, stage) in stages.into_iter().enumerate() {
         grants.push(p::Grant {
+            capacity,
             namespace,
             id: stage,
             right: 1,
             max_object: 65536,
-            max_bytes: if delivery_only { 3 * 65536 } else { 1048576 },
-            max_objects: if delivery_only { 3 } else { 64 },
+            max_bytes: if delivery_only {
+                3 * 65536
+            } else if expanded {
+                if slot == 2 { 1048576 } else { 8 * 1048576 }
+            } else {
+                1048576
+            },
+            max_objects: if delivery_only {
+                3
+            } else if expanded {
+                if slot == 2 { 16 } else { 128 }
+            } else {
+                64
+            },
             generation: 1,
         });
     }
     grants.push(p::Grant {
+        capacity,
         namespace,
         id: random()?,
         right: 2,
         max_object: 65536,
-        max_bytes: 1048576,
-        max_objects: 64,
+        max_bytes: if expanded { 17 * 1048576 } else { 1048576 },
+        max_objects: if expanded { 256 } else { 64 },
         generation: 1,
     });
-    let mut policy = a::Policy::laboratory(random()?, random()?);
-    policy.prepaid = 16000000;
+    let mut policy = if expanded {
+        a::Policy::s18_laboratory(random()?, random()?)
+    } else {
+        a::Policy::laboratory(random()?, random()?)
+    };
+    policy.prepaid = if expanded { 32000000 } else { 16000000 };
     if s13 {
         // Explicit finite operator-sponsored profile. The two possible imports
         // reserve all proof/control bytes through the unchanged policy horizon;
@@ -249,10 +295,10 @@ fn provision_domain(
             .ok_or(Error::Invalid)?;
     }
     policy.stage_bytes = 524288;
-    policy.lifetime_reservations = 128;
+    policy.lifetime_reservations = if expanded { 160 } else { 128 };
     policy.protected_sets = 32;
-    policy.protected_members = 240;
-    policy.protected_bytes = 3145728;
+    policy.protected_members = if expanded { 160 } else { 240 };
+    policy.protected_bytes = if expanded { 10 * 1048576 } else { 3145728 };
     policy.completion_records = 64;
     policy.completion_objects = 8;
     policy.completion_bytes = 524288;
@@ -282,9 +328,14 @@ fn provision_domain(
         right: 3,
     });
     let discover = c::DiscoverFields::new(namespace, random()?, random()?, 1, 2)?;
+    let lane_id = random()?;
     let lane = j::LaneFields {
-        lane: random()?,
-        config: random()?,
+        lane: lane_id,
+        config: if expanded {
+            v::wire::s18_config_binding(namespace, policy.account, policy.id, lane_id)
+        } else {
+            random()?
+        },
         writer_generation: 1,
         writer_session: session,
         writer_grant: random()?,
@@ -297,7 +348,7 @@ fn provision_domain(
         namespace,
         Limits {
             objects: 256,
-            bytes: 4194304,
+            bytes: if expanded { 17 * 1048576 } else { 4194304 },
         },
         grants,
         policy.clone(),
@@ -351,6 +402,7 @@ pub fn provision_s13_domain(
         true,
         None,
         false,
+        v::wire::Capacity::Legacy,
     )
 }
 /// Creates one fresh pair and its complete original encrypted-kit input carrier.
@@ -381,6 +433,7 @@ pub fn provision_pair(
             false,
             None,
             false,
+            v::wire::Capacity::Legacy,
         )?,
         provision_domain(
             &roots[1],
@@ -391,10 +444,12 @@ pub fn provision_pair(
             false,
             None,
             false,
+            v::wire::Capacity::Legacy,
         )?,
     ];
     domains.sort_by_key(|d| *d.catalog.pin().public_key());
     let pair = v::wire::Pair {
+        capacity: v::wire::Capacity::Legacy,
         original,
         domains: std::array::from_fn(|i| v::wire::Domain {
             service: *domains[i].enrollment.pin.service(),
@@ -744,6 +799,17 @@ pub fn schedule_preflight(
     planned: &[(p::Id, p::Id, Vec<u32>)],
     new_reservations: u64,
 ) -> Result<[u64; 4]> {
+    schedule_preflight_for_capacity(prefix, planned, new_reservations, v::wire::Capacity::Legacy)
+}
+
+/// Projection under the independently authenticated prospective capacity.
+/// Existing receipts and protected bytes remain charged for their full lifetime.
+pub fn schedule_preflight_for_capacity(
+    prefix: &c::VerifiedCatalogPrefix,
+    planned: &[(p::Id, p::Id, Vec<u32>)],
+    new_reservations: u64,
+    capacity: v::wire::Capacity,
+) -> Result<[u64; 4]> {
     let mut sets = prefix.retained_sets().len() as u64;
     let mut members = 0u64;
     let mut bytes = 0u64;
@@ -795,9 +861,24 @@ pub fn schedule_preflight(
         .ok_or(Error::Invalid)?;
     need(
         sets <= 32
-            && members <= 240
-            && bytes <= 3145728
-            && reservations <= 128
+            && members
+                <= if capacity == v::wire::Capacity::S18LabV1 {
+                    160
+                } else {
+                    240
+                }
+            && bytes
+                <= if capacity == v::wire::Capacity::S18LabV1 {
+                    10 * 1048576
+                } else {
+                    3145728
+                }
+            && reservations
+                <= if capacity == v::wire::Capacity::S18LabV1 {
+                    160
+                } else {
+                    128
+                }
             && prefix
                 .renewal_count()
                 .checked_add(16)
@@ -844,6 +925,7 @@ pub fn provision_s17_domain(
         false,
         Some(seed),
         delivery_only,
+        v::wire::Capacity::Legacy,
     )
 }
 
@@ -868,7 +950,45 @@ pub fn provision_s18_domain(
         false,
         Some(seed),
         delivery_only,
+        v::wire::Capacity::Legacy,
     )
+}
+
+/// Prospective, explicitly selected S18 capacity. This can provision only the
+/// fresh attempt-02 root; retained attempt-01 capabilities are never rewritten.
+pub fn provision_s18_capacity_domain(
+    root: &Path,
+    network: p::Id,
+    session: p::Id,
+    clock_path: &Path,
+    seed: &[u8; 32],
+    delivery_only: bool,
+    capacity: v::wire::Capacity,
+) -> Result<Original> {
+    need(
+        capacity == v::wire::Capacity::S18LabV1
+            && root.starts_with(PRIVATE_S18_NEXT)
+            && clock_path.starts_with(PRIVATE_S18_NEXT)
+            && is_s18_path(root)
+            && is_s18_path(clock_path),
+    )?;
+    provision_domain(
+        root,
+        network,
+        session,
+        Arc::new(Metrics::default()),
+        Arc::new(LogicalClock(clock_path.to_owned())),
+        false,
+        Some(seed),
+        delivery_only,
+        capacity,
+    )
+}
+
+pub fn original_capacity(original: &Original) -> v::wire::Capacity {
+    // This read capability is retained from the authenticated namespace
+    // configuration. An opaque legacy lane hash cannot opt into a new profile.
+    original.catalog.read().grant().capacity
 }
 
 /// Reopen the exact original S18 namespace, retaining every signed capability.
@@ -878,21 +998,25 @@ pub fn reopen_s18_domain(root: &Path, clock_path: &Path) -> Result<Original> {
     need(is_s18_path(root) && is_s18_path(clock_path))?;
     for name in ["config", "seed", "db"] {
         match std::fs::symlink_metadata(root.join(name)) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(Error::MissingObject),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Error::MissingObject);
+            }
             Err(_) => return Err(Error::StorageUnavailable),
             Ok(_) => (),
         }
     }
     let m = Arc::new(Metrics::default());
     let store = Store::open_with_clock(
-        root, m.clone(), Arc::new(LogicalClock(clock_path.to_owned())),
+        root,
+        m.clone(),
+        Arc::new(LogicalClock(clock_path.to_owned())),
     )?;
     let pin = store.pin();
     let raw = read_config(root)?;
     let (base11, journal_raw) = j::config_sections(&raw)?;
     let (base, funding, _) = c::config_sections(base11)?;
-    let mut r = Cursor::new(base);
-    r.tag(b"PNDRS09N\x01")?;
+    let (capacity, base_offset) = super::store::namespace_config_capacity(base)?;
+    let mut r = Cursor::new(&base[base_offset..]);
     need(r.array::<32>()? == *pin.network())?;
     let namespace = r.array()?;
     need(r.array::<32>()? == *pin.public_key())?;
@@ -914,20 +1038,33 @@ pub fn reopen_s18_domain(root: &Path, clock_path: &Path) -> Result<Original> {
     let signer = p::ServiceSigner::from_seed(&fixed, *pin.network(), m.clone())?;
     need(signer.pin.public_key() == pin.public_key())?;
     let funded = a::FundedConfig::parse(&funding, &signer, &capabilities, limits, &m)?;
-    let journal = j::JournalConfig::parse(
-        journal_raw, base11, namespace, &funded.policy, &signer, &m,
+    need(funded.policy.capacity == capacity)?;
+    let journal =
+        j::JournalConfig::parse(journal_raw, base11, namespace, &funded.policy, &signer, &m)?;
+    need(
+        journal.enrollment.encode() == store.enrollment12()?.encode()
+            && store.publication_capacity()? == capacity,
     )?;
-    need(journal.enrollment.encode() == store.enrollment12()?.encode())?;
-    let readcap = capabilities.iter().find(|cap| cap.grant().right == 2)
-        .ok_or(Error::IntegrityFailure)?.clone();
+    let readcap = capabilities
+        .iter()
+        .find(|cap| cap.grant().right == 2)
+        .ok_or(Error::IntegrityFailure)?
+        .clone();
     let catalog = catalog_from_config(root, &funded.policy, pin, readcap, &m)?;
     need(read_config(root)?.as_slice() == raw.as_slice())?;
     Ok(Original {
-        root: root.to_owned(), catalog, enrollment: journal.enrollment,
+        root: root.to_owned(),
+        catalog,
+        enrollment: journal.enrollment,
         credentials: j::Credentials {
-            writer: journal.writer, read: journal.read, recovery: journal.recovery,
+            writer: journal.writer,
+            read: journal.read,
+            recovery: journal.recovery,
         },
-        puts: capabilities.into_iter().filter(|cap| cap.grant().right == 1).collect(),
+        puts: capabilities
+            .into_iter()
+            .filter(|cap| cap.grant().right == 1)
+            .collect(),
         permissions: funded.permissions,
     })
 }

@@ -8,16 +8,10 @@ mod migration_v2;
 /// Explicit wallet-private assertions for the bounded native note-shape example.
 /// This is not a node API, transaction constructor, or alternate verifier.
 pub mod note_shapes;
-#[cfg(feature = "pndr-send-candidate")]
-pub mod pndr_send_protection;
 #[cfg(feature = "pndr-recovery-candidate")]
 pub mod pndr_archive_verifier;
 #[cfg(feature = "pndr-note-import-candidate")]
 mod pndr_envelope;
-#[cfg(feature = "pndr-send-candidate")]
-pub(crate) mod pndr_seal;
-#[cfg(feature = "pndr-send-candidate")]
-pub(crate) mod pndr_send_contact;
 #[cfg(all(test, feature = "pndr-recovery-candidate"))]
 mod pndr_fixture;
 #[cfg(feature = "pndr-note-import-candidate")]
@@ -34,14 +28,22 @@ mod pndr_s16_fixture;
 mod pndr_s16_kill_tests;
 #[cfg(all(test, feature = "pndr-send-candidate"))]
 mod pndr_s17_fixture;
-#[cfg(all(test, feature = "pndr-local-network-candidate"))]
-mod pndr_s18_local_network;
 #[cfg(all(test, feature = "pndr-send-candidate"))]
 mod pndr_s17_kill_tests;
 #[cfg(all(test, feature = "pndr-send-candidate"))]
 mod pndr_s17_observed_actor;
 #[cfg(all(test, feature = "pndr-send-candidate"))]
 mod pndr_s17_sender_controls;
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+mod pndr_s18_capacity;
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+mod pndr_s18_local_network;
+#[cfg(feature = "pndr-send-candidate")]
+pub(crate) mod pndr_seal;
+#[cfg(feature = "pndr-send-candidate")]
+pub(crate) mod pndr_send_contact;
+#[cfg(feature = "pndr-send-candidate")]
+pub mod pndr_send_protection;
 mod runtime_actor;
 mod runtime_backend;
 #[cfg(test)]

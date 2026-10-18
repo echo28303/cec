@@ -258,6 +258,7 @@ impl Arrangement {
             return Err(Error::Context);
         }
         let p = Pair {
+            capacity: publication::Capacity::Legacy,
             original: e.original,
             domains: self.slots.map(|s| e.domains[s as usize].clone()),
         };
@@ -1862,6 +1863,7 @@ mod tests {
         native.head[0] = native.head[0].wrapping_add(1);
         native.command = [73; 32];
         let statement = publication::Statement {
+            capacity: publication::Capacity::Legacy,
             pair: anchor.pair.identity().unwrap(),
             request: [74; 32],
             kind: publication::PUBLISH,

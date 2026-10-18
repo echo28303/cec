@@ -1,7 +1,7 @@
 //! Bounded owner-only IPC to the source-bound separate-graph coordinator.
 //! All returned data is still untrusted until Authority verifies both domains.
 use crate::pndr_publication::{Error, Floor, Observation, Publication, Result, Transport};
-use cec_core::pndr_publication::{Id, MAX_STATEMENT, NativeBinding};
+use cec_core::pndr_publication::{Capacity, Id, NativeBinding};
 use std::{
     fs,
     io::{Read, Write},
@@ -18,12 +18,17 @@ const MAX_RESPONSE: usize = 65536;
 const MAX_REQUEST: usize = 64 * 1024 * 1024 + 32768;
 pub struct UnixTransport {
     endpoint: PathBuf,
+    capacity: Capacity,
 }
 impl UnixTransport {
     pub fn new(endpoint: &Path) -> Result<Self> {
+        Self::new_for_capacity(endpoint, Capacity::Legacy)
+    }
+    pub fn new_for_capacity(endpoint: &Path, capacity: Capacity) -> Result<Self> {
         validate_endpoint(endpoint)?;
         Ok(Self {
             endpoint: endpoint.to_path_buf(),
+            capacity,
         })
     }
     fn request(&self, op: u8, body: &[u8]) -> Result<Vec<u8>> {
@@ -111,7 +116,7 @@ impl Transport for UnixTransport {
         }
     }
     fn current_publication(&self) -> Result<Publication> {
-        publication(&self.request(2, &[])?)
+        publication(&self.request(2, &[])?, self.capacity)
     }
     fn publish(
         &self,
@@ -127,7 +132,9 @@ impl Transport for UnixTransport {
         request.extend(descriptor);
         request.extend((archive.len() as u64).to_be_bytes());
         request.extend(archive);
-        let result = self.request(3, &request).and_then(|raw| publication(&raw));
+        let result = self
+            .request(3, &request)
+            .and_then(|raw| publication(&raw, self.capacity));
         // Descriptor contains native owner material. Never leave a routine log.
         for byte in &mut request {
             unsafe {
@@ -139,9 +146,20 @@ impl Transport for UnixTransport {
     fn escape(&self, intent: &cec_core::pndr_send_protection::EscapeIntent) -> Result<Vec<u8>> {
         self.request(17, &intent.encode().map_err(|_| Error::Protocol)?)
     }
-    fn lookup_escapes(&self,command:Id,candidate:Id)->Result<Vec<Vec<u8>>>{
-        let mut body=command.to_vec();body.extend(candidate);let raw=self.request(23,&body)?;let mut r=Reader::new(&raw);let n=r.byte()? as usize;
-        if n>16{return Err(Error::Protocol)}let records=(0..n).map(|_|r.blob(1024).map(|v|v.to_vec())).collect::<Result<Vec<_>>>()?;r.end()?;Ok(records)
+    fn lookup_escapes(&self, command: Id, candidate: Id) -> Result<Vec<Vec<u8>>> {
+        let mut body = command.to_vec();
+        body.extend(candidate);
+        let raw = self.request(23, &body)?;
+        let mut r = Reader::new(&raw);
+        let n = r.byte()? as usize;
+        if n > 16 {
+            return Err(Error::Protocol);
+        }
+        let records = (0..n)
+            .map(|_| r.blob(1024).map(|v| v.to_vec()))
+            .collect::<Result<Vec<_>>>()?;
+        r.end()?;
+        Ok(records)
     }
     fn before_materialize(&self, candidate: &NativeBinding) -> Result<()> {
         if !self.request(4, &candidate.encode())?.is_empty() {
@@ -184,9 +202,9 @@ fn observation(raw: &[u8]) -> Result<Observation> {
     r.end()?;
     Ok(Observation { snapshot, suffix })
 }
-fn publication(raw: &[u8]) -> Result<Publication> {
+fn publication(raw: &[u8], capacity: Capacity) -> Result<Publication> {
     let mut r = Reader::new(raw);
-    let statement = r.blob(MAX_STATEMENT)?.to_vec();
+    let statement = r.blob(capacity.max_statement())?.to_vec();
     if r.byte()? != 5 {
         return Err(Error::Protocol);
     }
@@ -255,7 +273,10 @@ fn validate_endpoint(path: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use std::{
-        os::unix::{fs::{DirBuilderExt, PermissionsExt}, net::UnixListener},
+        os::unix::{
+            fs::{DirBuilderExt, PermissionsExt},
+            net::UnixListener,
+        },
         sync::atomic::{AtomicU64, Ordering},
         time::Instant,
     };
@@ -270,9 +291,18 @@ mod tests {
     }
 
     fn lookup_reply(status: u8, bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
-        let root = std::env::temp_dir().canonicalize().map_err(|_| Error::Io)?
-            .join(format!("pndr-lookup-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-        fs::DirBuilder::new().mode(0o700).create(&root).map_err(|_| Error::Io)?;
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .map_err(|_| Error::Io)?
+            .join(format!(
+                "pndr-lookup-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .map_err(|_| Error::Io)?;
         let scratch = Scratch(root);
         let endpoint = scratch.0.join("c.sock");
         let listener = UnixListener::bind(&endpoint).map_err(|_| Error::Io)?;
@@ -284,13 +314,21 @@ mod tests {
             let mut stream = loop {
                 match listener.accept() {
                     Ok((stream, _)) => break stream,
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
-                        std::thread::sleep(Duration::from_millis(5)),
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5))
+                    }
                     Err(_) => return Err(Error::Io),
                 }
             };
-            stream.set_read_timeout(Some(Duration::from_secs(2))).map_err(|_| Error::Io)?;
-            stream.set_write_timeout(Some(Duration::from_secs(2))).map_err(|_| Error::Io)?;
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .map_err(|_| Error::Io)?;
+            stream
+                .set_write_timeout(Some(Duration::from_secs(2)))
+                .map_err(|_| Error::Io)?;
             let mut magic = vec![0; REQUEST.len()];
             let mut op = [0];
             let mut length = [0; 8];
@@ -302,35 +340,78 @@ mod tests {
             let mut expected = [1; 64];
             expected[32..].fill(2);
             let mut tail = [0];
-            if magic != REQUEST || op != [23] || u64::from_be_bytes(length) != 64 || body != expected
-                || stream.read(&mut tail).map_err(|_| Error::Io)? != 0 {
+            if magic != REQUEST
+                || op != [23]
+                || u64::from_be_bytes(length) != 64
+                || body != expected
+                || stream.read(&mut tail).map_err(|_| Error::Io)? != 0
+            {
                 return Err(Error::Protocol);
             }
             stream.write_all(RESPONSE).map_err(|_| Error::Io)?;
             stream.write_all(&[status]).map_err(|_| Error::Io)?;
-            stream.write_all(&(bytes.len() as u64).to_be_bytes()).map_err(|_| Error::Io)?;
+            stream
+                .write_all(&(bytes.len() as u64).to_be_bytes())
+                .map_err(|_| Error::Io)?;
             stream.write_all(&bytes).map_err(|_| Error::Io)?;
             Ok(())
         });
-        let result = UnixTransport::new(&endpoint).and_then(|transport| transport.lookup_escapes([1; 32], [2; 32]));
+        let result = UnixTransport::new(&endpoint)
+            .and_then(|transport| transport.lookup_escapes([1; 32], [2; 32]));
         server.join().map_err(|_| Error::Io)??;
         result
     }
 
     #[test]
+    fn publication_statement_read_bound_uses_selected_capacity() {
+        let statement = vec![0; Capacity::Legacy.max_statement() + 1];
+        let mut raw = (statement.len() as u32).to_be_bytes().to_vec();
+        raw.extend(&statement);
+        raw.push(5);
+        for _ in 0..5 {
+            raw.extend(0u32.to_be_bytes());
+        }
+        assert!(matches!(
+            publication(&raw, Capacity::Legacy),
+            Err(Error::Protocol)
+        ));
+        // Transport returns bounded DATA; Authority still authenticates its contents.
+        assert_eq!(
+            publication(&raw, Capacity::S18LabV1).unwrap().statement,
+            statement
+        );
+        let over = (Capacity::S18LabV1.max_statement() as u32 + 1).to_be_bytes();
+        assert!(matches!(
+            publication(&over, Capacity::S18LabV1),
+            Err(Error::Protocol)
+        ));
+    }
+
+    #[test]
     fn escape_lookup_empty_and_nonempty_reply_frames() -> Result<()> {
         assert!(lookup_reply(0, &[0])?.is_empty());
-        assert_eq!(lookup_reply(0, &[1, 0, 0, 0, 3, 7, 8, 9])?, vec![vec![7, 8, 9]]);
+        assert_eq!(
+            lookup_reply(0, &[1, 0, 0, 0, 3, 7, 8, 9])?,
+            vec![vec![7, 8, 9]]
+        );
         Ok(())
     }
 
     #[test]
     fn escape_lookup_rejects_malformed_and_error_frames() {
-        for raw in [&[][..], &[0, 9], &[17], &[1, 0, 0, 0, 4, 7], &[1, 0, 0, 4, 1]] {
+        for raw in [
+            &[][..],
+            &[0, 9],
+            &[17],
+            &[1, 0, 0, 0, 4, 7],
+            &[1, 0, 0, 4, 1],
+        ] {
             assert!(matches!(lookup_reply(0, raw), Err(Error::Protocol)));
         }
         for status in 1..=9 {
-            assert!(matches!((lookup_reply(status, &[0]), status_error(status)), (Err(actual), Ok(expected)) if actual == expected));
+            assert!(
+                matches!((lookup_reply(status, &[0]), status_error(status)), (Err(actual), Ok(expected)) if actual == expected)
+            );
         }
         assert!(matches!(lookup_reply(255, &[0]), Err(Error::Protocol)));
     }

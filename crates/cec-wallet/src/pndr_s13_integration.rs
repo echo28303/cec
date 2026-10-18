@@ -588,8 +588,11 @@ fn owner_fence(endpoint: &Path, anchor: &NativeAnchor, deadline: Instant) -> Res
     body.extend(anchor.publication());
     let raw = coordinator(endpoint, 14, &body, deadline)?;
     let mut reader = Reader { bytes: &raw, at: 0 };
-    let statement = Statement::parse(reader.blob(publication::MAX_STATEMENT)?)
-        .map_err(|_| Failure::Authority)?;
+    let statement = Statement::parse_for_capacity(
+        reader.blob(anchor.pair().capacity.max_statement())?,
+        anchor.pair().capacity,
+    )
+    .map_err(|_| Failure::Authority)?;
     need(reader.byte()? == 5, Failure::Authority)?;
     let records = [
         reader.blob(243)?,
@@ -769,7 +772,8 @@ fn worker() -> Result<()> {
             .map_err(|_| Failure::Authority)?,
         );
         let transport = Arc::new(
-            UnixTransport::new(&plan.coordinator_endpoint).map_err(|_| Failure::Authority)?,
+            UnixTransport::new_for_capacity(&plan.coordinator_endpoint, anchor.pair().capacity)
+                .map_err(|_| Failure::Authority)?,
         );
         let floors = anchor.floors().map(|floor| Floor {
             revision: floor.revision,
@@ -860,8 +864,10 @@ fn worker() -> Result<()> {
         .map_err(|_| Failure::Authority)?,
     );
     let floors = [Floor::genesis(anchor.pair()).map_err(|_| Failure::Authority)?; 2];
-    let transport =
-        Arc::new(UnixTransport::new(&plan.coordinator_endpoint).map_err(|_| Failure::Authority)?);
+    let transport = Arc::new(
+        UnixTransport::new_for_capacity(&plan.coordinator_endpoint, anchor.pair().capacity)
+            .map_err(|_| Failure::Authority)?,
+    );
     let authority = Arc::new(
         Authority::connect_successor(anchor, generation, session, floors, transport, verifier)
             .map_err(|_| Failure::Authority)?,

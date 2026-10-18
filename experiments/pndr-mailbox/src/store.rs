@@ -28,6 +28,21 @@ pub mod journal;
 pub mod migration;
 #[path = "publication.rs"]
 pub mod publication;
+use publication::wire::Capacity;
+
+/// Read only the finite namespace configuration profile and its body offset.
+/// This is structural DATA; Config also checks funded policy and journal binding.
+pub(crate) fn namespace_config_capacity(raw: &[u8]) -> Result<(Capacity, usize)> {
+    match raw.get(..9) {
+        Some(b"PNDRS09N\x01" | b"PNDRS10N\x01") => Ok((Capacity::Legacy, 9)),
+        Some(b"PNDRS09N\x02" | b"PNDRS10N\x02")
+            if raw.get(9..41) == Some(Capacity::S18LabV1.identity().as_slice()) =>
+        {
+            Ok((Capacity::S18LabV1, 41))
+        }
+        _ => Err(Error::IntegrityFailure),
+    }
+}
 
 const N: &[u8] = b"N\x01";
 const L: &[u8] = b"L\x01";
@@ -79,11 +94,14 @@ impl Default for Limits {
 }
 impl Limits {
     fn validate(self) -> Result<()> {
-        if self.objects == 0
-            || self.objects > 256
-            || self.bytes == 0
-            || self.bytes > 4 * 1024 * 1024
-        {
+        self.validate_for_capacity(Capacity::Legacy)
+    }
+    fn validate_for_capacity(self, capacity: Capacity) -> Result<()> {
+        let maximum = match capacity {
+            Capacity::Legacy => 4 * 1024 * 1024,
+            Capacity::S18LabV1 => 17 * 1024 * 1024,
+        };
+        if self.objects == 0 || self.objects > 256 || self.bytes == 0 || self.bytes > maximum {
             Err(Error::Invalid)
         } else {
             Ok(())
@@ -130,6 +148,7 @@ pub struct Provisioned {
     pub namespace: Id,
 }
 struct Config {
+    capacity: Capacity,
     raw: Zeroizing<Vec<u8>>,
     namespace: Id,
     limits: Limits,
@@ -140,9 +159,38 @@ struct Config {
 }
 impl Config {
     fn parse(raw: Zeroizing<Vec<u8>>, signer: &ServiceSigner, metrics: &Metrics) -> Result<Self> {
+        let parsed = Self::parse_inner(raw, signer, metrics)?;
+        if let Some(journal) = &parsed.journal {
+            let funded = parsed.funded.as_ref().ok_or(Error::IntegrityFailure)?;
+            let e = &journal.enrollment;
+            // The explicit namespace and signed policy/grant versions select
+            // capacity. Legacy lane.config is opaque, including any value that
+            // happens to equal a later profile's forward binding.
+            if funded.policy.capacity != parsed.capacity
+                || (parsed.capacity == Capacity::S18LabV1
+                    && e.lane.config
+                        != publication::wire::s18_config_binding(
+                            e.namespace,
+                            e.account,
+                            e.policy,
+                            e.lane.lane,
+                        ))
+            {
+                return Err(Error::IntegrityFailure);
+            }
+        } else if parsed.capacity == Capacity::S18LabV1 {
+            return Err(Error::IntegrityFailure);
+        }
+        Ok(parsed)
+    }
+    fn parse_inner(
+        raw: Zeroizing<Vec<u8>>,
+        signer: &ServiceSigner,
+        metrics: &Metrics,
+    ) -> Result<Self> {
         if raw.starts_with(b"PNDRJ12F\x01") {
             let (base, section) = journal::config_sections(&raw)?;
-            let mut parsed = Self::parse(Zeroizing::new(base.to_vec()), signer, metrics)?;
+            let mut parsed = Self::parse_inner(Zeroizing::new(base.to_vec()), signer, metrics)?;
             if parsed.catalog.is_none() || parsed.journal.is_some() {
                 return Err(Error::IntegrityFailure);
             }
@@ -163,7 +211,7 @@ impl Config {
         }
         if raw.starts_with(b"PNDRS11N\x01") {
             let (base, funding, cat) = catalog::config_sections(&raw)?;
-            let mut parsed = Self::parse(Zeroizing::new(base.to_vec()), signer, metrics)?;
+            let mut parsed = Self::parse_inner(Zeroizing::new(base.to_vec()), signer, metrics)?;
             let funded = admission::FundedConfig::parse(
                 funding,
                 signer,
@@ -171,7 +219,7 @@ impl Config {
                 parsed.limits,
                 metrics,
             )?;
-            if funded.encode() != funding {
+            if funded.encode() != funding || funded.policy.capacity != parsed.capacity {
                 return Err(Error::IntegrityFailure);
             }
             let catalog = catalog::CatalogConfig::parse(
@@ -186,31 +234,34 @@ impl Config {
             parsed.raw = raw;
             return Ok(parsed);
         }
-        if raw.len() < 118
-            || (&raw[..9] != b"PNDRS09N\x01" && &raw[..9] != b"PNDRS10N\x01")
-            || raw[9..41] != *signer.pin.network()
-            || raw[73..105] != *signer.pin.public_key()
+        let (capacity, body) = namespace_config_capacity(&raw)?;
+        let offset = body - 9;
+        if raw.len() < 118 + offset
+            || raw[body..body + 32] != *signer.pin.network()
+            || raw[73 + offset..105 + offset] != *signer.pin.public_key()
         {
             return Err(Error::IntegrityFailure);
         }
-        let namespace = raw[41..73].try_into().unwrap();
+        let namespace = raw[41 + offset..73 + offset].try_into().unwrap();
         let limits = Limits {
-            objects: u32::from_be_bytes(raw[105..109].try_into().unwrap()),
-            bytes: u64::from_be_bytes(raw[109..117].try_into().unwrap()),
+            objects: u32::from_be_bytes(raw[105 + offset..109 + offset].try_into().unwrap()),
+            bytes: u64::from_be_bytes(raw[109 + offset..117 + offset].try_into().unwrap()),
         };
-        limits.validate().map_err(|_| Error::IntegrityFailure)?;
-        let n = raw[117] as usize;
-        let funded_mode = &raw[..9] == b"PNDRS10N\x01";
-        let base = 118 + n * CAP_LEN;
+        limits
+            .validate_for_capacity(capacity)
+            .map_err(|_| Error::IntegrityFailure)?;
+        let n = raw[117 + offset] as usize;
+        let funded_mode = &raw[..8] == b"PNDRS10N";
+        let base = 118 + offset + n * CAP_LEN;
         if !(2..=8).contains(&n) || raw.len() < base || (!funded_mode && raw.len() != base) {
             return Err(Error::IntegrityFailure);
         }
         let mut grants = Vec::new();
         let mut ids = BTreeSet::new();
         let mut rights = [false; 2];
-        for x in raw[118..base].chunks_exact(CAP_LEN) {
-            let cap =
-                Capability::parse(x, &signer.pin, metrics).map_err(|_| Error::IntegrityFailure)?;
+        for x in raw[118 + offset..base].chunks_exact(CAP_LEN) {
+            let cap = Capability::parse_for_capacity(x, &signer.pin, metrics, capacity)
+                .map_err(|_| Error::IntegrityFailure)?;
             if cap.grant().namespace != namespace || !ids.insert(cap.grant().id) {
                 return Err(Error::IntegrityFailure);
             }
@@ -228,7 +279,14 @@ impl Config {
         } else {
             None
         };
+        if funded
+            .as_ref()
+            .is_some_and(|f| f.policy.capacity != capacity)
+        {
+            return Err(Error::IntegrityFailure);
+        }
         Ok(Self {
+            capacity,
             raw,
             namespace,
             limits,
@@ -303,8 +361,27 @@ impl Store {
         service_seed: Option<&[u8; 32]>,
         metrics: Arc<Metrics>,
     ) -> Result<(Provisioned, Option<admission::FundedConfig>)> {
-        limits.validate()?;
-        if !(2..=8).contains(&grants.len()) {
+        let capacity = funding.as_ref().map_or(Capacity::Legacy, |f| f.0.capacity);
+        if capacity == Capacity::Legacy {
+            limits.validate()?;
+        } else {
+            limits.validate_for_capacity(capacity)?;
+            let policy = &funding.as_ref().ok_or(Error::Invalid)?.0;
+            let lane = journal_lane.as_ref().ok_or(Error::Invalid)?;
+            if discovery.is_none()
+                || lane.config
+                    != publication::wire::s18_config_binding(
+                        namespace,
+                        policy.account,
+                        policy.id,
+                        lane.lane,
+                    )
+            {
+                return Err(Error::Invalid);
+            }
+        }
+        if !(2..=8).contains(&grants.len()) || grants.iter().any(|grant| grant.capacity != capacity)
+        {
             return Err(Error::Invalid);
         }
         let parent = private_root(root.parent().ok_or(Error::Denied)?)?;
@@ -336,6 +413,10 @@ impl Store {
             }
             .to_vec(),
         );
+        if capacity == Capacity::S18LabV1 {
+            raw[8] = 2;
+            raw.extend(capacity.identity());
+        }
         raw.extend_from_slice(&network);
         raw.extend_from_slice(&namespace);
         raw.extend_from_slice(signer.pin.public_key());
@@ -368,7 +449,7 @@ impl Store {
             return Err(Error::Invalid);
         }
         if let Some(lane) = journal_lane {
-            let base = Config::parse(Zeroizing::new(raw.to_vec()), &signer, &metrics)?;
+            let base = Config::parse_inner(Zeroizing::new(raw.to_vec()), &signer, &metrics)?;
             if base.catalog.is_none() {
                 return Err(Error::Invalid);
             }
@@ -464,14 +545,20 @@ impl Store {
         if raw.len() < 118 {
             return Err(Error::IntegrityFailure);
         }
-        let network = if raw.starts_with(b"PNDRJ12F\x01") {
+        let namespace_config = if raw.starts_with(b"PNDRJ12F\x01") {
             let (base, _) = journal::config_sections(&raw)?;
-            catalog::config_sections(base)?.0[9..41].try_into().unwrap()
+            catalog::config_sections(base)?.0
         } else if raw.starts_with(b"PNDRS11N\x01") {
-            catalog::config_sections(&raw)?.0[9..41].try_into().unwrap()
+            catalog::config_sections(&raw)?.0
         } else {
-            raw[9..41].try_into().unwrap()
+            &raw
         };
+        let (_, body) = namespace_config_capacity(namespace_config)?;
+        let network = namespace_config
+            .get(body..body + 32)
+            .ok_or(Error::IntegrityFailure)?
+            .try_into()
+            .map_err(|_| Error::IntegrityFailure)?;
         let seed = private_read(root, "seed", 32)?;
         if seed.len() != 32 {
             return Err(Error::IntegrityFailure);

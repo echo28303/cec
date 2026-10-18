@@ -75,7 +75,9 @@ pub trait Transport: Send + Sync {
     fn escape(&self, _intent: &cec_core::pndr_send_protection::EscapeIntent) -> Result<Vec<u8>> {
         Err(Error::Unavailable)
     }
-    fn lookup_escapes(&self,_command:Id,_candidate:Id)->Result<Vec<Vec<u8>>>{Err(Error::Unavailable)}
+    fn lookup_escapes(&self, _command: Id, _candidate: Id) -> Result<Vec<Vec<u8>>> {
+        Err(Error::Unavailable)
+    }
     /// Optional owned crash/pause instrumentation at the actual native boundary.
     /// It supplies no publication authority and cannot replace verification.
     fn before_materialize(&self, _candidate: &NativeBinding) -> Result<()> {
@@ -361,7 +363,8 @@ impl Authority {
         Ok(())
     }
     fn verified(&self, p: Publication) -> Result<Committed> {
-        let s = Statement::parse(&p.statement).map_err(|_| Error::Protocol)?;
+        let s = Statement::parse_for_capacity(&p.statement, self.pair.capacity)
+            .map_err(|_| Error::Protocol)?;
         Committed::verify(
             &self.pair,
             s,
@@ -506,12 +509,25 @@ impl Authority {
     /// independently challenged provider checks used by an enrolled reopen.
     /// Original-enrollment recovery lookup uses durable command and exact-byte
     /// candidate identity. No caller supplies a lost latest/private decision ID.
-    pub fn lookup_escapes(&self,command:Id,candidate:Id)->Result<Vec<cec_core::pndr_send_protection::EscapeDecision>>{
-        self.transport.lookup_escapes(command,candidate)?.into_iter().map(|raw|{
-            let decision=cec_core::pndr_send_protection::EscapeDecision::authenticate(&raw,&self.pair).map_err(|_|Error::Protocol)?;
-            if decision.intent().command!=command || decision.intent().candidate!=candidate{return Err(Error::Protocol)}
-            Ok(decision)
-        }).collect()
+    pub fn lookup_escapes(
+        &self,
+        command: Id,
+        candidate: Id,
+    ) -> Result<Vec<cec_core::pndr_send_protection::EscapeDecision>> {
+        self.transport
+            .lookup_escapes(command, candidate)?
+            .into_iter()
+            .map(|raw| {
+                let decision =
+                    cec_core::pndr_send_protection::EscapeDecision::authenticate(&raw, &self.pair)
+                        .map_err(|_| Error::Protocol)?;
+                if decision.intent().command != command || decision.intent().candidate != candidate
+                {
+                    return Err(Error::Protocol);
+                }
+                Ok(decision)
+            })
+            .collect()
     }
     /// Fresh authenticated context only; this is deliberately not a release.
     pub fn escape_context(&self, head: Id) -> Result<(Id, u64, Id)> {

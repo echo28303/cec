@@ -1,5 +1,6 @@
 //! S10 operator-sponsored local service units. Authoritative rows share Store's DB
 //! and mutex. Parsed ledgers are ephemeral audit results, never an admission sidecar.
+use super::publication::wire::Capacity;
 use super::*;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -458,6 +459,7 @@ impl Protected {
 
 #[derive(Clone)]
 pub struct Policy {
+    pub capacity: Capacity,
     pub account: Id,
     pub id: Id,
     pub generation: u64,
@@ -479,6 +481,7 @@ pub struct Policy {
 impl Policy {
     pub fn laboratory(account: Id, id: Id) -> Self {
         Self {
+            capacity: Capacity::Legacy,
             account,
             id,
             generation: 1,
@@ -496,6 +499,23 @@ impl Policy {
             completion_records: 8,
             completion_objects: 8,
             completion_bytes: 8192,
+        }
+    }
+    /// Explicit finite operator-sponsored S18 profile. Enrollment must separately
+    /// bind this capacity to the signed service configuration.
+    pub fn s18_laboratory(account: Id, id: Id) -> Self {
+        Self {
+            capacity: Capacity::S18LabV1,
+            prepaid: 32_000_000,
+            stage_bytes: 524288,
+            lifetime_reservations: 160,
+            protected_sets: 32,
+            protected_members: 160,
+            protected_bytes: 10 * 1048576,
+            completion_records: 64,
+            completion_objects: 8,
+            completion_bytes: 524288,
+            ..Self::laboratory(account, id)
         }
     }
     fn numbers(&self) -> [u64; 16] {
@@ -520,8 +540,11 @@ impl Policy {
     }
     fn validate(&self, limits: Limits) -> Result<()> {
         let n = self.numbers();
+        let s18 = self.capacity == Capacity::S18LabV1;
+        let reservations_cap = if s18 { 160 } else { 128 };
         if n.iter().any(|x| *x == 0)
-            || self.lifetime_reservations > 128
+            || self.lifetime_reservations > reservations_cap
+            || (s18 && n != Self::s18_laboratory(self.account, self.id).numbers())
             || self.protected_sets > 32
             || self.protected_members > 256
             || self.protected_members > self.protected_sets * 8
@@ -547,7 +570,12 @@ impl Policy {
         Ok(())
     }
     fn encode(&self, v: &mut Vec<u8>) {
-        v.extend_from_slice(b"PNDRS10F\x01");
+        if self.capacity == Capacity::Legacy {
+            v.extend_from_slice(b"PNDRS10F\x01");
+        } else {
+            v.extend_from_slice(b"PNDRS10F\x02");
+            v.extend_from_slice(&self.capacity.identity());
+        }
         v.extend_from_slice(&self.account);
         v.extend_from_slice(&self.id);
         for n in self.numbers() {
@@ -555,9 +583,16 @@ impl Policy {
         }
     }
     fn read(c: &mut Cursor<'_>) -> Result<Self> {
-        if c.take(9)? != b"PNDRS10F\x01" {
-            return Err(Error::Invalid);
-        }
+        let capacity = match c.take(9)? {
+            b"PNDRS10F\x01" => Capacity::Legacy,
+            b"PNDRS10F\x02" => {
+                if c.id()? != Capacity::S18LabV1.identity() {
+                    return Err(Error::Invalid);
+                }
+                Capacity::S18LabV1
+            }
+            _ => return Err(Error::Invalid),
+        };
         let account = c.id()?;
         let id = c.id()?;
         let mut n = [0; 16];
@@ -568,6 +603,7 @@ impl Policy {
             return Err(Error::Invalid);
         }
         Ok(Self {
+            capacity,
             account,
             id,
             generation: n[0],
@@ -617,6 +653,12 @@ impl FundedConfig {
         let mut c = Cursor::new(raw);
         let policy = Policy::read(&mut c)?;
         policy.validate(limits)?;
+        if legacy
+            .iter()
+            .any(|cap| cap.grant().capacity != policy.capacity)
+        {
+            return Err(Error::Invalid);
+        }
         let n = c.u8()? as usize;
         if !(3..=8).contains(&n) {
             return Err(Error::Invalid);
@@ -946,6 +988,9 @@ impl Store {
         metrics: Arc<Metrics>,
     ) -> Result<FundedProvisioned> {
         policy.validate(limits)?;
+        if grants.iter().any(|grant| grant.capacity != policy.capacity) {
+            return Err(Error::Invalid);
+        }
         Self::provision_inner(
             root,
             network,
@@ -2317,5 +2362,67 @@ impl Store {
         } else {
             self.migration_allow_admitted_completion(header.permission.fields.grant, header.request)
         }
+    }
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_policy_bytes_and_reservation_ceiling_are_unchanged() {
+        let mut policy = Policy::laboratory([1; 32], [2; 32]);
+        let mut raw = Vec::new();
+        policy.encode(&mut raw);
+        assert_eq!(raw.len(), 9 + 64 + 16 * 8);
+        assert_eq!(&raw[..9], b"PNDRS10F\x01");
+        let mut cursor = Cursor::new(&raw);
+        let parsed = Policy::read(&mut cursor).unwrap();
+        cursor.end().unwrap();
+        assert_eq!(parsed.capacity, Capacity::Legacy);
+        assert_eq!(parsed.numbers(), policy.numbers());
+        policy.lifetime_reservations = 129;
+        assert!(policy.validate(Limits::default()).is_err());
+    }
+
+    #[test]
+    fn s18_policy_requires_version_profile_and_exact_finite_quotas() {
+        let limits = Limits {
+            objects: 256,
+            bytes: 17 * 1048576,
+        };
+        let policy = Policy::s18_laboratory([1; 32], [2; 32]);
+        policy.validate(limits).unwrap();
+        assert!(policy.validate(Limits::default()).is_err());
+        let mut raw = Vec::new();
+        policy.encode(&mut raw);
+        assert_eq!(&raw[..9], b"PNDRS10F\x02");
+        assert_eq!(&raw[9..41], Capacity::S18LabV1.identity());
+        let mut cursor = Cursor::new(&raw);
+        let parsed = Policy::read(&mut cursor).unwrap();
+        cursor.end().unwrap();
+        parsed.validate(limits).unwrap();
+        assert_eq!(parsed.capacity, Capacity::S18LabV1);
+        assert_eq!(parsed.numbers(), policy.numbers());
+        let mut changed = policy.clone();
+        changed.lifetime_reservations += 1;
+        assert!(changed.validate(limits).is_err());
+        changed = policy.clone();
+        changed.stage_objects += 1;
+        assert!(changed.validate(limits).is_err());
+        changed = policy.clone();
+        changed.max_funded_until += 1;
+        assert!(changed.validate(limits).is_err());
+        raw[9] ^= 1;
+        assert!(Policy::read(&mut Cursor::new(&raw)).is_err());
+        raw[9] ^= 1;
+        raw[8] = 1;
+        let downgraded = (|| -> Result<()> {
+            let mut c = Cursor::new(&raw);
+            let p = Policy::read(&mut c)?;
+            c.end()?;
+            p.validate(limits)
+        })();
+        assert!(downgraded.is_err());
     }
 }
