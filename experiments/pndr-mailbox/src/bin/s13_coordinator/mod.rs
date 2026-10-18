@@ -27,6 +27,12 @@ struct S13 {
     directory_floor: Vec<u8>,
     proof_serial: u64,
     restore_context: Option<Vec<u8>>,
+    retirement_copies: Vec<RetirementClosure>,
+}
+struct RetirementClosure {
+    copy: m13::RetirementCopy,
+    directory: PathBuf,
+    slot: u8,
 }
 // Diagnostic-only classifications: no payload, identity or caller-selected text.
 #[derive(Clone, Copy)]
@@ -200,7 +206,7 @@ fn s13_path(path: &Path) -> Result<()> {
     l::inside(path)?;
     let text = path.to_str().ok_or(Error::Invalid)?;
     l::need(
-        path.starts_with(l::PRIVATE_S13)
+        (path.starts_with(l::PRIVATE_S13) || path.starts_with(l::PRIVATE_S20))
             && text
                 .split('/')
                 .skip(1)
@@ -681,7 +687,120 @@ impl S13 {
         self.coordinator.services = chosen.try_into().map_err(|_| Error::Invalid)?;
         self.coordinator.pair = pair;
         self.proof = proof;
+        self.discover_retirement_copies(&verified)
+            .map_err(|error| {
+                eprintln!("S13_COORDINATOR_RETIREMENT_DISCOVERY_CLASS={}", error as u8);
+                error
+            })?;
         self.persist_proof()?;
+        Ok(())
+    }
+    /// Start from enrolled endpoints and DISCOVERY rights only. No latest
+    /// locator, object list, controller answer or provider database is supplied.
+    fn discover_retirement_copies(&mut self, selected: &aw::NativeAnchor) -> Result<()> {
+        let mut copies = Vec::new();
+        for (slot, client) in self.discovery.iter().enumerate() {
+            for index in 0..=2u8 {
+                let response = match client.call(m13::RETIREMENT_COPY, &[3, index]) {
+                    Ok(raw) => raw,
+                    Err(Error::StorageUnavailable) => break,
+                    Err(error) => return Err(error),
+                };
+                if response == [0] {
+                    break;
+                }
+                l::need(response.first() == Some(&1) && index < 2)?;
+                let copy = m13::RetirementCopy::parse(
+                    &response[1..],
+                    &self.enrollment,
+                    slot as u8,
+                    &self.coordinator.m,
+                )?;
+                let predecessor = historical_anchor(&copy.proof, &self.enrollment)?;
+                l::need(selected.contains_arrangement(
+                    predecessor.arrangement_identity(),
+                    predecessor.arrangement_generation(),
+                ))?;
+                for (domain, floor) in predecessor.floors().iter().enumerate() {
+                    l::need(selected.covers_position(
+                        predecessor.arrangement_identity(),
+                        predecessor.arrangement_generation(),
+                        domain as u8,
+                        floor.revision,
+                        floor.cut,
+                    ))?;
+                }
+                // Retain every authenticated source dependency before the
+                // normal recovery path can use this copy's translation edges.
+                // These remain source DATA, never executable target controls.
+                let recovered = self.recovered_path()?;
+                private_dir(&recovered)?;
+                let directory = recovered.join(format!(
+                    "delivery-closure-{}",
+                    hex_id(&copy.view.identity())
+                ));
+                private_dir(&directory)?;
+                for (item_index, item) in copy.view.inventory.items.iter().enumerate() {
+                    if item.kind == aw::OBJECT {
+                        continue;
+                    }
+                    let record = directory.join(format!("record-{item_index:04}"));
+                    // Every provider's bundle and ancestry were freshly checked.
+                    // Reuse identical source DATA only after bounded reread and
+                    // verification against this authenticated frozen view.
+                    let raw = match std::fs::symlink_metadata(&record) {
+                        Ok(_) => l::read(&record, m13::MAX_METADATA)?.to_vec(),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            let mut request = vec![4];
+                            request.extend(copy.view.identity());
+                            request.extend((item_index as u64).to_be_bytes());
+                            client.call(m13::RETIREMENT_COPY, &request)?
+                        }
+                        Err(_) => return Err(Error::StorageUnavailable),
+                    };
+                    copy.verify_metadata(item_index, &raw, &self.coordinator.m)?;
+                    self.coordinator.stable(&record, &raw)?;
+                }
+                let bundle = directory.join(format!("copy-{slot}"));
+                let encoded = copy.encode()?;
+                if !bundle.exists() {
+                    l::write(&bundle, &encoded)?;
+                }
+                l::need(l::read(&bundle, m13::MAX_BODY)?.as_slice() == encoded.as_slice())?;
+                copies.push(RetirementClosure {
+                    copy,
+                    directory,
+                    slot: slot as u8,
+                });
+            }
+        }
+        self.retirement_copies = copies;
+        Ok(())
+    }
+    fn audit_retirement_closures(&self) -> Result<()> {
+        for closure in &self.retirement_copies {
+            let raw = l::read(
+                &closure.directory.join(format!("copy-{}", closure.slot)),
+                m13::MAX_BODY,
+            )?;
+            l::need(raw.as_slice() == closure.copy.encode()?.as_slice())?;
+            let copy = m13::RetirementCopy::parse(
+                &raw,
+                &self.enrollment,
+                closure.slot,
+                &self.coordinator.m,
+            )?;
+            for (index, item) in copy.view.inventory.items.iter().enumerate() {
+                if item.kind == aw::OBJECT {
+                    continue;
+                }
+                let raw = l::read(
+                    &closure.directory.join(format!("record-{index:04}")),
+                    m13::MAX_METADATA,
+                )?;
+                copy.verify_metadata(index, &raw, &self.coordinator.m)?;
+            }
+        }
         Ok(())
     }
     fn persist_proof(&mut self) -> Result<()> {
@@ -729,58 +848,78 @@ impl S13 {
         catalog: &c::VerifiedCatalogPrefix,
     ) -> Result<p::Receipt> {
         let mut reachable = std::collections::BTreeSet::from([(source_slot as u8, *original)]);
-        for epoch in &self.proof.epochs {
-            if let Some(t) = &epoch.transition {
-                let mut next = reachable.clone();
-                for edge in &t.translation.entries {
-                    let source_pin = p::Pin::new(
-                        self.enrollment.network,
-                        self.enrollment.domains[edge.source_slot as usize].key,
-                        &self.coordinator.m,
-                    )?;
-                    let destination_pin = p::Pin::new(
-                        self.enrollment.network,
-                        self.enrollment.domains[edge.target_slot as usize].key,
-                        &self.coordinator.m,
-                    )?;
-                    let source_object = edge
-                        .source
-                        .get(170..202)
-                        .ok_or(Error::Invalid)?
-                        .try_into()
-                        .map_err(|_| Error::Invalid)?;
-                    let destination_object = edge
-                        .destination
-                        .get(170..202)
-                        .ok_or(Error::Invalid)?
-                        .try_into()
-                        .map_err(|_| Error::Invalid)?;
-                    let source = p::Receipt::verify(
-                        &edge.source,
-                        &source_pin,
-                        &self.enrollment.namespaces[edge.source_slot as usize],
-                        &source_object,
-                        &self.coordinator.m,
-                    );
-                    let destination = p::Receipt::verify(
-                        &edge.destination,
-                        &destination_pin,
-                        &self.enrollment.namespaces[edge.target_slot as usize],
-                        &destination_object,
-                        &self.coordinator.m,
-                    );
-                    if let (Ok(source), Ok(destination)) = (source, destination) {
-                        let source = encode_association(&a::Association::from_receipt(&source));
-                        if reachable.contains(&(edge.source_slot, source)) {
-                            next.insert((
-                                edge.target_slot,
-                                encode_association(&a::Association::from_receipt(&destination)),
-                            ));
-                        }
-                    }
-                }
-                reachable = next;
+        let edges = self
+            .proof
+            .epochs
+            .iter()
+            .filter_map(|epoch| epoch.transition.as_ref())
+            .flat_map(|transition| transition.translation.entries.iter())
+            .chain(
+                self.retirement_copies
+                    .iter()
+                    .flat_map(|closure| closure.copy.translation.entries.iter()),
+            );
+        let mut verified_edges = Vec::new();
+        for edge in edges {
+            let source_pin = p::Pin::new(
+                self.enrollment.network,
+                self.enrollment.domains[edge.source_slot as usize].key,
+                &self.coordinator.m,
+            )?;
+            let destination_pin = p::Pin::new(
+                self.enrollment.network,
+                self.enrollment.domains[edge.target_slot as usize].key,
+                &self.coordinator.m,
+            )?;
+            let source_object = edge
+                .source
+                .get(170..202)
+                .ok_or(Error::Invalid)?
+                .try_into()
+                .map_err(|_| Error::Invalid)?;
+            let destination_object = edge
+                .destination
+                .get(170..202)
+                .ok_or(Error::Invalid)?
+                .try_into()
+                .map_err(|_| Error::Invalid)?;
+            let source = p::Receipt::verify(
+                &edge.source,
+                &source_pin,
+                &self.enrollment.namespaces[edge.source_slot as usize],
+                &source_object,
+                &self.coordinator.m,
+            );
+            let destination = p::Receipt::verify(
+                &edge.destination,
+                &destination_pin,
+                &self.enrollment.namespaces[edge.target_slot as usize],
+                &destination_object,
+                &self.coordinator.m,
+            );
+            if let (Ok(source), Ok(destination)) = (source, destination) {
+                let source = encode_association(&a::Association::from_receipt(&source));
+                verified_edges.push((
+                    edge.source_slot,
+                    source,
+                    edge.target_slot,
+                    encode_association(&a::Association::from_receipt(&destination)),
+                ));
             }
+        }
+        // A finite receipt graph handles both the survivor's transition maps
+        // and departing-only associations authenticated by complete copy READYs.
+        for _ in 0..=2 * aw::MAX_REPLACEMENTS {
+            let mut next = reachable.clone();
+            for (source_slot, source, target_slot, destination) in &verified_edges {
+                if reachable.contains(&(*source_slot, *source)) {
+                    next.insert((*target_slot, *destination));
+                }
+            }
+            if next == reachable {
+                break;
+            }
+            reachable = next;
         }
         catalog
             .objects()
@@ -837,6 +976,7 @@ impl S13 {
         selected.ok_or(Error::MissingObject)
     }
     fn restored(&mut self) -> Result<[w::Closure; 2]> {
+        self.audit_retirement_closures()?;
         if self.proof.epochs.len() == 1 && self.proof.epochs[0].history.is_empty() {
             return self.initial_restored();
         }
@@ -2061,6 +2201,7 @@ fn load(plan: &Path) -> Result<(S13, PathBuf)> {
         directory_floor: roster,
         proof_serial: 0,
         restore_context: None,
+        retirement_copies: Vec::new(),
     };
     let mut floor_files = 0;
     for entry in std::fs::read_dir(&s13.coordinator.work).map_err(|_| Error::StorageUnavailable)? {
@@ -2102,7 +2243,10 @@ fn load(plan: &Path) -> Result<(S13, PathBuf)> {
         s13.proof_serial += 1;
         l::need(s13.proof_serial <= 128)?;
     }
-    s13.discover()?;
+    s13.discover().map_err(|error| {
+        eprintln!("S13_COORDINATOR_INITIAL_DISCOVERY_CLASS={}", error as u8);
+        error
+    })?;
     Ok((s13, socket))
 }
 fn connection(s13: &mut S13, stream: &mut UnixStream) -> Result<()> {
@@ -2208,8 +2352,8 @@ pub(super) fn main() {
         let (s13, socket) = load(Path::new(&args[1]))?;
         serve(s13, socket)
     })();
-    if result.is_err() {
-        eprintln!("S13_COORDINATOR_REFUSED");
+    if let Err(error) = result {
+        eprintln!("S13_COORDINATOR_REFUSED_CLASS={}", error as u8);
         std::process::exit(1);
     }
 }

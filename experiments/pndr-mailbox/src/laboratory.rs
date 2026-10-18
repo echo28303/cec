@@ -20,6 +20,7 @@ pub const PRIVATE_S18: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PN
 pub const PRIVATE_S18_NEXT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S18/attempt-02";
 pub const PRIVATE_S19: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S19/attempt-01";
+pub const PRIVATE_S20: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S20/attempt-01";
 pub const PRIVATE_S13: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S13/attempt-01";
 pub fn is_s17_path(path: &Path) -> bool {
     path.is_absolute()
@@ -102,6 +103,7 @@ pub fn inside(path: &Path) -> Result<()> {
         path.is_absolute()
             && (path.starts_with(PRIVATE)
                 || path.starts_with(PRIVATE_S13)
+                || path.starts_with(PRIVATE_S20)
                 || is_s17_path(path)
                 || is_s18_path(path)
                 || is_s19_path(path))
@@ -404,7 +406,11 @@ pub fn provision_s13_domain(
     session: p::Id,
     clock_path: &Path,
 ) -> Result<Original> {
-    need(root.starts_with(PRIVATE_S13) && clock_path.starts_with(PRIVATE_S13))?;
+    need(
+        [PRIVATE_S13, PRIVATE_S20]
+            .iter()
+            .any(|scope| root.starts_with(scope) && clock_path.starts_with(scope)),
+    )?;
     provision_domain(
         root,
         network,

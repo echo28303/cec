@@ -22,6 +22,8 @@ pub struct Executable {
 }
 #[derive(Clone)]
 pub struct NativeInputs {
+    pub nd1_worker: Option<Executable>,
+    pub pending_archive: Option<PathBuf>,
     pub driver: Executable,
     pub verifier: Executable,
     pub trust_request: PathBuf,
@@ -147,7 +149,7 @@ fn directory<T>(value: d::Result<T>) -> Result<T> {
 fn inside(path: &Path) -> Result<()> {
     need(
         path.is_absolute()
-            && path.starts_with(W)
+            && (path.starts_with(W) || path.starts_with(l::PRIVATE_S20))
             && path.components().all(|p| {
                 matches!(
                     p,
@@ -706,7 +708,12 @@ fn run_plan(path: &Path) -> Result<()> {
     cursor.end()?;
     let mut config = Cursor { raw: config, at: 0 };
     let version = config.take(9)?.to_vec();
-    need(version == b"PNDRS13F\x01" || version == b"PNDRS13F\x02" || version == b"PNDRS13F\x03")?;
+    need(
+        version == b"PNDRS13F\x01"
+            || version == b"PNDRS13F\x02"
+            || version == b"PNDRS13F\x03"
+            || version == b"PNDRS13F\x04",
+    )?;
     let work = config.path()?;
     let original = config.path()?;
     let inputs = if version != b"PNDRS13F\x01" {
@@ -734,19 +741,31 @@ fn run_plan(path: &Path) -> Result<()> {
         let sha256 = cursor.take(32)?.try_into().map_err(|_| Error::Invalid)?;
         Ok(Executable { path, sha256 })
     }
-    let full_config = if version == b"PNDRS13F\x03" {
+    let full_config = if version == b"PNDRS13F\x03" || version == b"PNDRS13F\x04" {
         let coordinator = executable(&mut config)?;
         let owner_transport = executable(&mut config)?;
         let driver = executable(&mut config)?;
         let verifier = executable(&mut config)?;
         let trust_request = config.path()?;
         let history = config.path()?;
+        let nd1_worker = if version == b"PNDRS13F\x04" {
+            Some(executable(&mut config)?)
+        } else {
+            None
+        };
+        let pending_archive = if version == b"PNDRS13F\x04" {
+            Some(config.path()?)
+        } else {
+            None
+        };
         Some(LabConfig {
             work: work.clone(),
             bootstrap: inputs.clone().ok_or(Error::Invalid)?,
             coordinator,
             owner_transport,
             native: NativeInputs {
+                nd1_worker,
+                pending_archive,
                 driver,
                 verifier,
                 trust_request,
@@ -809,7 +828,9 @@ fn run_plan(path: &Path) -> Result<()> {
                 pndr_mailbox::migration_client::exchange_count() + actor::exchange_count();
             let observed = if schedule.starts_with("T02.") {
                 roles::run(&schedule, &mut runtime)
-            } else if schedule.starts_with("T03.")
+            } else if (schedule == "S20.replacement_retirement/main"
+                || schedule == "S20.retention_horizon/main")
+                || schedule.starts_with("T03.")
                 || schedule.starts_with("T04.")
                 || schedule.starts_with("T07.")
             {
@@ -995,6 +1016,36 @@ fn integrated_directory(schedule: &str, fixture: &bootstrap::Fixture, work: &Pat
     );
     Ok(())
 }
+// Fresh S20 bootstrap only: enroll idle legacy scope carriers using the
+// maintained provisioner. No service starts, deposit or financial execution.
+fn s20_enrollment_carrier(plan: &Path) -> Result<()> {
+    need(plan.starts_with(l::PRIVATE_S20))?;
+    let raw = read(plan, 4096)?;
+    let mut cursor = Cursor { raw: &raw, at: 0 };
+    cursor.tag(b"PNDRS20P\x01")?;
+    let work = cursor.path()?;
+    let original = cursor.path()?;
+    cursor.end()?;
+    need(
+        work.starts_with(l::PRIVATE_S20) && original.starts_with(l::PRIVATE_S20) && !work.exists(),
+    )?;
+    std::fs::create_dir(&work).map_err(|_| Error::StorageUnavailable)?;
+    std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o700))
+        .map_err(|_| Error::StorageUnavailable)?;
+    let clock = work.join("t");
+    write(&clock, &101u64.to_be_bytes())?;
+    l::provision_pair(
+        &original,
+        [work.join("a"), work.join("b")],
+        &clock,
+        &work.join("carrier"),
+        &work.join("writer"),
+        &work.join("pair"),
+    )?;
+    println!("S20_FRESH_ENROLLMENT_CARRIER_READY_NO_SERVICE_START");
+    Ok(())
+}
+
 fn main() {
     std::panic::set_hook(Box::new(|_| eprintln!("S13_LAB_PANIC")));
     let args: Vec<_> = std::env::args_os().collect();
@@ -1004,6 +1055,8 @@ fn main() {
             Path::new(&args[3]),
             args.get(4).map(|path| Path::new(path)),
         )
+    } else if args.len() == 3 && args[1] == "--s20-enrollment-carrier" {
+        s20_enrollment_carrier(Path::new(&args[2]))
     } else if args.len() == 2 {
         run_plan(Path::new(&args[1]))
     } else {
@@ -1018,6 +1071,27 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retirement_observation_label_passes_actual_emitter() {
+        let mut observation = Observation {
+            scope: "C",
+            status: "PASS",
+            refusal_layer: "node.durable_retirement_original_nd1_restore",
+            positive_controls: None,
+            intended_refusals: None,
+            service_calls: None,
+            child_interruptions: None,
+            native_mutations: None,
+            native_reopens: None,
+        };
+        assert!(matches!(
+            emit("formatter.unit/main", &observation),
+            Err(Error::Invalid)
+        ));
+        observation.refusal_layer = failover::S20_RETIREMENT_LAYER;
+        assert!(emit("formatter.unit/main", &observation).is_ok());
+    }
+
     #[test]
     fn directory_refusal_controls_use_the_intended_validators() {
         let authority = fresh_key().expect("directory authority");

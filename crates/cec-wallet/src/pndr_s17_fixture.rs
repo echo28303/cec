@@ -24,6 +24,7 @@ use zeroize::Zeroizing;
 mod capacity;
 #[path = "pndr_s17_cases.rs"]
 mod cases;
+pub(crate) use cases::NativeSnapshot;
 #[path = "pndr_s17_resume.rs"]
 mod resume;
 
@@ -83,6 +84,20 @@ impl Fixture {
     }
     pub(crate) fn load_named(name: &str) -> Check<Self> {
         Self::load_mode(name, false)
+    }
+    pub(crate) fn load_s20_lifecycle() -> Check<Self> {
+        Self::load_mode_in_scope(
+            "native-lifecycle",
+            false,
+            Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S20/attempt-01"),
+        )
+    }
+    pub(crate) fn load_s20_enrollment() -> Check<Self> {
+        Self::load_mode_in_scope(
+            "native-enrollment",
+            false,
+            Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S20/attempt-01"),
+        )
     }
     pub(crate) fn load_existing_named(name: &str) -> Check<Self> {
         Self::load_mode(name, true)

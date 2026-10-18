@@ -1012,6 +1012,14 @@ impl Store {
         proof: &wire::AnchorProof,
         config: &Configuration,
     ) -> Result<wire::NativeAnchor> {
+        self.migration_anchor_at(proof, config, self.clock.seconds()?)
+    }
+    fn migration_anchor_at(
+        &self,
+        proof: &wire::AnchorProof,
+        config: &Configuration,
+        time: u64,
+    ) -> Result<wire::NativeAnchor> {
         let mut trust = pndr_directory::DirectoryTrust::new(
             config.enrollment.network,
             config.enrollment.directory_key,
@@ -1026,7 +1034,7 @@ impl Store {
             )
             .map_err(|_| Error::IntegrityFailure)?;
         }
-        let anchor = check(proof.verify(&config.enrollment, &mut trust, self.clock.seconds()?))?;
+        let anchor = check(proof.verify(&config.enrollment, &mut trust, time))?;
         if let Some(floor) = trust.retained_bytes() {
             if self
                 .read(&mk(31, &ZERO), pndr_directory::MAX_ROSTER_BYTES)?
@@ -1463,6 +1471,18 @@ impl Store {
         anchor: &wire::NativeAnchor,
         cut: (&wire::MigrationIntent, u8),
     ) -> Result<(wire::Inventory, Vec<(Id, Vec<u8>)>)> {
+        self.migration_inventory_view(config, anchor, cut, &BTreeSet::new(), &BTreeMap::new())
+    }
+    /// Exact, caller-validated bookkeeping exclusions and value normalization
+    /// apply during the census, before unchanged inventory bounds are checked.
+    fn migration_inventory_view(
+        &self,
+        config: &Configuration,
+        anchor: &wire::NativeAnchor,
+        cut: (&wire::MigrationIntent, u8),
+        excluded: &BTreeSet<Vec<u8>>,
+        normalized: &BTreeMap<Vec<u8>, Vec<u8>>,
+    ) -> Result<(wire::Inventory, Vec<(Id, Vec<u8>)>)> {
         // This view precedes its own immutable FROZEN signing intent and final
         // package. Retain that exact intent locally, but do not let a restart
         // include it in the very inventory it already commits. Later cuts
@@ -1478,7 +1498,12 @@ impl Store {
         iterator.seek_to_first();
         while iterator.valid() {
             let key = iterator.key().ok_or(Error::IntegrityFailure)?;
-            let value = iterator.value().ok_or(Error::IntegrityFailure)?;
+            let stored = iterator.value().ok_or(Error::IntegrityFailure)?;
+            if excluded.contains(key) {
+                iterator.next();
+                continue;
+            }
+            let value = normalized.get(key).map(Vec::as_slice).unwrap_or(stored);
             if key == own_presign {
                 let fields = presign_fields(value)?;
                 if fields.kind != wire::FROZEN
@@ -2522,6 +2547,10 @@ impl Store {
                         return Err(Error::IntegrityFailure);
                     }
                 }
+                47 => {
+                    let id: Id = key[3..].try_into().map_err(|_| Error::IntegrityFailure)?;
+                    self.migration_retirement_audit(id, value, &config)?;
+                }
                 37 => {
                     RetirementView::parse(value, &config.enrollment)?;
                 }
@@ -2694,7 +2723,11 @@ impl Store {
     pub fn handle13(&self, header: &Header13, body: &[u8]) -> Result<Vec<u8>> {
         self.authorize13(
             &header.capability,
-            !matches!(header.op, DISCOVER | ADMISSION | AUDIT),
+            !matches!(header.op, DISCOVER | ADMISSION | AUDIT)
+                && !(header.op == RETIREMENT_COPY
+                    && body
+                        .first()
+                        .is_some_and(|subtype| matches!(*subtype, 3 | 4))),
         )?;
         if body.len() != header.length {
             return Err(Error::Invalid);
@@ -2720,7 +2753,7 @@ impl Store {
                 let _guard = self.write.lock().map_err(|_| Error::StorageUnavailable)?;
                 self.guarded((|| {
                     self.audit_inner()?;
-                    self.authorize13(&header.capability, true)?;
+                    self.authorize13(&header.capability, !matches!(subtype, 3 | 4))?;
                     match subtype {
                         0 => {
                             let view = RetirementView::parse(
@@ -2753,6 +2786,17 @@ impl Store {
                             blob(&mut out, &check(mapping.encode())?)?;
                             self.audit_inner()?;
                             Ok(out)
+                        }
+                        3 => {
+                            let index = reader.byte()?;
+                            reader.end()?;
+                            self.migration_retirement_copy_discover(index)
+                        }
+                        4 => {
+                            let id = reader.id()?;
+                            let index = reader.u64()?;
+                            reader.end()?;
+                            self.migration_retirement_copy_metadata(id, index)
                         }
                         _ => Err(Error::Invalid),
                     }
@@ -3092,7 +3136,15 @@ impl Store {
         counts: wire::Counts,
         proof: &wire::AnchorProof,
     ) -> Result<()> {
-        let now = self.clock.seconds()?;
+        self.migration_eligible_at(intent, counts, proof, self.clock.seconds()?)
+    }
+    fn migration_eligible_at(
+        &self,
+        intent: &wire::MigrationIntent,
+        counts: wire::Counts,
+        proof: &wire::AnchorProof,
+        now: u64,
+    ) -> Result<()> {
         let mut trust = pndr_directory::DirectoryTrust::new(
             proof.enrollment.network,
             proof.enrollment.directory_key,
@@ -3726,6 +3778,84 @@ impl Store {
         }
         Ok(())
     }
+    fn migration_retirement_copy_discover(&self, index: u8) -> Result<Vec<u8>> {
+        if index > 2 {
+            return Err(Error::Invalid);
+        }
+        let config = self.migration_config()?.ok_or(Error::Denied)?;
+        let mut rows = self.db.raw_iterator();
+        rows.seek(b"m\x01\x27");
+        let mut ordinal = 0u8;
+        let mut selected = None;
+        while rows.valid() && rows.key().is_some_and(|key| key.starts_with(b"m\x01\x27")) {
+            if ordinal >= 2 {
+                return Err(Error::IntegrityFailure);
+            }
+            if ordinal == index {
+                let id: Id = rows.key().ok_or(Error::IntegrityFailure)?[3..]
+                    .try_into()
+                    .map_err(|_| Error::IntegrityFailure)?;
+                let (view, proof) = self.migration_retirement_copy_view(id)?;
+                // The iterator proves READY already exists under Store.write.
+                // Its exact-retry branch only rechecks retained payloads,
+                // metadata, coverage and protection; it cannot sign/debit/write.
+                let (record, translation) = self.migration_retirement_copy_ready(id)?;
+                let copy = RetirementCopy {
+                    view,
+                    proof,
+                    record,
+                    translation,
+                };
+                copy.verify(&config.enrollment, config.slot, &self.metrics)?;
+                let mut out = vec![1];
+                out.extend(copy.encode()?);
+                if out.len() > MAX_BODY {
+                    return Err(Error::Busy);
+                }
+                selected = Some(out);
+            }
+            ordinal += 1;
+            rows.next();
+        }
+        rows.status().map_err(|_| Error::IntegrityFailure)?;
+        self.barrier()?;
+        Ok(selected.unwrap_or_else(|| vec![0]))
+    }
+    fn migration_retirement_copy_metadata(&self, id: Id, index: u64) -> Result<Vec<u8>> {
+        let config = self.migration_config()?.ok_or(Error::Denied)?;
+        // Discovery never exposes a prepared/incomplete copy as a completed
+        // dependency closure, nor accepts an arbitrary caller's object name.
+        let record = check(wire::Record::parse(
+            &self.read(&mk(39, &id), 512)?.ok_or(Error::Denied)?,
+            &config.enrollment,
+        ))?;
+        let (view, proof) = self.migration_retirement_copy_view(id)?;
+        let translation = check(wire::Translation::parse(
+            &self.required(&mk(29, &id), wire::MAX_WIRE_BYTES)?,
+        ))?;
+        let copy = RetirementCopy {
+            view,
+            proof,
+            record,
+            translation,
+        };
+        copy.verify(&config.enrollment, config.slot, &self.metrics)?;
+        let index = usize::try_from(index).map_err(|_| Error::Invalid)?;
+        let item = copy.view.inventory.items.get(index).ok_or(Error::Invalid)?;
+        if item.kind == wire::OBJECT {
+            return Err(Error::Denied);
+        }
+        let raw = self.required(
+            &mk(
+                25,
+                &object_key(&id, &object_key(&[item.kind; 32], &item.key)),
+            ),
+            MAX_METADATA,
+        )?;
+        copy.verify_metadata(index, &raw, &self.metrics)?;
+        self.barrier()?;
+        Ok(raw)
+    }
     fn migration_retirement_copy_ready(&self, id: Id) -> Result<(wire::Record, wire::Translation)> {
         let config = self.migration_config()?.ok_or(Error::Denied)?;
         let (view, proof) = self.migration_retirement_copy_view(id)?;
@@ -3864,7 +3994,223 @@ impl Store {
     }
 }
 
+/// A read-only discovery answer for one complete departing-copy promise.
+/// Its view authenticates the full note/key/catalog/control inventory; mappings
+/// only translate receipts and never grant decryption or spending authority.
+#[derive(Clone)]
+pub struct RetirementCopy {
+    pub view: RetirementView,
+    pub proof: wire::AnchorProof,
+    pub record: wire::Record,
+    pub translation: wire::Translation,
+}
+impl RetirementCopy {
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        blob(&mut out, &self.view.encode()?)?;
+        blob(&mut out, &check(self.proof.encode())?)?;
+        blob(&mut out, self.record.bytes())?;
+        blob(&mut out, &check(self.translation.encode())?)?;
+        Ok(out)
+    }
+    pub fn parse(
+        raw: &[u8],
+        enrollment: &wire::Enrollment,
+        slot: u8,
+        metrics: &Metrics,
+    ) -> Result<Self> {
+        let mut reader = Reader::new(raw);
+        let copy = Self {
+            view: RetirementView::parse(reader.blob(MAX_PACKAGE)?, enrollment)?,
+            proof: check(wire::AnchorProof::parse(
+                reader.blob(wire::MAX_PROOF_BYTES)?,
+            ))?,
+            record: check(wire::Record::parse(reader.blob(512)?, enrollment))?,
+            translation: check(wire::Translation::parse(reader.blob(wire::MAX_WIRE_BYTES)?))?,
+        };
+        reader.end()?;
+        copy.verify(enrollment, slot, metrics)?;
+        Ok(copy)
+    }
+    /// Validate an exact source dependency as immutable DATA. These original
+    /// provider controls are retained for recovery, never installed as target
+    /// permissions, quota counters, publication decisions or signing authority.
+    pub fn verify_metadata(&self, index: usize, raw: &[u8], metrics: &Metrics) -> Result<()> {
+        let item = self.view.inventory.items.get(index).ok_or(Error::Invalid)?;
+        if item.kind == wire::OBJECT
+            || raw.len() as u64 != item.length
+            || hash(raw, metrics) != item.digest
+        {
+            return Err(Error::Denied);
+        }
+        if item.kind == wire::ASSOCIATION {
+            return if raw == item.association {
+                Ok(())
+            } else {
+                Err(Error::Denied)
+            };
+        }
+        if item.kind == wire::CONTROL && item.key == wire::FreezeAnchor::inventory_key() {
+            let anchor = check(wire::FreezeAnchor::parse(raw))?;
+            return if check(anchor.inventory_entry())? == *item {
+                Ok(())
+            } else {
+                Err(Error::Denied)
+            };
+        }
+        let mut reader = Reader::new(raw);
+        let key = reader.blob(100)?;
+        reader.blob(MAX_METADATA)?;
+        reader.end()?;
+        let kind = match key.first() {
+            Some(b'C' | b'H') => wire::CATALOG,
+            Some(b'P' | b'E' | b'M') => wire::PROTECTION,
+            Some(b'V') => wire::PENDING,
+            Some(b'e' | b'j') => wire::MANIFEST,
+            Some(b'x' | b'y' | b't' | b'i' | b'v' | b'w' | b'h') => wire::PUBLICATION,
+            Some(b'm') => wire::MIGRATION,
+            Some(b'I' | b'R' | b'Q' | b'U' | b'L' | b'T' | b'A' | b'D' | b'Z') => wire::CONTROL,
+            _ => return Err(Error::Denied),
+        };
+        if kind != item.kind || wire::digest(key) != item.key {
+            return Err(Error::Denied);
+        }
+        Ok(())
+    }
+    pub fn verify(&self, enrollment: &wire::Enrollment, slot: u8, metrics: &Metrics) -> Result<()> {
+        self.view.validate(enrollment)?;
+        // Authentication of immutable historical DATA; the consumer separately
+        // checks these edges against its independently selected current proof.
+        let historical = |proof: &wire::AnchorProof| -> Result<wire::NativeAnchor> {
+            let body = proof
+                .directory
+                .get(..proof.directory.len().checked_sub(64).ok_or(Error::Denied)?)
+                .ok_or(Error::Denied)?;
+            let roster = pndr_directory::Roster::parse(body).map_err(|_| Error::Denied)?;
+            let mut trust =
+                pndr_directory::DirectoryTrust::new(enrollment.network, enrollment.directory_key)
+                    .map_err(|_| Error::Denied)?;
+            check(proof.verify(enrollment, &mut trust, roster.not_before))
+        };
+        let old = historical(&self.view.anchor_proof)?;
+        let selected = historical(&self.proof)?;
+        check(selected.activation_state())?;
+        if old.arrangement_identity() != check(self.view.intent.old.identity())?
+            || selected.arrangement_identity() != check(self.view.intent.new.identity())?
+            || selected.arrangement_generation() != self.view.intent.new.generation
+            || !self
+                .view
+                .inventory
+                .items
+                .contains(&check(old.freeze_anchor().inventory_entry())?)
+        {
+            return Err(Error::Denied);
+        }
+        verify_retirement_copy(
+            enrollment,
+            &self.view,
+            &self.proof,
+            &self.record,
+            &self.translation,
+            slot,
+            metrics,
+        )
+    }
+}
+fn verify_retirement_copy(
+    enrollment: &wire::Enrollment,
+    view: &RetirementView,
+    proof: &wire::AnchorProof,
+    record: &wire::Record,
+    mapping: &wire::Translation,
+    slot: u8,
+    metrics: &Metrics,
+) -> Result<()> {
+    if !view.intent.new.slots.contains(&slot) {
+        return Err(Error::Denied);
+    }
+    let intent = check(view.intent.identity())?;
+    let transition = proof
+        .epochs
+        .iter()
+        .filter_map(|epoch| epoch.transition.as_ref())
+        .find(|t| t.intent == view.intent)
+        .ok_or(Error::Denied)?;
+    let selection = check(wire::Record::parse(&transition.records[3], enrollment))?;
+    let record = check(wire::Record::parse(record.bytes(), enrollment))?;
+    let f = record.fields();
+    if f.kind != wire::READY
+        || f.actor != slot
+        || f.intent != intent
+        || f.old != check(view.intent.old.identity())?
+        || f.new != check(view.intent.new.identity())?
+        || f.inventory != check(view.inventory.commitment())?
+        || f.counts != check(view.inventory.counts())?
+        || f.freeze != view.frozen.identity()
+        || f.selection != selection.identity()
+        || f.mappings != check(mapping.identity())?
+        || f.retention_until < view.intent.retention_until
+    {
+        return Err(Error::Denied);
+    }
+    let required = view
+        .inventory
+        .items
+        .iter()
+        .filter(|item| item.kind == wire::OBJECT || item.kind == wire::ASSOCIATION)
+        .collect::<Vec<_>>();
+    if mapping.entries.len() != required.len() {
+        return Err(Error::Denied);
+    }
+    let mut used = BTreeSet::new();
+    for map in &mapping.entries {
+        if map.target_slot != slot
+            || map.source_slot > 3
+            || !required.iter().any(|entry| entry.association == map.source)
+            || !used.insert(map.source.clone())
+        {
+            return Err(Error::Denied);
+        }
+        let sourcepin = Pin::new(
+            enrollment.network,
+            enrollment.domains[map.source_slot as usize].key,
+            metrics,
+        )?;
+        let source = Receipt::verify(
+            &map.source,
+            &sourcepin,
+            &enrollment.namespaces[map.source_slot as usize],
+            &map.source[170..202]
+                .try_into()
+                .map_err(|_| Error::Invalid)?,
+            metrics,
+        )?;
+        let targetpin = Pin::new(
+            enrollment.network,
+            enrollment.domains[slot as usize].key,
+            metrics,
+        )?;
+        let destination = Receipt::verify(
+            &map.destination,
+            &targetpin,
+            &enrollment.namespaces[slot as usize],
+            &map.destination[170..202]
+                .try_into()
+                .map_err(|_| Error::Invalid)?,
+            metrics,
+        )?;
+        if source.fields().digest != destination.fields().digest
+            || source.fields().length != destination.fields().length
+        {
+            return Err(Error::Denied);
+        }
+    }
+    Ok(())
+}
+
 impl Store {
+    /// Commit a delivery-role handoff. The historical eligibility receipt stays
+    /// byte-compatible; row 47, not row 30, withdraws covered normal GETs.
     pub fn migration_retirement_messages(
         &self,
         cap: &Capability13,
@@ -3876,6 +4222,7 @@ impl Store {
         let _guard = self.write.lock().map_err(|_| Error::StorageUnavailable)?;
         self.guarded((|| {
             self.audit_inner()?;
+            self.authorize13(cap, true)?;
             let config = self.migration_config()?.ok_or(Error::Denied)?;
             let view = RetirementView::parse(
                 &self
@@ -3886,117 +4233,314 @@ impl Store {
             if check(view.intent.identity())? != intent || view.inventory.source != config.slot {
                 return Err(Error::Denied);
             }
-            let anchor = self.migration_anchor(proof, &config)?;
-            check(anchor.activation_state())?;
-            if !anchor.contains_arrangement(
-                check(view.intent.new.identity())?,
-                view.intent.new.generation,
-            ) {
-                return Err(Error::Denied);
-            }
-            let transition = proof
-                .epochs
-                .iter()
-                .filter_map(|epoch| epoch.transition.as_ref())
-                .find(|t| t.intent == view.intent)
-                .ok_or(Error::Denied)?;
-            let selection = check(wire::Record::parse(
-                &transition.records[3],
-                &config.enrollment,
-            ))?;
-            for (index, (record, mapping)) in coverage.iter().enumerate() {
-                let record = check(wire::Record::parse(record.bytes(), &config.enrollment))?;
-                let f = record.fields();
-                let slot = view.intent.new.slots[index];
-                if f.kind != wire::READY
-                    || f.actor != slot
-                    || f.intent != intent
-                    || f.old != check(view.intent.old.identity())?
-                    || f.new != check(view.intent.new.identity())?
-                    || f.inventory != check(view.inventory.commitment())?
-                    || f.counts != check(view.inventory.counts())?
-                    || f.freeze != view.frozen.identity()
-                    || f.selection != selection.identity()
-                    || f.mappings != check(mapping.identity())?
-                    || f.retention_until < view.intent.retention_until
+            let receipt = self.migration_retirement_receipt(&config, &view, proof, coverage)?;
+            let decision_key = mk(47, &intent);
+            if let Some(saved) = self.read(&decision_key, MAX_METADATA)? {
+                let (time, saved_proof, saved_coverage) =
+                    self.migration_retirement_decision(&saved, &config)?;
+                if check(saved_proof.encode())? != check(proof.encode())?
+                    || saved_coverage
+                        .iter()
+                        .zip(coverage)
+                        .any(|((a, m), (b, n))| a.bytes() != b.bytes() || m != n)
+                    || time >= view.intent.retention_until
+                    || self.required(&mk(30, &intent), 2048)? != receipt
                 {
-                    return Err(Error::Denied);
+                    return Err(Error::ImmutableConflict);
                 }
-                let required = view
-                    .inventory
-                    .items
-                    .iter()
-                    .filter(|item| item.kind == wire::OBJECT || item.kind == wire::ASSOCIATION)
-                    .collect::<Vec<_>>();
-                if mapping.entries.len() != required.len() {
-                    return Err(Error::Denied);
-                }
-                let mut used = BTreeSet::new();
-                for map in &mapping.entries {
-                    if map.target_slot != slot
-                        || map.source_slot > 3
-                        || !required.iter().any(|entry| entry.association == map.source)
-                        || !used.insert(map.source.clone())
-                    {
-                        return Err(Error::Denied);
-                    }
-                    let sourcepin = Pin::new(
-                        config.enrollment.network,
-                        config.enrollment.domains[map.source_slot as usize].key,
-                        &self.metrics,
-                    )?;
-                    let source = Receipt::verify(
-                        &map.source,
-                        &sourcepin,
-                        &config.enrollment.namespaces[map.source_slot as usize],
-                        &map.source[170..202]
-                            .try_into()
-                            .map_err(|_| Error::Invalid)?,
-                        &self.metrics,
-                    )?;
-                    let targetpin = Pin::new(
-                        config.enrollment.network,
-                        config.enrollment.domains[slot as usize].key,
-                        &self.metrics,
-                    )?;
-                    let destination = Receipt::verify(
-                        &map.destination,
-                        &targetpin,
-                        &config.enrollment.namespaces[slot as usize],
-                        &map.destination[170..202]
-                            .try_into()
-                            .map_err(|_| Error::Invalid)?,
-                        &self.metrics,
-                    )?;
-                    if source.fields().digest != destination.fields().digest
-                        || source.fields().length != destination.fields().length
-                    {
-                        return Err(Error::Denied);
-                    }
+                self.barrier()?;
+                return Ok(receipt);
+            }
+            let time = self.clock.seconds()?;
+            let anchor = self.migration_anchor_at(proof, &config, time)?;
+            self.migration_retirement_selection(&view, &anchor)?;
+            self.migration_eligible_at(&view.intent, check(view.inventory.counts())?, proof, time)?;
+            // No new local obligation or changed reference may cross the cut.
+            // This also compares prepared publications and their full controls.
+            if let Some(saved) = self.read(&mk(30, &intent), 2048)? {
+                if saved != receipt {
+                    return Err(Error::ImmutableConflict);
                 }
             }
-            let mut receipt = b"PNDRM13-RETIREMENT-ELIGIBLE\x01".to_vec();
-            receipt.extend(intent);
-            receipt.extend(view.identity());
-            for (record, _) in coverage {
-                blob(&mut receipt, record.bytes())?;
+            self.migration_retirement_recheck(&config, &view, false)?;
+            if self.clock.seconds()? >= view.intent.retention_until {
+                return Err(Error::Busy);
             }
-            let key = mk(30, &intent);
-            if let Some(saved) = self.read(&key, 2048)? {
-                return if saved == receipt {
-                    self.barrier()?;
-                    Ok(saved)
-                } else {
-                    Err(Error::ImmutableConflict)
-                };
+            let mut decision = b"PNDRM20-DELIVERY-RETIRED\x01".to_vec();
+            decision.extend(time.to_be_bytes());
+            blob(&mut decision, &check(proof.encode())?)?;
+            for (record, mapping) in coverage {
+                blob(&mut decision, record.bytes())?;
+                blob(&mut decision, &check(mapping.encode())?)?;
+            }
+            // The retained decision is also an ordinary migration metadata
+            // record. Refuse before committing bytes that its existing reader
+            // and audit envelope cannot reopen; no protocol bound is enlarged.
+            if decision.len() > MAX_METADATA {
+                return Err(Error::Busy);
             }
             let mut batch = WriteBatch::default();
-            batch.put(key, &receipt);
+            batch.put(mk(30, &intent), &receipt);
+            batch.put(decision_key, decision);
             self.migration_finish_rows(&mut batch, intent, 3)?;
             self.migration_write(batch)?;
             self.audit_inner()?;
             Ok(receipt)
         })())
+    }
+    fn migration_retirement_receipt(
+        &self,
+        config: &Configuration,
+        view: &RetirementView,
+        proof: &wire::AnchorProof,
+        coverage: [(&wire::Record, &wire::Translation); 2],
+    ) -> Result<Vec<u8>> {
+        let intent = check(view.intent.identity())?;
+        for (index, (record, mapping)) in coverage.iter().enumerate() {
+            verify_retirement_copy(
+                &config.enrollment,
+                view,
+                proof,
+                record,
+                mapping,
+                view.intent.new.slots[index],
+                &self.metrics,
+            )?;
+        }
+        let mut receipt = b"PNDRM13-RETIREMENT-ELIGIBLE\x01".to_vec();
+        receipt.extend(intent);
+        receipt.extend(view.identity());
+        for (record, _) in coverage {
+            blob(&mut receipt, record.bytes())?;
+        }
+        Ok(receipt)
+    }
+    fn migration_retirement_selection(
+        &self,
+        view: &RetirementView,
+        anchor: &wire::NativeAnchor,
+    ) -> Result<()> {
+        check(anchor.activation_state())?;
+        if anchor.arrangement_identity() != check(view.intent.new.identity())?
+            || anchor.arrangement_generation() != view.intent.new.generation
+        {
+            return Err(Error::Denied);
+        }
+        Ok(())
+    }
+    fn migration_retirement_decision(
+        &self,
+        raw: &[u8],
+        config: &Configuration,
+    ) -> Result<(
+        u64,
+        wire::AnchorProof,
+        [(wire::Record, wire::Translation); 2],
+    )> {
+        let mut reader = Reader::new(raw);
+        if reader.take(b"PNDRM20-DELIVERY-RETIRED\x01".len())? != b"PNDRM20-DELIVERY-RETIRED\x01" {
+            return Err(Error::IntegrityFailure);
+        }
+        let time = reader.u64()?;
+        let proof = check(wire::AnchorProof::parse(
+            reader.blob(wire::MAX_PROOF_BYTES)?,
+        ))?;
+        let mut coverage = Vec::new();
+        for _ in 0..2 {
+            coverage.push((
+                check(wire::Record::parse(reader.blob(512)?, &config.enrollment))?,
+                check(wire::Translation::parse(reader.blob(wire::MAX_WIRE_BYTES)?))?,
+            ));
+        }
+        reader.end()?;
+        Ok((
+            time,
+            proof,
+            coverage.try_into().map_err(|_| Error::IntegrityFailure)?,
+        ))
+    }
+    /// Validate with the committed service time, never today's service horizon.
+    /// Expired assurance does not turn intact retained history into corruption.
+    fn migration_retirement_audit(
+        &self,
+        intent: Id,
+        raw: &[u8],
+        config: &Configuration,
+    ) -> Result<()> {
+        let view = RetirementView::parse(
+            &self.required(&mk(37, &intent), MAX_PACKAGE)?,
+            &config.enrollment,
+        )?;
+        if check(view.intent.identity())? != intent || view.inventory.source != config.slot {
+            return Err(Error::IntegrityFailure);
+        }
+        let (time, proof, coverage) = self.migration_retirement_decision(raw, config)?;
+        let mut trust = pndr_directory::DirectoryTrust::new(
+            config.enrollment.network,
+            config.enrollment.directory_key,
+        )
+        .map_err(|_| Error::IntegrityFailure)?;
+        let anchor = check(proof.verify(&config.enrollment, &mut trust, time))?;
+        self.migration_retirement_selection(&view, &anchor)?;
+        self.migration_eligible_at(&view.intent, check(view.inventory.counts())?, &proof, time)?;
+        if time >= view.intent.retention_until {
+            return Err(Error::IntegrityFailure);
+        }
+        let receipt = self.migration_retirement_receipt(
+            config,
+            &view,
+            &proof,
+            [
+                (&coverage[0].0, &coverage[0].1),
+                (&coverage[1].0, &coverage[1].1),
+            ],
+        )?;
+        if self.required(&mk(30, &intent), 2048)? != receipt {
+            return Err(Error::IntegrityFailure);
+        }
+        self.migration_retirement_recheck(config, &view, true)
+    }
+    fn migration_retirement_recheck(
+        &self,
+        config: &Configuration,
+        view: &RetirementView,
+        committed: bool,
+    ) -> Result<()> {
+        let intent = check(view.intent.identity())?;
+        let anchor = self.migration_historical_anchor(&view.anchor_proof, config)?;
+        let (head, generation, session, _) = self.publication_migration_binding()?;
+        if anchor.arrangement_identity() != check(view.intent.old.identity())?
+            || anchor.native_head() != head
+            || anchor.writer_generation() != generation
+            || anchor.session() != session
+        {
+            return Err(Error::Denied);
+        }
+        let mut generated = BTreeSet::new();
+        let mut normalized = BTreeMap::new();
+        let view_key = mk(37, &intent);
+        if self.required(&view_key, MAX_PACKAGE)? != view.encode()? {
+            return Err(Error::IntegrityFailure);
+        }
+        generated.insert(view_key);
+        // Only the exact immutable snapshot rows generated by this own cut are
+        // excluded. Every other migration row remains part of the comparison.
+        for item in &view.inventory.items {
+            let row = mk(
+                15,
+                &object_key(&intent, &object_key(&[item.kind; 32], &item.key)),
+            );
+            let payload = self.required(&row, MAX_METADATA)?;
+            if payload.len() as u64 != item.length || hash(&payload, &self.metrics) != item.digest {
+                return Err(Error::IntegrityFailure);
+            }
+            generated.insert(row);
+        }
+        for kind in [30, 47] {
+            let row = mk(kind, &intent);
+            if self.read(&row, MAX_METADATA)?.is_some() {
+                generated.insert(row);
+            }
+        }
+        if committed {
+            let envelope_key = mk(46, &intent);
+            let entry_id = wire::digest(&envelope_key);
+            let snapshot = self.required(
+                &mk(
+                    15,
+                    &object_key(&intent, &object_key(&[wire::MIGRATION; 32], &entry_id)),
+                ),
+                MAX_METADATA,
+            )?;
+            let mut reader = Reader::new(&snapshot);
+            if reader.blob(100)? != envelope_key {
+                return Err(Error::IntegrityFailure);
+            }
+            let original = reader.blob(18)?.to_vec();
+            reader.end()?;
+            RowEnvelope::parse(&original)?;
+            let mut expected = original.clone();
+            expected[1] = 1;
+            if self.required(&envelope_key, 18)? != expected {
+                return Err(Error::IntegrityFailure);
+            }
+            normalized.insert(envelope_key, original);
+            // The signed directory floor may advance after this historical
+            // handoff. Authenticate both retained values and permit only an
+            // increased generation (or the exact same signed value).
+            let floor_key = mk(31, &ZERO);
+            let floor_id = wire::digest(&floor_key);
+            let snapshot = self.required(
+                &mk(
+                    15,
+                    &object_key(&intent, &object_key(&[wire::MIGRATION; 32], &floor_id)),
+                ),
+                MAX_METADATA,
+            )?;
+            let mut reader = Reader::new(&snapshot);
+            if reader.blob(100)? != floor_key {
+                return Err(Error::IntegrityFailure);
+            }
+            let original = reader.blob(pndr_directory::MAX_ROSTER_BYTES)?.to_vec();
+            reader.end()?;
+            let current = self.required(&floor_key, pndr_directory::MAX_ROSTER_BYTES)?;
+            let authenticate = |raw: &[u8]| {
+                pndr_directory::DirectoryTrust::from_retained(
+                    config.enrollment.network,
+                    config.enrollment.directory_key,
+                    raw,
+                )
+                .map_err(|_| Error::IntegrityFailure)
+            };
+            let old_generation = authenticate(&original)?.generation_floor();
+            let current_generation = authenticate(&current)?.generation_floor();
+            if current_generation < old_generation
+                || (current_generation == old_generation && current != original)
+            {
+                return Err(Error::IntegrityFailure);
+            }
+            normalized.insert(floor_key, original);
+        }
+        let (current, _) = self.migration_inventory_view(
+            config,
+            &anchor,
+            (&view.intent, DRAIN),
+            &generated,
+            &normalized,
+        )?;
+        if current != view.inventory {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+    /// Called only by normal delivery GET under Store.write. Internal financial
+    /// audits/readback still use association() and retain O/I/R and every byte.
+    pub(super) fn migration_delivery_retired(&self, object: &Id) -> Result<bool> {
+        let Some(config) = self.migration_config()? else {
+            return Ok(false);
+        };
+        let mut rows = self.db.raw_iterator();
+        rows.seek(b"m\x01\x2f");
+        while rows.valid() && rows.key().is_some_and(|k| k.starts_with(b"m\x01\x2f")) {
+            let intent: Id = rows.key().ok_or(Error::IntegrityFailure)?[3..]
+                .try_into()
+                .map_err(|_| Error::IntegrityFailure)?;
+            let view = RetirementView::parse(
+                &self.required(&mk(37, &intent), MAX_PACKAGE)?,
+                &config.enrollment,
+            )?;
+            if view
+                .inventory
+                .items
+                .iter()
+                .any(|item| item.kind == wire::OBJECT && item.key == *object)
+            {
+                return Ok(true);
+            }
+            rows.next();
+        }
+        rows.status().map_err(|_| Error::IntegrityFailure)?;
+        Ok(false)
     }
     fn migration_retirement_hold(&self) -> Result<(u64, u64)> {
         let mut holds = (0u64, 0u64);

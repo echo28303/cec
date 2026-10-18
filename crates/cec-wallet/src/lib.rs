@@ -20,6 +20,8 @@ mod pndr_import_history;
 mod pndr_integration;
 #[cfg(all(test, feature = "pndr-recovery-candidate"))]
 mod pndr_key_metrics;
+#[cfg(feature = "pndr-send-candidate")]
+pub(crate) mod pndr_optional_history;
 #[cfg(all(test, feature = "pndr-recovery-candidate"))]
 mod pndr_s13_integration;
 #[cfg(all(test, feature = "pndr-note-import-candidate"))]
@@ -40,6 +42,8 @@ mod pndr_s18_capacity;
 mod pndr_s18_local_network;
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]
 mod pndr_s19_recovery;
+#[cfg(all(test, feature = "pndr-send-candidate"))]
+mod pndr_s20_lifecycle;
 #[cfg(feature = "pndr-send-candidate")]
 pub(crate) mod pndr_seal;
 #[cfg(feature = "pndr-send-candidate")]

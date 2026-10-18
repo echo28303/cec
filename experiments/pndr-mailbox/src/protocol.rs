@@ -764,6 +764,23 @@ mod capacity_tests {
     }
 
     #[test]
+    fn retired_get_status_round_trips_and_unknown_status_refuses() {
+        let metrics = Arc::new(Metrics::default());
+        let signer = ServiceSigner::from_seed(&[3; 32], [4; 32], metrics.clone()).unwrap();
+        let query = [5; 32];
+        let mut raw = response(2, &query, Err(Error::Stale));
+        assert!(matches!(
+            verify_response(&raw, 2, &query, &[6; 32], &[7; 32], &signer.pin, &metrics),
+            Err(Error::Stale)
+        ));
+        raw[14] = 10;
+        assert!(matches!(
+            verify_response(&raw, 2, &query, &[6; 32], &[7; 32], &signer.pin, &metrics),
+            Err(Error::Invalid)
+        ));
+    }
+
+    #[test]
     fn legacy_signed_grant_bytes_and_limits_are_preserved() {
         let metrics = Arc::new(Metrics::default());
         let signer = ServiceSigner::from_seed(&[3; 32], [4; 32], metrics.clone()).unwrap();

@@ -2035,6 +2035,74 @@ fn physical(root: &Path) -> TestResult<(u64, u64, u64)> {
     }
     Ok((bytes, allocated, files))
 }
+// S20 focused pressure bundle. Reuses the maintained worker, signed policy,
+// native Store accounting and exact retry protocol; no financial network.
+fn s20_pressure(parent: &Path, m: Arc<Metrics>) -> TestResult {
+    case("S20.admission_pressure", || {
+        let f = Fixture::new(parent, "pressure", 2, m.clone())?;
+        let mut n = Proc::start(&f.root, 0, false)?;
+        let ticket = reserve(&f, 10, 100, &m)?;
+        let reserved = n.oracle()?;
+        ensure!(
+            reserve(&f, 10, 100, &m)?.bytes() == ticket.bytes(),
+            "same reservation"
+        );
+        ensure!(
+            n.oracle()? == reserved,
+            "retry unchanged admission accounting"
+        );
+        let body = a::reserve_body(
+            [11; 32],
+            payload().len() as u32,
+            p::hash(&payload(), &m),
+            140,
+        );
+        stable_reject(
+            &f,
+            &mut n,
+            &a::request(1, f.stage(), [11; 32], &body)?,
+            Error::Busy,
+        )?;
+        // The reserved obligation can still materialize and acquire its full
+        // protection/completion allocation after new admission is refused.
+        let receipt = stage(&f, &ticket, &m)?;
+        let protected = protect(&f, 50, 100, 120, &members(&[receipt.clone()]), &m)?;
+        let extended = renew(&f, 60, 100, 140, &protected, &m)?;
+        let completed = n.oracle()?;
+        ensure!(
+            stage(&f, &ticket, &m)?.bytes() == receipt.bytes(),
+            "same object"
+        );
+        ensure!(
+            protect(&f, 50, 100, 120, &members(&[receipt]), &m)?.bytes() == protected.bytes(),
+            "same protection"
+        );
+        ensure!(
+            renew(&f, 60, 100, 140, &protected, &m)?.bytes() == extended.bytes(),
+            "same completion"
+        );
+        ensure!(
+            n.oracle()? == completed,
+            "retry does not charge or create identity"
+        );
+        ensure!(
+            get(&f, 10, &m)?.1 == payload(),
+            "admitted bytes remain readable"
+        );
+        n.stop()?;
+        let mut reopened = Proc::start(&f.root, 0, true)?;
+        ensure!(
+            reopened.oracle()? == completed,
+            "reopen preserves partitions and counters"
+        );
+        ensure!(
+            get(&f, 10, &m)?.1 == payload(),
+            "reopened obligation readable"
+        );
+        reopened.stop()
+    })
+}
+
 fn main() {
     std::panic::set_hook(Box::new(|_| eprintln!("S10_FIXED_PANIC")));
     unsafe {
@@ -2063,7 +2131,12 @@ fn main() {
             mailbox::private_root(&root)?;
             let parent = root.join("suite-01");
             fs::create_dir(&parent)?;
-            run(&parent, m)?;
+            if args.len() == 2 && args[1] == "--s20-pressure" {
+                s20_pressure(&parent, m)?;
+            } else {
+                ensure!(args.len() == 1, "known selector required");
+                run(&parent, m)?;
+            }
             let (b, a, f) = physical(&parent)?;
             println!("OBS physical apparent_bytes={b} allocated_bytes={a} files={f}");
             Ok(())

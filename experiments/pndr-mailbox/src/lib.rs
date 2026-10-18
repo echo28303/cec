@@ -37,7 +37,7 @@ pub enum Error {
     IntegrityFailure = 6,
     StorageUnavailable = 7,
     PersistenceUncertain = 8,
-    // Versioned publication only: authenticated original writer epoch fenced.
+    // Authenticated writer epoch fenced or redundant delivery role retired.
     Stale = 9,
 }
 pub type Result<T> = std::result::Result<T, Error>;
@@ -52,6 +52,7 @@ impl Error {
             6 => Self::IntegrityFailure,
             7 => Self::StorageUnavailable,
             8 => Self::PersistenceUncertain,
+            9 => Self::Stale,
             _ => return None,
         })
     }
@@ -469,12 +470,20 @@ impl Node {
                                     migration::Header13::parse(declared, &fixed, &store.pin())?;
                                 store.authorize13(
                                     &header.capability,
-                                    !matches!(
-                                        header.op,
-                                        migration::DISCOVER
-                                            | migration::ADMISSION
-                                            | migration::AUDIT
-                                    ),
+                                    // RETIREMENT_COPY has both maintenance and
+                                    // discovery subtypes. Authenticate this exact
+                                    // credential before reading the bounded body;
+                                    // handle13 then enforces the subtype's right.
+                                    if header.op == migration::RETIREMENT_COPY {
+                                        header.capability.right() != migration::DISCOVERY
+                                    } else {
+                                        !matches!(
+                                            header.op,
+                                            migration::DISCOVER
+                                                | migration::ADMISSION
+                                                | migration::AUDIT
+                                        )
+                                    },
                                 )?;
                                 metrics.add(metric::BODY_LIVE, header.length as u64);
                                 metrics

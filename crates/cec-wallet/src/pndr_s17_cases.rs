@@ -87,7 +87,7 @@ impl Drop for PausedRelease {
 }
 
 /// Private comparisons deliberately have no Debug implementation.
-pub(super) struct NativeSnapshot {
+pub(crate) struct NativeSnapshot {
     generation: u64,
     state: crate::Id,
     locks: Zeroizing<Vec<u8>>,
@@ -95,7 +95,7 @@ pub(super) struct NativeSnapshot {
     local_command: String,
 }
 impl NativeSnapshot {
-    pub(super) fn take(wallet: &mut WalletV2, command: crate::Id) -> Check<Self> {
+    pub(crate) fn take(wallet: &mut WalletV2, command: crate::Id) -> Check<Self> {
         let intent = wallet
             .store
             .intent_data(&command)
@@ -161,7 +161,7 @@ impl NativeSnapshot {
                 .map_err(|_| "CASE_LOCAL_COMMAND")?,
         })
     }
-    pub(super) fn matches(&self, wallet: &mut WalletV2, command: crate::Id) -> Check {
+    pub(crate) fn matches(&self, wallet: &mut WalletV2, command: crate::Id) -> Check {
         let after = Self::take(wallet, command)?;
         need(
             self.generation == after.generation

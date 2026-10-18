@@ -181,7 +181,16 @@ impl Actor {
             .spawn()
             .map_err(|_| Error::StorageUnavailable)?;
         self.child = Some(child);
-        let deadline = Instant::now() + Duration::from_secs(30);
+        // S20 original-only load authenticates and retrieves the complete
+        // retirement closure before binding its socket. Give this bounded lab
+        // startup the same budget as an ordinary coordinator operation; this
+        // does not alter any provider terms, protocol limits or verification.
+        let startup_seconds = if self.inputs.work.starts_with(l::PRIVATE_S20) {
+            600
+        } else {
+            30
+        };
+        let deadline = Instant::now() + Duration::from_secs(startup_seconds);
         loop {
             if let Some(status) = self
                 .child

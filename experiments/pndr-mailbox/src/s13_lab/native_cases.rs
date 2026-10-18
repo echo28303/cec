@@ -134,13 +134,21 @@ impl NativeChild {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
+        let nd1_worker = match &rt.config.native.nd1_worker {
+            Some(worker) => format!(
+                "{{\"path\":{},\"sha256\":{}}}",
+                path_json(&worker.path)?,
+                id_json(&worker.sha256),
+            ),
+            None => "null".to_owned(),
+        };
         let raw = zeroize::Zeroizing::new(format!(concat!(
             "{{\"schema\":\"cec-pndr-s13-native-plan-v1\",\"deadline_seconds\":1800,",
             "\"public\":{{\"trust_request\":{},\"blocks\":{}}},",
             "\"owner\":{{\"helper_file\":{},\"helper_sha256\":{},\"original_file\":{},\"backend_file\":{},\"kit_file\":{},\"output_directory\":{}}},",
             "\"directory_floor\":{},\"directory_floor_out\":{},\"clock_file\":{},\"quarantine\":{},\"public_directory\":{},",
             "\"verifier_file\":{},\"verifier_sha256\":{},\"verifier_private_root\":{},\"verifier_seconds\":600,",
-            "\"coordinator_endpoint\":{},\"command_id\":{},\"expectation\":{},\"pause_before_command\":{}}}"),
+            "\"coordinator_endpoint\":{},\"command_id\":{},\"expectation\":{},\"pause_before_command\":{},\"nd1_worker\":{}}}"),
             path_json(&rt.config.native.trust_request)?, path_json(&rt.config.native.history)?,
             path_json(&rt.config.bootstrap.helper)?, id_json(&rt.config.bootstrap.helper_hash),
             path_json(&rt.config.bootstrap.original)?, path_json(&rt.config.bootstrap.backend)?,
@@ -148,7 +156,7 @@ impl NativeChild {
             path_json(&work.join("directory-floor"))?, path_json(&rt.fixture.clock)?,
             path_json(&work.join("q"))?, path_json(&work.join("p"))?,
             path_json(&rt.config.native.verifier.path)?, id_json(&rt.config.native.verifier.sha256), path_json(&verifier)?,
-            path_json(endpoint)?, json(&command_id), json(expectation), pause,
+            path_json(endpoint)?, json(&command_id), json(expectation), pause, nd1_worker,
         ).into_bytes());
         need(raw.len() <= 65536)?;
         write(&work.join("plan"), &raw)?;
@@ -178,6 +186,7 @@ impl NativeChild {
             label: match expectation {
                 "initialized" => b"S13_NATIVE_INITIALIZED=true",
                 "current" => b"S13_NATIVE_CURRENT_MUTATION_REOPEN=true",
+                "s20_note_import" => b"S20_NATIVE_ND1_IMPORT_REOPEN=true",
                 _ => b"S13_NATIVE_EXPECTED_BOUNDARY_REFUSAL=true",
             },
         };
@@ -260,7 +269,28 @@ fn observation(
     }
 }
 pub fn initialize(rt: &mut Runtime) -> Result<()> {
-    NativeChild::start(rt, rt.coordinator.endpoint(), "initialized", None)?.finish()
+    let child = NativeChild::start(rt, rt.coordinator.endpoint(), "initialized", None)?;
+    let work = child.work.clone();
+    child.finish()?;
+    if rt.config.native.nd1_worker.is_some() {
+        let readback = read(&work.join("o/s20-note-readback"), 16384)?;
+        write(&rt.work.join("s20-original-note-readback"), &readback)?;
+    }
+    Ok(())
+}
+/// The cold native process receives only the original recovery inputs and its
+/// authenticated coordinator. Expected content is compared by this controller
+/// only after its normal note import and reopen have completed.
+pub fn s20_note_import(rt: &Runtime, endpoint: &Path) -> Result<Observation> {
+    need(rt.config.native.nd1_worker.is_some())?;
+    let child = NativeChild::start(rt, endpoint, "s20_note_import", None)?;
+    let work = child.work.clone();
+    child.finish()?;
+    need(
+        read(&work.join("o/s20-note-readback"), 16384)?
+            == read(&rt.work.join("s20-original-note-readback"), 16384)?,
+    )?;
+    Ok(observation("native.nd1_import_reopen", 1, 0, 0, 1, 1))
 }
 pub fn positive_control(rt: &mut Runtime) -> Result<Observation> {
     NativeChild::start(rt, rt.coordinator.endpoint(), "current", None)?.finish()?;

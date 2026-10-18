@@ -5,10 +5,17 @@
 //! four-service-scopes, new-original-envelope-out. Role2: original, backend,
 //! original-envelope, canonical-out, legacy-kit-out, owner-scopes-out.
 //! A role2 output is owner-authenticated enrollment DATA, never current state.
+//! S20-only role3 creates a fresh original owner baseline. Paths: original,
+//! recovery-backend-out, W01-carrier, native-seed, native-descriptor,
+//! native-binding201, native-archive, legacy-kit-out, baseline-out,
+//! delivery-generation1-public-out. Native inputs remain DATA until the native
+//! verifier authenticates the archive and its public history.
+use cec_crypto::pndr_contacts::ContactIssuer;
 use pndr_private::{
     authority_vault::{self as v, *},
     s13_enrollment,
 };
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     fs::{self, File, OpenOptions},
@@ -19,6 +26,7 @@ use std::{
 use zeroize::Zeroizing;
 
 const ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S13/attempt-01";
+const S20_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S20/attempt-01";
 const TAG: &[u8] = b"PNDRS13Q\x01";
 
 fn need(ok: bool, error: Error) -> Result<()> {
@@ -66,7 +74,7 @@ fn inside(path: &Path) -> Result<()> {
     let text = path.to_str().ok_or(Error::Encoding)?;
     need(
         path.is_absolute()
-            && path.starts_with(ROOT)
+            && [ROOT, S20_ROOT].iter().any(|root| path.starts_with(root))
             && text.len() <= 1000
             && !text.contains('\0')
             && text
@@ -84,7 +92,10 @@ fn directory(path: &Path) -> Result<()> {
             meta.is_dir() && !meta.file_type().is_symlink(),
             Error::Storage,
         )?;
-        if ancestor.starts_with(ROOT) {
+        if [ROOT, S20_ROOT]
+            .iter()
+            .any(|root| ancestor.starts_with(root))
+        {
             need(
                 meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o7777 == 0o700,
                 Error::Storage,
@@ -171,6 +182,16 @@ fn write(path: &Path, bytes: &[u8]) -> Result<()> {
         .map_err(|_| Error::Storage)
 }
 enum Action {
+    Fresh {
+        carrier: PathBuf,
+        native_seed: PathBuf,
+        descriptor: PathBuf,
+        native: PathBuf,
+        archive: PathBuf,
+        legacy: PathBuf,
+        baseline: PathBuf,
+        delivery_public: PathBuf,
+    },
     Seal {
         legacy: PathBuf,
         baseline: PathBuf,
@@ -196,7 +217,7 @@ impl Plan {
         let mut r = Reader::new(bytes);
         r.tag(TAG)?;
         let role = r.byte()?;
-        need(matches!(role, 1 | 2), Error::Permission)?;
+        need(matches!(role, 1..=3), Error::Permission)?;
         let original = r.path()?;
         let backend = r.path()?;
         let action = match role {
@@ -212,6 +233,16 @@ impl Plan {
                 canonical: r.path()?,
                 legacy: r.path()?,
                 scopes: r.path()?,
+            },
+            3 => Action::Fresh {
+                carrier: r.path()?,
+                native_seed: r.path()?,
+                descriptor: r.path()?,
+                native: r.path()?,
+                archive: r.path()?,
+                legacy: r.path()?,
+                baseline: r.path()?,
+                delivery_public: r.path()?,
             },
             _ => return Err(Error::Permission),
         };
@@ -238,6 +269,53 @@ fn original(path: &Path) -> Result<Enrollment> {
     Ok(e)
 }
 fn run(plan: Plan) -> Result<u8> {
+    if let Action::Fresh {
+        carrier,
+        native_seed,
+        descriptor,
+        native,
+        archive,
+        legacy,
+        baseline,
+        delivery_public,
+    } = &plan.action
+    {
+        for path in [
+            &plan.original,
+            &plan.backend,
+            carrier,
+            native_seed,
+            descriptor,
+            native,
+            archive,
+            legacy,
+            baseline,
+            delivery_public,
+        ] {
+            need(path.starts_with(S20_ROOT), Error::Permission)?;
+        }
+        outputs(&[
+            plan.backend.clone(),
+            legacy.clone(),
+            baseline.clone(),
+            delivery_public.clone(),
+        ])?;
+        let e = original(&plan.original)?;
+        fresh(
+            &e,
+            &plan.original,
+            carrier,
+            native_seed,
+            descriptor,
+            native,
+            archive,
+            &plan.backend,
+            legacy,
+            baseline,
+            delivery_public,
+        )?;
+        return Ok(3);
+    }
     let e = original(&plan.original)?;
     let before = read(&plan.backend, 234)?;
     let backend = SoftwareBackend::read_owner_private(&plan.backend, &e, Route::Recovery)?;
@@ -282,7 +360,134 @@ fn run(plan: Plan) -> Result<u8> {
             write(&scopes, opened.owner_private_scopes())?;
             Ok(2)
         }
+        Action::Fresh { .. } => Err(Error::Permission),
     }
+}
+
+fn blob(out: &mut Vec<u8>, raw: &[u8]) -> Result<()> {
+    out.extend(
+        u32::try_from(raw.len())
+            .map_err(|_| Error::Bounds)?
+            .to_be_bytes(),
+    );
+    out.extend(raw);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fresh(
+    e: &Enrollment,
+    original_path: &Path,
+    carrier_path: &Path,
+    seed_path: &Path,
+    descriptor_path: &Path,
+    native_path: &Path,
+    archive_path: &Path,
+    backend_out: &Path,
+    legacy_out: &Path,
+    baseline_out: &Path,
+    delivery_public_out: &Path,
+) -> Result<()> {
+    use v::recovery_contents as c;
+    let original = read(original_path, 160)?;
+    let carrier = read(carrier_path, 16384)?;
+    let mut input = Reader::new(&carrier);
+    need(input.take(160)? == original.as_slice(), Error::Context)?;
+    let retrieval = input.blob(c::BOOTSTRAP_CAP)?;
+    let journals = input.blob(c::JOURNAL_EXTENSION_CAP)?;
+    let repairs = input.blob(c::REPAIR_EXTENSION_CAP)?;
+    input.end()?;
+    let descriptor = read(descriptor_path, 4096)?;
+    let native = read(native_path, 201)?;
+    need(native.len() == 201, Error::Encoding)?;
+    let archive = read(archive_path, 1_300_000)?;
+    let archive_hash: [u8; 32] = Sha256::digest(archive.as_slice()).into();
+    let mut data = Reader::new(&descriptor);
+    data.tag(b"P4-JOINT-DATA-v1\0")?;
+    need(data.take(160)? == original.as_slice(), Error::Context)?;
+    data.take(8)?; // Native fee is verified by the native importer.
+    need(u64::from_be_bytes(data.array()?) > 0, Error::Encoding)?;
+    data.take(32)?; // Native context is verified by the native importer.
+    let head = data.blob(4096)?;
+    need(
+        !head.is_empty() && !data.blob(256)?.is_empty(),
+        Error::Completeness,
+    )?;
+    data.take(64)?;
+    need(data.array::<32>()? == archive_hash, Error::Context)?;
+    data.take(8)?;
+    let length = u64::from_be_bytes(data.array()?);
+    data.end()?;
+    let head_hash: [u8; 32] = Sha256::digest(head).into();
+    need(
+        !archive.is_empty()
+            && length == archive.len() as u64
+            && native[32..64] == head_hash
+            && native[161..193] == archive_hash
+            && native[193..201] == length.to_be_bytes(),
+        Error::Context,
+    )?;
+    let native_seed = read(seed_path, 32)?;
+    let native_seed: &[u8; 32] = native_seed
+        .as_slice()
+        .try_into()
+        .map_err(|_| Error::Encoding)?;
+    let issuer = ContactIssuer::generate().map_err(|_| Error::Crypto)?;
+    let boot = c::OwnerBootstrap::from_retrieval(e, issuer.public_key(), retrieval)?;
+    let enrollment = c::OwnerProtectedEnrollment::from_original(
+        c::OwnerBootstrap::parse(&boot.encode(), e)?,
+        journals,
+        repairs,
+    )?;
+    let backend = SoftwareBackend::enroll(e.clone(), Route::Recovery)?;
+    let grant = backend.sealing_grant()?;
+    let kit = c::seal_protected_enrollment(&enrollment, &grant)?;
+    let mut discovery = [0; 96];
+    discovery[..32].copy_from_slice(&e.vault);
+    discovery[32..64].copy_from_slice(&boot.identity());
+    getrandom::fill(&mut discovery[64..]).map_err(|_| Error::Random)?;
+    let mut session = [0; 32];
+    getrandom::fill(&mut session).map_err(|_| Error::Random)?;
+    let owner = Owner::enroll_original_native(
+        e.clone(),
+        Selection {
+            generation: 1,
+            identity: e.vault,
+            private_head: archive_hash,
+            public_head: head_hash,
+            writer_generation: 1,
+            writer_session: session,
+            required_delivery: [1, 2],
+        },
+        native_seed,
+        discovery,
+        &descriptor,
+        &grant,
+    )?;
+    let lineage = RetainedDeliveryLineage::original(e.clone());
+    let checkpoint = c::seal_checkpoint(&owner, &issuer, &boot, &owner.archive(&grant)?, &grant)?;
+    let mut identity = Zeroizing::new(b"PNDRS12I\x01".to_vec());
+    identity.extend(original.as_slice());
+    identity.extend(boot.identity());
+    blob(&mut identity, &descriptor)?;
+    let mut baseline = Zeroizing::new(b"PNDRS12U\x01".to_vec());
+    blob(&mut baseline, &checkpoint.encode()?)?;
+    blob(&mut baseline, &identity)?;
+    blob(&mut baseline, &lineage.encode_owner_private()?)?;
+    blob(&mut baseline, &native)?;
+    need(
+        baseline.len() <= s13_enrollment::BASELINE_CAP,
+        Error::Bounds,
+    )?;
+    // Reopen authenticated owner data before any output is exposed. These are
+    // envelope checks only; genuine native-history checks remain mandatory.
+    let recovered = c::open_recovery(&backend, e, kit.bootstrap_capsule(), &checkpoint, None)?;
+    recovered.check_native_descriptor_bytes(&descriptor)?;
+    recovered.verify_retained_delivery(&lineage)?;
+    backend.write_owner_private_new(backend_out)?;
+    write(legacy_out, &kit.encode()?)?;
+    write(baseline_out, &baseline)?;
+    write(delivery_public_out, &owner.delivery_public(1)?)
 }
 fn refusal_class(error: Error) -> u8 {
     match error {
@@ -338,12 +543,13 @@ fn main() {
         ("CONTACT_DRAWS", contact_before.draws, contact_after.draws),
         ("CONTACT_SIGNS", contact_before.signs, contact_after.signs),
     ];
+    let constructing = matches!(&result, Ok(3));
     let mut unchanged = true;
     for (label, start, end) in counters {
         match end.checked_sub(start) {
             Some(delta) => {
                 println!("S13_ENROLL_{label}={delta}");
-                unchanged &= delta == 0;
+                unchanged &= (constructing && label != "NATIVE_KEYGEN") || delta == 0;
             }
             None => {
                 println!("S13_ENROLL_{label}=UNKNOWN");
@@ -371,6 +577,7 @@ fn main() {
     } {
         Ok(1) => println!("S13_ENROLL_PROSPECTIVE_BASELINE_ONLY=true"),
         Ok(2) => println!("S13_ENROLL_OWNER_AUTHENTICATED_CORE_DATA=true"),
+        Ok(3) => println!("S20_ENROLL_FRESH_OWNER_BASELINE_NATIVE_DATA=true"),
         Ok(_) => {
             println!("S13_ENROLL_REFUSED_CLASS=4");
             std::process::exit(10);
@@ -387,7 +594,7 @@ mod tests {
     use super::*;
     #[test]
     fn unknown_role_and_version_refuse_before_paths_or_io() {
-        for role in [0, 3, 5, 255] {
+        for role in [0, 4, 5, 255] {
             let mut raw = TAG.to_vec();
             raw.push(role);
             assert!(matches!(Plan::decode(&raw), Err(Error::Permission)));
@@ -397,15 +604,62 @@ mod tests {
         assert!(matches!(Plan::decode(&raw), Err(Error::Encoding)));
     }
     #[test]
-    fn only_canonical_s13_paths_are_admitted() {
-        assert!(inside(Path::new(&format!("{ROOT}/e/original"))).is_ok());
+    fn only_canonical_s13_and_s20_paths_are_admitted() {
+        for root in [ROOT, S20_ROOT] {
+            assert!(inside(Path::new(&format!("{root}/e/original"))).is_ok());
+        }
         for path in [
             "/tmp/foreign",
             &format!("{ROOT}/../other"),
             &format!("{ROOT}/./other"),
             &format!("{ROOT}0/wrong"),
+            &format!("{S20_ROOT}0/wrong"),
         ] {
             assert!(inside(Path::new(path)).is_err());
         }
+    }
+    #[test]
+    fn fresh_constructor_refuses_historical_scope_before_io() {
+        let path = PathBuf::from(format!("{ROOT}/not-opened"));
+        let plan = Plan {
+            original: path.clone(),
+            backend: path.clone(),
+            action: Action::Fresh {
+                carrier: path.clone(),
+                native_seed: path.clone(),
+                descriptor: path.clone(),
+                native: path.clone(),
+                archive: path.clone(),
+                legacy: path.clone(),
+                baseline: path.clone(),
+                delivery_public: path,
+            },
+        };
+        assert!(matches!(run(plan), Err(Error::Permission)));
+    }
+    #[test]
+    fn fresh_constructor_has_a_distinct_closed_plan_grammar() {
+        let mut raw = TAG.to_vec();
+        raw.push(3);
+        for name in [
+            "original",
+            "backend",
+            "carrier",
+            "seed",
+            "descriptor",
+            "native",
+            "archive",
+            "legacy",
+            "baseline",
+            "public",
+        ] {
+            blob(&mut raw, format!("{S20_ROOT}/fresh/{name}").as_bytes()).unwrap();
+        }
+        assert!(matches!(
+            Plan::decode(&raw).unwrap().action,
+            Action::Fresh { .. }
+        ));
+        raw.push(0);
+        assert!(matches!(Plan::decode(&raw), Err(Error::Encoding)));
     }
 }

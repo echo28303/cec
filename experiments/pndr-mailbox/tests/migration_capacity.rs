@@ -201,7 +201,10 @@ impl Fixture {
                 .ok_or(Error::Invalid)?,
         );
         laboratory::inside(&parent)?;
-        if !parent.starts_with(laboratory::PRIVATE_S13) {
+        if ![laboratory::PRIVATE_S13, laboratory::PRIVATE_S20]
+            .iter()
+            .any(|root| parent.starts_with(root))
+        {
             return Err(Error::Denied);
         }
         let nonce = random()?;
@@ -415,6 +418,73 @@ fn unchanged_promise(before: &m::Audit13, after: &m::Audit13) {
     );
     assert_eq!(after.funded, before.funded);
 }
+#[test]
+fn retirement_copy_discovery_rights_cross_real_node_without_mutation() -> Result<()> {
+    use pndr_mailbox::Node;
+    use std::{sync::atomic::AtomicBool, thread};
+
+    let mut f = Fixture::new("retirement-auth", [full_profile(); 2])?;
+    // The existing component fixture's descriptive path exceeds sockaddr_un.
+    // Move only this newly provisioned, closed actor to a short sibling path.
+    drop(f.stores[0].take());
+    let suffix: String = random()?[..4]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let parent = f.roots[0]
+        .parent()
+        .and_then(std::path::Path::parent)
+        .ok_or(Error::Invalid)?;
+    let root = parent.join(format!("n{suffix}"));
+    fs::rename(&f.roots[0], &root).map_err(|_| Error::StorageUnavailable)?;
+    f.roots[0] = root.clone();
+    let node = Node::open_with_clock(&root, f.metrics.clone(), f.clock.clone())?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let server_stop = stop.clone();
+    let server = thread::spawn(move || node.serve(server_stop));
+    let discovery = mc::Client {
+        endpoint: root.join("m.sock"),
+        capability: f.credentials[0].discovery.clone(),
+    };
+    let maintenance = mc::Client {
+        endpoint: discovery.endpoint.clone(),
+        capability: f.credentials[0].maintenance.clone(),
+    };
+    // Capture outcomes before assertions so all failure paths stop and join the
+    // actual Node. No financial operation, migration selection or copy occurs.
+    let outcomes = (|| -> Result<_> {
+        let before = m::Audit13::parse(&discovery.call(m::AUDIT, &[])?)?.encode();
+        let denied_writes = [0, 1, 2].map(|subtype| discovery.call(m::RETIREMENT_COPY, &[subtype]));
+        let denied_discover = maintenance.call(m::RETIREMENT_COPY, &[3, 0]);
+        let mut metadata = vec![4];
+        metadata.extend([1; 32]);
+        metadata.extend(0u64.to_be_bytes());
+        let denied_metadata = maintenance.call(m::RETIREMENT_COPY, &metadata);
+        let empty = discovery.call(m::RETIREMENT_COPY, &[3, 0]);
+        let after = m::Audit13::parse(&discovery.call(m::AUDIT, &[])?)?.encode();
+        Ok((
+            before,
+            denied_writes,
+            denied_discover,
+            denied_metadata,
+            empty,
+            after,
+        ))
+    })();
+    stop.store(true, Ordering::SeqCst);
+    server.join().map_err(|_| Error::StorageUnavailable)??;
+    let (before, denied_writes, denied_discover, denied_metadata, empty, after) = outcomes?;
+    for outcome in denied_writes {
+        assert_eq!(outcome, Err(Error::Denied));
+    }
+    assert_eq!(denied_discover, Err(Error::Denied));
+    assert_eq!(denied_metadata, Err(Error::Denied));
+    assert_eq!(empty, Ok(vec![0]));
+    assert_eq!(after, before);
+    assert!(!root.join("m.sock").exists());
+    Ok(())
+}
+
 fn dispatch13(
     f: &Fixture,
     slot: usize,

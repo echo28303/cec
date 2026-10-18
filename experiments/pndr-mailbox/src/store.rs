@@ -839,6 +839,9 @@ impl Store {
             {
                 return Err(Error::MissingObject);
             }
+            if self.migration_delivery_retired(&object)? {
+                return Err(Error::Stale);
+            }
             self.barrier()?;
             self.association(&object)
         })())

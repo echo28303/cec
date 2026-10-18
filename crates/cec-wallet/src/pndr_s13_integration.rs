@@ -45,6 +45,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+const S20_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S20/attempt-01";
 const ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S13/attempt-01";
 type Result<T> = std::result::Result<T, Failure>;
 #[derive(Clone, Copy)]
@@ -129,7 +130,7 @@ fn inside(path: &Path) -> Result<()> {
     let text = path.to_str().ok_or(Failure::Plan)?;
     need(
         path.is_absolute()
-            && path.starts_with(ROOT)
+            && (path.starts_with(ROOT) || path.starts_with(S20_ROOT))
             && text.len() <= 1000
             && text
                 .split('/')
@@ -146,7 +147,7 @@ fn directory(path: &Path) -> Result<()> {
             meta.is_dir() && !meta.file_type().is_symlink(),
             Failure::Owner,
         )?;
-        if ancestor.starts_with(ROOT) {
+        if (ancestor.starts_with(ROOT) || ancestor.starts_with(S20_ROOT)) {
             need(
                 meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o7777 == 0o700,
                 Failure::Owner,
@@ -329,17 +330,37 @@ impl PublicInputs {
         let lock = read(&self.crypto_lock, 1024 * 1024, false)?;
         let vk = read(&self.verification_key, 1024 * 1024, false)?;
         let cargo = read(&self.cargo_lock, 4 * 1024 * 1024, false)?;
+        let artifacts = cec_crypto::ProfileArtifacts {
+            profile: Some(&profile),
+            lock: Some(&lock),
+            verification_key: Some(&vk),
+            cargo_lock: Some(&cargo),
+        };
+        #[cfg(feature = "pndr-ledger-candidate")]
+        if self.engine_genesis.starts_with(S20_ROOT) {
+            let genesis = ApplicationGenesis::load_pndr_evaluation_with_cancel(
+                &self.observer,
+                &self.engine_genesis,
+                self.engine_sha256,
+                self.config_hash,
+                artifacts,
+                Arc::new(AtomicBool::new(false)),
+                deadline,
+            )
+            .map_err(|_| Failure::History)?;
+            need(
+                genesis.ledger().descriptor().roster().len() == 4
+                    && !genesis.ledger().descriptor().network_admission_allowed(),
+                Failure::History,
+            )?;
+            return Ok(Arc::new(genesis));
+        }
         let genesis = ApplicationGenesis::load_with_cancel(
             &self.observer,
             &self.engine_genesis,
             self.engine_sha256,
             self.config_hash,
-            cec_crypto::ProfileArtifacts {
-                profile: Some(&profile),
-                lock: Some(&lock),
-                verification_key: Some(&vk),
-                cargo_lock: Some(&cargo),
-            },
+            artifacts,
             Arc::new(AtomicBool::new(false)),
             deadline,
         )
@@ -476,6 +497,13 @@ enum Expectation {
     RefusedCurrent,
     RefusedPublish,
     HistoricalAfterMaterialize,
+    S20NoteImport,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkerPin {
+    path: PathBuf,
+    sha256: Id,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -497,6 +525,8 @@ struct Plan {
     command_id: String,
     expectation: Expectation,
     pause_before_command: Option<PathBuf>,
+    #[serde(default)]
+    nd1_worker: Option<WorkerPin>,
 }
 struct Reader<'a> {
     bytes: &'a [u8],
@@ -716,6 +746,221 @@ fn barrier(path: &Path, deadline: Instant) -> Result<()> {
         Failure::Barrier,
     )
 }
+
+#[cfg(feature = "pndr-note-import-candidate")]
+fn s20_note_readback(
+    store: &mut WalletStore,
+    g: &ApplicationGenesis,
+    worker: &crate::pndr_envelope::PinnedWorker,
+) -> Result<(u64, Zeroizing<Vec<u8>>)> {
+    use crate::pndr_envelope::{self, DeliveryGrant, ErrorKind};
+    use crate::wallet_store::pndr_import::ImportDisposition;
+    use cec_crypto::pndr_nd1::{Context as NoteContext, Purpose};
+
+    let progress = store.pndr_progress().map_err(|_| Failure::Native)?;
+    need(
+        progress.delivered == 1 && progress.completed == 0,
+        Failure::Outcome,
+    )?;
+    let sequence = progress.delivered;
+    need(
+        store
+            .pndr_delivery_state(sequence)
+            .map_err(|_| Failure::Native)?
+            .disposition
+            == ImportDisposition::Pending,
+        Failure::Outcome,
+    )?;
+    let delivery = store.pndr_delivery(sequence).map_err(|_| Failure::Native)?;
+    let reference_frame = delivery.reference.as_ref().ok_or(Failure::Native)?;
+    let ring = store.pndr_ring().map_err(|_| Failure::Native)?;
+    let domain = g.ledger().context();
+    let context_valid = |context: &NoteContext| {
+        context.network() == domain.network
+            && context.config() == domain.config
+            && context.profile() == domain.profile
+            && context.genesis() == g.ledger().genesis_hash()
+    };
+    let mut found = None;
+    for row in &ring {
+        let context = NoteContext::decode(&row.context).map_err(|_| Failure::Native)?;
+        need(context_valid(&context), Failure::Outcome)?;
+        if context.purpose() != Purpose::Note {
+            continue;
+        }
+        let Some(seed) = row.seed else { continue };
+        let opened = match pndr_envelope::open(
+            worker,
+            &DeliveryGrant::new(seed, context.clone()),
+            &delivery.frame,
+            Duration::from_secs(10),
+        ) {
+            Ok(value) => value,
+            Err(error) if error.kind() == ErrorKind::Authentication => continue,
+            Err(_) => return Err(Failure::Native),
+        };
+        let package = opened.package().map_err(|_| Failure::Native)?;
+        need(
+            package.role == context.role() && package.generation == context.generation(),
+            Failure::Outcome,
+        )?;
+        let mut reference = None;
+        for row in &ring {
+            let expected = NoteContext::decode(&row.context).map_err(|_| Failure::Native)?;
+            if expected.purpose() != Purpose::LaterReference
+                || expected.role() != context.role()
+                || expected.generation() != context.generation()
+            {
+                continue;
+            }
+            need(context_valid(&expected), Failure::Outcome)?;
+            let Some(seed) = row.seed else { continue };
+            let value = match pndr_envelope::open(
+                worker,
+                &DeliveryGrant::new(seed, expected.clone()),
+                reference_frame,
+                Duration::from_secs(10),
+            ) {
+                Ok(value) => value,
+                Err(error) if error.kind() == ErrorKind::Authentication => continue,
+                Err(_) => return Err(Failure::Native),
+            };
+            let decoded = value.reference().map_err(|_| Failure::Native)?;
+            need(
+                decoded.eid == package.eid && decoded.slot == package.slot,
+                Failure::Outcome,
+            )?;
+            need(reference.is_none(), Failure::Outcome)?;
+            reference = Some((expected, value));
+        }
+        let (reference_context, reference) = reference.ok_or(Failure::Native)?;
+        need(found.is_none(), Failure::Outcome)?;
+        let mut raw = Zeroizing::new(b"PNDRS20-ND1-READBACK\x01".to_vec());
+        let note_context_bytes = context.encode();
+        let reference_context_bytes = reference_context.encode();
+        for bytes in [
+            note_context_bytes.as_slice(),
+            reference_context_bytes.as_slice(),
+            opened.plaintext(),
+            reference.plaintext(),
+            delivery.frame.as_slice(),
+            reference_frame.as_slice(),
+        ] {
+            raw.extend(
+                u32::try_from(bytes.len())
+                    .map_err(|_| Failure::Native)?
+                    .to_be_bytes(),
+            );
+            raw.extend(bytes);
+        }
+        found = Some(raw);
+    }
+    Ok((sequence, found.ok_or(Failure::Native)?))
+}
+
+#[cfg(feature = "pndr-note-import-candidate")]
+fn s20_note_observation(
+    plan: &Plan,
+    g: &ApplicationGenesis,
+    original: &Original,
+    authority: Arc<Authority>,
+    store: WalletStore,
+    mut view: VerifiedIncremental,
+    import: bool,
+) -> Result<()> {
+    use crate::wallet_store::pndr_import::ImportDisposition;
+    need(
+        plan.owner.original_file.starts_with(S20_ROOT),
+        Failure::Plan,
+    )?;
+    let pin = plan.nd1_worker.as_ref().ok_or(Failure::Plan)?;
+    let worker = crate::pndr_envelope::PinnedWorker::pin(&pin.path, pin.sha256)
+        .map_err(|_| Failure::Native)?;
+    let mut wallet = WalletV2::from_store(store);
+    let before =
+        pndr_recovery::selected_native_data(&mut wallet.store).map_err(|_| Failure::Native)?;
+    let (sequence, readback) = s20_note_readback(&mut wallet.store, g, &worker)?;
+    let prepared = wallet
+        .pndr_prepare(&mut view, sequence, &worker, &g.crypto())
+        .map_err(|_| Failure::Native)?;
+    need(
+        prepared.disposition() == ImportDisposition::Imported,
+        Failure::Outcome,
+    )?;
+    // Prepare authenticates native ownership and accepted history, but does not
+    // publish the note. Initialization deliberately retains Pending state.
+    if import {
+        need(
+            wallet.pndr_commit(prepared).map_err(|_| Failure::Native)?
+                == ImportDisposition::Imported,
+            Failure::Outcome,
+        )?;
+        wallet
+            .refresh_view(&mut view)
+            .map_err(|_| Failure::Native)?;
+        let state = wallet
+            .store
+            .pndr_delivery_state(sequence)
+            .map_err(|_| Failure::Native)?;
+        need(
+            state.disposition == ImportDisposition::Imported,
+            Failure::Outcome,
+        )?;
+        wallet
+            .pndr_eligible(&mut view, state.nullifier.ok_or(Failure::Native)?)
+            .map_err(|_| Failure::Native)?;
+    } else {
+        drop(prepared);
+    }
+    create(
+        &plan.owner.output_directory.join("s20-note-readback"),
+        &readback,
+    )?;
+    wallet.store.audit().map_err(|_| Failure::Native)?;
+    let after =
+        pndr_recovery::selected_native_data(&mut wallet.store).map_err(|_| Failure::Native)?;
+    need(
+        if import {
+            !before.same(&after)
+        } else {
+            before.same(&after)
+        },
+        Failure::Outcome,
+    )?;
+    drop((view, wallet));
+    let mut reopened = open_recovered(plan, g, original, authority, false)?;
+    let actual = pndr_recovery::selected_native_data(&mut reopened).map_err(|_| Failure::Reopen)?;
+    need(actual.same(&after), Failure::Reopen)?;
+    let state = reopened
+        .pndr_delivery_state(sequence)
+        .map_err(|_| Failure::Reopen)?;
+    need(
+        state.disposition
+            == if import {
+                ImportDisposition::Imported
+            } else {
+                ImportDisposition::Pending
+            },
+        Failure::Reopen,
+    )?;
+    if import {
+        let mut view = VerifiedIncremental::restore(
+            g,
+            reopened.joint_head().map_err(|_| Failure::Reopen)?,
+            &plan.public_directory,
+        )
+        .map_err(|_| Failure::History)?;
+        let mut wallet = WalletV2::from_store(reopened);
+        wallet
+            .pndr_eligible(&mut view, state.nullifier.ok_or(Failure::Reopen)?)
+            .map_err(|_| Failure::Reopen)?;
+        println!("S20_NATIVE_ND1_IMPORT_REOPEN=true");
+    } else {
+        println!("S13_NATIVE_INITIALIZED=true");
+    }
+    println!("S13_NATIVE_EXTERNAL_SUBMISSIONS=0");
+    Ok(())
+}
 fn worker() -> Result<()> {
     let mut raw = Zeroizing::new(Vec::new());
     std::io::stdin()
@@ -876,6 +1121,22 @@ fn worker() -> Result<()> {
         .into_authorized(authority.clone(), &g, &plan.public_directory)
         .map_err(|_| Failure::Authority)?;
     let before = pndr_recovery::selected_native_data(&mut store).map_err(|_| Failure::Native)?;
+    if matches!(plan.expectation, Expectation::S20NoteImport)
+        || (matches!(plan.expectation, Expectation::Initialized) && plan.nd1_worker.is_some())
+    {
+        #[cfg(feature = "pndr-note-import-candidate")]
+        return s20_note_observation(
+            &plan,
+            &g,
+            &original,
+            authority,
+            store,
+            view,
+            matches!(plan.expectation, Expectation::S20NoteImport),
+        );
+        #[cfg(not(feature = "pndr-note-import-candidate"))]
+        return Err(Failure::Plan);
+    }
     if matches!(plan.expectation, Expectation::Initialized) {
         drop(view);
         drop(store);
@@ -1057,7 +1318,8 @@ fn worker() -> Result<()> {
                 }
                 Expectation::Current
                 | Expectation::Initialized
-                | Expectation::RefusedUnknownDecision => false,
+                | Expectation::RefusedUnknownDecision
+                | Expectation::S20NoteImport => false,
             };
             if !correct {
                 let expected = match expectation {

@@ -347,6 +347,15 @@ fn admission_permissions(rt: &Runtime, slot: usize) -> Result<(&a::Permission, &
 fn admit_protect(rt: &Runtime, slot: usize, arrangement: Option<p::Id>) -> Result<p::Id> {
     let encrypted = read(&rt.fixture.envelope, 262144)?;
     let encrypted = &encrypted[..encrypted.len().min(65536)];
+    admit_exact_protect(rt, slot, arrangement, encrypted)
+}
+fn admit_exact_protect(
+    rt: &Runtime,
+    slot: usize,
+    arrangement: Option<p::Id>,
+    encrypted: &[u8],
+) -> Result<p::Id> {
+    need(!encrypted.is_empty() && encrypted.len() <= 65536)?;
     let object = l::random()?;
     let request = l::random()?;
     let domain = &rt.fixture.domains[slot];
@@ -1331,6 +1340,19 @@ fn export_retirement(source: &Client, view: &m::RetirementView, index: usize) ->
     )?;
     Ok(payload)
 }
+fn retained_retirement_object(
+    source: &Client,
+    view: &m::RetirementView,
+    object: p::Id,
+) -> Result<Vec<u8>> {
+    let index = view
+        .inventory
+        .items
+        .iter()
+        .position(|item| item.kind == w::OBJECT && item.key == object)
+        .ok_or(Error::MissingObject)?;
+    export_retirement(source, view, index)
+}
 fn retirement_begin(
     client: &Client,
     view: &m::RetirementView,
@@ -1512,7 +1534,14 @@ fn graceful_drain(rt: &mut Runtime) -> Result<Observation> {
         retirement_check(&clients[0], &view, &outcome.proof, &coverage)?
             .starts_with(b"PNDRM13-RETIREMENT-ELIGIBLE\x01"),
     )?;
-    need(fetch(rt, 0, object)?.1 == encrypted && fetch(rt, 0, oldobject)? == oldbytes)?;
+    need(
+        matches!(fetch(rt, 0, object), Err(Error::Stale))
+            && matches!(fetch(rt, 0, oldobject), Err(Error::Stale)),
+    )?;
+    need(
+        retained_retirement_object(&clients[0], &view, object)? == encrypted
+            && retained_retirement_object(&clients[0], &view, oldobject)? == oldbytes.1,
+    )?;
     Ok(observation("node.drain_admission_only", 2, 2, 0))
 }
 fn retirement_message_only(rt: &mut Runtime) -> Result<Observation> {
@@ -1558,7 +1587,7 @@ fn retirement_message_only(rt: &mut Runtime) -> Result<Observation> {
     need(receipt.starts_with(b"PNDRM13-RETIREMENT-ELIGIBLE\x01"))?;
     need(
         retirement_check(&clients[0], &view, &outcome.proof, &coverage)? == receipt
-            && fetch(rt, 0, sourceobject)? == sourcebytes,
+            && matches!(fetch(rt, 0, sourceobject), Err(Error::Stale)),
     )?;
     let retained = audit(rt, 0)?;
     need(
@@ -1567,11 +1596,562 @@ fn retirement_message_only(rt: &mut Runtime) -> Result<Observation> {
             && retained.funded == source_accounting.funded
             && retained.migration_spent == source_accounting.migration_spent,
     )?;
+    need(retained_retirement_object(&clients[0], &view, sourceobject)? == sourcebytes.1)?;
     Ok(observation("node.retirement_message_coverage", 1, 3, 0))
 }
 
+fn recovered_native_data(actor: &actor::Actor) -> Result<(Vec<u8>, Vec<u8>)> {
+    let raw = actor.call(13, &[])?;
+    let mut cursor = Cursor { raw: &raw, at: 0 };
+    cursor.tag(b"PNDRS13D\x01")?;
+    cursor.blob(w::MAX_PROOF_BYTES)?;
+    let archive = cursor.path()?;
+    let descriptor = cursor.path()?;
+    cursor.path()?;
+    cursor.end()?;
+    Ok((read(&archive, 1_300_000)?, read(&descriptor, 4096)?))
+}
+
+// The horizon schedule uses authenticated normal catalog/GET transports only.
+// No service database or another actor's live Store supplies its closure.
+fn retention_catalog(
+    rt: &Runtime,
+    slot: usize,
+) -> Result<pndr_mailbox::catalog::VerifiedCatalogPrefix> {
+    use pndr_mailbox::catalog as c;
+    let enrollment = &rt.fixture.domains[slot].catalog;
+    let client = &rt.discovery_clients()[slot];
+    let metrics = Metrics::default();
+    let challenge = l::random()?;
+    let response = client.exchange(&c::request(1, enrollment.discover(), challenge, &[])?)?;
+    let raw = c::response_body(&response, 1, &challenge)?;
+    let head = c::Head::verify(raw, enrollment, &challenge, &metrics)?;
+    let mut verifier = c::Verifier::begin(enrollment.clone(), raw, challenge, None, &metrics)
+        .map_err(|_| Error::Denied)?;
+    let mut offset = 0;
+    while offset < head.count() {
+        let query = l::random()?;
+        let limit = enrollment.discover().max_page();
+        let response = client.exchange(&c::request(
+            2,
+            enrollment.discover(),
+            query,
+            &c::page_body(&head, offset, limit),
+        )?)?;
+        verifier
+            .accept(
+                c::response_body(&response, 2, &query)?,
+                query,
+                limit,
+                &metrics,
+            )
+            .map_err(|_| Error::Denied)?;
+        offset = (offset + u64::from(limit)).min(head.count());
+    }
+    verifier.finish().map_err(|_| Error::Denied)
+}
+
+struct RetentionObject {
+    object: p::Id,
+    receipt: Vec<u8>,
+    bytes: Vec<u8>,
+    relay_expiry: u64,
+}
+fn retention_objects(rt: &Runtime, slot: usize, relay_expiry: u64) -> Result<Vec<RetentionObject>> {
+    let catalog = retention_catalog(rt, slot)?;
+    let mut objects = Vec::new();
+    for receipt in catalog.objects() {
+        let object = receipt.fields().object;
+        let (actual, bytes) = fetch(rt, slot, object)?;
+        need(actual == receipt.bytes())?;
+        objects.push(RetentionObject {
+            object,
+            receipt: actual,
+            bytes,
+            relay_expiry,
+        });
+    }
+    need(!objects.is_empty())?;
+    Ok(objects)
+}
+fn retention_check(
+    rt: &Runtime,
+    slot: usize,
+    objects: &[RetentionObject],
+    current: bool,
+) -> Result<()> {
+    let catalog = retention_catalog(rt, slot)?;
+    let at = now(rt)?;
+    for object in objects {
+        let receipt = catalog
+            .objects()
+            .iter()
+            .find(|receipt| receipt.fields().object == object.object)
+            .ok_or(Error::MissingObject)?;
+        need(receipt.bytes() == object.receipt)?;
+        need(fetch(rt, slot, object.object)? == (object.receipt.clone(), object.bytes.clone()))?;
+        let association = a::Association::from_receipt(receipt);
+        let sets: Vec<_> = catalog
+            .retained_sets()
+            .iter()
+            .filter(|set| set.fields().members.contains(&association))
+            .collect();
+        need(!sets.is_empty())?;
+        if current {
+            need(sets.iter().any(|set| set.current_at(at).is_ok()))?;
+        } else {
+            for set in sets {
+                need(matches!(set.current_at(at), Err(Error::Denied)))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn expire_retained_objects(
+    rt: &Runtime,
+    slot: usize,
+    arrangement: p::Id,
+    objects: &[RetentionObject],
+) -> Result<()> {
+    let domain = &rt.fixture.domains[slot];
+    for object in objects {
+        let receipt = p::Receipt::verify(
+            &object.receipt,
+            domain.catalog.pin(),
+            domain.catalog.namespace(),
+            &object.object,
+            &Metrics::default(),
+        )?;
+        let fields = receipt.fields();
+        let reserve = domain
+            .permissions
+            .iter()
+            .find(|permission| {
+                permission.fields().right == 1 && permission.fields().stage == fields.put_grant
+            })
+            .ok_or(Error::Denied)?;
+        let permission = reserve.fields();
+        // Both known admissions originate in this fresh schedule at101:
+        // maintained coordinator deposits expire at141; pending chunks at131.
+        // Exact signed ticket verification establishes this, not the clock alone.
+        let expected = a::TicketFields {
+            namespace: fields.namespace,
+            account: permission.account,
+            policy: permission.policy,
+            stage: fields.put_grant,
+            request: fields.put_request,
+            object: fields.object,
+            digest: fields.digest,
+            generation: fields.generation,
+            length: fields.length,
+            admitted_at: 101,
+            expires: object.relay_expiry,
+        };
+        let ticket = funded(
+            rt,
+            slot,
+            Some(arrangement),
+            1,
+            reserve,
+            fields.put_request,
+            &a::reserve_body(
+                fields.object,
+                fields.length,
+                fields.digest,
+                object.relay_expiry,
+            ),
+        )?;
+        a::Ticket::verify(
+            &ticket,
+            domain.catalog.pin(),
+            &expected,
+            &Metrics::default(),
+        )?;
+        need(
+            funded(
+                rt,
+                slot,
+                Some(arrangement),
+                6,
+                reserve,
+                fields.put_request,
+                &ticket,
+            )? == ticket,
+        )?;
+    }
+    Ok(())
+}
+
+fn s20_retention_horizon(rt: &mut Runtime) -> Result<Observation> {
+    need(rt.config.native.nd1_worker.is_some() && now(rt)? == 101)?;
+    let original = stage(
+        "S20_HORIZON_ORIGINAL_NATIVE",
+        recovered_native_data(&rt.coordinator),
+    )?;
+    let proof = rt.current_proof()?;
+    let arrangement =
+        checked(checked(w::Arrangement::genesis(&rt.fixture.enrollment))?.identity())?;
+    // The initialized native consumer already authenticated this exact
+    // finalized-unimported note/reference/key closure without installing it.
+    let mut retained = [
+        retention_objects(rt, 0, 141)?,
+        retention_objects(rt, 1, 141)?,
+    ];
+    let pending_path = rt
+        .config
+        .native
+        .pending_archive
+        .as_ref()
+        .ok_or(Error::Invalid)?;
+    let pending = read(pending_path, 1_300_000)?;
+    need(!pending.is_empty())?;
+    let binding = pw::NativeBinding::parse(&read(
+        &pending_path
+            .parent()
+            .ok_or(Error::Invalid)?
+            .join("native-binding.bin"),
+        201,
+    )?)
+    .map_err(|_| Error::Denied)?;
+    need(
+        binding.archive_length == pending.len() as u64
+            && binding.archive_digest == p::hash(&pending, &Metrics::default()),
+    )?;
+    // Only age-encrypted financial archive bytes enter provider storage. The
+    // native descriptor, wrapping identity and seed stay in the private source.
+    for slot in 0..2 {
+        let mut readback = Vec::with_capacity(pending.len());
+        for chunk in pending.chunks(p::MAX_OBJECT) {
+            let object = stage(
+                "S20_HORIZON_PENDING_ADMISSION",
+                admit_exact_protect(rt, slot, Some(arrangement), chunk),
+            )?;
+            let (receipt, bytes) = fetch(rt, slot, object)?;
+            need(bytes == chunk)?;
+            readback.extend_from_slice(&bytes);
+            retained[slot].push(RetentionObject {
+                object,
+                receipt,
+                bytes,
+                relay_expiry: 131,
+            });
+        }
+        need(readback == pending)?;
+        retention_check(rt, slot, &retained[slot], true)?;
+    }
+    let before = [audit(rt, 0)?, audit(rt, 1)?];
+    advance_clock(&rt.fixture.clock, 101, 142)?;
+    for slot in 0..2 {
+        stage(
+            "S20_HORIZON_ACTUAL_RELAY_EXPIRY",
+            expire_retained_objects(rt, slot, arrangement, &retained[slot]),
+        )?;
+        let mut expected = m::Audit13::parse(&before[slot].encode())?;
+        // Expiry records a clock floor only; no materialized financial hold,
+        // lifetime identity, protection membership, charge or byte is released.
+        expected.funded[13] = expected.funded[13].max(142);
+        audit_equal(&expected, &audit(rt, slot)?)?;
+        need(rt.services.stop(slot, false)? == 0)?;
+        rt.services.restart(slot, &rt.fixture.clock)?;
+        audit_equal(&expected, &audit(rt, slot)?)?;
+        retention_check(rt, slot, &retained[slot], true)?;
+        audit_equal(&expected, &audit(rt, slot)?)?;
+    }
+    // Cold original-only recovery follows the normal coordinator and native
+    // note importer after TTL. No latest locator/object list is a client input.
+    need(rt.coordinator.stop(false)? == 0)?;
+    rt.coordinator = actor::Actor::spawn(actor::Inputs {
+        executable: rt.config.coordinator.clone(),
+        enrollment_helper: Executable {
+            path: rt.config.bootstrap.helper.clone(),
+            sha256: rt.config.bootstrap.helper_hash,
+        },
+        owner_transport: rt.config.owner_transport.clone(),
+        work: rt.work.join("h"),
+        original: rt.config.bootstrap.original.clone(),
+        backend: rt.config.bootstrap.backend.clone(),
+        kit: rt.fixture.envelope.clone(),
+        baseline: None,
+        clock: rt.fixture.clock.clone(),
+        roster: rt.work.join("roster"),
+        pause: None,
+        pause_mask: 0,
+    })?;
+    need(
+        stage(
+            "S20_HORIZON_ORIGINAL_ONLY_RESTORE",
+            recovered_native_data(&rt.coordinator),
+        )? == original,
+    )?;
+    let mut observed = stage(
+        "S20_HORIZON_NORMAL_NATIVE_IMPORT",
+        native_cases::s20_note_import(rt, rt.coordinator.endpoint()),
+    )?;
+    for slot in 0..2 {
+        retention_check(rt, slot, &retained[slot], true)?;
+        let after = audit(rt, slot)?;
+        need(
+            after.objects >= before[slot].objects
+                && after.bytes >= before[slot].bytes
+                && after.funded[0] >= before[slot].funded[0]
+                && after.funded[5] >= before[slot].funded[5]
+                && after.funded[8] >= before[slot].funded[8],
+        )?;
+    }
+    let promised = [audit(rt, 0)?, audit(rt, 1)?];
+    advance_clock(&rt.fixture.clock, 142, 1001)?;
+    need(matches!(rt.coordinator.discover(), Err(Error::Denied)))?;
+    for slot in 0..2 {
+        retention_check(rt, slot, &retained[slot], false)?;
+        // A fresh unsupported promise refuses before charge/refund/counter
+        // mutation. This does not reinterpret expired bytes as current service.
+        let receipt = p::Receipt::verify(
+            &retained[slot][0].receipt,
+            rt.fixture.domains[slot].catalog.pin(),
+            rt.fixture.domains[slot].catalog.namespace(),
+            &retained[slot][0].object,
+            &Metrics::default(),
+        )?;
+        let sponsor = rt.fixture.domains[slot]
+            .permissions
+            .iter()
+            .find(|permission| {
+                permission.fields().right == 2
+                    && permission.fields().stage == receipt.fields().put_grant
+            })
+            .ok_or(Error::Denied)?;
+        need(matches!(
+            funded(
+                rt,
+                slot,
+                Some(arrangement),
+                3,
+                sponsor,
+                l::random()?,
+                &a::protect_body(1000, &[a::Association::from_receipt(&receipt)])?
+            ),
+            Err(Error::Busy)
+        ))?;
+        audit_equal(&promised[slot], &audit(rt, slot)?)?;
+        need(rt.services.stop(slot, false)? == 0)?;
+        rt.services.restart(slot, &rt.fixture.clock)?;
+        retention_check(rt, slot, &retained[slot], false)?;
+        audit_equal(&promised[slot], &audit(rt, slot)?)?;
+    }
+    // No migration/retirement happened in this schedule. At the expired service
+    // horizon the original complete objects still serve normal authenticated GET.
+    need(proof.epochs.len() == 1)?;
+    observed.refusal_layer = "node.relay_expiry_financial_horizon_native_import";
+    observed.positive_controls = Some(4);
+    observed.intended_refusals = Some(3);
+    observed.child_interruptions = Some(0);
+    Ok(observed)
+}
+
+fn s20_replacement_retirement(rt: &mut Runtime) -> Result<Observation> {
+    need(rt.config.native.nd1_worker.is_some())?;
+    let original = stage(
+        "S20_ORIGINAL_NATIVE",
+        recovered_native_data(&rt.coordinator),
+    )?;
+    let old = rt.current_proof()?;
+    let proposal = intent(&old, 1, 2)?;
+    let clients = rt.maintenance_clients();
+    // Exercise an actual A-only financial delivery obligation that the normal
+    // B→C migration cannot cover by duplicating B's preexisting baseline.
+    // These are the genuine encrypted note/reference frames read back by the
+    // native initializer; no new opaque scratch payload is invented here.
+    let readback = read(&rt.work.join("s20-original-note-readback"), 16384)?;
+    let mut parsed = Cursor {
+        raw: &readback,
+        at: 0,
+    };
+    parsed.tag(b"PNDRS20-ND1-READBACK\x01")?;
+    for _ in 0..4 {
+        parsed.blob(4096)?;
+    }
+    let note_frame = parsed.blob(4096)?.to_vec();
+    let reference_frame = parsed.blob(4096)?.to_vec();
+    parsed.end()?;
+    let arrangement = Some(checked(proposal.old.identity())?);
+    let mut additional = Vec::new();
+    for frame in [note_frame, reference_frame] {
+        let object = admit_exact_protect(rt, 0, arrangement, &frame)?;
+        need(matches!(fetch(rt, 1, object), Err(Error::MissingObject)))?;
+        additional.push((object, frame));
+    }
+    let sourceobject = first_object(&old, 0)?;
+    let sourcebytes = fetch(rt, 0, sourceobject)?;
+    // A's own immutable cut, including prepared obligations, is obtained over
+    // its authenticated maintenance transport before any replacement begins.
+    let view = stage("S20_DRAIN", drain(rt, 0, &proposal, &old))?;
+    need(view.inventory.source == 0 && view.frozen.fields().actor == 0)?;
+    for (object, _) in &additional {
+        need(
+            view.inventory
+                .items
+                .iter()
+                .any(|item| item.kind == w::OBJECT && item.key == *object),
+        )?;
+    }
+    let source_before = audit(rt, 0)?;
+    let reservation = clients[2].reserve(&proposal, maximum(), &old)?;
+    retain_intent(&rt.work, "s20-exact-handoff", &proposal, &reservation)?;
+    let (package, ready, translation) = stage(
+        "S20_COPY_READY",
+        copy_ready(rt, &old, &proposal, &reservation),
+    )?;
+    // One deliberate interruption: READY is durable but SELECT has not run.
+    // A remains readable and indispensable through this process interruption.
+    need(fetch(rt, 0, sourceobject)? == sourcebytes)?;
+    let target_before = audit(rt, 2)?;
+    need(rt.services.stop(2, true)? == libc::SIGKILL)?;
+    rt.services.restart(2, &rt.fixture.clock)?;
+    stage(
+        "S20_TARGET_REOPEN_ACCOUNTING",
+        audit_equal(&target_before, &audit(rt, 2)?),
+    )?;
+    need(fetch(rt, 0, sourceobject)? == sourcebytes)?;
+    let (again, again_mapping) =
+        clients[2].ready(checked(proposal.identity())?, &rt.fixture.enrollment)?;
+    stage(
+        "S20_EXACT_READY_RETRY",
+        need(
+            again.bytes() == ready.bytes()
+                && checked(again_mapping.encode())? == checked(translation.encode())?,
+        ),
+    )?;
+    let outcome = stage(
+        "S20_SELECT_RESUME",
+        resumed(rt, &old, &proposal, &reservation),
+    )?;
+    need(
+        outcome.package.freeze.bytes() == package.freeze.bytes()
+            && checked(outcome.package.inventory.commitment())?
+                == checked(package.inventory.commitment())?,
+    )?;
+    // A's entire frozen view must be covered, even where B's migration source
+    // had different original object names for the same ciphertext.
+    retirement_begin(&clients[2], &view, &outcome.proof)?;
+    stage(
+        "S20_INCOMPLETE_COVERAGE_REFUSAL",
+        need(matches!(
+            retirement_ready(&clients[2], &view, &rt.fixture.enrollment),
+            Err(Error::Busy)
+        )),
+    )?;
+    need(fetch(rt, 0, sourceobject)? == sourcebytes)?;
+    let coverage = stage(
+        "S20_RETIREMENT_COVERAGE",
+        full_retirement_coverage(rt, &view, &outcome.proof),
+    )?;
+    for (object, frame) in &additional {
+        for (record, mapping) in &coverage {
+            let entry = mapping
+                .entries
+                .iter()
+                .find(|entry| entry.source[170..202] == *object)
+                .ok_or(Error::Invalid)?;
+            let destination = entry.destination[170..202]
+                .try_into()
+                .map_err(|_| Error::Invalid)?;
+            need(fetch(rt, record.fields().actor as usize, destination)?.1 == *frame)?;
+        }
+    }
+    let duplicate = [
+        (coverage[0].0.clone(), coverage[0].1.clone()),
+        (coverage[0].0.clone(), coverage[0].1.clone()),
+    ];
+    stage(
+        "S20_DUPLICATE_DOMAIN_REFUSAL",
+        need(matches!(
+            retirement_check(&clients[0], &view, &outcome.proof, &duplicate),
+            Err(Error::Denied)
+        )),
+    )?;
+    let mut foreign = view.clone();
+    foreign.intent.request = l::random()?;
+    stage(
+        "S20_WRONG_REQUEST_REFUSAL",
+        need(matches!(
+            retirement_check(&clients[0], &foreign, &outcome.proof, &coverage),
+            Err(Error::Denied)
+        )),
+    )?;
+    stage(
+        "S20_STALE_COVERAGE_REFUSAL",
+        need(matches!(
+            retirement_check(&clients[0], &view, &old, &coverage),
+            Err(Error::Denied)
+        )),
+    )?;
+    let receipt = stage(
+        "S20_RETIREMENT_COMMIT",
+        retirement_check(&clients[0], &view, &outcome.proof, &coverage),
+    )?;
+    need(receipt.starts_with(b"PNDRM13-RETIREMENT-ELIGIBLE\x01"))?;
+    need(matches!(fetch(rt, 0, sourceobject), Err(Error::Stale)))?;
+    for (object, _) in &additional {
+        need(matches!(fetch(rt, 0, *object), Err(Error::Stale)))?;
+    }
+    let retired = audit(rt, 0)?;
+    need(
+        retired.objects == source_before.objects
+            && retired.bytes == source_before.bytes
+            && retired.funded == source_before.funded
+            && retired.migration_spent == source_before.migration_spent,
+    )?;
+    rt.services.stop(0, false)?;
+    rt.services.restart(0, &rt.fixture.clock)?;
+    audit_equal(&retired, &audit(rt, 0)?)?;
+    need(matches!(fetch(rt, 0, sourceobject), Err(Error::Stale)))?;
+    need(retirement_check(&clients[0], &view, &outcome.proof, &coverage)? == receipt)?;
+    audit_equal(&retired, &audit(rt, 0)?)?;
+    // Only now withdraw A's actual route and the original coordinator. The
+    // restoring coordinator receives no baseline, transfer proof or object list.
+    rt.coordinator.stop(false)?;
+    rt.services.stop(0, false)?;
+    let mut restorer = actor::Actor::spawn(actor::Inputs {
+        executable: rt.config.coordinator.clone(),
+        enrollment_helper: Executable {
+            path: rt.config.bootstrap.helper.clone(),
+            sha256: rt.config.bootstrap.helper_hash,
+        },
+        owner_transport: rt.config.owner_transport.clone(),
+        work: rt.work.join("u"),
+        original: rt.config.bootstrap.original.clone(),
+        backend: rt.config.bootstrap.backend.clone(),
+        kit: rt.fixture.envelope.clone(),
+        baseline: None,
+        clock: rt.fixture.clock.clone(),
+        roster: rt.work.join("roster"),
+        pause: None,
+        pause_mask: 0,
+    })?;
+    let restored = stage(
+        "S20_ORIGINAL_ONLY_RESTORE",
+        recovered_native_data(&restorer),
+    )?;
+    need(restored == original)?;
+    let mut observation = stage(
+        "S20_ND1_IMPORT",
+        native_cases::s20_note_import(rt, restorer.endpoint()),
+    )?;
+    restorer.stop(false)?;
+    observation.refusal_layer = S20_RETIREMENT_LAYER;
+    observation.positive_controls = Some(4);
+    observation.intended_refusals = Some(4);
+    observation.child_interruptions = Some(1);
+    Ok(observation)
+}
+
+pub(super) const S20_RETIREMENT_LAYER: &str = "node.durable_retirement_original_native_restore";
+
 pub fn run(schedule: &str, rt: &mut Runtime) -> Result<Observation> {
     match schedule {
+        "S20.retention_horizon/main" => s20_retention_horizon(rt),
+        "S20.replacement_retirement/main" => s20_replacement_retirement(rt),
         "T03.distinct_domains/main" => distinct_domains(rt),
         "T03.admission_failover/main" => admission_failover(rt),
         "T03.capacity_and_terms/main" => capacity_and_terms(rt),
