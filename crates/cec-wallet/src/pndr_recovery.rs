@@ -1073,6 +1073,10 @@ fn audit_prepared_runtime_unchanged(
     }
 }
 impl GuardedJointRecovery {
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn pndr_sender_commands(&mut self, limit: usize) -> Result<Vec<Id>> {
+        self.store.pndr_send_commands(limit)
+    }
     pub(crate) fn inspection(&self) -> &Inspection {
         &self.inspection
     }
@@ -2311,6 +2315,33 @@ impl PinnedArchiveWorker {
         private_root: &Path,
         absent_quarantine: &Path,
     ) -> Result<GuardedJointRecovery> {
+        self.recover_sender_archive_bound(
+            original,
+            backend,
+            capsule,
+            stream_parts,
+            private_root,
+            absent_quarantine,
+            None,
+        )
+    }
+
+    fn recover_sender_archive_bound(
+        &self,
+        original: &Original,
+        backend: &Path,
+        capsule: &[u8],
+        stream_parts: &[Vec<u8>],
+        private_root: &Path,
+        absent_quarantine: &Path,
+        selected: Option<&cec_core::pndr_publication::NativeBinding>,
+    ) -> Result<GuardedJointRecovery> {
+        if selected.is_some_and(|native| {
+            !matches!(native.command_kind, 1 | 2 | 3)
+                || (native.command_kind == 3 && native.parent != [0; 32])
+        }) {
+            return Err(WalletError::Artifact);
+        }
         if capsule.is_empty()
             || capsule.len() > 5623
             || stream_parts.is_empty()
@@ -2356,7 +2387,37 @@ impl PinnedArchiveWorker {
             &descriptor,
             DESCRIPTOR_CAP,
         )?);
-        import_joint(original, &raw, &archive, absent_quarantine, None)
+        if let Some(native) = selected {
+            let descriptor = JointDescriptor::decode(&raw, original)?;
+            if Sha256::digest(&descriptor.selection.head).as_slice() != native.head
+                || descriptor.inspection.archive != native.archive_digest
+                || descriptor.archive_length != native.archive_length
+            {
+                return Err(WalletError::JournalRollback);
+            }
+        }
+        let guarded = import_joint(original, &raw, &archive, absent_quarantine, None)?;
+        if let Some(native) = selected {
+            let head = guarded.store.joint_head()?;
+            let private = head.private_selection().map_err(|_| WalletError::History)?;
+            let mut command = b"CEC-PNDR-NATIVE-SELECT-v1\0".to_vec();
+            command.extend(native.parent);
+            command.extend(native.private_manifest);
+            command.extend(native.public_record);
+            command.push(native.command_kind);
+            if head.selection_hash().map_err(|_| WalletError::History)? != native.head
+                || head
+                    .public_record_hash()
+                    .map_err(|_| WalletError::History)?
+                    != native.public_record
+                || private.manifest_cipher_sha != native.private_manifest
+                || (native.command_kind != 3 && private.source_selection_sha != native.parent)
+                || <Id>::from(Sha256::digest(command)) != native.command
+            {
+                return Err(WalletError::JournalRollback);
+            }
+        }
+        Ok(guarded)
     }
 
     /// Audit an already published exact native version instead of generating a
@@ -2628,6 +2689,10 @@ impl PinnedArchiveWorker {
         )
     }
 }
+
+#[cfg(feature = "pndr-send-candidate")]
+#[path = "pndr_sender_restore.rs"]
+mod sender_restore;
 
 #[cfg(test)]
 #[path = "pndr_joint_tests.rs"]

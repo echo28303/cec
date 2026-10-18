@@ -1092,7 +1092,7 @@ fn provider18(r: &mut l::Cursor<'_>, capacity: w::Capacity) -> Result<()> {
 
 // A retirement request returns its stream without replying. The caller first
 // drops the owner authority and listener, then acknowledges completion.
-fn serve_request(
+pub(super) fn serve_request(
     listener: &UnixListener,
     driver: &mut Driver,
     enabled: bool,

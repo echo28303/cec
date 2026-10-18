@@ -268,7 +268,11 @@ func TestPNDRS18BuildCapacityTerminal(t *testing.T) {
 	if directory == "" && hop == "" {
 		t.Skip("explicit offline S18 capacity job not selected")
 	}
-	if directory != "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S18/attempt-02/offline-07/source" || (hop != "0" && hop != "1") {
+	s18 := directory == "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S18/attempt-02/offline-07/source" && (hop == "0" || hop == "1")
+	relative, err := filepath.Rel("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S19/attempt-01", directory)
+	s19 := err == nil && filepath.IsLocal(relative) && filepath.IsAbs(directory) &&
+		filepath.Clean(directory) == directory && filepath.Base(directory) == "source" && hop == "0"
+	if !s18 && !s19 {
 		t.Fatal("PNDR_S18_CAPACITY_SCOPE")
 	}
 	height, prefix, prefixHeight, monetary := int64(6), "blocks", 3, []int{1, 4}

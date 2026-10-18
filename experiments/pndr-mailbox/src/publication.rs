@@ -2312,9 +2312,20 @@ impl Store {
             send_wire::EscapeDecision::verify(raw, pair, &intent)
                 .map_err(|_| Error::IntegrityFailure)?;
             let native = self.publication_statement_in(&intent.publication, scope)?;
+            let (generation, session) = if native.kind == wire::FENCE {
+                (
+                    native
+                        .generation
+                        .checked_add(1)
+                        .ok_or(Error::IntegrityFailure)?,
+                    native.next_session,
+                )
+            } else {
+                (native.generation, native.session)
+            };
             if native.native.head != intent.native_head
-                || native.generation != intent.generation
-                || native.session != intent.session
+                || generation != intent.generation
+                || session != intent.session
             {
                 return Err(Error::IntegrityFailure);
             }

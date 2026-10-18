@@ -13,6 +13,7 @@ mod delivery;
 #[cfg(test)]
 mod native_batch_tests;
 mod s18;
+mod s19;
 use delivery::RecipientDelivery;
 
 const TAG: &[u8] = b"PNDRS17D\x01";
@@ -353,6 +354,9 @@ fn assemble_driver(
     let mut writer_context = writer.generation.to_be_bytes().to_vec();
     writer_context.extend(writer.session);
     l::write(&root.join("writer-context"), &writer_context)?;
+    if l::is_s19_path(root) {
+        s19::save_original(&root.join("original-recovery-kit"), &driver)?;
+    }
     Ok(driver)
 }
 fn provision(
@@ -365,7 +369,7 @@ fn provision(
     owner_worker_path: PathBuf,
     owner_worker_hash: p::Id,
 ) -> Result<Driver> {
-    l::need(l::is_s17_path(root))?;
+    l::need(l::is_s17_path(root) || l::is_s19_path(root))?;
     pndr_mailbox::private_root(root)?;
     let originals: [Vec<u8>; 2] = [l::read(&alice, 160)?.to_vec(), l::read(&bob, 160)?.to_vec()];
     let network: [u8; 32] = originals[0][..32].try_into().map_err(|_| Error::Invalid)?;
@@ -382,10 +386,25 @@ fn provision(
         root.join("sb"),
         root.join("rb"),
     ];
-    let mut a = l::provision_s17_domain(&roots[0], network, sessions[0], &clock, &seeds[0], false)?;
-    let mut ar = l::provision_s17_domain(&roots[1], network, sessions[1], &clock, &seeds[0], true)?;
-    let mut b = l::provision_s17_domain(&roots[2], network, sessions[0], &clock, &seeds[1], false)?;
-    let mut br = l::provision_s17_domain(&roots[3], network, sessions[1], &clock, &seeds[1], true)?;
+    let domain = |path: &Path, session, seed: &[u8; 32], delivery| {
+        if l::is_s19_path(root) {
+            l::provision_s18_capacity_domain(
+                path,
+                network,
+                session,
+                &clock,
+                seed,
+                delivery,
+                w::Capacity::S18LabV1,
+            )
+        } else {
+            l::provision_s17_domain(path, network, session, &clock, seed, delivery)
+        }
+    };
+    let mut a = domain(&roots[0], sessions[0], &seeds[0], false)?;
+    let mut ar = domain(&roots[1], sessions[1], &seeds[0], true)?;
+    let mut b = domain(&roots[2], sessions[0], &seeds[1], false)?;
+    let mut br = domain(&roots[3], sessions[1], &seeds[1], true)?;
     if a.enrollment.pin.public_key() > b.enrollment.pin.public_key() {
         std::mem::swap(&mut a, &mut b);
         std::mem::swap(&mut ar, &mut br);
@@ -478,12 +497,27 @@ impl Driver {
         certificate(&self.sender.pair, &current)?;
         let intent = self.draft(&current.statement.native.encode(), true)?;
         let dir = self.sender.work.join("fence");
-        self.invoke_owner(&dir, 4, &[&dir.join("intent"), &dir.join("control")])?;
-        self.invoke_owner(
-            &dir,
-            5,
-            &[&dir.join("control"), &dir.join("control-restored")],
-        )?;
+        if l::is_s19_path(&self.sender.work) {
+            for (role, input, output) in [
+                (4, dir.join("intent"), dir.join("control")),
+                (5, dir.join("control"), dir.join("control-restored")),
+            ] {
+                if !output.try_exists().map_err(|_| Error::StorageUnavailable)? {
+                    // Fresh process/capture material may change; the durable
+                    // intent, cipher if present, and admission IDs never do.
+                    let capture = dir.join(format!("owner-{role}-{}", hex_id(&l::random()?)));
+                    self.sender.private_dir(&capture)?;
+                    self.invoke_owner(&capture, role, &[&input, &output])?;
+                }
+            }
+        } else {
+            self.invoke_owner(&dir, 4, &[&dir.join("intent"), &dir.join("control")])?;
+            self.invoke_owner(
+                &dir,
+                5,
+                &[&dir.join("control"), &dir.join("control-restored")],
+            )?;
+        }
         l::need(
             l::read(
                 &dir.join("control-restored"),
@@ -1056,6 +1090,19 @@ impl Driver {
         Ok(p::hash(&coverage, &self.sender.m))
     }
     fn draft(&mut self, body: &[u8], fence: bool) -> Result<Vec<u8>> {
+        if fence && l::is_s19_path(&self.sender.work) {
+            let saved = self.sender.work.join("fence/intent");
+            if saved.try_exists().map_err(|_| Error::StorageUnavailable)? {
+                let raw = l::read(&saved, self.sender.pair.capacity.max_statement())?;
+                let intent = checked(self.sender.parse_intent(&raw))?;
+                l::need(
+                    intent.template().kind == w::FENCE
+                        && intent.template().pair == checked(self.sender.pair.identity())?,
+                )?;
+                self.draft = Some(intent.template().clone());
+                return Ok(raw.to_vec());
+            }
+        }
         let uploads = self.upload.as_ref().ok_or(Error::MissingObject)?;
         let mut native = checked(w::NativeBinding::parse(body))?;
         let c = &self.sender;
@@ -1063,7 +1110,18 @@ impl Driver {
             let current = c.current()?;
             native = current.statement.native.clone();
             native.parent = native.head;
-            (current.statement.generation, current.statement.session)
+            if current.statement.kind == w::FENCE {
+                (
+                    current
+                        .statement
+                        .generation
+                        .checked_add(1)
+                        .ok_or(Error::Busy)?,
+                    current.statement.next_session,
+                )
+            } else {
+                (current.statement.generation, current.statement.session)
+            }
         } else {
             let f = c.services[0].writer.as_ref().ok_or(Error::Denied)?.fields();
             (f.generation, f.session)
@@ -1176,6 +1234,24 @@ impl Driver {
             l::need(statement.closure[i].sets.last() == Some(&reference))?;
             statement.intents[i] = encode_association(&a);
             statement.closure[i].members.push(statement.intents[i]);
+            if statement.kind == w::FENCE {
+                let uploaded = &mut self.native_upload[i];
+                if !uploaded.members.contains(&a) {
+                    uploaded.members.push(a);
+                }
+                if !uploaded.sets.contains(&reference) {
+                    uploaded.sets.push(reference);
+                    uploaded.receipts.push((
+                        l::read(&dir.join(format!("expected-{i}-0")), a::MAX_PROTECTED)?.to_vec(),
+                        l::read(&dir.join(format!("protected-{i}-0")), a::MAX_PROTECTED)?.to_vec(),
+                    ));
+                }
+            }
+        }
+        if statement.kind == w::FENCE {
+            if !self.native_copies.iter().any(|(_, old)| old == cipher) {
+                self.native_copies.push((2, cipher.to_vec()));
+            }
         }
         c.stable(&dir.join("statement"), &checked(statement.encode())?)?;
         let tx = c.reconcile(&statement, false)?;
@@ -1185,6 +1261,14 @@ impl Driver {
     }
     fn handle(&mut self, op: u8, body: &[u8]) -> Result<Vec<u8>> {
         match op {
+            32 if l::is_s19_path(&self.sender.work) => {
+                l::need(body.is_empty())?;
+                s19::discover(self)
+            }
+            33 if l::is_s19_path(&self.sender.work) => {
+                l::need(body.is_empty())?;
+                s19::takeover(self)
+            }
             1 => handle(&mut self.sender, op, body),
             3 => self.native_publish(body),
             4 => {
@@ -1374,6 +1458,9 @@ fn run() -> Result<()> {
     let args: Vec<_> = std::env::args_os().collect();
     l::need(args.len() == 2)?;
     let raw = l::read(Path::new(&args[1]), 8192)?;
+    if raw.starts_with(s19::TAG) {
+        return s19::run(&raw);
+    }
     if raw.starts_with(s18::TAG) || raw.starts_with(s18::CAPACITY_TAG) {
         return s18::run(&raw);
     }

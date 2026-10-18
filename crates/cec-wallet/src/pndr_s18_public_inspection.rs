@@ -199,18 +199,31 @@ fn scan_json(value: &serde_json::Value, values: &[Vec<u8>]) -> Check {
     Ok(())
 }
 pub(super) fn inspect(a: &Adapter) -> Check {
+    inspect_selected(a, 3, 2, Vec::new())
+}
+pub(super) fn inspect_selected(
+    a: &Adapter,
+    owners: usize,
+    hops: usize,
+    extra_controls: Vec<Vec<u8>>,
+) -> Check {
+    need(
+        (owners == 3 && hops == 2) || (owners == 2 && hops == 1),
+        "S18_PUBLIC_SELECTED_SCOPE",
+    )?;
     let root = env_path("CEC_PNDR_S18_PUBLIC_SURFACES")?;
     private_dir(&root)?;
-    let mut values = Vec::new();
+    need(
+        extra_controls.len() <= 16 && extra_controls.iter().all(|v| v.len() == 32),
+        "S18_PUBLIC_EXTRA_CONTROL_BOUND",
+    )?;
+    let mut values = extra_controls;
     let mut payments = Vec::new();
     // Exactly these current-run comparison records; no tree walks or old runs.
-    let paths = [
-        a.owner(1).join("privacy-enrollment.json"),
-        a.owner(2).join("privacy-enrollment.json"),
-        a.owner(3).join("privacy-enrollment.json"),
-        a.f.cases.join("privacy-send-0.json"),
-        a.f.cases.join("privacy-send-1.json"),
-    ];
+    let paths = (1..=owners)
+        .map(|n| a.owner(n).join("privacy-enrollment.json"))
+        .chain((0..hops).map(|h| a.f.cases.join(format!("privacy-send-{h}.json"))))
+        .collect::<Vec<_>>();
     for (i, path) in paths.iter().enumerate() {
         let raw = read_private(path, 512 * 1024)?;
         let corpus: PrivateCorpus =
@@ -222,7 +235,7 @@ pub(super) fn inspect(a: &Adapter) -> Check {
                 && corpus.values.iter().all(|v| (32..=8192).contains(&v.len())),
             "S18_PRIVACY_CORPUS_BOUND",
         )?;
-        if i >= 3 {
+        if i >= owners {
             payments.push(corpus.payment_sha256.ok_or("S18_PRIVACY_PAYMENT_BINDING")?)
         } else {
             need(
@@ -235,7 +248,7 @@ pub(super) fn inspect(a: &Adapter) -> Check {
     // Inspect the actually selected new recovery context as well as the
     // original payment corpus. Exact bounded current-run paths only; prefixes
     // keep ciphertext comparisons finite without exporting private controls.
-    for h in 0..2 {
+    for h in 0..hops {
         let enrollment = read_private(&a.hop(h).join("enrollment"), 16384)?;
         let (pair, _, _) = protect::enrollment_context(&enrollment)
             .map_err(|_| "S18_PUBLIC_RECOVERY_ENROLLMENT")?;
@@ -266,7 +279,7 @@ pub(super) fn inspect(a: &Adapter) -> Check {
         }
     }
     let mut total = 0usize;
-    for h in 0..2 {
+    for h in 0..hops {
         let candidate = read_private(
             &root.join(format!("released-{h}.bin")),
             cec_crypto::pndr_public::T_LEN,
@@ -328,6 +341,6 @@ pub(super) fn inspect(a: &Adapter) -> Check {
     scan_bytes(&genesis, &values)?;
     total += genesis.len();
     need(total <= 128 * 1024 * 1024, "S18_PUBLIC_SURFACE_TOTAL_BOUND")?;
-    write_private_new(&a.f.cases.join("public-inspection.json"),&serde_json::to_vec(&serde_json::json!({"schema":"cec-pndr-s18-public-inspection-v1","surface_count":19,"canonical_payments_checked":2,"selected_receipts_checked":2,"private_material_absent":true,"private_schema_fields_absent":true,"legacy_genesis_ciphertext_separately_allowed":true})).map_err(|_|"S18_PUBLIC_REPORT")?)?;
+    write_private_new(&a.f.cases.join("public-inspection.json"),&serde_json::to_vec(&serde_json::json!({"schema":"cec-pndr-s18-public-inspection-v1","surface_count":13+3*hops,"canonical_payments_checked":hops,"selected_receipts_checked":hops,"private_material_absent":true,"private_schema_fields_absent":true,"legacy_genesis_ciphertext_separately_allowed":true})).map_err(|_|"S18_PUBLIC_REPORT")?)?;
     Ok(())
 }

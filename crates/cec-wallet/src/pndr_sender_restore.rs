@@ -1,0 +1,445 @@
+//! Cold sender archive selection from original enrollment and authenticated
+//! service DATA. No current wallet, command, latest locator or writer is input.
+use super::*;
+use cec_core::pndr_publication::{Capacity, Committed, Intent, PUBLISH, Pair, Statement};
+use std::collections::{BTreeMap, BTreeSet};
+
+type Association = [u8; 140];
+type CatalogObjects = [(Association, Vec<u8>)];
+
+fn catalog_maps<'a>(
+    pair: &Pair,
+    providers: [&'a CatalogObjects; 2],
+) -> Result<[BTreeMap<Association, &'a [u8]>; 2]> {
+    let mut maps = [BTreeMap::new(), BTreeMap::new()];
+    for domain in 0..2 {
+        if providers[domain].is_empty() || providers[domain].len() > pair.capacity.max_members() {
+            return Err(WalletError::Limit);
+        }
+        for (association, bytes) in providers[domain] {
+            let length = u32::from_be_bytes(
+                association[32..36]
+                    .try_into()
+                    .map_err(|_| WalletError::Artifact)?,
+            ) as usize;
+            if length == 0
+                || length > 65536
+                || bytes.len() != length
+                || Sha256::digest(bytes).as_slice() != &association[36..68]
+                || maps[domain]
+                    .insert(*association, bytes.as_slice())
+                    .is_some()
+            {
+                return Err(WalletError::Artifact);
+            }
+        }
+    }
+    Ok(maps)
+}
+
+fn complete_statement(
+    pair: &Pair,
+    intent: Intent,
+    cipher: &[u8],
+    maps: &[BTreeMap<Association, &[u8]>; 2],
+) -> Result<Statement> {
+    if intent.template().pair != pair.identity().map_err(|_| WalletError::Network)? {
+        return Err(WalletError::Network);
+    }
+    let mut associations = [[0; 140]; 2];
+    for domain in 0..2 {
+        let mut matching = maps[domain].iter().filter(|(_, bytes)| **bytes == cipher);
+        associations[domain] = *matching.next().ok_or(WalletError::Artifact)?.0;
+        if matching.next().is_some() {
+            return Err(WalletError::Artifact);
+        }
+    }
+    let statement = intent
+        .finish(associations)
+        .map_err(|_| WalletError::Artifact)?;
+    for domain in 0..2 {
+        for member in &statement.closure[domain].members {
+            maps[domain].get(member).ok_or(WalletError::Artifact)?;
+        }
+    }
+    Ok(statement)
+}
+
+fn retained_by(current: &Statement, retained: &Statement) -> bool {
+    (0..2).all(|domain| {
+        retained.closure[domain]
+            .members
+            .iter()
+            .all(|member| current.closure[domain].members.contains(member))
+            && retained.closure[domain]
+                .sets
+                .iter()
+                .all(|set| current.closure[domain].sets.contains(set))
+    })
+}
+
+fn owner_controls<'a>(pair: &Pair, providers: [&'a CatalogObjects; 2]) -> Result<Vec<&'a [u8]>> {
+    let tag: &[u8] = match pair.capacity {
+        Capacity::Legacy => b"PNDRS12V\x02",
+        Capacity::S18LabV1 => b"PNDRS12V\x03",
+    };
+    let mut seen = BTreeSet::new();
+    let mut controls = Vec::new();
+    for objects in providers {
+        for (_, cipher) in objects {
+            if cipher.starts_with(tag) && seen.insert(<Id>::from(Sha256::digest(cipher))) {
+                controls.push(cipher.as_slice());
+                if controls.len() > 64 {
+                    return Err(WalletError::Limit);
+                }
+            }
+        }
+    }
+    Ok(controls)
+}
+
+fn check_retained_journal(
+    selected: &Statement,
+    committed: &[&Statement],
+    retained: &[Statement],
+) -> Result<()> {
+    if committed.len() > 64 || retained.len() > 64 {
+        return Err(WalletError::Limit);
+    }
+    let mut bindings = BTreeMap::new();
+    let mut parents = BTreeMap::new();
+    for statement in std::iter::once(selected).chain(committed.iter().copied()) {
+        if statement.pair != selected.pair || statement.capacity != selected.capacity {
+            return Err(WalletError::Network);
+        }
+        let mut binding = statement.native.clone();
+        binding.parent = [0; 32];
+        if bindings
+            .insert(binding.head, binding.clone())
+            .is_some_and(|old| old != binding)
+        {
+            return Err(WalletError::JournalRollback);
+        }
+        if statement.kind == PUBLISH && statement.native.parent != statement.native.head {
+            if parents
+                .insert(statement.native.head, statement.native.parent)
+                .is_some_and(|old| old != statement.native.parent)
+            {
+                return Err(WalletError::JournalRollback);
+            }
+        }
+    }
+    let mut ancestry = BTreeSet::new();
+    let mut head = selected.native.head;
+    while head != [0; 32] {
+        if !ancestry.insert(head) || ancestry.len() > 64 {
+            return Err(WalletError::JournalRollback);
+        }
+        head = *parents.get(&head).ok_or(WalletError::RecoveryGuarded)?;
+    }
+    for statement in retained {
+        // Inclusion of ciphertext is not semantic adoption. Only an exact
+        // authenticated committed transaction on the selected native ancestry
+        // may be treated as completed historical state. Unknown candidates,
+        // even same-head candidates, remain guarded for explicit reconciliation.
+        if !retained_by(selected, statement)
+            || !ancestry.contains(&statement.native.head)
+            || (statement != selected && !committed.contains(&statement))
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+    }
+    Ok(())
+}
+
+fn archive_objects(
+    current: &Statement,
+    retained: &Statement,
+    maps: &[BTreeMap<Association, &[u8]>; 2],
+) -> Result<Option<Vec<Vec<u8>>>> {
+    if retained.kind != PUBLISH || retained.native.head != current.native.head {
+        return Ok(None);
+    }
+    // A same-head FENCE changes only the parent relation. All archive and
+    // private/public selection bindings must still be identical.
+    let mut binding = retained.native.clone();
+    binding.parent = current.native.parent;
+    if binding != current.native {
+        return Err(WalletError::JournalRollback);
+    }
+    let mut groups = [Vec::new(), Vec::new()];
+    for domain in 0..2 {
+        let closure = &retained.closure[domain];
+        let root = maps[domain]
+            .get(&closure.root)
+            .ok_or(WalletError::Artifact)?;
+        // Ordinary delivery publications may name a delivery key as their
+        // root. The native producer's publication names its owner capsule.
+        if !root.starts_with(b"PNDRS12R\x03") {
+            return Ok(None);
+        }
+        let start = closure
+            .members
+            .iter()
+            .position(|a| *a == closure.root)
+            .ok_or(WalletError::Artifact)?;
+        // The exact native publication has capsule + chunks + its control.
+        // Later delivery/control publications are not alternate archive lists.
+        if closure.members.last() != Some(&retained.intents[domain]) {
+            return Err(WalletError::Artifact);
+        }
+        for member in &closure.members[start..closure.members.len() - 1] {
+            groups[domain].push(
+                maps[domain]
+                    .get(member)
+                    .ok_or(WalletError::Artifact)?
+                    .to_vec(),
+            );
+        }
+    }
+    if groups[0] != groups[1] || groups[0].len() < 2 || groups[0].len() > 24 {
+        return Err(WalletError::Artifact);
+    }
+    Ok(Some(std::mem::take(&mut groups[0])))
+}
+
+impl PinnedArchiveWorker {
+    /// Original-only DATA restoration. `current` must come from normal
+    /// authenticated journal enumeration/reconciliation, never a controller's
+    /// remembered selection. Its certificate is not freshness or write
+    /// authority: the returned store remains guarded until genuine history,
+    /// recovery FENCE and current two-provider authority activation succeed.
+    /// Every retained owner intent is checked; an unadopted candidate refuses
+    /// rather than silently losing a possible outgoing obligation.
+    pub(crate) fn recover_discovered_sender_archive(
+        &self,
+        original: &Original,
+        backend: &Path,
+        pair: &Pair,
+        current: &Committed,
+        committed_history: &[Committed],
+        providers: [&CatalogObjects; 2],
+        private_root: &Path,
+        absent_quarantine: &Path,
+    ) -> Result<GuardedJointRecovery> {
+        let selected = current.statement();
+        if pair.original != original.0
+            || selected.capacity != pair.capacity
+            || selected.pair != pair.identity().map_err(|_| WalletError::Network)?
+        {
+            return Err(WalletError::Network);
+        }
+        let maps = catalog_maps(pair, providers)?;
+        for domain in 0..2 {
+            for member in &selected.closure[domain].members {
+                maps[domain].get(member).ok_or(WalletError::Artifact)?;
+            }
+        }
+        let mut retained = Vec::new();
+        for cipher in owner_controls(pair, providers)? {
+            let plain = self.open_owner_record_for_capacity(
+                original,
+                backend,
+                cipher,
+                private_root,
+                pair.capacity,
+            )?;
+            let intent = Intent::parse_for_capacity(&plain, pair.capacity)
+                .map_err(|_| WalletError::Artifact)?;
+            retained.push(complete_statement(pair, intent, cipher, &maps)?);
+        }
+        let committed = committed_history
+            .iter()
+            .map(Committed::statement)
+            .collect::<Vec<_>>();
+        check_retained_journal(selected, &committed, &retained)?;
+        if !retained.contains(selected) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let mut found = None;
+        let mut publication = None;
+        for statement in &retained {
+            if let Some(objects) = archive_objects(selected, statement, &maps)? {
+                if found.as_ref().is_some_and(|old| old != &objects) {
+                    return Err(WalletError::JournalRollback);
+                }
+                found = Some(objects);
+                publication = Some(statement.native.clone());
+            }
+        }
+        let objects = found.ok_or(WalletError::RecoveryGuarded)?;
+        let publication = publication.ok_or(WalletError::RecoveryGuarded)?;
+        self.recover_sender_archive_bound(
+            original,
+            backend,
+            &objects[0],
+            &objects[1..],
+            private_root,
+            absent_quarantine,
+            Some(&publication),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cec_core::pndr_publication::{Closure, Domain, FENCE, NativeBinding};
+
+    fn pair() -> Pair {
+        Pair {
+            capacity: Capacity::S18LabV1,
+            original: [7; 160],
+            domains: [1u8, 2].map(|n| Domain {
+                service: [n; 32],
+                key: ed25519_dalek::SigningKey::from_bytes(&[n; 32])
+                    .verifying_key()
+                    .to_bytes(),
+                enrollment: [n + 2; 32],
+            }),
+        }
+    }
+    fn association(n: u8, bytes: &[u8]) -> Association {
+        let mut a = [n; 140];
+        a[32..36].copy_from_slice(&(bytes.len() as u32).to_be_bytes());
+        a[36..68].copy_from_slice(&Sha256::digest(bytes));
+        a
+    }
+    fn fixture() -> (Pair, Statement, [Vec<(Association, Vec<u8>)>; 2]) {
+        let pair = pair();
+        let objects = [
+            b"PNDRS12R\x03component-capsule".to_vec(),
+            vec![42; 64],
+            b"PNDRS12V\x03component-control".to_vec(),
+        ];
+        let providers = [0u8, 1].map(|domain| {
+            objects
+                .iter()
+                .enumerate()
+                .map(|(i, bytes)| (association(10 * domain + i as u8 + 1, bytes), bytes.clone()))
+                .collect::<Vec<_>>()
+        });
+        let closure = [0usize, 1].map(|domain| Closure {
+            root: providers[domain][0].0,
+            members: providers[domain].iter().map(|(a, _)| *a).collect(),
+            sets: vec![[domain as u8 + 1; 64]],
+        });
+        let statement = Statement {
+            capacity: pair.capacity,
+            pair: pair.identity().unwrap(),
+            request: [5; 32],
+            kind: PUBLISH,
+            generation: 1,
+            session: [6; 32],
+            native: NativeBinding {
+                parent: [0; 32],
+                head: [9; 32],
+                private_manifest: [10; 32],
+                public_record: [11; 32],
+                command: [12; 32],
+                command_kind: 3,
+                archive_digest: [13; 32],
+                archive_length: 100,
+            },
+            intents: [providers[0][2].0, providers[1][2].0],
+            closure,
+            expected: [[0; 112]; 2],
+            next_session: [0; 32],
+            next_grants: [[0; 32]; 2],
+        };
+        (pair, statement, providers)
+    }
+
+    #[test]
+    fn s19_second_domain_only_control_is_not_hidden() {
+        let (pair, statement, mut providers) = fixture();
+        let extra = b"PNDRS12V\x03second-domain-only".to_vec();
+        providers[1].push((association(40, &extra), extra.clone()));
+        let controls = owner_controls(&pair, [&providers[0], &providers[1]]).unwrap();
+        assert!(controls.len() == 2 && controls.contains(&extra.as_slice()));
+        let maps = catalog_maps(&pair, [&providers[0], &providers[1]]).unwrap();
+        assert!(matches!(
+            complete_statement(&pair, statement.intent().unwrap(), &extra, &maps),
+            Err(WalletError::Artifact)
+        ));
+    }
+
+    #[test]
+    fn s19_retained_ciphertext_does_not_adopt_unknown_candidate() {
+        let (_, selected, _) = fixture();
+        let mut unknown = selected.clone();
+        unknown.request = [41; 32];
+        unknown.native.head = [42; 32];
+        assert!(retained_by(&selected, &unknown));
+        assert!(matches!(
+            check_retained_journal(&selected, &[], &[unknown.clone()]),
+            Err(WalletError::RecoveryGuarded)
+        ));
+        // Even authentic commitment of a disjoint branch is not selected
+        // ancestry. Adding a certificate cannot stand in for native adoption.
+        assert!(matches!(
+            check_retained_journal(&selected, &[&unknown], &[unknown.clone()]),
+            Err(WalletError::RecoveryGuarded)
+        ));
+        unknown.native.head = selected.native.head;
+        assert!(matches!(
+            check_retained_journal(&selected, &[], &[unknown]),
+            Err(WalletError::RecoveryGuarded)
+        ));
+    }
+
+    #[test]
+    fn s19_missing_archive_dependency_and_changed_bytes_refuse() {
+        let (pair, statement, providers) = fixture();
+        let mut missing = providers.clone();
+        missing[1].remove(1);
+        let maps = catalog_maps(&pair, [&missing[0], &missing[1]]).unwrap();
+        assert!(matches!(
+            complete_statement(
+                &pair,
+                statement.intent().unwrap(),
+                &providers[0][2].1,
+                &maps
+            ),
+            Err(WalletError::Artifact)
+        ));
+        let mut changed = providers.clone();
+        changed[1][1].1[0] ^= 1;
+        assert!(matches!(
+            catalog_maps(&pair, [&changed[0], &changed[1]]),
+            Err(WalletError::Artifact)
+        ));
+    }
+
+    #[test]
+    fn s19_same_head_fence_selects_exact_original_capsule_and_chunks() {
+        let (pair, publication, providers) = fixture();
+        let mut fence = publication.clone();
+        fence.kind = FENCE;
+        fence.native.parent = fence.native.head;
+        let maps = catalog_maps(&pair, [&providers[0], &providers[1]]).unwrap();
+        assert!(
+            check_retained_journal(
+                &fence,
+                &[&publication],
+                &[publication.clone(), fence.clone()]
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            check_retained_journal(&fence, &[], &[fence.clone()]),
+            Err(WalletError::RecoveryGuarded)
+        ));
+        let recovered = archive_objects(&fence, &publication, &maps)
+            .unwrap()
+            .unwrap();
+        assert!(
+            recovered
+                == providers[0][..2]
+                    .iter()
+                    .map(|(_, b)| b.clone())
+                    .collect::<Vec<_>>()
+        );
+        assert!(archive_objects(&fence, &fence, &maps).unwrap().is_none());
+    }
+}

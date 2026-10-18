@@ -9,11 +9,12 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-const ROOTS: [&str; 4] = [
+const ROOTS: [&str; 5] = [
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/attempt-01",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/resumption-01",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S18/attempt-01",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S18/attempt-02",
+    "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S19/attempt-01",
 ];
 const TAG: &[u8] = b"PNDRS17A\x01";
 const S18_TAG: &[u8] = b"PNDRS17A\x02";

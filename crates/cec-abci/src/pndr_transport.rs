@@ -202,7 +202,8 @@ fn observation(raw: &[u8]) -> Result<Observation> {
     r.end()?;
     Ok(Observation { snapshot, suffix })
 }
-fn publication(raw: &[u8], capacity: Capacity) -> Result<Publication> {
+/// Decode bounded publication DATA; callers must authenticate all five records.
+pub fn publication(raw: &[u8], capacity: Capacity) -> Result<Publication> {
     let mut r = Reader::new(raw);
     let statement = r.blob(capacity.max_statement())?.to_vec();
     if r.byte()? != 5 {

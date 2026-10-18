@@ -793,7 +793,15 @@ pub(crate) fn coordinator_request_for_capacity(
         return Err(Error::Incomplete);
     }
     let mut stream = UnixStream::connect(endpoint).map_err(|_| Error::Authority)?;
-    let timeout = Some(std::time::Duration::from_secs(120));
+    // S19 original discovery audits every retained object in both finite
+    // catalogs. Give that new DATA operation the same finite budget as the
+    // native publication transport; existing operations retain their budget.
+    let seconds = if op == 32 && capacity == Capacity::S18LabV1 {
+        600
+    } else {
+        120
+    };
+    let timeout = Some(std::time::Duration::from_secs(seconds));
     stream
         .set_read_timeout(timeout)
         .and_then(|_| stream.set_write_timeout(timeout))
@@ -806,9 +814,17 @@ pub(crate) fn coordinator_request_for_capacity(
         .and_then(|_| stream.shutdown(std::net::Shutdown::Write))
         .map_err(|_| Error::Authority)?;
     let mut magic = [0; b"PNDR-NATIVE-COORD-RESULT-v1\n".len()];
-    stream
-        .read_exact(&mut magic)
-        .map_err(|_| Error::Authority)?;
+    stream.read_exact(&mut magic).map_err(|error| {
+        if op == 32
+            && matches!(
+                error.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            )
+        {
+            eprintln!("S19_DISCOVERY_IO_TIMEOUT=HEADER");
+        }
+        Error::Authority
+    })?;
     if &magic != b"PNDR-NATIVE-COORD-RESULT-v1\n" {
         return Err(Error::Authority);
     }

@@ -19,6 +19,7 @@ pub const PRIVATE_S17_RESUMPTION: &str =
 pub const PRIVATE_S18: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S18/attempt-01";
 pub const PRIVATE_S18_NEXT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S18/attempt-02";
+pub const PRIVATE_S19: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S19/attempt-01";
 pub const PRIVATE_S13: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S13/attempt-01";
 pub fn is_s17_path(path: &Path) -> bool {
     path.is_absolute()
@@ -37,6 +38,16 @@ pub fn is_s18_path(path: &Path) -> bool {
         && [PRIVATE_S18, PRIVATE_S18_NEXT]
             .iter()
             .any(|root| path.starts_with(root))
+        && path.components().all(|part| {
+            matches!(
+                part,
+                std::path::Component::Normal(_) | std::path::Component::RootDir
+            )
+        })
+}
+pub fn is_s19_path(path: &Path) -> bool {
+    path.is_absolute()
+        && path.starts_with(PRIVATE_S19)
         && path.components().all(|part| {
             matches!(
                 part,
@@ -92,7 +103,8 @@ pub fn inside(path: &Path) -> Result<()> {
             && (path.starts_with(PRIVATE)
                 || path.starts_with(PRIVATE_S13)
                 || is_s17_path(path)
-                || is_s18_path(path))
+                || is_s18_path(path)
+                || is_s19_path(path))
             && path.components().all(|c| {
                 matches!(
                     c,
@@ -236,7 +248,7 @@ fn provision_domain(
 ) -> Result<Original> {
     inside(root)?;
     let expanded = capacity == v::wire::Capacity::S18LabV1;
-    need(!expanded || root.starts_with(PRIVATE_S18_NEXT))?;
+    need(!expanded || root.starts_with(PRIVATE_S18_NEXT) || is_s19_path(root))?;
     let namespace = random()?;
     let stages = [random()?, random()?, random()?];
     let mut grants = Vec::new();
@@ -955,7 +967,7 @@ pub fn provision_s18_domain(
 }
 
 /// Prospective, explicitly selected S18 capacity. This can provision only the
-/// fresh attempt-02 root; retained attempt-01 capabilities are never rewritten.
+/// fresh S18 attempt-02 or S19 root; retained capabilities are never rewritten.
 pub fn provision_s18_capacity_domain(
     root: &Path,
     network: p::Id,
@@ -967,10 +979,11 @@ pub fn provision_s18_capacity_domain(
 ) -> Result<Original> {
     need(
         capacity == v::wire::Capacity::S18LabV1
-            && root.starts_with(PRIVATE_S18_NEXT)
-            && clock_path.starts_with(PRIVATE_S18_NEXT)
-            && is_s18_path(root)
-            && is_s18_path(clock_path),
+            && ((root.starts_with(PRIVATE_S18_NEXT)
+                && clock_path.starts_with(PRIVATE_S18_NEXT)
+                && is_s18_path(root)
+                && is_s18_path(clock_path))
+                || (is_s19_path(root) && is_s19_path(clock_path))),
     )?;
     provision_domain(
         root,

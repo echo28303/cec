@@ -38,6 +38,8 @@ mod pndr_s17_sender_controls;
 mod pndr_s18_capacity;
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]
 mod pndr_s18_local_network;
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+mod pndr_s19_recovery;
 #[cfg(feature = "pndr-send-candidate")]
 pub(crate) mod pndr_seal;
 #[cfg(feature = "pndr-send-candidate")]

@@ -719,6 +719,57 @@ fn escape_lookup_returns_retained_signed_decision_after_fence() -> R {
 }
 
 #[test]
+#[ignore = "S19 requires a fresh private component parent"]
+fn escape_after_fence_uses_and_retains_successor_epoch() -> R {
+    eprintln!("S19_ESCAPE_TEST_STAGE=1");
+    let mut f = escape_lookup_fixture("s19-successor-escape")?;
+    eprintln!("S19_ESCAPE_TEST_STAGE=2");
+    f.bootstrap()?;
+    eprintln!("S19_ESCAPE_TEST_STAGE=3");
+    let fence = f.statement(w::FENCE)?;
+    let committed = f.commit(&fence)?;
+    eprintln!("S19_ESCAPE_TEST_STAGE=4");
+    let writer = f
+        .s(0)?
+        .publication_writer(&f.d[0].credentials.recovery, &committed)?;
+    eprintln!("S19_ESCAPE_TEST_STAGE=5");
+    let mut intent = escape_intent(&f, &committed)?;
+    intent.generation = fence.generation.checked_add(1).ok_or(Error::Invalid)?;
+    intent.session = fence.next_session;
+    need(matches!(
+        f.s(0)?
+            .publication_escape(&f.d[0].credentials.writer, &intent),
+        Err(Error::Stale)
+    ))?;
+    eprintln!("S19_ESCAPE_TEST_STAGE=6");
+    let decision = f.s(0)?.publication_escape(&writer, &intent)?;
+    eprintln!("S19_ESCAPE_TEST_STAGE=7");
+    v::send_wire::EscapeDecision::verify(&decision, &f.pair, &intent)
+        .map_err(|_| Error::Invalid)?;
+    let oracle = f.s(0)?.test_publication_oracle()?;
+    let metadata = f.s(0)?.test_publication_metadata()?;
+    need(f.s(0)?.publication_escape(&writer, &intent)? == decision)?;
+    need(f.s(0)?.test_publication_oracle()? == oracle)?;
+    need(f.s(0)?.test_publication_metadata()? == metadata)?;
+    eprintln!("S19_ESCAPE_TEST_STAGE=8");
+    f.reopen()?;
+    eprintln!("S19_ESCAPE_TEST_STAGE=9");
+    need(f.s(0)?.publication_escape(&writer, &intent)? == decision)?;
+    let mut expected = vec![1];
+    expected.extend((decision.len() as u32).to_be_bytes());
+    expected.extend(&decision);
+    need(escape_lookup(&f, &intent)? == expected)?;
+    let next_fence = f.statement(w::FENCE)?;
+    f.commit(&next_fence)?;
+    need(matches!(
+        f.s(0)?.publication_escape(&writer, &intent),
+        Err(Error::Stale)
+    ))?;
+    f.reopen()?;
+    need(escape_lookup(&f, &intent)? == expected)
+}
+
+#[test]
 #[ignore = "S17 requires a fresh private component parent"]
 fn escape_lookup_refuses_missing_or_corrupt_retained_index() -> R {
     for (label, corruption) in [

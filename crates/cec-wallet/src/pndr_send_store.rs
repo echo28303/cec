@@ -62,6 +62,35 @@ const OUTBOX: &[u8] = b"p/nd1-send-outbox/";
 const FRAMES: &[u8] = b"p/nd1-send-frames/";
 
 impl WalletStore {
+    /// Enumerate the recovered journal itself. A restorer is not supplied the
+    /// lost device's command identifiers as an out-of-band recovery input.
+    pub(crate) fn pndr_send_commands(&mut self, limit: usize) -> Result<Vec<Id>> {
+        self.ensure_committed()?;
+        if limit == 0 || limit > 256 {
+            return Err(WalletError::Limit);
+        }
+        let mut cursor = None;
+        let mut commands = Vec::new();
+        loop {
+            let page =
+                self.engine
+                    .prefix(REQUEST, cursor.as_ref(), 32, indexed_store::MAX_PAGE_BYTES)?;
+            for (k, raw) in page.rows {
+                let request: SendRequestData = decode(&raw)?;
+                if k != key(REQUEST, &request.command) {
+                    return Err(WalletError::Artifact);
+                }
+                commands.push(request.command);
+                if commands.len() > limit {
+                    return Err(WalletError::Limit);
+                }
+            }
+            cursor = page.next;
+            if cursor.is_none() {
+                return Ok(commands);
+            }
+        }
+    }
     pub(crate) fn pndr_send_request(&mut self, command: &Id) -> Result<Option<SendRequestData>> {
         self.ensure_committed()?;
         self.optional(&key(REQUEST, command))

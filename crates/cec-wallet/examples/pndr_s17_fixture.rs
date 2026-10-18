@@ -862,13 +862,16 @@ fn finalize(helper: &Path, out: &Path, released: &Path) -> Check {
 fn finalize_next(helper: &Path, out: &Path, released: &Path, hop: u8) -> Check {
     use cec_abci::{genesis::ApplicationGenesis, observer::VerifiedReplay};
     private_directory(out)?;
+    let s18 =
+        out == Path::new(
+            "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S18/attempt-02/offline-07/source",
+        ) && hop <= 1;
+    let s19 = hop == 0
+        && out.starts_with("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S19/attempt-01")
+        && out.file_name() == Some(std::ffi::OsStr::new("source"))
+        && out.canonicalize().is_ok_and(|canonical| canonical == out);
     need(
-        hop <= 1
-            && out
-                == Path::new(
-                    "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S18/attempt-02/offline-07/source",
-                )
-            && released == out.join(format!("offline-hop-{hop}-candidate.bin")),
+        (s18 || s19) && released == out.join(format!("offline-hop-{hop}-candidate.bin")),
         "OFFLINE_CAPACITY_SCOPE",
     )?;
     let before_height = 3 + u64::from(hop) * 3;

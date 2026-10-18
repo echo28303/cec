@@ -6,9 +6,9 @@ use super::*;
 pub(super) struct DeliveryService {
     pub endpoint: PathBuf,
     pub catalog: c::Enrollment,
-    put: p::Capability,
-    stage: a::Permission,
-    sponsor: a::Permission,
+    pub(super) put: p::Capability,
+    pub(super) stage: a::Permission,
+    pub(super) sponsor: a::Permission,
 }
 pub(super) struct RecipientDelivery {
     pub pair: w::Pair,
@@ -46,6 +46,28 @@ impl DeliveryService {
     }
 }
 impl RecipientDelivery {
+    pub(super) fn from_recovery(
+        pair: w::Pair,
+        services: [DeliveryService; 2],
+        work: PathBuf,
+        clock: PathBuf,
+        existing: bool,
+    ) -> Result<Self> {
+        if !existing {
+            std::fs::create_dir(&work).map_err(|_| Error::StorageUnavailable)?;
+            std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o700))
+                .map_err(|_| Error::StorageUnavailable)?;
+        }
+        pndr_mailbox::private_root(&work)?;
+        Ok(Self {
+            pair,
+            services,
+            work,
+            clock,
+            protection_seconds: 80,
+            m: Metrics::default(),
+        })
+    }
     pub fn catalog(&self, domain: usize) -> Result<c::VerifiedCatalogPrefix> {
         let service = self.services.get(domain).ok_or(Error::Invalid)?;
         catalog(&service.endpoint, &service.catalog, &self.m)
