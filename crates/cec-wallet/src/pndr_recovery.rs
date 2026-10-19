@@ -915,11 +915,22 @@ fn audit_joint_financial_history(
                 let mut bytes = Zeroizing::new(Vec::new());
                 store.stream_blob(&blob, &mut *bytes)?;
                 let raw = if matches!(kind, HistoryKind::Receipts) {
-                    let receipt = cec_core::certificate::Receipt::decode(
+                    // The independently verified genesis selects the receipt
+                    // format, just as it selects the payment verifier below.
+                    let descriptor = genesis.ledger().descriptor();
+                    let receipt_profile = descriptor.receipt_profile();
+                    let max_payment =
+                        if receipt_profile == cec_core::certificate::ReceiptProfile::Legacy {
+                            descriptor.payment_bytes()
+                        } else {
+                            descriptor.limits().max_transaction_bytes
+                        };
+                    let receipt = cec_core::certificate::Receipt::decode_selected(
                         &bytes,
                         &native,
-                        genesis.ledger().descriptor().roster(),
-                        genesis.ledger().descriptor().payment_bytes(),
+                        descriptor.roster(),
+                        max_payment,
+                        receipt_profile,
                     )
                     .map_err(|_| WalletError::Receipt)?;
                     receipt.payment
@@ -1356,9 +1367,18 @@ pub(crate) fn retained_parent_projections(
 
 #[cfg(feature = "pndr-send-candidate")]
 pub(crate) fn retained_parent_projections_from_data(
-    mut reader: IndexedStore,
+    reader: IndexedStore,
     command: Id,
 ) -> Result<(Zeroizing<Vec<u8>>, Zeroizing<Vec<u8>>)> {
+    let mut data = retained_projection_store(reader)?;
+    Ok((
+        retained_signed_projection(&mut data, command)?,
+        retained_pending_projection(&mut data, command)?,
+    ))
+}
+
+#[cfg(feature = "pndr-send-candidate")]
+pub(crate) fn retained_projection_store(mut reader: IndexedStore) -> Result<WalletStore> {
     // Only an existing immutable FrozenExport reader may reach this helper.
     if !matches!(
         reader.check_native_writable(),
@@ -1368,7 +1388,7 @@ pub(crate) fn retained_parent_projections_from_data(
     }
     let metadata: Metadata = decode(reader.metadata()?)?;
     metadata.validate()?;
-    let mut data = WalletStore {
+    Ok(WalletStore {
         committed_generation: reader.generation(),
         engine: reader,
         metadata,
@@ -1377,11 +1397,56 @@ pub(crate) fn retained_parent_projections_from_data(
         final_operation_failure: None,
         #[cfg(test)]
         intent_reservation_failure: None,
-    };
-    Ok((
-        retained_signed_projection(&mut data, command)?,
-        retained_pending_projection(&mut data, command)?,
-    ))
+    })
+}
+
+#[cfg(feature = "pndr-send-candidate")]
+pub(crate) fn retained_signed_projection_from_data(
+    reader: IndexedStore,
+    command: Id,
+) -> std::result::Result<Zeroizing<Vec<u8>>, (&'static str, WalletError)> {
+    let mut data = retained_projection_store(reader).map_err(|error| ("SNAPSHOT_AUDIT", error))?;
+    retained_signed_projection_diagnosed(&mut data, command)
+}
+
+/// Compare complete immutable DATA at exactly the selected generation. The
+/// original live handle keeps its lease and all writer/currentness checks;
+/// the snapshot is not an authority capability and cannot escape this call.
+#[cfg(feature = "pndr-send-candidate")]
+pub(crate) fn selected_signed_projection_diagnosed(
+    current: &mut WalletStore,
+    selected: Id,
+    generation: u64,
+    command: Id,
+) -> std::result::Result<Zeroizing<Vec<u8>>, (&'static str, WalletError)> {
+    let snapshot = (|| -> Result<_> {
+        current.ensure_committed()?;
+        current.engine.check_joint_selection(selected)?;
+        if current.generation() != generation {
+            return Err(WalletError::JournalRollback);
+        }
+        let head = current.joint_head()?;
+        let context = head.expected_context().clone();
+        let wallet = head
+            .wallet_identity()
+            .map_err(crate::indexed_store::joint_error)?;
+        let frozen = current.engine.prepare_export()?;
+        if frozen.selection_hash() != selected || frozen.generation() != generation {
+            return Err(WalletError::JournalRollback);
+        }
+        Ok((frozen, context, wallet))
+    })()
+    .map_err(|error| ("SNAPSHOT_SELECTION", error))?;
+    let (frozen, context, wallet) = snapshot;
+    let projection = frozen.retained_signed_projection_diagnosed(&context, wallet, command)?;
+    current
+        .engine
+        .check_joint_selection(selected)
+        .map_err(|error| ("SNAPSHOT_SELECTION_AFTER", error))?;
+    if current.generation() != generation {
+        return Err(("SNAPSHOT_SELECTION_AFTER", WalletError::JournalRollback));
+    }
+    Ok(projection)
 }
 
 #[cfg(feature = "pndr-send-candidate")]
@@ -1389,17 +1454,42 @@ pub(crate) fn retained_signed_projection(
     store: &mut WalletStore,
     command: Id,
 ) -> Result<Zeroizing<Vec<u8>>> {
+    retained_signed_projection_diagnosed(store, command).map_err(|(_, error)| error)
+}
+
+/// Keep the exact typed failure and bounded access label until the private
+/// caller captures it. No wallet DATA or debug formatting enters diagnostics.
+#[cfg(feature = "pndr-send-candidate")]
+pub(crate) fn retained_signed_projection_diagnosed(
+    store: &mut WalletStore,
+    command: Id,
+) -> std::result::Result<Zeroizing<Vec<u8>>, (&'static str, WalletError)> {
     let request = store
-        .pndr_send_request(&command)?
-        .ok_or(WalletError::Artifact)?;
-    let intent = store.intent_data(&command)?;
-    let outbox = store.pndr_outbox(&command)?.ok_or(WalletError::Artifact)?;
-    let frames = store.pndr_frames(&command)?.ok_or(WalletError::Artifact)?;
+        .pndr_send_request(&command)
+        .and_then(|row| row.ok_or(WalletError::Artifact))
+        .map_err(|error| ("REQUEST", error))?;
+    let intent = store
+        .intent_data(&command)
+        .map_err(|error| ("INTENT", error))?;
+    let outbox = store
+        .pndr_outbox(&command)
+        .and_then(|row| row.ok_or(WalletError::Artifact))
+        .map_err(|error| ("OUTBOX", error))?;
+    let frames = store
+        .pndr_frames(&command)
+        .and_then(|row| row.ok_or(WalletError::Artifact))
+        .map_err(|error| ("FRAMES", error))?;
     let mut locks = Vec::new();
     for nf in &intent.inputs {
-        locks.push((*nf, store.lock_data(nf)?.ok_or(WalletError::Artifact)?));
+        let lock = store
+            .lock_data(nf)
+            .and_then(|row| row.ok_or(WalletError::Artifact))
+            .map_err(|error| ("LOCKS", error))?;
+        locks.push((*nf, lock));
     }
-    let financial = store.financial_metadata_bytes()?;
+    let financial = store
+        .financial_metadata_bytes()
+        .map_err(|error| ("FINANCIAL_METADATA", error))?;
     Ok(Zeroizing::new(
         serde_json::to_vec(&(
             store.generation(),
@@ -1410,7 +1500,7 @@ pub(crate) fn retained_signed_projection(
             locks,
             financial.as_slice(),
         ))
-        .map_err(|_| WalletError::Artifact)?,
+        .map_err(|_| ("SERIALIZE", WalletError::Artifact))?,
     ))
 }
 
@@ -2574,6 +2664,29 @@ impl PinnedArchiveWorker {
         absent_quarantine: &Path,
         selected: Option<&cec_core::pndr_publication::NativeBinding>,
     ) -> Result<GuardedJointRecovery> {
+        self.recover_sender_archive_bound_mode(
+            original,
+            backend,
+            capsule,
+            stream_parts,
+            private_root,
+            absent_quarantine,
+            selected,
+            false,
+        )
+    }
+
+    fn recover_sender_archive_bound_mode(
+        &self,
+        original: &Original,
+        backend: &Path,
+        capsule: &[u8],
+        stream_parts: &[Vec<u8>],
+        private_root: &Path,
+        quarantine: &Path,
+        selected: Option<&cec_core::pndr_publication::NativeBinding>,
+        resume_existing: bool,
+    ) -> Result<GuardedJointRecovery> {
         if selected.is_some_and(|native| {
             !matches!(native.command_kind, 1 | 2 | 3)
                 || (native.command_kind == 3 && native.parent != [0; 32])
@@ -2634,7 +2747,14 @@ impl PinnedArchiveWorker {
                 return Err(WalletError::JournalRollback);
             }
         }
-        let guarded = import_joint(original, &raw, &archive, absent_quarantine, None)?;
+        let guarded = if resume_existing {
+            // This explicit resume path independently decrypted the original
+            // archive above. Reopen only that exact selected DATA; never run
+            // reconstruction against a nonempty recovery destination.
+            reopen_guarded_joint(original, &raw, &archive, quarantine)?
+        } else {
+            import_joint(original, &raw, &archive, quarantine, None)?
+        };
         if let Some(native) = selected {
             let head = guarded.store.joint_head()?;
             let private = head.private_selection().map_err(|_| WalletError::History)?;

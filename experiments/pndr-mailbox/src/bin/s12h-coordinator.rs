@@ -2205,6 +2205,32 @@ impl Coordinator {
         slot: usize,
         bytes: &[u8],
     ) -> Result<a::Association> {
+        // Test-fixture diagnostics retain the exact production expressions and
+        // deadlines. Ordinary builds compile only the original operations.
+        macro_rules! traced {
+            ($stage:literal, $action:expr) => {{
+                #[cfg(test)]
+                {
+                    s17::deposit_stage(i, ordinal, $stage, || $action)
+                }
+                #[cfg(not(test))]
+                {
+                    $action
+                }
+            }};
+        }
+        macro_rules! exchange {
+            ($op:literal, $permission:expr, $request:expr, $body:expr) => {{
+                #[cfg(test)]
+                {
+                    s17::deposit_ten(self, i, ordinal, $op, $permission, $request, $body)
+                }
+                #[cfg(not(test))]
+                {
+                    self.ten(i, $op, $permission, $request, $body)
+                }
+            }};
+        }
         let receipt_path = dir.join(format!("receipt-{i}-{ordinal:02}"));
         let q = self.id(&dir.join(format!("request-{i}-{ordinal:02}")))?;
         let service = &self.services[i];
@@ -2237,41 +2263,54 @@ impl Coordinator {
                 admitted_at: now,
                 expires: expiry,
             };
-            let ticket = a::Ticket::verify(
-                &self.ten(
-                    i,
-                    1,
-                    stage,
-                    q,
-                    &a::reserve_body(q, fields.length, digest, expiry),
-                )?,
-                &service.enrollment.pin,
-                &fields,
-                &self.m,
+            let ticket_raw = exchange!(
+                1,
+                stage,
+                q,
+                &a::reserve_body(q, fields.length, digest, expiry)
+            )?;
+            let ticket = traced!(
+                "ticket_verify",
+                a::Ticket::verify(&ticket_raw, &service.enrollment.pin, &fields, &self.m)
             )?;
             let mut body = ticket.bytes().to_vec();
             body.extend(bytes);
-            let receipt = self.ten(i, 2, stage, q, &body)?;
-            let verified = p::Receipt::verify(
+            let receipt = exchange!(2, stage, q, &body)?;
+            let verified = traced!(
+                "receipt_verify",
+                p::Receipt::verify(
+                    &receipt,
+                    &service.enrollment.pin,
+                    &service.enrollment.namespace,
+                    &q,
+                    &self.m,
+                )
+            )?;
+            traced!(
+                "receipt_bytes_verify",
+                verified.verify_bytes(bytes, &self.m)
+            )?;
+            traced!("receipt_write", l::write(&receipt_path, &receipt))?;
+            receipt
+        };
+        let verified = traced!(
+            "retained_receipt_verify",
+            p::Receipt::verify(
                 &receipt,
                 &service.enrollment.pin,
                 &service.enrollment.namespace,
                 &q,
                 &self.m,
-            )?;
-            verified.verify_bytes(bytes, &self.m)?;
-            l::write(&receipt_path, &receipt)?;
-            receipt
-        };
-        let verified = p::Receipt::verify(
-            &receipt,
-            &service.enrollment.pin,
-            &service.enrollment.namespace,
-            &q,
-            &self.m,
+            )
         )?;
-        verified.verify_bytes(bytes, &self.m)?;
-        l::need(verified.fields().put_grant == service.puts[slot].grant().id)?;
+        traced!(
+            "retained_bytes_verify",
+            verified.verify_bytes(bytes, &self.m)
+        )?;
+        traced!(
+            "grant_verify",
+            l::need(verified.fields().put_grant == service.puts[slot].grant().id)
+        )?;
         Ok(a::Association::from_receipt(&verified))
     }
     fn protect(

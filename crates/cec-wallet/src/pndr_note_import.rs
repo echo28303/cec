@@ -51,14 +51,10 @@ fn atomic_sender_change(
     association: &ImportAssociation,
     tx: Id,
     value: u64,
+    expected: &crate::wallet_store::pndr_send_store::RetainedSenderChange,
 ) -> Result<()> {
-    if !note.internal
-        || note.action != 1
-        || note.origin != tx
-        || note.value != value
-        || association.tid != tx
-        || association.action != 1
-    {
+    expected.check(tx, note, association)?;
+    if !note.internal || note.origin != tx || note.value != value || association.tid != tx {
         return Err(WalletError::Note);
     }
     Ok(())
@@ -551,10 +547,7 @@ impl WalletV2 {
         self.pndr_context(view)?;
         atomic_sender_selection(&inclusion, view.selection_hash(), self.store.generation())?;
         self.store.check_joint_selection(inclusion.selection_hash)?;
-        let outbox = self
-            .store
-            .pndr_outbox(&command)?
-            .ok_or(WalletError::Artifact)?;
+        let (outbox, expected_change) = self.store.pndr_outbox_with_change(&command)?;
         let intent = self.store.intent_data(&command)?;
         let frames = self
             .store
@@ -605,7 +598,13 @@ impl WalletV2 {
         {
             return Err(WalletError::Note);
         }
-        atomic_sender_change(&note, &association, outbox.tx, intent.change)?;
+        atomic_sender_change(
+            &note,
+            &association,
+            outbox.tx,
+            intent.change,
+            &expected_change,
+        )?;
         let nf = note.nullifier;
         self.pndr_eligibility_context(view, nf)?;
         // Use exactly the ordinary eligibility proof before anything is retired.
@@ -617,6 +616,7 @@ impl WalletV2 {
         self.store.check_joint_selection(inclusion.selection_hash)?;
         self.store.pndr_complete_sender_import(
             outbox.tx,
+            &expected_change,
             &inclusion.consumed,
             planned,
             plan.state,
@@ -793,47 +793,64 @@ mod atomic_sender_completion_tests {
     }
     #[test]
     fn atomic_sender_completion_checks_exact_native_change_shape_before_retirement() {
-        let tx = [1; 32];
-        let note = NoteData {
-            origin: tx,
-            action: 1,
-            nullifier: [2; 32],
-            commitment: [3; 32],
-            recipient: vec![4; 43],
-            value: 5,
-            rho: [6; 32],
-            rseed: [7; 32],
-            note_version: 3,
-            internal: true,
-            position: Some(1),
-        };
-        let association = ImportAssociation {
-            network: [8; 32],
-            genesis: [9; 32],
-            profile: [10; 32],
-            eid: [11; 32],
-            tid: tx,
-            action: 1,
-            commitment: note.commitment,
-            nullifier: note.nullifier,
-            position: 1,
-            accepted_height: 1,
-            accepted_state: [12; 32],
-            memo: vec![],
-        };
-        atomic_sender_change(&note, &association, tx, 5).unwrap();
-        for field in 0..4 {
-            let mut wrong = note.clone();
-            match field {
-                0 => wrong.origin = [99; 32],
-                1 => wrong.value = 6,
-                2 => wrong.internal = false,
-                _ => wrong.action = 0,
+        for slot in 0..=1 {
+            let tx = [1; 32];
+            let note = NoteData {
+                origin: tx,
+                action: slot,
+                nullifier: [2; 32],
+                commitment: [3; 32],
+                recipient: vec![4; 43],
+                value: 5,
+                rho: [6; 32],
+                rseed: [7; 32],
+                note_version: 3,
+                internal: true,
+                position: Some(1),
+            };
+            let association = ImportAssociation {
+                network: [8; 32],
+                genesis: [9; 32],
+                profile: [10; 32],
+                eid: [11; 32],
+                tid: tx,
+                action: slot,
+                commitment: note.commitment,
+                nullifier: note.nullifier,
+                position: 1,
+                accepted_height: 1,
+                accepted_state: [12; 32],
+                memo: vec![],
+            };
+            let expected = crate::wallet_store::pndr_send_store::RetainedSenderChange::fixture(
+                &note,
+                &association,
+            );
+            atomic_sender_change(&note, &association, tx, 5, &expected).unwrap();
+            for field in 0..8 {
+                let mut wrong = note.clone();
+                match field {
+                    0 => wrong.origin = [99; 32],
+                    1 => wrong.value = 6,
+                    2 => wrong.internal = false,
+                    3 => wrong.action = 1 - slot,
+                    4 => wrong.commitment = [99; 32],
+                    5 => wrong.rho = [99; 32],
+                    6 => wrong.rseed = [99; 32],
+                    _ => wrong.recipient[0] ^= 1,
+                }
+                assert!(atomic_sender_change(&wrong, &association, tx, 5, &expected).is_err());
             }
-            assert!(atomic_sender_change(&wrong, &association, tx, 5).is_err());
+            for field in 0..4 {
+                let mut wrong = association.clone();
+                match field {
+                    0 => wrong.tid = [99; 32],
+                    1 => wrong.action = 1 - slot,
+                    2 => wrong.eid = [99; 32],
+                    _ => wrong.position += 1,
+                }
+                assert!(atomic_sender_change(&note, &wrong, tx, 5, &expected).is_err());
+            }
         }
-        let mut wrong = association;
-        wrong.tid = [99; 32];
-        assert!(atomic_sender_change(&note, &wrong, tx, 5).is_err());
     }
 }

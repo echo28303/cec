@@ -356,6 +356,7 @@ impl WalletStore {
     pub(crate) fn pndr_complete_sender_import(
         &mut self,
         tx: Id,
+        expected: &pndr_send_store::RetainedSenderChange,
         consumed: &[Id],
         planned: PlannedDelivery,
         state: DeliveryState,
@@ -366,10 +367,10 @@ impl WalletStore {
         if self.generation() != planned.generation {
             return Err(WalletError::JournalRollback);
         }
+        expected.check(tx, &note, &association)?;
         if state.disposition != ImportDisposition::Imported
             || state.nullifier != Some(note.nullifier)
             || !note.internal
-            || note.action != 1
             || note.origin != tx
             || association.tid != tx
             || consumed.contains(&note.nullifier)

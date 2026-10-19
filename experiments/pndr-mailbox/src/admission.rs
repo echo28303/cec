@@ -1448,6 +1448,36 @@ impl Store {
         }
         Ok(latest.clone())
     }
+    /// Validate one closure against one freshly reconstructed ledger. The
+    /// ledger is confined to this call; authorizing callers still hold
+    /// Store.write, and an unlocked precheck still requires its locked recheck.
+    /// Keep each reference's checks in order, including currentness and the
+    /// caller's membership checks, before examining the next reference.
+    pub(super) fn with_retained_protections(
+        &self,
+        references: &[[u8; 64]],
+        current: bool,
+        mut check: impl FnMut(&Protected) -> Result<()>,
+    ) -> Result<()> {
+        if references.is_empty() {
+            return Ok(());
+        }
+        let ledger = self.ledger()?;
+        for raw in references {
+            let grant: Id = raw[..32].try_into().map_err(|_| Error::Invalid)?;
+            let request: Id = raw[32..].try_into().map_err(|_| Error::Invalid)?;
+            let original = ledger
+                .sets
+                .get(&key(b'P', &[&grant, &request]))
+                .ok_or(Error::Denied)?;
+            let latest = ledger.latest(original);
+            if current {
+                latest.current_at(self.now(&ledger)?)?;
+            }
+            check(latest)?;
+        }
+        Ok(())
+    }
     // Nonlocking, independently reconstructed from validated funded source rows.
     // Called only with Store's mutation mutex held, or before publication at open.
     pub(super) fn catalog_sources(&self) -> Result<Vec<(u8, Vec<u8>)>> {

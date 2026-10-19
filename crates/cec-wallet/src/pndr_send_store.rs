@@ -45,6 +45,73 @@ pub(crate) struct SignedOutboxData {
 pub(crate) enum ExposurePresumption {
     PotentialExternalExposure,
 }
+/// Exact retained change, minted only after the outbox's public-payment and
+/// internal-ownership checks. This is DATA binding, not release authority.
+pub(crate) struct RetainedSenderChange {
+    package: nd1::Package,
+    reference: nd1::Reference,
+}
+impl RetainedSenderChange {
+    pub(crate) fn check(
+        &self,
+        tx: Id,
+        note: &NoteData,
+        association: &pndr_import::ImportAssociation,
+    ) -> Result<()> {
+        let p = &self.package;
+        let r = &self.reference;
+        if p.role != 2
+            || p.slot > 1
+            || r.slot != p.slot
+            || r.eid != p.eid
+            || r.tid != tx
+            || !note.internal
+            || note.origin != tx
+            || note.action != p.slot
+            || association.action != p.slot
+            || association.tid != tx
+            || association.eid != p.eid
+            || note.commitment != p.opening.cmx
+            || note.rho != p.opening.rho
+            || note.rseed != p.opening.rseed
+            || note.value != p.opening.value
+            || note.recipient.as_slice() != p.opening.address
+            || note.note_version != p.opening.version
+            || association.commitment != note.commitment
+            || association.nullifier != note.nullifier
+            || note.position != Some(association.position)
+        {
+            return Err(WalletError::Note);
+        }
+        Ok(())
+    }
+    // Structural storage tests do not claim envelope or native authentication.
+    #[cfg(test)]
+    pub(crate) fn fixture(note: &NoteData, association: &pndr_import::ImportAssociation) -> Self {
+        Self {
+            package: nd1::Package {
+                role: 2,
+                eid: association.eid,
+                slot: note.action,
+                generation: 1,
+                opening: cec_crypto::pndr_private::Opening {
+                    version: note.note_version,
+                    cmx: note.commitment,
+                    address: note.recipient.as_slice().try_into().unwrap(),
+                    value: note.value,
+                    rho: note.rho,
+                    rseed: note.rseed,
+                    memo: [0; 512],
+                },
+            },
+            reference: nd1::Reference {
+                eid: association.eid,
+                tid: note.origin,
+                slot: note.action,
+            },
+        }
+    }
+}
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DeliveryFrames {
@@ -233,6 +300,22 @@ impl WalletStore {
             }
         }
         Ok(row)
+    }
+    pub(crate) fn pndr_outbox_with_change(
+        &mut self,
+        command: &Id,
+    ) -> Result<(SignedOutboxData, RetainedSenderChange)> {
+        let outbox = self.pndr_outbox(command)?.ok_or(WalletError::Artifact)?;
+        if outbox.packages.len() != 2 || outbox.references.len() != 2 {
+            return Err(WalletError::Artifact);
+        }
+        let change = RetainedSenderChange {
+            package: nd1::Package::decode(&outbox.packages[1])
+                .map_err(|_| WalletError::Artifact)?,
+            reference: nd1::Reference::decode(&outbox.references[1])
+                .map_err(|_| WalletError::Artifact)?,
+        };
+        Ok((outbox, change))
     }
     /// Called only with native checked construction. One selected batch installs
     /// native operation/locks and the complete private capture together.

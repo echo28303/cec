@@ -50,6 +50,50 @@ struct CheckedRelease {
     recipient_until: u64,
     sender_until: u64,
 }
+// Test-only action-order control: the ordinary builder still creates genuine
+// commitments/proofs. Only its u32 choices are controlled; secret scalars/bytes
+// retain OS randomness. This deliberately biased generator is NOT CryptoRng.
+#[cfg(test)]
+thread_local! { static FIXTURE_CHANGE_SLOT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) }; }
+#[cfg(test)]
+pub(crate) fn with_fixture_change_slot<T>(slot: usize, call: impl FnOnce() -> T) -> T {
+    assert!(slot <= 1);
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FIXTURE_CHANGE_SLOT.set(None);
+        }
+    }
+    assert!(FIXTURE_CHANGE_SLOT.replace(Some(slot)).is_none());
+    let _reset = Reset;
+    call()
+}
+#[cfg(test)]
+struct FixtureBuildRng {
+    inner: UnwrapErr<rand_10::rngs::SysRng>,
+    slot: Option<usize>,
+}
+#[cfg(test)]
+impl rand_core_10::TryRng for FixtureBuildRng {
+    type Error = std::convert::Infallible;
+    fn try_next_u32(&mut self) -> std::result::Result<u32, Self::Error> {
+        use rand_core_10::Rng;
+        Ok(match self.slot {
+            Some(0) => 0,
+            Some(1) => u32::MAX,
+            _ => self.inner.next_u32(),
+        })
+    }
+    fn try_next_u64(&mut self) -> std::result::Result<u64, Self::Error> {
+        use rand_core_10::Rng;
+        Ok(self.inner.next_u64())
+    }
+    fn try_fill_bytes(&mut self, out: &mut [u8]) -> std::result::Result<(), Self::Error> {
+        use rand_core_10::Rng;
+        self.inner.fill_bytes(out);
+        Ok(())
+    }
+}
 impl PndrProofIntent {
     pub(crate) fn command_id(&self) -> Id {
         self.request.id
@@ -99,10 +143,25 @@ impl PndrProofIntent {
                 .map_err(|_| WalletError::Note)?;
         }
         let mut rng = UnwrapErr(rand_10::rngs::SysRng);
+        #[cfg(test)]
+        let mut build_rng = FixtureBuildRng {
+            inner: UnwrapErr(rand_10::rngs::SysRng),
+            slot: FIXTURE_CHANGE_SLOT.get(),
+        };
+        #[cfg(test)]
+        let builder_rng = &mut build_rng;
+        #[cfg(not(test))]
+        let builder_rng = &mut rng;
         let (unsigned, metadata) = builder
-            .build::<i64>(&mut rng)
+            .build::<i64>(builder_rng)
             .map_err(|_| WalletError::Crypto)?
             .ok_or(WalletError::Crypto)?;
+        #[cfg(test)]
+        if let Some(expected) = FIXTURE_CHANGE_SLOT.get() {
+            if metadata.output_action_index(1) != Some(expected) {
+                return Err(WalletError::Crypto);
+            }
+        }
         if unsigned.actions().len() != 2
             || unsigned.circuit_version() != cec_crypto::VERSION.circuit_version()
         {

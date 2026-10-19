@@ -8,7 +8,8 @@ use crate::{
         Check, Fixture, Receiver, need, new_dir, private_dir, read_private, write_private_new,
     },
     pndr_s18_local_network::{
-        Adapter, PreparedSender, SignedSender, complete_probe_work, invoke_pinned_worker,
+        Adapter, PreparedSender, SignedSender, complete_probe_work, fresh_cold_replay_path,
+        invoke_pinned_worker, retain_exact, retained_worker_capture,
     },
     pndr_s19_recovery::{self as recovery, Run},
     pndr_send_contact::CheckedReceivingPolicy,
@@ -883,9 +884,19 @@ impl Config {
             blob(&mut request, p.to_str().ok_or("S23_PATH")?.as_bytes());
         }
         let plan = work.join("open-original.plan");
-        write_private_new(&plan, &request)?;
-        let (p, h) = self.role("enrollment_worker")?;
-        invoke_pinned_worker(p, h, &plan, work, b"S23_ENROLL PASS\n")?;
+        if (self.selected4_completion || self.selected_completion_tail)
+            && plan.try_exists().map_err(|_| "S23_REENTRY_METADATA")?
+        {
+            need(
+                read_private(&plan, request.len())?.as_slice() == request,
+                "S23_REENTRY_ORIGINAL_REQUEST",
+            )?;
+            retained_worker_capture(work, b"S23_ENROLL PASS\n")?;
+        } else {
+            write_private_new(&plan, &request)?;
+            let (p, h) = self.role("enrollment_worker")?;
+            invoke_pinned_worker(p, h, &plan, work, b"S23_ENROLL PASS\n")?;
+        }
         let raw = read_private(&output, 32595)?;
         let b = if owner == 2 {
             Bootstrap::parse_recipient(&raw)?
@@ -4074,16 +4085,37 @@ fn open_selected_retained_sender(
         )
         .map_err(|_| "S23_SELECTED_HISTORY_AUTHORITY")?,
     );
+    let projection_selection = receiver.view.selection_hash();
+    let projection_generation = receiver.wallet.store.generation();
     activate_selected_sender(
         &mut receiver,
         &native,
         "S23_SELECTED_HISTORY_REOPEN_AUTHORITY",
     )?;
-    let after = crate::wallet_store::pndr_recovery::retained_signed_projection(
+    let diagnostic = native.diagnostic_position().ok();
+    let after = crate::wallet_store::pndr_recovery::selected_signed_projection_diagnosed(
         &mut receiver.wallet.store,
+        projection_selection,
+        projection_generation,
         pin.command,
     )
-    .map_err(|_| "S23_SELECTED_HISTORY_ACTIVATION_PROJECTION")?;
+    .map_err(|(access, error)| {
+        let observed = match diagnostic {
+            None => SubmitNativeDiagnostic::Unavailable,
+            Some(position) => match native.diagnostic_failure_since(position) {
+                Ok(None) => SubmitNativeDiagnostic::None,
+                Ok(Some(failure)) => {
+                    SubmitNativeDiagnostic::ExactOne(failure.stage(), failure.error())
+                }
+                Err(_) => SubmitNativeDiagnostic::UnavailableOrAmbiguous,
+            },
+        };
+        eprintln!(
+            "S23_PRIVATE_PROJECTION_DIAGNOSTIC access={access} {}",
+            private_native_diagnostic_fields(&error, observed)
+        );
+        "S23_SELECTED_HISTORY_ACTIVATION_PROJECTION"
+    })?;
     need(
         after.as_slice() == projection.as_slice(),
         "S23_SELECTED_HISTORY_ACTIVATION_CHANGED",
@@ -4526,6 +4558,14 @@ fn wait_selected4_inclusion(
     tx: [u8; 32],
     end: Instant,
 ) -> Check {
+    if receiver
+        .view
+        .applied(&tx)
+        .map_err(|_| "S23_AUTHENTIC_APPLIED")?
+        .is_some()
+    {
+        return Ok(());
+    }
     // Keep this same finite scope alive through replay AND publication. A
     // downloaded prefix without this payment is DATA, never a head to install.
     let _scope = protect::coordinator_request_scope(end);
@@ -4584,6 +4624,43 @@ fn wait_selected4_inclusion(
         );
     }
 }
+/// The real receipt-storage boundary, shared with the compact genuine fixture.
+/// Retained bytes undergo exactly the same profile-selected authentication and
+/// native payment/inclusion checks as a newly fetched artifact.
+pub(crate) fn authenticated_private_inclusion(
+    receiver: &mut Receiver,
+    command: [u8; 32],
+    crypto: &cec_crypto::NativeCrypto,
+    receipt_bytes: &[u8],
+) -> Check<crate::wallet_v2::CheckedInclusion> {
+    let outbox = receiver
+        .wallet
+        .store
+        .pndr_outbox(&command)
+        .map_err(|_| "S23_OUTBOX")?
+        .ok_or("S23_OUTBOX")?;
+    let included = receiver
+        .wallet
+        .pndr_inspect_inclusion(&mut receiver.view, crypto, command)
+        .map_err(|_| "S23_NATIVE_INCLUSION")?;
+    let descriptor = receiver.view.network_descriptor();
+    let receipt = cec_core::certificate::Receipt::decode_selected(
+        receipt_bytes,
+        &receiver.view.context(),
+        descriptor.roster(),
+        descriptor.limits().max_transaction_bytes,
+        descriptor.receipt_profile(),
+    )
+    .map_err(|_| "S23_PRIVATE_RECEIPT_AUTHENTICATION")?;
+    need(
+        receipt.payment == outbox.bytes.as_slice()
+            && receipt.reserve.tx_id() == outbox.tx
+            && receipt.publish.tx_id() == outbox.tx,
+        "S23_PRIVATE_RECEIPT_EXACT_PAYMENT",
+    )?;
+    Ok(included)
+}
+
 fn finish_private_inclusion(
     run: &Run,
     selection: &Arc<CheckedSelection>,
@@ -4599,54 +4676,53 @@ fn finish_private_inclusion(
         .map_err(|_| "S23_OUTBOX")?
         .ok_or("S23_OUTBOX")?;
     let tx = outbox.tx;
-    let included = receiver
-        .wallet
-        .pndr_inspect_inclusion(&mut receiver.view, &run.adapter.f.genesis.crypto(), command)
-        .map_err(|_| "S23_NATIVE_INCLUSION")?;
     let request = cec_api::Request::GetArtifact {
         tx_id_hex: hex::encode(tx),
         kind: cec_api::ArtifactKind::Receipt,
     };
-    let artifact = match protect::coordinator_parent_deadline() {
-        Some(deadline) => {
-            selection.post_until(&request, 1024 * 1024, Duration::from_secs(30), deadline)
+    let receipt_path = work.join("authenticated-receipt");
+    let receipt_bytes = if atomic_completion
+        && receipt_path
+            .try_exists()
+            .map_err(|_| "S23_REENTRY_METADATA")?
+    {
+        read_private(&receipt_path, 1024 * 1024)?
+    } else {
+        let artifact = match protect::coordinator_parent_deadline() {
+            Some(deadline) => {
+                selection.post_until(&request, 1024 * 1024, Duration::from_secs(30), deadline)
+            }
+            None => selection.post(&request, 1024 * 1024, Duration::from_secs(30)),
         }
-        None => selection.post(&request, 1024 * 1024, Duration::from_secs(30)),
-    }
-    .and_then(cec_api::Response::into_result)
-    .map_err(|_| "S23_PRIVATE_RECEIPT_FETCH")?;
-    need(
-        artifact.as_object().is_some_and(|fields| fields.len() == 3)
-            && artifact["tx_id_hex"].as_str() == Some(hex::encode(tx).as_str())
-            && artifact["kind"].as_str() == Some("receipt"),
-        "S23_PRIVATE_RECEIPT_ASSOCIATION",
-    )?;
-    let receipt_bytes = cec_api::decode(
-        artifact["artifact_b64"]
-            .as_str()
-            .ok_or("S23_PRIVATE_RECEIPT_BODY")?,
-        1024 * 1024,
-    )
-    .map_err(|_| "S23_PRIVATE_RECEIPT_BODY")?;
-    let descriptor = receiver.view.network_descriptor();
-    // Use the established descriptor-selected certificate/framing verifier. The
-    // legacy learn_receipt path cannot select PNDR framing. Monetary validity
-    // and finality have independently passed pndr_inspect_inclusion above.
-    let receipt = cec_core::certificate::Receipt::decode_selected(
+        .and_then(cec_api::Response::into_result)
+        .map_err(|_| "S23_PRIVATE_RECEIPT_FETCH")?;
+        need(
+            artifact.as_object().is_some_and(|fields| fields.len() == 3)
+                && artifact["tx_id_hex"].as_str() == Some(hex::encode(tx).as_str())
+                && artifact["kind"].as_str() == Some("receipt"),
+            "S23_PRIVATE_RECEIPT_ASSOCIATION",
+        )?;
+        Zeroizing::new(
+            cec_api::decode(
+                artifact["artifact_b64"]
+                    .as_str()
+                    .ok_or("S23_PRIVATE_RECEIPT_BODY")?,
+                1024 * 1024,
+            )
+            .map_err(|_| "S23_PRIVATE_RECEIPT_BODY")?,
+        )
+    };
+    let included = authenticated_private_inclusion(
+        receiver,
+        command,
+        &run.adapter.f.genesis.crypto(),
         &receipt_bytes,
-        &receiver.view.context(),
-        descriptor.roster(),
-        descriptor.limits().max_transaction_bytes,
-        descriptor.receipt_profile(),
-    )
-    .map_err(|_| "S23_PRIVATE_RECEIPT_AUTHENTICATION")?;
-    need(
-        receipt.payment == outbox.bytes.as_slice()
-            && receipt.reserve.tx_id() == tx
-            && receipt.publish.tx_id() == tx,
-        "S23_PRIVATE_RECEIPT_EXACT_PAYMENT",
     )?;
-    write_private_new(&work.join("authenticated-receipt"), &receipt_bytes)?;
+    if atomic_completion {
+        retain_exact(&receipt_path, &receipt_bytes)?;
+    } else {
+        write_private_new(&receipt_path, &receipt_bytes)?;
+    }
     if atomic_completion {
         let (sequence, nf) = receiver
             .wallet
@@ -4677,17 +4753,28 @@ fn finish_private_inclusion(
         run.adapter
             .finish_sender_change_enrolled(receiver, 0, command, 0)?;
     }
-    write_private_new(
-        &work.join("financial-projection.json"),
-        &recovery::financial_projection(receiver, command)?,
-    )?;
+    if atomic_completion {
+        retain_exact(
+            &work.join("financial-projection.json"),
+            &recovery::terminal_financial_projection(receiver, command)?,
+        )?;
+    } else {
+        write_private_new(
+            &work.join("financial-projection.json"),
+            &recovery::financial_projection(receiver, command)?,
+        )?;
+    }
     if atomic_completion {
         need(
             protect::coordinator_parent_deadline().is_some_and(|end| Instant::now() < end),
             "S23_INCLUSION_TIMEOUT",
         )?;
     }
-    marker(&work, "complete")
+    if atomic_completion {
+        retain_exact(&work.join("complete"), b"S23_PHASE_COMPLETE\n")
+    } else {
+        marker(&work, "complete")
+    }
 }
 fn selected4_change_accounting(
     run: &Run,
@@ -4803,6 +4890,312 @@ fn completion_status_hint(
         Err(error) => ("API_ERROR", Some(error as u16)),
     }
 }
+
+fn validate_saved_reconciliation(path: &Path, height: u64, applied: bool) -> Check {
+    let previous: serde_json::Value = serde_json::from_slice(&read_private(path, 8192)?)
+        .map_err(|_| "S23_REENTRY_RECONCILIATION")?;
+    need(
+        previous["schema"] == "cec-pndr-s23-submit-reconciliation-v1"
+            && previous["history_authenticated"] == true
+            && previous["observed_height"]
+                .as_u64()
+                .is_some_and(|saved| saved >= 1 && saved <= height)
+            && previous["exact_payment_applied"]
+                .as_bool()
+                .is_some_and(|saved| !saved || applied)
+            && previous["prior_exposure"] == "UNKNOWN"
+            && previous["submission_attempted"] == false,
+        "S23_REENTRY_RECONCILIATION",
+    )
+}
+
+fn completion_descendant(
+    current: &NativeBinding,
+    history: &[cec_core::pndr_publication::Committed],
+    ancestor: &NativeBinding,
+) -> Check {
+    let mut cursor = current.clone();
+    let mut seen = Vec::new();
+    for _ in 0..=16 {
+        if cursor.head == ancestor.head {
+            return need(cursor == *ancestor, "S23_REENTRY_ANCESTOR_BINDING");
+        }
+        need(
+            matches!(cursor.command_kind, 1 | 2) && !seen.contains(&cursor.head),
+            "S23_REENTRY_NATIVE_CHAIN",
+        )?;
+        seen.push(cursor.head);
+        let mut parent = None;
+        for certificate in history {
+            let statement = certificate.statement();
+            if statement.kind == PUBLISH && statement.native.head == cursor.parent {
+                if let Some(previous) = &parent {
+                    need(previous == &statement.native, "S23_REENTRY_NATIVE_FORK")?;
+                }
+                parent = Some(statement.native.clone());
+            }
+        }
+        cursor = parent.ok_or("S23_REENTRY_NATIVE_PARENT")?;
+    }
+    Err("S23_REENTRY_NATIVE_CHAIN")
+}
+
+/// Reopen a selected completion's actual committed successor. This path never
+/// reinstalls the native4 snapshot or derives a current writer from old DATA.
+fn open_progressed_completion_sender(
+    c: &Config,
+    adapter: &Adapter,
+    b: &Bootstrap,
+    selection: &CheckedSelection,
+    work: &Path,
+) -> Check<Option<OpenedRetainedSender>> {
+    let retained = c
+        .bootstrap_retained
+        .as_ref()
+        .ok_or("S23_RETAINED_BOOTSTRAP_MODE")?;
+    let pin_raw = read_private(&retained.evidence.join("expected-pin.json"), 32768)?;
+    let original_projection = read_private(
+        &retained.evidence.join("financial-projection.json"),
+        2 * 1024 * 1024,
+    )?;
+    retained_evidence_hashes(retained, &pin_raw, &original_projection)?;
+    let pin: BootstrapPin = serde_json::from_slice(&pin_raw).map_err(|_| "S23_REENTRY_PIN")?;
+    need(
+        pin.schema == "cec-pndr-s23-retained-bootstrap-v1"
+            && pin.pair == b.pair.identity().map_err(|_| "S23_REENTRY_PIN")?
+            && pin.generation == 1
+            && pin.wallet.as_slice() == &b.pair.original[128..]
+            && pin.original_payload_sha256
+                == digest(&read_private(
+                    &retained.evidence.join("original-payload"),
+                    32595,
+                )?)
+            && pin.carrier_sha256 == digest(&read_private(&c.carrier, 65536)?)
+            && pin.selection_sha256 == digest(selection.durable_pin())
+            && pin.projection_sha256 == digest(&original_projection),
+        "S23_REENTRY_PIN",
+    )?;
+    let candidate = c
+        .selected_history_resume
+        .as_ref()
+        .ok_or("S23_SELECTED_HISTORY_REQUIRED")?;
+    need(
+        selected_history_ordinal(&c.root, candidate)? == 4,
+        "S23_REENTRY_SELECTED4",
+    )?;
+    let candidate_raw = read_private(
+        &candidate.directory.join("committed"),
+        b.pair.capacity.max_body(),
+    )?;
+    need(
+        digest(&candidate_raw) == id(&candidate.committed_sha256)?,
+        "S23_REENTRY_SELECTED4",
+    )?;
+    let candidate_cert = recovery::committed(&candidate_raw, &b.pair)?;
+    let mut receiver = reopen_guarded(adapter, adapter.owner(1), pin.wallet)?;
+    let selected_head = receiver.view.selection_hash();
+    let saved_projection = work.join("signed-projection.json");
+    if selected_head == candidate_cert.statement().native.head
+        && !saved_projection
+            .try_exists()
+            .map_err(|_| "S23_REENTRY_METADATA")?
+    {
+        return Ok(None);
+    }
+    let discovered = recovery::discover(&c.coordinator, &b.pair)?;
+    let selected = discovered.current.statement();
+    let original_cert_raw = read_private(&retained.certificate, b.pair.capacity.max_body())?;
+    need(
+        digest(&original_cert_raw) == pin.certificate_sha256,
+        "S23_REENTRY_ORIGINAL_CERTIFICATE",
+    )?;
+    let original_cert = recovery::committed(&original_cert_raw, &b.pair)?;
+    let second = recovery::committed(
+        &read_private(
+            &c.root.join("p/send/native-2/committed"),
+            b.pair.capacity.max_body(),
+        )?,
+        &b.pair,
+    )?;
+    let third = recovery::committed(
+        &read_private(
+            &c.root.join("p/send/native-3/committed"),
+            b.pair.capacity.max_body(),
+        )?,
+        &b.pair,
+    )?;
+    selected_history4_chain(&b.pair, &original_cert, &second, &third, &candidate_cert)?;
+    need(
+        selected.kind == PUBLISH
+            && selected.generation == pin.generation
+            && selected.session == pin.session
+            && discovered
+                .history
+                .iter()
+                .any(|entry| entry.statement() == original_cert.statement())
+            && discovered
+                .history
+                .iter()
+                .any(|entry| entry.statement() == candidate_cert.statement()),
+        "S23_REENTRY_CURRENT_HISTORY",
+    )?;
+    completion_descendant(
+        &selected.native,
+        &discovered.history,
+        &candidate_cert.statement().native,
+    )?;
+    let wallet_generation = receiver.wallet.store.generation();
+    let head = receiver
+        .wallet
+        .store
+        .joint_head()
+        .map_err(|_| "S23_REENTRY_HEAD")?;
+    let private = head.private_selection().map_err(|_| "S23_REENTRY_HEAD")?;
+    let mut native_command = b"CEC-PNDR-NATIVE-SELECT-v1\0".to_vec();
+    native_command.extend(selected.native.parent);
+    native_command.extend(selected.native.private_manifest);
+    native_command.extend(selected.native.public_record);
+    native_command.push(selected.native.command_kind);
+    need(
+        selected_head == selected.native.head
+            && private.manifest_cipher_sha == selected.native.private_manifest
+            && private.source_selection_sha == selected.native.parent
+            && head.public_record_hash().map_err(|_| "S23_REENTRY_HEAD")?
+                == selected.native.public_record
+            && digest(&native_command) == selected.native.command,
+        "S23_REENTRY_LOCAL_CURRENT_BINDING",
+    )?;
+    let projection = if saved_projection
+        .try_exists()
+        .map_err(|_| "S23_REENTRY_METADATA")?
+    {
+        read_private(&saved_projection, 2 * 1024 * 1024)?
+    } else {
+        original_projection.clone()
+    };
+    let original: serde_json::Value =
+        serde_json::from_slice(&original_projection).map_err(|_| "S23_REENTRY_PROJECTION")?;
+    let saved: serde_json::Value =
+        serde_json::from_slice(&projection).map_err(|_| "S23_REENTRY_PROJECTION")?;
+    let original = original
+        .as_array()
+        .filter(|rows| rows.len() == 7)
+        .ok_or("S23_REENTRY_PROJECTION")?;
+    let saved = saved
+        .as_array()
+        .filter(|rows| rows.len() == 7)
+        .ok_or("S23_REENTRY_PROJECTION")?;
+    need(
+        original[1..6] == saved[1..6],
+        "S23_REENTRY_SIGNED_OBLIGATION",
+    )?;
+    let store = &mut receiver.wallet.store;
+    let request = store
+        .pndr_send_request(&pin.command)
+        .map_err(|_| "S23_REENTRY_REQUEST")?
+        .ok_or("S23_REENTRY_REQUEST")?;
+    let intent = store
+        .intent_data(&pin.command)
+        .map_err(|_| "S23_REENTRY_INTENT")?;
+    let outbox = store
+        .pndr_outbox(&pin.command)
+        .map_err(|_| "S23_REENTRY_OUTBOX")?
+        .ok_or("S23_REENTRY_OUTBOX")?;
+    let frames = store
+        .pndr_frames(&pin.command)
+        .map_err(|_| "S23_REENTRY_FRAMES")?
+        .ok_or("S23_REENTRY_FRAMES")?;
+    let immutable = serde_json::to_value((request, intent, &outbox, frames))
+        .map_err(|_| "S23_REENTRY_PROJECTION")?;
+    need(
+        immutable
+            .as_array()
+            .is_some_and(|rows| rows.as_slice() == &original[1..5])
+            && outbox.tx == pin.tx,
+        "S23_REENTRY_IMMUTABLE_PAYMENT",
+    )?;
+    let terminal = store
+        .state_data(&outbox.tx)
+        .map_err(|_| "S23_REENTRY_STATE")?
+        .is_some_and(|state| state.state == crate::wallet_store::CurrentState::Checkpointed);
+    let before = if terminal {
+        recovery::terminal_financial_projection(&mut receiver, pin.command)?
+    } else {
+        crate::wallet_store::pndr_recovery::selected_signed_projection_diagnosed(
+            &mut receiver.wallet.store,
+            selected_head,
+            wallet_generation,
+            pin.command,
+        )
+        .map_err(|_| "S23_REENTRY_SIGNED_PROJECTION")?
+    };
+    if !terminal {
+        let pending: serde_json::Value =
+            serde_json::from_slice(&before).map_err(|_| "S23_REENTRY_PROJECTION")?;
+        need(
+            pending
+                .as_array()
+                .is_some_and(|rows| rows.len() == 7 && rows[1..6] == saved[1..6]),
+            "S23_REENTRY_PENDING_OBLIGATION",
+        )?;
+    }
+    let verifier_root = work.join("progressed-verifier");
+    if verifier_root
+        .try_exists()
+        .map_err(|_| "S23_REENTRY_METADATA")?
+    {
+        private_dir(&verifier_root)?;
+    } else {
+        new_dir(&verifier_root)?;
+    }
+    let (path, hash) = c.role("archive_verifier")?;
+    let native = Arc::new(
+        cec_abci::pndr_publication::Authority::connect(
+            b.pair.clone(),
+            pin.generation,
+            pin.session,
+            recovery::floors(&discovered.current)?,
+            Arc::new(
+                cec_abci::pndr_transport::UnixTransport::new_for_capacity(
+                    &c.coordinator,
+                    b.pair.capacity,
+                )
+                .map_err(|_| "S23_REENTRY_TRANSPORT")?,
+            ),
+            Arc::new(
+                cec_abci::pndr_archive::Verifier::pin(path, hash, &verifier_root, 60)
+                    .map_err(|_| "S23_REENTRY_VERIFIER")?,
+            ),
+        )
+        .map_err(|_| "S23_REENTRY_AUTHORITY")?,
+    );
+    activate_selected_sender(&mut receiver, &native, "S23_REENTRY_ACTIVATION")?;
+    let after = if terminal {
+        recovery::terminal_financial_projection(&mut receiver, pin.command)?
+    } else {
+        crate::wallet_store::pndr_recovery::selected_signed_projection_diagnosed(
+            &mut receiver.wallet.store,
+            selected_head,
+            wallet_generation,
+            pin.command,
+        )
+        .map_err(|_| "S23_REENTRY_SIGNED_PROJECTION")?
+    };
+    need(
+        before.as_slice() == after.as_slice(),
+        "S23_REENTRY_ACTIVATION_CHANGED",
+    )?;
+    Ok(Some(OpenedRetainedSender {
+        signed: SignedSender {
+            receiver,
+            command: pin.command,
+        },
+        native,
+        ordered_archive: vec![],
+        projection,
+    }))
+}
+
 fn complete_retained_submission(c: &Config) -> Check {
     let atomic_completion = c.selected4_completion_mode()?;
     let _deadline_scope = c
@@ -4817,7 +5210,11 @@ fn complete_retained_submission(c: &Config) -> Check {
     // A partial output is evidence, never authority to repeat a possibly exposed
     // retry. Installed successor admission is explicit and cannot fall back to
     // the historical original snapshot or a repeated candidate publication.
-    phase_work(work)?;
+    if atomic_completion && work.try_exists().map_err(|_| "S23_REENTRY_METADATA")? {
+        private_dir(work)?;
+    } else {
+        phase_work(work)?;
+    }
     let adapter = c.adapter(false)?;
     need(
         c.coordinator == adapter.hop(0).join("c.sock"),
@@ -4831,7 +5228,12 @@ fn complete_retained_submission(c: &Config) -> Check {
         native,
         projection,
         ..
-    } = if c.selected_history_resume.is_some() {
+    } = if atomic_completion {
+        match open_progressed_completion_sender(c, &adapter, &b, &selection, work)? {
+            Some(opened) => opened,
+            None => open_selected_retained_sender(c, &adapter, &b, &selection, work)?,
+        }
+    } else if c.selected_history_resume.is_some() {
         open_selected_retained_sender(c, &adapter, &b, &selection, work)?
     } else {
         open_retained_sender(c, &adapter, &b, &selection, work)?
@@ -4840,9 +5242,17 @@ fn complete_retained_submission(c: &Config) -> Check {
         mut receiver,
         command,
     } = signed;
-    write_private_new(&work.join("signed-projection.json"), &projection)?;
+    if atomic_completion {
+        retain_exact(&work.join("signed-projection.json"), &projection)?;
+    } else {
+        write_private_new(&work.join("signed-projection.json"), &projection)?;
+    }
     let enrollment = work.join("original-enrollment");
-    write_private_new(&enrollment, &b.enrollment)?;
+    if atomic_completion {
+        retain_exact(&enrollment, &b.enrollment)?;
+    } else {
+        write_private_new(&enrollment, &b.enrollment)?;
+    }
     let run = Run::private_transport(c.root.clone(), adapter, enrollment, c.clock.clone());
     let outbox = receiver
         .wallet
@@ -4920,6 +5330,29 @@ fn complete_retained_submission(c: &Config) -> Check {
             .and_then(cec_api::Response::into_result),
         tx,
     );
+    let terminal = receiver
+        .wallet
+        .store
+        .state_data(&tx)
+        .map_err(|_| "S23_CHANGE_PAYMENT_STATE")?
+        .is_some_and(|state| state.state == crate::wallet_store::CurrentState::Checkpointed);
+    if atomic_completion && terminal {
+        // The genuine selected history and exact current writer were restored
+        // above. Revalidate completion, without another observation install,
+        // release, credit/fee debit, or provider publication.
+        let path = work.join("reconciliation.json");
+        if path.try_exists().map_err(|_| "S23_REENTRY_METADATA")? {
+            validate_saved_reconciliation(&path, receiver.view.height(), true)?;
+        } else {
+            write_private_new(&path, &serde_json::to_vec(&serde_json::json!({
+                "schema":"cec-pndr-s23-submit-reconciliation-v1","history_authenticated":true,
+                "observed_height":receiver.view.height(),"exact_payment_applied":true,
+                "prior_exposure":"UNKNOWN","submission_attempted":false,
+                "status_hint":status_hint,"status_api_code":status_api_code.map_or_else(|| "UNKNOWN".to_owned(), |code| code.to_string())
+            })).map_err(|_| "S23_COMPLETION_RECONCILIATION_ENCODE")?)?;
+        }
+        return finish_private_inclusion(&run, &selection, &mut receiver, command, work, true);
+    }
     let tip = download_until(&run.adapter, &selection, receiver.view.height(), deadline)?;
     need(
         tip >= receiver.view.height(),
@@ -4933,7 +5366,15 @@ fn complete_retained_submission(c: &Config) -> Check {
         .applied(&tx)
         .map_err(|_| "S23_AUTHENTIC_APPLIED")?
         .is_some();
-    write_private_new(
+    let reconciliation_path = work.join("reconciliation.json");
+    let retained_reconciliation = atomic_completion
+        && reconciliation_path
+            .try_exists()
+            .map_err(|_| "S23_REENTRY_METADATA")?;
+    if retained_reconciliation {
+        validate_saved_reconciliation(&reconciliation_path, receiver.view.height(), applied)?;
+    } else {
+        write_private_new(
         &work.join("reconciliation.json"),
         &serde_json::to_vec(&serde_json::json!({
             "schema":"cec-pndr-s23-submit-reconciliation-v1",
@@ -4947,7 +5388,21 @@ fn complete_retained_submission(c: &Config) -> Check {
         }))
         .map_err(|_| "S23_COMPLETION_RECONCILIATION_ENCODE")?,
     )?;
-    if !applied {
+    }
+    let prior_retry = atomic_completion
+        && work
+            .join("retry-attempted")
+            .try_exists()
+            .map_err(|_| "S23_REENTRY_METADATA")?;
+    if prior_retry {
+        need(
+            read_private(&work.join("retry-attempted"), 128)?.as_slice() == b"S23_PHASE_COMPLETE\n",
+            "S23_REENTRY_RETRY_INTENT",
+        )?;
+        // A missing response remains uncertainty. Poll authentic inclusion;
+        // neither regenerate bytes nor submit a second time after interruption.
+    }
+    if !applied && !prior_retry {
         // A finite prefix is no proof of non-exposure. The ordinary wallet
         // entry point rechecks locks, current fencing and fresh protection for
         // these exact retained bytes; no replacement candidate is constructed.
@@ -5033,7 +5488,11 @@ fn receive(c: &Config) -> Check {
     let phase_deadline = c.selected_deadline(completion_tail_seconds(false, selected_tail))?;
     let _deadline_scope = phase_deadline.map(protect::coordinator_request_scope);
     let work = c.root.join("s23-receive");
-    phase_work(&work)?;
+    if selected_tail && work.try_exists().map_err(|_| "S23_REENTRY_METADATA")? {
+        private_dir(&work)?;
+    } else {
+        phase_work(&work)?;
+    }
     let adapter = c.adapter(false)?;
     let b = c.open_original(&work, &adapter.f.genesis, 2)?;
     let selection = b.selection(&adapter.f.genesis)?;
@@ -5046,7 +5505,19 @@ fn receive(c: &Config) -> Check {
             .map_err(|_| "S23_RECIPIENT_PIN")?;
     }
     b.contacts(&adapter.f.genesis, c.logical_now()?)?;
-    let tip = if selected_tail {
+    let final_height = adapter.hop(0).join("final-height");
+    let tip = if selected_tail
+        && final_height
+            .try_exists()
+            .map_err(|_| "S23_REENTRY_METADATA")?
+    {
+        u64::from_be_bytes(
+            read_private(&final_height, 8)?
+                .as_slice()
+                .try_into()
+                .map_err(|_| "S18_FINAL_HEIGHT")?,
+        )
+    } else if selected_tail {
         download_selected_phase_until(
             &adapter,
             &selection,
@@ -5058,9 +5529,21 @@ fn receive(c: &Config) -> Check {
     };
     // This observed height is immediately consumed only by the maintained native
     // verifier. It is never a controller-supplied payment or checkpoint answer.
-    write_private_new(&adapter.hop(0).join("final-height"), &tip.to_be_bytes())?;
+    if selected_tail {
+        retain_exact(&final_height, &tip.to_be_bytes())?;
+    } else {
+        write_private_new(&final_height, &tip.to_be_bytes())?;
+    }
     adapter.receive_private(0, selected_tail)?;
-    marker(&work, "complete")
+    if selected_tail {
+        need(
+            phase_deadline.is_some_and(|end| Instant::now() < end),
+            "S23_SCENARIO_DEADLINE",
+        )?;
+        retain_exact(&work.join("complete"), b"S23_PHASE_COMPLETE\n")
+    } else {
+        marker(&work, "complete")
+    }
 }
 /// Original signed DATA only: no wallet scan, carrier opening, provider query,
 /// key loading or current writer acquisition participates in this check.
@@ -5107,6 +5590,42 @@ fn validity(c: &Config) -> Check {
     );
     Ok(())
 }
+fn cold_phase_authority(
+    run: &Run,
+    resume: bool,
+    pair: Pair,
+    generation: u64,
+    session: [u8; 32],
+    floors: [cec_abci::pndr_publication::Floor; 2],
+    endpoint: &Path,
+    name: &str,
+) -> Check<Arc<cec_abci::pndr_publication::Authority>> {
+    let root = run.adapter.f.cases.join(name);
+    if !resume || !root.try_exists().map_err(|_| "S23_REENTRY_METADATA")? {
+        return run.authority(pair, generation, session, floors, endpoint, name);
+    }
+    private_dir(&root)?;
+    let path = std::env::var_os("CEC_PNDR_S18_ARCHIVE_VERIFIER")
+        .map(PathBuf::from)
+        .ok_or("S23_VERIFIER")?;
+    let hash =
+        id(&std::env::var("CEC_PNDR_S18_ARCHIVE_VERIFIER_SHA256").map_err(|_| "S23_VERIFIER")?)?;
+    let verifier = Arc::new(
+        cec_abci::pndr_archive::Verifier::pin(&path, hash, &root, 60)
+            .map_err(|_| "S23_REENTRY_VERIFIER")?,
+    );
+    let transport = Arc::new(
+        cec_abci::pndr_transport::UnixTransport::new_for_capacity(endpoint, pair.capacity)
+            .map_err(|_| "S23_REENTRY_TRANSPORT")?,
+    );
+    Ok(Arc::new(
+        cec_abci::pndr_publication::Authority::connect(
+            pair, generation, session, floors, transport, verifier,
+        )
+        .map_err(|_| "S23_REENTRY_AUTHORITY")?,
+    ))
+}
+
 fn cold(c: &Config) -> Check {
     let selected_tail = c.selected_completion_tail_mode()?;
     let deadline = if let Some(deadline) =
@@ -5132,29 +5651,44 @@ fn cold(c: &Config) -> Check {
     let _deadline_scope = protect::coordinator_request_scope(deadline);
     private_dir(&c.cold_destination)?;
     need(
-        fs::read_dir(&c.cold_destination)
-            .map_err(|_| "S23_COLD_DESTINATION")?
-            .next()
-            .is_none(),
+        selected_tail
+            || fs::read_dir(&c.cold_destination)
+                .map_err(|_| "S23_COLD_DESTINATION")?
+                .next()
+                .is_none(),
         "S23_COLD_EMPTY",
     )?;
     need(
         c.blocks == c.cold_destination.join("wallet-blocks"),
         "S23_COLD_PRIVATE_CACHE",
     )?;
-    new_dir(&c.blocks)?;
+    if selected_tail && c.blocks.try_exists().map_err(|_| "S23_REENTRY_METADATA")? {
+        private_dir(&c.blocks)?;
+    } else {
+        new_dir(&c.blocks)?;
+    }
     let adapter = c.adapter(true)?;
     let work = c.cold_destination.join("original-open");
-    new_dir(&work)?;
+    if selected_tail && work.try_exists().map_err(|_| "S23_REENTRY_METADATA")? {
+        private_dir(&work)?;
+    } else {
+        new_dir(&work)?;
+    }
     let b = c.open_original(&work, &adapter.f.genesis, 1)?;
     let selection = b.selection(&adapter.f.genesis)?;
     b.contacts(&adapter.f.genesis, c.logical_now()?)?;
     let enrollment = work.join("original-enrollment");
-    write_private_new(&enrollment, &b.enrollment)?;
+    if selected_tail {
+        retain_exact(&enrollment, &b.enrollment)?;
+    } else {
+        write_private_new(&enrollment, &b.enrollment)?;
+    }
     let run = Run::private_transport(c.root.clone(), adapter, enrollment, c.clock.clone());
     let discovered = recovery::discover(&c.coordinator, &b.pair)?;
     let (generation, session) = recovery::epoch(&discovered.current)?;
-    let observer = run.authority(
+    let observer = cold_phase_authority(
+        &run,
+        selected_tail,
         b.pair.clone(),
         generation,
         session,
@@ -5165,26 +5699,39 @@ fn cold(c: &Config) -> Check {
     observer
         .verify_existing(discovered.current.statement().native.head)
         .map_err(|_| "S23_COLD_CURRENT")?;
-    let mut guarded = run
-        .adapter
-        .archive
-        .recover_discovered_sender_archive(
-            &run.original()?,
-            &run.backend()?,
-            &b.pair,
-            &discovered.current,
-            &discovered.history,
-            [&discovered.providers[0], &discovered.providers[1]],
-            &c.cold_destination,
-            &c.cold_destination.join("quarantine"),
-        )
-        .map_err(|_| "S23_ORIGINAL_ONLY_RECOVERY")?;
+    let existing_quarantine = selected_tail
+        && c.cold_destination
+            .join("quarantine")
+            .try_exists()
+            .map_err(|_| "S23_REENTRY_METADATA")?;
+    let recover = if existing_quarantine {
+        PinnedArchiveWorker::resume_discovered_sender_archive
+    } else {
+        PinnedArchiveWorker::recover_discovered_sender_archive
+    };
+    let mut guarded = recover(
+        &run.adapter.archive,
+        &run.original()?,
+        &run.backend()?,
+        &b.pair,
+        &discovered.current,
+        &discovered.history,
+        [&discovered.providers[0], &discovered.providers[1]],
+        &c.cold_destination,
+        &c.cold_destination.join("quarantine"),
+    )
+    .map_err(|_| "S23_ORIGINAL_ONLY_RECOVERY")?;
     let commands = guarded
         .pndr_sender_commands(2)
         .map_err(|_| "S23_RECOVERED_COMMANDS")?;
     need(commands.len() == 1, "S23_ONE_RECOVERED_COMMAND")?;
     let command = commands[0];
     drop(observer);
+    let public_pages = if selected_tail {
+        fresh_cold_replay_path(&c.cold_destination)?
+    } else {
+        c.cold_destination.join("public-pages")
+    };
     if selected_tail {
         download_selected_phase_until(&run.adapter, &selection, 0, deadline)?;
     } else {
@@ -5193,7 +5740,7 @@ fn cold(c: &Config) -> Check {
     let bound = guarded
         .verify_history(
             &run.adapter.f.genesis,
-            &c.cold_destination.join("public-pages"),
+            &public_pages,
             &run.adapter.f.helper,
             &run.adapter.engine,
             &run.adapter.blocks,
@@ -5202,9 +5749,17 @@ fn cold(c: &Config) -> Check {
                 .min(Instant::now() + Duration::from_secs(if selected_tail { 1800 } else { 180 })),
         )
         .map_err(|_| "S23_COLD_AUTHENTIC_HISTORY")?;
-    let raw = protect::coordinator_request_for_capacity(&c.coordinator, 33, &[], CAPACITY)
-        .map_err(|_| "S23_COLD_FENCE")?;
-    let fence = recovery::committed(&raw, &b.pair)?;
+    let fresh_fence;
+    let fence = if selected_tail
+        && discovered.current.statement().kind == cec_core::pndr_publication::FENCE
+    {
+        &discovered.current
+    } else {
+        let raw = protect::coordinator_request_for_capacity(&c.coordinator, 33, &[], CAPACITY)
+            .map_err(|_| "S23_COLD_FENCE")?;
+        fresh_fence = recovery::committed(&raw, &b.pair)?;
+        &fresh_fence
+    };
     let before = discovered.current.statement();
     let after = fence.statement();
     let mut expected = before.native.clone();
@@ -5230,7 +5785,9 @@ fn cold(c: &Config) -> Check {
         )?;
     }
     let (generation, session) = recovery::epoch(&fence)?;
-    let native = run.authority(
+    let native = cold_phase_authority(
+        &run,
+        selected_tail,
         b.pair.clone(),
         generation,
         session,
@@ -5242,11 +5799,7 @@ fn cold(c: &Config) -> Check {
         .verify_existing(after.native.head)
         .map_err(|_| "S23_COLD_WRITER")?;
     let (mut store, view) = bound
-        .into_authorized(
-            native.clone(),
-            &run.adapter.f.genesis,
-            &c.cold_destination.join("public-pages"),
-        )
+        .into_authorized(native.clone(), &run.adapter.f.genesis, &public_pages)
         .map_err(|_| "S23_COLD_ACTIVATION")?;
     store
         .private_transport_pin(Some(selection.durable_pin()))
@@ -5261,10 +5814,17 @@ fn cold(c: &Config) -> Check {
         view,
         root: c.cold_destination.clone(),
     };
-    write_private_new(
-        &c.cold_destination.join("financial-projection.json"),
-        &recovery::financial_projection(&mut r, command)?,
-    )?;
+    if selected_tail {
+        retain_exact(
+            &c.cold_destination.join("financial-projection.json"),
+            &recovery::terminal_financial_projection(&mut r, command)?,
+        )?;
+    } else {
+        write_private_new(
+            &c.cold_destination.join("financial-projection.json"),
+            &recovery::financial_projection(&mut r, command)?,
+        )?;
+    }
     drop(r);
     // Reopen the imported store and verify the immutable transport row survived
     // the original archive, activation and actual disk reopen.
@@ -5291,7 +5851,7 @@ fn cold(c: &Config) -> Check {
     let view = VerifiedIncremental::restore(
         &run.adapter.f.genesis,
         store.joint_head().map_err(|_| "S23_COLD_DISK_HEAD")?,
-        &c.cold_destination.join("public-pages"),
+        &public_pages,
     )
     .map_err(|_| "S23_COLD_DISK_VIEW")?;
     let mut reopened = Receiver {
@@ -5300,7 +5860,12 @@ fn cold(c: &Config) -> Check {
         root: c.cold_destination.clone(),
     };
     need(
-        recovery::financial_projection(&mut reopened, command)?.as_slice()
+        (if selected_tail {
+            recovery::terminal_financial_projection(&mut reopened, command)?
+        } else {
+            recovery::financial_projection(&mut reopened, command)?
+        })
+        .as_slice()
             == read_private(
                 &c.cold_destination.join("financial-projection.json"),
                 2 * 1024 * 1024,
@@ -5309,7 +5874,14 @@ fn cold(c: &Config) -> Check {
         "S23_COLD_REOPEN_EXACT",
     )?;
     need(Instant::now() < deadline, "S23_COLD_DEADLINE")?;
-    marker(&c.cold_destination, "complete")
+    if selected_tail {
+        retain_exact(
+            &c.cold_destination.join("complete"),
+            b"S23_PHASE_COMPLETE\n",
+        )
+    } else {
+        marker(&c.cold_destination, "complete")
+    }
 }
 #[test]
 fn private_submit_diagnostic_wallet_classes_are_closed() {
@@ -6390,7 +6962,13 @@ fn selected_history3_chain_requires_exact_intermediate_and_signed_contiguous_cut
                 private_manifest: [ordinal + 10; 32],
                 public_record: [ordinal + 20; 32],
                 command: [ordinal + 30; 32],
-                command_kind: if ordinal == 1 { 3 } else { 2 },
+                command_kind: if ordinal == 1 {
+                    3
+                } else if ordinal == 6 {
+                    1
+                } else {
+                    2
+                },
                 archive_digest: [ordinal + 40; 32],
                 archive_length: 1,
             },
@@ -6463,6 +7041,23 @@ fn selected_history3_chain_requires_exact_intermediate_and_signed_contiguous_cut
     assert!(selected_history3_chain(&pair, &original, &middle, &disconnected_cut).is_err());
     let other_epoch = certificate(3, 2, 5);
     assert!(selected_history3_chain(&pair, &original, &middle, &other_epoch).is_err());
+    // Re-entry follows authenticated native parents beyond the selected4
+    // history prefix, including an atomic private terminal publication.
+    let fifth = certificate(5, 4, 4);
+    let terminal = certificate(6, 5, 4);
+    let ancestor = fourth.statement().native.clone();
+    let current = terminal.statement().native.clone();
+    let mut history = vec![original, middle, selected, fourth, fifth];
+    completion_descendant(&current, &history, &ancestor).unwrap();
+    assert!(completion_descendant(&current, &history[..4], &ancestor).is_err());
+    let mut wrong_parent = current.clone();
+    wrong_parent.parent = [99; 32];
+    assert!(completion_descendant(&wrong_parent, &history, &ancestor).is_err());
+    let mut wrong_ancestor = ancestor.clone();
+    wrong_ancestor.archive_digest = [99; 32];
+    assert!(completion_descendant(&current, &history, &wrong_ancestor).is_err());
+    history.push(certificate(5, 2, 4));
+    assert!(completion_descendant(&current, &history, &ancestor).is_err());
 }
 #[test]
 fn selected_history_certificate_requires_all_five_authenticated_phases() {
@@ -6869,6 +7464,178 @@ fn private_history_failure_diagnostic_is_closed_and_reports_all_work() {
             .contains("last_api_error_code=7 last_transport_error_code=NONE")
     );
 }
+#[test]
+#[ignore = "bounded original post12 selected4 DATA audit; all retained inputs must be mounted read-only"]
+fn retained_selected4_original_predecessor_data() {
+    std::panic::set_hook(Box::new(|_| eprintln!("S23_PREDECESSOR_DATA FAIL PANIC")));
+    let result = (|| -> Check {
+        need(
+            std::env::var("CEC_PNDR_S23_PHASE").ok().as_deref()
+                == Some("verify_selected_history_candidate_r09"),
+            "S23_PREDECESSOR_DATA_PHASE",
+        )?;
+        let c = Config::load()?;
+        // Reuse the exact post12 DATA-only configuration contract. Unlike the
+        // broader archive audit, this observation creates no audit directory,
+        // worker output, wallet capability or provider connection.
+        selected_history_audit_path(&c, true)?;
+        let adapter = c.adapter(false)?;
+        let retained = c
+            .bootstrap_retained
+            .as_ref()
+            .ok_or("S23_RETAINED_BOOTSTRAP_MODE")?;
+        let payload = read_private(&retained.evidence.join("original-payload"), 32595)?;
+        let b = Bootstrap::parse(&payload)?;
+        c.check_original(&b, &adapter.f.genesis, 1)?;
+        require_original_files(&adapter, &b)?;
+        let selection = b.selection(&adapter.f.genesis)?;
+        let pin_raw = read_private(&retained.evidence.join("expected-pin.json"), 32768)?;
+        let projection = read_private(
+            &retained.evidence.join("financial-projection.json"),
+            2 * 1024 * 1024,
+        )?;
+        retained_evidence_hashes(retained, &pin_raw, &projection)?;
+        let pin: BootstrapPin =
+            serde_json::from_slice(&pin_raw).map_err(|_| "S23_PREDECESSOR_DATA_PIN")?;
+        need(
+            pin.schema == "cec-pndr-s23-retained-bootstrap-v1"
+                && pin.generation == 1
+                && pin.pair == b.pair.identity().map_err(|_| "S23_PREDECESSOR_DATA_PIN")?
+                && pin.wallet.as_slice() == &b.pair.original[128..]
+                && pin.original_payload_sha256 == digest(&payload)
+                && pin.carrier_sha256 == digest(&read_private(&c.carrier, 65536)?)
+                && pin.projection_sha256 == digest(&projection)
+                && pin.selection_sha256 == digest(selection.durable_pin()),
+            "S23_PREDECESSOR_DATA_PIN",
+        )?;
+        let original_raw = read_private(&retained.certificate, b.pair.capacity.max_body())?;
+        need(
+            digest(&original_raw) == pin.certificate_sha256,
+            "S23_PREDECESSOR_DATA_ORIGINAL",
+        )?;
+        let original = recovery::committed(&original_raw, &b.pair)?;
+        need(
+            original.statement().native.head == pin.head
+                && original.statement().native.private_manifest == pin.private_manifest
+                && original.statement().native.public_record == pin.public_record
+                && original.statement().native.command == pin.native_command,
+            "S23_PREDECESSOR_DATA_ORIGINAL",
+        )?;
+        let second = recovery::committed(
+            &read_private(
+                &c.root.join("p/send/native-2/committed"),
+                b.pair.capacity.max_body(),
+            )?,
+            &b.pair,
+        )?;
+        let third = recovery::committed(
+            &read_private(
+                &c.root.join("p/send/native-3/committed"),
+                b.pair.capacity.max_body(),
+            )?,
+            &b.pair,
+        )?;
+        let candidate = c
+            .selected_history_resume
+            .as_ref()
+            .ok_or("S23_SELECTED_HISTORY_REQUIRED")?;
+        let raw = read_private(
+            &candidate.directory.join("committed"),
+            b.pair.capacity.max_body(),
+        )?;
+        need(
+            digest(&raw) == id(&candidate.committed_sha256)?,
+            "S23_PREDECESSOR_DATA_SELECTED",
+        )?;
+        let selected = recovery::committed(&raw, &b.pair)?;
+        let statement = selected.statement();
+        need(
+            digest(
+                &statement
+                    .encode()
+                    .map_err(|_| "S23_PREDECESSOR_DATA_SELECTED")?,
+            ) == id(&candidate.statement_sha256)?,
+            "S23_PREDECESSOR_DATA_SELECTED",
+        )?;
+        selected_history4_chain(&b.pair, &original, &second, &third, &selected)?;
+        let root = adapter.owner(1);
+        need(
+            read_private(&root.join("keyring/llwr-wallet-id"), 32)?.as_slice() == pin.wallet,
+            "S23_PREDECESSOR_DATA_WALLET",
+        )?;
+        let mut receiver = reopen_guarded(&adapter, root, pin.wallet)?;
+        let head = receiver
+            .wallet
+            .store
+            .joint_head()
+            .map_err(|_| "S23_PREDECESSOR_DATA_HEAD")?;
+        selected_binding_matches(
+            head.selection_hash()
+                .map_err(|_| "S23_PREDECESSOR_DATA_HEAD")?,
+            head.private_manifest_hash()
+                .map_err(|_| "S23_PREDECESSOR_DATA_HEAD")?,
+            head.public_record_hash()
+                .map_err(|_| "S23_PREDECESSOR_DATA_HEAD")?,
+            third.statement().native.head,
+            &statement.native,
+        )?;
+        let private = head
+            .private_selection()
+            .map_err(|_| "S23_PREDECESSOR_DATA_HEAD")?;
+        let mut command = b"CEC-PNDR-NATIVE-SELECT-v1\0".to_vec();
+        command.extend(statement.native.parent);
+        command.extend(statement.native.private_manifest);
+        command.extend(statement.native.public_record);
+        command.push(statement.native.command_kind);
+        need(
+            private.generation
+                == pin
+                    .wallet_generation
+                    .checked_add(3)
+                    .ok_or("S23_PREDECESSOR_DATA_GENERATION")?
+                && private.source_selection_sha == third.statement().native.head
+                && digest(&command) == statement.native.command
+                && receiver.view.selection_hash() == statement.native.head,
+            "S23_PREDECESSOR_DATA_GENERATION",
+        )?;
+        let store = &mut receiver.wallet.store;
+        need(
+            store
+                .pndr_send_commands(2)
+                .map_err(|_| "S23_PREDECESSOR_DATA_COMMAND")?
+                == [pin.command]
+                && store
+                    .pndr_outbox(&pin.command)
+                    .map_err(|_| "S23_PREDECESSOR_DATA_COMMAND")?
+                    .is_some_and(|outbox| outbox.tx == pin.tx),
+            "S23_PREDECESSOR_DATA_COMMAND",
+        )?;
+        let progress = store
+            .pndr_progress()
+            .map_err(|_| "S23_PREDECESSOR_DATA_PROGRESS")?;
+        need(
+            progress.delivered == 0
+                && progress.reconciled == 0
+                && progress.completed == 0
+                && progress.cursor.is_empty(),
+            "S23_PREDECESSOR_DATA_PROGRESS",
+        )?;
+        store
+            .check_joint_selection(statement.native.head)
+            .map_err(|_| "S23_PREDECESSOR_DATA_CHANGED")?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => println!(
+            "S23_ORIGINAL_SELECTED4_PREDECESSOR_DATA PASS predecessor_count=0 delivered=0 reconciled=0 completed=0 cursor_empty=true wallet_guarded=true current_authority=NOT_CHECKED activation=NOT_RUN publication=NOT_RUN payment_reconciliation=NOT_RUN"
+        ),
+        Err(stage) => {
+            eprintln!("S23_PREDECESSOR_DATA FAIL {stage}");
+            panic!("S23_PREDECESSOR_DATA_FAILED");
+        }
+    }
+}
+
 #[test]
 #[ignore = "fresh S23 native network, genuine isolated C Tor, original carrier and pinned local workers required"]
 fn private_transport_phase() {

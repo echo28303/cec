@@ -25,6 +25,9 @@ mod capacity;
 #[path = "pndr_s17_cases.rs"]
 mod cases;
 pub(crate) use cases::NativeSnapshot;
+#[cfg(feature = "pndr-local-network-candidate")]
+#[path = "pndr_s23_pre_native.rs"]
+mod pre_native;
 #[path = "pndr_s17_resume.rs"]
 mod resume;
 
@@ -202,7 +205,26 @@ impl Fixture {
             config,
             cec_crypto::ProfileArtifacts::embedded(),
         )
-        .map_err(|_| "FIXTURE_AUTHENTIC_GENESIS")?;
+        .map_err(|error| {
+            use cec_abci::genesis::BootstrapError;
+            match error {
+                BootstrapError::Native(error) => match error.to_string().as_str() {
+                    "NATIVE_VERIFIER_IO" => "FIXTURE_GENESIS_HELPER_IO",
+                    "NATIVE_VERIFIER_ENCODING" => "FIXTURE_GENESIS_HELPER_ENCODING",
+                    "NATIVE_VERIFIER_BINARY_PIN_MISMATCH" => "FIXTURE_GENESIS_HELPER_PIN",
+                    "NATIVE_VERIFIER_INPUT_OR_OUTPUT_LIMIT" => "FIXTURE_GENESIS_HELPER_LIMIT",
+                    "NATIVE_VERIFIER_REJECTED" => "FIXTURE_GENESIS_HELPER_REJECTED",
+                    "NATIVE_VERIFIER_INCOMPLETE_OUTPUT" => "FIXTURE_GENESIS_HELPER_INCOMPLETE",
+                    "NATIVE_VERIFIER_CANCELLED" => "FIXTURE_GENESIS_HELPER_CANCELLED",
+                    "NATIVE_VERIFIER_TIMEOUT" => "FIXTURE_GENESIS_HELPER_TIMEOUT",
+                    _ => "FIXTURE_GENESIS_HELPER_CONTRACT",
+                },
+                BootstrapError::Wrapper(_) => "FIXTURE_GENESIS_WRAPPER",
+                BootstrapError::Ledger(_) => "FIXTURE_GENESIS_LEDGER",
+                BootstrapError::Crypto(_) => "FIXTURE_GENESIS_CRYPTO",
+                BootstrapError::Contract => "FIXTURE_GENESIS_CONTRACT",
+            }
+        })?;
         if !existing {
             let file = fs::OpenOptions::new()
                 .write(true)
@@ -1261,6 +1283,47 @@ impl ProviderProcess {
         archive_path: &Path,
         archive_hash: [u8; 32],
     ) -> Check<Self> {
+        Self::start_selected(
+            root,
+            alice,
+            bob,
+            provider_path,
+            provider_hash,
+            archive_path,
+            archive_hash,
+            false,
+        )
+    }
+    pub(crate) fn start_s19(
+        root: &Path,
+        alice: &RecoveryEnrollment,
+        bob: &RecoveryEnrollment,
+        provider_path: &Path,
+        provider_hash: [u8; 32],
+        archive_path: &Path,
+        archive_hash: [u8; 32],
+    ) -> Check<Self> {
+        Self::start_selected(
+            root,
+            alice,
+            bob,
+            provider_path,
+            provider_hash,
+            archive_path,
+            archive_hash,
+            true,
+        )
+    }
+    fn start_selected(
+        root: &Path,
+        alice: &RecoveryEnrollment,
+        bob: &RecoveryEnrollment,
+        provider_path: &Path,
+        provider_hash: [u8; 32],
+        archive_path: &Path,
+        archive_hash: [u8; 32],
+        original_recovery: bool,
+    ) -> Check<Self> {
         use std::{
             io::Read,
             os::{fd::AsRawFd, unix::process::CommandExt},
@@ -1274,7 +1337,12 @@ impl ProviderProcess {
         write_private_new(&bob_original, &bob.original.0)?;
         let clock = root.join("clock");
         write_private_new(&clock, &100u64.to_be_bytes())?;
-        let mut plan = b"PNDRS17D\x01".to_vec();
+        let mut plan = if original_recovery {
+            b"PNDRS19D\x01"
+        } else {
+            b"PNDRS17D\x01"
+        }
+        .to_vec();
         plan.push(1);
         for path in [
             root,
@@ -1425,6 +1493,28 @@ impl Fixture {
         verifier_path: &Path,
         verifier_hash: [u8; 32],
     ) -> Check<std::sync::Arc<cec_abci::pndr_publication::Authority>> {
+        let transport = std::sync::Arc::new(
+            cec_abci::pndr_transport::UnixTransport::new(&provider.endpoint)
+                .map_err(|_| "PROVIDER_NATIVE_TRANSPORT")?,
+        );
+        self.bootstrap_native_publication_transport(
+            alice,
+            original,
+            provider,
+            verifier_path,
+            verifier_hash,
+            transport,
+        )
+    }
+    fn bootstrap_native_publication_transport(
+        &self,
+        alice: &mut Receiver,
+        original: &crate::wallet_store::pndr_recovery::Original,
+        provider: &ProviderProcess,
+        verifier_path: &Path,
+        verifier_hash: [u8; 32],
+        transport: std::sync::Arc<dyn cec_abci::pndr_publication::Transport>,
+    ) -> Check<std::sync::Arc<cec_abci::pndr_publication::Authority>> {
         use cec_abci::pndr_publication::{Authority, Floor};
         let enrollment = read_private(&provider.root.join("enrollment"), 16384)?;
         let (pair, _, _) = crate::pndr_send_protection::enrollment_context(&enrollment)
@@ -1446,10 +1536,7 @@ impl Fixture {
                 .map_err(|_| "NATIVE_ARCHIVE_VERIFIER_PIN")?,
         );
         let floor = Floor::genesis(&pair).map_err(|_| "PROVIDER_ORIGINAL_FLOOR")?;
-        let transport = std::sync::Arc::new(
-            cec_abci::pndr_transport::UnixTransport::new(&provider.endpoint)
-                .map_err(|_| "PROVIDER_NATIVE_TRANSPORT")?,
-        );
+
         let authority = std::sync::Arc::new(
             Authority::connect(pair, generation, session, [floor; 2], transport, verifier)
                 .map_err(|_| "NATIVE_PUBLICATION_AUTHORITY")?,

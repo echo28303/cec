@@ -893,11 +893,8 @@ impl Store {
             members.push(a)
         }
         let mut covered = BTreeSet::new();
-        for raw in &closure.sets {
-            let grant: Id = raw[..32].try_into().map_err(|_| Error::Invalid)?;
-            let request: Id = raw[32..].try_into().map_err(|_| Error::Invalid)?;
-            let p = self.retained_protection(&grant, &request, current)?;
-            let f = p.fields();
+        self.with_retained_protections(&closure.sets, current, |protection| {
+            let f = protection.fields();
             if f.namespace != e.namespace || f.account != e.account || f.policy != e.policy {
                 return Err(Error::Denied);
             }
@@ -908,7 +905,8 @@ impl Store {
                     .ok_or(Error::Denied)?;
                 covered.insert(index);
             }
-        }
+            Ok(())
+        })?;
         if covered.len() != members.len() {
             return Err(Error::Denied);
         }

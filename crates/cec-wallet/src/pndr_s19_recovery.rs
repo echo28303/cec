@@ -477,6 +477,119 @@ pub(super) fn financial_projection(
     );
     Ok(raw)
 }
+/// Selected terminal DATA comparison. This is not a writer or release permit.
+/// The pending projection above deliberately continues to require live locks.
+pub(super) fn terminal_financial_projection(
+    receiver: &mut Receiver,
+    command: [u8; 32],
+) -> Check<Zeroizing<Vec<u8>>> {
+    let selected = receiver.view.selection_hash();
+    let store = &mut receiver.wallet.store;
+    let generation = store.generation();
+    store
+        .check_joint_selection(selected)
+        .map_err(|_| "S23_TERMINAL_SELECTION")?;
+    let head = store.joint_head().map_err(|_| "S23_TERMINAL_HEAD")?;
+    let context = head.expected_context().clone();
+    let wallet = head
+        .wallet_identity()
+        .map_err(|_| "S23_TERMINAL_IDENTITY")?;
+    let frozen = store
+        .prepare_export()
+        .map_err(|_| "S23_TERMINAL_SNAPSHOT")?;
+    need(
+        frozen.selection_hash() == selected && frozen.generation() == generation,
+        "S23_TERMINAL_SNAPSHOT_BINDING",
+    )?;
+    let bytes = frozen.terminal_financial_projection(&context, wallet, command)?;
+    store
+        .check_joint_selection(selected)
+        .map_err(|_| "S23_TERMINAL_SELECTION_AFTER")?;
+    need(
+        store.generation() == generation,
+        "S23_TERMINAL_GENERATION_AFTER",
+    )?;
+    Ok(bytes)
+}
+pub(super) fn terminal_financial_projection_data(
+    store: &mut WalletStore,
+    command: [u8; 32],
+) -> Check<Zeroizing<Vec<u8>>> {
+    let request = store
+        .pndr_send_request(&command)
+        .map_err(|_| "S23_TERMINAL_REQUEST")?
+        .ok_or("S23_TERMINAL_REQUEST")?;
+    let intent = store
+        .intent_data(&command)
+        .map_err(|_| "S23_TERMINAL_INTENT")?;
+    let (outbox, expected) = store
+        .pndr_outbox_with_change(&command)
+        .map_err(|_| "S23_TERMINAL_OUTBOX")?;
+    let frames = store
+        .pndr_frames(&command)
+        .map_err(|_| "S23_TERMINAL_FRAMES")?
+        .ok_or("S23_TERMINAL_FRAMES")?;
+    let state = store
+        .state_data(&outbox.tx)
+        .map_err(|_| "S23_TERMINAL_STATE")?
+        .ok_or("S23_TERMINAL_STATE")?;
+    need(
+        state.state == crate::wallet_store::CurrentState::Checkpointed && intent.original.is_none(),
+        "S23_TERMINAL_CHECKPOINTED",
+    )?;
+    let mut locks = Vec::new();
+    for nf in &intent.inputs {
+        let lock = store.lock_data(nf).map_err(|_| "S23_TERMINAL_LOCK")?;
+        need(lock.is_none(), "S23_TERMINAL_LOCK_RETIRED")?;
+        locks.push((*nf, lock));
+    }
+    let progress = store.pndr_progress().map_err(|_| "S23_TERMINAL_PROGRESS")?;
+    // This S23 suffix completes the last delivered sender change. A different
+    // last delivery must refuse; it cannot substitute a controller's expected nf.
+    let delivery = store
+        .pndr_delivery_state(progress.delivered)
+        .map_err(|_| "S23_TERMINAL_DELIVERY")?;
+    need(
+        delivery.disposition == crate::wallet_store::pndr_import::ImportDisposition::Imported,
+        "S23_TERMINAL_IMPORTED",
+    )?;
+    let nf = delivery.nullifier.ok_or("S23_TERMINAL_IMPORTED")?;
+    let note = store
+        .note_data(&nf)
+        .map_err(|_| "S23_TERMINAL_NOTE")?
+        .ok_or("S23_TERMINAL_NOTE")?;
+    let association = store
+        .pndr_association(&nf)
+        .map_err(|_| "S23_TERMINAL_ASSOCIATION")?
+        .ok_or("S23_TERMINAL_ASSOCIATION")?;
+    expected
+        .check(outbox.tx, &note, &association)
+        .map_err(|_| "S23_TERMINAL_CHANGE_BINDING")?;
+    need(
+        note.value == intent.change && !intent.inputs.contains(&nf),
+        "S23_TERMINAL_CHANGE_VALUE",
+    )?;
+    let financial = store
+        .financial_metadata_bytes()
+        .map_err(|_| "S23_TERMINAL_METADATA")?;
+    Ok(Zeroizing::new(
+        serde_json::to_vec(&(
+            store.generation(),
+            request,
+            intent,
+            outbox,
+            frames,
+            locks,
+            state,
+            progress,
+            delivery,
+            note,
+            association,
+            financial.as_slice(),
+        ))
+        .map_err(|_| "S23_TERMINAL_ENCODE")?,
+    ))
+}
 fn comparison(receiver: &mut Receiver, command: [u8; 32], target: &Path) -> Check {
     write_private_new(target, &financial_projection(receiver, command)?)
 }

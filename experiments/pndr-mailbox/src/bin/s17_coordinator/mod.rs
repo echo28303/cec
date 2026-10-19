@@ -12,11 +12,72 @@ mod controls;
 mod delivery;
 #[cfg(test)]
 mod native_batch_tests;
+#[cfg(test)]
+mod pre_native_driver_tests;
 mod s18;
 mod s19;
 #[path = "../../s23_coordinator.rs"]
 mod s23;
 use delivery::RecipientDelivery;
+
+// Closed local diagnostics for the explicitly enabled cfg(test) fixture only.
+#[cfg(test)]
+pub(super) fn deposit_stage<T>(
+    domain: usize,
+    ordinal: usize,
+    stage: &'static str,
+    action: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    if !pre_native_driver_tests::route_active() {
+        return action();
+    }
+    let started = Instant::now();
+    let result = action();
+    if let Err(error) = &result {
+        eprintln!(
+            "S23_PRE_NATIVE_DEPOSIT_FAIL domain={domain} ordinal={ordinal} stage={stage} error={error:?} elapsed_ms={}",
+            started.elapsed().as_millis(),
+        );
+    }
+    result
+}
+#[cfg(test)]
+pub(super) fn deposit_ten(
+    coordinator: &Coordinator,
+    domain: usize,
+    ordinal: usize,
+    op: u8,
+    cap: &a::Permission,
+    request: p::Id,
+    body: &[u8],
+) -> Result<Vec<u8>> {
+    if !pre_native_driver_tests::route_active() {
+        return coordinator.ten(domain, op, cap, request, body);
+    }
+    let (framing, transport, response) = match op {
+        1 => ("reserve_request", "reserve_transport", "reserve_response"),
+        2 => (
+            "materialize_request",
+            "materialize_transport",
+            "materialize_response",
+        ),
+        _ => return Err(Error::Invalid),
+    };
+    let wire = deposit_stage(domain, ordinal, framing, || {
+        a::request(op, cap, request, body)
+    })?;
+    if coordinator.s13.is_some() {
+        return deposit_stage(domain, ordinal, transport, || {
+            s13::admission(coordinator, domain, &wire)
+        });
+    }
+    let raw = deposit_stage(domain, ordinal, transport, || {
+        l::exchange(&coordinator.services[domain].endpoint, &wire, 65536)
+    })?;
+    deposit_stage(domain, ordinal, response, || {
+        Ok(a::response_body(&raw, op, &request)?.to_vec())
+    })
+}
 
 const TAG: &[u8] = b"PNDRS17D\x01";
 #[derive(Clone)]
@@ -44,6 +105,32 @@ struct Driver {
     omit_reply: bool,
     upload_domains: u8,
     skip_upload: Option<(u8, p::Id)>,
+}
+
+fn merge_native_uploads(target: &mut [Upload; 2], added: &[Upload; 2]) -> Result<()> {
+    for domain in 0..2 {
+        for member in &added[domain].members {
+            if let Some(existing) = target[domain]
+                .members
+                .iter()
+                .find(|old| old.object == member.object)
+            {
+                l::need(existing == member)?;
+            } else {
+                target[domain].members.push(member.clone());
+            }
+        }
+        for (index, reference) in added[domain].sets.iter().enumerate() {
+            let receipt = added[domain].receipts.get(index).ok_or(Error::Denied)?;
+            if let Some(index) = target[domain].sets.iter().position(|old| old == reference) {
+                l::need(target[domain].receipts.get(index) == Some(receipt))?;
+            } else {
+                target[domain].sets.push(*reference);
+                target[domain].receipts.push(receipt.clone());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn native_publication_serial_allowed(
@@ -973,6 +1060,16 @@ impl Driver {
         }
         let name = format!("owner-{role}");
         let input = dir.join(format!("{name}.request"));
+        if input.try_exists().map_err(|_| Error::StorageUnavailable)? {
+            l::need(l::read(&input, 8192)?.as_slice() == plan)?;
+            child_exit_success(&l::read(&dir.join(format!("{name}.exit")), 64)?)?;
+            l::need(
+                l::read(&dir.join(format!("{name}.stderr")), 4096)?.is_empty()
+                    && l::read(&dir.join(format!("{name}.stdout")), 4096)?.as_slice()
+                        == format!("S17_ARCHIVE_OWNER_COMPLETE={role}\n").as_bytes(),
+            )?;
+            return Ok(());
+        }
         l::write(&input, &plan)?;
         let log = |suffix: &str| {
             OpenOptions::new()
@@ -1014,7 +1111,40 @@ impl Driver {
                     == format!("S17_ARCHIVE_OWNER_COMPLETE={role}\n").as_bytes(),
         )
     }
+    fn record_native_uploads(&mut self, added: &[Upload; 2]) -> Result<()> {
+        let mut missing = added.clone();
+        for domain in 0..2 {
+            if let Some(ordinary) = &self.upload {
+                let ordinary = &ordinary[domain * 2 + 1];
+                missing[domain]
+                    .members
+                    .retain(|member| !ordinary.members.iter().any(|known| known == member));
+                let mut sets = Vec::new();
+                let mut receipts = Vec::new();
+                for (index, reference) in added[domain].sets.iter().enumerate() {
+                    let receipt = added[domain].receipts.get(index).ok_or(Error::Denied)?;
+                    if let Some(index) = ordinary.sets.iter().position(|known| known == reference) {
+                        l::need(ordinary.receipts.get(index) == Some(receipt))?;
+                    } else {
+                        sets.push(*reference);
+                        receipts.push(receipt.clone());
+                    }
+                }
+                missing[domain].sets = sets;
+                missing[domain].receipts = receipts;
+            }
+        }
+        merge_native_uploads(&mut self.native_upload, &missing)
+    }
     fn native_publish(&mut self, body: &[u8]) -> Result<Vec<u8>> {
+        #[cfg(test)]
+        pre_native_driver_tests::check_archive_bound(body)?;
+        #[cfg(test)]
+        if pre_native_driver_tests::selected4_route(self)? {
+            let response = self.native_publish_selected4(body)?;
+            pre_native_driver_tests::after_publication(self, body, &response)?;
+            return Ok(response);
+        }
         self.native_publish_selected(body, false)
     }
     fn native_publish_selected4(&mut self, body: &[u8]) -> Result<Vec<u8>> {
@@ -1032,23 +1162,40 @@ impl Driver {
         l::need(n > 0 && n <= 4 * 1024 * 1024)?;
         let archive = r.take(n)?;
         r.end()?;
+        if selected4 {
+            if let Some(result) =
+                self.resume_retained_selected_native(&binding, descriptor, archive)
+            {
+                return result;
+            }
+        }
         if let Some(result) = s23::resume_retained_native2(self, &binding, descriptor, archive) {
             return result;
         }
-        self.publication_serial = self.publication_serial.checked_add(1).ok_or(Error::Busy)?;
+        let serial = self.publication_serial.checked_add(1).ok_or(Error::Busy)?;
         l::need(native_publication_serial_allowed(
             self.sender.pair.capacity,
-            self.publication_serial,
+            serial,
             selected4,
             &self.sender.work,
         ))?;
-        let dir = self
-            .sender
-            .work
-            .join(format!("native-{}", self.publication_serial));
+        let dir = self.sender.work.join(format!("native-{serial}"));
         self.sender.private_dir(&dir)?;
-        l::write(&dir.join("descriptor"), descriptor)?;
-        l::write(&dir.join("archive"), archive)?;
+        // Bind before owner work or provider traffic. Re-entry reuses exactly
+        // these bytes and durable request/slot IDs; it never picks another archive.
+        let resumable = selected4 && serial >= 5;
+        if resumable {
+            self.sender
+                .stable(&dir.join("native-binding"), &binding.encode())?;
+        }
+        self.sender.stable(&dir.join("descriptor"), descriptor)?;
+        self.sender.stable(&dir.join("archive"), archive)?;
+        let mut added_upload: [Upload; 2] = std::array::from_fn(|_| Upload {
+            members: vec![],
+            sets: vec![],
+            receipts: vec![],
+        });
+        let mut added_copies = Vec::new();
         self.invoke_owner(
             &dir,
             2,
@@ -1110,12 +1257,43 @@ impl Driver {
                         <= self.sender.pair.capacity.max_sets(),
             )?;
             let catalog = self.sender.catalog(domain)?;
-            let slot = native_archive_slot(
-                self.sender.pair.capacity,
-                &self.sender.services[domain].puts,
-                catalog.objects(),
-                &blobs,
-            )?;
+            let slot_path = dir.join(format!("archive-slot-{domain}"));
+            let slot = if !resumable {
+                native_archive_slot(
+                    self.sender.pair.capacity,
+                    &self.sender.services[domain].puts,
+                    catalog.objects(),
+                    &blobs,
+                )?
+            } else if slot_path
+                .try_exists()
+                .map_err(|_| Error::StorageUnavailable)?
+            {
+                let raw = l::read(&slot_path, 1)?;
+                let slot = usize::from(*raw.first().ok_or(Error::Denied)?);
+                l::need(
+                    slot < 2 || self.sender.pair.capacity != w::Capacity::S18LabV1 && slot == 2,
+                )?;
+                slot
+            } else {
+                // A pre-repair partial request without a durable slot has an
+                // uncertain grant debit; do not guess another funding source.
+                for ordinal in (0..blobs.len()).chain(std::iter::once(127)) {
+                    l::need(
+                        !dir.join(format!("request-{domain}-{ordinal:02}"))
+                            .try_exists()
+                            .map_err(|_| Error::StorageUnavailable)?,
+                    )?;
+                }
+                let slot = native_archive_slot(
+                    self.sender.pair.capacity,
+                    &self.sender.services[domain].puts,
+                    catalog.objects(),
+                    &blobs,
+                )?;
+                self.sender.stable(&slot_path, &[slot as u8])?;
+                slot
+            };
             let mut planned = Vec::new();
             for (batch, chunk) in blobs.chunks(8).enumerate() {
                 planned.push(self.sender.proposed_set(
@@ -1133,10 +1311,23 @@ impl Driver {
                 2,
                 vec![control_bytes(self.sender.pair.capacity) as u32],
             )?);
+            let mut missing = 0u64;
+            for ordinal in (0..blobs.len()).chain(std::iter::once(127)) {
+                let request = self
+                    .sender
+                    .id(&dir.join(format!("request-{domain}-{ordinal:02}")))?;
+                if !catalog
+                    .objects()
+                    .iter()
+                    .any(|receipt| receipt.fields().put_request == request)
+                {
+                    missing = missing.checked_add(1).ok_or(Error::Busy)?;
+                }
+            }
             l::schedule_preflight_for_capacity(
                 &catalog,
                 &planned,
-                (blobs.len() + 1) as u64,
+                missing,
                 self.sender.pair.capacity,
             )?;
             plans.push((members, sets, slot));
@@ -1160,8 +1351,8 @@ impl Driver {
                     .sender
                     .protect(&dir, domain, batch, slot, &new[first..])?;
                 sets.push(reference);
-                self.native_upload[domain].sets.push(reference);
-                self.native_upload[domain].receipts.push((
+                added_upload[domain].sets.push(reference);
+                added_upload[domain].receipts.push((
                     l::read(
                         &dir.join(format!("expected-{domain}-{batch}")),
                         a::MAX_PROTECTED,
@@ -1174,9 +1365,7 @@ impl Driver {
                     .to_vec(),
                 ));
             }
-            self.native_upload[domain]
-                .members
-                .extend(new.iter().cloned());
+            added_upload[domain].members.extend(new.iter().cloned());
             let root = encode_association(&new[0]);
             members.extend(new.iter().map(encode_association));
             let proposal = self.sender.proposed_set(
@@ -1216,8 +1405,8 @@ impl Driver {
             next_grants: [[0; 32]; 2],
         };
         let intent = checked(checked(w::Intent::new(statement.clone()))?.encode())?;
-        l::write(&dir.join("intent"), &intent)?;
-        self.native_copies.extend(
+        self.sender.stable(&dir.join("intent"), &intent)?;
+        added_copies.extend(
             blobs
                 .iter()
                 .enumerate()
@@ -1244,9 +1433,9 @@ impl Driver {
                 self.sender
                     .protect(&dir, domain, 127, 2, std::slice::from_ref(&member))?;
             l::need(statement.closure[domain].sets.last() == Some(&reference))?;
-            self.native_upload[domain].members.push(member.clone());
-            self.native_upload[domain].sets.push(reference);
-            self.native_upload[domain].receipts.push((
+            added_upload[domain].members.push(member.clone());
+            added_upload[domain].sets.push(reference);
+            added_upload[domain].receipts.push((
                 l::read(
                     &dir.join(format!("expected-{domain}-127")),
                     a::MAX_PROTECTED,
@@ -1263,11 +1452,19 @@ impl Driver {
                 .members
                 .push(statement.intents[domain]);
         }
-        self.native_copies.push((2, control.to_vec()));
-        l::write(&dir.join("statement"), &checked(statement.encode())?)?;
+        added_copies.push((2, control.to_vec()));
+        self.sender
+            .stable(&dir.join("statement"), &checked(statement.encode())?)?;
         let tx = self.sender.reconcile(&statement, false)?;
         certificate(&self.sender.pair, &tx)?;
-        l::write(&dir.join("committed"), &tx.encode()?)?;
+        self.sender.stable(&dir.join("committed"), &tx.encode()?)?;
+        self.record_native_uploads(&added_upload)?;
+        for copy in added_copies {
+            if !self.native_copies.contains(&copy) {
+                self.native_copies.push(copy);
+            }
+        }
+        self.publication_serial = serial;
         tx.encode()
     }
     fn objects(&mut self, body: &[u8]) -> Result<Vec<u8>> {

@@ -41,6 +41,48 @@ fn wallet_error(stage: &'static str, error: crate::WalletError) -> &'static str 
     stage
 }
 
+/// Retained phase artifacts are immutable evidence. Re-entry may consume exact
+/// bytes again, but neither a missing marker nor a partial file permits reset.
+pub(super) fn retain_exact(path: &Path, bytes: &[u8]) -> Check {
+    if path.try_exists().map_err(|_| "S23_REENTRY_METADATA")? {
+        need(
+            read_private(path, bytes.len())?.as_slice() == bytes,
+            "S23_REENTRY_CONFLICT",
+        )
+    } else {
+        write_private_new(path, bytes)
+    }
+}
+
+/// A recovery replay creates its public cache exclusively. Each stopped-phase
+/// attempt gets fresh cache DATA while retaining the same recovered quarantine.
+/// Return an absent child: verify_history owns creation of public-pages itself.
+pub(crate) fn fresh_cold_replay_path(parent: &Path) -> Check<PathBuf> {
+    private_dir(parent)?;
+    let mut nonce = [0u8; 16];
+    OsRng
+        .try_fill_bytes(&mut nonce)
+        .map_err(|_| "S23_COLD_REPLAY_NONCE")?;
+    let work = parent.join(format!("cold-replay-{}", hex::encode(nonce)));
+    new_dir(&work)?;
+    Ok(work.join("public-pages"))
+}
+
+pub(super) fn retained_worker_capture(captures: &Path, expected_stdout: &[u8]) -> Check {
+    private_dir(captures)?;
+    let wait: serde_json::Value =
+        serde_json::from_slice(&read_private(&captures.join("wait.json"), 4096)?)
+            .map_err(|_| "S23_REENTRY_WORKER_WAIT")?;
+    need(
+        wait.as_object().is_some_and(|fields| fields.len() == 2)
+            && wait["actual_exit"] == 0
+            && wait.get("actual_signal") == Some(&serde_json::Value::Null)
+            && read_private(&captures.join("stderr"), 4096)?.is_empty()
+            && read_private(&captures.join("stdout"), 4096)?.as_slice() == expected_stdout,
+        "S23_REENTRY_WORKER_RESULT",
+    )
+}
+
 fn env_path(name: &str) -> Check<PathBuf> {
     std::env::var_os(name)
         .or_else(|| std::env::var_os(name.replace("_S18_", "_S19_")))
@@ -1634,17 +1676,57 @@ impl Adapter {
         let hop = self.hop(h);
         let owner = h + 2;
         let mut r = self.open(owner)?;
+        let (initial_notes, initial_locks) = r
+            .wallet
+            .store
+            .inspection_notes_and_locks()
+            .map_err(|_| "S18_RECIPIENT_NOTES")?;
         need(
-            r.wallet
-                .store
-                .inspection_notes_and_locks()
-                .map_err(|_| "S18_RECIPIENT_NOTES")?
-                .0
-                .is_empty(),
+            initial_notes.is_empty()
+                || (selected_completion_tail
+                    && initial_notes.len() == 1
+                    && initial_locks.is_empty()),
             "S18_ORIGINAL_RECIPIENT_EMPTY",
         )?;
+        let initial_progress = r
+            .wallet
+            .store
+            .pndr_progress()
+            .map_err(|_| "S18_RECIPIENT_PROGRESS")?;
+        if selected_completion_tail {
+            need(
+                initial_progress.delivered <= 1 && initial_progress.completed <= 1,
+                "S23_REENTRY_RECIPIENT_PROGRESS",
+            )?;
+            need(
+                initial_progress.delivered == 0
+                    || initial_progress.cursor == b"s18-original-provider-discovery",
+                "S23_REENTRY_RECIPIENT_CURSOR",
+            )?;
+            if let Some(note) = initial_notes.first() {
+                let state = r
+                    .wallet
+                    .store
+                    .pndr_delivery_state(1)
+                    .map_err(|_| "S23_REENTRY_RECIPIENT_STATE")?;
+                need(
+                    initial_progress.delivered == 1
+                        && initial_progress.completed == 1
+                        && state.disposition
+                            == crate::wallet_store::pndr_import::ImportDisposition::Imported
+                        && state.nullifier == Some(note.nullifier),
+                    "S23_REENTRY_RECIPIENT_STATE",
+                )?;
+            }
+        }
         let captures = r.root.join("original-discovery");
-        new_dir(&captures)?;
+        let retained_capture = selected_completion_tail
+            && captures.try_exists().map_err(|_| "S23_REENTRY_METADATA")?;
+        if retained_capture {
+            private_dir(&captures)?;
+        } else {
+            new_dir(&captures)?;
+        }
         let output = captures.join("objects");
         let mut request = b"PNDRS17D\x01".to_vec();
         request.push(3);
@@ -1654,8 +1736,14 @@ impl Adapter {
             request.extend(b)
         }
         let request_path = captures.join("request");
-        write_private_new(&request_path, &request)?;
-        if selected_completion_tail {
+        if retained_capture {
+            need(
+                read_private(&request_path, request.len())?.as_slice() == request,
+                "S23_REENTRY_DISCOVERY_REQUEST",
+            )?;
+            retained_worker_capture(&captures, b"S17_MAILBOX_DRIVER PASS\n")?;
+        } else if selected_completion_tail {
+            write_private_new(&request_path, &request)?;
             // Only the S23 caller's validated revision09 recipient tail selects
             // this allowance. Original local/legacy worker calls stay at 120s.
             let (path, expected) = role("CEC_PNDR_S18_PROVIDER_WORKER")?;
@@ -1668,6 +1756,7 @@ impl Adapter {
                 recipient_worker_budget(true),
             )?;
         } else {
+            write_private_new(&request_path, &request)?;
             invoke_provider(&request_path, &captures)?;
         }
         let bytes = read_private(&output, 8 * 1024 * 1024)?;
@@ -1702,6 +1791,27 @@ impl Adapter {
             .iter()
             .position(|v| v.as_slice() == key.as_slice())
             .ok_or("S18_ORIGINAL_KEY_DEPENDENCY")?;
+        if selected_completion_tail && initial_progress.delivered == 1 {
+            let delivery = r
+                .wallet
+                .store
+                .pndr_delivery(1)
+                .map_err(|_| "S23_REENTRY_RECIPIENT_DELIVERY")?;
+            need(
+                delivery.cursor == b"s18-original-provider-discovery"
+                    && copies[0]
+                        .iter()
+                        .enumerate()
+                        .any(|(i, frame)| i != index && *frame == delivery.frame)
+                    && delivery.reference.as_ref().is_some_and(|reference| {
+                        copies[0]
+                            .iter()
+                            .enumerate()
+                            .any(|(i, frame)| i != index && frame == reference)
+                    }),
+                "S23_REENTRY_RECIPIENT_DELIVERY",
+            )?;
+        }
         let recovered = self
             .archive
             .recover_delivery_key(
@@ -1757,7 +1867,14 @@ impl Adapter {
                 .try_into()
                 .map_err(|_| "S18_FINAL_HEIGHT")?,
         );
-        self.advance(&mut r, height)?;
+        if !selected_completion_tail || r.view.height() < height {
+            self.advance(&mut r, height)?;
+        } else {
+            need(
+                r.view.height() == height,
+                "S23_REENTRY_RECIPIENT_HISTORY_CHANGED",
+            )?;
+        }
         let id = r
             .wallet
             .pndr_intake(
@@ -1811,11 +1928,20 @@ impl Adapter {
             .map_err(|_| "S18_OWNED_NOTE")?
             .ok_or("S18_OWNED_NOTE")?;
         need(
-            owned.origin == association.tid && owned.value == if h == 0 { 500 } else { 300 },
+            owned.origin == association.tid
+                && !owned.internal
+                && association.nullifier == nf
+                && owned.value == if h == 0 { 500 } else { 300 },
             "S18_RECEIVED_VALUE_AND_ORIGIN",
         )?;
-        write_private_new(&r.root.join("received-nullifier"), &nf)?;
-        write_private_new(&r.root.join("receive-accounting.json"), &serde_json::to_vec(&serde_json::json!({"schema":"cec-pndr-s18-recipient-accounting-v1","received_note_count":1,"value_matches":true,"origin_matches":true,"native_eligible":true})).map_err(|_| "S18_RECEIVE_ACCOUNTING")?)?;
+        let accounting = serde_json::to_vec(&serde_json::json!({"schema":"cec-pndr-s18-recipient-accounting-v1","received_note_count":1,"value_matches":true,"origin_matches":true,"native_eligible":true})).map_err(|_| "S18_RECEIVE_ACCOUNTING")?;
+        if selected_completion_tail {
+            retain_exact(&r.root.join("received-nullifier"), &nf)?;
+            retain_exact(&r.root.join("receive-accounting.json"), &accounting)?;
+        } else {
+            write_private_new(&r.root.join("received-nullifier"), &nf)?;
+            write_private_new(&r.root.join("receive-accounting.json"), &accounting)?;
+        }
 
         Ok(())
     }
@@ -1983,6 +2109,51 @@ fn invoke_pinned_worker_with_budget(
         "S18_ORIGINAL_DISCOVERY_RESULT",
     )
 }
+#[test]
+fn retained_phase_artifacts_require_exact_bytes_and_closed_worker_capture() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::env::temp_dir().join(format!(
+        "cec-retained-phase-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let artifact = root.join("artifact");
+    retain_exact(&artifact, b"retained-public-fixture").unwrap();
+    retain_exact(&artifact, b"retained-public-fixture").unwrap();
+    assert!(retain_exact(&artifact, b"replacement").is_err());
+    assert_eq!(
+        read_private(&artifact, 128).unwrap().as_slice(),
+        b"retained-public-fixture"
+    );
+    write_private_new(&root.join("stdout"), b"S17_MAILBOX_DRIVER PASS\n").unwrap();
+    write_private_new(&root.join("stderr"), b"").unwrap();
+    let wait = root.join("wait.json");
+    write_private_new(&wait, b"{\"actual_exit\":0,\"actual_signal\":null}").unwrap();
+    retained_worker_capture(&root, b"S17_MAILBOX_DRIVER PASS\n").unwrap();
+    assert!(retained_worker_capture(&root, b"different expected result\n").is_err());
+    fs::write(&wait, b"{\"actual_exit\":0,\"missing_signal\":null}").unwrap();
+    assert!(retained_worker_capture(&root, b"S17_MAILBOX_DRIVER PASS\n").is_err());
+    let first = fresh_cold_replay_path(&root).unwrap();
+    assert!(!first.exists());
+    new_dir(&first).unwrap();
+    write_private_new(&first.join("retained-fixture"), b"first replay preserved").unwrap();
+    let second = fresh_cold_replay_path(&root).unwrap();
+    assert_ne!(first.parent(), second.parent());
+    assert!(!second.exists());
+    assert_eq!(
+        read_private(&first.join("retained-fixture"), 128)
+            .unwrap()
+            .as_slice(),
+        b"first replay preserved"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn selected_recipient_provider_worker_still_obeys_parent_deadline() {
     use std::os::unix::fs::PermissionsExt;

@@ -5896,6 +5896,24 @@ mod tests {
             position: None,
         }
     }
+    #[test]
+    #[cfg(feature = "pndr-send-candidate")]
+    fn retained_projection_keeps_request_data_error_and_access_stage() {
+        let root = fixture();
+        let mut store = create(&root, 1, 1);
+        let before = store.generation();
+        assert!(matches!(
+            pndr_recovery::retained_signed_projection_diagnosed(&mut store, [91; 32]),
+            Err(("REQUEST", WalletError::Artifact))
+        ));
+        assert!(matches!(
+            pndr_recovery::retained_signed_projection(&mut store, [91; 32]),
+            Err(WalletError::Artifact)
+        ));
+        assert_eq!(store.generation(), before);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
     #[cfg(feature = "pndr-send-candidate")]
     fn atomic_sender_fixture() -> (
         PathBuf,
@@ -5951,6 +5969,7 @@ mod tests {
         // Structural storage regression; native/envelope validation is provided
         // only by WalletV2's opaque actor path, never these fixture DATA rows.
         let (root, mut store, tx, scope, change, association) = atomic_sender_fixture();
+        let expected_change = pndr_send_store::RetainedSenderChange::fixture(&change, &association);
         let frame = vec![1; 1875];
         let reference = vec![2; 1238];
         let prior = store.generation();
@@ -5969,6 +5988,7 @@ mod tests {
         store
             .pndr_complete_sender_import(
                 tx,
+                &expected_change,
                 &[scope[0]],
                 planned,
                 atomic_sender_state(change.nullifier),
@@ -6019,6 +6039,7 @@ mod tests {
         store
             .pndr_complete_sender_import(
                 tx,
+                &expected_change,
                 &[scope[0]],
                 planned,
                 atomic_sender_state(change.nullifier),
@@ -6042,6 +6063,7 @@ mod tests {
     #[cfg(feature = "pndr-send-candidate")]
     fn atomic_sender_completion_rejects_wrong_change_and_stale_plan_without_retirement() {
         let (root, mut store, tx, scope, change, association) = atomic_sender_fixture();
+        let expected_change = pndr_send_store::RetainedSenderChange::fixture(&change, &association);
         let frame = vec![1; 1875];
         let reference = vec![2; 1238];
         let planned = store
@@ -6059,6 +6081,7 @@ mod tests {
             store
                 .pndr_complete_sender_import(
                     tx,
+                    &expected_change,
                     &[scope[0]],
                     planned,
                     atomic_sender_state(change.nullifier),
@@ -6091,6 +6114,7 @@ mod tests {
             store
                 .pndr_complete_sender_import(
                     tx,
+                    &expected_change,
                     &[scope[0]],
                     stale,
                     atomic_sender_state(change.nullifier),
@@ -6132,6 +6156,8 @@ mod tests {
             (indexed_store::Failpoint::HeadDurable, true),
         ] {
             let (root, mut store, tx, scope, change, association) = atomic_sender_fixture();
+            let expected_change =
+                pndr_send_store::RetainedSenderChange::fixture(&change, &association);
             let prior = store.generation();
             let planned = store
                 .pndr_plan_delivery(
@@ -6146,6 +6172,7 @@ mod tests {
                 store
                     .pndr_complete_sender_import(
                         tx,
+                        &expected_change,
                         &[scope[0]],
                         planned,
                         atomic_sender_state(change.nullifier),

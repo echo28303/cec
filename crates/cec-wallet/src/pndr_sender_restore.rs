@@ -222,6 +222,58 @@ impl PinnedArchiveWorker {
         private_root: &Path,
         absent_quarantine: &Path,
     ) -> Result<GuardedJointRecovery> {
+        self.recover_discovered_sender_archive_mode(
+            original,
+            backend,
+            pair,
+            current,
+            committed_history,
+            providers,
+            private_root,
+            absent_quarantine,
+            false,
+        )
+    }
+
+    /// Explicit stopped-phase resume. Authentication and original-only archive
+    /// opening are identical to fresh recovery; existing quarantine DATA must
+    /// match the independently opened archive exactly and remains guarded.
+    pub(crate) fn resume_discovered_sender_archive(
+        &self,
+        original: &Original,
+        backend: &Path,
+        pair: &Pair,
+        current: &Committed,
+        committed_history: &[Committed],
+        providers: [&CatalogObjects; 2],
+        private_root: &Path,
+        quarantine: &Path,
+    ) -> Result<GuardedJointRecovery> {
+        self.recover_discovered_sender_archive_mode(
+            original,
+            backend,
+            pair,
+            current,
+            committed_history,
+            providers,
+            private_root,
+            quarantine,
+            true,
+        )
+    }
+
+    fn recover_discovered_sender_archive_mode(
+        &self,
+        original: &Original,
+        backend: &Path,
+        pair: &Pair,
+        current: &Committed,
+        committed_history: &[Committed],
+        providers: [&CatalogObjects; 2],
+        private_root: &Path,
+        quarantine: &Path,
+        resume_existing: bool,
+    ) -> Result<GuardedJointRecovery> {
         let selected = current.statement();
         if pair.original != original.0
             || selected.capacity != pair.capacity
@@ -269,14 +321,15 @@ impl PinnedArchiveWorker {
         }
         let objects = found.ok_or(WalletError::RecoveryGuarded)?;
         let publication = publication.ok_or(WalletError::RecoveryGuarded)?;
-        self.recover_sender_archive_bound(
+        self.recover_sender_archive_bound_mode(
             original,
             backend,
             &objects[0],
             &objects[1..],
             private_root,
-            absent_quarantine,
+            quarantine,
             Some(&publication),
+            resume_existing,
         )
     }
 }

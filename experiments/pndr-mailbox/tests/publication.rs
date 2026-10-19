@@ -2956,7 +2956,21 @@ mod s23_native2_readonly {
                 )
             } == 0,
         )?;
-        let diagnostic = control.join("publication-capacity-09-01");
+        // A later owner-authorized DATA inspection must preserve the prior
+        // capture. Only a fresh diagnostic leaf is selectable; all input
+        // roots and the exact signed selected4 audit remain fixed below.
+        let leaf = match std::env::var("CEC_S23_CAPACITY_AUDIT_LEAF") {
+            Ok(leaf) => {
+                let suffix = leaf
+                    .strip_prefix("publication-capacity-pre-native-")
+                    .ok_or(Error::Invalid)?;
+                need(suffix.len() == 2 && suffix.bytes().all(|b| b.is_ascii_digit()))?;
+                leaf
+            }
+            Err(std::env::VarError::NotPresent) => "publication-capacity-09-01".to_owned(),
+            Err(_) => return Err(Error::Invalid),
+        };
+        let diagnostic = control.join(leaf);
         io(fs::DirBuilder::new().mode(0o700).create(&diagnostic))?;
         let bootstrap = mailbox::s23_bootstrap::Bootstrap::decode(&bounded_file(
             &control.join("rescue-provider-retained-02/original-opened"),

@@ -272,7 +272,7 @@ pub(super) fn load_recipient(
 
 /// Construct an independent session from owner-retained originals. The caller
 /// supplies only original factors, approved executable pins and an empty root.
-fn load_original(
+pub(super) fn load_original(
     kit: &Path,
     root: &Path,
     backend: PathBuf,
@@ -433,6 +433,107 @@ pub(super) fn discover(d: &mut Driver) -> Result<Vec<u8>> {
         eprintln!("S19_DISCOVERY_FAILURE={stage}:{class}");
     })
 }
+// Reuse only a complete, exact immutable decrypt capture for this control
+// inventory. Failed/partial captures remain in place and a fresh observation
+// gets exclusive output. No archived wallet state or provider answer is inferred
+// from these logs; the ordinary verified replay/currentness checks still run.
+pub(super) fn existing_discovery(
+    work: &Path,
+    controls: &std::collections::BTreeMap<p::Id, Vec<u8>>,
+    capacity: w::Capacity,
+) -> Result<Option<PathBuf>> {
+    pndr_mailbox::private_root(work)?;
+    let mut candidates = Vec::new();
+    let mut count = 0;
+    for entry in std::fs::read_dir(work).map_err(|_| Error::StorageUnavailable)? {
+        count += 1;
+        l::need(count <= capacity.max_members())?;
+        let entry = entry.map_err(|_| Error::StorageUnavailable)?;
+        let name = entry.file_name();
+        if name
+            .to_str()
+            .and_then(|name| name.strip_prefix("discovery-"))
+            .is_some_and(|suffix| {
+                suffix.len() == 64
+                    && suffix
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            })
+        {
+            candidates.push(entry.path());
+        }
+    }
+    candidates.sort();
+    for directory in candidates {
+        pndr_mailbox::private_root(&directory)?;
+        let mut entries = std::fs::read_dir(&directory).map_err(|_| Error::StorageUnavailable)?;
+        let names = entries
+            .by_ref()
+            .take(controls.len() * 3 + 1)
+            .map(|entry| {
+                entry
+                    .map(|entry| entry.file_name())
+                    .map_err(|_| Error::StorageUnavailable)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let expected = (0..controls.len())
+            .flat_map(|ordinal| {
+                [
+                    format!("control-{ordinal}"),
+                    format!("intent-{ordinal}"),
+                    format!("owner-{ordinal}"),
+                ]
+            })
+            .map(std::ffi::OsString::from)
+            .collect::<std::collections::BTreeSet<_>>();
+        if names.len() != expected.len() || names.iter().any(|name| !expected.contains(name)) {
+            continue;
+        }
+        let mut complete = true;
+        for (ordinal, cipher) in controls.values().enumerate() {
+            if l::read(&directory.join(format!("control-{ordinal}")), 65536)?.as_slice() != cipher {
+                complete = false;
+                break;
+            }
+            let owner = directory.join(format!("owner-{ordinal}"));
+            pndr_mailbox::private_root(&owner)?;
+            let owner_names = std::fs::read_dir(&owner)
+                .map_err(|_| Error::StorageUnavailable)?
+                .take(5)
+                .map(|entry| {
+                    entry
+                        .map(|entry| entry.file_name())
+                        .map_err(|_| Error::StorageUnavailable)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            if owner_names.len() != 4
+                || owner_names.iter().any(|name| {
+                    !["exit", "request", "stderr", "stdout"]
+                        .iter()
+                        .any(|suffix| {
+                            *name == std::ffi::OsString::from(format!("owner-5.{suffix}"))
+                        })
+                })
+            {
+                complete = false;
+                break;
+            }
+            if child_exit_success(&l::read(&owner.join("owner-5.exit"), 64)?).is_err()
+                || !l::read(&owner.join("owner-5.stderr"), 4096)?.is_empty()
+                || l::read(&owner.join("owner-5.stdout"), 128)?.as_slice()
+                    != b"S17_ARCHIVE_OWNER_COMPLETE=5\n"
+            {
+                complete = false;
+                break;
+            }
+        }
+        if complete {
+            return Ok(Some(directory));
+        }
+    }
+    Ok(None)
+}
+
 fn discover_at(d: &mut Driver, stage: &mut u8) -> Result<Vec<u8>> {
     *stage = 1;
     l::need(l::is_s19_path(&d.sender.work) || l::is_s23_path(&d.sender.work))?;
@@ -452,11 +553,6 @@ fn discover_at(d: &mut Driver, stage: &mut u8) -> Result<Vec<u8>> {
             fetched[domain].push(bytes);
         }
     }
-    let dir = d
-        .sender
-        .work
-        .join(format!("discovery-{}", hex_id(&l::random()?)));
-    d.sender.private_dir(&dir)?;
     let mut controls = std::collections::BTreeMap::new();
     *stage = 3;
     for bytes in fetched.iter().flatten() {
@@ -467,6 +563,17 @@ fn discover_at(d: &mut Driver, stage: &mut u8) -> Result<Vec<u8>> {
         }
     }
     l::need(!controls.is_empty() && controls.len() <= 64)?;
+    let dir = match existing_discovery(&d.sender.work, &controls, d.sender.pair.capacity)? {
+        Some(directory) => directory,
+        None => {
+            let directory = d
+                .sender
+                .work
+                .join(format!("discovery-{}", hex_id(&l::random()?)));
+            d.sender.private_dir(&directory)?;
+            directory
+        }
+    };
     let mut transactions = Vec::new();
     let mut native_objects = std::collections::BTreeMap::new();
     let mut archive_heads = std::collections::BTreeSet::new();
@@ -474,7 +581,7 @@ fn discover_at(d: &mut Driver, stage: &mut u8) -> Result<Vec<u8>> {
         *stage = 4;
         let input = dir.join(format!("control-{ordinal}"));
         let plain = dir.join(format!("intent-{ordinal}"));
-        l::write(&input, cipher)?;
+        d.sender.stable(&input, cipher)?;
         let owner_dir = dir.join(format!("owner-{ordinal}"));
         d.sender.private_dir(&owner_dir)?;
         d.invoke_owner(&owner_dir, 5, &[&input, &plain])?;
@@ -661,7 +768,7 @@ pub(super) fn run(raw: &[u8]) -> Result<()> {
     let role = r.byte()?;
     let root = r.path()?;
     l::need(l::is_s19_path(&root))?;
-    let mut driver = match role {
+    let driver = match role {
         1 => {
             let alice = r.path()?;
             let bob = r.path()?;
@@ -694,6 +801,10 @@ pub(super) fn run(raw: &[u8]) -> Result<()> {
         }
         _ => return Err(Error::Denied),
     };
+    serve_driver(&root, driver)
+}
+
+pub(super) fn serve_driver(root: &Path, mut driver: Driver) -> Result<()> {
     unsafe {
         libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t);
         libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t);
