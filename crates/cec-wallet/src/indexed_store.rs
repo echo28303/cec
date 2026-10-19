@@ -142,12 +142,53 @@ pub(crate) struct FrozenExport {
     reader: IndexedStore,
     selection_hash: Hash,
 }
+/// One retained, fully audited unselected history publication. This is DATA,
+/// never a replay or writer capability. Only a genuine completed replay may
+/// consume it, after comparing every resulting private row and metadata byte.
+pub(crate) struct RetainedHistoryCandidate {
+    reader: Box<IndexedStore>,
+    private: RootedPrivateSelection,
+    binding: cec_core::pndr_publication::NativeBinding,
+    selection: ExportSelection,
+    descriptor: Zeroizing<Vec<u8>>,
+    archive: Zeroizing<Vec<u8>>,
+    height: u64,
+}
+impl RetainedHistoryCandidate {
+    pub(crate) fn height(&self) -> u64 {
+        self.height
+    }
+}
 pub(crate) struct ExportReport {
     pub generation: u64,
     pub selection_hash: Hash,
     pub work: Work,
 }
 impl FrozenExport {
+    #[cfg(all(feature = "pndr-recovery-candidate", feature = "pndr-send-candidate"))]
+    pub(crate) fn retained_parent_projections(
+        self,
+        context: &JointContext,
+        wallet: Hash,
+        command: Hash,
+    ) -> Result<(Zeroizing<Vec<u8>>, Zeroizing<Vec<u8>>)> {
+        let reader = crate::wallet_store::WalletStore::audit_publication_candidate(
+            self.reader,
+            context,
+            wallet,
+        )?;
+        crate::wallet_store::pndr_recovery::retained_parent_projections_from_data(reader, command)
+    }
+    pub(crate) fn check_archive_binding(&mut self, digest: Hash, length: u64) -> Result<()> {
+        let usage = self.reader.count_export(ArchiveExportLimits {
+            max_archive_bytes: 4 * 1024 * 1024,
+            max_seen_files: 4 * 1024 * 1024 / 36,
+        })?;
+        if usage.stream_sha256 != digest || usage.archive_bytes != length {
+            return Err(WalletError::JournalRollback);
+        }
+        Ok(())
+    }
     pub(crate) fn generation(&self) -> u64 {
         self.reader.anchor.generation
     }
@@ -771,6 +812,7 @@ pub struct IndexedStore {
     native_publication_budget: Option<cec_ledger::page_store::PublicationBudget>,
     export_snapshot: Option<ExportSelection>,
     export_control: Option<(Arc<AtomicBool>, Instant)>,
+    exact_history_resume: Option<RetainedHistoryCandidate>,
     maintenance_space: Arc<Mutex<u64>>,
     legacy_source: Option<Hash>,
     migration_staging: bool,
@@ -838,6 +880,7 @@ impl IndexedStore {
             native_publication_budget: None,
             export_snapshot: None,
             export_control: None,
+            exact_history_resume: None,
             maintenance_space: Arc::new(Mutex::new(0)),
             legacy_source: selected.legacy_source_cipher_sha,
             migration_staging: false,
@@ -909,6 +952,7 @@ impl IndexedStore {
             native_publication_budget: None,
             export_snapshot: None,
             export_control: None,
+            exact_history_resume: None,
             maintenance_space: Arc::new(Mutex::new(0)),
             legacy_source: Some(legacy_source),
             migration_staging: true,
@@ -1155,6 +1199,7 @@ impl IndexedStore {
             native_publication_budget: None,
             export_snapshot: None,
             export_control: None,
+            exact_history_resume: None,
             maintenance_space: Arc::new(Mutex::new(0)),
             legacy_source: None,
             migration_staging: false,
@@ -1216,6 +1261,7 @@ impl IndexedStore {
             native_publication_budget: None,
             export_snapshot: None,
             export_control: None,
+            exact_history_resume: None,
             maintenance_space: Arc::new(Mutex::new(0)),
             legacy_source: None,
             migration_staging: false,
@@ -1769,6 +1815,7 @@ impl IndexedStore {
                     metadata_objects,
                 }),
                 export_control: None,
+                exact_history_resume: None,
                 maintenance_space: self.maintenance_space.clone(),
                 legacy_source: self.legacy_source,
                 migration_staging: false,
@@ -1815,6 +1862,7 @@ impl IndexedStore {
                 metadata_objects: prepared.metadata_objects().to_vec(),
             }),
             export_control: self.export_control.clone(),
+            exact_history_resume: None,
             maintenance_space: self.maintenance_space.clone(),
             legacy_source: self.legacy_source,
             migration_staging: false,
@@ -1933,6 +1981,7 @@ impl IndexedStore {
                 metadata_objects,
             }),
             export_control: None,
+            exact_history_resume: None,
             maintenance_space: self.maintenance_space.clone(),
             legacy_source: private.legacy_source_cipher_sha,
             migration_staging: false,
@@ -1954,6 +2003,210 @@ impl IndexedStore {
             reader,
             selection_hash: selected,
         })
+    }
+
+    /// Called only after the maintained owner import and complete private DATA
+    /// audits. Captures immutable DATA without retaining a guarded writer handle.
+    #[cfg(feature = "pndr-recovery-candidate")]
+    pub(crate) fn retained_history_candidate(
+        &mut self,
+        binding: cec_core::pndr_publication::NativeBinding,
+        descriptor: Zeroizing<Vec<u8>>,
+        archive: Zeroizing<Vec<u8>>,
+    ) -> Result<RetainedHistoryCandidate> {
+        let head = self.joint_head()?;
+        let private = head.private_selection().map_err(joint_error)?;
+        let height = head.replay_height().map_err(joint_error)?;
+        if binding.command_kind != 2
+            || binding.parent != private.source_selection_sha
+            || binding.head != head.selection_hash().map_err(joint_error)?
+            || binding.private_manifest != private.manifest_cipher_sha
+            || binding.public_record != head.public_record_hash().map_err(joint_error)?
+            || binding.archive_length != archive.len() as u64
+            || binding.archive_digest != digest(&archive)
+            || archive.len() > 4 * 1024 * 1024
+            || descriptor.len() > 24576
+        {
+            return Err(WalletError::JournalRollback);
+        }
+        let mut command = b"CEC-PNDR-NATIVE-SELECT-v1\0".to_vec();
+        command.extend(binding.parent);
+        command.extend(binding.private_manifest);
+        command.extend(binding.public_record);
+        command.push(binding.command_kind);
+        if digest(&command) != binding.command {
+            return Err(WalletError::JournalRollback);
+        }
+        let frozen = self.prepare_export()?;
+        let selection = frozen
+            .reader
+            .export_snapshot
+            .clone()
+            .ok_or(WalletError::Artifact)?;
+        Ok(RetainedHistoryCandidate {
+            reader: Box::new(frozen.reader),
+            private,
+            binding,
+            selection,
+            descriptor,
+            archive,
+            height,
+        })
+    }
+
+    pub(crate) fn arm_exact_history_resume(
+        &mut self,
+        target: RetainedHistoryCandidate,
+    ) -> Result<()> {
+        self.check_current()?;
+        self.check_native_writable()?;
+        let head = self.joint_head()?;
+        let private = head.private_selection().map_err(joint_error)?;
+        if self.exact_history_resume.is_some()
+            || self.coherent_update_pending()
+            || self.export_snapshot.is_some()
+            || target.binding.parent != head.selection_hash().map_err(joint_error)?
+            || target.private.generation
+                != private
+                    .generation
+                    .checked_add(1)
+                    .ok_or(WalletError::Limit)?
+            || target.private.context != private.context
+            || target.private.wallet != private.wallet
+            || target.reader.identity.to_public().to_string()
+                != self.identity.to_public().to_string()
+            || target.height <= head.replay_height().map_err(joint_error)?
+        {
+            return Err(WalletError::JournalRollback);
+        }
+        self.exact_history_resume = Some(target);
+        Ok(())
+    }
+    pub(crate) fn disarm_exact_history_resume(&mut self) -> bool {
+        self.exact_history_resume.take().is_some()
+    }
+
+    // Same DATA-only reader grammar as publication_candidate_archive. No lock,
+    // joint authority, mutation interface, or replay capability is copied.
+    fn history_comparison_reader(
+        &self,
+        anchor: Anchor,
+        root: Option<Reference>,
+        metadata: Zeroizing<Vec<u8>>,
+        selection: ExportSelection,
+    ) -> Self {
+        Self {
+            directory: self.directory.clone(),
+            keyring: self.keyring.clone(),
+            identity: self.identity.clone(),
+            _lock: None,
+            joint: None,
+            native_publication_budget: None,
+            export_snapshot: Some(selection),
+            export_control: self.export_control.clone(),
+            exact_history_resume: None,
+            maintenance_space: self.maintenance_space.clone(),
+            legacy_source: self.legacy_source,
+            migration_staging: false,
+            staging_source: None,
+            staging_parent: None,
+            staging_generation: None,
+            anchor,
+            root,
+            metadata,
+            poisoned: false,
+            work: Work::default(),
+            #[cfg(test)]
+            failpoint: None,
+            #[cfg(test)]
+            fixture_export_hook: None,
+        }
+    }
+
+    /// Compare complete decrypted logical state, including unknown future keys,
+    /// retained obligations and all current indexes. Ciphertext identities need
+    /// not match: ordinary staging uses randomized authenticated encryption.
+    fn same_history_effects(expected: &mut Self, retained: &mut Self) -> Result<()> {
+        if expected.anchor.wallet != retained.anchor.wallet
+            || expected.anchor.context != retained.anchor.context
+            || expected.generation() != retained.generation()
+            || expected.metadata()? != retained.metadata()?
+            || expected.count() != retained.count()
+        {
+            return Err(WalletError::JournalRollback);
+        }
+        let mut a = None;
+        let mut b = None;
+        let mut count = 0u64;
+        loop {
+            let left = expected.page(a.as_ref(), 32)?;
+            let right = retained.page(b.as_ref(), 32)?;
+            if left.rows.len() != right.rows.len()
+                || left
+                    .rows
+                    .iter()
+                    .zip(&right.rows)
+                    .any(|(x, y)| x.0 != y.0 || x.1 != y.1)
+                || left.next.is_some() != right.next.is_some()
+            {
+                return Err(WalletError::JournalRollback);
+            }
+            count = count
+                .checked_add(left.rows.len() as u64)
+                .ok_or(WalletError::Limit)?;
+            for (old, next, rows) in [(&a, &left.next, &left.rows), (&b, &right.next, &right.rows)]
+            {
+                if next.as_ref().is_some_and(|next| {
+                    rows.is_empty() || old.as_ref().is_some_and(|old| next.after <= old.after)
+                }) {
+                    return Err(WalletError::JournalRollback);
+                }
+            }
+            a = left.next;
+            b = right.next;
+            if a.is_none() {
+                return if count == expected.count() && count == retained.count() {
+                    Ok(())
+                } else {
+                    Err(WalletError::JournalRollback)
+                };
+            }
+        }
+    }
+
+    fn audit_retained_history_original_closure(&mut self) -> Result<()> {
+        // Current-root equality is insufficient: the original store must also
+        // retain every historical manifest, index/record and referenced blob.
+        // Use the maintained publication retention rules; never copy missing
+        // objects back from the independently complete audit quarantine.
+        self.audit_retained_ancestry_inner(true)
+    }
+
+    /// Read-only installed-candidate audit. The maintained count-only exporter
+    /// traverses the complete immutable ancestry and hashes its canonical bytes
+    /// without creating disk markers or writing into the original wallet.
+    #[cfg(feature = "pndr-recovery-candidate")]
+    pub(crate) fn compare_selected_history_data(
+        &mut self,
+        recovered: &mut Self,
+        binding: &cec_core::pndr_publication::NativeBinding,
+    ) -> Result<()> {
+        let mut actual = self.prepare_export()?.reader;
+        let mut expected = recovered.prepare_export()?.reader;
+        if actual.identity.to_public().to_string() != expected.identity.to_public().to_string() {
+            return Err(WalletError::JournalRollback);
+        }
+        Self::same_history_effects(&mut actual, &mut expected)?;
+        let usage = actual.count_export(ArchiveExportLimits {
+            max_archive_bytes: 4 * 1024 * 1024,
+            max_seen_files: 4 * 1024 * 1024 / 36,
+        })?;
+        if usage.archive_bytes != binding.archive_length
+            || usage.stream_sha256 != binding.archive_digest
+        {
+            return Err(WalletError::JournalRollback);
+        }
+        self.check_joint_selection(binding.head)
     }
 
     pub fn read(&mut self, key: &[u8]) -> Result<Option<Zeroizing<Vec<u8>>>> {
@@ -3356,9 +3609,14 @@ impl Transaction<'_> {
     /// through this single joint protected selection. Every earlier object is
     /// immutable and unselected until install succeeds.
     pub(crate) fn commit_joint(self, completed: CompletedReplay) -> Result<u64> {
-        self.select_joint(Some(completed))
+        let retained = self.store.exact_history_resume.take();
+        self.select_joint(Some(completed), retained)
     }
-    fn select_joint(self, completed: Option<CompletedReplay>) -> Result<u64> {
+    fn select_joint(
+        self,
+        completed: Option<CompletedReplay>,
+        retained: Option<RetainedHistoryCandidate>,
+    ) -> Result<u64> {
         self.store.check_current()?;
         self.store.check_native_writable()?;
         let staged = self.store.staging_source.is_some();
@@ -3376,6 +3634,20 @@ impl Transaction<'_> {
         } else {
             Some(self.store.anchor.manifest)
         };
+        if let Some(retained) = retained {
+            #[cfg(feature = "pndr-recovery-candidate")]
+            return self.select_retained_history(
+                completed.ok_or(WalletError::Permissions)?,
+                retained,
+                generation,
+                previous,
+            );
+            #[cfg(not(feature = "pndr-recovery-candidate"))]
+            {
+                let _ = retained;
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
         self.store.poisoned = true;
         let manifest = self.store.write_object(Object::Manifest {
             generation,
@@ -3476,6 +3748,113 @@ impl Transaction<'_> {
         self.store.poisoned = false;
         Ok(generation)
     }
+
+    #[cfg(feature = "pndr-recovery-candidate")]
+    fn select_retained_history(
+        self,
+        completed: CompletedReplay,
+        mut target: RetainedHistoryCandidate,
+        generation: u64,
+        previous: Option<Hash>,
+    ) -> Result<u64> {
+        // Taking the target precedes every fallible operation. No error can
+        // leave an armed target available for another commit or private turn.
+        self.store.poisoned = true;
+        let source = self.store.staging_source.ok_or(WalletError::Permissions)?;
+        if self.store.migration_staging
+            || source != target.binding.parent
+            || completed.source_selection_hash() != source
+            || completed.height() != target.height
+            || generation != target.private.generation
+        {
+            return Err(WalletError::JournalRollback);
+        }
+        match target.reader.read_object(target.reader.anchor.manifest)? {
+            Object::Manifest {
+                generation: actual,
+                previous: parent,
+                ..
+            } if actual == generation && parent == previous => {}
+            _ => return Err(WalletError::JournalRollback),
+        }
+        let anchor = Anchor {
+            generation,
+            manifest: target.private.manifest_cipher_sha,
+            ..self.store.anchor.clone()
+        };
+        if target.private.rooted_manifest_commitment != digest(&encode_anchor(&anchor)?) {
+            return Err(WalletError::JournalRollback);
+        }
+        let mut expected = self.store.history_comparison_reader(
+            anchor.clone(),
+            self.root,
+            self.metadata,
+            target.selection.clone(),
+        );
+        // Audit both full closures, including blob references, before equality.
+        let context = target.private.context.clone();
+        expected = crate::wallet_store::WalletStore::audit_publication_candidate(
+            expected,
+            &context,
+            target.private.wallet,
+        )?;
+        IndexedStore::same_history_effects(&mut expected, &mut target.reader)?;
+        let target_root = target.reader.root.clone();
+        let target_metadata = target.reader.metadata.clone();
+        // The original store already durably retained these exact immutable
+        // ciphertexts during attempt07. Refuse missing/different objects rather
+        // than restoring, replacing or copying the audit quarantine into it.
+        let mut retained_here = self.store.history_comparison_reader(
+            anchor.clone(),
+            target_root.clone(),
+            target_metadata.clone(),
+            target.selection.clone(),
+        );
+        retained_here.load_joint_manifest()?;
+        retained_here = crate::wallet_store::WalletStore::audit_publication_candidate(
+            retained_here,
+            &context,
+            target.private.wallet,
+        )?;
+        retained_here.audit_retained_history_original_closure()?;
+        IndexedStore::same_history_effects(&mut retained_here, &mut target.reader)?;
+        let head = self
+            .store
+            .joint
+            .as_mut()
+            .ok_or(WalletError::NotSynchronized)?;
+        let replay = completed
+            .candidate(head)
+            .map_err(|_| WalletError::History)?;
+        let mut prepared = head
+            .prepare_joint(target.private, replay)
+            .map_err(joint_error)?;
+        if prepared.head_bytes() != target.selection.selected_head
+            || prepared.metadata_objects() != target.selection.metadata_objects
+        {
+            return Err(WalletError::JournalRollback);
+        }
+        let protected = head
+            .verify_publication_archive(&mut prepared, target.archive.to_vec())
+            .map_err(joint_error)?;
+        if prepared.binding() != &target.binding || target.descriptor.is_empty() {
+            return Err(WalletError::JournalRollback);
+        }
+        // The pinned verifier has independently decoded exactly this archive;
+        // the transport also compares its descriptor byte-for-byte with the
+        // retained descriptor before reconciling the retained statement.
+        head.finish_publication(prepared, Some(protected))
+            .map_err(joint_error)?;
+        self.store.anchor = anchor;
+        self.store.root = target_root;
+        self.store.metadata = target_metadata;
+        self.store.migration_staging = false;
+        self.store.staging_source = None;
+        self.store.staging_parent = None;
+        self.store.staging_generation = None;
+        self.store.poisoned = false;
+        Ok(generation)
+    }
     /// Current-key replacement preserves old encrypted bytes through immutable
     /// prior manifests. Domain-specific append-only rules belong to integration.
     pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
@@ -3551,8 +3930,12 @@ impl Transaction<'_> {
         Ok(())
     }
     pub fn commit(self) -> Result<u64> {
+        if self.store.exact_history_resume.is_some() && self.store.staging_source.is_none() {
+            self.store.exact_history_resume.take();
+            return Err(WalletError::Permissions);
+        }
         if self.store.joint.is_some() {
-            return self.select_joint(None);
+            return self.select_joint(None, None);
         }
         self.store.check_current()?;
         let generation = self
@@ -4667,6 +5050,294 @@ mod tests {
     }
     fn create(root: &Path) -> IndexedStore {
         IndexedStore::create(&root.join("wallet"), &root.join("keyring"), [7; 32]).unwrap()
+    }
+    fn history_rows_snapshot(store: &IndexedStore) -> IndexedStore {
+        store.history_comparison_reader(
+            store.anchor.clone(),
+            store.root.clone(),
+            store.metadata.clone(),
+            ExportSelection {
+                selected_head: b"DATA-only-test".to_vec(),
+                metadata_objects: vec![],
+            },
+        )
+    }
+    #[test]
+    fn selected_history_archive_binding_reads_full_history_without_original_writes() {
+        let root = fixture();
+        let mut store = create(&root);
+        let key = CurrentIndexKey::new(b"selected-history-availability").unwrap();
+        let mut tx = store.transaction().unwrap();
+        tx.put_current(&key, b"old-only").unwrap();
+        tx.commit().unwrap();
+        let historical = retained_path(&root, &mut store, key.as_bytes());
+        let mut tx = store.transaction().unwrap();
+        tx.put_current(&key, b"selected").unwrap();
+        tx.commit().unwrap();
+        let selected = read_private(&root.join("keyring/current-head"), MAX_OBJECT).unwrap();
+        let mut reader = history_rows_snapshot(&store);
+        reader.export_snapshot = Some(ExportSelection {
+            selected_head: b"DATA-only-selection".to_vec(),
+            metadata_objects: (0u8..3)
+                .map(|n| {
+                    let bytes = vec![n; 16];
+                    (digest(&bytes), bytes)
+                })
+                .collect(),
+        });
+        let before = fs::read_dir(root.join("wallet")).unwrap().count();
+        let usage = export_count(&mut reader);
+        let mut frozen = FrozenExport {
+            reader,
+            selection_hash: [1; 32],
+        };
+        frozen
+            .check_archive_binding(usage.stream_sha256, usage.archive_bytes)
+            .unwrap();
+        assert!(
+            frozen
+                .check_archive_binding([9; 32], usage.archive_bytes)
+                .is_err()
+        );
+        assert!(
+            frozen
+                .check_archive_binding(usage.stream_sha256, usage.archive_bytes + 1)
+                .is_err()
+        );
+        assert_eq!(fs::read_dir(root.join("wallet")).unwrap().count(), before);
+        assert_eq!(
+            read_private(&root.join("keyring/current-head"), MAX_OBJECT).unwrap(),
+            selected
+        );
+        // The current image still opens, but a missing historical-only record
+        // must refuse the full canonical archive comparison.
+        observed_remove_file(&historical).unwrap();
+        frozen.reader.audit().unwrap();
+        assert!(
+            frozen
+                .check_archive_binding(usage.stream_sha256, usage.archive_bytes)
+                .is_err()
+        );
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+    fn history_target_data_fixture(store: &IndexedStore) -> RetainedHistoryCandidate {
+        RetainedHistoryCandidate {
+            reader: Box::new(history_rows_snapshot(store)),
+            private: RootedPrivateSelection {
+                source_selection_sha: [1; 32],
+                manifest_cipher_sha: store.anchor.manifest,
+                manifest_cipher_len: 1,
+                generation: store.generation(),
+                wallet: store.anchor.wallet,
+                context: JointContext {
+                    network: [1; 32],
+                    config: [2; 32],
+                    profile: [3; 32],
+                    genesis: [4; 32],
+                },
+                rooted_manifest_commitment: [5; 32],
+                legacy_source_cipher_sha: None,
+            },
+            binding: cec_core::pndr_publication::NativeBinding {
+                parent: [1; 32],
+                head: [2; 32],
+                private_manifest: store.anchor.manifest,
+                public_record: [3; 32],
+                command: [4; 32],
+                command_kind: 2,
+                archive_digest: [5; 32],
+                archive_length: 1,
+            },
+            selection: ExportSelection {
+                selected_head: b"DATA-only-test".to_vec(),
+                metadata_objects: vec![],
+            },
+            descriptor: Zeroizing::new(vec![1]),
+            archive: Zeroizing::new(vec![2]),
+            height: 10,
+        }
+    }
+    #[test]
+    fn retained_history_original_closure_rejects_missing_historical_only_object() {
+        let root = fixture();
+        let metadata_root = root.join("metadata-fixture");
+        make_dir(&metadata_root).unwrap();
+        let mut wallet = crate::wallet_store::WalletStore::create(
+            &metadata_root.join("wallet"),
+            &metadata_root.join("keyring"),
+            [9; 32],
+            [1; 32],
+            [2; 32],
+            None,
+            false,
+            crate::wallet_store::Admission {
+                ordinary_active: 1,
+                recovery_reserve: 1,
+            },
+        )
+        .unwrap();
+        let data = serde_json::to_value(wallet.metadata().unwrap()).unwrap();
+        let schema = data.get("schema").unwrap().as_str().unwrap().to_owned();
+        // Wallet metadata uses the maintained Record{schema,data} envelope,
+        // rather than a bare serialized Metadata value.
+        let metadata = Zeroizing::new(
+            serde_json::to_vec(&serde_json::json!({"schema":schema, "data":data})).unwrap(),
+        );
+        crate::wallet_store::audit_publication_metadata_retention(&metadata, &metadata).unwrap();
+        drop(wallet);
+        let mut store = create(&root);
+        // A bounded DATA fixture with valid generation-zero retention metadata.
+        // It creates no native replay/publication or financial authority.
+        let manifest = store
+            .write_object(Object::Manifest {
+                generation: 0,
+                previous: None,
+                root: None,
+                metadata: metadata.to_vec(),
+            })
+            .unwrap();
+        store.anchor.manifest = manifest;
+        store.metadata = metadata;
+        observed_remove_file(root.join("keyring/current-head")).unwrap();
+        write_new(
+            &root.join("keyring/current-head"),
+            &encode_anchor(&store.anchor).unwrap(),
+        )
+        .unwrap();
+        let key = CurrentIndexKey::new(b"historical-availability").unwrap();
+        let mut tx = store.transaction().unwrap();
+        tx.put_current(&key, b"old-only").unwrap();
+        tx.commit().unwrap();
+        let victim = retained_path(&root, &mut store, key.as_bytes());
+        let mut tx = store.transaction().unwrap();
+        tx.put_current(&key, b"current").unwrap();
+        tx.commit().unwrap();
+        let selected = read_private(&root.join("keyring/current-head"), MAX_OBJECT).unwrap();
+        let mut original = history_rows_snapshot(&store);
+        let mut quarantine = history_rows_snapshot(&store);
+        let audit_dir = root.join("quarantine");
+        make_dir(&audit_dir).unwrap();
+        make_dir(&audit_dir.join("objects")).unwrap();
+        for entry in fs::read_dir(root.join("wallet/objects")).unwrap() {
+            let entry = entry.unwrap();
+            fs::copy(
+                entry.path(),
+                audit_dir.join("objects").join(entry.file_name()),
+            )
+            .unwrap();
+        }
+        quarantine.directory = audit_dir;
+        quarantine.audit_retained_ancestry_inner(true).unwrap();
+        observed_remove_file(&victim).unwrap();
+        // Current rows remain intact, while the independent archive/quarantine
+        // still has every historical ciphertext. Publication must nevertheless
+        // refuse the incomplete original store before prepare/transport/select.
+        original.audit().unwrap();
+        quarantine.audit_retained_ancestry_inner(true).unwrap();
+        assert!(original.audit_retained_history_original_closure().is_err());
+        assert_eq!(
+            read_private(&root.join("keyring/current-head"), MAX_OBJECT).unwrap(),
+            selected
+        );
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn retained_history_target_private_commit_refuses_and_disarms_without_selection() {
+        let root = fixture();
+        let mut store = create(&root);
+        let before = read_private(&root.join("keyring/current-head"), MAX_OBJECT).unwrap();
+        let generation = store.generation();
+        // DATA-only test target: no CompletedReplay or native capability is
+        // fabricated. A normal private commit must never consume it as success.
+        store.exact_history_resume = Some(history_target_data_fixture(&store));
+        assert!(matches!(
+            store.transaction().unwrap().commit(),
+            Err(WalletError::Permissions)
+        ));
+        assert!(store.exact_history_resume.is_none());
+        assert!(!store.disarm_exact_history_resume());
+        assert_eq!(store.generation(), generation);
+        assert_eq!(
+            read_private(&root.join("keyring/current-head"), MAX_OBJECT).unwrap(),
+            before
+        );
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn retained_history_effects_compare_all_decrypted_rows_across_randomized_indexes() {
+        let root = fixture();
+        let mut store = create(&root);
+        for _ in 0..2 {
+            let mut tx = store.transaction().unwrap();
+            for n in 0u64..97 {
+                let mut key = b"p/unknown-future/".to_vec();
+                key.extend(n.to_be_bytes());
+                tx.put_retained(&key, &n.to_be_bytes()).unwrap();
+            }
+            tx.set_metadata(b"exact-metadata").unwrap();
+            tx.commit().unwrap();
+        }
+        let mut expected = history_rows_snapshot(&store);
+        let old_root = expected.root.as_ref().unwrap().hash;
+        let mut tx = store.transaction().unwrap();
+        for n in 0u64..97 {
+            let mut key = b"p/unknown-future/".to_vec();
+            key.extend(n.to_be_bytes());
+            tx.put_retained(&key, &n.to_be_bytes()).unwrap();
+        }
+        tx.commit().unwrap();
+        let mut retained = history_rows_snapshot(&store);
+        // DATA-only comparator fixture: equality is logical, not randomized
+        // object identity. Production generation comes from the audited target.
+        expected.anchor.generation = retained.anchor.generation;
+        assert_ne!(old_root, retained.root.as_ref().unwrap().hash);
+        IndexedStore::same_history_effects(&mut expected, &mut retained).unwrap();
+        assert!(expected.transaction().is_err());
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn retained_history_effects_reject_unknown_row_metadata_generation_and_extras() {
+        let root = fixture();
+        let mut store = create(&root);
+        let mut tx = store.transaction().unwrap();
+        for n in 0u64..97 {
+            let mut key = b"p/unknown-future/".to_vec();
+            key.extend(n.to_be_bytes());
+            tx.put_retained(&key, &n.to_be_bytes()).unwrap();
+        }
+        tx.put_retained(b"p/pending-reservation", b"retained-exact")
+            .unwrap();
+        tx.set_metadata(b"exact-metadata").unwrap();
+        tx.commit().unwrap();
+        let mut expected = history_rows_snapshot(&store);
+        let mut changed = history_rows_snapshot(&store);
+        changed.metadata = Zeroizing::new(b"changed-metadata".to_vec());
+        assert!(IndexedStore::same_history_effects(&mut expected, &mut changed).is_err());
+        changed = history_rows_snapshot(&store);
+        changed.anchor.generation += 1;
+        assert!(IndexedStore::same_history_effects(&mut expected, &mut changed).is_err());
+        let mut tx = store.transaction().unwrap();
+        let mut last = b"p/unknown-future/".to_vec();
+        last.extend(96u64.to_be_bytes());
+        tx.put_retained(&last, b"changed-last-page").unwrap();
+        tx.commit().unwrap();
+        changed = history_rows_snapshot(&store);
+        expected.anchor.generation = changed.anchor.generation;
+        assert!(IndexedStore::same_history_effects(&mut expected, &mut changed).is_err());
+        let mut tx = store.transaction().unwrap();
+        tx.put_retained(&last, &96u64.to_be_bytes()).unwrap();
+        tx.put_retained(b"p/unexpected-obligation", b"extra")
+            .unwrap();
+        tx.commit().unwrap();
+        changed = history_rows_snapshot(&store);
+        expected.anchor.generation = changed.anchor.generation;
+        assert!(IndexedStore::same_history_effects(&mut expected, &mut changed).is_err());
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
     }
     // Framing/producer fixtures use real indexed ciphertext and ancestry, but
     // their synthetic selection metadata does not claim genuine native replay.
@@ -6436,7 +7107,11 @@ pub(crate) mod pndr_native {
     pub(crate) fn dependency_position() -> Result<DependencyPosition> {
         DEPENDENCY.with(|d| {
             let (sequence, _) = d.get();
-            if sequence == u64::MAX { Err(WalletError::Artifact) } else { Ok(DependencyPosition(sequence)) }
+            if sequence == u64::MAX {
+                Err(WalletError::Artifact)
+            } else {
+                Ok(DependencyPosition(sequence))
+            }
         })
     }
     #[cfg(test)]
@@ -6453,8 +7128,12 @@ pub(crate) mod pndr_native {
     pub(crate) fn missing_manifest_since(before: DependencyPosition) -> Result<Option<Hash>> {
         DEPENDENCY.with(|d| {
             let (sequence, hash) = d.get();
-            if sequence == before.0 { return Ok(None); }
-            if sequence == u64::MAX || before.0.checked_add(1) != Some(sequence) { return Err(WalletError::Artifact); }
+            if sequence == before.0 {
+                return Ok(None);
+            }
+            if sequence == u64::MAX || before.0.checked_add(1) != Some(sequence) {
+                return Err(WalletError::Artifact);
+            }
             Ok(hash)
         })
     }
@@ -6462,34 +7141,62 @@ pub(crate) mod pndr_native {
     pub(crate) fn selected_parent_manifest(store: &mut IndexedStore) -> Result<Option<Hash>> {
         store.check_current()?;
         match store.read_object(store.anchor.manifest)? {
-            Object::Manifest { generation, previous, .. } if generation == store.anchor.generation => Ok(previous),
+            Object::Manifest {
+                generation,
+                previous,
+                ..
+            } if generation == store.anchor.generation => Ok(previous),
             _ => Err(WalletError::Artifact),
         }
     }
     /// DATA-only malformed fixture. Caller first holds a genuinely history-bound
     /// guarded import; no publication or writer capability is returned here.
     #[cfg(test)]
-    pub(crate) fn omit_selected_manifest_frame(store: &mut IndexedStore, archive: &[u8]) -> Result<(Zeroizing<Vec<u8>>, u64, u64)> {
+    pub(crate) fn omit_selected_manifest_frame(
+        store: &mut IndexedStore,
+        archive: &[u8],
+    ) -> Result<(Zeroizing<Vec<u8>>, u64, u64)> {
         let selection = capture_joint(store)?;
         let mut input = std::io::Cursor::new(archive);
         let mut magic = vec![0; JOINT_EXPORT.len()];
-        input.read_exact(&mut magic).map_err(|_| WalletError::Artifact)?;
-        if magic != JOINT_EXPORT || read_bounded_bytes(&mut input, 4096)? != *selection.head || read_u32(&mut input)? != 3 {
+        input
+            .read_exact(&mut magic)
+            .map_err(|_| WalletError::Artifact)?;
+        if magic != JOINT_EXPORT
+            || read_bounded_bytes(&mut input, 4096)? != *selection.head
+            || read_u32(&mut input)? != 3
+        {
             return Err(WalletError::Artifact);
         }
-        for _ in 0..3 { read_hash(&mut input)?; read_bounded_bytes(&mut input, 1024 * 1024)?; }
+        for _ in 0..3 {
+            read_hash(&mut input)?;
+            read_bounded_bytes(&mut input, 1024 * 1024)?;
+        }
         let mut flag = [0];
-        input.read_exact(&mut flag).map_err(|_| WalletError::Artifact)?;
+        input
+            .read_exact(&mut flag)
+            .map_err(|_| WalletError::Artifact)?;
         match flag[0] {
             0 => (),
             1 => {
                 read_hash(&mut input)?;
                 let mut length = [0; 8];
-                input.read_exact(&mut length).map_err(|_| WalletError::Artifact)?;
+                input
+                    .read_exact(&mut length)
+                    .map_err(|_| WalletError::Artifact)?;
                 let length = u64::from_le_bytes(length);
-                if length == 0 || length > MAX_LEGACY_CIPHER { return Err(WalletError::Artifact); }
-                input.set_position(input.position().checked_add(length).ok_or(WalletError::Limit)?);
-                if input.position() > archive.len() as u64 { return Err(WalletError::Artifact); }
+                if length == 0 || length > MAX_LEGACY_CIPHER {
+                    return Err(WalletError::Artifact);
+                }
+                input.set_position(
+                    input
+                        .position()
+                        .checked_add(length)
+                        .ok_or(WalletError::Limit)?,
+                );
+                if input.position() > archive.len() as u64 {
+                    return Err(WalletError::Artifact);
+                }
             }
             _ => return Err(WalletError::Artifact),
         }
@@ -6499,19 +7206,32 @@ pub(crate) mod pndr_native {
             let begin = input.position();
             let hash = read_hash(&mut input)?;
             let length = read_u32(&mut input)? as usize;
-            if hash == [0; 32] && length == 0 { break; }
-            if hash == [0; 32] || length == 0 || length > MAX_CIPHER { return Err(WalletError::Artifact); }
+            if hash == [0; 32] && length == 0 {
+                break;
+            }
+            if hash == [0; 32] || length == 0 || length > MAX_CIPHER {
+                return Err(WalletError::Artifact);
+            }
             let mut bytes = Zeroizing::new(vec![0; length]);
-            input.read_exact(&mut bytes).map_err(|_| WalletError::Artifact)?;
-            if digest(&bytes) != hash { return Err(WalletError::Artifact); }
+            input
+                .read_exact(&mut bytes)
+                .map_err(|_| WalletError::Artifact)?;
+            if digest(&bytes) != hash {
+                return Err(WalletError::Artifact);
+            }
             if hash == store.anchor.manifest {
-                if removed.is_some() { return Err(WalletError::Artifact); }
+                if removed.is_some() {
+                    return Err(WalletError::Artifact);
+                }
                 removed = Some((begin, input.position()));
             }
         }
-        if input.position() != archive.len() as u64 { return Err(WalletError::Artifact); }
+        if input.position() != archive.len() as u64 {
+            return Err(WalletError::Artifact);
+        }
         let (begin, end) = removed.ok_or(WalletError::Artifact)?;
-        let mut altered = Zeroizing::new(Vec::with_capacity(archive.len() - (end - begin) as usize));
+        let mut altered =
+            Zeroizing::new(Vec::with_capacity(archive.len() - (end - begin) as usize));
         altered.extend_from_slice(&archive[..begin as usize]);
         altered.extend_from_slice(&archive[end as usize..]);
         Ok((altered, begin, end - begin))

@@ -38,6 +38,8 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs,
+    io::Read,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicBool},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -46,6 +48,9 @@ use zeroize::Zeroizing;
 const SCOPE: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01";
 const RESCUE_SCOPE: &str =
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01/rescue-01";
+const SELECTED_HISTORY_FAILURE: &str = "/media/echo/WD4TB1/privacy_coin/cec-support/programs/CEC-PNDR/conformance/s23/rescue-completion-exact-history-reopen-failure-08.json";
+const SELECTED_HISTORY3_FAILURE: &str = "/media/echo/WD4TB1/privacy_coin/cec-support/programs/CEC-PNDR/conformance/s23/rescue-completion-discovery-failure-09.json";
+const SELECTED_HISTORY4_FAILURE: &str = "/media/echo/WD4TB1/privacy_coin/cec-support/programs/CEC-PNDR/conformance/s23/rescue-completion-scope-discovery-failure-10.json";
 const CAPACITY: Capacity = Capacity::S18LabV1;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -74,6 +79,18 @@ struct Config {
     #[serde(default)]
     flow_work: Option<PathBuf>,
     #[serde(default)]
+    completion_work: Option<PathBuf>,
+    #[serde(default)]
+    completion_index: Option<u32>,
+    #[serde(default)]
+    exact_history_resume: Option<ExactHistoryResume>,
+    #[serde(default)]
+    selected_history_resume: Option<SelectedHistoryResume>,
+    #[serde(default)]
+    selected4_completion: bool,
+    #[serde(default)]
+    selected_completion_tail: bool,
+    #[serde(default)]
     bootstrap_retained: Option<RetainedBootstrap>,
     #[serde(default)]
     archive_audit_evidence: Option<PathBuf>,
@@ -92,6 +109,229 @@ struct RetainedBootstrap {
     financial_projection_sha256: Option<String>,
     #[serde(default)]
     upload_manifest_sha256: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExactHistoryResume {
+    directory: PathBuf,
+    statement_sha256: String,
+    descriptor_sha256: String,
+    archive_sha256: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SelectedHistoryResume {
+    directory: PathBuf,
+    statement_sha256: String,
+    descriptor_sha256: String,
+    archive_sha256: String,
+    committed_sha256: String,
+    predecessor_failure: PathBuf,
+    predecessor_failure_sha256: String,
+}
+// Only these independently frozen installed successors are admitted. No caller
+// ordinal or filesystem discovery can select a newer wallet publication.
+fn selected_history_ordinal(root: &Path, candidate: &SelectedHistoryResume) -> Check<u32> {
+    if candidate.directory == root.join("p/send/native-2") {
+        Ok(2)
+    } else if candidate.directory == root.join("p/send/native-3") {
+        Ok(3)
+    } else if candidate.directory == root.join("p/send/native-4") {
+        Ok(4)
+    } else {
+        Err("S23_SELECTED_HISTORY_LAYOUT")
+    }
+}
+fn selected_history_resume_layout(
+    root: &Path,
+    providers: &Path,
+    index: Option<u32>,
+    retained: bool,
+    phase: &str,
+    candidate: &SelectedHistoryResume,
+) -> Check {
+    selected_history_resume_layout_mode(root, providers, index, retained, phase, candidate, false)
+}
+fn selected_history_resume_layout_mode(
+    root: &Path,
+    providers: &Path,
+    index: Option<u32>,
+    retained: bool,
+    phase: &str,
+    candidate: &SelectedHistoryResume,
+    selected4_completion: bool,
+) -> Check {
+    let ordinal = selected_history_ordinal(root, candidate)?;
+    need(
+        !selected4_completion || (ordinal == 4 && phase == "complete_retained_submission"),
+        "S23_SELECTED4_COMPLETION_PHASE",
+    )?;
+    let (minimum_index, failure) = if ordinal == 2 {
+        (8, SELECTED_HISTORY_FAILURE)
+    } else if ordinal == 3 {
+        (9, SELECTED_HISTORY3_FAILURE)
+    } else {
+        (10, SELECTED_HISTORY4_FAILURE)
+    };
+    let phase_allowed = if ordinal == 4 {
+        matches!(
+            phase,
+            "verify_selected_history_candidate"
+                | "verify_selected_history_candidate_r09"
+                | "probe_selected_history_scope"
+        ) || (selected4_completion && phase == "complete_retained_submission")
+    } else {
+        matches!(
+            phase,
+            "complete_retained_submission" | "verify_selected_history_candidate"
+        )
+    };
+    need(
+        root == Path::new(RESCUE_SCOPE)
+            && providers == root.join("p")
+            && index.is_some_and(|index| index > minimum_index)
+            && retained
+            && phase_allowed
+            && candidate.predecessor_failure == Path::new(failure),
+        "S23_SELECTED_HISTORY_LAYOUT",
+    )?;
+    for pin in [
+        &candidate.statement_sha256,
+        &candidate.descriptor_sha256,
+        &candidate.archive_sha256,
+        &candidate.committed_sha256,
+        &candidate.predecessor_failure_sha256,
+    ] {
+        id(pin)?;
+    }
+    Ok(())
+}
+fn selected_history_failure(value: &serde_json::Value) -> Check {
+    need(
+        value["schema"] == "cec-pndr-s23-exact-history-reopen-failure-v1"
+            && value["status"] == "FAIL"
+            && value["continuation_index"] == 8
+            && value["runtime_revision"] == 5
+            && value["exact_stage"] == "S23_EXACT_HISTORY_REOPEN_AUTHORITY"
+            && value["exact_candidate_committed_file_present"] == true
+            && [
+                "authenticated-receipt",
+                "complete",
+                "reconciliation.json",
+                "retry-attempted",
+                "retry-response.json",
+            ]
+            .iter()
+            .all(|key| value["payment_markers"][*key] == false),
+        "S23_SELECTED_HISTORY_PREDECESSOR",
+    )
+}
+fn selected_history3_failure(value: &serde_json::Value) -> Check {
+    need(
+        value["schema"] == "cec-pndr-s23-post-reconciliation-discovery-failure-v1"
+            && value["status"] == "FAIL"
+            && value["continuation_index"] == 9
+            && value["runtime_revision"] == 6
+            && value["exact_stage"] == "S19_ORIGINAL_DISCOVERY"
+            && value["selected2_authority_activation"] == "PASS_ACTUAL_MARKER"
+            && value["normal_next_history_certificate_present"] == true
+            && value["normal_next_history_statement_present"] == true
+            && value["reconciliation"]["history_authenticated"] == true
+            && value["reconciliation"]["exact_payment_applied"] == false
+            && value["reconciliation"]["submission_attempted"] == false
+            && value["payment_markers"]["reconciliation.json"] == true
+            && [
+                "authenticated-receipt",
+                "complete",
+                "retry-attempted",
+                "retry-response.json",
+            ]
+            .iter()
+            .all(|key| value["payment_markers"][*key] == false),
+        "S23_SELECTED_HISTORY_PREDECESSOR",
+    )
+}
+fn selected_history4_failure(value: &serde_json::Value) -> Check {
+    need(
+        value["schema"] == "cec-pndr-s23-post-reconciliation-scope-discovery-failure-v1"
+            && value["status"] == "FAIL"
+            && value["continuation_index"] == 10
+            && value["runtime_revision"] == 7
+            && value["exact_stage"] == "S19_SCOPE_DISCOVERY"
+            && value["normal_next_history_certificate_present"] == true
+            && value["normal_next_history_statement_present"] == true
+            && value["reconciliation"]["history_authenticated"] == true
+            && value["reconciliation"]["exact_payment_applied"] == false
+            && value["reconciliation"]["submission_attempted"] == false
+            && value["payment_markers"]["reconciliation.json"] == true
+            && [
+                "authenticated-receipt",
+                "complete",
+                "retry-attempted",
+                "retry-response.json",
+            ]
+            .iter()
+            .all(|key| value["payment_markers"][*key] == false),
+        "S23_SELECTED_HISTORY_PREDECESSOR",
+    )
+}
+fn history_resume_modes(exact: bool, selected: bool) -> Check {
+    need(!(exact && selected), "S23_HISTORY_RESUME_MODE_CONFLICT")
+}
+fn read_selected_history_failure(candidate: &SelectedHistoryResume) -> Check {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&candidate.predecessor_failure)
+        .map_err(|_| "S23_SELECTED_HISTORY_PREDECESSOR")?;
+    let m = file
+        .metadata()
+        .map_err(|_| "S23_SELECTED_HISTORY_PREDECESSOR")?;
+    need(
+        m.is_file()
+            && m.uid() == unsafe { libc::geteuid() }
+            && matches!(m.mode() & 0o7777, 0o400 | 0o600 | 0o644)
+            && m.len() <= 16384,
+        "S23_SELECTED_HISTORY_PREDECESSOR",
+    )?;
+    let mut raw = Vec::new();
+    file.take(16385)
+        .read_to_end(&mut raw)
+        .map_err(|_| "S23_SELECTED_HISTORY_PREDECESSOR")?;
+    need(
+        raw.len() <= 16384 && digest(&raw) == id(&candidate.predecessor_failure_sha256)?,
+        "S23_SELECTED_HISTORY_PREDECESSOR",
+    )?;
+    let value = serde_json::from_slice(&raw).map_err(|_| "S23_SELECTED_HISTORY_PREDECESSOR")?;
+    match selected_history_ordinal(Path::new(RESCUE_SCOPE), candidate)? {
+        2 => selected_history_failure(&value),
+        3 => selected_history3_failure(&value),
+        4 => selected_history4_failure(&value),
+        _ => Err("S23_SELECTED_HISTORY_LAYOUT"),
+    }
+}
+fn exact_history_resume_layout(
+    root: &Path,
+    providers: &Path,
+    completion: bool,
+    phase: &str,
+    candidate: &ExactHistoryResume,
+) -> Check {
+    need(
+        root == Path::new(RESCUE_SCOPE)
+            && providers == root.join("p")
+            && completion
+            && matches!(
+                phase,
+                "complete_retained_submission" | "verify_retained_history_candidate"
+            )
+            && candidate.directory == root.join("p/send/native-2"),
+        "S23_EXACT_HISTORY_RESUME_LAYOUT",
+    )?;
+    id(&candidate.statement_sha256)?;
+    id(&candidate.descriptor_sha256)?;
+    id(&candidate.archive_sha256)?;
+    Ok(())
 }
 fn id(raw: &str) -> Check<[u8; 32]> {
     hex::decode(raw)
@@ -143,6 +383,21 @@ fn selected_flow_work(root: &Path, providers: &Path, selected: Option<&Path>) ->
             )?;
             Ok(work.to_path_buf())
         }
+    }
+}
+fn completion_layout(root: &Path, work: Option<&Path>, index: Option<u32>) -> Check {
+    match (work, index) {
+        (None, None) => Ok(()),
+        (Some(work), Some(index)) => {
+            scoped(work)?;
+            need(
+                root == Path::new(RESCUE_SCOPE)
+                    && index >= 3
+                    && work == root.join(format!("s23-completion-{index:02}")),
+                "S23_COMPLETION_LAYOUT",
+            )
+        }
+        _ => Err("S23_COMPLETION_LAYOUT"),
     }
 }
 fn retained_bootstrap_layout(
@@ -298,6 +553,74 @@ fn wait(p: &Path) -> Check {
     Ok(())
 }
 impl Config {
+    fn selected_completion_tail_layout(&self, phase: &str) -> Check<bool> {
+        if !self.selected_completion_tail {
+            return Ok(false);
+        }
+        let cold = phase == "cold";
+        need(
+            matches!(phase, "receive" | "cold")
+                && self.root == Path::new(RESCUE_SCOPE)
+                && self.providers == self.root.join("p")
+                && self.lab_run == self.root.join("n")
+                && self.coordinator == self.root.join(if cold { "s/c.sock" } else { "p/c.sock" })
+                && self.cases == self.root.join(if cold { "r" } else { "devices" })
+                && self.blocks
+                    == self.root.join(if cold {
+                        "r/wallet-blocks"
+                    } else {
+                        "public/wallet-blocks"
+                    })
+                && !self.selected4_completion
+                && self.exact_history_resume.is_none()
+                && self.selected_history_resume.is_none()
+                && self.completion_work.is_none()
+                && self.completion_index.is_none()
+                && self.bootstrap_retained.is_none()
+                && self.flow_work.is_none(),
+            "S23_SELECTED_COMPLETION_TAIL_LAYOUT",
+        )?;
+        Ok(true)
+    }
+    fn selected_completion_tail_mode(&self) -> Check<bool> {
+        if !self.selected_completion_tail {
+            return Ok(false);
+        }
+        self.selected_completion_tail_layout(
+            &std::env::var("CEC_PNDR_S23_PHASE").map_err(|_| "S23_PHASE")?,
+        )
+    }
+    fn selected4_completion_mode(&self) -> Check<bool> {
+        if !self.selected4_completion {
+            return Ok(false);
+        }
+        let candidate = self
+            .selected_history_resume
+            .as_ref()
+            .ok_or("S23_SELECTED_HISTORY_REQUIRED")?;
+        let phase = std::env::var("CEC_PNDR_S23_PHASE").map_err(|_| "S23_PHASE")?;
+        selected_history_resume_layout_mode(
+            &self.root,
+            &self.providers,
+            self.completion_index,
+            self.completion_work.is_some() && rescue_retained_complete(self),
+            &phase,
+            candidate,
+            true,
+        )?;
+        need(
+            self.lab_run == self.root.join("n")
+                && self.coordinator == self.root.join("p/c.sock")
+                && self.bootstrap_retained.is_some(),
+            "S23_SELECTED4_COMPLETION_LAYOUT",
+        )?;
+        completion_layout(
+            &self.root,
+            self.completion_work.as_deref(),
+            self.completion_index,
+        )?;
+        Ok(true)
+    }
     fn selected_deadline(&self, maximum_seconds: u64) -> Check<Option<Instant>> {
         if self.root != Path::new(RESCUE_SCOPE) {
             return Ok(None);
@@ -372,6 +695,51 @@ impl Config {
                 && self.carrier.starts_with(&self.factors),
             "S23_LAYOUT",
         )?;
+        completion_layout(
+            &self.root,
+            self.completion_work.as_deref(),
+            self.completion_index,
+        )?;
+        history_resume_modes(
+            self.exact_history_resume.is_some(),
+            self.selected_history_resume.is_some(),
+        )?;
+        self.selected4_completion_mode()?;
+        self.selected_completion_tail_mode()?;
+        if let Some(candidate) = &self.selected_history_resume {
+            selected_history_resume_layout_mode(
+                &self.root,
+                &self.providers,
+                self.completion_index,
+                self.completion_work.is_some() && rescue_retained_complete(self),
+                &std::env::var("CEC_PNDR_S23_PHASE").map_err(|_| "S23_PHASE")?,
+                candidate,
+                self.selected4_completion,
+            )?;
+            read_selected_history_failure(candidate)?;
+        }
+        if std::env::var("CEC_PNDR_S23_PHASE").ok().as_deref()
+            == Some("verify_selected_history_candidate_r09")
+        {
+            selected_history_audit_path(self, true)?;
+        }
+        if let Some(candidate) = &self.exact_history_resume {
+            exact_history_resume_layout(
+                &self.root,
+                &self.providers,
+                self.completion_work.is_some()
+                    && self.completion_index.is_some()
+                    && rescue_retained_complete(self),
+                &std::env::var("CEC_PNDR_S23_PHASE").map_err(|_| "S23_PHASE")?,
+                candidate,
+            )?;
+        }
+        if self.completion_work.is_some() {
+            need(
+                rescue_retained_complete(self) && self.bootstrap_retained.is_some(),
+                "S23_COMPLETION_RETAINED_MODE",
+            )?;
+        }
         selected_flow_work(&self.root, &self.providers, self.flow_work.as_deref())?;
         retained_bootstrap_layout(
             &self.root,
@@ -384,9 +752,13 @@ impl Config {
                 (rescue_retained(self) || rescue_retained_complete(self))
                     && (self.coordinator.as_os_str() == self.root.join("p/c.sock").as_os_str()
                         || (rescue_retained_complete(self)
-                            && std::env::var("CEC_PNDR_S23_PHASE").ok().as_deref()
+                            && ((std::env::var("CEC_PNDR_S23_PHASE").ok().as_deref()
                                 == Some("probe_bootstrap_retained_complete")
-                            && complete_probe_work(&self.root, &self.coordinator).is_ok()))
+                                && complete_probe_work(&self.root, &self.coordinator).is_ok())
+                                || (std::env::var("CEC_PNDR_S23_PHASE").ok().as_deref()
+                                    == Some("probe_selected_history_scope")
+                                    && self.coordinator.as_os_str()
+                                        == self.root.join("j3/c.sock").as_os_str()))))
                     && self.carrier == self.root.join("originals/transport.carrier")
                     && self.lab_run == self.root.join("n")
                     && self.clock == self.root.join("clock"),
@@ -1167,7 +1539,18 @@ fn download(adapter: &Adapter, selection: &Arc<CheckedSelection>, after: u64) ->
     )
 }
 fn capped_history_deadline(started: Instant, caller_deadline: Instant) -> Instant {
-    let capped = caller_deadline.min(started + Duration::from_secs(900));
+    snapshot_history_deadline(started, caller_deadline, false)
+}
+fn snapshot_history_deadline(
+    started: Instant,
+    caller_deadline: Instant,
+    selected_phase: bool,
+) -> Instant {
+    let capped = if selected_phase {
+        caller_deadline
+    } else {
+        caller_deadline.min(started + Duration::from_secs(900))
+    };
     protect::coordinator_parent_deadline().map_or(capped, |parent| parent.min(capped))
 }
 fn download_until(
@@ -1176,7 +1559,38 @@ fn download_until(
     after: u64,
     caller_deadline: Instant,
 ) -> Check<u64> {
-    crate::runtime_history::download_snapshot(
+    download_snapshot_until(
+        adapter,
+        selection,
+        after,
+        capped_history_deadline(Instant::now(), caller_deadline),
+    )
+}
+fn download_selected_phase_until(
+    adapter: &Adapter,
+    selection: &Arc<CheckedSelection>,
+    after: u64,
+    phase_deadline: Instant,
+) -> Check<u64> {
+    // Only validated revision09 inclusion/tail callers select this path. Reuse
+    // their original finite end; do not start another local duration or budget.
+    download_snapshot_until(
+        adapter,
+        selection,
+        after,
+        snapshot_history_deadline(Instant::now(), phase_deadline, true),
+    )
+}
+fn download_snapshot_until(
+    adapter: &Adapter,
+    selection: &Arc<CheckedSelection>,
+    after: u64,
+    deadline: Instant,
+) -> Check<u64> {
+    // This test-only S23 flow selects bounded batched public reads and reuses
+    // interrupted cache pairs only as DATA. Every caller still performs its
+    // ordinary native verification before accepting or applying public state.
+    crate::runtime_history::download_s23_snapshot(
         &crate::runtime_history::HistoryConfig {
             address: "127.0.0.1:1".parse().map_err(|_| "S23_ADDRESS")?,
             private_network: Some(selection.clone()),
@@ -1185,7 +1599,7 @@ fn download_until(
         },
         after,
         Arc::new(AtomicBool::new(false)),
-        capped_history_deadline(Instant::now(), caller_deadline),
+        deadline,
     )
     .map_err(|failure| {
         eprintln!("{}", history_failure_diagnostic(&failure));
@@ -2271,6 +2685,766 @@ fn verify_bootstrap_retained_complete(c: &Config) -> Check {
     );
     Ok(())
 }
+
+fn exact_retained_history_candidate(
+    c: &Config,
+    adapter: &Adapter,
+    bootstrap: &Bootstrap,
+    store: &mut WalletStore,
+    work: &Path,
+) -> Check<crate::indexed_store::RetainedHistoryCandidate> {
+    let candidate = c
+        .exact_history_resume
+        .as_ref()
+        .ok_or("S23_EXACT_HISTORY_REQUIRED")?;
+    let read_pinned = |leaf: &str, maximum: usize, expected: &str| -> Check<Zeroizing<Vec<u8>>> {
+        let raw = read_private(&candidate.directory.join(leaf), maximum)?;
+        need(digest(&raw) == id(expected)?, "S23_EXACT_HISTORY_PIN")?;
+        Ok(raw)
+    };
+    let raw = read_pinned(
+        "statement",
+        bootstrap.pair.capacity.max_statement(),
+        &candidate.statement_sha256,
+    )?;
+    let statement =
+        cec_core::pndr_publication::Statement::parse_for_capacity(&raw, bootstrap.pair.capacity)
+            .map_err(|_| "S23_EXACT_HISTORY_STATEMENT")?;
+    need(
+        statement.kind == PUBLISH
+            && statement.pair
+                == bootstrap
+                    .pair
+                    .identity()
+                    .map_err(|_| "S23_EXACT_HISTORY_PAIR")?
+            && statement.native.command_kind == 2
+            && statement.native.parent
+                == store
+                    .joint_head()
+                    .map_err(|_| "S23_EXACT_HISTORY_SOURCE")?
+                    .selection_hash()
+                    .map_err(|_| "S23_EXACT_HISTORY_SOURCE")?,
+        "S23_EXACT_HISTORY_STATEMENT",
+    )?;
+    let descriptor = read_pinned("descriptor", 24576, &candidate.descriptor_sha256)?;
+    let archive = read_pinned("archive", 4 * 1024 * 1024, &candidate.archive_sha256)?;
+    need(
+        digest(&archive) == statement.native.archive_digest
+            && archive.len() as u64 == statement.native.archive_length,
+        "S23_EXACT_HISTORY_ARCHIVE",
+    )?;
+    let original = crate::wallet_store::pndr_recovery::Original(bootstrap.pair.original);
+    let backend = c.root.join("originals/owner-1/original-recovery-backend");
+    let control = read_private(&candidate.directory.join("control"), 65536)?;
+    let opened = adapter
+        .archive
+        .open_owner_record_for_capacity(
+            &original,
+            &backend,
+            &control,
+            work,
+            bootstrap.pair.capacity,
+        )
+        .map_err(|_| "S23_EXACT_HISTORY_OWNER_CONTROL")?;
+    let intent =
+        cec_core::pndr_publication::Intent::parse_for_capacity(&opened, bootstrap.pair.capacity)
+            .map_err(|_| "S23_EXACT_HISTORY_OWNER_CONTROL")?;
+    let finished = intent
+        .finish(statement.intents)
+        .map_err(|_| "S23_EXACT_HISTORY_OWNER_CONTROL")?;
+    need(
+        finished
+            .encode()
+            .map_err(|_| "S23_EXACT_HISTORY_OWNER_CONTROL")?
+            .as_slice()
+            == raw.as_slice(),
+        "S23_EXACT_HISTORY_OWNER_CONTROL",
+    )?;
+    let capsule = read_private(&candidate.directory.join("capsule"), 5623)?;
+    let stream = read_private(&candidate.directory.join("stream"), 1_500_000)?;
+    let parts = stream.chunks(65536).map(<[u8]>::to_vec).collect::<Vec<_>>();
+    let guarded = adapter
+        .archive
+        .recover_existing_sender_archive(
+            &original,
+            &backend,
+            &capsule,
+            &parts,
+            work,
+            &work.join("quarantine"),
+        )
+        .map_err(|_| "S23_EXACT_HISTORY_OWNER_ARCHIVE")?;
+    guarded
+        .retained_history_candidate(
+            store,
+            &original,
+            &descriptor,
+            &candidate.directory.join("archive"),
+            statement.native,
+        )
+        .map_err(|_| "S23_EXACT_HISTORY_CANDIDATE")
+}
+
+fn verify_retained_history_candidate(c: &Config) -> Check {
+    need(
+        c.exact_history_resume.is_some() && rescue_retained_complete(c),
+        "S23_EXACT_HISTORY_REQUIRED",
+    )?;
+    let index = c.completion_index.ok_or("S23_COMPLETION_INDEX")?;
+    let work = c
+        .root
+        .join(format!("s23-completion-candidate-audit-{index:02}"));
+    phase_work(&work)?;
+    let retained = c
+        .bootstrap_retained
+        .as_ref()
+        .ok_or("S23_RETAINED_BOOTSTRAP_MODE")?;
+    let adapter = c.adapter(false)?;
+    let payload = retained.evidence.join("original-payload");
+    let bootstrap = Bootstrap::parse(&read_private(&payload, 32595)?)?;
+    c.check_original(&bootstrap, &adapter.f.genesis, 1)?;
+    require_original_files(&adapter, &bootstrap)?;
+    let selection = bootstrap.selection(&adapter.f.genesis)?;
+    let (mut store, pin, before) =
+        admitted_retained_snapshot(c, &adapter, &bootstrap, &selection, &payload)?;
+    let target = exact_retained_history_candidate(c, &adapter, &bootstrap, &mut store, &work)?;
+    drop(target);
+    drop(store);
+    let (store, after_pin, after) =
+        admitted_retained_snapshot(c, &adapter, &bootstrap, &selection, &payload)?;
+    need(
+        pin == after_pin && before.as_slice() == after.as_slice(),
+        "S23_EXACT_HISTORY_AUDIT_CHANGED",
+    )?;
+    drop(store);
+    write_private_new(
+        &work.join("data-only.json"),
+        &serde_json::to_vec(&serde_json::json!({
+            "schema":"cec-pndr-s23-retained-history-candidate-data-audit-v1", "status":"PASS",
+            "candidate_data_authenticated":true, "original_snapshot_unchanged":true,
+            "current_authority":"NOT_CHECKED", "genuine_replay":"NOT_RUN",
+            "private_effects_equality":"NOT_RUN", "publication":"NOT_RUN"
+        }))
+        .map_err(|_| "S23_EXACT_HISTORY_AUDIT_ENCODE")?,
+    )?;
+    println!("S23_EXACT_RETAINED_HISTORY_DATA_ONLY PASS");
+    Ok(())
+}
+
+fn selected_binding_matches(
+    actual_head: [u8; 32],
+    actual_private: [u8; 32],
+    actual_public: [u8; 32],
+    original_parent: [u8; 32],
+    binding: &NativeBinding,
+) -> Check {
+    need(
+        binding.command_kind == 2
+            && binding.parent == original_parent
+            && actual_head == binding.head
+            && actual_private == binding.private_manifest
+            && actual_public == binding.public_record,
+        "S23_SELECTED_HISTORY_BINDING",
+    )
+}
+
+fn selected_history3_chain(
+    pair: &Pair,
+    original: &cec_core::pndr_publication::Committed,
+    middle: &cec_core::pndr_publication::Committed,
+    selected: &cec_core::pndr_publication::Committed,
+) -> Check {
+    let a = original.statement();
+    let b = middle.statement();
+    let c = selected.statement();
+    need(
+        a.kind == PUBLISH
+            && a.native.command_kind == 3
+            && a.native.parent == [0; 32]
+            && b.kind == PUBLISH
+            && b.native.command_kind == 2
+            && b.native.parent == a.native.head
+            && c.kind == PUBLISH
+            && c.native.command_kind == 2
+            && c.native.parent == b.native.head
+            && a.native.head != b.native.head
+            && b.native.head != c.native.head
+            && a.native.head != c.native.head
+            && a.generation == b.generation
+            && b.generation == c.generation
+            && a.session == b.session
+            && b.session == c.session,
+        "S23_SELECTED_HISTORY_CHAIN",
+    )?;
+    // Each certificate is already fully verified. Require their signed cuts to
+    // form exactly one contiguous original history, not three unrelated commits.
+    for domain in 0..2 {
+        let mut cut = pair.identity().map_err(|_| "S23_SELECTED_HISTORY_CHAIN")?;
+        let mut revision = 0;
+        for certificate in [original, middle, selected] {
+            for record in certificate.records() {
+                let fields = record.fields();
+                if usize::from(fields.domain) == domain {
+                    need(
+                        fields.revision == revision + 1 && fields.previous == cut,
+                        "S23_SELECTED_HISTORY_CHAIN",
+                    )?;
+                    revision = fields.revision;
+                    cut = record.identity();
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn selected_history4_chain(
+    pair: &Pair,
+    original: &cec_core::pndr_publication::Committed,
+    second: &cec_core::pndr_publication::Committed,
+    third: &cec_core::pndr_publication::Committed,
+    fourth: &cec_core::pndr_publication::Committed,
+) -> Check {
+    selected_history3_chain(pair, original, second, third)?;
+    let a = third.statement();
+    let b = fourth.statement();
+    need(
+        b.kind == PUBLISH
+            && b.native.command_kind == 2
+            && b.native.parent == a.native.head
+            && b.generation == a.generation
+            && b.session == a.session
+            && [original, second, third]
+                .iter()
+                .all(|entry| entry.statement().native.head != b.native.head),
+        "S23_SELECTED_HISTORY_CHAIN",
+    )?;
+    for domain in 0..2 {
+        let floors = recovery::floors(third)?;
+        let mut revision = floors[domain].revision;
+        let mut cut = floors[domain].cut;
+        for record in fourth.records() {
+            let fields = record.fields();
+            if usize::from(fields.domain) == domain {
+                need(
+                    fields.revision == revision + 1 && fields.previous == cut,
+                    "S23_SELECTED_HISTORY_CHAIN",
+                )?;
+                revision = fields.revision;
+                cut = record.identity();
+            }
+        }
+    }
+    Ok(())
+}
+
+fn selected_history_snapshot(
+    c: &Config,
+    adapter: &Adapter,
+    b: &Bootstrap,
+    selection: &CheckedSelection,
+    work: &Path,
+) -> Check<(Receiver, BootstrapPin, Zeroizing<Vec<u8>>)> {
+    let candidate = c
+        .selected_history_resume
+        .as_ref()
+        .ok_or("S23_SELECTED_HISTORY_REQUIRED")?;
+    let ordinal = selected_history_ordinal(&c.root, candidate)?;
+    let retained = c
+        .bootstrap_retained
+        .as_ref()
+        .ok_or("S23_RETAINED_BOOTSTRAP_MODE")?;
+    let pin_raw = read_private(&retained.evidence.join("expected-pin.json"), 32768)?;
+    let original_projection = read_private(
+        &retained.evidence.join("financial-projection.json"),
+        2 * 1024 * 1024,
+    )?;
+    retained_evidence_hashes(retained, &pin_raw, &original_projection)?;
+    let pin: BootstrapPin =
+        serde_json::from_slice(&pin_raw).map_err(|_| "S23_SELECTED_HISTORY_ORIGINAL_PIN")?;
+    need(
+        pin.schema == "cec-pndr-s23-retained-bootstrap-v1"
+            && pin.pair
+                == b.pair
+                    .identity()
+                    .map_err(|_| "S23_SELECTED_HISTORY_ORIGINAL_PIN")?
+            && pin.generation == 1
+            && pin.wallet.as_slice() == &b.pair.original[128..]
+            && pin.original_payload_sha256
+                == digest(&read_private(
+                    &retained.evidence.join("original-payload"),
+                    32595,
+                )?)
+            && pin.carrier_sha256 == digest(&read_private(&c.carrier, 65536)?)
+            && pin.selection_sha256 == digest(selection.durable_pin())
+            && pin.projection_sha256 == digest(&original_projection),
+        "S23_SELECTED_HISTORY_ORIGINAL_PIN",
+    )?;
+    let read_pinned = |leaf: &str, max: usize, expected: &str| -> Check<Zeroizing<Vec<u8>>> {
+        let raw = read_private(&candidate.directory.join(leaf), max)?;
+        need(digest(&raw) == id(expected)?, "S23_SELECTED_HISTORY_PIN")?;
+        Ok(raw)
+    };
+    let statement_raw = read_pinned(
+        "statement",
+        b.pair.capacity.max_statement(),
+        &candidate.statement_sha256,
+    )?;
+    let committed_raw = read_pinned(
+        "committed",
+        b.pair.capacity.max_body(),
+        &candidate.committed_sha256,
+    )?;
+    let certificate = recovery::committed(&committed_raw, &b.pair)?;
+    let statement = certificate.statement();
+    need(
+        statement
+            .encode()
+            .map_err(|_| "S23_SELECTED_HISTORY_CERTIFICATE")?
+            .as_slice()
+            == statement_raw.as_slice()
+            && statement.kind == PUBLISH
+            && statement.generation == pin.generation
+            && statement.session == pin.session,
+        "S23_SELECTED_HISTORY_CERTIFICATE",
+    )?;
+    let original_cert_raw = read_private(&retained.certificate, b.pair.capacity.max_body())?;
+    need(
+        digest(&original_cert_raw) == pin.certificate_sha256,
+        "S23_SELECTED_HISTORY_ORIGINAL_CERTIFICATE",
+    )?;
+    let original_cert = recovery::committed(&original_cert_raw, &b.pair)?;
+    let old = original_cert.statement();
+    need(
+        old.kind == PUBLISH
+            && old.native.command_kind == 3
+            && old.native.parent == [0; 32]
+            && old.generation == pin.generation
+            && old.session == pin.session
+            && old.native.head == pin.head
+            && old.native.private_manifest == pin.private_manifest
+            && old.native.public_record == pin.public_record
+            && old.native.command == pin.native_command
+            && old.native.archive_digest == pin.archive_sha256
+            && old.native.archive_length == pin.archive_length,
+        "S23_SELECTED_HISTORY_ORIGINAL_CERTIFICATE",
+    )?;
+    let middle = if ordinal >= 3 {
+        let raw = read_private(
+            &c.root.join("p/send/native-2/committed"),
+            b.pair.capacity.max_body(),
+        )?;
+        let certificate2 = recovery::committed(&raw, &b.pair)?;
+        if ordinal == 3 {
+            selected_history3_chain(&b.pair, &original_cert, &certificate2, &certificate)?;
+        }
+        Some(certificate2)
+    } else {
+        None
+    };
+    let third = if ordinal == 4 {
+        let raw = read_private(
+            &c.root.join("p/send/native-3/committed"),
+            b.pair.capacity.max_body(),
+        )?;
+        let certificate3 = recovery::committed(&raw, &b.pair)?;
+        selected_history4_chain(
+            &b.pair,
+            &original_cert,
+            middle.as_ref().ok_or("S23_SELECTED_HISTORY_CHAIN")?,
+            &certificate3,
+            &certificate,
+        )?;
+        Some(certificate3)
+    } else {
+        None
+    };
+    let immediate_parent = third
+        .as_ref()
+        .or(middle.as_ref())
+        .map_or(pin.head, |entry| entry.statement().native.head);
+    let root = adapter.owner(1);
+    let wallet = read_private(&root.join("keyring/llwr-wallet-id"), 32)?;
+    need(
+        wallet.as_slice() == pin.wallet.as_slice(),
+        "S23_SELECTED_HISTORY_WALLET",
+    )?;
+    let mut receiver = reopen_guarded(adapter, root, pin.wallet)?;
+    let head = receiver
+        .wallet
+        .store
+        .joint_head()
+        .map_err(|_| "S23_SELECTED_HISTORY_HEAD")?;
+    selected_binding_matches(
+        head.selection_hash()
+            .map_err(|_| "S23_SELECTED_HISTORY_HEAD")?,
+        head.private_manifest_hash()
+            .map_err(|_| "S23_SELECTED_HISTORY_HEAD")?,
+        head.public_record_hash()
+            .map_err(|_| "S23_SELECTED_HISTORY_HEAD")?,
+        immediate_parent,
+        &statement.native,
+    )?;
+    if let Some(middle) = &middle {
+        let binding = &middle.statement().native;
+        let (bytes, private, objects) = head
+            .retained_private_backup(binding.head)
+            .map_err(|_| "S23_SELECTED_HISTORY_INTERMEDIATE_PARENT")?;
+        need(
+            digest(&bytes) == binding.head
+                && private.source_selection_sha == pin.head
+                && private.generation
+                    == pin
+                        .wallet_generation
+                        .checked_add(1)
+                        .ok_or("S23_SELECTED_HISTORY_INTERMEDIATE_PARENT")?
+                && private.manifest_cipher_sha == binding.private_manifest
+                && objects
+                    .iter()
+                    .any(|(hash, _)| *hash == binding.public_record),
+            "S23_SELECTED_HISTORY_INTERMEDIATE_PARENT",
+        )?;
+    }
+    if let Some(third) = &third {
+        let binding = &third.statement().native;
+        let previous = middle
+            .as_ref()
+            .ok_or("S23_SELECTED_HISTORY_INTERMEDIATE_PARENT")?;
+        let (bytes, private, objects) = head
+            .retained_private_backup(binding.head)
+            .map_err(|_| "S23_SELECTED_HISTORY_INTERMEDIATE_PARENT")?;
+        need(
+            digest(&bytes) == binding.head
+                && private.source_selection_sha == previous.statement().native.head
+                && private.generation
+                    == pin
+                        .wallet_generation
+                        .checked_add(2)
+                        .ok_or("S23_SELECTED_HISTORY_INTERMEDIATE_PARENT")?
+                && private.manifest_cipher_sha == binding.private_manifest
+                && objects
+                    .iter()
+                    .any(|(hash, _)| *hash == binding.public_record),
+            "S23_SELECTED_HISTORY_INTERMEDIATE_PARENT",
+        )?;
+    }
+    need(
+        statement.native.head != pin.head
+            && statement.native.public_record != pin.public_record
+            && receiver.view.height() > pin.replay_height,
+        "S23_SELECTED_HISTORY_ADVANCE",
+    )?;
+    let (parent_bytes, parent_private, _) = head
+        .retained_private_backup(pin.head)
+        .map_err(|_| "S23_SELECTED_HISTORY_ORIGINAL_PARENT")?;
+    need(
+        digest(&parent_bytes) == pin.head
+            && parent_private.generation == pin.wallet_generation
+            && parent_private.manifest_cipher_sha == pin.private_manifest
+            && receiver.view.selection_hash() == statement.native.head,
+        "S23_SELECTED_HISTORY_ORIGINAL_PARENT",
+    )?;
+    receiver
+        .wallet
+        .store
+        .private_transport_pin(Some(selection.durable_pin()))
+        .map_err(|_| "S23_SELECTED_HISTORY_TRANSPORT_PIN")?;
+    let (parent_projection, before_pending) =
+        crate::wallet_store::pndr_recovery::retained_parent_projections(
+            &mut receiver.wallet.store,
+            pin.head,
+            pin.wallet_generation,
+            pin.archive_sha256,
+            pin.archive_length,
+            pin.command,
+        )
+        .map_err(|_| "S23_SELECTED_HISTORY_ORIGINAL_PARENT")?;
+    unchanged_retained_projection(&parent_projection, &original_projection)?;
+    let after_pending = crate::wallet_store::pndr_recovery::retained_pending_projection(
+        &mut receiver.wallet.store,
+        pin.command,
+    )
+    .map_err(|_| "S23_SELECTED_HISTORY_PENDING")?;
+    need(
+        before_pending.as_slice() == after_pending.as_slice(),
+        "S23_SELECTED_HISTORY_PENDING_CHANGED",
+    )?;
+    let commands = receiver
+        .wallet
+        .store
+        .pndr_send_commands(2)
+        .map_err(|_| "S23_SELECTED_HISTORY_COMMANDS")?;
+    need(commands == [pin.command], "S23_SELECTED_HISTORY_COMMANDS")?;
+    let outbox = receiver
+        .wallet
+        .store
+        .pndr_outbox(&pin.command)
+        .map_err(|_| "S23_SELECTED_HISTORY_OUTBOX")?
+        .ok_or("S23_SELECTED_HISTORY_OUTBOX")?;
+    need(outbox.tx == pin.tx, "S23_SELECTED_HISTORY_OUTBOX")?;
+    // A newer authenticated checkpoint may already observe this payment. Do not
+    // require old absent-payment/unspent-history predicates or release locks.
+    let descriptor = read_pinned("descriptor", 24576, &candidate.descriptor_sha256)?;
+    let archive = read_pinned("archive", 4 * 1024 * 1024, &candidate.archive_sha256)?;
+    need(
+        digest(&archive) == statement.native.archive_digest
+            && archive.len() as u64 == statement.native.archive_length,
+        "S23_SELECTED_HISTORY_ARCHIVE",
+    )?;
+    let original = crate::wallet_store::pndr_recovery::Original(b.pair.original);
+    let backend = c.root.join("originals/owner-1/original-recovery-backend");
+    let control = read_private(&candidate.directory.join("control"), 65536)?;
+    let opened = adapter
+        .archive
+        .open_owner_record_for_capacity(&original, &backend, &control, work, b.pair.capacity)
+        .map_err(|_| "S23_SELECTED_HISTORY_OWNER_CONTROL")?;
+    let intent = cec_core::pndr_publication::Intent::parse_for_capacity(&opened, b.pair.capacity)
+        .map_err(|_| "S23_SELECTED_HISTORY_OWNER_CONTROL")?;
+    need(
+        intent
+            .finish(statement.intents)
+            .map_err(|_| "S23_SELECTED_HISTORY_OWNER_CONTROL")?
+            .encode()
+            .map_err(|_| "S23_SELECTED_HISTORY_OWNER_CONTROL")?
+            .as_slice()
+            == statement_raw.as_slice(),
+        "S23_SELECTED_HISTORY_OWNER_CONTROL",
+    )?;
+    let capsule = read_private(&candidate.directory.join("capsule"), 5623)?;
+    let stream = read_private(&candidate.directory.join("stream"), 1_500_000)?;
+    let parts = stream.chunks(65536).map(<[u8]>::to_vec).collect::<Vec<_>>();
+    let recovered = adapter
+        .archive
+        .recover_existing_sender_archive(
+            &original,
+            &backend,
+            &capsule,
+            &parts,
+            work,
+            &work.join("quarantine"),
+        )
+        .map_err(|_| "S23_SELECTED_HISTORY_OWNER_ARCHIVE")?;
+    recovered
+        .audit_selected_history_candidate(
+            &mut receiver.wallet.store,
+            &original,
+            &descriptor,
+            &candidate.directory.join("archive"),
+            &statement.native,
+        )
+        .map_err(|_| "S23_SELECTED_HISTORY_IMAGE")?;
+    let projection = crate::wallet_store::pndr_recovery::retained_signed_projection(
+        &mut receiver.wallet.store,
+        pin.command,
+    )
+    .map_err(|_| "S23_SELECTED_HISTORY_PROJECTION")?;
+    Ok((receiver, pin, projection))
+}
+
+fn verify_selected_history_candidate(c: &Config) -> Check {
+    verify_selected_history_candidate_mode(c, false)
+}
+fn verify_selected_history_candidate_r09(c: &Config) -> Check {
+    verify_selected_history_candidate_mode(c, true)
+}
+fn selected_history_audit_path(c: &Config, revision09: bool) -> Check<PathBuf> {
+    let index = c.completion_index.ok_or("S23_COMPLETION_INDEX")?;
+    if revision09 {
+        let candidate = c
+            .selected_history_resume
+            .as_ref()
+            .ok_or("S23_SELECTED_HISTORY_REQUIRED")?;
+        selected_history_resume_layout(
+            &c.root,
+            &c.providers,
+            Some(index),
+            c.completion_work.is_some() && rescue_retained_complete(c),
+            "verify_selected_history_candidate_r09",
+            candidate,
+        )?;
+        need(
+            selected_history_ordinal(&c.root, candidate)? == 4
+                && c.lab_run == c.root.join("n")
+                && c.coordinator == c.root.join("p/c.sock")
+                && c.bootstrap_retained.is_some()
+                && !c.selected4_completion
+                && !c.selected_completion_tail,
+            "S23_SELECTED09_DATA_AUDIT_LAYOUT",
+        )?;
+        completion_layout(&c.root, c.completion_work.as_deref(), Some(index))?;
+    }
+    Ok(c.root.join(format!(
+        "s23-completion-selected-audit-{index:02}{}",
+        if revision09 { "-r09" } else { "" }
+    )))
+}
+fn verify_selected_history_candidate_mode(c: &Config, revision09: bool) -> Check {
+    let work = selected_history_audit_path(c, revision09)?;
+    phase_work(&work)?;
+    let retained = c
+        .bootstrap_retained
+        .as_ref()
+        .ok_or("S23_RETAINED_BOOTSTRAP_MODE")?;
+    let adapter = c.adapter(false)?;
+    let payload = retained.evidence.join("original-payload");
+    let b = Bootstrap::parse(&read_private(&payload, 32595)?)?;
+    c.check_original(&b, &adapter.f.genesis, 1)?;
+    require_original_files(&adapter, &b)?;
+    let selection = b.selection(&adapter.f.genesis)?;
+    let (receiver, _, _) = selected_history_snapshot(c, &adapter, &b, &selection, &work)?;
+    drop(receiver);
+    write_private_new(&work.join("data-only.json"), &serde_json::to_vec(&serde_json::json!({
+        "schema":"cec-pndr-s23-selected-history-candidate-data-audit-v1", "status":"PASS", "selected_candidate":selected_history_ordinal(&c.root, c.selected_history_resume.as_ref().ok_or("S23_SELECTED_HISTORY_REQUIRED")?)?,
+        "local_selected_binding":true, "installed_wallet_read_only":true, "original_parent_preserved":true,
+        "original_pending_bytes_preserved":true, "owner_archive_authenticated":true,
+        "complete_private_image_equal":true, "restored_selected_view":true, "publication_certificate_verified":true,
+        "current_authority":"NOT_CHECKED", "activation":"NOT_RUN", "publication":"NOT_RUN", "payment_reconciliation":"NOT_RUN"
+    })).map_err(|_| "S23_SELECTED_HISTORY_AUDIT_ENCODE")?)?;
+    println!("S23_SELECTED_RETAINED_HISTORY_DATA_ONLY PASS");
+    Ok(())
+}
+// Diagnostic transport only. The preceding separately closed DATA audit is
+// required; no wallet/keyring, archive worker or Authority is opened here.
+fn probe_selected_history_scope(c: &Config) -> Check {
+    let _scope = c
+        .selected_deadline(1800)?
+        .map(protect::coordinator_request_scope);
+    let candidate = c
+        .selected_history_resume
+        .as_ref()
+        .ok_or("S23_SELECTED_HISTORY_REQUIRED")?;
+    need(
+        selected_history_ordinal(&c.root, candidate)? == 4
+            && c.coordinator.as_os_str() == c.root.join("j3/c.sock").as_os_str(),
+        "S23_SCOPE_PROBE_LAYOUT",
+    )?;
+    let index = c.completion_index.ok_or("S23_COMPLETION_INDEX")?;
+    let audit = read_private(
+        &c.root.join(format!(
+            "s23-completion-selected-audit-{index:02}/data-only.json"
+        )),
+        131072,
+    )?;
+    let data: serde_json::Value =
+        serde_json::from_slice(&audit).map_err(|_| "S23_SCOPE_PROBE_DATA_AUDIT")?;
+    need(
+        data["schema"] == "cec-pndr-s23-selected-history-candidate-data-audit-v1"
+            && data["status"] == "PASS"
+            && data["selected_candidate"] == 4
+            && [
+                "local_selected_binding",
+                "installed_wallet_read_only",
+                "original_parent_preserved",
+                "original_pending_bytes_preserved",
+                "owner_archive_authenticated",
+                "complete_private_image_equal",
+                "restored_selected_view",
+                "publication_certificate_verified",
+            ]
+            .iter()
+            .all(|key| data[*key] == true)
+            && data["current_authority"] == "NOT_CHECKED"
+            && data["activation"] == "NOT_RUN"
+            && data["publication"] == "NOT_RUN"
+            && data["payment_reconciliation"] == "NOT_RUN",
+        "S23_SCOPE_PROBE_DATA_AUDIT",
+    )?;
+    let work = c.root.join("s23-completion-scope-probe-01");
+    phase_work(&work)?;
+    let retained = c
+        .bootstrap_retained
+        .as_ref()
+        .ok_or("S23_RETAINED_BOOTSTRAP_MODE")?;
+    let payload = read_private(&retained.evidence.join("original-payload"), 32595)?;
+    let b = Bootstrap::parse(&payload)?;
+    let pin_raw = read_private(&retained.evidence.join("expected-pin.json"), 32768)?;
+    let projection = read_private(
+        &retained.evidence.join("financial-projection.json"),
+        2 * 1024 * 1024,
+    )?;
+    retained_evidence_hashes(retained, &pin_raw, &projection)?;
+    let pin: BootstrapPin =
+        serde_json::from_slice(&pin_raw).map_err(|_| "S23_SCOPE_PROBE_ORIGINAL_PIN")?;
+    let raw = read_private(&retained.certificate, b.pair.capacity.max_body())?;
+    need(
+        pin.original_payload_sha256 == digest(&payload)
+            && pin.certificate_sha256 == digest(&raw)
+            && pin.pair
+                == b.pair
+                    .identity()
+                    .map_err(|_| "S23_SCOPE_PROBE_ORIGINAL_PIN")?,
+        "S23_SCOPE_PROBE_ORIGINAL_PIN",
+    )?;
+    let original = recovery::committed(&raw, &b.pair)?;
+    let second = recovery::committed(
+        &read_private(
+            &c.root.join("p/send/native-2/committed"),
+            b.pair.capacity.max_body(),
+        )?,
+        &b.pair,
+    )?;
+    let third = recovery::committed(
+        &read_private(
+            &c.root.join("p/send/native-3/committed"),
+            b.pair.capacity.max_body(),
+        )?,
+        &b.pair,
+    )?;
+    let raw = read_private(
+        &candidate.directory.join("committed"),
+        b.pair.capacity.max_body(),
+    )?;
+    need(
+        digest(&raw) == id(&candidate.committed_sha256)?,
+        "S23_SCOPE_PROBE_SELECTED_PIN",
+    )?;
+    let selected = recovery::committed(&raw, &b.pair)?;
+    let statement = selected
+        .statement()
+        .encode()
+        .map_err(|_| "S23_SCOPE_PROBE_SELECTED_PIN")?;
+    need(
+        digest(&statement) == id(&candidate.statement_sha256)?,
+        "S23_SCOPE_PROBE_SELECTED_PIN",
+    )?;
+    selected_history4_chain(&b.pair, &original, &second, &third, &selected)?;
+    let discovered = recovery::discover(&c.coordinator, &b.pair)?;
+    let identity = |entry: &cec_core::pndr_publication::Committed| {
+        entry
+            .statement()
+            .identity()
+            .map_err(|_| "S23_SCOPE_PROBE_CURRENT")
+    };
+    need(
+        identity(&discovered.current)? == identity(&selected)?
+            && discovered.history.len() == 4
+            && [&original, &second, &third, &selected]
+                .iter()
+                .all(|expected| {
+                    discovered
+                        .history
+                        .iter()
+                        .any(|entry| identity(entry).ok() == identity(expected).ok())
+                }),
+        "S23_SCOPE_PROBE_CURRENT",
+    )?;
+    let challenges = [[1u8; 32], [2; 32], [3; 32], [4; 32]].concat();
+    write_private_new(&work.join("request"), &challenges)?;
+    let response =
+        protect::coordinator_request_for_capacity(&c.coordinator, 21, &challenges, b.pair.capacity);
+    if let Ok(raw) = &response {
+        write_private_new(&work.join("response"), raw)?;
+    }
+    write_private_new(&work.join("transport.json"), &serde_json::to_vec(&serde_json::json!({
+        "schema":"cec-pndr-s23-selected4-scope-transport-v1", "status":if response.is_ok(){"PASS"}else{"FAIL"},
+        "selected_candidate":4,"history_discovery_authenticated":true,"op21_response_received":response.is_ok(),
+        "protection_authority":"NOT_RUN","wallet_activation":"NOT_RUN","payment_submission":"NOT_RUN"
+    })).map_err(|_| "S23_SCOPE_PROBE_ENCODE")?)?;
+    response.map_err(|_| "S23_SCOPE_PROBE_REQUEST")?;
+    println!("S23_SELECTED4_SCOPE_TRANSPORT_PASS");
+    Ok(())
+}
+
 fn refresh_complete_twice<T>(mut refresh: impl FnMut() -> Check<T>) -> Check {
     let _first = refresh().map_err(|_| "S23_COMPLETE_PROBE_FIRST_REFRESH")?;
     let _second = refresh().map_err(|_| "S23_COMPLETE_PROBE_SECOND_REFRESH")?;
@@ -2591,13 +3765,19 @@ fn inspect_archive(c: &Config) -> Check {
     );
     Ok(())
 }
-fn resume_bootstrap_sender(
+struct OpenedRetainedSender {
+    signed: SignedSender,
+    native: Arc<cec_abci::pndr_publication::Authority>,
+    ordered_archive: Vec<Vec<u8>>,
+    projection: Zeroizing<Vec<u8>>,
+}
+fn open_retained_sender(
     c: &Config,
     adapter: &Adapter,
     b: &Bootstrap,
     selection: &CheckedSelection,
     work: &Path,
-) -> Check<PreparedSender> {
+) -> Check<OpenedRetainedSender> {
     let retained = c
         .bootstrap_retained
         .as_ref()
@@ -2716,11 +3896,27 @@ fn resume_bootstrap_sender(
         )
         .map_err(|_| "S23_RETAINED_AUTHORITY")?,
     );
+    // Prospective observation only; unavailable diagnostics never change the
+    // original activation result or grant authority after a refused guard.
+    let diagnostic = native.diagnostic_position().ok();
     receiver
         .wallet
         .store
         .activate_private_reopen(native.clone(), &receiver.view)
-        .map_err(|_| "S23_RETAINED_ACTIVATION")?;
+        .map_err(|error| {
+            let observed = match diagnostic {
+                None => SubmitNativeDiagnostic::Unavailable,
+                Some(position) => match native.diagnostic_failure_since(position) {
+                    Ok(None) => SubmitNativeDiagnostic::None,
+                    Ok(Some(failure)) => {
+                        SubmitNativeDiagnostic::ExactOne(failure.stage(), failure.error())
+                    }
+                    Err(_) => SubmitNativeDiagnostic::UnavailableOrAmbiguous,
+                },
+            };
+            eprintln!("{}", private_activation_diagnostic(&error, observed));
+            "S23_RETAINED_ACTIVATION"
+        })?;
     need(
         recovery::financial_projection(&mut receiver, pin.command)?.as_slice()
             == projection.as_slice(),
@@ -2730,6 +3926,210 @@ fn resume_bootstrap_sender(
         receiver,
         command: pin.command,
     };
+    Ok(OpenedRetainedSender {
+        signed,
+        native,
+        ordered_archive,
+        projection,
+    })
+}
+
+fn activate_selected_sender(
+    receiver: &mut Receiver,
+    native: &Arc<cec_abci::pndr_publication::Authority>,
+    failure: &'static str,
+) -> Check {
+    let diagnostic = native.diagnostic_position().ok();
+    receiver
+        .wallet
+        .store
+        .activate_private_reopen(native.clone(), &receiver.view)
+        .map_err(|error| {
+            let observed = match diagnostic {
+                None => SubmitNativeDiagnostic::Unavailable,
+                Some(position) => match native.diagnostic_failure_since(position) {
+                    Ok(None) => SubmitNativeDiagnostic::None,
+                    Ok(Some(failure)) => {
+                        SubmitNativeDiagnostic::ExactOne(failure.stage(), failure.error())
+                    }
+                    Err(_) => SubmitNativeDiagnostic::UnavailableOrAmbiguous,
+                },
+            };
+            eprintln!("{}", private_activation_diagnostic(&error, observed));
+            failure
+        })
+}
+
+fn open_selected_retained_sender(
+    c: &Config,
+    adapter: &Adapter,
+    b: &Bootstrap,
+    selection: &CheckedSelection,
+    work: &Path,
+) -> Check<OpenedRetainedSender> {
+    let audit = work.join("selected-history-admission");
+    new_dir(&audit)?;
+    let (mut receiver, pin, projection) =
+        selected_history_snapshot(c, adapter, b, selection, &audit)?;
+    let candidate = c
+        .selected_history_resume
+        .as_ref()
+        .ok_or("S23_SELECTED_HISTORY_REQUIRED")?;
+    let bytes = read_private(
+        &candidate.directory.join("committed"),
+        b.pair.capacity.max_body(),
+    )?;
+    need(
+        digest(&bytes) == id(&candidate.committed_sha256)?,
+        "S23_SELECTED_HISTORY_CERTIFICATE",
+    )?;
+    let certificate = recovery::committed(&bytes, &b.pair)?;
+    let retained = c
+        .bootstrap_retained
+        .as_ref()
+        .ok_or("S23_RETAINED_BOOTSTRAP_MODE")?;
+    let original = recovery::committed(
+        &read_private(&retained.certificate, b.pair.capacity.max_body())?,
+        &b.pair,
+    )?;
+    let id = |certificate: &cec_core::pndr_publication::Committed| {
+        certificate
+            .statement()
+            .identity()
+            .map_err(|_| "S23_SELECTED_HISTORY_CERTIFICATE")
+    };
+    let old_id = id(&original)?;
+    let selected_id = id(&certificate)?;
+    let ordinal = selected_history_ordinal(&c.root, candidate)?;
+    need(
+        ordinal == 2 || ordinal == 3 || (ordinal == 4 && c.selected4_completion_mode()?),
+        "S23_SELECTED_HISTORY_LIVE4_NOT_AUTHORIZED",
+    )?;
+    let middle_ids = if ordinal >= 3 {
+        let middle = recovery::committed(
+            &read_private(
+                &c.root.join("p/send/native-2/committed"),
+                b.pair.capacity.max_body(),
+            )?,
+            &b.pair,
+        )?;
+        if ordinal == 4 {
+            let third = recovery::committed(
+                &read_private(
+                    &c.root.join("p/send/native-3/committed"),
+                    b.pair.capacity.max_body(),
+                )?,
+                &b.pair,
+            )?;
+            selected_history4_chain(&b.pair, &original, &middle, &third, &certificate)?;
+            vec![id(&middle)?, id(&third)?]
+        } else {
+            selected_history3_chain(&b.pair, &original, &middle, &certificate)?;
+            vec![id(&middle)?]
+        }
+    } else {
+        vec![]
+    };
+    let discovered = recovery::discover(&c.coordinator, &b.pair)?;
+    need(
+        id(&discovered.current)? == selected_id
+            && discovered.history.len() == ordinal as usize
+            && middle_ids.iter().all(|middle| {
+                discovered
+                    .history
+                    .iter()
+                    .any(|entry| id(entry).ok() == Some(*middle))
+            })
+            && discovered
+                .history
+                .iter()
+                .any(|entry| id(entry).ok() == Some(old_id))
+            && discovered
+                .history
+                .iter()
+                .any(|entry| id(entry).ok() == Some(selected_id)),
+        "S23_SELECTED_HISTORY_CURRENT",
+    )?;
+    let verifier_root = work.join("selected-history-verifier");
+    new_dir(&verifier_root)?;
+    let (path, hash) = c.role("archive_verifier")?;
+    let verifier = Arc::new(
+        cec_abci::pndr_archive::Verifier::pin(path, hash, &verifier_root, 60)
+            .map_err(|_| "S23_SELECTED_HISTORY_VERIFIER")?,
+    );
+    let native = Arc::new(
+        cec_abci::pndr_publication::Authority::connect(
+            b.pair.clone(),
+            pin.generation,
+            pin.session,
+            recovery::floors(&discovered.current)?,
+            Arc::new(
+                cec_abci::pndr_transport::UnixTransport::new_for_capacity(
+                    &c.coordinator,
+                    b.pair.capacity,
+                )
+                .map_err(|_| "S23_SELECTED_HISTORY_TRANSPORT")?,
+            ),
+            verifier,
+        )
+        .map_err(|_| "S23_SELECTED_HISTORY_AUTHORITY")?,
+    );
+    activate_selected_sender(
+        &mut receiver,
+        &native,
+        "S23_SELECTED_HISTORY_REOPEN_AUTHORITY",
+    )?;
+    let after = crate::wallet_store::pndr_recovery::retained_signed_projection(
+        &mut receiver.wallet.store,
+        pin.command,
+    )
+    .map_err(|_| "S23_SELECTED_HISTORY_ACTIVATION_PROJECTION")?;
+    need(
+        after.as_slice() == projection.as_slice(),
+        "S23_SELECTED_HISTORY_ACTIVATION_CHANGED",
+    )?;
+    let ordered_archive = recovery::selected_archive_objects(
+        &discovered.current,
+        &discovered.history,
+        &discovered.providers,
+    )?;
+    if ordinal == 2 {
+        println!(
+            "S23_SELECTED_RETAINED_HISTORY_RESUMED PASS exact_selected_candidate=true native_publication_repeated=false current_history=NOT_YET_RECONCILED"
+        );
+    } else if ordinal == 3 {
+        println!(
+            "S23_SELECTED_RETAINED_HISTORY_RESUMED PASS exact_selected_candidate=true native_publication_repeated=false current_history=NOT_YET_RECONCILED selected_candidate=3"
+        );
+    } else {
+        println!(
+            "S23_SELECTED_RETAINED_HISTORY_RESUMED PASS exact_selected_candidate=true native_publication_repeated=false current_history=NOT_YET_RECONCILED selected_candidate=4"
+        );
+    }
+    Ok(OpenedRetainedSender {
+        signed: SignedSender {
+            receiver,
+            command: pin.command,
+        },
+        native,
+        ordered_archive,
+        projection,
+    })
+}
+fn resume_bootstrap_sender(
+    c: &Config,
+    adapter: &Adapter,
+    b: &Bootstrap,
+    selection: &CheckedSelection,
+    work: &Path,
+) -> Check<PreparedSender> {
+    let OpenedRetainedSender {
+        signed,
+        native,
+        ordered_archive,
+        projection,
+    } = open_retained_sender(c, adapter, b, selection, work)?;
+    let command = signed.command;
     let mut prepared = if rescue_retained_complete(c) {
         let mut existing = adapter.existing_complete_sender_protection(
             signed,
@@ -2755,7 +4155,7 @@ fn resume_bootstrap_sender(
         adapter.protect_retained_signed_sender(0, signed, native, &ordered_archive)?
     };
     need(
-        recovery::financial_projection(&mut prepared.receiver, pin.command)?.as_slice()
+        recovery::financial_projection(&mut prepared.receiver, command)?.as_slice()
             == projection.as_slice(),
         "S23_RETAINED_PROTECTION_CHANGED",
     )?;
@@ -2837,8 +4237,8 @@ fn submit_native_error_class(error: PublicationError) -> &'static str {
 }
 // Only payloadless typed classes enter this formatter. A native receipt's head,
 // candidate, sequence and raw errors are deliberately outside its interface.
-// An observed boundary failure is not an assertion about the submit root cause.
-fn private_submit_diagnostic(error: &WalletError, native: SubmitNativeDiagnostic) -> String {
+// An observed boundary failure is not an assertion about its root cause.
+fn private_native_diagnostic_fields(error: &WalletError, native: SubmitNativeDiagnostic) -> String {
     let (receipt, stage, class) = match native {
         SubmitNativeDiagnostic::None => ("NONE", "NONE", "NONE"),
         SubmitNativeDiagnostic::Unavailable => ("UNAVAILABLE", "NONE", "NONE"),
@@ -2852,8 +4252,20 @@ fn private_submit_diagnostic(error: &WalletError, native: SubmitNativeDiagnostic
         ),
     };
     format!(
-        "S23_PRIVATE_SUBMIT_DIAGNOSTIC wallet_class={} native_receipt={receipt} native_stage={stage} native_class={class}",
+        "wallet_class={} native_receipt={receipt} native_stage={stage} native_class={class}",
         submit_wallet_error_class(error)
+    )
+}
+fn private_submit_diagnostic(error: &WalletError, native: SubmitNativeDiagnostic) -> String {
+    format!(
+        "S23_PRIVATE_SUBMIT_DIAGNOSTIC {}",
+        private_native_diagnostic_fields(error, native)
+    )
+}
+fn private_activation_diagnostic(error: &WalletError, native: SubmitNativeDiagnostic) -> String {
+    format!(
+        "S23_PRIVATE_ACTIVATION_DIAGNOSTIC {}",
+        private_native_diagnostic_fields(error, native)
     )
 }
 fn map_private_submit_result<T>(
@@ -2870,6 +4282,10 @@ fn map_private_submit_result<T>(
     }
 }
 fn flow(c: &Config) -> Check {
+    need(
+        c.completion_work.is_none() && c.completion_index.is_none(),
+        "S23_COMPLETION_PHASE_REQUIRED",
+    )?;
     let _deadline_scope = c
         .selected_deadline(3300)?
         .map(protect::coordinator_request_scope);
@@ -3039,32 +4455,43 @@ fn flow(c: &Config) -> Check {
     )?;
     need(response.ok, "S23_NATIVE_SUBMIT_HINT")?;
     marker(&work, "submitted")?;
-    // The authenticated HTTP response is a hint only. Native verified checkpoint
-    // replay is the sole inclusion authority; every suffix fetch uses selection.
+    wait_private_inclusion(&run, &selection, &mut receiver, tx, true)?;
+    finish_private_inclusion(&run, &selection, &mut receiver, command, &work, false)
+}
+fn wait_private_inclusion(
+    run: &Run,
+    selection: &Arc<CheckedSelection>,
+    receiver: &mut Receiver,
+    tx: [u8; 32],
+    require_status_hint: bool,
+) -> Check {
+    // Responses remain hints; only the maintained native replay proves inclusion.
     let end = protect::coordinator_parent_deadline().map_or_else(
         || Instant::now() + Duration::from_secs(240),
         |parent| parent.min(Instant::now() + Duration::from_secs(240)),
     );
     loop {
         need(Instant::now() < end, "S23_INCLUSION_TIMEOUT")?;
-        let hint = selection
-            .post_until(
-                &cec_api::Request::GetPaymentStatus {
-                    tx_id_hex: hex::encode(tx),
-                },
-                1024 * 1024,
-                Duration::from_secs(30),
-                end,
-            )
-            .and_then(cec_api::Response::into_result)
-            .map_err(|_| "S23_PRIVATE_STATUS")?;
-        need(
-            hint["tx_id_hex"].as_str() == Some(hex::encode(tx).as_str()),
-            "S23_PRIVATE_STATUS_ASSOCIATION",
-        )?;
-        let tip = download_until(&run.adapter, &selection, receiver.view.height(), end)?;
+        if require_status_hint {
+            let hint = selection
+                .post_until(
+                    &cec_api::Request::GetPaymentStatus {
+                        tx_id_hex: hex::encode(tx),
+                    },
+                    1024 * 1024,
+                    Duration::from_secs(30),
+                    end,
+                )
+                .and_then(cec_api::Response::into_result)
+                .map_err(|_| "S23_PRIVATE_STATUS")?;
+            need(
+                hint["tx_id_hex"].as_str() == Some(hex::encode(tx).as_str()),
+                "S23_PRIVATE_STATUS_ASSOCIATION",
+            )?;
+        }
+        let tip = download_until(&run.adapter, selection, receiver.view.height(), end)?;
         if tip > receiver.view.height() {
-            run.adapter.advance(&mut receiver, tip)?;
+            run.adapter.advance(receiver, tip)?;
         }
         if receiver
             .view
@@ -3076,6 +4503,102 @@ fn flow(c: &Config) -> Check {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+    Ok(())
+}
+fn inclusion_deadline(started: Instant, parent: Instant, selected4_completion: bool) -> Instant {
+    parent.min(started + Duration::from_secs(if selected4_completion { 3600 } else { 240 }))
+}
+fn completion_parent_seconds(selected4_completion: bool) -> u64 {
+    if selected4_completion { 21600 } else { 3300 }
+}
+fn completion_tail_seconds(cold: bool, selected_tail: bool) -> u64 {
+    match (cold, selected_tail) {
+        (false, false) => 1200,
+        (false, true) => 3600,
+        (true, false) => 1800,
+        (true, true) => 7200,
+    }
+}
+fn wait_selected4_inclusion(
+    run: &Run,
+    selection: &Arc<CheckedSelection>,
+    receiver: &mut Receiver,
+    tx: [u8; 32],
+    end: Instant,
+) -> Check {
+    // Keep this same finite scope alive through replay AND publication. A
+    // downloaded prefix without this payment is DATA, never a head to install.
+    let _scope = protect::coordinator_request_scope(end);
+    loop {
+        need(Instant::now() < end, "S23_INCLUSION_TIMEOUT")?;
+        let tip =
+            download_selected_phase_until(&run.adapter, selection, receiver.view.height(), end)?;
+        need(
+            tip >= receiver.view.height(),
+            "S23_COMPLETION_HISTORY_REWIND",
+        )?;
+        let pages = receiver.root.join("public-pages");
+        let genesis = &run.adapter.f.genesis;
+        let mut completed = cec_abci::incremental::begin_suffix(
+            genesis,
+            receiver
+                .wallet
+                .store
+                .joint_head()
+                .map_err(|_| "S23_INCLUSION_HEAD")?,
+            &pages,
+        )
+        .and_then(|builder| {
+            builder.replay_with_cancel(
+                genesis,
+                &pages,
+                &run.adapter.f.helper,
+                &run.adapter.engine,
+                &run.adapter.blocks,
+                tip,
+                Arc::new(AtomicBool::new(false)),
+                end,
+            )
+        })
+        .map_err(|_| "S23_INCLUSION_REPLAY")?;
+        need(Instant::now() < end, "S23_INCLUSION_TIMEOUT")?;
+        if completed
+            .applied(&tx)
+            .map_err(|_| "S23_AUTHENTIC_APPLIED")?
+            .is_some()
+        {
+            // Consume precisely the observer completion inspected above once.
+            receiver.view = crate::pndr_import_history::advance_completed(
+                &mut receiver.wallet,
+                genesis,
+                completed,
+                &pages,
+            )
+            .map_err(|_| "S23_INCLUSION_INSTALL")?;
+            need(Instant::now() < end, "S23_INCLUSION_TIMEOUT")?;
+            return Ok(());
+        }
+        drop(completed);
+        std::thread::sleep(
+            Duration::from_millis(100).min(end.saturating_duration_since(Instant::now())),
+        );
+    }
+}
+fn finish_private_inclusion(
+    run: &Run,
+    selection: &Arc<CheckedSelection>,
+    receiver: &mut Receiver,
+    command: [u8; 32],
+    work: &Path,
+    atomic_completion: bool,
+) -> Check {
+    let outbox = receiver
+        .wallet
+        .store
+        .pndr_outbox(&command)
+        .map_err(|_| "S23_OUTBOX")?
+        .ok_or("S23_OUTBOX")?;
+    let tx = outbox.tx;
     let included = receiver
         .wallet
         .pndr_inspect_inclusion(&mut receiver.view, &run.adapter.f.genesis.crypto(), command)
@@ -3124,26 +4647,391 @@ fn flow(c: &Config) -> Check {
         "S23_PRIVATE_RECEIPT_EXACT_PAYMENT",
     )?;
     write_private_new(&work.join("authenticated-receipt"), &receipt_bytes)?;
-    receiver
-        .wallet
-        .apply_inclusion(included)
-        .map_err(|_| "S23_TERMINAL_PERSISTENCE")?;
-    receiver
-        .wallet
-        .refresh_view(&mut receiver.view)
-        .map_err(|_| "S23_TERMINAL_REFRESH")?;
-    run.adapter
-        .finish_sender_change_enrolled(&mut receiver, 0, command, 0)?;
+    if atomic_completion {
+        let (sequence, nf) = receiver
+            .wallet
+            .pndr_complete_sender_change_atomic(
+                &mut receiver.view,
+                included,
+                command,
+                b"s18-original-sender-change",
+                0,
+                &run.adapter.f.worker,
+                &run.adapter.f.genesis.crypto(),
+            )
+            .map_err(|_| "S23_ATOMIC_SENDER_CHANGE")?;
+        need(
+            protect::coordinator_parent_deadline().is_some_and(|end| Instant::now() < end),
+            "S23_INCLUSION_TIMEOUT",
+        )?;
+        selected4_change_accounting(run, receiver, command, sequence, nf)?;
+    } else {
+        receiver
+            .wallet
+            .apply_inclusion(included)
+            .map_err(|_| "S23_TERMINAL_PERSISTENCE")?;
+        receiver
+            .wallet
+            .refresh_view(&mut receiver.view)
+            .map_err(|_| "S23_TERMINAL_REFRESH")?;
+        run.adapter
+            .finish_sender_change_enrolled(receiver, 0, command, 0)?;
+    }
     write_private_new(
         &work.join("financial-projection.json"),
-        &recovery::financial_projection(&mut receiver, command)?,
+        &recovery::financial_projection(receiver, command)?,
     )?;
+    if atomic_completion {
+        need(
+            protect::coordinator_parent_deadline().is_some_and(|end| Instant::now() < end),
+            "S23_INCLUSION_TIMEOUT",
+        )?;
+    }
     marker(&work, "complete")
 }
-fn receive(c: &Config) -> Check {
+fn selected4_change_accounting(
+    run: &Run,
+    receiver: &mut Receiver,
+    command: [u8; 32],
+    sequence: u64,
+    nf: [u8; 32],
+) -> Check {
+    // Read-only accounting after the atomic API's single commit and refresh.
+    // Do not re-enter intake, retirement, or another release guard here.
+    let outbox = receiver
+        .wallet
+        .store
+        .pndr_outbox(&command)
+        .map_err(|_| "S23_CHANGE_OUTBOX")?
+        .ok_or("S23_CHANGE_OUTBOX")?;
+    let intent = receiver
+        .wallet
+        .store
+        .intent_data(&command)
+        .map_err(|_| "S23_CHANGE_INTENT")?;
+    let delivery = receiver
+        .wallet
+        .store
+        .pndr_delivery_state(sequence)
+        .map_err(|_| "S23_CHANGE_STATE")?;
+    let note = receiver
+        .wallet
+        .store
+        .note_data(&nf)
+        .map_err(|_| "S23_CHANGE_NOTE")?
+        .ok_or("S23_CHANGE_NOTE")?;
+    need(
+        sequence == 1
+            && intent.original.is_none()
+            && receiver
+                .wallet
+                .store
+                .state_data(&outbox.tx)
+                .map_err(|_| "S23_CHANGE_PAYMENT_STATE")?
+                .is_some_and(|state| {
+                    state.state == crate::wallet_store::CurrentState::Checkpointed
+                })
+            && receiver
+                .view
+                .applied(&outbox.tx)
+                .map_err(|_| "S23_CHANGE_APPLIED")?
+                .is_some()
+            && delivery.disposition
+                == crate::wallet_store::pndr_import::ImportDisposition::Imported
+            && delivery.nullifier == Some(nf)
+            && note.origin == outbox.tx
+            && note.internal
+            && note.value == intent.change,
+        "S23_EXACT_NATIVE_CHANGE",
+    )?;
+    receiver
+        .wallet
+        .pndr_eligible(&mut receiver.view, nf)
+        .map_err(|_| "S23_CHANGE_SPENDABILITY")?;
+    for input in &intent.inputs {
+        need(
+            receiver
+                .view
+                .spend(input)
+                .map_err(|_| "S23_CHANGE_SPENT_INPUT")?
+                == Some(outbox.tx),
+            "S23_ALL_INPUTS_CONSUMED",
+        )?;
+    }
+    let payment =
+        cec_crypto::pndr_public::parse(&outbox.bytes).map_err(|_| "S23_ACCOUNTING_PARSE")?;
+    need(
+        payment.effects.balance == run.adapter.f.genesis.ledger().descriptor().fee() as i64,
+        "S23_ACTUAL_NETWORK_FEE",
+    )?;
+    let accounting = serde_json::to_vec(&serde_json::json!({
+        "schema":"cec-pndr-s18-wallet-accounting-v1","recipient_credit_matches":true,
+        "change_value_matches":true,"fee_matches":true,"input_count":intent.inputs.len(),
+        "all_inputs_checkpoint_spent":true,"change_native_eligible":true
+    }))
+    .map_err(|_| "S23_ACCOUNTING_ENCODE")?;
+    for (path, bytes) in [
+        (
+            run.adapter.hop(0).join("wallet-accounting.json"),
+            accounting.as_slice(),
+        ),
+        (
+            run.adapter.hop(0).join("sender-complete"),
+            b"S18_SENDER_COMPLETE\n".as_slice(),
+        ),
+    ] {
+        if path.try_exists().map_err(|_| "S23_COMPLETION_METADATA")? {
+            need(
+                read_private(&path, 4096)?.as_slice() == bytes,
+                "S23_COMPLETION_CONFLICT",
+            )?;
+        } else {
+            write_private_new(&path, bytes)?;
+        }
+    }
+    Ok(())
+}
+fn completion_status_hint(
+    hint: cec_api::Result<serde_json::Value>,
+    tx: [u8; 32],
+) -> (&'static str, Option<u16>) {
+    match hint {
+        Ok(value) if value["tx_id_hex"].as_str() == Some(hex::encode(tx).as_str()) => {
+            ("ASSOCIATED", None)
+        }
+        Ok(_) => ("ASSOCIATION_FAILED", None),
+        Err(error) => ("API_ERROR", Some(error as u16)),
+    }
+}
+fn complete_retained_submission(c: &Config) -> Check {
+    let atomic_completion = c.selected4_completion_mode()?;
     let _deadline_scope = c
-        .selected_deadline(1200)?
+        .selected_deadline(completion_parent_seconds(atomic_completion))?
         .map(protect::coordinator_request_scope);
+    need(rescue_retained_complete(c), "S23_COMPLETION_RETAINED_MODE")?;
+    let work = c
+        .completion_work
+        .as_deref()
+        .ok_or("S23_COMPLETION_WORK_REQUIRED")?;
+    completion_layout(&c.root, Some(work), c.completion_index)?;
+    // A partial output is evidence, never authority to repeat a possibly exposed
+    // retry. Installed successor admission is explicit and cannot fall back to
+    // the historical original snapshot or a repeated candidate publication.
+    phase_work(work)?;
+    let adapter = c.adapter(false)?;
+    need(
+        c.coordinator == adapter.hop(0).join("c.sock"),
+        "S23_COORDINATOR_LAYOUT",
+    )?;
+    let b = c.open_original(work, &adapter.f.genesis, 1)?;
+    let selection = b.selection(&adapter.f.genesis)?;
+    require_original_files(&adapter, &b)?;
+    let OpenedRetainedSender {
+        signed,
+        native,
+        projection,
+        ..
+    } = if c.selected_history_resume.is_some() {
+        open_selected_retained_sender(c, &adapter, &b, &selection, work)?
+    } else {
+        open_retained_sender(c, &adapter, &b, &selection, work)?
+    };
+    let SignedSender {
+        mut receiver,
+        command,
+    } = signed;
+    write_private_new(&work.join("signed-projection.json"), &projection)?;
+    let enrollment = work.join("original-enrollment");
+    write_private_new(&enrollment, &b.enrollment)?;
+    let run = Run::private_transport(c.root.clone(), adapter, enrollment, c.clock.clone());
+    let outbox = receiver
+        .wallet
+        .store
+        .pndr_outbox(&command)
+        .map_err(|_| "S23_OUTBOX")?
+        .ok_or("S23_OUTBOX")?;
+    let tx = outbox.tx;
+    let deadline =
+        protect::coordinator_parent_deadline().ok_or("S23_SCENARIO_DEADLINE_REQUIRED")?;
+    if c.exact_history_resume.is_some() {
+        let audit = work.join("retained-history-resume");
+        new_dir(&audit)?;
+        let target = exact_retained_history_candidate(
+            c,
+            &run.adapter,
+            &b,
+            &mut receiver.wallet.store,
+            &audit,
+        )?;
+        // The retained checkpoint is a verification target, never a latest-tip
+        // claim. Existing cached block/commit DATA must pass the ordinary native
+        // observer and evaluator; a missing prefix fails without publication.
+        let pages = receiver.root.join("public-pages");
+        receiver.view = crate::pndr_import_history::resume_retained_history(
+            &mut receiver.wallet,
+            &run.adapter.f.genesis,
+            &crate::pndr_import_history::HistoryPaths {
+                helper: &run.adapter.f.helper,
+                engine_genesis: &run.adapter.engine,
+                blocks: &run.adapter.blocks,
+                pages: &pages,
+            },
+            target,
+            deadline,
+        )
+        .map_err(|_| "S23_EXACT_HISTORY_REPLAY_OR_INSTALL")?;
+        let root = receiver.root.clone();
+        let wallet = receiver
+            .wallet
+            .store
+            .joint_head()
+            .map_err(|_| "S23_EXACT_HISTORY_HEAD")?
+            .wallet_identity()
+            .map_err(|_| "S23_EXACT_HISTORY_WALLET")?;
+        drop(receiver);
+        receiver = reopen_guarded(&run.adapter, root, wallet)?;
+        activate_selected_sender(&mut receiver, &native, "S23_EXACT_HISTORY_REOPEN_AUTHORITY")?;
+        let retained = receiver
+            .wallet
+            .store
+            .pndr_outbox(&command)
+            .map_err(|_| "S23_EXACT_HISTORY_OUTBOX")?
+            .ok_or("S23_EXACT_HISTORY_OUTBOX")?;
+        need(
+            retained.tx == tx && retained.bytes == outbox.bytes,
+            "S23_EXACT_HISTORY_PAYMENT_CHANGED",
+        )?;
+        println!(
+            "S23_EXACT_RETAINED_HISTORY_RESUMED PASS exact_candidate=true genuine_history=true all_private_rows_equal=true metadata_equal=true checkpoint_latest=NOT_CLAIMED"
+        );
+    }
+    // A01 observes the actual selected status route even when history will
+    // prove this payment terminal. A hint failure cannot block reconciliation.
+    let (status_hint, status_api_code) = completion_status_hint(
+        selection
+            .post_until(
+                &cec_api::Request::GetPaymentStatus {
+                    tx_id_hex: hex::encode(tx),
+                },
+                1024 * 1024,
+                Duration::from_secs(30),
+                deadline,
+            )
+            .and_then(cec_api::Response::into_result),
+        tx,
+    );
+    let tip = download_until(&run.adapter, &selection, receiver.view.height(), deadline)?;
+    need(
+        tip >= receiver.view.height(),
+        "S23_COMPLETION_HISTORY_REWIND",
+    )?;
+    if tip > receiver.view.height() {
+        run.adapter.advance(&mut receiver, tip)?;
+    }
+    let applied = receiver
+        .view
+        .applied(&tx)
+        .map_err(|_| "S23_AUTHENTIC_APPLIED")?
+        .is_some();
+    write_private_new(
+        &work.join("reconciliation.json"),
+        &serde_json::to_vec(&serde_json::json!({
+            "schema":"cec-pndr-s23-submit-reconciliation-v1",
+            "history_authenticated":true,
+            "observed_height":receiver.view.height(),
+            "exact_payment_applied":applied,
+            "prior_exposure":"UNKNOWN",
+            "submission_attempted":false,
+            "status_hint":status_hint,
+            "status_api_code":status_api_code.map_or_else(|| "UNKNOWN".to_owned(), |code| code.to_string())
+        }))
+        .map_err(|_| "S23_COMPLETION_RECONCILIATION_ENCODE")?,
+    )?;
+    if !applied {
+        // A finite prefix is no proof of non-exposure. The ordinary wallet
+        // entry point rechecks locks, current fencing and fresh protection for
+        // these exact retained bytes; no replacement candidate is constructed.
+        let discovered = recovery::discover(&c.coordinator, &b.pair)?;
+        native
+            .escape_context(receiver.view.selection_hash())
+            .map_err(|_| "S23_CURRENT_WRITER")?;
+        let (archive, mut source) = recovery::protection(
+            &run,
+            &mut receiver,
+            command,
+            &c.coordinator,
+            &b.pair,
+            &discovered,
+        )?;
+        let checked = source.refresh().map_err(|_| "S23_RESUMED_PROTECTION")?;
+        let current = receiver
+            .wallet
+            .store
+            .pndr_outbox(&command)
+            .map_err(|_| "S23_OUTBOX")?
+            .ok_or("S23_OUTBOX")?;
+        need(
+            current.tx == tx && current.bytes == outbox.bytes,
+            "S23_COMPLETION_EXACT_RETRY",
+        )?;
+        marker(work, "retry-attempted")?;
+        let diagnostic = native.diagnostic_position().ok();
+        let result = receiver.wallet.pndr_submit_private(
+            &mut receiver.view,
+            &run.adapter.f.genesis,
+            command,
+            &checked,
+            &archive,
+            &native,
+            &selection,
+            1024 * 1024,
+            Duration::from_secs(30),
+        );
+        let response = map_private_submit_result(
+            result,
+            || match diagnostic {
+                None => SubmitNativeDiagnostic::Unavailable,
+                Some(position) => match native.diagnostic_failure_since(position) {
+                    Ok(None) => SubmitNativeDiagnostic::None,
+                    Ok(Some(failure)) => {
+                        SubmitNativeDiagnostic::ExactOne(failure.stage(), failure.error())
+                    }
+                    Err(_) => SubmitNativeDiagnostic::UnavailableOrAmbiguous,
+                },
+            },
+            |line| eprintln!("{line}"),
+        );
+        write_private_new(
+            &work.join("retry-response.json"),
+            &serde_json::to_vec(&serde_json::json!({
+                "schema":"cec-pndr-s23-same-byte-retry-response-v1",
+                "attempts":1,
+                "response":match &response { Ok(value) if value.ok => "OK_HINT", Ok(_) => "REFUSED_HINT", Err(_) => "ERROR_OR_AMBIGUOUS" },
+                "inclusion":"NOT_YET_VERIFIED"
+            })).map_err(|_| "S23_COMPLETION_RESPONSE_ENCODE")?,
+        )?;
+        // Reconcile even when the application response failed. No lower layer
+        // repeats bytes, and a terminal operation never requires another submit.
+        if !atomic_completion {
+            wait_private_inclusion(&run, &selection, &mut receiver, tx, false)?;
+        }
+    }
+    if atomic_completion {
+        let end = inclusion_deadline(Instant::now(), deadline, true);
+        // The unchanged parent bounds this entire final phase, including the
+        // replay install, authenticated receipt and atomic sender completion.
+        let _inclusion_scope = protect::coordinator_request_scope(end);
+        wait_selected4_inclusion(&run, &selection, &mut receiver, tx, end)?;
+        finish_private_inclusion(&run, &selection, &mut receiver, command, work, true)?;
+        need(Instant::now() < end, "S23_INCLUSION_TIMEOUT")
+    } else {
+        finish_private_inclusion(&run, &selection, &mut receiver, command, work, false)
+    }
+}
+fn receive(c: &Config) -> Check {
+    let selected_tail = c.selected_completion_tail_mode()?;
+    let phase_deadline = c.selected_deadline(completion_tail_seconds(false, selected_tail))?;
+    let _deadline_scope = phase_deadline.map(protect::coordinator_request_scope);
     let work = c.root.join("s23-receive");
     phase_work(&work)?;
     let adapter = c.adapter(false)?;
@@ -3158,11 +5046,20 @@ fn receive(c: &Config) -> Check {
             .map_err(|_| "S23_RECIPIENT_PIN")?;
     }
     b.contacts(&adapter.f.genesis, c.logical_now()?)?;
-    let tip = download(&adapter, &selection, 0)?;
+    let tip = if selected_tail {
+        download_selected_phase_until(
+            &adapter,
+            &selection,
+            0,
+            phase_deadline.ok_or("S23_SCENARIO_DEADLINE_REQUIRED")?,
+        )?
+    } else {
+        download(&adapter, &selection, 0)?
+    };
     // This observed height is immediately consumed only by the maintained native
     // verifier. It is never a controller-supplied payment or checkpoint answer.
     write_private_new(&adapter.hop(0).join("final-height"), &tip.to_be_bytes())?;
-    adapter.receive_private(0)?;
+    adapter.receive_private(0, selected_tail)?;
     marker(&work, "complete")
 }
 /// Original signed DATA only: no wallet scan, carrier opening, provider query,
@@ -3211,7 +5108,10 @@ fn validity(c: &Config) -> Check {
     Ok(())
 }
 fn cold(c: &Config) -> Check {
-    let deadline = if let Some(deadline) = c.selected_deadline(1800)? {
+    let selected_tail = c.selected_completion_tail_mode()?;
+    let deadline = if let Some(deadline) =
+        c.selected_deadline(completion_tail_seconds(true, selected_tail))?
+    {
         deadline
     } else {
         match std::env::var("CEC_PNDR_S23_REMAINING_MS") {
@@ -3285,7 +5185,11 @@ fn cold(c: &Config) -> Check {
     need(commands.len() == 1, "S23_ONE_RECOVERED_COMMAND")?;
     let command = commands[0];
     drop(observer);
-    download_until(&run.adapter, &selection, 0, deadline)?;
+    if selected_tail {
+        download_selected_phase_until(&run.adapter, &selection, 0, deadline)?;
+    } else {
+        download_until(&run.adapter, &selection, 0, deadline)?;
+    }
     let bound = guarded
         .verify_history(
             &run.adapter.f.genesis,
@@ -3294,7 +5198,8 @@ fn cold(c: &Config) -> Check {
             &run.adapter.engine,
             &run.adapter.blocks,
             Arc::new(AtomicBool::new(false)),
-            deadline.min(Instant::now() + Duration::from_secs(180)),
+            deadline
+                .min(Instant::now() + Duration::from_secs(if selected_tail { 1800 } else { 180 })),
         )
         .map_err(|_| "S23_COLD_AUTHENTIC_HISTORY")?;
     let raw = protect::coordinator_request_for_capacity(&c.coordinator, 33, &[], CAPACITY)
@@ -3444,6 +5349,13 @@ fn private_submit_diagnostic_wallet_classes_are_closed() {
 }
 #[test]
 fn private_submit_diagnostic_native_classes_and_unavailable_observations_are_closed() {
+    assert_eq!(
+        private_activation_diagnostic(
+            &WalletError::History,
+            SubmitNativeDiagnostic::ExactOne(FailureStage::Activate, PublicationError::Stale)
+        ),
+        "S23_PRIVATE_ACTIVATION_DIAGNOSTIC wallet_class=HISTORY native_receipt=EXACT_ONE native_stage=ACTIVATE native_class=STALE"
+    );
     for (native, receipt) in [
         (SubmitNativeDiagnostic::None, "NONE"),
         (SubmitNativeDiagnostic::Unavailable, "UNAVAILABLE"),
@@ -3587,6 +5499,39 @@ fn history_download_preserves_shorter_inclusion_deadline() {
     );
     let expired = started - Duration::from_nanos(1);
     assert_eq!(capped_history_deadline(started, expired), expired);
+}
+#[test]
+fn selected09_snapshot_download_keeps_original_phase_end_without_rearming() {
+    let started = Instant::now();
+    let phase_end = started + Duration::from_secs(3600);
+    assert_eq!(
+        snapshot_history_deadline(started, phase_end, true),
+        phase_end
+    );
+    assert_eq!(
+        snapshot_history_deadline(started + Duration::from_secs(1500), phase_end, true),
+        phase_end
+    );
+    assert_eq!(
+        snapshot_history_deadline(started, phase_end, false),
+        started + Duration::from_secs(900)
+    );
+    let earlier_parent = started + Duration::from_secs(1800);
+    let _scope = protect::coordinator_request_scope(earlier_parent);
+    assert_eq!(
+        snapshot_history_deadline(started, phase_end, true),
+        earlier_parent
+    );
+    assert_eq!(
+        snapshot_history_deadline(started + Duration::from_secs(1600), phase_end, true),
+        earlier_parent
+    );
+    assert_eq!(
+        snapshot_history_deadline(started, phase_end, false),
+        started + Duration::from_secs(900)
+    );
+    let expired = started - Duration::from_nanos(1);
+    assert_eq!(snapshot_history_deadline(started, expired, true), expired);
 }
 #[test]
 fn retained_outage_handoff_drops_all_old_leases_before_guarded_compare() {
@@ -3795,6 +5740,824 @@ fn rescue_complete_flow_requires_second_evidence_and_never_selects_upload_mode()
         .is_err()
     );
     assert!(selected_flow_work(root, &root.join("p2"), Some(&work)).is_err());
+}
+#[test]
+fn completion_status_hint_requires_exact_association_and_retains_refusal() {
+    let tx = [7u8; 32];
+    assert_eq!(
+        completion_status_hint(Ok(serde_json::json!({"tx_id_hex":hex::encode(tx)})), tx,),
+        ("ASSOCIATED", None)
+    );
+    assert_eq!(
+        completion_status_hint(
+            Ok(serde_json::json!({"tx_id_hex":hex::encode([8u8; 32])})),
+            tx,
+        ),
+        ("ASSOCIATION_FAILED", None)
+    );
+    assert_eq!(
+        completion_status_hint(Err(cec_api::Code::Unavailable), tx),
+        ("API_ERROR", Some(19))
+    );
+}
+#[test]
+fn completion_workspace_requires_explicit_index_and_exact_rescue_root() {
+    let root = Path::new(RESCUE_SCOPE);
+    for index in [3, 4, 12] {
+        let work = root.join(format!("s23-completion-{index:02}"));
+        assert!(completion_layout(root, Some(&work), Some(index)).is_ok());
+        assert!(completion_layout(root, Some(&work), Some(index + 1)).is_err());
+        assert!(completion_layout(root, Some(&work), None).is_err());
+        assert!(completion_layout(Path::new(SCOPE), Some(&work), Some(index)).is_err());
+    }
+    assert!(completion_layout(root, None, None).is_ok());
+    assert!(completion_layout(root, None, Some(3)).is_err());
+    assert!(completion_layout(root, Some(&root.join("s23-completion-02")), Some(2)).is_err());
+    assert!(completion_layout(root, Some(&root.join("s23-completion-3")), Some(3)).is_err());
+    assert!(completion_layout(root, Some(&root.join("s23-completion-03/extra")), Some(3)).is_err());
+}
+#[test]
+fn exact_history_resume_config_is_fixed_native2_and_submit_or_data_audit_only() {
+    let root = Path::new(RESCUE_SCOPE);
+    let mut candidate = ExactHistoryResume {
+        directory: root.join("p/send/native-2"),
+        statement_sha256: "11".repeat(32),
+        descriptor_sha256: "22".repeat(32),
+        archive_sha256: "33".repeat(32),
+    };
+    for phase in [
+        "complete_retained_submission",
+        "verify_retained_history_candidate",
+    ] {
+        exact_history_resume_layout(root, &root.join("p"), true, phase, &candidate).unwrap();
+    }
+    for phase in [
+        "cold",
+        "receive",
+        "preflight",
+        "verify_bootstrap_retained_complete",
+        "flow",
+    ] {
+        assert!(
+            exact_history_resume_layout(root, &root.join("p"), true, phase, &candidate).is_err()
+        );
+    }
+    assert!(
+        exact_history_resume_layout(
+            root,
+            &root.join("p2"),
+            true,
+            "complete_retained_submission",
+            &candidate
+        )
+        .is_err()
+    );
+    assert!(
+        exact_history_resume_layout(
+            root,
+            &root.join("p"),
+            false,
+            "complete_retained_submission",
+            &candidate
+        )
+        .is_err()
+    );
+    candidate.directory = root.join("p/send/native-3");
+    assert!(
+        exact_history_resume_layout(
+            root,
+            &root.join("p"),
+            true,
+            "complete_retained_submission",
+            &candidate
+        )
+        .is_err()
+    );
+    candidate.directory = root.join("p/send/native-2");
+    candidate.archive_sha256 = "not-a-hash".into();
+    assert!(
+        exact_history_resume_layout(
+            root,
+            &root.join("p"),
+            true,
+            "complete_retained_submission",
+            &candidate
+        )
+        .is_err()
+    );
+}
+#[test]
+fn exact_history_resume_config_rejects_checkpoint_and_unknown_authority_fields() {
+    let value = serde_json::json!({
+        "directory":Path::new(RESCUE_SCOPE).join("p/send/native-2"),
+        "statement_sha256":"11".repeat(32), "descriptor_sha256":"22".repeat(32),
+        "archive_sha256":"33".repeat(32), "height":123
+    });
+    assert!(serde_json::from_value::<ExactHistoryResume>(value).is_err());
+}
+#[test]
+fn selected_history_config_has_no_old_mode_or_cold_fallback() {
+    let root = Path::new(RESCUE_SCOPE);
+    let mut candidate = SelectedHistoryResume {
+        directory: root.join("p/send/native-2"),
+        statement_sha256: "11".repeat(32),
+        descriptor_sha256: "22".repeat(32),
+        archive_sha256: "33".repeat(32),
+        committed_sha256: "44".repeat(32),
+        predecessor_failure: PathBuf::from(SELECTED_HISTORY_FAILURE),
+        predecessor_failure_sha256: "55".repeat(32),
+    };
+    for phase in [
+        "verify_selected_history_candidate",
+        "complete_retained_submission",
+    ] {
+        selected_history_resume_layout(root, &root.join("p"), Some(9), true, phase, &candidate)
+            .unwrap();
+    }
+    for phase in [
+        "verify_bootstrap_retained_complete",
+        "verify_retained_history_candidate",
+        "flow",
+        "cold",
+        "receive",
+    ] {
+        assert!(
+            selected_history_resume_layout(root, &root.join("p"), Some(9), true, phase, &candidate)
+                .is_err()
+        );
+    }
+    assert!(
+        selected_history_resume_layout(
+            root,
+            &root.join("p"),
+            Some(8),
+            true,
+            "complete_retained_submission",
+            &candidate
+        )
+        .is_err()
+    );
+    assert!(
+        selected_history_resume_layout(
+            root,
+            &root.join("p2"),
+            Some(9),
+            true,
+            "complete_retained_submission",
+            &candidate
+        )
+        .is_err()
+    );
+    candidate.directory = root.join("p/send/native-1");
+    assert!(
+        selected_history_resume_layout(
+            root,
+            &root.join("p"),
+            Some(9),
+            true,
+            "complete_retained_submission",
+            &candidate
+        )
+        .is_err()
+    );
+    candidate.directory = root.join("p/send/native-2");
+    candidate.committed_sha256.clear();
+    assert!(
+        selected_history_resume_layout(
+            root,
+            &root.join("p"),
+            Some(9),
+            true,
+            "complete_retained_submission",
+            &candidate
+        )
+        .is_err()
+    );
+    assert!(history_resume_modes(true, true).is_err());
+    history_resume_modes(false, true).unwrap();
+    history_resume_modes(true, false).unwrap();
+}
+#[test]
+fn selected_history_binding_rejects_old_head_wrong_private_public_and_parent() {
+    let binding = NativeBinding {
+        parent: [1; 32],
+        head: [2; 32],
+        private_manifest: [3; 32],
+        public_record: [4; 32],
+        command: [5; 32],
+        command_kind: 2,
+        archive_digest: [6; 32],
+        archive_length: 1,
+    };
+    selected_binding_matches([2; 32], [3; 32], [4; 32], [1; 32], &binding).unwrap();
+    for (head, private, public, parent) in [
+        ([1; 32], [3; 32], [4; 32], [1; 32]),
+        ([2; 32], [9; 32], [4; 32], [1; 32]),
+        ([2; 32], [3; 32], [9; 32], [1; 32]),
+        ([2; 32], [3; 32], [4; 32], [9; 32]),
+    ] {
+        assert!(selected_binding_matches(head, private, public, parent, &binding).is_err());
+    }
+    let mut wrong = binding.clone();
+    wrong.command_kind = 3;
+    assert!(selected_binding_matches([2; 32], [3; 32], [4; 32], [1; 32], &wrong).is_err());
+}
+#[test]
+fn selected_history_failure_binding_rejects_other_stage_or_prior_payment_attempt() {
+    let mut value = serde_json::json!({
+        "schema":"cec-pndr-s23-exact-history-reopen-failure-v1", "status":"FAIL",
+        "continuation_index":8, "runtime_revision":5, "exact_stage":"S23_EXACT_HISTORY_REOPEN_AUTHORITY",
+        "exact_candidate_committed_file_present":true,
+        "payment_markers":{"authenticated-receipt":false,"complete":false,"reconciliation.json":false,
+            "retry-attempted":false,"retry-response.json":false}
+    });
+    selected_history_failure(&value).unwrap();
+    value["payment_markers"]["retry-attempted"] = serde_json::json!(true);
+    assert!(selected_history_failure(&value).is_err());
+    value["payment_markers"]["retry-attempted"] = serde_json::json!(false);
+    value["exact_stage"] = serde_json::json!("SOME_OTHER_STAGE");
+    assert!(selected_history_failure(&value).is_err());
+}
+#[test]
+fn selected_history3_config_requires_explicit_locator_new_failure_and_later_index() {
+    let root = Path::new(RESCUE_SCOPE);
+    let mut candidate = SelectedHistoryResume {
+        directory: root.join("p/send/native-3"),
+        statement_sha256: "11".repeat(32),
+        descriptor_sha256: "22".repeat(32),
+        archive_sha256: "33".repeat(32),
+        committed_sha256: "44".repeat(32),
+        predecessor_failure: PathBuf::from(SELECTED_HISTORY3_FAILURE),
+        predecessor_failure_sha256: "55".repeat(32),
+    };
+    for phase in [
+        "verify_selected_history_candidate",
+        "complete_retained_submission",
+    ] {
+        selected_history_resume_layout(root, &root.join("p"), Some(10), true, phase, &candidate)
+            .unwrap();
+    }
+    assert_eq!(selected_history_ordinal(root, &candidate).unwrap(), 3);
+    for phase in ["receive", "cold", "verify_bootstrap_retained_complete"] {
+        assert!(
+            selected_history_resume_layout(
+                root,
+                &root.join("p"),
+                Some(10),
+                true,
+                phase,
+                &candidate
+            )
+            .is_err()
+        );
+    }
+    assert!(
+        selected_history_resume_layout(
+            root,
+            &root.join("p"),
+            Some(9),
+            true,
+            "complete_retained_submission",
+            &candidate
+        )
+        .is_err()
+    );
+    candidate.predecessor_failure = PathBuf::from(SELECTED_HISTORY_FAILURE);
+    assert!(
+        selected_history_resume_layout(
+            root,
+            &root.join("p"),
+            Some(10),
+            true,
+            "complete_retained_submission",
+            &candidate
+        )
+        .is_err()
+    );
+    candidate.directory = root.join("p/send/native-2");
+    selected_history_resume_layout(
+        root,
+        &root.join("p"),
+        Some(9),
+        true,
+        "complete_retained_submission",
+        &candidate,
+    )
+    .unwrap();
+    candidate.directory = root.join("p/send/native-5");
+    assert!(selected_history_ordinal(root, &candidate).is_err());
+}
+#[test]
+fn selected_history3_failure_requires_authenticated_reconciliation_without_retry() {
+    let mut value = serde_json::json!({
+        "schema":"cec-pndr-s23-post-reconciliation-discovery-failure-v1", "status":"FAIL",
+        "continuation_index":9, "runtime_revision":6, "exact_stage":"S19_ORIGINAL_DISCOVERY",
+        "selected2_authority_activation":"PASS_ACTUAL_MARKER",
+        "normal_next_history_certificate_present":true, "normal_next_history_statement_present":true,
+        "reconciliation":{"history_authenticated":true, "exact_payment_applied":false, "submission_attempted":false},
+        "payment_markers":{"authenticated-receipt":false, "complete":false, "reconciliation.json":true,
+            "retry-attempted":false, "retry-response.json":false}
+    });
+    selected_history3_failure(&value).unwrap();
+    assert!(selected_history_failure(&value).is_err());
+    for (section, key) in [
+        ("reconciliation", "submission_attempted"),
+        ("payment_markers", "retry-attempted"),
+    ] {
+        value[section][key] = serde_json::json!(true);
+        assert!(selected_history3_failure(&value).is_err());
+        value[section][key] = serde_json::json!(false);
+    }
+    value["normal_next_history_certificate_present"] = serde_json::json!(false);
+    assert!(selected_history3_failure(&value).is_err());
+}
+#[test]
+fn selected_history4_config_is_data_and_scope_probe_only() {
+    let root = Path::new(RESCUE_SCOPE);
+    let mut candidate = SelectedHistoryResume {
+        directory: root.join("p/send/native-4"),
+        statement_sha256: "11".repeat(32),
+        descriptor_sha256: "22".repeat(32),
+        archive_sha256: "33".repeat(32),
+        committed_sha256: "44".repeat(32),
+        predecessor_failure: PathBuf::from(SELECTED_HISTORY4_FAILURE),
+        predecessor_failure_sha256: "55".repeat(32),
+    };
+    for phase in [
+        "verify_selected_history_candidate",
+        "probe_selected_history_scope",
+    ] {
+        selected_history_resume_layout(root, &root.join("p"), Some(11), true, phase, &candidate)
+            .unwrap();
+    }
+    for phase in [
+        "complete_retained_submission",
+        "receive",
+        "cold",
+        "preflight",
+        "probe_bootstrap_retained_complete",
+    ] {
+        assert!(
+            selected_history_resume_layout(
+                root,
+                &root.join("p"),
+                Some(11),
+                true,
+                phase,
+                &candidate
+            )
+            .is_err()
+        );
+    }
+    assert!(
+        selected_history_resume_layout(
+            root,
+            &root.join("p"),
+            Some(10),
+            true,
+            "verify_selected_history_candidate",
+            &candidate
+        )
+        .is_err()
+    );
+    candidate.predecessor_failure = PathBuf::from(SELECTED_HISTORY3_FAILURE);
+    assert!(
+        selected_history_resume_layout(
+            root,
+            &root.join("p"),
+            Some(11),
+            true,
+            "verify_selected_history_candidate",
+            &candidate
+        )
+        .is_err()
+    );
+}
+#[test]
+fn selected_history4_financial_completion_requires_explicit_separate_mode() {
+    let root = Path::new(RESCUE_SCOPE);
+    let mut candidate = SelectedHistoryResume {
+        directory: root.join("p/send/native-4"),
+        statement_sha256: "11".repeat(32),
+        descriptor_sha256: "22".repeat(32),
+        archive_sha256: "33".repeat(32),
+        committed_sha256: "44".repeat(32),
+        predecessor_failure: PathBuf::from(SELECTED_HISTORY4_FAILURE),
+        predecessor_failure_sha256: "55".repeat(32),
+    };
+    selected_history_resume_layout_mode(
+        root,
+        &root.join("p"),
+        Some(11),
+        true,
+        "complete_retained_submission",
+        &candidate,
+        true,
+    )
+    .unwrap();
+    assert!(
+        selected_history_resume_layout_mode(
+            root,
+            &root.join("p"),
+            Some(11),
+            true,
+            "complete_retained_submission",
+            &candidate,
+            false
+        )
+        .is_err()
+    );
+    for phase in [
+        "verify_selected_history_candidate",
+        "probe_selected_history_scope",
+        "receive",
+        "cold",
+        "preflight",
+    ] {
+        assert!(
+            selected_history_resume_layout_mode(
+                root,
+                &root.join("p"),
+                Some(11),
+                true,
+                phase,
+                &candidate,
+                true
+            )
+            .is_err()
+        );
+    }
+    for (providers, index, retained) in [
+        (root.join("p2"), Some(11), true),
+        (root.join("p"), Some(10), true),
+        (root.join("p"), Some(11), false),
+    ] {
+        assert!(
+            selected_history_resume_layout_mode(
+                root,
+                &providers,
+                index,
+                retained,
+                "complete_retained_submission",
+                &candidate,
+                true
+            )
+            .is_err()
+        );
+    }
+    candidate.directory = root.join("p/send/native-3");
+    assert!(
+        selected_history_resume_layout_mode(
+            root,
+            &root.join("p"),
+            Some(11),
+            true,
+            "complete_retained_submission",
+            &candidate,
+            true
+        )
+        .is_err()
+    );
+}
+#[test]
+fn selected4_completion_preserves_ordinary_limits_and_caps_inclusion_by_parent() {
+    assert_eq!(completion_parent_seconds(false), 3300);
+    assert_eq!(completion_parent_seconds(true), 21600);
+    let start = Instant::now();
+    let parent = start + Duration::from_secs(21600);
+    assert_eq!(
+        inclusion_deadline(start, parent, false),
+        start + Duration::from_secs(240)
+    );
+    assert_eq!(
+        inclusion_deadline(start, parent, true),
+        start + Duration::from_secs(3600)
+    );
+    let earlier = start + Duration::from_secs(60);
+    assert_eq!(inclusion_deadline(start, earlier, true), earlier);
+    let _scope = protect::coordinator_request_scope(earlier);
+    let _nested = protect::coordinator_request_scope(inclusion_deadline(start, parent, true));
+    assert_eq!(protect::coordinator_parent_deadline(), Some(earlier));
+    assert_eq!(completion_tail_seconds(false, false), 1200);
+    assert_eq!(completion_tail_seconds(false, true), 3600);
+    assert_eq!(completion_tail_seconds(true, false), 1800);
+    assert_eq!(completion_tail_seconds(true, true), 7200);
+}
+#[test]
+fn selected_completion_tail_has_no_selected_wallet_or_answer_inputs() {
+    let root = Path::new(RESCUE_SCOPE);
+    let value = serde_json::json!({
+        "schema":"cec-pndr-s23-adapter-v1", "root":root, "lab_run":root.join("n"),
+        "source":root.join("public"), "cases":root.join("r"), "providers":root.join("p"),
+        "factors":root.join("originals"), "blocks":root.join("r/wallet-blocks"),
+        "engine_genesis":root.join("public/engine-genesis.json"),
+        "engine_sha256_hex":"11".repeat(32), "config_sha256_hex":"22".repeat(32),
+        "clock":root.join("clock"), "coordinator":root.join("s/c.sock"),
+        "carrier":root.join("originals/transport.carrier"), "cold_destination":root.join("r"),
+        "roles":{}, "selected_completion_tail":true
+    });
+    let cold: Config = serde_json::from_value(value.clone()).unwrap();
+    assert!(cold.selected_completion_tail_layout("cold").unwrap());
+    for phase in [
+        "receive",
+        "complete_retained_submission",
+        "preflight",
+        "probe_selected_history_scope",
+    ] {
+        assert!(cold.selected_completion_tail_layout(phase).is_err());
+    }
+    let mut receive: Config = serde_json::from_value(value.clone()).unwrap();
+    receive.cases = root.join("devices");
+    receive.blocks = root.join("public/wallet-blocks");
+    receive.coordinator = root.join("p/c.sock");
+    assert!(receive.selected_completion_tail_layout("receive").unwrap());
+    let selected = serde_json::json!({
+        "directory":root.join("p/send/native-4"), "statement_sha256":"11".repeat(32),
+        "descriptor_sha256":"22".repeat(32), "archive_sha256":"33".repeat(32),
+        "committed_sha256":"44".repeat(32), "predecessor_failure":SELECTED_HISTORY4_FAILURE,
+        "predecessor_failure_sha256":"55".repeat(32)
+    });
+    for (key, input) in [
+        ("selected4_completion", serde_json::json!(true)),
+        ("flow_work", serde_json::json!(root.join("s23-flow-17"))),
+        (
+            "completion_work",
+            serde_json::json!(root.join("s23-completion-11")),
+        ),
+        ("completion_index", serde_json::json!(11)),
+        ("selected_history_resume", selected),
+        (
+            "exact_history_resume",
+            serde_json::json!({"directory":root.join("p/send/native-2"),
+            "statement_sha256":"11".repeat(32), "descriptor_sha256":"22".repeat(32), "archive_sha256":"33".repeat(32)}),
+        ),
+        (
+            "bootstrap_retained",
+            serde_json::json!({"certificate":root.join("p/send/native-1/committed"),
+            "evidence":root.join("control/rescue-retained-02")}),
+        ),
+    ] {
+        let mut changed = value.clone();
+        changed[key] = input;
+        let config: Config = serde_json::from_value(changed).unwrap();
+        assert!(
+            config.selected_completion_tail_layout("cold").is_err(),
+            "{key}"
+        );
+    }
+}
+#[test]
+fn selected09_data_audit_uses_distinct_path_and_rejects_financial_or_tail_modes() {
+    let root = Path::new(RESCUE_SCOPE);
+    let mut c: Config = serde_json::from_value(serde_json::json!({
+        "schema":"cec-pndr-s23-adapter-v1", "root":root, "lab_run":root.join("n"),
+        "source":root.join("public"), "cases":root.join("devices"), "providers":root.join("p"),
+        "factors":root.join("originals"), "blocks":root.join("public/wallet-blocks"),
+        "engine_genesis":root.join("public/engine-genesis.json"), "engine_sha256_hex":"11".repeat(32),
+        "config_sha256_hex":"22".repeat(32), "clock":root.join("clock"), "coordinator":root.join("p/c.sock"),
+        "carrier":root.join("originals/transport.carrier"), "cold_destination":root.join("r"), "roles":{},
+        "flow_work":root.join("s23-flow-17"), "completion_work":root.join("s23-completion-11"), "completion_index":11,
+        "bootstrap_retained":{"certificate":root.join("p/send/native-1/committed"), "evidence":root.join("control/rescue-retained-02")},
+        "selected_history_resume":{"directory":root.join("p/send/native-4"), "statement_sha256":"11".repeat(32),
+            "descriptor_sha256":"22".repeat(32), "archive_sha256":"33".repeat(32), "committed_sha256":"44".repeat(32),
+            "predecessor_failure":SELECTED_HISTORY4_FAILURE, "predecessor_failure_sha256":"55".repeat(32)}
+    })).unwrap();
+    assert_eq!(
+        selected_history_audit_path(&c, false).unwrap(),
+        root.join("s23-completion-selected-audit-11")
+    );
+    assert_eq!(
+        selected_history_audit_path(&c, true).unwrap(),
+        root.join("s23-completion-selected-audit-11-r09")
+    );
+    c.selected4_completion = true;
+    assert!(selected_history_audit_path(&c, true).is_err());
+    c.selected4_completion = false;
+    c.selected_completion_tail = true;
+    assert!(selected_history_audit_path(&c, true).is_err());
+    c.selected_completion_tail = false;
+    c.selected_history_resume.as_mut().unwrap().directory = root.join("p/send/native-3");
+    assert!(selected_history_audit_path(&c, true).is_err());
+}
+#[test]
+fn selected_history4_failure_preserves_no_retry_boundary() {
+    let mut value = serde_json::json!({
+        "schema":"cec-pndr-s23-post-reconciliation-scope-discovery-failure-v1", "status":"FAIL",
+        "continuation_index":10,"runtime_revision":7,"exact_stage":"S19_SCOPE_DISCOVERY",
+        "normal_next_history_certificate_present":true,"normal_next_history_statement_present":true,
+        "reconciliation":{"history_authenticated":true,"exact_payment_applied":false,"submission_attempted":false},
+        "payment_markers":{"reconciliation.json":true,"authenticated-receipt":false,"complete":false,"retry-attempted":false,"retry-response.json":false}
+    });
+    selected_history4_failure(&value).unwrap();
+    assert!(selected_history3_failure(&value).is_err());
+    value["payment_markers"]["retry-response.json"] = serde_json::json!(true);
+    assert!(selected_history4_failure(&value).is_err());
+    value["payment_markers"]["retry-response.json"] = serde_json::json!(false);
+    value["exact_stage"] = serde_json::json!("S19_ORIGINAL_DISCOVERY");
+    assert!(selected_history4_failure(&value).is_err());
+}
+#[test]
+fn selected_history3_chain_requires_exact_intermediate_and_signed_contiguous_cuts() {
+    use cec_core::pndr_publication as wire;
+    use ed25519_dalek::{Signer, SigningKey};
+    let keys = [
+        SigningKey::from_bytes(&[1; 32]),
+        SigningKey::from_bytes(&[2; 32]),
+    ];
+    let pair = Pair {
+        capacity: CAPACITY,
+        original: [9; 160],
+        domains: [0usize, 1].map(|i| wire::Domain {
+            service: [i as u8 + 1; 32],
+            key: keys[i].verifying_key().to_bytes(),
+            enrollment: [i as u8 + 3; 32],
+        }),
+    };
+    let mut previous = [pair.identity().unwrap(); 2];
+    let mut revisions = [0u64; 2];
+    let mut certificate = |ordinal: u8, parent: u8, session: u8| {
+        let members = [[1; 140], [2; 140]];
+        let statement = wire::Statement {
+            capacity: CAPACITY,
+            pair: pair.identity().unwrap(),
+            request: [ordinal; 32],
+            kind: PUBLISH,
+            generation: 1,
+            session: [session; 32],
+            native: NativeBinding {
+                parent: [parent; 32],
+                head: [ordinal; 32],
+                private_manifest: [ordinal + 10; 32],
+                public_record: [ordinal + 20; 32],
+                command: [ordinal + 30; 32],
+                command_kind: if ordinal == 1 { 3 } else { 2 },
+                archive_digest: [ordinal + 40; 32],
+                archive_length: 1,
+            },
+            intents: members,
+            closure: [0usize, 1].map(|i| wire::Closure {
+                root: members[i],
+                members: vec![members[i]],
+                sets: vec![[i as u8 + 1; 64]],
+            }),
+            expected: [[0; 112]; 2],
+            next_session: [0; 32],
+            next_grants: [[0; 32]; 2],
+        };
+        let mut records: Vec<Vec<u8>> = Vec::new();
+        for (index, (phase, domain)) in [
+            (wire::PREPARED_A, 0usize),
+            (wire::PREPARED_B, 1),
+            (wire::COMMIT, 0),
+            (wire::RESOLVED_COMMIT, 1),
+            (wire::SETTLED_COMMIT, 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            revisions[domain] += 1;
+            let fields = wire::RecordFields {
+                pair: pair.identity().unwrap(),
+                request: statement.request,
+                statement: statement.identity().unwrap(),
+                revision: revisions[domain],
+                previous: previous[domain],
+                peer_record: if index == 0 {
+                    [0; 32]
+                } else {
+                    wire::digest(&records[index - 1])
+                },
+                phase,
+                domain: domain as u8,
+            };
+            let mut raw = fields.body().unwrap();
+            raw.extend(keys[domain].sign(&wire::signature_message(&raw)).to_bytes());
+            previous[domain] = wire::digest(&raw);
+            records.push(raw);
+        }
+        let statement = statement.encode().unwrap();
+        let mut raw = (statement.len() as u32).to_be_bytes().to_vec();
+        raw.extend(statement);
+        raw.push(5);
+        for record in records {
+            raw.extend((record.len() as u32).to_be_bytes());
+            raw.extend(record);
+        }
+        recovery::committed(&raw, &pair).unwrap()
+    };
+    let original = certificate(1, 0, 4);
+    let middle = certificate(2, 1, 4);
+    let selected = certificate(3, 2, 4);
+    selected_history3_chain(&pair, &original, &middle, &selected).unwrap();
+    let fourth = certificate(4, 3, 4);
+    selected_history4_chain(&pair, &original, &middle, &selected, &fourth).unwrap();
+    assert!(selected_history4_chain(&pair, &original, &middle, &selected, &selected).is_err());
+    assert!(selected_history4_chain(&pair, &original, &middle, &fourth, &selected).is_err());
+    assert!(selected_history3_chain(&pair, &original, &selected, &middle).is_err());
+    assert!(selected_history3_chain(&pair, &original, &middle, &middle).is_err());
+    // Each later certificate is individually authentic, but cannot replace the
+    // exact intermediate or selected record cut of this retained chain.
+    let fork = certificate(3, 1, 4);
+    assert!(selected_history3_chain(&pair, &original, &middle, &fork).is_err());
+    let disconnected_cut = certificate(3, 2, 4);
+    assert!(selected_history3_chain(&pair, &original, &middle, &disconnected_cut).is_err());
+    let other_epoch = certificate(3, 2, 5);
+    assert!(selected_history3_chain(&pair, &original, &middle, &other_epoch).is_err());
+}
+#[test]
+fn selected_history_certificate_requires_all_five_authenticated_phases() {
+    use cec_core::pndr_publication as wire;
+    use ed25519_dalek::{Signer, SigningKey};
+    let keys = [
+        SigningKey::from_bytes(&[1; 32]),
+        SigningKey::from_bytes(&[2; 32]),
+    ];
+    let pair = Pair {
+        capacity: CAPACITY,
+        original: [9; 160],
+        domains: [0usize, 1].map(|i| wire::Domain {
+            service: [i as u8 + 1; 32],
+            key: keys[i].verifying_key().to_bytes(),
+            enrollment: [i as u8 + 3; 32],
+        }),
+    };
+    let members = [[1; 140], [2; 140]];
+    let statement = wire::Statement {
+        capacity: CAPACITY,
+        pair: pair.identity().unwrap(),
+        request: [3; 32],
+        kind: PUBLISH,
+        generation: 1,
+        session: [4; 32],
+        native: NativeBinding {
+            parent: [1; 32],
+            head: [2; 32],
+            private_manifest: [3; 32],
+            public_record: [4; 32],
+            command: [5; 32],
+            command_kind: 2,
+            archive_digest: [6; 32],
+            archive_length: 1,
+        },
+        intents: members,
+        closure: [0usize, 1].map(|i| wire::Closure {
+            root: members[i],
+            members: vec![members[i]],
+            sets: vec![[i as u8 + 1; 64]],
+        }),
+        expected: [[0; 112]; 2],
+        next_session: [0; 32],
+        next_grants: [[0; 32]; 2],
+    };
+    let mut records: Vec<Vec<u8>> = Vec::new();
+    let mut previous = [pair.identity().unwrap(); 2];
+    let mut revisions = [0u64; 2];
+    for (index, (phase, domain)) in [
+        (wire::PREPARED_A, 0usize),
+        (wire::PREPARED_B, 1),
+        (wire::COMMIT, 0),
+        (wire::RESOLVED_COMMIT, 1),
+        (wire::SETTLED_COMMIT, 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        revisions[domain] += 1;
+        let fields = wire::RecordFields {
+            pair: pair.identity().unwrap(),
+            request: statement.request,
+            statement: statement.identity().unwrap(),
+            revision: revisions[domain],
+            previous: previous[domain],
+            peer_record: if index == 0 {
+                [0; 32]
+            } else {
+                wire::digest(&records[index - 1])
+            },
+            phase,
+            domain: domain as u8,
+        };
+        let mut raw = fields.body().unwrap();
+        raw.extend(keys[domain].sign(&wire::signature_message(&raw)).to_bytes());
+        previous[domain] = wire::digest(&raw);
+        records.push(raw);
+    }
+    let encode = |records: &[Vec<u8>]| {
+        let statement = statement.encode().unwrap();
+        let mut raw = (statement.len() as u32).to_be_bytes().to_vec();
+        raw.extend(statement);
+        raw.push(records.len() as u8);
+        for record in records {
+            raw.extend((record.len() as u32).to_be_bytes());
+            raw.extend(record);
+        }
+        raw
+    };
+    recovery::committed(&encode(&records), &pair).unwrap();
+    assert!(recovery::committed(&encode(&records[..4]), &pair).is_err());
+    let last = records[4].len() - 1;
+    records[4][last] ^= 1;
+    assert!(recovery::committed(&encode(&records), &pair).is_err());
 }
 #[test]
 fn complete_probe_second_refresh_failure_never_inherits_first_success() {
@@ -4122,10 +6885,15 @@ fn private_transport_phase() {
             "verify_bootstrap_retained" => verify_bootstrap_retained(&c),
             "inspect_bootstrap_retained_complete" => inspect_bootstrap_retained_complete(&c),
             "verify_bootstrap_retained_complete" => verify_bootstrap_retained_complete(&c),
+            "verify_retained_history_candidate" => verify_retained_history_candidate(&c),
+            "verify_selected_history_candidate" => verify_selected_history_candidate(&c),
+            "verify_selected_history_candidate_r09" => verify_selected_history_candidate_r09(&c),
+            "probe_selected_history_scope" => probe_selected_history_scope(&c),
             "probe_bootstrap_retained_complete" => probe_bootstrap_retained_complete(&c),
             "inspect_archive" => inspect_archive(&c),
             "inspect_outage_pending" => inspect_outage_pending(&c),
             "flow" => flow(&c),
+            "complete_retained_submission" => complete_retained_submission(&c),
             "receive" => receive(&c),
             "cold" => cold(&c),
             _ => Err("S23_PHASE"),

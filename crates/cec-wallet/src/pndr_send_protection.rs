@@ -793,7 +793,8 @@ pub(crate) fn coordinator_request_for_capacity(
     }
     let timeout = coordinator_timeout(op, capacity);
     if capacity == Capacity::S18LabV1 && s23_coordinator_endpoint(endpoint) {
-        let budget = s23_coordinator_budget(op, capacity) + std::time::Duration::from_secs(10);
+        let budget = s23_selected_coordinator_budget(endpoint, op, capacity)
+            + std::time::Duration::from_secs(10);
         coordinator_admit_budget(budget)?;
         let stream = cec_abci::pndr_transport::connect_owner_nonblocking(endpoint)
             .map_err(|_| Error::Authority)?;
@@ -821,10 +822,30 @@ pub(crate) fn coordinator_parent_deadline() -> Option<std::time::Instant> {
     cec_abci::pndr_transport::current_request_deadline()
 }
 fn s23_coordinator_budget(op: u8, capacity: Capacity) -> std::time::Duration {
-    if capacity == Capacity::S18LabV1 && matches!(op, 1 | 2 | 3 | 17..=21 | 23 | 32..=34) {
+    if capacity == Capacity::S18LabV1 && matches!(op, 3 | 32) {
+        std::time::Duration::from_secs(900)
+    } else if capacity == Capacity::S18LabV1 && matches!(op, 1 | 2 | 17..=21 | 23 | 32..=34) {
         std::time::Duration::from_secs(600)
     } else {
         coordinator_timeout(op, capacity)
+    }
+}
+fn s23_selected_coordinator_budget(
+    endpoint: &std::path::Path,
+    op: u8,
+    capacity: Capacity,
+) -> std::time::Duration {
+    const ROOT: &str =
+        "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01/rescue-01";
+    if capacity == Capacity::S18LabV1
+        && (matches!(op, 17 | 21)
+            && endpoint.as_os_str() == std::path::Path::new(ROOT).join("p/c.sock").as_os_str()
+            || matches!(op, 32 | 33)
+                && endpoint.as_os_str() == std::path::Path::new(ROOT).join("s/c.sock").as_os_str())
+    {
+        std::time::Duration::from_secs(1800)
+    } else {
+        s23_coordinator_budget(op, capacity)
     }
 }
 fn s23_coordinator_endpoint(endpoint: &std::path::Path) -> bool {
@@ -1418,7 +1439,15 @@ mod evidence_wire_tests {
         ] {
             assert!(!s23_coordinator_endpoint(&root.join(suffix)));
         }
-        for op in [1, 2, 3, 17, 18, 19, 20, 21, 23, 32, 33, 34] {
+        assert_eq!(
+            s23_coordinator_budget(3, Capacity::S18LabV1),
+            Duration::from_secs(900)
+        );
+        assert_eq!(
+            s23_coordinator_budget(32, Capacity::S18LabV1),
+            Duration::from_secs(900)
+        );
+        for op in [1, 2, 17, 18, 19, 20, 21, 23, 33, 34] {
             assert_eq!(
                 s23_coordinator_budget(op, Capacity::S18LabV1),
                 Duration::from_secs(600)
@@ -1458,6 +1487,96 @@ mod evidence_wire_tests {
         let (result, elapsed) = worker.join().unwrap();
         assert_eq!(result, Err(Error::Authority));
         assert!(elapsed < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn s23_publication_budget_matches_client_and_refuses_short_parent() {
+        use std::time::{Duration, Instant};
+        let budget = s23_coordinator_budget(3, Capacity::S18LabV1) + Duration::from_secs(10);
+        assert_eq!(budget, Duration::from_secs(910));
+        assert_eq!(
+            coordinator_timeout(3, Capacity::S18LabV1),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            s23_coordinator_budget(3, Capacity::Legacy),
+            Duration::from_secs(120)
+        );
+        let now = Instant::now();
+        {
+            let _short = coordinator_request_scope(now + Duration::from_secs(909));
+            assert_eq!(coordinator_admit_budget(budget), Err(Error::Authority));
+        }
+        {
+            let _parent = coordinator_request_scope(now + Duration::from_secs(1000));
+            assert!(coordinator_admit_budget(budget).is_ok());
+            let short = now + Duration::from_secs(909);
+            let _short = coordinator_request_scope(short);
+            let _cannot_widen = coordinator_request_scope(now + Duration::from_secs(3300));
+            assert_eq!(coordinator_parent_deadline(), Some(short));
+            assert_eq!(coordinator_admit_budget(budget), Err(Error::Authority));
+        }
+    }
+    #[test]
+    fn s23_retained_financial_budget_preserves_probe_and_full_parent_admission() {
+        use std::{
+            path::Path,
+            time::{Duration, Instant},
+        };
+        let root = Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01");
+        for op in [17, 21] {
+            let budget = s23_selected_coordinator_budget(
+                &root.join("rescue-01/p/c.sock"),
+                op,
+                Capacity::S18LabV1,
+            ) + Duration::from_secs(10);
+            assert_eq!(budget, Duration::from_secs(1810));
+            for name in [
+                "p/c.sock",
+                "rescue-01/s/c.sock",
+                "rescue-01/j3/c.sock",
+                "rescue-01/p/../p/c.sock",
+                "rescue-01/p//c.sock",
+            ] {
+                assert_eq!(
+                    s23_selected_coordinator_budget(&root.join(name), op, Capacity::S18LabV1),
+                    Duration::from_secs(600)
+                );
+            }
+            assert_eq!(
+                s23_selected_coordinator_budget(
+                    &root.join("rescue-01/p/c.sock"),
+                    op,
+                    Capacity::Legacy
+                ),
+                coordinator_timeout(op, Capacity::Legacy)
+            );
+            let now = Instant::now();
+            {
+                let _ample = coordinator_request_scope(now + Duration::from_secs(21600));
+                assert!(coordinator_admit_budget(budget).is_ok());
+            }
+            let _short = coordinator_request_scope(now + Duration::from_secs(1809));
+            let _cannot_widen = coordinator_request_scope(now + Duration::from_secs(10800));
+            assert_eq!(coordinator_admit_budget(budget), Err(Error::Authority));
+            assert!(coordinator_admit_budget(Duration::from_secs(610)).is_ok());
+        }
+        for op in [32, 33] {
+            assert_eq!(
+                s23_selected_coordinator_budget(
+                    &root.join("rescue-01/s/c.sock"),
+                    op,
+                    Capacity::S18LabV1
+                ),
+                Duration::from_secs(1800)
+            );
+            for name in ["s/c.sock", "rescue-01/p/c.sock", "rescue-01/j3/c.sock"] {
+                assert_eq!(
+                    s23_selected_coordinator_budget(&root.join(name), op, Capacity::S18LabV1),
+                    Duration::from_secs(if op == 32 { 900 } else { 600 })
+                );
+            }
+        }
     }
 
     #[test]

@@ -15,7 +15,10 @@ use std::{
     },
 };
 // The path-included mailbox is nested; shared wire source imports this crate-root alias.
-use mailbox::{pndr_publication, store};
+use mailbox::{
+    Node, Result, admission, catalog, journal, laboratory, migration, migration_client,
+    pndr_publication, private_gateway, private_root, protocol, publication, store,
+};
 use v::wire as w;
 type R<T = ()> = mailbox::Result<T>;
 const ZERO: [u8; 32] = [0; 32];
@@ -2273,4 +2276,1128 @@ fn publication_legacy_enrollment_barrier_preserves_exact_marker_retry() -> R {
     f.s(0)?.audit()?;
     c.audit()?;
     Ok(())
+}
+
+// Deliberately test-local: this is neither a provider open/recovery path nor a
+// generic database exporter. The retained entry requires stopped providers and
+// the original controller's exclusive lock throughout the inspection.
+mod s23_native2_readonly {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use std::{
+        collections::BTreeMap,
+        fs::{self, File, OpenOptions},
+        io::Read,
+        os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    };
+
+    const MAX_DB_FILES: usize = 256;
+    const MAX_DB_FILE: u64 = 64 * 1024 * 1024;
+    const MAX_DB_BYTES: u64 = 256 * 1024 * 1024;
+    const PHASES: [u8; 5] = [
+        w::PREPARED_A,
+        w::PREPARED_B,
+        w::COMMIT,
+        w::RESOLVED_COMMIT,
+        w::SETTLED_COMMIT,
+    ];
+
+    fn io<T>(result: std::io::Result<T>) -> R<T> {
+        result.map_err(|_| Error::StorageUnavailable)
+    }
+    fn directory(path: &Path) -> R {
+        let m = io(fs::symlink_metadata(path))?;
+        need(
+            m.is_dir()
+                && !m.file_type().is_symlink()
+                && m.uid() == unsafe { libc::geteuid() }
+                && m.mode() & 0o777 == 0o700,
+        )?;
+        need(io(path.canonicalize())? == path)
+    }
+    fn private_file(path: &Path, max: u64) -> R<File> {
+        let file = io(OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(path))?;
+        let m = io(file.metadata())?;
+        need(
+            m.is_file()
+                && m.uid() == unsafe { libc::geteuid() }
+                && m.mode() & 0o777 == 0o600
+                && m.nlink() == 1
+                && m.len() <= max,
+        )?;
+        Ok(file)
+    }
+    fn bounded_file(path: &Path, max: u64) -> R<Vec<u8>> {
+        let mut raw = Vec::new();
+        io(private_file(path, max)?.take(max + 1).read_to_end(&mut raw))?;
+        need(raw.len() as u64 <= max)?;
+        Ok(raw)
+    }
+    // Includes every original flat DB file, including WAL, LOCK, manifest,
+    // options and LOG. Hashes and names are compared privately, never printed.
+    fn fingerprint(path: &Path) -> R<BTreeMap<std::ffi::OsString, (u64, [u8; 32])>> {
+        directory(path)?;
+        let mut result = BTreeMap::new();
+        let mut total = 0u64;
+        for entry in io(fs::read_dir(path))? {
+            need(result.len() < MAX_DB_FILES)?;
+            let entry = io(entry)?;
+            let mut file = private_file(&entry.path(), MAX_DB_FILE)?;
+            let before = io(file.metadata())?;
+            total = total.checked_add(before.len()).ok_or(Error::Invalid)?;
+            need(total <= MAX_DB_BYTES)?;
+            let mut digest = Sha256::new();
+            let mut read = 0u64;
+            let mut buffer = [0u8; 16384];
+            loop {
+                let n = io(file.read(&mut buffer))?;
+                if n == 0 {
+                    break;
+                }
+                read = read.checked_add(n as u64).ok_or(Error::Invalid)?;
+                need(read <= before.len())?;
+                digest.update(&buffer[..n]);
+            }
+            let after = io(file.metadata())?;
+            need(
+                read == before.len()
+                    && before.len() == after.len()
+                    && before.dev() == after.dev()
+                    && before.ino() == after.ino()
+                    && before.mtime() == after.mtime()
+                    && before.mtime_nsec() == after.mtime_nsec()
+                    && before.ctime() == after.ctime()
+                    && before.ctime_nsec() == after.ctime_nsec(),
+            )?;
+            need(
+                result
+                    .insert(entry.file_name(), (read, digest.finalize().into()))
+                    .is_none(),
+            )?;
+        }
+        Ok(result)
+    }
+    fn row(db: &rocksdb::DB, key: &[u8], maximum: usize) -> R<Option<Vec<u8>>> {
+        let pinned = db.get_pinned(key).map_err(|_| Error::IntegrityFailure)?;
+        pinned
+            .map(|raw| {
+                need(raw.len() <= maximum)?;
+                Ok(raw.to_vec())
+            })
+            .transpose()
+    }
+    fn exact(db: &rocksdb::DB, key: &[u8], size: usize) -> R<Vec<u8>> {
+        let raw = row(db, key, size)?.ok_or(Error::Invalid)?;
+        need(raw.len() == size)?;
+        Ok(raw)
+    }
+    fn key(tag: u8, id: &p::Id) -> Vec<u8> {
+        [vec![tag, 1], id.to_vec()].concat()
+    }
+    fn counter(raw: &[u8]) -> R<u64> {
+        Ok(u64::from_be_bytes(
+            raw.try_into().map_err(|_| Error::Invalid)?,
+        ))
+    }
+    #[derive(Default)]
+    struct Projection {
+        present: bool,
+        phases: u8,
+        committed: bool,
+        head_matches: bool,
+        publication_matches: bool,
+        pending_matches: bool,
+        charge: u64,
+        members: u64,
+        bytes: u64,
+        spent: u64,
+        transactions: u64,
+        record_ids: [p::Id; 5],
+    }
+    fn validate_records(
+        pair: &w::Pair,
+        statement: &w::Statement,
+        records: &[Option<w::Record>; 5],
+    ) -> R<bool> {
+        for (i, record) in records.iter().enumerate() {
+            if let Some(record) = record {
+                wire(record.matches(statement, PHASES[i]))?;
+                need(record.fields().domain == [0, 1, 0, 1, 0][i])?;
+                if i != 0 {
+                    let previous = records[i - 1].as_ref().ok_or(Error::Invalid)?;
+                    need(record.fields().peer_record == previous.identity())?;
+                }
+            }
+        }
+        for (old, new) in [(0, 2), (2, 4), (1, 3)] {
+            if let Some(new) = &records[new] {
+                let old = records[old].as_ref().ok_or(Error::Invalid)?;
+                need(
+                    new.fields().previous == old.identity()
+                        && old.fields().revision.checked_add(1) == Some(new.fields().revision),
+                )?;
+            }
+        }
+        if records.iter().all(Option::is_some) {
+            let raw = records
+                .each_ref()
+                .map(|r| r.as_ref().map(w::Record::bytes).unwrap_or(&[]));
+            wire(w::Committed::verify(pair, statement.clone(), raw))?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+    fn project(
+        db: &rocksdb::DB,
+        pair: &w::Pair,
+        statement: &w::Statement,
+        domain: usize,
+    ) -> R<Projection> {
+        need(domain < 2 && row(db, b"m\x01\x02", 32)?.is_none())?;
+        let pair_bytes = wire(pair.encode())?;
+        let mut marker = (pair_bytes.len() as u32).to_be_bytes().to_vec();
+        marker.extend(pair_bytes);
+        marker.push(domain as u8);
+        need(exact(db, b"v\x01", marker.len())? == marker)?;
+        let id = wire(statement.identity())?;
+        let state = exact(db, b"w\x01", 208)?;
+        need(counter(&state[..8])? == statement.generation && state[8..40] == statement.session)?;
+        let funding = exact(db, b"h\x01", 32)?;
+        let mut out = Projection {
+            head_matches: state[40..72] == statement.native.head,
+            publication_matches: state[72..104] == id,
+            pending_matches: state[144..176] == id,
+            spent: counter(&funding[..8])?,
+            transactions: counter(&funding[24..])?,
+            ..Projection::default()
+        };
+        let tx = row(db, &key(b't', &id), 184)?;
+        let saved = row(db, &key(b'x', &id), pair.capacity.max_statement())?;
+        let Some(tx) = tx else {
+            need(saved.is_none())?;
+            return Ok(out);
+        };
+        need(tx.len() == 184 && saved.as_deref() == Some(wire(statement.encode())?.as_slice()))?;
+        let mut records: [Option<w::Record>; 5] = std::array::from_fn(|_| None);
+        for (i, raw_id) in tx[..160].chunks_exact(32).enumerate() {
+            if raw_id != ZERO {
+                let record_id = raw_id.try_into().map_err(|_| Error::Invalid)?;
+                let record = wire(w::Record::parse(
+                    &exact(db, &key(b'y', &record_id), 243)?,
+                    pair,
+                ))?;
+                need(record.identity() == record_id)?;
+                out.phases |= 1 << i;
+                out.record_ids[i] = record_id;
+                records[i] = Some(record);
+            }
+        }
+        need(match domain {
+            0 => matches!(out.phases, 1 | 7 | 31),
+            _ => matches!(out.phases, 3 | 15 | 31),
+        })?;
+        out.committed = validate_records(pair, statement, &records)?;
+        out.present = true;
+        out.charge = counter(&tx[160..168])?;
+        out.members = counter(&tx[168..176])?;
+        out.bytes = counter(&tx[176..184])?;
+        Ok(out)
+    }
+    fn inspect(
+        database: &Path,
+        diagnostic: &Path,
+        pair: &w::Pair,
+        statement: &w::Statement,
+        domain: usize,
+    ) -> R<Projection> {
+        inspect_with(database, diagnostic, |db| {
+            project(db, pair, statement, domain)
+        })
+    }
+    // The same finite, default-CF, WAL-aware read-only open serves both exact
+    // retained inspections. The closure cannot obtain a writable Store.
+    fn inspect_with<T>(
+        database: &Path,
+        diagnostic: &Path,
+        project: impl FnOnce(&rocksdb::DB) -> R<T>,
+    ) -> R<T> {
+        directory(database.parent().ok_or(Error::Invalid)?)?;
+        let before = fingerprint(database)?;
+        let diagnostic_parent = diagnostic.parent().ok_or(Error::Invalid)?;
+        directory(diagnostic_parent)?;
+        need(!diagnostic.starts_with(database))?;
+        io(fs::DirBuilder::new().mode(0o700).create(diagnostic))?;
+        directory(diagnostic)?;
+        let result = (|| {
+            let mut opts = rocksdb::Options::default();
+            opts.create_if_missing(false);
+            opts.create_missing_column_families(false);
+            opts.set_db_log_dir(diagnostic);
+            opts.set_wal_recovery_mode(rocksdb::DBRecoveryMode::AbsoluteConsistency);
+            opts.set_paranoid_checks(true);
+            opts.set_max_open_files(64);
+            let families =
+                rocksdb::DB::list_cf(&opts, database).map_err(|_| Error::IntegrityFailure)?;
+            need(families == ["default"])?;
+            // false reads existing WAL into the read-only view; it does not
+            // recover/rewrite it. Missing whole WAL files remain UNKNOWN.
+            let db = rocksdb::DB::open_for_read_only(&opts, database, false)
+                .map_err(|_| Error::IntegrityFailure)?;
+            project(&db)
+        })();
+        need(before == fingerprint(database)?)?;
+        result
+    }
+
+    struct CapacityProjection {
+        accounting: [u64; 16],
+        publication: [u64; 4],
+        events: u64,
+        objects: u64,
+        bytes: u64,
+        grants: Vec<(u64, u64, u64, u64)>,
+        policy: a::Policy,
+        limits: Limits,
+    }
+    fn ids_key(tag: u8, ids: &[&p::Id]) -> Vec<u8> {
+        let mut out = vec![tag, 1];
+        for id in ids {
+            out.extend_from_slice(*id);
+        }
+        out
+    }
+    fn counts12(raw: &[u8]) -> R<(u64, u64)> {
+        need(raw.len() == 12)?;
+        Ok((
+            u64::from(u32::from_be_bytes(
+                raw[..4].try_into().map_err(|_| Error::Invalid)?,
+            )),
+            counter(&raw[4..])?,
+        ))
+    }
+    fn numbers<const N: usize>(raw: &[u8]) -> R<[u64; N]> {
+        need(raw.len() == N * 8)?;
+        let mut out = [0; N];
+        for (dst, raw) in out.iter_mut().zip(raw.chunks_exact(8)) {
+            *dst = counter(raw)?;
+        }
+        Ok(out)
+    }
+    fn load_catalog(
+        r: &mut laboratory::Cursor<'_>,
+        pair: &w::Pair,
+        domain: usize,
+    ) -> R<c::Enrollment> {
+        let m = Metrics::default();
+        let pin = p::Pin::new(
+            pair.original[..32].try_into().map_err(|_| Error::Invalid)?,
+            pair.domains[domain].key,
+            &m,
+        )?;
+        need(
+            *pin.service() == pair.domains[domain].service
+                && r.array::<32>()? == *pin.network()
+                && r.array::<32>()? == *pin.public_key(),
+        )?;
+        let namespace = r.array()?;
+        let catalog = r.array()?;
+        let config = r.array()?;
+        let account = r.array()?;
+        let policy = r.array()?;
+        let max = u64::from_be_bytes(r.array()?);
+        let generation = u64::from_be_bytes(r.array()?);
+        let discover = c::Discover::parse(r.take(c::CAP_LEN11)?, &pin, &m)?;
+        let read = p::Capability::parse_for_capacity(r.take(p::CAP_LEN)?, &pin, &m, pair.capacity)?;
+        c::Enrollment::new(
+            pin, namespace, catalog, config, max, account, policy, generation, discover, read, &m,
+        )
+    }
+    fn original_sender_catalogs(kit: &[u8]) -> R<(w::Pair, Vec<c::Enrollment>)> {
+        let mut r = laboratory::Cursor::new(kit);
+        r.tag(b"PNDRS19SK\x01")?;
+        let pair = wire(w::Pair::parse_for_capacity(
+            r.blob(4096)?,
+            w::Capacity::S18LabV1,
+        ))?;
+        let recipient = wire(w::Pair::parse_for_capacity(r.blob(4096)?, pair.capacity))?;
+        need(pair.original[..128] == recipient.original[..128])?;
+        let mut catalogs = Vec::new();
+        for domain in 0..2 {
+            r.array::<32>()?;
+            r.path()?;
+            catalogs.push(load_catalog(&mut r, &pair, domain)?);
+            r.take(444 + 2 * j::CAP_LEN12)?;
+            need(r.byte()? == 3)?;
+            r.take(3 * p::CAP_LEN)?;
+            let n = usize::from(r.byte()?);
+            need((1..=16).contains(&n))?;
+            r.take(n * a::PERMISSION_LEN)?;
+            r.path()?;
+            load_catalog(&mut r, &recipient, domain)?;
+            r.take(p::CAP_LEN + 2 * a::PERMISSION_LEN)?;
+        }
+        r.end()?;
+        Ok((pair, catalogs))
+    }
+    fn catalog_material(raw: &[u8], e: &c::Enrollment) -> R<(Vec<p::Receipt>, Vec<a::Protected>)> {
+        let mut r = laboratory::Cursor::new(raw);
+        r.tag(b"PNDRS23OBS\x01")?;
+        let mut receipts = Vec::new();
+        let mut sets = Vec::new();
+        let m = Metrics::default();
+        // This exact probe format is an uncounted sequence of bounded blobs.
+        // Cursor intentionally has no remaining method: consume by exact size.
+        let mut offset = b"PNDRS23OBS\x01".len();
+        while offset < raw.len() {
+            need(receipts.len() + sets.len() < 256 && raw.len() - offset >= 4)?;
+            let n = u32::from_be_bytes(
+                raw[offset..offset + 4]
+                    .try_into()
+                    .map_err(|_| Error::Invalid)?,
+            ) as usize;
+            let item = r.blob(a::MAX_PROTECTED)?;
+            offset = offset.checked_add(4 + n).ok_or(Error::Invalid)?;
+            if item.starts_with(b"PNDRS09A\x01\x01") {
+                need(sets.is_empty() && item.len() == p::RECEIPT_LEN)?;
+                let object = item[170..202].try_into().map_err(|_| Error::Invalid)?;
+                receipts.push(p::Receipt::verify(
+                    item,
+                    e.pin(),
+                    e.namespace(),
+                    &object,
+                    &m,
+                )?);
+            } else {
+                let saved = a::Protected::parse(item, e.pin(), &m)?;
+                need(saved.fields().namespace == *e.namespace() && saved.fields().step == 0)?;
+                sets.push(saved);
+            }
+        }
+        r.end()?;
+        need(!receipts.is_empty() && receipts.len() <= 160 && sets.len() <= 32)?;
+        Ok((receipts, sets))
+    }
+    fn validate_capacity_counts(
+        actual: [u64; 16],
+        expected: [u64; 16],
+        publication: [u64; 4],
+        events: u64,
+        policy: &a::Policy,
+        limits: Limits,
+    ) -> R {
+        // Exact known signed materializations account for EVERY reservation.
+        // Unknown active/expired reservations, renewals, drain, or disabled
+        // grants cannot be silently treated as free capacity.
+        need(actual == expected && actual[1] == 0 && actual[12] == 0 && actual[14] == 0)?;
+        need(
+            publication[1] == 0
+                && publication[2] == 0
+                && publication[3] <= w::MAX_TRANSACTIONS as u64,
+        )?;
+        need(
+            actual[0] <= policy.lifetime_reservations
+                && actual[3] <= policy.stage_objects
+                && actual[4] <= policy.stage_bytes
+                && actual[5] <= policy.protected_sets
+                && actual[6] <= policy.protected_members
+                && actual[7] <= policy.protected_bytes
+                && actual[8] <= policy.prepaid
+                && actual[9] + publication[3] <= policy.completion_records
+                && actual[10] <= u64::from(limits.objects) - policy.completion_objects
+                && actual[11] <= limits.bytes - policy.completion_bytes
+                && events == actual[10] + actual[5]
+                && events <= c::maximum_events(policy)?,
+        )
+    }
+    fn capacity_project(
+        db: &rocksdb::DB,
+        e: &c::Enrollment,
+        config: &[u8],
+        material: &[u8],
+        pair: &w::Pair,
+        statement: &w::Statement,
+        certificate: &v::Transaction,
+        domain: usize,
+    ) -> R<CapacityProjection> {
+        let m = Metrics::default();
+        need(
+            p::hash(config, &m) == *e.config_digest()
+                && exact(db, b"N\x01", config.len())? == config,
+        )?;
+        // S23 has no admitted migration obligations. Do not project around one.
+        for k in [b"m\x01\x00", b"m\x01\x01", b"m\x01\x02"] {
+            need(row(db, k, 65536)?.is_none())?;
+        }
+        let selected = project(db, pair, statement, domain)?;
+        need(
+            selected.present
+                && selected.head_matches
+                && selected.publication_matches
+                && !selected.pending_matches
+                && if domain == 0 {
+                    selected.phases == 31
+                } else {
+                    matches!(selected.phases, 15 | 31)
+                },
+        )?;
+        for i in 0..5 {
+            if selected.record_ids[i] != ZERO {
+                need(selected.record_ids[i] == certificate.records[i].identity())?;
+            }
+        }
+        let state = exact(db, b"w\x01", 208)?;
+        need(state[144..176] == ZERO)?;
+        let floor = &certificate.records[if domain == 0 { 4 } else { 3 }];
+        need(
+            counter(&state[104..112])? == floor.fields().revision
+                && state[112..144] == floor.identity(),
+        )?;
+        let (base11, _) = j::config_sections(config)?;
+        let (base, funding, _) = c::config_sections(base11)?;
+        let (capacity, offset) = store::namespace_config_capacity(base)?;
+        need(capacity == w::Capacity::S18LabV1)?;
+        let mut r = laboratory::Cursor::new(&base[offset..]);
+        need(
+            r.array::<32>()? == *e.pin().network()
+                && r.array::<32>()? == *e.namespace()
+                && r.array::<32>()? == *e.pin().public_key(),
+        )?;
+        let limits = Limits {
+            objects: u32::from_be_bytes(r.array()?),
+            bytes: u64::from_be_bytes(r.array()?),
+        };
+        limits.validate_for_capacity(capacity)?;
+        let n = usize::from(r.byte()?);
+        need((2..=8).contains(&n))?;
+        let mut capabilities = Vec::new();
+        for _ in 0..n {
+            capabilities.push(p::Capability::parse_for_capacity(
+                r.take(p::CAP_LEN)?,
+                e.pin(),
+                &m,
+                capacity,
+            )?);
+        }
+        r.end()?;
+        let funded = a::FundedConfig::parse_with_pin(funding, e.pin(), &capabilities, limits, &m)?;
+        need(
+            funded.encode() == funding
+                && funded.policy.account == *e.account()
+                && funded.policy.id == *e.policy(),
+        )?;
+        let (receipts, sets) = catalog_material(material, e)?;
+        let mut objects = BTreeMap::new();
+        let mut expected_events = std::collections::BTreeSet::new();
+        let mut grant_counts = BTreeMap::<p::Id, (u64, u64)>::new();
+        let mut expected = [0u64; 16];
+        let publication = numbers::<4>(&exact(db, b"h\x01", 32)?)?;
+        expected[8] = publication[0];
+        for receipt in &receipts {
+            let f = receipt.fields();
+            need(
+                objects
+                    .insert(f.object, a::Association::from_receipt(receipt))
+                    .is_none(),
+            )?;
+            need(expected_events.insert((1u8, receipt.bytes().to_vec())))?;
+            let ticket_raw = exact(
+                db,
+                &ids_key(b'V', &[&f.put_grant, &f.put_request]),
+                a::TICKET_LEN + 16,
+            )?;
+            let ticket = a::Ticket::parse(&ticket_raw[..a::TICKET_LEN], e.pin(), &m)?;
+            let t = ticket.fields();
+            let materialized = counter(&ticket_raw[a::TICKET_LEN..a::TICKET_LEN + 8])?;
+            need(
+                t.namespace == f.namespace
+                    && t.account == *e.account()
+                    && t.policy == *e.policy()
+                    && t.stage == f.put_grant
+                    && t.request == f.put_request
+                    && t.object == f.object
+                    && t.length == f.length
+                    && t.digest == f.digest
+                    && t.generation == f.generation
+                    && materialized >= t.admitted_at
+                    && materialized < t.expires
+                    && counter(&ticket_raw[a::TICKET_LEN + 8..])? == 0,
+            )?;
+            expected[13] = expected[13].max(t.admitted_at).max(materialized);
+            for k in [
+                ids_key(b'I', &[&f.namespace, &f.object]),
+                ids_key(b'R', &[&f.namespace, &f.put_grant, &f.put_request]),
+            ] {
+                need(exact(db, &k, p::RECEIPT_LEN)? == receipt.bytes())?;
+            }
+            let count = grant_counts.entry(f.put_grant).or_default();
+            count.0 += 1;
+            count.1 += u64::from(f.length);
+            expected[11] += u64::from(f.length);
+        }
+        let mut protected = std::collections::BTreeSet::new();
+        let mut refs = std::collections::BTreeSet::new();
+        for set in &sets {
+            let f = set.fields();
+            need(
+                f.account == *e.account()
+                    && f.policy == *e.policy()
+                    && f.generation == e.generation()
+                    && f.operation_grant == f.original_grant
+                    && f.operation_request == f.original_request,
+            )?;
+            need(
+                exact(
+                    db,
+                    &ids_key(b'P', &[&f.operation_grant, &f.operation_request]),
+                    set.bytes().len(),
+                )? == set.bytes(),
+            )?;
+            need(expected_events.insert((2u8, set.bytes().to_vec())))?;
+            expected[8] = expected[8].checked_add(f.charge).ok_or(Error::Invalid)?;
+            expected[13] = expected[13].max(f.recorded_at);
+            for member in &f.members {
+                need(objects.get(&member.object) == Some(member))?;
+                protected.insert(member.object);
+                let reference = ids_key(
+                    b'M',
+                    &[&member.object, &f.original_grant, &f.original_request],
+                );
+                need(exact(db, &reference, 1)? == [1])?;
+                refs.insert(reference);
+                expected[6] += 1;
+                expected[7] += u64::from(member.length);
+            }
+        }
+        expected[0] = receipts.len() as u64;
+        expected[5] = sets.len() as u64;
+        expected[10] = receipts.len() as u64;
+        expected[15] = 1 + expected[0] + expected[5] + refs.len() as u64;
+        for (id, object) in &objects {
+            if !protected.contains(id) {
+                expected[3] += 1;
+                expected[4] += u64::from(object.length);
+            }
+        }
+        let accounting = numbers::<16>(&exact(db, a::ACCOUNTING, 128)?)?;
+        let head = exact(db, b"H\x01", 40)?;
+        let events = counter(&head[..8])?;
+        validate_capacity_counts(
+            accounting,
+            expected,
+            publication,
+            events,
+            &funded.policy,
+            limits,
+        )?;
+        need(row(db, a::DRAIN, 8)?.is_none())?;
+        let mut previous = e.anchor(&m);
+        for seq in 1..=events {
+            let event = row(
+                db,
+                &[b"C\x01".as_slice(), &seq.to_be_bytes()].concat(),
+                c::MAX_EVENT,
+            )?
+            .ok_or(Error::Invalid)?;
+            let digest = c::test_event_hash(&event, &m)?;
+            need(
+                counter(&event[9..17])? == seq
+                    && event[17..49] == previous
+                    && expected_events.remove(&(event[49], event[54..].to_vec())),
+            )?;
+            previous = digest;
+        }
+        need(expected_events.is_empty() && previous == head[8..])?;
+        let total = counts12(&exact(db, b"T\x01", 12)?)?;
+        need(
+            total == (expected[10], expected[11])
+                && counts12(&exact(db, &ids_key(b'U', &[e.namespace()]), 12)?)? == total,
+        )?;
+        let mut grants = Vec::new();
+        for cap in capabilities.iter().filter(|cap| cap.grant().right == 1) {
+            let g = cap.grant();
+            let actual = counts12(&exact(db, &ids_key(b'Q', &[&g.namespace, &g.id]), 12)?)?;
+            need(
+                g.namespace == *e.namespace()
+                    && actual == grant_counts.remove(&g.id).unwrap_or_default()
+                    && actual.0 <= u64::from(g.max_objects)
+                    && actual.1 <= g.max_bytes,
+            )?;
+            grants.push((actual.0, actual.1, u64::from(g.max_objects), g.max_bytes));
+        }
+        need(grant_counts.is_empty() && grants.len() == 3)?;
+        Ok(CapacityProjection {
+            accounting,
+            publication,
+            events,
+            objects: total.0,
+            bytes: total.1,
+            grants,
+            policy: funded.policy,
+            limits,
+        })
+    }
+
+    #[test]
+    #[ignore = "Owner-authorized stopped S23 selected4 capacity inspection; independent source review required"]
+    fn s23_selected4_retained_capacity_preflight() -> R {
+        let root = Path::new(laboratory::PRIVATE_S23).join("rescue-01");
+        let control = root.join("control");
+        directory(&control)?;
+        let lock = private_file(&control.join("rescue-continuation.lock"), 0)?;
+        need(
+            unsafe {
+                libc::flock(
+                    std::os::fd::AsRawFd::as_raw_fd(&lock),
+                    libc::LOCK_EX | libc::LOCK_NB,
+                )
+            } == 0,
+        )?;
+        let diagnostic = control.join("publication-capacity-09-01");
+        io(fs::DirBuilder::new().mode(0o700).create(&diagnostic))?;
+        let bootstrap = mailbox::s23_bootstrap::Bootstrap::decode(&bounded_file(
+            &control.join("rescue-provider-retained-02/original-opened"),
+            mailbox::s23_bootstrap::MAX_BYTES as u64,
+        )?)?;
+        let (pair, catalogs) = original_sender_catalogs(bootstrap.original_kit())?;
+        let p = root.join("p");
+        let statement = wire(w::Statement::parse_for_capacity(
+            &bounded_file(
+                &p.join("send/native-4/statement"),
+                pair.capacity.max_statement() as u64,
+            )?,
+            pair.capacity,
+        ))?;
+        need(statement.kind == w::PUBLISH && statement.pair == wire(pair.identity())?)?;
+        let certificate = v::Transaction::parse(
+            &bounded_file(
+                &p.join("send/native-4/committed"),
+                pair.capacity.max_body() as u64,
+            )?,
+            &pair,
+        )?;
+        need(certificate.statement == statement && certificate.records.len() == 5)?;
+        wire(w::Committed::verify(
+            &pair,
+            statement.clone(),
+            std::array::from_fn(|i| certificate.records[i].bytes()),
+        ))?;
+        let mut outputs = Vec::new();
+        for (domain, name) in ["sa", "sb"].iter().enumerate() {
+            directory(&p.join(name))?;
+            let config = bounded_file(&p.join(name).join("config"), j::MAX_CONFIG12 as u64)?;
+            let material = bounded_file(
+                &control.join(format!(
+                    "rescue-provider-scope-probe-01/catalog-material-{domain}-1"
+                )),
+                256 * (a::MAX_PROTECTED as u64 + 4) + 16,
+            )?;
+            outputs.push(inspect_with(
+                &p.join(name).join("db"),
+                &diagnostic.join(name),
+                |db| {
+                    capacity_project(
+                        db,
+                        &catalogs[domain],
+                        &config,
+                        &material,
+                        &pair,
+                        &statement,
+                        &certificate,
+                        domain,
+                    )
+                },
+            )?);
+        }
+        for (domain, out) in outputs.iter().enumerate() {
+            println!(
+                "S23_SELECTED4_CAPACITY domain={} visible_view_only=1 historical_coverage_known=0 db_bytes_unchanged=1 current4_certificate_valid=1 known_reservations_complete=1 future_admission_proven=0 events={} event_limit={} objects={} object_limit={} bytes={} byte_limit={} publication_spent={} publication_members_held={} publication_bytes_held={} publication_transactions={} publication_transaction_limit={} prepaid_limit={} reservations_limit={} protected_sets_limit={} protected_members_limit={} protected_bytes_limit={} completion_records_limit={} completion_objects_reserved={} completion_bytes_reserved={}",
+                domain,
+                out.events,
+                c::maximum_events(&out.policy)?,
+                out.objects,
+                out.limits.objects,
+                out.bytes,
+                out.limits.bytes,
+                out.publication[0],
+                out.publication[1],
+                out.publication[2],
+                out.publication[3],
+                w::MAX_TRANSACTIONS,
+                out.policy.prepaid,
+                out.policy.lifetime_reservations,
+                out.policy.protected_sets,
+                out.policy.protected_members,
+                out.policy.protected_bytes,
+                out.policy.completion_records,
+                out.policy.completion_objects,
+                out.policy.completion_bytes
+            );
+            for (index, count) in out.accounting.iter().enumerate() {
+                println!(
+                    "S23_SELECTED4_ACCOUNTING domain={} counter={} value={}",
+                    domain, index, count
+                );
+            }
+            for (index, (objects, bytes, maximum_objects, maximum_bytes)) in
+                out.grants.iter().enumerate()
+            {
+                println!(
+                    "S23_SELECTED4_GRANT domain={} index={} objects={} bytes={} object_limit={} byte_limit={}",
+                    domain, index, objects, bytes, maximum_objects, maximum_bytes
+                );
+            }
+        }
+        drop(lock);
+        Ok(())
+    }
+
+    #[test]
+    fn s23_selected4_capacity_rejects_unknown_reservations_and_exhaustion() -> R {
+        let policy = a::Policy::s18_laboratory([1; 32], [2; 32]);
+        let limits = Limits {
+            objects: 256,
+            bytes: 17 * 1048576,
+        };
+        let mut counts = [0; 16];
+        counts[0] = 1;
+        counts[10] = 1;
+        counts[11] = 64;
+        counts[15] = 2;
+        let publication = [2, 0, 0, 1];
+        validate_capacity_counts(counts, counts, publication, 1, &policy, limits)?;
+        for index in [0, 1, 2, 9, 12, 14, 15] {
+            let mut changed = counts;
+            changed[index] += 1;
+            need(
+                validate_capacity_counts(changed, counts, publication, 1, &policy, limits).is_err(),
+            )?;
+        }
+        need(validate_capacity_counts(counts, counts, [2, 1, 0, 1], 1, &policy, limits).is_err())?;
+        need(validate_capacity_counts(counts, counts, [2, 0, 0, 17], 1, &policy, limits).is_err())?;
+        need(validate_capacity_counts(counts, counts, publication, 2, &policy, limits).is_err())?;
+        let mut exhausted = counts;
+        exhausted[6] = 161;
+        need(
+            validate_capacity_counts(exhausted, exhausted, publication, 1, &policy, limits)
+                .is_err(),
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Owner-authorized offline S23 native-2 inspection; providers stopped and independent source review required"]
+    fn s23_native2_retained_publication_readback() -> R {
+        let root = Path::new(mailbox::laboratory::PRIVATE_S23).join("rescue-01");
+        let control = root.join("control");
+        directory(&control)?;
+        let lock = private_file(&control.join("rescue-continuation.lock"), 0)?;
+        need(
+            unsafe {
+                libc::flock(
+                    std::os::fd::AsRawFd::as_raw_fd(&lock),
+                    libc::LOCK_EX | libc::LOCK_NB,
+                )
+            } == 0,
+        )?;
+        let diagnostic = control.join("publication-readback-07-01");
+        io(fs::DirBuilder::new().mode(0o700).create(&diagnostic))?;
+        let bootstrap = mailbox::s23_bootstrap::Bootstrap::decode(&bounded_file(
+            &control.join("rescue-provider-retained-02/original-opened"),
+            mailbox::s23_bootstrap::MAX_BYTES as u64,
+        )?)?;
+        let kit = bootstrap.original_kit();
+        let tag = b"PNDRS19SK\x01";
+        need(kit.starts_with(tag) && kit.len() >= tag.len() + 4)?;
+        let start = tag.len() + 4;
+        let length = u32::from_be_bytes(
+            kit[tag.len()..start]
+                .try_into()
+                .map_err(|_| Error::Invalid)?,
+        ) as usize;
+        need(length <= 4096)?;
+        let pair = wire(w::Pair::parse_for_capacity(
+            kit.get(start..start.checked_add(length).ok_or(Error::Invalid)?)
+                .ok_or(Error::Invalid)?,
+            w::Capacity::S18LabV1,
+        ))?;
+        let p = root.join("p");
+        let statement = wire(w::Statement::parse_for_capacity(
+            &bounded_file(
+                &p.join("send/native-2/statement"),
+                pair.capacity.max_statement() as u64,
+            )?,
+            pair.capacity,
+        ))?;
+        need(statement.kind == w::PUBLISH && statement.pair == wire(pair.identity())?)?;
+        let mut projections = Vec::new();
+        for (domain, name) in ["sa", "sb"].iter().enumerate() {
+            projections.push(inspect(
+                &p.join(name).join("db"),
+                &diagnostic.join(name),
+                &pair,
+                &statement,
+                domain,
+            )?);
+        }
+        for i in 0..5 {
+            let [a, b] = [projections[0].record_ids[i], projections[1].record_ids[i]];
+            need(a == ZERO || b == ZERO || a == b)?;
+        }
+        for (domain, out) in projections.iter().enumerate() {
+            println!(
+                "S23_NATIVE2_READONLY domain={} visible_view_only=1 historical_coverage_known=0 db_bytes_unchanged=1 rows_valid=1 overlap_matches=1 tx_present={} phase_bits={}{}{}{}{} certificate_valid={} head_matches={} publication_matches={} pending_matches={} charge={} members={} bytes={} spent={} transactions={}",
+                domain,
+                u8::from(out.present),
+                out.phases & 1,
+                (out.phases >> 1) & 1,
+                (out.phases >> 2) & 1,
+                (out.phases >> 3) & 1,
+                (out.phases >> 4) & 1,
+                u8::from(out.committed),
+                u8::from(out.head_matches),
+                u8::from(out.publication_matches),
+                u8::from(out.pending_matches),
+                out.charge,
+                out.members,
+                out.bytes,
+                out.spent,
+                out.transactions
+            );
+        }
+        drop(lock);
+        Ok(())
+    }
+
+    #[test]
+    fn s23_retained_readonly_wal_fixture_child() -> R {
+        if std::env::var_os("PNDR_S23_READONLY_FIXTURE_CHILD").as_deref()
+            != Some(std::ffi::OsStr::new("1"))
+        {
+            return Ok(());
+        }
+        let fixture = Fixture::new("s23-readonly")?;
+        let committed = fixture.bootstrap()?;
+        let parent = fixture.d[0].root.parent().ok_or(Error::Invalid)?;
+        for (name, raw) in [
+            ("s23-readonly-pair", wire(fixture.pair.encode())?),
+            (
+                "s23-readonly-statement",
+                wire(committed.statement().encode())?,
+            ),
+        ] {
+            use std::io::Write;
+            let mut file = io(OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(parent.join(name)))?;
+            io(file.write_all(&raw))?;
+            io(file.sync_all())?;
+        }
+        // Deliberately retain genuine durable, unflushed WAL in this disposable
+        // component fixture. No original provider or signing state is opened.
+        std::process::exit(0);
+    }
+
+    #[test]
+    fn s23_retained_readonly_publication_regression() -> R {
+        let approved_parent =
+            PathBuf::from(std::env::var_os("PNDR_S12H_PRIVATE_DIR").ok_or(Error::Invalid)?);
+        directory(&approved_parent)?;
+        // Keep every previous fixture intact. Directory creation is exclusive:
+        // a collision fails rather than reusing or overwriting old evidence.
+        let nonce = u64::from_be_bytes(random()?[..8].try_into().map_err(|_| Error::Invalid)?);
+        let parent = approved_parent.join(format!(
+            "s23-readonly-regression-{}-{nonce:016x}",
+            std::process::id()
+        ));
+        io(fs::DirBuilder::new().mode(0o700).create(&parent))?;
+        directory(&parent)?;
+        // O_NONBLOCK lets metadata reject a FIFO without waiting for a writer.
+        // This leaf belongs only to the disposable component parent.
+        use std::os::unix::ffi::OsStrExt;
+        let fifo = parent.join("s23-readonly-fifo");
+        let fifo_name =
+            std::ffi::CString::new(fifo.as_os_str().as_bytes()).map_err(|_| Error::Invalid)?;
+        need(unsafe { libc::mkfifo(fifo_name.as_ptr(), 0o600) } == 0)?;
+        need(private_file(&fifo, 1).is_err())?;
+        let mut child = io(std::process::Command::new(io(std::env::current_exe())?)
+            .args([
+                "--exact",
+                "s23_native2_readonly::s23_retained_readonly_wal_fixture_child",
+                "--nocapture",
+            ])
+            .env("PNDR_S23_READONLY_FIXTURE_CHILD", "1")
+            .env("PNDR_S12H_PRIVATE_DIR", &parent)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn())?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            if let Some(status) = io(child.try_wait())? {
+                need(status.success())?;
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(Error::Busy);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let pair = wire(w::Pair::parse(&bounded_file(
+            &parent.join("s23-readonly-pair"),
+            4096,
+        )?))?;
+        let statement = wire(w::Statement::parse(&bounded_file(
+            &parent.join("s23-readonly-statement"),
+            51200,
+        )?))?;
+        let a_db = parent.join("pub-s23-readonly-a/db");
+        let b_db = parent.join("pub-s23-readonly-b/db");
+        let before = fingerprint(&a_db)?;
+        need(before.iter().any(|(name, (size, _))| {
+            Path::new(name)
+                .extension()
+                .is_some_and(|extension| extension == "log")
+                && *size > 0
+        }))?;
+        let a = inspect(&a_db, &parent.join("s23-readonly-a"), &pair, &statement, 0)?;
+        need(
+            a.phases == 31
+                && a.committed
+                && a.head_matches
+                && a.publication_matches
+                && !a.pending_matches,
+        )?;
+        let b = inspect(&b_db, &parent.join("s23-readonly-b"), &pair, &statement, 1)?;
+        need(b.phases == 15 && !b.committed && b.head_matches && b.publication_matches)?;
+        need(before == fingerprint(&a_db)?)?;
+        let opts = rocksdb::Options::default();
+        let tx_key = key(b't', &wire(statement.identity())?);
+        // Corruption is introduced only in this disposable component fixture.
+        let mut db = rocksdb::DB::open(&opts, &a_db).map_err(|_| Error::Invalid)?;
+        let original_tx = db
+            .get(&tx_key)
+            .map_err(|_| Error::Invalid)?
+            .ok_or(Error::Invalid)?;
+        // Real signatures are checked before peer-chain coherence. Re-sign a
+        // copied fixture chain with disposable public test keys, deliberately
+        // breaking one peer link while preserving each signature and binding.
+        {
+            use ed25519_dalek::{Signer, SigningKey};
+            let signers = [
+                SigningKey::from_bytes(&[91; 32]),
+                SigningKey::from_bytes(&[92; 32]),
+            ];
+            let mut test_pair = pair.clone();
+            for i in 0..2 {
+                test_pair.domains[i].key = signers[i].verifying_key().to_bytes();
+                test_pair.domains[i].service = *p::Pin::new(
+                    pair.original[..32].try_into().map_err(|_| Error::Invalid)?,
+                    test_pair.domains[i].key,
+                    &Metrics::default(),
+                )?
+                .service();
+            }
+            let mut test_statement = statement.clone();
+            test_statement.pair = wire(test_pair.identity())?;
+            let mut records: [Option<w::Record>; 5] = std::array::from_fn(|_| None);
+            for i in 0..5 {
+                let id = original_tx[i * 32..(i + 1) * 32]
+                    .try_into()
+                    .map_err(|_| Error::Invalid)?;
+                let old = wire(w::Record::parse(&exact(&db, &key(b'y', &id), 243)?, &pair))?;
+                let mut fields = old.fields().clone();
+                fields.pair = test_statement.pair;
+                fields.statement = wire(test_statement.identity())?;
+                fields.peer_record = if i == 0 {
+                    ZERO
+                } else {
+                    records[i - 1].as_ref().ok_or(Error::Invalid)?.identity()
+                };
+                if let Some(previous) = match i {
+                    2 => Some(0),
+                    3 => Some(1),
+                    4 => Some(2),
+                    _ => None,
+                } {
+                    fields.previous = records[previous].as_ref().ok_or(Error::Invalid)?.identity();
+                }
+                if i == 3 {
+                    fields.peer_record = [99; 32];
+                }
+                let mut raw = wire(fields.body())?;
+                raw.extend(
+                    signers[fields.domain as usize]
+                        .sign(&w::signature_message(&raw))
+                        .to_bytes(),
+                );
+                records[i] = Some(wire(w::Record::parse(&raw, &test_pair))?);
+            }
+            need(validate_records(&test_pair, &test_statement, &records).is_err())?;
+        }
+        let record_key = key(
+            b'y',
+            &original_tx[..32].try_into().map_err(|_| Error::Invalid)?,
+        );
+        let original = db
+            .get(&record_key)
+            .map_err(|_| Error::Invalid)?
+            .ok_or(Error::Invalid)?;
+        let mut corrupt = original.clone();
+        *corrupt.last_mut().ok_or(Error::Invalid)? ^= 1;
+        db.put(&record_key, corrupt).map_err(|_| Error::Invalid)?;
+        drop(db);
+        need(
+            inspect(
+                &a_db,
+                &parent.join("s23-readonly-signature"),
+                &pair,
+                &statement,
+                0,
+            )
+            .is_err(),
+        )?;
+        db = rocksdb::DB::open(&opts, &a_db).map_err(|_| Error::Invalid)?;
+        db.put(&record_key, original).map_err(|_| Error::Invalid)?;
+        db.put(&tx_key, vec![0; 185]).map_err(|_| Error::Invalid)?;
+        drop(db);
+        need(
+            inspect(
+                &a_db,
+                &parent.join("s23-readonly-bound"),
+                &pair,
+                &statement,
+                0,
+            )
+            .is_err(),
+        )?;
+        db = rocksdb::DB::open(&opts, &a_db).map_err(|_| Error::Invalid)?;
+        db.put(&tx_key, original_tx).map_err(|_| Error::Invalid)?;
+        db.put(b"m\x01\x02", [1; 32]).map_err(|_| Error::Invalid)?;
+        drop(db);
+        need(
+            inspect(
+                &a_db,
+                &parent.join("s23-readonly-active"),
+                &pair,
+                &statement,
+                0,
+            )
+            .is_err(),
+        )?;
+        db = rocksdb::DB::open(&opts, &a_db).map_err(|_| Error::Invalid)?;
+        db.delete(b"m\x01\x02").map_err(|_| Error::Invalid)?;
+        db.create_cf("unapproved", &opts)
+            .map_err(|_| Error::Invalid)?;
+        drop(db);
+        need(inspect(&a_db, &parent.join("s23-readonly-cf"), &pair, &statement, 0).is_err())?;
+        Ok(())
+    }
 }

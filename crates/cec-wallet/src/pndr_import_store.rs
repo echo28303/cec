@@ -70,6 +70,24 @@ fn state_key(sequence: u64) -> Result<CurrentIndexKey> {
     CurrentIndexKey::new(&sequence_key(STATE, sequence))
 }
 
+/// Call-local intake DATA. Construction rechecks the current retained cursor;
+/// no value here authenticates an envelope, native output or spending authority.
+pub(crate) struct PlannedDelivery {
+    data: DeliveryData,
+    state: DeliveryState,
+    progress: ImportProgress,
+    generation: u64,
+    fresh: bool,
+}
+impl PlannedDelivery {
+    pub(crate) fn data(&self) -> &DeliveryData {
+        &self.data
+    }
+    pub(crate) fn state(&self) -> DeliveryState {
+        self.state.clone()
+    }
+}
+
 impl WalletStore {
     /// Negative guard fixture only. This does not install a note or mint public
     /// authority, and no corresponding production mutation API exists.
@@ -121,30 +139,34 @@ impl WalletStore {
         self.ensure_committed()?;
         self.required(state_key(sequence)?.as_bytes())
     }
-    pub(crate) fn pndr_retain_delivery(
+    pub(crate) fn pndr_plan_delivery(
         &mut self,
         cursor: &[u8],
         frame: &[u8],
         reference: Option<&[u8]>,
         disposition: ImportDisposition,
-    ) -> Result<u64> {
+    ) -> Result<PlannedDelivery> {
         self.ensure_committed()?;
         if cursor.len() > 512 || frame.len() != 1875 || reference.is_some_and(|r| r.len() != 1238) {
             return Err(WalletError::Limit);
         }
         let mut progress = self.pndr_progress()?;
-        // Exact replay of the current delivery cursor is idempotent. Reusing a
-        // cursor for different bytes is not silently accepted; a genuinely new
-        // cursor remains a new delivery observation, even for the same note.
         if progress.delivered != 0 && progress.cursor == cursor {
-            let retained = self.pndr_delivery(progress.delivered)?;
-            if retained.cursor != cursor
-                || retained.frame != frame
-                || retained.reference.as_deref() != reference
+            let data = self.pndr_delivery(progress.delivered)?;
+            if data.cursor != cursor
+                || data.frame != frame
+                || data.reference.as_deref() != reference
             {
                 return Err(WalletError::Artifact);
             }
-            return Ok(progress.delivered);
+            let state = self.pndr_delivery_state(progress.delivered)?;
+            return Ok(PlannedDelivery {
+                data,
+                state,
+                progress,
+                generation: self.generation(),
+                fresh: false,
+            });
         }
         let sequence = progress
             .delivered
@@ -161,14 +183,40 @@ impl WalletStore {
             next_payment: 0,
             nullifier: None,
         };
-        let mut batch = self.batch();
-        batch.retained(sequence_key(DELIVERY, sequence), &data)?;
-        batch.current(state_key(sequence)?, &state)?;
         progress.delivered = sequence;
         progress.cursor = cursor.to_vec();
-        batch.current(CurrentIndexKey::new(PROGRESS)?, &progress)?;
+        Ok(PlannedDelivery {
+            data,
+            state,
+            progress,
+            generation: self.generation(),
+            fresh: true,
+        })
+    }
+    pub(crate) fn pndr_retain_delivery(
+        &mut self,
+        cursor: &[u8],
+        frame: &[u8],
+        reference: Option<&[u8]>,
+        disposition: ImportDisposition,
+    ) -> Result<u64> {
+        let planned = self.pndr_plan_delivery(cursor, frame, reference, disposition)?;
+        let sequence = planned.data.sequence;
+        if !planned.fresh {
+            return Ok(sequence);
+        }
+        let mut batch = self.batch();
+        Self::append_delivery_data(&mut batch, &planned)?;
+        batch.current(state_key(sequence)?, &planned.state)?;
+        batch.current(CurrentIndexKey::new(PROGRESS)?, &planned.progress)?;
         self.commit(batch)?;
         Ok(sequence)
+    }
+    fn append_delivery_data(batch: &mut Batch, planned: &PlannedDelivery) -> Result<()> {
+        if planned.fresh {
+            batch.retained(sequence_key(DELIVERY, planned.data.sequence), &planned.data)?;
+        }
+        Ok(())
     }
     pub(crate) fn pndr_association(&mut self, nf: &Id) -> Result<Option<ImportAssociation>> {
         self.ensure_committed()?;
@@ -191,11 +239,37 @@ impl WalletStore {
     ) -> Result<ImportDisposition> {
         self.ensure_committed()?;
         let old = self.pndr_delivery_state(sequence)?;
-        let mut progress = self.pndr_progress()?;
+        let progress = self.pndr_progress()?;
+        let disposition = state.disposition;
+        let mut batch = self.batch();
+        if self.append_import(
+            &mut batch,
+            sequence,
+            &old,
+            progress,
+            state,
+            note,
+            association,
+            spend,
+        )? {
+            self.commit(batch)?;
+        }
+        Ok(disposition)
+    }
+    fn append_import(
+        &mut self,
+        batch: &mut Batch,
+        sequence: u64,
+        old: &DeliveryState,
+        mut progress: ImportProgress,
+        state: DeliveryState,
+        note: Option<NoteData>,
+        association: Option<ImportAssociation>,
+        spend: Option<OwnedSpendData>,
+    ) -> Result<bool> {
         if sequence == 0 || sequence > progress.delivered {
             return Err(WalletError::Artifact);
         }
-        let mut batch = self.batch();
         if let (Some(note), Some(mut association)) = (note, association) {
             if note.nullifier != association.nullifier
                 || note.commitment != association.commitment
@@ -222,7 +296,7 @@ impl WalletStore {
                 {
                     return Err(WalletError::Note);
                 }
-                self.stage_note(&mut batch, &note)?;
+                self.stage_note(batch, &note)?;
                 batch.retained(key(b"p/nd1-native/", &note.nullifier), &association)?;
                 batch.retained(output, &note.nullifier)?;
             }
@@ -241,7 +315,7 @@ impl WalletStore {
             // Cursor-only revisit of an already selected import whose old
             // delivery key is currently unavailable. No financial write occurs.
             let nf = state.nullifier.ok_or(WalletError::Artifact)?;
-            if old != state
+            if *old != state
                 || self.pndr_association(&nf)?.is_none()
                 || self.note_data(&nf)?.is_none()
             {
@@ -252,13 +326,13 @@ impl WalletStore {
         // above. An identical unspent import needs no new private head or remote
         // publication; changed spent/history/progress data still commits below.
         if state.disposition == ImportDisposition::Imported
-            && old == state
+            && *old == state
             && progress.reconciled == sequence
             && batch.retained.is_empty()
             && batch.current.is_empty()
             && batch.removed.is_empty()
         {
-            return Ok(state.disposition);
+            return Ok(false);
         }
         if old.disposition != ImportDisposition::Imported
             && state.disposition == ImportDisposition::Imported
@@ -271,7 +345,53 @@ impl WalletStore {
         progress.reconciled = sequence;
         batch.current(state_key(sequence)?, &state)?;
         batch.current(CurrentIndexKey::new(PROGRESS)?, &progress)?;
-        self.commit(batch)?;
-        Ok(state.disposition)
+        Ok(true)
+    }
+
+    /// Actor-validated ordinary sender completion, selected in one private
+    /// transaction. Pending intake is not separately selected: its exact source
+    /// frames already exist in the durable outbox, and DeliveryData is retained
+    /// together with the final native imported note and retirement history.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn pndr_complete_sender_import(
+        &mut self,
+        tx: Id,
+        consumed: &[Id],
+        planned: PlannedDelivery,
+        state: DeliveryState,
+        note: NoteData,
+        association: ImportAssociation,
+    ) -> Result<()> {
+        self.ensure_committed()?;
+        if self.generation() != planned.generation {
+            return Err(WalletError::JournalRollback);
+        }
+        if state.disposition != ImportDisposition::Imported
+            || state.nullifier != Some(note.nullifier)
+            || !note.internal
+            || note.action != 1
+            || note.origin != tx
+            || association.tid != tx
+            || consumed.contains(&note.nullifier)
+        {
+            return Err(WalletError::Note);
+        }
+        let mut batch = self.batch();
+        let retired = self.append_included(&mut batch, tx, None, consumed, None)?;
+        Self::append_delivery_data(&mut batch, &planned)?;
+        let imported = self.append_import(
+            &mut batch,
+            planned.data.sequence,
+            &planned.state,
+            planned.progress,
+            state,
+            Some(note),
+            Some(association),
+            None,
+        )?;
+        if retired || imported {
+            self.commit(batch)?;
+        }
+        Ok(())
     }
 }

@@ -26,6 +26,9 @@ use tokio::{
 mod bench;
 #[path = "http_guarded_budget.rs"]
 mod guarded_budget;
+#[path = "http_guarded_diagnostic.rs"]
+mod guarded_diagnostic;
+use guarded_diagnostic::{Diagnostic, Stage};
 #[path = "http_unix.rs"]
 mod unix;
 pub use unix::{UnixServer, serve_unix, serve_unix_guarded_local, validate_unix_listener_path};
@@ -294,6 +297,7 @@ pub async fn post_raw_private(
         authorization,
         None,
         None,
+        None,
         || Ok(()),
     )
     .await
@@ -310,6 +314,15 @@ async fn private_stream_until(
     config: &PrivateTorConfig,
     endpoint: &PrivateEndpoint,
     parent_deadline: Option<Instant>,
+) -> Result<tokio::net::UnixStream> {
+    private_stream_observed(config, endpoint, parent_deadline, None).await
+}
+
+async fn private_stream_observed(
+    config: &PrivateTorConfig,
+    endpoint: &PrivateEndpoint,
+    parent_deadline: Option<Instant>,
+    diagnostic: Option<&Diagnostic>,
 ) -> Result<tokio::net::UnixStream> {
     let deadline = Instant::now()
         .checked_add(config.handshake_timeout())
@@ -332,6 +345,9 @@ async fn private_stream_until(
             // Fixed classes only: no destination, path, credentials or request.
             // Qualification captures stderr privately; public API errors stay
             // unchanged and never imply that an earlier operation was unseen.
+            if let Some(diagnostic) = diagnostic {
+                diagnostic.transport(error);
+            }
             eprintln!("{}", private_connect_diagnostic(error));
             Code::Unavailable
         })?;
@@ -445,8 +461,12 @@ async fn post_private_body<F: FnMut() -> Result<()>>(
     authorization: Option<&str>,
     deadline: Option<Instant>,
     io_budget: Option<guarded_budget::Budget>,
+    diagnostic: Option<&Diagnostic>,
     mut guard: F,
 ) -> Result<Vec<u8>> {
+    if let Some(diagnostic) = diagnostic {
+        diagnostic.stage(Stage::RequestValidation);
+    }
     if path != "/v0"
         || body.len() > MAX_RESPONSE
         || max_response == 0
@@ -464,10 +484,16 @@ async fn post_private_body<F: FnMut() -> Result<()>>(
         return Err(Code::Malformed);
     }
     drop(request);
+    if let Some(diagnostic) = diagnostic {
+        diagnostic.stage(Stage::InitialGuard);
+    }
     guard()?;
+    if let Some(diagnostic) = diagnostic {
+        diagnostic.stage(Stage::SocksConnect);
+    }
     // Phase caps remain distinct, but aggregate callers must fit both phases
     // inside their original deadline. Cancellation never implies nondelivery.
-    let stream = private_stream_until(config, endpoint, deadline).await?;
+    let stream = private_stream_observed(config, endpoint, deadline, diagnostic).await?;
     let timeout = match (deadline, io_budget.is_some()) {
         (Some(end), false) => timeout.min(remaining_private(end)?),
         _ => timeout,
@@ -475,7 +501,11 @@ async fn post_private_body<F: FnMut() -> Result<()>>(
     if let Some(budget) = &io_budget {
         // SOCKS and its initial authorization are outside the HTTP I/O phase.
         // The entire original I/O allowance must still fit before it begins.
-        budget.start(timeout)?;
+        budget.start(timeout).inspect_err(|_| {
+            if let Some(diagnostic) = diagnostic {
+                diagnostic.budget_refused();
+            }
+        })?;
     }
     let write_budget = io_budget.clone();
     let task = async {
@@ -484,11 +514,22 @@ async fn post_private_body<F: FnMut() -> Result<()>>(
                 stream,
                 budget: write_budget.clone(),
             },
-            guard: Box::new(move || match &write_budget {
-                Some(budget) => budget.guard(&mut guard),
-                None => guard(),
+            guard: Box::new(move || {
+                let result = match &write_budget {
+                    Some(budget) => budget.guard(&mut guard),
+                    None => guard(),
+                };
+                if result.is_err() {
+                    if let Some(diagnostic) = diagnostic {
+                        diagnostic.budget_refused();
+                    }
+                }
+                result
             }),
         };
+        if let Some(diagnostic) = diagnostic {
+            diagnostic.stage(Stage::HttpHandshake);
+        }
         let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
             .await
             .map_err(|_| Code::Unavailable)?;
@@ -506,14 +547,26 @@ async fn post_private_body<F: FnMut() -> Result<()>>(
             let request = builder
                 .body(Full::new(Bytes::from(body)))
                 .map_err(|_| Code::Malformed)?;
+            if let Some(diagnostic) = diagnostic {
+                diagnostic.stage(Stage::HttpSendResponse);
+            }
             let response = sender
                 .send_request(request)
                 .await
                 .map_err(|_| Code::Unavailable)?;
             // Hyper's connection API does not follow redirects. Treat every
             // non-success status as failure without opening another stream.
+            if let Some(diagnostic) = diagnostic {
+                diagnostic.http_status(response.status().as_u16());
+            }
             if !response.status().is_success() {
+                if let Some(diagnostic) = diagnostic {
+                    diagnostic.stage(Stage::HttpStatus);
+                }
                 return Err(Code::Unavailable);
+            }
+            if let Some(diagnostic) = diagnostic {
+                diagnostic.stage(Stage::HttpBody);
             }
             let raw = Limited::new(response.into_body(), max_response)
                 .collect()
@@ -532,7 +585,15 @@ async fn post_private_body<F: FnMut() -> Result<()>>(
         }
     };
     match io_budget {
-        Some(budget) => guarded_budget::run(&budget, task).await,
+        Some(budget) => {
+            let result = guarded_budget::run(&budget, task).await;
+            if result.is_err() && budget.check().is_err() {
+                if let Some(diagnostic) = diagnostic {
+                    diagnostic.budget_refused();
+                }
+            }
+            result
+        }
         None => tokio::time::timeout(timeout, task)
             .await
             .map_err(|_| Code::Unavailable)?,
@@ -570,6 +631,7 @@ pub async fn post_guarded_private<F: FnMut() -> Result<()>>(
         None,
         None,
         None,
+        None,
         guard,
     )
     .await?;
@@ -603,6 +665,7 @@ pub async fn post_private_until(
         timeout,
         None,
         Some(deadline),
+        None,
         None,
         || Ok(()),
     )
@@ -646,47 +709,65 @@ pub fn post_blocking_guarded_private_until<F: FnMut() -> Result<()>>(
     deadline: Instant,
     mut guard: F,
 ) -> Result<Response> {
-    let body = serde_json::to_vec(request).map_err(|_| Code::Malformed)?;
-    let mut initial_guard = true;
+    let diagnostic = Diagnostic::new(deadline);
     let io_budget = guarded_budget::Budget::new(deadline);
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|_| Code::Unavailable)?
-        .block_on(async {
-            let raw = post_private_body(
-                config,
-                endpoint,
-                "/v0",
-                body,
-                max_response,
-                timeout,
-                None,
-                Some(deadline),
-                Some(io_budget.clone()),
-                || {
-                    remaining_private(deadline)?;
-                    guard()?;
-                    let left = remaining_private(deadline)?;
-                    if initial_guard {
-                        initial_guard = false;
-                        let required = config
-                            .handshake_timeout()
-                            .checked_add(timeout)
-                            .ok_or(Code::Unavailable)?;
-                        if left < required {
-                            return Err(Code::Unavailable);
-                        }
-                    }
-                    Ok(())
-                },
-            )
-            .await?;
-            let response = serde_json::from_slice(&raw).map_err(|_| Code::Malformed);
-            // Decoding is I/O-phase work too; it never earns guard credit.
-            io_budget.check()?;
-            response
-        })
+    let result = (|| {
+        let body = serde_json::to_vec(request).map_err(|_| Code::Malformed)?;
+        let mut initial_guard = true;
+        diagnostic.stage(Stage::Runtime);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| Code::Unavailable)?
+            .block_on(async {
+                let raw = post_private_body(
+                    config,
+                    endpoint,
+                    "/v0",
+                    body,
+                    max_response,
+                    timeout,
+                    None,
+                    Some(deadline),
+                    Some(io_budget.clone()),
+                    Some(&diagnostic),
+                    || {
+                        diagnostic.guard(initial_guard, || {
+                            remaining_private(deadline)
+                                .inspect_err(|_| diagnostic.budget_refused())?;
+                            guard()?;
+                            let left = remaining_private(deadline)
+                                .inspect_err(|_| diagnostic.budget_refused())?;
+                            if initial_guard {
+                                initial_guard = false;
+                                let required = config
+                                    .handshake_timeout()
+                                    .checked_add(timeout)
+                                    .ok_or(Code::Unavailable)?;
+                                if left < required {
+                                    diagnostic.budget_refused();
+                                    return Err(Code::Unavailable);
+                                }
+                            }
+                            Ok(())
+                        })
+                    },
+                )
+                .await?;
+                diagnostic.stage(Stage::Decode);
+                let response = serde_json::from_slice(&raw).map_err(|_| Code::Malformed);
+                // Decoding is I/O-phase work too; it never earns guard credit.
+                io_budget
+                    .check()
+                    .inspect_err(|_| diagnostic.budget_refused())?;
+                response
+            })
+    })();
+    if let Err(error) = result {
+        // Fixed fields only, before wallet/API callers collapse this result.
+        eprintln!("{}", diagnostic.line(error, io_budget.remaining_ms()));
+    }
+    result
 }
 
 pub fn post_blocking_private(
@@ -833,6 +914,11 @@ enum ConnectionProfile {
     GuardedLocal,
 }
 
+// Explicitly admitted local PNDR completion may perform several fresh remote
+// guards before writing headers. This finite cap does not change ordinary HTTP
+// admission or the thirty-second handler/response allowance after the body.
+const GUARDED_LOCAL_CONNECTION_SECONDS: u64 = 21_600;
+
 // Both selected listener types use exactly the same HTTP parser and limits.
 async fn serve_connection<S, F, Fut>(stream: S, max_body: usize, handler: Arc<F>)
 where
@@ -862,7 +948,11 @@ async fn serve_connection_profile<S, F, Fut>(
     Fut: Future<Output = Response> + Send + 'static,
 {
     let guarded = matches!(profile, ConnectionProfile::GuardedLocal);
-    let connection_allowance = Duration::from_secs(if guarded { 3300 } else { 30 });
+    let connection_allowance = Duration::from_secs(if guarded {
+        GUARDED_LOCAL_CONNECTION_SECONDS
+    } else {
+        30
+    });
     let budget = if guarded {
         match accepted_at
             .checked_add(connection_allowance)
@@ -917,7 +1007,11 @@ async fn serve_connection_profile<S, F, Fut>(
         .max_headers(32)
         .max_buf_size(16 * 1024)
         .timer(TokioTimer::new())
-        .header_read_timeout(Duration::from_secs(if guarded { 3300 } else { 5 }));
+        .header_read_timeout(Duration::from_secs(if guarded {
+            GUARDED_LOCAL_CONNECTION_SECONDS
+        } else {
+            5
+        }));
     if let Some(budget) = budget {
         let stream = guarded_budget::BudgetIo {
             stream,
@@ -1172,6 +1266,64 @@ mod tests {
             .unwrap();
         assert!(application.is_empty());
         assert!(matches!(client.await.unwrap(), Err(Code::Unavailable)));
+    }
+
+    #[tokio::test]
+    async fn guarded_http_diagnostic_preserves_status_before_api_collapse() {
+        let fixture = PrivateFixture::new();
+        let peer = async {
+            let mut stream = component_socks(&fixture.listener).await;
+            let mut received = Vec::new();
+            let mut buffer = [0u8; 1024];
+            while !received.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                let count = stream.read(&mut buffer).await.unwrap();
+                assert!(count > 0);
+                received.extend_from_slice(&buffer[..count]);
+            }
+            stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let diagnostic = Diagnostic::new(deadline);
+        let budget = guarded_budget::Budget::new(deadline);
+        let mut initial = true;
+        let client = post_private_body(
+            &fixture.config,
+            &fixture.endpoint,
+            "/v0",
+            serde_json::to_vec(&Request::GetHealth).unwrap(),
+            1024,
+            Duration::from_secs(2),
+            None,
+            Some(deadline),
+            Some(budget.clone()),
+            Some(&diagnostic),
+            || {
+                let result = diagnostic.guard(initial, || Ok(()));
+                initial = false;
+                result
+            },
+        );
+        let (result, ()) = tokio::join!(client, peer);
+        assert!(matches!(result, Err(Code::Unavailable)));
+        let line = diagnostic.line(result.unwrap_err(), budget.remaining_ms());
+        assert!(line.starts_with("API_GUARDED_HTTP_DIAGNOSTIC stage=HTTP_STATUS class=UNAVAILABLE api_code=19 http_status=503 socks_reply=UNKNOWN initial_guard_count=1 write_guard_count="));
+        assert!(line.ends_with("handler_entry=UNKNOWN remote_receipt=UNKNOWN"));
+        assert!(!line.contains("write_guard_count=0 "));
+        assert!(!line.contains("io_remaining_ms=UNKNOWN"));
+        assert!(!line.contains(&fixture.endpoint.hostname()));
+        assert!(!line.contains(&fixture.root.display().to_string()));
+        // The projection contains only closed labels and unsigned numbers.
+        for field in line.split_whitespace().skip(1) {
+            let (key, value) = field.split_once('=').unwrap();
+            match key {
+                "stage" => assert_eq!(value, "HTTP_STATUS"),
+                "class" => assert_eq!(value, "UNAVAILABLE"),
+                "socks_reply" | "handler_entry" | "remote_receipt" => assert_eq!(value, "UNKNOWN"),
+                _ => {
+                    value.parse::<u128>().unwrap();
+                }
+            }
+        }
     }
 
     #[test]

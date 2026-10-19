@@ -922,10 +922,20 @@ def envelope_process_tasks(path, selected, *, start_ticks=None, parent_pid=None)
     return envelope_task_observation(path, observe, start_ticks=start_ticks, parent_pid=parent_pid)
 
 
+def s23_runtime_artifact_store(root):
+    spec = importlib.util.spec_from_file_location("cec_s23_runtime_artifacts", ROOT / "scripts/cec_artifacts.py")
+    artifacts = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(artifacts)
+    return artifacts.Store(Path(root), create=False)
+
+
 class Run:
-    def __init__(self, path: Path, *, context: RunContext | None = None):
+    def __init__(self, path: Path, *, context: RunContext | None = None,
+                 runtime_selection: Path | None = None, runtime_selection_sha256: str | None = None):
         require(context is None or type(context) is RunContext, "RUN_CONTEXT_TYPE")
         self._context = context
+        self._runtime_binaries = {}
+        self.runtime_selection = None
         self.path = path.resolve(strict=True)
         require(self.path.is_relative_to((ROOT / ".local").resolve()), "RUN_OUTSIDE_IGNORED_LOCAL_TREE")
         private(self.path, True)
@@ -968,8 +978,103 @@ class Run:
                     and not (self.path / "guarded-engine-provenance.json").exists()
                     and all("native_guard_directory" not in item for item in self.manifest["validators"]),
                     "RUN_ENGINE_GUARD_DOWNGRADE")
+        if runtime_selection is not None or runtime_selection_sha256 is not None:
+            self._select_s23_executables(runtime_selection, runtime_selection_sha256)
         if context is not None:
             context.bind(self)
+
+    def _select_s23_executables(self, path, expected_sha256):
+        """Explicit S23 same-state upgrade; never replace an original run input."""
+        scope = ROOT / ".local/CEC-PNDR/S23/attempt-01/rescue-01"
+        require(self.path == scope / "n" and path is not None
+                and isinstance(expected_sha256, str)
+                and re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is not None,
+                "S23_RUNTIME_SELECTION_SCOPE")
+        path = Path(path)
+        require(path.is_absolute() and path.resolve(strict=True) == path
+                and path.parent == scope / "control" and not path.is_symlink(),
+                "S23_RUNTIME_SELECTION_PATH")
+        private(path)
+        require(digest(path) == expected_sha256, "S23_RUNTIME_SELECTION_PIN")
+        value = read_json(path, 32768)
+        require(type(value) is dict and set(value) - {"reviewed_selection_file"} == {
+            "schema", "run", "original_manifest_sha256", "runtime_build_id", "artifact_store",
+            "owner_prompt_sha256", "reviewed_selection_sha256", "roles"}
+            and value["schema"] == "cec-pndr-s23-executable-selection-v1"
+            and value["run"] == str(self.path)
+            and value["original_manifest_sha256"] == self.manifest_hash
+            and all(isinstance(value.get(key), str)
+                    and re.fullmatch(r"[0-9a-f]{64}", value[key]) is not None for key in (
+                        "runtime_build_id", "owner_prompt_sha256", "reviewed_selection_sha256"))
+            and type(value["roles"]) is dict and set(value["roles"]) == {"node", "generator", "driver"},
+            "S23_RUNTIME_SELECTION_SCHEMA")
+        review_name = value.get("reviewed_selection_file", "runtime-selection-review.json")
+        if "reviewed_selection_file" in value:
+            require(isinstance(review_name, str)
+                    and re.fullmatch(r"runtime-selection-review-(?:0[1-9]|[1-9][0-9]+)\.json", review_name) is not None,
+                    "S23_RUNTIME_REVIEW_FILE")
+        review_path = scope / "control" / review_name
+        private(review_path)
+        require(digest(review_path) == value["reviewed_selection_sha256"], "S23_RUNTIME_REVIEW_PIN")
+        review = read_json(review_path, 65536)
+        require(type(review) is dict and review.get("status") == "PASS"
+                and review.get("runtime_build_id") == value["runtime_build_id"]
+                and review.get("owner_prompt_sha256") == value["owner_prompt_sha256"]
+                and review.get("selected_roles") == {role: row.get("sha256")
+                    for role, row in value["roles"].items() if type(row) is dict},
+                "S23_RUNTIME_REVIEW_BINDING")
+        store = s23_runtime_artifact_store(value["artifact_store"])
+        require(str(store.root) == value["artifact_store"], "S23_RUNTIME_STORE_PATH")
+        _, build = store.select(value["runtime_build_id"])
+        for role in ("engine", "engine_guard", "helper"):
+            require(build["roles"].get(role, {}).get("sha256")
+                    == self.manifest["binaries"][role]["sha256"], "S23_RUNTIME_PRESERVED_ROLE")
+        selected = {}
+        for role, row in value["roles"].items():
+            require(type(row) is dict and set(row) == {"path", "sha256"}
+                    and build["roles"].get(role, {}).get("sha256") == row["sha256"],
+                    "S23_RUNTIME_ROLE_PIN")
+            executable = store.verify(row["sha256"], build["roles"][role]["bytes"])
+            require(str(executable) == row["path"], "S23_RUNTIME_OBJECT_PATH")
+            selected[role] = row
+        for role in ("node", "generator"):
+            provenance = build.get("provenance", {}).get("roles", {}).get(role, {})
+            sources = provenance.get("source_expected")
+            require("pndr-local-network-candidate" in provenance.get("features", [])
+                    and type(sources) is dict and sources, "S23_RUNTIME_SOURCE_PROVENANCE")
+            for name, expected in sources.items():
+                require(isinstance(name, str) and name.startswith(("C/", "S/")),
+                        "S23_RUNTIME_SOURCE_PATH")
+                base = ROOT if name.startswith("C/") else SUPPORT
+                relative = Path(name[2:])
+                require(not relative.is_absolute() and relative.parts
+                        and all(part not in ("..", ".local", ".git") for part in relative.parts),
+                        "S23_RUNTIME_SOURCE_PATH")
+                source = base / relative
+                require(source.resolve(strict=True).is_relative_to(base)
+                        and digest(source) == expected, "S23_RUNTIME_SOURCE_CHANGED")
+        require(selected["driver"]["sha256"] == digest(Path(__file__)),
+                "S23_RUNTIME_EXECUTING_DRIVER")
+        require(digest(path) == expected_sha256, "S23_RUNTIME_SELECTION_CHANGED")
+        require(digest(review_path) == value["reviewed_selection_sha256"], "S23_RUNTIME_REVIEW_CHANGED")
+        self._runtime_binaries = selected
+        self.runtime_selection = {"path": str(path), "sha256": expected_sha256,
+                                  "owner_prompt_sha256": value["owner_prompt_sha256"]}
+
+    def require_s23_runtime_authority(self):
+        if getattr(self, "runtime_selection", None) is None:
+            return
+        require(digest(Path(self.runtime_selection["path"])) == self.runtime_selection["sha256"],
+                "S23_RUNTIME_SELECTION_CHANGED")
+        authority = read_json(SUPPORT / "programs/CEC-PNDR/conformance/s23/RESCUE-AUTHORITY.json", 32768)
+        require(authority.get("execution_authorized") is True
+                and authority.get("selected_root") == "C/.local/CEC-PNDR/S23/attempt-01/rescue-01"
+                and all(authority.get(key) is False for key in ("public_admission", "public_tor", "real_funds"))
+                and authority.get("retained_continuations", {}).get("evidence_driven_same_state") is True
+                and authority.get("retained_continuations", {}).get("maximum") is None
+                and authority.get("next") == {"slice": "S24", "execution_authorized": False}
+                and authority.get("completion_amendment", {}).get("owner_prompt_sha256")
+                    == self.runtime_selection["owner_prompt_sha256"], "S23_RUNTIME_AUTHORITY")
 
     def require_network_identity(self) -> str:
         require("network_id_hex" in self.manifest, "NETWORK_IDENTITY_REQUIRED")
@@ -1005,9 +1110,17 @@ class Run:
         return request(address, body, token=token, timeout=timeout)
 
     def binary(self, name: str) -> str:
+        if name in getattr(self, "_runtime_binaries", {}):
+            row = self._runtime_binaries[name]
+            require(digest(Path(row["path"])) == row["sha256"], "S23_RUNTIME_BINARY_CHANGED")
+            return row["path"]
         return str(self.path / self.manifest["binaries"][name]["file"])
 
+    def binary_sha256(self, name: str) -> str:
+        return getattr(self, "_runtime_binaries", {}).get(name, self.manifest["binaries"][name])["sha256"]
+
     def require_reference_signing(self) -> None:
+        self.require_s23_runtime_authority()
         # Legacy runs remain readable and stoppable. This check deliberately
         # precedes every current-driver signing launch and cannot migrate keys.
         require(not (self.path / "LOCAL-APP-TEST.json").exists(), "APPLICATION_ONLY_TEST_HISTORY_HAS_NO_NATIVE_CHAIN")
@@ -1027,7 +1140,7 @@ class Run:
             require(self.manifest["immutable_files_sha256"].get(relative) == actual
                     and actual == expected[name], "RUN_ACTIVE_PROFILE_ARTIFACT_MISMATCH")
         generator = Path(self.binary("generator"))
-        expected_binary = self.manifest["binaries"]["generator"]["sha256"]
+        expected_binary = self.binary_sha256("generator")
         context = getattr(self, "_context", None)
         identity, _, _ = (reference_profile_identity(generator, expected_binary) if context is None
             else context.call("profile_query", self, generator, expected_binary))
@@ -1037,8 +1150,9 @@ class Run:
         generated = require_generated_profile(self.path, identity)
         require(self.manifest.get("profile_id_hex") == generated["profile_id_hex"]
                 and generated.get("config_hash_hex") == self.manifest["config_hash_hex"]
-                and self.manifest.get("driver_sha256") == identity["driver_sha256"]
-                and self.manifest["binaries"].get("driver", {}).get("sha256") == identity["driver_sha256"]
+                and (getattr(self, "runtime_selection", None) is not None
+                     or self.manifest.get("driver_sha256") == identity["driver_sha256"])
+                and self.binary_sha256("driver") == identity["driver_sha256"]
                 and digest(Path(self.binary("driver"))) == identity["driver_sha256"],
                 "RUN_ACTIVE_PROFILE_IDENTITY_MISMATCH")
         if generated.get("pndr_local_authorization") is True:

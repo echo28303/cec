@@ -1075,6 +1075,118 @@ fn audit_prepared_runtime_unchanged(
     }
 }
 impl GuardedJointRecovery {
+    /// Compare the independently installed original wallet with authenticated
+    /// candidate DATA. This never installs an archive or activates a writer.
+    #[cfg(feature = "pndr-recovery-candidate")]
+    pub(crate) fn audit_selected_history_candidate(
+        mut self,
+        actual: &mut WalletStore,
+        original: &Original,
+        descriptor: &[u8],
+        archive: &Path,
+        binding: &cec_core::pndr_publication::NativeBinding,
+    ) -> Result<()> {
+        let head = actual.joint_head()?;
+        let private = head.private_selection().map_err(|_| WalletError::History)?;
+        if binding.command_kind != 2
+            || head.selection_hash().map_err(|_| WalletError::History)? != binding.head
+            || private.source_selection_sha != binding.parent
+            || private.manifest_cipher_sha != binding.private_manifest
+            || head
+                .public_record_hash()
+                .map_err(|_| WalletError::History)?
+                != binding.public_record
+        {
+            return Err(WalletError::JournalRollback);
+        }
+        let (_, source, _) = head
+            .retained_private_backup(binding.parent)
+            .map_err(|_| WalletError::History)?;
+        if source.generation.checked_add(1) != Some(private.generation) {
+            return Err(WalletError::JournalRollback);
+        }
+        let d = JointDescriptor::decode(descriptor, original)?;
+        d.check_store(&mut self.store)?;
+        d.check_store(actual)?;
+        if !equal_inspection(&d.inspection, &self.inspection)
+            || pndr_native::archive_digest(archive)?
+                != (binding.archive_digest, binding.archive_length)
+            || d.inspection.archive != binding.archive_digest
+            || d.archive_length != binding.archive_length
+        {
+            return Err(WalletError::JournalRollback);
+        }
+        audit_publication_import_contents(&mut self.store, &d.selection, &source, false)?;
+        // The full original archive traversal is count/hash only: no original
+        // ancestry markers or temporary selection can be written by this audit.
+        actual
+            .engine
+            .compare_selected_history_data(&mut self.store.engine, binding)?;
+        actual.audit()?;
+        audit_export_engine(&mut actual.engine)?;
+        audit_joint_runtime(actual)?;
+        // Describe the independently audited quarantine, never run the
+        // marker-writing ancestry auditor against the read-only original.
+        let described = describe_joint_archive(&mut self.store, original, archive)?.encode()?;
+        if described.as_slice() != descriptor {
+            return Err(WalletError::JournalRollback);
+        }
+        Ok(())
+    }
+    /// Owner-authenticated candidate DATA, still without history or current
+    /// writer authority. The final commit independently compares the ordinary
+    /// genuine replay's complete private effects before this DATA can be used.
+    #[cfg(feature = "pndr-recovery-candidate")]
+    pub(crate) fn retained_history_candidate(
+        mut self,
+        source: &mut WalletStore,
+        original: &Original,
+        descriptor: &[u8],
+        archive: &Path,
+        binding: cec_core::pndr_publication::NativeBinding,
+    ) -> Result<crate::indexed_store::RetainedHistoryCandidate> {
+        let source_head = source.joint_head()?;
+        let source_private = source_head
+            .private_selection()
+            .map_err(|_| WalletError::History)?;
+        if source_head
+            .selection_hash()
+            .map_err(|_| WalletError::History)?
+            != binding.parent
+        {
+            return Err(WalletError::JournalRollback);
+        }
+        let d = JointDescriptor::decode(descriptor, original)?;
+        d.check_store(&mut self.store)?;
+        if !equal_inspection(&d.inspection, &self.inspection)
+            || pndr_native::archive_digest(archive)?
+                != (binding.archive_digest, binding.archive_length)
+            || d.inspection.archive != binding.archive_digest
+            || d.archive_length != binding.archive_length
+            || d.selection.generation
+                != source_private
+                    .generation
+                    .checked_add(1)
+                    .ok_or(WalletError::Limit)?
+        {
+            return Err(WalletError::JournalRollback);
+        }
+        audit_publication_import_contents(&mut self.store, &d.selection, &source_private, false)?;
+        let canonical = describe_joint_archive(&mut self.store, original, archive)?.encode()?;
+        if canonical.as_slice() != descriptor {
+            return Err(WalletError::Artifact);
+        }
+        // Freshness is intentionally not asserted by this DATA-only factory.
+        // arm_exact_history_resume checks the original current Authority again.
+        source
+            .joint_head()?
+            .selection_hash()
+            .map_err(|_| WalletError::History)?;
+        let bytes = Zeroizing::new(crate::secret_store::read_private(archive, 4 * 1024 * 1024)?);
+        self.store
+            .engine
+            .retained_history_candidate(binding, canonical, bytes)
+    }
     #[cfg(feature = "pndr-send-candidate")]
     pub(crate) fn pndr_sender_commands(&mut self, limit: usize) -> Result<Vec<Id>> {
         self.store.pndr_send_commands(limit)
@@ -1204,6 +1316,125 @@ impl GuardedJointRecovery {
             replay,
         })
     }
+}
+
+pub(crate) fn arm_exact_history_resume(
+    store: &mut WalletStore,
+    target: crate::indexed_store::RetainedHistoryCandidate,
+) -> Result<()> {
+    let result = store.engine.arm_exact_history_resume(target);
+    if result.is_err() {
+        store.engine.disarm_exact_history_resume();
+    }
+    result
+}
+pub(crate) fn disarm_exact_history_resume(store: &mut WalletStore) -> bool {
+    store.engine.disarm_exact_history_resume()
+}
+
+/// Historical protected DATA only. Return just the two bounded obligation
+/// projections; no historical wallet handle or selection capability escapes.
+#[cfg(feature = "pndr-send-candidate")]
+pub(crate) fn retained_parent_projections(
+    current: &mut WalletStore,
+    parent: Id,
+    generation: u64,
+    archive_digest: Id,
+    archive_length: u64,
+    command: Id,
+) -> Result<(Zeroizing<Vec<u8>>, Zeroizing<Vec<u8>>)> {
+    let head = current.joint_head()?;
+    let selected = head.selection_hash().map_err(|_| WalletError::History)?;
+    let context = head.expected_context().clone();
+    let wallet = head.wallet_identity().map_err(|_| WalletError::History)?;
+    let mut frozen = current.engine.resume_export(parent, generation)?;
+    frozen.check_archive_binding(archive_digest, archive_length)?;
+    let result = frozen.retained_parent_projections(&context, wallet, command)?;
+    current.engine.check_joint_selection(selected)?;
+    Ok(result)
+}
+
+#[cfg(feature = "pndr-send-candidate")]
+pub(crate) fn retained_parent_projections_from_data(
+    mut reader: IndexedStore,
+    command: Id,
+) -> Result<(Zeroizing<Vec<u8>>, Zeroizing<Vec<u8>>)> {
+    // Only an existing immutable FrozenExport reader may reach this helper.
+    if !matches!(
+        reader.check_native_writable(),
+        Err(WalletError::Permissions)
+    ) {
+        return Err(WalletError::Permissions);
+    }
+    let metadata: Metadata = decode(reader.metadata()?)?;
+    metadata.validate()?;
+    let mut data = WalletStore {
+        committed_generation: reader.generation(),
+        engine: reader,
+        metadata,
+        committed_metadata: None,
+        #[cfg(test)]
+        final_operation_failure: None,
+        #[cfg(test)]
+        intent_reservation_failure: None,
+    };
+    Ok((
+        retained_signed_projection(&mut data, command)?,
+        retained_pending_projection(&mut data, command)?,
+    ))
+}
+
+#[cfg(feature = "pndr-send-candidate")]
+pub(crate) fn retained_signed_projection(
+    store: &mut WalletStore,
+    command: Id,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let request = store
+        .pndr_send_request(&command)?
+        .ok_or(WalletError::Artifact)?;
+    let intent = store.intent_data(&command)?;
+    let outbox = store.pndr_outbox(&command)?.ok_or(WalletError::Artifact)?;
+    let frames = store.pndr_frames(&command)?.ok_or(WalletError::Artifact)?;
+    let mut locks = Vec::new();
+    for nf in &intent.inputs {
+        locks.push((*nf, store.lock_data(nf)?.ok_or(WalletError::Artifact)?));
+    }
+    let financial = store.financial_metadata_bytes()?;
+    Ok(Zeroizing::new(
+        serde_json::to_vec(&(
+            store.generation(),
+            request,
+            intent,
+            outbox,
+            frames,
+            locks,
+            financial.as_slice(),
+        ))
+        .map_err(|_| WalletError::Artifact)?,
+    ))
+}
+
+/// Exact pending obligation DATA, excluding only generation and financial scan
+/// metadata which genuine public-history advancement is allowed to change.
+#[cfg(feature = "pndr-send-candidate")]
+pub(crate) fn retained_pending_projection(
+    store: &mut WalletStore,
+    command: Id,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let request = store
+        .pndr_send_request(&command)?
+        .ok_or(WalletError::Artifact)?;
+    let intent = store.intent_data(&command)?;
+    let outbox = store.pndr_outbox(&command)?.ok_or(WalletError::Artifact)?;
+    let frames = store.pndr_frames(&command)?.ok_or(WalletError::Artifact)?;
+    let mut locks = Vec::new();
+    for nf in &intent.inputs {
+        locks.push((*nf, store.lock_data(nf)?.ok_or(WalletError::Artifact)?));
+    }
+    Ok(Zeroizing::new(
+        serde_json::to_vec(&(request, intent, outbox, frames, locks))
+            .map_err(|_| WalletError::Artifact)?,
+    ))
 }
 fn history_stage(_stage: u16) {
     #[cfg(test)]

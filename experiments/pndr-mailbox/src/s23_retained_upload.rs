@@ -31,15 +31,41 @@ pub(super) fn complete_evidence_path(path: &Path, serving: bool) -> Result<()> {
     let control = Path::new(l::PRIVATE_S23).join("rescue-01/control");
     l::need(if serving {
         path == control.join("rescue-provider-reopen-02")
+            || completion_evidence_path(path, &control)
     } else {
         path == control.join("rescue-provider-retained-02")
             || path == control.join("rescue-provider-retained-check-02")
     })
 }
+// Each prospective completion gets fresh capture output. This changes only the
+// output leaf: the original root, inventory, signed bytes and reopen gate stay
+// mandatory, and a nonempty destination is still rejected by retained().
+fn completion_evidence_path(path: &Path, control: &Path) -> bool {
+    if path.parent() != Some(control) {
+        return false;
+    }
+    let Some(suffix) = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("rescue-provider-completion-"))
+    else {
+        return false;
+    };
+    let Ok(index) = suffix.parse::<u32>() else {
+        return false;
+    };
+    index >= 3 && suffix == format!("{index:02}")
+}
 struct CompletePlan {
     original_inventory_hash: p::Id,
     discovery: PathBuf,
     discovery_hash: p::Id,
+}
+const SELECTED2_PLAN_TAG: &[u8] = b"PNDRS23SEL2\x01";
+const SELECTED3_PLAN_TAG: &[u8] = b"PNDRS23SEL3\x01";
+const SELECTED4_PLAN_TAG: &[u8] = b"PNDRS23SEL4\x01";
+struct Selected2Plan {
+    hashes: [p::Id; 4],
 }
 struct ProbeState {
     deadline: Instant,
@@ -56,6 +82,9 @@ pub(super) struct Plan {
     manifest_hash: p::Id,
     inspection_hash: Option<p::Id>,
     complete: Option<CompletePlan>,
+    selected2: Option<Selected2Plan>,
+    selected3: Option<Selected2Plan>,
+    selected4: Option<Selected2Plan>,
 }
 impl Plan {
     pub(super) fn parse(r: &mut l::Cursor<'_>, serving: bool) -> Result<Self> {
@@ -70,6 +99,9 @@ impl Plan {
             manifest_hash: r.array()?,
             inspection_hash: if serving { Some(r.array()?) } else { None },
             complete: None,
+            selected2: None,
+            selected3: None,
+            selected4: None,
         })
     }
     pub(super) fn parse_complete(r: &mut l::Cursor<'_>, serving: bool) -> Result<Self> {
@@ -86,6 +118,30 @@ impl Plan {
             discovery,
             discovery_hash: r.array()?,
         });
+        Ok(plan)
+    }
+    pub(super) fn parse_selected2(r: &mut l::Cursor<'_>) -> Result<Self> {
+        let mut plan = Self::parse_complete(r, true)?;
+        r.tag(SELECTED2_PLAN_TAG)?;
+        let hashes = [r.array()?, r.array()?, r.array()?, r.array()?];
+        l::need(hashes.iter().all(|digest| *digest != [0; 32]))?;
+        plan.selected2 = Some(Selected2Plan { hashes });
+        Ok(plan)
+    }
+    pub(super) fn parse_selected3(r: &mut l::Cursor<'_>) -> Result<Self> {
+        let mut plan = Self::parse_complete(r, true)?;
+        r.tag(SELECTED3_PLAN_TAG)?;
+        let hashes = [r.array()?, r.array()?, r.array()?, r.array()?];
+        l::need(hashes.iter().all(|digest| *digest != [0; 32]))?;
+        plan.selected3 = Some(Selected2Plan { hashes });
+        Ok(plan)
+    }
+    pub(super) fn parse_selected4(r: &mut l::Cursor<'_>) -> Result<Self> {
+        let mut plan = Self::parse_complete(r, true)?;
+        r.tag(SELECTED4_PLAN_TAG)?;
+        let hashes = [r.array()?, r.array()?, r.array()?, r.array()?];
+        l::need(hashes.iter().all(|digest| *digest != [0; 32]))?;
+        plan.selected4 = Some(Selected2Plan { hashes });
         Ok(plan)
     }
 }
@@ -109,8 +165,65 @@ pub(super) struct Cache {
     complete: bool,
     probe: Option<ProbeState>,
     repeat_discovery_started: bool,
+    native2: Option<RetainedNative2>,
+    native2_resumed: bool,
+    selected2: bool,
+    native3: Option<RetainedNative2>,
+    native4: Option<RetainedNative2>,
+    fragment: Option<PathBuf>,
+    completed_discovery: Option<PathBuf>,
 }
 impl Cache {
+    pub(super) fn is_validated_selected_discovery(&self, path: &Path) -> bool {
+        self.native3.is_some() && self.fragment.as_deref() == Some(path)
+            || self.native4.is_some() && self.completed_discovery.as_deref() == Some(path)
+    }
+    fn current(&self) -> Result<&[u8]> {
+        if let Some(candidate) = &self.native4 {
+            candidate.committed.as_deref().ok_or(Error::Denied)
+        } else if let Some(candidate) = &self.native3 {
+            candidate.committed.as_deref().ok_or(Error::Denied)
+        } else if self.selected2 {
+            self.native2
+                .as_ref()
+                .and_then(|candidate| candidate.committed.as_deref())
+                .ok_or(Error::Denied)
+        } else {
+            Ok(&self.committed)
+        }
+    }
+    fn native_union(&self) -> [Upload; 2] {
+        let mut native = self.native.clone();
+        for candidate in self
+            .native2
+            .iter()
+            .chain(self.native3.iter())
+            .chain(self.native4.iter())
+        {
+            for (domain, upload) in native.iter_mut().enumerate() {
+                upload
+                    .members
+                    .extend(candidate.upload[domain].members.clone());
+                upload.sets.extend(candidate.upload[domain].sets.clone());
+                upload
+                    .receipts
+                    .extend(candidate.upload[domain].receipts.clone());
+            }
+        }
+        native
+    }
+    fn copies_union(&self) -> Vec<(u8, Vec<u8>)> {
+        let mut copies = self.copies.clone();
+        for candidate in self
+            .native2
+            .iter()
+            .chain(self.native3.iter())
+            .chain(self.native4.iter())
+        {
+            copies.extend(candidate.copies.clone());
+        }
+        copies
+    }
     pub(super) fn check_inspection(&self, plan: &Plan) -> Result<()> {
         let old = retained_evidence_file(
             &Path::new(l::PRIVATE_S23).join(if self.complete {
@@ -142,15 +255,30 @@ impl Cache {
                 .join("admitted-delivery");
             l::need(retained_directory_entries(&dir, 26)? == names_for(scope, self.complete))?;
         }
-        if self.complete {
+        if self.native4.is_some() {
+            selected4_layout(root)?;
+            fragment_layout(self.fragment.as_deref().ok_or(Error::Denied)?)?;
+            completed_discovery_layout(self.completed_discovery.as_deref().ok_or(Error::Denied)?)?;
+        } else if self.native3.is_some() {
+            selected3_layout(root, true)?;
+            fragment_layout(self.fragment.as_deref().ok_or(Error::Denied)?)?;
+        } else if self.complete {
             complete_layout(root, true)?;
+        }
+        for candidate in self
+            .native2
+            .iter()
+            .chain(self.native3.iter())
+            .chain(self.native4.iter())
+        {
+            candidate.check_frozen()?;
         }
         Ok(())
     }
 }
 pub(super) fn complete_layout(root: &Path, post_bootstrap: bool) -> Result<RetainedWorkLayout> {
     selected_root(root)?;
-    let send = retained_directory_entries(&root.join("send"), 3)?;
+    let send = retained_directory_entries(&root.join("send"), 4)?;
     let discoveries = send
         .iter()
         .filter(|name| discovery_name(name))
@@ -158,7 +286,8 @@ pub(super) fn complete_layout(root: &Path, post_bootstrap: bool) -> Result<Retai
         .collect::<Vec<_>>();
     l::need(
         post_bootstrap
-            && send.len() == 3
+            && (send.len() == 3
+                || send.len() == 4 && send.contains(&std::ffi::OsString::from("native-2")))
             && discoveries.len() == 1
             && send.contains(&std::ffi::OsString::from("native-1"))
             && send.contains(&std::ffi::OsString::from("admitted-delivery"))
@@ -169,6 +298,257 @@ pub(super) fn complete_layout(root: &Path, post_bootstrap: bool) -> Result<Retai
         discoveries,
         postupload: false,
     })
+}
+
+pub(super) fn selected3_layout(root: &Path, post_bootstrap: bool) -> Result<RetainedWorkLayout> {
+    selected_root(root)?;
+    let send = retained_directory_entries(&root.join("send"), 6)?;
+    let discoveries = send
+        .iter()
+        .filter(|name| discovery_name(name))
+        .map(|name| root.join("send").join(name))
+        .collect::<Vec<_>>();
+    l::need(
+        post_bootstrap
+            && send.len() == 6
+            && discoveries.len() == 2
+            && ["admitted-delivery", "native-1", "native-2", "native-3"]
+                .iter()
+                .all(|name| send.contains(&std::ffi::OsString::from(*name)))
+            && retained_directory_entries(&root.join("recv"), 1)?
+                == [std::ffi::OsString::from("admitted-delivery")],
+    )?;
+    Ok(RetainedWorkLayout {
+        discoveries,
+        postupload: false,
+    })
+}
+
+pub(super) fn selected4_layout(root: &Path) -> Result<RetainedWorkLayout> {
+    selected_root(root)?;
+    let send = retained_directory_entries(&root.join("send"), 8)?;
+    let discoveries = send
+        .iter()
+        .filter(|name| discovery_name(name))
+        .map(|name| root.join("send").join(name))
+        .collect::<Vec<_>>();
+    l::need(
+        send.len() == 8
+            && discoveries.len() == 3
+            && [
+                "admitted-delivery",
+                "native-1",
+                "native-2",
+                "native-3",
+                "native-4",
+            ]
+            .iter()
+            .all(|name| send.contains(&std::ffi::OsString::from(*name)))
+            && retained_directory_entries(&root.join("recv"), 1)?
+                == [std::ffi::OsString::from("admitted-delivery")],
+    )?;
+    Ok(RetainedWorkLayout {
+        discoveries,
+        postupload: false,
+    })
+}
+fn completed_discovery_layout(directory: &Path) -> Result<()> {
+    let mut expected = Vec::new();
+    for ordinal in 0..4 {
+        for prefix in ["control", "intent", "owner"] {
+            expected.push(std::ffi::OsString::from(format!("{prefix}-{ordinal}")));
+        }
+        let owner = directory.join(format!("owner-{ordinal}"));
+        l::need(
+            retained_directory_entries(&owner, 4)?
+                == [
+                    "owner-5.exit",
+                    "owner-5.request",
+                    "owner-5.stderr",
+                    "owner-5.stdout",
+                ]
+                .map(std::ffi::OsString::from),
+        )?;
+    }
+    expected.sort();
+    l::need(retained_directory_entries(directory, 12)? == expected)
+}
+fn inspect_completed_discovery(
+    root: &Path,
+    pair: &w::Pair,
+    directory: &Path,
+    controls: [(&w::Statement, &[u8]); 4],
+) -> Result<Vec<(PathBuf, usize, p::Id)>> {
+    completed_discovery_layout(directory)?;
+    let mut controls = controls;
+    controls.sort_by_key(|(_, cipher)| p::hash(cipher, &Metrics::default()));
+    let mut files = Vec::new();
+    let mut aliases = std::collections::BTreeSet::new();
+    let mut read = |name: &str, maximum: usize| -> Result<Vec<u8>> {
+        let path = directory.join(name);
+        let raw = retained_evidence_file(&path, maximum, Some(&mut aliases))?;
+        files.push((path, maximum, p::hash(&raw, &Metrics::default())));
+        Ok(raw.to_vec())
+    };
+    for (ordinal, (statement, control)) in controls.into_iter().enumerate() {
+        l::need(
+            read(
+                &format!("control-{ordinal}"),
+                control_bytes(pair.capacity) as usize,
+            )? == control,
+        )?;
+        let plain = read(&format!("intent-{ordinal}"), pair.capacity.max_statement())?;
+        l::need(
+            checked(
+                checked(w::Intent::parse_for_capacity(&plain, pair.capacity))?
+                    .finish(statement.intents),
+            )? == *statement,
+        )?;
+        let original = root
+            .parent()
+            .ok_or(Error::Denied)?
+            .join("originals/owner-1");
+        let mut request = b"PNDRS17A\x02".to_vec();
+        request.push(5);
+        for path in [
+            original.join("original"),
+            original.join("original-recovery-backend"),
+            directory.join(format!("control-{ordinal}")),
+            directory.join(format!("intent-{ordinal}")),
+        ] {
+            path_blob(&mut request, &path)?;
+        }
+        let owner = format!("owner-{ordinal}/owner-5");
+        l::need(
+            read(&format!("{owner}.request"), 8192)? == request
+                && read(&format!("{owner}.stdout"), 128)? == b"S17_ARCHIVE_OWNER_COMPLETE=5\n"
+                && read(&format!("{owner}.stderr"), 0)?.is_empty(),
+        )?;
+        child_exit_success(&read(&format!("{owner}.exit"), 32)?)?;
+    }
+    Ok(files)
+}
+fn fragment_layout(directory: &Path) -> Result<()> {
+    let names = |values: &[&str]| {
+        values
+            .iter()
+            .map(|value| std::ffi::OsString::from(*value))
+            .collect::<Vec<_>>()
+    };
+    l::need(
+        retained_directory_entries(directory, 3)? == names(&["control-0", "intent-0", "owner-0"])
+            && retained_directory_entries(&directory.join("owner-0"), 4)?
+                == names(&[
+                    "owner-5.exit",
+                    "owner-5.request",
+                    "owner-5.stderr",
+                    "owner-5.stdout",
+                ]),
+    )
+}
+
+fn inspect_fragment(
+    root: &Path,
+    pair: &w::Pair,
+    directory: &Path,
+    controls: [(&w::Statement, &[u8]); 3],
+) -> Result<Vec<(PathBuf, usize, p::Id)>> {
+    fragment_layout(directory)?;
+    let mut files = Vec::new();
+    let mut aliases = std::collections::BTreeSet::new();
+    let mut read = |name: &str, maximum: usize| -> Result<Vec<u8>> {
+        let path = directory.join(name);
+        let raw = retained_evidence_file(&path, maximum, Some(&mut aliases))?;
+        files.push((path, maximum, p::hash(&raw, &Metrics::default())));
+        Ok(raw.to_vec())
+    };
+    let control = read("control-0", control_bytes(pair.capacity) as usize)?;
+    let plain = read("intent-0", pair.capacity.max_statement())?;
+    // Ordinary discovery visits unique controls in digest order. The failed
+    // first-control fragment must therefore be the first of these exact three.
+    let first = controls
+        .iter()
+        .min_by_key(|(_, cipher)| p::hash(cipher, &Metrics::default()))
+        .ok_or(Error::Denied)?;
+    l::need(first.1 == control.as_slice())?;
+    let matching = controls
+        .iter()
+        .filter(|(_, cipher)| *cipher == control.as_slice())
+        .collect::<Vec<_>>();
+    l::need(matching.len() == 1)?;
+    let statement = matching[0].0;
+    l::need(
+        checked(
+            checked(w::Intent::parse_for_capacity(&plain, pair.capacity))?
+                .finish(statement.intents),
+        )? == *statement,
+    )?;
+    let original = root
+        .parent()
+        .ok_or(Error::Denied)?
+        .join("originals/owner-1");
+    let mut request = b"PNDRS17A\x02".to_vec();
+    request.push(5);
+    for path in [
+        original.join("original"),
+        original.join("original-recovery-backend"),
+        directory.join("control-0"),
+        directory.join("intent-0"),
+    ] {
+        path_blob(&mut request, &path)?;
+    }
+    l::need(
+        read("owner-0/owner-5.request", 8192)? == request
+            && read("owner-0/owner-5.stdout", 128)? == b"S17_ARCHIVE_OWNER_COMPLETE=5\n"
+            && read("owner-0/owner-5.stderr", 0)?.is_empty(),
+    )?;
+    child_exit_success(&read("owner-0/owner-5.exit", 32)?)?;
+    Ok(files)
+}
+
+fn selected_history_chain(pair: &w::Pair, raw: &[&[u8]]) -> Result<()> {
+    l::need(matches!(raw.len(), 3 | 4))?;
+    let transactions = raw
+        .iter()
+        .map(|bytes| {
+            let transaction = v::Transaction::parse(bytes, pair)?;
+            selected2_certificate(pair, &transaction.statement, bytes)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    l::need(
+        transactions[0].statement.kind == w::PUBLISH
+            && transactions[0].statement.native.command_kind == 3
+            && transactions[0].statement.native.parent == [0; 32]
+            && transactions[0].statement.native.head != transactions[2].statement.native.head,
+    )?;
+    for domain in 0..2 {
+        let first = transactions[0]
+            .records
+            .iter()
+            .find(|record| record.fields().domain as usize == domain)
+            .ok_or(Error::Denied)?;
+        l::need(
+            first.fields().revision == 1 && first.fields().previous == checked(pair.identity())?,
+        )?;
+    }
+    for consecutive in transactions.windows(2) {
+        let previous = &consecutive[0];
+        let next = &consecutive[1];
+        native2_chain(pair, &previous.statement, &next.statement)?;
+        for domain in 0..2 {
+            let (revision, cut) = selected2_floor(previous, domain)?;
+            let first = next
+                .records
+                .iter()
+                .find(|record| record.fields().domain as usize == domain)
+                .ok_or(Error::Denied)?;
+            l::need(
+                first.fields().previous == cut
+                    && revision.checked_add(1) == Some(first.fields().revision),
+            )?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn layout(root: &Path, post_bootstrap: bool) -> Result<RetainedWorkLayout> {
@@ -511,7 +891,19 @@ pub(super) fn inspect(
         }
     }
     let original_inventory = if let Some(binding) = &plan.complete {
-        l::need(complete_layout(root, true)?.discoveries == [binding.discovery.clone()])?;
+        if plan.selected3.is_some() || plan.selected4.is_some() {
+            l::need(
+                (if plan.selected4.is_some() {
+                    selected4_layout(root)?
+                } else {
+                    selected3_layout(root, true)?
+                })
+                .discoveries
+                .contains(&binding.discovery),
+            )?;
+        } else {
+            l::need(complete_layout(root, true)?.discoveries == [binding.discovery.clone()])?;
+        }
         let prior = read(&original_inventory_path(), 16384)?;
         l::need(p::hash(&prior, &metrics) == binding.original_inventory_hash)?;
         let intent = read(&native_dir.join("intent"), pair.capacity.max_statement())?;
@@ -559,6 +951,162 @@ pub(super) fn inspect(
         original_files_unchanged(prior, &files, root, &binding.discovery, plan.manifest_hash)?;
     }
     l::need(inventory.len() <= 16384)?;
+    // Keep the original authenticated inventory byte-for-byte. A failed
+    // native-2 is additional retained DATA, independently validated below;
+    // it is not added to the committed history or original manifest.
+    let candidate_present = retained_directory_entries(
+        &root.join("send"),
+        if plan.selected4.is_some() {
+            8
+        } else if plan.selected3.is_some() {
+            6
+        } else {
+            4
+        },
+    )?
+    .contains(&std::ffi::OsString::from("native-2"));
+    let native2 = if complete && candidate_present {
+        Some(inspect_native(
+            root,
+            pair,
+            &tx.statement,
+            senders,
+            2,
+            plan.selected2.as_ref(),
+            plan.selected2.is_some() || plan.selected3.is_some() || plan.selected4.is_some(),
+        )?)
+    } else {
+        None
+    };
+    l::need(
+        plan.selected2.is_none() && plan.selected3.is_none() && plan.selected4.is_none()
+            || native2.is_some(),
+    )?;
+    let native3 = if plan.selected3.is_some() || plan.selected4.is_some() {
+        let previous = native2.as_ref().ok_or(Error::Denied)?;
+        let candidate = inspect_native(
+            root,
+            pair,
+            &previous.statement,
+            senders,
+            3,
+            plan.selected3.as_ref(),
+            true,
+        )?;
+        selected_history_chain(
+            pair,
+            &[
+                &committed,
+                previous.committed.as_deref().ok_or(Error::Denied)?,
+                candidate.committed.as_deref().ok_or(Error::Denied)?,
+            ],
+        )?;
+        Some(candidate)
+    } else {
+        None
+    };
+    let native4 = if let Some(selected) = &plan.selected4 {
+        let previous = native3.as_ref().ok_or(Error::Denied)?;
+        let candidate = inspect_native(
+            root,
+            pair,
+            &previous.statement,
+            senders,
+            4,
+            Some(selected),
+            true,
+        )?;
+        selected_history_chain(
+            pair,
+            &[
+                &committed,
+                native2
+                    .as_ref()
+                    .and_then(|candidate| candidate.committed.as_deref())
+                    .ok_or(Error::Denied)?,
+                previous.committed.as_deref().ok_or(Error::Denied)?,
+                candidate.committed.as_deref().ok_or(Error::Denied)?,
+            ],
+        )?;
+        Some(candidate)
+    } else {
+        None
+    };
+    let fragment = if let Some(candidate) = &native3 {
+        let original_discovery = &plan.complete.as_ref().ok_or(Error::Denied)?.discovery;
+        let layout = if native4.is_some() {
+            selected4_layout(root)?
+        } else {
+            selected3_layout(root, true)?
+        };
+        let fragment = layout
+            .discoveries
+            .iter()
+            .find(|path| *path != original_discovery && fragment_layout(path).is_ok())
+            .ok_or(Error::Denied)?
+            .clone();
+        let previous = native2.as_ref().ok_or(Error::Denied)?;
+        files.extend(inspect_fragment(
+            root,
+            pair,
+            &fragment,
+            [
+                (
+                    &tx.statement,
+                    copies.last().ok_or(Error::Denied)?.1.as_slice(),
+                ),
+                (
+                    &previous.statement,
+                    previous.copies.last().ok_or(Error::Denied)?.1.as_slice(),
+                ),
+                (
+                    &candidate.statement,
+                    candidate.copies.last().ok_or(Error::Denied)?.1.as_slice(),
+                ),
+            ],
+        )?);
+        Some(fragment)
+    } else {
+        None
+    };
+    let completed_discovery = if let Some(fourth) = &native4 {
+        let original_discovery = &plan.complete.as_ref().ok_or(Error::Denied)?.discovery;
+        let layout = selected4_layout(root)?;
+        let directory = layout
+            .discoveries
+            .iter()
+            .find(|path| *path != original_discovery && Some(*path) != fragment.as_ref())
+            .ok_or(Error::Denied)?
+            .clone();
+        let second = native2.as_ref().ok_or(Error::Denied)?;
+        let third = native3.as_ref().ok_or(Error::Denied)?;
+        files.extend(inspect_completed_discovery(
+            root,
+            pair,
+            &directory,
+            [
+                (
+                    &tx.statement,
+                    copies.last().ok_or(Error::Denied)?.1.as_slice(),
+                ),
+                (
+                    &second.statement,
+                    second.copies.last().ok_or(Error::Denied)?.1.as_slice(),
+                ),
+                (
+                    &third.statement,
+                    third.copies.last().ok_or(Error::Denied)?.1.as_slice(),
+                ),
+                (
+                    &fourth.statement,
+                    fourth.copies.last().ok_or(Error::Denied)?.1.as_slice(),
+                ),
+            ],
+        )?);
+        Some(directory)
+    } else {
+        None
+    };
     Ok(Cache {
         manifest,
         inventory,
@@ -572,7 +1120,509 @@ pub(super) fn inspect(
         complete,
         probe: None,
         repeat_discovery_started: false,
+        native2,
+        native2_resumed: false,
+        selected2: plan.selected2.is_some(),
+        native3,
+        native4,
+        fragment,
+        completed_discovery,
     })
+}
+
+struct RetainedNative2 {
+    statement: w::Statement,
+    descriptor: Vec<u8>,
+    archive: Vec<u8>,
+    copies: Vec<(u8, Vec<u8>)>,
+    upload: [Upload; 2],
+    files: Vec<(PathBuf, usize, p::Id)>,
+    committed: Option<Vec<u8>>,
+}
+impl RetainedNative2 {
+    fn check_frozen(&self) -> Result<()> {
+        let metrics = Metrics::default();
+        for (path, maximum, digest) in &self.files {
+            l::need(p::hash(&retained_evidence_file(path, *maximum, None)?, &metrics) == *digest)?;
+        }
+        let directory = self
+            .files
+            .first()
+            .ok_or(Error::Denied)?
+            .0
+            .parent()
+            .ok_or(Error::Denied)?;
+        let actual = retained_directory_entries(directory, 256)?;
+        let mut expected = self
+            .files
+            .iter()
+            .map(|(path, _, _)| {
+                path.file_name()
+                    .map(std::ffi::OsStr::to_os_string)
+                    .ok_or(Error::Denied)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        expected.sort();
+        l::need(actual == expected)
+    }
+    fn matches(&self, binding: &w::NativeBinding, descriptor: &[u8], archive: &[u8]) -> Result<()> {
+        l::need(
+            *binding == self.statement.native
+                && descriptor == self.descriptor
+                && archive == self.archive,
+        )
+    }
+}
+fn native2_chain(pair: &w::Pair, original: &w::Statement, candidate: &w::Statement) -> Result<()> {
+    l::need(
+        pair.capacity == w::Capacity::S18LabV1
+            && candidate.capacity == pair.capacity
+            && original.pair == checked(pair.identity())?
+            && candidate.pair == original.pair
+            && candidate.kind == w::PUBLISH
+            && candidate.generation == original.generation
+            && candidate.session == original.session
+            && candidate.request != original.request
+            && candidate.native.parent == original.native.head
+            && candidate.native.head != original.native.head
+            && candidate.native.public_record != original.native.public_record
+            && candidate.native.command_kind == 2
+            && candidate.expected == [[0; 112]; 2]
+            && candidate.next_session == [0; 32]
+            && candidate.next_grants == [[0; 32]; 2],
+    )
+}
+fn inspect_native2(
+    root: &Path,
+    pair: &w::Pair,
+    original: &w::Statement,
+    senders: [&Service; 2],
+    selected: Option<&Selected2Plan>,
+) -> Result<RetainedNative2> {
+    inspect_native(
+        root,
+        pair,
+        original,
+        senders,
+        2,
+        selected,
+        selected.is_some(),
+    )
+}
+fn inspect_native(
+    root: &Path,
+    pair: &w::Pair,
+    original: &w::Statement,
+    senders: [&Service; 2],
+    serial: u8,
+    selected: Option<&Selected2Plan>,
+    committed_required: bool,
+) -> Result<RetainedNative2> {
+    // A saved native-3 may be the authenticated intermediate of explicit4;
+    // only the selected leaf4 requires caller pins, never an inferred latest.
+    l::need(
+        matches!(serial, 2 | 3 | 4)
+            && (serial == 2 || committed_required)
+            && (serial != 4 || selected.is_some()),
+    )?;
+    let directory = root.join(format!("send/native-{serial}"));
+    pndr_mailbox::private_root(&directory)?;
+    let metrics = Metrics::default();
+    let mut aliases = std::collections::BTreeSet::new();
+    let mut files = Vec::new();
+    let mut read = |name: &str, maximum: usize| -> Result<Vec<u8>> {
+        let path = directory.join(name);
+        let raw = retained_evidence_file(&path, maximum, Some(&mut aliases))?;
+        files.push((path, maximum, p::hash(&raw, &metrics)));
+        Ok(raw.to_vec())
+    };
+    let statement = checked(w::Statement::parse_for_capacity(
+        &read("statement", pair.capacity.max_statement())?,
+        pair.capacity,
+    ))?;
+    native2_chain(pair, original, &statement)?;
+    l::need(read("publication-request", 32)? == statement.request)?;
+    let descriptor = read("descriptor", 24576)?;
+    let archive = read("archive", 1_300_000)?;
+    let committed = if committed_required {
+        let committed = read("committed", pair.capacity.max_body())?;
+        if let Some(selected) = selected {
+            let raw_statement = checked(statement.encode())?;
+            l::need(
+                [&raw_statement, &descriptor, &archive, &committed]
+                    .iter()
+                    .zip(selected.hashes)
+                    .all(|(bytes, digest)| p::hash(bytes, &metrics) == digest),
+            )?;
+        }
+        selected2_certificate(pair, &statement, &committed)?;
+        Some(committed)
+    } else {
+        None
+    };
+    l::need(
+        !descriptor.is_empty()
+            && !archive.is_empty()
+            && read("restored-descriptor", 24576)? == descriptor
+            && read("restored-archive", 1_300_000)? == archive
+            && archive.len() as u64 == statement.native.archive_length
+            && p::hash(&archive, &metrics) == statement.native.archive_digest,
+    )?;
+    let capsule = read("capsule", 5623)?;
+    let stream = read("stream", 1_500_000)?;
+    let control = read("control", control_bytes(pair.capacity) as usize)?;
+    l::need(!capsule.is_empty() && !stream.is_empty() && !control.is_empty())?;
+    let mut copies = vec![(0, capsule)];
+    copies.extend(stream.chunks(65536).map(|bytes| (1, bytes.to_vec())));
+    copies.push((2, control));
+    let intent = read("intent", pair.capacity.max_statement())?;
+    l::need(
+        read("control-restored", pair.capacity.max_statement())? == intent
+            && checked(
+                checked(w::Intent::parse_for_capacity(&intent, pair.capacity))?
+                    .finish(statement.intents),
+            )? == statement,
+    )?;
+    // Retain and validate all four existing owner outcomes and their exact
+    // original-only request paths. No owner process is started on this path.
+    let original_root = root
+        .parent()
+        .ok_or(Error::Denied)?
+        .join("originals/owner-1");
+    for (role, names) in [
+        (2u8, vec!["descriptor", "archive", "capsule", "stream"]),
+        (
+            3,
+            vec![
+                "capsule",
+                "stream",
+                "restored-archive",
+                "restored-descriptor",
+            ],
+        ),
+        (4, vec!["intent", "control"]),
+        (5, vec!["control", "control-restored"]),
+    ] {
+        let mut expected = b"PNDRS17A\x02".to_vec();
+        expected.push(role);
+        path_blob(&mut expected, &original_root.join("original"))?;
+        path_blob(
+            &mut expected,
+            &original_root.join("original-recovery-backend"),
+        )?;
+        for name in names {
+            path_blob(&mut expected, &directory.join(name))?;
+        }
+        l::need(
+            read(&format!("owner-{role}.request"), 8192)? == expected
+                && read(&format!("owner-{role}.stdout"), 128)?
+                    == format!("S17_ARCHIVE_OWNER_COMPLETE={role}\n").as_bytes()
+                && read(&format!("owner-{role}.stderr"), 0)?.is_empty(),
+        )?;
+        child_exit_success(&read(&format!("owner-{role}.exit"), 32)?)?;
+    }
+    let mut upload = [empty(), empty()];
+    let mut ids = std::collections::BTreeSet::new();
+    for domain in 0..2 {
+        let service = senders[domain];
+        let mut slot = None;
+        for (index, (_, bytes)) in copies.iter().enumerate() {
+            let ordinal = if index + 1 == copies.len() {
+                127
+            } else {
+                index
+            };
+            let request: p::Id = read(&format!("request-{domain}-{ordinal:02}"), 32)?
+                .try_into()
+                .map_err(|_| Error::Denied)?;
+            l::need(
+                ids.insert(request)
+                    && read(&format!("admission-{domain}-{ordinal:02}"), 8)?
+                        == 100u64.to_be_bytes(),
+            )?;
+            let receipt = p::Receipt::verify(
+                &read(&format!("receipt-{domain}-{ordinal:02}"), p::RECEIPT_LEN)?,
+                service.catalog.pin(),
+                service.catalog.namespace(),
+                &request,
+                &metrics,
+            )?;
+            receipt.verify_bytes(bytes, &metrics)?;
+            let fields = receipt.fields();
+            let selected = if ordinal == 127 {
+                2
+            } else {
+                let selected = (0..2)
+                    .find(|i| fields.put_grant == service.puts[*i].grant().id)
+                    .ok_or(Error::Denied)?;
+                l::need(slot.is_none_or(|old| old == selected))?;
+                slot = Some(selected);
+                selected
+            };
+            l::need(
+                fields.object == request
+                    && fields.put_request == request
+                    && fields.generation == 1
+                    && fields.put_grant == service.puts[selected].grant().id,
+            )?;
+            upload[domain]
+                .members
+                .push(a::Association::from_receipt(&receipt));
+        }
+        let batches = (copies.len() - 1).div_ceil(8);
+        for batch in (0..batches).chain(std::iter::once(127)) {
+            let selected = if batch == 127 {
+                2
+            } else {
+                slot.ok_or(Error::Denied)?
+            };
+            let sponsor = service
+                .funded
+                .iter()
+                .find(|p| {
+                    p.fields().right == 2 && p.fields().stage == service.puts[selected].grant().id
+                })
+                .ok_or(Error::Denied)?;
+            let request: p::Id = read(&format!("set-{domain}-{batch}"), 32)?
+                .try_into()
+                .map_err(|_| Error::Denied)?;
+            l::need(
+                ids.insert(request)
+                    && read(&format!("set-time-{domain}-{batch}"), 8)? == 100u64.to_be_bytes(),
+            )?;
+            let mut members = if batch == 127 {
+                vec![upload[domain].members.last().ok_or(Error::Denied)?.clone()]
+            } else {
+                upload[domain].members[batch * 8..((batch + 1) * 8).min(copies.len() - 1)].to_vec()
+            };
+            members.sort_by_key(|member| member.object);
+            let units = a::set_units(&members)?;
+            let fields = a::ProtectedFields {
+                namespace: *service.catalog.namespace(),
+                account: *service.catalog.account(),
+                policy: *service.catalog.policy(),
+                original_grant: sponsor.fields().grant,
+                original_request: request,
+                operation_grant: sponsor.fields().grant,
+                operation_request: request,
+                previous: [0; 32],
+                generation: 1,
+                admitted_at: 100,
+                recorded_at: 100,
+                until: 180,
+                charge: a::cost(units, 100, 180)?,
+                units,
+                step: 0,
+                members,
+            };
+            let expected = read(&format!("expected-{domain}-{batch}"), a::MAX_PROTECTED)?;
+            l::need(expected == fields.expected_body(service.catalog.pin())?)?;
+            let raw = read(&format!("protected-{domain}-{batch}"), a::MAX_PROTECTED)?;
+            a::Protected::verify(&raw, service.catalog.pin(), &fields, &metrics)?
+                .current_at(100)?;
+            let mut reference = [0; 64];
+            reference[..32].copy_from_slice(&fields.original_grant);
+            reference[32..].copy_from_slice(&request);
+            upload[domain].sets.push(reference);
+            upload[domain].receipts.push((expected, raw));
+        }
+        native2_closure(
+            &original.closure[domain],
+            &statement.closure[domain],
+            statement.intents[domain],
+            &upload[domain],
+            pair.capacity,
+        )?;
+    }
+    drop(read);
+    let retained = RetainedNative2 {
+        statement,
+        descriptor,
+        archive,
+        copies,
+        upload,
+        files,
+        committed,
+    };
+    retained.check_frozen()?;
+    Ok(retained)
+}
+fn native2_closure(
+    old: &w::Closure,
+    proposed: &w::Closure,
+    intent: [u8; 140],
+    upload: &Upload,
+    capacity: w::Capacity,
+) -> Result<()> {
+    let mut members = old.members.clone();
+    members.extend(upload.members.iter().map(encode_association));
+    let mut sets = old.sets.clone();
+    sets.extend(upload.sets.clone());
+    let unique_members = members.iter().collect::<std::collections::BTreeSet<_>>();
+    let unique_sets = sets.iter().collect::<std::collections::BTreeSet<_>>();
+    l::need(
+        capacity == w::Capacity::S18LabV1
+            && !upload.members.is_empty()
+            && members.len() <= capacity.max_members()
+            && sets.len() <= capacity.max_sets()
+            && unique_members.len() == members.len()
+            && unique_sets.len() == sets.len()
+            && proposed.members == members
+            && proposed.sets == sets
+            && proposed.root == encode_association(&upload.members[0])
+            && intent == encode_association(upload.members.last().ok_or(Error::Denied)?),
+    )
+}
+
+fn selected2_certificate(
+    pair: &w::Pair,
+    statement: &w::Statement,
+    raw: &[u8],
+) -> Result<v::Transaction> {
+    let transaction = v::Transaction::parse(raw, pair)?;
+    let verified = certificate(pair, &transaction)?;
+    l::need(
+        checked(transaction.statement.encode())? == checked(statement.encode())?
+            && transaction.records.len() == 5
+            && transaction
+                .records
+                .iter()
+                .zip(verified.records())
+                .all(|(actual, expected)| actual.bytes() == expected.bytes()),
+    )?;
+    Ok(transaction)
+}
+fn selected2_current(
+    pair: &w::Pair,
+    expected: &v::Transaction,
+    current: &v::Transaction,
+    domain: usize,
+) -> Result<()> {
+    // A returns its complete settlement. B legitimately retains the resolved
+    // four-record prefix until ordinary discovery retains A's settlement.
+    // No admission mutation is needed or allowed to manufacture a fifth row.
+    l::need(
+        domain < 2
+            && expected.records.len() == 5
+            && checked(current.statement.encode())? == checked(expected.statement.encode())?
+            && (current.records.len() == 5 || domain == 1 && current.records.len() == 4),
+    )?;
+    for (index, record) in current.records.iter().enumerate() {
+        let parsed = checked(w::Record::parse(record.bytes(), pair))?;
+        l::need(parsed.bytes() == expected.records[index].bytes())?;
+    }
+    Ok(())
+}
+fn selected2_floor(expected: &v::Transaction, domain: usize) -> Result<(u64, p::Id)> {
+    let record = expected
+        .records
+        .iter()
+        .filter(|record| record.fields().domain as usize == domain)
+        .max_by_key(|record| record.fields().revision)
+        .ok_or(Error::Denied)?;
+    Ok((record.fields().revision, record.identity()))
+}
+fn selected2_observation(
+    pair: &w::Pair,
+    expected: &v::Transaction,
+    domain: usize,
+    challenge: p::Id,
+    observation: &v::Observation,
+) -> Result<()> {
+    l::need(domain < 2 && observation.records.len() <= w::MAX_TRANSACTIONS * 3)?;
+    let snapshot = checked(w::Snapshot::verify(
+        &observation.snapshot,
+        pair,
+        challenge,
+        domain as u8,
+    ))?;
+    let fields = snapshot.fields();
+    let statement = &expected.statement;
+    l::need(
+        fields.generation == statement.generation
+            && fields.session == statement.session
+            && fields.head == statement.native.head
+            && fields.publication == checked(statement.identity())?
+            && fields.ready
+            && fields.pending == [0; 32],
+    )?;
+    let (mut revision, mut cut) = selected2_floor(expected, domain)?;
+    for record in &observation.records {
+        let record = checked(w::Record::parse(record.bytes(), pair))?;
+        let fields = record.fields();
+        l::need(
+            fields.domain as usize == domain
+                && fields.previous == cut
+                && revision.checked_add(1) == Some(fields.revision),
+        )?;
+        revision = fields.revision;
+        cut = record.identity();
+    }
+    l::need(fields.revision == revision && fields.cut == cut)
+}
+
+pub(super) fn resume_native2(
+    driver: &mut Driver,
+    binding: &w::NativeBinding,
+    descriptor: &[u8],
+    archive: &[u8],
+) -> Result<Vec<u8>> {
+    let root = driver.sender.work.parent().ok_or(Error::Denied)?;
+    selected_root(root)?;
+    l::need(
+        driver.publication_serial == 1
+            && driver.upload.is_some()
+            && retained_evidence_file(&root.parent().ok_or(Error::Denied)?.join("clock"), 8, None)?
+                .as_slice()
+                == 100u64.to_be_bytes(),
+    )?;
+    let original = v::Transaction::parse(
+        &retained_evidence_file(
+            &driver.sender.work.join("native-1/committed"),
+            driver.sender.pair.capacity.max_body(),
+            None,
+        )?,
+        &driver.sender.pair,
+    )?;
+    certificate(&driver.sender.pair, &original)?;
+    let retained = inspect_native2(
+        root,
+        &driver.sender.pair,
+        &original.statement,
+        [&driver.sender.services[0], &driver.sender.services[1]],
+        None,
+    )?;
+    retained.matches(binding, descriptor, archive)?;
+    for domain in 0..2 {
+        l::need(
+            driver.native_upload[domain]
+                .members
+                .iter()
+                .map(encode_association)
+                .collect::<Vec<_>>()
+                == retained.statement.closure[domain].members
+                && driver.native_upload[domain].sets == retained.statement.closure[domain].sets,
+        )?;
+        let current = v::Transaction::parse(
+            &driver.sender.call(
+                domain,
+                v::CURRENT,
+                &driver.sender.services[domain].read,
+                l::random()?,
+                &[],
+            )?,
+            &driver.sender.pair,
+        )?;
+        certificate(&driver.sender.pair, &current)?;
+        l::need(checked(current.statement.encode())? == checked(original.statement.encode())?)?;
+    }
+    retained.check_frozen()?;
+    let transaction = driver.sender.reconcile(&retained.statement, false)?;
+    certificate(&driver.sender.pair, &transaction)?;
+    let encoded = transaction.encode()?;
+    l::write(&driver.sender.work.join("native-2/committed"), &encoded)?;
+    driver.publication_serial = 2;
+    Ok(encoded)
 }
 
 fn original_inventory_path() -> PathBuf {
@@ -688,6 +1738,21 @@ struct Observation {
     objects: usize,
     bytes: usize,
     providers: [Vec<([u8; 140], Vec<u8>)>; 2],
+    ordinary_uploads: Option<[Upload; 4]>,
+}
+impl Observation {
+    // Replace cached concatenation with the exact ordinary discovery order.
+    // The shared mapper consumed these already verified prefixes in the same
+    // read-only gate, so no second catalog or object request is needed.
+    fn hydrate_ordinary_uploads(
+        &self,
+        delivery: &mut Option<[Upload; 4]>,
+        native: &mut [Upload; 2],
+    ) -> Result<()> {
+        *delivery = Some(self.ordinary_uploads.as_ref().ok_or(Error::Denied)?.clone());
+        *native = std::array::from_fn(|_| empty());
+        Ok(())
+    }
 }
 fn readonly_gate(
     sender: &Coordinator,
@@ -705,11 +1770,22 @@ fn readonly_snapshot(
     evidence: &Path,
 ) -> Result<Observation> {
     cache.check_frozen(sender.work.parent().ok_or(Error::Denied)?)?;
-    let transaction = v::Transaction::parse(&cache.committed, &sender.pair)?;
+    let transaction = v::Transaction::parse(cache.current()?, &sender.pair)?;
     certificate(&sender.pair, &transaction)?;
     let mut objects = 0;
     let mut bytes_read = 0;
     let mut providers = [vec![], vec![]];
+    let native = cache.native_union();
+    let copies = cache.copies_union();
+    let mut ordinary_uploads = cache
+        .native4
+        .as_ref()
+        .map(|_| std::array::from_fn(|_| empty()));
+    let ordinary_now = if ordinary_uploads.is_some() {
+        Some(sender.now()?)
+    } else {
+        None
+    };
     for domain in 0..2 {
         let raw = sender.call(
             domain,
@@ -720,7 +1796,24 @@ fn readonly_snapshot(
         )?;
         l::write(&evidence.join(format!("current-{domain}.raw")), &raw)?;
         let current = v::Transaction::parse(&raw, &sender.pair)?;
-        if cache.complete {
+        if cache.selected2 || cache.native3.is_some() || cache.native4.is_some() {
+            selected2_current(&sender.pair, &transaction, &current, domain)?;
+            let (revision, cut) = selected2_floor(&transaction, domain)?;
+            let challenge = l::random()?;
+            let raw = sender.call(
+                domain,
+                v::OBSERVE,
+                &sender.services[domain].read,
+                challenge,
+                &v::observe_body(revision, cut),
+            )?;
+            l::write(
+                &evidence.join(format!("selected2-observation-{domain}.raw")),
+                &raw,
+            )?;
+            let observed = v::Observation::parse(&raw, &sender.pair)?;
+            selected2_observation(&sender.pair, &transaction, domain, challenge, &observed)?;
+        } else if cache.complete {
             certificate(&sender.pair, &current)?;
         }
         l::need(
@@ -770,7 +1863,7 @@ fn readonly_snapshot(
                 &prefix,
                 &cache.delivery[domain * 2 + scope],
                 if scope == 1 {
-                    Some(&cache.native[domain])
+                    Some(&native[domain])
                 } else {
                     None
                 },
@@ -790,6 +1883,13 @@ fn readonly_snapshot(
             } else {
                 &sender.services[domain].endpoint
             };
+            if let Some(uploads) = &mut ordinary_uploads {
+                uploads[domain * 2 + scope] = s19::discovered_upload(
+                    &prefix,
+                    enrollment.pin(),
+                    ordinary_now.ok_or(Error::Denied)?,
+                )?;
+            }
             for (ordinal, receipt) in prefix.objects().iter().enumerate() {
                 let query = l::random()?;
                 let request =
@@ -821,12 +1921,12 @@ fn readonly_snapshot(
                         p::hash(&bytes, &sender.m),
                     )?;
                 } else {
-                    let position = cache.native[domain]
+                    let position = native[domain]
                         .members
                         .iter()
                         .position(|m| m.object == receipt.fields().object)
                         .ok_or(Error::Denied)?;
-                    l::need(scope == 1 && bytes == cache.copies[position].1)?;
+                    l::need(scope == 1 && bytes == copies[position].1)?;
                 }
                 objects += 1;
                 bytes_read += bytes.len();
@@ -844,6 +1944,7 @@ fn readonly_snapshot(
         objects,
         bytes: bytes_read,
         providers,
+        ordinary_uploads,
     })
 }
 fn complete_event_history(count: u64, objects: usize, sets: usize, renewals: u64) -> Result<()> {
@@ -856,9 +1957,36 @@ fn discovery_response(
     capacity: w::Capacity,
 ) -> Result<Vec<u8>> {
     let mut response = b"PNDRS19RD\x01".to_vec();
+    l::blob(&mut response, cache.current()?)?;
+    response.push(if cache.native4.is_some() {
+        4
+    } else if cache.native3.is_some() {
+        3
+    } else if cache.selected2 {
+        2
+    } else {
+        1
+    });
     l::blob(&mut response, &cache.committed)?;
-    response.push(1);
-    l::blob(&mut response, &cache.committed)?;
+    if cache.selected2 || cache.native3.is_some() || cache.native4.is_some() {
+        l::blob(
+            &mut response,
+            cache
+                .native2
+                .as_ref()
+                .and_then(|candidate| candidate.committed.as_deref())
+                .ok_or(Error::Denied)?,
+        )?;
+    }
+    if let Some(third) = &cache.native3 {
+        l::blob(
+            &mut response,
+            third.committed.as_deref().ok_or(Error::Denied)?,
+        )?;
+    }
+    if cache.native4.is_some() {
+        l::blob(&mut response, cache.current()?)?;
+    }
     for domain in 0..2 {
         l::need(observed.providers[domain].len() <= capacity.max_members())?;
         response.push(observed.providers[domain].len() as u8);
@@ -950,12 +2078,61 @@ fn fresh_repeat_discovery_evidence(parent: &Path) -> Result<PathBuf> {
     Ok(root)
 }
 
+fn selected4_publication_gate(
+    version: RetainedVersion,
+    state: DiscoveryState,
+    capacity: w::Capacity,
+    work: &Path,
+    verified_native4: bool,
+    probe: bool,
+    resumed: bool,
+) -> bool {
+    version == RetainedVersion::RescueSelected4
+        && state == DiscoveryState::Ready
+        && capacity == w::Capacity::S18LabV1
+        && work == Path::new(l::PRIVATE_S23).join("rescue-01/p/send")
+        && verified_native4
+        && !probe
+        && resumed
+}
+
 pub(super) fn dispatch(
     driver: &mut Driver,
     gate: &mut RetainedPostBootstrap,
     op: u8,
     body: &[u8],
 ) -> Result<Vec<u8>> {
+    if gate
+        .rescue
+        .as_ref()
+        .is_some_and(|cache| cache.native2_resumed)
+    {
+        l::need(gate.state == DiscoveryState::Ready)?;
+        // The exact retained native-2 is now in the signed ancestry. Ordinary
+        // discovery must return its real current certificate and both controls;
+        // never replay the earlier native-1-only snapshot after this transition.
+        return match op {
+            32 if body.is_empty() => driver.handle(op, body),
+            3 if gate.version == RetainedVersion::RescueSelected4 => {
+                let cache = gate.rescue.as_ref().ok_or(Error::Denied)?;
+                l::need(
+                    selected4_publication_gate(
+                        gate.version,
+                        gate.state,
+                        driver.sender.pair.capacity,
+                        &driver.sender.work,
+                        cache.native4.is_some(),
+                        cache.probe.is_some(),
+                        cache.native2_resumed,
+                    ) && post_bootstrap_operation_allowed(gate.state, op, body),
+                )?;
+                driver.native_publish_selected4(body)
+            }
+            18 | 33 | 34 | 25..=29 => Err(Error::Denied),
+            _ if post_bootstrap_operation_allowed(gate.state, op, body) => driver.handle(op, body),
+            _ => Err(Error::Denied),
+        };
+    }
     if op == 32 && gate.rescue.as_ref().is_some_and(|cache| cache.complete) {
         let cache = gate.rescue.as_ref().ok_or(Error::Denied)?;
         let mut repeated = cache.repeat_discovery_started;
@@ -997,10 +2174,25 @@ pub(super) fn dispatch(
                         b"S23_RESCUE_COMPLETE_REPEAT_DISCOVERY_PASS\n",
                     )?;
                 } else {
-                    driver.native_upload = cache.native.clone();
-                    driver.native_copies = cache.copies.clone();
-                    driver.upload = Some(cache.delivery.clone());
-                    driver.publication_serial = 1;
+                    if cache.native4.is_some() {
+                        observed.hydrate_ordinary_uploads(
+                            &mut driver.upload,
+                            &mut driver.native_upload,
+                        )?;
+                    } else {
+                        driver.native_upload = cache.native_union();
+                        driver.upload = Some(cache.delivery.clone());
+                    }
+                    driver.native_copies = cache.copies_union();
+                    driver.publication_serial = if cache.native4.is_some() {
+                        4
+                    } else if cache.native3.is_some() {
+                        3
+                    } else if cache.selected2 {
+                        2
+                    } else {
+                        1
+                    };
                 }
                 Ok(response)
             },
@@ -1009,6 +2201,14 @@ pub(super) fn dispatch(
             .as_mut()
             .ok_or(Error::Denied)?
             .repeat_discovery_started = repeated;
+        if result.is_ok()
+            && gate.rescue.as_ref().is_some_and(|cache| {
+                cache.probe.is_none()
+                    && (cache.selected2 || cache.native3.is_some() || cache.native4.is_some())
+            })
+        {
+            gate.rescue.as_mut().ok_or(Error::Denied)?.native2_resumed = true;
+        }
         return result;
     }
     if gate.state == DiscoveryState::Pending {
@@ -1038,7 +2238,13 @@ pub(super) fn dispatch(
         .is_some_and(|cache| cache.probe.is_some())
     {
         return match op {
-            24 => driver.handle(op, body),
+            24 if gate
+                .rescue
+                .as_ref()
+                .is_some_and(|cache| cache.native4.is_none()) =>
+            {
+                driver.handle(op, body)
+            }
             21 => probe_refresh(driver, gate.rescue.as_mut().ok_or(Error::Denied)?, body),
             _ => Err(Error::Denied),
         };
@@ -1055,6 +2261,32 @@ pub(super) fn dispatch(
             driver.upload_objects(body)?;
             gate.state = DiscoveryState::Ready;
             Ok(UPLOAD_ACK.to_vec())
+        }
+        3 if gate
+            .rescue
+            .as_ref()
+            .is_some_and(|cache| cache.native2.is_some()) =>
+        {
+            let cache = gate.rescue.as_ref().ok_or(Error::Denied)?;
+            cache.check_frozen(driver.sender.work.parent().ok_or(Error::Denied)?)?;
+            // A failed exact reconciliation poisons this admission; it cannot
+            // fall through to a fresh archive publication in this process.
+            gate.state = DiscoveryState::Failed;
+            let response = driver.handle(op, body)?;
+            l::need(driver.publication_serial == 2)?;
+            gate.rescue.as_mut().ok_or(Error::Denied)?.native2_resumed = true;
+            gate.state = DiscoveryState::Ready;
+            Ok(response)
+        }
+        _ if gate
+            .rescue
+            .as_ref()
+            .is_some_and(|cache| cache.native2.is_some()) =>
+        {
+            match op {
+                1 | 2 | 4 | 21 | 23 | 24 => driver.handle(op, body),
+                _ => Err(Error::Denied),
+            }
         }
         _ if post_bootstrap_operation_allowed(gate.state, op, body) => driver.handle(op, body),
         _ => Err(Error::Denied),
@@ -1175,7 +2407,9 @@ fn append_challenges(seen: &mut Vec<p::Id>, body: &[u8]) -> Result<()> {
 }
 fn probe_refresh(driver: &mut Driver, cache: &mut Cache, body: &[u8]) -> Result<Vec<u8>> {
     let started = Instant::now();
-    let expected_objects = 12 + cache.copies.len() * 2;
+    let copies = cache.copies_union();
+    let native = cache.native_union();
+    let expected_objects = 12 + copies.len() * 2;
     let expected_bytes = cache
         .manifest
         .delivery
@@ -1183,15 +2417,11 @@ fn probe_refresh(driver: &mut Driver, cache: &mut Cache, body: &[u8]) -> Result<
         .map(|object| object.length as usize)
         .sum::<usize>()
         * 2
-        + cache
-            .copies
-            .iter()
-            .map(|(_, bytes)| bytes.len())
-            .sum::<usize>()
-            * 2;
+        + copies.iter().map(|(_, bytes)| bytes.len()).sum::<usize>() * 2;
+    let scope_only = cache.native4.is_some();
     let probe = cache.probe.as_mut().ok_or(Error::Denied)?;
     let index = probe.requests.len();
-    l::need(index < 2 && !probe.failed)?;
+    l::need(index < if scope_only { 1 } else { 2 } && !probe.failed)?;
     probe.failed = true;
     let name = ["first-refresh", "second-refresh"][index];
     // Retain the actual wallet-generated challenge request before validation.
@@ -1209,7 +2439,20 @@ fn probe_refresh(driver: &mut Driver, cache: &mut Cache, body: &[u8]) -> Result<
             &driver.child_receipt_root.join(format!("{name}.response")),
             &raw,
         )?;
-        let observed = evidence_denominators(&raw, body, driver, &cache.delivery, &cache.native)?;
+        let observed = if scope_only {
+            // Ordinary discovery stores every catalog member in upload and
+            // leaves native_upload empty. Validate that exact response order;
+            // exact_inventory still checks the complete authenticated union.
+            evidence_denominators(
+                &raw,
+                body,
+                driver,
+                driver.upload.as_ref().ok_or(Error::Denied)?,
+                &driver.native_upload,
+            )?
+        } else {
+            evidence_denominators(&raw, body, driver, &cache.delivery, &native)?
+        };
         l::need(
             observed == (expected_objects, expected_bytes)
                 && !STOP.load(Ordering::SeqCst)
@@ -1244,10 +2487,26 @@ fn complete_probe_paths_allowed(output: &Path, socket: &Path) -> bool {
     })
 }
 
+fn selected4_scope_probe_paths_allowed(output: &Path, socket: &Path) -> bool {
+    output.as_os_str()
+        == Path::new(l::PRIVATE_S23)
+            .join("rescue-01/control/rescue-provider-scope-probe-01")
+            .as_os_str()
+        && socket.as_os_str()
+            == Path::new(l::PRIVATE_S23)
+                .join("rescue-01/j3/c.sock")
+                .as_os_str()
+}
+pub(super) fn selected4_scope_probe(reader: &mut l::Cursor<'_>) -> Result<()> {
+    complete_probe_mode(reader, true)
+}
 /// Role22 is a finite read-only server for the actual wallet verifier. Its
 /// owner-worker fd is inert and no provider Store or signing history is opened.
 /// The wallet must separately verify both returned challenged protections.
 pub(super) fn complete_probe(reader: &mut l::Cursor<'_>) -> Result<()> {
+    complete_probe_mode(reader, false)
+}
+fn complete_probe_mode(reader: &mut l::Cursor<'_>, scope_only: bool) -> Result<()> {
     let root = reader.path()?;
     selected_root(&root)?;
     let opened = reader.path()?;
@@ -1259,10 +2518,18 @@ pub(super) fn complete_probe(reader: &mut l::Cursor<'_>) -> Result<()> {
     let opened_hash: p::Id = reader.array()?;
     let clock = reader.path()?;
     l::need(clock == root.parent().ok_or(Error::Denied)?.join("clock"))?;
-    let plan = Plan::parse_complete(reader, true)?;
+    let plan = if scope_only {
+        Plan::parse_selected4(reader)?
+    } else {
+        Plan::parse_complete(reader, true)?
+    };
     let output = reader.path()?;
     let socket = reader.path()?;
-    l::need(complete_probe_paths_allowed(&output, &socket))?;
+    l::need(if scope_only {
+        selected4_scope_probe_paths_allowed(&output, &socket)
+    } else {
+        complete_probe_paths_allowed(&output, &socket)
+    })?;
     let total_ms = u32::from_be_bytes(reader.array()?);
     let budgets = [
         u32::from_be_bytes(reader.array()?),
@@ -1270,11 +2537,13 @@ pub(super) fn complete_probe(reader: &mut l::Cursor<'_>) -> Result<()> {
         u32::from_be_bytes(reader.array()?),
     ];
     reader.end()?;
-    l::need(
+    l::need(if scope_only {
+        total_ms == 1800000 && budgets == [900000, 600000, 0]
+    } else {
         (1..=1800000).contains(&total_ms)
             && budgets.iter().all(|budget| (1..=600000).contains(budget))
-            && budgets.iter().map(|budget| u64::from(*budget)).sum::<u64>() <= u64::from(total_ms),
-    )?;
+            && budgets.iter().map(|budget| u64::from(*budget)).sum::<u64>() <= u64::from(total_ms)
+    })?;
     let deadline = Instant::now() + Duration::from_millis(u64::from(total_ms));
     pndr_mailbox::private_root(&output)?;
     l::need(retained_directory_entries(&output, 0)?.is_empty())?;
@@ -1333,7 +2602,11 @@ pub(super) fn complete_probe(reader: &mut l::Cursor<'_>) -> Result<()> {
         gateway_hashes.push(p::hash(&raw, &metrics));
     }
     inspect_original_funding(&root, &bootstrap)?;
-    complete_layout(&root, true)?;
+    if scope_only {
+        selected4_layout(&root)?;
+    } else {
+        complete_layout(&root, true)?;
+    }
     let mut cache = inspect(
         &root,
         &plan,
@@ -1411,19 +2684,40 @@ pub(super) fn complete_probe(reader: &mut l::Cursor<'_>) -> Result<()> {
             .map_err(|_| Error::PersistenceUncertain)?;
         l::write(
             &output.join("ready"),
-            b"S23_RESCUE_COMPLETE_PROTECTION_PROBE_READY\n",
+            if scope_only {
+                b"S23_SELECTED4_SCOPE_PROBE_READY\n"
+            } else {
+                b"S23_RESCUE_COMPLETE_PROTECTION_PROBE_READY\n"
+            },
         )?;
+        let mut framed_requests = 0;
         loop {
             l::need(!STOP.load(Ordering::SeqCst) && Instant::now() < deadline)?;
             match listener.accept() {
-                Ok((mut stream, _)) => local_request(
-                    &mut stream,
-                    &mut driver,
-                    false,
-                    false,
-                    &mut post_bootstrap,
-                    deadline,
-                )?,
+                Ok((mut stream, _)) => {
+                    l::need(!scope_only || framed_requests < 2)?;
+                    let started = Instant::now();
+                    let result = local_request(
+                        &mut stream,
+                        &mut driver,
+                        false,
+                        false,
+                        &mut post_bootstrap,
+                        deadline,
+                        false,
+                        false,
+                    );
+                    if scope_only {
+                        phase_result(
+                            &output,
+                            &format!("framed-request-{framed_requests}"),
+                            started,
+                            &result,
+                        )?;
+                        framed_requests += 1;
+                    }
+                    result?;
+                }
                 Err(error)
                     if matches!(
                         error.kind(),
@@ -1445,7 +2739,7 @@ pub(super) fn complete_probe(reader: &mut l::Cursor<'_>) -> Result<()> {
                     && post_bootstrap.as_ref().ok_or(Error::Denied)?.state
                         != DiscoveryState::Failed,
             )?;
-            if probe.responses.len() == 2 {
+            if probe.responses.len() == if scope_only { 1 } else { 2 } {
                 break;
             }
         }
@@ -1455,11 +2749,13 @@ pub(super) fn complete_probe(reader: &mut l::Cursor<'_>) -> Result<()> {
             .ok_or(Error::Denied)?;
         cache.check_frozen(&root)?;
         let probe = cache.probe.as_ref().ok_or(Error::Denied)?;
-        l::need(
+        l::need(if scope_only {
+            probe.challenges.len() == 4 && probe.denominators.len() == 1 && framed_requests == 2
+        } else {
             probe.challenges.len() == 8
                 && probe.denominators.len() == 2
-                && probe.denominators[0] == probe.denominators[1],
-        )?;
+                && probe.denominators[0] == probe.denominators[1]
+        })?;
         inspect_original_funding(&root, &bootstrap)?;
         for (slot, expected) in gateway_hashes.iter().enumerate() {
             l::need(
@@ -1482,6 +2778,31 @@ pub(super) fn complete_probe(reader: &mut l::Cursor<'_>) -> Result<()> {
         };
         let complete = plan.complete.as_ref().ok_or(Error::Denied)?;
         let (objects, bytes) = probe.denominators[0];
+        if scope_only {
+            let receipt = format!(
+                concat!(
+                    "{{\"schema\":\"cec-pndr-s23-selected4-scope-probe-v1\",\"status\":\"PASS\",\"selected_candidate\":4,",
+                    "\"provider_domains\":2,\"namespaces\":4,\"fresh_refreshes\":1,\"distinct_synthetic_challenges\":4,",
+                    "\"objects_per_refresh\":{},\"bytes_per_refresh\":{},\"server_op21_budget_seconds\":600,\"client_op21_budget_seconds\":610,",
+                    "\"upload_requests\":0,\"application_mutations\":0,\"wallet_mutations\":0,\"signing_store_opened\":false,\"owner_worker_invocations\":0,",
+                    "\"refresh_request_sha256\":[{}],\"refresh_response_sha256\":[{}],\"gateway_config_sha256\":[{}],\"namespace_config_sha256\":[{}]}}\n"
+                ),
+                objects,
+                bytes,
+                hashes(&probe.requests),
+                hashes(&probe.responses),
+                hashes(&gateway_hashes),
+                hashes(&namespace_hashes)
+            );
+            l::need(!STOP.load(Ordering::SeqCst) && Instant::now() < deadline)?;
+            l::write(&output.join("receipt.json"), receipt.as_bytes())?;
+            l::write(
+                &output.join("complete"),
+                b"S23_SELECTED4_SCOPE_PROBE_PASS\n",
+            )?;
+            println!("S23_SELECTED4_SCOPE_PROBE_PASS");
+            return Ok(());
+        }
         let receipt = format!(
             concat!(
                 "{{\"schema\":\"cec-pndr-s23-complete-provider-probe-v1\",\"status\":\"PASS\",",
@@ -1710,6 +3031,1137 @@ pub(super) fn probe(reader: &mut l::Cursor<'_>) -> Result<()> {
 #[cfg(test)]
 mod rescue_complete_protection_tests {
     use super::*;
+
+    #[test]
+    fn selected4_seventh_publication_requires_verified_ready_live_gate() {
+        let work = Path::new(l::PRIVATE_S23).join("rescue-01/p/send");
+        let allowed = |version, state, verified, probe, resumed| {
+            selected4_publication_gate(
+                version,
+                state,
+                w::Capacity::S18LabV1,
+                &work,
+                verified,
+                probe,
+                resumed,
+            )
+        };
+        assert!(allowed(
+            RetainedVersion::RescueSelected4,
+            DiscoveryState::Ready,
+            true,
+            false,
+            true
+        ));
+        for version in [
+            RetainedVersion::RescueComplete,
+            RetainedVersion::RescueSelected2,
+            RetainedVersion::RescueSelected3,
+        ] {
+            assert!(!allowed(version, DiscoveryState::Ready, true, false, true));
+        }
+        for state in [DiscoveryState::Pending, DiscoveryState::Failed] {
+            assert!(!allowed(
+                RetainedVersion::RescueSelected4,
+                state,
+                true,
+                false,
+                true
+            ));
+        }
+        assert!(!allowed(
+            RetainedVersion::RescueSelected4,
+            DiscoveryState::Ready,
+            false,
+            false,
+            true
+        ));
+        assert!(!allowed(
+            RetainedVersion::RescueSelected4,
+            DiscoveryState::Ready,
+            true,
+            true,
+            true
+        ));
+        assert!(!allowed(
+            RetainedVersion::RescueSelected4,
+            DiscoveryState::Ready,
+            true,
+            false,
+            false
+        ));
+        assert!(!selected4_publication_gate(
+            RetainedVersion::RescueSelected4,
+            DiscoveryState::Ready,
+            w::Capacity::Legacy,
+            &work,
+            true,
+            false,
+            true
+        ));
+        assert!(!selected4_publication_gate(
+            RetainedVersion::RescueSelected4,
+            DiscoveryState::Ready,
+            w::Capacity::S18LabV1,
+            &Path::new(l::PRIVATE_S23).join("rescue-01/s/send"),
+            true,
+            false,
+            true
+        ));
+    }
+
+    #[test]
+    fn selected2_requires_explicit_plan_tag_and_four_nonzero_pins() -> Result<()> {
+        let root = Path::new(l::PRIVATE_S23).join("rescue-01");
+        let mut raw = Vec::new();
+        path_blob(
+            &mut raw,
+            &root.join("control/rescue-retained-01/upload-manifest.bin"),
+        )?;
+        for value in [1u8, 2, 3] {
+            raw.extend([value; 32]);
+        }
+        path_blob(
+            &mut raw,
+            &root.join(format!("p/send/discovery-{}", "a".repeat(64))),
+        )?;
+        raw.extend([4; 32]);
+        let pending = raw.clone();
+        raw.extend(SELECTED2_PLAN_TAG);
+        for value in 5..=8u8 {
+            raw.extend([value; 32]);
+        }
+        let mut selected = l::Cursor::new(&raw);
+        l::need(Plan::parse_selected2(&mut selected)?.selected2.is_some())?;
+        selected.end()?;
+        let mut ordinary = l::Cursor::new(&raw);
+        l::need(
+            Plan::parse_complete(&mut ordinary, true)?
+                .selected2
+                .is_none()
+                && ordinary.end().is_err(),
+        )?;
+        l::need(Plan::parse_selected2(&mut l::Cursor::new(&pending)).is_err())?;
+        let last = raw.len();
+        raw[last - 32..].fill(0);
+        l::need(Plan::parse_selected2(&mut l::Cursor::new(&raw)).is_err())
+    }
+
+    #[test]
+    fn selected3_plan_never_falls_back_to_selected2_or_latest() -> Result<()> {
+        let root = Path::new(l::PRIVATE_S23).join("rescue-01");
+        let mut raw = Vec::new();
+        path_blob(
+            &mut raw,
+            &root.join("control/rescue-retained-01/upload-manifest.bin"),
+        )?;
+        for value in [1u8, 2, 3] {
+            raw.extend([value; 32]);
+        }
+        path_blob(
+            &mut raw,
+            &root.join(format!("p/send/discovery-{}", "a".repeat(64))),
+        )?;
+        raw.extend([4; 32]);
+        assert!(Plan::parse_selected3(&mut l::Cursor::new(&raw)).is_err());
+        raw.extend(SELECTED3_PLAN_TAG);
+        for value in 5..=8u8 {
+            raw.extend([value; 32]);
+        }
+        let mut selected = l::Cursor::new(&raw);
+        let plan = Plan::parse_selected3(&mut selected)?;
+        assert!(plan.selected3.is_some() && plan.selected2.is_none());
+        selected.end()?;
+        assert!(Plan::parse_selected2(&mut l::Cursor::new(&raw)).is_err());
+        let end = raw.len();
+        raw[end - 32..].fill(0);
+        assert!(Plan::parse_selected3(&mut l::Cursor::new(&raw)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn selected4_scope_probe_hydrates_ordinary_order_without_duplicate_native_fetches() -> Result<()>
+    {
+        let association = |value: u8| a::Association {
+            object: [value; 32],
+            length: 1,
+            digest: [value + 1; 32],
+            grant: [value + 2; 32],
+            request: [value + 3; 32],
+            generation: 1,
+        };
+        let ordinary: [Upload; 4] = std::array::from_fn(|index| Upload {
+            members: vec![association(index as u8 + 20), association(index as u8 + 10)],
+            sets: vec![[index as u8 + 30; 64], [index as u8 + 40; 64]],
+            receipts: vec![
+                (vec![index as u8 + 30], vec![index as u8 + 31]),
+                (vec![index as u8 + 40], vec![index as u8 + 41]),
+            ],
+        });
+        let mut cached = ordinary.clone();
+        for upload in &mut cached {
+            upload.members.reverse();
+            upload.sets.reverse();
+            upload.receipts.reverse();
+        }
+        let mut delivery = Some(cached.clone());
+        let mut native = [cached[1].clone(), cached[3].clone()];
+        let observed = Observation {
+            objects: 8,
+            bytes: 8,
+            providers: [vec![], vec![]],
+            ordinary_uploads: Some(ordinary.clone()),
+        };
+        observed.hydrate_ordinary_uploads(&mut delivery, &mut native)?;
+        let hydrated = delivery.as_ref().ok_or(Error::Denied)?;
+        for index in 0..4 {
+            l::need(
+                hydrated[index].members == ordinary[index].members
+                    && hydrated[index].sets == ordinary[index].sets
+                    && hydrated[index].receipts == ordinary[index].receipts,
+            )?;
+        }
+        l::need(
+            native.iter().all(|upload| {
+                upload.members.is_empty() && upload.sets.is_empty() && upload.receipts.is_empty()
+            }) && hydrated
+                .iter()
+                .map(|upload| upload.members.len())
+                .sum::<usize>()
+                == 8,
+        )?;
+        // Legacy observations cannot silently substitute a cached ordering.
+        let legacy = Observation {
+            objects: 0,
+            bytes: 0,
+            providers: [vec![], vec![]],
+            ordinary_uploads: None,
+        };
+        assert!(
+            legacy
+                .hydrate_ordinary_uploads(&mut delivery, &mut native)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn selected4_scope_probe_plan_is_explicit_and_cannot_select_live_or_other_tags() -> Result<()> {
+        let root = Path::new(l::PRIVATE_S23).join("rescue-01");
+        let mut raw = Vec::new();
+        path_blob(
+            &mut raw,
+            &root.join("control/rescue-retained-01/upload-manifest.bin"),
+        )?;
+        for value in [1u8, 2, 3] {
+            raw.extend([value; 32]);
+        }
+        path_blob(
+            &mut raw,
+            &root.join(format!("p/send/discovery-{}", "a".repeat(64))),
+        )?;
+        raw.extend([4; 32]);
+        assert!(Plan::parse_selected4(&mut l::Cursor::new(&raw)).is_err());
+        raw.extend(SELECTED4_PLAN_TAG);
+        for value in 5..=8u8 {
+            raw.extend([value; 32]);
+        }
+        let mut reader = l::Cursor::new(&raw);
+        let plan = Plan::parse_selected4(&mut reader)?;
+        reader.end()?;
+        assert!(plan.selected4.is_some() && plan.selected3.is_none() && plan.selected2.is_none());
+        assert!(Plan::parse_selected3(&mut l::Cursor::new(&raw)).is_err());
+        assert!(Plan::parse_selected2(&mut l::Cursor::new(&raw)).is_err());
+        let length = raw.len();
+        raw[length - 32..].fill(0);
+        assert!(Plan::parse_selected4(&mut l::Cursor::new(&raw)).is_err());
+        let output = root.join("control/rescue-provider-scope-probe-01");
+        assert!(selected4_scope_probe_paths_allowed(
+            &output,
+            &root.join("j3/c.sock")
+        ));
+        assert!(!selected4_scope_probe_paths_allowed(
+            &output,
+            &root.join("p/c.sock")
+        ));
+        assert!(!selected4_scope_probe_paths_allowed(
+            &output,
+            &root.join("j3/./c.sock")
+        ));
+        assert!(!selected4_scope_probe_paths_allowed(
+            &output,
+            &PathBuf::from(format!("{}/j3//c.sock", root.display()))
+        ));
+        assert!(!selected4_scope_probe_paths_allowed(
+            &root.join("control/rescue-provider-probe-03"),
+            &root.join("j3/c.sock")
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn selected4_complete_discovery_layout_rejects_missing_or_extra_control_history() -> Result<()>
+    {
+        let directory = std::env::temp_dir().join(format!(
+            "s23-selected4-discovery-{}-{}",
+            std::process::id(),
+            hex_id(&l::random()?)
+        ));
+        std::fs::create_dir(&directory).map_err(|_| Error::StorageUnavailable)?;
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))
+            .map_err(|_| Error::StorageUnavailable)?;
+        for ordinal in 0..4 {
+            for prefix in ["control", "intent"] {
+                std::fs::write(directory.join(format!("{prefix}-{ordinal}")), b"fixture")
+                    .map_err(|_| Error::StorageUnavailable)?;
+            }
+            let owner = directory.join(format!("owner-{ordinal}"));
+            std::fs::create_dir(&owner).map_err(|_| Error::StorageUnavailable)?;
+            std::fs::set_permissions(&owner, std::fs::Permissions::from_mode(0o700))
+                .map_err(|_| Error::StorageUnavailable)?;
+            for suffix in ["exit", "request", "stderr", "stdout"] {
+                std::fs::write(owner.join(format!("owner-5.{suffix}")), b"fixture")
+                    .map_err(|_| Error::StorageUnavailable)?;
+            }
+        }
+        completed_discovery_layout(&directory)?;
+        std::fs::remove_file(directory.join("intent-3")).map_err(|_| Error::StorageUnavailable)?;
+        assert!(completed_discovery_layout(&directory).is_err());
+        std::fs::write(directory.join("intent-3"), b"fixture")
+            .map_err(|_| Error::StorageUnavailable)?;
+        std::fs::write(directory.join("unexpected"), b"fixture")
+            .map_err(|_| Error::StorageUnavailable)?;
+        assert!(completed_discovery_layout(&directory).is_err());
+        std::fs::remove_dir_all(directory).map_err(|_| Error::StorageUnavailable)
+    }
+
+    #[test]
+    #[ignore = "fresh isolated component-native2-resume-01; real funded receipts, no listeners, owners, wallet or native execution"]
+    fn exact_native2_saved_candidate_authenticates_without_reupload_or_new_owner() -> Result<()> {
+        native2_fixture(false, false)
+    }
+
+    #[test]
+    #[ignore = "fresh isolated component-native2-selected-02; explicit selected admission, no listeners, owners, wallet or native execution"]
+    fn selected_native2_requires_full_certificate_exact_current_and_challenged_state() -> Result<()>
+    {
+        native2_fixture(true, false)
+    }
+
+    fn fixture_certificate(
+        pair: &w::Pair,
+        statement: &w::Statement,
+        seeds: &[[u8; 32]; 2],
+        previous: Option<&v::Transaction>,
+    ) -> Result<v::Transaction> {
+        use ed25519_dalek::{Signer, SigningKey};
+        let keys = seeds.map(|seed| SigningKey::from_bytes(&seed));
+        let floors = if let Some(previous) = previous {
+            [selected2_floor(previous, 0)?, selected2_floor(previous, 1)?]
+        } else {
+            [(0, checked(pair.identity())?); 2]
+        };
+        let mut records: Vec<w::Record> = Vec::new();
+        for (index, (domain, phase, revision)) in [
+            (0, w::PREPARED_A, 1),
+            (1, w::PREPARED_B, 1),
+            (0, w::COMMIT, 2),
+            (1, w::RESOLVED_COMMIT, 2),
+            (0, w::SETTLED_COMMIT, 3),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let previous = match index {
+                2 => records[0].identity(),
+                3 => records[1].identity(),
+                4 => records[2].identity(),
+                _ => floors[domain as usize].1,
+            };
+            let fields = w::RecordFields {
+                pair: checked(pair.identity())?,
+                request: statement.request,
+                statement: checked(statement.identity())?,
+                revision: floors[domain as usize].0 + revision,
+                previous,
+                peer_record: if index == 0 {
+                    [0; 32]
+                } else {
+                    records[index - 1].identity()
+                },
+                phase,
+                domain,
+            };
+            let mut raw = checked(fields.body())?;
+            raw.extend(
+                keys[domain as usize]
+                    .sign(&w::signature_message(&raw))
+                    .to_bytes(),
+            );
+            records.push(checked(w::Record::parse(&raw, &pair))?);
+        }
+        Ok(v::Transaction {
+            statement: statement.clone(),
+            records,
+        })
+    }
+
+    fn fixture_native(
+        base: &Path,
+        directory: &Path,
+        pair: &w::Pair,
+        original: &w::Statement,
+        services: &[Service],
+        stores: &[Store],
+        metrics: &Arc<Metrics>,
+        serial: u8,
+        archive: Vec<u8>,
+        descriptor: Vec<u8>,
+        copies: [(u8, Vec<u8>); 3],
+    ) -> Result<w::Statement> {
+        let mut candidate = original.clone();
+        candidate.request = l::random()?;
+        candidate.native = w::NativeBinding {
+            parent: original.native.head,
+            head: [29 + serial; 32],
+            private_manifest: [32; 32],
+            public_record: [31 + serial; 32],
+            command: [32 + serial; 32],
+            command_kind: 2,
+            archive_digest: p::hash(&archive, &metrics),
+            archive_length: archive.len() as u64,
+        };
+        let mut uploaded = [empty(), empty()];
+        for domain in 0..2 {
+            let sender = &services[domain];
+            let store = &stores[domain];
+            let call =
+                |op: u8, cap: &a::Permission, request: p::Id, body: &[u8]| -> Result<Vec<u8>> {
+                    let frame = a::request(op, cap, request, body)?;
+                    let header = a::Header10::parse(
+                        frame.len() - 4,
+                        &frame[4..4 + a::HEADER],
+                        &store.pin(),
+                        &metrics,
+                    )?;
+                    store.handle10(&header, &frame[4 + a::HEADER..])
+                };
+            for (index, (_, bytes)) in copies.iter().enumerate() {
+                let ordinal = if index == 2 { 127 } else { index };
+                let slot = if index == 2 { 2 } else { 1 };
+                let stage = sender
+                    .funded
+                    .iter()
+                    .find(|cap| {
+                        cap.fields().right == 1
+                            && cap.fields().grant == sender.puts[slot].grant().id
+                    })
+                    .ok_or(Error::Denied)?;
+                let request = l::random()?;
+                let mut material = call(
+                    1,
+                    stage,
+                    request,
+                    &a::reserve_body(request, bytes.len() as u32, p::hash(bytes, &metrics), 140),
+                )?;
+                material.extend(bytes);
+                let raw = call(2, stage, request, &material)?;
+                let receipt = p::Receipt::verify(
+                    &raw,
+                    sender.catalog.pin(),
+                    sender.catalog.namespace(),
+                    &request,
+                    &metrics,
+                )?;
+                uploaded[domain]
+                    .members
+                    .push(a::Association::from_receipt(&receipt));
+                for (prefix, raw) in [
+                    ("request", request.to_vec()),
+                    ("admission", 100u64.to_be_bytes().to_vec()),
+                    ("receipt", raw),
+                ] {
+                    l::write(
+                        &directory.join(format!("{prefix}-{domain}-{ordinal:02}")),
+                        &raw,
+                    )?;
+                }
+            }
+            for (batch, slot, subset) in [(0, 1, 0..2), (127, 2, 2..3)] {
+                let sponsor = sender
+                    .funded
+                    .iter()
+                    .find(|cap| {
+                        cap.fields().right == 2
+                            && cap.fields().stage == sender.puts[slot].grant().id
+                    })
+                    .ok_or(Error::Denied)?;
+                let request = l::random()?;
+                let mut members = uploaded[domain].members[subset].to_vec();
+                members.sort_by_key(|member| member.object);
+                let units = a::set_units(&members)?;
+                let fields = a::ProtectedFields {
+                    namespace: *sender.catalog.namespace(),
+                    account: *sender.catalog.account(),
+                    policy: *sender.catalog.policy(),
+                    original_grant: sponsor.fields().grant,
+                    original_request: request,
+                    operation_grant: sponsor.fields().grant,
+                    operation_request: request,
+                    previous: [0; 32],
+                    generation: 1,
+                    admitted_at: 100,
+                    recorded_at: 100,
+                    until: 180,
+                    charge: a::cost(units, 100, 180)?,
+                    units,
+                    step: 0,
+                    members,
+                };
+                let expected = fields.expected_body(sender.catalog.pin())?;
+                let raw = call(3, sponsor, request, &a::protect_body(180, &fields.members)?)?;
+                a::Protected::verify(&raw, sender.catalog.pin(), &fields, &metrics)?;
+                let mut reference = [0; 64];
+                reference[..32].copy_from_slice(&sponsor.fields().grant);
+                reference[32..].copy_from_slice(&request);
+                uploaded[domain].sets.push(reference);
+                for (prefix, raw) in [
+                    ("set", request.to_vec()),
+                    ("set-time", 100u64.to_be_bytes().to_vec()),
+                    ("expected", expected),
+                    ("protected", raw),
+                ] {
+                    l::write(&directory.join(format!("{prefix}-{domain}-{batch}")), &raw)?;
+                }
+            }
+            candidate.closure[domain]
+                .members
+                .extend(uploaded[domain].members.iter().map(encode_association));
+            candidate.closure[domain]
+                .sets
+                .extend(uploaded[domain].sets.clone());
+            candidate.closure[domain].root = encode_association(&uploaded[domain].members[0]);
+            candidate.intents[domain] = encode_association(&uploaded[domain].members[2]);
+        }
+        let intent = checked(checked(candidate.intent())?.encode())?;
+        for (name, raw) in [
+            ("archive", archive.clone()),
+            ("restored-archive", archive.clone()),
+            ("descriptor", descriptor.clone()),
+            ("restored-descriptor", descriptor.clone()),
+            ("capsule", copies[0].1.clone()),
+            ("stream", copies[1].1.clone()),
+            ("control", copies[2].1.clone()),
+            ("intent", intent.clone()),
+            ("control-restored", intent),
+            ("statement", checked(candidate.encode())?),
+            ("publication-request", candidate.request.to_vec()),
+        ] {
+            l::write(&directory.join(name), &raw)?;
+        }
+        for (role, names) in [
+            (2u8, vec!["descriptor", "archive", "capsule", "stream"]),
+            (
+                3,
+                vec![
+                    "capsule",
+                    "stream",
+                    "restored-archive",
+                    "restored-descriptor",
+                ],
+            ),
+            (4, vec!["intent", "control"]),
+            (5, vec!["control", "control-restored"]),
+        ] {
+            let mut request = b"PNDRS17A\x02".to_vec();
+            request.push(role);
+            for path in [
+                base.join("originals/owner-1/original"),
+                base.join("originals/owner-1/original-recovery-backend"),
+            ] {
+                path_blob(&mut request, &path)?;
+            }
+            for name in names {
+                path_blob(&mut request, &directory.join(name))?;
+            }
+            let mut exit = b"PNDR-CHILD-EXIT-v1\n".to_vec();
+            exit.extend(0i32.to_be_bytes());
+            exit.extend(1u64.to_be_bytes());
+            exit.push(0);
+            for (suffix, raw) in [
+                ("request", request),
+                (
+                    "stdout",
+                    format!("S17_ARCHIVE_OWNER_COMPLETE={role}\n").into_bytes(),
+                ),
+                ("stderr", vec![]),
+                ("exit", exit),
+            ] {
+                l::write(&directory.join(format!("owner-{role}.{suffix}")), &raw)?;
+            }
+        }
+        Ok(candidate)
+    }
+
+    #[test]
+    #[ignore = "fresh isolated component-native3-selected-01; funded exact DATA and signed1->2->3, no listeners, owners, wallet or native execution"]
+    fn selected_native3_requires_exact_history_inventory_and_first_control_fragment() -> Result<()>
+    {
+        native2_fixture(true, true)
+    }
+
+    fn native2_fixture(selected: bool, selected3: bool) -> Result<()> {
+        fn stage<T>(label: &'static str, result: Result<T>) -> Result<T> {
+            assert!(result.is_ok(), "{label}");
+            result
+        }
+        let base = Path::new(l::PRIVATE_S23).join(if selected3 {
+            "component-native3-selected-01"
+        } else if selected {
+            "component-native2-selected-02"
+        } else {
+            "component-native2-resume-01"
+        });
+        l::need(!base.exists())?;
+        private_dir(&base)?;
+        let root = base.join("p");
+        private_dir(&root)?;
+        private_dir(&root.join("send"))?;
+        let directory = root.join("send/native-2");
+        private_dir(&directory)?;
+        let clock = base.join("clock");
+        l::write(&clock, &100u64.to_be_bytes())?;
+        let network = l::random()?;
+        let session = l::random()?;
+        let metrics = Arc::new(Metrics::default());
+        let mut services = Vec::new();
+        let mut stores = Vec::new();
+        let mut original_values = Vec::new();
+        let seeds = [l::random()?, l::random()?];
+        for (index, name) in ["sa", "sb"].iter().enumerate() {
+            let original = l::provision_s18_capacity_domain(
+                &root.join(name),
+                network,
+                session,
+                &clock,
+                &seeds[index],
+                false,
+                w::Capacity::S18LabV1,
+            )?;
+            stores.push(Store::open_with_clock(
+                &original.root,
+                metrics.clone(),
+                Arc::new(l::LogicalClock(clock.clone())),
+            )?);
+            original_values.push(original);
+        }
+        let mut original_bytes = [11; 160];
+        original_bytes[..32].copy_from_slice(&network);
+        let pair = pair(
+            original_bytes,
+            &original_values[0],
+            &original_values[1],
+            &metrics,
+        );
+        services.extend(original_values.into_iter().map(service));
+        let archive = b"disposable-component-archive".to_vec();
+        let descriptor = b"disposable-component-descriptor".to_vec();
+        let copies = [(0u8, vec![51; 17]), (1, vec![52; 29]), (2, vec![53; 19])];
+        let old_closure = |domain: u8| {
+            let member = encode_association(&a::Association {
+                object: [80 + domain; 32],
+                length: 3,
+                digest: [81 + domain; 32],
+                grant: [82 + domain; 32],
+                generation: 1,
+                request: [80 + domain; 32],
+            });
+            w::Closure {
+                root: member,
+                members: vec![member],
+                sets: vec![[83 + domain; 64]],
+            }
+        };
+        // The caller's original certificate is tested independently. Here the
+        // supplied original prefix is DATA; this fixture tests only the newly
+        // admitted files/receipts and never invokes a publication authority.
+        let mut original = w::Statement {
+            capacity: pair.capacity,
+            pair: checked(pair.identity())?,
+            request: [21; 32],
+            kind: w::PUBLISH,
+            generation: 1,
+            session,
+            native: w::NativeBinding {
+                parent: [0; 32],
+                head: [22; 32],
+                private_manifest: [23; 32],
+                public_record: [24; 32],
+                command: [25; 32],
+                command_kind: 3,
+                archive_digest: [26; 32],
+                archive_length: 3,
+            },
+            intents: [[0; 140]; 2],
+            closure: [old_closure(0), old_closure(1)],
+            expected: [[0; 112]; 2],
+            next_session: [0; 32],
+            next_grants: [[0; 32]; 2],
+        };
+        if selected3 {
+            for domain in 0..2 {
+                let intent = encode_association(&a::Association {
+                    object: [86 + domain as u8; 32],
+                    length: 19,
+                    digest: p::hash(&[57; 19], &metrics),
+                    grant: [88 + domain as u8; 32],
+                    generation: 1,
+                    request: [86 + domain as u8; 32],
+                });
+                original.intents[domain] = intent;
+                original.closure[domain].members.push(intent);
+            }
+        }
+        let candidate = fixture_native(
+            &base,
+            &directory,
+            &pair,
+            &original,
+            &services,
+            &stores,
+            &metrics,
+            2,
+            archive.clone(),
+            descriptor.clone(),
+            copies.clone(),
+        )?;
+        let retained =
+            inspect_native2(&root, &pair, &original, [&services[0], &services[1]], None)?;
+        let retained = if selected {
+            use ed25519_dalek::{Signer, SigningKey};
+            let keys = seeds.map(|seed| SigningKey::from_bytes(&seed));
+            let original_certificate = if selected3 {
+                Some(fixture_certificate(&pair, &original, &seeds, None)?)
+            } else {
+                None
+            };
+            let transaction =
+                fixture_certificate(&pair, &candidate, &seeds, original_certificate.as_ref())?;
+            let encoded = transaction.encode()?;
+            stage(
+                "S23_COMPONENT_SELECTED2_FULL_CERTIFICATE",
+                selected2_certificate(&pair, &candidate, &encoded),
+            )?;
+            let mut pins = Selected2Plan {
+                hashes: [
+                    p::hash(&checked(candidate.encode())?, &metrics),
+                    p::hash(&descriptor, &metrics),
+                    p::hash(&archive, &metrics),
+                    p::hash(&encoded, &metrics),
+                ],
+            };
+            // Explicit selected mode never falls back to pending native-2.
+            l::need(
+                inspect_native2(
+                    &root,
+                    &pair,
+                    &original,
+                    [&services[0], &services[1]],
+                    Some(&pins),
+                )
+                .is_err(),
+            )?;
+            let four = v::Transaction {
+                statement: candidate.clone(),
+                records: transaction.records[..4].to_vec(),
+            };
+            l::need(selected2_certificate(&pair, &candidate, &four.encode()?).is_err())?;
+            l::write(&directory.join("committed"), &encoded)?;
+            l::need(
+                inspect_native2(&root, &pair, &original, [&services[0], &services[1]], None)
+                    .is_err(),
+            )?;
+            let exact = stage(
+                "S23_COMPONENT_SELECTED2_EXACT_INVENTORY",
+                inspect_native2(
+                    &root,
+                    &pair,
+                    &original,
+                    [&services[0], &services[1]],
+                    Some(&pins),
+                ),
+            )?;
+            pins.hashes[3][0] ^= 1;
+            l::need(
+                inspect_native2(
+                    &root,
+                    &pair,
+                    &original,
+                    [&services[0], &services[1]],
+                    Some(&pins),
+                )
+                .is_err(),
+            )?;
+            stage(
+                "S23_COMPONENT_SELECTED2_CURRENT_A",
+                selected2_current(&pair, &transaction, &transaction, 0),
+            )?;
+            stage(
+                "S23_COMPONENT_SELECTED2_CURRENT_B_PREFIX",
+                selected2_current(&pair, &transaction, &four, 1),
+            )?;
+            l::need(selected2_current(&pair, &transaction, &four, 0).is_err())?;
+            let mut wrong = v::Transaction {
+                statement: candidate.clone(),
+                records: transaction.records[..4].to_vec(),
+            };
+            wrong.records[2] = wrong.records[1].clone();
+            l::need(selected2_current(&pair, &transaction, &wrong, 1).is_err())?;
+            wrong.statement = original.clone();
+            l::need(selected2_current(&pair, &transaction, &wrong, 1).is_err())?;
+            wrong.statement = candidate.clone();
+            wrong.statement.native.head[0] ^= 1;
+            l::need(selected2_current(&pair, &transaction, &wrong, 1).is_err())?;
+            for domain in 0..2 {
+                let challenge = [70 + domain as u8; 32];
+                let (revision, cut) = selected2_floor(&transaction, domain)?;
+                let fields = w::SnapshotFields {
+                    pair: checked(pair.identity())?,
+                    challenge,
+                    generation: candidate.generation,
+                    session: candidate.session,
+                    head: candidate.native.head,
+                    publication: checked(candidate.identity())?,
+                    revision,
+                    cut,
+                    pending: [0; 32],
+                    ready: true,
+                    domain: domain as u8,
+                };
+                let observe = |fields: &w::SnapshotFields,
+                               records: Vec<w::Record>|
+                 -> Result<v::Observation> {
+                    let mut snapshot = checked(fields.body())?;
+                    snapshot.extend(
+                        keys[domain]
+                            .sign(&w::signature_message(&snapshot))
+                            .to_bytes(),
+                    );
+                    Ok(v::Observation { snapshot, records })
+                };
+                stage(
+                    "S23_COMPONENT_SELECTED2_CURRENT_OBSERVATION",
+                    selected2_observation(
+                        &pair,
+                        &transaction,
+                        domain,
+                        challenge,
+                        &stage(
+                            "S23_COMPONENT_SELECTED2_POSITIVE_SNAPSHOT_ENCODING",
+                            observe(&fields, vec![]),
+                        )?,
+                    ),
+                )?;
+                for change in 0..8 {
+                    let mut wrong = fields.clone();
+                    match change {
+                        0 => wrong.head[0] ^= 1,
+                        1 => wrong.publication[0] ^= 1,
+                        2 => {
+                            // A pending publication is a valid signed snapshot
+                            // only when it is not ready. Test admission refusal
+                            // after encoding instead of escaping from body().
+                            wrong.pending[0] = 1;
+                            wrong.ready = false;
+                        }
+                        3 => wrong.ready = false,
+                        4 => wrong.generation += 1,
+                        5 => wrong.session[0] ^= 1,
+                        6 => wrong.revision += 1,
+                        _ => wrong.challenge[0] ^= 1,
+                    }
+                    l::need(
+                        selected2_observation(
+                            &pair,
+                            &transaction,
+                            domain,
+                            challenge,
+                            &stage(
+                                "S23_COMPONENT_SELECTED2_NEGATIVE_SNAPSHOT_ENCODING",
+                                observe(&wrong, vec![]),
+                            )?,
+                        )
+                        .is_err(),
+                    )?;
+                }
+                l::need(
+                    selected2_observation(
+                        &pair,
+                        &transaction,
+                        domain,
+                        challenge,
+                        &observe(&fields, vec![transaction.records[domain].clone()])?,
+                    )
+                    .is_err(),
+                )?;
+            }
+            if selected3 {
+                let directory3 = root.join("send/native-3");
+                private_dir(&directory3)?;
+                let copies3 = [(0, vec![54; 17]), (1, vec![55; 29]), (2, vec![56; 19])];
+                let candidate3 = fixture_native(
+                    &base,
+                    &directory3,
+                    &pair,
+                    &candidate,
+                    &services,
+                    &stores,
+                    &metrics,
+                    3,
+                    archive.clone(),
+                    descriptor.clone(),
+                    copies3,
+                )?;
+                let transaction3 =
+                    fixture_certificate(&pair, &candidate3, &seeds, Some(&transaction))?;
+                let encoded3 = transaction3.encode()?;
+                let pins3 = Selected2Plan {
+                    hashes: [
+                        p::hash(&checked(candidate3.encode())?, &metrics),
+                        p::hash(&descriptor, &metrics),
+                        p::hash(&archive, &metrics),
+                        p::hash(&encoded3, &metrics),
+                    ],
+                };
+                assert!(
+                    inspect_native(
+                        &root,
+                        &pair,
+                        &candidate,
+                        [&services[0], &services[1]],
+                        3,
+                        Some(&pins3),
+                        true
+                    )
+                    .is_err(),
+                    "S23_COMPONENT_SELECTED3_MISSING_CERTIFICATE"
+                );
+                l::write(&directory3.join("committed"), &encoded3)?;
+                let selected = stage(
+                    "S23_COMPONENT_SELECTED3_EXACT_INVENTORY",
+                    inspect_native(
+                        &root,
+                        &pair,
+                        &candidate,
+                        [&services[0], &services[1]],
+                        3,
+                        Some(&pins3),
+                        true,
+                    ),
+                )?;
+                let original_certificate = original_certificate.as_ref().ok_or(Error::Denied)?;
+                let original_raw = original_certificate.encode()?;
+                stage(
+                    "S23_COMPONENT_SELECTED3_FULL_HISTORY",
+                    selected_history_chain(&pair, &[&original_raw, &encoded, &encoded3]),
+                )?;
+                assert!(
+                    selected_history_chain(&pair, &[&original_raw, &encoded3, &encoded]).is_err()
+                );
+                let wrong_chain =
+                    fixture_certificate(&pair, &candidate3, &seeds, None)?.encode()?;
+                assert!(
+                    selected_history_chain(&pair, &[&original_raw, &encoded, &wrong_chain])
+                        .is_err()
+                );
+                assert!(selected2_current(&pair, &transaction3, &transaction, 0).is_err());
+                selected2_current(&pair, &transaction3, &transaction3, 0)?;
+                let b4 = v::Transaction {
+                    statement: candidate3.clone(),
+                    records: transaction3.records[..4].to_vec(),
+                };
+                selected2_current(&pair, &transaction3, &b4, 1)?;
+                for domain in 0..2 {
+                    let challenge = [90 + domain as u8; 32];
+                    let (revision, cut) = selected2_floor(&transaction3, domain)?;
+                    let fields = w::SnapshotFields {
+                        pair: checked(pair.identity())?,
+                        challenge,
+                        generation: candidate3.generation,
+                        session: candidate3.session,
+                        head: candidate3.native.head,
+                        publication: checked(candidate3.identity())?,
+                        revision,
+                        cut,
+                        pending: [0; 32],
+                        ready: true,
+                        domain: domain as u8,
+                    };
+                    let mut snapshot = checked(fields.body())?;
+                    snapshot.extend(
+                        keys[domain]
+                            .sign(&w::signature_message(&snapshot))
+                            .to_bytes(),
+                    );
+                    let observation = v::Observation {
+                        snapshot,
+                        records: vec![],
+                    };
+                    stage(
+                        "S23_COMPONENT_SELECTED3_CHALLENGED_CURRENT",
+                        selected2_observation(
+                            &pair,
+                            &transaction3,
+                            domain,
+                            challenge,
+                            &observation,
+                        ),
+                    )?;
+                    assert!(
+                        selected2_observation(&pair, &transaction, domain, challenge, &observation)
+                            .is_err()
+                    );
+                }
+                let mut wrong_pins = Selected2Plan {
+                    hashes: pins3.hashes,
+                };
+                wrong_pins.hashes[3][0] ^= 1;
+                assert!(
+                    inspect_native(
+                        &root,
+                        &pair,
+                        &candidate,
+                        [&services[0], &services[1]],
+                        3,
+                        Some(&wrong_pins),
+                        true
+                    )
+                    .is_err()
+                );
+                let fragment = root
+                    .join("send")
+                    .join(format!("discovery-{}", "a".repeat(64)));
+                private_dir(&fragment)?;
+                private_dir(&fragment.join("owner-0"))?;
+                let original_control = vec![57; 19];
+                let controls = [
+                    (&original_certificate.statement, original_control.as_slice()),
+                    (
+                        &candidate,
+                        exact.copies.last().ok_or(Error::Denied)?.1.as_slice(),
+                    ),
+                    (
+                        &candidate3,
+                        selected.copies.last().ok_or(Error::Denied)?.1.as_slice(),
+                    ),
+                ];
+                let first = controls
+                    .iter()
+                    .min_by_key(|(_, bytes)| p::hash(bytes, &metrics))
+                    .ok_or(Error::Denied)?;
+                l::write(&fragment.join("control-0"), first.1)?;
+                l::write(
+                    &fragment.join("intent-0"),
+                    &checked(checked(first.0.intent())?.encode())?,
+                )?;
+                let mut request = b"PNDRS17A\x02".to_vec();
+                request.push(5);
+                for path in [
+                    base.join("originals/owner-1/original"),
+                    base.join("originals/owner-1/original-recovery-backend"),
+                    fragment.join("control-0"),
+                    fragment.join("intent-0"),
+                ] {
+                    path_blob(&mut request, &path)?;
+                }
+                let mut exit = b"PNDR-CHILD-EXIT-v1\n".to_vec();
+                exit.extend(0i32.to_be_bytes());
+                exit.extend(1u64.to_be_bytes());
+                exit.push(0);
+                for (name, raw) in [
+                    ("request", request),
+                    ("stdout", b"S17_ARCHIVE_OWNER_COMPLETE=5\n".to_vec()),
+                    ("stderr", vec![]),
+                    ("exit", exit),
+                ] {
+                    l::write(&fragment.join(format!("owner-0/owner-5.{name}")), &raw)?;
+                }
+                stage(
+                    "S23_COMPONENT_SELECTED3_FIRST_CONTROL_FRAGMENT",
+                    inspect_fragment(&root, &pair, &fragment, controls),
+                )?;
+                l::write(&fragment.join("extra"), b"unexpected")?;
+                assert!(inspect_fragment(&root, &pair, &fragment, controls).is_err());
+                l::write(&directory3.join("extra"), b"unexpected")?;
+                assert!(selected.check_frozen().is_err());
+            }
+            exact
+        } else {
+            retained
+        };
+        let uploaded = retained.upload.clone();
+        retained.matches(&candidate.native, &descriptor, &archive)?;
+        l::need(directory.join("committed").exists() == selected)?;
+        let mut wrong = candidate.native.clone();
+        wrong.head[0] ^= 1;
+        l::need(
+            retained.matches(&wrong, &descriptor, &archive).is_err()
+                && retained
+                    .matches(&candidate.native, b"foreign-descriptor", &archive)
+                    .is_err()
+                && retained
+                    .matches(&candidate.native, &descriptor, b"foreign-archive")
+                    .is_err(),
+        )?;
+        for change in 0..4 {
+            let mut wrong = candidate.clone();
+            match change {
+                0 => wrong.native.parent[0] ^= 1,
+                1 => wrong.generation += 1,
+                2 => wrong.session[0] ^= 1,
+                _ => wrong.native.command_kind = 1,
+            }
+            l::need(native2_chain(&pair, &original, &wrong).is_err())?;
+        }
+        let mut extra = candidate.closure[0].clone();
+        extra.members.push(extra.members[0]);
+        l::need(
+            native2_closure(
+                &original.closure[0],
+                &extra,
+                candidate.intents[0],
+                &uploaded[0],
+                pair.capacity,
+            )
+            .is_err(),
+        )?;
+        let mut excessive = uploaded[0].clone();
+        excessive.sets.resize(33, [99; 64]);
+        l::need(
+            native2_closure(
+                &original.closure[0],
+                &candidate.closure[0],
+                candidate.intents[0],
+                &excessive,
+                pair.capacity,
+            )
+            .is_err(),
+        )?;
+        // Preserve the original failed-files prefix; only this disposable
+        // fixture is intentionally corrupted to exercise frozen-read refusal.
+        std::fs::write(directory.join("descriptor"), b"changed")
+            .map_err(|_| Error::StorageUnavailable)?;
+        l::need(retained.check_frozen().is_err())?;
+        std::fs::write(directory.join("descriptor"), &descriptor)
+            .map_err(|_| Error::StorageUnavailable)?;
+        retained.check_frozen()?;
+        l::write(
+            &directory.join(if selected { "unexpected" } else { "committed" }),
+            b"not-a-certificate",
+        )?;
+        l::need(retained.check_frozen().is_err())?;
+        Ok(())
+    }
 
     #[test]
     fn complete_serving_discovery_admits_only_initial_and_one_readonly_repeat() {
@@ -2062,6 +4514,13 @@ mod rescue_partial_upload_tests {
                 complete: false,
                 probe: None,
                 repeat_discovery_started: false,
+                native2: None,
+                native2_resumed: false,
+                selected2: false,
+                native3: None,
+                native4: None,
+                fragment: None,
+                completed_discovery: None,
             },
             body,
         )
@@ -2144,6 +4603,24 @@ mod rescue_partial_upload_tests {
         let mut missing = sender;
         missing.retain(|name| name != "request-1-00");
         assert_ne!(missing, names(1));
+    }
+    #[test]
+    fn completion_evidence_is_fresh_canonical_selected_control_output_only() {
+        let control = Path::new(l::PRIVATE_S23).join("rescue-01/control");
+        for name in ["03", "04", "99", "100", "4294967295"] {
+            let path = control.join(format!("rescue-provider-completion-{name}"));
+            assert!(complete_evidence_path(&path, true).is_ok());
+            assert!(complete_evidence_path(&path, false).is_err());
+        }
+        for name in ["0", "02", "3", "003", "+3", "4294967296", "3/x", ""] {
+            let path = control.join(format!("rescue-provider-completion-{name}"));
+            assert!(complete_evidence_path(&path, true).is_err());
+        }
+        assert!(
+            complete_evidence_path(&control.join("other/rescue-provider-completion-03"), true)
+                .is_err()
+        );
+        assert!(complete_evidence_path(&control.join("rescue-provider-reopen-02"), true).is_ok());
     }
     #[test]
     fn independent_manifest_rejects_wrong_scope_slot_role_length_and_digest() {

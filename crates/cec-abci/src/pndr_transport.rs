@@ -72,8 +72,22 @@ fn s23_request_budget(endpoint: &Path, capacity: Capacity, op: u8) -> Option<Dur
     {
         return None;
     }
-    let remote = matches!(op, 1 | 2 | 3 | 17..=21 | 23 | 32..=34);
-    Some(Duration::from_secs(if remote { 610 } else { 130 }))
+    let remote = matches!(op, 1 | 2 | 17..=21 | 23 | 32..=34);
+    Some(Duration::from_secs(
+        if matches!(op, 17 | 21)
+            && endpoint.as_os_str() == root.join("rescue-01/p/c.sock").as_os_str()
+            || matches!(op, 32 | 33)
+                && endpoint.as_os_str() == root.join("rescue-01/s/c.sock").as_os_str()
+        {
+            1810
+        } else if matches!(op, 3 | 32) {
+            910
+        } else if remote {
+            610
+        } else {
+            130
+        },
+    ))
 }
 
 fn remaining(deadline: Instant) -> std::io::Result<Duration> {
@@ -594,10 +608,30 @@ mod tests {
             "rescue-01/j2/c.sock",
             "rescue-01/j3/c.sock",
         ] {
-            for op in [1, 2, 3, 17, 18, 19, 20, 21, 23, 32, 33, 34] {
+            assert_eq!(
+                s23_request_budget(&root.join(name), Capacity::S18LabV1, 3),
+                Some(Duration::from_secs(910))
+            );
+            assert_eq!(
+                s23_request_budget(&root.join(name), Capacity::S18LabV1, 32),
+                Some(Duration::from_secs(if name == "rescue-01/s/c.sock" {
+                    1810
+                } else {
+                    910
+                }))
+            );
+            for op in [1, 2, 17, 18, 19, 20, 21, 23, 33, 34] {
                 assert_eq!(
                     s23_request_budget(&root.join(name), Capacity::S18LabV1, op),
-                    Some(Duration::from_secs(610))
+                    Some(Duration::from_secs(
+                        if name == "rescue-01/p/c.sock" && matches!(op, 17 | 21)
+                            || name == "rescue-01/s/c.sock" && op == 33
+                        {
+                            1810
+                        } else {
+                            610
+                        }
+                    ))
                 );
             }
             for op in [4, 24] {
@@ -648,6 +682,68 @@ mod tests {
             s23_request_budget(Path::new("p/c.sock"), Capacity::S18LabV1, 3),
             None
         );
+    }
+
+    #[test]
+    fn s23_publication_budget_requires_complete_parent_allowance() {
+        let endpoint = Path::new(S23_ROOT).join("rescue-01/p/c.sock");
+        let budget = s23_request_budget(&endpoint, Capacity::S18LabV1, 3).unwrap();
+        assert_eq!(budget, Duration::from_secs(910));
+        let now = Instant::now();
+        {
+            let _short = request_deadline_scope(now + Duration::from_secs(909));
+            assert_eq!(admitted_deadline(budget), Err(Error::Unavailable));
+        }
+        {
+            let _parent = request_deadline_scope(now + Duration::from_secs(1000));
+            assert!(admitted_deadline(budget).is_ok());
+            let short = now + Duration::from_secs(909);
+            let _short = request_deadline_scope(short);
+            let _cannot_widen = request_deadline_scope(now + Duration::from_secs(3300));
+            assert_eq!(current_request_deadline(), Some(short));
+            assert_eq!(admitted_deadline(budget), Err(Error::Unavailable));
+        }
+    }
+    #[test]
+    fn s23_retained_financial_budget_is_exact_and_requires_full_parent() {
+        let root = Path::new(S23_ROOT);
+        for op in [17, 21] {
+            let budget =
+                s23_request_budget(&root.join("rescue-01/p/c.sock"), Capacity::S18LabV1, op)
+                    .unwrap();
+            assert_eq!(budget, Duration::from_secs(1810));
+            for name in ["p/c.sock", "rescue-01/s/c.sock", "rescue-01/j3/c.sock"] {
+                assert_eq!(
+                    s23_request_budget(&root.join(name), Capacity::S18LabV1, op),
+                    Some(Duration::from_secs(610))
+                );
+            }
+            assert_eq!(
+                s23_request_budget(&root.join("rescue-01/p/c.sock"), Capacity::Legacy, op),
+                None
+            );
+            let now = Instant::now();
+            {
+                let _ample = request_deadline_scope(now + Duration::from_secs(21600));
+                assert!(admitted_deadline(budget).is_ok());
+            }
+            let _short = request_deadline_scope(now + Duration::from_secs(1809));
+            let _cannot_widen = request_deadline_scope(now + Duration::from_secs(10800));
+            assert_eq!(admitted_deadline(budget), Err(Error::Unavailable));
+            assert!(admitted_deadline(Duration::from_secs(610)).is_ok());
+        }
+        for op in [32, 33] {
+            assert_eq!(
+                s23_request_budget(&root.join("rescue-01/s/c.sock"), Capacity::S18LabV1, op),
+                Some(Duration::from_secs(1810))
+            );
+            for name in ["s/c.sock", "rescue-01/p/c.sock", "rescue-01/j3/c.sock"] {
+                assert_eq!(
+                    s23_request_budget(&root.join(name), Capacity::S18LabV1, op),
+                    Some(Duration::from_secs(if op == 32 { 910 } else { 610 }))
+                );
+            }
+        }
     }
 
     #[test]

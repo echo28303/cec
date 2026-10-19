@@ -66,6 +66,76 @@ class ServiceBoundaryTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'TOR_BACKEND_SOCKET'):
             service.mapping(self.mapping, True)
 
+    def test_default_lifetime_and_unbound_extension_refuse(self):
+        service.checked_lifetime(14400, False, 'service-control-01', 1, 1)
+        for seconds in (14401, 25200, True):
+            with self.assertRaisesRegex(RuntimeError, 'TOR_SERVICE_TIMEOUT'):
+                service.checked_lifetime(seconds, False, 'service-control-01', 1, 1)
+
+    def test_retained_lifetime_rechecks_pins_and_reaches_inside_without_repair_flag(self):
+        control = self.root / 'control'
+        control.mkdir(mode=0o700)
+        config_path = control / 'runtime-rescue-completion-09.json'
+        selection_path = control / 'native-runtime-rescue-completion-09.json'
+        repair_path = control / 'synthetic-repair-pin.json'
+        def write(path, value):
+            path.write_bytes(json.dumps(value).encode())
+            path.chmod(0o600)
+        write(repair_path, {'synthetic': 'already-reviewed outer repair fixture'})
+        write(selection_path, {'schema': 'cec-pndr-s23-executable-selection-v1',
+            'run': str(self.root / 'n'), 'reviewed_selection_file': 'runtime-selection-review-09.json'})
+        config = {'schema': 'cec-pndr-s23-rescue-runtime-v1', 'root': str(self.root),
+            'run': str(self.root / 'n'), 'private_api_root': str(self.root / 'a'),
+            'tor_state': str(self.state), 'tor_backends_file': str(control / 'mapping.json'),
+            'mapping_generation': 9, 'runtime_selection': str(selection_path),
+            'runtime_selection_sha256': hashlib.sha256(selection_path.read_bytes()).hexdigest(),
+            'tor_repair_pin': str(repair_path),
+            'tor_repair_pin_sha256': hashlib.sha256(repair_path.read_bytes()).hexdigest()}
+        write(config_path, config)
+        digest = hashlib.sha256(config_path.read_bytes()).hexdigest()
+        endpoints = control / 'mapping.json'
+        endpoints.write_bytes(self.mapping.read_bytes())
+        endpoints.chmod(0o600)
+        (self.state / 'service-backends-v9.json').write_bytes(endpoints.read_bytes())
+        self.listen()
+        with patch.object(service, 'RETAINED_ROOT', self.root), \
+             patch.object(service, 'RETAINED_CONFIG', config_path), \
+             patch.object(service, 'RETAINED_SELECTION', selection_path), \
+             patch.object(service, 'RETAINED_REPAIR', repair_path), \
+             patch.object(service.tor, 'namespace_command', return_value=['bwrap']) as namespace, \
+             patch.object(service.subprocess, 'run', return_value=SimpleNamespace(returncode=0)) as launch:
+            self.assertEqual(service.host(self.state, endpoints, 25200, False,
+                'service-control-70', 9, 3, repair_path, config_path, digest), 0)
+            namespace.assert_called_once_with(self.state, repair_path)
+            command = launch.call_args.args[0]
+            self.assertEqual(launch.call_args.kwargs['timeout'], 25900)
+            self.assertEqual(command[-4:], ['--retained-runtime-config', str(config_path),
+                                            '--retained-runtime-sha256', digest])
+            self.assertNotIn('--tor-repair-pin', command)
+            for path in (config_path, selection_path, repair_path):
+                start = command.index(str(path))
+                self.assertEqual(command[start - 1:start + 2], ['--ro-bind', str(path), str(path)])
+            service.checked_lifetime(25200, False, 'service-control-70', 9, 3,
+                config_path, digest, inside_namespace=True)
+            for changes in ({'seconds': 25201}, {'prepare': True}, {'config_generation': 2},
+                            {'tor_repair_pin': None}, {'endpoints': self.mapping},
+                            {'runtime_sha256': '0' * 64}):
+                args = dict(seconds=25200, prepare=False, control_name='service-control-70',
+                    mapping_generation=9, config_generation=3, runtime_config=config_path,
+                    runtime_sha256=digest, state=self.state, endpoints=endpoints, tor_repair_pin=repair_path)
+                args.update(changes)
+                with self.assertRaisesRegex(RuntimeError, 'TOR_RETAINED_RUNTIME_'):
+                    service.checked_lifetime(**args)
+            write(config_path, {**config, 'private_api_root': str(self.root / 'p')})
+            with self.assertRaisesRegex(RuntimeError, 'TOR_RETAINED_RUNTIME_BINDING'):
+                service.checked_lifetime(25200, False, 'service-control-70', 9, 3,
+                    config_path, hashlib.sha256(config_path.read_bytes()).hexdigest(), inside_namespace=True)
+            write(config_path, config)
+            write(selection_path, {'schema': 'wrong revision'})
+            with self.assertRaisesRegex(RuntimeError, 'TOR_RETAINED_RUNTIME_BINDING'):
+                service.checked_lifetime(25200, False, 'service-control-70', 9, 3,
+                    config_path, digest, inside_namespace=True)
+
     def test_stopped_socket_inode_is_unavailable_but_listener_is_not(self):
         path = self.root / 'socks'
         with socket.socket(socket.AF_UNIX) as listener:

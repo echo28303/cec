@@ -3,7 +3,7 @@
 use super::*;
 use crate::pndr_envelope::{self, DeliveryGrant, ErrorKind, PinnedWorker};
 use crate::wallet_store::pndr_import::{
-    DeliveryState, GrantData, ImportAssociation, ImportDisposition,
+    DeliveryData, DeliveryState, GrantData, ImportAssociation, ImportDisposition,
 };
 use cec_crypto::pndr_nd1::{self as nd1, Context, Package, Purpose, Reference};
 use sha2::{Digest, Sha256};
@@ -28,6 +28,40 @@ impl PreparedImport {
 struct OpenedDelivery {
     package: Package,
     reference: Option<Reference>,
+}
+
+#[cfg(feature = "pndr-send-candidate")]
+fn atomic_sender_selection(
+    inclusion: &CheckedInclusion,
+    selection: Id,
+    generation: u64,
+) -> Result<()> {
+    if inclusion.original.is_some()
+        || inclusion.late_child.is_some()
+        || inclusion.selection_hash != selection
+        || inclusion.expected_private_generation != generation
+    {
+        return Err(WalletError::JournalRollback);
+    }
+    Ok(())
+}
+#[cfg(feature = "pndr-send-candidate")]
+fn atomic_sender_change(
+    note: &NoteData,
+    association: &ImportAssociation,
+    tx: Id,
+    value: u64,
+) -> Result<()> {
+    if !note.internal
+        || note.action != 1
+        || note.origin != tx
+        || note.value != value
+        || association.tid != tx
+        || association.action != 1
+    {
+        return Err(WalletError::Note);
+    }
+    Ok(())
 }
 
 impl WalletV2 {
@@ -317,9 +351,21 @@ impl WalletV2 {
         worker: &PinnedWorker,
         crypto: &NativeCrypto,
     ) -> Result<PreparedImport> {
-        let context = self.pndr_context(view)?;
+        self.pndr_context(view)?;
         let delivery = self.store.pndr_delivery(sequence)?;
-        let mut state = self.store.pndr_delivery_state(sequence)?;
+        let state = self.store.pndr_delivery_state(sequence)?;
+        self.pndr_prepare_delivery(view, &delivery, state, worker, crypto)
+    }
+    fn pndr_prepare_delivery(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        delivery: &DeliveryData,
+        mut state: DeliveryState,
+        worker: &PinnedWorker,
+        crypto: &NativeCrypto,
+    ) -> Result<PreparedImport> {
+        let context = self.pndr_context(view)?;
+        let sequence = delivery.sequence;
         let mut plan = PreparedImport {
             selection: view.selection_hash(),
             generation: self.store.generation(),
@@ -488,6 +534,99 @@ impl WalletV2 {
             plan.spend,
         )
     }
+    /// Finish the exact ordinary sender after authenticated inclusion. All
+    /// native/envelope/eligibility checks precede one private selection; no
+    /// replacement payment, new grant or reconstructed signing state is used.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn pndr_complete_sender_change_atomic(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        inclusion: CheckedInclusion,
+        command: Id,
+        cursor: &[u8],
+        predecessor_count: u64,
+        worker: &PinnedWorker,
+        crypto: &NativeCrypto,
+    ) -> Result<(u64, Id)> {
+        self.pndr_context(view)?;
+        atomic_sender_selection(&inclusion, view.selection_hash(), self.store.generation())?;
+        self.store.check_joint_selection(inclusion.selection_hash)?;
+        let outbox = self
+            .store
+            .pndr_outbox(&command)?
+            .ok_or(WalletError::Artifact)?;
+        let intent = self.store.intent_data(&command)?;
+        let frames = self
+            .store
+            .pndr_frames(&command)?
+            .ok_or(WalletError::Artifact)?;
+        if outbox.tx != inclusion.tx
+            || intent.original.is_some()
+            || frames.len() != 2
+            || intent.inputs != inclusion.consumed
+        {
+            return Err(WalletError::Artifact);
+        }
+        let progress = self.store.pndr_progress()?;
+        let sequence = predecessor_count.checked_add(1).ok_or(WalletError::Limit)?;
+        if progress.delivered < predecessor_count || progress.delivered > sequence {
+            return Err(WalletError::Artifact);
+        }
+        let planned = self.store.pndr_plan_delivery(
+            cursor,
+            &frames[1].note,
+            Some(&frames[1].reference),
+            ImportDisposition::Pending,
+        )?;
+        if planned.data().sequence != sequence
+            || !matches!(
+                planned.state().disposition,
+                ImportDisposition::Pending | ImportDisposition::Imported
+            )
+        {
+            return Err(WalletError::Artifact);
+        }
+        // This index was installed only by the same genuine selected history.
+        // It is merely a bounded lookup hint: the shared native validator below
+        // rechecks the payment, inclusion, exact opening and witness itself.
+        let position = self
+            .store
+            .payment_position(&outbox.tx)?
+            .ok_or(WalletError::History)?;
+        let mut state = planned.state();
+        state.next_payment = position.global_index;
+        let plan = self.pndr_prepare_delivery(view, planned.data(), state, worker, crypto)?;
+        let note = plan.note.ok_or(WalletError::RecoveryGuarded)?;
+        let association = plan.association.ok_or(WalletError::RecoveryGuarded)?;
+        if plan.selection != inclusion.selection_hash
+            || plan.generation != inclusion.expected_private_generation
+            || plan.state.disposition != ImportDisposition::Imported
+            || plan.spend.is_some()
+        {
+            return Err(WalletError::Note);
+        }
+        atomic_sender_change(&note, &association, outbox.tx, intent.change)?;
+        let nf = note.nullifier;
+        self.pndr_eligibility_context(view, nf)?;
+        // Use exactly the ordinary eligibility proof before anything is retired.
+        // The private spending key is call-local and is dropped before commit.
+        drop(self.pndr_eligible_note(view, &note, &association)?);
+        if self.store.generation() != inclusion.expected_private_generation {
+            return Err(WalletError::JournalRollback);
+        }
+        self.store.check_joint_selection(inclusion.selection_hash)?;
+        self.store.pndr_complete_sender_import(
+            outbox.tx,
+            &inclusion.consumed,
+            planned,
+            plan.state,
+            note,
+            association,
+        )?;
+        self.refresh_view(view)?;
+        Ok((sequence, nf))
+    }
+
     pub(crate) fn pndr_reconcile(
         &mut self,
         view: &mut VerifiedIncremental,
@@ -521,6 +660,12 @@ impl WalletV2 {
         view: &mut VerifiedIncremental,
         nf: Id,
     ) -> Result<SpendInput> {
+        self.pndr_eligibility_context(view, nf)?;
+        let association = self.store.pndr_association(&nf)?.ok_or(WalletError::Note)?;
+        let data = self.store.note_data(&nf)?.ok_or(WalletError::Note)?;
+        self.pndr_eligible_note(view, &data, &association)
+    }
+    fn pndr_eligibility_context(&mut self, view: &mut VerifiedIncremental, nf: Id) -> Result<()> {
         self.pndr_context(view)?;
         if self.store.lock_data(&nf)?.is_some()
             || view.spend(&nf).map_err(history)?.is_some()
@@ -528,8 +673,14 @@ impl WalletV2 {
         {
             return Err(WalletError::RecoveryGuarded);
         }
-        let association = self.store.pndr_association(&nf)?.ok_or(WalletError::Note)?;
-        let data = self.store.note_data(&nf)?.ok_or(WalletError::Note)?;
+        Ok(())
+    }
+    fn pndr_eligible_note(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        data: &NoteData,
+        association: &ImportAssociation,
+    ) -> Result<SpendInput> {
         if data.position != Some(association.position)
             || data.commitment != association.commitment
             || data.origin != association.tid
@@ -539,7 +690,7 @@ impl WalletV2 {
         }
         let sk = self.spending_key()?;
         let fvk = crate::retained_viewing_key(&sk);
-        let note = reconstruct(&data, &fvk)?;
+        let note = reconstruct(data, &fvk)?;
         if note.value().inner() == 0
             || view.commitment(association.position).map_err(history)? != data.commitment
         {
@@ -614,5 +765,75 @@ impl WalletV2 {
         self.store.check_joint_selection(view.selection_hash())?;
         self.store.reserve_intent_budget(request, limit)?;
         self.refresh_view(view)
+    }
+}
+
+#[cfg(all(test, feature = "pndr-send-candidate"))]
+mod atomic_sender_completion_tests {
+    use super::*;
+
+    #[test]
+    fn atomic_sender_completion_rejects_foreign_or_outdated_selection_and_generation() {
+        let inclusion = CheckedInclusion {
+            tx: [1; 32],
+            original: None,
+            consumed: vec![[2; 32]],
+            late_child: None,
+            selection_hash: [3; 32],
+            expected_private_generation: 4,
+        };
+        atomic_sender_selection(&inclusion, [3; 32], 4).unwrap();
+        assert!(atomic_sender_selection(&inclusion, [9; 32], 4).is_err());
+        assert!(atomic_sender_selection(&inclusion, [3; 32], 5).is_err());
+        let foreign = CheckedInclusion {
+            original: Some([8; 32]),
+            ..inclusion
+        };
+        assert!(atomic_sender_selection(&foreign, [3; 32], 4).is_err());
+    }
+    #[test]
+    fn atomic_sender_completion_checks_exact_native_change_shape_before_retirement() {
+        let tx = [1; 32];
+        let note = NoteData {
+            origin: tx,
+            action: 1,
+            nullifier: [2; 32],
+            commitment: [3; 32],
+            recipient: vec![4; 43],
+            value: 5,
+            rho: [6; 32],
+            rseed: [7; 32],
+            note_version: 3,
+            internal: true,
+            position: Some(1),
+        };
+        let association = ImportAssociation {
+            network: [8; 32],
+            genesis: [9; 32],
+            profile: [10; 32],
+            eid: [11; 32],
+            tid: tx,
+            action: 1,
+            commitment: note.commitment,
+            nullifier: note.nullifier,
+            position: 1,
+            accepted_height: 1,
+            accepted_state: [12; 32],
+            memo: vec![],
+        };
+        atomic_sender_change(&note, &association, tx, 5).unwrap();
+        for field in 0..4 {
+            let mut wrong = note.clone();
+            match field {
+                0 => wrong.origin = [99; 32],
+                1 => wrong.value = 6,
+                2 => wrong.internal = false,
+                _ => wrong.action = 0,
+            }
+            assert!(atomic_sender_change(&wrong, &association, tx, 5).is_err());
+        }
+        let mut wrong = association;
+        wrong.tid = [99; 32];
+        assert!(atomic_sender_change(&note, &wrong, tx, 5).is_err());
     }
 }

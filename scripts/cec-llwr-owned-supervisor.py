@@ -184,10 +184,10 @@ def direct_children(pid):
                 raw = (task / 'children').read_bytes()
                 need(len(raw) <= 65536, 'CHILD_LIST_BOUND')
                 found.update(int(x) for x in raw.split())
-            except FileNotFoundError:
+            except (FileNotFoundError, ProcessLookupError):
                 pass
         return found
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
         return set()
 
 

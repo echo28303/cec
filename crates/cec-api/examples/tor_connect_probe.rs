@@ -5,10 +5,12 @@
 //! it is not CEC enrollment, provider authentication, or wallet qualification.
 //! No application bytes are retried by this process.
 
+use cec_api::http::{post_blocking_guarded_private_until, serve_unix_guarded_local};
 use cec_api::private_transport::{
     AllowedOperation, AuthenticatedRoute, PrivateEndpoint, PrivateTorConfig, PrivateTransportError,
     SocksReply,
 };
+use cec_api::{Code, Request, Response};
 use serde::Deserialize;
 use std::{
     fs::{self, OpenOptions},
@@ -17,7 +19,11 @@ use std::{
         fs::{MetadataExt, OpenOptionsExt},
         net::UnixStream,
     },
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -28,6 +34,22 @@ const OPERATION_PATH: &str = "/pndr/s23-probe";
 const REQUEST: &[u8] = b"S23_PROBE\n";
 const RESPONSE: &[u8] = b"S23_OK\n";
 const PLAN_LIMIT: u64 = 4096;
+const HTTP_SCHEMA: &str = "cec-pndr-s23-tor-guarded-http-probe-plan-v1";
+
+/// Explicitly synthetic, nonfinancial composition only. The controller starts
+/// Tor after ready_marker appears, then creates start_marker after bootstrap.
+/// Both markers must be absent initially and share the private plan directory.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HttpPlan {
+    schema: String,
+    socks_socket: String,
+    onion: String,
+    port: u16,
+    backend_socket: String,
+    ready_marker: String,
+    start_marker: String,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,6 +68,7 @@ enum Failure {
     Refused(SocksReply),
     Transport(PrivateTransportError),
     Application,
+    GuardedHttp,
 }
 
 impl Failure {
@@ -55,6 +78,7 @@ impl Failure {
             Self::Refused(_) => "S23_TOR_CONNECT_PROBE_REFUSED_BEFORE_APPLICATION",
             Self::Transport(_) => "S23_TOR_CONNECT_PROBE_TRANSPORT",
             Self::Application => "S23_TOR_CONNECT_PROBE_APPLICATION",
+            Self::GuardedHttp => "S23_TOR_GUARDED_HTTP_PROBE_FAILED",
         }
     }
 
@@ -64,6 +88,7 @@ impl Failure {
             Self::Configuration => 21,
             Self::Transport(_) => 22,
             Self::Application => 23,
+            Self::GuardedHttp => 25,
         }
     }
 }
@@ -83,7 +108,7 @@ fn exact_absolute(path: &Path) -> bool {
         && !path.as_os_str().as_encoded_bytes().contains(&0)
 }
 
-fn load(path: &Path) -> Result<Plan> {
+fn load<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     if !exact_absolute(path) {
         return Err(Failure::Configuration);
     }
@@ -228,12 +253,263 @@ fn application(mut stream: UnixStream, deadline: Instant) -> Result<()> {
     }
 }
 
-fn run() -> Result<()> {
+struct OwnedMarker {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+}
+
+impl Drop for OwnedMarker {
+    fn drop(&mut self) {
+        if let Ok(metadata) = fs::symlink_metadata(&self.path)
+            && metadata.is_file()
+            && metadata.dev() == self.device
+            && metadata.ino() == self.inode
+        {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn absent(path: &Path) -> bool {
+    matches!(fs::symlink_metadata(path), Err(error) if error.kind() == io::ErrorKind::NotFound)
+}
+
+impl HttpPlan {
+    fn endpoint(&self, plan_path: &Path) -> Result<PrivateEndpoint> {
+        if self.schema != HTTP_SCHEMA
+            || !exact_absolute(Path::new(&self.backend_socket))
+            || self.backend_socket.len() > 100
+            || self.backend_socket == self.socks_socket
+            || self.ready_marker == self.start_marker
+        {
+            return Err(Failure::Configuration);
+        }
+        for marker in [&self.ready_marker, &self.start_marker] {
+            let marker = Path::new(marker);
+            if !exact_absolute(marker)
+                || marker.parent() != plan_path.parent()
+                || marker == Path::new(&self.backend_socket)
+                || marker == Path::new(&self.socks_socket)
+                || !absent(marker)
+            {
+                return Err(Failure::Configuration);
+            }
+        }
+        // Preserve the connector probe's closed onion ports and SOCKS budget.
+        Plan {
+            schema: SCHEMA.into(),
+            socks_socket: self.socks_socket.clone(),
+            onion: self.onion.clone(),
+            port: self.port,
+            handshake_timeout_ms: 90_000,
+            application_timeout_ms: 15_000,
+        }
+        .endpoint()?;
+        let context = [0x53; 32];
+        let service = [0x24; 32];
+        // The actual HTTP client requires this role; identity and guard remain
+        // explicitly synthetic and the only permitted request is GetHealth.
+        let role = "native-api";
+        let route = AuthenticatedRoute::new(
+            context,
+            service,
+            role,
+            &self.onion,
+            self.port,
+            vec![AllowedOperation::new("get_health", "/v0").map_err(|_| Failure::Configuration)?],
+        )
+        .map_err(|_| Failure::Configuration)?;
+        PrivateEndpoint::checked(route, &context, &service, role, "get_health", "/v0")
+            .map_err(|_| Failure::Configuration)
+    }
+}
+
+fn guarded_http(plan_path: &Path) -> Result<()> {
+    let plan: HttpPlan = load(plan_path)?;
+    let endpoint = plan.endpoint(plan_path)?;
+    let config = PrivateTorConfig::new(&plan.socks_socket, Duration::from_secs(90))
+        .map_err(|_| Failure::Configuration)?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|_| Failure::GuardedHttp)?;
+    let handlers = Arc::new(AtomicUsize::new(0));
+    let guards = Arc::new(AtomicUsize::new(0));
+    let responses = Arc::new(AtomicUsize::new(0));
+    let started = Instant::now();
+    let mut request_elapsed_ms = 0;
+    let mut stage = "startup";
+    let mut ready = None;
+    let passed = runtime.block_on(async {
+        let seen = handlers.clone();
+        let server = match tokio::time::timeout(
+            Duration::from_secs(5),
+            serve_unix_guarded_local(
+                Path::new(&plan.backend_socket),
+                1024,
+                1,
+                move |request, _| {
+                    let invocation = seen.fetch_add(1, Ordering::SeqCst) + 1;
+                    async move {
+                        if invocation != 1 || !matches!(request, Request::GetHealth) {
+                            return Response::error(Code::Malformed);
+                        }
+                        Response::success(
+                            serde_json::json!({"s23_nonfinancial_guarded_http_probe": true}),
+                        )
+                    }
+                },
+            ),
+        )
+        .await
+        {
+            Ok(Ok(server)) => server,
+            _ => return false,
+        };
+        let work = async {
+            let file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(0x20000 | 0x800)
+                .open(&plan.ready_marker)
+                .map_err(|_| ())?;
+            let identity = file.metadata().map_err(|_| ())?;
+            ready = Some(OwnedMarker {
+                path: PathBuf::from(&plan.ready_marker),
+                device: identity.dev(),
+                inode: identity.ino(),
+            });
+            stage = "wait_for_controller";
+            let marker_uid = identity.uid();
+            tokio::time::timeout(Duration::from_secs(1200), async {
+                loop {
+                    match fs::symlink_metadata(&plan.start_marker) {
+                        Ok(metadata) => {
+                            return if metadata.is_file()
+                                && metadata.uid() == marker_uid
+                                && metadata.mode() & 0o7777 == 0o600
+                                && metadata.nlink() == 1
+                                && metadata.len() == 0
+                            {
+                                Ok(())
+                            } else {
+                                Err(())
+                            };
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                        Err(_) => return Err(()),
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .map_err(|_| ())??;
+            stage = "request";
+            let request_started = Instant::now();
+            let counted_guards = guards.clone();
+            let counted_responses = responses.clone();
+            let mut client = tokio::task::spawn_blocking(move || {
+                let result = post_blocking_guarded_private_until(
+                    &config,
+                    &endpoint,
+                    &Request::GetHealth,
+                    1024,
+                    Duration::from_secs(15),
+                    Instant::now() + Duration::from_secs(120),
+                    || {
+                        if counted_guards.fetch_add(1, Ordering::SeqCst) + 1 == 2 {
+                            // Successful bounded synthetic guard; no financial
+                            // state, authorization grant or signing operation.
+                            std::thread::sleep(Duration::from_secs(6));
+                        }
+                        Ok(())
+                    },
+                );
+                if result.as_ref().is_ok_and(|response| {
+                    response.ok
+                        && response.code.is_none()
+                        && response.data
+                            == Some(
+                                serde_json::json!({"s23_nonfinancial_guarded_http_probe": true}),
+                            )
+                }) {
+                    counted_responses.fetch_add(1, Ordering::SeqCst);
+                    true
+                } else {
+                    false
+                }
+            });
+            let result = tokio::time::timeout(Duration::from_secs(125), &mut client).await;
+            request_elapsed_ms = request_started.elapsed().as_millis();
+            if !matches!(result, Ok(Ok(true))) {
+                // Started blocking tasks cannot be cancelled by abort. The
+                // fixed inner deadline bounds normal completion; on an outer
+                // timeout main exits with failure after bounded server/runtime
+                // shutdown, terminating every remaining process-owned thread.
+                client.abort();
+                return Err(());
+            }
+            if handlers.load(Ordering::SeqCst) != 1
+                || responses.load(Ordering::SeqCst) != 1
+                || guards.load(Ordering::SeqCst) < 2
+                || request_elapsed_ms < 6000
+            {
+                return Err(());
+            }
+            Ok(())
+        }
+        .await;
+        let shutdown_ok = tokio::time::timeout(Duration::from_secs(5), server.shutdown())
+            .await
+            .is_ok();
+        if work.is_ok() {
+            stage = if shutdown_ok { "complete" } else { "shutdown" };
+        }
+        work.is_ok() && shutdown_ok
+    });
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    drop(ready);
+    let cleanup = absent(Path::new(&plan.backend_socket)) && absent(Path::new(&plan.ready_marker));
+    let passed = passed
+        && cleanup
+        && handlers.load(Ordering::SeqCst) == 1
+        && responses.load(Ordering::SeqCst) == 1
+        && guards.load(Ordering::SeqCst) >= 2;
+    println!(
+        "{}",
+        serde_json::json!({
+            "schema": "cec-pndr-s23-tor-guarded-http-probe-result-v1",
+            "status": if passed { "PASS" } else { "FAIL" },
+            "stage": stage,
+            "synthetic_guard": true,
+            "guard_calls": guards.load(Ordering::SeqCst),
+            "handler_calls": handlers.load(Ordering::SeqCst),
+            "successful_responses": responses.load(Ordering::SeqCst),
+            "elapsed_ms": started.elapsed().as_millis(),
+            "request_elapsed_ms": request_elapsed_ms,
+            "cleanup": cleanup,
+        })
+    );
+    if passed {
+        Ok(())
+    } else {
+        Err(Failure::GuardedHttp)
+    }
+}
+
+fn run() -> Result<&'static str> {
     let args: Vec<_> = std::env::args_os().collect();
+    if args.len() == 3 && args[1] == "--guarded-http" {
+        guarded_http(Path::new(&args[2]))?;
+        return Ok("S23_TOR_GUARDED_HTTP_PROBE_PASS");
+    }
     if args.len() != 2 {
         return Err(Failure::Configuration);
     }
-    let plan = load(Path::new(&args[1]))?;
+    let plan: Plan = load(Path::new(&args[1]))?;
     let endpoint = plan.endpoint()?;
     let config = PrivateTorConfig::new(
         &plan.socks_socket,
@@ -247,13 +523,14 @@ fn run() -> Result<()> {
     application(
         stream,
         Instant::now() + Duration::from_millis(plan.application_timeout_ms),
-    )
+    )?;
+    Ok("S23_TOR_CONNECT_PROBE_PASS")
 }
 
 fn main() {
     std::panic::set_hook(Box::new(|_| eprintln!("S23_TOR_CONNECT_PROBE_PANIC")));
     match std::panic::catch_unwind(run) {
-        Ok(Ok(())) => println!("S23_TOR_CONNECT_PROBE_PASS"),
+        Ok(Ok(label)) => println!("{label}"),
         Ok(Err(error)) => {
             eprintln!("{}", error.label());
             if let Failure::Transport(class) = error {

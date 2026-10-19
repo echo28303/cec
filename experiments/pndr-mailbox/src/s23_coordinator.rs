@@ -95,7 +95,7 @@ fn inspect_operator_authority(r: &mut l::Cursor<'_>, root: &Path) -> Result<()> 
     let operator = r.path()?;
     let reserve = u64::from_be_bytes(r.array()?);
     r.end()?;
-    l::need((1..=3600).contains(&reserve))?;
+    l::need(authority_reserve_allowed(root, reserve))?;
     selected_operator(root, &operator)?;
     let bootstrap = b::Bootstrap::decode(&l::read(&root.join("original-payload"), b::MAX_BYTES)?)?;
     checked_operator_authority(root, &operator, &bootstrap)?;
@@ -135,6 +135,26 @@ fn inspect_operator_authority(r: &mut l::Cursor<'_>, root: &Path) -> Result<()> 
         funded_until - logical_now
     );
     Ok(())
+}
+
+fn authority_reserve_allowed(root: &Path, reserve: u64) -> bool {
+    let maximum = if root == Path::new(l::PRIVATE_S23).join("rescue-01/p") {
+        22_800
+    } else {
+        3600
+    };
+    (1..=maximum).contains(&reserve)
+}
+
+fn selected4_financial_listener(role: u8, root: &Path, capacity: w::Capacity) -> bool {
+    role == 26
+        && root == Path::new(l::PRIVATE_S23).join("rescue-01/p")
+        && capacity == w::Capacity::S18LabV1
+}
+fn selected_retained_cold_listener(role: u8, root: &Path, capacity: w::Capacity) -> bool {
+    role == 3
+        && root == Path::new(l::PRIVATE_S23).join("rescue-01/s")
+        && capacity == w::Capacity::S18LabV1
 }
 fn inspect_original_funding(root: &Path, bootstrap: &b::Bootstrap) -> Result<(u64, u64, u64)> {
     l::need(root == Path::new(l::PRIVATE_S23).join("rescue-01/p"))?;
@@ -976,12 +996,18 @@ enum RetainedVersion {
     DescriptorRetry,
     RescueUpload,
     RescueComplete,
+    RescueSelected2,
+    RescueSelected3,
+    RescueSelected4,
 }
 
 fn retained_ready_marker(post_bootstrap: bool, version: RetainedVersion) -> &'static [u8] {
     match version {
         RetainedVersion::RescueUpload => b"S23_RESCUE_RETAINED_UPLOAD_COORDINATOR_READY\n",
         RetainedVersion::RescueComplete => b"S23_RESCUE_COMPLETE_PROTECTION_COORDINATOR_READY\n",
+        RetainedVersion::RescueSelected2 => b"S23_RESCUE_SELECTED_HISTORY_COORDINATOR_READY\n",
+        RetainedVersion::RescueSelected3 => b"S23_RESCUE_SELECTED_HISTORY3_COORDINATOR_READY\n",
+        RetainedVersion::RescueSelected4 => b"S23_RESCUE_SELECTED_HISTORY4_COORDINATOR_READY\n",
         RetainedVersion::DescriptorRetry => {
             b"S23_RETAINED_DESCRIPTOR_RETRY_COORDINATOR_AUTHENTICATED\n"
         }
@@ -1004,7 +1030,17 @@ fn retained_bootstrap_layout(
     if version == RetainedVersion::RescueUpload {
         return retained_upload::layout(root, post_bootstrap);
     }
-    if version == RetainedVersion::RescueComplete {
+    if version == RetainedVersion::RescueSelected4 {
+        l::need(post_bootstrap)?;
+        return retained_upload::selected4_layout(root);
+    }
+    if version == RetainedVersion::RescueSelected3 {
+        return retained_upload::selected3_layout(root, post_bootstrap);
+    }
+    if matches!(
+        version,
+        RetainedVersion::RescueComplete | RetainedVersion::RescueSelected2
+    ) {
         return retained_upload::complete_layout(root, post_bootstrap);
     }
     l::need(post_bootstrap || version == RetainedVersion::Original)?;
@@ -1018,6 +1054,11 @@ fn retained_bootstrap_layout(
         RetainedVersion::DescriptorRetry => 5,
         RetainedVersion::RescueUpload => return Err(Error::Denied),
         RetainedVersion::RescueComplete => return Err(Error::Denied),
+        RetainedVersion::RescueSelected2
+        | RetainedVersion::RescueSelected3
+        | RetainedVersion::RescueSelected4 => {
+            return Err(Error::Denied);
+        }
     };
     let send = retained_directory_entries(
         &root.join("send"),
@@ -1059,6 +1100,45 @@ fn retained_bootstrap_layout(
             .collect(),
         postupload: true,
     })
+}
+
+// Only the selected original rescue can enter the exact failed-publication
+// continuation. This runs after body parsing but before serial increment,
+// directory creation, owner encryption or any archive deposit.
+pub(super) fn resume_retained_native2(
+    driver: &mut Driver,
+    binding: &w::NativeBinding,
+    descriptor: &[u8],
+    archive: &[u8],
+) -> Option<Result<Vec<u8>>> {
+    let selected = Path::new(l::PRIVATE_S23).join("rescue-01/p/send");
+    if driver.sender.work != selected {
+        return None;
+    }
+    match std::fs::symlink_metadata(selected.join("native-2")) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => Some(Err(Error::StorageUnavailable)),
+        Ok(_) if driver.publication_serial == 1 => Some(retained_upload::resume_native2(
+            driver, binding, descriptor, archive,
+        )),
+        Ok(_) => {
+            let result = (|| {
+                let saved = checked(w::Statement::parse_for_capacity(
+                    &retained_evidence_file(
+                        &selected.join("native-2/statement"),
+                        driver.sender.pair.capacity.max_statement(),
+                        None,
+                    )?,
+                    driver.sender.pair.capacity,
+                ))?;
+                l::need(saved.native.head != binding.head)
+            })();
+            match result {
+                Ok(()) => None,
+                Err(error) => Some(Err(error)),
+            }
+        }
+    }
 }
 
 fn retained_discovery_file(path: &Path, maximum: usize) -> Result<Zeroizing<Vec<u8>>> {
@@ -1761,7 +1841,13 @@ fn retained(
     let carrier = r.path()?;
     let recipient_carrier = r.path()?;
     let evidence = r.path()?;
-    let rescue_plan = if version == RetainedVersion::RescueComplete {
+    let rescue_plan = if version == RetainedVersion::RescueSelected4 {
+        Some(retained_upload::Plan::parse_selected4(r)?)
+    } else if version == RetainedVersion::RescueSelected3 {
+        Some(retained_upload::Plan::parse_selected3(r)?)
+    } else if version == RetainedVersion::RescueSelected2 {
+        Some(retained_upload::Plan::parse_selected2(r)?)
+    } else if version == RetainedVersion::RescueComplete {
         Some(retained_upload::Plan::parse_complete(r, true)?)
     } else if version == RetainedVersion::RescueUpload {
         Some(retained_upload::Plan::parse(r, true)?)
@@ -1956,7 +2042,13 @@ fn retained(
     if let Some(verified) = gate.as_mut() {
         verified.version = version;
         if let Some(plan) = rescue_plan {
-            if version == RetainedVersion::RescueComplete {
+            if matches!(
+                version,
+                RetainedVersion::RescueComplete
+                    | RetainedVersion::RescueSelected2
+                    | RetainedVersion::RescueSelected3
+                    | RetainedVersion::RescueSelected4
+            ) {
                 retained_upload::complete_evidence_path(&evidence, true)?;
             } else {
                 retained_upload::evidence_path(&evidence, true)?;
@@ -1973,6 +2065,15 @@ fn retained(
             verified.rescue = Some(cache);
         }
         for prior in &layout.discoveries {
+            if verified
+                .rescue
+                .as_ref()
+                .is_some_and(|cache| cache.is_validated_selected_discovery(prior))
+            {
+                // The selected fragment/full discovery was independently
+                // checked against the authenticated retained chain above.
+                continue;
+            }
             check_retained_discovery(
                 prior,
                 &driver.sender.work.join("native-1"),
@@ -2058,6 +2159,8 @@ fn local_request(
     selected_fresh: bool,
     post_bootstrap: &mut Option<RetainedPostBootstrap>,
     service_deadline: Instant,
+    retained_financial: bool,
+    retained_cold: bool,
 ) -> Result<()> {
     l::need(owner_peer(stream))?;
     let started = Instant::now();
@@ -2067,16 +2170,16 @@ fn local_request(
     let mut len = [0; 8];
     local_read(stream, &mut tag, read_deadline)?;
     local_read(stream, &mut op, read_deadline)?;
-    let request_deadline = service_deadline.min(started + l::s23_coordinator_budget(op[0]));
+    let operation_budget =
+        l::s23_selected_coordinator_budget(op[0], retained_financial, retained_cold);
+    let request_deadline = service_deadline.min(started + operation_budget);
     // Reserve the existing finite response phase inside the request total.
     // A short remaining service lifetime refuses dispatch rather than extending.
-    let response_reserve = Duration::from_secs(
-        if l::s23_coordinator_budget(op[0]) > Duration::from_secs(120) {
-            120
-        } else {
-            10
-        },
-    );
+    let response_reserve = Duration::from_secs(if operation_budget > Duration::from_secs(120) {
+        120
+    } else {
+        10
+    });
     let handler_deadline = request_deadline
         .checked_sub(response_reserve)
         .ok_or(Error::Busy)?;
@@ -2112,7 +2215,11 @@ fn local_dispatch(
     if post_bootstrap.as_ref().is_some_and(|gate| {
         matches!(
             gate.version,
-            RetainedVersion::RescueUpload | RetainedVersion::RescueComplete
+            RetainedVersion::RescueUpload
+                | RetainedVersion::RescueComplete
+                | RetainedVersion::RescueSelected2
+                | RetainedVersion::RescueSelected3
+                | RetainedVersion::RescueSelected4
         )
     }) {
         return retained_upload::dispatch(
@@ -2183,6 +2290,9 @@ pub(super) fn run(raw: &[u8]) -> Result<()> {
     if role == 22 {
         return retained_upload::complete_probe(&mut r);
     }
+    if role == 25 {
+        return retained_upload::selected4_scope_probe(&mut r);
+    }
     let root = r.path()?;
     l::need(l::is_s23_path(&root))?;
     if role == 14 {
@@ -2207,13 +2317,19 @@ pub(super) fn run(raw: &[u8]) -> Result<()> {
             },
         );
     }
-    l::need(l::is_s23_path(&root) && matches!(role, 1 | 3 | 4 | 5 | 7 | 9 | 11 | 13 | 18 | 21))?;
+    l::need(
+        l::is_s23_path(&root)
+            && matches!(
+                role,
+                1 | 3 | 4 | 5 | 7 | 9 | 11 | 13 | 18 | 21 | 23 | 24 | 26
+            ),
+    )?;
     pndr_mailbox::private_root(&root)?;
     l::need(matches!(std::fs::symlink_metadata(root.join("c.sock")),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound))?;
     // Original public contact records/factors may already be present. Require
     // exact fresh mutable outputs; never enumerate, delete or reset other inputs.
-    if !matches!(role, 4 | 5 | 7 | 9 | 11 | 18 | 21) {
+    if !matches!(role, 4 | 5 | 7 | 9 | 11 | 18 | 21 | 23 | 24 | 26) {
         for name in [
             "sa",
             "ra",
@@ -2265,6 +2381,9 @@ pub(super) fn run(raw: &[u8]) -> Result<()> {
         11 => retained(&mut r, &root, true, RetainedVersion::DescriptorRetry)?,
         18 => retained(&mut r, &root, true, RetainedVersion::RescueUpload)?,
         21 => retained(&mut r, &root, true, RetainedVersion::RescueComplete)?,
+        23 => retained(&mut r, &root, true, RetainedVersion::RescueSelected2)?,
+        24 => retained(&mut r, &root, true, RetainedVersion::RescueSelected3)?,
+        26 => retained(&mut r, &root, true, RetainedVersion::RescueSelected4)?,
         _ => return Err(Error::Invalid),
     };
     let deadline = Instant::now() + Duration::from_secs(900);
@@ -2294,6 +2413,8 @@ pub(super) fn run(raw: &[u8]) -> Result<()> {
         libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t);
     }
     let deadline = Instant::now() + Duration::from_secs(6 * 3600);
+    let retained_financial = selected4_financial_listener(role, &root, driver.sender.pair.capacity);
+    let retained_cold = selected_retained_cold_listener(role, &root, driver.sender.pair.capacity);
     let result = (|| {
         while !STOP.load(Ordering::SeqCst) && Instant::now() < deadline {
             match listener.accept() {
@@ -2304,6 +2425,8 @@ pub(super) fn run(raw: &[u8]) -> Result<()> {
                     role == 13,
                     &mut post_bootstrap,
                     deadline,
+                    retained_financial,
+                    retained_cold,
                 )?,
                 Err(e)
                     if matches!(
@@ -2333,6 +2456,63 @@ pub(super) fn run(raw: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selected4_live_listener_budget_and_authority_reserve_are_exact() {
+        let root = Path::new(l::PRIVATE_S23).join("rescue-01/p");
+        let cold = Path::new(l::PRIVATE_S23).join("rescue-01/s");
+        assert!(selected4_financial_listener(
+            26,
+            &root,
+            w::Capacity::S18LabV1
+        ));
+        assert!(selected_retained_cold_listener(
+            3,
+            &cold,
+            w::Capacity::S18LabV1
+        ));
+        for role in [3, 21, 23, 24, 25] {
+            assert!(!selected4_financial_listener(
+                role,
+                &root,
+                w::Capacity::S18LabV1
+            ));
+        }
+        assert!(!selected4_financial_listener(
+            26,
+            &root,
+            w::Capacity::Legacy
+        ));
+        assert!(!selected4_financial_listener(
+            26,
+            &cold,
+            w::Capacity::S18LabV1
+        ));
+        assert!(!selected_retained_cold_listener(
+            26,
+            &cold,
+            w::Capacity::S18LabV1
+        ));
+        assert!(!selected_retained_cold_listener(
+            3,
+            &root,
+            w::Capacity::S18LabV1
+        ));
+        assert!(!selected_retained_cold_listener(
+            3,
+            &cold,
+            w::Capacity::Legacy
+        ));
+        assert!(authority_reserve_allowed(&root, 22_800));
+        assert!(!authority_reserve_allowed(&root, 22_801));
+        assert!(!authority_reserve_allowed(&root, 0));
+        assert!(authority_reserve_allowed(&cold, 3600));
+        assert!(!authority_reserve_allowed(&cold, 3601));
+        assert_eq!(
+            retained_ready_marker(true, RetainedVersion::RescueSelected4),
+            b"S23_RESCUE_SELECTED_HISTORY4_COORDINATOR_READY\n"
+        );
+    }
 
     #[test]
     fn selected_authority_reserve_requires_current_whole_remaining_window() {

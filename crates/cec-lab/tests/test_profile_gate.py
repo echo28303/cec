@@ -110,6 +110,164 @@ class ProfileGate(unittest.TestCase):
             "manifest_sha256": lab.digest(path / "manifest.json"), "processes": []})
         return lab.Run(path)
 
+    def s23_selection_fixture(self):
+        scope = self.root / '.local/CEC-PNDR/S23/attempt-01/rescue-01'
+        (scope / 'control').mkdir(parents=True, mode=0o700)
+        run = lab.Run.__new__(lab.Run)
+        run.path, run.manifest_hash = scope / 'n', 'ab' * 32
+        run.path.mkdir(mode=0o700)
+        run.manifest = {'binaries': {name: {'file': 'bin/' + name, 'sha256': f'{i:02x}' * 32}
+                                    for i, name in enumerate(('engine', 'engine_guard', 'helper',
+                                                             'node', 'generator', 'driver'), 1)}}
+        run._runtime_binaries, run.runtime_selection = {}, None
+        store_root = self.root / 'public-synthetic-store'
+        objects = store_root / 'objects/sha256'
+        objects.mkdir(parents=True, mode=0o700)
+        roles, pins = {}, {}
+        for name in ('node', 'generator', 'driver'):
+            raw = Path(lab.__file__).read_bytes() if name == 'driver' else ('synthetic-' + name).encode()
+            digest = sha(raw)
+            executable = objects / digest
+            executable.write_bytes(raw)
+            executable.chmod(0o500)
+            roles[name], pins[name] = {'sha256': digest, 'bytes': len(raw)}, {'path': str(executable), 'sha256': digest}
+        for name in ('engine', 'engine_guard', 'helper'):
+            roles[name] = {'sha256': run.manifest['binaries'][name]['sha256'], 'bytes': 1}
+        source = self.root / 'public-source'
+        source.write_bytes(b'public synthetic source provenance')
+        build = {'roles': roles, 'provenance': {'roles': {
+            name: {'features': ['pndr-local-network-candidate'],
+                   'source_expected': {'C/public-source': sha(source.read_bytes())}}
+            for name in ('node', 'generator')}}}
+        def verify(digest, size):
+            path = objects / digest
+            lab.require(path.stat().st_size == size and lab.digest(path) == digest, 'SYNTHETIC_OBJECT_CHANGED')
+            return path
+        store = SimpleNamespace(root=store_root, select=lambda _: ('cd' * 32, build), verify=verify)
+        value = {'schema': 'cec-pndr-s23-executable-selection-v1', 'run': str(run.path),
+            'original_manifest_sha256': run.manifest_hash, 'runtime_build_id': 'cd' * 32,
+            'artifact_store': str(store_root), 'owner_prompt_sha256': 'ef' * 32,
+            'reviewed_selection_sha256': '98' * 32, 'roles': pins}
+        review = scope / 'control/runtime-selection-review.json'
+        self.put(review, {'status': 'PASS', 'runtime_build_id': value['runtime_build_id'],
+            'owner_prompt_sha256': value['owner_prompt_sha256'],
+            'selected_roles': {role: row['sha256'] for role, row in pins.items()}})
+        value['reviewed_selection_sha256'] = lab.digest(review)
+        path = scope / 'control/selection.json'
+        self.put(path, value)
+        return run, path, value, build, store
+
+    def test_s23_explicit_selection_preserves_original_manifest_and_checks_effective_bytes(self):
+        run, path, value, _build, store = self.s23_selection_fixture()
+        original = copy.deepcopy(run.manifest)
+        with patch.object(lab, 's23_runtime_artifact_store', return_value=store):
+            run._select_s23_executables(path, lab.digest(path))
+        self.assertEqual(run.manifest, original)
+        self.assertEqual(run.manifest_hash, 'ab' * 32)
+        self.assertEqual(run.binary('node'), value['roles']['node']['path'])
+        self.assertEqual(run.binary_sha256('node'), value['roles']['node']['sha256'])
+        self.assertEqual(run.binary('engine_guard'), str(run.path / 'bin/engine_guard'))
+        Path(run.binary('node')).chmod(0o600)
+        Path(value['roles']['node']['path']).write_bytes(b'changed synthetic object')
+        with self.assertRaisesRegex(lab.LabError, 'S23_RUNTIME_BINARY_CHANGED'):
+            run.binary('node')
+
+    def test_s23_selection_binds_named_review_and_preserves_legacy_file(self):
+        run, path, value, _build, store = self.s23_selection_fixture()
+        legacy = path.parent / 'runtime-selection-review.json'
+        original = legacy.read_bytes()
+        review = json.loads(original)
+        review['review_revision'] = 2
+        named = path.parent / 'runtime-selection-review-02.json'
+        self.put(named, review)
+        value['reviewed_selection_file'] = named.name
+        value['reviewed_selection_sha256'] = lab.digest(named)
+        self.put(path, value)
+        with patch.object(lab, 's23_runtime_artifact_store', return_value=store):
+            run._select_s23_executables(path, lab.digest(path))
+        self.assertEqual(run.binary_sha256('node'), value['roles']['node']['sha256'])
+        self.assertEqual(legacy.read_bytes(), original)
+
+    def test_s23_selection_rejects_noncanonical_or_outside_review_names(self):
+        run, path, value, _build, store = self.s23_selection_fixture()
+        for name in ('../runtime-selection-review-02.json',
+                     str(self.root / 'runtime-selection-review-02.json'),
+                     'other/runtime-selection-review-02.json',
+                     'runtime-selection-review-2.json', 'runtime-selection-review-00.json',
+                     'runtime-selection-review-002.json', 'runtime-selection-review-02.json/extra',
+                     None, 2):
+            with self.subTest(name=name):
+                candidate = {**value, 'reviewed_selection_file': name}
+                self.put(path, candidate)
+                with patch.object(lab, 's23_runtime_artifact_store', return_value=store):
+                    with self.assertRaisesRegex(lab.LabError, 'S23_RUNTIME_REVIEW_FILE'):
+                        run._select_s23_executables(path, lab.digest(path))
+                self.assertEqual(run._runtime_binaries, {})
+        outside = self.root / 'outside-review.json'
+        outside.write_bytes((path.parent / 'runtime-selection-review.json').read_bytes())
+        named = path.parent / 'runtime-selection-review-02.json'
+        named.symlink_to(outside)
+        candidate = {**value, 'reviewed_selection_file': named.name}
+        self.put(path, candidate)
+        with patch.object(lab, 's23_runtime_artifact_store', return_value=store):
+            with self.assertRaisesRegex(lab.LabError, 'OWNER_ONLY_PATH_REQUIRED'):
+                run._select_s23_executables(path, lab.digest(path))
+        self.assertEqual(run._runtime_binaries, {})
+
+    def test_s23_selection_named_review_still_requires_exact_review_digest(self):
+        run, path, value, _build, store = self.s23_selection_fixture()
+        named = path.parent / 'runtime-selection-review-02.json'
+        named.write_bytes((path.parent / 'runtime-selection-review.json').read_bytes())
+        value.update(reviewed_selection_file=named.name, reviewed_selection_sha256='00' * 32)
+        self.put(path, value)
+        with patch.object(lab, 's23_runtime_artifact_store', return_value=store):
+            with self.assertRaisesRegex(lab.LabError, 'S23_RUNTIME_REVIEW_PIN'):
+                run._select_s23_executables(path, lab.digest(path))
+        self.assertEqual(run._runtime_binaries, {})
+
+    def test_s23_selection_rejects_wrong_run_role_preserved_engine_and_source(self):
+        run, path, value, build, store = self.s23_selection_fixture()
+        cases = [lambda v, b: v.update(original_manifest_sha256='00' * 32),
+                 lambda v, b: v['roles'].update(helper=v['roles']['node']),
+                 lambda v, b: b['roles']['engine'].update(sha256='00' * 32),
+                 lambda v, b: b['provenance']['roles']['node'].update(features=[]),
+                 lambda v, b: b['provenance']['roles']['node'].update(source_expected={'C/public-source': '00' * 32}),
+                 lambda v, b: v['roles']['node'].update(path=str(self.root / 'unselected-alias'))]
+        for change in cases:
+            candidate, candidate_build = copy.deepcopy(value), copy.deepcopy(build)
+            change(candidate, candidate_build)
+            self.put(path, candidate)
+            selected_store = SimpleNamespace(root=store.root,
+                select=lambda _, b=candidate_build: ('cd' * 32, b), verify=store.verify)
+            with self.subTest(change=change), patch.object(lab, 's23_runtime_artifact_store', return_value=selected_store):
+                with self.assertRaises(lab.LabError):
+                    run._select_s23_executables(path, lab.digest(path))
+            self.assertEqual(run._runtime_binaries, {})
+
+    def test_s23_selection_does_not_bypass_original_immutable_checks(self):
+        run = self.make_run()
+        original = run.path / 'bin/cec-lab'
+        original.write_bytes(b'changed original frozen generator')
+        with self.assertRaisesRegex(lab.LabError, 'IMMUTABLE_ARTIFACT_CHANGED'):
+            lab.Run(run.path, runtime_selection=self.root / 'unselected', runtime_selection_sha256='00' * 32)
+
+    def test_s23_authority_pause_blocks_launch_without_blocking_selected_byte_readback(self):
+        run, path, value, _build, store = self.s23_selection_fixture()
+        with patch.object(lab, 's23_runtime_artifact_store', return_value=store):
+            run._select_s23_executables(path, lab.digest(path))
+        authority = {'execution_authorized': False,
+            'selected_root': 'C/.local/CEC-PNDR/S23/attempt-01/rescue-01',
+            'public_admission': False, 'public_tor': False, 'real_funds': False,
+            'retained_continuations': {'evidence_driven_same_state': True},
+            'next': {'slice': 'S24', 'execution_authorized': False},
+            'completion_amendment': {'owner_prompt_sha256': value['owner_prompt_sha256']}}
+        with patch.object(lab, 'read_json', return_value=authority):
+            with self.assertRaisesRegex(lab.LabError, 'S23_RUNTIME_AUTHORITY'):
+                run.require_s23_runtime_authority()
+            authority['execution_authorized'] = True
+            run.require_s23_runtime_authority()
+        self.assertEqual(run.binary('node'), value['roles']['node']['path'])
+
     def test_exact_identity_query_has_no_mutation_and_executes_the_hashed_fd(self):
         before = snapshot(self.root)
         def respond(argv, **options):

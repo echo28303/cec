@@ -1604,12 +1604,12 @@ impl Adapter {
             read_private(&hop.join("sender-complete"), 64)?.as_slice() == b"S18_SENDER_COMPLETE\n",
             "S18_SENDER_PHASE_COMPLETE",
         )?;
-        self.receive_inner(h)
+        self.receive_inner(h, false)
     }
     /// S23 isolates each phase's provider-facing filesystem view. Its recipient
     /// authenticates delivery and finality below, without relying on the legacy
     /// sender process's local orchestration marker.
-    pub(super) fn receive_private(&self, h: usize) -> Check {
+    pub(super) fn receive_private(&self, h: usize, selected_completion_tail: bool) -> Check {
         need(
             h == 0
                 && self.providers.starts_with(
@@ -1617,9 +1617,20 @@ impl Adapter {
                 ),
             "S23_RECIPIENT_SCOPE",
         )?;
-        self.receive_inner(h)
+        if selected_completion_tail {
+            let root = Path::new(
+                "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01/rescue-01",
+            );
+            need(
+                self.providers.as_os_str() == root.join("p").as_os_str()
+                    && self.lab.as_os_str() == root.join("n").as_os_str()
+                    && self.f.cases.as_os_str() == root.join("devices").as_os_str(),
+                "S23_SELECTED_RECIPIENT_SCOPE",
+            )?;
+        }
+        self.receive_inner(h, selected_completion_tail)
     }
-    fn receive_inner(&self, h: usize) -> Check {
+    fn receive_inner(&self, h: usize, selected_completion_tail: bool) -> Check {
         let hop = self.hop(h);
         let owner = h + 2;
         let mut r = self.open(owner)?;
@@ -1644,7 +1655,21 @@ impl Adapter {
         }
         let request_path = captures.join("request");
         write_private_new(&request_path, &request)?;
-        invoke_provider(&request_path, &captures)?;
+        if selected_completion_tail {
+            // Only the S23 caller's validated revision09 recipient tail selects
+            // this allowance. Original local/legacy worker calls stay at 120s.
+            let (path, expected) = role("CEC_PNDR_S18_PROVIDER_WORKER")?;
+            invoke_pinned_worker_with_budget(
+                &path,
+                expected,
+                &request_path,
+                &captures,
+                b"S17_MAILBOX_DRIVER PASS\n",
+                recipient_worker_budget(true),
+            )?;
+        } else {
+            invoke_provider(&request_path, &captures)?;
+        }
         let bytes = read_private(&output, 8 * 1024 * 1024)?;
         let mut c = Cursor::new(&bytes);
         need(
@@ -1841,6 +1866,26 @@ pub(super) fn invoke_pinned_worker(
     captures: &Path,
     expected_stdout: &[u8],
 ) -> Check {
+    invoke_pinned_worker_with_budget(
+        path,
+        expected,
+        request,
+        captures,
+        expected_stdout,
+        recipient_worker_budget(false),
+    )
+}
+fn recipient_worker_budget(selected_completion_tail: bool) -> Duration {
+    Duration::from_secs(if selected_completion_tail { 1800 } else { 120 })
+}
+fn invoke_pinned_worker_with_budget(
+    path: &Path,
+    expected: [u8; 32],
+    request: &Path,
+    captures: &Path,
+    expected_stdout: &[u8],
+    budget: Duration,
+) -> Check {
     use std::{
         os::{
             fd::AsRawFd,
@@ -1903,7 +1948,7 @@ pub(super) fn invoke_pinned_worker(
             Ok(())
         });
     }
-    let phase_deadline = Instant::now() + Duration::from_secs(120);
+    let phase_deadline = Instant::now() + budget;
     let deadline = cec_abci::pndr_transport::current_request_deadline()
         .map_or(phase_deadline, |parent| parent.min(phase_deadline));
     if Instant::now() >= deadline {
@@ -1937,6 +1982,43 @@ pub(super) fn invoke_pinned_worker(
             && read_private(&captures.join("stdout"), 4096)?.as_slice() == expected_stdout,
         "S18_ORIGINAL_DISCOVERY_RESULT",
     )
+}
+#[test]
+fn selected_recipient_provider_worker_still_obeys_parent_deadline() {
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(recipient_worker_budget(false), Duration::from_secs(120));
+    assert_eq!(recipient_worker_budget(true), Duration::from_secs(1800));
+    let root = std::env::temp_dir().join(format!(
+        "cec-selected-tail-worker-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let worker = root.join("worker");
+    fs::copy("/bin/sh", &worker).unwrap();
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o500)).unwrap();
+    let expected: [u8; 32] = Sha256::digest(fs::read(&worker).unwrap()).into();
+    let request = root.join("request");
+    write_private_new(&request, b"/bin/sleep 10\n").unwrap();
+    let started = Instant::now();
+    let _scope = crate::pndr_send_protection::coordinator_request_scope(
+        started + Duration::from_millis(200),
+    );
+    let result = invoke_pinned_worker_with_budget(
+        &worker,
+        expected,
+        &request,
+        &root,
+        b"S17_MAILBOX_DRIVER PASS\n",
+        recipient_worker_budget(true),
+    );
+    assert!(matches!(result, Err("S18_DISCOVERY_TIMEOUT")));
+    assert!(started.elapsed() < Duration::from_secs(3));
+    fs::remove_dir_all(root).unwrap();
 }
 #[test]
 fn complete_probe_paths_require_exact_socket_output_pairs() {

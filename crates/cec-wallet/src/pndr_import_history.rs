@@ -259,6 +259,50 @@ pub(crate) fn advance_completed(
         .map_err(|_| WalletError::History)
 }
 
+/// Resume the exact already durable unselected history publication. The target
+/// fixes only the checkpoint to verify; it supplies no replay authority. Normal
+/// staging must reproduce every candidate private row and metadata byte.
+#[cfg(feature = "pndr-recovery-candidate")]
+pub(crate) fn resume_retained_history(
+    wallet: &mut WalletV2,
+    genesis: &ApplicationGenesis,
+    paths: &HistoryPaths<'_>,
+    target: crate::indexed_store::RetainedHistoryCandidate,
+    deadline: std::time::Instant,
+) -> Result<VerifiedIncremental> {
+    let end_height = target.height();
+    // Arm only after the original current writer check. Any failure, including
+    // replay, staging or publication uncertainty, removes the one-shot DATA.
+    crate::wallet_store::pndr_recovery::arm_exact_history_resume(&mut wallet.store, target)?;
+    let result = (|| {
+        // Preserve the ordinary replay's 30-minute child ceiling, additionally
+        // capped by this continuation's original absolute parent deadline.
+        let deadline =
+            deadline.min(std::time::Instant::now() + std::time::Duration::from_secs(30 * 60));
+        let completed = incremental::begin_suffix(genesis, wallet.store.joint_head()?, paths.pages)
+            .and_then(|start| {
+                start.replay_with_cancel(
+                    genesis,
+                    paths.pages,
+                    paths.helper,
+                    paths.engine_genesis,
+                    paths.blocks,
+                    end_height,
+                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    deadline,
+                )
+            })
+            .map_err(|_| WalletError::History)?;
+        advance_completed(wallet, genesis, completed, paths.pages)
+    })();
+    let unconsumed =
+        crate::wallet_store::pndr_recovery::disarm_exact_history_resume(&mut wallet.store);
+    match result {
+        Ok(_) if unconsumed => Err(WalletError::JournalRollback),
+        other => other,
+    }
+}
+
 fn check_completed(
     store: &mut WalletStore,
     genesis: &ApplicationGenesis,

@@ -394,7 +394,11 @@ fn empty_upload() -> Upload {
     }
 }
 
-fn discovered_upload(prefix: &c::VerifiedCatalogPrefix, pin: &p::Pin, now: u64) -> Result<Upload> {
+pub(super) fn discovered_upload(
+    prefix: &c::VerifiedCatalogPrefix,
+    pin: &p::Pin,
+    now: u64,
+) -> Result<Upload> {
     let mut upload = empty_upload();
     upload
         .members

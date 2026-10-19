@@ -63,6 +63,17 @@ impl Budget {
             .map_err(|_| Code::Unavailable)?
             .check(Instant::now())
     }
+    // Observation only: None includes an unstarted or unavailable budget.
+    pub(super) fn remaining_ms(&self) -> Option<u128> {
+        let state = self.0.lock().ok()?;
+        Some(
+            state
+                .end?
+                .min(state.parent)
+                .saturating_duration_since(Instant::now())
+                .as_millis(),
+        )
+    }
     pub(super) fn check(&self) -> Result<()> {
         self.deadline().map(|_| ())
     }
@@ -389,7 +400,8 @@ mod tests {
 
     #[test]
     fn response_budget_only_shortens_the_accepted_connection_cap() {
-        let cap = Instant::now() + Duration::from_secs(3300);
+        let cap =
+            Instant::now() + Duration::from_secs(super::super::GUARDED_LOCAL_CONNECTION_SECONDS);
         let budget = Budget::with_deadline(cap).unwrap();
         budget.limit(Duration::from_secs(30)).unwrap();
         let response_end = budget.deadline().unwrap();

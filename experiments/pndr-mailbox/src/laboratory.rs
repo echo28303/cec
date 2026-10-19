@@ -42,11 +42,26 @@ pub fn s23_scoped_deadline(deadline: Instant) -> Instant {
         .map_or(deadline, |parent| parent.min(deadline))
 }
 pub fn s23_coordinator_budget(op: u8) -> Duration {
-    Duration::from_secs(if matches!(op, 1 | 2 | 3 | 17..=21 | 23 | 32..=34) {
-        600
-    } else {
-        120
+    Duration::from_secs(match op {
+        // Whole archive publication includes both finite uploads and the
+        // signed reconciliation tail inside this one unchanged request.
+        3 | 32 => 900,
+        1 | 2 | 17..=21 | 23 | 32..=34 => 600,
+        _ => 120,
     })
+}
+/// The caller selects the retained financial P or original-only cold S listener.
+/// Probe listeners (including j3) retain their independently measured budgets.
+pub fn s23_selected_coordinator_budget(
+    op: u8,
+    retained_financial: bool,
+    retained_cold: bool,
+) -> Duration {
+    if retained_financial && matches!(op, 17 | 21) || retained_cold && matches!(op, 32 | 33) {
+        Duration::from_secs(1800)
+    } else {
+        s23_coordinator_budget(op)
+    }
 }
 /// The gateway framing carries no deadline. Admit its unchanged full allowance
 /// before dispatch, rather than cancel a child still permitted to send bytes.
@@ -1262,11 +1277,154 @@ mod observation_error_tests {
     #[test]
     fn s23_operation_budget_distinguishes_remote_work_from_local_frozen_reads() {
         use super::*;
-        for op in [1, 2, 3, 17, 18, 19, 20, 21, 23, 32, 33, 34] {
+        assert_eq!(s23_coordinator_budget(3), Duration::from_secs(900));
+        assert_eq!(s23_coordinator_budget(32), Duration::from_secs(900));
+        for op in [1, 2, 17, 18, 19, 20, 21, 23, 33, 34] {
             assert_eq!(s23_coordinator_budget(op), Duration::from_secs(600));
         }
         for op in [4, 24, 255] {
             assert_eq!(s23_coordinator_budget(op), Duration::from_secs(120));
+        }
+    }
+    #[test]
+    fn s23_retained_financial_budget_preserves_probe_and_short_parent() {
+        use super::*;
+        for op in 0..=255 {
+            assert_eq!(
+                s23_selected_coordinator_budget(op, false, false),
+                s23_coordinator_budget(op)
+            );
+            if !matches!(op, 17 | 21) {
+                assert_eq!(
+                    s23_selected_coordinator_budget(op, true, false),
+                    s23_coordinator_budget(op)
+                );
+            }
+            if !matches!(op, 32 | 33) {
+                assert_eq!(
+                    s23_selected_coordinator_budget(op, false, true),
+                    s23_coordinator_budget(op)
+                );
+            }
+        }
+        for op in [32, 33] {
+            assert_eq!(
+                s23_selected_coordinator_budget(op, false, true),
+                Duration::from_secs(1800)
+            );
+        }
+        let now = Instant::now();
+        let gateway = Path::new(PRIVATE_S23).join("rescue-01/p/g0/m.sock");
+        let elapsed = Duration::from_millis(282_247);
+        for op in [17, 21] {
+            assert_eq!(
+                s23_selected_coordinator_budget(op, true, false),
+                Duration::from_secs(1800)
+            );
+            {
+                let _probe = s23_request_scope(
+                    now + s23_selected_coordinator_budget(op, false, false)
+                        - Duration::from_secs(120)
+                        - elapsed,
+                );
+                assert_eq!(
+                    s23_admit_gateway(&gateway),
+                    Err(Error::PersistenceUncertain)
+                );
+            }
+            {
+                let handler = now + s23_selected_coordinator_budget(op, true, false)
+                    - Duration::from_secs(120)
+                    - elapsed;
+                let _financial = s23_request_scope(handler);
+                assert!(s23_admit_gateway(&gateway).is_ok());
+                let short = now + Duration::from_secs(199);
+                let _short = s23_request_scope(short);
+                let _cannot_widen = s23_request_scope(now + Duration::from_secs(10800));
+                assert_eq!(s23_scoped_deadline(handler), short);
+                assert_eq!(
+                    s23_admit_gateway(&gateway),
+                    Err(Error::PersistenceUncertain)
+                );
+            }
+        }
+    }
+    #[test]
+    fn s23_discovery_late_reconciliation_admits_full_gateway_without_widening_parent() {
+        use super::*;
+        let now = Instant::now();
+        let gateway = Path::new(PRIVATE_S23).join("rescue-01/p/g0/m.sock");
+        let reserve = Duration::from_secs(120);
+        // Retained metadata bounds, not a reconstruction of the caught enum:
+        // the first control existed at274.627s and the failure line at280.565s.
+        for (elapsed, old_admitted) in [(274_627, true), (280_565, false)] {
+            let elapsed = Duration::from_millis(elapsed);
+            {
+                let _scope = s23_request_scope(now + Duration::from_secs(600) - reserve - elapsed);
+                assert_eq!(s23_admit_gateway(&gateway).is_ok(), old_admitted);
+            }
+            {
+                let handler = now + s23_coordinator_budget(32) - reserve - elapsed;
+                let _scope = s23_request_scope(handler);
+                assert!(s23_admit_gateway(&gateway).is_ok());
+                let short = now + Duration::from_secs(199);
+                let _short = s23_request_scope(short);
+                assert_eq!(
+                    s23_admit_gateway(&gateway),
+                    Err(Error::PersistenceUncertain)
+                );
+                let _cannot_widen = s23_request_scope(now + Duration::from_secs(3300));
+                assert_eq!(s23_scoped_deadline(handler), short);
+                assert_eq!(
+                    s23_admit_gateway(&gateway),
+                    Err(Error::PersistenceUncertain)
+                );
+            }
+        }
+    }
+    #[test]
+    fn s23_publication_tail_admission_reproduces_retained_elapsed_without_sleep() {
+        use super::*;
+        let now = Instant::now();
+        let gateway = Path::new(PRIVATE_S23).join("rescue-01/p/g0/m.sock");
+        let reserve = Duration::from_secs(120);
+        let elapsed = Duration::from_millis(283_517);
+        assert_eq!(
+            s23_gateway_response_budget(&gateway),
+            Some(Duration::from_secs(190))
+        );
+        {
+            // Old600s total -120s response -283.517s observed work leaves
+            //196.483s, which cannot admit the unchanged190+10s gateway call.
+            let old = now + Duration::from_secs(600) - reserve - elapsed;
+            let _scope = s23_request_scope(old);
+            assert_eq!(
+                s23_admit_gateway(&gateway),
+                Err(Error::PersistenceUncertain)
+            );
+        }
+        {
+            let handler = now + s23_coordinator_budget(3) - reserve;
+            let _scope = s23_request_scope(handler - elapsed);
+            assert!(s23_admit_gateway(&gateway).is_ok());
+            let short = now + Duration::from_secs(199);
+            let _short_parent = s23_request_scope(short);
+            assert_eq!(
+                s23_admit_gateway(&gateway),
+                Err(Error::PersistenceUncertain)
+            );
+            let _cannot_widen = s23_request_scope(now + Duration::from_secs(3300));
+            assert_eq!(s23_scoped_deadline(now + Duration::from_secs(3300)), short);
+            assert_eq!(
+                s23_admit_gateway(&gateway),
+                Err(Error::PersistenceUncertain)
+            );
+        }
+        for (elapsed_seconds, admitted) in [(579, true), (581, false)] {
+            let _scope = s23_request_scope(
+                now + s23_coordinator_budget(3) - reserve - Duration::from_secs(elapsed_seconds),
+            );
+            assert_eq!(s23_admit_gateway(&gateway).is_ok(), admitted);
         }
     }
     #[test]

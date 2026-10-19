@@ -46,6 +46,68 @@ struct Driver {
     skip_upload: Option<(u8, p::Id)>,
 }
 
+fn native_publication_serial_allowed(
+    capacity: w::Capacity,
+    serial: u64,
+    selected4: bool,
+    work: &Path,
+) -> bool {
+    if selected4 {
+        capacity == w::Capacity::S18LabV1
+            && work == Path::new(l::PRIVATE_S23).join("rescue-01/p/send")
+            && serial <= 7
+    } else {
+        capacity != w::Capacity::S18LabV1 || serial <= 6
+    }
+}
+
+#[cfg(test)]
+mod selected_publication_cap_tests {
+    use super::*;
+    #[test]
+    fn seventh_native_publication_requires_selected4_exact_profile_and_work() {
+        let work = Path::new(l::PRIVATE_S23).join("rescue-01/p/send");
+        assert!(native_publication_serial_allowed(
+            w::Capacity::S18LabV1,
+            6,
+            false,
+            &work
+        ));
+        assert!(!native_publication_serial_allowed(
+            w::Capacity::S18LabV1,
+            7,
+            false,
+            &work
+        ));
+        assert!(native_publication_serial_allowed(
+            w::Capacity::S18LabV1,
+            7,
+            true,
+            &work
+        ));
+        assert!(!native_publication_serial_allowed(
+            w::Capacity::S18LabV1,
+            8,
+            true,
+            &work
+        ));
+        assert!(!native_publication_serial_allowed(
+            w::Capacity::Legacy,
+            7,
+            true,
+            &work
+        ));
+        for wrong in ["p/send", "rescue-01/s/send", "rescue-01/j3/send"] {
+            assert!(!native_publication_serial_allowed(
+                w::Capacity::S18LabV1,
+                7,
+                true,
+                &Path::new(l::PRIVATE_S23).join(wrong)
+            ));
+        }
+    }
+}
+
 // Catalog receipts are lifetime consumption, including expired protection.
 // This is admission planning only: outstanding unreceipted reservations remain
 // the provider ledger's authority and a failed deposit is never rerouted.
@@ -519,6 +581,184 @@ struct ReadEvidenceScope<'a> {
     upload: Upload,
 }
 
+// Closed op21 diagnostics. Scope4 denotes aggregate framing; scopes0..3 are
+// the fixed domain/scope order. No authority, object or private error is logged.
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum EvidenceStage {
+    Bounds = 1,
+    GatewayAdmission = 2,
+    HeadRead = 3,
+    HeadVerify = 4,
+    PageRead = 5,
+    PageVerify = 6,
+    CatalogFinish = 7,
+    ProtectionParse = 8,
+    ProtectionCurrent = 9,
+    ObjectRead = 10,
+    ObjectVerify = 11,
+    ResponseEncode = 12,
+    ResponseBound = 13,
+}
+struct EvidenceDiagnostic {
+    enabled: bool,
+    scope: u8,
+    stage: EvidenceStage,
+    started: Instant,
+    deadline: Instant,
+}
+impl EvidenceDiagnostic {
+    fn new(enabled: bool) -> Self {
+        let started = Instant::now();
+        Self {
+            enabled,
+            scope: 4,
+            stage: EvidenceStage::Bounds,
+            started,
+            // The active local_request scope always wins; this fallback is
+            // merely the same op21 handler allowance, never an extension.
+            deadline: l::s23_scoped_deadline(
+                started + l::s23_selected_coordinator_budget(21, true, false)
+                    - Duration::from_secs(120),
+            ),
+        }
+    }
+    fn exchange(
+        &mut self,
+        stage: EvidenceStage,
+        endpoint: &Path,
+        request: &[u8],
+        maximum: usize,
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+        self.stage = stage;
+        // Observe the existing admission boundary, then ALWAYS execute the
+        // existing exchange. Its guards, result and dispatch stay intact.
+        // A refused observation proves that exchange's first admission cannot
+        // pass as time advances. A later internal refusal remains a read-stage
+        // PersistenceUncertain; it is never relabelled from elapsed time alone.
+        let refused = self.enabled && Self::gateway_budget_lacked(endpoint);
+        let result = l::exchange(endpoint, request, maximum);
+        if refused && result.as_ref().err() == Some(&Error::PersistenceUncertain) {
+            self.stage = EvidenceStage::GatewayAdmission;
+        }
+        result
+    }
+    fn gateway_budget_lacked(endpoint: &Path) -> bool {
+        // Same closed endpoint selector and190+10 allowance as laboratory's
+        // crate-private guard. This is diagnostic-only: it never admits or
+        // refuses a request, and exchange still executes that actual guard.
+        let canonical = endpoint.to_str().is_some_and(|text| {
+            text.split('/')
+                .skip(1)
+                .all(|part| !matches!(part, "" | "." | ".."))
+        });
+        let gateway = l::is_s23_path(endpoint)
+            && canonical
+            && endpoint.as_os_str().len() <= 100
+            && endpoint.file_name().is_some_and(|name| name == "m.sock")
+            && endpoint
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|name| matches!(name.to_str(), Some("g0" | "g1" | "g2" | "g3")));
+        let now = Instant::now();
+        gateway
+            && l::s23_scoped_deadline(now + Duration::from_secs(200))
+                .checked_duration_since(now)
+                .is_none_or(|left| left < Duration::from_secs(200))
+    }
+    fn line(&self, error: Error, at: Instant) -> String {
+        let class = match error {
+            Error::Denied => "DENIED",
+            Error::Invalid => "INVALID",
+            Error::ImmutableConflict => "IMMUTABLE_CONFLICT",
+            Error::Busy => "BUSY",
+            Error::MissingObject => "MISSING_OBJECT",
+            Error::IntegrityFailure => "INTEGRITY_FAILURE",
+            Error::StorageUnavailable => "STORAGE_UNAVAILABLE",
+            Error::PersistenceUncertain => "PERSISTENCE_UNCERTAIN",
+            Error::Stale => "STALE",
+        };
+        format!(
+            "S23_OP21_EVIDENCE_FAILURE scope={} stage={} class={} elapsed_ms={} remaining_ms={}",
+            self.scope,
+            self.stage as u8,
+            class,
+            at.saturating_duration_since(self.started).as_millis(),
+            self.deadline.saturating_duration_since(at).as_millis(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod evidence_diagnostic_tests {
+    use super::*;
+    #[test]
+    fn scoped_evidence_diagnostic_preserves_real_local_refusal_and_closed_fields() {
+        let endpoint = Path::new(l::PRIVATE_S23).join("rescue-01/p/g0/m.sock");
+        assert!(!EvidenceDiagnostic::gateway_budget_lacked(&endpoint));
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(199);
+        let _scope = l::s23_request_scope(deadline);
+        let mut diagnostic = EvidenceDiagnostic::new(true);
+        diagnostic.scope = 1;
+        assert!(!EvidenceDiagnostic::gateway_budget_lacked(
+            &Path::new(l::PRIVATE_S23).join("rescue-01/p/g4/m.sock")
+        ));
+        assert!(!EvidenceDiagnostic::gateway_budget_lacked(
+            &Path::new(l::PRIVATE_S23).join("rescue-01/p/g0//m.sock")
+        ));
+        // The existing exchange refuses at admission before filesystem/socket
+        // access. No provider, private file or listener is used by this case.
+        let result = diagnostic.exchange(EvidenceStage::ObjectRead, &endpoint, &[], 8);
+        assert_eq!(result.as_ref().err(), Some(&Error::PersistenceUncertain));
+        assert_eq!(
+            diagnostic.stage as u8,
+            EvidenceStage::GatewayAdmission as u8
+        );
+        assert_eq!(diagnostic.deadline, deadline);
+        diagnostic.started = started;
+        assert_eq!(
+            diagnostic.line(
+                Error::PersistenceUncertain,
+                started + Duration::from_secs(1)
+            ),
+            "S23_OP21_EVIDENCE_FAILURE scope=1 stage=2 class=PERSISTENCE_UNCERTAIN elapsed_ms=1000 remaining_ms=198000"
+        );
+        for (stage, error, class) in [
+            (EvidenceStage::Bounds, Error::Busy, "BUSY"),
+            (
+                EvidenceStage::ProtectionParse,
+                Error::MissingObject,
+                "MISSING_OBJECT",
+            ),
+            (
+                EvidenceStage::HeadRead,
+                Error::StorageUnavailable,
+                "STORAGE_UNAVAILABLE",
+            ),
+            (EvidenceStage::PageVerify, Error::Denied, "DENIED"),
+            (EvidenceStage::ProtectionCurrent, Error::Stale, "STALE"),
+            (
+                EvidenceStage::ObjectVerify,
+                Error::IntegrityFailure,
+                "INTEGRITY_FAILURE",
+            ),
+            (EvidenceStage::ResponseEncode, Error::Invalid, "INVALID"),
+            (
+                EvidenceStage::ResponseBound,
+                Error::ImmutableConflict,
+                "IMMUTABLE_CONFLICT",
+            ),
+        ] {
+            diagnostic.stage = stage;
+            let line = diagnostic.line(error, deadline + Duration::from_secs(1));
+            assert!(line.contains(&format!("stage={} class={class}", stage as u8)));
+            assert!(line.ends_with("remaining_ms=0"));
+            assert_eq!(line.split_whitespace().count(), 6);
+        }
+    }
+}
+
 fn read_evidence(
     pair: &w::Pair,
     scopes: &[ReadEvidenceScope<'_>; 4],
@@ -526,14 +766,35 @@ fn read_evidence(
     floors: Option<&[c::Floor; 4]>,
     now: impl Fn() -> Result<u64>,
 ) -> Result<Vec<u8>> {
+    read_evidence_at(
+        pair,
+        scopes,
+        challenges,
+        floors,
+        now,
+        &mut EvidenceDiagnostic::new(false),
+    )
+}
+fn read_evidence_at(
+    pair: &w::Pair,
+    scopes: &[ReadEvidenceScope<'_>; 4],
+    challenges: Option<&[p::Id; 4]>,
+    floors: Option<&[c::Floor; 4]>,
+    now: impl Fn() -> Result<u64>,
+    diagnostic: &mut EvidenceDiagnostic,
+) -> Result<Vec<u8>> {
+    diagnostic.stage = EvidenceStage::ResponseEncode;
     let mut out = b"PNDRS17CV\x01".to_vec();
     l::blob(&mut out, &checked(pair.encode())?)?;
     for (index, read) in scopes.iter().enumerate() {
+        diagnostic.scope = index as u8;
+        diagnostic.stage = EvidenceStage::ResponseEncode;
         let scope = (index % 2) as u8;
         let (endpoint, e, m) = (read.endpoint, read.catalog, read.metrics);
         out.push(scope);
         enrollment(&mut out, e, read.domain)?;
         let u = &read.upload;
+        diagnostic.stage = EvidenceStage::Bounds;
         l::need(
             u.members.len()
                 <= if scope == 0 && pair.capacity == w::Capacity::S18LabV1 {
@@ -543,33 +804,41 @@ fn read_evidence(
                 }
                 && u.receipts.len() <= pair.capacity.max_sets(),
         )?;
+        diagnostic.stage = EvidenceStage::HeadRead;
         let q = if let Some(challenges) = challenges {
             challenges[index]
         } else {
             l::random()?
         };
-        let response = l::exchange(
+        let response = diagnostic.exchange(
+            EvidenceStage::HeadRead,
             endpoint,
             &c::request(1, e.discover(), q, &[])?,
             c::MAX_RESPONSE11,
         )?;
+        diagnostic.stage = EvidenceStage::HeadVerify;
         let head_bytes = c::response_body(&response, 1, &q)?;
         let head = c::Head::verify(head_bytes, e, &q, m)?;
+        diagnostic.stage = EvidenceStage::ResponseEncode;
         out.extend(q);
         l::blob(&mut out, head_bytes)?;
         out.extend((head.count() as u16).to_be_bytes());
         let mut at = 0;
+        diagnostic.stage = EvidenceStage::HeadVerify;
         let mut verifier =
             c::Verifier::begin(e.clone(), head_bytes, q, floors.map(|all| all[index]), m)
                 .map_err(|_| Error::Denied)?;
         while at < head.count() {
+            diagnostic.stage = EvidenceStage::PageRead;
             let query = l::random()?;
             let limit = e.discover().max_page();
-            let response = l::exchange(
+            let response = diagnostic.exchange(
+                EvidenceStage::PageRead,
                 endpoint,
                 &c::request(2, e.discover(), query, &c::page_body(&head, at, limit))?,
                 c::MAX_RESPONSE11,
             )?;
+            diagnostic.stage = EvidenceStage::PageVerify;
             let raw = c::response_body(&response, 2, &query)?;
             verifier
                 .accept(raw, query, limit, m)
@@ -579,35 +848,48 @@ fn read_evidence(
             let count = page.byte()?;
             page.take(8 + 1)?;
             for _ in 0..count {
-                l::blob(&mut out, page.blob(c::MAX_EVENT)?)?;
+                diagnostic.stage = EvidenceStage::PageVerify;
+                let event = page.blob(c::MAX_EVENT)?;
+                diagnostic.stage = EvidenceStage::ResponseEncode;
+                l::blob(&mut out, event)?;
             }
             at += u64::from(count);
         }
+        diagnostic.stage = EvidenceStage::CatalogFinish;
         verifier.finish().map_err(|_| Error::Denied)?;
         out.push(u.receipts.len() as u8);
         for (expected, receipt) in &u.receipts {
+            diagnostic.stage = EvidenceStage::ProtectionParse;
             let protected = a::Protected::verify_saved_body(receipt, e.pin(), expected, m)?;
+            diagnostic.stage = EvidenceStage::ProtectionCurrent;
             protected.current_at(now()?).inspect_err(|_| {
                 eprintln!("S17_EXPIRED_ASSURANCE_REFUSED");
             })?;
+            diagnostic.stage = EvidenceStage::ResponseEncode;
             l::blob(&mut out, expected)?;
             l::blob(&mut out, receipt)?;
         }
         out.push(u.members.len() as u8);
         for member in &u.members {
+            diagnostic.stage = EvidenceStage::ObjectRead;
             let query = l::random()?;
-            let raw = l::exchange(
+            let raw = diagnostic.exchange(
+                EvidenceStage::ObjectRead,
                 endpoint,
                 &p::request(2, e.read(), query, member.object, &[])?,
                 p::MAX_RESPONSE + 4,
             )?;
+            diagnostic.stage = EvidenceStage::ObjectVerify;
             let (receipt, bytes) =
                 p::verify_get(&raw, &query, e.namespace(), &member.object, e.pin(), m)?;
             l::need(a::Association::from_receipt(&receipt) == *member)?;
+            diagnostic.stage = EvidenceStage::ResponseEncode;
             out.extend(encode_association(member));
             l::blob(&mut out, &bytes)?;
         }
     }
+    diagnostic.scope = 4;
+    diagnostic.stage = EvidenceStage::ResponseBound;
     l::need(coordinator_response_length_allowed(
         pair.capacity,
         out.len(),
@@ -733,6 +1015,16 @@ impl Driver {
         )
     }
     fn native_publish(&mut self, body: &[u8]) -> Result<Vec<u8>> {
+        self.native_publish_selected(body, false)
+    }
+    fn native_publish_selected4(&mut self, body: &[u8]) -> Result<Vec<u8>> {
+        l::need(
+            self.sender.pair.capacity == w::Capacity::S18LabV1
+                && self.sender.work == Path::new(l::PRIVATE_S23).join("rescue-01/p/send"),
+        )?;
+        self.native_publish_selected(body, true)
+    }
+    fn native_publish_selected(&mut self, body: &[u8], selected4: bool) -> Result<Vec<u8>> {
         let mut r = l::Cursor::new(body);
         let binding = checked(w::NativeBinding::parse(r.take(201)?))?;
         let descriptor = r.blob(24576)?;
@@ -740,10 +1032,16 @@ impl Driver {
         l::need(n > 0 && n <= 4 * 1024 * 1024)?;
         let archive = r.take(n)?;
         r.end()?;
+        if let Some(result) = s23::resume_retained_native2(self, &binding, descriptor, archive) {
+            return result;
+        }
         self.publication_serial = self.publication_serial.checked_add(1).ok_or(Error::Busy)?;
-        l::need(
-            self.sender.pair.capacity != w::Capacity::S18LabV1 || self.publication_serial <= 6,
-        )?;
+        l::need(native_publication_serial_allowed(
+            self.sender.pair.capacity,
+            self.publication_serial,
+            selected4,
+            &self.sender.work,
+        ))?;
         let dir = self
             .sender
             .work
@@ -1111,6 +1409,24 @@ impl Driver {
         }))
     }
     fn evidence(&self, challenges: Option<&[p::Id; 4]>) -> Result<Vec<u8>> {
+        if challenges.is_some() && l::is_s23_path(&self.sender.work) {
+            let mut diagnostic = EvidenceDiagnostic::new(true);
+            let result = (|| {
+                let scopes = self.evidence_scopes()?;
+                read_evidence_at(
+                    &self.sender.pair,
+                    &scopes,
+                    challenges,
+                    None,
+                    || self.sender.now(),
+                    &mut diagnostic,
+                )
+            })();
+            if let Err(error) = &result {
+                eprintln!("{}", diagnostic.line(*error, Instant::now()));
+            }
+            return result;
+        }
         read_evidence(
             &self.sender.pair,
             &self.evidence_scopes()?,

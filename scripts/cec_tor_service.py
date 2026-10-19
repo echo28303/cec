@@ -25,6 +25,13 @@ import cec_tor as tor
 
 PORTS = tuple(range(81, 87))
 MAX_SECONDS = 14400
+RETAINED_SECONDS = 25200
+# This opt-in belongs to one retained workstation identity, including inside
+# the namespace where __file__ and tor.C deliberately have different paths.
+RETAINED_ROOT = Path('/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01/rescue-01')
+RETAINED_CONFIG = RETAINED_ROOT / 'control/runtime-rescue-completion-09.json'
+RETAINED_SELECTION = RETAINED_ROOT / 'control/native-runtime-rescue-completion-09.json'
+RETAINED_REPAIR = RETAINED_ROOT.parents[5] / 'cec-support/programs/CEC-PNDR/conformance/s23/rescue-tor-repair-01.json'
 REFRESH_SECONDS = 180
 TOR_BINARY = Path('/tools/tor-0.4.9.14/src/app/tor')
 CONSENSUS_KEY = b'dir/status-vote/current/consensus-microdesc'
@@ -315,12 +322,78 @@ def mapping(path, live):
     return result
 
 
+def retained_runtime(path, expected_sha256):
+    """Recheck the exact controller-pinned revision09 opt-in on both sides."""
+    tor.require(path == RETAINED_CONFIG and path.resolve(strict=True) == path
+                and all(p.resolve(strict=True) == p for p in (RETAINED_SELECTION, RETAINED_REPAIR))
+                and type(expected_sha256) is str
+                and re.fullmatch(r'[0-9a-f]{64}', expected_sha256) is not None,
+                'TOR_RETAINED_RUNTIME_SCOPE')
+    raw = retained_file(path, 32768)
+    tor.require(hashlib.sha256(raw).hexdigest() == expected_sha256, 'TOR_RETAINED_RUNTIME_PIN')
+    config = json.loads(raw)
+    tor.require(type(config) is dict
+                and config.get('schema') == 'cec-pndr-s23-rescue-runtime-v1'
+                and config.get('root') == str(RETAINED_ROOT)
+                and config.get('run') == str(RETAINED_ROOT / 'n')
+                and config.get('private_api_root') == str(RETAINED_ROOT / 'a')
+                and config.get('mapping_generation') == 9
+                and config.get('runtime_selection') == str(RETAINED_SELECTION)
+                and type(config.get('runtime_selection_sha256')) is str
+                and re.fullmatch(r'[0-9a-f]{64}', config['runtime_selection_sha256']) is not None
+                and config.get('tor_repair_pin') == str(RETAINED_REPAIR),
+                'TOR_RETAINED_RUNTIME_BINDING')
+    selection_raw = retained_file(RETAINED_SELECTION, 32768)
+    selection = json.loads(selection_raw)
+    repair_raw = retained_file(RETAINED_REPAIR, 16384)
+    tor.require(hashlib.sha256(selection_raw).hexdigest() == config['runtime_selection_sha256']
+                and type(selection) is dict
+                and selection.get('schema') == 'cec-pndr-s23-executable-selection-v1'
+                and selection.get('run') == config['run']
+                and selection.get('reviewed_selection_file') == 'runtime-selection-review-09.json'
+                and hashlib.sha256(repair_raw).hexdigest() == config.get('tor_repair_pin_sha256'),
+                'TOR_RETAINED_RUNTIME_BINDING')
+    return config
+
+
+def checked_lifetime(seconds, prepare, control_name, mapping_generation, config_generation,
+                     runtime_config=None, runtime_sha256=None, *, state=None, endpoints=None,
+                     tor_repair_pin=None, inside_namespace=False):
+    opted_in = runtime_config is not None or runtime_sha256 is not None
+    if not opted_in:
+        tor.require(type(seconds) is int and 1 <= seconds <= MAX_SECONDS, 'TOR_SERVICE_TIMEOUT')
+        return
+    tor.require(type(seconds) is int and seconds == RETAINED_SECONDS and not prepare
+                and mapping_generation == 9 and config_generation == 3
+                and re.fullmatch(r'service-control-[0-9]{2}', control_name) is not None
+                and int(control_name.rsplit('-', 1)[1]) >= 46, 'TOR_RETAINED_RUNTIME_PROFILE')
+    config = retained_runtime(runtime_config, runtime_sha256)
+    if inside_namespace:
+        # The outer host validated the repaired executable and mounted only
+        # these three pinned DATA inputs; the repair flag remains host-only.
+        tor.require(tor_repair_pin is None and state is None and endpoints is None,
+                    'TOR_REPAIR_HOST_ONLY')
+    else:
+        tor.require(state is not None and endpoints is not None
+                    and str(state) == config.get('tor_state')
+                    and str(endpoints) == config.get('tor_backends_file')
+                    and endpoints.parent == RETAINED_ROOT / 'control'
+                    and tor_repair_pin == RETAINED_REPAIR, 'TOR_RETAINED_RUNTIME_PROFILE')
+
+
 def host(state, endpoints, seconds, prepare, control_name='service-control-01', mapping_generation=1,
-         config_generation=1, tor_repair_pin=None):
+         config_generation=1, tor_repair_pin=None, runtime_config=None, runtime_sha256=None):
     os.umask(0o077)
+    checked_lifetime(seconds, prepare, control_name, mapping_generation, config_generation,
+                     runtime_config, runtime_sha256, state=state, endpoints=endpoints,
+                     tor_repair_pin=tor_repair_pin)
+    # Explicit repaired selection may continue on the retained topology. Each
+    # mapping still needs an exact immutable pin and each control directory must
+    # be empty; a generation number is not an execution or financial grant.
+    repaired_control = re.fullmatch(r'service-control-([0-9]{2,})', control_name)
     tor.require(tor_repair_pin is None
-                or (not prepare and mapping_generation == 9 and config_generation == 3
-                    and control_name in ('service-control-46', 'service-control-47')),
+                or (not prepare and 9 <= mapping_generation <= 99 and config_generation == 3
+                    and repaired_control is not None and int(repaired_control[1]) >= 46),
                 'TOR_REPAIR_SERVICE_PROFILE')
     selected = mapping(endpoints, live=not prepare)
     state = state.absolute()
@@ -343,10 +416,16 @@ def host(state, endpoints, seconds, prepare, control_name='service-control-01', 
     if not prepare:
         for port, path in selected.items():
             command += ['--ro-bind', str(path), f'/backends/p{port}.sock']
+    if runtime_config is not None:
+        for path in (runtime_config, RETAINED_SELECTION, RETAINED_REPAIR):
+            command += ['--ro-bind', str(path), str(path)]
     command += ['/usr/bin/python3', '/cec_tor_service.py', '--inside',
                 '--seconds', str(seconds), '--control-name', control_name,
                 '--mapping-generation', str(mapping_generation),
                 '--config-generation', str(config_generation)]
+    if runtime_config is not None:
+        command += ['--retained-runtime-config', str(runtime_config),
+                    '--retained-runtime-sha256', runtime_sha256]
     if prepare:
         command += ['--prepare']
     return subprocess.run(command, check=False, timeout=seconds + 700).returncode
@@ -586,8 +665,13 @@ if __name__ == '__main__':
     parser.add_argument('--mapping-generation', type=int, default=1)
     parser.add_argument('--config-generation', type=int, default=1)
     parser.add_argument('--tor-repair-pin', type=Path)
+    parser.add_argument('--retained-runtime-config', type=Path)
+    parser.add_argument('--retained-runtime-sha256')
     args = parser.parse_args()
-    tor.require(1 <= args.seconds <= MAX_SECONDS, 'TOR_SERVICE_TIMEOUT')
+    checked_lifetime(args.seconds, args.prepare, args.control_name, args.mapping_generation,
+                     args.config_generation, args.retained_runtime_config, args.retained_runtime_sha256,
+                     state=args.state, endpoints=args.backends, tor_repair_pin=args.tor_repair_pin,
+                     inside_namespace=args.inside)
     tor.require(re.fullmatch(r'[a-z][a-z0-9-]{0,31}', args.control_name) is not None,
                 'TOR_CONTROL_GENERATION_NAME')
     if args.restart_fresh_service:
@@ -595,6 +679,7 @@ if __name__ == '__main__':
         try:
             tor.require(not args.inside and not args.prepare
                         and args.tor_repair_pin is None
+                        and args.retained_runtime_config is None and args.retained_runtime_sha256 is None
                         and args.state is None and args.backends is None
                         and args.seconds <= REFRESH_SECONDS and args.refresh_evidence is not None
                         and args.refresh_evidence.name in ('refresh-01', 'refresh-02')
@@ -627,4 +712,4 @@ if __name__ == '__main__':
     tor.require(args.state is not None and args.backends is not None, 'TOR_SERVICE_ARGUMENTS')
     raise SystemExit(host(args.state, args.backends, args.seconds, args.prepare,
                          args.control_name, args.mapping_generation, args.config_generation,
-                         args.tor_repair_pin))
+                         args.tor_repair_pin, args.retained_runtime_config, args.retained_runtime_sha256))

@@ -85,6 +85,9 @@ class Fixture:
             def binary(self, name):
                 return str(self.path / self.manifest["binaries"][name]["file"])
 
+            def binary_sha256(self, name):
+                return self.manifest["binaries"][name]["sha256"]
+
             def guard_path(self, operator):
                 return self.path / "native-signing-guards" / (operator["operator_id"] + ".json")
 
@@ -144,6 +147,27 @@ class ValidatorTests(unittest.TestCase):
         for index in (-1, 4, True):
             with self.assertRaises(host.Refused):
                 host.Validator(self.fixture.root, index, self.fixture.pin, lab=self.fixture.lab)
+
+    def test_selected_runtime_is_explicitly_forwarded_and_mount_uses_effective_pin(self):
+        selected = self.fixture.root / 'selected-node'
+        selected.write_bytes(b'public synthetic upgraded node; never executed')
+        sha256 = self.fixture.digest(selected)
+        real_run = self.fixture.lab.Run
+        def construct(path, **kwargs):
+            self.assertEqual(kwargs, {'runtime_selection': self.fixture.root / 'selection.json',
+                                      'runtime_selection_sha256': '12' * 32})
+            run = real_run(path)
+            original_binary = run.binary
+            original_sha = run.binary_sha256
+            run.binary = lambda role: str(selected) if role == 'node' else original_binary(role)
+            run.binary_sha256 = lambda role: sha256 if role == 'node' else original_sha(role)
+            return run
+        self.fixture.lab.Run = construct
+        adapter = host.Validator(self.fixture.root, 0, self.fixture.pin, lab=self.fixture.lab,
+            runtime_selection=self.fixture.root / 'selection.json', runtime_selection_sha256='12' * 32)
+        self.assertIn(str(selected), adapter.mounts()['readonly_files'])
+        self.assertEqual(adapter.preflight_arguments()[0], str(selected))
+        self.assertNotEqual(adapter.run.manifest['binaries']['node']['sha256'], sha256)
 
     def test_mounts_project_only_selected_private_group_and_exact_peer_configs(self):
         adapter = self.fixture.adapter()

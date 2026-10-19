@@ -128,7 +128,7 @@ where
 
 /// Explicit local guarded-submission profile. Only an already authorized local
 /// caller may select this instead of the default five/thirty-second profile.
-/// Headers and the accepted connection are capped at 3300 seconds; after the
+/// Headers and the accepted connection are capped at 21600 seconds; after the
 /// complete request body, parsing, handler and response share thirty seconds.
 /// This function grants no protocol, funding, signing or network authorization.
 pub async fn serve_unix_guarded_local<F, Fut>(

@@ -191,6 +191,16 @@ fn checkpoint_page(
     deadline: Instant,
     work: &mut HistoryWork,
 ) -> Result<serde_json::Value, HistoryError> {
+    checkpoint_page_with_limit(config, height, 1, cancel, deadline, work)
+}
+fn checkpoint_page_with_limit(
+    config: &HistoryConfig,
+    height: u64,
+    limit: u16,
+    cancel: &AtomicBool,
+    deadline: Instant,
+    work: &mut HistoryWork,
+) -> Result<serde_json::Value, HistoryError> {
     let mut retry = false;
     loop {
         control(cancel, deadline)?;
@@ -203,7 +213,7 @@ fn checkpoint_page(
         add(&mut work.requests_attempted, 1)?;
         let request = Request::StreamCheckpoints {
             from_height: height,
-            limit: 1,
+            limit,
         };
         let response = match &config.private_network {
             Some(selection) => {
@@ -471,6 +481,328 @@ pub(crate) fn download_snapshot(
         }
     }
 }
+// This is an explicit S23 laboratory read policy, not a generic HTTP or wallet
+// retry. The server already permits up to sixteen checkpoints in the same
+// finite response envelope; ordinary runtime history continues requesting one.
+const S23_PAGE_LIMIT: u16 = 8;
+// Let Tor's retained introduction-failure cache and circuit cleanup age while
+// keeping the same running Tor and the caller's original aggregate deadline.
+const S23_RECONNECT_QUIET: Duration = Duration::from_secs(155);
+const S23_RECONNECT_CANCEL_POLL: Duration = Duration::from_millis(250);
+#[derive(Default)]
+struct S23DataWork {
+    cache_pairs_reused: u64,
+    fresh_pages: u64,
+    transport_read_retries: u64,
+    reconnect_allowance_consumed: bool,
+}
+
+/// Stage one fresh finite S23 private-history snapshot. Existing cache pairs
+/// are bounded DATA only: this result conveys no authenticated height, wallet
+/// advancement, inclusion or payment authority. The caller must replay the
+/// complete suffix with its existing pinned native verifier before using it.
+/// One unavailable read may reconnect, without rearming the original deadline.
+pub(crate) fn download_s23_snapshot(
+    config: &HistoryConfig,
+    after: u64,
+    cancel: Arc<AtomicBool>,
+    deadline: Instant,
+) -> Result<u64, HistoryFailure> {
+    if config.private_network.is_none() {
+        return Err(HistoryFailure {
+            error: HistoryError::Configuration,
+            work: HistoryWork::default(),
+        });
+    }
+    let mut work = HistoryWork::default();
+    let mut data = S23DataWork::default();
+    let result = s23_snapshot_data(config, after, &cancel, deadline, &mut work, &mut data);
+    eprintln!(
+        "S23_HISTORY_DATA_DIAGNOSTIC outcome={} cache_pairs_reused={} fresh_pages={} transport_read_retries={} authenticated=false",
+        if result.is_ok() {
+            "DATA_STAGED"
+        } else {
+            "FAILED"
+        },
+        data.cache_pairs_reused,
+        data.fresh_pages,
+        data.transport_read_retries,
+    );
+    result.map_err(|error| HistoryFailure { error, work })
+}
+
+fn s23_reconnect_wait(cancel: &AtomicBool, deadline: Instant) -> Result<(), HistoryError> {
+    s23_reconnect_wait_with_clock(cancel, deadline, Instant::now, std::thread::sleep)
+}
+fn s23_reconnect_wait_with_clock(
+    cancel: &AtomicBool,
+    deadline: Instant,
+    mut now: impl FnMut() -> Instant,
+    mut sleep: impl FnMut(Duration),
+) -> Result<(), HistoryError> {
+    let quiet_end = now()
+        .checked_add(S23_RECONNECT_QUIET)
+        .ok_or(HistoryError::Counter)?;
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err(HistoryError::Cancelled);
+        }
+        let current = now();
+        if current >= deadline {
+            return Err(HistoryError::Deadline);
+        }
+        if current >= quiet_end {
+            return Ok(());
+        }
+        sleep(
+            S23_RECONNECT_CANCEL_POLL
+                .min(quiet_end.saturating_duration_since(current))
+                .min(deadline.saturating_duration_since(current)),
+        );
+    }
+}
+
+fn s23_checkpoint_page(
+    config: &HistoryConfig,
+    next: u64,
+    limit: u16,
+    cancel: &AtomicBool,
+    deadline: Instant,
+    work: &mut HistoryWork,
+    data: &mut S23DataWork,
+    reconnect_wait: &mut dyn FnMut(&AtomicBool, Instant) -> Result<(), HistoryError>,
+) -> Result<serde_json::Value, HistoryError> {
+    loop {
+        match checkpoint_page_with_limit(config, next, limit, cancel, deadline, work) {
+            Ok(value) => {
+                add(&mut data.fresh_pages, 1)?;
+                return Ok(value);
+            }
+            Err(HistoryError::Unavailable)
+                if work.last_transport_error_code == Some(Code::Unavailable as u16)
+                    && !data.reconnect_allowance_consumed =>
+            {
+                control(cancel, deadline)?;
+                // This allowance is shared by the entire snapshot, not renewed
+                // per page or hidden inside the lower application transport.
+                data.reconnect_allowance_consumed = true;
+                eprintln!(
+                    "S23_HISTORY_READ_RECONNECT stage=QUIET_WAIT class=UNAVAILABLE transport_code=19 requests_attempted={} retry_allowance_consumed=1 quiet_delay_ms=155000 cancel_poll_ms=250",
+                    work.requests_attempted,
+                );
+                reconnect_wait(cancel, deadline)?;
+                control(cancel, deadline)?;
+                add(&mut data.transport_read_retries, 1)?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn s23_page(
+    value: serde_json::Value,
+    next: u64,
+    after: u64,
+    limit: u16,
+    captured_tip: Option<u64>,
+    work: &mut HistoryWork,
+) -> Result<Page, HistoryError> {
+    let bytes = serde_json::to_vec(&value).map_err(|_| HistoryError::Evidence)?;
+    add(&mut work.response_json_bytes, bytes.len() as u64)?;
+    let page: Page = serde_json::from_value(value).map_err(|_| HistoryError::Evidence)?;
+    if page.tip_height > i64::MAX as u64
+        || page.tip_height < after
+        || captured_tip.is_some_and(|tip| page.tip_height < tip)
+        || page.checkpoints.len() > usize::from(limit)
+    {
+        return Err(HistoryError::Evidence);
+    }
+    if next > page.tip_height {
+        if !page.checkpoints.is_empty() || page.next_height != next {
+            return Err(HistoryError::Evidence);
+        }
+    } else {
+        if page.checkpoints.is_empty() {
+            return Err(HistoryError::Evidence);
+        }
+        let mut expected = next;
+        for checkpoint in &page.checkpoints {
+            if checkpoint.height != expected || checkpoint.height > page.tip_height {
+                return Err(HistoryError::Evidence);
+            }
+            expected = expected.checked_add(1).ok_or(HistoryError::Counter)?;
+        }
+        if page.next_height != expected {
+            return Err(HistoryError::Evidence);
+        }
+    }
+    Ok(page)
+}
+
+fn s23_cached_pair(cache: &Path, height: u64) -> Result<bool, HistoryError> {
+    let mut complete = true;
+    for (name, limit) in [("block", MAX_BLOCK), ("commit", MAX_COMMIT)] {
+        let path = cache.join(format!("{name}-{height}.json"));
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                complete = false;
+                continue;
+            }
+            Err(_) => return Err(HistoryError::Io),
+        };
+        if !metadata.is_file()
+            || metadata.mode() & 0o077 != 0
+            || metadata.uid() != unsafe { libc::geteuid() }
+        {
+            return Err(HistoryError::Permissions);
+        }
+        if metadata.len() > limit as u64 {
+            return Err(HistoryError::Evidence);
+        }
+        // Refuse pathname substitutions between lookup and open, including
+        // symlinks/FIFOs. Content remains untrusted until the caller's replay.
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+            .map_err(|_| HistoryError::Io)?;
+        let opened = file.metadata().map_err(|_| HistoryError::Io)?;
+        if !opened.is_file()
+            || opened.mode() & 0o077 != 0
+            || opened.uid() != unsafe { libc::geteuid() }
+            || opened.dev() != metadata.dev()
+            || opened.ino() != metadata.ino()
+        {
+            return Err(HistoryError::Permissions);
+        }
+        if opened.len() > limit as u64 {
+            return Err(HistoryError::Evidence);
+        }
+    }
+    Ok(complete)
+}
+
+fn s23_snapshot_data(
+    config: &HistoryConfig,
+    after: u64,
+    cancel: &AtomicBool,
+    deadline: Instant,
+    work: &mut HistoryWork,
+    data: &mut S23DataWork,
+) -> Result<u64, HistoryError> {
+    s23_snapshot_data_with_reconnect_wait(
+        config,
+        after,
+        cancel,
+        deadline,
+        work,
+        data,
+        &mut s23_reconnect_wait,
+    )
+}
+fn s23_snapshot_data_with_reconnect_wait(
+    config: &HistoryConfig,
+    after: u64,
+    cancel: &AtomicBool,
+    deadline: Instant,
+    work: &mut HistoryWork,
+    data: &mut S23DataWork,
+    reconnect_wait: &mut dyn FnMut(&AtomicBool, Instant) -> Result<(), HistoryError>,
+) -> Result<u64, HistoryError> {
+    if after > i64::MAX as u64 {
+        return Err(HistoryError::Configuration);
+    }
+    let mut owner = Some(acquire(config)?);
+    let mut next = after.checked_add(1).ok_or(HistoryError::Counter)?;
+    // Always challenge the actual selected route before considering cached
+    // leaves. A prior filename, cache maximum or previous tip is not a cursor.
+    let first = s23_checkpoint_page(
+        config,
+        next,
+        S23_PAGE_LIMIT,
+        cancel,
+        deadline,
+        work,
+        data,
+        reconnect_wait,
+    )?;
+    let first = s23_page(first, next, after, S23_PAGE_LIMIT, None, work)?;
+    control(cancel, deadline)?;
+    let target = first.tip_height;
+    let mut pending: std::collections::VecDeque<_> = first.checkpoints.into();
+    let mut turn_end = target.min(after.checked_add(MAX_TURN).ok_or(HistoryError::Counter)?);
+    while next <= target {
+        control(cancel, deadline)?;
+        // Preserve the existing finite turn/cache-lease boundary, even when
+        // most of this turn needs no network read. No deadline is renewed.
+        if next > turn_end {
+            drop(owner.take());
+            owner = Some(acquire(config)?);
+            turn_end = target.min(
+                next.checked_add(MAX_TURN - 1)
+                    .ok_or(HistoryError::Counter)?,
+            );
+        }
+        let cached = s23_cached_pair(&config.cache, next)?;
+        let fetched = if let Some(checkpoint) = pending.pop_front() {
+            if checkpoint.height != next {
+                return Err(HistoryError::Evidence);
+            }
+            let block = cec_api::decode(&checkpoint.block_json_b64, MAX_BLOCK)
+                .map_err(|_| HistoryError::Evidence)?;
+            let commit = cec_api::decode(&checkpoint.commit_json_b64, MAX_COMMIT)
+                .map_err(|_| HistoryError::Evidence)?;
+            add(&mut work.block_bytes_downloaded, block.len() as u64)?;
+            add(&mut work.commit_bytes_downloaded, commit.len() as u64)?;
+            Some((block, commit))
+        } else {
+            None
+        };
+        if cached {
+            add(&mut data.cache_pairs_reused, 1)?;
+        } else if let Some((block, commit)) = fetched {
+            control(cancel, deadline)?;
+            publish(
+                &config.cache,
+                &format!("block-{next}.json"),
+                &block,
+                work,
+                None,
+                next,
+            )?;
+            publish(
+                &config.cache,
+                &format!("commit-{next}.json"),
+                &commit,
+                work,
+                None,
+                next,
+            )?;
+        } else {
+            let limit = u16::try_from((target - next + 1).min(u64::from(S23_PAGE_LIMIT)))
+                .map_err(|_| HistoryError::Counter)?;
+            let page = s23_checkpoint_page(
+                config,
+                next,
+                limit,
+                cancel,
+                deadline,
+                work,
+                data,
+                reconnect_wait,
+            )?;
+            let page = s23_page(page, next, after, limit, Some(target), work)?;
+            pending = page.checkpoints.into();
+            continue;
+        }
+        control(cancel, deadline)?;
+        next = next.checked_add(1).ok_or(HistoryError::Counter)?;
+    }
+    control(cancel, deadline)?;
+    Ok(target)
+}
+
 pub(crate) fn download_suffix_budgeted(
     config: &HistoryConfig,
     after: u64,
@@ -583,6 +915,419 @@ pub(crate) fn download_suffix_budgeted(
 mod inner_limit_tests {
     use super::*;
     use std::os::unix::fs::DirBuilderExt;
+
+    fn s23_test_page(first: u64, count: u64, tip: u64) -> serde_json::Value {
+        serde_json::json!({
+            "checkpoints": (first..first + count).map(|height| serde_json::json!({
+                "height":height,"block_json_b64":cec_api::encode(b"{}"),
+                "commit_json_b64":cec_api::encode(b"{}")
+            })).collect::<Vec<_>>(),
+            "next_height":first + count,"tip_height":tip
+        })
+    }
+    fn s23_test_server(
+        plan: Vec<(u64, u16, Option<serde_json::Value>)>,
+    ) -> (SocketAddr, std::thread::JoinHandle<Vec<(u64, u16)>>) {
+        use std::io::{BufRead, BufReader, Read};
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let end = Instant::now() + Duration::from_secs(5);
+            let mut observed = Vec::new();
+            for (expected_height, expected_limit, response) in plan {
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(Instant::now() < end, "S23_COMPONENT_ACCEPT_TIMEOUT");
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(_) => panic!("S23_COMPONENT_ACCEPT"),
+                    }
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut length = None;
+                let mut total = 0;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    total += line.len();
+                    assert!(total <= 8192);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = Some(value.trim().parse::<usize>().unwrap());
+                    }
+                }
+                let mut body = vec![0; length.filter(|length| *length <= 4096).unwrap()];
+                reader.read_exact(&mut body).unwrap();
+                let Request::StreamCheckpoints { from_height, limit } =
+                    serde_json::from_slice(&body).unwrap()
+                else {
+                    panic!("S23_COMPONENT_READ_OPERATION_ONLY");
+                };
+                assert_eq!((from_height, limit), (expected_height, expected_limit));
+                observed.push((from_height, limit));
+                if let Some(value) = response {
+                    let body = serde_json::to_vec(&cec_api::Response::success(value)).unwrap();
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", body.len()).unwrap();
+                    stream.write_all(&body).unwrap();
+                }
+                // None deliberately disconnects this idempotent public read.
+            }
+            observed
+        });
+        (address, server)
+    }
+    fn s23_test_config(address: SocketAddr, cache: &Path) -> HistoryConfig {
+        HistoryConfig {
+            address,
+            private_network: None,
+            cache: cache.to_path_buf(),
+            request_timeout: Duration::from_secs(1),
+        }
+    }
+    fn s23_test_cached(cache: &Path, height: u64, block: &[u8], commit: Option<&[u8]>) {
+        let mut work = HistoryWork::default();
+        publish(
+            cache,
+            &format!("block-{height}.json"),
+            block,
+            &mut work,
+            None,
+            height,
+        )
+        .unwrap();
+        if let Some(commit) = commit {
+            publish(
+                cache,
+                &format!("commit-{height}.json"),
+                commit,
+                &mut work,
+                None,
+                height,
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn s23_reconnect_quiet_delay_is_fixed_and_polls_without_real_sleep() {
+        use std::cell::{Cell, RefCell};
+        let base = Instant::now();
+        let clock = Cell::new(base);
+        let sleeps = RefCell::new(Vec::new());
+        let result = s23_reconnect_wait_with_clock(
+            &AtomicBool::new(false),
+            base + Duration::from_secs(500),
+            || clock.get(),
+            |duration| {
+                sleeps.borrow_mut().push(duration);
+                clock.set(clock.get() + duration);
+            },
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(S23_RECONNECT_QUIET, Duration::from_secs(155));
+        assert_eq!(S23_RECONNECT_CANCEL_POLL, Duration::from_millis(250));
+        assert_eq!(clock.get().duration_since(base), Duration::from_secs(155));
+        assert_eq!(sleeps.borrow().len(), 620);
+        assert!(
+            sleeps
+                .borrow()
+                .iter()
+                .all(|duration| *duration == Duration::from_millis(250))
+        );
+    }
+
+    #[test]
+    fn s23_reconnect_quiet_delay_observes_cancel_within_one_poll() {
+        use std::cell::Cell;
+        let base = Instant::now();
+        let clock = Cell::new(base);
+        let cancel = AtomicBool::new(false);
+        let result = s23_reconnect_wait_with_clock(
+            &cancel,
+            base + Duration::from_secs(500),
+            || clock.get(),
+            |duration| {
+                clock.set(clock.get() + duration);
+                cancel.store(true, Ordering::Release);
+            },
+        );
+        assert_eq!(result, Err(HistoryError::Cancelled));
+        assert_eq!(clock.get().duration_since(base), Duration::from_millis(250));
+    }
+
+    #[test]
+    fn s23_reconnect_quiet_delay_never_rearms_expired_parent_deadline() {
+        use std::cell::Cell;
+        let base = Instant::now();
+        let clock = Cell::new(base);
+        let deadline = base + Duration::from_millis(600);
+        let result = s23_reconnect_wait_with_clock(
+            &AtomicBool::new(false),
+            deadline,
+            || clock.get(),
+            |duration| {
+                assert!(duration <= Duration::from_millis(250));
+                clock.set(clock.get() + duration);
+            },
+        );
+        assert_eq!(result, Err(HistoryError::Deadline));
+        assert_eq!(clock.get(), deadline);
+        let mut slept = false;
+        assert_eq!(
+            s23_reconnect_wait_with_clock(
+                &AtomicBool::new(false),
+                base,
+                || base,
+                |_| {
+                    slept = true;
+                },
+            ),
+            Err(HistoryError::Deadline)
+        );
+        assert!(!slept);
+    }
+
+    #[test]
+    fn s23_snapshot_reuses_untrusted_pairs_and_pins_fresh_tip_across_partial_pages() {
+        let cache = pair_cache();
+        s23_test_cached(
+            &cache,
+            1,
+            b"CORRUPTED_UNTRUSTED_BLOCK",
+            Some(b"CORRUPTED_UNTRUSTED_COMMIT"),
+        );
+        s23_test_cached(&cache, 2, b"{}", Some(b"{}"));
+        s23_test_cached(&cache, 3, b"OLD_PARTIAL_PAIR", None);
+        let (address, server) = s23_test_server(vec![
+            (1, 8, Some(s23_test_page(1, 2, 5))),
+            (3, 3, Some(s23_test_page(3, 2, 6))),
+            (5, 1, Some(s23_test_page(5, 1, 7))),
+        ]);
+        let config = s23_test_config(address, &cache);
+        let mut work = HistoryWork::default();
+        let mut data = S23DataWork::default();
+        // Loopback component transport only. This u64 is downloaded DATA, not
+        // a VerifiedIncremental or any monetary/inclusion acceptance result.
+        let result = s23_snapshot_data(
+            &config,
+            0,
+            &AtomicBool::new(false),
+            Instant::now() + Duration::from_secs(4),
+            &mut work,
+            &mut data,
+        );
+        assert_eq!(result, Ok(5));
+        assert_eq!(server.join().unwrap(), [(1, 8), (3, 3), (5, 1)]);
+        assert_eq!(
+            (
+                data.cache_pairs_reused,
+                data.fresh_pages,
+                data.transport_read_retries
+            ),
+            (2, 3, 0)
+        );
+        assert_eq!((work.requests_attempted, work.files_written), (3, 6));
+        assert_eq!(
+            fs::read(cache.join("block-1.json")).unwrap(),
+            b"CORRUPTED_UNTRUSTED_BLOCK"
+        );
+        assert_eq!(
+            fs::read(cache.join("commit-1.json")).unwrap(),
+            b"CORRUPTED_UNTRUSTED_COMMIT"
+        );
+        assert_eq!(fs::read(cache.join("block-3.json")).unwrap(), b"{}");
+        assert!(!cache.join("block-6.json").exists());
+        drop(acquire(&config).unwrap());
+        fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
+    fn s23_snapshot_reconnects_same_read_once_and_retains_work_on_later_failure() {
+        let cache = pair_cache();
+        let (address, server) = s23_test_server(vec![
+            (1, 8, None),
+            (1, 8, Some(s23_test_page(1, 1, 2))),
+            (2, 1, None),
+        ]);
+        let config = s23_test_config(address, &cache);
+        let mut work = HistoryWork::default();
+        let mut data = S23DataWork::default();
+        let mut waits = 0;
+        let mut reconnect_wait = |cancel: &AtomicBool, deadline: Instant| {
+            control(cancel, deadline)?;
+            waits += 1;
+            Ok(())
+        };
+        let result = s23_snapshot_data_with_reconnect_wait(
+            &config,
+            0,
+            &AtomicBool::new(false),
+            Instant::now() + Duration::from_secs(4),
+            &mut work,
+            &mut data,
+            &mut reconnect_wait,
+        );
+        assert_eq!(result, Err(HistoryError::Unavailable));
+        assert_eq!(server.join().unwrap(), [(1, 8), (1, 8), (2, 1)]);
+        assert_eq!(data.transport_read_retries, 1);
+        assert_eq!(waits, 1);
+        assert_eq!(
+            (
+                work.requests_attempted,
+                work.files_written,
+                work.busy_read_retries
+            ),
+            (3, 2, 0)
+        );
+        assert_eq!(
+            work.last_transport_error_code,
+            Some(Code::Unavailable as u16)
+        );
+        assert_eq!(fs::read(cache.join("block-1.json")).unwrap(), b"{}");
+        assert_eq!(fs::read(cache.join("commit-1.json")).unwrap(), b"{}");
+        drop(acquire(&config).unwrap());
+        fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
+    fn s23_reconnect_wait_refusal_consumes_allowance_without_another_read_or_retry_count() {
+        for refused in [HistoryError::Cancelled, HistoryError::Deadline] {
+            let cache = pair_cache();
+            let (address, server) = s23_test_server(vec![(1, 8, None)]);
+            let config = s23_test_config(address, &cache);
+            let mut work = HistoryWork::default();
+            let mut data = S23DataWork::default();
+            let mut reconnect_wait = |_: &AtomicBool, _: Instant| Err(refused);
+            let result = s23_snapshot_data_with_reconnect_wait(
+                &config,
+                0,
+                &AtomicBool::new(false),
+                Instant::now() + Duration::from_secs(4),
+                &mut work,
+                &mut data,
+                &mut reconnect_wait,
+            );
+            assert_eq!(result, Err(refused));
+            assert_eq!(server.join().unwrap(), [(1, 8)]);
+            assert!(data.reconnect_allowance_consumed);
+            assert_eq!(data.transport_read_retries, 0);
+            assert_eq!(work.requests_attempted, 1);
+            assert_eq!(work.files_written, 0);
+            fs::remove_dir_all(cache).unwrap();
+        }
+    }
+
+    #[test]
+    fn s23_policy_does_not_change_ordinary_transport_failure_or_requirements() {
+        let cache = pair_cache();
+        let (address, server) = s23_test_server(vec![(1, 1, None)]);
+        let config = s23_test_config(address, &cache);
+        let error = match download_suffix(
+            &config,
+            0,
+            1,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + Duration::from_secs(2),
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("S23_COMPONENT_DEFAULT_MUST_NOT_RETRY"),
+        };
+        assert_eq!(error.error, HistoryError::Unavailable);
+        assert_eq!(error.work.requests_attempted, 1);
+        assert_eq!(server.join().unwrap(), [(1, 1)]);
+        let error = download_s23_snapshot(
+            &config,
+            0,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + Duration::from_secs(2),
+        )
+        .unwrap_err();
+        assert_eq!(error.error, HistoryError::Configuration);
+        assert_eq!(error.work.requests_attempted, 0);
+        fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
+    fn s23_cache_pair_refuses_unsafe_or_oversized_leaf_even_when_other_leaf_absent() {
+        use std::os::unix::fs::PermissionsExt;
+        let cache = pair_cache();
+        s23_test_cached(&cache, 1, b"{}", None);
+        assert!(!s23_cached_pair(&cache, 1).unwrap());
+        std::os::unix::fs::symlink("missing", cache.join("commit-1.json")).unwrap();
+        assert_eq!(s23_cached_pair(&cache, 1), Err(HistoryError::Permissions));
+        fs::remove_file(cache.join("commit-1.json")).unwrap();
+        fs::set_permissions(
+            cache.join("block-1.json"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        assert_eq!(s23_cached_pair(&cache, 1), Err(HistoryError::Permissions));
+        fs::set_permissions(
+            cache.join("block-1.json"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(cache.join("block-1.json"))
+            .unwrap()
+            .set_len(MAX_BLOCK as u64 + 1)
+            .unwrap();
+        assert_eq!(s23_cached_pair(&cache, 1), Err(HistoryError::Evidence));
+        fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
+    fn s23_page_refuses_oversized_noncontiguous_or_false_next_and_obeys_deadline() {
+        let mut work = HistoryWork::default();
+        assert!(matches!(
+            s23_page(s23_test_page(1, 9, 9), 1, 0, 8, None, &mut work),
+            Err(HistoryError::Evidence)
+        ));
+        let mut gap = s23_test_page(1, 2, 2);
+        gap["checkpoints"][1]["height"] = 3.into();
+        assert!(matches!(
+            s23_page(gap, 1, 0, 8, None, &mut work),
+            Err(HistoryError::Evidence)
+        ));
+        let mut false_next = s23_test_page(1, 2, 2);
+        false_next["next_height"] = 4.into();
+        assert!(matches!(
+            s23_page(false_next, 1, 0, 8, None, &mut work),
+            Err(HistoryError::Evidence)
+        ));
+        let cache = pair_cache();
+        let config = s23_test_config("127.0.0.1:1".parse().unwrap(), &cache);
+        let mut work = HistoryWork::default();
+        let mut data = S23DataWork::default();
+        assert_eq!(
+            s23_snapshot_data(
+                &config,
+                0,
+                &AtomicBool::new(false),
+                Instant::now(),
+                &mut work,
+                &mut data
+            ),
+            Err(HistoryError::Deadline)
+        );
+        assert_eq!(
+            (work.requests_attempted, data.transport_read_retries),
+            (0, 0)
+        );
+        fs::remove_dir_all(cache).unwrap();
+    }
 
     #[test]
     fn transport_failure_classifies_only_expired_absolute_deadline_and_preserves_work() {

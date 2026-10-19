@@ -130,13 +130,18 @@ def process_alive(record):
 
 
 class Validator:
-    def __init__(self, run_path, operator_index, expected_manifest_sha256, *, lab=None):
+    def __init__(self, run_path, operator_index, expected_manifest_sha256, *, lab=None,
+                 runtime_selection=None, runtime_selection_sha256=None):
         need(re.fullmatch(r"[0-9a-f]{64}", expected_manifest_sha256 or "") is not None)
         self.lab = lab if lab is not None else load_lab()
         self.path = canonical(run_path)
         need(hashlib.sha256((self.path / "manifest.json").read_bytes()).hexdigest()
              == expected_manifest_sha256, "VALIDATOR_RUN_PIN")
-        self.run = self.lab.Run(self.path)
+        if runtime_selection is None and runtime_selection_sha256 is None:
+            self.run = self.lab.Run(self.path)
+        else:
+            self.run = self.lab.Run(self.path, runtime_selection=runtime_selection,
+                                    runtime_selection_sha256=runtime_selection_sha256)
         need(self.run.manifest_hash == expected_manifest_sha256, "VALIDATOR_RUN_PIN")
         roster = self.run.manifest["validators"]
         need(len(roster) == 4 and type(operator_index) is int and 0 <= operator_index < 4)
@@ -214,7 +219,7 @@ class Validator:
         readonly = [self._pinned(relative) for relative in public]
         for role in ("node", "engine_guard", "helper"):
             path = canonical(self.run.binary(role))
-            need(self.lab.digest(path) == self.run.manifest["binaries"][role]["sha256"])
+            need(self.lab.digest(path) == self.run.binary_sha256(role))
             readonly.append(path)
         # These are private group inputs, despite being read-only mounts.
         for key in ("transport_key", "metrics_token"):

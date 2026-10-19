@@ -1,6 +1,8 @@
 """Focused role-manifest and real child-boundary checks; no financial network."""
 import hashlib
+import ast
 import contextlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -78,6 +80,193 @@ class HostTests(unittest.TestCase):
             host.Host(manifest).change("mailbox-only")
         with self.assertRaisesRegex(host.Refused, "HOST_ROLE_MISSING"):
             manifest.preflight("combined")
+
+    def test_explicit_runtime_selection_preserves_manifest_and_reaches_worker_arguments(self):
+        self.value['roles']['validator'] = {'run': str(self.opposite), 'operator_index': 0,
+            'manifest_sha256': '0' * 64,
+            'budget': {**self.value['roles']['mailbox']['budget'], 'cpus': [self.cpus[0]]}}
+        del self.value['roles']['mailbox']
+        original = self.manifest()
+        raw = original.path.read_bytes()
+        selection = self.root / 'selection.json'
+        self.write(selection, b'{"public":"synthetic selection forwarding only"}')
+        digest = hashlib.sha256(selection.read_bytes()).hexdigest()
+        manifest = host.Manifest(original.path, runtime_selection=selection,
+                                 runtime_selection_sha256=digest)
+        with mock.patch.object(host.subprocess, 'run', return_value=mock.Mock(returncode=0)) as launch:
+            host.start_scope(manifest, 'validator', 'cec-host-' + '1' * 32 + '-validator.service')
+            command = launch.call_args.args[0]
+            self.assertEqual(command[-4:], ['--runtime-selection', str(selection),
+                                           '--runtime-selection-sha256', digest])
+        with mock.patch.object(host, 'Validator') as adapter:
+            row = manifest.value['roles']['validator']
+            manifest.validator_adapter(row, selection=manifest.runtime_selection)
+            self.assertEqual(adapter.call_args.kwargs, {
+                'runtime_selection': selection, 'runtime_selection_sha256': digest})
+        self.assertEqual(original.path.read_bytes(), raw)
+        self.assertEqual(manifest.pin, original.pin)
+        with self.assertRaisesRegex(host.Refused, 'HOST_RUNTIME_SELECTION_PIN'):
+            host.Manifest(original.path, runtime_selection=selection, runtime_selection_sha256='0' * 64)
+
+    def test_controller_derived_allowance_above_old_ceiling_debits_before_launch(self):
+        self.value['enabled'] = True
+        manifest = self.manifest()
+        manager = host.Host(manifest, retained_limit=13)
+        manager.state['roles']['validator'] = {'unit': 'cec-host-fixture-validator.service'}
+        manager.state['retained_starts'] = 12
+        def launch(*_args):
+            self.assertEqual(json.loads(manager.path.read_bytes())['retained_starts'], 13)
+        with mock.patch.object(manifest, 'preflight'), \
+             mock.patch.object(manager, 'role_status', side_effect=[
+                 {'state': 'STOPPED'}, {'state': 'STOPPED'}, {'state': 'RUNNING'}]), \
+             mock.patch.object(manager, 'status', return_value={'checked': True}), \
+             mock.patch.object(host, 'start_scope', side_effect=launch):
+            manager._change('validator-only')
+        with mock.patch.object(manifest, 'preflight'), \
+             mock.patch.object(manager, 'role_status', return_value={'state': 'STOPPED'}), \
+             mock.patch.object(host, 'start_scope') as start:
+            with self.assertRaisesRegex(host.Refused, 'HOST_RETAINED_ALLOWANCE'):
+                manager._change('validator-only')
+            start.assert_not_called()
+
+    def test_retained_lifetime_is_explicit_pinned_and_forwarded_for_each_original_validator(self):
+        root = self.root / 'retained'
+        control = root / 'control'
+        control.mkdir(parents=True, mode=0o700)
+        selection = control / 'native-runtime-rescue-completion-09.json'
+        self.write(selection, json.dumps({'schema': 'cec-pndr-s23-executable-selection-v1',
+            'run': str(root / 'n'), 'original_manifest_sha256': '0' * 64,
+            'reviewed_selection_file': 'runtime-selection-review-09.json'}).encode())
+        selected_sha = hashlib.sha256(selection.read_bytes()).hexdigest()
+        config = control / 'runtime-rescue-completion-09.json'
+        self.write(config, json.dumps({'schema': 'cec-pndr-s23-rescue-runtime-v1',
+            'root': str(root), 'run': str(root / 'n'), 'private_api_root': str(root / 'a'),
+            'runtime_selection': str(selection), 'runtime_selection_sha256': selected_sha}).encode())
+        optin = {'path': str(config), 'sha256': hashlib.sha256(config.read_bytes()).hexdigest()}
+        self.value['roles'] = {'validator': {'run': str(root / 'n'), 'operator_index': 0,
+            'manifest_sha256': '0' * 64, 'budget': self.value['roles']['mailbox']['budget']}}
+        with mock.patch.object(host, 'S23_NODE_TRACE_RUN', root / 'n'):
+            for index in range(4):
+                self.value['roles']['validator']['operator_index'] = index
+                ordinary = self.manifest()
+                raw = ordinary.path.read_bytes()
+                selected = host.Manifest(ordinary.path, runtime_selection=selection,
+                    runtime_selection_sha256=selected_sha, retained_runtime=optin)
+                with mock.patch.object(host.subprocess, 'run', return_value=mock.Mock(returncode=0)) as launch:
+                    host.start_scope(ordinary, 'validator', f'cec-host-{index + 1:032x}-validator.service')
+                    self.assertIn('--property=RuntimeMaxSec=3600s', launch.call_args.args[0])
+                    host.start_scope(selected, 'validator', f'cec-host-{index + 5:032x}-validator.service')
+                    command = launch.call_args.args[0]
+                    self.assertIn('--property=RuntimeMaxSec=25200s', command)
+                    self.assertEqual(command[-4:], ['--retained-runtime-config', str(config),
+                                                   '--retained-runtime-sha256', optin['sha256']])
+                self.assertEqual(selected.path.read_bytes(), raw)
+            for field, wrong in [('run', str(root / 'other')), ('operator_index', 4)]:
+                prior = self.value['roles']['validator'][field]
+                self.value['roles']['validator'][field] = wrong
+                original = self.manifest()
+                with self.assertRaisesRegex(host.Refused, 'HOST_RETAINED_RUNTIME_SCOPE'):
+                    host.Manifest(original.path, runtime_selection=selection,
+                        runtime_selection_sha256=selected_sha, retained_runtime=optin)
+                self.value['roles']['validator'][field] = prior
+            with self.assertRaisesRegex(host.Refused, 'HOST_RETAINED_RUNTIME_PIN'):
+                host.Manifest(self.manifest().path, runtime_selection=selection,
+                    runtime_selection_sha256=selected_sha, retained_runtime={**optin, 'sha256': '0' * 64})
+            with self.assertRaisesRegex(host.Refused, 'HOST_RETAINED_RUNTIME_SCOPE'):
+                host.Manifest(self.manifest().path, retained_runtime=optin)
+            wrong = json.loads(config.read_bytes())
+            wrong['private_api_root'] = str(root / 'p')
+            self.write(config, json.dumps(wrong).encode())
+            with self.assertRaisesRegex(host.Refused, 'HOST_RETAINED_RUNTIME_BINDING'):
+                host.Manifest(self.manifest().path, runtime_selection=selection,
+                    runtime_selection_sha256=selected_sha, retained_runtime={
+                        'path': str(config), 'sha256': hashlib.sha256(config.read_bytes()).hexdigest()})
+
+    def test_mailbox_cannot_opt_in_to_selected_validator_lifetime(self):
+        manifest = self.manifest()
+        with self.assertRaisesRegex(host.Refused, 'HOST_RETAINED_RUNTIME_SCOPE'):
+            host.Manifest(manifest.path, retained_runtime={'path': str(self.root / 'config'), 'sha256': '0' * 64})
+
+    def traced_manifest(self):
+        self.value['roles'] = {'validator': {'run': str(self.opposite), 'operator_index': 0,
+            'manifest_sha256': '0' * 64, 'budget': self.value['roles']['mailbox']['budget']}}
+        original = self.manifest()
+        selection = self.root / 'selection.json'
+        self.write(selection, b'{"public":"synthetic selected-runtime forwarding"}')
+        trace = self.root / 'scenario-completion-submit-04/captures/node-network-trace'
+        trace.mkdir(parents=True, mode=0o700)
+        config = {'directory': str(trace), 'strace': {'path': '/usr/bin/strace',
+            'sha256': host.digest(Path('/usr/bin/strace'))}}
+        with mock.patch.object(host, 'S23_NODE_TRACE_RUN', self.opposite):
+            manifest = host.Manifest(original.path, runtime_selection=selection,
+                runtime_selection_sha256=host.digest(selection), node_trace=config)
+        return original, manifest, selection, config
+
+    def test_s23_node_trace_forwarding_preserves_manifest_and_rejects_other_scope(self):
+        original, manifest, selection, config = self.traced_manifest()
+        raw = original.path.read_bytes()
+        with mock.patch.object(host.subprocess, 'run', return_value=mock.Mock(returncode=0)) as launch:
+            host.start_scope(manifest, 'validator', 'cec-host-' + '2' * 32 + '-validator.service')
+            self.assertEqual(launch.call_args.args[0][-4:], ['--node-trace-directory', config['directory'],
+                '--node-trace-strace-sha256', config['strace']['sha256']])
+        self.assertEqual(original.path.read_bytes(), raw)
+        for operator in (1, True):
+            self.value['roles']['validator']['operator_index'] = operator
+            self.manifest()
+            with mock.patch.object(host, 'S23_NODE_TRACE_RUN', self.opposite):
+                with self.assertRaisesRegex(host.Refused, 'HOST_NODE_TRACE_SCOPE'):
+                    host.Manifest(original.path, runtime_selection=selection,
+                        runtime_selection_sha256=host.digest(selection), node_trace=config)
+        self.value['roles']['validator']['operator_index'] = 0
+        self.manifest()
+        with self.assertRaisesRegex(host.Refused, 'HOST_NODE_TRACE_SCOPE'):
+            host.Manifest(original.path, runtime_selection=selection,
+                runtime_selection_sha256=host.digest(selection), node_trace=config)
+        with mock.patch.object(host, 'S23_NODE_TRACE_RUN', self.opposite):
+            bad = {**config, 'strace': {**config['strace'], 'sha256': '0' * 64}}
+            with self.assertRaisesRegex(host.Refused, 'HOST_NODE_TRACER_PIN'):
+                host.Manifest(original.path, runtime_selection=selection,
+                    runtime_selection_sha256=host.digest(selection), node_trace=bad)
+            Path(config['directory'], 'retained-output').write_bytes(b'public synthetic old evidence')
+            with self.assertRaisesRegex(host.Refused, 'HOST_NODE_TRACE_FRESH_DIRECTORY'):
+                host.Manifest(original.path, runtime_selection=selection,
+                    runtime_selection_sha256=host.digest(selection), node_trace=config)
+
+    def test_s23_node_trace_keeps_actual_node_record_and_engine_namespace_peer(self):
+        _original, manifest, _selection, config = self.traced_manifest()
+        # Execute only the existing spawn closure with mocked OS launch/census.
+        # No validator, signer, sandbox, strace or native service is executed.
+        tree = ast.parse(inspect.getsource(host.role_worker))
+        spawn = next(node for node in tree.body[0].body
+                     if isinstance(node, ast.FunctionDef) and node.name == 'spawn')
+        calls, records, children = [], [], []
+        @contextlib.contextmanager
+        def sandbox(mounts, argv, cpus, environment, *, peer_process):
+            calls.append((mounts, argv, peer_process))
+            yield argv, ()
+        child = mock.Mock()
+        child.poll.return_value = None
+        scope = dict(host.__dict__, stopped=False, adapter=None, manifest=manifest,
+            role='validator', mounts={'writable_directories': [str(self.opposite)]},
+            row={'budget': {'cpus': [self.cpus[0]]}}, sandbox=sandbox,
+            records=records, children=children,
+            subprocess=mock.Mock(Popen=mock.Mock(return_value=child)),
+            exact_child=lambda executable: {'executable': executable, 'pid': len(records) + 100})
+        exec(compile(ast.Module(body=[spawn], type_ignores=[]), '<public-spawn-contract>', 'exec'), scope)
+        node_argv = ['/synthetic/selected-node', '--config', '/synthetic/original-node.json']
+        scope['spawn'](node_argv, trace_node=True)
+        self.assertEqual(records[0]['executable'], node_argv[0])
+        self.assertEqual(calls[0][1][-len(node_argv):], node_argv)
+        self.assertEqual(calls[0][1][0], '/usr/bin/strace')
+        self.assertIn(config['directory'], calls[0][0]['writable_directories'])
+        self.assertIsNone(calls[0][2])
+        self.assertEqual(Path(config['directory'], 'node-network.trace').stat().st_mode & 0o777, 0o600)
+        self.assertIn('raw=sendto,sendmsg,execve', calls[0][1])
+        self.assertIn('trace=socket,socketpair,bind,listen,clone,clone3,connect,accept,accept4,getsockname,getpeername,shutdown,sendto,sendmsg,execve', calls[0][1])
+        scope['spawn'](['/synthetic/engine-guard', 'start'])
+        self.assertEqual(calls[1][1], ['/synthetic/engine-guard', 'start'])
+        self.assertIs(calls[1][2], records[0])
+        self.assertEqual(len(children), 2)
 
     def test_single_role_cannot_mount_controller_state(self):
         self.value["roles"]["mailbox"]["root"] = str(self.state)
@@ -197,7 +386,7 @@ class HostTests(unittest.TestCase):
         self.value["enabled"] = True
         manifest = self.manifest()
         self.assertEqual(host.Host(manifest).retained_limit, 1)
-        for invalid in (0, 12, True, 8.0):
+        for invalid in (0, -1, True, 8.0):
             with self.assertRaisesRegex(host.Refused, "HOST_RETAINED_LIMIT"):
                 host.Host(manifest, retained_limit=invalid)
         manager = host.Host(manifest, retained_limit=8)
@@ -224,7 +413,7 @@ class HostTests(unittest.TestCase):
         self.value["enabled"] = True
         manifest = self.manifest()
         self.assertEqual(host.Host(manifest).retained_limit, 1)
-        for invalid in (0, 12, True, 8.0):
+        for invalid in (0, -1, True, 8.0):
             with self.assertRaisesRegex(host.Refused, "HOST_RETAINED_LIMIT"):
                 host.Host(manifest, retained_limit=invalid)
         manager = host.Host(manifest, retained_limit=9)
@@ -251,7 +440,7 @@ class HostTests(unittest.TestCase):
         self.value["enabled"] = True
         manifest = self.manifest()
         self.assertEqual(host.Host(manifest).retained_limit, 1)
-        for invalid in (0, 12, True, 8.0):
+        for invalid in (0, -1, True, 8.0):
             with self.assertRaisesRegex(host.Refused, "HOST_RETAINED_LIMIT"):
                 host.Host(manifest, retained_limit=invalid)
         manager = host.Host(manifest, retained_limit=10)
@@ -278,7 +467,7 @@ class HostTests(unittest.TestCase):
         self.value["enabled"] = True
         manifest = self.manifest()
         self.assertEqual(host.Host(manifest).retained_limit, 1)
-        for invalid in (0, 12, True, 8.0):
+        for invalid in (0, -1, True, 8.0):
             with self.assertRaisesRegex(host.Refused, "HOST_RETAINED_LIMIT"):
                 host.Host(manifest, retained_limit=invalid)
         manager = host.Host(manifest, retained_limit=11)

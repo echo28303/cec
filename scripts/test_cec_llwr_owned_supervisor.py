@@ -82,6 +82,25 @@ class MetadataLimitRegressions(unittest.TestCase):
 
 
 class ProcObservationRegressions(unittest.TestCase):
+    def test_vanished_task_enumeration_esrch_is_absent(self):
+        with patch.object(Path, 'iterdir', side_effect=ProcessLookupError(errno.ESRCH, 'fixture')):
+            self.assertEqual(S.direct_children(41), set())
+
+    def test_vanished_task_children_esrch_preserves_other_children(self):
+        tasks = [Path('/proc/41/task/41'), Path('/proc/41/task/42')]
+        with patch.object(Path, 'iterdir', return_value=iter(tasks)), \
+                patch.object(Path, 'read_bytes', side_effect=[ProcessLookupError(errno.ESRCH, 'fixture'), b'51 52']):
+            self.assertEqual(S.direct_children(41), {51, 52})
+
+    def test_task_census_permission_errors_still_propagate(self):
+        with patch.object(Path, 'iterdir', side_effect=PermissionError(errno.EACCES, 'fixture')):
+            with self.assertRaises(PermissionError):
+                S.direct_children(41)
+        with patch.object(Path, 'iterdir', return_value=iter([Path('/proc/41/task/41')])), \
+                patch.object(Path, 'read_bytes', side_effect=PermissionError(errno.EACCES, 'fixture')):
+            with self.assertRaises(PermissionError):
+                S.direct_children(41)
+
     def test_real_disappeared_proc_inode_never_becomes_foreign_or_owned(self):
         # Retain a real lookup's inode across exit/getattr. Only the scheduling
         # seam is injected: the root UID comes from the actual kernel, not a
@@ -506,6 +525,9 @@ class IsolatedLifecycleRegressions(unittest.TestCase):
         # Do not dump uncontrolled fixture stderr or process metadata on failure.
         self.assertEqual(completed.returncode, 0, 'ISOLATED_WORKER_FAILED')
 
+    def test_real_thread_children_disappearance_preserves_supervision_and_census(self):
+        self.run_worker('thread_children_disappearance')
+
     def test_escaped_setsid_and_inherited_pipes_are_reaped(self):
         self.run_worker('escaped')
 
@@ -553,7 +575,39 @@ def worker(scenario):
         out = Path(tmp)
         os.chmod(out, 0o700)
         env = {'PATH': '/usr/bin:/bin'}
-        if scenario == 'escaped':
+        if scenario == 'thread_children_disappearance':
+            # Genuine short-lived threads create and reap descendants while
+            # the maintained supervisor enumerates tasks. ESRCH is permitted,
+            # not required; deterministic boundary tests establish that repair.
+            code = """import subprocess,sys,threading,time
+completed=[]
+errors=[]
+def target():
+    try:
+        child=subprocess.Popen([sys.executable,'-c','import sys; sys.stdin.buffer.read(1)'],stdin=subprocess.PIPE)
+        time.sleep(.01)
+        child.stdin.close()
+        assert child.wait(timeout=3)==0
+        completed.append(1)
+    except BaseException:
+        errors.append(1)
+for batch in range(8):
+    threads=[threading.Thread(target=target) for _ in range(2)]
+    for thread in threads: thread.start()
+    for thread in threads: thread.join(timeout=4)
+    assert all(not thread.is_alive() for thread in threads)
+assert len(completed)==16 and not errors
+print('THREAD_CHILD_FIXTURE_PASS completed=16',flush=True)
+"""
+            result = S.supervise([sys.executable, '-c', code], env, out, out,
+                                 10, 3, publication_seconds=.5)
+            assert result['failure'] is None and result['exit_code'] == 0
+            assert result['stdout'] == b'THREAD_CHILD_FIXTURE_PASS completed=16\n'
+            assert result['cleanup']['remaining_owned'] == 0
+            assert result['cleanup']['census_complete'] is True
+            assert result['resources_closed'] is True
+            assert not S.direct_children(os.getpid())
+        elif scenario == 'escaped':
             escaped = "import os,time; os.setsid(); open('escaped-ready','w').write(str(os.getpid())+' '+str(os.getsid(0))+' '+str(os.getsid(os.getppid()))); time.sleep(60)"
             code = ("import os,subprocess,sys,time; "
                     "subprocess.Popen([sys.executable,'-c'," + repr(escaped) + "]); "

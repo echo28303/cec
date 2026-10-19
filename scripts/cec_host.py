@@ -27,6 +27,10 @@ import uuid
 
 from cec_host_validator import Validator, Refused as ValidatorRefused
 
+S23_NODE_TRACE_RUN = Path(__file__).resolve().parents[1] / ".local/CEC-PNDR/S23/attempt-01/rescue-01/n"
+S23_NODE_TRACER = Path("/usr/bin/strace")
+S23_NODE_TRACE_MAX_BYTES = 16 * 1024 * 1024
+
 
 class Refused(Exception):
     pass
@@ -152,7 +156,18 @@ def roles(mode):
 
 
 class Manifest:
-    def __init__(self, path):
+    def __init__(self, path, *, runtime_selection=None, runtime_selection_sha256=None, node_trace=None,
+                 retained_runtime=None):
+        self.node_trace = None
+        self.retained_runtime = None
+        self.runtime_selection = None
+        if runtime_selection is not None or runtime_selection_sha256 is not None:
+            need(runtime_selection is not None and isinstance(runtime_selection_sha256, str)
+                 and re.fullmatch(r"[0-9a-f]{64}", runtime_selection_sha256), "HOST_RUNTIME_SELECTION")
+            selected = canonical(runtime_selection)
+            need(hashlib.sha256(private_file(selected, 32768)).hexdigest() == runtime_selection_sha256,
+                 "HOST_RUNTIME_SELECTION_PIN")
+            self.runtime_selection = {"path": str(selected), "sha256": runtime_selection_sha256}
         self.path = canonical(path)
         raw = private_file(self.path)
         self.pin = hashlib.sha256(raw).hexdigest()
@@ -183,6 +198,17 @@ class Manifest:
             need(set(a).isdisjoint(b), "HOST_CPU_OVERLAP")
             disjoint([self.state, path_value(v["roles"]["validator"]["run"]),
                       path_value(v["roles"]["mailbox"]["root"])])
+        if node_trace is not None:
+            self.node_trace = checked_s23_node_trace(v, self.runtime_selection, node_trace)
+        if retained_runtime is not None:
+            self.retained_runtime = checked_s23_retained_runtime(v, self.runtime_selection, retained_runtime)
+
+    def validator_adapter(self, row, *, selection=None):
+        if selection is None:
+            return Validator(row["run"], row["operator_index"], row["manifest_sha256"])
+        return Validator(row["run"], row["operator_index"], row["manifest_sha256"],
+                         runtime_selection=Path(selection["path"]),
+                         runtime_selection_sha256=selection["sha256"])
 
     def preflight(self, mode, *, already_running=frozenset()):
         selected = roles(mode)
@@ -199,7 +225,7 @@ class Manifest:
         for role in sorted(selected):
             row = self.value["roles"][role]
             if role == "validator":
-                adapter = Validator(row["run"], row["operator_index"], row["manifest_sha256"])
+                adapter = self.validator_adapter(row, selection=self.runtime_selection)
                 if role not in already_running:
                     adapter.prepare_directories()
                 mounts[role] = adapter.mounts()
@@ -244,6 +270,46 @@ def check_loopback_port_available(port):
         # connections; an active listener still conflicts without SO_REUSEPORT.
         probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         probe.bind(("127.0.0.1", port))
+
+
+def checked_s23_node_trace(manifest, selection, value):
+    """One explicitly selected S23 API node, with fresh private output only."""
+    row = manifest["roles"].get("validator", {})
+    need(set(manifest["roles"]) == {"validator"} and selection is not None
+         and row.get("run") == str(S23_NODE_TRACE_RUN)
+         and type(row.get("operator_index")) is int and row["operator_index"] == 0,
+         "HOST_NODE_TRACE_SCOPE")
+    need(type(value) is dict and set(value) == {"directory", "strace"}
+         and type(value["strace"]) is dict and set(value["strace"]) == {"path", "sha256"}
+         and value["strace"]["path"] == str(S23_NODE_TRACER)
+         and isinstance(value["strace"]["sha256"], str)
+         and re.fullmatch(r"[0-9a-f]{64}", value["strace"]["sha256"]), "HOST_NODE_TRACE_SCHEMA")
+    output = directory(value["directory"])
+    need(output.name == "node-network-trace" and output.parent.name == "captures"
+         and output.parent.parent.parent == S23_NODE_TRACE_RUN.parent
+         and re.fullmatch(r"scenario-completion-(submit|tail)-[0-9]{2,}", output.parent.parent.name)
+         and next(output.iterdir(), None) is None, "HOST_NODE_TRACE_FRESH_DIRECTORY")
+    tracer = canonical(S23_NODE_TRACER)
+    metadata = tracer.stat()
+    need(stat.S_ISREG(metadata.st_mode) and metadata.st_uid == 0
+         and metadata.st_mode & 0o111 and not metadata.st_mode & 0o022
+         and digest(tracer) == value["strace"]["sha256"], "HOST_NODE_TRACER_PIN")
+    return {"directory": str(output), "strace": {"path": str(tracer), "sha256": value["strace"]["sha256"]}}
+
+
+def node_trace_command(value, application_argv):
+    """Trace as the node's parent; do not attach or change application argv."""
+    tracer = canonical(value["strace"]["path"])
+    need(tracer == S23_NODE_TRACER and digest(tracer) == value["strace"]["sha256"], "HOST_NODE_TRACER_PIN")
+    output = directory(value["directory"]) / "node-network.trace"
+    need(not output.exists() and not output.is_symlink(), "HOST_NODE_TRACE_ALREADY_EXISTS")
+    descriptor = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    os.close(descriptor)
+    # Socket addresses are retained privately. Datagram arguments stay raw, so
+    # observing sendto/sendmsg does not claim those destinations were classified.
+    return [str(tracer), "-qq", "-f", "-o", str(output),
+            "-e", "trace=socket,socketpair,bind,listen,clone,clone3,connect,accept,accept4,getsockname,getpeername,shutdown,sendto,sendmsg,execve",
+            "-e", "raw=sendto,sendmsg,execve", *application_argv]
 
 
 @contextlib.contextmanager
@@ -406,6 +472,39 @@ def cgroup_readback(unit, selected):
             "tasks_max": selected["tasks"], "cpu_control": "AFFINITY_AND_INHERITED_SECCOMP", "verified": True}
 
 
+def checked_s23_retained_runtime(manifest, selection, value):
+    """Explicit revision09 lifetime; immutable host/run manifests remain intact."""
+    need(type(value) is dict and set(value) == {"path", "sha256"}
+         and type(value["sha256"]) is str and re.fullmatch(r"[0-9a-f]{64}", value["sha256"]),
+         "HOST_RETAINED_RUNTIME")
+    root = S23_NODE_TRACE_RUN.parent
+    config_path = root / "control/runtime-rescue-completion-09.json"
+    selected_path = root / "control/native-runtime-rescue-completion-09.json"
+    need(value["path"] == str(config_path) and set(manifest["roles"]) == {"validator"}
+         and selection is not None and selection["path"] == str(selected_path),
+         "HOST_RETAINED_RUNTIME_SCOPE")
+    row = manifest["roles"]["validator"]
+    need(row["run"] == str(S23_NODE_TRACE_RUN) and type(row["operator_index"]) is int
+         and 0 <= row["operator_index"] < 4, "HOST_RETAINED_RUNTIME_SCOPE")
+    raw = private_file(config_path, 32768)
+    need(hashlib.sha256(raw).hexdigest() == value["sha256"], "HOST_RETAINED_RUNTIME_PIN")
+    config = json.loads(raw)
+    selected = json.loads(private_file(selected_path, 32768))
+    need(type(config) is dict and config.get("schema") == "cec-pndr-s23-rescue-runtime-v1"
+         and config.get("root") == str(root) and config.get("run") == str(S23_NODE_TRACE_RUN)
+         and config.get("private_api_root") == str(root / "a")
+         and config.get("runtime_selection") == str(selected_path)
+         and config.get("runtime_selection_sha256") == selection["sha256"]
+         and type(selected) is dict and selected.get("schema") == "cec-pndr-s23-executable-selection-v1"
+         and selected.get("run") == row["run"]
+         and selected.get("original_manifest_sha256") == row["manifest_sha256"]
+         and selected.get("reviewed_selection_file") == "runtime-selection-review-09.json",
+         "HOST_RETAINED_RUNTIME_BINDING")
+    # Existing Validator/Run preflight still verifies artifacts, source, review,
+    # owner authority and original signing guards before this scope can start.
+    return dict(value)
+
+
 def start_scope(manifest, role, unit):
     need(re.fullmatch(r"cec-host-[a-f0-9]{32}-(validator|mailbox)\.service", unit), "HOST_UNIT")
     row = manifest.value["roles"][role]
@@ -416,13 +515,23 @@ def start_scope(manifest, role, unit):
     props = {"MemoryMax": str(b["memory_bytes"]), "TasksMax": str(b["tasks"]),
              "AllowedCPUs": ",".join(map(str, b["cpus"])), "CPUAffinity": " ".join(map(str, b["cpus"])),
              "LimitNOFILE": str(b["file_descriptors"]), "LimitCORE": "0", "UMask": "0077",
-             "KillMode": "mixed", "TimeoutStopSec": "45s", "RuntimeMaxSec": "3600s",
+             "KillMode": "mixed", "TimeoutStopSec": "45s",
+             "RuntimeMaxSec": "25200s" if manifest.retained_runtime is not None else "3600s",
              "SystemCallFilter": "~sched_setaffinity", "SystemCallErrorNumber": "EPERM",
              "StandardOutput": "append:" + str(log), "StandardError": "append:" + str(log)}
     command = ["/usr/bin/systemd-run", "--user", "--quiet", "--unit=" + unit, "--service-type=exec"]
     for key, value in props.items():
         command += ["--property=" + key + "=" + value]
     command += ["/usr/bin/python3", "-B", str(Path(__file__).resolve()), "_serve", str(manifest.path), role, "--unit", unit]
+    if role == "validator" and manifest.runtime_selection is not None:
+        command += ["--runtime-selection", manifest.runtime_selection["path"],
+                    "--runtime-selection-sha256", manifest.runtime_selection["sha256"]]
+    if role == "validator" and manifest.node_trace is not None:
+        command += ["--node-trace-directory", manifest.node_trace["directory"],
+                    "--node-trace-strace-sha256", manifest.node_trace["strace"]["sha256"]]
+    if manifest.retained_runtime is not None:
+        command += ["--retained-runtime-config", manifest.retained_runtime["path"],
+                    "--retained-runtime-sha256", manifest.retained_runtime["sha256"]]
     result = subprocess.run(command, capture_output=True, close_fds=True, timeout=30, env=systemd_environment())
     need(result.returncode == 0, "HOST_START_SCOPE")
 
@@ -580,21 +689,33 @@ def role_worker(manifest, role, unit):
     records = []
     adapter = None
     receipt = manifest.state / (role + ".runtime.json")
+    selected_record = ({"runtime_selection": manifest.runtime_selection}
+                       if role == "validator" and manifest.runtime_selection is not None else {})
+    if role == "validator" and manifest.node_trace is not None:
+        selected_record["node_trace"] = manifest.node_trace
     def stop(_signal, _frame):
         nonlocal stopped
         stopped = True
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     scope = str(own_cgroup())
-    write_json(receipt, {"state": "STARTING", "manifest": manifest.pin, "unit": unit, "scope": scope})
+    write_json(receipt, {"state": "STARTING", "manifest": manifest.pin, "unit": unit, "scope": scope,
+                         **selected_record})
 
-    def spawn(argv):
+    def spawn(argv, *, trace_node=False):
         need(not stopped, "HOST_START_CANCELLED")
+        application_argv = list(argv)
+        command_argv, selected_mounts = application_argv, mounts
+        if trace_node and manifest.node_trace is not None:
+            command_argv = node_trace_command(manifest.node_trace, application_argv)
+            selected_mounts = dict(mounts, writable_directories=[
+                *mounts["writable_directories"], manifest.node_trace["directory"]])
         environment = {} if adapter is None else {
             "GOMAXPROCS": adapter.run.manifest["resources"]["engine_workers"],
             "RAYON_NUM_THREADS": adapter.run.manifest["resources"]["node_proof_threads"]}
         peer = records[0] if role == "validator" and records else None
-        with sandbox(mounts, argv, row["budget"]["cpus"], environment, peer_process=peer) as (command, descriptors):
+        with sandbox(selected_mounts, command_argv, row["budget"]["cpus"], environment,
+                     peer_process=peer) as (command, descriptors):
             child = subprocess.Popen(command, stdin=subprocess.DEVNULL, close_fds=True,
                                      pass_fds=descriptors, env={"PATH": "/usr/bin"})
         children.append(child)
@@ -602,7 +723,7 @@ def role_worker(manifest, role, unit):
         while True:
             need(child.poll() is None, "HOST_EXEC_FAILED")
             try:
-                records.append(exact_child(argv[0]))
+                records.append(exact_child(application_argv[0]))
                 break
             except Refused:
                 need(time.monotonic() < deadline, "HOST_EXEC_CENSUS_DEADLINE")
@@ -617,7 +738,7 @@ def role_worker(manifest, role, unit):
              and int((cg / "pids.max").read_text()) == row["budget"]["tasks"]
              and os.sched_getaffinity(0) == set(row["budget"]["cpus"]), "HOST_WORKER_BUDGET")
         if role == "validator":
-            adapter = Validator(row["run"], row["operator_index"], row["manifest_sha256"])
+            adapter = manifest.validator_adapter(row, selection=manifest.runtime_selection)
             env = {"GOMAXPROCS": adapter.run.manifest["resources"]["engine_workers"],
                    "RAYON_NUM_THREADS": adapter.run.manifest["resources"]["node_proof_threads"]}
             with sandbox(mounts, adapter.preflight_arguments(), row["budget"]["cpus"], env) as (command, descriptors):
@@ -631,7 +752,7 @@ def role_worker(manifest, role, unit):
                     adapter.before_rejoin(scope_empty=scope_children_gone)
                 else:
                     adapter.before_start(scope_empty=scope_children_gone)
-                node = spawn(adapter.launch_arguments("node"))
+                node = spawn(adapter.launch_arguments("node"), trace_node=True)
             deadline = time.monotonic() + 75
             host, port = adapter.config["abci_address"].rsplit(":", 1)
             while time.monotonic() < deadline:
@@ -673,9 +794,12 @@ def role_worker(manifest, role, unit):
                     need(time.monotonic() < deadline, "HOST_MAILBOX_DEADLINE")
                     time.sleep(.1)
         write_json(receipt, {"state": "RUNNING", "manifest": manifest.pin, "unit": unit,
-                             "scope": scope, "process_records": records})
+                             "scope": scope, "process_records": records, **selected_record})
         while not stopped:
             need(all(child.poll() is None for child in children), "HOST_ROLE_CHILD_EXIT")
+            if role == "validator" and manifest.node_trace is not None:
+                trace = Path(manifest.node_trace["directory"]) / "node-network.trace"
+                need(trace.stat().st_size <= S23_NODE_TRACE_MAX_BYTES, "HOST_NODE_TRACE_BYTE_LIMIT")
             time.sleep(.1)
         failed = False
     finally:
@@ -691,13 +815,24 @@ def role_worker(manifest, role, unit):
                     adapter.after_stopped(records, scope_empty=scope_children_gone)
             except (OSError, Refused, ValidatorRefused, ValueError):
                 failed = True
+        if role == "validator" and manifest.node_trace is not None:
+            selected_record["node_trace_wrapper_exit"] = children[0].poll() if children else None
+            try:
+                trace = Path(manifest.node_trace["directory"]) / "node-network.trace"
+                metadata = trace.lstat()
+                failed = failed or not (stat.S_ISREG(metadata.st_mode) and metadata.st_uid == os.geteuid()
+                    and stat.S_IMODE(metadata.st_mode) == 0o600 and metadata.st_nlink == 1
+                    and 0 < metadata.st_size <= S23_NODE_TRACE_MAX_BYTES)
+            except OSError:
+                failed = True
         write_json(receipt, {"state": "REFUSED" if failed else "STOPPED", "manifest": manifest.pin, "unit": unit,
-                             "scope": scope, "scope_children_gone": scope_children_gone(), "process_records": records})
+                             "scope": scope, "scope_children_gone": scope_children_gone(), "process_records": records,
+                             **selected_record})
 
 
 class Host:
     def __init__(self, manifest, *, retained_limit=1):
-        need(type(retained_limit) is int and 1 <= retained_limit <= 11, "HOST_RETAINED_LIMIT")
+        need(type(retained_limit) is int and retained_limit >= 1, "HOST_RETAINED_LIMIT")
         self.retained_limit = retained_limit
         self.manifest = manifest
         self.path = manifest.state / "host-state.json"
@@ -730,7 +865,7 @@ class Host:
         need(properties(previous["unit"]).get("ActiveState") not in ("active", "activating", "deactivating"),
              "HOST_FAILURE_NOT_STOPPED")
         row = self.manifest.value["roles"]["validator"]
-        adapter = Validator(row["run"], row["operator_index"], row["manifest_sha256"])
+        adapter = self.manifest.validator_adapter(row, selection=previous.get("runtime_selection"))
         with adapter.run.lock():
             guard = adapter.lab.read_json(adapter.run.guard_path(adapter.operator))
             need(guard.get("engine_may_have_signed") is False and guard.get("event") == "observed_owned_host_stop",
@@ -790,7 +925,10 @@ class Host:
                  + self.manifest.value["bounded_new_bytes"], "HOST_MAILBOX_DISK_CONTROL")
         else:
             row = self.manifest.value["roles"][role]
-            adapter = Validator(row["run"], row["operator_index"], row["manifest_sha256"])
+            need(observed.get("runtime_selection") == previous.get("runtime_selection"),
+                 "HOST_RUNTIME_SELECTION_RECORD")
+            need(observed.get("node_trace") == previous.get("node_trace"), "HOST_NODE_TRACE_RECORD")
+            adapter = self.manifest.validator_adapter(row, selection=previous.get("runtime_selection"))
             from cec_host_validator import process_alive
             need(len(observed["process_records"]) >= 2 and all(process_alive(r) for r in observed["process_records"]),
                  "HOST_VALIDATOR_CHILD_EXIT")
@@ -835,6 +973,11 @@ class Host:
         selected = roles(mode)
         need(self.manifest.value["enabled"], "HOST_DISABLED")
         active = {r for r in selected if self.role_status(r)["state"] in ("RUNNING", "DRAINING")}
+        if "validator" in active:
+            need(self.state["roles"]["validator"].get("runtime_selection") == self.manifest.runtime_selection,
+                 "HOST_RUNNING_RUNTIME_SELECTION_CHANGED")
+            need(self.state["roles"]["validator"].get("node_trace") == self.manifest.node_trace,
+                 "HOST_RUNNING_NODE_TRACE_CHANGED")
         self.manifest.preflight(mode, already_running=active)
         self.state["desired_mode"] = mode
         self.save()
@@ -860,6 +1003,10 @@ class Host:
                 self.state["retained_starts"] += 1
             unit = "cec-host-" + uuid.uuid4().hex + "-" + role + ".service"
             self.state["roles"][role] = {"unit": unit}
+            if role == "validator" and self.manifest.runtime_selection is not None:
+                self.state["roles"][role]["runtime_selection"] = self.manifest.runtime_selection
+            if role == "validator" and self.manifest.node_trace is not None:
+                self.state["roles"][role]["node_trace"] = self.manifest.node_trace
             self.save()
             try:
                 start_scope(self.manifest, role, unit)
@@ -901,8 +1048,23 @@ def main():
     parser.add_argument("manifest")
     parser.add_argument("mode", nargs="?")
     parser.add_argument("--unit")
+    parser.add_argument("--runtime-selection", type=Path)
+    parser.add_argument("--runtime-selection-sha256")
+    parser.add_argument("--node-trace-directory")
+    parser.add_argument("--node-trace-strace-sha256")
+    parser.add_argument("--retained-runtime-config")
+    parser.add_argument("--retained-runtime-sha256")
     args = parser.parse_args()
-    manifest = Manifest(args.manifest)
+    node_trace = None
+    if args.node_trace_directory is not None or args.node_trace_strace_sha256 is not None:
+        node_trace = {"directory": args.node_trace_directory,
+                      "strace": {"path": str(S23_NODE_TRACER), "sha256": args.node_trace_strace_sha256}}
+    retained_runtime = None
+    if args.retained_runtime_config is not None or args.retained_runtime_sha256 is not None:
+        retained_runtime = {"path": args.retained_runtime_config, "sha256": args.retained_runtime_sha256}
+    manifest = Manifest(args.manifest, runtime_selection=args.runtime_selection,
+                        runtime_selection_sha256=args.runtime_selection_sha256, node_trace=node_trace,
+                        retained_runtime=retained_runtime)
     if args.action == "_serve":
         need(args.unit is not None, "HOST_UNIT_REQUIRED")
         role_worker(manifest, args.mode, args.unit)

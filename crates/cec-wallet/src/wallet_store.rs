@@ -4292,6 +4292,23 @@ impl WalletStore {
         consumed: &[Id],
         late_child: Option<&ChildInvalidationData>,
     ) -> Result<bool> {
+        let mut batch = self.batch();
+        let changed = self.append_included(&mut batch, tx, original, consumed, late_child)?;
+        if changed {
+            self.commit(batch)?;
+        }
+        Ok(changed)
+    }
+    // Shared retirement validator/effects. The caller owns exactly one final
+    // commit; every immutable event, credit and lineage check remains here.
+    fn append_included(
+        &mut self,
+        batch: &mut Batch,
+        tx: Id,
+        original: Option<Id>,
+        consumed: &[Id],
+        late_child: Option<&ChildInvalidationData>,
+    ) -> Result<bool> {
         self.ensure_committed()?;
         self.metadata()?;
         let operation = self.operation(&tx)?.ok_or(WalletError::UnknownOperation)?;
@@ -4306,7 +4323,6 @@ impl WalletStore {
         if state.state == CurrentState::Checkpointed {
             return Ok(false);
         }
-        let mut batch = self.batch();
         if original.is_none() && late_child.is_none() && self.live_child(&tx)?.is_none() {
             // An unpublished child has locks but no published lineage. Close
             // its own reserved credit/slot with the parent in this SAME batch.
@@ -4324,7 +4340,7 @@ impl WalletStore {
                 }
             }
             if let Some(child) = prepared {
-                self.append_included_prepared_child(&mut batch, child, tx, false)?;
+                self.append_included_prepared_child(batch, child, tx, false)?;
             }
         }
         let event = batch.event(EventData::State {
@@ -4361,7 +4377,7 @@ impl WalletStore {
                 .checked_sub(1)
                 .ok_or(WalletError::Artifact)?;
         }
-        self.charge_credit(&mut batch, tx, 2, true)?;
+        self.charge_credit(batch, tx, 2, true)?;
         let root = original.unwrap_or(tx);
         for nf in consumed {
             let lock = self.lock_data(nf)?.ok_or(WalletError::RecoveryGuarded)?;
@@ -4380,7 +4396,7 @@ impl WalletStore {
             }
         }
         if let Some(original) = original {
-            self.charge_credit(&mut batch, original, 2, true)?;
+            self.charge_credit(batch, original, 2, true)?;
             let parent = self.operation(&original)?.ok_or(WalletError::Artifact)?;
             if parent.original.is_some() || parent.owned_real_inputs != consumed {
                 return Err(WalletError::Artifact);
@@ -4422,7 +4438,7 @@ impl WalletStore {
             match (lineage.live_child, late_child) {
                 (None, None) => {}
                 (Some(child), Some(invalidation)) if child == invalidation.child => {
-                    self.charge_credit(&mut batch, child, 2, true)?;
+                    self.charge_credit(batch, child, 2, true)?;
                     let child_record = self.operation(&child)?.ok_or(WalletError::Artifact)?;
                     if child_record.original != Some(tx)
                         || invalidation.spending_tx != tx
@@ -4465,7 +4481,6 @@ impl WalletStore {
                 _ => return Err(WalletError::Artifact),
             }
         }
-        self.commit(batch)?;
         Ok(true)
     }
 
@@ -5879,6 +5894,291 @@ mod tests {
             note_version: 2,
             internal: false,
             position: None,
+        }
+    }
+    #[cfg(feature = "pndr-send-candidate")]
+    fn atomic_sender_fixture() -> (
+        PathBuf,
+        WalletStore,
+        Id,
+        [Id; 2],
+        NoteData,
+        pndr_import::ImportAssociation,
+    ) {
+        let root = fixture();
+        let mut store = create(&root, 1, 1);
+        let (tx, raw, scope) = structural(99001, false);
+        let mut input = note();
+        input.nullifier = scope[0];
+        input.position = Some(0);
+        store.retain_note_data(input).unwrap();
+        store
+            .retain_operation_data(tx, &raw, &[scope[0]], scope, None)
+            .unwrap();
+        let mut change = note();
+        change.origin = tx;
+        change.action = 1;
+        change.nullifier = [55; 32];
+        change.internal = true;
+        change.position = Some(1);
+        let association = pndr_import::ImportAssociation {
+            network: [1; 32],
+            genesis: [4; 32],
+            profile: [2; 32],
+            eid: [88; 32],
+            tid: tx,
+            action: 1,
+            commitment: change.commitment,
+            nullifier: change.nullifier,
+            position: 1,
+            accepted_height: 1,
+            accepted_state: [89; 32],
+            memo: vec![],
+        };
+        (root, store, tx, scope, change, association)
+    }
+    #[cfg(feature = "pndr-send-candidate")]
+    fn atomic_sender_state(nf: Id) -> pndr_import::DeliveryState {
+        pndr_import::DeliveryState {
+            disposition: pndr_import::ImportDisposition::Imported,
+            next_payment: 0,
+            nullifier: Some(nf),
+        }
+    }
+    #[test]
+    #[cfg(feature = "pndr-send-candidate")]
+    fn atomic_sender_completion_selects_terminal_delivery_and_change_once() {
+        // Structural storage regression; native/envelope validation is provided
+        // only by WalletV2's opaque actor path, never these fixture DATA rows.
+        let (root, mut store, tx, scope, change, association) = atomic_sender_fixture();
+        let frame = vec![1; 1875];
+        let reference = vec![2; 1238];
+        let prior = store.generation();
+        let events = store.metadata().unwrap().event_count;
+        let operation = store.operation(&tx).unwrap().unwrap();
+        let planned = store
+            .pndr_plan_delivery(
+                b"atomic-change",
+                &frame,
+                Some(&reference),
+                pndr_import::ImportDisposition::Pending,
+            )
+            .unwrap();
+        assert_eq!(store.generation(), prior);
+        assert_eq!(store.pndr_progress().unwrap().delivered, 0);
+        store
+            .pndr_complete_sender_import(
+                tx,
+                &[scope[0]],
+                planned,
+                atomic_sender_state(change.nullifier),
+                change.clone(),
+                association.clone(),
+            )
+            .unwrap();
+        assert_eq!(store.generation(), prior + 1);
+        assert_eq!(store.metadata().unwrap().event_count, events + 2);
+        assert_eq!(store.metadata().unwrap().active_ordinary, 0);
+        assert!(store.state_data(&tx).unwrap().unwrap().state == CurrentState::Checkpointed);
+        assert!(store.lock_data(&scope[0]).unwrap().is_none());
+        assert!(store.note_data(&scope[0]).unwrap().is_some());
+        assert_eq!(
+            encode(&store.operation(&tx).unwrap().unwrap())
+                .unwrap()
+                .as_slice(),
+            encode(&operation).unwrap().as_slice()
+        );
+        let progress = store.pndr_progress().unwrap();
+        assert_eq!(
+            (progress.delivered, progress.reconciled, progress.completed),
+            (1, 1, 1)
+        );
+        assert_eq!(store.pndr_delivery(1).unwrap().frame, frame);
+        assert_eq!(
+            store.pndr_delivery(1).unwrap().reference.as_deref(),
+            Some(reference.as_slice())
+        );
+        assert!(
+            store.pndr_delivery_state(1).unwrap().disposition
+                == pndr_import::ImportDisposition::Imported
+        );
+        assert_eq!(
+            store.note_data(&change.nullifier).unwrap().unwrap().value,
+            change.value
+        );
+        assert!(store.pndr_association(&change.nullifier).unwrap().is_some());
+        let current = store.generation();
+        let planned = store
+            .pndr_plan_delivery(
+                b"atomic-change",
+                &frame,
+                Some(&reference),
+                pndr_import::ImportDisposition::Pending,
+            )
+            .unwrap();
+        store
+            .pndr_complete_sender_import(
+                tx,
+                &[scope[0]],
+                planned,
+                atomic_sender_state(change.nullifier),
+                change,
+                association,
+            )
+            .unwrap();
+        assert_eq!(store.generation(), current);
+        drop(store);
+        let mut store = reopen(&root);
+        assert_eq!(store.generation(), current);
+        assert!(store.state_data(&tx).unwrap().unwrap().state == CurrentState::Checkpointed);
+        assert!(
+            store.pndr_delivery_state(1).unwrap().disposition
+                == pndr_import::ImportDisposition::Imported
+        );
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    #[cfg(feature = "pndr-send-candidate")]
+    fn atomic_sender_completion_rejects_wrong_change_and_stale_plan_without_retirement() {
+        let (root, mut store, tx, scope, change, association) = atomic_sender_fixture();
+        let frame = vec![1; 1875];
+        let reference = vec![2; 1238];
+        let planned = store
+            .pndr_plan_delivery(
+                b"atomic-change",
+                &frame,
+                Some(&reference),
+                pndr_import::ImportDisposition::Pending,
+            )
+            .unwrap();
+        let prior = store.generation();
+        let mut wrong = change.clone();
+        wrong.origin = [99; 32];
+        assert!(
+            store
+                .pndr_complete_sender_import(
+                    tx,
+                    &[scope[0]],
+                    planned,
+                    atomic_sender_state(change.nullifier),
+                    wrong,
+                    association.clone()
+                )
+                .is_err()
+        );
+        assert_eq!(store.generation(), prior);
+        assert!(store.lock_data(&scope[0]).unwrap().is_some());
+        assert_eq!(store.pndr_progress().unwrap().delivered, 0);
+        let stale = store
+            .pndr_plan_delivery(
+                b"atomic-change",
+                &frame,
+                Some(&reference),
+                pndr_import::ImportDisposition::Pending,
+            )
+            .unwrap();
+        store
+            .pndr_retain_delivery(
+                b"other-change",
+                &frame,
+                Some(&reference),
+                pndr_import::ImportDisposition::Pending,
+            )
+            .unwrap();
+        let after = store.generation();
+        assert!(
+            store
+                .pndr_complete_sender_import(
+                    tx,
+                    &[scope[0]],
+                    stale,
+                    atomic_sender_state(change.nullifier),
+                    change,
+                    association
+                )
+                .is_err()
+        );
+        assert_eq!(store.generation(), after);
+        assert!(store.lock_data(&scope[0]).unwrap().is_some());
+        let mut changed_frame = frame;
+        changed_frame[0] ^= 1;
+        assert!(
+            store
+                .pndr_plan_delivery(
+                    b"other-change",
+                    &changed_frame,
+                    Some(&reference),
+                    pndr_import::ImportDisposition::Pending
+                )
+                .is_err()
+        );
+        assert_eq!(store.generation(), after);
+        drop(store);
+        let mut store = reopen(&root);
+        assert!(store.lock_data(&scope[0]).unwrap().is_some());
+        assert!(
+            store.pndr_delivery_state(1).unwrap().disposition
+                == pndr_import::ImportDisposition::Pending
+        );
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    #[cfg(feature = "pndr-send-candidate")]
+    fn atomic_sender_completion_durable_failure_reopens_all_old_or_all_new() {
+        for (point, installed) in [
+            (indexed_store::Failpoint::ManifestDurable, false),
+            (indexed_store::Failpoint::HeadDurable, true),
+        ] {
+            let (root, mut store, tx, scope, change, association) = atomic_sender_fixture();
+            let prior = store.generation();
+            let planned = store
+                .pndr_plan_delivery(
+                    b"atomic-change",
+                    &vec![1; 1875],
+                    Some(&vec![2; 1238]),
+                    pndr_import::ImportDisposition::Pending,
+                )
+                .unwrap();
+            store.fail_once(point);
+            assert!(
+                store
+                    .pndr_complete_sender_import(
+                        tx,
+                        &[scope[0]],
+                        planned,
+                        atomic_sender_state(change.nullifier),
+                        change.clone(),
+                        association
+                    )
+                    .is_err()
+            );
+            drop(store);
+            let mut store = reopen(&root);
+            assert_eq!(store.generation(), prior + u64::from(installed));
+            assert_eq!(
+                store.state_data(&tx).unwrap().unwrap().state == CurrentState::Checkpointed,
+                installed
+            );
+            assert_eq!(store.lock_data(&scope[0]).unwrap().is_none(), installed);
+            assert_eq!(
+                store.note_data(&change.nullifier).unwrap().is_some(),
+                installed
+            );
+            assert_eq!(
+                store.pndr_progress().unwrap().delivered,
+                u64::from(installed)
+            );
+            if installed {
+                assert!(
+                    store.pndr_delivery_state(1).unwrap().disposition
+                        == pndr_import::ImportDisposition::Imported
+                );
+            }
+            assert!(store.note_data(&scope[0]).unwrap().is_some());
+            drop(store);
+            fs::remove_dir_all(root).unwrap();
         }
     }
     #[test]
