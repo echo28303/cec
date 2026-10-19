@@ -24,9 +24,11 @@ use tokio::{
 };
 #[path = "http_bench.rs"]
 mod bench;
+#[path = "http_guarded_budget.rs"]
+mod guarded_budget;
 #[path = "http_unix.rs"]
 mod unix;
-pub use unix::{UnixServer, serve_unix, validate_unix_listener_path};
+pub use unix::{UnixServer, serve_unix, serve_unix_guarded_local, validate_unix_listener_path};
 
 // Checkpoint RPC JSON and its second base64 layer exceed the individual
 // payment envelope. Keep a finite shared ceiling matching the node page cap;
@@ -291,6 +293,7 @@ pub async fn post_raw_private(
         timeout,
         authorization,
         None,
+        None,
         || Ok(()),
     )
     .await
@@ -441,6 +444,7 @@ async fn post_private_body<F: FnMut() -> Result<()>>(
     timeout: Duration,
     authorization: Option<&str>,
     deadline: Option<Instant>,
+    io_budget: Option<guarded_budget::Budget>,
     mut guard: F,
 ) -> Result<Vec<u8>> {
     if path != "/v0"
@@ -464,14 +468,26 @@ async fn post_private_body<F: FnMut() -> Result<()>>(
     // Phase caps remain distinct, but aggregate callers must fit both phases
     // inside their original deadline. Cancellation never implies nondelivery.
     let stream = private_stream_until(config, endpoint, deadline).await?;
-    let timeout = match deadline {
-        Some(end) => timeout.min(remaining_private(end)?),
-        None => timeout,
+    let timeout = match (deadline, io_budget.is_some()) {
+        (Some(end), false) => timeout.min(remaining_private(end)?),
+        _ => timeout,
     };
+    if let Some(budget) = &io_budget {
+        // SOCKS and its initial authorization are outside the HTTP I/O phase.
+        // The entire original I/O allowance must still fit before it begins.
+        budget.start(timeout)?;
+    }
+    let write_budget = io_budget.clone();
     let task = async {
         let stream = GuardedIo {
-            stream,
-            guard: Box::new(guard),
+            stream: guarded_budget::BudgetIo {
+                stream,
+                budget: write_budget.clone(),
+            },
+            guard: Box::new(move || match &write_budget {
+                Some(budget) => budget.guard(&mut guard),
+                None => guard(),
+            }),
         };
         let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
             .await
@@ -515,9 +531,12 @@ async fn post_private_body<F: FnMut() -> Result<()>>(
             _ = drive => unreachable!(),
         }
     };
-    tokio::time::timeout(timeout, task)
-        .await
-        .map_err(|_| Code::Unavailable)?
+    match io_budget {
+        Some(budget) => guarded_budget::run(&budget, task).await,
+        None => tokio::time::timeout(timeout, task)
+            .await
+            .map_err(|_| Code::Unavailable)?,
+    }
 }
 
 pub async fn post_private(
@@ -548,6 +567,7 @@ pub async fn post_guarded_private<F: FnMut() -> Result<()>>(
         body,
         max_response,
         timeout,
+        None,
         None,
         None,
         guard,
@@ -583,6 +603,7 @@ pub async fn post_private_until(
         timeout,
         None,
         Some(deadline),
+        None,
         || Ok(()),
     )
     .await?;
@@ -611,7 +632,11 @@ pub fn post_blocking_private_until(
         ))
 }
 
-/// Guarded writes retain the same original deadline as the requesting wallet.
+/// Guarded writes retain the requesting wallet's original absolute deadline.
+/// After SOCKS, `timeout` is one cumulative HTTP I/O allowance: only measured
+/// synchronous guard execution is excluded. Reads, waits and decoding consume
+/// that allowance; each write still requires fresh authorization and sufficient
+/// parent time for the entire unspent allowance. No guard is detached.
 pub fn post_blocking_guarded_private_until<F: FnMut() -> Result<()>>(
     config: &PrivateTorConfig,
     endpoint: &PrivateEndpoint,
@@ -623,6 +648,7 @@ pub fn post_blocking_guarded_private_until<F: FnMut() -> Result<()>>(
 ) -> Result<Response> {
     let body = serde_json::to_vec(request).map_err(|_| Code::Malformed)?;
     let mut initial_guard = true;
+    let io_budget = guarded_budget::Budget::new(deadline);
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -637,29 +663,29 @@ pub fn post_blocking_guarded_private_until<F: FnMut() -> Result<()>>(
                 timeout,
                 None,
                 Some(deadline),
+                Some(io_budget.clone()),
                 || {
                     remaining_private(deadline)?;
                     guard()?;
                     let left = remaining_private(deadline)?;
-                    let required = if initial_guard {
+                    if initial_guard {
                         initial_guard = false;
-                        config
+                        let required = config
                             .handshake_timeout()
                             .checked_add(timeout)
-                            .ok_or(Code::Unavailable)?
-                    } else {
-                        // Recheck even if an earlier socket poll made no progress.
-                        // Partial writes still retain their delivery uncertainty.
-                        timeout
-                    };
-                    if left < required {
-                        return Err(Code::Unavailable);
+                            .ok_or(Code::Unavailable)?;
+                        if left < required {
+                            return Err(Code::Unavailable);
+                        }
                     }
                     Ok(())
                 },
             )
             .await?;
-            serde_json::from_slice(&raw).map_err(|_| Code::Malformed)
+            let response = serde_json::from_slice(&raw).map_err(|_| Code::Malformed);
+            // Decoding is I/O-phase work too; it never earns guard credit.
+            io_budget.check()?;
+            response
         })
 }
 
@@ -801,6 +827,12 @@ fn json_response(response: Response) -> hyper::Response<Full<Bytes>> {
     out
 }
 
+#[derive(Clone, Copy)]
+enum ConnectionProfile {
+    Default,
+    GuardedLocal,
+}
+
 // Both selected listener types use exactly the same HTTP parser and limits.
 async fn serve_connection<S, F, Fut>(stream: S, max_body: usize, handler: Arc<F>)
 where
@@ -808,8 +840,45 @@ where
     F: Fn(Request, Option<String>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Response> + Send + 'static,
 {
+    serve_connection_profile(
+        stream,
+        max_body,
+        handler,
+        ConnectionProfile::Default,
+        Instant::now(),
+    )
+    .await;
+}
+
+async fn serve_connection_profile<S, F, Fut>(
+    stream: S,
+    max_body: usize,
+    handler: Arc<F>,
+    profile: ConnectionProfile,
+    accepted_at: Instant,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    F: Fn(Request, Option<String>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Response> + Send + 'static,
+{
+    let guarded = matches!(profile, ConnectionProfile::GuardedLocal);
+    let connection_allowance = Duration::from_secs(if guarded { 3300 } else { 30 });
+    let budget = if guarded {
+        match accepted_at
+            .checked_add(connection_allowance)
+            .ok_or(Code::Unavailable)
+            .and_then(guarded_budget::Budget::with_deadline)
+        {
+            Ok(budget) => Some(budget),
+            Err(_) => return,
+        }
+    } else {
+        None
+    };
+    let response_budget = budget.clone();
     let service = service_fn(move |request: hyper::Request<Incoming>| {
         let handler = handler.clone();
+        let response_budget = response_budget.clone();
         async move {
             let response = async {
                 if request.method() != hyper::Method::POST
@@ -826,6 +895,13 @@ where
                 let Ok(body) = Limited::new(request.into_body(), max_body).collect().await else {
                     return Response::error(Code::Malformed);
                 };
+                if let Some(budget) = &response_budget {
+                    // Full headers/body may wait for guarded client writes, but
+                    // parsing, handler and response share only thirty seconds.
+                    if budget.limit(Duration::from_secs(30)).is_err() {
+                        return Response::error(Code::Unavailable);
+                    }
+                }
                 let Ok(request) = serde_json::from_slice::<Request>(&body.to_bytes()) else {
                     return Response::error(Code::Malformed);
                 };
@@ -841,12 +917,26 @@ where
         .max_headers(32)
         .max_buf_size(16 * 1024)
         .timer(TokioTimer::new())
-        .header_read_timeout(Duration::from_secs(5));
-    let _ = tokio::time::timeout(
-        Duration::from_secs(30),
-        builder.serve_connection(TokioIo::new(stream), service),
-    )
-    .await;
+        .header_read_timeout(Duration::from_secs(if guarded { 3300 } else { 5 }));
+    if let Some(budget) = budget {
+        let stream = guarded_budget::BudgetIo {
+            stream,
+            budget: Some(budget.clone()),
+        };
+        let _ = guarded_budget::run(&budget, async {
+            builder
+                .serve_connection(TokioIo::new(stream), service)
+                .await
+                .map_err(|_| Code::Unavailable)
+        })
+        .await;
+    } else {
+        let _ = tokio::time::timeout(
+            connection_allowance,
+            builder.serve_connection(TokioIo::new(stream), service),
+        )
+        .await;
+    }
 }
 
 pub async fn serve<F, Fut>(

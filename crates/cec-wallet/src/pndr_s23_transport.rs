@@ -2,6 +2,7 @@
 //! pinned executable roles; all remote authority is opened from the original
 //! owner carrier. No controller transaction, checkpoint or latest head is input.
 use crate::{
+    WalletError,
     pndr_envelope::PinnedWorker,
     pndr_s17_fixture::{
         Check, Fixture, Receiver, need, new_dir, private_dir, read_private, write_private_new,
@@ -22,6 +23,7 @@ use cec_abci::{
     genesis::ApplicationGenesis,
     incremental::VerifiedIncremental,
     joint_head::{Context as JointContext, OpenedJointHead},
+    pndr_publication::{Error as PublicationError, FailureStage},
 };
 use cec_api::private_transport::{
     AllowedOperation, AuthenticatedRoute, PrivateEndpoint, PrivateTorConfig,
@@ -2776,6 +2778,97 @@ fn phase_work(path: &Path) -> Check {
         new_dir(path)
     }
 }
+#[derive(Clone, Copy)]
+enum SubmitNativeDiagnostic {
+    None,
+    Unavailable,
+    UnavailableOrAmbiguous,
+    ExactOne(FailureStage, PublicationError),
+}
+fn submit_wallet_error_class(error: &WalletError) -> &'static str {
+    match error {
+        WalletError::Address => "ADDRESS",
+        WalletError::Network => "NETWORK",
+        WalletError::Artifact => "ARTIFACT",
+        WalletError::NotSynchronized => "NOT_SYNCHRONIZED",
+        WalletError::History => "HISTORY",
+        WalletError::Receipt => "RECEIPT",
+        WalletError::Request => "REQUEST",
+        WalletError::Crypto => "CRYPTO",
+        WalletError::Note => "NOTE",
+        WalletError::Insufficient => "INSUFFICIENT",
+        WalletError::Consolidation => "CONSOLIDATION",
+        WalletError::Arithmetic => "ARITHMETIC",
+        WalletError::Limit => "LIMIT",
+        WalletError::Io => "IO",
+        WalletError::Permissions => "PERMISSIONS",
+        WalletError::Busy => "BUSY",
+        WalletError::Encryption => "ENCRYPTION",
+        WalletError::JournalRollback => "JOURNAL_ROLLBACK",
+        WalletError::PersistenceUncertain => "PERSISTENCE_UNCERTAIN",
+        WalletError::Entropy => "ENTROPY",
+        WalletError::UnknownOperation => "UNKNOWN_OPERATION",
+        WalletError::RecoveryGuarded => "RECOVERY_GUARDED",
+        WalletError::TerminalOperation => "TERMINAL_OPERATION",
+    }
+}
+fn submit_native_stage_class(stage: FailureStage) -> &'static str {
+    match stage {
+        FailureStage::Current => "CURRENT",
+        FailureStage::Publish => "PUBLISH",
+        FailureStage::BeforeMaterialize => "BEFORE_MATERIALIZE",
+        FailureStage::AfterMaterialize => "AFTER_MATERIALIZE",
+        FailureStage::Activate => "ACTIVATE",
+        FailureStage::Open => "OPEN",
+    }
+}
+fn submit_native_error_class(error: PublicationError) -> &'static str {
+    match error {
+        PublicationError::Unavailable => "UNAVAILABLE",
+        PublicationError::Guarded => "GUARDED",
+        PublicationError::Stale => "STALE",
+        PublicationError::Fork => "FORK",
+        PublicationError::Protocol => "PROTOCOL",
+        PublicationError::Permissions => "PERMISSIONS",
+        PublicationError::Io => "IO",
+        PublicationError::UnknownDecision => "UNKNOWN_DECISION",
+        PublicationError::Historical => "HISTORICAL",
+    }
+}
+// Only payloadless typed classes enter this formatter. A native receipt's head,
+// candidate, sequence and raw errors are deliberately outside its interface.
+// An observed boundary failure is not an assertion about the submit root cause.
+fn private_submit_diagnostic(error: &WalletError, native: SubmitNativeDiagnostic) -> String {
+    let (receipt, stage, class) = match native {
+        SubmitNativeDiagnostic::None => ("NONE", "NONE", "NONE"),
+        SubmitNativeDiagnostic::Unavailable => ("UNAVAILABLE", "NONE", "NONE"),
+        SubmitNativeDiagnostic::UnavailableOrAmbiguous => {
+            ("UNAVAILABLE_OR_AMBIGUOUS", "NONE", "NONE")
+        }
+        SubmitNativeDiagnostic::ExactOne(stage, error) => (
+            "EXACT_ONE",
+            submit_native_stage_class(stage),
+            submit_native_error_class(error),
+        ),
+    };
+    format!(
+        "S23_PRIVATE_SUBMIT_DIAGNOSTIC wallet_class={} native_receipt={receipt} native_stage={stage} native_class={class}",
+        submit_wallet_error_class(error)
+    )
+}
+fn map_private_submit_result<T>(
+    result: crate::Result<T>,
+    native_diagnostic: impl FnOnce() -> SubmitNativeDiagnostic,
+    emit: impl FnOnce(String),
+) -> Check<T> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            emit(private_submit_diagnostic(&error, native_diagnostic()));
+            Err("S23_EXACT_PRIVATE_SUBMIT")
+        }
+    }
+}
 fn flow(c: &Config) -> Check {
     let _deadline_scope = c
         .selected_deadline(3300)?
@@ -2914,20 +3007,36 @@ fn flow(c: &Config) -> Check {
         .map_err(|_| "S23_OUTBOX")?
         .ok_or("S23_OUTBOX")?;
     let tx = outbox.tx;
-    let response = receiver
-        .wallet
-        .pndr_submit_private(
-            &mut receiver.view,
-            &run.adapter.f.genesis,
-            command,
-            &checked,
-            &archive,
-            &native,
-            &selection,
-            1024 * 1024,
-            Duration::from_secs(30),
-        )
-        .map_err(|_| "S23_EXACT_PRIVATE_SUBMIT")?;
+    // Prospective, in-memory observation only. Diagnostic unavailability never
+    // prevents or replaces the exact submission and cannot recover old errors.
+    let diagnostic = native.diagnostic_position().ok();
+    let response = receiver.wallet.pndr_submit_private(
+        &mut receiver.view,
+        &run.adapter.f.genesis,
+        command,
+        &checked,
+        &archive,
+        &native,
+        &selection,
+        1024 * 1024,
+        Duration::from_secs(30),
+    );
+    let response = map_private_submit_result(
+        response,
+        || match diagnostic {
+            None => SubmitNativeDiagnostic::Unavailable,
+            Some(position) => match native.diagnostic_failure_since(position) {
+                Ok(None) => SubmitNativeDiagnostic::None,
+                Ok(Some(failure)) => {
+                    SubmitNativeDiagnostic::ExactOne(failure.stage(), failure.error())
+                }
+                // The API deliberately combines unavailable and ambiguous
+                // observations; neither permits attribution to one boundary.
+                Err(_) => SubmitNativeDiagnostic::UnavailableOrAmbiguous,
+            },
+        },
+        |line| eprintln!("{line}"),
+    )?;
     need(response.ok, "S23_NATIVE_SUBMIT_HINT")?;
     marker(&work, "submitted")?;
     // The authenticated HTTP response is a hint only. Native verified checkpoint
@@ -3296,6 +3405,137 @@ fn cold(c: &Config) -> Check {
     )?;
     need(Instant::now() < deadline, "S23_COLD_DEADLINE")?;
     marker(&c.cold_destination, "complete")
+}
+#[test]
+fn private_submit_diagnostic_wallet_classes_are_closed() {
+    let formatter: fn(&WalletError, SubmitNativeDiagnostic) -> String = private_submit_diagnostic;
+    for (error, class) in [
+        (WalletError::Address, "ADDRESS"),
+        (WalletError::Network, "NETWORK"),
+        (WalletError::Artifact, "ARTIFACT"),
+        (WalletError::NotSynchronized, "NOT_SYNCHRONIZED"),
+        (WalletError::History, "HISTORY"),
+        (WalletError::Receipt, "RECEIPT"),
+        (WalletError::Request, "REQUEST"),
+        (WalletError::Crypto, "CRYPTO"),
+        (WalletError::Note, "NOTE"),
+        (WalletError::Insufficient, "INSUFFICIENT"),
+        (WalletError::Consolidation, "CONSOLIDATION"),
+        (WalletError::Arithmetic, "ARITHMETIC"),
+        (WalletError::Limit, "LIMIT"),
+        (WalletError::Io, "IO"),
+        (WalletError::Permissions, "PERMISSIONS"),
+        (WalletError::Busy, "BUSY"),
+        (WalletError::Encryption, "ENCRYPTION"),
+        (WalletError::JournalRollback, "JOURNAL_ROLLBACK"),
+        (WalletError::PersistenceUncertain, "PERSISTENCE_UNCERTAIN"),
+        (WalletError::Entropy, "ENTROPY"),
+        (WalletError::UnknownOperation, "UNKNOWN_OPERATION"),
+        (WalletError::RecoveryGuarded, "RECOVERY_GUARDED"),
+        (WalletError::TerminalOperation, "TERMINAL_OPERATION"),
+    ] {
+        assert_eq!(
+            formatter(&error, SubmitNativeDiagnostic::None),
+            format!(
+                "S23_PRIVATE_SUBMIT_DIAGNOSTIC wallet_class={class} native_receipt=NONE native_stage=NONE native_class=NONE"
+            )
+        );
+    }
+}
+#[test]
+fn private_submit_diagnostic_native_classes_and_unavailable_observations_are_closed() {
+    for (native, receipt) in [
+        (SubmitNativeDiagnostic::None, "NONE"),
+        (SubmitNativeDiagnostic::Unavailable, "UNAVAILABLE"),
+        (
+            SubmitNativeDiagnostic::UnavailableOrAmbiguous,
+            "UNAVAILABLE_OR_AMBIGUOUS",
+        ),
+    ] {
+        assert_eq!(
+            private_submit_diagnostic(&WalletError::Io, native),
+            format!(
+                "S23_PRIVATE_SUBMIT_DIAGNOSTIC wallet_class=IO native_receipt={receipt} native_stage=NONE native_class=NONE"
+            )
+        );
+    }
+    for (stage, stage_class) in [
+        (FailureStage::Current, "CURRENT"),
+        (FailureStage::Publish, "PUBLISH"),
+        (FailureStage::BeforeMaterialize, "BEFORE_MATERIALIZE"),
+        (FailureStage::AfterMaterialize, "AFTER_MATERIALIZE"),
+        (FailureStage::Activate, "ACTIVATE"),
+        (FailureStage::Open, "OPEN"),
+    ] {
+        for (error, error_class) in [
+            (PublicationError::Unavailable, "UNAVAILABLE"),
+            (PublicationError::Guarded, "GUARDED"),
+            (PublicationError::Stale, "STALE"),
+            (PublicationError::Fork, "FORK"),
+            (PublicationError::Protocol, "PROTOCOL"),
+            (PublicationError::Permissions, "PERMISSIONS"),
+            (PublicationError::Io, "IO"),
+            (PublicationError::UnknownDecision, "UNKNOWN_DECISION"),
+            (PublicationError::Historical, "HISTORICAL"),
+        ] {
+            assert_eq!(
+                private_submit_diagnostic(
+                    &WalletError::RecoveryGuarded,
+                    SubmitNativeDiagnostic::ExactOne(stage, error),
+                ),
+                format!(
+                    "S23_PRIVATE_SUBMIT_DIAGNOSTIC wallet_class=RECOVERY_GUARDED native_receipt=EXACT_ONE native_stage={stage_class} native_class={error_class}"
+                )
+            );
+        }
+    }
+}
+#[test]
+fn private_submit_diagnostic_preserves_original_result_without_extra_work() {
+    use std::cell::Cell;
+    enum FakeResponse {
+        Accepted,
+    }
+    let diagnostic_calls = Cell::new(0);
+    let emit_calls = Cell::new(0);
+    let result = map_private_submit_result(
+        Ok(FakeResponse::Accepted),
+        || {
+            diagnostic_calls.set(diagnostic_calls.get() + 1);
+            SubmitNativeDiagnostic::Unavailable
+        },
+        |_| emit_calls.set(emit_calls.get() + 1),
+    );
+    assert!(matches!(result, Ok(FakeResponse::Accepted)));
+    assert_eq!((diagnostic_calls.get(), emit_calls.get()), (0, 0));
+    for native in [
+        SubmitNativeDiagnostic::None,
+        SubmitNativeDiagnostic::Unavailable,
+        SubmitNativeDiagnostic::UnavailableOrAmbiguous,
+        SubmitNativeDiagnostic::ExactOne(FailureStage::Current, PublicationError::Stale),
+    ] {
+        let mut emitted = None;
+        let result = map_private_submit_result::<FakeResponse>(
+            Err(WalletError::RecoveryGuarded),
+            || {
+                diagnostic_calls.set(diagnostic_calls.get() + 1);
+                native
+            },
+            |line| {
+                emit_calls.set(emit_calls.get() + 1);
+                emitted = Some(line);
+            },
+        );
+        assert!(matches!(result, Err("S23_EXACT_PRIVATE_SUBMIT")));
+        assert_eq!(
+            emitted,
+            Some(private_submit_diagnostic(
+                &WalletError::RecoveryGuarded,
+                native
+            ))
+        );
+    }
+    assert_eq!((diagnostic_calls.get(), emit_calls.get()), (4, 4));
 }
 #[test]
 fn absolute_scenario_deadline_survives_startup_without_renewing_budget() {

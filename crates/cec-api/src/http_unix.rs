@@ -116,6 +116,52 @@ where
     F: Fn(Request, Option<String>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Response> + Send + 'static,
 {
+    serve_unix_profile(
+        path,
+        max_body,
+        max_connections,
+        handler,
+        ConnectionProfile::Default,
+    )
+    .await
+}
+
+/// Explicit local guarded-submission profile. Only an already authorized local
+/// caller may select this instead of the default five/thirty-second profile.
+/// Headers and the accepted connection are capped at 3300 seconds; after the
+/// complete request body, parsing, handler and response share thirty seconds.
+/// This function grants no protocol, funding, signing or network authorization.
+pub async fn serve_unix_guarded_local<F, Fut>(
+    path: &Path,
+    max_body: usize,
+    max_connections: usize,
+    handler: F,
+) -> Result<UnixServer>
+where
+    F: Fn(Request, Option<String>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Response> + Send + 'static,
+{
+    serve_unix_profile(
+        path,
+        max_body,
+        max_connections,
+        handler,
+        ConnectionProfile::GuardedLocal,
+    )
+    .await
+}
+
+async fn serve_unix_profile<F, Fut>(
+    path: &Path,
+    max_body: usize,
+    max_connections: usize,
+    handler: F,
+    profile: ConnectionProfile,
+) -> Result<UnixServer>
+where
+    F: Fn(Request, Option<String>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Response> + Send + 'static,
+{
     if max_connections == 0
         || max_connections > 128
         || max_body == 0
@@ -151,6 +197,7 @@ where
                 _ = tasks.join_next(), if !tasks.is_empty() => {},
                 accepted = listener.accept() => {
                     let Ok((stream, _)) = accepted else { break; };
+                    let accepted_at = Instant::now();
                     if stream.peer_cred().map(|peer| peer.uid() != uid).unwrap_or(true) {
                         continue;
                     }
@@ -158,7 +205,7 @@ where
                     let handler = handler.clone();
                     tasks.spawn(async move {
                         let _permit = permit;
-                        super::serve_connection(stream, max_body, handler).await;
+                        super::serve_connection_profile(stream, max_body, handler, profile, accepted_at).await;
                     });
                 }
             }

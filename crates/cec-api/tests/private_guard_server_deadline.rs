@@ -1,9 +1,9 @@
 //! Nonfinancial S23 timing counterexample: a synthetic SOCKS peer forwards to
 //! the real Unix HTTP server. This is not Tor or financial qualification.
-//! The slow case preserves the current failure until the client/server timing
-//! contract is repaired; passing this test does not mean that contract works.
+//! The default-server slow case preserves the baseline counterexample. Separate
+//! selected-profile cases exercise the repaired timing contract.
 
-use cec_api::http::{post_blocking_guarded_private_until, serve_unix};
+use cec_api::http::{post_blocking_guarded_private_until, serve_unix, serve_unix_guarded_local};
 use cec_api::private_transport::{
     AllowedOperation, AuthenticatedRoute, PrivateEndpoint, PrivateTorConfig,
 };
@@ -36,17 +36,29 @@ impl Drop for Fixture {
     }
 }
 
-async fn exchange(delay: Duration) -> (cec_api::Result<Response>, usize, usize) {
+async fn exchange(
+    delay: Duration,
+    selected_profile: bool,
+    io_timeout: Duration,
+    handler_delay: Duration,
+) -> (cec_api::Result<Response>, usize, usize) {
     let fixture = Fixture::new();
     let api_path = fixture.0.join("api");
     let calls = Arc::new(AtomicUsize::new(0));
     let seen = calls.clone();
-    let server = serve_unix(&api_path, 1024, 1, move |request, _| {
+    let handler = move |request, _| {
         assert!(matches!(request, Request::GetHealth));
         seen.fetch_add(1, Ordering::SeqCst);
-        async { Response::success(serde_json::json!({"component": true})) }
-    })
-    .await
+        async move {
+            tokio::time::sleep(handler_delay).await;
+            Response::success(serde_json::json!({"component": true}))
+        }
+    };
+    let server = if selected_profile {
+        serve_unix_guarded_local(&api_path, 1024, 1, handler).await
+    } else {
+        serve_unix(&api_path, 1024, 1, handler).await
+    }
     .unwrap();
     let socks_path = fixture.0.join("socks");
     let listener = UnixListener::bind(&socks_path).unwrap();
@@ -107,7 +119,7 @@ async fn exchange(delay: Duration) -> (cec_api::Result<Response>, usize, usize) 
             &endpoint,
             &Request::GetHealth,
             1024,
-            Duration::from_secs(30),
+            io_timeout,
             Instant::now() + Duration::from_secs(60),
             || {
                 guards += 1;
@@ -148,7 +160,13 @@ async fn exchange(delay: Duration) -> (cec_api::Result<Response>, usize, usize) 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fast_guard_completes_against_actual_unix_server() {
-    let (result, guards, handlers) = exchange(Duration::ZERO).await;
+    let (result, guards, handlers) = exchange(
+        Duration::ZERO,
+        false,
+        Duration::from_secs(30),
+        Duration::ZERO,
+    )
+    .await;
     assert!(result.unwrap().ok);
     assert!(guards >= 2);
     assert_eq!(handlers, 1);
@@ -156,8 +174,56 @@ async fn fast_guard_completes_against_actual_unix_server() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn slow_guard_demonstrates_server_header_deadline_gap() {
-    let (result, guards, handlers) = exchange(Duration::from_secs(6)).await;
+    let (result, guards, handlers) = exchange(
+        Duration::from_secs(6),
+        false,
+        Duration::from_secs(30),
+        Duration::ZERO,
+    )
+    .await;
     assert!(matches!(result, Err(Code::Unavailable)));
     assert!(guards >= 2);
     assert_eq!(handlers, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn selected_local_profile_allows_guard_beyond_default_header_window() {
+    let (result, guards, handlers) = exchange(
+        Duration::from_secs(6),
+        true,
+        Duration::from_secs(30),
+        Duration::ZERO,
+    )
+    .await;
+    assert!(result.unwrap().ok);
+    assert!(guards >= 2);
+    assert_eq!(handlers, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn selected_local_profile_does_not_charge_guard_time_as_http_io() {
+    let (result, guards, handlers) = exchange(
+        Duration::from_millis(700),
+        true,
+        Duration::from_millis(500),
+        Duration::ZERO,
+    )
+    .await;
+    assert!(result.unwrap().ok);
+    assert!(guards >= 2);
+    assert_eq!(handlers, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn selected_local_profile_still_charges_slow_response_against_http_io() {
+    let (result, guards, handlers) = exchange(
+        Duration::from_millis(700),
+        true,
+        Duration::from_millis(500),
+        Duration::from_secs(1),
+    )
+    .await;
+    assert!(matches!(result, Err(Code::Unavailable)));
+    assert!(guards >= 2);
+    assert_eq!(handlers, 1);
 }
