@@ -86,9 +86,11 @@ fn mode() -> Check<bool> {
 fn marker(root: &Path, name: &str) -> Check {
     write_private_new(&root.join(name), b"S19_PHASE_COMPLETE\n")
 }
-struct Run {
-    root: PathBuf,
-    adapter: Adapter,
+pub(super) struct Run {
+    pub(super) root: PathBuf,
+    pub(super) adapter: Adapter,
+    original_enrollment: Option<PathBuf>,
+    original_clock: Option<PathBuf>,
 }
 impl Run {
     fn load(cold: bool) -> Check<Self> {
@@ -166,12 +168,32 @@ impl Run {
             initial_height,
             factors: Some(factors),
         };
-        Ok(Self { root, adapter })
+        Ok(Self {
+            root,
+            adapter,
+            original_enrollment: None,
+            original_clock: None,
+        })
+    }
+    /// S23 passes only its own adapter and owner-authenticated original scope
+    /// projection. Historical S19 environment/scope authority is not inherited.
+    pub(super) fn private_transport(
+        root: PathBuf,
+        adapter: Adapter,
+        enrollment: PathBuf,
+        clock: PathBuf,
+    ) -> Self {
+        Self {
+            root,
+            adapter,
+            original_enrollment: Some(enrollment),
+            original_clock: Some(clock),
+        }
     }
     fn factors(&self) -> Check<PathBuf> {
-        path("ORIGINAL_FACTORS")
+        self.adapter.factors.clone().ok_or("S19_ORIGINAL_FACTORS")
     }
-    fn original(&self) -> Check<Original> {
+    pub(super) fn original(&self) -> Check<Original> {
         Ok(Original(
             read_private(&self.factors()?.join("owner-1/original"), 160)?
                 .as_slice()
@@ -179,13 +201,16 @@ impl Run {
                 .map_err(|_| "S19_ORIGINAL")?,
         ))
     }
-    fn backend(&self) -> Check<PathBuf> {
+    pub(super) fn backend(&self) -> Check<PathBuf> {
         Ok(self.factors()?.join("owner-1/original-recovery-backend"))
     }
     fn enrollment(&self) -> Check<Zeroizing<Vec<u8>>> {
-        let p = path("ENROLLMENT")?;
+        let p = match &self.original_enrollment {
+            Some(path) => path.clone(),
+            None => path("ENROLLMENT")?,
+        };
         need(
-            p.starts_with(self.factors()?),
+            self.original_enrollment.is_some() || p.starts_with(self.factors()?),
             "S19_ORIGINAL_ENROLLMENT_SCOPE",
         )?;
         read_private(&p, 16384)
@@ -212,7 +237,7 @@ impl Run {
         need(enrolled == pair, "S19_ORIGINAL_KIT_PAIR")?;
         Ok(pair)
     }
-    fn authority(
+    pub(super) fn authority(
         &self,
         pair: Pair,
         generation: u64,
@@ -223,14 +248,24 @@ impl Run {
     ) -> Check<Arc<Authority>> {
         let root = self.adapter.f.cases.join(name);
         new_dir(&root)?;
-        let verifier = Arc::new(
-            cec_abci::pndr_archive::Verifier::pin(
-                &path("ARCHIVE_VERIFIER")?,
-                hash("ARCHIVE_VERIFIER_SHA256")?,
-                &root,
-                60,
+        let (verifier_path, verifier_hash) = if self.original_enrollment.is_some() {
+            let p = std::env::var_os("CEC_PNDR_S18_ARCHIVE_VERIFIER")
+                .map(PathBuf::from)
+                .ok_or("S23_VERIFIER")?;
+            let h: [u8; 32] = hex::decode(
+                std::env::var("CEC_PNDR_S18_ARCHIVE_VERIFIER_SHA256")
+                    .map_err(|_| "S23_VERIFIER")?,
             )
-            .map_err(|_| "S19_VERIFIER_PIN")?,
+            .map_err(|_| "S23_VERIFIER")?
+            .try_into()
+            .map_err(|_| "S23_VERIFIER")?;
+            (p, h)
+        } else {
+            (path("ARCHIVE_VERIFIER")?, hash("ARCHIVE_VERIFIER_SHA256")?)
+        };
+        let verifier = Arc::new(
+            cec_abci::pndr_archive::Verifier::pin(&verifier_path, verifier_hash, &root, 60)
+                .map_err(|_| "S19_VERIFIER_PIN")?,
         );
         let transport = Arc::new(
             UnixTransport::new_for_capacity(endpoint, pair.capacity)
@@ -271,7 +306,7 @@ impl<'a> Reader<'a> {
         need(self.at == self.raw.len(), "S19_WIRE_TRAILING")
     }
 }
-fn committed(raw: &[u8], pair: &Pair) -> Check<Committed> {
+pub(super) fn committed(raw: &[u8], pair: &Pair) -> Check<Committed> {
     let data = cec_abci::pndr_transport::publication(raw, pair.capacity)
         .map_err(|_| "S19_TRANSACTION_WIRE")?;
     let statement = Statement::parse_for_capacity(&data.statement, pair.capacity)
@@ -289,7 +324,7 @@ fn committed(raw: &[u8], pair: &Pair) -> Check<Committed> {
     )
     .map_err(|_| "S19_COMMITTED_CERTIFICATE")
 }
-fn floors(c: &Committed) -> Check<[Floor; 2]> {
+pub(super) fn floors(c: &Committed) -> Check<[Floor; 2]> {
     let mut floors = [Floor::default(); 2];
     for record in c.records() {
         let fields = record.fields();
@@ -308,7 +343,7 @@ fn floors(c: &Committed) -> Check<[Floor; 2]> {
     )?;
     Ok(floors)
 }
-fn epoch(c: &Committed) -> Check<(u64, [u8; 32])> {
+pub(super) fn epoch(c: &Committed) -> Check<(u64, [u8; 32])> {
     let s = c.statement();
     if s.kind == FENCE {
         Ok((
@@ -319,13 +354,13 @@ fn epoch(c: &Committed) -> Check<(u64, [u8; 32])> {
         Ok((s.generation, s.session))
     }
 }
-type Objects = Vec<([u8; 140], Vec<u8>)>;
-struct Discovery {
-    current: Committed,
-    history: Vec<Committed>,
-    providers: [Objects; 2],
+pub(super) type Objects = Vec<([u8; 140], Vec<u8>)>;
+pub(super) struct Discovery {
+    pub(super) current: Committed,
+    pub(super) history: Vec<Committed>,
+    pub(super) providers: [Objects; 2],
 }
-fn discover(endpoint: &Path, pair: &Pair) -> Check<Discovery> {
+pub(super) fn discover(endpoint: &Path, pair: &Pair) -> Check<Discovery> {
     let bytes = Zeroizing::new(
         protect::coordinator_request_for_capacity(endpoint, 32, &[], pair.capacity)
             .map_err(|_| "S19_ORIGINAL_DISCOVERY")?,
@@ -386,12 +421,24 @@ fn discover(endpoint: &Path, pair: &Pair) -> Check<Discovery> {
         providers,
     })
 }
-fn financial_projection(receiver: &mut Receiver, command: [u8; 32]) -> Check<Zeroizing<Vec<u8>>> {
+pub(super) fn financial_projection(
+    receiver: &mut Receiver,
+    command: [u8; 32],
+) -> Check<Zeroizing<Vec<u8>>> {
     let store = &mut receiver.wallet.store;
-    let request = store
-        .pndr_send_request(&command)
-        .map_err(|_| "S19_COMPARE_REQUEST")?
-        .ok_or("S19_COMPARE_REQUEST")?;
+    let request = match store.pndr_send_request(&command) {
+        Ok(Some(request)) => request,
+        Ok(None) => {
+            eprintln!("S19_COMPARE_REQUEST_ABSENT");
+            return Err("S19_COMPARE_REQUEST");
+        }
+        Err(error) => {
+            // WalletError has closed, payload-free labels. A refused enrolled
+            // read must never be reported as proof the request disappeared.
+            eprintln!("S19_COMPARE_REQUEST_READ_REFUSED {error}");
+            return Err("S19_COMPARE_REQUEST");
+        }
+    };
     let intent = store
         .intent_data(&command)
         .map_err(|_| "S19_COMPARE_INTENT")?;
@@ -532,7 +579,7 @@ fn by_digest(objects: &Objects, digest: [u8; 32]) -> Check<Vec<u8>> {
 /// Select the native producer publication from authenticated committed DATA.
 /// Delivery publications may share its head but name an ordinary delivery key.
 /// Its archive is capsule + chunks, excluding the final control self association.
-fn selected_archive_objects(
+pub(super) fn selected_archive_objects(
     current: &Committed,
     history: &[Committed],
     providers: &[Objects; 2],
@@ -603,7 +650,145 @@ fn selected_archive_objects(
     found.ok_or("S19_SELECTED_NATIVE_ARCHIVE")
 }
 
-fn protection(
+#[cfg(test)]
+mod archive_order_tests {
+    use super::*;
+    use cec_core::pndr_publication as wire;
+    use ed25519_dalek::{Signer, SigningKey};
+
+    fn fixture() -> (Pair, Statement, [Objects; 2], Vec<Vec<u8>>) {
+        let pair = Pair {
+            capacity: CAPACITY,
+            original: [1; 160],
+            domains: std::array::from_fn(|i| wire::Domain {
+                service: [i as u8 + 2; 32],
+                key: SigningKey::from_bytes(&[i as u8 + 21; 32])
+                    .verifying_key()
+                    .to_bytes(),
+                enrollment: [i as u8 + 4; 32],
+            }),
+        };
+        let ordered = vec![
+            b"PNDRS12R\x03public-fixture".to_vec(),
+            b"first-chunk".to_vec(),
+            b"second-chunk".to_vec(),
+            b"last-chunk".to_vec(),
+        ];
+        let mut all = ordered.clone();
+        all.push(b"owner-control".to_vec());
+        let providers: [Objects; 2] = std::array::from_fn(|domain| {
+            all.iter()
+                .enumerate()
+                .map(|(ordinal, bytes)| {
+                    let mut association = [0; 140];
+                    association[..32].fill(ordinal as u8 + 1);
+                    association[32..36].copy_from_slice(&(bytes.len() as u32).to_be_bytes());
+                    association[36..68].copy_from_slice(&Sha256::digest(bytes));
+                    association[68..100].fill(domain as u8 + 11);
+                    association[100..108].copy_from_slice(&1u64.to_be_bytes());
+                    association[108..].fill(ordinal as u8 + 31);
+                    (association, bytes.clone())
+                })
+                .collect()
+        });
+        let statement = Statement {
+            capacity: CAPACITY,
+            pair: pair.identity().unwrap(),
+            request: [7; 32],
+            kind: wire::PUBLISH,
+            generation: 1,
+            session: [8; 32],
+            native: wire::NativeBinding {
+                parent: [0; 32],
+                head: [9; 32],
+                private_manifest: [10; 32],
+                public_record: [11; 32],
+                command: [12; 32],
+                command_kind: 3,
+                archive_digest: [13; 32],
+                archive_length: 99,
+            },
+            intents: std::array::from_fn(|d| providers[d].last().unwrap().0),
+            closure: std::array::from_fn(|d| wire::Closure {
+                root: providers[d][0].0,
+                members: providers[d].iter().map(|(a, _)| *a).collect(),
+                sets: vec![[d as u8 + 1; 64]],
+            }),
+            expected: [[0; 112]; 2],
+            next_session: [0; 32],
+            next_grants: [[0; 32]; 2],
+        };
+        (pair, statement, providers, ordered)
+    }
+    fn committed(pair: &Pair, statement: Statement) -> Committed {
+        let mut raw: Vec<Vec<u8>> = vec![];
+        let mut previous = [pair.identity().unwrap(); 2];
+        let mut peer_record = [0; 32];
+        for (phase, domain, revision) in [
+            (wire::PREPARED_A, 0, 1),
+            (wire::PREPARED_B, 1, 1),
+            (wire::COMMIT, 0, 2),
+            (wire::RESOLVED_COMMIT, 1, 2),
+            (wire::SETTLED_COMMIT, 0, 3),
+        ] {
+            let body = wire::RecordFields {
+                pair: pair.identity().unwrap(),
+                request: statement.request,
+                statement: statement.identity().unwrap(),
+                revision,
+                previous: previous[domain],
+                peer_record,
+                phase,
+                domain: domain as u8,
+            }
+            .body()
+            .unwrap();
+            let signature = SigningKey::from_bytes(&[domain as u8 + 21; 32])
+                .sign(&wire::signature_message(&body));
+            let mut record = body;
+            record.extend(signature.to_bytes());
+            peer_record = wire::Record::parse(&record, pair).unwrap().identity();
+            previous[domain] = peer_record;
+            raw.push(record);
+        }
+        Committed::verify(pair, statement, std::array::from_fn(|i| raw[i].as_slice())).unwrap()
+    }
+    #[test]
+    fn authenticated_archive_order_survives_permuted_and_hash_sorted_lookup() {
+        let (pair, statement, mut providers, ordered) = fixture();
+        let current = committed(&pair, statement);
+        providers[0].sort_by_key(|(_, bytes)| <[u8; 32]>::from(Sha256::digest(bytes)));
+        providers[1].reverse();
+        for _ in 0..providers[0].len() {
+            assert_eq!(
+                selected_archive_objects(&current, &[], &providers).unwrap(),
+                ordered
+            );
+            providers[0].rotate_left(1);
+            providers[1].rotate_right(1);
+        }
+    }
+    #[test]
+    fn authenticated_archive_lookup_refuses_changed_missing_duplicate_and_binding() {
+        let (pair, statement, providers, _) = fixture();
+        let current = committed(&pair, statement.clone());
+        let mut changed = providers.clone();
+        changed[0][1].1[0] ^= 1;
+        assert!(selected_archive_objects(&current, &[], &changed).is_err());
+        let mut missing = providers.clone();
+        missing[1].remove(1);
+        assert!(selected_archive_objects(&current, &[], &missing).is_err());
+        let mut duplicate = providers.clone();
+        duplicate[1].push(providers[1][1].clone());
+        assert!(selected_archive_objects(&current, &[], &duplicate).is_err());
+        let mut different = statement;
+        different.native.archive_digest[0] ^= 1;
+        let selected = committed(&pair, different);
+        assert!(selected_archive_objects(&selected, &[current], &providers).is_err());
+    }
+}
+
+pub(super) fn protection(
     run: &Run,
     receiver: &mut Receiver,
     command: [u8; 32],
@@ -741,7 +926,10 @@ fn protection(
         &run.enrollment()?,
         obligation,
         archive.clone(),
-        path("CLOCK")?,
+        match &run.original_clock {
+            Some(path) => path.clone(),
+            None => path("CLOCK")?,
+        },
         180,
     )
     .map_err(|_| "S19_ORIGINAL_PROTECTION_SOURCE")?;

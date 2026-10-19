@@ -53,6 +53,11 @@ pub struct Config {
     pub metrics_token: PathBuf,
     pub abci_address: SocketAddr,
     pub api_address: SocketAddr,
+    /// Explicit owner-private public API backend for an exact onion mapping.
+    /// When selected, the ordinary API TCP listener is not opened. This never
+    /// selects or exports owner/guard/consensus IPC, and grants no API authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_api_unix: Option<PathBuf>,
     pub engine_rpc: SocketAddr,
     pub engine_node_id: String,
     pub anchor_sync: anchor_sync::Config,
@@ -171,6 +176,9 @@ pub fn read_config(path: &Path) -> Result<Config> {
     let distinct = BTreeSet::from([config.abci_address, config.api_address, config.engine_rpc]);
     if distinct.len() != 3 {
         return Err(Code::Malformed);
+    }
+    if let Some(path) = &config.private_api_unix {
+        cec_api::http::validate_unix_listener_path(path)?;
     }
     anchor_sync::peer_hint::validate_sources(
         &config.anchor_sync.sources,
@@ -341,6 +349,11 @@ where
     App: cec_abci::NativeApplication,
     Wrap: FnOnce(CecApplication) -> App,
 {
+    // Fail before opening durable state if an explicitly selected private API
+    // backend cannot be created safely. There is no TCP fallback on failure.
+    if let Some(path) = &config.private_api_unix {
+        cec_api::http::validate_unix_listener_path(path)?;
+    }
     let profile = ProfileFiles::load(&config.profile_dir).map_err(|_| Code::SafetyHalt)?;
     let genesis = load_admitted_genesis(&config, profile.artifacts())?;
     // Reject incompatible readers before opening durable state or listeners.
@@ -546,13 +559,27 @@ where
     #[cfg(test)]
     let _w08_monitor = crate::w08_gate::attach(&node).await?;
     let api_node = node.clone();
-    let api = cec_api::http::serve(
-        config.api_address,
-        api_limits.max_body_bytes,
-        api_limits.max_connections,
-        move |request, authorization| api_node.clone().api(request, authorization),
-    )
-    .await?;
+    // Select exactly one public API transport, preserving the aggregate request
+    // allocation/concurrency bound across TCP development and private Unix mode.
+    let (api, private_api) = if let Some(path) = &config.private_api_unix {
+        let private_api = cec_api::http::serve_unix(
+            path,
+            api_limits.max_body_bytes,
+            api_limits.max_connections,
+            move |request, authorization| api_node.clone().api(request, authorization),
+        )
+        .await?;
+        (None, Some(private_api))
+    } else {
+        let api = cec_api::http::serve(
+            config.api_address,
+            api_limits.max_body_bytes,
+            api_limits.max_connections,
+            move |request, authorization| api_node.clone().api(request, authorization),
+        )
+        .await?;
+        (Some(api), None)
+    };
     let recovery_relay = tokio::spawn(crate::recovery::drive(node.clone()));
     let mut tasks = tokio::task::JoinSet::new();
     let mut collectors = tokio::task::JoinSet::new();
@@ -660,7 +687,7 @@ where
     });
     println!(
         "{}",
-        serde_json::json!({"status":"READY","api_address":api.address,"config_hash_hex":hex::encode(node.context.config),"mode":if node.descriptor.mode()==Mode::Cec{"cec"}else{"bft-control"}})
+        serde_json::json!({"status":"READY","api_address":api.as_ref().map(|server| server.address),"private_api_unix_enabled":private_api.is_some(),"config_hash_hex":hex::encode(node.context.config),"mode":if node.descriptor.mode()==Mode::Cec{"cec"}else{"bft-control"}})
     );
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|_| Code::Unavailable)?;
@@ -712,7 +739,12 @@ where
     let _ = relay.await;
     monitor.abort();
     let _ = monitor.await;
-    api.shutdown().await;
+    if let Some(api) = api {
+        api.shutdown().await;
+    }
+    if let Some(private_api) = private_api {
+        private_api.shutdown().await;
+    }
     collectors.abort_all();
     tasks.abort_all();
     while collectors.join_next().await.is_some() {}

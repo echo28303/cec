@@ -403,6 +403,7 @@ impl Plan {
                 w,
                 v,
                 RuntimeBackendConfig {
+                    private_network: None,
                     endpoints: vec![endpoint.unwrap_or(c.api_address)],
                     rpc_timeout: Duration::from_secs(5),
                     job_timeout: TIMEOUT,

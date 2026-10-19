@@ -1,0 +1,622 @@
+#!/usr/bin/env python3
+"""Finite S23 service lifecycle on the retained, isolated Chutney topology.
+
+Only exact public-service Unix sockets enter this namespace. The owner controls
+stop/restart through a bounded private file protocol; no wallet secrets or generic
+forwarding service are mounted. Run only through the maintained private capture.
+"""
+import argparse
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import select
+import signal
+import socket
+import stat
+import struct
+import subprocess
+import time
+
+import cec_tor as tor
+
+PORTS = tuple(range(81, 87))
+MAX_SECONDS = 14400
+REFRESH_SECONDS = 180
+TOR_BINARY = Path('/tools/tor-0.4.9.14/src/app/tor')
+CONSENSUS_KEY = b'dir/status-vote/current/consensus-microdesc'
+REFRESH_CODES = frozenset('TOR_REFRESH_' + name for name in (
+    'INPUT', 'PROCESS', 'DEADLINE', 'CONTROL', 'CONSENSUS', 'BOOTSTRAP', 'STOP',
+    'TOPOLOGY', 'OTHER_PROCESS', 'RETAINED_STATE', 'ARGUMENTS', 'CONTROL_IO',
+    'CONVERGENCE', 'CONFIGURATION', 'NETWORK_LOAD', 'START', 'UNKNOWN',
+    'STOP_WAIT', 'STOP_REAP', 'STOP_DIAGNOSTIC'))
+
+
+class RefreshDeadline(RuntimeError):
+    def __init__(self, last_stage):
+        super().__init__('TOR_REFRESH_DEADLINE')
+        self.last_stage = last_stage
+
+
+def retained_file(path, maximum):
+    """Bounded, owner-only retained input; never export its bytes."""
+    path = Path(path)
+    tor.require(not path.is_symlink(), 'TOR_REFRESH_INPUT')
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as source:
+        metadata = os.fstat(source.fileno())
+        tor.require(stat.S_ISREG(metadata.st_mode) and metadata.st_uid == os.getuid()
+                    and metadata.st_mode & 0o077 == 0 and metadata.st_nlink == 1
+                    and metadata.st_size <= maximum, 'TOR_REFRESH_INPUT')
+        raw = source.read(maximum + 1)
+        tor.require(len(raw) == metadata.st_size, 'TOR_REFRESH_INPUT')
+        return raw
+
+
+def node_identity(node):
+    """Chutney pid files alone do not establish process ownership."""
+    pid = node._controller.getPid()
+    tor.require(type(pid) is int and pid > 1, 'TOR_REFRESH_PROCESS')
+    process = Path('/proc') / str(pid)
+    before = (process / 'stat').read_text().rsplit(')', 1)[1].split()
+    tor.require(before[0] != 'Z' and process.stat().st_uid == os.getuid()
+                and (process / 'exe').resolve(strict=True) == TOR_BINARY
+                and (process / 'cmdline').read_bytes().split(b'\0') ==
+                    [os.fsencode(TOR_BINARY), b'-f', os.fsencode(node.torrc_path), b''],
+                'TOR_REFRESH_PROCESS')
+    after = (process / 'stat').read_text().rsplit(')', 1)[1].split()
+    tor.require(before[19] == after[19], 'TOR_REFRESH_PROCESS')
+    return pid, before[19]
+
+
+def control_reply(stream, command, deadline, shutdown_eof=False):
+    """One bounded synchronous command, no events, with an absolute deadline."""
+    remaining = deadline - time.monotonic()
+    tor.require(remaining > 0, 'TOR_REFRESH_DEADLINE')
+    stream.settimeout(min(2, remaining))
+    stream.sendall(command + b'\r\n')
+    raw = bytearray()
+    while True:
+        remaining = deadline - time.monotonic()
+        tor.require(remaining > 0, 'TOR_REFRESH_DEADLINE')
+        stream.settimeout(min(2, remaining))
+        part = stream.recv(65536)
+        # Tor documents that a shutdown reply may not reach the controller.
+        # This narrow EOF exception never establishes exit; the caller must
+        # separately observe its identity-bound pidfd and complete reaping.
+        if not part and shutdown_eof and b'250 OK\r\n'.startswith(raw):
+            return b''
+        tor.require(part and len(raw) + len(part) <= 2 * 1024 * 1024,
+                    'TOR_REFRESH_CONTROL')
+        raw.extend(part)
+        tor.require(raw[:3] == b'250'[:min(len(raw), 3)], 'TOR_REFRESH_CONTROL')
+        if raw == b'250 OK\r\n' or raw.endswith(b'\r\n250 OK\r\n'):
+            return bytes(raw)
+
+
+def consensus_stamp(raw, now):
+    """Freshness/consistency DATA, not a replacement for Tor signature checks."""
+    text = raw.replace(b'\r\n', b'\n')
+    tor.require(text.startswith(b'network-status-version 3 microdesc\n'),
+                'TOR_REFRESH_CONSENSUS')
+    times = []
+    for name in (b'valid-after', b'fresh-until', b'valid-until'):
+        values = re.findall(rb'^' + name + rb' (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)$',
+                            text, re.M)
+        tor.require(len(values) == 1, 'TOR_REFRESH_CONSENSUS')
+        times.append(datetime.strptime(values[0].decode('ascii'), '%Y-%m-%d %H:%M:%S')
+                     .replace(tzinfo=timezone.utc).timestamp())
+    tor.require(times[0] <= now < times[1] <= times[2], 'TOR_REFRESH_CONSENSUS')
+    # Signature ordering can differ; compare all signed content, including SRVs,
+    # router flags, consensus parameters and timing. Tor owns authentication.
+    body, separator, _ = text.partition(b'\ndirectory-signature ')
+    tor.require(separator, 'TOR_REFRESH_CONSENSUS')
+    return tuple(times), hashlib.sha256(body).digest()
+
+
+@contextmanager
+def authenticated_control(node, identity, deadline):
+    tor.require(node_identity(node) == identity, 'TOR_REFRESH_PROCESS')
+    endpoint = node.controlsocket
+    tor.require(endpoint == node.dir / 'control', 'TOR_REFRESH_CONTROL')
+    metadata = endpoint.lstat()
+    tor.require(stat.S_ISSOCK(metadata.st_mode) and metadata.st_uid == os.getuid()
+                and metadata.st_mode & 0o077 == 0, 'TOR_REFRESH_CONTROL')
+    cookie = retained_file(node.dir / 'control_auth_cookie', 32)
+    tor.require(len(cookie) == 32, 'TOR_REFRESH_CONTROL')
+    with socket.socket(socket.AF_UNIX) as stream:
+        remaining = deadline - time.monotonic()
+        tor.require(remaining > 0, 'TOR_REFRESH_DEADLINE')
+        stream.settimeout(min(2, remaining))
+        stream.connect(str(endpoint))
+        peer = struct.unpack('3i', stream.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        tor.require(peer[0] == identity[0] and peer[1] == os.getuid(), 'TOR_REFRESH_CONTROL')
+        tor.require(control_reply(stream, b'AUTHENTICATE ' + cookie.hex().encode(), deadline)
+                    == b'250 OK\r\n', 'TOR_REFRESH_CONTROL')
+        tor.require(node_identity(node) == identity, 'TOR_REFRESH_PROCESS')
+        yield stream
+
+
+def authenticated_consensus(node, deadline):
+    identity = node_identity(node)
+    with authenticated_control(node, identity, deadline) as stream:
+        bootstrap = control_reply(stream, b'GETINFO status/bootstrap-phase', deadline)
+        tor.require(re.fullmatch(rb'250-status/bootstrap-phase=[^\r\n]*\bPROGRESS=100\b[^\r\n]*'
+                                 rb'\r\n250 OK\r\n', bootstrap), 'TOR_REFRESH_BOOTSTRAP')
+        tor.require(control_reply(stream, b'GETINFO status/enough-dir-info', deadline)
+                    == b'250-status/enough-dir-info=1\r\n250 OK\r\n', 'TOR_REFRESH_BOOTSTRAP')
+        reply = control_reply(stream, b'GETINFO ' + CONSENSUS_KEY, deadline)
+    prefix = b'250+' + CONSENSUS_KEY + b'=\r\n'
+    suffix = b'\r\n.\r\n250 OK\r\n'
+    tor.require(reply.startswith(prefix) and reply.endswith(suffix), 'TOR_REFRESH_CONTROL')
+    consensus = reply[len(prefix):-len(suffix)].replace(b'\r\n..', b'\r\n.') + b'\n'
+    now = time.time()
+    stamp = consensus_stamp(consensus, now)
+    # GETINFO reads Tor's cache. Also bind the exact retained restart input.
+    # Neither a file timestamp nor an unauthenticated file alone is readiness:
+    # require the owned Tor's authenticated, fully bootstrapped control state.
+    tor.require(stamp == consensus_stamp(
+        retained_file(node.dir / 'cached-microdesc-consensus', 2 * 1024 * 1024), now)
+                and node_identity(node) == identity, 'TOR_REFRESH_CONSENSUS')
+    return stamp
+
+
+def fresh_pair(service, client, deadline):
+    last_stage = 'TOR_REFRESH_CONVERGENCE'
+    while True:
+        if time.monotonic() >= deadline:
+            raise RefreshDeadline(last_stage)
+        try:
+            if authenticated_consensus(service, deadline) == authenticated_consensus(client, deadline):
+                return
+            last_stage = 'TOR_REFRESH_CONVERGENCE'
+        except (OSError, RuntimeError, ValueError) as error:
+            # Startup/control/cache convergence may be transient; no process is
+            # signaled until both owned Tor instances satisfy all checks.
+            code = str(error)
+            last_stage = code if code in REFRESH_CODES else 'TOR_REFRESH_CONTROL_IO'
+        time.sleep(min(.2, max(0, deadline - time.monotonic())))
+
+
+def shutdown_state(identity):
+    """Only typed stop diagnostics; never retain status text or signal masks."""
+    process = Path('/proc') / str(identity[0])
+    try:
+        with (process / 'stat').open('rb') as source:
+            fields = source.read(8193).rsplit(b')', 1)[1].split()
+        if len(fields) < 20 or fields[19].decode('ascii') != identity[1]:
+            return {'state': 'IDENTITY_CHANGED', 'sigint_blocked': None}
+        state = fields[0].decode('ascii')
+        if state not in ('R', 'S', 'D', 'Z', 'T', 't', 'X', 'x', 'K', 'W', 'P', 'I'):
+            state = 'UNKNOWN'
+        with (process / 'status').open('rb') as source:
+            raw = source.read(8193)
+        masks = re.findall(rb'^SigBlk:\s*([0-9a-fA-F]{1,16})$', raw, re.M)
+        blocked = bool(int(masks[0], 16) & (1 << (signal.SIGINT - 1))) if len(masks) == 1 else None
+        return {'state': state, 'sigint_blocked': blocked}
+    except FileNotFoundError:
+        return {'state': 'ABSENT', 'sigint_blocked': None}
+    except (OSError, ValueError, IndexError):
+        return {'state': 'UNKNOWN', 'sigint_blocked': None}
+
+
+def stop_one_service(node, identity, deadline, evidence):
+    # Upstream SIGNAL SHUTDOWN activates the graceful SIGINT callback directly
+    # in Tor's event loop. No OS-signal, kill or timeout-escalation fallback.
+    fd = os.pidfd_open(identity[0])
+    before = {'state': 'UNKNOWN', 'sigint_blocked': None}
+    try:
+        tor.require(node_identity(node) == identity, 'TOR_REFRESH_PROCESS')
+        before = shutdown_state(identity)
+        stop_deadline = min(deadline, time.monotonic() + 15)
+        with authenticated_control(node, identity, stop_deadline) as stream:
+            reply = control_reply(stream, b'SIGNAL SHUTDOWN', stop_deadline, shutdown_eof=True)
+            tor.require(reply in (b'', b'250 OK\r\n'), 'TOR_REFRESH_CONTROL')
+        poller = select.poll()
+        poller.register(fd, select.POLLIN)
+        while True:
+            events = poller.poll(100)
+            if events:
+                tor.require(any(descriptor == fd and flags & select.POLLIN
+                                for descriptor, flags in events), 'TOR_REFRESH_STOP_WAIT')
+                break
+            tor.require(time.monotonic() < stop_deadline, 'TOR_REFRESH_STOP_WAIT')
+        # Let the existing namespace init reap it before Chutney's cleanup.
+        while (Path('/proc') / str(identity[0])).exists():
+            tor.require(time.monotonic() < stop_deadline, 'TOR_REFRESH_STOP_REAP')
+            time.sleep(.05)
+    except BaseException as error:
+        code = str(error)
+        value = {'schema': 'cec-tor-service-stop-diagnostic-v1',
+                 'stage': code if code in REFRESH_CODES else 'TOR_REFRESH_STOP_DIAGNOSTIC',
+                 'before': before, 'after': shutdown_state(identity)}
+        with (evidence / 'shutdown-failure.json').open('x') as output:
+            json.dump(value, output, sort_keys=True)
+            output.write('\n')
+        if code not in REFRESH_CODES:
+            raise RuntimeError('TOR_REFRESH_STOP_DIAGNOSTIC') from None
+        raise
+    finally:
+        os.close(fd)
+    node._controller.cleanupRunFiles()
+
+
+def restart_fresh_service(network, deadline, evidence):
+    """Exactly one HS restart per full start; never reset caches or identities."""
+    nodes = list(network.nodes)
+    expected = set((tor.RUN / 'net/nodes').glob('*/torrc'))
+    tor.require(len(nodes) == len(expected) == 9
+                and {node.torrc_path for node in nodes} == {p.resolve() for p in expected}
+                and sorted(node.tag for node in nodes) == ['a'] * 4 + ['c', 'h'] + ['r'] * 3
+                and all(node.config.backend.name == 'TOR'
+                        and node.config.launcher_backend.name == 'LOCAL'
+                        and Path(node.config.tor) == TOR_BINARY for node in nodes),
+                'TOR_REFRESH_TOPOLOGY')
+    services = [node for node in nodes if node.is_hs]
+    clients = [node for node in nodes if node.is_client and not node.is_hs]
+    tor.require(len(services) == len(clients) == 1, 'TOR_REFRESH_TOPOLOGY')
+    service, client = services[0], clients[0]
+    originals = {node.torrc_path: retained_file(node.torrc_path, 65536) for node in nodes}
+    onion = retained_file(service.dir / 'hidden_service/hostname', 128)
+    before = {node.torrc_path: node_identity(node) for node in nodes}
+    fresh_pair(service, client, deadline)
+    evidence.mkdir(mode=0o700)
+    # Chutney's launcher normally truncates these on every start. Preserve this
+    # startup's bounded diagnostics and PID bookkeeping before its extra restart.
+    def preserve(name, maximum):
+        path = service.dir / name
+        if path.exists():
+            raw = retained_file(path, maximum)
+            with (evidence / name).open('xb') as saved:
+                saved.write(raw)
+    for name in ('pid', 'pid.old'):
+        preserve(name, 32)
+    stop_one_service(service, before[service.torrc_path], deadline, evidence)
+    for name in ('tor.stdout', 'tor.stderr'):
+        preserve(name, 1024 * 1024)
+    tor.require(all(node_identity(node) == before[node.torrc_path]
+                    for node in nodes if node is not service), 'TOR_REFRESH_OTHER_PROCESS')
+    try:
+        service._controller.start()
+    except Exception:
+        raise RuntimeError('TOR_REFRESH_START') from None
+    tor.require(node_identity(service) != before[service.torrc_path], 'TOR_REFRESH_PROCESS')
+    fresh_pair(service, client, deadline)
+    tor.require(all(retained_file(node.torrc_path, 65536) == originals[node.torrc_path]
+                    and (node is service or node_identity(node) == before[node.torrc_path])
+                    for node in nodes)
+                and retained_file(service.dir / 'hidden_service/hostname', 128) == onion,
+                'TOR_REFRESH_RETAINED_STATE')
+
+
+def mapping(path, live):
+    tor.require(path.is_absolute() and path.resolve() == path, 'TOR_MAPPING_PATH')
+    info = path.lstat()
+    tor.require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                and info.st_mode & 0o077 == 0 and info.st_size <= 8192, 'TOR_MAPPING_FILE')
+    rows = json.loads(path.read_bytes())
+    tor.require(type(rows) is dict and set(rows) == {str(p) for p in PORTS}, 'TOR_MAPPING_PORTS')
+    result = {}
+    for port in PORTS:
+        value = rows[str(port)]
+        tor.require(type(value) is str, 'TOR_BACKEND_PATH')
+        endpoint = Path(value)
+        tor.require(endpoint.is_absolute() and endpoint.resolve() == endpoint
+                    and len(os.fsencode(endpoint)) < 108, 'TOR_BACKEND_PATH')
+        if live:
+            metadata = endpoint.lstat()
+            tor.require(stat.S_ISSOCK(metadata.st_mode) and metadata.st_uid == os.getuid()
+                        and metadata.st_mode & 0o077 == 0, 'TOR_BACKEND_SOCKET')
+        result[port] = endpoint
+    tor.require(len(set(result.values())) == len(PORTS), 'TOR_BACKEND_ALIAS')
+    return result
+
+
+def host(state, endpoints, seconds, prepare, control_name='service-control-01', mapping_generation=1,
+         config_generation=1):
+    os.umask(0o077)
+    selected = mapping(endpoints, live=not prepare)
+    state = state.absolute()
+    tor.require(state.resolve() == state, 'TOR_STATE_ALIAS')
+    tor.private_directory(state)
+    tor.require(1 <= mapping_generation <= 99, 'TOR_MAPPING_GENERATION')
+    outer_pin = state / ('service-backends.json' if mapping_generation == 1
+                         else f'service-backends-v{mapping_generation}.json')
+    exact = {str(port): str(path) for port, path in selected.items()}
+    if prepare and not outer_pin.exists():
+        with outer_pin.open('x') as output:
+            json.dump(exact, output, sort_keys=True)
+            output.write('\n')
+    else:
+        tor.require(json.loads(outer_pin.read_bytes()) == exact,
+                    'TOR_BACKEND_MAPPING_CHANGED')
+    command = tor.namespace_command(state)
+    command += ['--ro-bind', str(Path(__file__).resolve()), '/cec_tor_service.py',
+                '--dir', '/backends']
+    if not prepare:
+        for port, path in selected.items():
+            command += ['--ro-bind', str(path), f'/backends/p{port}.sock']
+    command += ['/usr/bin/python3', '/cec_tor_service.py', '--inside',
+                '--seconds', str(seconds), '--control-name', control_name,
+                '--mapping-generation', str(mapping_generation),
+                '--config-generation', str(config_generation)]
+    if prepare:
+        command += ['--prepare']
+    return subprocess.run(command, check=False, timeout=seconds + 700).returncode
+
+
+def pinned_configuration(prepare, generation=1):
+    root = tor.RUN
+    nodes = root / 'net/nodes'
+    paths = [root / 'topology.py', *sorted(nodes.glob('*/torrc'))]
+    tor.require(len(paths) == 10, 'TOR_RETAINED_TOPOLOGY')
+    current = lambda: {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
+                       for p in paths}
+    pin = root / 'service-config.json'
+    if prepare and not pin.exists():
+        original = json.loads((root / 'reviewed-config.json').read_bytes())
+        tor.require(current() == original, 'TOR_ORIGINAL_CONFIGURATION')
+        services = list(nodes.glob('*h/torrc'))
+        tor.require(len(services) == 1, 'TOR_SERVICE_COUNT')
+        service = services[0]
+        raw = service.read_text()
+        tor.require(raw.count('HiddenServicePort ') == 1
+                    and 'HiddenServicePort 80 unix:/run/s23/backend.sock' in raw,
+                    'TOR_ORIGINAL_SERVICE')
+        # Preserve the original configuration bytes as private historical evidence.
+        with (root / 'prerequisite-service-torrc').open('x') as saved:
+            saved.write(raw)
+        raw += ''.join(f'HiddenServicePort {p} unix:/backends/p{p}.sock\n' for p in PORTS)
+        service.write_text(raw)
+        with pin.open('x') as output:
+            json.dump(current(), output, sort_keys=True)
+            output.write('\n')
+    if generation >= 2:
+        next_pin = root / 'service-config-v2.json'
+        if prepare and not next_pin.exists():
+            tor.require(json.loads(pin.read_bytes()) == current(), 'TOR_SERVICE_CONFIG_CHANGED')
+            clients = list(nodes.glob('*c/torrc'))
+            tor.require(len(clients) == 1, 'TOR_CLIENT_COUNT')
+            client = clients[0]
+            old = 'SocksPort unix:/run/s23/socks OnionTrafficOnly IsolateSOCKSAuth'
+            raw = client.read_text()
+            tor.require(raw.count(old) == 1, 'TOR_ORIGINAL_SOCKS')
+            with (root / 'service-v1-client-torrc').open('x') as saved:
+                saved.write(raw)
+            (root / 'client').mkdir(mode=0o700)
+            client.write_text(raw.replace(old, old.replace('/socks ', '/client/socks ')))
+            with next_pin.open('x') as output:
+                json.dump(current(), output, sort_keys=True)
+                output.write('\n')
+        pin = next_pin
+        tor.private_directory(root / 'client')
+    if generation == 3:
+        next_pin = root / 'service-config-v3.json'
+        if prepare and not next_pin.exists():
+            tor.require(json.loads(pin.read_bytes()) == current(), 'TOR_SERVICE_CONFIG_CHANGED')
+            authorities = list(sorted(nodes.glob('*a/torrc')))
+            tor.require(len(authorities) == 4, 'TOR_AUTHORITY_COUNT')
+            saved = root / 'service-v2-authority-config'
+            saved.mkdir(mode=0o700)
+            for index, authority in enumerate(authorities):
+                raw = authority.read_text()
+                tor.require('TestingTorNetwork 1' in raw and 'AssumeReachable 1' in raw
+                            and 'AuthDirTestReachability ' not in raw, 'TOR_TEST_AUTHORITY_CONFIG')
+                with (saved / f'{index:02}.torrc').open('x') as output:
+                    output.write(raw)
+                # Tor 0.4.9 separates authority reachability from the relay's
+                # AssumeReachable. Match upstream Chutney's stated isolated
+                # rapid-bootstrap intent, retaining all genuine Tor protocols.
+                authority.write_text(raw + 'AuthDirTestReachability 0\n')
+            with next_pin.open('x') as output:
+                json.dump(current(), output, sort_keys=True)
+                output.write('\n')
+        pin = next_pin
+    tor.require(generation in (1, 2, 3), 'TOR_CONFIG_GENERATION')
+    tor.require(json.loads(pin.read_bytes()) == current(), 'TOR_SERVICE_CONFIG_CHANGED')
+    for path in paths[1:]:
+        raw = path.read_text()
+        tor.require('Sandbox 1' in raw and 'UseDefaultFallbackDirs 0' in raw
+                    and 'ServerDNSResolvConfFile /dev/null' in raw
+                    and 'ExitRelay 1' not in raw
+                    and 'HiddenServiceSingleHopMode 1' not in raw
+                    and 'HiddenServiceNonAnonymousMode 1' not in raw,
+                    'TOR_SERVICE_CONFIGURATION')
+        subprocess.run(['/tools/tor-0.4.9.14/src/app/tor', '--verify-config', '-f', str(path)],
+                       check=True, timeout=20)
+
+
+def retire_previous_namespace_pids(control):
+    """Preserve PID files which cannot identify processes in this new namespace.
+
+    Chutney's PID-only running check can mistake a recycled namespace PID for
+    a Tor process. This runs once before launching anything, never on RESUME.
+    Keys, Tor state, caches, configuration and logs remain in place.
+    """
+    for process in Path('/proc').iterdir():
+        if not process.name.isdecimal():
+            continue
+        try:
+            executable = os.readlink(process / 'exe')
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        tor.require(Path(executable).name != 'tor', 'TOR_NAMESPACE_ALREADY_RUNNING')
+    saved = control / 'previous-namespace-pids'
+    saved.mkdir(mode=0o700)
+    nodes = tor.RUN / 'net/nodes'
+    for index, config in enumerate(sorted(nodes.glob('*/torrc'))):
+        # Pinned Chutney TorNet.Node.pidfile is node.dir / 'pid'; Tor itself
+        # deliberately does not own a PidFile (RunAsDaemon 0).
+        path = config.parent / 'pid'
+        if path.exists():
+            info = path.lstat()
+            tor.require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                        and info.st_size <= 32 and info.st_mode & 0o077 == 0,
+                        'TOR_PID_FILE')
+            path.rename(saved / f'{index:02}.pid')
+
+
+def inside(seconds, prepare, control_name, generation=1):
+    os.umask(0o077)
+    tor.require(socket.if_nameindex() == [(1, 'lo')]
+                and len(Path('/proc/net/route').read_text().splitlines()) == 1
+                and not Path('/etc/resolv.conf').exists(), 'TOR_SERVICE_EGRESS_BOUNDARY')
+    pinned_configuration(prepare, generation)
+    if prepare:
+        return 0
+    env = {'PATH': '/usr/bin', 'HOME': '/nonexistent',
+           'PYTHONPATH': '/tools/chutney/lib', 'PYTHONDONTWRITEBYTECODE': '1'}
+    base = ['/tools/venv/bin/python', '-m', 'chutney.main', '--data-dir', str(tor.RUN / 'net')]
+
+    def chutney(*args, limit=120):
+        subprocess.run(base + list(args), check=True, timeout=limit, env=env)
+
+    refresh_sequence = 0
+
+    def start():
+        nonlocal refresh_sequence
+        # Pinned Chutney uses a 300s internal per-phase bootstrap ceiling.
+        # Let it produce its own terminal result before the outer process guard.
+        for phase, limit in ((1, 330), (2, 330)):
+            chutney('start', '--launch-phase', str(phase))
+            try:
+                chutney('wait_for_bootstrap', '--launch-phase', str(phase), limit=limit)
+            except subprocess.CalledProcessError:
+                # Retain public directory votes locally before stopping the
+                # failed namespace. Never print identities or vote contents.
+                diagnosis = control / f'bootstrap-phase-{phase}-votes'
+                diagnosis.mkdir(mode=0o700)
+                for index, config in enumerate(sorted((tor.RUN / 'net/nodes').glob('*a/torrc'))):
+                    ports = re.findall(r'^DirPort (?:127\.0\.0\.1:)?([0-9]+)$',
+                                       config.read_text(), re.M)
+                    tor.require(len(ports) == 1, 'TOR_DIAGNOSTIC_DIRECTORY_PORT')
+                    with socket.socket(socket.AF_INET) as stream:
+                        stream.settimeout(5)
+                        stream.connect(('127.0.0.1', int(ports[0])))
+                        stream.sendall(b'GET /tor/status-vote/current/authority HTTP/1.0\r\n\r\n')
+                        raw = bytearray()
+                        while part := stream.recv(65536):
+                            raw.extend(part)
+                            tor.require(len(raw) <= 2 * 1024 * 1024, 'TOR_DIAGNOSTIC_VOTE_BOUND')
+                    with (diagnosis / f'{index:02}.vote').open('xb') as output:
+                        output.write(raw)
+                raise
+        # Bootstrap can succeed using a retained, reasonably-live but expired
+        # consensus. Restart only the HS once its own authenticated Tor control
+        # and the client's agree on fresh consensus, so initial descriptors are
+        # rebuilt for current periods without changing keys/configuration.
+        remaining = min(REFRESH_SECONDS, int(deadline - time.monotonic()))
+        tor.require(remaining > 0, 'TOR_REFRESH_DEADLINE')
+        refresh_sequence += 1
+        tor.require(refresh_sequence <= 2, 'TOR_REFRESH_START')
+        subprocess.run(['/tools/venv/bin/python', '/cec_tor_service.py',
+                        '--restart-fresh-service', '--seconds', str(remaining),
+                        '--refresh-evidence', str(control / f'refresh-{refresh_sequence:02}'),
+                        '--config-generation', str(generation)],
+                       check=True, timeout=remaining + 5, env=env)
+        tor.require((tor.RUN / ('client/socks' if generation >= 2 else 'socks')).is_socket(),
+                    'TOR_SERVICE_SOCKS')
+
+    control = tor.RUN / control_name
+    tor.private_directory(control)
+    tor.require(not any(control.iterdir()), 'TOR_CONTROL_GENERATION_NOT_EMPTY')
+    retire_previous_namespace_pids(control)
+    deadline = time.monotonic() + seconds
+    running = False
+    stopped_once = False
+    restarted_once = False
+    try:
+        start()
+        running = True
+        (control / 'ready').write_bytes(b'TOR_READY\n')
+        for sequence in range(1, 5):
+            request = control / f'{sequence:02}.request'
+            while not request.exists():
+                tor.require(time.monotonic() < deadline, 'TOR_SERVICE_DEADLINE')
+                time.sleep(.1)
+            info = request.lstat()
+            tor.require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                        and info.st_size <= 16 and info.st_mode & 0o077 == 0,
+                        'TOR_SERVICE_CONTROL')
+            action = request.read_bytes()
+            if action == b'OUTAGE\n' and running and not stopped_once:
+                chutney('stop', limit=45)
+                running, stopped_once = False, True
+            elif action == b'RESUME\n' and not running and stopped_once and not restarted_once:
+                pinned_configuration(False, generation)
+                start()
+                running, restarted_once = True, True
+            elif action == b'STOP\n':
+                chutney('stop', limit=45)
+                running = False
+            else:
+                raise RuntimeError('TOR_SERVICE_CONTROL_TRANSITION')
+            with (control / f'{sequence:02}.complete').open('xb') as output:
+                output.write(b'TOR_CONTROL_COMPLETE\n')
+            if action == b'STOP\n':
+                return 0
+        raise RuntimeError('TOR_SERVICE_CONTROL_BOUND')
+    finally:
+        # Also covers a partial start; namespace teardown reaps residual children.
+        try:
+            chutney('stop', limit=45)
+        finally:
+            (control / 'ready').unlink(missing_ok=True)
+            with (control / 'closed').open('xb') as output:
+                output.write(b'TOR_SERVICE_CLOSED\n')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--state', type=Path)
+    parser.add_argument('--backends', type=Path)
+    parser.add_argument('--inside', action='store_true')
+    parser.add_argument('--restart-fresh-service', action='store_true')
+    parser.add_argument('--refresh-evidence', type=Path)
+    parser.add_argument('--prepare', action='store_true')
+    parser.add_argument('--seconds', type=int, default=7200)
+    parser.add_argument('--control-name', default='service-control-01')
+    parser.add_argument('--mapping-generation', type=int, default=1)
+    parser.add_argument('--config-generation', type=int, default=1)
+    args = parser.parse_args()
+    tor.require(1 <= args.seconds <= MAX_SECONDS, 'TOR_SERVICE_TIMEOUT')
+    tor.require(re.fullmatch(r'[a-z][a-z0-9-]{0,31}', args.control_name) is not None,
+                'TOR_CONTROL_GENERATION_NAME')
+    if args.restart_fresh_service:
+        stage = 'TOR_REFRESH_ARGUMENTS'
+        try:
+            tor.require(not args.inside and not args.prepare
+                        and args.state is None and args.backends is None
+                        and args.seconds <= REFRESH_SECONDS and args.refresh_evidence is not None
+                        and args.refresh_evidence.name in ('refresh-01', 'refresh-02')
+                        and args.refresh_evidence.parent.parent == tor.RUN
+                        and args.refresh_evidence.resolve() == args.refresh_evidence,
+                        'TOR_REFRESH_ARGUMENTS')
+            tor.private_directory(args.refresh_evidence.parent)
+            # The pinned Chutney library and its existing dependencies are in
+            # this venv; the namespace's main Python intentionally has none.
+            from chutney.TorNet import Network
+            deadline = time.monotonic() + args.seconds
+            stage = 'TOR_REFRESH_CONFIGURATION'
+            pinned_configuration(False, args.config_generation)
+            stage = 'TOR_REFRESH_NETWORK_LOAD'
+            network = Network.from_data_dir(tor.RUN / 'net')
+            stage = 'TOR_REFRESH_UNKNOWN'
+            restart_fresh_service(network, deadline, args.refresh_evidence)
+        except BaseException as error:
+            code = str(error)
+            print(code if isinstance(error, RuntimeError) and code in REFRESH_CODES else stage)
+            if isinstance(error, RefreshDeadline) and error.last_stage in REFRESH_CODES:
+                print(error.last_stage)
+            raise SystemExit(10)
+        print('TOR_SERVICE_FRESH_RESTART_COMPLETE')
+        raise SystemExit(0)
+    tor.require(args.refresh_evidence is None, 'TOR_SERVICE_ARGUMENTS')
+    if args.inside:
+        raise SystemExit(inside(args.seconds, args.prepare, args.control_name, args.config_generation))
+    tor.require(args.state is not None and args.backends is not None, 'TOR_SERVICE_ARGUMENTS')
+    raise SystemExit(host(args.state, args.backends, args.seconds, args.prepare,
+                         args.control_name, args.mapping_generation, args.config_generation))

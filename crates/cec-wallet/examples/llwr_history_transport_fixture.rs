@@ -229,6 +229,7 @@ mod tests {
     }
     fn history_config(server: &Server, cache: PathBuf) -> HistoryConfig {
         HistoryConfig {
+            private_network: None,
             address: server.address,
             cache,
             request_timeout: Duration::from_secs(5),

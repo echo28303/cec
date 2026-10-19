@@ -637,6 +637,7 @@ fn run_sync_cost_retained_from(
     private_dir(&cache);
     let source = &backend.config;
     let config = Arc::new(RuntimeBackendConfig {
+        private_network: None,
         endpoints: vec![server.address],
         rpc_timeout: Duration::from_secs(30),
         job_timeout: Duration::from_secs(1800),

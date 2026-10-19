@@ -1337,6 +1337,7 @@ fn worker() -> Result<()> {
         WalletV2::from_store(store),
         view,
         RuntimeBackendConfig {
+            private_network: None,
             endpoints: vec![public.api_address],
             rpc_timeout: Duration::from_secs(30),
             job_timeout: remaining,

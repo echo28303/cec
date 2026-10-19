@@ -785,23 +785,64 @@ pub(crate) fn coordinator_request_for_capacity(
     body: &[u8],
     capacity: Capacity,
 ) -> Result<Vec<u8>> {
-    use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
     cec_abci::pndr_transport::UnixTransport::new(endpoint).map_err(|_| Error::Authority)?;
     let request_limit = ((3 + capacity.max_members()) * (65536 + 6) + 1).max(8 * 1024 * 1024);
     if body.len() > request_limit {
         return Err(Error::Incomplete);
     }
-    let mut stream = UnixStream::connect(endpoint).map_err(|_| Error::Authority)?;
-    // S19 original discovery audits every retained object in both finite
-    // catalogs. Give that new DATA operation the same finite budget as the
-    // native publication transport; existing operations retain their budget.
-    let seconds = if op == 32 && capacity == Capacity::S18LabV1 {
-        600
+    let stream = UnixStream::connect(endpoint).map_err(|_| Error::Authority)?;
+    coordinator_exchange(
+        stream,
+        op,
+        body,
+        capacity,
+        coordinator_timeout(op, capacity),
+    )
+}
+const S23_UPLOAD_ACK: &[u8] = b"PNDRS23UPLOAD\x01";
+fn check_upload_only_ack(raw: &[u8]) -> Result<()> {
+    if raw == S23_UPLOAD_ACK {
+        Ok(())
     } else {
-        120
-    };
-    let timeout = Some(std::time::Duration::from_secs(seconds));
+        Err(Error::Authority)
+    }
+}
+/// An acknowledgement is not protection evidence. The caller still refreshes
+/// its independently challenged SocketProtectionSource before release.
+pub(crate) fn coordinator_upload_only(
+    endpoint: &std::path::Path,
+    body: &[u8],
+    capacity: Capacity,
+) -> Result<()> {
+    if capacity != Capacity::S18LabV1 {
+        return Err(Error::Domain);
+    }
+    check_upload_only_ack(&coordinator_request_for_capacity(
+        endpoint, 34, body, capacity,
+    )?)
+}
+fn coordinator_timeout(op: u8, capacity: Capacity) -> std::time::Duration {
+    // The extended profile's upload reply, challenged evidence and discovery
+    // all read the complete finite provider catalogs/objects through Tor.
+    // Keep the established native-publication budget; legacy stays unchanged.
+    std::time::Duration::from_secs(
+        if capacity == Capacity::S18LabV1 && matches!(op, 18 | 21 | 32 | 34) {
+            600
+        } else {
+            120
+        },
+    )
+}
+fn coordinator_exchange(
+    mut stream: std::os::unix::net::UnixStream,
+    op: u8,
+    body: &[u8],
+    capacity: Capacity,
+    timeout: std::time::Duration,
+) -> Result<Vec<u8>> {
+    use std::io::{Read, Write};
+    let timeout = Some(timeout);
     stream
         .set_read_timeout(timeout)
         .and_then(|_| stream.set_write_timeout(timeout))
@@ -1113,5 +1154,126 @@ mod evidence_wire_tests {
             decode_evidence(&raw, &pair, &enrollments, &challenges),
             Err(Error::Incomplete)
         ));
+    }
+    #[test]
+    fn coordinator_upload_only_ack_is_exact_and_cannot_replace_challenged_evidence() {
+        assert_eq!(check_upload_only_ack(S23_UPLOAD_ACK), Ok(()));
+        for length in 0..S23_UPLOAD_ACK.len() {
+            assert_eq!(
+                check_upload_only_ack(&S23_UPLOAD_ACK[..length]),
+                Err(Error::Authority)
+            );
+        }
+        let mut extended = S23_UPLOAD_ACK.to_vec();
+        extended.push(0);
+        assert_eq!(check_upload_only_ack(&extended), Err(Error::Authority));
+        for index in 0..S23_UPLOAD_ACK.len() {
+            let mut changed = S23_UPLOAD_ACK.to_vec();
+            changed[index] ^= 1;
+            assert_eq!(check_upload_only_ack(&changed), Err(Error::Authority));
+        }
+        let (evidence, pair, enrollments, challenges) =
+            packet_for_capacity(1501, Capacity::S18LabV1, [0, 0]);
+        assert!(decode_evidence(&evidence, &pair, &enrollments, &challenges).is_ok());
+        assert_eq!(check_upload_only_ack(&evidence), Err(Error::Authority));
+        assert!(decode_evidence(S23_UPLOAD_ACK, &pair, &enrollments, &challenges).is_err());
+        // Unsupported legacy upload-only fails before any socket connection.
+        assert_eq!(
+            coordinator_upload_only(
+                std::path::Path::new("/absent/socket"),
+                &[],
+                Capacity::Legacy
+            ),
+            Err(Error::Domain)
+        );
+    }
+    #[test]
+    fn coordinator_socket_budget_preserves_legacy_and_bounds_extended_evidence() {
+        use std::{
+            io::{Read, Write},
+            os::unix::net::UnixStream,
+            time::Duration,
+        };
+        for op in [18, 21, 24, 32, 34] {
+            for capacity in [Capacity::Legacy, Capacity::S18LabV1] {
+                let seconds = if capacity == Capacity::S18LabV1 && matches!(op, 18 | 21 | 32 | 34) {
+                    600
+                } else {
+                    120
+                };
+                let (client, mut peer) = UnixStream::pair().unwrap();
+                let socket_options = client.try_clone().unwrap();
+                let worker = std::thread::spawn(move || {
+                    coordinator_exchange(
+                        client,
+                        op,
+                        b"component",
+                        capacity,
+                        coordinator_timeout(op, capacity),
+                    )
+                });
+                peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut request = vec![];
+                peer.read_to_end(&mut request).unwrap();
+                let mut expected = b"PNDR-NATIVE-COORD-v1\n".to_vec();
+                expected.push(op);
+                expected.extend(9u64.to_be_bytes());
+                expected.extend(b"component");
+                assert_eq!(request, expected);
+                assert_eq!(
+                    socket_options.read_timeout().unwrap(),
+                    Some(Duration::from_secs(seconds))
+                );
+                assert_eq!(
+                    socket_options.write_timeout().unwrap(),
+                    Some(Duration::from_secs(seconds))
+                );
+                peer.write_all(b"PNDR-NATIVE-COORD-RESULT-v1\n").unwrap();
+                peer.write_all(&[0]).unwrap();
+                let response = if op == 34 { S23_UPLOAD_ACK } else { b"OK" };
+                peer.write_all(&(response.len() as u64).to_be_bytes())
+                    .unwrap();
+                peer.write_all(response).unwrap();
+                peer.shutdown(std::net::Shutdown::Write).unwrap();
+                let raw = worker.join().unwrap().unwrap();
+                assert_eq!(raw, response);
+                if op == 34 {
+                    assert_eq!(check_upload_only_ack(&raw), Ok(()));
+                }
+            }
+        }
+    }
+    #[test]
+    fn coordinator_socket_reply_deadline_is_terminal_without_application_retry() {
+        use std::{
+            io::Read,
+            os::unix::net::UnixStream,
+            time::{Duration, Instant},
+        };
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let worker = std::thread::spawn(move || {
+            let started = Instant::now();
+            let result = coordinator_exchange(
+                client,
+                18,
+                b"component",
+                Capacity::S18LabV1,
+                Duration::from_millis(40),
+            );
+            (result, started.elapsed())
+        });
+        let mut request = vec![];
+        peer.read_to_end(&mut request).unwrap();
+        let mut expected = b"PNDR-NATIVE-COORD-v1\n".to_vec();
+        expected.push(18);
+        expected.extend(9u64.to_be_bytes());
+        expected.extend(b"component");
+        assert_eq!(request, expected);
+        // Keep the peer open without replying: exercise the real kernel read
+        // timeout, with a short private test budget instead of a long sleep.
+        let (result, elapsed) = worker.join().unwrap();
+        assert_eq!(result, Err(Error::Authority));
+        assert!(elapsed < Duration::from_secs(2));
     }
 }

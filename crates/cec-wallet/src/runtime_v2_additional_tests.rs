@@ -367,6 +367,7 @@ impl Rig {
         let download = checked(
             runtime_history::download_suffix(
                 &HistoryConfig {
+                    private_network: None,
                     address: c.api_address,
                     cache: c.history_cache.clone(),
                     request_timeout: Duration::from_secs(30),
@@ -779,6 +780,7 @@ impl Rig {
             let download = checked(
                 runtime_history::download_suffix(
                     &HistoryConfig {
+                        private_network: None,
                         address: o.address,
                         cache: o.cache.clone(),
                         request_timeout: Duration::from_secs(30),
@@ -865,6 +867,7 @@ fn make_backend(
             w,
             v,
             RuntimeBackendConfig {
+                private_network: None,
                 endpoints: vec![p.config(false).api_address],
                 rpc_timeout: Duration::from_secs(30),
                 job_timeout: Duration::from_secs(p.deadline_seconds),
@@ -1828,6 +1831,7 @@ fn recipient_successor(r: &mut Rig, incoming: [Id; 2], amount: u64, local: [u8; 
     let download = checked(
         runtime_history::download_suffix(
             &HistoryConfig {
+                private_network: None,
                 address: rc.api_address,
                 cache: rc.history_cache.clone(),
                 request_timeout: Duration::from_secs(30),
@@ -2279,6 +2283,7 @@ fn config_backend(
             w,
             v,
             RuntimeBackendConfig {
+                private_network: None,
                 endpoints: vec![c.api_address],
                 rpc_timeout: Duration::from_secs(30),
                 job_timeout: Duration::from_secs(p.deadline_seconds),

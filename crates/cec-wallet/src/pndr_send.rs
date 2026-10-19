@@ -16,7 +16,7 @@ use rand_core::{OsRng, RngCore};
 use rand_core_10::UnwrapErr;
 use sha2::{Digest, Sha256};
 use std::time::Duration;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 pub(crate) enum PndrBegin {
     Proof(PndrProofIntent),
@@ -36,6 +36,19 @@ pub(crate) struct PndrProofResult {
     genesis: Id,
     inputs: Vec<Id>,
     snapshot: CursorData,
+}
+/// An ephemeral result of the complete common release gate. It cannot be
+/// constructed or serialized by a caller, and never supplies a reusable allow
+/// flag: the private HTTP path rechecks its exact ESCAPE at every socket write.
+struct CheckedRelease {
+    bytes: Zeroizing<Vec<u8>>,
+    native_head: Id,
+    native_generation: u64,
+    escape: cec_core::pndr_send_protection::EscapeIntent,
+    decision: Vec<u8>,
+    checked_at: u64,
+    recipient_until: u64,
+    sender_until: u64,
 }
 impl PndrProofIntent {
     pub(crate) fn command_id(&self) -> Id {
@@ -641,6 +654,142 @@ impl WalletV2 {
         authority: &mut dyn crate::pndr_send_protection::EscapeAuthority,
         sink: &mut dyn std::io::Write,
     ) -> Result<()> {
+        let released = self.pndr_prepare_release(
+            view, crypto, command, protection, archive, native, authority,
+        )?;
+        // Any sink error stays possibly exposed. The complete original gate
+        // and this legacy sink contract are shared with the private path below.
+        sink.write_all(&released.bytes)
+            .map_err(|_| WalletError::Io)?;
+        sink.flush().map_err(|_| WalletError::Io)?;
+        Ok(())
+    }
+
+    /// Submit the exact retained private outbox at the real guarded HTTP write
+    /// boundary. The response is only an admission hint; authenticated native
+    /// history remains the sole authority for inclusion and final accounting.
+    pub(crate) fn pndr_submit_private(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        genesis: &cec_abci::genesis::ApplicationGenesis,
+        command: Id,
+        protection: &crate::pndr_send_protection::CheckedProtection,
+        archive: &crate::wallet_store::pndr_recovery::CheckedSenderArchive,
+        native: &cec_abci::pndr_publication::Authority,
+        selection: &crate::private_network::CheckedSelection,
+        max_response: usize,
+        timeout: Duration,
+    ) -> Result<cec_api::Response> {
+        if max_response == 0
+            || max_response > 64 * 1024 * 1024
+            || timeout.is_zero()
+            || timeout > Duration::from_secs(120)
+        {
+            return Err(WalletError::Request);
+        }
+        if !selection.matches_genesis(genesis)
+            || view.context() != genesis.ledger().context()
+            || view.genesis_hash() != genesis.ledger().genesis_hash()
+        {
+            return Err(WalletError::Network);
+        }
+        // This idempotent check refuses an absent or changed retained pin. Its
+        // prospective first-install rules forbid rerouting an existing intent.
+        self.store
+            .private_transport_pin(Some(selection.durable_pin()))?;
+        let mut authority =
+            crate::pndr_send_protection::NativeEscapeAuthority { authority: native };
+        let released = self.pndr_prepare_release(
+            view,
+            &genesis.crypto(),
+            command,
+            protection,
+            archive,
+            native,
+            &mut authority,
+        )?;
+        let request = cec_api::Request::SubmitPayment {
+            payment_b64: cec_api::encode(&released.bytes),
+        };
+        let mut guard_failure = None;
+        let response = {
+            let mut guard = || -> cec_api::Result<()> {
+                self.pndr_recheck_release(view, &released, protection, native, &mut authority)
+                    .map_err(|error| {
+                        guard_failure = Some(error);
+                        cec_api::Code::RecoveryGuarded
+                    })
+            };
+            // The connector never receives application bytes until SOCKS has
+            // succeeded. GuardedIo invokes this same gate again on every actual
+            // write, including later writes after backpressure or reply loss.
+            selection.post_guarded(&request, max_response, timeout, &mut guard)
+        };
+        if let Some(error) = guard_failure {
+            return Err(error);
+        }
+        // A transport failure cannot prove non-delivery, even when this local
+        // attempt failed during connect. The original conservative exposure,
+        // locks, candidate, frames, fees and counters remain unchanged.
+        response.map_err(|_| WalletError::Io)
+    }
+
+    fn pndr_recheck_release(
+        &mut self,
+        view: &VerifiedIncremental,
+        released: &CheckedRelease,
+        protection: &crate::pndr_send_protection::CheckedProtection,
+        native: &cec_abci::pndr_publication::Authority,
+        authority: &mut dyn crate::pndr_send_protection::EscapeAuthority,
+    ) -> Result<()> {
+        self.store.check_native_writable()?;
+        if self.store.generation() != released.native_generation
+            || view.selection_hash() != released.native_head
+        {
+            return Err(WalletError::JournalRollback);
+        }
+        self.store.check_joint_selection(released.native_head)?;
+        let (publication, generation, session) = native
+            .escape_context(released.native_head)
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        if publication != released.escape.publication
+            || generation != released.escape.generation
+            || session != released.escape.session
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        // This is the same exact intent, not a new permission. The real shared
+        // provider checks current writer/head/epoch, funded closure and current
+        // expiry before returning an existing record; its idempotent readback
+        // does not debit another ESCAPE transaction. A status precheck alone is
+        // deliberately not substituted for this genuine authority operation.
+        let decision = authority
+            .commit_escape(protection, &released.escape)
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        if decision.intent() != &released.escape
+            || decision.bytes() != released.decision.as_slice()
+            || decision.recorded_at() < released.checked_at
+            || decision.recorded_at() >= released.recipient_until
+            || decision.recorded_at() >= released.sender_until
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        if self.store.generation() != released.native_generation {
+            return Err(WalletError::JournalRollback);
+        }
+        self.store.check_joint_selection(released.native_head)
+    }
+
+    fn pndr_prepare_release(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        crypto: &NativeCrypto,
+        command: Id,
+        protection: &crate::pndr_send_protection::CheckedProtection,
+        archive: &crate::wallet_store::pndr_recovery::CheckedSenderArchive,
+        native: &cec_abci::pndr_publication::Authority,
+        authority: &mut dyn crate::pndr_send_protection::EscapeAuthority,
+    ) -> Result<CheckedRelease> {
         use crate::pndr_send_protection::{Role, Scope as ProtectedScope};
         use sha2::{Digest, Sha256};
         let context = self.pndr_context(view)?;
@@ -872,9 +1021,16 @@ impl WalletV2 {
         // command/candidate recovery lookup. No recursive local acknowledgement
         // publication is required. Any sink error stays possibly exposed and
         // never changes locks, fees, counters, candidate or retained frames.
-        sink.write_all(&row.bytes).map_err(|_| WalletError::Io)?;
-        sink.flush().map_err(|_| WalletError::Io)?;
-        Ok(())
+        Ok(CheckedRelease {
+            bytes: Zeroizing::new(row.bytes.clone()),
+            native_head: native_selection,
+            native_generation,
+            escape,
+            decision: decision.bytes().to_vec(),
+            checked_at: request.checked_at,
+            recipient_until: request.recipient_until,
+            sender_until: request.sender_until,
+        })
     }
     pub(crate) fn pndr_inspect_inclusion(
         &mut self,

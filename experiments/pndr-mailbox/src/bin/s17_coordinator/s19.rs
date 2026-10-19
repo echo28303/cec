@@ -102,6 +102,10 @@ fn save_sender(out: &mut Vec<u8>, s: &Service) -> Result<()> {
 /// Save once during original enrollment, before a financial candidate exists.
 pub(super) fn save_original(path: &Path, d: &Driver) -> Result<()> {
     l::need(l::is_s19_path(path) && d.publication_serial == 0 && d.upload.is_none())?;
+    l::write(path, &encode_original(d)?)
+}
+pub(super) fn encode_original(d: &Driver) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    l::need(d.publication_serial == 0 && d.upload.is_none())?;
     let mut out = zeroize::Zeroizing::new(KIT.to_vec());
     l::blob(&mut out, &checked(d.sender.pair.encode())?)?;
     l::blob(&mut out, &checked(d.recipient.pair.encode())?)?;
@@ -116,14 +120,14 @@ pub(super) fn save_original(path: &Path, d: &Driver) -> Result<()> {
         out.extend(recipient.sponsor.bytes());
     }
     l::need(out.len() <= 16 * 1024)?;
-    l::write(path, &out)
+    Ok(out)
 }
 
 #[cfg(test)]
 #[path = "s19_tests.rs"]
 mod tests;
 
-fn load_sender(
+pub(super) fn load_sender(
     r: &mut l::Cursor<'_>,
     pair: &w::Pair,
     domain: usize,
@@ -223,7 +227,7 @@ fn load_sender(
     })
 }
 
-fn load_recipient(
+pub(super) fn load_recipient(
     r: &mut l::Cursor<'_>,
     pair: &w::Pair,
     domain: usize,
@@ -278,6 +282,25 @@ fn load_original(
     existing: bool,
 ) -> Result<Driver> {
     l::need(l::is_s19_path(root) && l::is_s19_path(kit) && l::is_s19_path(&backend))?;
+    let raw = original_kit(kit)?;
+    load_original_bytes(&raw, root, backend, clock, worker, worker_hash, existing)
+}
+/// S23 callers supply only bytes opened by the original owner carrier worker.
+/// This decoder still independently verifies every original service credential.
+pub(super) fn load_original_bytes(
+    raw: &[u8],
+    root: &Path,
+    backend: PathBuf,
+    clock: PathBuf,
+    worker: &Path,
+    worker_hash: p::Id,
+    existing: bool,
+) -> Result<Driver> {
+    l::need(
+        (l::is_s19_path(root) && l::is_s19_path(&backend))
+            || (l::is_s23_path(root) && l::is_s23_path(&backend)),
+    )?;
+    l::need(raw.len() <= 16 * 1024)?;
     pndr_mailbox::private_root(root)?;
     l::need(
         existing
@@ -286,15 +309,14 @@ fn load_original(
                 .next()
                 .is_none(),
     )?;
-    let raw = original_kit(kit)?;
-    let binding = p::hash(&raw, &Metrics::default());
+    let binding = p::hash(raw, &Metrics::default());
     let binding_path = root.join("original-kit-binding");
     if existing {
         l::need(l::read(&binding_path, 32)?.as_slice() == binding)?;
     } else {
         l::write(&binding_path, &binding)?;
     }
-    let mut r = l::Cursor::new(&raw);
+    let mut r = l::Cursor::new(raw);
     r.tag(KIT)?;
     let pair = checked(w::Pair::parse_for_capacity(
         r.blob(4096)?,
@@ -409,7 +431,7 @@ pub(super) fn discover(d: &mut Driver) -> Result<Vec<u8>> {
 }
 fn discover_at(d: &mut Driver, stage: &mut u8) -> Result<Vec<u8>> {
     *stage = 1;
-    l::need(l::is_s19_path(&d.sender.work))?;
+    l::need(l::is_s19_path(&d.sender.work) || l::is_s23_path(&d.sender.work))?;
     let catalogs = [d.sender.catalog(0)?, d.sender.catalog(1)?];
     *stage = 2;
     let mut fetched: [Vec<Vec<u8>>; 2] = [vec![], vec![]];
@@ -584,7 +606,7 @@ fn discover_at(d: &mut Driver, stage: &mut u8) -> Result<Vec<u8>> {
 }
 
 pub(super) fn takeover(d: &mut Driver) -> Result<Vec<u8>> {
-    l::need(l::is_s19_path(&d.sender.work))?;
+    l::need(l::is_s19_path(&d.sender.work) || l::is_s23_path(&d.sender.work))?;
     let dir = d.sender.work.join("fence");
     l::need(
         d.upload.is_some()

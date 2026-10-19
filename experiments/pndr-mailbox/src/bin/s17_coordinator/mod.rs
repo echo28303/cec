@@ -14,6 +14,8 @@ mod delivery;
 mod native_batch_tests;
 mod s18;
 mod s19;
+#[path = "../../s23_coordinator.rs"]
+mod s23;
 use delivery::RecipientDelivery;
 
 const TAG: &[u8] = b"PNDRS17D\x01";
@@ -247,6 +249,37 @@ fn assemble_driver(
     br: l::Original,
     domains: [p::Id; 2],
 ) -> Result<Driver> {
+    assemble_driver_with_endpoints(
+        root,
+        alice,
+        clock,
+        owner_backend,
+        owner_worker_path,
+        owner_worker_hash,
+        originals,
+        a,
+        ar,
+        b,
+        br,
+        domains,
+        None,
+    )
+}
+fn assemble_driver_with_endpoints(
+    root: &Path,
+    alice: PathBuf,
+    clock: PathBuf,
+    owner_backend: PathBuf,
+    owner_worker_path: PathBuf,
+    owner_worker_hash: p::Id,
+    originals: [Vec<u8>; 2],
+    a: l::Original,
+    ar: l::Original,
+    b: l::Original,
+    br: l::Original,
+    domains: [p::Id; 2],
+    endpoints: Option<[PathBuf; 4]>,
+) -> Result<Driver> {
     let m = Arc::new(Metrics::default());
     let sender_pair = pair(
         originals[0]
@@ -270,15 +303,22 @@ fn assemble_driver(
         Store::open_with_clock(&o.root, m.clone(), Arc::new(l::LogicalClock(clock.clone())))?
             .enroll_publication(&sender_pair, i as u8, [0; 32])?;
     }
-    let sender = coordinator(
+    let mut sender = coordinator(
         sender_pair,
         [service(a), service(b)],
         root.join("send"),
         alice,
         clock.clone(),
     );
-    let recipient =
+    let mut recipient =
         RecipientDelivery::new(recipient_pair, [ar, br], root.join("recv"), clock.clone())?;
+    if let Some(endpoints) = endpoints {
+        l::need(l::is_s23_path(root) && endpoints.iter().all(|path| l::is_s23_path(path)))?;
+        sender.services[0].endpoint = endpoints[0].clone();
+        recipient.services[0].endpoint = endpoints[1].clone();
+        sender.services[1].endpoint = endpoints[2].clone();
+        recipient.services[1].endpoint = endpoints[3].clone();
+    }
     sender.private_dir(&sender.work)?;
     delivery::save_original(
         &root.join("sender-original"),
@@ -828,6 +868,13 @@ impl Driver {
         tx.encode()
     }
     fn objects(&mut self, body: &[u8]) -> Result<Vec<u8>> {
+        self.upload_objects(body)?;
+        self.evidence(None)
+    }
+    // Upload/admission only. The historical op18 wrapper still returns its
+    // complete evidence response. S23's explicitly authorized op34 separately
+    // acknowledges this phase and leaves fresh challenged evidence to op21.
+    fn upload_objects(&mut self, body: &[u8]) -> Result<()> {
         let mut r = l::Cursor::new(body);
         let n = r.byte()? as usize;
         l::need(upload_object_count_allowed(self.sender.pair.capacity, n))?;
@@ -924,7 +971,7 @@ impl Driver {
                 }
             }
         }
-        self.evidence(None)
+        Ok(())
     }
     fn evidence(&self, challenges: Option<&[p::Id; 4]>) -> Result<Vec<u8>> {
         let uploads = self.upload.as_ref().ok_or(Error::MissingObject)?;
@@ -1261,11 +1308,11 @@ impl Driver {
     }
     fn handle(&mut self, op: u8, body: &[u8]) -> Result<Vec<u8>> {
         match op {
-            32 if l::is_s19_path(&self.sender.work) => {
+            32 if l::is_s19_path(&self.sender.work) || l::is_s23_path(&self.sender.work) => {
                 l::need(body.is_empty())?;
                 s19::discover(self)
             }
-            33 if l::is_s19_path(&self.sender.work) => {
+            33 if l::is_s19_path(&self.sender.work) || l::is_s23_path(&self.sender.work) => {
                 l::need(body.is_empty())?;
                 s19::takeover(self)
             }
@@ -1458,6 +1505,9 @@ fn run() -> Result<()> {
     let args: Vec<_> = std::env::args_os().collect();
     l::need(args.len() == 2)?;
     let raw = l::read(Path::new(&args[1]), 8192)?;
+    if raw.starts_with(s23::TAG) {
+        return s23::run(&raw);
+    }
     if raw.starts_with(s19::TAG) {
         return s19::run(&raw);
     }

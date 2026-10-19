@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bounded loopback-only CEC lab with frozen scenario dispatch.
+"""Bounded explicit-local CEC lab with frozen scenario dispatch.
 
 The local generation plan is distinct from the original resolved input schema.
 Only explicit public artifacts and node/engine logs enter a sanitized report.
@@ -10,6 +10,7 @@ import base64
 import contextlib
 import fcntl
 import hashlib
+import http.client
 import ipaddress
 import importlib.util
 import json
@@ -21,6 +22,7 @@ import shutil
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import time
@@ -678,10 +680,101 @@ def request(address: str, body: dict, *, token: str | None = None, timeout: int 
     query = urllib.request.Request("http://" + address + "/v0", data=encoded(body), headers=headers, method="POST")
     with OPENER.open(query, timeout=timeout) as response:
         payload = response.read(MAX_RESPONSE + 1)
+    return api_payload(payload)
+
+
+def api_payload(payload: bytes) -> dict:
     require(len(payload) <= MAX_RESPONSE, "API_RESPONSE_LIMIT")
     value = json.loads(payload, object_pairs_hook=pairs)
-    require(value.get("ok") is True and value.get("code") is None and isinstance(value.get("data"), dict), "API_REJECTED")
+    require(type(value) is dict and value.get("ok") is True and value.get("code") is None
+            and isinstance(value.get("data"), dict), "API_REJECTED")
     return value["data"]
+
+
+def private_api_directory(path: Path) -> Path:
+    """Validate only an explicitly selected operational directory, not a tree."""
+    require(path.is_absolute() and path.resolve(strict=True) == path, "PRIVATE_API_DIRECTORY")
+    for item in (path, *path.parents):
+        require(not item.is_symlink(), "PRIVATE_API_DIRECTORY")
+    private(path, True)
+    return path
+
+
+def private_api_endpoint(root: Path, operator: str) -> Path:
+    require(type(operator) is str and re.fullmatch(r"v[0-9]{3}", operator) is not None,
+            "PRIVATE_API_OPERATOR")
+    private_api_directory(root)
+    parent = private_api_directory(root / operator)
+    path = parent / "api.sock"
+    require(len(os.fsencode(path)) < 108, "PRIVATE_API_PATH_LENGTH")
+    return path
+
+
+def checked_private_api_socket(path: Path) -> tuple[int, int]:
+    private_api_directory(path.parent)
+    require(path.is_absolute() and len(os.fsencode(path)) < 108, "PRIVATE_API_PATH_LENGTH")
+    metadata = path.lstat()
+    require(stat.S_ISSOCK(metadata.st_mode) and metadata.st_uid == os.geteuid()
+            and stat.S_IMODE(metadata.st_mode) == 0o600, "PRIVATE_API_SOCKET")
+    return metadata.st_dev, metadata.st_ino
+
+
+def request_unix(path: Path, body: dict, *, token: str | None = None, timeout: int = 5) -> dict:
+    """Controller/observer public API only. Never a wallet transport fallback.
+
+    HTTP parsing uses the standard library, response decoding shares the direct
+    client's bounds, and every socket operation shares one finite deadline.
+    No resolver, proxy environment, redirects or AF_INET socket is involved.
+    """
+    require(type(timeout) in (int, float) and 0 < timeout <= 120, "PRIVATE_API_TIMEOUT")
+    identity = checked_private_api_socket(path)
+    deadline = time.monotonic() + timeout
+
+    class DeadlineSocket(socket.socket):
+        def budget(self):
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError()
+            self.settimeout(left)
+
+        def recv_into(self, *args, **kwargs):
+            self.budget()
+            return super().recv_into(*args, **kwargs)
+
+        def sendall(self, *args, **kwargs):
+            self.budget()
+            return super().sendall(*args, **kwargs)
+
+    class UnixConnection(http.client.HTTPConnection):
+        def connect(self):
+            stream = DeadlineSocket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                stream.budget()
+                stream.connect(str(path))
+                credentials = stream.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
+                                               struct.calcsize("3i"))
+                require(struct.unpack("3i", credentials)[1] == os.geteuid()
+                        and checked_private_api_socket(path) == identity, "PRIVATE_API_PEER")
+                self.sock = stream
+            except BaseException:
+                stream.close()
+                raise
+
+    payload = encoded(body)
+    require(len(payload) <= MAX_RESPONSE, "API_REQUEST_LIMIT")
+    headers = {"Content-Type": "application/json", "Connection": "close"}
+    if token is not None:
+        headers["Authorization"] = "Bearer " + token
+    connection = UnixConnection("cec-local-api.invalid", timeout=timeout)
+    try:
+        connection.request("POST", "/v0", body=payload, headers=headers)
+        response = connection.getresponse()
+        require(200 <= response.status < 300, "API_REJECTED")
+        return api_payload(response.read(MAX_RESPONSE + 1))
+    except http.client.HTTPException:
+        raise LabError("PRIVATE_API_HTTP_MALFORMED") from None
+    finally:
+        connection.close()
 
 
 def immutable_file(run: Path, relative: str) -> Path:
@@ -885,8 +978,31 @@ class Run:
     def public_request(self, address: str, body: dict, *, timeout: int = 5) -> dict:
         context = getattr(self, "_context", None)
         if context is None:
-            return request(address, body, timeout=timeout)
+            return self._local_public_request(address, body, timeout=timeout)
         return context.call("request", self, address, body, timeout=timeout)
+
+    def _local_public_request(self, address: str, body: dict, *, token: str | None = None,
+                              timeout: int = 5) -> dict:
+        # Select from exact immutable operator input, never an untrusted response
+        # or an ambient proxy. Unix failure cannot reach the legacy TCP branch.
+        operators = [item for item in self.manifest["validators"] if item.get("api_address") == address]
+        root = self.manifest.get("private_api_unix_root")
+        if root is not None:
+            require(type(root) is str and len(operators) == 1, "PRIVATE_API_EXACT_OPERATOR_REQUIRED")
+        if len(operators) == 1:
+            operator = operators[0]
+            relative = operator["node_config"]
+            require(relative == f"validators/{operator['operator_id']}/node.json", "PRIVATE_API_NODE_CONFIG_PIN")
+            path = immutable_file(self.path, relative)
+            require(self.manifest["immutable_files_sha256"].get(relative) == digest(path),
+                    "PRIVATE_API_NODE_CONFIG_PIN")
+            config = read_json(path)
+            if root is not None:
+                endpoint = private_api_endpoint(Path(root), operator["operator_id"])
+                require(config.get("private_api_unix") == str(endpoint), "PRIVATE_API_CONFIG_BINDING")
+                return request_unix(endpoint, body, token=token, timeout=timeout)
+            require("private_api_unix" not in config, "PRIVATE_API_SELECTION_REQUIRED")
+        return request(address, body, token=token, timeout=timeout)
 
     def binary(self, name: str) -> str:
         return str(self.path / self.manifest["binaries"][name]["file"])
@@ -965,6 +1081,13 @@ class Run:
                     and config.get("config_hash_hex") == self.manifest["config_hash_hex"], "ANCHOR_NODE_CONFIG_CONTEXT")
             require(config.get("anchor_sync") == anchor_sync_config(self.path, self.manifest["run_id"], name, roster),
                     "ANCHOR_NODE_SOURCE_MAP")
+            private_root = self.manifest.get("private_api_unix_root")
+            if private_root is None:
+                require("private_api_unix" not in config, "PRIVATE_API_SELECTION_REQUIRED")
+            else:
+                require(type(private_root) is str, "PRIVATE_API_CONFIG_BINDING")
+                require(config.get("private_api_unix") == str(private_api_endpoint(Path(private_root), name)),
+                        "PRIVATE_API_CONFIG_BINDING")
             provisioning = read_json(pinned(f"validators/{name}/native-provisioning.json"))
             require(type(provisioning) is dict and provisioning.get("schema") == "cec-lab-native-provisioning-v0"
                     and provisioning.get("run_id") == self.manifest["run_id"]
@@ -1627,6 +1750,13 @@ def initialize(args) -> dict:
     select_threads(resource_policy, "initializer_proof_threads", initializer_proof_threads(input_plan))
     destination = Path(args.run_dir).absolute()
     require(destination.resolve().is_relative_to((ROOT / ".local").resolve()), "RUN_OUTSIDE_IGNORED_LOCAL_TREE")
+    private_api_root = getattr(args, "private_api_unix_root", None)
+    if private_api_root is not None:
+        private_api_root = private_api_directory(Path(private_api_root))
+        require(not private_api_root.is_relative_to(destination.resolve())
+                and not destination.resolve().is_relative_to(private_api_root), "PRIVATE_API_DIRECTORY_OVERLAP")
+        require(not any(private_api_root.iterdir()), "PRIVATE_API_REQUIRES_EMPTY_DIRECTORY")
+        require(len(os.fsencode(private_api_root / "v000/api.sock")) < 108, "PRIVATE_API_PATH_LENGTH")
     # Keep the observed-before policy bytes truthful for declaration binding.
     apply_cpu_envelope(resource_envelope, resource_policy)
     destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1704,6 +1834,9 @@ def initialize(args) -> dict:
         write_new(run / "resource-policy.json", encoded(resource_policy))
         write_new(run / "cpu-envelope.json", encoded(resource_envelope))
         capacity_report(plan)
+        if private_api_root is not None:
+            for index in range(plan["validator_count"]):
+                new_directory(private_api_root / f"v{index:03}")
         proxy_enabled = getattr(args, "native_peer_proxies", False)
         choices = choose_ports(native_proxy_port_count(plan["validator_count"], proxy_enabled))
         native_proxies = fresh_native_peer_proxies(plan["validator_count"], choices) if proxy_enabled else None
@@ -1841,6 +1974,8 @@ def initialize(args) -> dict:
                 "bound_files": after, "genesis_sha256": genesis_hash, "native_config_sha256": digest(configuration)}))
             config = fresh_node_config(run, run_id, validator, native_roster, plan["local"],
                                        genesis_hash, generated["config_hash_hex"], routes)
+            if private_api_root is not None:
+                config["private_api_unix"] = str(private_api_endpoint(private_api_root, name))
             if pndr_local:
                 config["pndr_local_authorization"] = str(run / "pndr-local-authorization.json")
             write_new(directory / "node.json", encoded(config))
@@ -1913,6 +2048,8 @@ def initialize(args) -> dict:
         manifest["network_id_hex"] = generated_network_identity(run, manifest)
         if pndr_local:
             manifest["pndr_local_authorization"] = "pndr-local-authorization.json"
+        if private_api_root is not None:
+            manifest["private_api_unix_root"] = str(private_api_root)
         manifest["native_signing_guard_version"] = 1
         manifest["guarded_engine"] = guarded_engine_provenance()
         if native_proxies is not None:
@@ -2001,7 +2138,7 @@ def report(run: Run, output: Path | None) -> dict:
             observed = next(n for n in status["nodes"] if n["operator_id"] == node["operator_id"])
             if all(observed["processes"].values()) and observed.get("health") and observed["health"].get("ready"):
                 try:
-                    metrics = {"status": "AVAILABLE", "metrics": request(node["api_address"], {"operation": "get_metrics"}, token=token, timeout=2)}
+                    metrics = {"status": "AVAILABLE", "metrics": run._local_public_request(node["api_address"], {"operation": "get_metrics"}, token=token, timeout=2)}
                 except (OSError, ValueError, LabError) as error:
                     metrics = {"status": "UNAVAILABLE", "metrics": None, "reason": type(error).__name__}
             else:
@@ -2089,6 +2226,8 @@ def main() -> int:
                         help="reviewed candidate lock for fresh init or doctor without --run (default: reviewed nsr-logging-candidate-01); no unguarded fallback or existing key import")
     parser.add_argument("--native-peer-proxies", action="store_true",
                         help="fresh n4 finite experiment only: freeze 12 native P2P proxy routes; a separate owning harness must attach listeners before start")
+    parser.add_argument("--private-api-unix-root", type=Path,
+                        help="fresh init only: existing empty owner-private canonical directory, disjoint from run; freeze Unix-only public API listeners under vNNN/api.sock")
     parser.add_argument("--helper", default=str(ROOT / ".local/bin/cec-engine-observer"))
     parser.add_argument("--node", default=str(ROOT / "target/release/cec-node"))
     parser.add_argument("--wallet", default=str(ROOT / "target/release/cec-wallet"))
@@ -2104,6 +2243,7 @@ def main() -> int:
         require(args.engine_guard_candidate is None or args.command == "init"
                 or (args.command == "doctor" and args.run_dir is None), "ENGINE_GUARD_SELECTION_REQUIRES_FRESH_INIT_OR_DOCTOR")
         require(not args.native_peer_proxies or args.command == "init", "NATIVE_PROXY_SELECTION_REQUIRES_FRESH_INIT")
+        require(args.private_api_unix_root is None or args.command == "init", "PRIVATE_API_SELECTION_REQUIRES_FRESH_INIT")
         require(args.artifact_build is None or args.command == "init", "ARTIFACT_SELECTION_REQUIRES_FRESH_INIT")
         if args.command == "init":
             require(args.input is not None and args.run_dir is not None, "INIT_INPUT_AND_RUN_REQUIRED")

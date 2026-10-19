@@ -20,6 +20,7 @@ use std::{
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::ExitCode,
+    sync::{Arc, OnceLock},
     thread,
     time::{Duration, Instant},
 };
@@ -80,6 +81,12 @@ pub(crate) struct Config {
     pub(crate) wallet_dir: PathBuf,
     pub(crate) keyring_dir: PathBuf,
     pub(crate) api_address: SocketAddr,
+    /// Explicit original-enrollment selection; compiling support never enables it.
+    #[serde(default)]
+    pub(crate) private_network: Option<crate::private_network::Selection>,
+    /// Set only after checking the actual selected Joint store's durable pin.
+    #[serde(skip)]
+    pub(crate) admitted_network: OnceLock<Option<Arc<crate::private_network::CheckedSelection>>>,
     pub(crate) engine_genesis_file: PathBuf,
     pub(crate) expected_engine_sha256: String,
     pub(crate) expected_config_hash: String,
@@ -158,7 +165,7 @@ impl Config {
         let lock = read_public(&self.crypto_lock, 1024 * 1024)?;
         let vk = read_public(&self.verification_key, 1024 * 1024)?;
         let cargo = read_public(&self.cargo_lock, 4 * 1024 * 1024)?;
-        ApplicationGenesis::load_with_cancel(
+        let genesis = ApplicationGenesis::load_with_cancel(
             &self.native_observer,
             &self.engine_genesis_file,
             cec_api::id(&self.expected_engine_sha256)?,
@@ -172,12 +179,65 @@ impl Config {
             cancel,
             deadline,
         )
-        .map_err(|_| CliError::Bootstrap)
+        .map_err(|_| CliError::Bootstrap)?;
+        self.checked_private_network(&genesis)?;
+        Ok(genesis)
+    }
+    pub(crate) fn checked_private_network(
+        &self,
+        genesis: &ApplicationGenesis,
+    ) -> Result<Option<Arc<crate::private_network::CheckedSelection>>> {
+        self.private_network
+            .as_ref()
+            .map(|selection| {
+                selection
+                    .check(genesis)
+                    .map(Arc::new)
+                    .map_err(|_| CliError::Configuration)
+            })
+            .transpose()
+    }
+    /// This is an owner-local admission step, before creating an operation or
+    /// allowing any Config request. A missing/changed private selection refuses.
+    pub(crate) fn admit_transport(
+        &self,
+        store: &mut crate::wallet_store::WalletStore,
+        genesis: &ApplicationGenesis,
+    ) -> Result<Option<Arc<crate::private_network::CheckedSelection>>> {
+        let selected = self.checked_private_network(genesis)?;
+        store.private_transport_pin(selected.as_ref().map(|value| value.durable_pin()))?;
+        if let Some(old) = self.admitted_network.get() {
+            if old.as_ref().map(|value| value.durable_pin())
+                != selected.as_ref().map(|value| value.durable_pin())
+            {
+                return Err(CliError::Configuration);
+            }
+        } else {
+            self.admitted_network
+                .set(selected.clone())
+                .map_err(|_| CliError::Configuration)?;
+        }
+        Ok(selected)
     }
     pub(crate) fn request(&self, request: &Request) -> Result<Value> {
         self.request_with_timeout(request, REQUEST_TIMEOUT)
     }
     fn request_with_timeout(&self, request: &Request, timeout: Duration) -> Result<Value> {
+        if let Some(selection) = self.admitted_network.get() {
+            return Ok(match selection {
+                Some(selection) => selection.post(request, MAX_RESPONSE, timeout)?,
+                None => post_blocking(self.api_address, request, MAX_RESPONSE, timeout)?,
+            }
+            .into_result()?);
+        }
+        // Legacy CLI owns only a legacy store. A Joint caller must first check
+        // its immutable encrypted pin, including when configuration removed the
+        // private selection. Config alone cannot grant direct-network fallback.
+        if self.private_network.is_some()
+            || !crate::runtime_daemon::legacy_transport_allowed(&self.keyring_dir)
+        {
+            return Err(CliError::Configuration);
+        }
         Ok(post_blocking(self.api_address, request, MAX_RESPONSE, timeout)?.into_result()?)
     }
     fn network(&self, genesis: &ApplicationGenesis) -> Result<()> {
@@ -1218,6 +1278,9 @@ fn observe_target(
 }
 
 fn observe_payments(mut options: BTreeMap<&str, &str>, config: &Config) -> Result<Outcome> {
+    if config.private_network.is_some() {
+        return Err(CliError::Configuration);
+    }
     if !crate::bench_events::enabled() {
         return Err(CliError::Command);
     }
@@ -1574,6 +1637,9 @@ fn configured(
         None
     };
     done(&options)?;
+    if config.private_network.is_some() {
+        return Err(CliError::Configuration);
+    }
     command_mark(&mut timings, CommandStage::WalletOpenStarted);
     let mut wallet = Wallet::open(&config.wallet_dir, &config.keyring_dir)?;
     command_mark(&mut timings, CommandStage::WalletOpenComplete);
@@ -1842,6 +1908,8 @@ mod tests {
             wallet_dir: root.join("wallet"),
             keyring_dir: root.join("keyring"),
             api_address: "127.0.0.1:1".parse().unwrap(),
+            private_network: None,
+            admitted_network: OnceLock::new(),
             engine_genesis_file: root.join("unused"),
             expected_engine_sha256: String::new(),
             expected_config_hash: String::new(),

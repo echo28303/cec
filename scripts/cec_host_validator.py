@@ -169,6 +169,23 @@ class Validator:
             need("pndr_local_authorization" not in self.config)
         metadata = canonical(base).stat()
         need(metadata.st_uid == os.geteuid() and stat.S_IMODE(metadata.st_mode) == 0o700)
+        self.private_api_parent = None
+        private_root = self.run.manifest.get("private_api_unix_root")
+        if private_root is None:
+            need("private_api_unix" not in self.config, "VALIDATOR_PRIVATE_API_SELECTION")
+        else:
+            need(type(private_root) is str, "VALIDATOR_PRIVATE_API_SELECTION")
+            root = canonical(private_root)
+            need(not root.is_relative_to(self.path) and not self.path.is_relative_to(root),
+                 "VALIDATOR_PRIVATE_API_SELECTION")
+            for parent in (root, canonical(root / own)):
+                observed = parent.stat()
+                need(parent.is_dir() and observed.st_uid == os.geteuid()
+                     and stat.S_IMODE(observed.st_mode) == 0o700, "VALIDATOR_PRIVATE_API_SELECTION")
+            expected = root / own / "api.sock"
+            need(self.config.get("private_api_unix") == str(expected)
+                 and len(os.fsencode(expected)) < 108, "VALIDATOR_PRIVATE_API_SELECTION")
+            self.private_api_parent = expected.parent
 
     def _pinned(self, relative):
         path = canonical(self.path / relative)
@@ -210,6 +227,10 @@ class Validator:
                     ("cec-data", "identity", "comet-home/data", "native-guard")]
         for path in writable:
             need(path == Path(os.path.abspath(path)) and path.is_relative_to(self.path / base))
+        if self.private_api_parent is not None:
+            # Only this validator's dedicated public API parent is writable.
+            # No transport actor receives the validator's other private mounts.
+            writable.append(self.private_api_parent)
         return {"readonly_files": list(dict.fromkeys(map(str, readonly))),
                 "writable_directories": list(map(str, writable)),
                 "network": "existing_loopback", "inherited_fds": []}
@@ -254,7 +275,9 @@ class Validator:
         transport = matches[0]
         match = re.fullmatch(r"/ip4/(127(?:\.\d{1,3}){3})/tcp/(\d+)", transport)
         need(match is not None, "VALIDATOR_TRANSPORT_BIND")
-        values = [loopback_port(self.config[key]) for key in ("api_address", "abci_address", "engine_rpc")]
+        keys = ("abci_address", "engine_rpc") if self.private_api_parent is not None else (
+            "api_address", "abci_address", "engine_rpc")
+        values = [loopback_port(self.config[key]) for key in keys]
         values += [loopback_port(native["p2p"]["laddr"].removeprefix("tcp://")),
                    loopback_port(match[1] + ":" + match[2])]
         need(len(set(values)) == len(values), "VALIDATOR_PORT_CONFLICT")

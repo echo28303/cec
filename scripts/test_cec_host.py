@@ -193,6 +193,114 @@ class HostTests(unittest.TestCase):
             with self.assertRaisesRegex(host.Refused, "HOST_STOP_UNOBSERVED"):
                 manager.role_status("mailbox")
 
+    def test_eighth_explicit_retained_start_debits_before_launch_and_ninth_refuses(self):
+        self.value["enabled"] = True
+        manifest = self.manifest()
+        self.assertEqual(host.Host(manifest).retained_limit, 1)
+        for invalid in (0, 12, True, 8.0):
+            with self.assertRaisesRegex(host.Refused, "HOST_RETAINED_LIMIT"):
+                host.Host(manifest, retained_limit=invalid)
+        manager = host.Host(manifest, retained_limit=8)
+        manager.state["roles"]["validator"] = {"unit": "cec-host-fixture-validator.service"}
+        manager.state["retained_starts"] = 7
+        def launch(*args):
+            self.assertEqual(manager.state["retained_starts"], 8)
+            self.assertEqual(json.loads(manager.path.read_bytes())["retained_starts"], 8)
+        with mock.patch.object(manifest, "preflight"), \
+             mock.patch.object(manager, "role_status", side_effect=[{"state": "STOPPED"}, {"state": "STOPPED"}, {"state": "RUNNING"}]), \
+             mock.patch.object(manager, "status", return_value={"checked": True}), \
+             mock.patch.object(host, "start_scope", side_effect=launch) as start:
+            self.assertEqual(manager._change("validator-only"), {"checked": True})
+            start.assert_called_once()
+        with mock.patch.object(manifest, "preflight"), \
+             mock.patch.object(manager, "role_status", return_value={"state": "STOPPED"}), \
+             mock.patch.object(host, "start_scope") as start:
+            with self.assertRaisesRegex(host.Refused, "HOST_RETAINED_ALLOWANCE"):
+                manager._change("validator-only")
+            start.assert_not_called()
+        self.assertEqual(manager.state["retained_starts"], 8)
+
+    def test_ninth_explicit_retained_start_debits_before_launch_and_tenth_refuses(self):
+        self.value["enabled"] = True
+        manifest = self.manifest()
+        self.assertEqual(host.Host(manifest).retained_limit, 1)
+        for invalid in (0, 12, True, 8.0):
+            with self.assertRaisesRegex(host.Refused, "HOST_RETAINED_LIMIT"):
+                host.Host(manifest, retained_limit=invalid)
+        manager = host.Host(manifest, retained_limit=9)
+        manager.state["roles"]["validator"] = {"unit": "cec-host-fixture-validator.service"}
+        manager.state["retained_starts"] = 8
+        def launch(*args):
+            self.assertEqual(manager.state["retained_starts"], 9)
+            self.assertEqual(json.loads(manager.path.read_bytes())["retained_starts"], 9)
+        with mock.patch.object(manifest, "preflight"), \
+             mock.patch.object(manager, "role_status", side_effect=[{"state": "STOPPED"}, {"state": "STOPPED"}, {"state": "RUNNING"}]), \
+             mock.patch.object(manager, "status", return_value={"checked": True}), \
+             mock.patch.object(host, "start_scope", side_effect=launch) as start:
+            self.assertEqual(manager._change("validator-only"), {"checked": True})
+            start.assert_called_once()
+        with mock.patch.object(manifest, "preflight"), \
+             mock.patch.object(manager, "role_status", return_value={"state": "STOPPED"}), \
+             mock.patch.object(host, "start_scope") as start:
+            with self.assertRaisesRegex(host.Refused, "HOST_RETAINED_ALLOWANCE"):
+                manager._change("validator-only")
+            start.assert_not_called()
+        self.assertEqual(manager.state["retained_starts"], 9)
+
+    def test_tenth_explicit_retained_start_debits_before_launch_and_eleventh_refuses(self):
+        self.value["enabled"] = True
+        manifest = self.manifest()
+        self.assertEqual(host.Host(manifest).retained_limit, 1)
+        for invalid in (0, 12, True, 8.0):
+            with self.assertRaisesRegex(host.Refused, "HOST_RETAINED_LIMIT"):
+                host.Host(manifest, retained_limit=invalid)
+        manager = host.Host(manifest, retained_limit=10)
+        manager.state["roles"]["validator"] = {"unit": "cec-host-fixture-validator.service"}
+        manager.state["retained_starts"] = 9
+        def launch(*args):
+            self.assertEqual(manager.state["retained_starts"], 10)
+            self.assertEqual(json.loads(manager.path.read_bytes())["retained_starts"], 10)
+        with mock.patch.object(manifest, "preflight"), \
+             mock.patch.object(manager, "role_status", side_effect=[{"state": "STOPPED"}, {"state": "STOPPED"}, {"state": "RUNNING"}]), \
+             mock.patch.object(manager, "status", return_value={"checked": True}), \
+             mock.patch.object(host, "start_scope", side_effect=launch) as start:
+            self.assertEqual(manager._change("validator-only"), {"checked": True})
+            start.assert_called_once()
+        with mock.patch.object(manifest, "preflight"), \
+             mock.patch.object(manager, "role_status", return_value={"state": "STOPPED"}), \
+             mock.patch.object(host, "start_scope") as start:
+            with self.assertRaisesRegex(host.Refused, "HOST_RETAINED_ALLOWANCE"):
+                manager._change("validator-only")
+            start.assert_not_called()
+        self.assertEqual(manager.state["retained_starts"], 10)
+
+    def test_eleventh_explicit_retained_start_debits_before_launch_and_twelfth_refuses(self):
+        self.value["enabled"] = True
+        manifest = self.manifest()
+        self.assertEqual(host.Host(manifest).retained_limit, 1)
+        for invalid in (0, 12, True, 8.0):
+            with self.assertRaisesRegex(host.Refused, "HOST_RETAINED_LIMIT"):
+                host.Host(manifest, retained_limit=invalid)
+        manager = host.Host(manifest, retained_limit=11)
+        manager.state["roles"]["validator"] = {"unit": "cec-host-fixture-validator.service"}
+        manager.state["retained_starts"] = 10
+        def launch(*args):
+            self.assertEqual(manager.state["retained_starts"], 11)
+            self.assertEqual(json.loads(manager.path.read_bytes())["retained_starts"], 11)
+        with mock.patch.object(manifest, "preflight"), \
+             mock.patch.object(manager, "role_status", side_effect=[{"state": "STOPPED"}, {"state": "STOPPED"}, {"state": "RUNNING"}]), \
+             mock.patch.object(manager, "status", return_value={"checked": True}), \
+             mock.patch.object(host, "start_scope", side_effect=launch) as start:
+            self.assertEqual(manager._change("validator-only"), {"checked": True})
+            start.assert_called_once()
+        with mock.patch.object(manifest, "preflight"), \
+             mock.patch.object(manager, "role_status", return_value={"state": "STOPPED"}), \
+             mock.patch.object(host, "start_scope") as start:
+            with self.assertRaisesRegex(host.Refused, "HOST_RETAINED_ALLOWANCE"):
+                manager._change("validator-only")
+            start.assert_not_called()
+        self.assertEqual(manager.state["retained_starts"], 11)
+
     def test_explicit_failed_stop_acknowledgment_preserves_receipt_and_requires_empty_scope(self):
         self.value["roles"]["validator"] = {"run": str(self.opposite), "operator_index": 0,
             "manifest_sha256": "0" * 64, "budget": {**self.value["roles"]["mailbox"]["budget"], "cpus": [self.cpus[1]]}}
@@ -238,6 +346,25 @@ class HostTests(unittest.TestCase):
             host.systemctl("stop", unit)
         observed = host.properties(unit)
         self.assertIn(observed.get("ActiveState"), (None, "inactive"))
+
+    def test_unix_only_denies_inet_and_inherited_helper_bypass(self):
+        mounts = self.manifest().preflight("mailbox-only")["mailbox"]
+        mounts["network"] = "unix_only"
+        code = '''import errno,socket,subprocess,sys
+for family in (socket.AF_INET,socket.AF_INET6,socket.AF_NETLINK,socket.AF_PACKET):
+ try: socket.socket(family,socket.SOCK_STREAM)
+ except OSError as error: assert error.errno==errno.EAFNOSUPPORT
+ else: raise RuntimeError('INET_SOCKET_ALLOWED')
+a,b=socket.socketpair(socket.AF_UNIX);a.sendall(b'local');assert b.recv(5)==b'local';a.close();b.close()
+child="import socket,errno;\\ntry: socket.socket(socket.AF_INET6)\\nexcept OSError as e: assert e.errno==errno.EAFNOSUPPORT\\nelse: raise RuntimeError('HELPER_BYPASS')"
+subprocess.run([sys.executable,'-c',child],check=True)
+print('UNIX_ONLY_PASS')
+'''
+        with host.sandbox(mounts, ["/usr/bin/python3", "-c", code], [self.cpus[0]]) as (argv, fds):
+            result = subprocess.run(argv, pass_fds=fds, close_fds=True,
+                                    capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, "UNIX_ONLY_CHILD_FAILED")
+        self.assertEqual(result.stdout.strip(), b"UNIX_ONLY_PASS")
 
     def test_actual_child_cannot_open_opposite_store_socket_or_inherited_fd(self):
         sock = socket.socket(socket.AF_UNIX)

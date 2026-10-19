@@ -249,14 +249,14 @@ def check_loopback_port_available(port):
 @contextlib.contextmanager
 def sandbox(mounts, argv, cpus, environment=None, *, peer_process=None):
     """Pin source descriptors and close them in Bubblewrap before child exec."""
-    need(mounts["inherited_fds"] == [] and mounts["network"] in ("isolated", "existing_loopback"))
+    need(mounts["inherited_fds"] == [] and mounts["network"] in ("isolated", "existing_loopback", "unix_only"))
     command = ["/usr/bin/bwrap", "--die-with-parent",
                "--unshare-ipc", "--unshare-uts", "--unshare-cgroup", "--new-session", "--cap-drop", "ALL",
                "--clearenv", "--setenv", "PATH", "/usr/bin", "--setenv", "HOME", "/nonexistent",
                "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
                "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
                "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]
-    if mounts["network"] == "isolated":
+    if mounts["network"] in ("isolated", "unix_only"):
         command += ["--unshare-net"]
     for key, value in (environment or {}).items():
         need(key in ("GOMAXPROCS", "RAYON_NUM_THREADS") and type(value) is int and 1 <= value <= 256,
@@ -282,8 +282,23 @@ def sandbox(mounts, argv, cpus, environment=None, *, peer_process=None):
         need(context, "HOST_SECCOMP_INIT")
         try:
             syscall = library.seccomp_syscall_resolve_name(b"sched_setaffinity")
-            need(syscall >= 0 and library.seccomp_rule_add(context, 0x00050000 | errno.EPERM, syscall, 0) == 0
-                 and library.seccomp_export_bpf(context, filter_file.fileno()) == 0, "HOST_SECCOMP_AFFINITY")
+            need(syscall >= 0 and library.seccomp_rule_add(context, 0x00050000 | errno.EPERM, syscall, 0) == 0,
+                 "HOST_SECCOMP_AFFINITY")
+            if mounts["network"] == "unix_only":
+                # The wallet and every inherited helper may create only Unix
+                # sockets. Tor itself uses its separate isolated topology.
+                class Argument(ctypes.Structure):
+                    _fields_ = [("arg", ctypes.c_uint), ("op", ctypes.c_int),
+                                ("a", ctypes.c_uint64), ("b", ctypes.c_uint64)]
+                library.seccomp_rule_add_array.argtypes = [ctypes.c_void_p, ctypes.c_uint32,
+                    ctypes.c_int, ctypes.c_uint, ctypes.POINTER(Argument)]
+                comparison = Argument(0, 1, socket.AF_UNIX, 0)  # SCMP_CMP_NE
+                for operation in (b"socket", b"socketpair"):
+                    syscall = library.seccomp_syscall_resolve_name(operation)
+                    need(syscall >= 0 and library.seccomp_rule_add_array(context,
+                         0x00050000 | errno.EAFNOSUPPORT, syscall, 1,
+                         ctypes.byref(comparison)) == 0, "HOST_SECCOMP_UNIX_ONLY")
+            need(library.seccomp_export_bpf(context, filter_file.fileno()) == 0, "HOST_SECCOMP_EXPORT")
         finally:
             library.seccomp_release(context)
         filter_file.seek(0)
@@ -682,7 +697,7 @@ def role_worker(manifest, role, unit):
 
 class Host:
     def __init__(self, manifest, *, retained_limit=1):
-        need(type(retained_limit) is int and 1 <= retained_limit <= 4, "HOST_RETAINED_LIMIT")
+        need(type(retained_limit) is int and 1 <= retained_limit <= 11, "HOST_RETAINED_LIMIT")
         self.retained_limit = retained_limit
         self.manifest = manifest
         self.path = manifest.state / "host-state.json"
@@ -840,7 +855,7 @@ class Host:
             need(current["state"] == "STOPPED", "HOST_FAILED_ROLE_REQUIRES_DIAGNOSIS")
             previous = self.state["roles"].get(role)
             if role == "validator" and previous is not None:
-                # S22 explicitly permits one retained rejoin; debit before launch.
+                # The trusted caller selects its authorized finite limit; debit before launch.
                 need(self.state["retained_starts"] < self.retained_limit, "HOST_RETAINED_ALLOWANCE")
                 self.state["retained_starts"] += 1
             unit = "cec-host-" + uuid.uuid4().hex + "-" + role + ".service"

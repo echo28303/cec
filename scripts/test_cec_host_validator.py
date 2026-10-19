@@ -5,7 +5,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import socket
 import tempfile
+import threading
+import time
 import types
 import unittest
 from unittest import mock
@@ -249,6 +252,163 @@ class ValidatorTests(unittest.TestCase):
         adapter.config["engine_rpc"] = adapter.config["api_address"]
         with self.assertRaisesRegex(host.Refused, "VALIDATOR_PORT_CONFLICT"):
             adapter.ports()
+
+    def test_private_api_mount_is_exact_and_unused_tcp_port_is_omitted(self):
+        with tempfile.TemporaryDirectory() as selected:
+            root = Path(selected)
+            parent = root / "v000"
+            parent.mkdir(mode=0o700)
+            config = copy.deepcopy(self.fixture.configs[0])
+            config["private_api_unix"] = str(parent / "api.sock")
+            self.fixture.write("validators/v000/node.json", encoded(config))
+            self.fixture.manifest["private_api_unix_root"] = str(root)
+            self.fixture.commit_manifest()
+            adapter = self.fixture.adapter()
+            adapter.prepare_directories()
+            mounts = adapter.mounts()
+            self.assertEqual(mounts["writable_directories"][-1], str(parent))
+            self.assertEqual(len(mounts["writable_directories"]), 5)
+            self.assertEqual(adapter.ports(), [42001, 42002, 42003, 42004])
+            config["private_api_unix"] = str(root / "v001/api.sock")
+            self.fixture.write("validators/v000/node.json", encoded(config))
+            self.fixture.commit_manifest()
+            with self.assertRaisesRegex(host.Refused, "VALIDATOR_PRIVATE_API_SELECTION"):
+                self.fixture.adapter()
+
+    def test_private_api_without_manifest_selection_refuses(self):
+        config = copy.deepcopy(self.fixture.configs[0])
+        config["private_api_unix"] = "/unused-public-component/api.sock"
+        self.fixture.write("validators/v000/node.json", encoded(config))
+        self.fixture.commit_manifest()
+        with self.assertRaisesRegex(host.Refused, "VALIDATOR_PRIVATE_API_SELECTION"):
+            self.fixture.adapter()
+
+
+class LabPrivateApiTests(unittest.TestCase):
+    """Nonfinancial component checks; no native initializer or Tor is executed."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.lab = host.load_lab()
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        (self.root / "v000").mkdir(mode=0o700)
+        self.endpoint = self.root / "v000/api.sock"
+
+    def test_directory_refuses_symlink_nonprivate_parent_and_long_endpoint(self):
+        self.assertEqual(self.lab.private_api_endpoint(self.root, "v000"), self.endpoint)
+        self.root.chmod(0o755)
+        with self.assertRaises(self.lab.LabError):
+            self.lab.private_api_endpoint(self.root, "v000")
+        self.root.chmod(0o700)
+        link = self.root / "alias"
+        link.symlink_to(self.root, target_is_directory=True)
+        with self.assertRaises(self.lab.LabError):
+            self.lab.private_api_directory(link)
+        link.unlink()
+        with self.assertRaises(self.lab.LabError):
+            self.lab.private_api_endpoint(self.root, "../v000")
+        long_root = self.root / ("a" * 90)
+        (long_root / "v000").mkdir(parents=True, mode=0o700)
+        long_root.chmod(0o700)
+        with self.assertRaisesRegex(self.lab.LabError, "PRIVATE_API_PATH_LENGTH"):
+            self.lab.private_api_endpoint(long_root, "v000")
+
+    def test_exact_pinned_node_selection_and_unavailability_never_try_tcp(self):
+        run_path = self.root / "run"
+        config_path = run_path / "validators/v000/node.json"
+        config_path.parent.mkdir(parents=True)
+        config_path.write_bytes(encoded({"private_api_unix": str(self.endpoint)}))
+        run = self.lab.Run.__new__(self.lab.Run)
+        run.path = run_path
+        run._context = None
+        run.manifest = {"private_api_unix_root": str(self.root),
+                        "validators": [{"operator_id": "v000", "api_address": "127.0.0.1:42000",
+                                        "node_config": "validators/v000/node.json"}],
+                        "immutable_files_sha256": {"validators/v000/node.json": self.lab.digest(config_path)}}
+        with mock.patch.object(self.lab, "request") as direct, mock.patch.object(
+                self.lab, "request_unix", side_effect=OSError()) as private:
+            with self.assertRaises(OSError):
+                run.public_request("127.0.0.1:42000", {"operation": "get_health"})
+            private.assert_called_once_with(self.endpoint, {"operation": "get_health"}, token=None, timeout=5)
+            direct.assert_not_called()
+            with self.assertRaisesRegex(self.lab.LabError, "PRIVATE_API_EXACT_OPERATOR_REQUIRED"):
+                run.public_request("127.0.0.1:42001", {"operation": "get_health"})
+            config_path.write_bytes(b"{}")
+            with self.assertRaisesRegex(self.lab.LabError, "PRIVATE_API_NODE_CONFIG_PIN"):
+                run.public_request("127.0.0.1:42000", {"operation": "get_health"})
+            direct.assert_not_called()
+
+    def test_unix_http_component_round_trip_and_redirect_refusal(self):
+        for status in (200, 302):
+            with self.subTest(status=status):
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+                    listener.bind(str(self.endpoint))
+                    self.endpoint.chmod(0o600)
+                    listener.listen(1)
+                    listener.settimeout(2)
+                    failures = []
+
+                    def fake_peer():
+                        try:
+                            stream, _ = listener.accept()
+                            with stream:
+                                stream.settimeout(2)
+                                request = b""
+                                while b"\r\n\r\n" not in request:
+                                    request += stream.recv(1024)
+                                    self.assertLess(len(request), 4096)
+                                self.assertTrue(request.startswith(b"POST /v0 HTTP/1.1\r\n"))
+                                header, body = request.split(b"\r\n\r\n", 1)
+                                length = int(next(line.split(b":", 1)[1] for line in header.split(b"\r\n")
+                                                  if line.lower().startswith(b"content-length:")))
+                                while len(body) < length:
+                                    body += stream.recv(length - len(body))
+                                payload = b'{"ok":true,"code":null,"data":{"component":true}}'
+                                header = f"HTTP/1.1 {status} Component\r\nContent-Length: {len(payload)}\r\nConnection: close\r\n\r\n".encode()
+                                stream.sendall(header + payload)
+                        except BaseException as error:
+                            failures.append(error)
+
+                    worker = threading.Thread(target=fake_peer)
+                    worker.start()
+                    try:
+                        if status == 200:
+                            self.assertEqual(self.lab.request_unix(self.endpoint, {"operation": "get_health"}, timeout=2),
+                                             {"component": True})
+                        else:
+                            with self.assertRaisesRegex(self.lab.LabError, "API_REJECTED"):
+                                self.lab.request_unix(self.endpoint, {"operation": "get_health"}, timeout=2)
+                    finally:
+                        worker.join(3)
+                        self.assertFalse(worker.is_alive())
+                        self.endpoint.unlink()
+                    self.assertEqual(failures, [])
+
+    def test_unix_http_component_whole_request_deadline(self):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(str(self.endpoint))
+            self.endpoint.chmod(0o600)
+            listener.listen(1)
+            listener.settimeout(2)
+
+            def slow_peer():
+                stream, _ = listener.accept()
+                with stream:
+                    time.sleep(0.08)
+
+            worker = threading.Thread(target=slow_peer)
+            worker.start()
+            try:
+                with self.assertRaises(TimeoutError):
+                    self.lab.request_unix(self.endpoint, {"operation": "get_health"}, timeout=0.03)
+            finally:
+                worker.join(3)
+                self.assertFalse(worker.is_alive())
+                self.endpoint.unlink()
 
 
 if __name__ == "__main__":

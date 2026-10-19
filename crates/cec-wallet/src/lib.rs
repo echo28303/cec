@@ -46,12 +46,15 @@ mod pndr_s19_recovery;
 mod pndr_s20_lifecycle;
 #[cfg(all(test, feature = "pndr-send-candidate"))]
 mod pndr_s21_lifecycle;
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+mod pndr_s23_transport;
 #[cfg(feature = "pndr-send-candidate")]
 pub(crate) mod pndr_seal;
 #[cfg(feature = "pndr-send-candidate")]
 pub(crate) mod pndr_send_contact;
 #[cfg(feature = "pndr-send-candidate")]
 pub mod pndr_send_protection;
+mod private_network;
 mod runtime_actor;
 mod runtime_backend;
 #[cfg(test)]

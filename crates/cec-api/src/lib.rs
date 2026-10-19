@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub mod http;
+pub mod private_transport;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -175,6 +176,33 @@ pub enum Request {
     },
     GetHealth,
     GetMetrics,
+}
+impl Request {
+    /// The exact protocol operation, used to constrain a selected private route.
+    pub fn operation_name(&self) -> &'static str {
+        match self {
+            Self::GetSwapCapabilities => "get_swap_capabilities",
+            Self::SubmitSwapSeal { .. } => "submit_swap_seal",
+            Self::FundSwap { .. } => "fund_swap",
+            Self::ClaimSwap { .. } => "claim_swap",
+            Self::RefundSwap { .. } => "refund_swap",
+            Self::GetSwap { .. } => "get_swap",
+            Self::GetSwapReport { .. } => "get_swap_report",
+            Self::GetNetwork => "get_network",
+            Self::SubmitPayment { .. } => "submit_payment",
+            Self::SubmitRecovery { .. } => "submit_recovery",
+            Self::ResolveRecovery { .. } => "resolve_recovery",
+            Self::GetRecoveryWork { .. } => "get_recovery_work",
+            Self::GetRecoveryReport { .. } => "get_recovery_report",
+            Self::DryRun { .. } => "dry_run",
+            Self::GetPaymentStatus { .. } => "get_payment_status",
+            Self::GetArtifact { .. } => "get_artifact",
+            Self::GetCheckpoint { .. } => "get_checkpoint",
+            Self::StreamCheckpoints { .. } => "stream_checkpoints",
+            Self::GetHealth => "get_health",
+            Self::GetMetrics => "get_metrics",
+        }
+    }
 }
 impl std::fmt::Debug for Request {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -352,6 +380,27 @@ pub fn id(value: &str) -> Result<[u8; 32]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn selected_route_operation_matches_wire_tag() {
+        for request in [
+            Request::GetHealth,
+            Request::SubmitPayment {
+                payment_b64: "AA==".into(),
+            },
+            Request::StreamCheckpoints {
+                from_height: 1,
+                limit: 1,
+            },
+            Request::GetArtifact {
+                tx_id_hex: "00".repeat(32),
+                kind: ArtifactKind::Receipt,
+            },
+        ] {
+            let wire = serde_json::to_value(&request).unwrap();
+            assert_eq!(wire["operation"].as_str(), Some(request.operation_name()));
+        }
+    }
+
     #[test]
     fn recovery_envelope_is_exact_and_guard_error_is_stable() {
         let request: Request =

@@ -394,6 +394,9 @@ impl RuntimeEnvironment {
         let config = admission::measure(trace, Stage::Configuration, || {
             self.configuration(configuration)
         })?;
+        let private_network = config
+            .checked_private_network(&self.genesis)
+            .map_err(|_| RuntimeError::Configuration)?;
         if !socket.is_absolute()
             || options
                 .offline_height
@@ -408,6 +411,9 @@ impl RuntimeEnvironment {
         let object_files = objects.join("objects");
         let public_pages = public_pages(&config);
         let selected = selected_format(&config.keyring_dir)?;
+        if private_network.is_some() && selected != SelectedFormat::Joint {
+            return Err(RuntimeError::MigrationRequired);
+        }
         #[cfg(feature = "pndr-recovery-candidate")]
         if self.pndr_authority.is_some() && selected != SelectedFormat::Joint {
             return Err(RuntimeError::MigrationRequired);
@@ -440,13 +446,16 @@ impl RuntimeEnvironment {
         let context = self.context();
         let (wallet, view) = match selected {
             SelectedFormat::Joint => {
-                let store = admission::measure(trace, Stage::ProtectedOpen, || {
+                let mut store = admission::measure(trace, Stage::ProtectedOpen, || {
                     let id = wallet_identity(&config.keyring_dir)?;
                     let head = self
                         .open_native_head(&config.keyring_dir, &object_files, context, id)
                         .map_err(head_error)?;
                     WalletStore::open_joint(&objects, head).map_err(wallet_error)
                 })?;
+                config
+                    .admit_transport(&mut store, &self.genesis)
+                    .map_err(|_| RuntimeError::Configuration)?;
                 let view = admission::measure(trace, Stage::IndexedRootRestore, || {
                     VerifiedIncremental::restore(
                         &self.genesis,
@@ -482,6 +491,7 @@ impl RuntimeEnvironment {
                 let cancel = Arc::new(AtomicBool::new(false));
                 let history_config = HistoryConfig {
                     address: config.api_address,
+                    private_network: None,
                     cache: config.history_cache.clone(),
                     request_timeout: Duration::from_secs(30),
                 };
@@ -600,6 +610,7 @@ impl RuntimeEnvironment {
                 view,
                 RuntimeBackendConfig {
                     endpoints: vec![config.api_address],
+                    private_network,
                     rpc_timeout: Duration::from_secs(30),
                     job_timeout: Duration::from_secs(1800),
                     max_response: 64 * 1024 * 1024,
@@ -1729,6 +1740,11 @@ fn selected_format(keyring: &Path) -> Result<SelectedFormat> {
     } else {
         Err(RuntimeError::PrivateState)
     }
+}
+/// Config-only direct requests are confined to an actual legacy store. Joint
+/// callers must first authenticate their encrypted transport pin under its lease.
+pub(crate) fn legacy_transport_allowed(keyring: &Path) -> bool {
+    matches!(selected_format(keyring), Ok(SelectedFormat::Legacy))
 }
 fn wallet_identity(keyring: &Path) -> Result<Id> {
     owner_bytes(&keyring.join("llwr-wallet-id"), 32)?

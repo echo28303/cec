@@ -73,10 +73,12 @@ const MAX_SYNC_BLOCKS: u64 = 2048;
 const SYNC_INTERVAL_MS: u64 = 1000;
 const MAX_REOPEN_BACKOFF_MS: u64 = 30_000;
 
-/// Paths are pinned public inputs and bounded loopback endpoints only. Policy
-/// cannot be enabled through configuration: it is an explicit durable command.
+/// Paths are pinned public inputs. Native HTTP uses an explicit development
+/// endpoint or an enrolled private selection; recovery scheduling policy still
+/// requires its existing explicit durable command.
 pub(crate) struct RuntimeBackendConfig {
     pub endpoints: Vec<SocketAddr>,
+    pub private_network: Option<Arc<crate::private_network::CheckedSelection>>,
     pub rpc_timeout: Duration,
     pub job_timeout: Duration,
     pub max_response: usize,
@@ -90,6 +92,10 @@ pub(crate) struct RuntimeBackendConfig {
 impl RuntimeBackendConfig {
     fn validate(&self) -> Result<(), ActorError> {
         if self.endpoints.is_empty()
+            || self
+                .private_network
+                .as_ref()
+                .is_some_and(|selection| !selection.matches_genesis(&self.genesis))
             || self.endpoints.len() > 32
             || self
                 .endpoints
@@ -114,6 +120,31 @@ impl RuntimeBackendConfig {
             return Err(ActorError::Backend);
         }
         Ok(())
+    }
+    fn post(
+        &self,
+        address: SocketAddr,
+        request: &Request,
+        max_response: usize,
+        timeout: Duration,
+    ) -> cec_api::Result<cec_api::Response> {
+        match &self.private_network {
+            Some(selection) => selection.post(request, max_response, timeout),
+            None => post_blocking(address, request, max_response, timeout),
+        }
+    }
+    fn post_guarded<F: FnMut() -> cec_api::Result<()>>(
+        &self,
+        address: SocketAddr,
+        request: &Request,
+        max_response: usize,
+        timeout: Duration,
+        guard: F,
+    ) -> cec_api::Result<cec_api::Response> {
+        match &self.private_network {
+            Some(selection) => selection.post_guarded(request, max_response, timeout, guard),
+            None => post_blocking_guarded(address, request, max_response, timeout, guard),
+        }
     }
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -1576,6 +1607,15 @@ impl RuntimeBackend {
         crate::require_active_profile(&config.genesis.ledger().context().profile)
             .map_err(wallet_error)?;
         config.validate()?;
+        wallet
+            .store
+            .private_transport_pin(
+                config
+                    .private_network
+                    .as_ref()
+                    .map(|selection| selection.durable_pin()),
+            )
+            .map_err(wallet_error)?;
         wallet.refresh_view(&mut view).map_err(wallet_error)?;
         let (status, wallet_id, _) = wallet.runtime_status().map_err(wallet_error)?;
         let context = view.context();
@@ -3066,15 +3106,16 @@ impl Backend for RuntimeBackend {
                     Ok(())
                 };
                 clock.financial_submissions.fetch_add(1, Ordering::AcqRel);
-                let reported = post_blocking_guarded(
-                    address,
-                    &request,
-                    config.max_response,
-                    config.rpc_timeout,
-                    &mut guard,
-                )
-                .and_then(|r| r.into_result())
-                .is_ok();
+                let reported = config
+                    .post_guarded(
+                        address,
+                        &request,
+                        config.max_response,
+                        config.rpc_timeout,
+                        &mut guard,
+                    )
+                    .and_then(|r| r.into_result())
+                    .is_ok();
                 Ok(NativeNetworkResult::Swap { reported })
             }
             NativeNetworkJob::Resolve {
@@ -3085,16 +3126,17 @@ impl Backend for RuntimeBackend {
             } => {
                 let dispatch_ns = Some(clock.offset()).filter(|v| *v != 0);
                 clock.financial_submissions.fetch_add(1, Ordering::AcqRel);
-                let reported = post_blocking(
-                    address,
-                    &Request::ResolveRecovery {
-                        seal_id_hex: hex::encode(seal),
-                    },
-                    config.max_response,
-                    config.rpc_timeout,
-                )
-                .and_then(|response| response.into_result())
-                .is_ok();
+                let reported = config
+                    .post(
+                        address,
+                        &Request::ResolveRecovery {
+                            seal_id_hex: hex::encode(seal),
+                        },
+                        config.max_response,
+                        config.rpc_timeout,
+                    )
+                    .and_then(|response| response.into_result())
+                    .is_ok();
                 Ok(NativeNetworkResult::Resolve {
                     seal,
                     dispatch_ns,
@@ -3200,7 +3242,7 @@ impl Backend for RuntimeBackend {
                             payment_b64: cec_api::encode(&bytes),
                         }
                     };
-                    post_blocking(
+                    config.post(
                         address,
                         &request,
                         config.max_response,
@@ -3267,18 +3309,19 @@ impl Backend for RuntimeBackend {
                 let admission_reported_ns = admission_reported
                     .then(|| clock.offset())
                     .filter(|n| *n != 0);
-                let receipt = match post_blocking(
-                    address,
-                    &Request::GetArtifact {
-                        tx_id_hex: hex::encode(tx),
-                        kind: ArtifactKind::Receipt,
-                    },
-                    config.max_response,
-                    config
-                        .rpc_timeout
-                        .min(deadline.saturating_duration_since(Instant::now())),
-                )
-                .and_then(|r| r.into_result())
+                let receipt = match config
+                    .post(
+                        address,
+                        &Request::GetArtifact {
+                            tx_id_hex: hex::encode(tx),
+                            kind: ArtifactKind::Receipt,
+                        },
+                        config.max_response,
+                        config
+                            .rpc_timeout
+                            .min(deadline.saturating_duration_since(Instant::now())),
+                    )
+                    .and_then(|r| r.into_result())
                 {
                     Ok(value) => {
                         if value["tx_id_hex"].as_str() != Some(hex::encode(tx).as_str())
@@ -3321,6 +3364,7 @@ impl Backend for RuntimeBackend {
                 let downloaded = match runtime_history::download_suffix_budgeted(
                     &HistoryConfig {
                         address,
+                        private_network: config.private_network.clone(),
                         cache: config.block_cache.clone(),
                         request_timeout: config.rpc_timeout,
                     },

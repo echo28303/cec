@@ -26,6 +26,7 @@ const BUSY_READ_BACKOFF: Duration = Duration::from_millis(25);
 #[derive(Clone)]
 pub(crate) struct HistoryConfig {
     pub address: SocketAddr,
+    pub private_network: Option<Arc<crate::private_network::CheckedSelection>>,
     pub cache: PathBuf,
     pub request_timeout: Duration,
 }
@@ -161,6 +162,22 @@ fn add(counter: &mut u64, amount: u64) -> Result<(), HistoryError> {
     *counter = counter.checked_add(amount).ok_or(HistoryError::Counter)?;
     Ok(())
 }
+fn record_transport_failure(
+    code: Code,
+    deadline: Instant,
+    failed_at: Instant,
+    work: &mut HistoryWork,
+) -> HistoryError {
+    work.last_transport_error_code = Some(code as u16);
+    // A per-request transport timeout can occur before the caller's total
+    // budget expires. Only the observed absolute deadline establishes Deadline;
+    // retain the actual transport code and all completed work in either case.
+    if failed_at >= deadline {
+        HistoryError::Deadline
+    } else {
+        HistoryError::Unavailable
+    }
+}
 /// Retry only an explicitly returned API Busy for the same public read. Cache
 /// leases, evidence checks, transport failures and signing are never retried.
 /// Every attempt and backoff remains inside the caller's original deadline.
@@ -184,19 +201,22 @@ fn checkpoint_page(
             add(&mut work.busy_read_retries, 1)?;
         }
         add(&mut work.requests_attempted, 1)?;
-        let response = post_blocking(
-            config.address,
-            &Request::StreamCheckpoints {
-                from_height: height,
-                limit: 1,
-            },
-            MAX_HTTP,
-            remaining.min(config.request_timeout),
-        )
-        .map_err(|code| {
-            work.last_transport_error_code = Some(code as u16);
-            HistoryError::Unavailable
-        })?;
+        let request = Request::StreamCheckpoints {
+            from_height: height,
+            limit: 1,
+        };
+        let response = match &config.private_network {
+            Some(selection) => {
+                selection.post(&request, MAX_HTTP, remaining.min(config.request_timeout))
+            }
+            None => post_blocking(
+                config.address,
+                &request,
+                MAX_HTTP,
+                remaining.min(config.request_timeout),
+            ),
+        }
+        .map_err(|code| record_transport_failure(code, deadline, Instant::now(), work))?;
         match response.into_result() {
             Ok(value) => return Ok(value),
             Err(code) => {
@@ -419,6 +439,38 @@ pub(crate) fn download_suffix(
 ) -> Result<HistoryResult, HistoryFailure> {
     download_suffix_budgeted(config, after, max_blocks, cancel, deadline, None)
 }
+/// Download through one captured observed tip without chasing later growth.
+/// Each turn retains its existing bound and shares the caller's total deadline.
+/// This releases the cache lease before another turn or native verification;
+/// downloaded heights and bytes remain untrusted evidence.
+pub(crate) fn download_snapshot(
+    config: &HistoryConfig,
+    mut after: u64,
+    cancel: Arc<AtomicBool>,
+    deadline: Instant,
+) -> Result<u64, HistoryFailure> {
+    let mut snapshot = None;
+    loop {
+        let result = download_suffix(config, after, MAX_TURN, cancel.clone(), deadline)?;
+        let wanted = *snapshot.get_or_insert(result.observed_tip);
+        if result.after_height != after
+            || result.target_height < after
+            || result.target_height > result.observed_tip
+            || result.observed_tip < wanted
+            || (result.target_height == after && after < wanted)
+        {
+            return Err(HistoryFailure {
+                error: HistoryError::Evidence,
+                work: result.work,
+            });
+        }
+        after = result.target_height;
+        drop(result);
+        if after >= wanted {
+            return Ok(wanted);
+        }
+    }
+}
 pub(crate) fn download_suffix_budgeted(
     config: &HistoryConfig,
     after: u64,
@@ -531,6 +583,156 @@ pub(crate) fn download_suffix_budgeted(
 mod inner_limit_tests {
     use super::*;
     use std::os::unix::fs::DirBuilderExt;
+
+    #[test]
+    fn transport_failure_classifies_only_expired_absolute_deadline_and_preserves_work() {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let before = HistoryWork {
+            requests_attempted: 161,
+            api_busy_responses: 0,
+            busy_read_retries: 0,
+            last_api_error_code: Some(Code::NotReady as u16),
+            last_transport_error_code: None,
+            response_json_bytes: 1000,
+            block_bytes_downloaded: 2000,
+            commit_bytes_downloaded: 3000,
+            files_written: 320,
+            bytes_written: 5000,
+            file_sync_attempts: 320,
+            directory_sync_attempts: 320,
+        };
+        let mut expected_work = before;
+        expected_work.last_transport_error_code = Some(Code::Unavailable as u16);
+        for (failed_at, expected_error) in [
+            (
+                deadline - Duration::from_nanos(1),
+                HistoryError::Unavailable,
+            ),
+            (deadline, HistoryError::Deadline),
+            (deadline + Duration::from_nanos(1), HistoryError::Deadline),
+        ] {
+            let mut work = before;
+            assert_eq!(
+                record_transport_failure(Code::Unavailable, deadline, failed_at, &mut work),
+                expected_error
+            );
+            assert_eq!(
+                serde_json::to_value(work).unwrap(),
+                serde_json::to_value(expected_work).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn snapshot_finishes_at_captured_tip_while_http_tip_advances() {
+        use std::io::{BufRead, BufReader, Read};
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let directory = std::env::temp_dir().join(format!(
+            "cec-history-moving-tip-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        let config = HistoryConfig {
+            address: listener.local_addr().unwrap(),
+            private_network: None,
+            cache: directory.clone(),
+            request_timeout: Duration::from_secs(2),
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = stop.clone();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            let server_deadline = Instant::now() + Duration::from_secs(10);
+            while !server_stop.load(Ordering::Acquire) && Instant::now() < server_deadline {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(connection) => connection,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(1));
+                        continue;
+                    }
+                    Err(error) => panic!("MOVING_TIP_ACCEPT: {error}"),
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut length = None;
+                let mut header_bytes = 0;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    header_bytes += line.len();
+                    assert!(header_bytes <= 8192);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = Some(value.trim().parse::<usize>().unwrap());
+                    }
+                }
+                let length = length.filter(|length| *length <= 4096).unwrap();
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let Request::StreamCheckpoints {
+                    from_height,
+                    limit: 1,
+                } = serde_json::from_slice(&body).unwrap()
+                else {
+                    panic!("MOVING_TIP_EXACT_OPERATION");
+                };
+                requests.push(from_height);
+                assert!(requests.len() <= 4, "MOVING_TIP_CHASED_LATER_TIP");
+                assert_eq!(from_height, requests.len() as u64);
+                // Turn one fixes its target at 2, then observes 3. Turn two
+                // fixes at 4, then observes 5; the captured snapshot stays 3.
+                let response = cec_api::Response::success(serde_json::json!({
+                    "next_height": from_height + 1,
+                    "tip_height": from_height + 1,
+                    "checkpoints": [{"height": from_height,
+                        "block_json_b64": cec_api::encode(b"{}"),
+                        "commit_json_b64": cec_api::encode(b"{}") }]
+                }));
+                let body = serde_json::to_vec(&response).unwrap();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", body.len()).unwrap();
+                stream.write_all(&body).unwrap();
+            }
+            requests
+        });
+        let result = download_snapshot(
+            &config,
+            0,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + Duration::from_secs(5),
+        );
+        stop.store(true, Ordering::Release);
+        let requests = server.join().unwrap();
+        assert_eq!(result.map_err(|failure| failure.error), Ok(3));
+        assert_eq!(requests, [1, 2, 3, 4]);
+        // The next turn already reacquired this same lease; it is also released
+        // on completion, before the caller begins authenticated native replay.
+        drop(acquire(&config).unwrap());
+        for height in 1..=4 {
+            for name in ["block", "commit"] {
+                assert_eq!(
+                    fs::read(directory.join(format!("{name}-{height}.json"))).unwrap(),
+                    b"{}"
+                );
+            }
+        }
+        assert!(!directory.join("block-5.json").exists());
+        fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn native_cache_prepublication_refusal_and_same_path_peak() {
@@ -830,6 +1032,7 @@ mod inner_limit_tests {
         fs::DirBuilder::new().mode(0o700).create(&cache).unwrap();
         let cfg = HistoryConfig {
             address: "127.0.0.1:1".parse().unwrap(),
+            private_network: None,
             cache: cache.clone(),
             request_timeout: Duration::from_millis(100),
         };
@@ -868,6 +1071,7 @@ mod inner_limit_tests {
         let cache = directory.join("cache");
         let config = HistoryConfig {
             address: listener.local_addr().unwrap(),
+            private_network: None,
             cache: cache.clone(),
             request_timeout: Duration::from_millis(100),
         };

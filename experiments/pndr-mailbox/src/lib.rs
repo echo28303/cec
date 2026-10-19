@@ -394,16 +394,55 @@ impl Node {
         clock: Arc<dyn admission::Clock>,
         admission_free_bytes: u64,
     ) -> Result<Self> {
+        Self::open_at_socket_and_admission_floor(
+            root,
+            &root.join("m.sock"),
+            metrics,
+            clock,
+            admission_free_bytes,
+        )
+    }
+    /// Explicit private listener alias for isolated nonfinancial transport
+    /// fixtures. Store data stays at its original root; the listener is never
+    /// substituted under a running process or selected from a remote request.
+    pub fn open_with_clock_at_socket(
+        root: &Path,
+        socket: &Path,
+        metrics: Arc<Metrics>,
+        clock: Arc<dyn admission::Clock>,
+    ) -> Result<Self> {
+        Self::open_at_socket_and_admission_floor(root, socket, metrics, clock, 0)
+    }
+    fn open_at_socket_and_admission_floor(
+        root: &Path,
+        socket: &Path,
+        metrics: Arc<Metrics>,
+        clock: Arc<dyn admission::Clock>,
+        admission_free_bytes: u64,
+    ) -> Result<Self> {
         let store = Arc::new(store::Store::open_with_clock_and_admission_floor(
             root,
             metrics.clone(),
             clock,
             admission_free_bytes,
         )?);
-        let socket = root.join("m.sock");
-        if socket.as_os_str().len() > 100 || fs::symlink_metadata(&socket).is_ok() {
+        if !socket.is_absolute()
+            || socket.as_os_str().len() > 100
+            || !socket
+                .components()
+                .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
+            || socket.to_str().is_none_or(|text| {
+                text.as_bytes().contains(&0)
+                    || text
+                        .split('/')
+                        .skip(1)
+                        .any(|part| matches!(part, "" | "." | ".."))
+            })
+            || fs::symlink_metadata(socket).is_ok()
+        {
             return Err(Error::StorageUnavailable);
         }
+        private_root(socket.parent().ok_or(Error::Denied)?)?;
         let listener = UnixListener::bind(&socket).map_err(|_| Error::StorageUnavailable)?;
         fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))
             .map_err(|_| Error::StorageUnavailable)?;
@@ -413,7 +452,7 @@ impl Node {
         Ok(Self {
             store,
             listener,
-            socket,
+            socket: socket.to_path_buf(),
             metrics,
         })
     }
@@ -754,3 +793,7 @@ impl Node {
 
 // Shared inactive S17 wire uses the exact existing publication types.
 pub use store::publication::wire as pndr_publication;
+pub mod private_gateway;
+pub mod s23_bootstrap;
+pub mod s23_migration;
+pub mod s23_public;

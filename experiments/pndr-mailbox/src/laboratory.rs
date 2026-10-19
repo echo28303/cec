@@ -20,6 +20,7 @@ pub const PRIVATE_S18: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PN
 pub const PRIVATE_S18_NEXT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S18/attempt-02";
 pub const PRIVATE_S19: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S19/attempt-01";
+pub const PRIVATE_S23: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01";
 pub const PRIVATE_S21: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S21/attempt-01";
 pub const PRIVATE_S20: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S20/attempt-01";
 pub const PRIVATE_S13: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S13/attempt-01";
@@ -74,6 +75,36 @@ pub fn is_s19_path(path: &Path) -> bool {
                 std::path::Component::Normal(_) | std::path::Component::RootDir
             )
         })
+}
+pub fn is_s23_path(path: &Path) -> bool {
+    path.is_absolute()
+        && path.starts_with(PRIVATE_S23)
+        && path.components().all(|part| {
+            matches!(
+                part,
+                std::path::Component::Normal(_) | std::path::Component::RootDir
+            )
+        })
+}
+/// Only original S23 connector aliases receive the explicit whole-response
+/// allowance: configured 90s SOCKS + 90s remote I/O + 10s finite local margin.
+/// This selects a timeout, never transport/authentication authority or a retry.
+/// Callers still validate the private socket and its actual same-UID peer.
+pub(crate) fn s23_gateway_response_budget(endpoint: &Path) -> Option<Duration> {
+    let canonical = endpoint.to_str().is_some_and(|text| {
+        text.split('/')
+            .skip(1)
+            .all(|part| !matches!(part, "" | "." | ".."))
+    });
+    (is_s23_path(endpoint)
+        && canonical
+        && endpoint.as_os_str().len() <= 100
+        && endpoint.file_name().is_some_and(|name| name == "m.sock")
+        && endpoint
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| matches!(name.to_str(), Some("g0" | "g1" | "g2" | "g3"))))
+    .then_some(Duration::from_secs(190))
 }
 #[cfg(test)]
 mod s17_scope_tests {
@@ -259,7 +290,8 @@ pub fn inside(path: &Path) -> Result<()> {
                 || is_s21_path(path)
                 || is_s17_path(path)
                 || is_s18_path(path)
-                || is_s19_path(path))
+                || is_s19_path(path)
+                || is_s23_path(path))
             && path.components().all(|c| {
                 matches!(
                     c,
@@ -422,7 +454,11 @@ fn provision_domain(
     inside(root)?;
     let expanded = capacity == v::wire::Capacity::S18LabV1;
     need(
-        !expanded || root.starts_with(PRIVATE_S18_NEXT) || is_s19_path(root) || is_s21_path(root),
+        !expanded
+            || root.starts_with(PRIVATE_S18_NEXT)
+            || is_s19_path(root)
+            || is_s21_path(root)
+            || is_s23_path(root),
     )?;
     let namespace = random()?;
     let stages = [random()?, random()?, random()?];
@@ -593,6 +629,35 @@ pub fn provision_s13_domain(
         None,
         false,
         s13_capacity(root),
+    )
+}
+/// Fresh NONFINANCIAL S23 migration transport fixture, using the unchanged S13
+/// sponsored profile. No payment namespace or original recovery grant is edited.
+pub fn provision_s23_migration_domain(
+    root: &Path,
+    network: p::Id,
+    session: p::Id,
+    clock_path: &Path,
+) -> Result<Original> {
+    let parent = root.parent().ok_or(Error::Denied)?;
+    need(
+        is_s23_path(root)
+            && parent.file_name().is_some_and(|name| name == "migration")
+            && root
+                .file_name()
+                .is_some_and(|name| matches!(name.to_str(), Some("a" | "b" | "c" | "d")))
+            && clock_path.parent() == Some(parent),
+    )?;
+    provision_domain(
+        root,
+        network,
+        session,
+        Arc::new(Metrics::default()),
+        Arc::new(LogicalClock(clock_path.to_path_buf())),
+        true,
+        None,
+        false,
+        v::wire::Capacity::Legacy,
     )
 }
 /// Creates one fresh pair and its complete original encrypted-kit input carrier.
@@ -789,6 +854,7 @@ fn exchange_with_response_deadline(
     stream
         .write_all(request)
         .map_err(|_| Error::PersistenceUncertain)?;
+    let response_budget = s23_gateway_response_budget(endpoint).or(response_budget);
     let deadline = response_budget.map(|d| std::time::Instant::now() + d);
     let mut size = [0; 4];
     read_exchange_response(&mut stream, &mut size, deadline)?;
@@ -864,22 +930,48 @@ pub fn observation_exchange(
     stream
         .write_all(request)
         .map_err(|_| Fault(Error::PersistenceUncertain))?;
+    let deadline = s23_gateway_response_budget(endpoint).map(|d| std::time::Instant::now() + d);
     let mut size = [0; 4];
-    stream
-        .read_exact(&mut size)
-        .map_err(|_| Fault(Error::PersistenceUncertain))?;
+    read_exchange_response(&mut stream, &mut size, deadline).map_err(Fault)?;
     let size = u32::from_be_bytes(size) as usize;
     need(size <= max).map_err(Fault)?;
     let mut response = Zeroizing::new(vec![0; size]);
-    stream
-        .read_exact(&mut response)
-        .map_err(|_| Fault(Error::PersistenceUncertain))?;
+    read_exchange_response(&mut stream, &mut response, deadline).map_err(Fault)?;
     let mut framed = Zeroizing::new((size as u32).to_be_bytes().to_vec());
     framed.extend_from_slice(&response);
     Ok(framed)
 }
 #[cfg(test)]
 mod observation_error_tests {
+    #[test]
+    fn private_response_budget_requires_exact_original_gateway_scope() {
+        use super::{PRIVATE_S19, PRIVATE_S23, s23_gateway_response_budget};
+        use std::path::Path;
+        for slot in 0..4 {
+            assert_eq!(
+                s23_gateway_response_budget(
+                    &Path::new(PRIVATE_S23).join(format!("w/p/g{slot}/m.sock"))
+                ),
+                Some(std::time::Duration::from_secs(190))
+            );
+        }
+        for suffix in [
+            "w/p/sa/m.sock",
+            "w/p/g4/m.sock",
+            "w/p/g0/c.sock",
+            "w/p/g0/../g1/m.sock",
+            "w/p//g0/m.sock",
+        ] {
+            assert_eq!(
+                s23_gateway_response_budget(&Path::new(PRIVATE_S23).join(suffix)),
+                None
+            );
+        }
+        assert_eq!(
+            s23_gateway_response_budget(&Path::new(PRIVATE_S19).join("w/p/g0/m.sock")),
+            None
+        );
+    }
     #[test]
     fn injected_response_deadline_covers_partial_prefix_and_body() -> super::Result<()> {
         use std::{
@@ -1186,7 +1278,8 @@ pub fn provision_s18_capacity_domain(
                 && clock_path.starts_with(PRIVATE_S18_NEXT)
                 && is_s18_path(root)
                 && is_s18_path(clock_path))
-                || (is_s19_path(root) && is_s19_path(clock_path))),
+                || (is_s19_path(root) && is_s19_path(clock_path))
+                || (is_s23_path(root) && is_s23_path(clock_path))),
     )?;
     provision_domain(
         root,

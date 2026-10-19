@@ -93,6 +93,12 @@ pub(super) struct PreparedSender {
     pub(super) archive: pndr_recovery::CheckedSenderArchive,
     pub(super) source: SocketProtectionSource,
 }
+/// Exact signed/sealed state retained before publication and release. There is
+/// no constructor for a new proof in the continuation that consumes this value.
+pub(super) struct SignedSender {
+    pub(super) receiver: Receiver,
+    pub(super) command: [u8; 32],
+}
 /// The maintained common checked financial gate, shared by S18 and S19 phases.
 pub(super) fn release_checked(
     f: &Fixture,
@@ -171,13 +177,20 @@ impl Adapter {
             factors: None,
         })
     }
-    fn owner(&self, n: usize) -> PathBuf {
+    pub(super) fn owner(&self, n: usize) -> PathBuf {
         self.f.cases.join(format!("owner-{n}"))
     }
-    fn hop(&self, h: usize) -> PathBuf {
+    pub(super) fn hop(&self, h: usize) -> PathBuf {
+        if h == 0
+            && self
+                .providers
+                .starts_with("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01")
+        {
+            return self.providers.clone();
+        }
         self.providers.join(format!("hop-{h}"))
     }
-    fn original(&self, n: usize) -> Check<Original> {
+    pub(super) fn original(&self, n: usize) -> Check<Original> {
         Ok(Original(
             read_private(
                 &self
@@ -192,7 +205,7 @@ impl Adapter {
             .map_err(|_| "S18_ORIGINAL")?,
         ))
     }
-    fn backend(&self, n: usize) -> PathBuf {
+    pub(super) fn backend(&self, n: usize) -> PathBuf {
         self.factors
             .as_ref()
             .map_or_else(
@@ -201,7 +214,7 @@ impl Adapter {
             )
             .join("original-recovery-backend")
     }
-    fn open(&self, n: usize) -> Check<Receiver> {
+    pub(super) fn open(&self, n: usize) -> Check<Receiver> {
         let root = self.owner(n);
         let (wallet, view) = pndr_import_history::reopen(
             &root.join("wallet"),
@@ -386,6 +399,14 @@ impl Adapter {
         self.contacts_selected(2, false)
     }
     pub(super) fn contacts_selected(&self, hops: usize, offline: bool) -> Check {
+        self.contacts_selected_inner(hops, offline, false)
+    }
+    /// S23 no longer needs the lab's seed containers after original enrollment.
+    /// The same protected owner store supplies its own original contact material.
+    pub(super) fn contacts_selected_private(&self, hops: usize) -> Check {
+        self.contacts_selected_inner(hops, false, true)
+    }
+    fn contacts_selected_inner(&self, hops: usize, offline: bool, enrolled: bool) -> Check {
         need((1..=2).contains(&hops), "S18_CONTACT_HOP_COUNT")?;
         for h in 0..hops {
             let hop = self.hop(h);
@@ -398,7 +419,13 @@ impl Adapter {
             ] {
                 // This enrollment-only phase signs originals before any send process.
                 let root = self.owner(owner).join(format!("role-{role}"));
-                let seed = if offline {
+                let seed = if enrolled {
+                    self.open(owner)?
+                        .wallet
+                        .store
+                        .seed_copy()
+                        .map_err(|_| "S23_ENROLLED_CONTACT_SEED")?
+                } else if offline {
                     let bytes =
                         read_private(&self.f.source.join(format!("owner-{owner}-seed.bin")), 32)?;
                     Zeroizing::new(
@@ -604,7 +631,57 @@ impl Adapter {
         Ok(())
     }
     pub(super) fn prepare_sender(&self, h: usize) -> Check<PreparedSender> {
+        let recipient = self.policy(h, false)?;
+        let sender = self.policy(h, true)?;
+        let signed = self.prepare_sender_signed(h, &recipient, &sender, None)?;
+        self.protect_signed_sender(h, signed)
+    }
+    /// S23 first pins freshly enrolled stores before any original native archive
+    /// export or financial intent. It never changes an existing route policy.
+    pub(super) fn pin_private_owners(
+        &self,
+        owners: usize,
+        selection: &crate::private_network::CheckedSelection,
+    ) -> Check {
+        need(
+            (2..=3).contains(&owners) && selection.matches_genesis(&self.f.genesis),
+            "S23_PRIVATE_ENROLLMENT_CONTEXT",
+        )?;
+        for owner in 1..=owners {
+            let mut r = self.open(owner)?;
+            r.wallet
+                .store
+                .private_transport_pin(Some(selection.durable_pin()))
+                .map_err(|_| "S23_PRIVATE_ENROLLMENT_PIN")?;
+            r.wallet
+                .refresh_view(&mut r.view)
+                .map_err(|_| "S23_PRIVATE_ENROLLMENT_VIEW")?;
+        }
+        Ok(())
+    }
+    pub(super) fn prepare_sender_signed(
+        &self,
+        h: usize,
+        recipient: &CheckedReceivingPolicy,
+        sender: &CheckedReceivingPolicy,
+        selection: Option<&crate::private_network::CheckedSelection>,
+    ) -> Check<SignedSender> {
         let mut r = self.open(h + 1)?;
+        if let Some(selection) = selection {
+            need(
+                selection.matches_genesis(&self.f.genesis),
+                "S23_PRIVATE_SEND_CONTEXT",
+            )?;
+            r.wallet
+                .store
+                .private_transport_pin(Some(selection.durable_pin()))
+                .map_err(|_| "S23_PRIVATE_SEND_PIN")?;
+        } else {
+            r.wallet
+                .store
+                .private_transport_pin(None)
+                .map_err(|_| "S23_PRIVATE_SEND_DOWNGRADE")?;
+        }
         let initial_notes = r
             .wallet
             .store
@@ -615,9 +692,6 @@ impl Adapter {
             sum.checked_add(note.value).ok_or("S18_ACCOUNTING_OVERFLOW")
         })?;
 
-        let hop = self.hop(h);
-        let recipient = self.policy(h, false)?;
-        let sender = self.policy(h, true)?;
         let mut command = [0u8; 32];
         OsRng.fill_bytes(&mut command);
         let amount = if h == 0 { 500 } else { 300 };
@@ -681,8 +755,7 @@ impl Adapter {
             )
             .map_err(|_| "S18_NATIVE_PROOF")?;
         println!("S18_OPERATION PROOF PASS");
-        let tx = r
-            .wallet
+        r.wallet
             .pndr_commit_signed(&mut r.view, &self.f.genesis.crypto(), signed)
             .map_err(|e| wallet_error("S18_COMMIT_SIGNED", e))?;
         r.wallet
@@ -700,7 +773,74 @@ impl Adapter {
                 recipient.trusted_now().max(sender.trusted_now()),
             )
             .map_err(|e| wallet_error("S18_SEAL_OUTBOX", e))?;
-        let native = self.bootstrap(&mut r, h)?;
+        Ok(SignedSender {
+            receiver: r,
+            command,
+        })
+    }
+    /// Continue the exact persisted signed/sealed candidate, without building,
+    /// signing or generating another command. The original legacy path shares it.
+    pub(super) fn protect_signed_sender(
+        &self,
+        h: usize,
+        signed: SignedSender,
+    ) -> Check<PreparedSender> {
+        let mut signed = signed;
+        let native = self.bootstrap(&mut signed.receiver, h)?;
+        self.protect_signed_sender_inner(h, signed, native, None, false)
+    }
+    /// The same protection tail after an independently reconciled retained
+    /// bootstrap. This never constructs, signs, seals or bootstraps a candidate.
+    pub(super) fn protect_retained_signed_sender(
+        &self,
+        h: usize,
+        signed: SignedSender,
+        native: Arc<cec_abci::pndr_publication::Authority>,
+        ordered_archive: &[Vec<u8>],
+    ) -> Check<PreparedSender> {
+        need(
+            (2..=24).contains(&ordered_archive.len()),
+            "S18_ORDERED_ARCHIVE_BOUND",
+        )?;
+        self.protect_signed_sender_inner(h, signed, native, Some(ordered_archive), false)
+    }
+    /// Explicit S23 continuation only. The common tail still requires freshly
+    /// challenged protection evidence after this upload acknowledgement.
+    pub(super) fn protect_retained_signed_sender_upload_only(
+        &self,
+        h: usize,
+        signed: SignedSender,
+        native: Arc<cec_abci::pndr_publication::Authority>,
+        ordered_archive: &[Vec<u8>],
+    ) -> Check<PreparedSender> {
+        need(
+            h == 0
+                && self.f.cases
+                    == Path::new(
+                        "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01/devices",
+                    )
+                && self.providers
+                    == Path::new(
+                        "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01/p2",
+                    )
+                && (2..=24).contains(&ordered_archive.len()),
+            "S23_UPLOAD_ONLY_SCOPE",
+        )?;
+        self.protect_signed_sender_inner(h, signed, native, Some(ordered_archive), true)
+    }
+    fn protect_signed_sender_inner(
+        &self,
+        h: usize,
+        signed: SignedSender,
+        native: Arc<cec_abci::pndr_publication::Authority>,
+        ordered_archive: Option<&[Vec<u8>]>,
+        upload_only: bool,
+    ) -> Check<PreparedSender> {
+        let SignedSender {
+            receiver: mut r,
+            command,
+        } = signed;
+        let hop = self.hop(h);
         let endpoint = hop.join("c.sock");
         let enrollment = read_private(&hop.join("enrollment"), 16384)?;
         let (pair, _, _) =
@@ -721,17 +861,43 @@ impl Adapter {
             native_copies.push((kind, cursor.blob(65536)?.to_vec()));
         }
         cursor.end()?;
-        let latest = native_copies
-            .iter()
-            .rposition(|(k, _)| *k == 0)
-            .ok_or("S18_CAPSULE")?;
-        let stream = native_copies
-            .iter()
-            .skip(latest + 1)
-            .take_while(|(k, _)| *k == 1)
-            .map(|(_, v)| v.clone())
-            .collect::<Vec<_>>();
-        need(!stream.is_empty(), "S18_ARCHIVE_STREAM")?;
+        // Retained discovery returns an object lookup, whose iteration order
+        // is not stream order. Its caller must supply the authenticated signed
+        // closure order. Keep all op24 copies below for OwnerControl coverage.
+        let fresh_archive;
+        let ordered_archive = match ordered_archive {
+            Some(objects) => {
+                for (index, object) in objects.iter().enumerate() {
+                    let kind = u8::from(index != 0);
+                    need(
+                        native_copies
+                            .iter()
+                            .filter(|(k, bytes)| *k == kind && bytes == object)
+                            .count()
+                            == 1,
+                        "S18_ORDERED_ARCHIVE_COPY",
+                    )?;
+                }
+                objects
+            }
+            None => {
+                let latest = native_copies
+                    .iter()
+                    .rposition(|(k, _)| *k == 0)
+                    .ok_or("S18_CAPSULE")?;
+                fresh_archive = std::iter::once(native_copies[latest].1.clone())
+                    .chain(
+                        native_copies
+                            .iter()
+                            .skip(latest + 1)
+                            .take_while(|(k, _)| *k == 1)
+                            .map(|(_, bytes)| bytes.clone()),
+                    )
+                    .collect::<Vec<_>>();
+                need(fresh_archive.len() >= 2, "S18_ARCHIVE_STREAM")?;
+                fresh_archive.as_slice()
+            }
+        };
         let archive = self
             .archive
             .audit_existing_sender_archive(
@@ -739,8 +905,8 @@ impl Adapter {
                 &self.original(h + 1)?,
                 &self.backend(h + 1),
                 command,
-                &native_copies[latest].1,
-                &stream,
+                &ordered_archive[0],
+                &ordered_archive[1..],
                 &r.root,
             )
             .map_err(|e| wallet_error("S18_NATIVE_ARCHIVE_AUDIT", e))?;
@@ -815,8 +981,13 @@ impl Adapter {
             upload.extend((bytes.len() as u32).to_be_bytes());
             upload.extend(bytes);
         }
-        protect::coordinator_request_for_capacity(&endpoint, 18, &upload, capacity)
-            .map_err(|_| "S18_PROVIDER_UPLOAD")?;
+        if upload_only {
+            protect::coordinator_upload_only(&endpoint, &upload, capacity)
+                .map_err(|_| "S18_PROVIDER_UPLOAD")?;
+        } else {
+            protect::coordinator_request_for_capacity(&endpoint, 18, &upload, capacity)
+                .map_err(|_| "S18_PROVIDER_UPLOAD")?;
+        }
         let enrollment = read_private(&hop.join("enrollment"), 16384)?;
         let mut source = SocketProtectionSource::enrolled(
             endpoint,
@@ -1305,6 +1476,23 @@ impl Adapter {
             read_private(&hop.join("sender-complete"), 64)?.as_slice() == b"S18_SENDER_COMPLETE\n",
             "S18_SENDER_PHASE_COMPLETE",
         )?;
+        self.receive_inner(h)
+    }
+    /// S23 isolates each phase's provider-facing filesystem view. Its recipient
+    /// authenticates delivery and finality below, without relying on the legacy
+    /// sender process's local orchestration marker.
+    pub(super) fn receive_private(&self, h: usize) -> Check {
+        need(
+            h == 0
+                && self.providers.starts_with(
+                    "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01",
+                ),
+            "S23_RECIPIENT_SCOPE",
+        )?;
+        self.receive_inner(h)
+    }
+    fn receive_inner(&self, h: usize) -> Check {
+        let hop = self.hop(h);
         let owner = h + 2;
         let mut r = self.open(owner)?;
         need(
@@ -1507,6 +1695,24 @@ impl<'a> Cursor<'a> {
     }
 }
 fn invoke_provider(request: &Path, captures: &Path) -> Check {
+    let (path, expected) = role("CEC_PNDR_S18_PROVIDER_WORKER")?;
+    invoke_pinned_worker(
+        &path,
+        expected,
+        request,
+        captures,
+        b"S17_MAILBOX_DRIVER PASS\n",
+    )
+}
+/// Shared bounded local worker invocation. The path/hash are reviewed role pins,
+/// never a provider response or executable selector supplied over the network.
+pub(super) fn invoke_pinned_worker(
+    path: &Path,
+    expected: [u8; 32],
+    request: &Path,
+    captures: &Path,
+    expected_stdout: &[u8],
+) -> Check {
     use std::{
         os::{
             fd::AsRawFd,
@@ -1514,7 +1720,6 @@ fn invoke_provider(request: &Path, captures: &Path) -> Check {
         },
         process::{Command, Stdio},
     };
-    let (path, expected) = role("CEC_PNDR_S18_PROVIDER_WORKER")?;
     let mut file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -1596,8 +1801,7 @@ fn invoke_provider(request: &Path, captures: &Path) -> Check {
     need(
         status.code() == Some(0)
             && read_private(&captures.join("stderr"), 4096)?.is_empty()
-            && read_private(&captures.join("stdout"), 4096)?.as_slice()
-                == b"S17_MAILBOX_DRIVER PASS\n",
+            && read_private(&captures.join("stdout"), 4096)?.as_slice() == expected_stdout,
         "S18_ORIGINAL_DISCOVERY_RESULT",
     )
 }

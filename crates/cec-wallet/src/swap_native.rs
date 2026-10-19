@@ -2357,6 +2357,8 @@ mod public_storage_tests {
             // Only CacheLock consumes this component configuration. No genesis,
             // observer, proof, signing or native monetary operation is invoked.
             crate::cli::Config {
+                private_network: None,
+                admitted_network: std::sync::OnceLock::new(),
                 schema: "cec-wallet-cli-v1".into(),
                 wallet_dir: self.paths.wallet_dir.clone(),
                 keyring_dir: self.paths.keyring_dir.clone(),

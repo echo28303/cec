@@ -190,7 +190,12 @@ impl Client {
             .write_all(&request)
             .map_err(|_| Error::PersistenceUncertain)?;
         EXCHANGES.fetch_add(1, Ordering::SeqCst);
-        let deadline = Instant::now() + Duration::from_secs(15);
+        // Original S23 aliases cover the separate connector's finite Tor
+        // handshake and remote I/O. No error changes identity or retries bytes;
+        // historical direct/local clients retain their 15s whole-response budget.
+        let response_budget = super::laboratory::s23_gateway_response_budget(&self.endpoint)
+            .unwrap_or(Duration::from_secs(15));
+        let deadline = Instant::now() + response_budget;
         fn read(stream: &mut UnixStream, mut bytes: &mut [u8], deadline: Instant) -> Result<()> {
             while !bytes.is_empty() {
                 let left = deadline

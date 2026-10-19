@@ -9,7 +9,14 @@ struct PrivateCorpus {
     payment_sha256: Option<[u8; 32]>,
     values: Vec<Vec<u8>>,
 }
-fn capture(path: &Path, payment: Option<&[u8]>, values: Vec<Vec<u8>>) -> Check {
+const CORPUS_LIMIT: usize = 512 * 1024;
+#[derive(Clone, Copy)]
+enum CorpusPolicy {
+    Fresh,
+    Retained,
+    ExistingOnly,
+}
+fn corpus_bytes(payment: Option<&[u8]>, values: Vec<Vec<u8>>) -> Check<Zeroizing<Vec<u8>>> {
     need(
         !values.is_empty()
             && values.len() <= 128
@@ -22,28 +29,122 @@ fn capture(path: &Path, payment: Option<&[u8]>, values: Vec<Vec<u8>>) -> Check {
         values,
     };
     let raw = Zeroizing::new(serde_json::to_vec(&value).map_err(|_| "S18_PRIVACY_CORPUS_CODEC")?);
-    need(raw.len() <= 512 * 1024, "S18_PRIVACY_CORPUS_BOUND")?;
-    write_private_new(path, &raw)
+    need(raw.len() <= CORPUS_LIMIT, "S18_PRIVACY_CORPUS_BOUND")?;
+    Ok(raw)
+}
+fn persist_corpus(path: &Path, raw: &[u8], policy: CorpusPolicy) -> Check {
+    need(raw.len() <= CORPUS_LIMIT, "S18_PRIVACY_CORPUS_BOUND")?;
+    if matches!(policy, CorpusPolicy::Fresh) {
+        return write_private_new(path, raw);
+    }
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return match policy {
+                CorpusPolicy::Retained => write_private_new(path, raw),
+                _ => Err("S18_PRIVACY_CORPUS_REQUIRED"),
+            };
+        }
+        Err(_) => return Err("S18_PRIVACY_CORPUS_METADATA"),
+        Ok(_) => (),
+    }
+    let parent = path.parent().ok_or("S18_PRIVACY_CORPUS_PARENT")?;
+    private_dir(parent)?;
+    need(
+        parent
+            .canonicalize()
+            .map_err(|_| "S18_PRIVACY_CORPUS_PARENT")?
+            == parent,
+        "S18_PRIVACY_CORPUS_PARENT",
+    )?;
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|_| "S18_PRIVACY_CORPUS_READ")?;
+    let before = file.metadata().map_err(|_| "S18_PRIVACY_CORPUS_METADATA")?;
+    need(
+        before.is_file()
+            && before.uid() == unsafe { libc::geteuid() }
+            && before.mode() & 0o7777 == 0o600
+            && before.nlink() == 1
+            && before.len() <= CORPUS_LIMIT as u64
+            && before.len() == raw.len() as u64,
+        "S18_PRIVACY_CORPUS_METADATA",
+    )?;
+    let mut existing = Zeroizing::new(Vec::new());
+    Read::by_ref(&mut file)
+        .take(CORPUS_LIMIT as u64 + 1)
+        .read_to_end(&mut existing)
+        .map_err(|_| "S18_PRIVACY_CORPUS_READ")?;
+    let stamp = |m: &fs::Metadata| {
+        (
+            m.dev(),
+            m.ino(),
+            m.uid(),
+            m.mode(),
+            m.nlink(),
+            m.len(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec(),
+        )
+    };
+    let after = file.metadata().map_err(|_| "S18_PRIVACY_CORPUS_METADATA")?;
+    let named = fs::symlink_metadata(path).map_err(|_| "S18_PRIVACY_CORPUS_METADATA")?;
+    need(
+        stamp(&before) == stamp(&after)
+            && stamp(&before) == stamp(&named)
+            && existing.as_slice() == raw,
+        "S18_PRIVACY_CORPUS_CHANGED",
+    )
 }
 pub(super) fn capture_enrollment(path: &Path, values: Vec<Vec<u8>>) -> Check {
-    capture(path, None, values)
+    persist_corpus(path, &corpus_bytes(None, values)?, CorpusPolicy::Fresh)
+}
+fn retained_sender_scope(cases: &Path, providers: &Path, h: usize) -> bool {
+    let root = Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01");
+    cases == root.join("devices") && providers == root.join("p2") && h == 0
 }
 pub(super) fn capture_sender(a: &Adapter, r: &mut Receiver, h: usize, command: [u8; 32]) -> Check {
-    let outbox = r
-        .wallet
-        .store
+    let policy = if retained_sender_scope(&a.f.cases, &a.providers, h) {
+        CorpusPolicy::Retained
+    } else {
+        CorpusPolicy::Fresh
+    };
+    sender_corpus(a, &mut r.wallet.store, h, command, policy).map(|_| ())
+}
+impl Adapter {
+    /// Existing exact corpus DATA only: this read-only inspection cannot create
+    /// or repair a missing corpus, nor mutate the wallet or grant authority.
+    pub(crate) fn audit_retained_sender_corpus(
+        &self,
+        store: &mut crate::wallet_store::WalletStore,
+        command: [u8; 32],
+    ) -> Check<[u8; 32]> {
+        need(
+            retained_sender_scope(&self.f.cases, &self.providers, 0),
+            "S18_PRIVACY_RETAINED_SCOPE",
+        )?;
+        sender_corpus(self, store, 0, command, CorpusPolicy::ExistingOnly)
+    }
+}
+fn sender_corpus(
+    a: &Adapter,
+    store: &mut crate::wallet_store::WalletStore,
+    h: usize,
+    command: [u8; 32],
+    policy: CorpusPolicy,
+) -> Check<[u8; 32]> {
+    let outbox = store
         .pndr_outbox(&command)
         .map_err(|_| "S18_PRIVACY_OUTBOX")?
         .ok_or("S18_PRIVACY_OUTBOX")?;
-    let request = r
-        .wallet
-        .store
+    let request = store
         .pndr_send_request(&command)
         .map_err(|_| "S18_PRIVACY_REQUEST")?
         .ok_or("S18_PRIVACY_REQUEST")?;
-    let frames = r
-        .wallet
-        .store
+    let frames = store
         .pndr_frames(&command)
         .map_err(|_| "S18_PRIVACY_FRAMES")?
         .ok_or("S18_PRIVACY_FRAMES")?;
@@ -93,11 +194,23 @@ pub(super) fn capture_sender(a: &Adapter, r: &mut Receiver, h: usize, command: [
     for reference in &outbox.references {
         values.push(reference.clone());
     }
-    capture(
-        &a.f.cases.join(format!("privacy-send-{h}.json")),
-        Some(&outbox.bytes),
-        values,
-    )
+    // S23 mounts only this sender's owner directory. Keep its comparison corpus
+    // there rather than in the sandbox's ephemeral synthetic parent; widening
+    // the mount to all devices would expose the recipient's private state.
+    let corpus_root = if a.f.cases
+        == Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01/devices")
+    {
+        a.owner(h + 1)
+    } else {
+        a.f.cases.clone()
+    };
+    let raw = corpus_bytes(Some(&outbox.bytes), values)?;
+    persist_corpus(
+        &corpus_root.join(format!("privacy-send-{h}.json")),
+        &raw,
+        policy,
+    )?;
+    Ok(Sha256::digest(raw.as_slice()).into())
 }
 fn base64(raw: &[u8]) -> Vec<u8> {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -343,4 +456,113 @@ pub(super) fn inspect_selected(
     need(total <= 128 * 1024 * 1024, "S18_PUBLIC_SURFACE_TOTAL_BOUND")?;
     write_private_new(&a.f.cases.join("public-inspection.json"),&serde_json::to_vec(&serde_json::json!({"schema":"cec-pndr-s18-public-inspection-v1","surface_count":13+3*hops,"canonical_payments_checked":hops,"selected_receipts_checked":hops,"private_material_absent":true,"private_schema_fields_absent":true,"legacy_genesis_ciphertext_separately_allowed":true})).map_err(|_|"S18_PUBLIC_REPORT")?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod corpus_tests {
+    use super::*;
+    use std::{
+        os::unix::fs::{DirBuilderExt, PermissionsExt, symlink},
+        sync::atomic::{AtomicU64, Ordering},
+    };
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new() -> Self {
+            let path = PathBuf::from(format!(
+                "/tmp/cec-sender-corpus-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            for name in ["corpus", "link", "symlink", "too-large"] {
+                let _ = fs::remove_file(self.0.join(name));
+            }
+            let _ = fs::remove_dir(&self.0);
+        }
+    }
+    #[test]
+    fn retained_sender_corpus_is_exact_idempotent_and_fresh_capture_stays_create_only() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("corpus");
+        let raw = corpus_bytes(Some(b"public-component-payment"), vec![vec![42; 32]]).unwrap();
+        persist_corpus(&path, &raw, CorpusPolicy::Fresh).unwrap();
+        let before = fs::metadata(&path).unwrap();
+        persist_corpus(&path, &raw, CorpusPolicy::Retained).unwrap();
+        persist_corpus(&path, &raw, CorpusPolicy::ExistingOnly).unwrap();
+        let after = fs::metadata(&path).unwrap();
+        assert_eq!(
+            (
+                before.dev(),
+                before.ino(),
+                before.mtime(),
+                before.mtime_nsec(),
+                before.ctime(),
+                before.ctime_nsec()
+            ),
+            (
+                after.dev(),
+                after.ino(),
+                after.mtime(),
+                after.mtime_nsec(),
+                after.ctime(),
+                after.ctime_nsec()
+            )
+        );
+        assert_eq!(fs::read(&path).unwrap(), raw.as_slice());
+        assert!(persist_corpus(&path, &raw, CorpusPolicy::Fresh).is_err());
+        let root = Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01");
+        assert!(retained_sender_scope(
+            &root.join("devices"),
+            &root.join("p2"),
+            0
+        ));
+        assert!(!retained_sender_scope(
+            &root.join("devices"),
+            &root.join("p"),
+            0
+        ));
+        assert!(!retained_sender_scope(
+            &root.join("devices"),
+            &root.join("p2"),
+            1
+        ));
+    }
+    #[test]
+    fn retained_sender_corpus_rejects_missing_unsafe_or_changed_inputs() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("corpus");
+        let raw = corpus_bytes(Some(b"public-component-payment"), vec![vec![42; 32]]).unwrap();
+        assert!(persist_corpus(&path, &raw, CorpusPolicy::ExistingOnly).is_err());
+        assert!(!path.exists());
+        persist_corpus(&path, &raw, CorpusPolicy::Retained).unwrap();
+        let changed = corpus_bytes(Some(b"public-component-payment"), vec![vec![43; 32]]).unwrap();
+        assert!(persist_corpus(&path, &changed, CorpusPolicy::Retained).is_err());
+        assert_eq!(fs::read(&path).unwrap(), raw.as_slice());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(persist_corpus(&path, &raw, CorpusPolicy::Retained).is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::hard_link(&path, scratch.0.join("link")).unwrap();
+        assert!(persist_corpus(&path, &raw, CorpusPolicy::ExistingOnly).is_err());
+        fs::remove_file(scratch.0.join("link")).unwrap();
+        symlink(&path, scratch.0.join("symlink")).unwrap();
+        assert!(
+            persist_corpus(&scratch.0.join("symlink"), &raw, CorpusPolicy::ExistingOnly).is_err()
+        );
+        let too_large = scratch.0.join("too-large");
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&too_large)
+            .unwrap();
+        file.set_len(CORPUS_LIMIT as u64 + 1).unwrap();
+        assert!(persist_corpus(&too_large, &raw, CorpusPolicy::ExistingOnly).is_err());
+        assert_eq!(fs::read(&path).unwrap(), raw.as_slice());
+    }
 }

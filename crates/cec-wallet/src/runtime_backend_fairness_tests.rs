@@ -279,6 +279,7 @@ impl Fixture {
     }
     fn backend_config(&self) -> RuntimeBackendConfig {
         RuntimeBackendConfig {
+            private_network: None,
             endpoints: vec![self.config.api_address],
             rpc_timeout: Duration::from_secs(1),
             job_timeout: Duration::from_secs(300),

@@ -1437,6 +1437,42 @@ impl WalletStore {
         // view guards; this gate must allow Status and scan progress.
         self.engine.check_native_writable()
     }
+    /// Resume this same guarded lease only under genuine current publication
+    /// authority and the authenticated view selected before the outage. This
+    /// does not create a new writer or replace any pending operation/policy.
+    #[cfg(feature = "pndr-recovery-candidate")]
+    pub(crate) fn activate_private_reopen(
+        &mut self,
+        authority: std::sync::Arc<cec_abci::pndr_publication::Authority>,
+        view: &cec_abci::incremental::VerifiedIncremental,
+    ) -> Result<()> {
+        self.ensure_committed()?;
+        self.metadata()?;
+        let pin = self
+            .engine
+            .read(b"p/private-transport-v1/")?
+            .ok_or(WalletError::Artifact)?;
+        let pin: Vec<u8> = decode(&pin)?;
+        if pin.is_empty() || pin.len() > 64 * 1024 {
+            return Err(WalletError::Artifact);
+        }
+        self.engine.check_joint_selection(view.selection_hash())?;
+        let head = self.joint_head()?;
+        let context = head.expected_context();
+        let replay = view.context();
+        if head.replay_height().map_err(|_| WalletError::History)? != view.height()
+            || context.network != replay.network
+            || context.config != replay.config
+            || context.profile != replay.profile
+            || context.genesis != view.genesis_hash()
+        {
+            return Err(WalletError::History);
+        }
+        // activate_publication independently checks native context, exact
+        // selected head, original owner/writer identity, and current fencing.
+        self.engine.activate_pndr_publication(authority)?;
+        self.engine.check_native_writable()
+    }
     #[cfg(feature = "pndr-recovery-candidate")]
     pub(crate) fn bootstrap_pndr_publication(
         &mut self,
@@ -3081,6 +3117,36 @@ impl WalletStore {
         self.ensure_committed()?;
         self.metadata()?;
         self.engine.read(runtime_key(logical)?.as_bytes())
+    }
+    /// Once selected, the private transport's original authority is immutable
+    /// wallet history. A missing/different selection on reopen cannot downgrade
+    /// a pending private operation into development transport. Local socket paths
+    /// are deliberately not part of this authority; callers supply canonical pins.
+    pub(crate) fn private_transport_pin(&mut self, selection: Option<&[u8]>) -> Result<()> {
+        self.ensure_committed()?;
+        self.metadata()?;
+        const KEY: &[u8] = b"p/private-transport-v1/";
+        if selection.is_some_and(|pin| pin.is_empty() || pin.len() > 64 * 1024) {
+            return Err(WalletError::Limit);
+        }
+        if let Some(retained) = self.engine.read(KEY)? {
+            let retained: Vec<u8> = decode(&retained)?;
+            if selection != Some(retained.as_slice()) {
+                return Err(WalletError::Artifact);
+            }
+            return Ok(());
+        }
+        if let Some(pin) = selection {
+            // Private selection is prospective enrollment, never a rerouting
+            // decision retrofitted to an already created payment or intent.
+            if self.metadata.operation_count != 0 || self.metadata.intent_count != 0 {
+                return Err(WalletError::Artifact);
+            }
+            let mut batch = self.batch();
+            batch.retained(KEY.to_vec(), &pin)?;
+            self.commit(batch)?;
+        }
+        Ok(())
     }
     /// Only runtime CURRENT records can be edited, and removal is confined to
     /// derived active references. Canonical command/budget metadata is retained.
@@ -6263,6 +6329,32 @@ mod tests {
             store.metadata().unwrap().next_receiver,
             [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
+    }
+    #[test]
+    fn private_transport_pin_survives_reopen_and_refuses_downgrade() {
+        let root = fixture();
+        let mut store = create(&root, 4, 2);
+        store.private_transport_pin(None).unwrap();
+        store
+            .private_transport_pin(Some(b"original-private-policy"))
+            .unwrap();
+        let generation = store.generation();
+        store
+            .private_transport_pin(Some(b"original-private-policy"))
+            .unwrap();
+        assert_eq!(store.generation(), generation);
+        drop(store);
+        let mut store = reopen(&root);
+        assert!(store.private_transport_pin(None).is_err());
+        assert!(
+            store
+                .private_transport_pin(Some(b"replacement-policy"))
+                .is_err()
+        );
+        store
+            .private_transport_pin(Some(b"original-private-policy"))
+            .unwrap();
+        assert_eq!(store.generation(), generation);
     }
     #[test]
     fn receiver_command_assignment_is_atomic_idempotent_and_reserved_from_intents() {

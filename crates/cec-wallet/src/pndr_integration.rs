@@ -1514,6 +1514,7 @@ fn backend(
         WalletV2::from_store(store),
         view,
         RuntimeBackendConfig {
+            private_network: None,
             endpoints: vec![p.api_address],
             rpc_timeout: Duration::from_secs(30),
             job_timeout: remaining.min(Duration::from_secs(1800)),

@@ -720,6 +720,7 @@ fn scan(p: &Plan, g: &ApplicationGenesis, deadline: Instant) -> u64 {
     drop(view);
     let download = match runtime_history::download_suffix(
         &HistoryConfig {
+            private_network: None,
             address: c.api_address,
             cache: c.history_cache.clone(),
             request_timeout: Duration::from_secs(30),
@@ -1315,6 +1316,7 @@ fn retained_withheld_disjoint_native_winners_retire_all_real_episode_without_ref
             w,
             v,
             RuntimeBackendConfig {
+                private_network: None,
                 endpoints: p.oracles.iter().map(|o| o.address).collect(),
                 rpc_timeout: Duration::from_secs(30),
                 job_timeout: Duration::from_secs(p.deadline_seconds),
@@ -1747,6 +1749,7 @@ fn retained_withheld_disjoint_native_winners_retire_all_real_episode_without_ref
         control(deadline);
         let download = match runtime_history::download_suffix(
             &HistoryConfig {
+                private_network: None,
                 address: o.address,
                 cache: o.cache.clone(),
                 request_timeout: Duration::from_secs(30),
@@ -1791,6 +1794,7 @@ fn retained_withheld_disjoint_native_winners_retire_all_real_episode_without_ref
     let _recipient_download = checked(
         runtime_history::download_suffix(
             &HistoryConfig {
+                private_network: None,
                 address: rc.api_address,
                 cache: rc.history_cache.clone(),
                 request_timeout: Duration::from_secs(30),

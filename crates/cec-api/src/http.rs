@@ -1,5 +1,6 @@
 //! Hyper owns HTTP parsing; all endpoints, buffers, concurrency and durations
 //! are bounded here. No redirects, proxy environment, DNS or arbitrary URLs.
+use crate::private_transport::{PrivateEndpoint, PrivateTorConfig};
 use crate::{Code, Request, Response, Result};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
@@ -23,6 +24,9 @@ use tokio::{
 };
 #[path = "http_bench.rs"]
 mod bench;
+#[path = "http_unix.rs"]
+mod unix;
+pub use unix::{UnixServer, serve_unix, validate_unix_listener_path};
 
 // Checkpoint RPC JSON and its second base64 layer exceed the individual
 // payment envelope. Keep a finite shared ceiling matching the node page cap;
@@ -266,6 +270,302 @@ pub fn post_blocking_guarded<F: FnMut() -> Result<()>>(
         .block_on(post_guarded(address, request, max_response, timeout, guard))
 }
 
+/// Explicit private-policy counterpart of `post_raw`. The route must authorize
+/// the actual CEC operation. There is no direct connection or alternate route
+/// on any SOCKS, HTTP, response, or authorization failure.
+pub async fn post_raw_private(
+    config: &PrivateTorConfig,
+    endpoint: &PrivateEndpoint,
+    path: &str,
+    body: Vec<u8>,
+    max_response: usize,
+    timeout: Duration,
+    authorization: Option<&str>,
+) -> Result<Vec<u8>> {
+    post_private_body(
+        config,
+        endpoint,
+        path,
+        body,
+        max_response,
+        timeout,
+        authorization,
+        || Ok(()),
+    )
+    .await
+}
+
+async fn private_stream(
+    config: &PrivateTorConfig,
+    endpoint: &PrivateEndpoint,
+) -> Result<tokio::net::UnixStream> {
+    let budget = config.handshake_timeout();
+    let config = config.clone();
+    let endpoint = endpoint.clone();
+    // The connector has its own finite whole-handshake deadline. If this
+    // future is cancelled, a running blocking worker finishes within that
+    // bound and its returned socket is dropped; it never has HTTP bytes.
+    let mut task = AbortConnection(tokio::task::spawn_blocking(move || {
+        config.connect(&endpoint)
+    }));
+    let stream = tokio::time::timeout(budget, &mut task.0)
+        .await
+        .map_err(|_| Code::Unavailable)?
+        .map_err(|_| Code::Unavailable)?
+        .map_err(|_| Code::Unavailable)?;
+    stream
+        .set_nonblocking(true)
+        .map_err(|_| Code::Unavailable)?;
+    tokio::net::UnixStream::from_std(stream).map_err(|_| Code::Unavailable)
+}
+
+/// Fetch original signed bootstrap bytes through the explicitly selected route.
+/// Only these three public bootstrap objects are supported. Returned HTTP bytes
+/// remain untrusted: existing enrollment/contact/directory signature and context
+/// verifiers must authenticate them before use. HTTP creates no trust event.
+pub fn blocking_get_private_bytes(
+    config: &PrivateTorConfig,
+    endpoint: &PrivateEndpoint,
+    max_response: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| Code::Unavailable)?
+        .block_on(get_private_bytes(config, endpoint, max_response, timeout))
+}
+
+pub async fn get_private_bytes(
+    config: &PrivateTorConfig,
+    endpoint: &PrivateEndpoint,
+    max_response: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    if endpoint.role() != "public-bootstrap"
+        || !matches!(
+            (endpoint.operation(), endpoint.path()),
+            ("receiving-bundle-sender", "/pndr/receiving-bundle-sender")
+                | (
+                    "receiving-bundle-recipient",
+                    "/pndr/receiving-bundle-recipient"
+                )
+                | ("service-directory", "/pndr/service-directory")
+        )
+        || max_response == 0
+        || max_response > MAX_RESPONSE
+        || timeout.is_zero()
+        || timeout > Duration::from_secs(120)
+    {
+        return Err(Code::Malformed);
+    }
+    // Keep Tor circuit/bootstrap latency separate from the ordinary HTTP
+    // request/body deadline, as for the existing private POST callers.
+    let stream = private_stream(config, endpoint).await?;
+    let task = async {
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .map_err(|_| Code::Unavailable)?;
+        let exchange = async {
+            let request = hyper::Request::get(endpoint.path())
+                .header(
+                    "host",
+                    format!("{}:{}", endpoint.hostname(), endpoint.port()),
+                )
+                .header("accept", "application/octet-stream")
+                .header("connection", "close")
+                .body(Full::new(Bytes::new()))
+                .map_err(|_| Code::Malformed)?;
+            let response = sender
+                .send_request(request)
+                .await
+                .map_err(|_| Code::Unavailable)?;
+            // Hyper's connection API follows no redirect. Never interpret a
+            // Location header or open a replacement/direct connection.
+            if !response.status().is_success() {
+                return Err(Code::Unavailable);
+            }
+            let bytes = Limited::new(response.into_body(), max_response)
+                .collect()
+                .await
+                .map_err(|_| Code::Malformed)?
+                .to_bytes();
+            Ok(bytes.to_vec())
+        };
+        let drive = async {
+            let _ = connection.await;
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            result = exchange => result,
+            _ = drive => unreachable!(),
+        }
+    };
+    tokio::time::timeout(timeout, task)
+        .await
+        .map_err(|_| Code::Unavailable)?
+}
+
+async fn post_private_body<F: FnMut() -> Result<()>>(
+    config: &PrivateTorConfig,
+    endpoint: &PrivateEndpoint,
+    path: &str,
+    body: Vec<u8>,
+    max_response: usize,
+    timeout: Duration,
+    authorization: Option<&str>,
+    mut guard: F,
+) -> Result<Vec<u8>> {
+    if path != "/v0"
+        || body.len() > MAX_RESPONSE
+        || max_response == 0
+        || max_response > MAX_RESPONSE
+        || timeout.is_zero()
+        || timeout > Duration::from_secs(120)
+    {
+        return Err(Code::Malformed);
+    }
+    let request: Request = serde_json::from_slice(&body).map_err(|_| Code::Malformed)?;
+    if endpoint.role() != "native-api"
+        || endpoint.path() != path
+        || request.operation_name() != endpoint.operation()
+    {
+        return Err(Code::Malformed);
+    }
+    drop(request);
+    guard()?;
+    // Tor connection time is a distinct budget. The existing HTTP/body bound
+    // starts only after SOCKS has fully succeeded, before any application byte.
+    let stream = private_stream(config, endpoint).await?;
+    let task = async {
+        let stream = GuardedIo {
+            stream,
+            guard: Box::new(guard),
+        };
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .map_err(|_| Code::Unavailable)?;
+        let exchange = async {
+            let mut builder = hyper::Request::post(path)
+                .header(
+                    "host",
+                    format!("{}:{}", endpoint.hostname(), endpoint.port()),
+                )
+                .header("content-type", "application/json")
+                .header("connection", "close");
+            if let Some(value) = authorization {
+                builder = builder.header("authorization", value);
+            }
+            let request = builder
+                .body(Full::new(Bytes::from(body)))
+                .map_err(|_| Code::Malformed)?;
+            let response = sender
+                .send_request(request)
+                .await
+                .map_err(|_| Code::Unavailable)?;
+            // Hyper's connection API does not follow redirects. Treat every
+            // non-success status as failure without opening another stream.
+            if !response.status().is_success() {
+                return Err(Code::Unavailable);
+            }
+            let raw = Limited::new(response.into_body(), max_response)
+                .collect()
+                .await
+                .map_err(|_| Code::Malformed)?
+                .to_bytes();
+            Ok(raw.to_vec())
+        };
+        let drive = async {
+            let _ = connection.await;
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            result = exchange => result,
+            _ = drive => unreachable!(),
+        }
+    };
+    tokio::time::timeout(timeout, task)
+        .await
+        .map_err(|_| Code::Unavailable)?
+}
+
+pub async fn post_private(
+    config: &PrivateTorConfig,
+    endpoint: &PrivateEndpoint,
+    request: &Request,
+    max_response: usize,
+    timeout: Duration,
+) -> Result<Response> {
+    let body = serde_json::to_vec(request).map_err(|_| Code::Malformed)?;
+    let raw = post_raw_private(config, endpoint, "/v0", body, max_response, timeout, None).await?;
+    serde_json::from_slice(&raw).map_err(|_| Code::Malformed)
+}
+
+pub async fn post_guarded_private<F: FnMut() -> Result<()>>(
+    config: &PrivateTorConfig,
+    endpoint: &PrivateEndpoint,
+    request: &Request,
+    max_response: usize,
+    timeout: Duration,
+    guard: F,
+) -> Result<Response> {
+    let body = serde_json::to_vec(request).map_err(|_| Code::Malformed)?;
+    let raw = post_private_body(
+        config,
+        endpoint,
+        "/v0",
+        body,
+        max_response,
+        timeout,
+        None,
+        guard,
+    )
+    .await?;
+    serde_json::from_slice(&raw).map_err(|_| Code::Malformed)
+}
+
+pub fn post_blocking_private(
+    config: &PrivateTorConfig,
+    endpoint: &PrivateEndpoint,
+    request: &Request,
+    max_response: usize,
+    timeout: Duration,
+) -> Result<Response> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| Code::Unavailable)?
+        .block_on(post_private(
+            config,
+            endpoint,
+            request,
+            max_response,
+            timeout,
+        ))
+}
+
+pub fn post_blocking_guarded_private<F: FnMut() -> Result<()>>(
+    config: &PrivateTorConfig,
+    endpoint: &PrivateEndpoint,
+    request: &Request,
+    max_response: usize,
+    timeout: Duration,
+    guard: F,
+) -> Result<Response> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| Code::Unavailable)?
+        .block_on(post_guarded_private(
+            config,
+            endpoint,
+            request,
+            max_response,
+            timeout,
+            guard,
+        ))
+}
+
 pub struct Server {
     pub address: SocketAddr,
     stop: Option<oneshot::Sender<()>>,
@@ -362,6 +662,54 @@ fn json_response(response: Response) -> hyper::Response<Full<Bytes>> {
     out
 }
 
+// Both selected listener types use exactly the same HTTP parser and limits.
+async fn serve_connection<S, F, Fut>(stream: S, max_body: usize, handler: Arc<F>)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    F: Fn(Request, Option<String>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Response> + Send + 'static,
+{
+    let service = service_fn(move |request: hyper::Request<Incoming>| {
+        let handler = handler.clone();
+        async move {
+            let response = async {
+                if request.method() != hyper::Method::POST
+                    || request.uri().path() != "/v0"
+                    || request.uri().query().is_some()
+                {
+                    return Response::error(Code::Malformed);
+                }
+                let authorization = request
+                    .headers()
+                    .get("authorization")
+                    .and_then(|h| h.to_str().ok())
+                    .map(str::to_owned);
+                let Ok(body) = Limited::new(request.into_body(), max_body).collect().await else {
+                    return Response::error(Code::Malformed);
+                };
+                let Ok(request) = serde_json::from_slice::<Request>(&body.to_bytes()) else {
+                    return Response::error(Code::Malformed);
+                };
+                handler(request, authorization).await
+            }
+            .await;
+            Ok::<_, Infallible>(json_response(response))
+        }
+    });
+    let mut builder = hyper::server::conn::http1::Builder::new();
+    builder
+        .keep_alive(false)
+        .max_headers(32)
+        .max_buf_size(16 * 1024)
+        .timer(TokioTimer::new())
+        .header_read_timeout(Duration::from_secs(5));
+    let _ = tokio::time::timeout(
+        Duration::from_secs(30),
+        builder.serve_connection(TokioIo::new(stream), service),
+    )
+    .await;
+}
+
 pub async fn serve<F, Fut>(
     address: SocketAddr,
     max_body: usize,
@@ -402,22 +750,7 @@ where
                     let handler=handler.clone();
                     tasks.spawn(async move {
                         let _permit=permit;
-                        let service=service_fn(move|request:hyper::Request<Incoming>|{
-                            let handler=handler.clone();
-                            async move {
-                                let response=async {
-                                    if request.method()!=hyper::Method::POST || request.uri().path()!="/v0" || request.uri().query().is_some() {return Response::error(Code::Malformed);}
-                                    let authorization=request.headers().get("authorization").and_then(|h|h.to_str().ok()).map(str::to_owned);
-                                    let Ok(body)=Limited::new(request.into_body(),max_body).collect().await else {return Response::error(Code::Malformed);};
-                                    let Ok(request)=serde_json::from_slice::<Request>(&body.to_bytes()) else {return Response::error(Code::Malformed);};
-                                    handler(request,authorization).await
-                                }.await;
-                                Ok::<_,Infallible>(json_response(response))
-                            }
-                        });
-                        let mut builder=hyper::server::conn::http1::Builder::new();
-                        builder.keep_alive(false).max_headers(32).max_buf_size(16*1024).timer(TokioTimer::new()).header_read_timeout(Duration::from_secs(5));
-                        let _=tokio::time::timeout(Duration::from_secs(30),builder.serve_connection(TokioIo::new(stream),service)).await;
+                        serve_connection(stream, max_body, handler).await;
                     });
                 }
             }
@@ -436,8 +769,328 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::private_transport::{AllowedOperation, AuthenticatedRoute};
     use std::cell::Cell;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    struct PrivateFixture {
+        root: PathBuf,
+        config: PrivateTorConfig,
+        endpoint: PrivateEndpoint,
+        listener: tokio::net::UnixListener,
+    }
+    impl PrivateFixture {
+        fn new() -> Self {
+            Self::with_operation("native-api", "get_health", "/v0")
+        }
+
+        fn with_operation(role: &str, operation: &str, endpoint_path: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let root = std::env::temp_dir().join(format!(
+                "cec-http-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&root).unwrap();
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let path = root.join("socks");
+            let listener = tokio::net::UnixListener::bind(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            // Syntax/version fixture only; this fake SOCKS peer does not prove
+            // a valid onion checksum, Tor protocol or application identity.
+            let hostname = format!("{}d.onion", "a".repeat(55));
+            let route = AuthenticatedRoute::new(
+                [1; 32],
+                [2; 32],
+                role,
+                &hostname,
+                80,
+                vec![AllowedOperation::new(operation, endpoint_path).unwrap()],
+            )
+            .unwrap();
+            Self {
+                root,
+                config: PrivateTorConfig::new(&path, Duration::from_secs(2)).unwrap(),
+                endpoint: PrivateEndpoint::checked(
+                    route,
+                    &[1; 32],
+                    &[2; 32],
+                    role,
+                    operation,
+                    endpoint_path,
+                )
+                .unwrap(),
+                listener,
+            }
+        }
+    }
+    impl Drop for PrivateFixture {
+        fn drop(&mut self) {
+            std::fs::remove_file(self.root.join("socks")).unwrap();
+            std::fs::remove_dir(&self.root).unwrap();
+        }
+    }
+    async fn component_socks(listener: &tokio::net::UnixListener) -> tokio::net::UnixStream {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut greeting = [0; 3];
+        stream.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(greeting, [5, 1, 2]);
+        stream.write_all(&[5, 2]).await.unwrap();
+        let mut authentication = [0; 67];
+        stream.read_exact(&mut authentication).await.unwrap();
+        assert_eq!(
+            (authentication[0], authentication[1], authentication[34]),
+            (1, 32, 32)
+        );
+        stream.write_all(&[1, 0]).await.unwrap();
+        let mut connect = [0; 5];
+        stream.read_exact(&mut connect).await.unwrap();
+        assert_eq!(&connect[..4], &[5, 1, 0, 3]);
+        let mut destination = vec![0; usize::from(connect[4]) + 2];
+        stream.read_exact(&mut destination).await.unwrap();
+        assert_eq!(&destination[destination.len() - 2..], &80u16.to_be_bytes());
+        // No HTTP bytes are accepted before this full SOCKS success reply.
+        stream
+            .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 80])
+            .await
+            .unwrap();
+        stream
+    }
+
+    #[tokio::test]
+    async fn private_bootstrap_get_component_rejects_unapproved_role_or_pair_before_connect() {
+        for (role, operation, path) in [
+            ("native-api", "service-directory", "/pndr/service-directory"),
+            ("public-bootstrap", "service-directory", "/v0"),
+            (
+                "public-bootstrap",
+                "service-directory",
+                "/pndr/receiving-bundle-sender",
+            ),
+            (
+                "public-bootstrap",
+                "service-directory",
+                "/pndr/service-directory?latest=true",
+            ),
+        ] {
+            let fixture = PrivateFixture::with_operation(role, operation, path);
+            assert!(matches!(
+                get_private_bytes(
+                    &fixture.config,
+                    &fixture.endpoint,
+                    1024,
+                    Duration::from_secs(1),
+                )
+                .await,
+                Err(Code::Malformed)
+            ));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(20), fixture.listener.accept())
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn private_bootstrap_get_component_exact_bytes_limits_and_redirect_refusal() {
+        // Fake SOCKS/HTTP component peers only; neither signed bootstrap bytes
+        // nor Tor/application authentication is established by these fixtures.
+        for (operation, path, redirect, oversized) in [
+            (
+                "receiving-bundle-sender",
+                "/pndr/receiving-bundle-sender",
+                false,
+                false,
+            ),
+            (
+                "receiving-bundle-recipient",
+                "/pndr/receiving-bundle-recipient",
+                false,
+                false,
+            ),
+            ("service-directory", "/pndr/service-directory", false, false),
+            ("service-directory", "/pndr/service-directory", true, false),
+            ("service-directory", "/pndr/service-directory", false, true),
+        ] {
+            let fixture = PrivateFixture::with_operation("public-bootstrap", operation, path);
+            let peer = async {
+                let mut stream = component_socks(&fixture.listener).await;
+                let mut raw = Vec::new();
+                let mut next = [0; 512];
+                while !raw.ends_with(b"\r\n\r\n") {
+                    let count = stream.read(&mut next).await.unwrap();
+                    assert!(count != 0 && raw.len() + count <= 4096);
+                    raw.extend_from_slice(&next[..count]);
+                }
+                assert!(raw.starts_with(format!("GET {path} HTTP/1.1\r\n").as_bytes()));
+                let body: &[u8] = if oversized {
+                    b"123456789"
+                } else {
+                    b"\x00\xffraw\r\n"
+                };
+                let header = if redirect {
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/unsafe\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                };
+                stream.write_all(header.as_bytes()).await.unwrap();
+                if !redirect {
+                    stream.write_all(body).await.unwrap();
+                }
+            };
+            let request = get_private_bytes(
+                &fixture.config,
+                &fixture.endpoint,
+                8,
+                Duration::from_secs(2),
+            );
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(request, peer)
+            })
+            .await
+            .unwrap();
+            if redirect {
+                assert!(matches!(result, Err(Code::Unavailable)));
+            } else if oversized {
+                assert!(matches!(result, Err(Code::Malformed)));
+            } else {
+                assert_eq!(result.unwrap(), b"\x00\xffraw\r\n");
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_millis(20), fixture.listener.accept())
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn private_operation_and_path_mismatch_refuse_before_connect() {
+        let fixture = PrivateFixture::new();
+        let result = post_private(
+            &fixture.config,
+            &fixture.endpoint,
+            &Request::GetNetwork,
+            1024,
+            Duration::from_secs(1),
+        )
+        .await;
+        assert!(matches!(result, Err(Code::Malformed)));
+        let result = post_raw_private(
+            &fixture.config,
+            &fixture.endpoint,
+            "/",
+            serde_json::to_vec(&Request::GetHealth).unwrap(),
+            1024,
+            Duration::from_secs(1),
+            None,
+        )
+        .await;
+        assert!(matches!(result, Err(Code::Malformed)));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), fixture.listener.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn private_http_component_round_trip_and_redirect_refusal() {
+        for redirect in [false, true] {
+            let fixture = PrivateFixture::new();
+            let peer = async {
+                let mut stream = component_socks(&fixture.listener).await;
+                let mut raw = Vec::new();
+                let mut next = [0; 512];
+                while !raw.ends_with(br#"{"operation":"get_health"}"#) {
+                    let n = stream.read(&mut next).await.unwrap();
+                    assert!(n != 0 && raw.len() + n <= 4096);
+                    raw.extend_from_slice(&next[..n]);
+                }
+                let body =
+                    serde_json::to_vec(&Response::success(serde_json::json!({"component":true})))
+                        .unwrap();
+                let header = if redirect {
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/v0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                };
+                stream.write_all(header.as_bytes()).await.unwrap();
+                if !redirect {
+                    stream.write_all(&body).await.unwrap();
+                }
+                raw
+            };
+            let request = post_private(
+                &fixture.config,
+                &fixture.endpoint,
+                &Request::GetHealth,
+                1024,
+                Duration::from_secs(2),
+            );
+            let (result, raw) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(request, peer)
+            })
+            .await
+            .unwrap();
+            assert!(raw.starts_with(b"POST /v0 HTTP/1.1\r\n"));
+            if redirect {
+                assert!(matches!(result, Err(Code::Unavailable)));
+            } else {
+                assert_eq!(result.unwrap().into_result().unwrap()["component"], true);
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_millis(20), fixture.listener.accept())
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn private_guard_rechecks_after_socks_before_application_write() {
+        let fixture = PrivateFixture::new();
+        let peer = async {
+            let mut stream = component_socks(&fixture.listener).await;
+            let mut bytes = Vec::new();
+            stream.read_to_end(&mut bytes).await.unwrap();
+            bytes
+        };
+        let checks = Cell::new(0);
+        let request = post_guarded_private(
+            &fixture.config,
+            &fixture.endpoint,
+            &Request::GetHealth,
+            1024,
+            Duration::from_secs(2),
+            || {
+                checks.set(checks.get() + 1);
+                if checks.get() == 1 {
+                    Ok(())
+                } else {
+                    Err(Code::NotReady)
+                }
+            },
+        );
+        let (result, bytes) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(request, peer)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(Code::Unavailable)));
+        assert!(checks.get() >= 2);
+        assert!(bytes.is_empty());
+    }
 
     #[test]
     #[cfg(feature = "local-fault-tests")]

@@ -407,6 +407,7 @@ fn backend(c: &Config, g: Arc<ApplicationGenesis>, deadline: Instant) -> Result<
         WalletV2::from_store(store),
         view,
         RuntimeBackendConfig {
+            private_network: None,
             endpoints: vec![c.api_address],
             rpc_timeout: rpc,
             job_timeout: Duration::from_secs(1800)
@@ -821,6 +822,7 @@ fn verify_accounting(
         loop {
             let downloaded = runtime_history::download_suffix(
                 &HistoryConfig {
+                    private_network: None,
                     address: oracle.address,
                     cache: oracle.cache.clone(),
                     request_timeout: Duration::from_secs(30),

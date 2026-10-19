@@ -6,6 +6,7 @@ mod certificate_cache;
 pub mod cj;
 pub mod pndr_arrangement;
 pub mod pndr_directory;
+pub mod pndr_private_routes;
 #[cfg(feature = "pndr-ledger-candidate")]
 pub mod pndr_public_framing;
 pub mod pndr_publication;
