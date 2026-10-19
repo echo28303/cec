@@ -709,6 +709,36 @@ impl VerifiedCatalogPrefix {
     }
 }
 impl Verifier {
+    /// Authenticate an exact previously retained signed head and its complete
+    /// event sequence. No unsigned page is manufactured: the head commits the
+    /// chain, and every event's receipt/history is checked exactly as on pages.
+    pub fn from_retained_events(
+        enrollment: Enrollment,
+        head: &[u8],
+        challenge: Id,
+        events: &[Vec<u8>],
+        m: &Metrics,
+    ) -> std::result::Result<VerifiedCatalogPrefix, ClientError> {
+        let mut verifier = Self::begin(enrollment, head, challenge, None, m)?;
+        if events.len() as u64 != verifier.head.count
+            || events.len() as u64 > verifier.enrollment.max_events
+        {
+            return Err(ClientError::Incomplete);
+        }
+        for raw in events {
+            let (sequence, previous, kind, receipt) = parse_event(raw)?;
+            if sequence != verifier.next + 1 || previous != verifier.tail {
+                return Err(ClientError::Incomplete);
+            }
+            verifier
+                .history
+                .accept(kind, receipt, &verifier.enrollment, m)?;
+            verifier.tail = event_hash(raw, m);
+            verifier.next += 1;
+        }
+        verifier.finish()
+    }
+
     pub fn begin(
         enrollment: Enrollment,
         raw: &[u8],
@@ -1303,4 +1333,94 @@ pub(super) fn initial_anchor(pin: &Pin, ns: &Id, c: &CatalogConfig, raw: &[u8], 
 pub fn test_event_hash(raw: &[u8], m: &Metrics) -> Result<Id> {
     parse_event(raw)?;
     Ok(event_hash(raw, m))
+}
+
+#[cfg(test)]
+mod retained_event_tests {
+    use super::*;
+
+    #[test]
+    fn retained_signed_head_rejects_changed_missing_or_reordered_events() {
+        let metrics = Arc::new(Metrics::default());
+        let signer = ServiceSigner::from_seed(&[51; 32], [1; 32], metrics.clone()).unwrap();
+        let namespace = [2; 32];
+        let discover = signer
+            .catalog_capability(DiscoverFields::new(namespace, [3; 32], [7; 32], 1, 8).unwrap())
+            .unwrap();
+        let read = signer
+            .capability(Grant {
+                capacity: Capacity::Legacy,
+                namespace,
+                id: [8; 32],
+                right: 2,
+                max_object: 16,
+                max_bytes: 1024,
+                max_objects: 64,
+                generation: 1,
+            })
+            .unwrap();
+        let enrollment = Enrollment::new(
+            signer.pin.clone(),
+            namespace,
+            [3; 32],
+            [4; 32],
+            64,
+            [5; 32],
+            [6; 32],
+            1,
+            discover,
+            read,
+            &metrics,
+        )
+        .unwrap();
+        let mut events = Vec::new();
+        let mut tail = enrollment.anchor(&metrics);
+        for index in 0..2u8 {
+            let receipt = signer
+                .receipt(ReceiptFields {
+                    namespace,
+                    put_grant: [7; 32],
+                    put_request: [10 + index; 32],
+                    object: [20 + index; 32],
+                    length: 3,
+                    digest: hash(&[index; 3], &metrics),
+                    sequence: u64::from(index) + 1,
+                    generation: 1,
+                })
+                .unwrap();
+            let event = event_bytes(u64::from(index) + 1, &tail, 1, receipt.bytes()).unwrap();
+            tail = event_hash(&event, &metrics);
+            events.push(event);
+        }
+        let challenge = [9; 32];
+        let head = signer
+            .catalog_head(HeadFields {
+                enrollment: enrollment.clone(),
+                challenge,
+                count: 2,
+                tail,
+            })
+            .unwrap();
+        let verify = |raw: &[u8], query: Id, events: &[Vec<u8>]| {
+            Verifier::from_retained_events(enrollment.clone(), raw, query, events, &metrics)
+        };
+        assert_eq!(
+            verify(head.bytes(), challenge, &events)
+                .unwrap()
+                .objects()
+                .len(),
+            2
+        );
+        assert!(verify(head.bytes(), challenge, &events[..1]).is_err());
+        let mut reversed = events.clone();
+        reversed.reverse();
+        assert!(verify(head.bytes(), challenge, &reversed).is_err());
+        let mut changed = events.clone();
+        *changed[0].last_mut().unwrap() ^= 1;
+        assert!(verify(head.bytes(), challenge, &changed).is_err());
+        assert!(verify(head.bytes(), [11; 32], &events).is_err());
+        let mut bad_signature = head.bytes().to_vec();
+        *bad_signature.last_mut().unwrap() ^= 1;
+        assert!(verify(&bad_signature, challenge, &events).is_err());
+    }
 }

@@ -9,9 +9,199 @@ use std::{
     os::fd::AsRawFd,
     time::{SystemTime, UNIX_EPOCH},
 };
+#[path = "s23_retained_upload.rs"]
+mod retained_upload;
+#[path = "s23_service_workload.rs"]
+mod service_workload;
 
 pub(super) const TAG: &[u8] = b"PNDRS23D\x01";
 const UPLOAD_ACK: &[u8] = b"PNDRS23UPLOAD\x01";
+const FRESH_AUTHORITY_SECONDS: u64 = 24 * 3600;
+const OPERATOR_ISSUER: &str = "route-issuer.key";
+
+fn authority_window(start: u64, selected: bool) -> Result<(u64, u64)> {
+    let lifetime = if selected {
+        FRESH_AUTHORITY_SECONDS
+    } else {
+        6 * 3600
+    };
+    Ok((start, start.checked_add(lifetime).ok_or(Error::Invalid)?))
+}
+
+fn selected_operator(root: &Path, operator: &Path) -> Result<()> {
+    let selected = Path::new(l::PRIVATE_S23).join("rescue-01");
+    l::need(root == selected.join("p") && operator == selected.join("OPERATOR"))?;
+    pndr_mailbox::private_root(operator).map(|_| ())
+}
+
+fn operator_issuer(raw: &[u8], expected: p::Id) -> Result<SigningKey> {
+    let seed = Zeroizing::new(<[u8; 32]>::try_from(raw).map_err(|_| Error::Denied)?);
+    let issuer = SigningKey::from_bytes(&seed);
+    l::need(issuer.verifying_key().to_bytes() == expected)?;
+    Ok(issuer)
+}
+
+/// Reopening verifies the retained signer against original signed authority.
+/// Missing, corrupt or mismatched material fails; this path never issues a key,
+/// renews authority, or changes original/current route floors.
+fn checked_operator_authority(
+    root: &Path,
+    operator: &Path,
+    bootstrap: &b::Bootstrap,
+) -> Result<()> {
+    selected_operator(root, operator)?;
+    let config = bootstrap.configs.first().ok_or(Error::Denied)?;
+    let issuer = operator_issuer(
+        &l::read(&operator.join(OPERATOR_ISSUER), 32)?,
+        config.binding.directory_key,
+    )?;
+    let key = issuer.verifying_key().to_bytes();
+    for config in &bootstrap.configs {
+        l::need(config.binding.directory_key == key)?;
+        g::routes::Trust::from_retained(config.binding.clone(), &config.manifest)
+            .map_err(|_| Error::Denied)?;
+    }
+    d::DirectoryTrust::from_retained(config.binding.network, key, &bootstrap.directory)
+        .map_err(|_| Error::Denied)?;
+    let manifest = g::routes::Manifest::parse(
+        config
+            .manifest
+            .get(..config.manifest.len().checked_sub(64).ok_or(Error::Denied)?)
+            .ok_or(Error::Denied)?,
+    )
+    .map_err(|_| Error::Denied)?;
+    let roster = d::Roster::parse(
+        bootstrap
+            .directory
+            .get(
+                ..bootstrap
+                    .directory
+                    .len()
+                    .checked_sub(64)
+                    .ok_or(Error::Denied)?,
+            )
+            .ok_or(Error::Denied)?,
+    )
+    .map_err(|_| Error::Denied)?;
+    l::need(
+        roster.not_before == manifest.not_before
+            && roster.expires_at == manifest.expires_at
+            && manifest.expires_at.checked_sub(manifest.not_before)
+                == Some(FRESH_AUTHORITY_SECONDS),
+    )
+}
+
+fn inspect_operator_authority(r: &mut l::Cursor<'_>, root: &Path) -> Result<()> {
+    let operator = r.path()?;
+    let reserve = u64::from_be_bytes(r.array()?);
+    r.end()?;
+    l::need((1..=3600).contains(&reserve))?;
+    selected_operator(root, &operator)?;
+    let bootstrap = b::Bootstrap::decode(&l::read(&root.join("original-payload"), b::MAX_BYTES)?)?;
+    checked_operator_authority(root, &operator, &bootstrap)?;
+    let now = time()?;
+    let mut minimum = u64::MAX;
+    for config in &bootstrap.configs {
+        let (start, end) = config.route_validity().map_err(|_| Error::Denied)?;
+        minimum = minimum.min(remaining_authority(start, end, now, reserve)?);
+    }
+    let first = bootstrap.configs.first().ok_or(Error::Denied)?;
+    let mut trust = d::DirectoryTrust::from_retained(
+        first.binding.network,
+        first.binding.directory_key,
+        &bootstrap.directory,
+    )
+    .map_err(|_| Error::Denied)?;
+    trust
+        .verify(&bootstrap.directory, now)
+        .map_err(|_| Error::Denied)?;
+    let roster = d::Roster::parse(&bootstrap.directory[..bootstrap.directory.len() - 64])
+        .map_err(|_| Error::Denied)?;
+    minimum = minimum.min(remaining_authority(
+        roster.not_before,
+        roster.expires_at,
+        now,
+        reserve,
+    )?);
+    let (logical_now, admission_until, funded_until) = inspect_original_funding(root, &bootstrap)?;
+    // Contacts are independently checked by the wallet's existing signed-bundle
+    // verifier. Policy horizons alone never establish receipt currentness.
+    println!(
+        "S23_OPERATOR_AUTHORITY PASS key_matches_original=true validity_seconds=86400 wall_minimum_remaining_seconds={minimum} required_remaining_seconds={reserve} route_configs=4 directory_rosters=1 renewal=NOT_IMPLEMENTED"
+    );
+    println!(
+        "S23_LOGICAL_FUNDING_VALIDITY PASS namespaces=4 original_config_digest_matches=true original_capability_signatures=true logical_now={logical_now} minimum_new_admission_until={admission_until} minimum_funded_until={funded_until} admission_remaining_ticks={} funded_remaining_ticks={} receipt_currentness=NOT_CHECKED",
+        admission_until - logical_now,
+        funded_until - logical_now
+    );
+    Ok(())
+}
+fn inspect_original_funding(root: &Path, bootstrap: &b::Bootstrap) -> Result<(u64, u64, u64)> {
+    l::need(root == Path::new(l::PRIVATE_S23).join("rescue-01/p"))?;
+    let clock = root.parent().ok_or(Error::Denied)?.join("clock");
+    let logical_now = u64::from_be_bytes(
+        l::read(&clock, 8)?
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::Invalid)?,
+    );
+    l::need(logical_now > 0)?;
+    let mut reader = l::Cursor::new(bootstrap.original_kit());
+    reader.tag(b"PNDRS19SK\x01")?;
+    let sender_pair = checked(w::Pair::parse_for_capacity(
+        reader.blob(4096)?,
+        w::Capacity::S18LabV1,
+    ))?;
+    let recipient_pair = checked(w::Pair::parse_for_capacity(
+        reader.blob(4096)?,
+        w::Capacity::S18LabV1,
+    ))?;
+    l::need(sender_pair.original[..128] == recipient_pair.original[..128])?;
+    let metrics = Metrics::default();
+    let mut admission_until = u64::MAX;
+    let mut funded_until = u64::MAX;
+    for domain in 0..2 {
+        reader.array::<32>()?;
+        let sender = s19::load_sender(&mut reader, &sender_pair, domain, &metrics)?;
+        let recipient = s19::load_recipient(&mut reader, &recipient_pair, domain, &metrics)?;
+        for (catalog, endpoint, name, slot) in [
+            (
+                &sender.catalog,
+                &sender.endpoint,
+                ["sa", "sb"][domain],
+                domain * 2,
+            ),
+            (
+                &recipient.catalog,
+                &recipient.endpoint,
+                ["ra", "rb"][domain],
+                domain * 2 + 1,
+            ),
+        ] {
+            l::need(*endpoint == root.join(format!("g{slot}/m.sock")))?;
+            let policy = l::original_funding_policy(&root.join(name), catalog)?;
+            l::need(
+                logical_now < policy.new_admission_until
+                    && logical_now < policy.max_funded_until
+                    && logical_now
+                        .checked_add(policy.drain)
+                        .is_some_and(|end| end <= policy.max_funded_until),
+            )?;
+            admission_until = admission_until.min(policy.new_admission_until);
+            funded_until = funded_until.min(policy.max_funded_until);
+        }
+    }
+    reader.end()?;
+    l::need(l::read(&clock, 8)?.as_slice() == logical_now.to_be_bytes())?;
+    Ok((logical_now, admission_until, funded_until))
+}
+
+fn remaining_authority(start: u64, end: u64, now: u64, reserve: u64) -> Result<u64> {
+    l::need(now >= start && now < end)?;
+    let remaining = end.checked_sub(now).ok_or(Error::Denied)?;
+    l::need(remaining >= reserve)?;
+    Ok(remaining)
+}
 // Two independent provider domains, each hosting separately granted sender and
 // recipient namespaces under its one original service identity.
 const PROVIDER_SEED_DOMAIN: [usize; 4] = [0, 0, 1, 1];
@@ -295,7 +485,7 @@ fn publish_bootstrap(root: &Path, bootstrap: &b::Bootstrap) -> Result<()> {
         b"S23_ORIGINAL_BOOTSTRAP_AUTHENTICATED\n",
     )
 }
-fn fresh(r: &mut l::Cursor<'_>, root: &Path) -> Result<Driver> {
+fn fresh(r: &mut l::Cursor<'_>, root: &Path, selected: bool) -> Result<Driver> {
     let originals_paths = [r.path()?, r.path()?];
     let clock = r.path()?;
     let backend = r.path()?;
@@ -308,7 +498,15 @@ fn fresh(r: &mut l::Cursor<'_>, root: &Path) -> Result<Driver> {
         .to_owned();
     let engine = r.array()?;
     let native_key = r.array()?;
+    let operator = if selected { Some(r.path()?) } else { None };
     r.end()?;
+    if let Some(operator) = &operator {
+        selected_operator(root, operator)?;
+        l::need(
+            matches!(std::fs::symlink_metadata(operator.join(OPERATOR_ISSUER)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+        )?;
+    }
     g::routes::validate_onion(&onion).map_err(|_| Error::Denied)?;
     let originals = [
         l::read(&originals_paths[0], 160)?.to_vec(),
@@ -412,9 +610,14 @@ fn fresh(r: &mut l::Cursor<'_>, root: &Path) -> Result<Driver> {
     let kit = s19::encode_original(&driver)?;
     let info = b::original_info(&kit)?;
     let seed = Zeroizing::new(l::random()?);
+    if let Some(operator) = &operator {
+        // Existing owner-private create-new + file/directory fsync primitive.
+        // The OPERATOR directory is a separate coordinator-only mount and is
+        // never put in Bootstrap, Driver, wallets, providers or cold inputs.
+        l::write(&operator.join(OPERATOR_ISSUER), seed.as_slice())?;
+    }
     let authority = SigningKey::from_bytes(&seed);
-    let start = time()?;
-    let end = start.checked_add(6 * 3600).ok_or(Error::Invalid)?;
+    let (start, end) = authority_window(time()?, selected)?;
     let (binding, manifest) = original_manifest(
         &info, &kit, &authority, &onion, engine, native_key, start, end,
     )?;
@@ -459,6 +662,9 @@ fn fresh(r: &mut l::Cursor<'_>, root: &Path) -> Result<Driver> {
             end,
         )?,
     )?;
+    if let Some(operator) = &operator {
+        checked_operator_authority(root, operator, &bootstrap)?;
+    }
     let payload = bootstrap.encode()?;
     let payload_path = root.join("original-payload");
     let carrier_path = root.join("original-transport-kit");
@@ -768,10 +974,14 @@ enum RetainedVersion {
     OutageGuarded,
     UploadAck,
     DescriptorRetry,
+    RescueUpload,
+    RescueComplete,
 }
 
 fn retained_ready_marker(post_bootstrap: bool, version: RetainedVersion) -> &'static [u8] {
     match version {
+        RetainedVersion::RescueUpload => b"S23_RESCUE_RETAINED_UPLOAD_COORDINATOR_READY\n",
+        RetainedVersion::RescueComplete => b"S23_RESCUE_COMPLETE_PROTECTION_COORDINATOR_READY\n",
         RetainedVersion::DescriptorRetry => {
             b"S23_RETAINED_DESCRIPTOR_RETRY_COORDINATOR_AUTHENTICATED\n"
         }
@@ -791,6 +1001,12 @@ fn retained_bootstrap_layout(
     post_bootstrap: bool,
     version: RetainedVersion,
 ) -> Result<RetainedWorkLayout> {
+    if version == RetainedVersion::RescueUpload {
+        return retained_upload::layout(root, post_bootstrap);
+    }
+    if version == RetainedVersion::RescueComplete {
+        return retained_upload::complete_layout(root, post_bootstrap);
+    }
     l::need(post_bootstrap || version == RetainedVersion::Original)?;
     // Role7/8, role9/10 and role11/12 are distinct exact admissions, not
     // extensions of role5/6 or each other's retained work bounds.
@@ -800,6 +1016,8 @@ fn retained_bootstrap_layout(
         RetainedVersion::OutageGuarded => 3,
         RetainedVersion::UploadAck => 4,
         RetainedVersion::DescriptorRetry => 5,
+        RetainedVersion::RescueUpload => return Err(Error::Denied),
+        RetainedVersion::RescueComplete => return Err(Error::Denied),
     };
     let send = retained_directory_entries(
         &root.join("send"),
@@ -1154,6 +1372,7 @@ struct RetainedPostBootstrap {
     copies: Vec<(u8, p::Id, usize)>,
     state: DiscoveryState,
     postupload: Option<[Upload; 4]>,
+    rescue: Option<retained_upload::Cache>,
 }
 
 fn check_bootstrap_statement(
@@ -1234,6 +1453,7 @@ fn retained_bootstrap(pair: &w::Pair, dir: &Path, context: &[u8]) -> Result<Reta
         copies,
         state: DiscoveryState::Pending,
         postupload: None,
+        rescue: None,
     })
 }
 
@@ -1251,6 +1471,13 @@ fn inspect_retained_bootstrap(
     let carrier = r.path()?;
     let context_path = r.path()?;
     let evidence = r.path()?;
+    let rescue_plan = if version == RetainedVersion::RescueComplete {
+        Some(retained_upload::Plan::parse_complete(r, false)?)
+    } else if version == RetainedVersion::RescueUpload {
+        Some(retained_upload::Plan::parse(r, false)?)
+    } else {
+        None
+    };
     r.end()?;
     let send = dir.parent().ok_or(Error::Invalid)?;
     let root = send.parent().ok_or(Error::Invalid)?;
@@ -1316,6 +1543,43 @@ fn inspect_retained_bootstrap(
     }
     kit.end()?;
     let gate = retained_bootstrap(&sender, dir, &context)?;
+    if let Some(plan) = rescue_plan {
+        if version == RetainedVersion::RescueComplete {
+            retained_upload::complete_evidence_path(&evidence, false)?;
+            for prior in &layout.discoveries {
+                check_retained_discovery(
+                    prior,
+                    dir,
+                    &original,
+                    &backend,
+                    &gate.statement,
+                    sender.capacity,
+                )?;
+            }
+        } else {
+            retained_upload::evidence_path(&evidence, false)?;
+        }
+        let cache = retained_upload::inspect(
+            root,
+            &plan,
+            &sender,
+            dir,
+            [&services[0], &services[1]],
+            [&recipients[0], &recipients[1]],
+        )?;
+        l::write(&evidence.join("inventory.bin"), &cache.inventory)?;
+        let marker: &[u8] = if version == RetainedVersion::RescueComplete {
+            b"S23_RESCUE_COMPLETE_PROTECTION_INSPECTION_PASS\n"
+        } else {
+            b"S23_RESCUE_RETAINED_UPLOAD_INSPECTION_PASS\n"
+        };
+        l::write(&evidence.join("inspection-complete"), marker)?;
+        print!(
+            "{}",
+            std::str::from_utf8(marker).map_err(|_| Error::Invalid)?
+        );
+        return Ok(());
+    }
     for prior in &layout.discoveries {
         check_retained_discovery(
             prior,
@@ -1364,15 +1628,20 @@ fn post_bootstrap_operation_allowed(state: DiscoveryState, op: u8, body: &[u8]) 
     }
 }
 
-fn upload_ack_allowed(cold: bool, gate: Option<&RetainedPostBootstrap>) -> bool {
+fn upload_ack_allowed(
+    cold: bool,
+    selected_fresh: bool,
+    gate: Option<&RetainedPostBootstrap>,
+) -> bool {
     !cold
-        && gate.is_some_and(|gate| {
-            matches!(
-                gate.version,
-                RetainedVersion::UploadAck | RetainedVersion::DescriptorRetry
-            ) && gate.state == DiscoveryState::Ready
-                && gate.postupload.is_some()
-        })
+        && ((selected_fresh && gate.is_none())
+            || gate.is_some_and(|gate| {
+                matches!(
+                    gate.version,
+                    RetainedVersion::UploadAck | RetainedVersion::DescriptorRetry
+                ) && gate.state == DiscoveryState::Ready
+                    && gate.postupload.is_some()
+            }))
 }
 
 fn check_bootstrap_discovery(
@@ -1492,6 +1761,13 @@ fn retained(
     let carrier = r.path()?;
     let recipient_carrier = r.path()?;
     let evidence = r.path()?;
+    let rescue_plan = if version == RetainedVersion::RescueComplete {
+        Some(retained_upload::Plan::parse_complete(r, true)?)
+    } else if version == RetainedVersion::RescueUpload {
+        Some(retained_upload::Plan::parse(r, true)?)
+    } else {
+        None
+    };
     r.end()?;
     // Missing retained work is loss of original state, never an instruction to
     // initialize replacement directories through an otherwise idempotent helper.
@@ -1679,6 +1955,23 @@ fn retained(
     };
     if let Some(verified) = gate.as_mut() {
         verified.version = version;
+        if let Some(plan) = rescue_plan {
+            if version == RetainedVersion::RescueComplete {
+                retained_upload::complete_evidence_path(&evidence, true)?;
+            } else {
+                retained_upload::evidence_path(&evidence, true)?;
+            }
+            let cache = retained_upload::inspect(
+                root,
+                &plan,
+                &driver.sender.pair,
+                &driver.sender.work.join("native-1"),
+                [&driver.sender.services[0], &driver.sender.services[1]],
+                [&driver.recipient.services[0], &driver.recipient.services[1]],
+            )?;
+            cache.check_inspection(&plan)?;
+            verified.rescue = Some(cache);
+        }
         for prior in &layout.discoveries {
             check_retained_discovery(
                 prior,
@@ -1762,16 +2055,31 @@ fn local_request(
     stream: &mut UnixStream,
     driver: &mut Driver,
     cold: bool,
+    selected_fresh: bool,
     post_bootstrap: &mut Option<RetainedPostBootstrap>,
     service_deadline: Instant,
 ) -> Result<()> {
     l::need(owner_peer(stream))?;
-    let read_deadline = local_io_deadline(service_deadline, Instant::now());
+    let started = Instant::now();
+    let read_deadline = local_io_deadline(service_deadline, started);
     let mut tag = [0; b"PNDR-NATIVE-COORD-v1\n".len()];
     let mut op = [0];
     let mut len = [0; 8];
     local_read(stream, &mut tag, read_deadline)?;
     local_read(stream, &mut op, read_deadline)?;
+    let request_deadline = service_deadline.min(started + l::s23_coordinator_budget(op[0]));
+    // Reserve the existing finite response phase inside the request total.
+    // A short remaining service lifetime refuses dispatch rather than extending.
+    let response_reserve = Duration::from_secs(
+        if l::s23_coordinator_budget(op[0]) > Duration::from_secs(120) {
+            120
+        } else {
+            10
+        },
+    );
+    let handler_deadline = request_deadline
+        .checked_sub(response_reserve)
+        .ok_or(Error::Busy)?;
     local_read(stream, &mut len, read_deadline)?;
     l::need(tag.as_slice() == b"PNDR-NATIVE-COORD-v1\n")?;
     let len = usize::try_from(u64::from_be_bytes(len)).map_err(|_| Error::Invalid)?;
@@ -1780,27 +2088,44 @@ fn local_request(
         len,
     ))?;
     let mut body = Zeroizing::new(vec![0; len]);
-    local_read(stream, &mut body, read_deadline)?;
-    let result = local_dispatch(driver, cold, post_bootstrap, op[0], &body);
-    // The framing deadline bounds only reading this request. Native publication
-    // can finish many bounded Tor/provider/owner operations after it expires;
-    // completion must still get a finite response-write window. The service's
-    // absolute deadline and uncertain-write result remain unchanged. Never
-    // rerun the handler or infer that a failed write rolled back its effects.
+    local_read(stream, &mut body, read_deadline.min(handler_deadline))?;
+    let result = if Instant::now() >= handler_deadline {
+        Err(Error::PersistenceUncertain)
+    } else {
+        let _scope = l::s23_request_scope(handler_deadline);
+        local_dispatch(driver, cold, selected_fresh, post_bootstrap, op[0], &body)
+    };
+    // An expired response or handler cannot roll back earlier durable effects.
+    // Never replay application bytes or infer nondelivery from this cancellation.
     let response = bounded_native_response(driver.sender.pair.capacity, result);
-    let write_deadline = local_io_deadline(service_deadline, Instant::now());
+    let write_deadline = local_io_deadline(request_deadline, Instant::now());
     local_write(stream, &response, write_deadline)
 }
 fn local_dispatch(
     driver: &mut Driver,
     cold: bool,
+    selected_fresh: bool,
     post_bootstrap: &mut Option<RetainedPostBootstrap>,
     op: u8,
     body: &[u8],
 ) -> Result<Vec<u8>> {
-    // Op34 is a role9/11-only upload/admission ACK, never protection evidence.
+    if post_bootstrap.as_ref().is_some_and(|gate| {
+        matches!(
+            gate.version,
+            RetainedVersion::RescueUpload | RetainedVersion::RescueComplete
+        )
+    }) {
+        return retained_upload::dispatch(
+            driver,
+            post_bootstrap.as_mut().ok_or(Error::Denied)?,
+            op,
+            body,
+        );
+    }
+    // Op34 is an explicitly selected fresh/role9/11 upload/admission ACK,
+    // never protection evidence. Mandatory challenged op21 stays unchanged.
     // No legacy Driver dispatch or cold/earlier retained role can select it.
-    let upload_ack = op == 34 && upload_ack_allowed(cold, post_bootstrap.as_ref());
+    let upload_ack = op == 34 && upload_ack_allowed(cold, selected_fresh, post_bootstrap.as_ref());
     let gated = if op == 34 {
         !upload_ack
     } else {
@@ -1846,13 +2171,32 @@ pub(super) fn run(raw: &[u8]) -> Result<()> {
     let mut r = l::Cursor::new(raw);
     r.tag(TAG)?;
     let role = r.byte()?;
+    if role == 15 {
+        return service_workload::run(&mut r);
+    }
+    if role == 16 {
+        return service_workload::readback(&mut r);
+    }
+    if role == 19 {
+        return retained_upload::probe(&mut r);
+    }
+    if role == 22 {
+        return retained_upload::complete_probe(&mut r);
+    }
     let root = r.path()?;
     l::need(l::is_s23_path(&root))?;
-    if matches!(role, 6 | 8 | 10 | 12) {
+    if role == 14 {
+        return inspect_operator_authority(&mut r, &root);
+    }
+    if matches!(role, 6 | 8 | 10 | 12 | 17 | 20) {
         return inspect_retained_bootstrap(
             &mut r,
             &root,
-            if role == 12 {
+            if role == 20 {
+                RetainedVersion::RescueComplete
+            } else if role == 17 {
+                RetainedVersion::RescueUpload
+            } else if role == 12 {
                 RetainedVersion::DescriptorRetry
             } else if role == 10 {
                 RetainedVersion::UploadAck
@@ -1863,13 +2207,13 @@ pub(super) fn run(raw: &[u8]) -> Result<()> {
             },
         );
     }
-    l::need(l::is_s23_path(&root) && matches!(role, 1 | 3 | 4 | 5 | 7 | 9 | 11))?;
+    l::need(l::is_s23_path(&root) && matches!(role, 1 | 3 | 4 | 5 | 7 | 9 | 11 | 13 | 18 | 21))?;
     pndr_mailbox::private_root(&root)?;
     l::need(matches!(std::fs::symlink_metadata(root.join("c.sock")),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound))?;
     // Original public contact records/factors may already be present. Require
     // exact fresh mutable outputs; never enumerate, delete or reset other inputs.
-    if !matches!(role, 4 | 5 | 7 | 9 | 11) {
+    if !matches!(role, 4 | 5 | 7 | 9 | 11 | 18 | 21) {
         for name in [
             "sa",
             "ra",
@@ -1911,13 +2255,16 @@ pub(super) fn run(raw: &[u8]) -> Result<()> {
         }
     }
     let (mut driver, mut post_bootstrap) = match role {
-        1 => (fresh(&mut r, &root)?, None),
+        1 => (fresh(&mut r, &root, false)?, None),
+        13 => (fresh(&mut r, &root, true)?, None),
         3 => (cold(&mut r, &root)?, None),
         4 => retained(&mut r, &root, false, RetainedVersion::Original)?,
         5 => retained(&mut r, &root, true, RetainedVersion::Original)?,
         7 => retained(&mut r, &root, true, RetainedVersion::OutageGuarded)?,
         9 => retained(&mut r, &root, true, RetainedVersion::UploadAck)?,
         11 => retained(&mut r, &root, true, RetainedVersion::DescriptorRetry)?,
+        18 => retained(&mut r, &root, true, RetainedVersion::RescueUpload)?,
+        21 => retained(&mut r, &root, true, RetainedVersion::RescueComplete)?,
         _ => return Err(Error::Invalid),
     };
     let deadline = Instant::now() + Duration::from_secs(900);
@@ -1954,6 +2301,7 @@ pub(super) fn run(raw: &[u8]) -> Result<()> {
                     &mut stream,
                     &mut driver,
                     role == 3,
+                    role == 13,
                     &mut post_bootstrap,
                     deadline,
                 )?,
@@ -1985,6 +2333,55 @@ pub(super) fn run(raw: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selected_authority_reserve_requires_current_whole_remaining_window() {
+        assert_eq!(remaining_authority(100, 86_500, 200, 3600).unwrap(), 86_300);
+        for (now, reserve) in [(99, 1), (86_500, 1), (86_499, 2), (u64::MAX, 1)] {
+            assert!(remaining_authority(100, 86_500, now, reserve).is_err());
+        }
+        assert_eq!(remaining_authority(100, 86_500, 86_499, 1).unwrap(), 1);
+    }
+
+    #[test]
+    fn selected_fresh_authority_reopens_exact_issuer_and_expires_after_one_day() -> Result<()> {
+        let seed = Zeroizing::new([51; 32]);
+        let key = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
+        let reopened = operator_issuer(seed.as_slice(), key)?;
+        assert!(operator_issuer(&[52; 32], key).is_err());
+        assert!(operator_issuer(&seed[..31], key).is_err());
+        assert!(operator_issuer(&[51; 33], key).is_err());
+        let (start, end) = authority_window(100, true)?;
+        assert_eq!(end - start, 86400);
+        assert_eq!(authority_window(start, false)?.1 - start, 21600);
+        assert!(authority_window(u64::MAX - FRESH_AUTHORITY_SECONDS + 1, true).is_err());
+        let binding =
+            g::routes::Binding::new([1; 32], [2; 32], [3; 32], key).map_err(|_| Error::Invalid)?;
+        let route = g::routes::Route::new(
+            g::routes::RouteRole::Provider,
+            SigningKey::from_bytes(&[52; 32]).verifying_key().to_bytes(),
+            "provider-a".to_owned(),
+            format!("{}d.onion", "a".repeat(55)),
+            81,
+            vec![1],
+        )
+        .map_err(|_| Error::Invalid)?;
+        let manifest =
+            g::routes::Manifest::new(binding.clone(), 1, [0; 32], start, end, vec![route])
+                .map_err(|_| Error::Invalid)?;
+        let mut raw = manifest.encode().map_err(|_| Error::Invalid)?;
+        raw.extend(
+            reopened
+                .sign(&g::routes::signature_message(&raw).map_err(|_| Error::Invalid)?)
+                .to_bytes(),
+        );
+        let mut trust = g::routes::Trust::new(binding).map_err(|_| Error::Invalid)?;
+        trust.verify(&raw, start).map_err(|_| Error::Denied)?;
+        trust.verify(&raw, end - 1).map_err(|_| Error::Denied)?;
+        assert!(trust.verify(&raw, end).is_err());
+        assert_eq!(seed.as_slice(), &[51; 32]);
+        Ok(())
+    }
 
     // Deterministic public component keys only. No Store, retained private
     // runtime, network, original owner factor, or signing experiment is used.
@@ -2306,6 +2703,7 @@ mod tests {
             copies: vec![],
             state: DiscoveryState::Pending,
             postupload: Some(admissions.clone()),
+            rescue: None,
         };
         let mut current = admissions.clone();
         for domain in 0..2 {
@@ -2569,28 +2967,31 @@ mod tests {
                 sets: vec![],
                 receipts: vec![],
             })),
+            rescue: None,
         };
-        assert!(!upload_ack_allowed(false, None));
+        assert!(!upload_ack_allowed(false, false, None));
+        assert!(upload_ack_allowed(false, true, None));
+        assert!(!upload_ack_allowed(true, true, None));
         for version in [RetainedVersion::UploadAck, RetainedVersion::DescriptorRetry] {
             gate.version = version;
             gate.state = DiscoveryState::Ready;
-            assert!(upload_ack_allowed(false, Some(&gate)));
-            assert!(!upload_ack_allowed(true, Some(&gate)));
+            assert!(upload_ack_allowed(false, false, Some(&gate)));
+            assert!(!upload_ack_allowed(true, false, Some(&gate)));
             for state in [DiscoveryState::Pending, DiscoveryState::Failed] {
                 gate.state = state;
-                assert!(!upload_ack_allowed(false, Some(&gate)));
+                assert!(!upload_ack_allowed(false, false, Some(&gate)));
             }
         }
         gate.state = DiscoveryState::Ready;
         for version in [RetainedVersion::Original, RetainedVersion::OutageGuarded] {
             gate.version = version;
-            assert!(!upload_ack_allowed(false, Some(&gate)));
+            assert!(!upload_ack_allowed(false, false, Some(&gate)));
         }
         gate.version = RetainedVersion::UploadAck;
         gate.postupload = None;
-        assert!(!upload_ack_allowed(false, Some(&gate)));
+        assert!(!upload_ack_allowed(false, false, Some(&gate)));
         gate.version = RetainedVersion::DescriptorRetry;
-        assert!(!upload_ack_allowed(false, Some(&gate)));
+        assert!(!upload_ack_allowed(false, false, Some(&gate)));
         // The established operation allowlist never makes op34 global, even
         // after discovery. It is selected only by the explicit version above.
         assert!(!post_bootstrap_operation_allowed(
@@ -2814,6 +3215,7 @@ mod tests {
             copies: vec![],
             state: DiscoveryState::Ready,
             postupload: Some(admissions),
+            rescue: None,
         });
         let mut body = vec![6];
         for scope in 0..2 {
@@ -2856,13 +3258,13 @@ mod tests {
         }
         assert!(matches!(driver.handle(34, &body), Err(Error::Denied)));
         assert_eq!(
-            local_dispatch(&mut driver, false, &mut gate, 34, &body)?,
+            local_dispatch(&mut driver, false, false, &mut gate, 34, &body)?,
             UPLOAD_ACK
         );
         for (offset, byte) in [(7, 255), (1, 1), (2, 1)] {
             let mut altered = body.clone();
             altered[offset] = byte;
-            assert!(local_dispatch(&mut driver, false, &mut gate, 34, &altered).is_err());
+            assert!(local_dispatch(&mut driver, false, false, &mut gate, 34, &altered).is_err());
         }
         // ACK is not challenged evidence. Both the historical op18 and the
         // mandatory next op21 still fail with real unavailable endpoints.
@@ -2871,7 +3273,7 @@ mod tests {
             Err(Error::StorageUnavailable)
         ));
         assert!(matches!(
-            local_dispatch(&mut driver, false, &mut gate, 21, &[0; 128]),
+            local_dispatch(&mut driver, false, false, &mut gate, 21, &[0; 128]),
             Err(Error::StorageUnavailable)
         ));
         assert_eq!(snapshot()?, before);

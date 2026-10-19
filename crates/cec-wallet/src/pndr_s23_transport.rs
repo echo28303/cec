@@ -6,7 +6,9 @@ use crate::{
     pndr_s17_fixture::{
         Check, Fixture, Receiver, need, new_dir, private_dir, read_private, write_private_new,
     },
-    pndr_s18_local_network::{Adapter, PreparedSender, SignedSender, invoke_pinned_worker},
+    pndr_s18_local_network::{
+        Adapter, PreparedSender, SignedSender, complete_probe_work, invoke_pinned_worker,
+    },
     pndr_s19_recovery::{self as recovery, Run},
     pndr_send_contact::CheckedReceivingPolicy,
     pndr_send_protection::{self as protect, ProtectionSource},
@@ -40,6 +42,8 @@ use std::{
 };
 use zeroize::Zeroizing;
 const SCOPE: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01";
+const RESCUE_SCOPE: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01/rescue-01";
 const CAPACITY: Capacity = Capacity::S18LabV1;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -84,6 +88,8 @@ struct RetainedBootstrap {
     expected_pin_sha256: Option<String>,
     #[serde(default)]
     financial_projection_sha256: Option<String>,
+    #[serde(default)]
+    upload_manifest_sha256: Option<String>,
 }
 fn id(raw: &str) -> Check<[u8; 32]> {
     hex::decode(raw)
@@ -109,6 +115,16 @@ fn selected_flow_work(root: &Path, providers: &Path, selected: Option<&Path>) ->
         None => Ok(root.join("s23-flow")),
         Some(work) => {
             scoped(work)?;
+            if root == Path::new(RESCUE_SCOPE) {
+                need(
+                    (work == root.join("s23-flow-15")
+                        || work == root.join("s23-flow-16")
+                        || work == root.join("s23-flow-17"))
+                        && providers == root.join("p"),
+                    "S23_FRESH_FLOW_WORK",
+                )?;
+                return Ok(work.to_path_buf());
+            }
             need(
                 (work == root.join("s23-flow-03")
                     || work == root.join("s23-flow-04")
@@ -133,6 +149,36 @@ fn retained_bootstrap_layout(
     work: Option<&Path>,
     retained: Option<&RetainedBootstrap>,
 ) -> Check {
+    if root == Path::new(RESCUE_SCOPE) {
+        need(
+            (work == Some(root.join("s23-flow-16").as_path())
+                || work == Some(root.join("s23-flow-17").as_path()))
+                == retained.is_some(),
+            "S23_RESCUE_RETAINED_MODE",
+        )?;
+        if let Some(r) = retained {
+            need(
+                providers == root.join("p")
+                    && r.certificate == root.join("p/send/native-1/committed")
+                    && ((work == Some(root.join("s23-flow-16").as_path())
+                        && r.evidence == root.join("control/rescue-retained-01"))
+                        || (work == Some(root.join("s23-flow-17").as_path())
+                            && r.evidence == root.join("control/rescue-retained-02"))),
+                "S23_RESCUE_RETAINED_LAYOUT",
+            )?;
+            for hash in [
+                &r.expected_pin_sha256,
+                &r.financial_projection_sha256,
+                &r.upload_manifest_sha256,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                id(hash)?;
+            }
+        }
+        return Ok(());
+    }
     let selected = work == Some(root.join("s23-flow-07").as_path())
         || work == Some(root.join("s23-flow-09").as_path())
         || work == Some(root.join("s23-flow-11").as_path())
@@ -144,6 +190,10 @@ fn retained_bootstrap_layout(
         "S23_RETAINED_BOOTSTRAP_MODE",
     )?;
     if let Some(r) = retained {
+        need(
+            r.upload_manifest_sha256.is_none(),
+            "S23_RETAINED_UPLOAD_MANIFEST_SCOPE",
+        )?;
         need(
             providers == root.join("p2")
                 && r.certificate == root.join("p2/send/native-1/committed")
@@ -186,7 +236,10 @@ fn outage_inspection_layout(root: &Path, work: Option<&Path>, evidence: Option<&
     Ok(())
 }
 fn retained_upload_only(root: &Path, work: &Path) -> bool {
-    work == root.join("s23-flow-13") || work == root.join("s23-flow-14")
+    work == root.join("s23-flow-13")
+        || work == root.join("s23-flow-14")
+        || (root == Path::new(RESCUE_SCOPE)
+            && (work == root.join("s23-flow-15") || work == root.join("s23-flow-16")))
 }
 fn now() -> Check<u64> {
     SystemTime::now()
@@ -199,21 +252,82 @@ fn blob(out: &mut Vec<u8>, raw: &[u8]) {
     out.extend(raw)
 }
 fn marker(root: &Path, name: &str) -> Check {
+    if let Some(deadline) = protect::coordinator_parent_deadline() {
+        need(Instant::now() < deadline, "S23_SCENARIO_DEADLINE")?;
+    }
     write_private_new(&root.join(name), b"S23_PHASE_COMPLETE\n")
+}
+fn monotonic_deadline(
+    deadline_ns: u64,
+    sampled_ns: u64,
+    before_sample: Instant,
+    maximum: Duration,
+) -> Check<Instant> {
+    let left = deadline_ns
+        .checked_sub(sampled_ns)
+        .filter(|left| *left > 0)
+        .ok_or("S23_SCENARIO_DEADLINE")?;
+    need(
+        u128::from(left) <= maximum.as_nanos(),
+        "S23_SCENARIO_DEADLINE_BOUND",
+    )?;
+    before_sample
+        .checked_add(Duration::from_nanos(left))
+        .ok_or("S23_SCENARIO_DEADLINE")
 }
 fn wait(p: &Path) -> Check {
     scoped(p)?;
     // The retained isolated Tor can require a natural descriptor-period change
     // after restart. This is an orchestration wait, not an RPC/server deadline
     // or permission to regenerate, release, or forget a pending operation.
-    let end = Instant::now() + Duration::from_secs(1800);
-    while !p.try_exists().map_err(|_| "S23_WAIT")? {
+    // The selected controller may spend its remaining original budget preparing
+    // Tor. A separate child wait must not expire before that allowed work.
+    let end = protect::coordinator_parent_deadline()
+        .unwrap_or_else(|| Instant::now() + Duration::from_secs(1800));
+    loop {
         need(Instant::now() < end, "S23_PHASE_TIMEOUT")?;
-        std::thread::sleep(Duration::from_millis(25));
+        if p.try_exists().map_err(|_| "S23_WAIT")? {
+            break;
+        }
+        std::thread::sleep(
+            Duration::from_millis(25).min(end.saturating_duration_since(Instant::now())),
+        );
     }
     Ok(())
 }
 impl Config {
+    fn selected_deadline(&self, maximum_seconds: u64) -> Check<Option<Instant>> {
+        if self.root != Path::new(RESCUE_SCOPE) {
+            return Ok(None);
+        }
+        let end = std::env::var("CEC_PNDR_S23_SCENARIO_DEADLINE_NS")
+            .map_err(|_| "S23_SCENARIO_DEADLINE_REQUIRED")?
+            .parse::<u64>()
+            .map_err(|_| "S23_SCENARIO_DEADLINE")?;
+        // Instant is sampled first, so conversion can only shorten the parent's
+        // CLOCK_MONOTONIC end. Process startup never grants another duration.
+        let before_sample = Instant::now();
+        let sampled = crate::bench_events::monotonic_ns().ok_or("S23_MONOTONIC_CLOCK")?;
+        let deadline = monotonic_deadline(
+            end,
+            sampled,
+            before_sample,
+            Duration::from_secs(maximum_seconds),
+        )?;
+        Ok(Some(
+            protect::coordinator_parent_deadline().map_or(deadline, |parent| parent.min(deadline)),
+        ))
+    }
+    fn logical_now(&self) -> Check<u64> {
+        let value = u64::from_be_bytes(
+            read_private(&self.clock, 8)?
+                .as_slice()
+                .try_into()
+                .map_err(|_| "S23_LOGICAL_CLOCK")?,
+        );
+        need(value != 0, "S23_LOGICAL_CLOCK")?;
+        Ok(value)
+    }
     fn load() -> Check<Self> {
         let path = PathBuf::from(std::env::var_os("CEC_PNDR_S23_CONFIG").ok_or("S23_CONFIG")?);
         scoped(&path)?;
@@ -245,7 +359,7 @@ impl Config {
             scoped(p)?;
         }
         need(
-            self.root == Path::new(SCOPE)
+            (self.root == Path::new(SCOPE) || self.root == Path::new(RESCUE_SCOPE))
                 && ((self.providers == self.root.join("p")
                     || self.providers == self.root.join("p2"))
                     || (std::env::var("CEC_PNDR_S23_PHASE").ok().as_deref() == Some("contacts")
@@ -263,6 +377,20 @@ impl Config {
             self.flow_work.as_deref(),
             self.bootstrap_retained.as_ref(),
         )?;
+        if self.root == Path::new(RESCUE_SCOPE) && self.bootstrap_retained.is_some() {
+            need(
+                (rescue_retained(self) || rescue_retained_complete(self))
+                    && (self.coordinator.as_os_str() == self.root.join("p/c.sock").as_os_str()
+                        || (rescue_retained_complete(self)
+                            && std::env::var("CEC_PNDR_S23_PHASE").ok().as_deref()
+                                == Some("probe_bootstrap_retained_complete")
+                            && complete_probe_work(&self.root, &self.coordinator).is_ok()))
+                    && self.carrier == self.root.join("originals/transport.carrier")
+                    && self.lab_run == self.root.join("n")
+                    && self.clock == self.root.join("clock"),
+                "S23_RESCUE_RETAINED_LAYOUT",
+            )?;
+        }
         archive_audit_layout(
             &self.root,
             self.flow_work.as_deref(),
@@ -390,6 +518,10 @@ impl Config {
         } else {
             Bootstrap::parse(&raw)?
         };
+        self.check_original(&b, genesis, owner)?;
+        Ok(b)
+    }
+    fn check_original(&self, b: &Bootstrap, genesis: &ApplicationGenesis, owner: usize) -> Check {
         need(
             b.engine == genesis.engine_sha256()
                 && b.pair.original[..32] == genesis.ledger().context().network
@@ -407,7 +539,7 @@ impl Config {
             b.binding.context == crate::private_network::context_identity(genesis),
             "S23_ORIGINAL_ROUTE_CONTEXT",
         )?;
-        Ok(b)
+        Ok(())
     }
 }
 struct Reader<'a> {
@@ -461,6 +593,42 @@ struct Bootstrap {
     directory: Vec<u8>,
 }
 impl Bootstrap {
+    fn contact(
+        &self,
+        g: &ApplicationGenesis,
+        index: usize,
+        raw: &[u8],
+        logical_now: u64,
+    ) -> Check<CheckedReceivingPolicy> {
+        need(index < 2, "S23_CONTACT_INDEX")?;
+        let c = g.ledger().context();
+        let context = Context::new(
+            c.network,
+            c.config,
+            c.profile,
+            g.ledger().genesis_hash(),
+            Purpose::Note,
+            if index == 0 { 2 } else { 1 },
+            self.generations[index],
+        )
+        .map_err(|_| "S23_CONTACT_CONTEXT")?;
+        let policy = CheckedReceivingPolicy::verify(raw, self.roots[index], &context, logical_now)
+            .map_err(|_| "S23_REMOTE_CONTACT_VERIFY")?;
+        let (_, recipient_refs, sender_refs) =
+            protect::enrollment_context(&self.enrollment).map_err(|_| "S23_CONTACT_ENROLLMENT")?;
+        let expected = if index == 0 {
+            sender_refs
+        } else {
+            recipient_refs
+        };
+        need(
+            policy.directory_root() == expected.directory
+                && policy.arrangement_root() == expected.arrangement
+                && policy.policy_commitment() == expected.policy,
+            "S23_CONTACT_ORIGINAL_SERVICE_BINDING",
+        )?;
+        Ok(policy)
+    }
     fn parse(raw: &[u8]) -> Check<Self> {
         let mut r = Reader::new(raw);
         need(r.take(9)? == b"PNDRS23B\x01", "S23_BOOTSTRAP")?;
@@ -743,12 +911,23 @@ impl Bootstrap {
             Duration::from_millis(u64::from(self.handshake)),
         )
         .map_err(|_| "S23_SOCKS")?;
+        if let Some(deadline) = protect::coordinator_parent_deadline() {
+            need(
+                deadline
+                    .checked_duration_since(Instant::now())
+                    .is_some_and(|remaining| {
+                        remaining >= socks.handshake_timeout() + Duration::from_secs(30)
+                    }),
+                "S23_BOOTSTRAP_PHASE_DEADLINE",
+            )?;
+        }
         cec_api::http::blocking_get_private_bytes(&socks, &endpoint, 8192, Duration::from_secs(30))
             .map_err(|_| "S23_BOOTSTRAP_FETCH")
     }
     fn contacts(
         &self,
         g: &ApplicationGenesis,
+        logical_now: u64,
     ) -> Check<(CheckedReceivingPolicy, CheckedReceivingPolicy)> {
         let directory = self.get(
             RouteRole::Directory,
@@ -784,18 +963,16 @@ impl Bootstrap {
             )?;
         }
         let mut checked = Vec::new();
-        for (i, label, path, role) in [
+        for (i, label, path) in [
             (
                 0,
                 "receiving-bundle-sender",
                 "/pndr/receiving-bundle-sender",
-                2,
             ),
             (
                 1,
                 "receiving-bundle-recipient",
                 "/pndr/receiving-bundle-recipient",
-                1,
             ),
         ] {
             let raw = self.get(
@@ -805,21 +982,7 @@ impl Bootstrap {
                 label,
                 path,
             )?;
-            let c = g.ledger().context();
-            let context = Context::new(
-                c.network,
-                c.config,
-                c.profile,
-                g.ledger().genesis_hash(),
-                Purpose::Note,
-                role,
-                self.generations[i],
-            )
-            .map_err(|_| "S23_CONTACT_CONTEXT")?;
-            checked.push(
-                CheckedReceivingPolicy::verify(&raw, self.roots[i], &context, 100)
-                    .map_err(|_| "S23_REMOTE_CONTACT_VERIFY")?,
-            );
+            checked.push(self.contact(g, i, &raw, logical_now)?);
         }
         let recipient = checked.pop().ok_or("S23_CONTACT")?;
         let sender = checked.pop().ok_or("S23_CONTACT")?;
@@ -997,11 +1160,13 @@ fn download(adapter: &Adapter, selection: &Arc<CheckedSelection>, after: u64) ->
         adapter,
         selection,
         after,
-        Instant::now() + Duration::from_secs(900),
+        protect::coordinator_parent_deadline()
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(900)),
     )
 }
 fn capped_history_deadline(started: Instant, caller_deadline: Instant) -> Instant {
-    caller_deadline.min(started + Duration::from_secs(900))
+    let capped = caller_deadline.min(started + Duration::from_secs(900));
+    protect::coordinator_parent_deadline().map_or(capped, |parent| parent.min(capped))
 }
 fn download_until(
     adapter: &Adapter,
@@ -1134,6 +1299,308 @@ struct BootstrapPin {
     candidate: [u8; 32],
     local_state: [u8; 32],
     projection_sha256: [u8; 32],
+}
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct RescueDeliveryObject {
+    scope: u8,
+    slot: u8,
+    role: u8,
+    length: u32,
+    sha256: String,
+}
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct RescueNativeObject {
+    kind: u8,
+    length: u32,
+    sha256: String,
+}
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct RescueUploadManifest {
+    schema: String,
+    pin_sha256: String,
+    projection_sha256: String,
+    command: String,
+    tx: String,
+    candidate: String,
+    local_state: String,
+    certificate_sha256: String,
+    archive_sha256: String,
+    delivery: Vec<RescueDeliveryObject>,
+    native: Vec<RescueNativeObject>,
+}
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct RescueCorpusBinding {
+    schema: String,
+    original_capture: String,
+    legacy_parent_capture: String,
+    original_corpus_comparison: bool,
+    diagnostic_capture: String,
+    canonical_sha256: String,
+}
+fn rescue_retained(c: &Config) -> bool {
+    c.root == Path::new(RESCUE_SCOPE)
+        && c.cases == c.root.join("devices")
+        && c.providers == c.root.join("p")
+        && c.flow_work.as_deref() == Some(c.root.join("s23-flow-16").as_path())
+}
+fn rescue_retained_complete(c: &Config) -> bool {
+    c.root == Path::new(RESCUE_SCOPE)
+        && c.cases == c.root.join("devices")
+        && c.providers == c.root.join("p")
+        && c.flow_work.as_deref() == Some(c.root.join("s23-flow-17").as_path())
+}
+fn rescue_corpus_binding(
+    adapter: &Adapter,
+    store: &mut WalletStore,
+    command: [u8; 32],
+) -> Check<RescueCorpusBinding> {
+    adapter.require_rescue_sender_corpus_absent()?;
+    Ok(RescueCorpusBinding {
+        schema: "cec-pndr-s23-rescue-corpus-binding-v1".into(),
+        original_capture: "ABSENT_AT_OWNER_PATH".into(),
+        // The legacy parent is synthetic in the worker's positive-list mount.
+        // The controller must separately check the exact host leaf is absent.
+        legacy_parent_capture: "CONTROLLER_FIXED_LEAF_ABSENCE_CHECK_REQUIRED".into(),
+        original_corpus_comparison: false,
+        diagnostic_capture: "NOT_CREATED".into(),
+        canonical_sha256: hex::encode(adapter.rescue_sender_corpus_hash(store, command)?),
+    })
+}
+fn rescue_upload_manifest(
+    adapter: &Adapter,
+    store: &mut WalletStore,
+    pin: &BootstrapPin,
+    pin_raw: &[u8],
+    projection: &[u8],
+) -> Check<RescueUploadManifest> {
+    let request = store
+        .pndr_send_request(&pin.command)
+        .map_err(|_| "S23_RESCUE_UPLOAD_REQUEST")?
+        .ok_or("S23_RESCUE_UPLOAD_REQUEST")?;
+    let frames = store
+        .pndr_frames(&pin.command)
+        .map_err(|_| "S23_RESCUE_UPLOAD_FRAMES")?
+        .ok_or("S23_RESCUE_UPLOAD_FRAMES")?;
+    need(frames.len() == 2, "S23_RESCUE_UPLOAD_FRAMES")?;
+    let mut delivery = Vec::new();
+    for (scope, owner, role, locator) in [
+        (0u8, 2usize, 1usize, request.recipient_recovery_locator),
+        (1u8, 1usize, 2usize, request.sender_recovery_locator),
+    ] {
+        let key = read_private(
+            &adapter.owner(owner).join(format!("role-{role}/key.cipher")),
+            65536,
+        )?;
+        need(digest(&key) == locator, "S23_RESCUE_UPLOAD_ORIGINAL_KEY")?;
+        for (slot, bytes) in [
+            key.as_slice(),
+            frames[usize::from(scope)].note.as_slice(),
+            frames[usize::from(scope)].reference.as_slice(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            delivery.push(RescueDeliveryObject {
+                scope,
+                slot: slot as u8,
+                role: slot as u8,
+                length: u32::try_from(bytes.len()).map_err(|_| "S23_RESCUE_UPLOAD_LENGTH")?,
+                sha256: hex::encode(digest(bytes)),
+            });
+        }
+    }
+    let native_root = adapter.hop(0).join("send/native-1");
+    let certificate_raw = read_private(&native_root.join("committed"), 128 * 1024)?;
+    need(
+        digest(&certificate_raw) == pin.certificate_sha256,
+        "S23_RESCUE_UPLOAD_CERTIFICATE",
+    )?;
+    let enrollment = read_private(&adapter.hop(0).join("enrollment"), 16384)?;
+    let (pair, _, _) =
+        protect::enrollment_context(&enrollment).map_err(|_| "S23_RESCUE_UPLOAD_PAIR")?;
+    need(
+        pair.identity().map_err(|_| "S23_RESCUE_UPLOAD_PAIR")? == pin.pair,
+        "S23_RESCUE_UPLOAD_PAIR",
+    )?;
+    let committed = recovery::committed(&certificate_raw, &pair)?;
+    let statement = committed.statement();
+    let archive = read_private(&native_root.join("archive"), 1_300_000)?;
+    need(
+        digest(&archive) == pin.archive_sha256
+            && archive.len() as u64 == pin.archive_length
+            && statement.native.archive_digest == pin.archive_sha256
+            && statement.native.archive_length == pin.archive_length,
+        "S23_RESCUE_UPLOAD_ARCHIVE",
+    )?;
+    let capsule = read_private(&native_root.join("capsule"), 5623)?;
+    let stream = read_private(&native_root.join("stream"), 1_500_000)?;
+    let control = read_private(&native_root.join("control"), 65536)?;
+    need(
+        !capsule.is_empty() && !stream.is_empty() && !control.is_empty(),
+        "S23_RESCUE_UPLOAD_NATIVE",
+    )?;
+    let mut copies = vec![(0u8, capsule.as_slice())];
+    copies.extend(stream.chunks(65536).map(|bytes| (1u8, bytes)));
+    copies.push((2u8, control.as_slice()));
+    for (domain, closure) in statement.closure.iter().enumerate() {
+        need(
+            closure.members.len() == copies.len()
+                && closure.root == closure.members[0]
+                && closure.members.last() == Some(&statement.intents[domain]),
+            "S23_RESCUE_UPLOAD_CLOSURE",
+        )?;
+        for (member, (_, bytes)) in closure.members.iter().zip(&copies) {
+            need(
+                u32::from_be_bytes(
+                    member[32..36]
+                        .try_into()
+                        .map_err(|_| "S23_RESCUE_UPLOAD_ASSOCIATION")?,
+                ) as usize
+                    == bytes.len()
+                    && member[36..68] == digest(bytes),
+                "S23_RESCUE_UPLOAD_ASSOCIATION",
+            )?;
+        }
+    }
+    let native = copies
+        .iter()
+        .map(|(kind, bytes)| {
+            Ok(RescueNativeObject {
+                kind: *kind,
+                length: u32::try_from(bytes.len()).map_err(|_| "S23_RESCUE_UPLOAD_LENGTH")?,
+                sha256: hex::encode(digest(bytes)),
+            })
+        })
+        .collect::<Check<Vec<_>>>()?;
+    Ok(RescueUploadManifest {
+        schema: "cec-pndr-s23-rescue-upload-manifest-v1".into(),
+        pin_sha256: hex::encode(digest(pin_raw)),
+        projection_sha256: hex::encode(digest(projection)),
+        command: hex::encode(pin.command),
+        tx: hex::encode(pin.tx),
+        candidate: hex::encode(pin.candidate),
+        local_state: hex::encode(pin.local_state),
+        certificate_sha256: hex::encode(pin.certificate_sha256),
+        archive_sha256: hex::encode(pin.archive_sha256),
+        delivery,
+        native,
+    })
+}
+fn rescue_upload_manifest_bytes(manifest: &RescueUploadManifest) -> Check<Vec<u8>> {
+    let mut raw = b"PNDRS23UP\x01".to_vec();
+    for value in [
+        &manifest.pin_sha256,
+        &manifest.projection_sha256,
+        &manifest.command,
+        &manifest.tx,
+        &manifest.candidate,
+        &manifest.local_state,
+        &manifest.certificate_sha256,
+        &manifest.archive_sha256,
+    ] {
+        raw.extend(id(value)?);
+    }
+    need(
+        manifest.delivery.len() == 6,
+        "S23_RESCUE_UPLOAD_MANIFEST_SHAPE",
+    )?;
+    raw.push(6);
+    for (index, object) in manifest.delivery.iter().enumerate() {
+        need(
+            object.scope == (index / 3) as u8
+                && object.slot == (index % 3) as u8
+                && object.role == object.slot
+                && object.length > 0,
+            "S23_RESCUE_UPLOAD_MANIFEST_SHAPE",
+        )?;
+        raw.extend([object.scope, object.slot, object.role]);
+        raw.extend(object.length.to_be_bytes());
+        raw.extend(id(&object.sha256)?);
+    }
+    need(
+        (3..=25).contains(&manifest.native.len()),
+        "S23_RESCUE_UPLOAD_NATIVE_BOUND",
+    )?;
+    raw.push(u8::try_from(manifest.native.len()).map_err(|_| "S23_RESCUE_UPLOAD_NATIVE_BOUND")?);
+    for (index, object) in manifest.native.iter().enumerate() {
+        let expected_kind = if index == 0 {
+            0
+        } else if index + 1 == manifest.native.len() {
+            2
+        } else {
+            1
+        };
+        need(
+            object.kind == expected_kind
+                && object.length > 0
+                && object.length <= if index == 0 { 5623 } else { 65536 },
+            "S23_RESCUE_UPLOAD_NATIVE_SHAPE",
+        )?;
+        if index > 0 && index + 2 < manifest.native.len() {
+            need(object.length == 65536, "S23_RESCUE_UPLOAD_NATIVE_SHAPE")?;
+        }
+        raw.push(object.kind);
+        raw.extend(object.length.to_be_bytes());
+        raw.extend(id(&object.sha256)?);
+    }
+    Ok(raw)
+}
+fn unchanged_retained_projection(actual: &[u8], expected: &[u8]) -> Check {
+    need(actual == expected, "S23_RETAINED_PROJECTION_CHANGED")
+}
+fn admitted_rescue_diagnostics(
+    c: &Config,
+    adapter: &Adapter,
+    store: &mut WalletStore,
+    pin: &BootstrapPin,
+    projection: &[u8],
+) -> Check<RescueCorpusBinding> {
+    need(rescue_retained(c), "S23_RESCUE_RETAINED_LAYOUT")?;
+    let retained = c
+        .bootstrap_retained
+        .as_ref()
+        .ok_or("S23_RETAINED_BOOTSTRAP_MODE")?;
+    let pin_raw = read_private(&retained.evidence.join("expected-pin.json"), 32768)?;
+    let expected_manifest = read_private(&retained.evidence.join("upload-manifest.bin"), 32768)?;
+    let actual_manifest = rescue_upload_manifest(adapter, store, pin, &pin_raw, projection)?;
+    need(
+        rescue_upload_manifest_bytes(&actual_manifest)?.as_slice() == expected_manifest.as_slice(),
+        "S23_RESCUE_UPLOAD_MANIFEST_CHANGED",
+    )?;
+    let binding_raw = read_private(&retained.evidence.join("corpus-binding.json"), 4096)?;
+    let binding = rescue_corpus_binding(adapter, store, pin.command)?;
+    need(
+        serde_json::to_vec(&binding)
+            .map_err(|_| "S23_RESCUE_CORPUS_ENCODE")?
+            .as_slice()
+            == binding_raw.as_slice(),
+        "S23_RESCUE_CORPUS_BINDING_CHANGED",
+    )?;
+    Ok(binding)
+}
+fn retained_lock_binding(
+    original: [u8; 32],
+    current_child: Option<[u8; 32]>,
+    tx: [u8; 32],
+) -> Check {
+    need(
+        original == tx && current_child.is_none(),
+        "S23_RETAINED_LOCK_BINDING",
+    )
+}
+fn admitted_upload_manifest(retained: &RetainedBootstrap, raw: &[u8]) -> Check {
+    need(
+        digest(raw)
+            == id(retained
+                .upload_manifest_sha256
+                .as_deref()
+                .ok_or("S23_RESCUE_UPLOAD_PIN_REQUIRED")?)?,
+        "S23_RESCUE_UPLOAD_PIN_CHANGED",
+    )
 }
 fn digest(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
@@ -1381,10 +1848,7 @@ fn retained_snapshot(
             .lock_data(nf)
             .map_err(|_| "S23_RETAINED_LOCK")?
             .ok_or("S23_RETAINED_LOCK")?;
-        need(
-            lock.original == outbox.tx && lock.current_child.is_none(),
-            "S23_RETAINED_LOCK_BINDING",
-        )?;
+        retained_lock_binding(lock.original, lock.current_child, outbox.tx)?;
         locks.push((*nf, lock));
     }
     let financial = store
@@ -1472,7 +1936,9 @@ fn inspect_bootstrap_retained(c: &Config) -> Check {
         .as_ref()
         .ok_or("S23_RETAINED_BOOTSTRAP_MODE")?;
     need(
-        retained.expected_pin_sha256.is_none() && retained.financial_projection_sha256.is_none(),
+        retained.expected_pin_sha256.is_none()
+            && retained.financial_projection_sha256.is_none()
+            && retained.upload_manifest_sha256.is_none(),
         "S23_RETAINED_INSPECTION_FRESH",
     )?;
     phase_work(&retained.evidence)?;
@@ -1480,22 +1946,51 @@ fn inspect_bootstrap_retained(c: &Config) -> Check {
     let b = c.open_original(&retained.evidence, &adapter.f.genesis, 1)?;
     let selection = b.selection(&adapter.f.genesis)?;
     require_original_files(&adapter, &b)?;
-    let (store, pin, projection) = retained_snapshot(
+    let (mut store, pin, projection) = retained_snapshot(
         c,
         &adapter,
         &b,
         &selection,
         &retained.evidence.join("original-payload"),
     )?;
+    let pin_raw = serde_json::to_vec(&pin).map_err(|_| "S23_RETAINED_PIN_ENCODE")?;
+    if rescue_retained(c) {
+        let corpus = rescue_corpus_binding(&adapter, &mut store, pin.command)?;
+        let upload = rescue_upload_manifest(&adapter, &mut store, &pin, &pin_raw, &projection)?;
+        write_private_new(
+            &retained.evidence.join("corpus-binding.json"),
+            &serde_json::to_vec(&corpus).map_err(|_| "S23_RESCUE_CORPUS_ENCODE")?,
+        )?;
+        write_private_new(
+            &retained.evidence.join("upload-manifest.json"),
+            &serde_json::to_vec(&upload).map_err(|_| "S23_RESCUE_UPLOAD_ENCODE")?,
+        )?;
+        write_private_new(
+            &retained.evidence.join("upload-manifest.bin"),
+            &rescue_upload_manifest_bytes(&upload)?,
+        )?;
+    }
     write_private_new(
         &retained.evidence.join("financial-projection.json"),
         &projection,
     )?;
-    write_private_new(
-        &retained.evidence.join("expected-pin.json"),
-        &serde_json::to_vec(&pin).map_err(|_| "S23_RETAINED_PIN_ENCODE")?,
-    )?;
+    write_private_new(&retained.evidence.join("expected-pin.json"), &pin_raw)?;
     drop(store);
+    if rescue_retained(c) {
+        let (after_store, after_pin, after_projection) = retained_snapshot(
+            c,
+            &adapter,
+            &b,
+            &selection,
+            &retained.evidence.join("original-payload"),
+        )?;
+        need(pin == after_pin, "S23_RESCUE_INSPECTION_PIN_CHANGED")?;
+        unchanged_retained_projection(&after_projection, &projection)?;
+        drop(after_store);
+        println!(
+            "S23_RESCUE_RETAINED_INSPECTION PASS original_corpus=ABSENT_AT_OWNER_PATH diagnostic_capture=NOT_CREATED upload_objects=6 wallet_unchanged=true current_authority=NOT_CHECKED activation=NOT_RUN"
+        );
+    }
     println!(
         "S23_RETAINED_BOOTSTRAP_INSPECTION PASS commands=1 operations=1 signed_outboxes=1 sealed_outputs=2 current_authority=NOT_CHECKED activation=NOT_RUN"
     );
@@ -1522,11 +2017,372 @@ fn admitted_retained_snapshot(
         serde_json::from_slice(&expected_bytes).map_err(|_| "S23_RETAINED_PIN_DECODE")?;
     let (store, pin, projection) = retained_snapshot(c, adapter, b, selection, opened_payload)?;
     need(pin == expected, "S23_RETAINED_PIN_CHANGED")?;
-    need(
-        projection.as_slice() == expected_projection.as_slice(),
-        "S23_RETAINED_PROJECTION_CHANGED",
-    )?;
+    unchanged_retained_projection(&projection, &expected_projection)?;
+    if rescue_retained(c) || rescue_retained_complete(c) {
+        let manifest = read_private(&retained.evidence.join("upload-manifest.bin"), 32768)?;
+        admitted_upload_manifest(retained, &manifest)?;
+    }
     Ok((store, pin, projection))
+}
+fn verify_bootstrap_retained(c: &Config) -> Check {
+    need(rescue_retained(c), "S23_RESCUE_RETAINED_LAYOUT")?;
+    let retained = c
+        .bootstrap_retained
+        .as_ref()
+        .ok_or("S23_RETAINED_BOOTSTRAP_MODE")?;
+    let adapter = c.adapter(false)?;
+    let payload = retained.evidence.join("original-payload");
+    let bootstrap = Bootstrap::parse(&read_private(&payload, 32595)?)?;
+    c.check_original(&bootstrap, &adapter.f.genesis, 1)?;
+    require_original_files(&adapter, &bootstrap)?;
+    let selection = bootstrap.selection(&adapter.f.genesis)?;
+    let (mut store, pin, projection) =
+        admitted_retained_snapshot(c, &adapter, &bootstrap, &selection, &payload)?;
+    admitted_rescue_diagnostics(c, &adapter, &mut store, &pin, &projection)?;
+    drop(store);
+    println!(
+        "S23_RESCUE_RETAINED_VERIFY PASS wallet_unchanged=true exact_candidate=true original_corpus=ABSENT_AT_OWNER_PATH diagnostic_capture=NOT_CREATED current_authority=NOT_CHECKED activation=NOT_RUN"
+    );
+    Ok(())
+}
+
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct RescueCorpusProvenance {
+    schema: String,
+    original_capture: String,
+    legacy_parent_capture: String,
+    original_corpus_comparison: bool,
+    diagnostic_capture: String,
+    canonical_sha256: String,
+    wallet_financial_state_unchanged: bool,
+}
+fn complete_corpus_provenance(
+    binding: &RescueCorpusBinding,
+    reused: bool,
+) -> RescueCorpusProvenance {
+    RescueCorpusProvenance {
+        schema: "cec-pndr-s23-rescue-corpus-provenance-v1".into(),
+        original_capture: "ABSENT_AT_OWNER_PATH".into(),
+        legacy_parent_capture: "CONTROLLER_FIXED_LEAF_ABSENCE_CHECK_REQUIRED".into(),
+        original_corpus_comparison: false,
+        diagnostic_capture: if reused {
+            "REUSED_EXACT_DIAGNOSTIC_FROM_CONTINUATION_01"
+        } else {
+            "NEW_FROM_RETAINED_SIGNED_STATE"
+        }
+        .into(),
+        canonical_sha256: binding.canonical_sha256.clone(),
+        wallet_financial_state_unchanged: true,
+    }
+}
+fn complete_retained_diagnostics(
+    c: &Config,
+    adapter: &Adapter,
+    store: &mut WalletStore,
+    pin: &BootstrapPin,
+    projection: &[u8],
+    saved: bool,
+) -> Check<RescueCorpusBinding> {
+    need(rescue_retained_complete(c), "S23_COMPLETE_RETAINED_LAYOUT")?;
+    let previous = c.root.join("control/rescue-retained-01");
+    let old_pin = read_private(&previous.join("expected-pin.json"), 32768)?;
+    need(
+        serde_json::to_vec(pin)
+            .map_err(|_| "S23_RETAINED_PIN_ENCODE")?
+            .as_slice()
+            == old_pin.as_slice(),
+        "S23_COMPLETE_ORIGINAL_PIN_CHANGED",
+    )?;
+    unchanged_retained_projection(
+        projection,
+        &read_private(&previous.join("financial-projection.json"), 2 * 1024 * 1024)?,
+    )?;
+    unchanged_retained_projection(
+        projection,
+        &read_private(
+            &c.root.join("s23-flow-16/signed-projection.json"),
+            2 * 1024 * 1024,
+        )?,
+    )?;
+    let manifest_raw = read_private(&previous.join("upload-manifest.bin"), 32768)?;
+    let manifest = rescue_upload_manifest(adapter, store, pin, &old_pin, projection)?;
+    need(
+        rescue_upload_manifest_bytes(&manifest)?.as_slice() == manifest_raw.as_slice(),
+        "S23_COMPLETE_MANIFEST_CHANGED",
+    )?;
+    let binding_raw = read_private(&previous.join("corpus-binding.json"), 4096)?;
+    let binding: RescueCorpusBinding =
+        serde_json::from_slice(&binding_raw).map_err(|_| "S23_COMPLETE_CORPUS_BINDING")?;
+    need(
+        binding.schema == "cec-pndr-s23-rescue-corpus-binding-v1"
+            && binding.original_capture == "ABSENT_AT_OWNER_PATH"
+            && binding.legacy_parent_capture == "CONTROLLER_FIXED_LEAF_ABSENCE_CHECK_REQUIRED"
+            && !binding.original_corpus_comparison
+            && binding.diagnostic_capture == "NOT_CREATED",
+        "S23_COMPLETE_CORPUS_BINDING",
+    )?;
+    adapter.require_rescue_existing_diagnostic(
+        store,
+        pin.command,
+        id(&binding.canonical_sha256)?,
+    )?;
+    let provenance_raw = read_private(&c.root.join("s23-flow-16/corpus-provenance.json"), 8192)?;
+    let provenance: RescueCorpusProvenance =
+        serde_json::from_slice(&provenance_raw).map_err(|_| "S23_COMPLETE_CORPUS_PROVENANCE")?;
+    need(
+        provenance == complete_corpus_provenance(&binding, false),
+        "S23_COMPLETE_CORPUS_PROVENANCE",
+    )?;
+    if saved {
+        let retained = c
+            .bootstrap_retained
+            .as_ref()
+            .ok_or("S23_RETAINED_BOOTSTRAP_MODE")?;
+        need(
+            read_private(&retained.evidence.join("corpus-binding.json"), 4096)?.as_slice()
+                == binding_raw.as_slice(),
+            "S23_COMPLETE_CORPUS_BINDING_CHANGED",
+        )?;
+        let expected = complete_reuse_binding(
+            &old_pin,
+            projection,
+            &manifest_raw,
+            &binding_raw,
+            &provenance_raw,
+            &binding,
+        )?;
+        need(
+            read_private(&retained.evidence.join("corpus-reuse-binding.json"), 8192)?.as_slice()
+                == expected.as_slice(),
+            "S23_COMPLETE_REUSE_BINDING_CHANGED",
+        )?;
+    }
+    Ok(binding)
+}
+fn complete_reuse_binding(
+    pin: &[u8],
+    projection: &[u8],
+    manifest: &[u8],
+    corpus: &[u8],
+    provenance: &[u8],
+    binding: &RescueCorpusBinding,
+) -> Check<Vec<u8>> {
+    serde_json::to_vec(&serde_json::json!({
+        "schema":"cec-pndr-s23-rescue-corpus-reuse-binding-v1",
+        "diagnostic_capture":"REUSED_EXACT_DIAGNOSTIC_FROM_CONTINUATION_01",
+        "original_corpus_comparison":false,
+        "canonical_sha256":binding.canonical_sha256,
+        "prior_pin_sha256":hex::encode(digest(pin)),
+        "prior_signed_projection_sha256":hex::encode(digest(projection)),
+        "prior_upload_manifest_sha256":hex::encode(digest(manifest)),
+        "prior_corpus_binding_sha256":hex::encode(digest(corpus)),
+        "prior_provenance_sha256":hex::encode(digest(provenance))
+    }))
+    .map_err(|_| "S23_COMPLETE_REUSE_ENCODE")
+}
+fn inspect_bootstrap_retained_complete(c: &Config) -> Check {
+    need(rescue_retained_complete(c), "S23_COMPLETE_RETAINED_LAYOUT")?;
+    let retained = c
+        .bootstrap_retained
+        .as_ref()
+        .ok_or("S23_RETAINED_BOOTSTRAP_MODE")?;
+    need(
+        retained.expected_pin_sha256.is_none()
+            && retained.financial_projection_sha256.is_none()
+            && retained.upload_manifest_sha256.is_none(),
+        "S23_RETAINED_INSPECTION_FRESH",
+    )?;
+    phase_work(&retained.evidence)?;
+    let adapter = c.adapter(false)?;
+    let bootstrap = c.open_original(&retained.evidence, &adapter.f.genesis, 1)?;
+    let selection = bootstrap.selection(&adapter.f.genesis)?;
+    require_original_files(&adapter, &bootstrap)?;
+    let payload = retained.evidence.join("original-payload");
+    let previous = c.root.join("control/rescue-retained-01");
+    need(
+        read_private(&payload, 32595)?.as_slice()
+            == read_private(&previous.join("original-payload"), 32595)?.as_slice(),
+        "S23_COMPLETE_ORIGINAL_PAYLOAD_CHANGED",
+    )?;
+    let (mut store, pin, projection) =
+        retained_snapshot(c, &adapter, &bootstrap, &selection, &payload)?;
+    let binding = complete_retained_diagnostics(c, &adapter, &mut store, &pin, &projection, false)?;
+    let pin_raw = read_private(&previous.join("expected-pin.json"), 32768)?;
+    let manifest_raw = read_private(&previous.join("upload-manifest.bin"), 32768)?;
+    let binding_raw = read_private(&previous.join("corpus-binding.json"), 4096)?;
+    let provenance_raw = read_private(&c.root.join("s23-flow-16/corpus-provenance.json"), 8192)?;
+    let manifest = rescue_upload_manifest(&adapter, &mut store, &pin, &pin_raw, &projection)?;
+    write_private_new(&retained.evidence.join("expected-pin.json"), &pin_raw)?;
+    write_private_new(
+        &retained.evidence.join("financial-projection.json"),
+        &projection,
+    )?;
+    write_private_new(
+        &retained.evidence.join("upload-manifest.bin"),
+        &manifest_raw,
+    )?;
+    write_private_new(
+        &retained.evidence.join("upload-manifest.json"),
+        &serde_json::to_vec(&manifest).map_err(|_| "S23_RESCUE_UPLOAD_ENCODE")?,
+    )?;
+    write_private_new(&retained.evidence.join("corpus-binding.json"), &binding_raw)?;
+    write_private_new(
+        &retained.evidence.join("corpus-reuse-binding.json"),
+        &complete_reuse_binding(
+            &pin_raw,
+            &projection,
+            &manifest_raw,
+            &binding_raw,
+            &provenance_raw,
+            &binding,
+        )?,
+    )?;
+    drop(store);
+    let (mut after_store, after_pin, after) =
+        retained_snapshot(c, &adapter, &bootstrap, &selection, &payload)?;
+    need(pin == after_pin, "S23_COMPLETE_PIN_CHANGED")?;
+    unchanged_retained_projection(&after, &projection)?;
+    complete_retained_diagnostics(c, &adapter, &mut after_store, &after_pin, &after, true)?;
+    println!(
+        "S23_RESCUE_COMPLETE_RETAINED_INSPECTION PASS wallet_unchanged=true diagnostic_capture=REUSED_EXACT_DIAGNOSTIC_FROM_CONTINUATION_01 current_authority=NOT_CHECKED activation=NOT_RUN"
+    );
+    Ok(())
+}
+fn verify_bootstrap_retained_complete(c: &Config) -> Check {
+    need(rescue_retained_complete(c), "S23_COMPLETE_RETAINED_LAYOUT")?;
+    let retained = c
+        .bootstrap_retained
+        .as_ref()
+        .ok_or("S23_RETAINED_BOOTSTRAP_MODE")?;
+    let adapter = c.adapter(false)?;
+    let payload = retained.evidence.join("original-payload");
+    let bootstrap = Bootstrap::parse(&read_private(&payload, 32595)?)?;
+    c.check_original(&bootstrap, &adapter.f.genesis, 1)?;
+    require_original_files(&adapter, &bootstrap)?;
+    let selection = bootstrap.selection(&adapter.f.genesis)?;
+    let (mut store, pin, projection) =
+        admitted_retained_snapshot(c, &adapter, &bootstrap, &selection, &payload)?;
+    complete_retained_diagnostics(c, &adapter, &mut store, &pin, &projection, true)?;
+    println!(
+        "S23_RESCUE_COMPLETE_RETAINED_VERIFY PASS wallet_unchanged=true diagnostic_capture=REUSED_EXACT_DIAGNOSTIC_FROM_CONTINUATION_01 current_authority=NOT_CHECKED activation=NOT_RUN"
+    );
+    Ok(())
+}
+fn refresh_complete_twice<T>(mut refresh: impl FnMut() -> Check<T>) -> Check {
+    let _first = refresh().map_err(|_| "S23_COMPLETE_PROBE_FIRST_REFRESH")?;
+    let _second = refresh().map_err(|_| "S23_COMPLETE_PROBE_SECOND_REFRESH")?;
+    Ok(())
+}
+fn probe_bootstrap_retained_complete(c: &Config) -> Check {
+    need(rescue_retained_complete(c), "S23_COMPLETE_PROBE_LAYOUT")?;
+    let work = complete_probe_work(&c.root, &c.coordinator)?;
+    let _deadline = c
+        .selected_deadline(3300)?
+        .map(protect::coordinator_request_scope);
+    phase_work(&work)?;
+    let retained = c
+        .bootstrap_retained
+        .as_ref()
+        .ok_or("S23_RETAINED_BOOTSTRAP_MODE")?;
+    let adapter = c.adapter(false)?;
+    let payload = retained.evidence.join("original-payload");
+    let bootstrap = Bootstrap::parse(&read_private(&payload, 32595)?)?;
+    c.check_original(&bootstrap, &adapter.f.genesis, 1)?;
+    require_original_files(&adapter, &bootstrap)?;
+    let selection = bootstrap.selection(&adapter.f.genesis)?;
+    let (mut store, pin, before) =
+        admitted_retained_snapshot(c, &adapter, &bootstrap, &selection, &payload)?;
+    let binding = complete_retained_diagnostics(c, &adapter, &mut store, &pin, &before, true)?;
+    let discovered = recovery::discover(&c.coordinator, &bootstrap.pair)?;
+    let certificate = recovery::committed(
+        &read_private(&retained.certificate, 128 * 1024)?,
+        &bootstrap.pair,
+    )?;
+    need(
+        discovered
+            .current
+            .statement()
+            .identity()
+            .map_err(|_| "S23_COMPLETE_PROBE_CURRENT")?
+            == certificate
+                .statement()
+                .identity()
+                .map_err(|_| "S23_COMPLETE_PROBE_CURRENT")?,
+        "S23_COMPLETE_PROBE_CURRENT_CHANGED",
+    )?;
+    let ordered = recovery::selected_archive_objects(
+        &discovered.current,
+        &discovered.history,
+        &discovered.providers,
+    )?;
+    let root = adapter.owner(1);
+    let view = VerifiedIncremental::restore(
+        &adapter.f.genesis,
+        store.joint_head().map_err(|_| "S23_RETAINED_HEAD")?,
+        &root.join("public-pages"),
+    )
+    .map_err(|_| "S23_RETAINED_VIEW")?;
+    let receiver = Receiver {
+        wallet: WalletV2::from_store(store),
+        view,
+        root,
+    };
+    let mut prepared = adapter.existing_complete_sender_protection(
+        SignedSender {
+            receiver,
+            command: pin.command,
+        },
+        &ordered,
+        &c.root.join("s23-flow-17"),
+        &c.coordinator,
+        &work,
+    )?;
+    // Each refresh executes the real decode/challenge/catalog/floor checks and
+    // CheckedProtection::verify. A second failure can never inherit the first.
+    refresh_complete_twice(|| {
+        prepared
+            .source
+            .refresh()
+            .map_err(|_| "S23_COMPLETE_PROBE_REFRESH")
+    })?;
+    let after = recovery::financial_projection(&mut prepared.receiver, pin.command)?;
+    unchanged_retained_projection(&after, &before)?;
+    adapter.require_rescue_existing_diagnostic(
+        &mut prepared.receiver.wallet.store,
+        pin.command,
+        id(&binding.canonical_sha256)?,
+    )?;
+    write_private_new(&work.join("financial-projection-before.json"), &before)?;
+    write_private_new(&work.join("financial-projection-after.json"), &after)?;
+    drop(prepared);
+    // Reopen under the same guarded read-only snapshot contract after all
+    // archive worker and challenged-evidence activity has finished.
+    let (mut store, after_pin, after_projection) =
+        admitted_retained_snapshot(c, &adapter, &bootstrap, &selection, &payload)?;
+    need(after_pin == pin, "S23_COMPLETE_PROBE_PIN_CHANGED")?;
+    unchanged_retained_projection(&after_projection, &before)?;
+    complete_retained_diagnostics(c, &adapter, &mut store, &pin, &after_projection, true)?;
+    write_private_new(
+        &work.join("result.json"),
+        &serde_json::to_vec(&serde_json::json!({
+            "schema":"cec-pndr-s23-rescue-complete-protection-probe-v1", "status":"PASS",
+            "checked_protection_refreshes":2, "namespaces_per_refresh":4,
+            "wallet_financial_state_unchanged":true, "existing_corpus_unchanged":true,
+            "diagnostic_capture":"REUSED_EXACT_DIAGNOSTIC_FROM_CONTINUATION_01",
+            "upload_operations":0, "native_authority_activations":0, "financial_releases":0,
+            "pin_sha256":retained.expected_pin_sha256,
+            "projection_sha256":retained.financial_projection_sha256,
+            "upload_manifest_sha256":retained.upload_manifest_sha256,
+            "canonical_corpus_sha256":binding.canonical_sha256
+        }))
+        .map_err(|_| "S23_COMPLETE_PROBE_ENCODE")?,
+    )?;
+    marker(&work, "complete")?;
+    println!(
+        "S23_RESCUE_COMPLETE_PROTECTION_PROBE PASS checked_refreshes=2 namespaces_per_refresh=4 wallet_unchanged=true existing_corpus_unchanged=true upload_operations=0 native_authority_activations=0 financial_releases=0"
+    );
+    Ok(())
 }
 fn inspect_outage_pending(c: &Config) -> Check {
     let evidence = c
@@ -1746,9 +2602,74 @@ fn resume_bootstrap_sender(
         .ok_or("S23_RETAINED_BOOTSTRAP_MODE")?;
     let (store, pin, projection) =
         admitted_retained_snapshot(c, adapter, b, selection, &work.join("original-payload"))?;
-    // This is the first remote observation in the retained branch. The
-    // controller invokes it only after admission/debit; offline inspection
-    // never constructs or activates an Authority.
+    let root = adapter.owner(1);
+    let view = VerifiedIncremental::restore(
+        &adapter.f.genesis,
+        store.joint_head().map_err(|_| "S23_RETAINED_HEAD")?,
+        &root.join("public-pages"),
+    )
+    .map_err(|_| "S23_RETAINED_VIEW")?;
+    let mut receiver = Receiver {
+        wallet: WalletV2::from_store(store),
+        view,
+        root,
+    };
+    if rescue_retained_complete(c) {
+        let binding = complete_retained_diagnostics(
+            c,
+            adapter,
+            &mut receiver.wallet.store,
+            &pin,
+            &projection,
+            true,
+        )?;
+        unchanged_retained_projection(
+            &recovery::financial_projection(&mut receiver, pin.command)?,
+            &projection,
+        )?;
+        write_private_new(
+            &work.join("corpus-provenance.json"),
+            &serde_json::to_vec(&complete_corpus_provenance(&binding, true))
+                .map_err(|_| "S23_COMPLETE_PROVENANCE_ENCODE")?,
+        )?;
+        println!(
+            "S23_RESCUE_CORPUS_DIAGNOSTIC_REUSED PASS original_comparison=false diagnostic_capture=REUSED_EXACT_DIAGNOSTIC_FROM_CONTINUATION_01"
+        );
+    } else if rescue_retained(c) {
+        let binding =
+            admitted_rescue_diagnostics(c, adapter, &mut receiver.wallet.store, &pin, &projection)?;
+        unchanged_retained_projection(
+            &recovery::financial_projection(&mut receiver, pin.command)?,
+            &projection,
+        )?;
+        adapter.capture_rescue_continuation_corpus(
+            &mut receiver.wallet.store,
+            pin.command,
+            id(&binding.canonical_sha256)?,
+        )?;
+        unchanged_retained_projection(
+            &recovery::financial_projection(&mut receiver, pin.command)?,
+            &projection,
+        )?;
+        write_private_new(
+            &work.join("corpus-provenance.json"),
+            &serde_json::to_vec(&serde_json::json!({
+                "schema":"cec-pndr-s23-rescue-corpus-provenance-v1",
+                "original_capture":"ABSENT_AT_OWNER_PATH",
+                "legacy_parent_capture":"CONTROLLER_FIXED_LEAF_ABSENCE_CHECK_REQUIRED",
+                "original_corpus_comparison":false,
+                "diagnostic_capture":"NEW_FROM_RETAINED_SIGNED_STATE",
+                "canonical_sha256":binding.canonical_sha256,
+                "wallet_financial_state_unchanged":true
+            }))
+            .map_err(|_| "S23_RESCUE_CORPUS_ENCODE")?,
+        )?;
+        println!(
+            "S23_RESCUE_CORPUS_DIAGNOSTIC PASS original_capture=ABSENT_AT_OWNER_PATH original_comparison=false diagnostic_capture=NEW_FROM_RETAINED_SIGNED_STATE legacy_host_absence=CONTROLLER_CHECK_REQUIRED"
+        );
+    }
+    // First remote observation, after the frozen admission and new diagnostic.
+    // Offline inspection never constructs or activates an Authority.
     let discovered = recovery::discover(&c.coordinator, &b.pair)?;
     let certificate =
         recovery::committed(&read_private(&retained.certificate, 128 * 1024)?, &b.pair)?;
@@ -1769,18 +2690,6 @@ fn resume_bootstrap_sender(
         &discovered.history,
         &discovered.providers,
     )?;
-    let root = adapter.owner(1);
-    let view = VerifiedIncremental::restore(
-        &adapter.f.genesis,
-        store.joint_head().map_err(|_| "S23_RETAINED_HEAD")?,
-        &root.join("public-pages"),
-    )
-    .map_err(|_| "S23_RETAINED_VIEW")?;
-    let mut receiver = Receiver {
-        wallet: WalletV2::from_store(store),
-        view,
-        root,
-    };
     let verifier_root = work.join("retained-bootstrap-verifier");
     new_dir(&verifier_root)?;
     let (path, hash) = c.role("archive_verifier")?;
@@ -1819,7 +2728,26 @@ fn resume_bootstrap_sender(
         receiver,
         command: pin.command,
     };
-    let mut prepared = if retained_upload_only(&c.root, work) {
+    let mut prepared = if rescue_retained_complete(c) {
+        let mut existing = adapter.existing_complete_sender_protection(
+            signed,
+            &ordered_archive,
+            work,
+            &c.coordinator,
+            work,
+        )?;
+        existing
+            .source
+            .refresh()
+            .map_err(|_| "S18_COMPLETE_PROTECTION")?;
+        PreparedSender {
+            receiver: existing.receiver,
+            command: existing.command,
+            native,
+            archive: existing.archive,
+            source: existing.source,
+        }
+    } else if retained_upload_only(&c.root, work) {
         adapter.protect_retained_signed_sender_upload_only(0, signed, native, &ordered_archive)?
     } else {
         adapter.protect_retained_signed_sender(0, signed, native, &ordered_archive)?
@@ -1849,6 +2777,9 @@ fn phase_work(path: &Path) -> Check {
     }
 }
 fn flow(c: &Config) -> Check {
+    let _deadline_scope = c
+        .selected_deadline(3300)?
+        .map(protect::coordinator_request_scope);
     let work = selected_flow_work(&c.root, &c.providers, c.flow_work.as_deref())?;
     phase_work(&work)?;
     let adapter = c.adapter(false)?;
@@ -1874,7 +2805,7 @@ fn flow(c: &Config) -> Check {
                 .refresh_view(&mut sender.view)
                 .map_err(|_| "S23_SENDER_PIN_VIEW")?;
         }
-        let (recipient, sender) = b.contacts(&adapter.f.genesis)?;
+        let (recipient, sender) = b.contacts(&adapter.f.genesis, c.logical_now()?)?;
         let tip = download(&adapter, &selection, 0)?;
         {
             let mut r = adapter.open(1)?;
@@ -1883,7 +2814,11 @@ fn flow(c: &Config) -> Check {
             }
         }
         let signed = adapter.prepare_sender_signed(0, &recipient, &sender, Some(&selection))?;
-        adapter.protect_signed_sender(0, signed)?
+        if c.root == Path::new(RESCUE_SCOPE) && work == c.root.join("s23-flow-15") {
+            adapter.protect_fresh_private_signed_sender_upload_only(0, signed, &work)?
+        } else {
+            adapter.protect_signed_sender(0, signed)?
+        }
     };
     let PreparedSender {
         mut receiver,
@@ -1997,16 +2932,20 @@ fn flow(c: &Config) -> Check {
     marker(&work, "submitted")?;
     // The authenticated HTTP response is a hint only. Native verified checkpoint
     // replay is the sole inclusion authority; every suffix fetch uses selection.
-    let end = Instant::now() + Duration::from_secs(240);
+    let end = protect::coordinator_parent_deadline().map_or_else(
+        || Instant::now() + Duration::from_secs(240),
+        |parent| parent.min(Instant::now() + Duration::from_secs(240)),
+    );
     loop {
         need(Instant::now() < end, "S23_INCLUSION_TIMEOUT")?;
         let hint = selection
-            .post(
+            .post_until(
                 &cec_api::Request::GetPaymentStatus {
                     tx_id_hex: hex::encode(tx),
                 },
                 1024 * 1024,
                 Duration::from_secs(30),
+                end,
             )
             .and_then(cec_api::Response::into_result)
             .map_err(|_| "S23_PRIVATE_STATUS")?;
@@ -2032,17 +2971,18 @@ fn flow(c: &Config) -> Check {
         .wallet
         .pndr_inspect_inclusion(&mut receiver.view, &run.adapter.f.genesis.crypto(), command)
         .map_err(|_| "S23_NATIVE_INCLUSION")?;
-    let artifact = selection
-        .post(
-            &cec_api::Request::GetArtifact {
-                tx_id_hex: hex::encode(tx),
-                kind: cec_api::ArtifactKind::Receipt,
-            },
-            1024 * 1024,
-            Duration::from_secs(30),
-        )
-        .and_then(cec_api::Response::into_result)
-        .map_err(|_| "S23_PRIVATE_RECEIPT_FETCH")?;
+    let request = cec_api::Request::GetArtifact {
+        tx_id_hex: hex::encode(tx),
+        kind: cec_api::ArtifactKind::Receipt,
+    };
+    let artifact = match protect::coordinator_parent_deadline() {
+        Some(deadline) => {
+            selection.post_until(&request, 1024 * 1024, Duration::from_secs(30), deadline)
+        }
+        None => selection.post(&request, 1024 * 1024, Duration::from_secs(30)),
+    }
+    .and_then(cec_api::Response::into_result)
+    .map_err(|_| "S23_PRIVATE_RECEIPT_FETCH")?;
     need(
         artifact.as_object().is_some_and(|fields| fields.len() == 3)
             && artifact["tx_id_hex"].as_str() == Some(hex::encode(tx).as_str())
@@ -2092,6 +3032,9 @@ fn flow(c: &Config) -> Check {
     marker(&work, "complete")
 }
 fn receive(c: &Config) -> Check {
+    let _deadline_scope = c
+        .selected_deadline(1200)?
+        .map(protect::coordinator_request_scope);
     let work = c.root.join("s23-receive");
     phase_work(&work)?;
     let adapter = c.adapter(false)?;
@@ -2105,7 +3048,7 @@ fn receive(c: &Config) -> Check {
             .private_transport_pin(Some(selection.durable_pin()))
             .map_err(|_| "S23_RECIPIENT_PIN")?;
     }
-    b.contacts(&adapter.f.genesis)?;
+    b.contacts(&adapter.f.genesis, c.logical_now()?)?;
     let tip = download(&adapter, &selection, 0)?;
     // This observed height is immediately consumed only by the maintained native
     // verifier. It is never a controller-supplied payment or checkpoint answer.
@@ -2113,7 +3056,71 @@ fn receive(c: &Config) -> Check {
     adapter.receive_private(0)?;
     marker(&work, "complete")
 }
+/// Original signed DATA only: no wallet scan, carrier opening, provider query,
+/// key loading or current writer acquisition participates in this check.
+fn validity(c: &Config) -> Check {
+    need(
+        c.root == Path::new(RESCUE_SCOPE) && c.providers == c.root.join("p"),
+        "S23_VALIDITY_SELECTED_ROOT",
+    )?;
+    let adapter = c.adapter(false)?;
+    let bootstrap = Bootstrap::parse(&read_private(&c.providers.join("original-payload"), 32595)?)?;
+    c.check_original(&bootstrap, &adapter.f.genesis, 1)?;
+    let logical_now = c.logical_now()?;
+    let mut minimum_until = u64::MAX;
+    for (index, name) in ["sender-contact", "recipient-contact"]
+        .into_iter()
+        .enumerate()
+    {
+        let root = c.providers.join(name);
+        need(
+            read_private(&root.join("independent-root.bin"), 32)?.as_slice()
+                == bootstrap.roots[index],
+            "S23_VALIDITY_ORIGINAL_CONTACT_ROOT",
+        )?;
+        let policy = bootstrap.contact(
+            &adapter.f.genesis,
+            index,
+            &read_private(&root.join("signed-original-bundle.bin"), 8192)?,
+            logical_now,
+        )?;
+        minimum_until = minimum_until.min(policy.valid_until());
+    }
+    need(
+        c.logical_now()? == logical_now,
+        "S23_VALIDITY_CLOCK_CHANGED",
+    )?;
+    let remaining = minimum_until
+        .checked_sub(logical_now)
+        .filter(|left| *left > 0)
+        .ok_or("S23_VALIDITY_CONTACT_EXPIRED")?;
+    // These are logical funding-clock ticks. They are never seconds of wall
+    // route validity, service-policy funding proof, or permission to advance it.
+    println!(
+        "S23_LOGICAL_CONTACT_VALIDITY PASS contacts=2 logical_now={logical_now} minimum_valid_until={minimum_until} minimum_remaining_ticks={remaining}"
+    );
+    Ok(())
+}
 fn cold(c: &Config) -> Check {
+    let deadline = if let Some(deadline) = c.selected_deadline(1800)? {
+        deadline
+    } else {
+        match std::env::var("CEC_PNDR_S23_REMAINING_MS") {
+            Ok(value) => {
+                let millis = value.parse::<u64>().map_err(|_| "S23_COLD_DEADLINE")?;
+                need((1..=1_800_000).contains(&millis), "S23_COLD_DEADLINE")?;
+                Instant::now() + Duration::from_millis(millis)
+            }
+            Err(_) => {
+                need(
+                    c.root != Path::new(RESCUE_SCOPE),
+                    "S23_COLD_DEADLINE_REQUIRED",
+                )?;
+                Instant::now() + Duration::from_secs(1800)
+            }
+        }
+    };
+    let _deadline_scope = protect::coordinator_request_scope(deadline);
     private_dir(&c.cold_destination)?;
     need(
         fs::read_dir(&c.cold_destination)
@@ -2132,7 +3139,7 @@ fn cold(c: &Config) -> Check {
     new_dir(&work)?;
     let b = c.open_original(&work, &adapter.f.genesis, 1)?;
     let selection = b.selection(&adapter.f.genesis)?;
-    b.contacts(&adapter.f.genesis)?;
+    b.contacts(&adapter.f.genesis, c.logical_now()?)?;
     let enrollment = work.join("original-enrollment");
     write_private_new(&enrollment, &b.enrollment)?;
     let run = Run::private_transport(c.root.clone(), adapter, enrollment, c.clock.clone());
@@ -2169,7 +3176,7 @@ fn cold(c: &Config) -> Check {
     need(commands.len() == 1, "S23_ONE_RECOVERED_COMMAND")?;
     let command = commands[0];
     drop(observer);
-    download(&run.adapter, &selection, 0)?;
+    download_until(&run.adapter, &selection, 0, deadline)?;
     let bound = guarded
         .verify_history(
             &run.adapter.f.genesis,
@@ -2178,7 +3185,7 @@ fn cold(c: &Config) -> Check {
             &run.adapter.engine,
             &run.adapter.blocks,
             Arc::new(AtomicBool::new(false)),
-            Instant::now() + Duration::from_secs(180),
+            deadline.min(Instant::now() + Duration::from_secs(180)),
         )
         .map_err(|_| "S23_COLD_AUTHENTIC_HISTORY")?;
     let raw = protect::coordinator_request_for_capacity(&c.coordinator, 33, &[], CAPACITY)
@@ -2287,7 +3294,44 @@ fn cold(c: &Config) -> Check {
             .as_slice(),
         "S23_COLD_REOPEN_EXACT",
     )?;
+    need(Instant::now() < deadline, "S23_COLD_DEADLINE")?;
     marker(&c.cold_destination, "complete")
+}
+#[test]
+fn absolute_scenario_deadline_survives_startup_without_renewing_budget() {
+    let sampled = Instant::now();
+    let clock = 1_000_000_000_000u64;
+    let end = clock + 90_000_000_000;
+    let first = monotonic_deadline(end, clock, sampled, Duration::from_secs(3300)).unwrap();
+    let after_startup = monotonic_deadline(
+        end,
+        clock + 30_000_000_000,
+        sampled + Duration::from_secs(30),
+        Duration::from_secs(3300),
+    )
+    .unwrap();
+    assert_eq!(first, sampled + Duration::from_secs(90));
+    assert_eq!(after_startup, first);
+    assert!(monotonic_deadline(end, end, sampled, Duration::from_secs(3300)).is_err());
+    assert!(monotonic_deadline(end, end + 1, sampled, Duration::from_secs(3300)).is_err());
+    assert!(monotonic_deadline(end, clock, sampled, Duration::from_secs(80)).is_err());
+}
+#[test]
+fn history_download_preserves_whole_scenario_deadline_scope() {
+    let started = Instant::now();
+    let scenario_end = started + Duration::from_secs(60);
+    let _scope = protect::coordinator_request_scope(scenario_end);
+    assert_eq!(
+        capped_history_deadline(started, started + Duration::from_secs(1200)),
+        scenario_end
+    );
+    assert_eq!(
+        capped_history_deadline(
+            started + Duration::from_secs(45),
+            started + Duration::from_secs(1200)
+        ),
+        scenario_end
+    );
 }
 #[test]
 fn history_download_preserves_shorter_inclusion_deadline() {
@@ -2418,6 +3462,257 @@ fn retained_flow_workspace_is_exact_and_default_is_unchanged() {
     }
 }
 #[test]
+fn fresh_rescue_flow_requires_exact_root_provider_and_upload_ack_mode() {
+    let root = Path::new(RESCUE_SCOPE);
+    let work = root.join("s23-flow-15");
+    assert_eq!(
+        selected_flow_work(root, &root.join("p"), Some(&work)).unwrap(),
+        work
+    );
+    assert!(retained_bootstrap_layout(root, &root.join("p"), Some(&work), None).is_ok());
+    assert!(retained_upload_only(root, &work));
+    for provider in ["p2", "p3"] {
+        assert!(selected_flow_work(root, &root.join(provider), Some(&work)).is_err());
+    }
+    for name in ["s23-flow", "s23-flow-14", "s23-flow-15/extra"] {
+        assert!(selected_flow_work(root, &root.join("p"), Some(&root.join(name))).is_err());
+    }
+    assert!(!retained_upload_only(
+        Path::new(SCOPE),
+        &Path::new(SCOPE).join("s23-flow-15")
+    ));
+}
+#[test]
+fn rescue_retained_flow_and_three_frozen_bindings_are_exact() {
+    let root = Path::new(RESCUE_SCOPE);
+    let work = root.join("s23-flow-16");
+    let mut retained = RetainedBootstrap {
+        certificate: root.join("p/send/native-1/committed"),
+        evidence: root.join("control/rescue-retained-01"),
+        expected_pin_sha256: Some(hex::encode(digest(b"component-pin"))),
+        financial_projection_sha256: Some(hex::encode(digest(b"component-projection"))),
+        upload_manifest_sha256: Some(hex::encode(digest(b"component-manifest"))),
+    };
+    assert_eq!(
+        selected_flow_work(root, &root.join("p"), Some(&work)).unwrap(),
+        work
+    );
+    assert!(retained_bootstrap_layout(root, &root.join("p"), Some(&work), Some(&retained)).is_ok());
+    assert!(retained_bootstrap_layout(root, &root.join("p"), Some(&work), None).is_err());
+    assert!(
+        retained_bootstrap_layout(root, &root.join("p2"), Some(&work), Some(&retained)).is_err()
+    );
+    assert!(
+        retained_bootstrap_layout(
+            root,
+            &root.join("p"),
+            Some(&root.join("s23-flow-15")),
+            Some(&retained)
+        )
+        .is_err()
+    );
+    assert!(retained_upload_only(root, &work));
+    retained_evidence_hashes(&retained, b"component-pin", b"component-projection").unwrap();
+    admitted_upload_manifest(&retained, b"component-manifest").unwrap();
+    assert!(admitted_upload_manifest(&retained, b"changed-manifest").is_err());
+    retained.upload_manifest_sha256 = None;
+    assert!(admitted_upload_manifest(&retained, b"component-manifest").is_err());
+    retained.certificate = root.join("p2/send/native-1/committed");
+    assert!(
+        retained_bootstrap_layout(root, &root.join("p"), Some(&work), Some(&retained)).is_err()
+    );
+}
+#[test]
+fn rescue_complete_flow_requires_second_evidence_and_never_selects_upload_mode() {
+    let root = Path::new(RESCUE_SCOPE);
+    let work = root.join("s23-flow-17");
+    let mut retained = RetainedBootstrap {
+        certificate: root.join("p/send/native-1/committed"),
+        evidence: root.join("control/rescue-retained-02"),
+        expected_pin_sha256: Some(hex::encode(digest(b"same-original-pin"))),
+        financial_projection_sha256: Some(hex::encode(digest(b"same-original-projection"))),
+        upload_manifest_sha256: Some(hex::encode(digest(b"same-original-manifest"))),
+    };
+    assert_eq!(
+        selected_flow_work(root, &root.join("p"), Some(&work)).unwrap(),
+        work
+    );
+    assert!(retained_bootstrap_layout(root, &root.join("p"), Some(&work), Some(&retained)).is_ok());
+    assert!(retained_bootstrap_layout(root, &root.join("p"), Some(&work), None).is_err());
+    assert!(!retained_upload_only(root, &work));
+    retained.evidence = root.join("control/rescue-retained-01");
+    assert!(
+        retained_bootstrap_layout(root, &root.join("p"), Some(&work), Some(&retained)).is_err()
+    );
+    retained.evidence = root.join("control/rescue-retained-02");
+    assert!(
+        retained_bootstrap_layout(
+            root,
+            &root.join("p"),
+            Some(&root.join("s23-flow-16")),
+            Some(&retained)
+        )
+        .is_err()
+    );
+    assert!(selected_flow_work(root, &root.join("p2"), Some(&work)).is_err());
+}
+#[test]
+fn complete_probe_second_refresh_failure_never_inherits_first_success() {
+    let mut calls = 0;
+    assert_eq!(
+        refresh_complete_twice(|| {
+            calls += 1;
+            if calls == 2 { Err("SECOND") } else { Ok(17) }
+        }),
+        Err("S23_COMPLETE_PROBE_SECOND_REFRESH")
+    );
+    assert_eq!(calls, 2);
+    calls = 0;
+    assert_eq!(
+        refresh_complete_twice::<()>(|| {
+            calls += 1;
+            Err("FIRST")
+        }),
+        Err("S23_COMPLETE_PROBE_FIRST_REFRESH")
+    );
+    assert_eq!(calls, 1);
+    calls = 0;
+    refresh_complete_twice(|| {
+        calls += 1;
+        Ok(calls)
+    })
+    .unwrap();
+    assert_eq!(calls, 2);
+}
+#[test]
+fn complete_diagnostic_reuse_preserves_historical_absence_without_new_capture_claim() {
+    let binding = RescueCorpusBinding {
+        schema: "cec-pndr-s23-rescue-corpus-binding-v1".into(),
+        original_capture: "ABSENT_AT_OWNER_PATH".into(),
+        legacy_parent_capture: "CONTROLLER_FIXED_LEAF_ABSENCE_CHECK_REQUIRED".into(),
+        original_corpus_comparison: false,
+        diagnostic_capture: "NOT_CREATED".into(),
+        canonical_sha256: hex::encode([17; 32]),
+    };
+    let old = complete_corpus_provenance(&binding, false);
+    let reused = complete_corpus_provenance(&binding, true);
+    assert_eq!(old.diagnostic_capture, "NEW_FROM_RETAINED_SIGNED_STATE");
+    assert_eq!(
+        reused.diagnostic_capture,
+        "REUSED_EXACT_DIAGNOSTIC_FROM_CONTINUATION_01"
+    );
+    assert!(!reused.original_corpus_comparison);
+    assert_eq!(reused.canonical_sha256, old.canonical_sha256);
+    let raw = complete_reuse_binding(
+        b"pin",
+        b"projection",
+        b"manifest",
+        b"binding",
+        b"provenance",
+        &binding,
+    )
+    .unwrap();
+    let changed = complete_reuse_binding(
+        b"pin",
+        b"projection",
+        b"manifest",
+        b"binding",
+        b"different-provenance",
+        &binding,
+    )
+    .unwrap();
+    assert_ne!(raw, changed);
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&serde_json::to_vec(&old).unwrap()).unwrap();
+    value["original_corpus_comparison"] = true.into();
+    let altered: RescueCorpusProvenance = serde_json::from_value(value).unwrap();
+    assert!(altered != old);
+}
+#[test]
+fn signed_retained_locks_bind_transaction_and_full_projection_never_normalizes() {
+    let command = [11u8; 32];
+    let tx = [22u8; 32];
+    retained_lock_binding(tx, None, tx).unwrap();
+    assert!(retained_lock_binding(command, None, tx).is_err());
+    assert!(retained_lock_binding(tx, Some(command), tx).is_err());
+    let original = serde_json::json!([
+        1,
+        "request",
+        "intent",
+        "signed-candidate",
+        "frames",
+        "locks",
+        "counters"
+    ]);
+    let raw = serde_json::to_vec(&original).unwrap();
+    unchanged_retained_projection(&raw, &raw).unwrap();
+    for index in 0..7 {
+        let mut changed = original.clone();
+        changed[index] = serde_json::json!("changed");
+        assert!(
+            unchanged_retained_projection(&serde_json::to_vec(&changed).unwrap(), &raw).is_err()
+        );
+    }
+    let mut whitespace = raw.clone();
+    whitespace.push(b'\n');
+    assert!(unchanged_retained_projection(&whitespace, &raw).is_err());
+}
+#[test]
+fn rescue_upload_binary_preserves_machine_field_and_object_order() {
+    let hash = |byte: u8| hex::encode([byte; 32]);
+    let mut manifest = RescueUploadManifest {
+        schema: "cec-pndr-s23-rescue-upload-manifest-v1".into(),
+        pin_sha256: hash(1),
+        projection_sha256: hash(2),
+        command: hash(3),
+        tx: hash(4),
+        candidate: hash(5),
+        local_state: hash(6),
+        certificate_sha256: hash(7),
+        archive_sha256: hash(8),
+        delivery: (0..6)
+            .map(|i| RescueDeliveryObject {
+                scope: i / 3,
+                slot: i % 3,
+                role: i % 3,
+                length: 100 + u32::from(i),
+                sha256: hash(9 + i),
+            })
+            .collect(),
+        native: vec![
+            RescueNativeObject {
+                kind: 0,
+                length: 3000,
+                sha256: hash(20),
+            },
+            RescueNativeObject {
+                kind: 1,
+                length: 4000,
+                sha256: hash(21),
+            },
+            RescueNativeObject {
+                kind: 2,
+                length: 5000,
+                sha256: hash(22),
+            },
+        ],
+    };
+    let raw = rescue_upload_manifest_bytes(&manifest).unwrap();
+    assert_eq!(&raw[..10], b"PNDRS23UP\x01");
+    for i in 0..8 {
+        assert_eq!(&raw[10 + i * 32..10 + (i + 1) * 32], &[(i + 1) as u8; 32]);
+    }
+    assert_eq!(raw[266], 6);
+    assert_eq!(&raw[267..274], &[0, 0, 0, 0, 0, 0, 100]);
+    assert_eq!(raw[267 + 6 * 39], 3);
+    assert_eq!(raw.len(), 10 + 8 * 32 + 1 + 6 * 39 + 1 + 3 * 37);
+    manifest.delivery.swap(0, 1);
+    assert!(rescue_upload_manifest_bytes(&manifest).is_err());
+    manifest.delivery.swap(0, 1);
+    manifest.native.swap(0, 1);
+    assert!(rescue_upload_manifest_bytes(&manifest).is_err());
+}
+#[test]
 fn retained_bootstrap_requires_exact_flow_and_frozen_evidence() {
     let root = Path::new(SCOPE);
     let providers = root.join("p2");
@@ -2427,6 +3722,7 @@ fn retained_bootstrap_requires_exact_flow_and_frozen_evidence() {
         evidence: root.join("control/bootstrap-retained-07"),
         expected_pin_sha256: None,
         financial_projection_sha256: None,
+        upload_manifest_sha256: None,
     };
     assert!(retained_bootstrap_layout(root, &providers, Some(&work), Some(&r)).is_ok());
     let flow09 = root.join("s23-flow-09");
@@ -2581,7 +3877,12 @@ fn private_transport_phase() {
             "preflight" => Ok(()),
             "enroll" => c.adapter(false)?.enroll_selected(2, false),
             "contacts" => c.adapter(false)?.contacts_selected_private(1),
+            "validity" => validity(&c),
             "inspect_bootstrap_retained" => inspect_bootstrap_retained(&c),
+            "verify_bootstrap_retained" => verify_bootstrap_retained(&c),
+            "inspect_bootstrap_retained_complete" => inspect_bootstrap_retained_complete(&c),
+            "verify_bootstrap_retained_complete" => verify_bootstrap_retained_complete(&c),
+            "probe_bootstrap_retained_complete" => probe_bootstrap_retained_complete(&c),
             "inspect_archive" => inspect_archive(&c),
             "inspect_outage_pending" => inspect_outage_pending(&c),
             "flow" => flow(&c),

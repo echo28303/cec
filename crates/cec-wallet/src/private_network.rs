@@ -11,7 +11,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
     path::PathBuf,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Deserialize)]
@@ -255,6 +255,9 @@ impl CheckedSelection {
         max_response: usize,
         timeout: Duration,
     ) -> cec_api::Result<Response> {
+        if let Some(deadline) = cec_abci::pndr_transport::current_request_deadline() {
+            return self.post_until(request, max_response, timeout, deadline);
+        }
         cec_api::http::post_blocking_private(
             &self.socks,
             &self.endpoint(request)?,
@@ -270,6 +273,30 @@ impl CheckedSelection {
         timeout: Duration,
         guard: F,
     ) -> cec_api::Result<Response> {
+        if let Some(deadline) = cec_abci::pndr_transport::current_request_deadline() {
+            // Refuse before dispatch unless the complete allowed HTTP exchange
+            // fits. The guard and transport also recheck this same deadline.
+            let required = self
+                .socks
+                .handshake_timeout()
+                .checked_add(timeout)
+                .ok_or(Code::Unavailable)?;
+            if deadline
+                .checked_duration_since(Instant::now())
+                .is_none_or(|left| left < required)
+            {
+                return Err(Code::Unavailable);
+            }
+            return cec_api::http::post_blocking_guarded_private_until(
+                &self.socks,
+                &self.endpoint(request)?,
+                request,
+                max_response,
+                timeout,
+                deadline,
+                guard,
+            );
+        }
         cec_api::http::post_blocking_guarded_private(
             &self.socks,
             &self.endpoint(request)?,
@@ -277,6 +304,37 @@ impl CheckedSelection {
             max_response,
             timeout,
             guard,
+        )
+    }
+
+    /// Share the caller's aggregate deadline across SOCKS and the HTTP body.
+    pub(crate) fn post_until(
+        &self,
+        request: &Request,
+        max_response: usize,
+        timeout: Duration,
+        deadline: Instant,
+    ) -> cec_api::Result<Response> {
+        let deadline = cec_abci::pndr_transport::current_request_deadline()
+            .map_or(deadline, |parent| parent.min(deadline));
+        let required = self
+            .socks
+            .handshake_timeout()
+            .checked_add(timeout)
+            .ok_or(Code::Unavailable)?;
+        if deadline
+            .checked_duration_since(Instant::now())
+            .is_none_or(|left| left < required)
+        {
+            return Err(Code::Unavailable);
+        }
+        cec_api::http::post_blocking_private_until(
+            &self.socks,
+            &self.endpoint(request)?,
+            request,
+            max_response,
+            timeout,
+            deadline,
         )
     }
 }

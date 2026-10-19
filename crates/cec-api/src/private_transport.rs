@@ -281,6 +281,20 @@ impl PrivateTorConfig {
         self.connect_until(endpoint, deadline, CONNECT_ATTEMPT_TIMEOUT)
     }
 
+    /// A parent's absolute deadline caps every attempt, including time spent
+    /// waiting for a blocking worker. This never grants a new handshake budget.
+    pub fn connect_before(
+        &self,
+        endpoint: &PrivateEndpoint,
+        parent_deadline: Instant,
+    ) -> Result<UnixStream, PrivateTransportError> {
+        let deadline = Instant::now()
+            .checked_add(self.handshake_timeout)
+            .ok_or(PrivateTransportError::InvalidConfiguration)?
+            .min(parent_deadline);
+        self.connect_until(endpoint, deadline, CONNECT_ATTEMPT_TIMEOUT)
+    }
+
     fn connect_until(
         &self,
         endpoint: &PrivateEndpoint,

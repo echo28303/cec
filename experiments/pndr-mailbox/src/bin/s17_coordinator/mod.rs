@@ -510,6 +510,111 @@ fn provision(
     }
     Ok(driver)
 }
+/// Read-only view used by both the live Driver and retained service proof.
+struct ReadEvidenceScope<'a> {
+    endpoint: &'a Path,
+    catalog: &'a c::Enrollment,
+    metrics: &'a Metrics,
+    domain: p::Id,
+    upload: Upload,
+}
+
+fn read_evidence(
+    pair: &w::Pair,
+    scopes: &[ReadEvidenceScope<'_>; 4],
+    challenges: Option<&[p::Id; 4]>,
+    floors: Option<&[c::Floor; 4]>,
+    now: impl Fn() -> Result<u64>,
+) -> Result<Vec<u8>> {
+    let mut out = b"PNDRS17CV\x01".to_vec();
+    l::blob(&mut out, &checked(pair.encode())?)?;
+    for (index, read) in scopes.iter().enumerate() {
+        let scope = (index % 2) as u8;
+        let (endpoint, e, m) = (read.endpoint, read.catalog, read.metrics);
+        out.push(scope);
+        enrollment(&mut out, e, read.domain)?;
+        let u = &read.upload;
+        l::need(
+            u.members.len()
+                <= if scope == 0 && pair.capacity == w::Capacity::S18LabV1 {
+                    3
+                } else {
+                    pair.capacity.max_members()
+                }
+                && u.receipts.len() <= pair.capacity.max_sets(),
+        )?;
+        let q = if let Some(challenges) = challenges {
+            challenges[index]
+        } else {
+            l::random()?
+        };
+        let response = l::exchange(
+            endpoint,
+            &c::request(1, e.discover(), q, &[])?,
+            c::MAX_RESPONSE11,
+        )?;
+        let head_bytes = c::response_body(&response, 1, &q)?;
+        let head = c::Head::verify(head_bytes, e, &q, m)?;
+        out.extend(q);
+        l::blob(&mut out, head_bytes)?;
+        out.extend((head.count() as u16).to_be_bytes());
+        let mut at = 0;
+        let mut verifier =
+            c::Verifier::begin(e.clone(), head_bytes, q, floors.map(|all| all[index]), m)
+                .map_err(|_| Error::Denied)?;
+        while at < head.count() {
+            let query = l::random()?;
+            let limit = e.discover().max_page();
+            let response = l::exchange(
+                endpoint,
+                &c::request(2, e.discover(), query, &c::page_body(&head, at, limit))?,
+                c::MAX_RESPONSE11,
+            )?;
+            let raw = c::response_body(&response, 2, &query)?;
+            verifier
+                .accept(raw, query, limit, m)
+                .map_err(|_| Error::Denied)?;
+            let mut page = l::Cursor::new(raw);
+            page.take(9 + 32 + 32 + 8 + 1)?;
+            let count = page.byte()?;
+            page.take(8 + 1)?;
+            for _ in 0..count {
+                l::blob(&mut out, page.blob(c::MAX_EVENT)?)?;
+            }
+            at += u64::from(count);
+        }
+        verifier.finish().map_err(|_| Error::Denied)?;
+        out.push(u.receipts.len() as u8);
+        for (expected, receipt) in &u.receipts {
+            let protected = a::Protected::verify_saved_body(receipt, e.pin(), expected, m)?;
+            protected.current_at(now()?).inspect_err(|_| {
+                eprintln!("S17_EXPIRED_ASSURANCE_REFUSED");
+            })?;
+            l::blob(&mut out, expected)?;
+            l::blob(&mut out, receipt)?;
+        }
+        out.push(u.members.len() as u8);
+        for member in &u.members {
+            let query = l::random()?;
+            let raw = l::exchange(
+                endpoint,
+                &p::request(2, e.read(), query, member.object, &[])?,
+                p::MAX_RESPONSE + 4,
+            )?;
+            let (receipt, bytes) =
+                p::verify_get(&raw, &query, e.namespace(), &member.object, e.pin(), m)?;
+            l::need(a::Association::from_receipt(&receipt) == *member)?;
+            out.extend(encode_association(member));
+            l::blob(&mut out, &bytes)?;
+        }
+    }
+    l::need(coordinator_response_length_allowed(
+        pair.capacity,
+        out.len(),
+    ))?;
+    Ok(out)
+}
+
 impl Driver {
     fn declared_domain(&self, domain: usize) -> p::Id {
         self.domains[if self.same_failure_domain { 0 } else { domain }]
@@ -973,118 +1078,46 @@ impl Driver {
         }
         Ok(())
     }
-    fn evidence(&self, challenges: Option<&[p::Id; 4]>) -> Result<Vec<u8>> {
+    fn evidence_scopes(&self) -> Result<[ReadEvidenceScope<'_>; 4]> {
         let uploads = self.upload.as_ref().ok_or(Error::MissingObject)?;
-        let mut out = b"PNDRS17CV\x01".to_vec();
-        l::blob(&mut out, &checked(self.sender.pair.encode())?)?;
-        for domain in 0..2 {
-            for scope in 0..2u8 {
-                let (endpoint, e, m) = if scope == 0 {
-                    let s = &self.recipient.services[domain];
-                    (&s.endpoint, &s.catalog, &self.recipient.m)
-                } else {
-                    let s = &self.sender.services[domain];
-                    (&s.endpoint, &s.catalog, &self.sender.m)
-                };
-                out.push(scope);
-                enrollment(&mut out, e, self.declared_domain(domain))?;
-                let original = &uploads[domain * 2 + scope as usize];
-                let mut combined = Upload {
-                    members: original.members.clone(),
-                    sets: original.sets.clone(),
-                    receipts: original.receipts.clone(),
-                };
-                if scope == 1 {
-                    combined
-                        .members
-                        .extend(self.native_upload[domain].members.clone());
-                    combined
-                        .sets
-                        .extend(self.native_upload[domain].sets.clone());
-                    combined
-                        .receipts
-                        .extend(self.native_upload[domain].receipts.clone());
-                }
-                let u = &combined;
-                l::need(
-                    u.members.len()
-                        <= if scope == 0 && self.sender.pair.capacity == w::Capacity::S18LabV1 {
-                            3
-                        } else {
-                            self.sender.pair.capacity.max_members()
-                        }
-                        && u.receipts.len() <= self.sender.pair.capacity.max_sets(),
-                )?;
-                let q = if let Some(challenges) = challenges {
-                    challenges[domain * 2 + scope as usize]
-                } else {
-                    l::random()?
-                };
-                let response = l::exchange(
-                    endpoint,
-                    &c::request(1, e.discover(), q, &[])?,
-                    c::MAX_RESPONSE11,
-                )?;
-                let head_bytes = c::response_body(&response, 1, &q)?;
-                let head = c::Head::verify(head_bytes, e, &q, m)?;
-                out.extend(q);
-                l::blob(&mut out, head_bytes)?;
-                out.extend((head.count() as u16).to_be_bytes());
-                let mut at = 0;
-                let mut verifier = c::Verifier::begin(e.clone(), head_bytes, q, None, m)
-                    .map_err(|_| Error::Denied)?;
-                while at < head.count() {
-                    let query = l::random()?;
-                    let limit = e.discover().max_page();
-                    let response = l::exchange(
-                        endpoint,
-                        &c::request(2, e.discover(), query, &c::page_body(&head, at, limit))?,
-                        c::MAX_RESPONSE11,
-                    )?;
-                    let raw = c::response_body(&response, 2, &query)?;
-                    verifier
-                        .accept(raw, query, limit, m)
-                        .map_err(|_| Error::Denied)?;
-                    let mut page = l::Cursor::new(raw);
-                    page.take(9 + 32 + 32 + 8 + 1)?;
-                    let count = page.byte()?;
-                    page.take(8 + 1)?;
-                    for _ in 0..count {
-                        l::blob(&mut out, page.blob(c::MAX_EVENT)?)?;
-                    }
-                    at += u64::from(count);
-                }
-                verifier.finish().map_err(|_| Error::Denied)?;
-                out.push(u.receipts.len() as u8);
-                for (expected, receipt) in &u.receipts {
-                    let protected = a::Protected::verify_saved_body(receipt, e.pin(), expected, m)?;
-                    protected.current_at(self.sender.now()?).inspect_err(|_| {
-                        eprintln!("S17_EXPIRED_ASSURANCE_REFUSED");
-                    })?;
-                    l::blob(&mut out, expected)?;
-                    l::blob(&mut out, receipt)?;
-                }
-                out.push(u.members.len() as u8);
-                for member in &u.members {
-                    let query = l::random()?;
-                    let raw = l::exchange(
-                        endpoint,
-                        &p::request(2, e.read(), query, member.object, &[])?,
-                        p::MAX_RESPONSE + 4,
-                    )?;
-                    let (receipt, bytes) =
-                        p::verify_get(&raw, &query, e.namespace(), &member.object, e.pin(), m)?;
-                    l::need(a::Association::from_receipt(&receipt) == *member)?;
-                    out.extend(encode_association(member));
-                    l::blob(&mut out, &bytes)?;
-                }
+        Ok(std::array::from_fn(|index| {
+            let domain = index / 2;
+            let mut upload = uploads[index].clone();
+            let (endpoint, catalog, metrics) = if index % 2 == 0 {
+                let service = &self.recipient.services[domain];
+                (
+                    service.endpoint.as_path(),
+                    &service.catalog,
+                    &self.recipient.m,
+                )
+            } else {
+                upload
+                    .members
+                    .extend(self.native_upload[domain].members.clone());
+                upload.sets.extend(self.native_upload[domain].sets.clone());
+                upload
+                    .receipts
+                    .extend(self.native_upload[domain].receipts.clone());
+                let service = &self.sender.services[domain];
+                (service.endpoint.as_path(), &service.catalog, &self.sender.m)
+            };
+            ReadEvidenceScope {
+                endpoint,
+                catalog,
+                metrics,
+                domain: self.declared_domain(domain),
+                upload,
             }
-        }
-        l::need(coordinator_response_length_allowed(
-            self.sender.pair.capacity,
-            out.len(),
-        ))?;
-        Ok(out)
+        }))
+    }
+    fn evidence(&self, challenges: Option<&[p::Id; 4]>) -> Result<Vec<u8>> {
+        read_evidence(
+            &self.sender.pair,
+            &self.evidence_scopes()?,
+            challenges,
+            None,
+            || self.sender.now(),
+        )
     }
     fn coverage_digest(&self, obligation: p::Id, until: u64) -> Result<p::Id> {
         let raw = self.evidence(None)?;

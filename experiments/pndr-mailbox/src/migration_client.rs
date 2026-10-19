@@ -2,7 +2,7 @@
 //! node transport; this module never opens a provider database or signer.
 use super::{Error, Result, migration as m, migration::wire as w};
 use std::{
-    io::{Read, Write},
+    io::Read,
     os::{
         fd::AsRawFd,
         unix::{
@@ -154,6 +154,7 @@ impl Client {
     }
     /// Same-UID private socket transport for role-specific protocol controls.
     pub fn exchange(&self, request: &[u8]) -> Result<Vec<u8>> {
+        super::laboratory::s23_admit_gateway(&self.endpoint)?;
         if !self.endpoint.is_absolute() || self.endpoint.as_os_str().len() > 100 {
             return Err(Error::Denied);
         }
@@ -186,16 +187,15 @@ impl Client {
         stream
             .set_write_timeout(Some(Duration::from_secs(10)))
             .map_err(|_| Error::StorageUnavailable)?;
-        stream
-            .write_all(&request)
-            .map_err(|_| Error::PersistenceUncertain)?;
+        super::laboratory::s23_admit_gateway(&self.endpoint)?;
+        super::laboratory::write_exchange_request(&mut stream, request)?;
         EXCHANGES.fetch_add(1, Ordering::SeqCst);
         // Original S23 aliases cover the separate connector's finite Tor
         // handshake and remote I/O. No error changes identity or retries bytes;
         // historical direct/local clients retain their 15s whole-response budget.
         let response_budget = super::laboratory::s23_gateway_response_budget(&self.endpoint)
             .unwrap_or(Duration::from_secs(15));
-        let deadline = Instant::now() + response_budget;
+        let deadline = super::laboratory::s23_scoped_deadline(Instant::now() + response_budget);
         fn read(stream: &mut UnixStream, mut bytes: &mut [u8], deadline: Instant) -> Result<()> {
             while !bytes.is_empty() {
                 let left = deadline

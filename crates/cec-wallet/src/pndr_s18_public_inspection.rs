@@ -102,9 +102,24 @@ fn persist_corpus(path: &Path, raw: &[u8], policy: CorpusPolicy) -> Check {
 pub(super) fn capture_enrollment(path: &Path, values: Vec<Vec<u8>>) -> Check {
     persist_corpus(path, &corpus_bytes(None, values)?, CorpusPolicy::Fresh)
 }
-fn retained_sender_scope(cases: &Path, providers: &Path, h: usize) -> bool {
+pub(super) fn retained_sender_scope(cases: &Path, providers: &Path, h: usize) -> bool {
     let root = Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01");
-    cases == root.join("devices") && providers == root.join("p2") && h == 0
+    (cases == root.join("devices") && providers == root.join("p2") && h == 0)
+        || rescue_sender_scope(cases, providers, h)
+}
+fn rescue_sender_scope(cases: &Path, providers: &Path, h: usize) -> bool {
+    let root =
+        Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01/rescue-01");
+    cases == root.join("devices") && providers == root.join("p") && h == 0
+}
+fn sender_corpus_root(cases: &Path, providers: &Path, h: usize) -> PathBuf {
+    let historical =
+        Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01/devices");
+    if cases == historical || rescue_sender_scope(cases, providers, h) {
+        cases.join(format!("owner-{}", h + 1))
+    } else {
+        cases.to_path_buf()
+    }
 }
 pub(super) fn capture_sender(a: &Adapter, r: &mut Receiver, h: usize, command: [u8; 32]) -> Check {
     let policy = if retained_sender_scope(&a.f.cases, &a.providers, h) {
@@ -115,6 +130,51 @@ pub(super) fn capture_sender(a: &Adapter, r: &mut Receiver, h: usize, command: [
     sender_corpus(a, &mut r.wallet.store, h, command, policy).map(|_| ())
 }
 impl Adapter {
+    /// Canonical diagnostic DATA from the existing signed rows; no corpus file
+    /// or financial row is created by this read-only inspection.
+    pub(crate) fn rescue_sender_corpus_hash(
+        &self,
+        store: &mut crate::wallet_store::WalletStore,
+        command: [u8; 32],
+    ) -> Check<[u8; 32]> {
+        need(
+            rescue_sender_scope(&self.f.cases, &self.providers, 0),
+            "S23_RESCUE_CORPUS_SCOPE",
+        )?;
+        Ok(Sha256::digest(sender_corpus_bytes(store, command)?.as_slice()).into())
+    }
+    pub(crate) fn require_rescue_sender_corpus_absent(&self) -> Check {
+        need(
+            rescue_sender_scope(&self.f.cases, &self.providers, 0),
+            "S23_RESCUE_CORPUS_SCOPE",
+        )?;
+        let path = self.owner(1).join("privacy-send-0.json");
+        need(
+            matches!(fs::symlink_metadata(path), Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound),
+            "S23_RESCUE_ORIGINAL_CORPUS_NOT_ABSENT",
+        )
+    }
+    /// First continuation only, after the frozen signed-state admission. This
+    /// is a NEW diagnostic, never reconstructed evidence of an earlier capture.
+    pub(crate) fn capture_rescue_continuation_corpus(
+        &self,
+        store: &mut crate::wallet_store::WalletStore,
+        command: [u8; 32],
+        expected: [u8; 32],
+    ) -> Check {
+        self.require_rescue_sender_corpus_absent()?;
+        let raw = sender_corpus_bytes(store, command)?;
+        need(
+            <[u8; 32]>::from(Sha256::digest(raw.as_slice())) == expected,
+            "S23_RESCUE_DIAGNOSTIC_CORPUS_CHANGED",
+        )?;
+        persist_corpus(
+            &self.owner(1).join("privacy-send-0.json"),
+            &raw,
+            CorpusPolicy::Fresh,
+        )
+    }
     /// Existing exact corpus DATA only: this read-only inspection cannot create
     /// or repair a missing corpus, nor mutate the wallet or grant authority.
     pub(crate) fn audit_retained_sender_corpus(
@@ -128,14 +188,28 @@ impl Adapter {
         )?;
         sender_corpus(self, store, 0, command, CorpusPolicy::ExistingOnly)
     }
+    /// Continuation two reuses only the exact diagnostic retained by the first
+    /// continuation. A missing or different file is never recreated/repaired.
+    pub(crate) fn require_rescue_existing_diagnostic(
+        &self,
+        store: &mut crate::wallet_store::WalletStore,
+        command: [u8; 32],
+        expected: [u8; 32],
+    ) -> Check {
+        need(
+            rescue_sender_scope(&self.f.cases, &self.providers, 0),
+            "S23_RESCUE_CORPUS_SCOPE",
+        )?;
+        need(
+            self.audit_retained_sender_corpus(store, command)? == expected,
+            "S23_RESCUE_EXISTING_DIAGNOSTIC_CHANGED",
+        )
+    }
 }
-fn sender_corpus(
-    a: &Adapter,
+fn sender_corpus_bytes(
     store: &mut crate::wallet_store::WalletStore,
-    h: usize,
     command: [u8; 32],
-    policy: CorpusPolicy,
-) -> Check<[u8; 32]> {
+) -> Check<Zeroizing<Vec<u8>>> {
     let outbox = store
         .pndr_outbox(&command)
         .map_err(|_| "S18_PRIVACY_OUTBOX")?
@@ -194,17 +268,19 @@ fn sender_corpus(
     for reference in &outbox.references {
         values.push(reference.clone());
     }
-    // S23 mounts only this sender's owner directory. Keep its comparison corpus
-    // there rather than in the sandbox's ephemeral synthetic parent; widening
-    // the mount to all devices would expose the recipient's private state.
-    let corpus_root = if a.f.cases
-        == Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01/devices")
-    {
-        a.owner(h + 1)
-    } else {
-        a.f.cases.clone()
-    };
-    let raw = corpus_bytes(Some(&outbox.bytes), values)?;
+    corpus_bytes(Some(&outbox.bytes), values)
+}
+fn sender_corpus(
+    a: &Adapter,
+    store: &mut crate::wallet_store::WalletStore,
+    h: usize,
+    command: [u8; 32],
+    policy: CorpusPolicy,
+) -> Check<[u8; 32]> {
+    // Only this sender's persistent owner directory is mounted in S23. Never
+    // write a diagnostic into the synthetic parent or expose all other owners.
+    let corpus_root = sender_corpus_root(&a.f.cases, &a.providers, h);
+    let raw = sender_corpus_bytes(store, command)?;
     persist_corpus(
         &corpus_root.join(format!("privacy-send-{h}.json")),
         &raw,
@@ -532,6 +608,97 @@ mod corpus_tests {
             &root.join("p2"),
             1
         ));
+    }
+    #[test]
+    fn rescue_sender_scope_and_persistent_owner_corpus_are_exact() {
+        let root = Path::new(
+            "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01/rescue-01",
+        );
+        let cases = root.join("devices");
+        let providers = root.join("p");
+        assert!(retained_sender_scope(&cases, &providers, 0));
+        assert_eq!(
+            sender_corpus_root(&cases, &providers, 0),
+            cases.join("owner-1")
+        );
+        for (wrong_cases, wrong_providers, hop) in [
+            (root.join("r"), providers.clone(), 0),
+            (cases.clone(), root.join("p2"), 0),
+            (cases.clone(), providers.clone(), 1),
+            (root.join("devices/extra"), providers.clone(), 0),
+        ] {
+            assert!(!retained_sender_scope(&wrong_cases, &wrong_providers, hop));
+        }
+    }
+    #[test]
+    fn new_diagnostic_capture_is_create_only_then_canonical_comparison_never_rewrites() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("corpus");
+        let original = corpus_bytes(
+            Some(b"already-signed-component-candidate"),
+            vec![vec![71; 32]],
+        )
+        .unwrap();
+        persist_corpus(&path, &original, CorpusPolicy::Fresh).unwrap();
+        let before = fs::metadata(&path).unwrap();
+        persist_corpus(&path, &original, CorpusPolicy::Retained).unwrap();
+        let changed =
+            corpus_bytes(Some(b"different-component-candidate"), vec![vec![71; 32]]).unwrap();
+        assert!(persist_corpus(&path, &changed, CorpusPolicy::Retained).is_err());
+        assert!(persist_corpus(&path, &original, CorpusPolicy::Fresh).is_err());
+        let after = fs::metadata(&path).unwrap();
+        assert_eq!(
+            (
+                before.dev(),
+                before.ino(),
+                before.len(),
+                before.mtime(),
+                before.mtime_nsec(),
+                before.ctime(),
+                before.ctime_nsec()
+            ),
+            (
+                after.dev(),
+                after.ino(),
+                after.len(),
+                after.mtime(),
+                after.mtime_nsec(),
+                after.ctime(),
+                after.ctime_nsec()
+            )
+        );
+        assert_eq!(fs::read(&path).unwrap(), original.as_slice());
+    }
+    #[test]
+    fn second_continuation_existing_only_never_creates_or_overwrites_diagnostic() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("existing-diagnostic");
+        let raw = corpus_bytes(Some(b"same-signed-candidate"), vec![vec![81; 32]]).unwrap();
+        assert!(persist_corpus(&path, &raw, CorpusPolicy::ExistingOnly).is_err());
+        assert!(!path.exists());
+        persist_corpus(&path, &raw, CorpusPolicy::Fresh).unwrap();
+        let before = fs::metadata(&path).unwrap();
+        persist_corpus(&path, &raw, CorpusPolicy::ExistingOnly).unwrap();
+        let changed = corpus_bytes(Some(b"different-candidate"), vec![vec![81; 32]]).unwrap();
+        assert!(persist_corpus(&path, &changed, CorpusPolicy::ExistingOnly).is_err());
+        let after = fs::metadata(&path).unwrap();
+        assert_eq!(
+            (
+                before.dev(),
+                before.ino(),
+                before.len(),
+                before.mtime_nsec(),
+                before.ctime_nsec()
+            ),
+            (
+                after.dev(),
+                after.ino(),
+                after.len(),
+                after.mtime_nsec(),
+                after.ctime_nsec()
+            )
+        );
+        assert_eq!(fs::read(&path).unwrap(), raw.as_slice());
     }
     #[test]
     fn retained_sender_corpus_rejects_missing_unsafe_or_changed_inputs() {

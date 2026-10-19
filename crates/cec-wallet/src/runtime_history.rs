@@ -207,7 +207,7 @@ fn checkpoint_page(
         };
         let response = match &config.private_network {
             Some(selection) => {
-                selection.post(&request, MAX_HTTP, remaining.min(config.request_timeout))
+                selection.post_until(&request, MAX_HTTP, config.request_timeout, deadline)
             }
             None => post_blocking(
                 config.address,

@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import stat
 import subprocess
@@ -27,6 +28,176 @@ EXECUTABLES = {
     'tor-gencert': ('tor-0.4.9.14/src/tools/tor-gencert',
                     '8f799436eae94e2e4d0d7d741d0e1517aaacd55cff90d0e1c9af27b1fe764fac'),
 }
+REPAIR_ROOT = C.parent / 'cec-support/programs/CEC-PNDR/conformance/s23'
+REPAIR_PIN = REPAIR_ROOT / 'rescue-tor-repair-01.json'
+REPAIR_EVIDENCE = {
+    'patch_sha256': 'tor-expired-descriptor-intro.patch',
+    'review_sha256': 'rescue-tor-repair-review-01.json',
+    'regression_sha256': 'rescue-tor-repair-regression-01.json',
+}
+REPAIR_SCHEMA = 'cec-pndr-s23-tor-repair-pin-v1'
+REPAIR_PROFILE = 'S23_RETAINED_SAME_CONTEXT'
+REPAIR_NAME = 'EXPIRED_DESCRIPTOR_INTRO_CIRCUIT_EVICTION'
+REPAIR_SELECTOR = 'hs_client/close_intro_circuits_expired_desc'
+REPAIR_SOURCE_FILES = ['src/feature/hs/hs_cache.c', 'src/test/test_hs_client.c']
+REPAIR_CONTROLS = ('hs_client/close_intro_circuits_new_desc',
+                   'hs_client/close_intro_circuits_cache_clean', 'hs_cache/..')
+
+
+def repair_input(path, maximum, executable=False):
+    """Read one canonical owner-controlled input with a bounded stable identity."""
+    path = Path(path)
+    require(path.is_absolute() and path.resolve(strict=True) == path,
+            'TOR_REPAIR_INPUT_PATH')
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(descriptor, 'rb') as source:
+        before = os.fstat(source.fileno())
+        require(stat.S_ISREG(before.st_mode) and before.st_uid == os.getuid()
+                and not before.st_mode & 0o022 and 0 < before.st_size <= maximum
+                and (not executable or (stat.S_IMODE(before.st_mode) == 0o500
+                                        and before.st_nlink == 1)),
+                'TOR_REPAIR_INPUT_METADATA')
+        raw = source.read(maximum + 1)
+        after, named = os.fstat(source.fileno()), path.lstat()
+        identity = lambda info: (info.st_dev, info.st_ino, info.st_mode, info.st_uid,
+                                 info.st_gid, info.st_nlink, info.st_size,
+                                 info.st_mtime_ns, info.st_ctime_ns)
+        require(len(raw) == before.st_size
+                and identity(before) == identity(after) == identity(named),
+                'TOR_REPAIR_INPUT_CHANGED')
+    return raw
+
+
+def repair_json(raw):
+    def unique(rows):
+        result = {}
+        for name, value in rows:
+            require(name not in result, 'TOR_REPAIR_DUPLICATE_FIELD')
+            result[name] = value
+        return result
+    value = json.loads(raw, object_pairs_hook=unique)
+    require(type(value) is dict, 'TOR_REPAIR_RECORD')
+    return value
+
+
+def repair_digest(value):
+    return type(value) is str and re.fullmatch('[0-9a-f]{64}', value) is not None
+
+
+def repair_evidence_base(value, record, schema, extra):
+    fields = {'schema', 'status', 'patch_sha256', 'original_tor_sha256',
+              'original_gencert_sha256'}
+    require(set(value) == fields | extra and value['schema'] == schema
+            and value['status'] == 'PASS'
+            and all(repair_digest(value[name]) and value[name] == record[name]
+                    for name in ('patch_sha256', 'original_tor_sha256',
+                                 'original_gencert_sha256')), 'TOR_REPAIR_EVIDENCE_BINDING')
+
+
+def repair_review(value, record):
+    flags = {'independent_review_resolved', 'configuration_unchanged',
+             'protocol_unchanged', 'privacy_contract_unchanged'}
+    repair_evidence_base(value, record, 'cec-pndr-s23-tor-repair-review-v1',
+                         flags | {'source_files'})
+    require(value['source_files'] == REPAIR_SOURCE_FILES
+            and all(value[name] is True for name in flags), 'TOR_REPAIR_REVIEW')
+
+
+def repair_regression(value, record):
+    repair_evidence_base(value, record, 'cec-pndr-s23-tor-repair-regression-v1',
+                         {'selector', 'baseline', 'patched', 'affected_controls',
+                          'total_selected', 'total_passed', 'total_failed'})
+    require(value['selector'] == REPAIR_SELECTOR, 'TOR_REPAIR_REGRESSION_SELECTOR')
+    for label, exit_code in (('baseline', 1), ('patched', 0)):
+        row = value[label]
+        expected = {'command': f'rescue-tor-repair-{label}-test-02',
+                    'status': 'FAIL' if exit_code else 'PASS', 'exit_code': exit_code,
+                    'selected': 1, 'passed': 0 if exit_code else 1, 'failed': exit_code}
+        if label == 'baseline':
+            expected['expected_failure'] = 'OLD_INTRO_CIRCUIT_NOT_RETIRED'
+        require(type(row) is dict and set(row) == set(expected) | {
+                    'public_report_sha256', 'outcome_sha256'}
+                and all(row[name] == item for name, item in expected.items())
+                and all(type(row[name]) is int for name in ('exit_code', 'selected', 'passed', 'failed'))
+                and repair_digest(row['public_report_sha256'])
+                and repair_digest(row['outcome_sha256']), 'TOR_REPAIR_REGRESSION_RESULT')
+        raw = repair_input(REPAIR_ROOT / (expected['command'] + '.json'), 65536)
+        require(hashlib.sha256(raw).hexdigest() == row['public_report_sha256'],
+                'TOR_REPAIR_REGRESSION_REPORT_HASH')
+        command = repair_json(raw).get('command')
+        require(type(command) is dict
+                and command.get('command_terminal') is True
+                and command.get('command_sources_unchanged') is True
+                and command.get('command_cleanup_complete') is True
+                and type(command.get('command_remaining_owned')) is int
+                and command['command_remaining_owned'] == 0
+                and type(command.get('command_exit_code')) is int
+                and command['command_exit_code'] == exit_code
+                and command.get('command_success') is (exit_code == 0)
+                and command.get('timed_out') is False
+                and command.get('command_signal') is None
+                and command.get('complete') is True, 'TOR_REPAIR_REGRESSION_REPORT')
+        # The private outcome hash and assertion/count extraction are delegated
+        # to the protected primary producer; this consumer reads no private data.
+    controls = value['affected_controls']
+    require(type(controls) is list and len(controls) == len(REPAIR_CONTROLS),
+            'TOR_REPAIR_REGRESSION_CONTROLS')
+    for index, (row, selector) in enumerate(zip(controls, REPAIR_CONTROLS)):
+        require(type(row) is dict and set(row) == {'selector', 'selected', 'passed', 'failed'}
+                and row['selector'] == selector
+                and all(type(row[name]) is int for name in ('selected', 'passed', 'failed'))
+                and 1 <= row['selected'] <= (128 if index == 2 else 1)
+                and row['passed'] == row['selected'] and row['failed'] == 0,
+                'TOR_REPAIR_REGRESSION_CONTROLS')
+    selected = 1 + sum(row['selected'] for row in controls)
+    require(all(type(value[name]) is int for name in (
+                    'total_selected', 'total_passed', 'total_failed'))
+            and value['total_selected'] == value['total_passed'] == selected
+            and value['total_failed'] == 0, 'TOR_REPAIR_REGRESSION_TOTALS')
+
+
+def repair_executable(pin):
+    """Select only the explicitly reviewed S23 repair, never a CLI binary path."""
+    require(Path(pin) == REPAIR_PIN, 'TOR_REPAIR_PIN_PATH')
+    record = repair_json(repair_input(pin, 16384))
+    keys = {'schema', 'status', 'profile', 'repair', 'original_tor_sha256',
+            'original_gencert_sha256', 'patch_sha256', 'binary_sha256',
+            'binary_bytes', 'build_id', 'review_sha256', 'regression_sha256'}
+    require(set(record) == keys and record['schema'] == REPAIR_SCHEMA
+            and record['status'] == 'PASS' and record['profile'] == REPAIR_PROFILE
+            and record['repair'] == REPAIR_NAME
+            and record['original_tor_sha256'] == EXECUTABLES['tor'][1]
+            and record['original_gencert_sha256'] == EXECUTABLES['tor-gencert'][1],
+            'TOR_REPAIR_RECORD')
+    for name in ('original_tor_sha256', 'original_gencert_sha256', 'patch_sha256',
+                 'binary_sha256', 'build_id', 'review_sha256', 'regression_sha256'):
+        require(repair_digest(record[name]), 'TOR_REPAIR_DIGEST')
+    require(type(record['binary_bytes']) is int and 0 < record['binary_bytes'] <= 128 * 1024**2
+            and record['binary_sha256'] != EXECUTABLES['tor'][1], 'TOR_REPAIR_BINARY')
+    for name, filename in REPAIR_EVIDENCE.items():
+        raw = repair_input(REPAIR_ROOT / filename, 4 * 1024**2)
+        require(hashlib.sha256(raw).hexdigest() == record[name], 'TOR_REPAIR_EVIDENCE')
+        if name == 'review_sha256':
+            repair_review(repair_json(raw), record)
+        elif name == 'regression_sha256':
+            repair_regression(repair_json(raw), record)
+    store = C / '.local/artifact-store'
+    build = repair_json(repair_input(store / 'builds' / (record['build_id'] + '.json'), 65536))
+    canonical = (json.dumps(build, sort_keys=True, separators=(',', ':')) + '\n').encode()
+    provenance = {'schema': 'cec-pndr-s23-tor-repair-build-v1',
+                  **{name: record[name] for name in ('original_tor_sha256', 'patch_sha256',
+                                                   'review_sha256', 'regression_sha256')}}
+    require(hashlib.sha256(canonical).hexdigest() == record['build_id']
+            and build == {'schema': 'cec-artifact-build-v1',
+                         'roles': {'tor': {'sha256': record['binary_sha256'],
+                                           'bytes': record['binary_bytes']}},
+                         'provenance': provenance}, 'TOR_REPAIR_BUILD_PROVENANCE')
+    binary = store / 'objects/sha256' / record['binary_sha256']
+    raw = repair_input(binary, 128 * 1024**2, executable=True)
+    require(len(raw) == record['binary_bytes']
+            and hashlib.sha256(raw).hexdigest() == record['binary_sha256'],
+            'TOR_REPAIR_EXECUTABLE_PIN')
+    return binary
 
 
 def require(value, code):
@@ -52,10 +223,11 @@ def private_directory(path):
             and stat.S_IMODE(info.st_mode) == 0o700, 'TOR_PRIVATE_DIRECTORY')
 
 
-def namespace_command(state):
+def namespace_command(state, tor_repair_pin=None):
     state = state.absolute()
     require(state.resolve() == state, 'TOR_STATE_ALIAS')
     private_directory(state)
+    repaired = repair_executable(tor_repair_pin) if tor_repair_pin is not None else None
     command = ['/usr/bin/bwrap', '--die-with-parent', '--new-session',
                '--unshare-user', '--unshare-net', '--unshare-pid', '--unshare-ipc',
                '--unshare-uts', '--cap-drop', 'ALL', '--clearenv',
@@ -75,7 +247,8 @@ def namespace_command(state):
                 'TOR_EXECUTABLE_PIN')
         # Keep Chutney's retained executable names, with immutable exact bytes
         # positively mounted over the mutable build outputs inside its namespace.
-        command += ['--ro-bind', str(frozen), '/tools/' + relative]
+        selected = repaired if name == 'tor' and repaired is not None else frozen
+        command += ['--ro-bind', str(selected), '/tools/' + relative]
     return command
 
 

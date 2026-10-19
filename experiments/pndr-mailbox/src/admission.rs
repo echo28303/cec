@@ -702,7 +702,7 @@ pub(crate) struct FundedConfig {
     pub permissions: Vec<Permission>,
 }
 impl FundedConfig {
-    pub(super) fn encode(&self) -> Vec<u8> {
+    pub(crate) fn encode(&self) -> Vec<u8> {
         let mut v = vec![];
         self.policy.encode(&mut v);
         v.push(self.permissions.len() as u8);
@@ -714,6 +714,16 @@ impl FundedConfig {
     pub(crate) fn parse(
         raw: &[u8],
         signer: &ServiceSigner,
+        legacy: &[Capability],
+        limits: Limits,
+        m: &Metrics,
+    ) -> Result<Self> {
+        Self::parse_with_pin(raw, &signer.pin, legacy, limits, m)
+    }
+    /// Read-only authentication needs the retained public pin, never its signer.
+    pub(crate) fn parse_with_pin(
+        raw: &[u8],
+        pin: &Pin,
         legacy: &[Capability],
         limits: Limits,
         m: &Metrics,
@@ -735,7 +745,7 @@ impl FundedConfig {
         let mut ids = BTreeSet::new();
         let mut rights = BTreeSet::new();
         for _ in 0..n {
-            let p = Permission::verify(c.take(PERMISSION_LEN)?, &signer.pin, m)?;
+            let p = Permission::verify(c.take(PERMISSION_LEN)?, pin, m)?;
             let f = p.fields();
             if !ids.insert(f.grant)
                 || f.account != policy.account
@@ -2465,6 +2475,85 @@ impl Store {
 #[cfg(test)]
 mod capacity_tests {
     use super::*;
+
+    #[test]
+    fn readonly_funding_parser_preserves_signatures_and_rejects_wrong_service_pin() {
+        let metrics = Arc::new(Metrics::default());
+        let signer = ServiceSigner::from_seed(&[71; 32], [72; 32], metrics.clone()).unwrap();
+        let grant = signer
+            .capability(Grant {
+                capacity: Capacity::Legacy,
+                namespace: [73; 32],
+                id: [74; 32],
+                right: 1,
+                max_object: 65536,
+                max_bytes: 1048576,
+                max_objects: 16,
+                generation: 1,
+            })
+            .unwrap();
+        let policy = Policy::laboratory([75; 32], [76; 32]);
+        let permissions = (1..=3)
+            .map(|right| {
+                signer
+                    .permission(PermissionFields {
+                        namespace: grant.grant().namespace,
+                        grant: if right == 1 {
+                            grant.grant().id
+                        } else {
+                            [80 + right; 32]
+                        },
+                        account: policy.account,
+                        policy: policy.id,
+                        stage: grant.grant().id,
+                        set_request: [0; 32],
+                        generation: 1,
+                        right,
+                    })
+                    .unwrap()
+            })
+            .collect();
+        let raw = FundedConfig {
+            policy: policy.clone(),
+            permissions,
+        }
+        .encode();
+        let original =
+            FundedConfig::parse(&raw, &signer, &[grant.clone()], Limits::default(), &metrics)
+                .unwrap();
+        let readonly = FundedConfig::parse_with_pin(
+            &raw,
+            &signer.pin,
+            &[grant.clone()],
+            Limits::default(),
+            &metrics,
+        )
+        .unwrap();
+        assert_eq!(readonly.encode(), original.encode());
+        let other = ServiceSigner::from_seed(&[91; 32], [72; 32], metrics.clone()).unwrap();
+        assert!(
+            FundedConfig::parse_with_pin(
+                &raw,
+                &other.pin,
+                &[grant.clone()],
+                Limits::default(),
+                &metrics
+            )
+            .is_err()
+        );
+        let mut changed = raw;
+        *changed.last_mut().unwrap() ^= 1;
+        assert!(
+            FundedConfig::parse_with_pin(
+                &changed,
+                &signer.pin,
+                &[grant],
+                Limits::default(),
+                &metrics
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn s21_funded_profile_authenticates_exact_reserve_and_horizon() {

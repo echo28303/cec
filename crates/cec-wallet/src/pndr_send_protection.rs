@@ -791,14 +791,55 @@ pub(crate) fn coordinator_request_for_capacity(
     if body.len() > request_limit {
         return Err(Error::Incomplete);
     }
-    let stream = UnixStream::connect(endpoint).map_err(|_| Error::Authority)?;
-    coordinator_exchange(
-        stream,
-        op,
-        body,
-        capacity,
-        coordinator_timeout(op, capacity),
-    )
+    let timeout = coordinator_timeout(op, capacity);
+    if capacity == Capacity::S18LabV1 && s23_coordinator_endpoint(endpoint) {
+        let budget = s23_coordinator_budget(op, capacity) + std::time::Duration::from_secs(10);
+        coordinator_admit_budget(budget)?;
+        let stream = cec_abci::pndr_transport::connect_owner_nonblocking(endpoint)
+            .map_err(|_| Error::Authority)?;
+        coordinator_admit_budget(budget)?;
+        coordinator_exchange_with_deadline(stream, op, body, capacity, budget, true)
+    } else {
+        let stream = UnixStream::connect(endpoint).map_err(|_| Error::Authority)?;
+        coordinator_exchange(stream, op, body, capacity, timeout)
+    }
+}
+fn coordinator_admit_budget(budget: std::time::Duration) -> Result<()> {
+    if coordinator_parent_deadline().is_some_and(|deadline| {
+        deadline
+            .checked_duration_since(std::time::Instant::now())
+            .is_none_or(|left| left < budget)
+    }) {
+        return Err(Error::Authority);
+    }
+    Ok(())
+}
+pub(crate) fn coordinator_request_scope(deadline: std::time::Instant) -> impl Drop {
+    cec_abci::pndr_transport::request_deadline_scope(deadline)
+}
+pub(crate) fn coordinator_parent_deadline() -> Option<std::time::Instant> {
+    cec_abci::pndr_transport::current_request_deadline()
+}
+fn s23_coordinator_budget(op: u8, capacity: Capacity) -> std::time::Duration {
+    if capacity == Capacity::S18LabV1 && matches!(op, 1 | 2 | 3 | 17..=21 | 23 | 32..=34) {
+        std::time::Duration::from_secs(600)
+    } else {
+        coordinator_timeout(op, capacity)
+    }
+}
+fn s23_coordinator_endpoint(endpoint: &std::path::Path) -> bool {
+    const ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01";
+    [
+        "p/c.sock",
+        "p2/c.sock",
+        "s/c.sock",
+        "rescue-01/p/c.sock",
+        "rescue-01/s/c.sock",
+        "rescue-01/j2/c.sock",
+        "rescue-01/j3/c.sock",
+    ]
+    .iter()
+    .any(|suffix| endpoint.as_os_str() == std::path::Path::new(ROOT).join(suffix).as_os_str())
 }
 const S23_UPLOAD_ACK: &[u8] = b"PNDRS23UPLOAD\x01";
 fn check_upload_only_ack(raw: &[u8]) -> Result<()> {
@@ -835,24 +876,77 @@ fn coordinator_timeout(op: u8, capacity: Capacity) -> std::time::Duration {
     )
 }
 fn coordinator_exchange(
-    mut stream: std::os::unix::net::UnixStream,
+    stream: std::os::unix::net::UnixStream,
     op: u8,
     body: &[u8],
     capacity: Capacity,
     timeout: std::time::Duration,
 ) -> Result<Vec<u8>> {
+    coordinator_exchange_with_deadline(stream, op, body, capacity, timeout, false)
+}
+
+struct CoordinatorDeadlineStream {
+    inner: std::os::unix::net::UnixStream,
+    deadline: Option<std::time::Instant>,
+    write_deadline: Option<std::time::Instant>,
+}
+impl CoordinatorDeadlineStream {
+    fn remaining(&self) -> std::io::Result<Option<std::time::Duration>> {
+        self.deadline
+            .map(|deadline| {
+                deadline
+                    .checked_duration_since(std::time::Instant::now())
+                    .filter(|remaining| !remaining.is_zero())
+                    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::TimedOut))
+            })
+            .transpose()
+    }
+}
+impl std::io::Read for CoordinatorDeadlineStream {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(remaining) = self.remaining()? {
+            self.inner.set_read_timeout(Some(remaining))?;
+        }
+        std::io::Read::read(&mut self.inner, bytes)
+    }
+}
+impl std::io::Write for CoordinatorDeadlineStream {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if let Some(deadline) = self.write_deadline {
+            return cec_abci::pndr_transport::write_owner_before(&self.inner, bytes, deadline);
+        }
+        std::io::Write::write(&mut self.inner, bytes)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        std::io::Write::flush(&mut self.inner)
+    }
+}
+fn coordinator_exchange_with_deadline(
+    stream: std::os::unix::net::UnixStream,
+    op: u8,
+    body: &[u8],
+    capacity: Capacity,
+    budget: std::time::Duration,
+    absolute: bool,
+) -> Result<Vec<u8>> {
     use std::io::{Read, Write};
-    let timeout = Some(timeout);
+    let timeout = Some(budget);
     stream
         .set_read_timeout(timeout)
         .and_then(|_| stream.set_write_timeout(timeout))
         .map_err(|_| Error::Authority)?;
+    let started = std::time::Instant::now();
+    let mut stream = CoordinatorDeadlineStream {
+        inner: stream,
+        deadline: absolute.then(|| started + budget),
+        write_deadline: absolute.then(|| started + budget.min(std::time::Duration::from_secs(10))),
+    };
     stream
         .write_all(b"PNDR-NATIVE-COORD-v1\n")
         .and_then(|_| stream.write_all(&[op]))
         .and_then(|_| stream.write_all(&(body.len() as u64).to_be_bytes()))
         .and_then(|_| stream.write_all(body))
-        .and_then(|_| stream.shutdown(std::net::Shutdown::Write))
+        .and_then(|_| stream.inner.shutdown(std::net::Shutdown::Write))
         .map_err(|_| Error::Authority)?;
     let mut magic = [0; b"PNDR-NATIVE-COORD-RESULT-v1\n".len()];
     stream.read_exact(&mut magic).map_err(|error| {
@@ -1275,5 +1369,155 @@ mod evidence_wire_tests {
         let (result, elapsed) = worker.join().unwrap();
         assert_eq!(result, Err(Error::Authority));
         assert!(elapsed < Duration::from_secs(2));
+    }
+    #[test]
+    fn s23_coordinator_scope_is_exact_and_response_trickle_cannot_reset_deadline() {
+        use std::{
+            io::{Read, Write},
+            os::unix::net::UnixStream,
+            path::Path,
+            time::{Duration, Instant},
+        };
+        let root = Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01");
+        for suffix in [
+            "p/c.sock",
+            "p2/c.sock",
+            "s/c.sock",
+            "rescue-01/p/c.sock",
+            "rescue-01/s/c.sock",
+            "rescue-01/j2/c.sock",
+            "rescue-01/j3/c.sock",
+        ] {
+            assert!(s23_coordinator_endpoint(&root.join(suffix)));
+        }
+        for suffix in [
+            "rescue-02/p/c.sock",
+            "rescue-01/p2/c.sock",
+            "rescue-01/j1/c.sock",
+            "rescue-01/j4/c.sock",
+            "rescue-01/j20/c.sock",
+            "rescue-02/j2/c.sock",
+            "j2/c.sock",
+            "rescue-01/j2/other.sock",
+            "rescue-01/j2/c.sock/extra",
+            "rescue-01/j2/./c.sock",
+            "rescue-01/j2//c.sock",
+            "rescue-01/j2/../j2/c.sock",
+            "rescue-01/j30/c.sock",
+            "rescue-02/j3/c.sock",
+            "j3/c.sock",
+            "rescue-01/j3/other.sock",
+            "rescue-01/j3/c.sock/extra",
+            "rescue-01/j3/./c.sock",
+            "rescue-01/j3//c.sock",
+            "rescue-01/j3/../j3/c.sock",
+            "rescue-01/p/other.sock",
+            "rescue-01/p/./c.sock",
+            "rescue-01/p//c.sock",
+            "elsewhere/c.sock",
+        ] {
+            assert!(!s23_coordinator_endpoint(&root.join(suffix)));
+        }
+        for op in [1, 2, 3, 17, 18, 19, 20, 21, 23, 32, 33, 34] {
+            assert_eq!(
+                s23_coordinator_budget(op, Capacity::S18LabV1),
+                Duration::from_secs(600)
+            );
+        }
+        for op in [4, 24] {
+            assert_eq!(
+                s23_coordinator_budget(op, Capacity::S18LabV1),
+                Duration::from_secs(120)
+            );
+        }
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let worker = std::thread::spawn(move || {
+            let started = Instant::now();
+            let result = coordinator_exchange_with_deadline(
+                client,
+                21,
+                b"component",
+                Capacity::S18LabV1,
+                Duration::from_millis(120),
+                true,
+            );
+            (result, started.elapsed())
+        });
+        let mut request = vec![];
+        peer.read_to_end(&mut request).unwrap();
+        assert!(request.starts_with(b"PNDR-NATIVE-COORD-v1\n"));
+        // Each byte arrives inside a per-read120ms budget, but the whole header
+        // must still stop at the original120ms end, before a complete response.
+        for byte in b"PNDR-NATIVE-COORD-RESULT-v1\n" {
+            if peer.write_all(&[*byte]).is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let (result, elapsed) = worker.join().unwrap();
+        assert_eq!(result, Err(Error::Authority));
+        assert!(elapsed < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn s23_coordinator_backpressured_writes_share_one_absolute_write_budget() {
+        use std::{
+            io::{Read, Write},
+            os::{fd::AsRawFd, unix::net::UnixStream},
+            time::{Duration, Instant},
+        };
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        let buffer_bytes = 4096 as libc::c_int;
+        // Keep this owned fake-pair fixture small enough to require multiple
+        // successful partial writes while the peer continues making progress.
+        assert_eq!(
+            unsafe {
+                libc::setsockopt(
+                    client.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDBUF,
+                    (&buffer_bytes as *const libc::c_int).cast(),
+                    std::mem::size_of_val(&buffer_bytes) as libc::socklen_t,
+                )
+            },
+            0
+        );
+        peer.set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let worker = std::thread::spawn(move || {
+            let started = Instant::now();
+            let mut writer = CoordinatorDeadlineStream {
+                inner: client,
+                deadline: Some(started + Duration::from_secs(2)),
+                write_deadline: Some(started + Duration::from_millis(80)),
+            };
+            let outcome = writer.write_all(&vec![0x5a; 2 * 1024 * 1024]);
+            (outcome, started.elapsed())
+        });
+        let peer_deadline = Instant::now() + Duration::from_millis(400);
+        let mut received = 0;
+        while Instant::now() < peer_deadline && !worker.is_finished() {
+            match peer.read(&mut [0; 2048]) {
+                Ok(0) => break,
+                Ok(count) => received += count,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    ()
+                }
+                Err(error) => panic!("component read class: {:?}", error.kind()),
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(peer);
+        let (outcome, elapsed) = worker.join().unwrap();
+        assert!(received > 0);
+        assert!(matches!(outcome, Err(error) if matches!(error.kind(),
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock)));
+        assert!(elapsed < Duration::from_millis(300));
     }
 }

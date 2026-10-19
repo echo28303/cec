@@ -437,6 +437,45 @@ class CleanupRegressions(unittest.TestCase):
         self.assertEqual(S.error_class(S.Refused('private /path'), 'CLEANUP_FAILED'), 'CLEANUP_FAILED')
         self.assertEqual(S.error_class(OSError('private'), 'CLEANUP_FAILED'), 'CLEANUP_FAILED')
 
+    def test_supervisor_os_error_class_is_closed_and_secret_safe(self):
+        exception = ProcessLookupError(errno.ESRCH, 'PRIVATE_SECRET_MESSAGE', '/private/secret/path')
+        code = S.error_class(exception, 'SUPERVISOR_INTERRUPTED')
+        self.assertEqual(code, 'SUPERVISOR_OS_PROCESS_LOOKUP_ERRNO_3')
+        self.assertNotIn('PRIVATE', code)
+        self.assertNotIn('/private', code)
+        self.assertRegex(code, r'^[A-Z0-9_]{1,80}$')
+        self.assertEqual(S.error_class(PermissionError(errno.EACCES, 'secret'),
+                                      'SUPERVISOR_INTERRUPTED'),
+                         'SUPERVISOR_OS_PERMISSION_ERRNO_13')
+
+    def test_supervisor_os_errno_is_bounded_and_exact_integer(self):
+        for number in (None, -1, 4096, True, 'PRIVATE_SECRET_VALUE'):
+            with self.subTest(number_type=type(number).__name__):
+                exception = OSError('private')
+                exception.errno = number
+                self.assertEqual(S.error_class(exception, 'SUPERVISOR_INTERRUPTED'),
+                                 'SUPERVISOR_OS_ERROR_ERRNO_UNKNOWN')
+        for number in (0, 4095):
+            exception = OSError('private')
+            exception.errno = number
+            self.assertEqual(S.error_class(exception, 'SUPERVISOR_INTERRUPTED'),
+                             'SUPERVISOR_OS_ERROR_ERRNO_' + str(number))
+
+    def test_supervisor_error_diagnostic_does_not_widen_other_fallbacks(self):
+        class PrivateOSSubclass(OSError):
+            @property
+            def errno(self):
+                raise AssertionError('private property must not be read')
+        for exception in (RuntimeError('private /path'), PrivateOSSubclass('private /path'),
+                          KeyboardInterrupt('private /path')):
+            self.assertEqual(S.error_class(exception, 'SUPERVISOR_INTERRUPTED'),
+                             'SUPERVISOR_INTERRUPTED')
+        self.assertEqual(S.error_class(ProcessLookupError(errno.ESRCH, 'private'), 'CLEANUP_FAILED'),
+                         'CLEANUP_FAILED')
+        self.assertEqual(S.error_class(S.Refused('OWNER_SIGNAL'), 'SUPERVISOR_INTERRUPTED'), 'OWNER_SIGNAL')
+        self.assertEqual(S.error_class(S.DeadlineExpired('WHOLE_TIMEOUT'), 'SUPERVISOR_INTERRUPTED'),
+                         'WHOLE_TIMEOUT')
+
 
     def test_final_deadline_requires_cleanup_and_publication_reserve(self):
         now = time.monotonic()

@@ -97,7 +97,7 @@ impl Limits {
     fn validate(self) -> Result<()> {
         self.validate_for_capacity(Capacity::Legacy)
     }
-    fn validate_for_capacity(self, capacity: Capacity) -> Result<()> {
+    pub(crate) fn validate_for_capacity(self, capacity: Capacity) -> Result<()> {
         let maximum = match capacity {
             Capacity::Legacy => 4 * 1024 * 1024,
             Capacity::S18LabV1 => 17 * 1024 * 1024,

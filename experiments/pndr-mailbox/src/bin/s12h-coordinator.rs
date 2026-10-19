@@ -88,8 +88,9 @@ fn bounded_child(
 ) -> Result<Vec<u8>> {
     use std::os::unix::process::ExitStatusExt;
     let started = std::time::Instant::now();
+    let deadline = l::s23_scoped_deadline(started + std::time::Duration::from_secs(seconds));
+    l::need(deadline > started)?;
     let mut child = command.spawn().map_err(|_| Error::StorageUnavailable)?;
-    let deadline = started + std::time::Duration::from_secs(seconds);
     let (status, timed_out) = loop {
         match child.try_wait().map_err(|_| Error::StorageUnavailable)? {
             Some(status) => break (status, false),

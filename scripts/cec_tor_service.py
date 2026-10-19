@@ -316,8 +316,12 @@ def mapping(path, live):
 
 
 def host(state, endpoints, seconds, prepare, control_name='service-control-01', mapping_generation=1,
-         config_generation=1):
+         config_generation=1, tor_repair_pin=None):
     os.umask(0o077)
+    tor.require(tor_repair_pin is None
+                or (not prepare and mapping_generation == 9 and config_generation == 3
+                    and control_name in ('service-control-46', 'service-control-47')),
+                'TOR_REPAIR_SERVICE_PROFILE')
     selected = mapping(endpoints, live=not prepare)
     state = state.absolute()
     tor.require(state.resolve() == state, 'TOR_STATE_ALIAS')
@@ -333,7 +337,7 @@ def host(state, endpoints, seconds, prepare, control_name='service-control-01', 
     else:
         tor.require(json.loads(outer_pin.read_bytes()) == exact,
                     'TOR_BACKEND_MAPPING_CHANGED')
-    command = tor.namespace_command(state)
+    command = tor.namespace_command(state, tor_repair_pin)
     command += ['--ro-bind', str(Path(__file__).resolve()), '/cec_tor_service.py',
                 '--dir', '/backends']
     if not prepare:
@@ -581,6 +585,7 @@ if __name__ == '__main__':
     parser.add_argument('--control-name', default='service-control-01')
     parser.add_argument('--mapping-generation', type=int, default=1)
     parser.add_argument('--config-generation', type=int, default=1)
+    parser.add_argument('--tor-repair-pin', type=Path)
     args = parser.parse_args()
     tor.require(1 <= args.seconds <= MAX_SECONDS, 'TOR_SERVICE_TIMEOUT')
     tor.require(re.fullmatch(r'[a-z][a-z0-9-]{0,31}', args.control_name) is not None,
@@ -589,6 +594,7 @@ if __name__ == '__main__':
         stage = 'TOR_REFRESH_ARGUMENTS'
         try:
             tor.require(not args.inside and not args.prepare
+                        and args.tor_repair_pin is None
                         and args.state is None and args.backends is None
                         and args.seconds <= REFRESH_SECONDS and args.refresh_evidence is not None
                         and args.refresh_evidence.name in ('refresh-01', 'refresh-02')
@@ -616,7 +622,9 @@ if __name__ == '__main__':
         raise SystemExit(0)
     tor.require(args.refresh_evidence is None, 'TOR_SERVICE_ARGUMENTS')
     if args.inside:
+        tor.require(args.tor_repair_pin is None, 'TOR_REPAIR_HOST_ONLY')
         raise SystemExit(inside(args.seconds, args.prepare, args.control_name, args.config_generation))
     tor.require(args.state is not None and args.backends is not None, 'TOR_SERVICE_ARGUMENTS')
     raise SystemExit(host(args.state, args.backends, args.seconds, args.prepare,
-                         args.control_name, args.mapping_generation, args.config_generation))
+                         args.control_name, args.mapping_generation, args.config_generation,
+                         args.tor_repair_pin))

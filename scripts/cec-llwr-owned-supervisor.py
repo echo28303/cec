@@ -367,6 +367,22 @@ def error_class(exc, fallback):
     # Never expose errno text, paths, private output or unrestricted exceptions.
     if isinstance(exc, (Refused, DeadlineExpired)) and re.fullmatch(r'[A-Z0-9_]{1,80}', str(exc)):
         return str(exc)
+    if fallback == 'SUPERVISOR_INTERRUPTED':
+        # This prospective diagnostic never changes signal/ownership behavior.
+        # Exact builtin types exclude attacker-controlled class names/properties.
+        classes = {OSError: 'ERROR', BlockingIOError: 'BLOCKING_IO',
+                   ChildProcessError: 'CHILD_PROCESS', ConnectionError: 'CONNECTION',
+                   BrokenPipeError: 'BROKEN_PIPE', ConnectionAbortedError: 'CONNECTION_ABORTED',
+                   ConnectionRefusedError: 'CONNECTION_REFUSED', ConnectionResetError: 'CONNECTION_RESET',
+                   FileExistsError: 'FILE_EXISTS', FileNotFoundError: 'FILE_NOT_FOUND',
+                   InterruptedError: 'INTERRUPTED', IsADirectoryError: 'IS_A_DIRECTORY',
+                   NotADirectoryError: 'NOT_A_DIRECTORY', PermissionError: 'PERMISSION',
+                   ProcessLookupError: 'PROCESS_LOOKUP', TimeoutError: 'TIMEOUT'}
+        label = classes.get(type(exc))
+        if label is not None:
+            number = exc.errno
+            bounded = str(number) if type(number) is int and 0 <= number <= 4095 else 'UNKNOWN'
+            return 'SUPERVISOR_OS_' + label + '_ERRNO_' + bounded
     return fallback
 
 

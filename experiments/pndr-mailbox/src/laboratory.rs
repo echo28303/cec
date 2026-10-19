@@ -9,7 +9,7 @@ use std::{
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
 pub const PRIVATE: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S12h/attempt-01";
@@ -21,6 +21,119 @@ pub const PRIVATE_S18_NEXT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S18/attempt-02";
 pub const PRIVATE_S19: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S19/attempt-01";
 pub const PRIVATE_S23: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01";
+thread_local! {
+    static S23_REQUEST_DEADLINE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+/// The synchronous S23 coordinator owns this scope; nested work cannot widen it.
+pub struct S23RequestScope(Option<Instant>, std::marker::PhantomData<std::rc::Rc<()>>);
+impl Drop for S23RequestScope {
+    fn drop(&mut self) {
+        S23_REQUEST_DEADLINE.set(self.0);
+    }
+}
+pub fn s23_request_scope(deadline: Instant) -> S23RequestScope {
+    let previous = S23_REQUEST_DEADLINE.get();
+    S23_REQUEST_DEADLINE.set(Some(previous.map_or(deadline, |old| old.min(deadline))));
+    S23RequestScope(previous, std::marker::PhantomData)
+}
+pub fn s23_scoped_deadline(deadline: Instant) -> Instant {
+    S23_REQUEST_DEADLINE
+        .get()
+        .map_or(deadline, |parent| parent.min(deadline))
+}
+pub fn s23_coordinator_budget(op: u8) -> Duration {
+    Duration::from_secs(if matches!(op, 1 | 2 | 3 | 17..=21 | 23 | 32..=34) {
+        600
+    } else {
+        120
+    })
+}
+/// The gateway framing carries no deadline. Admit its unchanged full allowance
+/// before dispatch, rather than cancel a child still permitted to send bytes.
+pub(crate) fn s23_admit_gateway(endpoint: &Path) -> Result<()> {
+    if let (Some(parent), Some(response)) = (
+        S23_REQUEST_DEADLINE.get(),
+        s23_gateway_response_budget(endpoint),
+    ) {
+        let required = response + Duration::from_secs(10);
+        if parent
+            .checked_duration_since(Instant::now())
+            .is_none_or(|left| left < required)
+        {
+            return Err(Error::PersistenceUncertain);
+        }
+    }
+    Ok(())
+}
+pub(crate) fn write_exchange_request(stream: &mut UnixStream, mut request: &[u8]) -> Result<()> {
+    if S23_REQUEST_DEADLINE.get().is_none() {
+        return stream
+            .write_all(request)
+            .map_err(|_| Error::PersistenceUncertain);
+    }
+    let deadline = s23_scoped_deadline(Instant::now() + Duration::from_secs(10));
+    use std::os::fd::AsRawFd;
+    let fd = stream.as_raw_fd();
+    while !request.is_empty() {
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or(Error::PersistenceUncertain)?;
+        // SO_SNDTIMEO does not bound a large blocking write when a peer keeps
+        // making progress. Per-call nonblocking send preserves this socket's
+        // mode and the exact unsent suffix; no application mutation is replayed.
+        let sent = unsafe {
+            libc::send(
+                fd,
+                request.as_ptr().cast(),
+                request.len(),
+                libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+            )
+        };
+        if sent > 0 {
+            request = &request[sent as usize..];
+            continue;
+        }
+        if sent == 0 {
+            return Err(Error::PersistenceUncertain);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        if error.kind() != std::io::ErrorKind::WouldBlock {
+            return Err(Error::PersistenceUncertain);
+        }
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or(Error::PersistenceUncertain)?;
+        let millis = remaining
+            .as_millis()
+            .saturating_add(1)
+            .min(i32::MAX as u128) as i32;
+        let mut descriptor = libc::pollfd {
+            fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut descriptor, 1, millis) };
+        if ready < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(Error::PersistenceUncertain);
+        }
+        if descriptor.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            return Err(Error::PersistenceUncertain);
+        }
+    }
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|left| !left.is_zero())
+        .map(|_| ())
+        .ok_or(Error::PersistenceUncertain)
+}
 pub const PRIVATE_S21: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S21/attempt-01";
 pub const PRIVATE_S20: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S20/attempt-01";
 pub const PRIVATE_S13: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S13/attempt-01";
@@ -421,6 +534,121 @@ pub(crate) fn catalog_from_config(
 }
 fn read_config(root: &Path) -> Result<Zeroizing<Vec<u8>>> {
     super::private_read(root, "config", j::MAX_CONFIG12)
+}
+/// Authenticate existing finite funding from the exact original signed catalog
+/// digest. This opens only the public configuration; no database or seed.
+pub fn original_funding_policy(root: &Path, original: &c::Enrollment) -> Result<a::Policy> {
+    need(is_s23_path(root))?;
+    let raw = read_config(root)?;
+    let policy = original_funding_policy_bytes(&raw, original)?;
+    need(read_config(root)?.as_slice() == raw.as_slice())?;
+    Ok(policy)
+}
+/// Recover only signed catalog/read authority from the exact retained service
+/// configuration and its independently retained PNDRS17CV projection. This
+/// never opens a Store, signing seed, ledger or mutable database.
+pub fn retained_s23_catalog(root: &Path, projection: &[u8]) -> Result<c::Enrollment> {
+    need(
+        root.parent() == Some(Path::new(PRIVATE_S23).join("rescue-01/q").as_path())
+            && root
+                .file_name()
+                .is_some_and(|name| matches!(name.to_str(), Some("sa" | "ra" | "sb" | "rb"))),
+    )?;
+    let mut expected = Cursor::new(projection);
+    let network = expected.array()?;
+    let service = expected.array::<32>()?;
+    let key = expected.array()?;
+    expected.array::<32>()?; // Retained declared failure domain, not a credential.
+    let namespace = expected.array()?;
+    let account = expected.array::<32>()?;
+    let policy = expected.array::<32>()?;
+    let catalog_id = expected.array::<32>()?;
+    let digest = expected.array::<32>()?;
+    let max_events = u64::from_be_bytes(expected.array()?);
+    expected.end()?;
+    let metrics = Metrics::default();
+    let pin = p::Pin::new(network, key, &metrics)?;
+    need(*pin.service() == service)?;
+    let raw = read_config(root)?;
+    need(p::hash(&raw, &metrics) == digest)?;
+    let (base11, _) = j::config_sections(&raw)?;
+    let (base, funding, _) = c::config_sections(base11)?;
+    let (capacity, offset) = super::store::namespace_config_capacity(base)?;
+    need(capacity == v::wire::Capacity::S18LabV1)?;
+    let mut reader = Cursor::new(&base[offset..]);
+    need(
+        reader.array::<32>()? == network
+            && reader.array::<32>()? == namespace
+            && reader.array::<32>()? == key,
+    )?;
+    let limits = Limits {
+        objects: u32::from_be_bytes(reader.array()?),
+        bytes: u64::from_be_bytes(reader.array()?),
+    };
+    limits.validate_for_capacity(capacity)?;
+    let count = usize::from(reader.byte()?);
+    need((2..=8).contains(&count))?;
+    let mut grants = Vec::new();
+    for _ in 0..count {
+        let grant =
+            p::Capability::parse_for_capacity(reader.take(p::CAP_LEN)?, &pin, &metrics, capacity)?;
+        need(grant.grant().namespace == namespace)?;
+        grants.push(grant);
+    }
+    reader.end()?;
+    let funded = a::FundedConfig::parse_with_pin(funding, &pin, &grants, limits, &metrics)?;
+    let read = grants
+        .iter()
+        .find(|grant| grant.grant().right == 2)
+        .ok_or(Error::Invalid)?
+        .clone();
+    let catalog = catalog_from_config(root, &funded.policy, pin, read, &metrics)?;
+    need(
+        *catalog.config_digest() == digest
+            && *catalog.namespace() == namespace
+            && *catalog.account() == account
+            && *catalog.policy() == policy
+            && *catalog.catalog() == catalog_id
+            && catalog.max_events() == max_events,
+    )?;
+    original_funding_policy_bytes(&raw, &catalog)?;
+    need(read_config(root)?.as_slice() == raw.as_slice())?;
+    Ok(catalog)
+}
+fn original_funding_policy_bytes(raw: &[u8], original: &c::Enrollment) -> Result<a::Policy> {
+    let m = Metrics::default();
+    need(p::hash(raw, &m) == *original.config_digest())?;
+    let (base11, _) = j::config_sections(raw)?;
+    let (base, funding, _) = c::config_sections(base11)?;
+    let (capacity, offset) = super::store::namespace_config_capacity(base)?;
+    need(capacity == original.read().grant().capacity)?;
+    let mut r = Cursor::new(&base[offset..]);
+    need(r.array::<32>()? == *original.pin().network())?;
+    need(r.array::<32>()? == *original.namespace())?;
+    need(r.array::<32>()? == *original.pin().public_key())?;
+    let limits = Limits {
+        objects: u32::from_be_bytes(r.array()?),
+        bytes: u64::from_be_bytes(r.array()?),
+    };
+    limits.validate_for_capacity(capacity)?;
+    let count = usize::from(r.byte()?);
+    need((2..=8).contains(&count))?;
+    let mut grants = Vec::new();
+    for _ in 0..count {
+        let grant =
+            p::Capability::parse_for_capacity(r.take(p::CAP_LEN)?, original.pin(), &m, capacity)?;
+        need(grant.grant().namespace == *original.namespace())?;
+        grants.push(grant);
+    }
+    r.end()?;
+    let funded = a::FundedConfig::parse_with_pin(funding, original.pin(), &grants, limits, &m)?;
+    need(
+        funded.encode() == funding
+            && funded.policy.capacity == capacity
+            && funded.policy.account == *original.account()
+            && funded.policy.id == *original.policy(),
+    )?;
+    Ok(funded.policy)
 }
 fn service_policy(
     root: &Path,
@@ -825,6 +1053,7 @@ fn exchange_with_response_deadline(
     response_budget: Option<Duration>,
 ) -> Result<Zeroizing<Vec<u8>>> {
     inside(endpoint)?;
+    s23_admit_gateway(endpoint)?;
     super::private_root(endpoint.parent().ok_or(Error::Denied)?)?;
     use std::os::unix::fs::MetadataExt;
     let meta = std::fs::symlink_metadata(endpoint).map_err(|_| Error::StorageUnavailable)?;
@@ -851,11 +1080,10 @@ fn exchange_with_response_deadline(
     stream
         .set_write_timeout(Some(Duration::from_secs(10)))
         .map_err(|_| Error::StorageUnavailable)?;
-    stream
-        .write_all(request)
-        .map_err(|_| Error::PersistenceUncertain)?;
+    s23_admit_gateway(endpoint)?;
+    write_exchange_request(&mut stream, request)?;
     let response_budget = s23_gateway_response_budget(endpoint).or(response_budget);
-    let deadline = response_budget.map(|d| std::time::Instant::now() + d);
+    let deadline = response_budget.map(|d| s23_scoped_deadline(Instant::now() + d));
     let mut size = [0; 4];
     read_exchange_response(&mut stream, &mut size, deadline)?;
     let size = u32::from_be_bytes(size) as usize;
@@ -927,10 +1155,10 @@ pub fn observation_exchange(
     stream
         .set_write_timeout(Some(Duration::from_secs(10)))
         .map_err(|_| Fault(Error::StorageUnavailable))?;
-    stream
-        .write_all(request)
-        .map_err(|_| Fault(Error::PersistenceUncertain))?;
-    let deadline = s23_gateway_response_budget(endpoint).map(|d| std::time::Instant::now() + d);
+    s23_admit_gateway(endpoint).map_err(Fault)?;
+    write_exchange_request(&mut stream, request).map_err(Fault)?;
+    let deadline =
+        s23_gateway_response_budget(endpoint).map(|d| s23_scoped_deadline(Instant::now() + d));
     let mut size = [0; 4];
     read_exchange_response(&mut stream, &mut size, deadline).map_err(Fault)?;
     let size = u32::from_be_bytes(size) as usize;
@@ -943,6 +1171,104 @@ pub fn observation_exchange(
 }
 #[cfg(test)]
 mod observation_error_tests {
+    #[test]
+    fn s23_scoped_write_backpressure_obeys_absolute_deadline_without_replaying_bytes() {
+        use super::*;
+        use std::os::fd::AsRawFd;
+        let (mut client, mut peer) = UnixStream::pair().unwrap();
+        let send_buffer = 4096i32;
+        assert_eq!(
+            unsafe {
+                libc::setsockopt(
+                    client.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDBUF,
+                    (&send_buffer as *const i32).cast(),
+                    std::mem::size_of_val(&send_buffer) as libc::socklen_t,
+                )
+            },
+            0
+        );
+        peer.set_nonblocking(true).unwrap();
+        let drainer = std::thread::spawn(move || {
+            let end = Instant::now() + Duration::from_millis(400);
+            let mut offset = 0usize;
+            while Instant::now() < end {
+                let mut bytes = [0u8; 2048];
+                match peer.read(&mut bytes) {
+                    Ok(0) => break,
+                    Ok(count) => {
+                        for (index, byte) in bytes[..count].iter().enumerate() {
+                            assert_eq!(*byte, ((offset + index) % 251) as u8);
+                        }
+                        offset += count;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => (),
+                    Err(error) => panic!("COMPONENT_DRAIN_FAILED: {:?}", error.kind()),
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            offset
+        });
+        let request = (0..1024 * 1024)
+            .map(|index| (index % 251) as u8)
+            .collect::<Vec<_>>();
+        let started = Instant::now();
+        let _scope = s23_request_scope(started + Duration::from_millis(80));
+        let result = write_exchange_request(&mut client, &request);
+        let elapsed = started.elapsed();
+        assert_eq!(result, Err(Error::PersistenceUncertain));
+        let received = drainer.join().unwrap();
+        assert!(received > 0 && received < request.len());
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "COMPONENT_ABSOLUTE_WRITE_DEADLINE"
+        );
+    }
+    #[test]
+    fn s23_request_scope_restores_parent_and_admits_only_complete_gateway_budget() {
+        use super::*;
+        let now = Instant::now();
+        let gateway = Path::new(PRIVATE_S23).join("rescue-01/p/g0/m.sock");
+        assert_eq!(
+            s23_scoped_deadline(now + Duration::from_secs(999)),
+            now + Duration::from_secs(999)
+        );
+        {
+            let parent = now + Duration::from_secs(300);
+            let _scope = s23_request_scope(parent);
+            assert!(s23_admit_gateway(&gateway).is_ok());
+            assert_eq!(s23_scoped_deadline(now + Duration::from_secs(999)), parent);
+            {
+                let _nested = s23_request_scope(now + Duration::from_secs(100));
+                assert_eq!(
+                    s23_admit_gateway(&gateway),
+                    Err(Error::PersistenceUncertain)
+                );
+                let _cannot_widen = s23_request_scope(now + Duration::from_secs(900));
+                assert_eq!(
+                    s23_scoped_deadline(now + Duration::from_secs(999)),
+                    now + Duration::from_secs(100)
+                );
+            }
+            assert_eq!(s23_scoped_deadline(now + Duration::from_secs(999)), parent);
+            assert!(s23_admit_gateway(&gateway).is_ok());
+        }
+        assert_eq!(
+            s23_scoped_deadline(now + Duration::from_secs(999)),
+            now + Duration::from_secs(999)
+        );
+    }
+    #[test]
+    fn s23_operation_budget_distinguishes_remote_work_from_local_frozen_reads() {
+        use super::*;
+        for op in [1, 2, 3, 17, 18, 19, 20, 21, 23, 32, 33, 34] {
+            assert_eq!(s23_coordinator_budget(op), Duration::from_secs(600));
+        }
+        for op in [4, 24, 255] {
+            assert_eq!(s23_coordinator_budget(op), Duration::from_secs(120));
+        }
+    }
     #[test]
     fn private_response_budget_requires_exact_original_gateway_scope() {
         use super::{PRIVATE_S19, PRIVATE_S23, s23_gateway_response_budget};

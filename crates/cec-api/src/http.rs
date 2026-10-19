@@ -14,7 +14,7 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
@@ -290,6 +290,7 @@ pub async fn post_raw_private(
         max_response,
         timeout,
         authorization,
+        None,
         || Ok(()),
     )
     .await
@@ -299,24 +300,49 @@ async fn private_stream(
     config: &PrivateTorConfig,
     endpoint: &PrivateEndpoint,
 ) -> Result<tokio::net::UnixStream> {
-    let budget = config.handshake_timeout();
+    private_stream_until(config, endpoint, None).await
+}
+
+async fn private_stream_until(
+    config: &PrivateTorConfig,
+    endpoint: &PrivateEndpoint,
+    parent_deadline: Option<Instant>,
+) -> Result<tokio::net::UnixStream> {
+    let deadline = Instant::now()
+        .checked_add(config.handshake_timeout())
+        .ok_or(Code::Unavailable)?;
+    let deadline = parent_deadline.map_or(deadline, |parent| parent.min(deadline));
+    let budget = remaining_private(deadline)?;
     let config = config.clone();
     let endpoint = endpoint.clone();
     // The connector has its own finite whole-handshake deadline. If this
     // future is cancelled, a running blocking worker finishes within that
     // bound and its returned socket is dropped; it never has HTTP bytes.
     let mut task = AbortConnection(tokio::task::spawn_blocking(move || {
-        config.connect(&endpoint)
+        config.connect_before(&endpoint, deadline)
     }));
     let stream = tokio::time::timeout(budget, &mut task.0)
         .await
         .map_err(|_| Code::Unavailable)?
         .map_err(|_| Code::Unavailable)?
-        .map_err(|_| Code::Unavailable)?;
+        .map_err(|error| {
+            // Fixed classes only: no destination, path, credentials or request.
+            // Qualification captures stderr privately; public API errors stay
+            // unchanged and never imply that an earlier operation was unseen.
+            eprintln!("{}", private_connect_diagnostic(error));
+            Code::Unavailable
+        })?;
     stream
         .set_nonblocking(true)
         .map_err(|_| Code::Unavailable)?;
     tokio::net::UnixStream::from_std(stream).map_err(|_| Code::Unavailable)
+}
+
+fn private_connect_diagnostic(error: crate::private_transport::PrivateTransportError) -> String {
+    let code = error
+        .socks_reply()
+        .map_or(0, crate::private_transport::SocksReply::code);
+    format!("API_PRIVATE_TRANSPORT_DIAGNOSTIC stage=CONNECT class={error} socks_reply={code}")
 }
 
 /// Fetch original signed bootstrap bytes through the explicitly selected route.
@@ -414,6 +440,7 @@ async fn post_private_body<F: FnMut() -> Result<()>>(
     max_response: usize,
     timeout: Duration,
     authorization: Option<&str>,
+    deadline: Option<Instant>,
     mut guard: F,
 ) -> Result<Vec<u8>> {
     if path != "/v0"
@@ -434,9 +461,13 @@ async fn post_private_body<F: FnMut() -> Result<()>>(
     }
     drop(request);
     guard()?;
-    // Tor connection time is a distinct budget. The existing HTTP/body bound
-    // starts only after SOCKS has fully succeeded, before any application byte.
-    let stream = private_stream(config, endpoint).await?;
+    // Phase caps remain distinct, but aggregate callers must fit both phases
+    // inside their original deadline. Cancellation never implies nondelivery.
+    let stream = private_stream_until(config, endpoint, deadline).await?;
+    let timeout = match deadline {
+        Some(end) => timeout.min(remaining_private(end)?),
+        None => timeout,
+    };
     let task = async {
         let stream = GuardedIo {
             stream,
@@ -518,10 +549,118 @@ pub async fn post_guarded_private<F: FnMut() -> Result<()>>(
         max_response,
         timeout,
         None,
+        None,
         guard,
     )
     .await?;
     serde_json::from_slice(&raw).map_err(|_| Code::Malformed)
+}
+
+fn remaining_private(deadline: Instant) -> Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|left| !left.is_zero())
+        .ok_or(Code::Unavailable)
+}
+
+/// One original absolute deadline for SOCKS and HTTP/body together, retaining
+/// each phase's configured cap and all existing route/application checks.
+pub async fn post_private_until(
+    config: &PrivateTorConfig,
+    endpoint: &PrivateEndpoint,
+    request: &Request,
+    max_response: usize,
+    timeout: Duration,
+    deadline: Instant,
+) -> Result<Response> {
+    let body = serde_json::to_vec(request).map_err(|_| Code::Malformed)?;
+    let raw = post_private_body(
+        config,
+        endpoint,
+        "/v0",
+        body,
+        max_response,
+        timeout,
+        None,
+        Some(deadline),
+        || Ok(()),
+    )
+    .await?;
+    serde_json::from_slice(&raw).map_err(|_| Code::Malformed)
+}
+
+pub fn post_blocking_private_until(
+    config: &PrivateTorConfig,
+    endpoint: &PrivateEndpoint,
+    request: &Request,
+    max_response: usize,
+    timeout: Duration,
+    deadline: Instant,
+) -> Result<Response> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| Code::Unavailable)?
+        .block_on(post_private_until(
+            config,
+            endpoint,
+            request,
+            max_response,
+            timeout,
+            deadline,
+        ))
+}
+
+/// Guarded writes retain the same original deadline as the requesting wallet.
+pub fn post_blocking_guarded_private_until<F: FnMut() -> Result<()>>(
+    config: &PrivateTorConfig,
+    endpoint: &PrivateEndpoint,
+    request: &Request,
+    max_response: usize,
+    timeout: Duration,
+    deadline: Instant,
+    mut guard: F,
+) -> Result<Response> {
+    let body = serde_json::to_vec(request).map_err(|_| Code::Malformed)?;
+    let mut initial_guard = true;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| Code::Unavailable)?
+        .block_on(async {
+            let raw = post_private_body(
+                config,
+                endpoint,
+                "/v0",
+                body,
+                max_response,
+                timeout,
+                None,
+                Some(deadline),
+                || {
+                    remaining_private(deadline)?;
+                    guard()?;
+                    let left = remaining_private(deadline)?;
+                    let required = if initial_guard {
+                        initial_guard = false;
+                        config
+                            .handshake_timeout()
+                            .checked_add(timeout)
+                            .ok_or(Code::Unavailable)?
+                    } else {
+                        // Recheck even if an earlier socket poll made no progress.
+                        // Partial writes still retain their delivery uncertainty.
+                        timeout
+                    };
+                    if left < required {
+                        return Err(Code::Unavailable);
+                    }
+                    Ok(())
+                },
+            )
+            .await?;
+            serde_json::from_slice(&raw).map_err(|_| Code::Malformed)
+        })
 }
 
 pub fn post_blocking_private(
@@ -858,6 +997,233 @@ mod tests {
             .await
             .unwrap();
         stream
+    }
+
+    #[tokio::test]
+    async fn private_absolute_deadline_refuses_expired_before_connect() {
+        let fixture = PrivateFixture::new();
+        assert!(matches!(
+            post_private_until(
+                &fixture.config,
+                &fixture.endpoint,
+                &Request::GetHealth,
+                1024,
+                Duration::from_secs(2),
+                Instant::now()
+            )
+            .await,
+            Err(Code::Unavailable)
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), fixture.listener.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn private_guarded_deadline_expiring_in_guard_refuses_before_connect() {
+        let fixture = PrivateFixture::new();
+        let config = fixture.config.clone();
+        let endpoint = fixture.endpoint.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            post_blocking_guarded_private_until(
+                &config,
+                &endpoint,
+                &Request::GetHealth,
+                1024,
+                Duration::from_secs(2),
+                Instant::now() + Duration::from_millis(20),
+                || {
+                    std::thread::sleep(Duration::from_millis(50));
+                    Ok(())
+                },
+            )
+        })
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(Code::Unavailable)));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), fixture.listener.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn private_guarded_write_refuses_positive_but_insufficient_reply_budget() {
+        let fixture = PrivateFixture::new();
+        let config =
+            PrivateTorConfig::new(fixture.root.join("socks"), Duration::from_millis(100)).unwrap();
+        let endpoint = fixture.endpoint.clone();
+        let client = tokio::task::spawn_blocking(move || {
+            let mut checks = 0;
+            post_blocking_guarded_private_until(
+                &config,
+                &endpoint,
+                &Request::GetHealth,
+                1024,
+                Duration::from_millis(500),
+                Instant::now() + Duration::from_millis(800),
+                || {
+                    checks += 1;
+                    if checks == 2 {
+                        std::thread::sleep(Duration::from_millis(400));
+                    }
+                    Ok(())
+                },
+            )
+        });
+        let mut stream = component_socks(&fixture.listener).await;
+        let mut application = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut application))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(application.is_empty());
+        assert!(matches!(client.await.unwrap(), Err(Code::Unavailable)));
+    }
+
+    #[test]
+    fn private_connect_diagnostic_has_only_fixed_classes() {
+        use crate::private_transport::{PrivateTransportError as E, SocksReply};
+        assert_eq!(
+            private_connect_diagnostic(E::DestinationRefused(SocksReply::HostUnreachable)),
+            "API_PRIVATE_TRANSPORT_DIAGNOSTIC stage=CONNECT class=private_transport_destination_refused socks_reply=4"
+        );
+        assert_eq!(
+            private_connect_diagnostic(E::MalformedReply),
+            "API_PRIVATE_TRANSPORT_DIAGNOSTIC stage=CONNECT class=private_transport_malformed_reply socks_reply=0"
+        );
+    }
+
+    #[test]
+    fn private_absolute_deadline_expires_while_worker_is_queued() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let fixture = PrivateFixture::new();
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let occupied = tokio::task::spawn_blocking(move || {
+                started_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            });
+            started_rx.await.unwrap();
+            let result = post_private_until(
+                &fixture.config,
+                &fixture.endpoint,
+                &Request::GetHealth,
+                1024,
+                Duration::from_secs(1),
+                Instant::now() + Duration::from_millis(50),
+            )
+            .await;
+            release_tx.send(()).unwrap();
+            occupied.await.unwrap();
+            // Drain the queue after cancellation before asserting no connect.
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            assert!(matches!(result, Err(Code::Unavailable)));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(30), fixture.listener.accept())
+                    .await
+                    .is_err()
+            );
+        });
+    }
+
+    #[tokio::test]
+    async fn private_cancelled_handshake_closes_without_application_bytes() {
+        let fixture = PrivateFixture::new();
+        let config = fixture.config.clone();
+        let endpoint = fixture.endpoint.clone();
+        let task = tokio::spawn(async move {
+            post_private_until(
+                &config,
+                &endpoint,
+                &Request::GetHealth,
+                1024,
+                Duration::from_secs(2),
+                Instant::now() + Duration::from_millis(150),
+            )
+            .await
+        });
+        let (mut stream, _) = fixture.listener.accept().await.unwrap();
+        let mut greeting = [0; 3];
+        stream.read_exact(&mut greeting).await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let mut rest = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), stream.read_to_end(&mut rest))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(rest.is_empty());
+    }
+
+    #[tokio::test]
+    async fn private_absolute_deadline_caps_handshake_and_body_together() {
+        let fixture = PrivateFixture::new();
+        let start = Instant::now();
+        let request = post_private_until(
+            &fixture.config,
+            &fixture.endpoint,
+            &Request::GetHealth,
+            1024,
+            Duration::from_secs(2),
+            start + Duration::from_millis(250),
+        );
+        let peer = async {
+            // Spend part of the parent budget in SOCKS; the body cannot receive
+            // a fresh two-second allowance after the connector succeeds.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let mut stream = component_socks(&fixture.listener).await;
+            let mut application = Vec::new();
+            stream.read_to_end(&mut application).await.unwrap();
+            assert!(application.starts_with(b"POST /v0 HTTP/1.1"));
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(request, peer)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(Code::Unavailable)));
+        assert!(start.elapsed() < Duration::from_millis(750));
+    }
+
+    #[tokio::test]
+    async fn private_absolute_deadline_caps_blocking_connector_without_application() {
+        let fixture = PrivateFixture::new();
+        let start = Instant::now();
+        let request = post_private_until(
+            &fixture.config,
+            &fixture.endpoint,
+            &Request::GetHealth,
+            1024,
+            Duration::from_secs(2),
+            start + Duration::from_millis(100),
+        );
+        let peer = async {
+            let (mut stream, _) = fixture.listener.accept().await.unwrap();
+            let mut greeting = [0; 3];
+            stream.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [5, 1, 2]);
+            // No authentication reply: the actual blocking connector must end
+            // within the parent budget and close without application bytes.
+            let mut rest = Vec::new();
+            stream.read_to_end(&mut rest).await.unwrap();
+            assert!(rest.is_empty());
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(request, peer)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(Code::Unavailable)));
+        assert!(start.elapsed() < Duration::from_millis(750));
     }
 
     #[tokio::test]

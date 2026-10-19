@@ -1862,8 +1862,13 @@ impl PinnedArchiveWorker {
                 Ok(())
             });
         }
+        let phase_deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = cec_abci::pndr_transport::current_request_deadline()
+            .map_or(phase_deadline, |parent| parent.min(phase_deadline));
+        if Instant::now() >= deadline {
+            return Err(WalletError::RecoveryGuarded);
+        }
         let mut child = command.spawn().map_err(|_| WalletError::Io)?;
-        let deadline = Instant::now() + Duration::from_secs(60);
         let outcome = loop {
             let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
             let observed = unsafe {

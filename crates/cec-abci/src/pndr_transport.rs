@@ -3,19 +3,253 @@
 use crate::pndr_publication::{Error, Floor, Observation, Publication, Result, Transport};
 use cec_core::pndr_publication::{Capacity, Id, NativeBinding};
 use std::{
+    cell::Cell,
     fs,
     io::{Read, Write},
+    marker::PhantomData,
     os::unix::{
         fs::{FileTypeExt, MetadataExt},
         net::UnixStream,
     },
     path::{Path, PathBuf},
-    time::Duration,
+    rc::Rc,
+    time::{Duration, Instant},
 };
 const REQUEST: &[u8] = b"PNDR-NATIVE-COORD-v1\n";
 const RESPONSE: &[u8] = b"PNDR-NATIVE-COORD-RESULT-v1\n";
 const MAX_RESPONSE: usize = 65536;
 const MAX_REQUEST: usize = 64 * 1024 * 1024 + 32768;
+const S23_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01";
+thread_local! {
+    static REQUEST_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// A lexical, thread-local parent deadline. Nested scopes can only shorten it.
+/// Keep the guard on the requesting thread and drop nested guards in order.
+#[must_use]
+pub struct RequestDeadlineScope {
+    previous: Option<Instant>,
+    _thread: PhantomData<Rc<()>>,
+}
+impl Drop for RequestDeadlineScope {
+    fn drop(&mut self) {
+        REQUEST_DEADLINE.with(|value| value.set(self.previous));
+    }
+}
+pub fn request_deadline_scope(deadline: Instant) -> RequestDeadlineScope {
+    let previous = REQUEST_DEADLINE.with(|value| {
+        let previous = value.get();
+        value.set(Some(
+            previous.map_or(deadline, |parent| parent.min(deadline)),
+        ));
+        previous
+    });
+    RequestDeadlineScope {
+        previous,
+        _thread: PhantomData,
+    }
+}
+pub fn current_request_deadline() -> Option<Instant> {
+    REQUEST_DEADLINE.with(Cell::get)
+}
+
+fn s23_request_budget(endpoint: &Path, capacity: Capacity, op: u8) -> Option<Duration> {
+    if capacity != Capacity::S18LabV1 {
+        return None;
+    }
+    let root = Path::new(S23_ROOT);
+    if ![
+        "p/c.sock",
+        "p2/c.sock",
+        "s/c.sock",
+        "rescue-01/p/c.sock",
+        "rescue-01/s/c.sock",
+        "rescue-01/j2/c.sock",
+        "rescue-01/j3/c.sock",
+    ]
+    .iter()
+    .any(|suffix| endpoint.as_os_str() == root.join(suffix).as_os_str())
+    {
+        return None;
+    }
+    let remote = matches!(op, 1 | 2 | 3 | 17..=21 | 23 | 32..=34);
+    Some(Duration::from_secs(if remote { 610 } else { 130 }))
+}
+
+fn remaining(deadline: Instant) -> std::io::Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|left| !left.is_zero())
+        .ok_or_else(|| std::io::ErrorKind::TimedOut.into())
+}
+
+fn admitted_deadline(budget: Duration) -> Result<Instant> {
+    let deadline = Instant::now()
+        .checked_add(budget)
+        .ok_or(Error::Unavailable)?;
+    // Refuse before dispatch if the complete allowed handler/reply cannot fit.
+    // A caller must not trim a legitimate server reply to its remaining budget.
+    if current_request_deadline().is_some_and(|parent| deadline > parent) {
+        return Err(Error::Unavailable);
+    }
+    Ok(deadline)
+}
+
+fn read_exact_before(
+    stream: &mut UnixStream,
+    mut bytes: &mut [u8],
+    deadline: Instant,
+) -> std::io::Result<()> {
+    while !bytes.is_empty() {
+        stream.set_read_timeout(Some(remaining(deadline)?))?;
+        match stream.read(bytes) {
+            Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            Ok(count) => bytes = &mut bytes[count..],
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => (),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+fn write_all_before(
+    stream: &mut UnixStream,
+    mut bytes: &[u8],
+    deadline: Instant,
+) -> std::io::Result<()> {
+    while !bytes.is_empty() {
+        match write_owner_before(stream, bytes, deadline) {
+            Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+            Ok(count) => bytes = &bytes[count..],
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => (),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// Write an unsent prefix on the existing owner IPC connection. A blocking
+/// `write` may keep making progress beyond SO_SNDTIMEO; use a nonblocking send
+/// and charge every readiness wait to the original deadline instead. This does
+/// not reconnect or replay any application bytes.
+#[cfg(target_os = "linux")]
+pub fn write_owner_before(
+    stream: &UnixStream,
+    bytes: &[u8],
+    deadline: Instant,
+) -> std::io::Result<usize> {
+    use std::os::fd::AsRawFd;
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+    unsafe extern "C" {
+        fn send(fd: i32, buffer: *const u8, length: usize, flags: i32) -> isize;
+        fn poll(fds: *mut PollFd, count: usize, timeout: i32) -> i32;
+    }
+    if bytes.is_empty() {
+        return Ok(0);
+    }
+    loop {
+        remaining(deadline)?;
+        // SAFETY: the slice is readable for its length and the stream owns fd.
+        // Linux MSG_DONTWAIT | MSG_NOSIGNAL changes this call, not fd state.
+        let count = unsafe {
+            send(
+                stream.as_raw_fd(),
+                bytes.as_ptr(),
+                bytes.len(),
+                0x40 | 0x4000,
+            )
+        };
+        if count >= 0 {
+            return Ok(count as usize);
+        }
+        let error = std::io::Error::last_os_error();
+        match error.kind() {
+            std::io::ErrorKind::Interrupted => continue,
+            std::io::ErrorKind::WouldBlock => (),
+            _ => return Err(error),
+        }
+        let left = remaining(deadline)?;
+        let millis = left
+            .as_millis()
+            .saturating_add(u128::from(left.subsec_nanos() % 1_000_000 != 0));
+        let mut fd = PollFd {
+            fd: stream.as_raw_fd(),
+            events: 4,
+            revents: 0,
+        };
+        // SAFETY: one initialized pollfd; bounded nonnegative millisecond wait.
+        let ready = unsafe { poll(&mut fd, 1, millis.min(i32::MAX as u128) as i32) };
+        if ready < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+        // Recheck time before send, including poll timeout, EINTR and HUP/ERR.
+    }
+}
+#[cfg(not(target_os = "linux"))]
+pub fn write_owner_before(_: &UnixStream, _: &[u8], _: Instant) -> std::io::Result<usize> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+// For the selected owner-local IPC only, a full Unix backlog must fail before
+// dispatch instead of blocking in connect. No pending connection is retried.
+#[cfg(target_os = "linux")]
+fn connect_selected(endpoint: &Path) -> Result<UnixStream> {
+    use std::os::{
+        fd::{FromRawFd, OwnedFd},
+        unix::ffi::OsStrExt,
+    };
+    #[repr(C)]
+    struct Address {
+        family: u16,
+        path: [u8; 108],
+    }
+    unsafe extern "C" {
+        fn socket(domain: i32, kind: i32, protocol: i32) -> i32;
+        #[link_name = "connect"]
+        fn connect_socket(fd: i32, address: *const Address, length: u32) -> i32;
+    }
+    let bytes = endpoint.as_os_str().as_bytes();
+    if bytes.len() >= 108 || bytes.contains(&0) {
+        return Err(Error::Permissions);
+    }
+    // SAFETY: AF_UNIX, SOCK_STREAM, SOCK_NONBLOCK and SOCK_CLOEXEC on Linux.
+    let raw = unsafe { socket(1, 1 | 0o4000 | 0o2000000, 0) };
+    if raw < 0 {
+        return Err(Error::Unavailable);
+    }
+    // SAFETY: the newly created descriptor is adopted exactly once.
+    let owned = unsafe { OwnedFd::from_raw_fd(raw) };
+    let mut address = Address {
+        family: 1,
+        path: [0; 108],
+    };
+    address.path[..bytes.len()].copy_from_slice(bytes);
+    // SAFETY: initialized sockaddr_un contains the path and terminating NUL.
+    if unsafe { connect_socket(raw, &address, (2 + bytes.len() + 1) as u32) } != 0 {
+        return Err(Error::Unavailable);
+    }
+    let stream = UnixStream::from(owned);
+    stream.set_nonblocking(false).map_err(|_| Error::Io)?;
+    Ok(stream)
+}
+#[cfg(not(target_os = "linux"))]
+fn connect_selected(_: &Path) -> Result<UnixStream> {
+    Err(Error::Unavailable)
+}
+/// Connect to an explicitly selected owner-local socket without waiting for a
+/// full backlog. Validates the same owner/path permissions as UnixTransport.
+/// Success grants no application identity, delivery, or retry authority.
+pub fn connect_owner_nonblocking(endpoint: &Path) -> Result<UnixStream> {
+    validate_endpoint(endpoint)?;
+    connect_selected(endpoint)
+}
 pub struct UnixTransport {
     endpoint: PathBuf,
     capacity: Capacity,
@@ -35,6 +269,12 @@ impl UnixTransport {
         validate_endpoint(&self.endpoint)?;
         if body.len() > MAX_REQUEST {
             return Err(Error::Protocol);
+        }
+        if let Some(budget) = s23_request_budget(&self.endpoint, self.capacity, op) {
+            admitted_deadline(budget)?;
+            let stream = connect_owner_nonblocking(&self.endpoint)?;
+            let deadline = admitted_deadline(budget)?;
+            return selected_exchange(stream, op, body, deadline);
         }
         let mut stream = UnixStream::connect(&self.endpoint).map_err(|_| Error::Unavailable)?;
         stream
@@ -81,6 +321,57 @@ impl UnixTransport {
         status_result(status[0])?;
         Ok(out)
     }
+}
+fn selected_exchange(
+    mut stream: UnixStream,
+    op: u8,
+    body: &[u8],
+    deadline: Instant,
+) -> Result<Vec<u8>> {
+    let ambiguous = || {
+        if matches!(op, 3 | 17) {
+            Error::UnknownDecision
+        } else {
+            Error::Unavailable
+        }
+    };
+    // All request writes share ten seconds, charged to the whole request.
+    let write_deadline = (Instant::now() + Duration::from_secs(10)).min(deadline);
+    for bytes in [REQUEST, &[op], &(body.len() as u64).to_be_bytes(), body] {
+        write_all_before(&mut stream, bytes, write_deadline).map_err(|_| ambiguous())?;
+    }
+    stream
+        .shutdown(std::net::Shutdown::Write)
+        .map_err(|_| ambiguous())?;
+    let mut magic = [0; RESPONSE.len()];
+    read_exact_before(&mut stream, &mut magic, deadline).map_err(|_| ambiguous())?;
+    if magic.as_slice() != RESPONSE {
+        return Err(Error::Protocol);
+    }
+    let mut status = [0];
+    read_exact_before(&mut stream, &mut status, deadline).map_err(|_| ambiguous())?;
+    let mut length = [0; 8];
+    read_exact_before(&mut stream, &mut length, deadline).map_err(|_| ambiguous())?;
+    let length = usize::try_from(u64::from_be_bytes(length)).map_err(|_| Error::Protocol)?;
+    if length > MAX_RESPONSE {
+        return Err(Error::Protocol);
+    }
+    let mut out = vec![0; length];
+    read_exact_before(&mut stream, &mut out, deadline).map_err(|_| ambiguous())?;
+    let mut tail = [0];
+    loop {
+        stream
+            .set_read_timeout(Some(remaining(deadline).map_err(|_| ambiguous())?))
+            .map_err(|_| ambiguous())?;
+        match stream.read(&mut tail) {
+            Ok(0) => break,
+            Ok(_) => return Err(Error::Protocol),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => (),
+            Err(_) => return Err(ambiguous()),
+        }
+    }
+    status_result(status[0])?;
+    Ok(out)
 }
 impl Transport for UnixTransport {
     fn observe(&self, challenge: Id, floors: [Floor; 2]) -> [Result<Observation>; 2] {
@@ -289,6 +580,178 @@ mod tests {
             let _ = fs::remove_file(self.0.join("c.sock"));
             let _ = fs::remove_dir(&self.0);
         }
+    }
+
+    #[test]
+    fn s23_budgets_require_exact_endpoint_capacity_and_operation() {
+        let root = Path::new(S23_ROOT);
+        for name in [
+            "p/c.sock",
+            "p2/c.sock",
+            "s/c.sock",
+            "rescue-01/p/c.sock",
+            "rescue-01/s/c.sock",
+            "rescue-01/j2/c.sock",
+            "rescue-01/j3/c.sock",
+        ] {
+            for op in [1, 2, 3, 17, 18, 19, 20, 21, 23, 32, 33, 34] {
+                assert_eq!(
+                    s23_request_budget(&root.join(name), Capacity::S18LabV1, op),
+                    Some(Duration::from_secs(610))
+                );
+            }
+            for op in [4, 24] {
+                assert_eq!(
+                    s23_request_budget(&root.join(name), Capacity::S18LabV1, op),
+                    Some(Duration::from_secs(130))
+                );
+            }
+            assert_eq!(
+                s23_request_budget(&root.join(name), Capacity::Legacy, 3),
+                None
+            );
+        }
+        for name in [
+            "p/c.sock/extra",
+            "p3/c.sock",
+            "rescue-01/p2/c.sock",
+            "rescue-01/j1/c.sock",
+            "rescue-01/j4/c.sock",
+            "rescue-01/j20/c.sock",
+            "rescue-02/j2/c.sock",
+            "j2/c.sock",
+            "rescue-01/j2/other.sock",
+            "rescue-01/j2/c.sock/extra",
+            "rescue-01/j2/./c.sock",
+            "rescue-01/j2//c.sock",
+            "rescue-01/j2/../j2/c.sock",
+            "rescue-01/j30/c.sock",
+            "rescue-02/j3/c.sock",
+            "j3/c.sock",
+            "rescue-01/j3/other.sock",
+            "rescue-01/j3/c.sock/extra",
+            "rescue-01/j3/./c.sock",
+            "rescue-01/j3//c.sock",
+            "rescue-01/j3/../j3/c.sock",
+            "rescue-02/p/c.sock",
+            "rescue-01/p/../p/c.sock",
+            "p/./c.sock",
+            "p//c.sock",
+            "p/other.sock",
+        ] {
+            assert_eq!(
+                s23_request_budget(&root.join(name), Capacity::S18LabV1, 3),
+                None
+            );
+        }
+        assert_eq!(
+            s23_request_budget(Path::new("p/c.sock"), Capacity::S18LabV1, 3),
+            None
+        );
+    }
+
+    #[test]
+    fn request_scope_takes_minimum_restores_and_does_not_cross_threads() {
+        assert!(current_request_deadline().is_none());
+        let end = Instant::now() + Duration::from_secs(1000);
+        {
+            let _outer = request_deadline_scope(end);
+            assert_eq!(current_request_deadline(), Some(end));
+            {
+                let _longer = request_deadline_scope(end + Duration::from_secs(1));
+                assert_eq!(current_request_deadline(), Some(end));
+                let earlier = end - Duration::from_secs(100);
+                let _shorter = request_deadline_scope(earlier);
+                assert_eq!(current_request_deadline(), Some(earlier));
+                std::thread::spawn(|| assert!(current_request_deadline().is_none()))
+                    .join()
+                    .unwrap();
+            }
+            assert_eq!(current_request_deadline(), Some(end));
+            assert!(admitted_deadline(Duration::from_secs(610)).is_ok());
+            let _short = request_deadline_scope(Instant::now() + Duration::from_secs(129));
+            assert_eq!(
+                admitted_deadline(Duration::from_secs(130)),
+                Err(Error::Unavailable)
+            );
+        }
+        assert!(current_request_deadline().is_none());
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = request_deadline_scope(end);
+            panic!("component unwind");
+        });
+        assert!(current_request_deadline().is_none());
+    }
+
+    #[test]
+    fn selected_response_trickle_shares_deadline_and_preserves_unknown_after_dispatch() {
+        for op in [3, 17, 23] {
+            let (client, mut server) = UnixStream::pair().unwrap();
+            let peer = std::thread::spawn(move || {
+                server
+                    .set_read_timeout(Some(Duration::from_secs(1)))
+                    .unwrap();
+                let mut request = Vec::new();
+                server.read_to_end(&mut request).unwrap();
+                assert_eq!(request, [REQUEST, &[op], &0u64.to_be_bytes()].concat());
+                // Every individual read can make progress before its old
+                // phase timeout, but the whole frame cannot fit the deadline.
+                for byte in RESPONSE {
+                    std::thread::sleep(Duration::from_millis(8));
+                    if server.write_all(&[*byte]).is_err() {
+                        break;
+                    }
+                }
+            });
+            let start = Instant::now();
+            let result = selected_exchange(client, op, &[], start + Duration::from_millis(80));
+            assert_eq!(
+                result,
+                Err(if matches!(op, 3 | 17) {
+                    Error::UnknownDecision
+                } else {
+                    Error::Unavailable
+                })
+            );
+            assert!(start.elapsed() < Duration::from_millis(250));
+            peer.join().unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn selected_nonblocking_connect_refuses_full_backlog() {
+        let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "pndr-backlog-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let scratch = Scratch(root);
+        let endpoint = scratch.0.join("c.sock");
+        let listener = UnixListener::bind(&endpoint).unwrap();
+        use std::os::fd::AsRawFd;
+        unsafe extern "C" {
+            #[link_name = "listen"]
+            fn set_backlog(fd: i32, backlog: i32) -> i32;
+        }
+        // The standard library chooses a platform-dependent backlog that can
+        // exceed 1024. Bound this owned fixture explicitly, not the host sysctl.
+        assert_eq!(unsafe { set_backlog(listener.as_raw_fd(), 1) }, 0);
+        let mut connections = Vec::new();
+        let mut refused = false;
+        for _ in 0..4 {
+            match connect_selected(&endpoint) {
+                Ok(stream) => connections.push(stream),
+                Err(Error::Unavailable) => {
+                    refused = true;
+                    break;
+                }
+                Err(error) => panic!("unexpected component connect class: {error:?}"),
+            }
+        }
+        assert!(!connections.is_empty());
+        assert!(refused);
     }
 
     fn lookup_reply(status: u8, bytes: &[u8]) -> Result<Vec<Vec<u8>>> {

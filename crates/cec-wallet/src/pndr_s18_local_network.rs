@@ -99,6 +99,44 @@ pub(super) struct SignedSender {
     pub(super) receiver: Receiver,
     pub(super) command: [u8; 32],
 }
+/// Read-only construction of the same archive obligation. It deliberately has
+/// no native publication authority and cannot release or upload a payment.
+pub(super) struct ExistingProtection {
+    pub(super) receiver: Receiver,
+    pub(super) command: [u8; 32],
+    pub(super) archive: pndr_recovery::CheckedSenderArchive,
+    pub(super) source: SocketProtectionSource,
+}
+/// Exact finite probe selections. Compare raw paths so aliases never fall
+/// through to a different transport/deadline or share another probe's output.
+pub(super) fn complete_probe_work(root: &Path, endpoint: &Path) -> Check<PathBuf> {
+    let selected =
+        Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01/rescue-01");
+    need(
+        root.as_os_str() == selected.as_os_str(),
+        "S23_COMPLETE_PROBE_LAYOUT",
+    )?;
+    for (socket, output) in [
+        ("j2/c.sock", "control/rescue-protection-probe-02"),
+        ("j3/c.sock", "control/rescue-protection-probe-03"),
+    ] {
+        if endpoint.as_os_str() == root.join(socket).as_os_str() {
+            return Ok(root.join(output));
+        }
+    }
+    Err("S23_COMPLETE_PROBE_LAYOUT")
+}
+fn complete_protection_pair(root: &Path, flow: &Path, endpoint: &Path, scratch: &Path) -> bool {
+    let fixed =
+        Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01/rescue-01");
+    let selected = root.join("s23-flow-17");
+    root.as_os_str() == fixed.as_os_str()
+        && flow.as_os_str() == selected.as_os_str()
+        && ((endpoint.as_os_str() == root.join("p/c.sock").as_os_str()
+            && scratch.as_os_str() == selected.as_os_str())
+            || complete_probe_work(root, endpoint)
+                .is_ok_and(|work| scratch.as_os_str() == work.as_os_str()))
+}
 /// The maintained common checked financial gate, shared by S18 and S19 phases.
 pub(super) fn release_checked(
     f: &Fixture,
@@ -789,6 +827,27 @@ impl Adapter {
         let native = self.bootstrap(&mut signed.receiver, h)?;
         self.protect_signed_sender_inner(h, signed, native, None, false)
     }
+    /// The separately enrolled S23 rescue keeps genuine fresh bootstrap, then
+    /// requests only the upload ACK before the unchanged challenged evidence.
+    pub(super) fn protect_fresh_private_signed_sender_upload_only(
+        &self,
+        h: usize,
+        mut signed: SignedSender,
+        selected_flow: &Path,
+    ) -> Check<PreparedSender> {
+        let root = Path::new(
+            "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01/rescue-01",
+        );
+        need(
+            h == 0
+                && self.f.cases == root.join("devices")
+                && self.providers == root.join("p")
+                && selected_flow == root.join("s23-flow-15"),
+            "S23_FRESH_UPLOAD_ACK_LAYOUT",
+        )?;
+        let native = self.bootstrap(&mut signed.receiver, h)?;
+        self.protect_signed_sender_inner(h, signed, native, None, true)
+    }
     /// The same protection tail after an independently reconciled retained
     /// bootstrap. This never constructs, signs, seals or bootstraps a candidate.
     pub(super) fn protect_retained_signed_sender(
@@ -814,15 +873,7 @@ impl Adapter {
         ordered_archive: &[Vec<u8>],
     ) -> Check<PreparedSender> {
         need(
-            h == 0
-                && self.f.cases
-                    == Path::new(
-                        "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01/devices",
-                    )
-                && self.providers
-                    == Path::new(
-                        "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01/p2",
-                    )
+            public_inspection::retained_sender_scope(&self.f.cases, &self.providers, h)
                 && (2..=24).contains(&ordered_archive.len()),
             "S23_UPLOAD_ONLY_SCOPE",
         )?;
@@ -836,12 +887,66 @@ impl Adapter {
         ordered_archive: Option<&[Vec<u8>]>,
         upload_only: bool,
     ) -> Check<PreparedSender> {
+        let ExistingProtection {
+            receiver,
+            command,
+            archive,
+            mut source,
+        } = self.sender_protection_source(h, signed, ordered_archive, upload_only, None)?;
+        source.refresh().map_err(|_| "S18_COMPLETE_PROTECTION")?;
+        Ok(PreparedSender {
+            receiver,
+            command,
+            native,
+            archive,
+            source,
+        })
+    }
+    /// Exact rescue continuation two only: no upload, signing or bootstrap.
+    /// Caller first authenticates the frozen pin, manifest and existing corpus.
+    pub(super) fn existing_complete_sender_protection(
+        &self,
+        signed: SignedSender,
+        ordered_archive: &[Vec<u8>],
+        selected_flow: &Path,
+        endpoint: &Path,
+        scratch: &Path,
+    ) -> Check<ExistingProtection> {
+        let root = Path::new(
+            "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01/rescue-01",
+        );
+        need(
+            self.f.cases == root.join("devices")
+                && self.providers == root.join("p")
+                && complete_protection_pair(root, selected_flow, endpoint, scratch)
+                && (2..=24).contains(&ordered_archive.len()),
+            "S23_COMPLETE_PROTECTION_SCOPE",
+        )?;
+        self.sender_protection_source(
+            0,
+            signed,
+            Some(ordered_archive),
+            false,
+            Some((endpoint, scratch)),
+        )
+    }
+    fn sender_protection_source(
+        &self,
+        h: usize,
+        signed: SignedSender,
+        ordered_archive: Option<&[Vec<u8>]>,
+        upload_only: bool,
+        complete_existing: Option<(&Path, &Path)>,
+    ) -> Check<ExistingProtection> {
         let SignedSender {
             receiver: mut r,
             command,
         } = signed;
         let hop = self.hop(h);
-        let endpoint = hop.join("c.sock");
+        let endpoint = complete_existing.map_or_else(
+            || hop.join("c.sock"),
+            |(endpoint, _)| endpoint.to_path_buf(),
+        );
         let enrollment = read_private(&hop.join("enrollment"), 16384)?;
         let (pair, _, _) =
             protect::enrollment_context(&enrollment).map_err(|_| "S18_ENROLLMENT")?;
@@ -861,6 +966,23 @@ impl Adapter {
             native_copies.push((kind, cursor.blob(65536)?.to_vec()));
         }
         cursor.end()?;
+        if complete_existing.is_some() {
+            let ordered = ordered_archive.ok_or("S23_COMPLETE_ARCHIVE_REQUIRED")?;
+            need(
+                native_copies.len() == ordered.len() + 1
+                    && native_copies.iter().enumerate().all(|(index, (kind, _))| {
+                        *kind
+                            == if index == 0 {
+                                0
+                            } else if index == ordered.len() {
+                                2
+                            } else {
+                                1
+                            }
+                    }),
+                "S23_COMPLETE_NATIVE_COPIES",
+            )?;
+        }
         // Retained discovery returns an object lookup, whose iteration order
         // is not stream order. Its caller must supply the authenticated signed
         // closure order. Keep all op24 copies below for OwnerControl coverage.
@@ -907,7 +1029,7 @@ impl Adapter {
                 command,
                 &ordered_archive[0],
                 &ordered_archive[1..],
-                &r.root,
+                complete_existing.map_or(r.root.as_path(), |(_, scratch)| scratch),
             )
             .map_err(|e| wallet_error("S18_NATIVE_ARCHIVE_AUDIT", e))?;
         let outbox = r
@@ -922,7 +1044,11 @@ impl Adapter {
             .pndr_frames(&command)
             .map_err(|_| "S18_FRAMES")?
             .ok_or("S18_FRAMES")?;
-        public_inspection::capture_sender(self, &mut r, h, command)?;
+        if complete_existing.is_some() {
+            self.audit_retained_sender_corpus(&mut r.wallet.store, command)?;
+        } else {
+            public_inspection::capture_sender(self, &mut r, h, command)?;
+        }
         let mut nodes = Vec::new();
         let mut objects = Vec::new();
         let mut add = |scope: Scope, role: Role, bytes: &[u8], ancestors: Vec<usize>| {
@@ -981,7 +1107,11 @@ impl Adapter {
             upload.extend((bytes.len() as u32).to_be_bytes());
             upload.extend(bytes);
         }
-        if upload_only {
+        if complete_existing.is_some() {
+            // Existing fully protected objects are never sent through upload
+            // operations 18/34. Fresh evidence below still challenges all four
+            // namespaces and executes the unchanged CheckedProtection verifier.
+        } else if upload_only {
             protect::coordinator_upload_only(&endpoint, &upload, capacity)
                 .map_err(|_| "S18_PROVIDER_UPLOAD")?;
         } else {
@@ -989,7 +1119,7 @@ impl Adapter {
                 .map_err(|_| "S18_PROVIDER_UPLOAD")?;
         }
         let enrollment = read_private(&hop.join("enrollment"), 16384)?;
-        let mut source = SocketProtectionSource::enrolled(
+        let source = SocketProtectionSource::enrolled(
             endpoint,
             &enrollment,
             obligation,
@@ -998,11 +1128,9 @@ impl Adapter {
             180,
         )
         .map_err(|_| "S18_PROTECTION_SOURCE")?;
-        source.refresh().map_err(|_| "S18_COMPLETE_PROTECTION")?;
-        Ok(PreparedSender {
+        Ok(ExistingProtection {
             receiver: r,
             command,
-            native,
             archive,
             source,
         })
@@ -1775,8 +1903,13 @@ pub(super) fn invoke_pinned_worker(
             Ok(())
         });
     }
+    let phase_deadline = Instant::now() + Duration::from_secs(120);
+    let deadline = cec_abci::pndr_transport::current_request_deadline()
+        .map_or(phase_deadline, |parent| parent.min(phase_deadline));
+    if Instant::now() >= deadline {
+        return Err("S23_OWNER_PARENT_DEADLINE");
+    }
     let mut child = command.spawn().map_err(|_| "S18_DISCOVERY_SPAWN")?;
-    let deadline = Instant::now() + Duration::from_secs(120);
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break s,
@@ -1804,6 +1937,80 @@ pub(super) fn invoke_pinned_worker(
             && read_private(&captures.join("stdout"), 4096)?.as_slice() == expected_stdout,
         "S18_ORIGINAL_DISCOVERY_RESULT",
     )
+}
+#[test]
+fn complete_probe_paths_require_exact_socket_output_pairs() {
+    let root =
+        Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01/rescue-01");
+    let flow = root.join("s23-flow-17");
+    assert!(complete_protection_pair(
+        root,
+        &flow,
+        &root.join("p/c.sock"),
+        &flow
+    ));
+    for (socket, output) in [
+        ("j2/c.sock", "control/rescue-protection-probe-02"),
+        ("j3/c.sock", "control/rescue-protection-probe-03"),
+    ] {
+        let endpoint = root.join(socket);
+        let work = root.join(output);
+        assert_eq!(complete_probe_work(root, &endpoint).unwrap(), work);
+        assert!(complete_protection_pair(root, &flow, &endpoint, &work));
+        assert!(!complete_protection_pair(root, &flow, &endpoint, &flow));
+        assert!(!complete_protection_pair(
+            root,
+            &flow,
+            &root.join("p/c.sock"),
+            &work
+        ));
+        for wrong in [
+            "control/rescue-protection-probe-02",
+            "control/rescue-protection-probe-03",
+        ] {
+            if wrong != output {
+                assert!(!complete_protection_pair(
+                    root,
+                    &flow,
+                    &endpoint,
+                    &root.join(wrong)
+                ));
+            }
+        }
+        let alias = PathBuf::from(format!("{}/.", work.display()));
+        assert!(!complete_protection_pair(root, &flow, &endpoint, &alias));
+    }
+    for suffix in [
+        "j1/c.sock",
+        "j4/c.sock",
+        "j20/c.sock",
+        "j30/c.sock",
+        "j3/other.sock",
+        "j3/c.sock/extra",
+        "j3/./c.sock",
+        "j3//c.sock",
+        "j3/../j3/c.sock",
+        "j2/./c.sock",
+        "j2//c.sock",
+        "j2/../j2/c.sock",
+    ] {
+        let endpoint = PathBuf::from(format!("{}/{suffix}", root.display()));
+        assert!(complete_probe_work(root, &endpoint).is_err());
+        assert!(!complete_protection_pair(
+            root,
+            &flow,
+            &endpoint,
+            &root.join("control/rescue-protection-probe-03")
+        ));
+    }
+    let wrong = root.parent().unwrap().join("rescue-02");
+    assert!(complete_probe_work(&wrong, &wrong.join("j3/c.sock")).is_err());
+    assert!(!complete_protection_pair(
+        &wrong,
+        &wrong.join("s23-flow-17"),
+        &wrong.join("p/c.sock"),
+        &wrong.join("s23-flow-17")
+    ));
 }
 #[test]
 #[ignore = "fresh S18 lab network, original providers, pinned workers and phase supervisor required"]
