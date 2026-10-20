@@ -1009,14 +1009,19 @@ class Run:
             and type(value["roles"]) is dict and set(value["roles"]) == {"node", "generator", "driver"},
             "S23_RUNTIME_SELECTION_SCHEMA")
         review_name = value.get("reviewed_selection_file", "runtime-selection-review.json")
+        renewed_reviews = {
+            "native-runtime-rescue-renewed-01.json": "runtime-selection-review-renewed-01.json",
+            "native-runtime-rescue-renewed-02.json": "runtime-selection-review-renewed-02.json",
+        }
+        if path.name.startswith("native-runtime-rescue-renewed-"):
+            require(path.name in renewed_reviews, "S23_RENEWED_RUNTIME_SELECTION")
         if "reviewed_selection_file" in value:
             require(isinstance(review_name, str)
                     and (re.fullmatch(r"runtime-selection-review-(?:0[1-9]|[1-9][0-9]+)\.json", review_name) is not None
-                         or (path.name == "native-runtime-rescue-renewed-01.json"
-                             and review_name == "runtime-selection-review-renewed-01.json")),
+                         or renewed_reviews.get(path.name) == review_name),
                     "S23_RUNTIME_REVIEW_FILE")
-        if path.name == "native-runtime-rescue-renewed-01.json":
-            require(review_name == "runtime-selection-review-renewed-01.json",
+        if path.name in renewed_reviews:
+            require(review_name == renewed_reviews[path.name],
                     "S23_RENEWED_RUNTIME_REVIEW_FILE")
         review_path = scope / "control" / review_name
         private(review_path)
@@ -1072,7 +1077,11 @@ class Run:
         require(digest(Path(self.runtime_selection["path"])) == self.runtime_selection["sha256"],
                 "S23_RUNTIME_SELECTION_CHANGED")
         authority = read_json(SUPPORT / "programs/CEC-PNDR/conformance/s23/RESCUE-AUTHORITY.json", 32768)
-        renewed = Path(self.runtime_selection["path"]).name == "native-runtime-rescue-renewed-01.json"
+        selection_name = Path(self.runtime_selection["path"]).name
+        renewed_names = ("native-runtime-rescue-renewed-01.json", "native-runtime-rescue-renewed-02.json")
+        if selection_name.startswith("native-runtime-rescue-renewed-"):
+            require(selection_name in renewed_names, "S23_RENEWED_RUNTIME_SELECTION")
+        renewed = selection_name in renewed_names
         amendment = authority.get("renewed_completion_amendment" if renewed else "completion_amendment", {})
         if renewed:
             require(amendment.get("schema") == "cec-pndr-s23-renewed-completion-amendment-v1"

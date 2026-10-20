@@ -326,10 +326,16 @@ def retained_runtime_selection(path):
     """Allow only the historical pair and this original context's renewed pair."""
     if path == RETAINED_CONFIG:
         return RETAINED_SELECTION, 'runtime-selection-review-09.json'
-    tor.require(path == RETAINED_ROOT / 'control/runtime-rescue-renewed-01.json',
-                'TOR_RETAINED_RUNTIME_SCOPE')
-    return (RETAINED_ROOT / 'control/native-runtime-rescue-renewed-01.json',
-            'runtime-selection-review-renewed-01.json')
+    bindings = {
+        RETAINED_ROOT / 'control/runtime-rescue-renewed-01.json':
+            (RETAINED_ROOT / 'control/native-runtime-rescue-renewed-01.json',
+             'runtime-selection-review-renewed-01.json'),
+        RETAINED_ROOT / 'control/runtime-rescue-renewed-02.json':
+            (RETAINED_ROOT / 'control/native-runtime-rescue-renewed-02.json',
+             'runtime-selection-review-renewed-02.json'),
+    }
+    tor.require(path in bindings, 'TOR_RETAINED_RUNTIME_SCOPE')
+    return bindings[path]
 
 
 def retained_runtime(path, expected_sha256):

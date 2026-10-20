@@ -135,11 +135,14 @@ class HostTests(unittest.TestCase):
     def test_renewed_lifetime_is_explicit_pinned_and_forwarded_for_each_original_validator(self):
         self.check_retained_lifetime('renewed-01', 'renewed-01')
 
-    def check_retained_lifetime(self, runtime_suffix, review_suffix):
+    def test_renewed_wallet_repair_uses_exact_prospective_native_selection(self):
+        self.check_retained_lifetime('renewed-02', 'renewed-02')
+
+    def check_retained_lifetime(self, runtime_suffix, review_suffix, selection_suffix=None):
         root = self.root / 'retained'
         control = root / 'control'
         control.mkdir(parents=True, mode=0o700)
-        selection = control / f'native-runtime-rescue-{runtime_suffix}.json'
+        selection = control / f'native-runtime-rescue-{selection_suffix or runtime_suffix}.json'
         self.write(selection, json.dumps({'schema': 'cec-pndr-s23-executable-selection-v1',
             'run': str(root / 'n'), 'original_manifest_sha256': '0' * 64,
             'reviewed_selection_file': f'runtime-selection-review-{review_suffix}.json'}).encode())
@@ -181,12 +184,15 @@ class HostTests(unittest.TestCase):
             with self.assertRaisesRegex(host.Refused, 'HOST_RETAINED_RUNTIME_SCOPE'):
                 host.Manifest(self.manifest().path, retained_runtime=optin)
             # A renewed config cannot borrow the historical selection or vice versa.
-            other = control / ('native-runtime-rescue-renewed-01.json' if runtime_suffix == 'completion-09'
-                               else 'native-runtime-rescue-completion-09.json')
-            self.write(other, selection.read_bytes())
-            with self.assertRaisesRegex(host.Refused, 'HOST_RETAINED_RUNTIME_SCOPE'):
-                host.Manifest(self.manifest().path, runtime_selection=other,
-                    runtime_selection_sha256=selected_sha, retained_runtime=optin)
+            other_names = [name for name in ('native-runtime-rescue-completion-09.json',
+                'native-runtime-rescue-renewed-01.json', 'native-runtime-rescue-renewed-02.json',
+                'native-runtime-rescue-renewed-03.json') if name != selection.name]
+            for name in other_names:
+                other = control / name
+                self.write(other, selection.read_bytes())
+                with self.assertRaisesRegex(host.Refused, 'HOST_RETAINED_RUNTIME_SCOPE'):
+                    host.Manifest(self.manifest().path, runtime_selection=other,
+                        runtime_selection_sha256=selected_sha, retained_runtime=optin)
             wrong = json.loads(config.read_bytes())
             wrong['private_api_root'] = str(root / 'p')
             self.write(config, json.dumps(wrong).encode())

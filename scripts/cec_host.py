@@ -483,6 +483,8 @@ def checked_s23_retained_runtime(manifest, selection, value):
             (root / "control/native-runtime-rescue-completion-09.json", "runtime-selection-review-09.json"),
         str(root / "control/runtime-rescue-renewed-01.json"):
             (root / "control/native-runtime-rescue-renewed-01.json", "runtime-selection-review-renewed-01.json"),
+        str(root / "control/runtime-rescue-renewed-02.json"):
+            (root / "control/native-runtime-rescue-renewed-02.json", "runtime-selection-review-renewed-02.json"),
     }
     need(value["path"] in bindings, "HOST_RETAINED_RUNTIME_SCOPE")
     config_path = Path(value["path"])

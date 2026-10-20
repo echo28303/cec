@@ -2654,6 +2654,31 @@ impl PinnedArchiveWorker {
         )
     }
 
+    /// Reauthenticate the exact original archive, then reopen only its existing
+    /// guarded quarantine. S23 orchestration cannot reconstruct over an earlier
+    /// partial import or substitute an independently initialized wallet.
+    #[cfg(test)]
+    pub(crate) fn resume_existing_sender_archive(
+        &self,
+        original: &Original,
+        backend: &Path,
+        capsule: &[u8],
+        stream_parts: &[Vec<u8>],
+        private_root: &Path,
+        quarantine: &Path,
+    ) -> Result<GuardedJointRecovery> {
+        self.recover_sender_archive_bound_mode(
+            original,
+            backend,
+            capsule,
+            stream_parts,
+            private_root,
+            quarantine,
+            None,
+            true,
+        )
+    }
+
     fn recover_sender_archive_bound(
         &self,
         original: &Original,

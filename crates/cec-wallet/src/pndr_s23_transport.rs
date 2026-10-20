@@ -3262,17 +3262,25 @@ fn selected_history_snapshot(
     let capsule = read_private(&candidate.directory.join("capsule"), 5623)?;
     let stream = read_private(&candidate.directory.join("stream"), 1_500_000)?;
     let parts = stream.chunks(65536).map(<[u8]>::to_vec).collect::<Vec<_>>();
-    let recovered = adapter
-        .archive
-        .recover_existing_sender_archive(
-            &original,
-            &backend,
-            &capsule,
-            &parts,
-            work,
-            &work.join("quarantine"),
-        )
-        .map_err(|_| "S23_SELECTED_HISTORY_OWNER_ARCHIVE")?;
+    // A prior pre-projection stop may already have imported this exact DATA.
+    // Reauthenticate original ciphertext on either path; an existing quarantine
+    // must pass the checked reopen, never a fresh import or a reset.
+    let quarantine = work.join("quarantine");
+    let recover = if selected_phase_reentry(&quarantine, c.selected4_completion_mode()?)? {
+        PinnedArchiveWorker::resume_existing_sender_archive
+    } else {
+        PinnedArchiveWorker::recover_existing_sender_archive
+    };
+    let recovered = recover(
+        &adapter.archive,
+        &original,
+        &backend,
+        &capsule,
+        &parts,
+        work,
+        &quarantine,
+    )
+    .map_err(|_| "S23_SELECTED_HISTORY_OWNER_ARCHIVE")?;
     recovered
         .audit_selected_history_candidate(
             &mut receiver.wallet.store,
@@ -4017,7 +4025,7 @@ fn open_selected_retained_sender(
     work: &Path,
 ) -> Check<OpenedRetainedSender> {
     let audit = work.join("selected-history-admission");
-    new_dir(&audit)?;
+    selected_phase_work(&audit, c.selected4_completion_mode()?)?;
     let (mut receiver, pin, projection) =
         selected_history_snapshot(c, adapter, b, selection, &audit)?;
     let candidate = c
@@ -4100,7 +4108,7 @@ fn open_selected_retained_sender(
         "S23_SELECTED_HISTORY_CURRENT",
     )?;
     let verifier_root = work.join("selected-history-verifier");
-    new_dir(&verifier_root)?;
+    selected_phase_work(&verifier_root, c.selected4_completion_mode()?)?;
     let (path, hash) = c.role("archive_verifier")?;
     let verifier = Arc::new(
         cec_abci::pndr_archive::Verifier::pin(path, hash, &verifier_root, 60)
@@ -4233,6 +4241,27 @@ fn resume_bootstrap_sender(
         "S23_RETAINED_BOOTSTRAP_RESUME PASS exact_candidate=true proof_regenerated=false bootstrap_repeated=false"
     );
     Ok(prepared)
+}
+/// Existing leaves are evidence, not completed admission. Callers repeat every
+/// original pin, selected head, ciphertext/archive and currentness check. Only
+/// selected4's exact completion mode can reuse nonempty phase directories.
+fn selected_phase_reentry(path: &Path, allowed: bool) -> Check<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => {
+            need(allowed, "S23_SELECTED_PHASE_REENTRY")?;
+            private_dir(path)?;
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err("S23_REENTRY_METADATA"),
+    }
+}
+fn selected_phase_work(path: &Path, allowed: bool) -> Check {
+    if selected_phase_reentry(path, allowed)? {
+        Ok(())
+    } else {
+        new_dir(path)
+    }
 }
 fn phase_work(path: &Path) -> Check {
     if path.try_exists().map_err(|_| "S23_WORK_METADATA")? {
@@ -6211,6 +6240,61 @@ fn retained_outage_handoff_drops_all_old_leases_before_guarded_compare() {
     )
     .unwrap();
     drop(guarded);
+}
+#[test]
+fn selected4_preprojection_reentry_preserves_existing_phase_data() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let root = std::env::temp_dir().join(format!(
+        "cec-s23-selected-phase-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    new_dir(&root).unwrap();
+    // Exercise the same directory boundary used by open_selected_retained_sender
+    // twice with nonempty prior evidence and no saved signed projection. This
+    // does not create a wallet or certify quarantine contents/current authority.
+    for name in ["selected-history-admission", "selected-history-verifier"] {
+        let phase = root.join(name);
+        selected_phase_work(&phase, false).unwrap();
+        let capture = phase.join("retained-capture");
+        write_private_new(&capture, b"exact prior attempt DATA").unwrap();
+        let directory_inode = fs::symlink_metadata(&phase).unwrap().ino();
+        let capture_inode = fs::symlink_metadata(&capture).unwrap().ino();
+        for _ in 0..2 {
+            selected_phase_work(&phase, true).unwrap();
+            assert_eq!(fs::symlink_metadata(&phase).unwrap().ino(), directory_inode);
+            assert_eq!(fs::symlink_metadata(&capture).unwrap().ino(), capture_inode);
+            assert_eq!(
+                read_private(&capture, 100).unwrap().as_slice(),
+                b"exact prior attempt DATA"
+            );
+        }
+        assert!(selected_phase_work(&phase, false).is_err());
+    }
+    let quarantine = root.join("selected-history-admission/quarantine");
+    assert!(!selected_phase_reentry(&quarantine, true).unwrap());
+    new_dir(&quarantine).unwrap();
+    // Even an incomplete existing directory selects checked reopen, whose
+    // descriptor/store audit must refuse partial DATA; never exclusive import.
+    assert!(selected_phase_reentry(&quarantine, true).unwrap());
+    assert!(selected_phase_reentry(&quarantine, false).is_err());
+    assert!(fs::read_dir(&quarantine).unwrap().next().is_none());
+    let file = root.join("file");
+    write_private_new(&file, b"inert").unwrap();
+    assert!(selected_phase_work(&file, true).is_err());
+    let link = root.join("link");
+    symlink(&quarantine, &link).unwrap();
+    assert!(selected_phase_work(&link, true).is_err());
+    let dangling = root.join("dangling");
+    symlink(root.join("absent"), &dangling).unwrap();
+    assert!(selected_phase_work(&dangling, true).is_err());
+    fs::set_permissions(&quarantine, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(selected_phase_reentry(&quarantine, true).is_err());
+    assert!(!root.join("signed-projection.json").exists());
+    fs::remove_dir_all(root).unwrap();
 }
 #[test]
 fn retained_flow_workspace_is_exact_and_default_is_unchanged() {

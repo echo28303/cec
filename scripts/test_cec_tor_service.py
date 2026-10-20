@@ -78,11 +78,14 @@ class ServiceBoundaryTests(unittest.TestCase):
     def test_renewed_lifetime_rechecks_pins_and_reaches_inside_without_repair_flag(self):
         self.check_retained_lifetime('renewed-01', 'renewed-01')
 
-    def check_retained_lifetime(self, runtime_suffix, review_suffix):
+    def test_renewed_wallet_repair_mounts_prospective_native_selection_on_both_sides(self):
+        self.check_retained_lifetime('renewed-02', 'renewed-02')
+
+    def check_retained_lifetime(self, runtime_suffix, review_suffix, selection_suffix=None):
         control = self.root / 'control'
         control.mkdir(mode=0o700)
         config_path = control / f'runtime-rescue-{runtime_suffix}.json'
-        selection_path = control / f'native-runtime-rescue-{runtime_suffix}.json'
+        selection_path = control / f'native-runtime-rescue-{selection_suffix or runtime_suffix}.json'
         repair_path = control / 'synthetic-repair-pin.json'
         def write(path, value):
             path.write_bytes(json.dumps(value).encode())
@@ -136,6 +139,11 @@ class ServiceBoundaryTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'TOR_RETAINED_RUNTIME_BINDING'):
                 service.checked_lifetime(25200, False, 'service-control-70', 9, 3,
                     config_path, hashlib.sha256(config_path.read_bytes()).hexdigest(), inside_namespace=True)
+            write(config_path, config)
+            wrong_selection = 'native-runtime-rescue-renewed-01.json' if runtime_suffix == 'renewed-02' else 'native-runtime-rescue-renewed-02.json'
+            write(config_path, {**config, 'runtime_selection': str(control/wrong_selection)})
+            with self.assertRaisesRegex(RuntimeError, 'TOR_RETAINED_RUNTIME_BINDING'):
+                service.retained_runtime(config_path, hashlib.sha256(config_path.read_bytes()).hexdigest())
             write(config_path, config)
             wrong_review = '09' if review_suffix == 'renewed-01' else 'renewed-01'
             write(selection_path, {'schema': 'cec-pndr-s23-executable-selection-v1',
