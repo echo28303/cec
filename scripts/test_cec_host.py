@@ -130,15 +130,21 @@ class HostTests(unittest.TestCase):
             start.assert_not_called()
 
     def test_retained_lifetime_is_explicit_pinned_and_forwarded_for_each_original_validator(self):
+        self.check_retained_lifetime('completion-09', '09')
+
+    def test_renewed_lifetime_is_explicit_pinned_and_forwarded_for_each_original_validator(self):
+        self.check_retained_lifetime('renewed-01', 'renewed-01')
+
+    def check_retained_lifetime(self, runtime_suffix, review_suffix):
         root = self.root / 'retained'
         control = root / 'control'
         control.mkdir(parents=True, mode=0o700)
-        selection = control / 'native-runtime-rescue-completion-09.json'
+        selection = control / f'native-runtime-rescue-{runtime_suffix}.json'
         self.write(selection, json.dumps({'schema': 'cec-pndr-s23-executable-selection-v1',
             'run': str(root / 'n'), 'original_manifest_sha256': '0' * 64,
-            'reviewed_selection_file': 'runtime-selection-review-09.json'}).encode())
+            'reviewed_selection_file': f'runtime-selection-review-{review_suffix}.json'}).encode())
         selected_sha = hashlib.sha256(selection.read_bytes()).hexdigest()
-        config = control / 'runtime-rescue-completion-09.json'
+        config = control / f'runtime-rescue-{runtime_suffix}.json'
         self.write(config, json.dumps({'schema': 'cec-pndr-s23-rescue-runtime-v1',
             'root': str(root), 'run': str(root / 'n'), 'private_api_root': str(root / 'a'),
             'runtime_selection': str(selection), 'runtime_selection_sha256': selected_sha}).encode())
@@ -174,6 +180,13 @@ class HostTests(unittest.TestCase):
                     runtime_selection_sha256=selected_sha, retained_runtime={**optin, 'sha256': '0' * 64})
             with self.assertRaisesRegex(host.Refused, 'HOST_RETAINED_RUNTIME_SCOPE'):
                 host.Manifest(self.manifest().path, retained_runtime=optin)
+            # A renewed config cannot borrow the historical selection or vice versa.
+            other = control / ('native-runtime-rescue-renewed-01.json' if runtime_suffix == 'completion-09'
+                               else 'native-runtime-rescue-completion-09.json')
+            self.write(other, selection.read_bytes())
+            with self.assertRaisesRegex(host.Refused, 'HOST_RETAINED_RUNTIME_SCOPE'):
+                host.Manifest(self.manifest().path, runtime_selection=other,
+                    runtime_selection_sha256=selected_sha, retained_runtime=optin)
             wrong = json.loads(config.read_bytes())
             wrong['private_api_root'] = str(root / 'p')
             self.write(config, json.dumps(wrong).encode())

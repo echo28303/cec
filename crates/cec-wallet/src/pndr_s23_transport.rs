@@ -7674,6 +7674,154 @@ fn retained_selected4_original_predecessor_data() {
     }
 }
 
+/// Exercise the actual environment-selected loader without opening any retained
+/// wallet, carrier, authority floor, provider, genesis or signing-state path.
+/// Their exact launch paths are inert config DATA; only newly created config and
+/// role files are read. This complements the separately checked original loader,
+/// and does not establish native, Tor, mount or authority-admission success.
+#[test]
+#[ignore = "bounded disposable Config.load/alias seam; existing S23 scope directory required"]
+fn normal_and_cold_config_load_launch_seam() {
+    use std::process::{Command, Stdio};
+    let fixture = Path::new(SCOPE).join(format!(
+        "config-launch-seam-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    new_dir(&fixture).unwrap();
+    let root = Path::new(RESCUE_SCOPE);
+    let mut roles = serde_json::Map::new();
+    for name in [
+        "history_helper",
+        "envelope_worker",
+        "archive_worker",
+        "archive_verifier",
+        "seal_worker",
+        "provider_worker",
+        "enrollment_worker",
+    ] {
+        let path = fixture.join(name);
+        let inert = format!("inert S23 role {name}\n");
+        write_private_new(&path, inert.as_bytes()).unwrap();
+        roles.insert(
+            name.into(),
+            serde_json::json!({
+                "path":path, "sha256":hex::encode(digest(inert.as_bytes()))
+            }),
+        );
+    }
+    for case in [
+        "normal",
+        "cold",
+        "bad-cache",
+        "bad-root",
+        "bad-pin",
+        "bad-alias",
+    ] {
+        let cold = case != "normal";
+        let mut value = serde_json::json!({
+            "schema":"cec-pndr-s23-adapter-v1", "root":root, "lab_run":root.join("n"),
+            "source":root.join("public"),
+            "cases":root.join(if cold { "r" } else { "devices" }), "providers":root.join("p"),
+            "factors":root.join("originals"),
+            "blocks":root.join(if cold { "r/wallet-blocks" } else { "public/wallet-blocks" }),
+            "engine_genesis":root.join("public/engine-genesis.json"),
+            "engine_sha256_hex":"11".repeat(32), "config_sha256_hex":"22".repeat(32),
+            "clock":root.join("clock"),
+            "coordinator":root.join(if cold { "s/c.sock" } else { "p/c.sock" }),
+            "carrier":root.join("originals/transport.carrier"), "cold_destination":root.join("r"),
+            "roles":roles, "selected_completion_tail":true
+        });
+        let expected = match case {
+            "bad-cache" => {
+                value["blocks"] = serde_json::json!(root.join("public/wallet-blocks"));
+                "S23_SELECTED_COMPLETION_TAIL_LAYOUT"
+            }
+            "bad-root" => {
+                value["root"] = serde_json::json!(SCOPE);
+                "S23_LAYOUT"
+            }
+            "bad-pin" => {
+                value["roles"]["archive_verifier"]["sha256"] = serde_json::json!("00".repeat(32));
+                "S23_ROLE_PIN"
+            }
+            "bad-alias" => "S23_ROLE_ALIAS",
+            _ => "PASS",
+        };
+        let path = fixture.join(format!("{case}.json"));
+        write_private_new(&path, &serde_json::to_vec(&value).unwrap()).unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "pndr_s23_transport::config_load_launch_seam_child",
+                "--ignored",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env("CEC_PNDR_S23_CONFIG", path)
+            .env("CEC_PNDR_S23_PHASE", if cold { "cold" } else { "receive" })
+            .env("CEC_PNDR_S23_INERT_EXPECT", expected)
+            .env("CEC_PNDR_S18_CLOCK", root.join("clock"))
+            .stdin(Stdio::null());
+        for (name, env) in [
+            ("seal_worker", "CEC_PNDR_S18_SEAL_WORKER"),
+            ("archive_verifier", "CEC_PNDR_S18_ARCHIVE_VERIFIER"),
+            ("provider_worker", "CEC_PNDR_S18_PROVIDER_WORKER"),
+        ] {
+            command
+                .env(env, value["roles"][name]["path"].as_str().unwrap())
+                .env(
+                    format!("{env}_SHA256"),
+                    roles[name]["sha256"].as_str().unwrap(),
+                );
+        }
+        if case == "bad-alias" {
+            command.env("CEC_PNDR_S18_ARCHIVE_VERIFIER", fixture.join("seal_worker"));
+        }
+        let mut child = command.spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("S23_CONFIG_LAUNCH_SEAM_TIMEOUT {case}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(status.success(), "S23_CONFIG_LAUNCH_SEAM {case}");
+    }
+    // Retain the small disposable config/roles as this check's evidence.
+    println!(
+        "S23_CONFIG_LAUNCH_SEAM PASS cases=6 actual_config_load=true actual_aliases=true retained_input_reads=0 authority_admission=NOT_RUN native=NOT_RUN"
+    );
+}
+
+#[test]
+#[ignore = "isolated child of normal_and_cold_config_load_launch_seam only"]
+fn config_load_launch_seam_child() {
+    let expected = std::env::var("CEC_PNDR_S23_INERT_EXPECT").unwrap();
+    let result = Config::load().and_then(|c| {
+        c.aliases()?;
+        need(c.selected_completion_tail_mode()?, "S23_INERT_TAIL_MODE")
+    });
+    assert_eq!(
+        result,
+        if expected == "PASS" {
+            Ok(())
+        } else {
+            Err(expected.as_str())
+        }
+    );
+}
+
 #[test]
 #[ignore = "fresh S23 native network, genuine isolated C Tor, original carrier and pinned local workers required"]
 fn private_transport_phase() {

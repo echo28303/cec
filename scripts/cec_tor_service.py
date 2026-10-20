@@ -322,10 +322,21 @@ def mapping(path, live):
     return result
 
 
+def retained_runtime_selection(path):
+    """Allow only the historical pair and this original context's renewed pair."""
+    if path == RETAINED_CONFIG:
+        return RETAINED_SELECTION, 'runtime-selection-review-09.json'
+    tor.require(path == RETAINED_ROOT / 'control/runtime-rescue-renewed-01.json',
+                'TOR_RETAINED_RUNTIME_SCOPE')
+    return (RETAINED_ROOT / 'control/native-runtime-rescue-renewed-01.json',
+            'runtime-selection-review-renewed-01.json')
+
+
 def retained_runtime(path, expected_sha256):
-    """Recheck the exact controller-pinned revision09 opt-in on both sides."""
-    tor.require(path == RETAINED_CONFIG and path.resolve(strict=True) == path
-                and all(p.resolve(strict=True) == p for p in (RETAINED_SELECTION, RETAINED_REPAIR))
+    """Recheck the exact controller-pinned opt-in on both namespace sides."""
+    selection_path, reviewed_selection = retained_runtime_selection(path)
+    tor.require(path.resolve(strict=True) == path
+                and all(p.resolve(strict=True) == p for p in (selection_path, RETAINED_REPAIR))
                 and type(expected_sha256) is str
                 and re.fullmatch(r'[0-9a-f]{64}', expected_sha256) is not None,
                 'TOR_RETAINED_RUNTIME_SCOPE')
@@ -338,19 +349,19 @@ def retained_runtime(path, expected_sha256):
                 and config.get('run') == str(RETAINED_ROOT / 'n')
                 and config.get('private_api_root') == str(RETAINED_ROOT / 'a')
                 and config.get('mapping_generation') == 9
-                and config.get('runtime_selection') == str(RETAINED_SELECTION)
+                and config.get('runtime_selection') == str(selection_path)
                 and type(config.get('runtime_selection_sha256')) is str
                 and re.fullmatch(r'[0-9a-f]{64}', config['runtime_selection_sha256']) is not None
                 and config.get('tor_repair_pin') == str(RETAINED_REPAIR),
                 'TOR_RETAINED_RUNTIME_BINDING')
-    selection_raw = retained_file(RETAINED_SELECTION, 32768)
+    selection_raw = retained_file(selection_path, 32768)
     selection = json.loads(selection_raw)
     repair_raw = retained_file(RETAINED_REPAIR, 16384)
     tor.require(hashlib.sha256(selection_raw).hexdigest() == config['runtime_selection_sha256']
                 and type(selection) is dict
                 and selection.get('schema') == 'cec-pndr-s23-executable-selection-v1'
                 and selection.get('run') == config['run']
-                and selection.get('reviewed_selection_file') == 'runtime-selection-review-09.json'
+                and selection.get('reviewed_selection_file') == reviewed_selection
                 and hashlib.sha256(repair_raw).hexdigest() == config.get('tor_repair_pin_sha256'),
                 'TOR_RETAINED_RUNTIME_BINDING')
     return config
@@ -417,7 +428,8 @@ def host(state, endpoints, seconds, prepare, control_name='service-control-01', 
         for port, path in selected.items():
             command += ['--ro-bind', str(path), f'/backends/p{port}.sock']
     if runtime_config is not None:
-        for path in (runtime_config, RETAINED_SELECTION, RETAINED_REPAIR):
+        selection_path, _ = retained_runtime_selection(runtime_config)
+        for path in (runtime_config, selection_path, RETAINED_REPAIR):
             command += ['--ro-bind', str(path), str(path)]
     command += ['/usr/bin/python3', '/cec_tor_service.py', '--inside',
                 '--seconds', str(seconds), '--control-name', control_name,

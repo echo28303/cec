@@ -1,0 +1,209 @@
+"""Disposable admission checks of actual cec-lab methods; no retained inputs/runtime.
+
+AST loading avoids cec-lab's unrelated top-level Git/support discovery. Only the
+artifact-store adapter is replaced; path, pin, schema, review and authority checks
+execute their maintained method bodies against owner-only disposable files.
+"""
+import ast
+import copy
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import tempfile
+import types
+import unittest
+
+
+DRIVER = Path(__file__).resolve().with_name("cec-lab")
+RENEWED_SELECTION = "native-runtime-rescue-renewed-01.json"
+RENEWED_REVIEW = "runtime-selection-review-renewed-01.json"
+
+
+def subject_code():
+    tree = ast.parse(DRIVER.read_text(), filename=str(DRIVER))
+    names = {"LabError", "require", "digest", "pairs", "read_json", "private"}
+    body = [node for node in tree.body
+            if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in names]
+    assert {node.name for node in body} == names
+    run = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Run")
+    methods = [node for node in run.body if isinstance(node, ast.FunctionDef) and node.name in {
+        "_select_s23_executables", "require_s23_runtime_authority"}]
+    assert len(methods) == 2
+    body.append(ast.ClassDef(name="Run", bases=[], keywords=[], body=methods, decorator_list=[]))
+    return compile(ast.fix_missing_locations(ast.Module(body=body, type_ignores=[])), str(DRIVER), "exec")
+
+
+SUBJECT = subject_code()
+
+
+class RenewedAdmissionTests(unittest.TestCase):
+    def write(self, path, value):
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path.write_bytes(value if isinstance(value, bytes) else json.dumps(value).encode())
+        path.chmod(0o600)
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="cec-lab-renewed-")
+        self.addCleanup(temporary.cleanup)
+        base = Path(temporary.name)
+        self.root, self.support = base / "cec", base / "cec-support"
+        self.control = self.root / ".local/CEC-PNDR/S23/attempt-01/rescue-01/control"
+        self.control.mkdir(mode=0o700, parents=True)
+        self.run_path = self.control.parent / "n"
+        self.run_path.mkdir(mode=0o700)
+        scope = {"__file__": str(DRIVER), "Path": Path, "hashlib": hashlib, "json": json,
+                 "os": os, "stat": stat, "re": re, "ROOT": self.root,
+                 "SUPPORT": self.support, "MAX_LOCAL_PLAN": 4 * 1024 * 1024}
+        exec(SUBJECT, scope)
+        self.subject = types.SimpleNamespace(**scope)
+        self.run = self.subject.Run()
+        self.run.path = self.run_path
+        self.run.manifest_hash = "1" * 64
+        self.run.manifest = {"binaries": {role: {"sha256": str(index) * 64}
+            for index, role in enumerate(("engine", "engine_guard", "helper"), 2)}}
+        self.run.runtime_selection = None
+        self.store = base / "objects"
+        self.store.mkdir(mode=0o700)
+        self.roles, self.objects = {}, {}
+        for role in ("node", "generator", "driver"):
+            raw = DRIVER.read_bytes() if role == "driver" else f"inert {role}".encode()
+            pin = hashlib.sha256(raw).hexdigest()
+            path = self.store / pin
+            self.write(path, raw)
+            self.roles[role] = {"path": str(path), "sha256": pin}
+            self.objects[pin] = path
+        source = self.root / "source-fixture.txt"
+        self.write(source, b"disposable provenance")
+        self.build = {"roles": {
+            **copy.deepcopy(self.run.manifest["binaries"]),
+            **{role: {"sha256": row["sha256"], "bytes": self.objects[row["sha256"]].stat().st_size}
+               for role, row in self.roles.items()}}, "provenance": {"roles": {
+            role: {"features": ["pndr-local-network-candidate"],
+                   "source_expected": {"C/source-fixture.txt": self.subject.digest(source)}}
+            for role in ("node", "generator")}}}
+
+        def verify(pin, size):
+            path = self.objects[pin]
+            self.assertEqual(path.stat().st_size, size)
+            self.assertEqual(self.subject.digest(path), pin)
+            return path
+
+        scope["s23_runtime_artifact_store"] = lambda path: types.SimpleNamespace(
+            root=self.store, select=lambda build: (None, self.build), verify=verify)
+        self.authority_path = self.support / "programs/CEC-PNDR/conformance/s23/RESCUE-AUTHORITY.json"
+        self.authority = {
+            "execution_authorized": True,
+            "selected_root": "C/.local/CEC-PNDR/S23/attempt-01/rescue-01",
+            "public_admission": False, "public_tor": False, "real_funds": False,
+            "retained_continuations": {"evidence_driven_same_state": True, "maximum": None},
+            "next": {"slice": "S24", "execution_authorized": False},
+            "completion_amendment": {"owner_prompt_sha256": "5" * 64},
+            "renewed_completion_amendment": {
+                "schema": "cec-pndr-s23-renewed-completion-amendment-v1",
+                "owner_prompt_sha256": "5" * 64, "attempt13_authorized": True,
+                "tail_execution_authorized": True, "new_financial_contexts": False,
+                "same_signed_bytes_only": True, "reconciliation_first": True}}
+        self.write(self.authority_path, self.authority)
+
+    def select(self, selection=RENEWED_SELECTION, review=RENEWED_REVIEW, *, explicit=True):
+        reviewed = {"status": "PASS", "runtime_build_id": "6" * 64,
+                    "owner_prompt_sha256": "5" * 64,
+                    "selected_roles": {role: row["sha256"] for role, row in self.roles.items()}}
+        review_path = self.control / review
+        self.write(review_path, reviewed)
+        value = {"schema": "cec-pndr-s23-executable-selection-v1", "run": str(self.run_path),
+                 "original_manifest_sha256": self.run.manifest_hash, "runtime_build_id": "6" * 64,
+                 "artifact_store": str(self.store), "owner_prompt_sha256": "5" * 64,
+                 "reviewed_selection_sha256": self.subject.digest(review_path), "roles": self.roles}
+        if explicit:
+            value["reviewed_selection_file"] = review
+        path = self.control / selection
+        self.write(path, value)
+        self.run._select_s23_executables(path, self.subject.digest(path))
+        return path
+
+    def test_exact_renewed_pair_and_authority(self):
+        selected = self.select()
+        self.assertEqual(self.run.runtime_selection["path"], str(selected))
+        self.assertEqual(self.run._runtime_binaries, self.roles)
+        self.run.require_s23_runtime_authority()
+
+    def test_cross_pairs_and_unrelated_review_names_refuse(self):
+        for selection, review, code in (
+            (RENEWED_SELECTION, "runtime-selection-review-09.json", "S23_RENEWED_RUNTIME_REVIEW_FILE"),
+            ("native-runtime-rescue-completion-09.json", RENEWED_REVIEW, "S23_RUNTIME_REVIEW_FILE"),
+            (RENEWED_SELECTION, "runtime-selection-review-renewed-02.json", "S23_RUNTIME_REVIEW_FILE"),
+            (RENEWED_SELECTION, "unrelated-review.json", "S23_RUNTIME_REVIEW_FILE"),
+        ):
+            with self.subTest(selection=selection, review=review):
+                with self.assertRaisesRegex(self.subject.LabError, "^" + code + "$"):
+                    self.select(selection, review)
+        with self.assertRaisesRegex(self.subject.LabError, "^S23_RENEWED_RUNTIME_REVIEW_FILE$"):
+            self.select(review="runtime-selection-review.json", explicit=False)
+
+    def test_renewed_amendment_flags_and_prompt_required(self):
+        self.select()
+        amendment = self.authority["renewed_completion_amendment"]
+        for key, value in amendment.items():
+            for missing in (True, False):
+                with self.subTest(key=key, missing=missing):
+                    changed = copy.deepcopy(self.authority)
+                    if missing:
+                        del changed["renewed_completion_amendment"][key]
+                    else:
+                        changed["renewed_completion_amendment"][key] = not value if type(value) is bool else "wrong"
+                    self.write(self.authority_path, changed)
+                    code = "S23_RUNTIME_AUTHORITY" if key == "owner_prompt_sha256" else "S23_RENEWED_RUNTIME_AUTHORITY"
+                    with self.assertRaisesRegex(self.subject.LabError, "^" + code + "$"):
+                        self.run.require_s23_runtime_authority()
+        changed = copy.deepcopy(self.authority)
+        del changed["renewed_completion_amendment"]
+        self.write(self.authority_path, changed)
+        with self.assertRaisesRegex(self.subject.LabError, "^S23_RENEWED_RUNTIME_AUTHORITY$"):
+            self.run.require_s23_runtime_authority()
+
+    def test_common_scope_flags_remain_required(self):
+        self.select()
+        mutations = [
+            ("execution_authorized", False), ("selected_root", "replacement"),
+            ("public_admission", True), ("public_tor", True), ("real_funds", True),
+            ("retained_continuations", {"evidence_driven_same_state": True, "maximum": 1}),
+            ("retained_continuations", {"evidence_driven_same_state": False, "maximum": None}),
+            ("next", {"slice": "S24", "execution_authorized": True}),
+        ]
+        for key, value in mutations:
+            for missing in (True, False):
+                with self.subTest(key=key, missing=missing):
+                    changed = copy.deepcopy(self.authority)
+                    if missing:
+                        del changed[key]
+                    else:
+                        changed[key] = value
+                    self.write(self.authority_path, changed)
+                    with self.assertRaisesRegex(self.subject.LabError, "^S23_RUNTIME_AUTHORITY$"):
+                        self.run.require_s23_runtime_authority()
+
+    def test_old_completion_and_default_review_remain_unchanged(self):
+        for review, explicit in (("runtime-selection-review-09.json", True),
+                                 ("runtime-selection-review.json", False)):
+            with self.subTest(review=review):
+                self.select("native-runtime-rescue-completion-09.json", review, explicit=explicit)
+                old = copy.deepcopy(self.authority)
+                del old["renewed_completion_amendment"]
+                self.write(self.authority_path, old)
+                self.run.require_s23_runtime_authority()
+                old["completion_amendment"]["owner_prompt_sha256"] = "wrong"
+                self.write(self.authority_path, old)
+                with self.assertRaisesRegex(self.subject.LabError, "^S23_RUNTIME_AUTHORITY$"):
+                    self.run.require_s23_runtime_authority()
+
+    def test_no_selection_needs_no_new_authority(self):
+        self.authority_path.unlink()
+        self.run.require_s23_runtime_authority()
+
+
+if __name__ == "__main__":
+    unittest.main()

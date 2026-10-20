@@ -473,14 +473,21 @@ def cgroup_readback(unit, selected):
 
 
 def checked_s23_retained_runtime(manifest, selection, value):
-    """Explicit revision09 lifetime; immutable host/run manifests remain intact."""
+    """Exact historical/renewed opt-ins; immutable host/run manifests stay intact."""
     need(type(value) is dict and set(value) == {"path", "sha256"}
          and type(value["sha256"]) is str and re.fullmatch(r"[0-9a-f]{64}", value["sha256"]),
          "HOST_RETAINED_RUNTIME")
     root = S23_NODE_TRACE_RUN.parent
-    config_path = root / "control/runtime-rescue-completion-09.json"
-    selected_path = root / "control/native-runtime-rescue-completion-09.json"
-    need(value["path"] == str(config_path) and set(manifest["roles"]) == {"validator"}
+    bindings = {
+        str(root / "control/runtime-rescue-completion-09.json"):
+            (root / "control/native-runtime-rescue-completion-09.json", "runtime-selection-review-09.json"),
+        str(root / "control/runtime-rescue-renewed-01.json"):
+            (root / "control/native-runtime-rescue-renewed-01.json", "runtime-selection-review-renewed-01.json"),
+    }
+    need(value["path"] in bindings, "HOST_RETAINED_RUNTIME_SCOPE")
+    config_path = Path(value["path"])
+    selected_path, reviewed_selection = bindings[value["path"]]
+    need(set(manifest["roles"]) == {"validator"}
          and selection is not None and selection["path"] == str(selected_path),
          "HOST_RETAINED_RUNTIME_SCOPE")
     row = manifest["roles"]["validator"]
@@ -498,7 +505,7 @@ def checked_s23_retained_runtime(manifest, selection, value):
          and type(selected) is dict and selected.get("schema") == "cec-pndr-s23-executable-selection-v1"
          and selected.get("run") == row["run"]
          and selected.get("original_manifest_sha256") == row["manifest_sha256"]
-         and selected.get("reviewed_selection_file") == "runtime-selection-review-09.json",
+         and selected.get("reviewed_selection_file") == reviewed_selection,
          "HOST_RETAINED_RUNTIME_BINDING")
     # Existing Validator/Run preflight still verifies artifacts, source, review,
     # owner authority and original signing guards before this scope can start.

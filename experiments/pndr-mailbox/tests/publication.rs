@@ -16,8 +16,9 @@ use std::{
 };
 // The path-included mailbox is nested; shared wire source imports this crate-root alias.
 use mailbox::{
-    Node, Result, admission, catalog, journal, laboratory, migration, migration_client,
-    pndr_publication, private_gateway, private_root, protocol, publication, store,
+    Node, Result, admission, authority_renewal, authority_store, catalog, journal, laboratory,
+    migration, migration_client, pndr_directory, pndr_private_routes, pndr_publication,
+    private_gateway, private_root, protocol, publication, s23_bootstrap, store,
 };
 use v::wire as w;
 type R<T = ()> = mailbox::Result<T>;

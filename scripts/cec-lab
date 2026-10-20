@@ -1011,8 +1011,13 @@ class Run:
         review_name = value.get("reviewed_selection_file", "runtime-selection-review.json")
         if "reviewed_selection_file" in value:
             require(isinstance(review_name, str)
-                    and re.fullmatch(r"runtime-selection-review-(?:0[1-9]|[1-9][0-9]+)\.json", review_name) is not None,
+                    and (re.fullmatch(r"runtime-selection-review-(?:0[1-9]|[1-9][0-9]+)\.json", review_name) is not None
+                         or (path.name == "native-runtime-rescue-renewed-01.json"
+                             and review_name == "runtime-selection-review-renewed-01.json")),
                     "S23_RUNTIME_REVIEW_FILE")
+        if path.name == "native-runtime-rescue-renewed-01.json":
+            require(review_name == "runtime-selection-review-renewed-01.json",
+                    "S23_RENEWED_RUNTIME_REVIEW_FILE")
         review_path = scope / "control" / review_name
         private(review_path)
         require(digest(review_path) == value["reviewed_selection_sha256"], "S23_RUNTIME_REVIEW_PIN")
@@ -1067,13 +1072,23 @@ class Run:
         require(digest(Path(self.runtime_selection["path"])) == self.runtime_selection["sha256"],
                 "S23_RUNTIME_SELECTION_CHANGED")
         authority = read_json(SUPPORT / "programs/CEC-PNDR/conformance/s23/RESCUE-AUTHORITY.json", 32768)
+        renewed = Path(self.runtime_selection["path"]).name == "native-runtime-rescue-renewed-01.json"
+        amendment = authority.get("renewed_completion_amendment" if renewed else "completion_amendment", {})
+        if renewed:
+            require(amendment.get("schema") == "cec-pndr-s23-renewed-completion-amendment-v1"
+                    and amendment.get("attempt13_authorized") is True
+                    and amendment.get("tail_execution_authorized") is True
+                    and amendment.get("new_financial_contexts") is False
+                    and amendment.get("same_signed_bytes_only") is True
+                    and amendment.get("reconciliation_first") is True,
+                    "S23_RENEWED_RUNTIME_AUTHORITY")
         require(authority.get("execution_authorized") is True
                 and authority.get("selected_root") == "C/.local/CEC-PNDR/S23/attempt-01/rescue-01"
                 and all(authority.get(key) is False for key in ("public_admission", "public_tor", "real_funds"))
                 and authority.get("retained_continuations", {}).get("evidence_driven_same_state") is True
                 and authority.get("retained_continuations", {}).get("maximum") is None
                 and authority.get("next") == {"slice": "S24", "execution_authorized": False}
-                and authority.get("completion_amendment", {}).get("owner_prompt_sha256")
+                and amendment.get("owner_prompt_sha256")
                     == self.runtime_selection["owner_prompt_sha256"], "S23_RUNTIME_AUTHORITY")
 
     def require_network_identity(self) -> str:

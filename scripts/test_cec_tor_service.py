@@ -73,17 +73,23 @@ class ServiceBoundaryTests(unittest.TestCase):
                 service.checked_lifetime(seconds, False, 'service-control-01', 1, 1)
 
     def test_retained_lifetime_rechecks_pins_and_reaches_inside_without_repair_flag(self):
+        self.check_retained_lifetime('completion-09', '09')
+
+    def test_renewed_lifetime_rechecks_pins_and_reaches_inside_without_repair_flag(self):
+        self.check_retained_lifetime('renewed-01', 'renewed-01')
+
+    def check_retained_lifetime(self, runtime_suffix, review_suffix):
         control = self.root / 'control'
         control.mkdir(mode=0o700)
-        config_path = control / 'runtime-rescue-completion-09.json'
-        selection_path = control / 'native-runtime-rescue-completion-09.json'
+        config_path = control / f'runtime-rescue-{runtime_suffix}.json'
+        selection_path = control / f'native-runtime-rescue-{runtime_suffix}.json'
         repair_path = control / 'synthetic-repair-pin.json'
         def write(path, value):
             path.write_bytes(json.dumps(value).encode())
             path.chmod(0o600)
         write(repair_path, {'synthetic': 'already-reviewed outer repair fixture'})
         write(selection_path, {'schema': 'cec-pndr-s23-executable-selection-v1',
-            'run': str(self.root / 'n'), 'reviewed_selection_file': 'runtime-selection-review-09.json'})
+            'run': str(self.root / 'n'), 'reviewed_selection_file': f'runtime-selection-review-{review_suffix}.json'})
         config = {'schema': 'cec-pndr-s23-rescue-runtime-v1', 'root': str(self.root),
             'run': str(self.root / 'n'), 'private_api_root': str(self.root / 'a'),
             'tor_state': str(self.state), 'tor_backends_file': str(control / 'mapping.json'),
@@ -99,8 +105,8 @@ class ServiceBoundaryTests(unittest.TestCase):
         (self.state / 'service-backends-v9.json').write_bytes(endpoints.read_bytes())
         self.listen()
         with patch.object(service, 'RETAINED_ROOT', self.root), \
-             patch.object(service, 'RETAINED_CONFIG', config_path), \
-             patch.object(service, 'RETAINED_SELECTION', selection_path), \
+             patch.object(service, 'RETAINED_CONFIG', control / 'runtime-rescue-completion-09.json'), \
+             patch.object(service, 'RETAINED_SELECTION', control / 'native-runtime-rescue-completion-09.json'), \
              patch.object(service, 'RETAINED_REPAIR', repair_path), \
              patch.object(service.tor, 'namespace_command', return_value=['bwrap']) as namespace, \
              patch.object(service.subprocess, 'run', return_value=SimpleNamespace(returncode=0)) as launch:
@@ -130,6 +136,14 @@ class ServiceBoundaryTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'TOR_RETAINED_RUNTIME_BINDING'):
                 service.checked_lifetime(25200, False, 'service-control-70', 9, 3,
                     config_path, hashlib.sha256(config_path.read_bytes()).hexdigest(), inside_namespace=True)
+            write(config_path, config)
+            wrong_review = '09' if review_suffix == 'renewed-01' else 'renewed-01'
+            write(selection_path, {'schema': 'cec-pndr-s23-executable-selection-v1',
+                'run': str(self.root / 'n'), 'reviewed_selection_file': f'runtime-selection-review-{wrong_review}.json'})
+            wrong_config = {**config, 'runtime_selection_sha256': hashlib.sha256(selection_path.read_bytes()).hexdigest()}
+            write(config_path, wrong_config)
+            with self.assertRaisesRegex(RuntimeError, 'TOR_RETAINED_RUNTIME_BINDING'):
+                service.retained_runtime(config_path, hashlib.sha256(config_path.read_bytes()).hexdigest())
             write(config_path, config)
             write(selection_path, {'schema': 'wrong revision'})
             with self.assertRaisesRegex(RuntimeError, 'TOR_RETAINED_RUNTIME_BINDING'):

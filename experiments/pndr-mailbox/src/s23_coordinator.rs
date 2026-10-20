@@ -186,9 +186,10 @@ fn selected4_financial_listener(role: u8, root: &Path, capacity: w::Capacity) ->
         && capacity == w::Capacity::S18LabV1
 }
 fn selected_retained_cold_listener(role: u8, root: &Path, capacity: w::Capacity) -> bool {
-    role == 3
-        && root == Path::new(l::PRIVATE_S23).join("rescue-01/s")
-        && capacity == w::Capacity::S18LabV1
+    selected_cold_root(role, root) && capacity == w::Capacity::S18LabV1
+}
+fn selected_cold_root(role: u8, root: &Path) -> bool {
+    role == 3 && root == Path::new(l::PRIVATE_S23).join("rescue-01/s")
 }
 fn inspect_original_funding(root: &Path, bootstrap: &b::Bootstrap) -> Result<(u64, u64, u64)> {
     l::need(root == Path::new(l::PRIVATE_S23).join("rescue-01/p"))?;
@@ -316,11 +317,7 @@ fn helper(
     paths: [&Path; 4],
 ) -> Result<()> {
     l::need(immutable_executable_hash(&executable.0)? == executable.1)?;
-    let mut plan = Zeroizing::new(b"PNDRS23E\x01".to_vec());
-    plan.push(role);
-    for path in paths {
-        path_blob(&mut plan, path)?;
-    }
+    let plan = helper_plan(role, paths)?;
     let plan_path = work.join(format!("{name}.plan"));
     l::write(&plan_path, &plan)?;
     let capture = |suffix: &str| {
@@ -346,6 +343,56 @@ fn helper(
                 == b"S23_ENROLL PASS\n"
             && l::read(&work.join(format!("{name}.stderr")), 4096)?.is_empty(),
     )
+}
+fn helper_plan(role: u8, paths: [&Path; 4]) -> Result<Zeroizing<Vec<u8>>> {
+    let mut plan = Zeroizing::new(b"PNDRS23E\x01".to_vec());
+    plan.push(role);
+    for path in paths {
+        path_blob(&mut plan, path)?;
+    }
+    Ok(plan)
+}
+fn checked_original_capture(
+    expected_plan: &[u8],
+    plan: &[u8],
+    exit: &[u8],
+    stdout: &[u8],
+    stderr: &[u8],
+) -> Result<()> {
+    child_exit_success(exit)?;
+    l::need(plan == expected_plan && stdout == b"S23_ENROLL PASS\n" && stderr.is_empty())
+}
+fn present(path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(Error::StorageUnavailable),
+    }
+}
+fn open_cold_original(root: &Path, executable: &(PathBuf, p::Id), paths: [&Path; 4]) -> Result<()> {
+    let plan = root.join("open-original.plan");
+    if selected_cold_root(3, root) && present(&plan)? {
+        l::need(immutable_executable_hash(&executable.0)? == executable.1)?;
+        // This authenticates only an exact original decrypt capture. It grants
+        // no discovery result, financial state, writer permit or current tip.
+        return checked_original_capture(
+            &helper_plan(2, paths)?,
+            &l::read(&plan, 8192)?,
+            &l::read(&root.join("open-original.exit"), 64)?,
+            &l::read(&root.join("open-original.stdout"), 4096)?,
+            &l::read(&root.join("open-original.stderr"), 4096)?,
+        );
+    }
+    for path in [
+        plan,
+        root.join("open-original.exit"),
+        root.join("open-original.stdout"),
+        root.join("open-original.stderr"),
+        paths[3].to_path_buf(),
+    ] {
+        l::need(!present(&path)?)?;
+    }
+    helper(root, "open-original", executable, 2, paths)
 }
 fn directory(
     info: &b::OriginalInfo,
@@ -538,6 +585,29 @@ fn publish_bootstrap(root: &Path, bootstrap: &b::Bootstrap) -> Result<()> {
         &root.join("bootstrap-ready"),
         b"S23_ORIGINAL_BOOTSTRAP_AUTHENTICATED\n",
     )
+}
+fn check_cold_bootstrap(root: &Path, bootstrap: &b::Bootstrap, existing: bool) -> Result<()> {
+    let check = |name: &str, expected: &[u8]| {
+        let path = root.join(name);
+        if existing {
+            l::need(l::read(&path, expected.len())?.as_slice() == expected)
+        } else {
+            l::need(!present(&path)?)
+        }
+    };
+    for (slot, config) in bootstrap.configs.iter().enumerate() {
+        check(
+            &format!("gateway-{slot}.config"),
+            &config.encode().map_err(|_| Error::Denied)?,
+        )?;
+    }
+    check("service-directory", &bootstrap.directory)?;
+    check("enrollment", &bootstrap.original_enrollment()?)?;
+    check("bootstrap-ready", b"S23_ORIGINAL_BOOTSTRAP_AUTHENTICATED\n")
+}
+fn cold_existing_mode(root: &Path, state_present: bool, helper_present: bool) -> Result<bool> {
+    l::need(!state_present || (selected_cold_root(3, root) && helper_present))?;
+    Ok(state_present)
 }
 fn fresh(r: &mut l::Cursor<'_>, root: &Path, selected: bool) -> Result<Driver> {
     let originals_paths = [r.path()?, r.path()?];
@@ -808,17 +878,35 @@ fn cold(r: &mut l::Cursor<'_>, root: &Path) -> Result<Driver> {
     let carrier = r.path()?;
     r.end()?;
     let opened = root.join("original-opened");
-    helper(
+    let state = root.join("state");
+    let existing = cold_existing_mode(
         root,
-        "open-original",
+        present(&state)?,
+        present(&root.join("open-original.plan"))?,
+    )?;
+    open_cold_original(
+        root,
         &owner_helper,
-        2,
         [&original, &backend, &carrier, &opened],
     )?;
     let bootstrap = b::Bootstrap::decode(&l::read(&opened, b::MAX_BYTES)?)?;
     l::need(l::read(&original, 160)?.as_slice() == bootstrap.info()?.sender.original)?;
-    let state = root.join("state");
-    private_dir(&state)?;
+    check_cold_bootstrap(root, &bootstrap, existing)?;
+    if existing {
+        // Refuse a partial construction before any loader may fill absent DATA
+        // leaves. Recovery resumes the original session, never an empty reset.
+        for path in [&state, &state.join("send"), &state.join("recv")] {
+            pndr_mailbox::private_root(path)?;
+        }
+        l::need(
+            l::read(&state.join("original-kit-binding"), 32)?.as_slice()
+                == p::hash(bootstrap.original_kit(), &Metrics::default())
+                && l::read(&state.join("original"), 160)?.as_slice()
+                    == bootstrap.info()?.sender.original,
+        )?;
+    } else {
+        private_dir(&state)?;
+    }
     let driver = s19::load_original_bytes(
         bootstrap.original_kit(),
         &state,
@@ -826,9 +914,11 @@ fn cold(r: &mut l::Cursor<'_>, root: &Path) -> Result<Driver> {
         clock,
         &worker.0,
         worker.1,
-        false,
+        existing,
     )?;
-    publish_bootstrap(root, &bootstrap)?;
+    if !existing {
+        publish_bootstrap(root, &bootstrap)?;
+    }
     Ok(driver)
 }
 fn check_retained_writer_context(
@@ -2384,7 +2474,9 @@ pub(super) fn run(raw: &[u8]) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound))?;
     // Original public contact records/factors may already be present. Require
     // exact fresh mutable outputs; never enumerate, delete or reset other inputs.
-    if !matches!(role, 4 | 5 | 7 | 9 | 11 | 18 | 21 | 23 | 24 | 26) {
+    if !matches!(role, 4 | 5 | 7 | 9 | 11 | 18 | 21 | 23 | 24 | 26)
+        && !selected_cold_root(role, &root)
+    {
         for name in [
             "sa",
             "ra",
@@ -2511,6 +2603,89 @@ pub(super) fn run(raw: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selected_cold_reentry_preserves_original_scope_and_op33_budget() -> Result<()> {
+        let root = Path::new(l::PRIVATE_S23).join("rescue-01/s");
+        assert!(!cold_existing_mode(&root, false, false)?);
+        assert!(!cold_existing_mode(&root, false, true)?);
+        assert!(cold_existing_mode(&root, true, true)?);
+        assert!(cold_existing_mode(&root, true, false).is_err());
+        for other in [
+            Path::new(l::PRIVATE_S23).join("rescue-01/p"),
+            Path::new(l::PRIVATE_S23).join("rescue-01/s-other"),
+            Path::new(l::PRIVATE_S23).join("cold"),
+        ] {
+            assert!(cold_existing_mode(&other, true, true).is_err());
+        }
+        for role in [1, 4, 13, 26] {
+            assert!(!selected_cold_root(role, &root));
+        }
+        let selected = selected_retained_cold_listener(3, &root, w::Capacity::S18LabV1);
+        assert_eq!(
+            l::s23_selected_coordinator_budget(33, false, selected),
+            Duration::from_secs(1800)
+        );
+        assert_eq!(
+            l::s23_selected_coordinator_budget(33, false, false),
+            Duration::from_secs(600)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cold_original_reentry_requires_exact_complete_successful_capture() -> Result<()> {
+        let paths = [
+            Path::new("/original"),
+            Path::new("/original-backend"),
+            Path::new("/carrier"),
+            Path::new("/cold/original-opened"),
+        ];
+        let plan = helper_plan(2, paths)?;
+        let mut exit = b"PNDR-CHILD-EXIT-v1\n".to_vec();
+        exit.extend(0i32.to_be_bytes());
+        exit.extend(180u64.to_be_bytes());
+        exit.push(0);
+        checked_original_capture(&plan, &plan, &exit, b"S23_ENROLL PASS\n", b"")?;
+        for role in [1, 3] {
+            let changed = helper_plan(role, paths)?;
+            assert!(
+                checked_original_capture(&plan, &changed, &exit, b"S23_ENROLL PASS\n", b"")
+                    .is_err()
+            );
+        }
+        for index in 0..paths.len() {
+            let mut changed = paths;
+            changed[index] = Path::new("/replacement");
+            let changed = helper_plan(2, changed)?;
+            assert!(
+                checked_original_capture(&plan, &changed, &exit, b"S23_ENROLL PASS\n", b"")
+                    .is_err()
+            );
+        }
+        for missing in [&b""[..], &exit[..exit.len() - 1]] {
+            assert!(
+                checked_original_capture(&plan, &plan, missing, b"S23_ENROLL PASS\n", b"").is_err()
+            );
+        }
+        let mut failed = exit.clone();
+        let status = b"PNDR-CHILD-EXIT-v1\n".len();
+        failed[status..status + 4].copy_from_slice(&1i32.to_be_bytes());
+        assert!(
+            checked_original_capture(&plan, &plan, &failed, b"S23_ENROLL PASS\n", b"").is_err()
+        );
+        failed = exit.clone();
+        *failed.last_mut().ok_or(Error::Invalid)? = 1;
+        assert!(
+            checked_original_capture(&plan, &plan, &failed, b"S23_ENROLL PASS\n", b"").is_err()
+        );
+        assert!(checked_original_capture(&plan, &plan, &exit, b"", b"").is_err());
+        assert!(
+            checked_original_capture(&plan, &plan, &exit, b"S23_ENROLL PASS\n", b"partial")
+                .is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn selected4_live_listener_budget_and_authority_reserve_are_exact() {
