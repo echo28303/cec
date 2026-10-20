@@ -21,8 +21,11 @@
 //! can submit RootedPrivateSelection. Old selected-head bytes remain immutable.
 
 use serde::{Deserialize, Serialize};
+#[path = "joint_head_history.rs"]
+mod history;
 #[path = "joint_head_prepared.rs"]
 mod prepared;
+pub use history::{HistorySnapshot, OpenedHistoryRecovery, RecoveryReadLease};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
@@ -76,6 +79,35 @@ pub enum FinishStage {
     BeforeLocalSelection,
     LocalSelection,
     AfterLocalSelection,
+}
+
+// Candidate-network diagnostics contain only fixed stages and elapsed/budget
+// counts. They never authorize a request or extend the inherited deadline.
+struct PublicationTiming(&'static str, std::time::Instant);
+impl PublicationTiming {
+    fn new(stage: &'static str) -> Self {
+        Self(stage, std::time::Instant::now())
+    }
+}
+impl Drop for PublicationTiming {
+    fn drop(&mut self) {
+        #[cfg(feature = "pndr-local-network-candidate")]
+        {
+            let now = std::time::Instant::now();
+            let deadline = crate::pndr_transport::current_request_deadline();
+            eprintln!(
+                "S23_HISTORY_BUDGET stage={} elapsed_ms={} scoped={} remaining_ms={}",
+                self.0,
+                now.duration_since(self.1).as_millis(),
+                deadline.is_some(),
+                deadline
+                    .map(|end| end.saturating_duration_since(now).as_millis())
+                    .unwrap_or(0)
+            );
+        }
+        #[cfg(not(feature = "pndr-local-network-candidate"))]
+        let _ = (self.0, self.1);
+    }
 }
 
 /// Expected context is checked against the protected selection, not asserted as
@@ -433,6 +465,7 @@ impl ProtectedReadLease {
             return Err(Error::Stale);
         }
         match &self.publication {
+            PublicationMode::Recovering(_) => return Err(Error::Poisoned),
             PublicationMode::Enrolled(authority) => authority
                 .check_current(self.selected_sha)
                 .map_err(publication_error)?,
@@ -488,6 +521,7 @@ pub struct OpenedJointHead {
 enum PublicationMode {
     Legacy,
     Guarded,
+    Recovering(Arc<crate::pndr_publication::Authority>),
     Enrolled(Arc<crate::pndr_publication::Authority>),
 }
 
@@ -660,7 +694,10 @@ impl OpenedJointHead {
     }
     pub fn check_writable(&self) -> Result<()> {
         self.check_current()?;
-        if matches!(self.publication, PublicationMode::Guarded) {
+        if matches!(
+            self.publication,
+            PublicationMode::Guarded | PublicationMode::Recovering(_)
+        ) {
             return Err(Error::Poisoned);
         }
         Ok(())
@@ -735,6 +772,9 @@ impl OpenedJointHead {
         opened.sync_directory(&opened.objects)?;
         if matches!(opened.publication, PublicationMode::Enrolled(_)) {
             opened.resume_private_publication()?;
+            if opened.read_history_intent(opened.selected_hash)?.is_some() {
+                return Err(Error::Poisoned);
+            }
         }
         if let PublicationMode::Enrolled(authority) = &opened.publication {
             authority
@@ -868,6 +908,9 @@ impl OpenedJointHead {
 
     pub(crate) fn protected_replay_data(&self) -> Result<ProtectedReplayData> {
         self.check_current()?;
+        self.replay_data_unchecked()
+    }
+    fn replay_data_unchecked(&self) -> Result<ProtectedReplayData> {
         let r = match &self.selected {
             Selected::Joint(_, r) => r,
             _ => return Err(Error::MigrationRequired),
@@ -1144,13 +1187,25 @@ impl OpenedJointHead {
         completed: crate::incremental::CompletedReplay,
     ) -> Result<ReplayCandidate> {
         self.check_current()?;
+        self.prepare_replay_candidate_data(completed)
+    }
+    #[cfg(not(test))]
+    fn prepare_replay_candidate_data(
+        &self,
+        completed: crate::incremental::CompletedReplay,
+    ) -> Result<ReplayCandidate> {
         // Long public verification may overlap private intent/outbox commits.
         // Rebase ONLY a sealed completion whose exact source public record is
         // still selected; no public root/context or new block is reinterpreted.
-        self.check_replay_source(
-            completed.source_public_record_hash(),
-            completed.source_selection_hash(),
-        )?;
+        match (completed.source_public_record_hash(), &self.selected) {
+            (Some(source), Selected::Joint(head, _)) if source == head.public_record => (),
+            (None, Selected::Legacy(_))
+                if completed.source_selection_hash() == self.selected_hash =>
+            {
+                ()
+            }
+            _ => return Err(Error::Stale),
+        }
         match &self.selected {
             Selected::Joint(_, retained)
                 if completed.source_height() != retained.height
@@ -1265,6 +1320,13 @@ impl OpenedJointHead {
     ) -> Result<PreparedPublication> {
         self.check_writable()?;
         self.require_no_pending_private_publication()?;
+        self.prepare_joint_data(private, replay)
+    }
+    fn prepare_joint_data(
+        &mut self,
+        private: RootedPrivateSelection,
+        replay: ReplayCandidate,
+    ) -> Result<PreparedPublication> {
         if replay.selected_hash != self.selected_hash {
             return Err(Error::Stale);
         }
@@ -1457,6 +1519,7 @@ impl OpenedJointHead {
     fn check_current(&self) -> Result<()> {
         self.check_local_current()?;
         match &self.publication {
+            PublicationMode::Recovering(_) => return Err(Error::Poisoned),
             PublicationMode::Enrolled(authority) => authority
                 .check_current(self.selected_hash)
                 .map_err(publication_error)?,
@@ -1724,7 +1787,7 @@ impl OpenedJointHead {
         let prepared = PreparedPublication {
             source: self.selected_hash,
             authority_epoch: match &self.publication {
-                PublicationMode::Enrolled(authority) => {
+                PublicationMode::Enrolled(authority) | PublicationMode::Recovering(authority) => {
                     Some(authority.epoch_identity().map_err(publication_error)?)
                 }
                 _ => None,
@@ -1760,7 +1823,7 @@ impl OpenedJointHead {
             return Err(Error::Stale);
         }
         let authority = match &self.publication {
-            PublicationMode::Enrolled(a) => a,
+            PublicationMode::Enrolled(a) | PublicationMode::Recovering(a) => a,
             _ => return Err(Error::Unsupported),
         };
         if prepared.authority_epoch != Some(authority.epoch_identity().map_err(publication_error)?)
@@ -1842,7 +1905,7 @@ impl OpenedJointHead {
                 return Err(Error::Stale);
             }
             let epoch = match &self.publication {
-                PublicationMode::Enrolled(authority) => {
+                PublicationMode::Enrolled(authority) | PublicationMode::Recovering(authority) => {
                     Some(authority.epoch_identity().map_err(publication_error)?)
                 }
                 _ => None,
@@ -1853,9 +1916,11 @@ impl OpenedJointHead {
             if self.requires_publication_archive() && archive.is_none() {
                 return Err(Error::Poisoned);
             }
-            if prepared.binding.command_kind == 1 {
-                if let Some(archive) = &archive {
+            if let Some(archive) = &archive {
+                if prepared.binding.command_kind == 1 {
                     self.retain_private_publication(&prepared, archive)?;
+                } else if prepared.binding.command_kind == 2 {
+                    self.retain_history_publication(&prepared, archive)?;
                 }
             }
             self.set_poisoned(true);
@@ -1957,11 +2022,15 @@ impl OpenedJointHead {
                 retained_files,
             )?;
             self.sync_directory(&self.keyring)?;
-            let committed = if let PublicationMode::Enrolled(authority) = &self.publication {
+            let committed = if let PublicationMode::Enrolled(authority)
+            | PublicationMode::Recovering(authority) = &self.publication
+            {
                 stage = FinishStage::ProviderPublication;
+                let timing = PublicationTiming::new("PROVIDER_PUBLICATION");
                 let committed = authority
                     .publish(&binding, archive.as_ref().ok_or(Error::Poisoned)?)
                     .map_err(publication_error)?;
+                drop(timing);
                 stage = FinishStage::BeforeLocalSelection;
                 authority
                     .before_materialize(&binding)
@@ -1971,6 +2040,7 @@ impl OpenedJointHead {
                 None
             };
             stage = FinishStage::LocalSelection;
+            let _timing = PublicationTiming::new("LOCAL_SELECTION");
             fs::rename(&temporary, self.keyring.join("current-head")).map_err(|_| Error::Io)?;
             if let Some(p) = &permit {
                 p.materialized(
@@ -1990,7 +2060,9 @@ impl OpenedJointHead {
             self.selected_hash = hash(&encoded);
             self.selected_bytes = encoded;
             self.selected = Selected::Joint(head, record);
-            if let PublicationMode::Enrolled(authority) = &self.publication {
+            if let PublicationMode::Enrolled(authority) | PublicationMode::Recovering(authority) =
+                &self.publication
+            {
                 // This is post-install classification, not a second commit point.
                 // A fence after the shared decision preserves this historical head
                 // but may not turn delayed copying into current old-writer success.

@@ -498,3 +498,50 @@ fn retained_capacity_admits_complete_upload_framing_without_payload_opt_in() {
         .is_err()
     );
 }
+
+#[test]
+fn closure_legacy_whole_archive_exhaustion_is_not_aggregate_capacity() {
+    let requested = (17, 1_045_842);
+    let legacy = (65_536, 64, 1_048_576);
+    for (used, control) in [
+        ((17, 990_600), (0, 0)),
+        ((20, 1_017_265), (0, 0)),
+        ((2, 21_685), (1, 38_980)),
+    ] {
+        assert_eq!(
+            slot_eligibility(65_536, requested, used, control, legacy),
+            (true, true, false)
+        );
+    }
+    assert_eq!(
+        slot_eligibility(
+            65_536,
+            requested,
+            (17, 990_600),
+            (0, 0),
+            (65_536, 128, 8_388_608)
+        ),
+        (true, true, true)
+    );
+    assert!(
+        !slot_eligibility(
+            65_536,
+            requested,
+            (112, 0),
+            (0, 0),
+            (65_536, 128, 8_388_608)
+        )
+        .1
+    );
+    assert!(!slot_eligibility(65_537, requested, (0, 0), (0, 0), legacy).0);
+    assert!(
+        !slot_eligibility(
+            1,
+            (1, 1),
+            (u64::MAX, u64::MAX),
+            (0, 0),
+            (1, u64::MAX, u64::MAX)
+        )
+        .1
+    );
+}

@@ -911,6 +911,7 @@ pub(super) fn terminal_reconciliation(
     f: &Fixture,
     mut c: crate::runtime_actor::pndr_send_actor::Coordinator,
     provider: &ProviderProcess,
+    sender: &RecoveryEnrollment,
     recipient: &RecoveryEnrollment,
     worker: &PinnedArchiveWorker,
 ) -> Check {
@@ -1042,6 +1043,10 @@ pub(super) fn terminal_reconciliation(
     )?;
     before.matches(&mut c.wallet, c.command)?;
 
+    write_private_new(
+        &f.cases.join("authenticated-terminal-receipt"),
+        &receipt_bytes,
+    )?;
     // Bob opens his ORIGINAL enrollment and original-provider discoveries only.
     // The sender does not receive this key or authenticate Bob's import for him.
     let discovered =
@@ -1171,28 +1176,37 @@ pub(super) fn terminal_reconciliation(
     let engine = f.source.join("engine-genesis.json");
     let blocks = f.source.join("terminal-blocks");
     let pages = f.cases.join("normal-archive-restore/public-pages");
-    c.view = pndr_import_history::advance(
-        &mut c.wallet,
-        &f.genesis,
-        &HistoryPaths {
-            helper: &f.helper,
-            engine_genesis: &engine,
-            blocks: &blocks,
-            pages: &pages,
-        },
-        6,
-    )
-    .map_err(|error| match error {
-        crate::WalletError::History => "TERMINAL_SENDER_HISTORY_VERIFICATION",
-        crate::WalletError::JournalRollback => "TERMINAL_SENDER_HISTORY_JOURNAL",
-        crate::WalletError::RecoveryGuarded => "TERMINAL_SENDER_HISTORY_GUARDED",
-        crate::WalletError::PersistenceUncertain => "TERMINAL_SENDER_HISTORY_PERSISTENCE",
-        crate::WalletError::Limit => "TERMINAL_SENDER_HISTORY_CAPACITY",
-        crate::WalletError::Io => "TERMINAL_SENDER_HISTORY_IO",
-        crate::WalletError::Permissions => "TERMINAL_SENDER_HISTORY_PERMISSIONS",
-        crate::WalletError::Artifact => "TERMINAL_SENDER_HISTORY_ARTIFACT",
-        _ => "TERMINAL_GENUINE_SENDER_HISTORY",
-    })?;
+    if inclusion_fixture::is_crash(f)? {
+        c = inclusion_fixture::crash(f, c, &pages)?;
+    } else {
+        let fault = inclusion_fixture::arm(f, &mut c.wallet, c.command)?;
+        let advanced = pndr_import_history::advance(
+            &mut c.wallet,
+            &f.genesis,
+            &HistoryPaths {
+                helper: &f.helper,
+                engine_genesis: &engine,
+                blocks: &blocks,
+                pages: &pages,
+            },
+            6,
+        );
+        if let Some(fault) = fault {
+            c = inclusion_fixture::observe(f, fault, c, advanced, &pages)?;
+        } else {
+            c.view = advanced.map_err(|error| match error {
+                crate::WalletError::History => "TERMINAL_SENDER_HISTORY_VERIFICATION",
+                crate::WalletError::JournalRollback => "TERMINAL_SENDER_HISTORY_JOURNAL",
+                crate::WalletError::RecoveryGuarded => "TERMINAL_SENDER_HISTORY_GUARDED",
+                crate::WalletError::PersistenceUncertain => "TERMINAL_SENDER_HISTORY_PERSISTENCE",
+                crate::WalletError::Limit => "TERMINAL_SENDER_HISTORY_CAPACITY",
+                crate::WalletError::Io => "TERMINAL_SENDER_HISTORY_IO",
+                crate::WalletError::Permissions => "TERMINAL_SENDER_HISTORY_PERMISSIONS",
+                crate::WalletError::Artifact => "TERMINAL_SENDER_HISTORY_ARTIFACT",
+                _ => "TERMINAL_GENUINE_SENDER_HISTORY",
+            })?;
+        }
+    }
     need(
         c.view
             .applied(&outbox.tx)
@@ -1200,7 +1214,107 @@ pub(super) fn terminal_reconciliation(
             .is_some_and(|(height, _)| height == 4),
         "TERMINAL_ACTUAL_C_HEIGHT",
     )?;
-    cases::authentic_terminal_reconciliation(&mut c.wallet, &mut c.view, &c.crypto, c.command)?;
+    let sender_key = worker
+        .recover_delivery_key(
+            &sender.original,
+            &sender.backend,
+            sender.protected_key.ciphertext(),
+            &f.cases,
+        )
+        .map_err(|_| "CLOSURE_SENDER_KEY_RECOVERY")?;
+    need(
+        sender_key.delivery_public() == sender.protected_key.delivery_public(),
+        "CLOSURE_SENDER_KEY_BINDING",
+    )?;
+    for purpose in [Purpose::Note, Purpose::LaterReference] {
+        c.wallet
+            .pndr_enroll_delivery(&mut c.view, &sender_key.grant(purpose))
+            .map_err(|_| "CLOSURE_SENDER_DELIVERY_ENROLLMENT")?;
+    }
+    let active_before = c
+        .wallet
+        .store
+        .metadata()
+        .map_err(|_| "CLOSURE_METADATA")?
+        .active_ordinary;
+    let predecessor = c
+        .wallet
+        .store
+        .pndr_progress()
+        .map_err(|_| "CLOSURE_PROGRESS")?
+        .delivered;
+    let included = c
+        .wallet
+        .pndr_inspect_inclusion(&mut c.view, &c.crypto, c.command)
+        .map_err(|_| "CLOSURE_INCLUSION")?;
+    let (sequence, change_nf) = c
+        .wallet
+        .pndr_complete_sender_change_atomic(
+            &mut c.view,
+            included,
+            c.command,
+            b"s23-recovery-closure-change",
+            predecessor,
+            &f.worker,
+            &c.crypto,
+        )
+        .map_err(|error| match error {
+            crate::WalletError::Note => "CLOSURE_ATOMIC_NOTE",
+            crate::WalletError::Artifact => "CLOSURE_ATOMIC_ARTIFACT",
+            crate::WalletError::History => "CLOSURE_ATOMIC_HISTORY",
+            crate::WalletError::Limit => "CLOSURE_ATOMIC_LIMIT",
+            crate::WalletError::PersistenceUncertain => "CLOSURE_ATOMIC_PERSISTENCE",
+            _ => "CLOSURE_ATOMIC_CHANGE",
+        })?;
+    let intent = c
+        .wallet
+        .store
+        .intent_data(&c.command)
+        .map_err(|_| "CLOSURE_INTENT")?;
+    let note = c
+        .wallet
+        .store
+        .note_data(&change_nf)
+        .map_err(|_| "CLOSURE_CHANGE")?
+        .ok_or("CLOSURE_CHANGE")?;
+    need(
+        note.internal
+            && note.origin == outbox.tx
+            && note.value == intent.change
+            && c.wallet.pndr_eligible(&mut c.view, change_nf).is_ok()
+            && c.wallet
+                .store
+                .metadata()
+                .map_err(|_| "CLOSURE_METADATA")?
+                .active_ordinary
+                .checked_add(1)
+                == Some(active_before)
+            && c.wallet
+                .store
+                .state_data(&outbox.tx)
+                .map_err(|_| "CLOSURE_STATE")?
+                .is_some_and(|s| s.state == crate::wallet_store::CurrentState::Checkpointed)
+            && c.wallet
+                .store
+                .pndr_delivery_state(sequence)
+                .map_err(|_| "CLOSURE_DELIVERY")?
+                .disposition
+                == ImportDisposition::Imported,
+        "CLOSURE_EXACT_CHANGE_AND_RETIREMENT",
+    )?;
+    for nf in &intent.inputs {
+        need(
+            c.wallet
+                .store
+                .lock_data(nf)
+                .map_err(|_| "CLOSURE_LOCK")?
+                .is_none(),
+            "CLOSURE_RETIRED_LOCK",
+        )?;
+    }
+    println!(
+        "S23_TERMINAL receipt_saved=true atomic_change=true exact_change=true spendable=true pending_retired=true"
+    );
     c.wallet
         .refresh_view(&mut c.view)
         .map_err(|_| "TERMINAL_SENDER_VIEW_REFRESH")?;
@@ -1258,6 +1372,60 @@ pub(super) fn terminal_reconciliation(
             && cases::sink_bytes(&c.export)? == exported_before,
         "TERMINAL_CHECKPOINTED_RETRY_IS_NOT_NEW_PAYMENT",
     )?;
+
+    let identity = c
+        .wallet
+        .store
+        .joint_head()
+        .map_err(|_| "CLOSURE_HEAD")?
+        .wallet_identity()
+        .map_err(|_| "CLOSURE_IDENTITY")?;
+    let completed_before = inclusion_fixture::completed_state(&mut c)?;
+    let provider_before = inclusion_fixture::provider_snapshot(f, "completed-before")?;
+    for _ in 0..2 {
+        c = inclusion_fixture::reopen(f, c, &pages, identity)?;
+        let saved = read_private(&f.cases.join("authenticated-terminal-receipt"), 32768)?;
+        let verified = Receipt::decode_selected(
+            &saved,
+            &c.view.context(),
+            c.view.network_descriptor().roster(),
+            public::T_LEN,
+            ReceiptProfile::PndrPublic,
+        )
+        .map_err(|_| "CLOSURE_SAVED_RECEIPT")?;
+        need(
+            verified.payment == outbox.bytes.as_slice(),
+            "CLOSURE_SAVED_RECEIPT",
+        )?;
+        let included = c
+            .wallet
+            .pndr_inspect_inclusion(&mut c.view, &c.crypto, c.command)
+            .map_err(|_| "CLOSURE_REENTRY_INCLUSION")?;
+        let again = c
+            .wallet
+            .pndr_complete_sender_change_atomic(
+                &mut c.view,
+                included,
+                c.command,
+                b"s23-recovery-closure-change",
+                predecessor,
+                &f.worker,
+                &c.crypto,
+            )
+            .map_err(|_| "CLOSURE_REENTRY_CHANGE")?;
+        need(
+            again == (sequence, change_nf)
+                && inclusion_fixture::completed_state(&mut c)? == completed_before,
+            "CLOSURE_REENTRY_FINANCIAL_UNCHANGED",
+        )?;
+    }
+    need(
+        inclusion_fixture::provider_snapshot(f, "completed-after")? == provider_before,
+        "CLOSURE_REENTRY_PROVIDER_UNCHANGED",
+    )?;
+    println!(
+        "S23_REENTRY reopened=2 financial_unchanged=true signing_unchanged=true outbox_unchanged=true generation_unchanged=true provider_database_unchanged=true"
+    );
 
     let pages = bob.root.join("public-pages");
     bob.view = pndr_import_history::advance(
@@ -1346,5 +1514,6 @@ pub(super) fn terminal_reconciliation(
             && bob.wallet.pndr_eligible(&mut bob.view, nf).is_ok(),
         "TERMINAL_REDELIVERY_EXACTLY_ONE_NATIVE_CREDIT",
     )?;
+    println!("S23_RECIPIENT exact_credit=true spendable=true redelivery_unchanged=true");
     Ok(())
 }

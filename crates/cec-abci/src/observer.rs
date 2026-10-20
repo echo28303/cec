@@ -405,11 +405,17 @@ impl NativePrefix {
         let data = head
             .continuation()
             .map_err(|_| ReplayError::ProtectedState)?;
+        Self::from_retained(&data, genesis)
+    }
+    pub(crate) fn from_retained(
+        data: &crate::joint_head::RetainedReplay,
+        genesis: &ApplicationGenesis,
+    ) -> Result<Self, ReplayError> {
         let prefix = Self {
             schema: "cec-native-prefix-v1".into(),
             height: data.height,
             genesis_sha256: hex::encode(data.engine_genesis_sha),
-            chain_id: data.chain_id,
+            chain_id: data.chain_id.clone(),
             validators_hash_hex: hex::encode(data.validators_hash),
             consensus_hash_hex: hex::encode(data.consensus_hash),
             block_version: data.block_version,

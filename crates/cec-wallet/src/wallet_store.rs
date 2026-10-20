@@ -2220,6 +2220,13 @@ impl WalletStore {
     /// Only a genuine completed native observer capability can advance the
     /// protected public slot. Metadata and private cursor become visible with it.
     pub(crate) fn select_completed_scan(&mut self, mut completed: CompletedReplay) -> Result<u64> {
+        let batch = self.completed_scan_batch(&mut completed)?;
+        let generation = self.commit_joint_batch(batch, completed)?;
+        self.committed_metadata = None;
+        self.committed_generation = generation;
+        Ok(generation)
+    }
+    fn completed_scan_batch(&mut self, completed: &mut CompletedReplay) -> Result<Batch> {
         if !self.synchronizing()
             || self.metadata.public_scan_count != completed.payment_count()
             || self.metadata.swap_scan_count != completed.swap_release_count()
@@ -2259,10 +2266,32 @@ impl WalletStore {
         };
         batch.metadata.observed_floor = Some(cursor.clone());
         batch.metadata.private_floor = Some(cursor);
-        let generation = self.commit_joint_batch(batch, completed)?;
-        self.committed_metadata = None;
-        self.committed_generation = generation;
-        Ok(generation)
+        Ok(batch)
+    }
+    #[cfg(feature = "pndr-recovery-candidate")]
+    pub(crate) fn history_overlay_store(engine: IndexedStore) -> Result<Self> {
+        if !engine.history_overlay_active() {
+            return Err(WalletError::Permissions);
+        }
+        let mut store = pndr_recovery::retained_projection_store(engine)?;
+        store.committed_metadata = Some(store.metadata.clone());
+        store.publish_selected_space()?;
+        Ok(store)
+    }
+    #[cfg(feature = "pndr-recovery-candidate")]
+    pub(crate) fn finish_history_overlay(
+        mut self,
+        completed: &mut CompletedReplay,
+        target: IndexedStore,
+        context: &cec_abci::joint_head::Context,
+        wallet: Id,
+    ) -> Result<()> {
+        if !self.engine.history_overlay_active() {
+            return Err(WalletError::Permissions);
+        }
+        let batch = self.completed_scan_batch(completed)?;
+        self.commit(batch)?;
+        self.engine.compare_history_overlay(target, context, wallet)
     }
     fn commit_joint_batch(&mut self, batch: Batch, completed: CompletedReplay) -> Result<u64> {
         batch.metadata.validate()?;
@@ -5175,7 +5204,12 @@ impl WalletStore {
                 return Err(WalletError::Artifact);
             }
         }
-        let mut transaction = self.engine.transaction()?;
+        let overlay = self.engine.history_overlay_active();
+        let mut transaction = if overlay {
+            self.engine.history_overlay_transaction()?
+        } else {
+            self.engine.transaction()?
+        };
         for (key, value) in batch.retained {
             transaction.put_retained(&key, &value)?;
         }
@@ -5186,7 +5220,11 @@ impl WalletStore {
             transaction.remove_current(&key)?;
         }
         transaction.set_metadata(&raw)?;
-        select_draft_private(transaction)?;
+        if overlay {
+            transaction.commit_history_overlay()?;
+        } else {
+            select_draft_private(transaction)?;
+        }
         self.metadata = batch.metadata;
         if !self.synchronizing() && !self.engine.coherent_update_pending() {
             self.publish_selected_space()?;

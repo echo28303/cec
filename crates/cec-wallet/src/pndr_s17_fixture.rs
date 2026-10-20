@@ -28,6 +28,8 @@ pub(crate) use cases::NativeSnapshot;
 #[cfg(feature = "pndr-local-network-candidate")]
 #[path = "pndr_s23_history_resume.rs"]
 mod history_resume;
+#[path = "pndr_s23_inclusion_fixture.rs"]
+mod inclusion_fixture;
 #[cfg(feature = "pndr-local-network-candidate")]
 #[path = "pndr_s23_pre_native.rs"]
 mod pre_native;
@@ -1499,10 +1501,16 @@ impl Fixture {
         verifier_path: &Path,
         verifier_hash: [u8; 32],
     ) -> Check<std::sync::Arc<cec_abci::pndr_publication::Authority>> {
+        let enrollment = read_private(&provider.root.join("enrollment"), 16384)?;
+        let capacity = crate::pndr_send_protection::enrollment_context(&enrollment)
+            .map_err(|_| "PROVIDER_NATIVE_CAPACITY")?
+            .0
+            .capacity;
         let transport = std::sync::Arc::new(
-            cec_abci::pndr_transport::UnixTransport::new(&provider.endpoint)
+            cec_abci::pndr_transport::UnixTransport::new_for_capacity(&provider.endpoint, capacity)
                 .map_err(|_| "PROVIDER_NATIVE_TRANSPORT")?,
         );
+        let transport = inclusion_fixture::wrap(self, transport)?;
         self.bootstrap_native_publication_transport(
             alice,
             original,
@@ -2529,6 +2537,7 @@ fn native_join_scenario(
                     &f,
                     c,
                     &provider,
+                    &sender_recovery,
                     &recipient_recovery,
                     &archive_worker,
                 )
@@ -2871,4 +2880,15 @@ fn native_capacity_and_expired_assurance() {
         let _ = emit(&format!("S17_NATIVE_TEST FAIL {class}"));
     }
     assert!(result.is_ok(), "S17_NATIVE_TEST_FAILED");
+}
+
+#[test]
+#[ignore = "owned fresh recovery closure child only"]
+fn native_history_recovery_child() {
+    std::panic::set_hook(Box::new(|_| eprintln!("S23_CLOSURE_CHILD FAIL PANIC")));
+    let result = inclusion_fixture::crash_child();
+    if let Err(class) = result {
+        eprintln!("S23_CLOSURE_CHILD FAIL {class}");
+    }
+    assert!(result.is_ok(), "CLOSURE_CHILD_FAILED");
 }

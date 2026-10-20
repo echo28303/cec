@@ -4,16 +4,17 @@ use super::*;
 use cec_core::pndr_private_intent as authentication;
 use cec_crypto::Zeroizing;
 
+const HISTORY_MAGIC: &[u8] = b"CEC-PNDR-PREPARED-HISTORY-v1\0";
 const MAGIC: &[u8] = b"CEC-PNDR-PREPARED-PRIVATE-v1\0";
 const ARCHIVE_LIMIT: usize = 64 * 1024 * 1024;
 const DESCRIPTOR_LIMIT: usize = 24576;
 const INTENT_LIMIT: usize = ARCHIVE_LIMIT + MAX_HEAD + DESCRIPTOR_LIMIT + 256;
 
-struct Intent {
-    epoch: Hash,
-    head: Vec<u8>,
-    descriptor: Vec<u8>,
-    archive: Zeroizing<Vec<u8>>,
+pub(super) struct Intent {
+    pub(super) epoch: Hash,
+    pub(super) head: Vec<u8>,
+    pub(super) descriptor: Vec<u8>,
+    pub(super) archive: Zeroizing<Vec<u8>>,
 }
 
 #[cfg(test)]
@@ -86,16 +87,25 @@ mod tests {
 
 impl OpenedJointHead {
     fn intent_path(&self, parent: Hash) -> PathBuf {
-        self.keyring
-            .join(format!("pndr-prepared-private-{}", hex_hash(parent)))
+        self.intent_path_kind(parent, false)
+    }
+    fn intent_path_kind(&self, parent: Hash, history: bool) -> PathBuf {
+        self.keyring.join(format!(
+            "pndr-prepared-{}-{}",
+            if history { "history" } else { "private" },
+            hex_hash(parent)
+        ))
     }
 
     pub(super) fn require_no_pending_private_publication(&self) -> Result<()> {
-        match fs::symlink_metadata(self.intent_path(self.selected_hash)) {
-            Ok(_) => Err(Error::Poisoned),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(_) => Err(Error::Io),
+        for history in [false, true] {
+            match fs::symlink_metadata(self.intent_path_kind(self.selected_hash, history)) {
+                Ok(_) => return Err(Error::Poisoned),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(_) => return Err(Error::Io),
+            }
         }
+        Ok(())
     }
 
     fn with_intent_owner<T>(&self, operation: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
@@ -119,10 +129,11 @@ impl OpenedJointHead {
         &self,
         prepared: &PreparedPublication,
         protected: &crate::pndr_archive::ProtectedArchive,
+        history: bool,
     ) -> Result<Zeroizing<Vec<u8>>> {
         let archive = protected.bytes();
         let descriptor = protected.descriptor();
-        if prepared.binding.command_kind != 1
+        if prepared.binding.command_kind != if history { 2 } else { 1 }
             || prepared.source != self.selected_hash
             || archive.is_empty()
             || archive.len() > ARCHIVE_LIMIT
@@ -134,7 +145,7 @@ impl OpenedJointHead {
         {
             return Err(Error::Corrupt);
         }
-        let mut bytes = Zeroizing::new(MAGIC.to_vec());
+        let mut bytes = Zeroizing::new(if history { HISTORY_MAGIC } else { MAGIC }.to_vec());
         bytes.extend(prepared.authority_epoch.ok_or(Error::Poisoned)?);
         bytes.extend((prepared.encoded.len() as u32).to_be_bytes());
         bytes.extend(&prepared.encoded);
@@ -148,7 +159,14 @@ impl OpenedJointHead {
     }
 
     fn read_intent(&self, parent: Hash) -> Result<Option<Intent>> {
-        let path = self.intent_path(parent);
+        self.read_intent_kind(parent, false)
+    }
+    pub(super) fn read_history_intent(&self, parent: Hash) -> Result<Option<Intent>> {
+        self.read_intent_kind(parent, true)
+    }
+    fn read_intent_kind(&self, parent: Hash, history: bool) -> Result<Option<Intent>> {
+        let magic = if history { HISTORY_MAGIC } else { MAGIC };
+        let path = self.intent_path_kind(parent, history);
         match fs::symlink_metadata(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(Error::Io),
@@ -161,7 +179,7 @@ impl OpenedJointHead {
             &self._lock.work,
             ContentKind::Object,
         )?);
-        if !bytes.starts_with(MAGIC) || bytes.len() < MAGIC.len() + 32 + 4 + 8 + 64 {
+        if !bytes.starts_with(magic) || bytes.len() < magic.len() + 32 + 4 + 8 + 64 {
             return Err(Error::Corrupt);
         }
         let end = bytes.len() - 64;
@@ -172,7 +190,7 @@ impl OpenedJointHead {
                 Err(Error::Corrupt)
             }
         })?;
-        let mut pos = MAGIC.len();
+        let mut pos = magic.len();
         let epoch = bytes[pos..pos + 32].try_into().map_err(|_| Error::Codec)?;
         pos += 32;
         let n =
@@ -209,8 +227,23 @@ impl OpenedJointHead {
         prepared: &PreparedPublication,
         archive: &crate::pndr_archive::ProtectedArchive,
     ) -> Result<()> {
-        let bytes = self.encode_intent(prepared, archive)?;
-        let path = self.intent_path(prepared.source);
+        self.retain_publication_intent(prepared, archive, false)
+    }
+    pub(super) fn retain_history_publication(
+        &self,
+        prepared: &PreparedPublication,
+        archive: &crate::pndr_archive::ProtectedArchive,
+    ) -> Result<()> {
+        self.retain_publication_intent(prepared, archive, true)
+    }
+    fn retain_publication_intent(
+        &self,
+        prepared: &PreparedPublication,
+        archive: &crate::pndr_archive::ProtectedArchive,
+        history: bool,
+    ) -> Result<()> {
+        let bytes = self.encode_intent(prepared, archive, history)?;
+        let path = self.intent_path_kind(prepared.source, history);
         if path.try_exists().map_err(|_| Error::Io)? {
             if read_counted(
                 &path,
@@ -276,6 +309,13 @@ impl OpenedJointHead {
     /// under the genuine lock. It repeats native checks and the pinned complete
     /// archive validator; decoded heads do not establish public history.
     pub(super) fn resume_private_publication(&mut self) -> Result<()> {
+        if let Selected::Joint(head, _) = &self.selected {
+            if let Some(done) = self.read_history_intent(head.previous_head)? {
+                if done.head != self.selected_bytes {
+                    return Err(Error::Stale);
+                }
+            }
+        }
         let authority = match &self.publication {
             PublicationMode::Enrolled(a) => a.clone(),
             _ => return Err(Error::Poisoned),

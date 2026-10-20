@@ -375,6 +375,41 @@ impl Authority {
         }
         Ok(())
     }
+    pub(crate) fn attach_history_recovery(&self, keyring: &Path, candidate: &NativeBinding) -> Result<Id> {
+        if candidate.command_kind != 2 { return Err(Error::Protocol); }
+        let path = keyring.join(MARKER);
+        let retained = decode_marker(&read_marker(&path)?.ok_or(Error::Guarded)?)?;
+        if retained.epoch != self.marker_epoch()? {
+            return Err(Error::Stale);
+        }
+        {
+            let mut state = self.state.lock().map_err(|_| Error::Guarded)?;
+            for (known, floor) in state.floors.iter_mut().zip(retained.floors) {
+                if known.revision == floor.revision && known.cut != floor.cut {
+                    return Err(Error::Fork);
+                }
+                if floor.revision > known.revision {
+                    *known = floor;
+                }
+            }
+            state.marker = Some((path, retained.epoch));
+        }
+        let committed = self.verified(self.transport.current_publication()?)?;
+        self.verify_epoch(committed.statement())?;
+        let head = committed.statement().native.head;
+        self.check_history_recovery(candidate,head)?;
+        Ok(head)
+    }
+    pub(crate) fn check_history_recovery(&self, candidate: &NativeBinding, head: Id) -> Result<()> {
+        if candidate.command_kind != 2 || (head != candidate.parent && head != candidate.head) { return Err(Error::Stale); }
+        let committed = self.verified(self.transport.current_publication()?)?;
+        let statement = committed.statement();
+        self.verify_epoch(statement)?;
+        if statement.kind != wire::PUBLISH || statement.native.head != head
+            || (head == candidate.head && statement.native != *candidate) { return Err(Error::Stale); }
+        if self.observe(head)? != statement.identity().map_err(|_| Error::Protocol)? { return Err(Error::Stale); }
+        Ok(())
+    }
     pub(crate) fn check_native_context(
         &self,
         context: &crate::joint_head::Context,

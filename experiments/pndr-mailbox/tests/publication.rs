@@ -3212,6 +3212,84 @@ mod s23_native2_readonly {
         Ok((material, control_protected, local_control_present))
     }
 
+    #[test]
+    #[ignore = "explicit stopped S23 observation; original tree must be mounted read-only"]
+    fn s23_inclusion_stopped_observation() -> R {
+        let root = Path::new(laboratory::PRIVATE_S23).join("rescue-01");
+        let diagnostic = Path::new(
+            "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/inclusion-diagnosis-01/stopped-provider",
+        );
+        directory(diagnostic)?;
+        eprintln!("S23_STOPPED_STAGE BOOTSTRAP");
+        let bootstrap = mailbox::s23_bootstrap::Bootstrap::decode(&bounded_file(
+            &root.join("control/rescue-provider-retained-02/original-opened"),
+            mailbox::s23_bootstrap::MAX_BYTES as u64,
+        )?)?;
+        let (pair, _) = original_sender_catalogs(bootstrap.original_kit())?;
+        eprintln!("S23_STOPPED_STAGE LOCAL_HEAD");
+        let head_path = root.join("devices/owner-1/keyring/current-head");
+        let head = bounded_file(&head_path, 65536)?;
+        let selected: [u8; 32] = Sha256::digest(&head).into();
+        let mut statements = Vec::new();
+        eprintln!("S23_STOPPED_STAGE STATEMENTS");
+        for index in 1..=16 {
+            let operation = root.join(format!("p/send/native-{index}"));
+            let Some(raw) = optional_bounded_file(
+                &operation.join("statement"),
+                pair.capacity.max_statement() as u64,
+            )?
+            else {
+                continue;
+            };
+            let statement = wire(w::Statement::parse_for_capacity(&raw, pair.capacity))?;
+            // Early bootstrap has a signed statement but no separate local
+            // native-binding file. The statement remains authenticated below.
+            if let Some(raw) = optional_bounded_file(&operation.join("native-binding"), 201)? {
+                let binding = wire(w::NativeBinding::parse(&raw))?;
+                need(statement.native == binding)?;
+            }
+            statements.push(statement);
+        }
+        need(!statements.is_empty())?;
+        eprintln!("S23_STOPPED_STAGE DATABASE");
+        for (domain, name) in ["sa", "sb"].into_iter().enumerate() {
+            let observations = inspect_with(
+                &root.join("p").join(name).join("db"),
+                &diagnostic.join(name),
+                |db| {
+                    statements
+                        .iter()
+                        .map(|s| project(db, &pair, s, domain))
+                        .collect::<R<Vec<_>>>()
+                },
+            )?;
+            for (statement, out) in statements.iter().zip(observations) {
+                // No identifiers, filenames, payloads or private hashes leave
+                // this reader. Signed record chains are verified by project.
+                println!(
+                    "S23_STOPPED_OPERATION domain={} kind={} local_parent={} local_target={} present={} phase_bits={} committed={} provider_target={} provider_pending={} charge={} spent={} transactions={}",
+                    domain,
+                    statement.native.command_kind,
+                    selected == statement.native.parent,
+                    selected == statement.native.head,
+                    out.present,
+                    out.phases,
+                    out.committed,
+                    out.head_matches,
+                    out.pending_matches,
+                    out.charge,
+                    out.spent,
+                    out.transactions
+                );
+            }
+        }
+        need(head == bounded_file(&head_path, 65536)?)?;
+        println!(
+            "S23_STOPPED_OBSERVATION PASS db_bytes_unchanged=true local_head_unchanged=true wal_aware=true remote_observation=false"
+        );
+        Ok(())
+    }
+
     fn native5_no_decision(projection: &Projection) -> R {
         need(
             !projection.present

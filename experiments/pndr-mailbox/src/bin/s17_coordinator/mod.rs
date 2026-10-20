@@ -14,7 +14,9 @@ mod delivery;
 mod native_batch_tests;
 #[cfg(test)]
 mod pre_native_driver_tests;
+pub(super) mod preflight;
 mod publication;
+mod closure_snapshot;
 mod s18;
 mod s19;
 #[path = "../../s23_coordinator.rs"]
@@ -199,6 +201,11 @@ mod selected_publication_cap_tests {
 // Catalog receipts are lifetime consumption, including expired protection.
 // This is admission planning only: outstanding unreceipted reservations remain
 // the provider ledger's authority and a failed deposit is never rerouted.
+fn slot_eligibility(largest: u64, requested: (u64, u64), used: (u64, u64), control: (u64, u64), limits: (u64, u64, u64)) -> (bool, bool, bool) {
+    (largest <= limits.0,
+     used.0.checked_add(requested.0).and_then(|v| v.checked_add(control.0)).is_some_and(|v| v <= limits.1),
+     used.1.checked_add(requested.1).and_then(|v| v.checked_add(control.1)).is_some_and(|v| v <= limits.2))
+}
 fn native_archive_slot(
     capacity: w::Capacity,
     puts: &[p::Capability],
@@ -212,11 +219,23 @@ fn native_archive_slot(
         let fields = receipt.fields();
         for (slot, put) in puts.iter().enumerate() {
             if fields.put_grant == put.grant().id {
-                used[slot].0 = used[slot].0.checked_add(1).ok_or(Error::Busy)?;
+                used[slot].0 = used[slot].0.checked_add(1).ok_or_else(|| {
+                    preflight::failure(
+                        preflight::Stage::SlotSelect,
+                        preflight::Reason::ReceiptCountOverflow,
+                        Error::Busy,
+                    )
+                })?;
                 used[slot].1 = used[slot]
                     .1
                     .checked_add(u64::from(fields.length))
-                    .ok_or(Error::Busy)?;
+                    .ok_or_else(|| {
+                        preflight::failure(
+                            preflight::Stage::SlotSelect,
+                            preflight::Reason::ReceiptBytesOverflow,
+                            Error::Busy,
+                        )
+                    })?;
             }
         }
     }
@@ -233,7 +252,13 @@ fn native_archive_slot(
                 .is_some_and(|n| n <= control.max_bytes),
     )?;
     let bytes = blobs.iter().try_fold(0u64, |total, blob| {
-        total.checked_add(blob.len() as u64).ok_or(Error::Busy)
+        total.checked_add(blob.len() as u64).ok_or_else(|| {
+            preflight::failure(
+                preflight::Stage::SlotSelect,
+                preflight::Reason::ArchiveBytesOverflow,
+                Error::Busy,
+            )
+        })
     })?;
     let slots: &[usize] = if capacity == w::Capacity::S18LabV1 {
         &[1, 0]
@@ -244,24 +269,31 @@ fn native_archive_slot(
         let grant = puts[slot].grant();
         let reserved_objects = u64::from(slot == 2);
         let reserved_bytes = if slot == 2 { control_bytes } else { 0 };
-        if blobs
-            .iter()
-            .all(|blob| blob.len() <= grant.max_object as usize)
-            && used[slot]
-                .0
-                .checked_add(blobs.len() as u64)
-                .and_then(|n| n.checked_add(reserved_objects))
-                .is_some_and(|n| n <= u64::from(grant.max_objects))
-            && used[slot]
-                .1
-                .checked_add(bytes)
-                .and_then(|n| n.checked_add(reserved_bytes))
-                .is_some_and(|n| n <= grant.max_bytes)
-        {
+        let (object_fit, count_fit, bytes_fit) = slot_eligibility(
+            blobs.iter().map(|b| b.len()).max().unwrap_or(0) as u64,
+            (blobs.len() as u64, bytes), used[slot], (reserved_objects, reserved_bytes),
+            (u64::from(grant.max_object), u64::from(grant.max_objects), grant.max_bytes));
+        preflight::slot(
+            slot,
+            (blobs.len() as u64, bytes),
+            used[slot],
+            (reserved_objects, reserved_bytes),
+            (
+                u64::from(grant.max_objects),
+                grant.max_bytes,
+                grant.max_object,
+            ),
+            (object_fit, count_fit, bytes_fit),
+        );
+        if object_fit && count_fit && bytes_fit {
             return Ok(slot);
         }
     }
-    Err(Error::Busy)
+    Err(preflight::failure(
+        preflight::Stage::SlotSelect,
+        preflight::Reason::NoEligibleWholeArchive,
+        Error::Busy,
+    ))
 }
 // All framing bounds come from the independently retained original Pair.
 // A request cannot negotiate capacity through its body or declared length.
@@ -549,6 +581,23 @@ fn assemble_driver_with_endpoints(
     }
     Ok(driver)
 }
+// Exact disposable fixture allocation at creation only. No retained/original
+// path, runtime selection, grant limit or serial allowance is changed.
+fn recovery_closure_capacity_fixture(root: &Path) -> bool {
+    root.file_name().is_some_and(|n| n == "f") && l::is_recovery_closure_fixture(root)
+}
+#[cfg(test)]
+#[test]
+fn closure_fixture_capacity_is_exact_and_fresh_only() {
+    let root = Path::new(l::PRIVATE_S17_RESUMPTION);
+    assert!(recovery_closure_capacity_fixture(&root.join("i23c02/f")));
+    for name in ["i23c01/f", "i23c02", "i23c02/f/send", "i23c02/f/../f"] {
+        assert!(!recovery_closure_capacity_fixture(&root.join(name)));
+    }
+    assert!(!recovery_closure_capacity_fixture(
+        &Path::new(l::PRIVATE_S23).join("rescue-01/p/send")
+    ));
+}
 fn provision(
     root: &Path,
     alice: PathBuf,
@@ -577,7 +626,7 @@ fn provision(
         root.join("rb"),
     ];
     let domain = |path: &Path, session, seed: &[u8; 32], delivery| {
-        if l::is_s19_path(root) {
+        if l::is_s19_path(root) || recovery_closure_capacity_fixture(root) {
             l::provision_s18_capacity_domain(
                 path,
                 network,
@@ -1227,25 +1276,30 @@ impl Driver {
             // bounds before admitting any part of this whole archive in either
             // domain. Grant limits and the proposed control allocation stay fixed.
             stage = "PARENT_PREFLIGHT";
+            let preflight_scope = preflight::Scope::enter();
             let current = self.native_parent(&dir, &binding)?;
             // Re-entry must compare an existing signed set with the exact retained
             // ciphertext length, not the prospective maximum used before sealing.
             // The original owner opens this control against the reconstructed
             // intent below, before any reserve/protect/publication operation.
             let control_path = dir.join("control");
-            let control_length = if control_path
-                .try_exists()
-                .map_err(|_| Error::StorageUnavailable)?
-            {
-                let control = l::read(
-                    &control_path,
-                    control_bytes(self.sender.pair.capacity) as usize,
-                )?;
-                l::need(!control.is_empty())?;
-                u32::try_from(control.len()).map_err(|_| Error::Invalid)?
-            } else {
-                control_bytes(self.sender.pair.capacity) as u32
-            };
+            let control_length = preflight::at(preflight::Stage::ControlLength, || {
+                Ok(
+                    if control_path
+                        .try_exists()
+                        .map_err(|_| Error::StorageUnavailable)?
+                    {
+                        let control = l::read(
+                            &control_path,
+                            control_bytes(self.sender.pair.capacity) as usize,
+                        )?;
+                        l::need(!control.is_empty())?;
+                        u32::try_from(control.len()).map_err(|_| Error::Invalid)?
+                    } else {
+                        control_bytes(self.sender.pair.capacity) as u32
+                    },
+                )
+            })?;
             let mut plans = Vec::with_capacity(2);
             for domain in 0..2 {
                 let (members, sets) = current.as_ref().map_or_else(
@@ -1257,80 +1311,108 @@ impl Driver {
                         )
                     },
                 );
-                l::need(
-                    members.len() + blobs.len() + 1 <= self.sender.pair.capacity.max_members()
-                        && sets.len() + blobs.len().div_ceil(8) + 1
-                            <= self.sender.pair.capacity.max_sets(),
-                )?;
+                preflight::at(preflight::Stage::ClosureBound, || {
+                    l::need(
+                        members.len() + blobs.len() + 1 <= self.sender.pair.capacity.max_members()
+                            && sets.len() + blobs.len().div_ceil(8) + 1
+                                <= self.sender.pair.capacity.max_sets(),
+                    )
+                })?;
                 let catalog = self.sender.catalog(domain)?;
                 let slot_path = dir.join(format!("archive-slot-{domain}"));
-                let slot = if slot_path
-                    .try_exists()
-                    .map_err(|_| Error::StorageUnavailable)?
-                {
-                    let raw = l::read(&slot_path, 1)?;
-                    let slot = usize::from(*raw.first().ok_or(Error::Denied)?);
-                    l::need(
-                        slot < 2 || self.sender.pair.capacity != w::Capacity::S18LabV1 && slot == 2,
-                    )?;
-                    slot
+                let slot_stage = if slot_path.exists() {
+                    preflight::Stage::SlotReuseRead
                 } else {
-                    // A pre-repair partial request without a durable slot has an
-                    // uncertain grant debit; do not guess another funding source.
-                    for ordinal in (0..blobs.len()).chain(std::iter::once(127)) {
-                        l::need(
-                            !dir.join(format!("request-{domain}-{ordinal:02}"))
-                                .try_exists()
-                                .map_err(|_| Error::StorageUnavailable)?,
-                        )?;
-                    }
-                    let slot = native_archive_slot(
-                        self.sender.pair.capacity,
-                        &self.sender.services[domain].puts,
-                        catalog.objects(),
-                        &blobs,
-                    )?;
-                    self.sender.stable(&slot_path, &[slot as u8])?;
-                    slot
+                    preflight::Stage::SlotSelect
                 };
-                let mut planned = Vec::new();
-                for (batch, chunk) in blobs.chunks(8).enumerate() {
+                let slot = preflight::at(slot_stage, || {
+                    Ok(
+                        if slot_path
+                            .try_exists()
+                            .map_err(|_| Error::StorageUnavailable)?
+                        {
+                            let raw = l::read(&slot_path, 1)?;
+                            let slot = usize::from(*raw.first().ok_or(Error::Denied)?);
+                            l::need(
+                                slot < 2
+                                    || self.sender.pair.capacity != w::Capacity::S18LabV1
+                                        && slot == 2,
+                            )?;
+                            slot
+                        } else {
+                            // A pre-repair partial request without a durable slot has an
+                            // uncertain grant debit; do not guess another funding source.
+                            for ordinal in (0..blobs.len()).chain(std::iter::once(127)) {
+                                l::need(
+                                    !dir.join(format!("request-{domain}-{ordinal:02}"))
+                                        .try_exists()
+                                        .map_err(|_| Error::StorageUnavailable)?,
+                                )?;
+                            }
+                            let slot = native_archive_slot(
+                                self.sender.pair.capacity,
+                                &self.sender.services[domain].puts,
+                                catalog.objects(),
+                                &blobs,
+                            )?;
+                            self.sender.stable(&slot_path, &[slot as u8])?;
+                            slot
+                        },
+                    )
+                })?;
+                let planned = preflight::at(preflight::Stage::ProposeSets, || {
+                    let mut planned = Vec::new();
+                    for (batch, chunk) in blobs.chunks(8).enumerate() {
+                        planned.push(self.sender.proposed_set(
+                            &dir,
+                            domain,
+                            batch,
+                            slot,
+                            chunk.iter().map(|b| b.len() as u32).collect(),
+                        )?);
+                    }
                     planned.push(self.sender.proposed_set(
                         &dir,
                         domain,
-                        batch,
-                        slot,
-                        chunk.iter().map(|b| b.len() as u32).collect(),
+                        127,
+                        2,
+                        vec![control_length],
                     )?);
-                }
-                planned.push(self.sender.proposed_set(
-                    &dir,
-                    domain,
-                    127,
-                    2,
-                    vec![control_length],
-                )?);
-                let mut missing = 0u64;
-                for ordinal in (0..blobs.len()).chain(std::iter::once(127)) {
-                    let request = self
-                        .sender
-                        .id(&dir.join(format!("request-{domain}-{ordinal:02}")))?;
-                    if !catalog
-                        .objects()
-                        .iter()
-                        .any(|receipt| receipt.fields().put_request == request)
-                    {
-                        missing = missing.checked_add(1).ok_or(Error::Busy)?;
+                    Ok(planned)
+                })?;
+                let missing = preflight::at(preflight::Stage::MissingCount, || {
+                    let mut missing = 0u64;
+                    for ordinal in (0..blobs.len()).chain(std::iter::once(127)) {
+                        let request = self
+                            .sender
+                            .id(&dir.join(format!("request-{domain}-{ordinal:02}")))?;
+                        if !catalog
+                            .objects()
+                            .iter()
+                            .any(|receipt| receipt.fields().put_request == request)
+                        {
+                            missing = missing.checked_add(1).ok_or_else(|| {
+                                preflight::failure(
+                                    preflight::Stage::MissingCount,
+                                    preflight::Reason::MissingCountOverflow,
+                                    Error::Busy,
+                                )
+                            })?;
+                        }
                     }
-                }
-                l::schedule_preflight_for_capacity(
-                    &catalog,
-                    &planned,
-                    missing,
-                    self.sender.pair.capacity,
-                )?;
+                    Ok(missing)
+                })?;
+                preflight::at(preflight::Stage::SchedulePreflight, || {
+                    l::schedule_preflight_for_capacity(
+                        &catalog,
+                        &planned,
+                        missing,
+                        self.sender.pair.capacity,
+                    )
+                })?;
                 plans.push((members, sets, slot));
             }
+            drop(preflight_scope);
             stage = "PLAN_CLOSURE";
             let mut closures = Vec::new();
             for (domain, (mut members, mut sets, slot)) in plans.iter().cloned().enumerate() {
@@ -1492,7 +1574,8 @@ impl Driver {
             self.publication_serial = serial;
             tx.encode()
         })();
-        #[cfg(test)]
+        // Fixed stage and unit error only. The selected S23 role is a release
+        // non-test executable, so test-only diagnostics lose the primary cause.
         if let Err(error) = &result {
             eprintln!("S23_NATIVE_PUBLICATION stage={stage} class={error:?}");
         }
@@ -2081,6 +2164,9 @@ fn provider(r: &mut l::Cursor<'_>) -> Result<()> {
 }
 fn run() -> Result<()> {
     let args: Vec<_> = std::env::args_os().collect();
+    if args.len() == 4 && args[1] == "--closure-snapshot" {
+        return closure_snapshot::capture(Path::new(&args[2]), Path::new(&args[3]));
+    }
     l::need(args.len() == 2)?;
     let raw = l::read(Path::new(&args[1]), 8192)?;
     if raw.starts_with(s23::TAG) {

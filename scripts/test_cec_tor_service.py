@@ -195,6 +195,51 @@ class ServiceBoundaryTests(unittest.TestCase):
                 service.inside(30, False, 'service-control-02')
             run.assert_not_called()
 
+    def test_full_start_preserves_stopped_logs_and_refuses_unsafe_inputs(self):
+        for mutation in ('valid', 'live', 'alias', 'permissions', 'archive'):
+            with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                nodes = root / 'net/nodes'
+                nodes.mkdir(parents=True, mode=0o700)
+                control = root / 'control'
+                control.mkdir(mode=0o700)
+                for index in range(9):
+                    node = nodes / f'{index:03}a'
+                    node.mkdir(mode=0o700)
+                    for name, raw in [('torrc', b'configuration'), ('state', b'state'),
+                                      ('identity', b'identity'), ('notice.log', b'Bootstrapped100'),
+                                      ('info.log', b'old descriptor'), ('tor.stdout', b'old stdout'),
+                                      ('tor.stderr', b'old stderr')]:
+                        (node / name).write_bytes(raw)
+                        (node / name).chmod(0o600)
+                original = {str(p.relative_to(root)): p.read_bytes() for p in nodes.glob('*/*')}
+                if mutation == 'alias':
+                    (nodes / '000a/notice.log').unlink()
+                    (nodes / '000a/notice.log').symlink_to(nodes / '000a/state')
+                if mutation == 'permissions':
+                    (nodes / '000a/notice.log').chmod(0o644)
+                if mutation == 'archive':
+                    (control / 'start-01-logs').mkdir(mode=0o700)
+                with patch.object(service.tor, 'RUN', root), \
+                     patch.object(service.os, 'readlink', return_value='/tools/tor' if mutation == 'live' else '/usr/bin/python3'):
+                    if mutation != 'valid':
+                        with self.assertRaises(RuntimeError):
+                            service.preserve_stopped_start_logs(control, 1)
+                        self.assertTrue((nodes / '008a/notice.log').exists())
+                        continue
+                    service.preserve_stopped_start_logs(control, 1)
+                for index in range(9):
+                    node = nodes / f'{index:03}a'
+                    for name in ('torrc', 'state', 'identity'):
+                        self.assertEqual((node / name).read_bytes(), original[str((node / name).relative_to(root))])
+                    for name in ('notice.log', 'info.log', 'tor.stdout', 'tor.stderr'):
+                        self.assertFalse((node / name).exists())
+                        self.assertEqual((control / f'start-01-logs/{index:02}-{name}').read_bytes(), original[str((node / name).relative_to(root))])
+                with patch.object(service.tor, 'RUN', root), \
+                     patch.object(service.os, 'readlink', return_value='/usr/bin/python3'):
+                    with self.assertRaisesRegex(RuntimeError, 'TOR_START_LOG_ARCHIVE'):
+                        service.preserve_stopped_start_logs(control, 1)
+
     def test_previous_namespace_pid_preserved_without_touching_state(self):
         node = self.state / 'net/nodes/000a'
         node.mkdir(parents=True, mode=0o700)
@@ -210,6 +255,47 @@ class ServiceBoundaryTests(unittest.TestCase):
         self.assertFalse((node / 'pid').exists())
         self.assertEqual((control / 'previous-namespace-pids/00.pid').read_bytes(), b'123\n')
         self.assertEqual((node / 'state').read_bytes(), b'retained-state')
+
+    def test_v2_preparation_requires_exact_snapshot_and_empty_private_client(self):
+        for mutation in ('matching', 'snapshot', 'nonempty', 'permissions', 'symlink'):
+            with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                nodes = root / 'net/nodes'
+                nodes.mkdir(parents=True, mode=0o700)
+                (root / 'topology.py').write_text('fixture topology')
+                common = ('Sandbox 1\nUseDefaultFallbackDirs 0\nServerDNSResolvConfFile /dev/null\n'
+                          'TestingTorNetwork 1\n')
+                for name in ('000a','001a','002a','003a','004r','005r','006r','007c','008h'):
+                    node = nodes / name
+                    node.mkdir(mode=0o700)
+                    suffix = 'SocksPort unix:/run/s23/socks OnionTrafficOnly IsolateSOCKSAuth\n' if name.endswith('c') else ''
+                    if name.endswith('h'):
+                        suffix = ''.join(f'HiddenServicePort {port} unix:/backends/p{port}.sock\n' for port in service.PORTS)
+                    (node / 'torrc').write_text(common + suffix)
+                paths = [root / 'topology.py', *sorted(nodes.glob('*/torrc'))]
+                old = {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
+                (root / 'service-config.json').write_text(json.dumps(old))
+                client = nodes / '007c/torrc'
+                before = client.read_bytes()
+                saved = root / 'service-v1-client-torrc'
+                saved.write_bytes(before if mutation != 'snapshot' else b'changed')
+                saved.chmod(0o600)
+                directory = root / 'client'
+                if mutation == 'symlink':
+                    target = root / 'other'; target.mkdir(mode=0o700); directory.symlink_to(target)
+                else:
+                    directory.mkdir(mode=0o700)
+                if mutation == 'nonempty': (directory / 'foreign').write_bytes(b'present')
+                if mutation == 'permissions': directory.chmod(0o755)
+                with patch.object(service.tor, 'RUN', root), patch.object(service.subprocess, 'run'):
+                    if mutation == 'matching':
+                        service.pinned_configuration(True, 2)
+                        service.pinned_configuration(False, 2)
+                        self.assertIn(b'/client/socks ', client.read_bytes())
+                    else:
+                        with self.assertRaises(RuntimeError): service.pinned_configuration(True, 2)
+                        self.assertEqual(client.read_bytes(), before)
+                        self.assertFalse((root / 'service-config-v2.json').exists())
 
     def test_authority_reachability_revision_preserves_previous_configuration(self):
         nodes = self.state / 'net/nodes'

@@ -4771,6 +4771,7 @@ fn wait_selected4_inclusion(
         )?;
         let pages = receiver.root.join("public-pages");
         let genesis = &run.adapter.f.genesis;
+        let replay_timing = crate::indexed_store::HistoryTiming::new("INCLUSION_REPLAY");
         let mut completed = cec_abci::incremental::begin_suffix(
             genesis,
             receiver
@@ -4793,6 +4794,7 @@ fn wait_selected4_inclusion(
             )
         })
         .map_err(|_| "S23_INCLUSION_REPLAY")?;
+        drop(replay_timing);
         need(Instant::now() < end, "S23_INCLUSION_TIMEOUT")?;
         if completed
             .applied(&tx)

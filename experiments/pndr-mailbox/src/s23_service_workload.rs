@@ -659,6 +659,30 @@ fn execute(root: &Path, socks: PathBuf, onion: String, total: Instant) -> Result
     Ok(())
 }
 
+fn closure_service_scope(root: &Path, socks: &Path) -> bool {
+    root == Path::new(l::PRIVATE_S23).join("rescue-01/q")
+        || (["c23l01/q", "c23l01/q2", "c23l01/q3", "c23l01/q4"].iter().any(|name| root == Path::new(l::PRIVATE_S23).join(name))
+            && socks == Path::new(l::PRIVATE_S23).join("c23l01/t/client/socks"))
+}
+#[cfg(test)]
+mod closure_scope_tests {
+    use super::*;
+    #[test]
+    fn fresh_service_scope_requires_exact_root_and_socket() {
+        let base = Path::new(l::PRIVATE_S23).join("c23l01");
+        let root = base.join("q"); let socks = base.join("t/client/socks");
+        assert!(closure_service_scope(&root, &socks));
+        assert!(closure_service_scope(&base.join("q2"), &socks));
+        assert!(closure_service_scope(&base.join("q3"), &socks));
+        assert!(closure_service_scope(&base.join("q4"), &socks));
+        for bad in [base.join("q5"), root.join("nested"), root.join("../q")] {
+            assert!(!closure_service_scope(&bad, &socks));
+        }
+        assert!(!closure_service_scope(&root, &base.join("other/client/socks")));
+        assert!(!closure_service_scope(&root, &socks.join("../socks")));
+    }
+}
+
 /// Wire input following PNDRS23D1 role15: exact q root, SOCKS socket, onion,
 /// then the controller's remaining total milliseconds (u32BE, at most3000000).
 /// Existing q content is never reopened, overwritten or treated as a fresh run.
@@ -671,7 +695,7 @@ pub(super) fn run(r: &mut l::Cursor<'_>) -> Result<()> {
     let remaining_millis = u32::from_be_bytes(r.array()?);
     r.end()?;
     l::need(
-        root == Path::new(l::PRIVATE_S23).join("rescue-01/q")
+        closure_service_scope(&root, &socks)
             && (1..=TOTAL_SECONDS * 1000).contains(&u64::from(remaining_millis)),
     )?;
     pndr_mailbox::private_root(&root)?;

@@ -494,9 +494,17 @@ def pinned_configuration(prepare, generation=1):
             old = 'SocksPort unix:/run/s23/socks OnionTrafficOnly IsolateSOCKSAuth'
             raw = client.read_text()
             tor.require(raw.count(old) == 1, 'TOR_ORIGINAL_SOCKS')
-            with (root / 'service-v1-client-torrc').open('x') as saved:
-                saved.write(raw)
-            (root / 'client').mkdir(mode=0o700)
+            saved_path = root / 'service-v1-client-torrc'
+            if saved_path.exists():
+                tor.require(retained_file(saved_path, 65536) == raw.encode(),
+                            'TOR_ORIGINAL_SOCKS_SNAPSHOT')
+            else:
+                with saved_path.open('x') as saved:
+                    saved.write(raw)
+            client_directory = root / 'client'
+            client_directory.mkdir(mode=0o700, exist_ok=True)
+            tor.private_directory(client_directory)
+            tor.require(not any(client_directory.iterdir()), 'TOR_PREPARE_CLIENT_NOT_EMPTY')
             client.write_text(raw.replace(old, old.replace('/socks ', '/client/socks ')))
             with next_pin.open('x') as output:
                 json.dump(current(), output, sort_keys=True)
@@ -569,6 +577,59 @@ def retire_previous_namespace_pids(control):
             path.rename(saved / f'{index:02}.pid')
 
 
+def preserve_stopped_start_logs(control, sequence):
+    """Keep each stopped process's logs out of fresh bootstrap observations.
+
+    Pinned Chutney scans entire notice/info logs, while Tor appends to them.
+    Historical100%/descriptor records must not establish a new process's
+    readiness. Preserve bytes; never change keys, state, caches or torrc pins.
+    """
+    tor.require(sequence in (1, 2), 'TOR_START_LOG_SEQUENCE')
+    for process in Path('/proc').iterdir():
+        if not process.name.isdecimal():
+            continue
+        try:
+            executable = os.readlink(process / 'exe')
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        tor.require(Path(executable).name != 'tor', 'TOR_NAMESPACE_ALREADY_RUNNING')
+    nodes = tor.RUN / 'net/nodes'
+    configs = sorted(nodes.glob('*/torrc'))
+    tor.require(len(configs) == 9, 'TOR_START_LOG_TOPOLOGY')
+    saved = control / f'start-{sequence:02}-logs'
+    tor.require(not saved.exists() and not saved.is_symlink(), 'TOR_START_LOG_ARCHIVE')
+    inputs = []
+    for index, config in enumerate(configs):
+        tor.private_directory(config.parent)
+        tor.require(not config.parent.is_symlink(), 'TOR_START_LOG_ALIAS')
+        for name in ('notice.log', 'info.log', 'tor.stdout', 'tor.stderr'):
+            path = config.parent / name
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            tor.require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                        and info.st_nlink == 1 and info.st_mode & 0o077 == 0
+                        and info.st_size <= 64 * 1024 * 1024, 'TOR_START_LOG_INPUT')
+            inputs.append((path, saved / f'{index:02}-{name}'))
+    saved.mkdir(mode=0o700)
+    for source, destination in inputs:
+        tor.require(not destination.exists(), 'TOR_START_LOG_ARCHIVE')
+        source.rename(destination)
+        fd = os.open(destination, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    # All old Tor processes have exited; make preservation durable before launch.
+    for directory in {control, saved, *(source.parent for source, _ in inputs)}:
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
 def inside(seconds, prepare, control_name, generation=1):
     os.umask(0o077)
     tor.require(socket.if_nameindex() == [(1, 'lo')]
@@ -588,6 +649,7 @@ def inside(seconds, prepare, control_name, generation=1):
 
     def start():
         nonlocal refresh_sequence
+        preserve_stopped_start_logs(control, refresh_sequence + 1)
         # Pinned Chutney uses a 300s internal per-phase bootstrap ceiling.
         # Let it produce its own terminal result before the outer process guard.
         for phase, limit in ((1, 330), (2, 330)):

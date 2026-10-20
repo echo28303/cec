@@ -225,8 +225,11 @@ pub(crate) fn advance_completed(
     completed: CompletedReplay,
     pages: &Path,
 ) -> Result<VerifiedIncremental> {
-    check_completed(&mut wallet.store, genesis, &completed)?;
-    wallet.store.begin_coherent_update()?;
+    history_stage(
+        "CHECK_COMPLETED",
+        check_completed(&mut wallet.store, genesis, &completed),
+    )?;
+    history_stage("BEGIN_UPDATE", wallet.store.begin_coherent_update())?;
     if let Err(error) = stage_public_effects(&mut wallet.store, genesis, completed, pages) {
         #[cfg(all(test, feature = "pndr-send-candidate"))]
         {
@@ -249,15 +252,34 @@ pub(crate) fn advance_completed(
         }
         // abort_coherent_update validates the actual selected head; an uncertain
         // publication stays a hard failure and cannot be reported as rollback.
-        history_stage("ABORT", wallet.store.abort_coherent_update())
-            .map_err(|_| WalletError::JournalRollback)?;
-        return Err(error);
+        return finish_failed_update(error, wallet.store.abort_coherent_update());
     }
     history_stage(
         "VIEW_RESTORE",
         VerifiedIncremental::restore(genesis, wallet.store.joint_head()?, pages)
             .map_err(|_| WalletError::History),
     )
+}
+
+fn finish_failed_update<T>(primary: WalletError, abort: Result<()>) -> Result<T> {
+    // Record both outcomes; an uncertain abort retains its existing error
+    // precedence. It is never interpreted as a successful rollback.
+    crate::indexed_store::history_failure("PRIMARY", &primary);
+    history_stage("ABORT", abort).map_err(|_| WalletError::JournalRollback)?;
+    Err(primary)
+}
+
+#[cfg(test)]
+#[test]
+fn inclusion_secondary_abort_preserves_fail_closed_precedence() {
+    assert!(matches!(
+        finish_failed_update::<()>(WalletError::Io, Err(WalletError::PersistenceUncertain)),
+        Err(WalletError::JournalRollback)
+    ));
+    assert!(matches!(
+        finish_failed_update::<()>(WalletError::Io, Ok(())),
+        Err(WalletError::Io)
+    ));
 }
 
 /// Resume the exact already durable unselected history publication. The target
@@ -318,6 +340,26 @@ fn check_completed(
     genesis: &ApplicationGenesis,
     completed: &CompletedReplay,
 ) -> Result<()> {
+    check_completed_metadata(store, genesis, completed)?;
+    let head = store.joint_head()?;
+    match completed.source_public_record_hash() {
+        Some(source)
+            if head
+                .public_record_hash()
+                .map_err(|_| WalletError::History)?
+                == source => {}
+        None if head.selection_hash().map_err(|_| WalletError::History)?
+            == completed.source_selection_hash() => {}
+        _ => return Err(WalletError::JournalRollback),
+    }
+    Ok(())
+}
+
+fn check_completed_metadata(
+    store: &mut WalletStore,
+    genesis: &ApplicationGenesis,
+    completed: &CompletedReplay,
+) -> Result<()> {
     if !genesis.ledger().descriptor().is_pndr_public_candidate()
         || completed.context() != genesis.ledger().context()
         || completed.genesis_hash() != genesis.ledger().genesis_hash()
@@ -339,17 +381,6 @@ fn check_completed(
     {
         return Err(WalletError::History);
     }
-    let head = store.joint_head()?;
-    match completed.source_public_record_hash() {
-        Some(source)
-            if head
-                .public_record_hash()
-                .map_err(|_| WalletError::History)?
-                == source => {}
-        None if head.selection_hash().map_err(|_| WalletError::History)?
-            == completed.source_selection_hash() => {}
-        _ => return Err(WalletError::JournalRollback),
-    }
     Ok(())
 }
 
@@ -359,7 +390,23 @@ fn stage_public_effects(
     mut completed: CompletedReplay,
     _pages: &Path,
 ) -> Result<()> {
-    check_completed(store, genesis, &completed)?;
+    history_stage(
+        "CHECK_COMPLETED",
+        check_completed(store, genesis, &completed),
+    )?;
+    completed = stage_public_effect_rows(store, genesis, completed)?;
+    // Existing floor validation and the real native candidate publication fence
+    // remain mandatory even for an empty suffix.
+    history_stage("SELECT_COMPLETED", store.select_completed_scan(completed))?;
+    Ok(())
+}
+
+fn stage_public_effect_rows(
+    store: &mut WalletStore,
+    genesis: &ApplicationGenesis,
+    mut completed: CompletedReplay,
+) -> Result<CompletedReplay> {
+    check_completed_metadata(store, genesis, &completed)?;
     let start = store.metadata()?.public_scan_count;
     let context = completed.context();
     let payment_context = PaymentContext {
@@ -423,25 +470,105 @@ fn stage_public_effects(
                 return Err(WalletError::History);
             }
         }
-        store.stage_payment_position(
-            row.tx,
-            &PaymentPositionData {
-                global_index: index,
-                height: row.height,
-                index: row.index,
-                first_position: row.first_position,
-            },
+        history_stage(
+            "PAYMENT_POSITION",
+            store.stage_payment_position(
+                row.tx,
+                &PaymentPositionData {
+                    global_index: index,
+                    height: row.height,
+                    index: row.index,
+                    first_position: row.first_position,
+                },
+            ),
         )?;
         // Genuine public spends remove availability only. Existing reservations,
         // intents and permanent note history are never cleared or reconstructed.
-        store.stage_scan_chunk(
-            &[],
-            payment.nullifiers(),
-            index.checked_add(1).ok_or(WalletError::Arithmetic)?,
+        history_stage(
+            "SCAN_CHUNK",
+            store.stage_scan_chunk(
+                &[],
+                payment.nullifiers(),
+                index.checked_add(1).ok_or(WalletError::Arithmetic)?,
+            ),
         )?;
     }
-    // Existing floor validation and the real native candidate publication fence
-    // remain mandatory even for an empty suffix.
-    store.select_completed_scan(completed)?;
-    Ok(())
+    Ok(completed)
+}
+
+/// Supported prospective recovery. Signed public history and compatible public
+/// page repositories are required retained dependencies, not serialized permits.
+#[cfg(feature = "pndr-recovery-candidate")]
+pub(crate) fn reopen_publication_with_history(
+    indexed: &Path,
+    keyring: &Path,
+    wallet: Id,
+    genesis: &ApplicationGenesis,
+    paths: &HistoryPaths<'_>,
+    authority: std::sync::Arc<cec_abci::pndr_publication::Authority>,
+) -> Result<(WalletV2, VerifiedIncremental)> {
+    let c = genesis.ledger().context();
+    let context = Context {
+        network: c.network,
+        config: c.config,
+        genesis: genesis.ledger().genesis_hash(),
+        profile: c.profile,
+    };
+    match OpenedJointHead::open_publication(
+        keyring,
+        &indexed.join("objects"),
+        context.clone(),
+        wallet,
+        authority.clone(),
+    ) {
+        Ok(head) => {
+            let store = WalletStore::open_joint(indexed, head)?;
+            let view = VerifiedIncremental::restore(genesis, store.joint_head()?, paths.pages)
+                .map_err(|_| WalletError::History)?;
+            return Ok((WalletV2::from_store(store), view));
+        }
+        Err(cec_abci::joint_head::Error::Stale | cec_abci::joint_head::Error::Poisoned) => (),
+        Err(_) => return Err(WalletError::JournalRollback),
+    }
+    let recovery = cec_abci::joint_head::OpenedHistoryRecovery::open(
+        keyring,
+        &indexed.join("objects"),
+        context.clone(),
+        wallet,
+        authority,
+    )
+    .map_err(|_| WalletError::JournalRollback)?;
+    let parent = recovery
+        .parent_snapshot()
+        .map_err(|_| WalletError::JournalRollback)?;
+    let target = recovery
+        .target_snapshot()
+        .map_err(|_| WalletError::JournalRollback)?;
+    let (overlay, target_reader) = IndexedStore::history_overlay_pair(&recovery)?;
+    let mut store = WalletStore::history_overlay_store(overlay)?;
+    let completed = incremental::begin_history_recovery(genesis, &recovery, paths.pages)
+        .map_err(|_| WalletError::History)?
+        .replay(
+            genesis,
+            paths.pages,
+            paths.helper,
+            paths.engine_genesis,
+            paths.blocks,
+            target.height,
+        )
+        .map_err(|_| WalletError::History)?;
+    if completed.source_selection_hash() != <Id>::from(Sha256::digest(&parent.selected_head))
+        || completed.height() != target.height
+    {
+        return Err(WalletError::JournalRollback);
+    }
+    let mut completed = stage_public_effect_rows(&mut store, genesis, completed)?;
+    store.finish_history_overlay(&mut completed, target_reader, &context, wallet)?;
+    let head = recovery
+        .finish(completed)
+        .map_err(|_| WalletError::JournalRollback)?;
+    let store = WalletStore::open_joint(indexed, head)?;
+    let view = VerifiedIncremental::restore(genesis, store.joint_head()?, paths.pages)
+        .map_err(|_| WalletError::History)?;
+    Ok((WalletV2::from_store(store), view))
 }

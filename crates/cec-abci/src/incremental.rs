@@ -144,60 +144,12 @@ impl VerifiedIncremental {
         let data = head
             .continuation()
             .map_err(|_| ReplayError::ProtectedState)?;
-        check_context(genesis, &data)?;
-        if <Id>::from(Sha256::digest(&data.paged_descriptor)) != data.paged_descriptor_sha {
-            return Err(ReplayError::ProtectedState);
-        }
-        let descriptor = PagedStateDescriptor::decode(&data.paged_descriptor)?;
-        if descriptor.context() != genesis.ledger().context()
-            || descriptor.genesis() != genesis.ledger().genesis_hash()
-            || descriptor.height() != data.height
-            || descriptor.state_hash() != data.app_hash
-            || descriptor.encode()? != data.paged_descriptor
-        {
-            return Err(ReplayError::ProtectedState);
-        }
-        let ledger = open_from_genesis(directory, genesis, &descriptor)?;
-        let prefix = NativePrefix::from_protected(head, genesis)?;
-        if data.height > 0
-            && genesis.ledger().descriptor().swaps_enabled()
-            && ledger.block_context()
-                != (cec_core::block_context::BlockContext {
-                    height: data.height,
-                    time: Some(prefix.consensus_time()),
-                })
-        {
-            return Err(ReplayError::ProtectedState);
-        }
-        let mut evidence = evidence_store(directory, genesis)?;
-        let evidence_root = storage(Root::decode(&data.block_evidence_descriptor))?;
-        if evidence_root.count() != data.height
-            || evidence_root.encode() != data.block_evidence_descriptor
-        {
-            return Err(ReplayError::ProtectedState);
-        }
-        check_retained_root_bindings(&descriptor, &evidence_root, &data)?;
-        // Access validates the root's own store/context/namespace and complete
-        // dense coverage. Genesis has an empty dense root, checked through page.
-        storage(evidence.page(&evidence_root, &[], None, 1))?;
-        if data.height > 0 {
-            let last = evidence_at(&mut evidence, &evidence_root, data.height)?;
-            if last.state_hash != data.app_hash
-                || last.block_hash != data.block_hash
-                || last.result_hash != data.result_hash
-                || last.validator_hash != data.validators_hash
-                || last.consensus_time
-                    != genesis
-                        .ledger()
-                        .descriptor()
-                        .swaps_enabled()
-                        .then(|| prefix.consensus_time())
-            {
-                return Err(ReplayError::ProtectedState);
-            }
-        } else if data.app_hash != genesis.ledger().state_hash() {
-            return Err(ReplayError::ProtectedState);
-        }
+        let RestoredPublic {
+            ledger,
+            prefix,
+            evidence,
+            evidence_root,
+        } = restore_public(genesis, &data, directory)?;
         if head
             .selection_hash()
             .map_err(|_| ReplayError::ProtectedState)?
@@ -412,6 +364,116 @@ impl VerifiedIncremental {
         self.check_current()?;
         result
     }
+}
+
+struct RestoredPublic {
+    ledger: PagedLedger,
+    prefix: NativePrefix,
+    evidence: PageStore,
+    evidence_root: Root,
+}
+fn restore_public(
+    genesis: &ApplicationGenesis,
+    data: &joint_head::RetainedReplay,
+    directory: &Path,
+) -> Result<RestoredPublic, ReplayError> {
+    check_context(genesis, &data)?;
+    if <Id>::from(Sha256::digest(&data.paged_descriptor)) != data.paged_descriptor_sha {
+        return Err(ReplayError::ProtectedState);
+    }
+    let descriptor = PagedStateDescriptor::decode(&data.paged_descriptor)?;
+    if descriptor.context() != genesis.ledger().context()
+        || descriptor.genesis() != genesis.ledger().genesis_hash()
+        || descriptor.height() != data.height
+        || descriptor.state_hash() != data.app_hash
+        || descriptor.encode()? != data.paged_descriptor
+    {
+        return Err(ReplayError::ProtectedState);
+    }
+    let ledger = open_from_genesis(directory, genesis, &descriptor)?;
+    let prefix = NativePrefix::from_retained(data, genesis)?;
+    if data.height > 0
+        && genesis.ledger().descriptor().swaps_enabled()
+        && ledger.block_context()
+            != (cec_core::block_context::BlockContext {
+                height: data.height,
+                time: Some(prefix.consensus_time()),
+            })
+    {
+        return Err(ReplayError::ProtectedState);
+    }
+    let mut evidence = evidence_store(directory, genesis)?;
+    let evidence_root = storage(Root::decode(&data.block_evidence_descriptor))?;
+    if evidence_root.count() != data.height
+        || evidence_root.encode() != data.block_evidence_descriptor
+    {
+        return Err(ReplayError::ProtectedState);
+    }
+    check_retained_root_bindings(&descriptor, &evidence_root, &data)?;
+    // Access validates the root's own store/context/namespace and complete
+    // dense coverage. Genesis has an empty dense root, checked through page.
+    storage(evidence.page(&evidence_root, &[], None, 1))?;
+    if data.height > 0 {
+        let last = evidence_at(&mut evidence, &evidence_root, data.height)?;
+        if last.state_hash != data.app_hash
+            || last.block_hash != data.block_hash
+            || last.result_hash != data.result_hash
+            || last.validator_hash != data.validators_hash
+            || last.consensus_time
+                != genesis
+                    .ledger()
+                    .descriptor()
+                    .swaps_enabled()
+                    .then(|| prefix.consensus_time())
+        {
+            return Err(ReplayError::ProtectedState);
+        }
+    } else if data.app_hash != genesis.ledger().state_hash() {
+        return Err(ReplayError::ProtectedState);
+    }
+    Ok(RestoredPublic {
+        ledger,
+        prefix,
+        evidence,
+        evidence_root,
+    })
+}
+/// Exact historical-parent replay only. This never creates an ordinary live
+/// VerifiedIncremental or ProtectedReadLease over a provider-stale parent.
+pub fn begin_history_recovery(
+    genesis: &ApplicationGenesis,
+    recovery: &joint_head::OpenedHistoryRecovery,
+    directory: &Path,
+) -> Result<ReplayStart, ReplayError> {
+    let lease = recovery
+        .read_lease()
+        .map_err(|_| ReplayError::ProtectedState)?;
+    let data = recovery
+        .continuation()
+        .map_err(|_| ReplayError::ProtectedState)?;
+    let RestoredPublic {
+        ledger,
+        prefix,
+        evidence,
+        evidence_root,
+    } = restore_public(genesis, &data, directory)?;
+    lease.check().map_err(|_| ReplayError::ProtectedState)?;
+    let basis = ReplayBasis {
+        selection_hash: recovery.source_hash(),
+        public_record_hash: Some(recovery.source_public()),
+        height: ledger.height(),
+        app_hash: ledger.state_hash(),
+        context: ledger.context(),
+        genesis_hash: genesis.ledger().genesis_hash(),
+    };
+    Ok(ReplayStart {
+        basis,
+        ledger,
+        prefix,
+        evidence,
+        evidence_root,
+        header_previous_app_hash: data.header_previous_app_hash,
+    })
 }
 
 /// Read-only public work basis, minted only from a selected protected view.

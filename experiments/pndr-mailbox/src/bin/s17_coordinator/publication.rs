@@ -732,7 +732,7 @@ fn checked_native_parent(
             &sender.pair,
         )?
     } else {
-        let current = sender.current()?;
+        let current = preflight::at(preflight::Stage::ParentInitial, || sender.current())?;
         certificate(&sender.pair, &current)?;
         l::need(current.statement.native.head == binding.parent)?;
         sender.stable(&path, &current.encode()?)?;
@@ -749,7 +749,7 @@ fn checked_native_parent(
             && current.statement.generation == writer.generation
             && current.statement.session == writer.session,
     )?;
-    let selected = sender.current()?;
+    let selected = preflight::at(preflight::Stage::ParentRechecked, || sender.current())?;
     certificate(&sender.pair, &selected)?;
     // A durable old COMMIT never gives a fenced writer a new local permit.
     l::need(

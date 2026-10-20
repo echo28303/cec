@@ -1755,15 +1755,18 @@ impl Coordinator {
     fn catalog(&self, i: usize) -> Result<c::VerifiedCatalogPrefix> {
         let service = &self.services[i];
         let e = &service.catalog;
+        let (head, mut verifier) = s17::preflight::at(s17::preflight::Stage::CatalogHead, || {
         let challenge = l::random()?;
         let request = c::request(1, e.discover(), challenge, &[])?;
         let response = l::exchange(&service.endpoint, &request, c::MAX_RESPONSE11)?;
         let raw = c::response_body(&response, 1, &challenge)?;
         let head = c::Head::verify(raw, e, &challenge, &self.m)?;
-        let mut verifier = c::Verifier::begin(e.clone(), raw, challenge, None, &self.m)
+        let verifier = c::Verifier::begin(e.clone(), raw, challenge, None, &self.m)
             .map_err(|_| Error::Denied)?;
+        Ok((head,verifier)) })?;
         let mut offset = 0;
         while offset < head.count() {
+            s17::preflight::at(s17::preflight::Stage::CatalogPage, || {
             let query = l::random()?;
             let limit = e.discover().max_page();
             let request = c::request(2, e.discover(), query, &c::page_body(&head, offset, limit))?;
@@ -1773,6 +1776,7 @@ impl Coordinator {
                 .accept(raw, query, limit, &self.m)
                 .map_err(|_| Error::Denied)?;
             offset = (offset + u64::from(limit)).min(head.count());
+            Ok(()) })?;
         }
         verifier.finish().map_err(|_| Error::Denied)
     }
