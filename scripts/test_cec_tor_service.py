@@ -81,6 +81,9 @@ class ServiceBoundaryTests(unittest.TestCase):
     def test_renewed_wallet_repair_mounts_prospective_native_selection_on_both_sides(self):
         self.check_retained_lifetime('renewed-02', 'renewed-02')
 
+    def test_pending_history_repair_mounts_prospective_native_selection_on_both_sides(self):
+        self.check_retained_lifetime('renewed-03', 'renewed-03')
+
     def check_retained_lifetime(self, runtime_suffix, review_suffix, selection_suffix=None):
         control = self.root / 'control'
         control.mkdir(mode=0o700)

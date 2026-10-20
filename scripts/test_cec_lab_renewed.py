@@ -22,6 +22,8 @@ RENEWED_SELECTION = "native-runtime-rescue-renewed-01.json"
 RENEWED_REVIEW = "runtime-selection-review-renewed-01.json"
 RENEWED_SELECTION02 = "native-runtime-rescue-renewed-02.json"
 RENEWED_REVIEW02 = "runtime-selection-review-renewed-02.json"
+RENEWED_SELECTION03 = "native-runtime-rescue-renewed-03.json"
+RENEWED_REVIEW03 = "runtime-selection-review-renewed-03.json"
 
 
 def subject_code():
@@ -128,7 +130,8 @@ class RenewedAdmissionTests(unittest.TestCase):
         return path
 
     def test_exact_renewed_pair_and_authority(self):
-        for selection,review in ((RENEWED_SELECTION,RENEWED_REVIEW), (RENEWED_SELECTION02,RENEWED_REVIEW02)):
+        for selection,review in ((RENEWED_SELECTION,RENEWED_REVIEW), (RENEWED_SELECTION02,RENEWED_REVIEW02),
+                                 (RENEWED_SELECTION03,RENEWED_REVIEW03)):
             with self.subTest(selection=selection):
                 selected = self.select(selection,review)
                 self.assertEqual(self.run.runtime_selection["path"], str(selected))
@@ -143,8 +146,9 @@ class RenewedAdmissionTests(unittest.TestCase):
             (RENEWED_SELECTION, "unrelated-review.json", "S23_RUNTIME_REVIEW_FILE"),
             (RENEWED_SELECTION02, RENEWED_REVIEW, "S23_RUNTIME_REVIEW_FILE"),
             (RENEWED_SELECTION02, "runtime-selection-review-09.json", "S23_RENEWED_RUNTIME_REVIEW_FILE"),
-            ("native-runtime-rescue-renewed-03.json", "runtime-selection-review-09.json", "S23_RENEWED_RUNTIME_SELECTION"),
-            ("native-runtime-rescue-renewed-03.json", "runtime-selection-review-renewed-03.json", "S23_RENEWED_RUNTIME_SELECTION"),
+            (RENEWED_SELECTION03, RENEWED_REVIEW02, "S23_RUNTIME_REVIEW_FILE"),
+            (RENEWED_SELECTION03, "runtime-selection-review-09.json", "S23_RENEWED_RUNTIME_REVIEW_FILE"),
+            ("native-runtime-rescue-renewed-04.json", "runtime-selection-review-renewed-04.json", "S23_RENEWED_RUNTIME_SELECTION"),
         ):
             with self.subTest(selection=selection, review=review):
                 with self.assertRaisesRegex(self.subject.LabError, "^" + code + "$"):
@@ -155,7 +159,7 @@ class RenewedAdmissionTests(unittest.TestCase):
             self.select(RENEWED_SELECTION02, "runtime-selection-review.json", explicit=False)
 
     def test_prospective_selection_requires_renewed_authority(self):
-        self.select(RENEWED_SELECTION02,RENEWED_REVIEW02)
+        self.select(RENEWED_SELECTION03,RENEWED_REVIEW03)
         original = copy.deepcopy(self.authority)
         original["completion_amendment"]["owner_prompt_sha256"] = "wrong"
         self.write(self.authority_path, original)
@@ -168,7 +172,7 @@ class RenewedAdmissionTests(unittest.TestCase):
     def test_prospective_selection_preserves_strict_current_source_binding(self):
         self.write(self.root/"source-fixture.txt", b"changed disposable provenance")
         with self.assertRaisesRegex(self.subject.LabError, "^S23_RUNTIME_SOURCE_CHANGED$"):
-            self.select(RENEWED_SELECTION02,RENEWED_REVIEW02)
+            self.select(RENEWED_SELECTION03,RENEWED_REVIEW03)
 
     def test_renewed_amendment_flags_and_prompt_required(self):
         self.select()

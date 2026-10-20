@@ -86,6 +86,8 @@ struct Config {
     #[serde(default)]
     exact_history_resume: Option<ExactHistoryResume>,
     #[serde(default)]
+    pending_history_resume: Option<ExactHistoryResume>,
+    #[serde(default)]
     selected_history_resume: Option<SelectedHistoryResume>,
     #[serde(default)]
     selected4_completion: bool,
@@ -554,6 +556,53 @@ fn wait(p: &Path) -> Check {
     Ok(())
 }
 impl Config {
+    fn pending_history_resume_layout(&self, phase: &str) -> Check<bool> {
+        let Some(candidate) = &self.pending_history_resume else {
+            return Ok(false);
+        };
+        need(
+            self.root == Path::new(RESCUE_SCOPE)
+                && self.providers == self.root.join("p")
+                && self.lab_run == self.root.join("n")
+                && self.coordinator == self.root.join("p/c.sock")
+                && phase == "complete_retained_submission"
+                && self.selected4_completion
+                && !self.selected_completion_tail
+                && self.exact_history_resume.is_none()
+                && self.bootstrap_retained.is_some()
+                && self.completion_work.is_some()
+                && self.completion_index.is_some()
+                && self
+                    .selected_history_resume
+                    .as_ref()
+                    .is_some_and(|selected| {
+                        selected.directory == self.root.join("p/send/native-4")
+                    })
+                && candidate.directory == self.root.join("p/send/native-5"),
+            "S23_PENDING_HISTORY_LAYOUT",
+        )?;
+        completion_layout(
+            &self.root,
+            self.completion_work.as_deref(),
+            self.completion_index,
+        )?;
+        for hash in [
+            &candidate.statement_sha256,
+            &candidate.descriptor_sha256,
+            &candidate.archive_sha256,
+        ] {
+            id(hash)?;
+        }
+        Ok(true)
+    }
+    fn pending_history_resume_mode(&self) -> Check<bool> {
+        if self.pending_history_resume.is_none() {
+            return Ok(false);
+        }
+        self.pending_history_resume_layout(
+            &std::env::var("CEC_PNDR_S23_PHASE").map_err(|_| "S23_PHASE")?,
+        )
+    }
     fn selected_completion_tail_layout(&self, phase: &str) -> Check<bool> {
         if !self.selected_completion_tail {
             return Ok(false);
@@ -574,6 +623,7 @@ impl Config {
                     })
                 && !self.selected4_completion
                 && self.exact_history_resume.is_none()
+                && self.pending_history_resume.is_none()
                 && self.selected_history_resume.is_none()
                 && self.completion_work.is_none()
                 && self.completion_index.is_none()
@@ -706,6 +756,7 @@ impl Config {
             self.selected_history_resume.is_some(),
         )?;
         self.selected4_completion_mode()?;
+        self.pending_history_resume_mode()?;
         self.selected_completion_tail_mode()?;
         if let Some(candidate) = &self.selected_history_resume {
             selected_history_resume_layout_mode(
@@ -2735,6 +2786,29 @@ fn verify_bootstrap_retained_complete(c: &Config) -> Check {
     Ok(())
 }
 
+fn read_history_resume_pin(
+    candidate: &ExactHistoryResume,
+    leaf: &str,
+    maximum: usize,
+    expected: &str,
+) -> Check<Zeroizing<Vec<u8>>> {
+    let raw = read_private(&candidate.directory.join(leaf), maximum)?;
+    need(digest(&raw) == id(expected)?, "S23_EXACT_HISTORY_PIN")?;
+    Ok(raw)
+}
+fn exact_history_statement_matches(
+    statement: &cec_core::pndr_publication::Statement,
+    pair: [u8; 32],
+    source: [u8; 32],
+) -> Check {
+    need(
+        statement.kind == PUBLISH
+            && statement.pair == pair
+            && statement.native.command_kind == 2
+            && statement.native.parent == source,
+        "S23_EXACT_HISTORY_STATEMENT",
+    )
+}
 fn exact_retained_history_candidate(
     c: &Config,
     adapter: &Adapter,
@@ -2746,11 +2820,19 @@ fn exact_retained_history_candidate(
         .exact_history_resume
         .as_ref()
         .ok_or("S23_EXACT_HISTORY_REQUIRED")?;
-    let read_pinned = |leaf: &str, maximum: usize, expected: &str| -> Check<Zeroizing<Vec<u8>>> {
-        let raw = read_private(&candidate.directory.join(leaf), maximum)?;
-        need(digest(&raw) == id(expected)?, "S23_EXACT_HISTORY_PIN")?;
-        Ok(raw)
-    };
+    retained_history_candidate(c, adapter, bootstrap, store, work, candidate, false)
+}
+fn retained_history_candidate(
+    c: &Config,
+    adapter: &Adapter,
+    bootstrap: &Bootstrap,
+    store: &mut WalletStore,
+    work: &Path,
+    candidate: &ExactHistoryResume,
+    pending: bool,
+) -> Check<crate::indexed_store::RetainedHistoryCandidate> {
+    let read_pinned =
+        |leaf, maximum, expected| read_history_resume_pin(candidate, leaf, maximum, expected);
     let raw = read_pinned(
         "statement",
         bootstrap.pair.capacity.max_statement(),
@@ -2759,22 +2841,56 @@ fn exact_retained_history_candidate(
     let statement =
         cec_core::pndr_publication::Statement::parse_for_capacity(&raw, bootstrap.pair.capacity)
             .map_err(|_| "S23_EXACT_HISTORY_STATEMENT")?;
-    need(
-        statement.kind == PUBLISH
-            && statement.pair
-                == bootstrap
-                    .pair
-                    .identity()
-                    .map_err(|_| "S23_EXACT_HISTORY_PAIR")?
-            && statement.native.command_kind == 2
-            && statement.native.parent
-                == store
-                    .joint_head()
-                    .map_err(|_| "S23_EXACT_HISTORY_SOURCE")?
-                    .selection_hash()
-                    .map_err(|_| "S23_EXACT_HISTORY_SOURCE")?,
-        "S23_EXACT_HISTORY_STATEMENT",
+    exact_history_statement_matches(
+        &statement,
+        bootstrap
+            .pair
+            .identity()
+            .map_err(|_| "S23_EXACT_HISTORY_PAIR")?,
+        store
+            .joint_head()
+            .map_err(|_| "S23_EXACT_HISTORY_SOURCE")?
+            .selection_hash()
+            .map_err(|_| "S23_EXACT_HISTORY_SOURCE")?,
     )?;
+    if pending {
+        need(
+            c.pending_history_resume_mode()?,
+            "S23_PENDING_HISTORY_LAYOUT",
+        )?;
+        // Admission must still describe the original current native4 writer.
+        // A provider-advanced/local-old case is not repaired by this DATA path.
+        store
+            .check_native_writable()
+            .map_err(|_| "S23_PENDING_HISTORY_CURRENT_WRITER")?;
+        let selected = c
+            .selected_history_resume
+            .as_ref()
+            .ok_or("S23_SELECTED_HISTORY_REQUIRED")?;
+        let raw = read_private(
+            &selected.directory.join("committed"),
+            bootstrap.pair.capacity.max_body(),
+        )?;
+        need(
+            digest(&raw) == id(&selected.committed_sha256)?,
+            "S23_PENDING_HISTORY_PARENT",
+        )?;
+        let original_parent = recovery::committed(&raw, &bootstrap.pair)?;
+        let saved_parent = recovery::committed(
+            &read_private(
+                &candidate.directory.join("parent-committed"),
+                bootstrap.pair.capacity.max_body(),
+            )?,
+            &bootstrap.pair,
+        )?;
+        need(
+            original_parent.statement() == saved_parent.statement()
+                && statement.native.parent == original_parent.statement().native.head
+                && statement.generation == original_parent.statement().generation
+                && statement.session == original_parent.statement().session,
+            "S23_PENDING_HISTORY_PARENT",
+        )?;
+    }
     let descriptor = read_pinned("descriptor", 24576, &candidate.descriptor_sha256)?;
     let archive = read_pinned("archive", 4 * 1024 * 1024, &candidate.archive_sha256)?;
     need(
@@ -2812,17 +2928,22 @@ fn exact_retained_history_candidate(
     let capsule = read_private(&candidate.directory.join("capsule"), 5623)?;
     let stream = read_private(&candidate.directory.join("stream"), 1_500_000)?;
     let parts = stream.chunks(65536).map(<[u8]>::to_vec).collect::<Vec<_>>();
-    let guarded = adapter
-        .archive
-        .recover_existing_sender_archive(
-            &original,
-            &backend,
-            &capsule,
-            &parts,
-            work,
-            &work.join("quarantine"),
-        )
-        .map_err(|_| "S23_EXACT_HISTORY_OWNER_ARCHIVE")?;
+    let quarantine = work.join("quarantine");
+    let recover = if selected_phase_reentry(&quarantine, pending)? {
+        PinnedArchiveWorker::resume_existing_sender_archive
+    } else {
+        PinnedArchiveWorker::recover_existing_sender_archive
+    };
+    let guarded = recover(
+        &adapter.archive,
+        &original,
+        &backend,
+        &capsule,
+        &parts,
+        work,
+        &quarantine,
+    )
+    .map_err(|_| "S23_EXACT_HISTORY_OWNER_ARCHIVE")?;
     guarded
         .retained_history_candidate(
             store,
@@ -3827,6 +3948,7 @@ struct OpenedRetainedSender {
     native: Arc<cec_abci::pndr_publication::Authority>,
     ordered_archive: Vec<Vec<u8>>,
     projection: Zeroizing<Vec<u8>>,
+    pending_history_installed: bool,
 }
 fn open_retained_sender(
     c: &Config,
@@ -3988,6 +4110,7 @@ fn open_retained_sender(
         native,
         ordered_archive,
         projection,
+        pending_history_installed: false,
     })
 }
 
@@ -4192,6 +4315,7 @@ fn open_selected_retained_sender(
         native,
         ordered_archive,
         projection,
+        pending_history_installed: false,
     })
 }
 fn resume_bootstrap_sender(
@@ -4206,6 +4330,7 @@ fn resume_bootstrap_sender(
         native,
         ordered_archive,
         projection,
+        ..
     } = open_retained_sender(c, adapter, b, selection, work)?;
     let command = signed.command;
     let mut prepared = if rescue_retained_complete(c) {
@@ -5007,6 +5132,94 @@ fn completion_descendant(
     Err("S23_REENTRY_NATIVE_CHAIN")
 }
 
+fn pending_history_installed_binding(
+    statement: &cec_core::pndr_publication::Statement,
+    committed: &cec_core::pndr_publication::Committed,
+    current: &cec_core::pndr_publication::Statement,
+    history: &[cec_core::pndr_publication::Committed],
+) -> Check {
+    need(
+        committed.statement() == statement
+            && current.kind == PUBLISH
+            && current.generation == statement.generation
+            && current.session == statement.session
+            && history.iter().any(|entry| entry.statement() == statement),
+        "S23_PENDING_HISTORY_INSTALLED_CERTIFICATE",
+    )?;
+    completion_descendant(&current.native, history, &statement.native)
+}
+
+fn pending_history_already_installed(
+    c: &Config,
+    b: &Bootstrap,
+    original_parent: &cec_core::pndr_publication::Committed,
+    current: &cec_core::pndr_publication::Statement,
+    history: &[cec_core::pndr_publication::Committed],
+) -> Check<bool> {
+    let Some(candidate) = &c.pending_history_resume else {
+        return Ok(false);
+    };
+    if current.native.head == original_parent.statement().native.head {
+        return Ok(false);
+    }
+    need(
+        c.pending_history_resume_mode()?,
+        "S23_PENDING_HISTORY_LAYOUT",
+    )?;
+    let raw = read_history_resume_pin(
+        candidate,
+        "statement",
+        b.pair.capacity.max_statement(),
+        &candidate.statement_sha256,
+    )?;
+    let statement =
+        cec_core::pndr_publication::Statement::parse_for_capacity(&raw, b.pair.capacity)
+            .map_err(|_| "S23_EXACT_HISTORY_STATEMENT")?;
+    exact_history_statement_matches(
+        &statement,
+        b.pair.identity().map_err(|_| "S23_EXACT_HISTORY_PAIR")?,
+        original_parent.statement().native.head,
+    )?;
+    let descriptor =
+        read_history_resume_pin(candidate, "descriptor", 24576, &candidate.descriptor_sha256)?;
+    let archive = read_history_resume_pin(
+        candidate,
+        "archive",
+        4 * 1024 * 1024,
+        &candidate.archive_sha256,
+    )?;
+    need(
+        !descriptor.is_empty()
+            && digest(&archive) == statement.native.archive_digest
+            && archive.len() as u64 == statement.native.archive_length
+            && read_private(&candidate.directory.join("native-binding"), 201)?.as_slice()
+                == statement.native.encode()
+            && statement.generation == original_parent.statement().generation
+            && statement.session == original_parent.statement().session,
+        "S23_PENDING_HISTORY_PARENT",
+    )?;
+    let saved_parent = recovery::committed(
+        &read_private(
+            &candidate.directory.join("parent-committed"),
+            b.pair.capacity.max_body(),
+        )?,
+        &b.pair,
+    )?;
+    need(
+        saved_parent.statement() == original_parent.statement(),
+        "S23_PENDING_HISTORY_PARENT",
+    )?;
+    let committed = recovery::committed(
+        &read_private(
+            &candidate.directory.join("committed"),
+            b.pair.capacity.max_body(),
+        )?,
+        &b.pair,
+    )?;
+    pending_history_installed_binding(&statement, &committed, current, history)?;
+    Ok(true)
+}
+
 /// Reopen a selected completion's actual committed successor. This path never
 /// reinstalls the native4 snapshot or derives a current writer from old DATA.
 fn open_progressed_completion_sender(
@@ -5252,6 +5465,18 @@ fn open_progressed_completion_sender(
         before.as_slice() == after.as_slice(),
         "S23_REENTRY_ACTIVATION_CHANGED",
     )?;
+    // Only after the ordinary local/current/activation and payment checks have
+    // succeeded may a same-config continuation skip already consumed native5
+    // DATA. Exact signed ancestry, not a completion marker, establishes this.
+    let pending_history_installed =
+        pending_history_already_installed(c, b, &candidate_cert, selected, &discovered.history)?;
+    if pending_history_installed {
+        receiver
+            .wallet
+            .store
+            .check_native_writable()
+            .map_err(|_| "S23_PENDING_HISTORY_CURRENT_WRITER")?;
+    }
     Ok(Some(OpenedRetainedSender {
         signed: SignedSender {
             receiver,
@@ -5260,11 +5485,24 @@ fn open_progressed_completion_sender(
         native,
         ordered_archive: vec![],
         projection,
+        pending_history_installed,
     }))
 }
 
+fn initial_completion_history_tip(
+    verified_pending_cut: bool,
+    verified_height: u64,
+    fetch: impl FnOnce() -> Check<u64>,
+) -> Check<u64> {
+    if verified_pending_cut {
+        Ok(verified_height)
+    } else {
+        fetch()
+    }
+}
 fn complete_retained_submission(c: &Config) -> Check {
     let atomic_completion = c.selected4_completion_mode()?;
+    let pending_history = c.pending_history_resume_mode()?;
     let _deadline_scope = c
         .selected_deadline(completion_parent_seconds(atomic_completion))?
         .map(protect::coordinator_request_scope);
@@ -5294,6 +5532,7 @@ fn complete_retained_submission(c: &Config) -> Check {
         signed,
         native,
         projection,
+        pending_history_installed,
         ..
     } = if atomic_completion {
         match open_progressed_completion_sender(c, &adapter, &b, &selection, work)? {
@@ -5330,16 +5569,35 @@ fn complete_retained_submission(c: &Config) -> Check {
     let tx = outbox.tx;
     let deadline =
         protect::coordinator_parent_deadline().ok_or("S23_SCENARIO_DEADLINE_REQUIRED")?;
-    if c.exact_history_resume.is_some() {
-        let audit = work.join("retained-history-resume");
-        new_dir(&audit)?;
-        let target = exact_retained_history_candidate(
-            c,
-            &run.adapter,
-            &b,
-            &mut receiver.wallet.store,
-            &audit,
-        )?;
+    let mut verified_pending_cut = pending_history_installed;
+    if c.exact_history_resume.is_some() || (pending_history && !pending_history_installed) {
+        let audit = work.join(if pending_history {
+            "pending-history-resume-native5"
+        } else {
+            "retained-history-resume"
+        });
+        selected_phase_work(&audit, pending_history)?;
+        let target = if pending_history {
+            retained_history_candidate(
+                c,
+                &run.adapter,
+                &b,
+                &mut receiver.wallet.store,
+                &audit,
+                c.pending_history_resume
+                    .as_ref()
+                    .ok_or("S23_PENDING_HISTORY_REQUIRED")?,
+                true,
+            )?
+        } else {
+            exact_retained_history_candidate(
+                c,
+                &run.adapter,
+                &b,
+                &mut receiver.wallet.store,
+                &audit,
+            )?
+        };
         // The retained checkpoint is a verification target, never a latest-tip
         // claim. Existing cached block/commit DATA must pass the ordinary native
         // observer and evaluator; a missing prefix fails without publication.
@@ -5378,6 +5636,7 @@ fn complete_retained_submission(c: &Config) -> Check {
             retained.tx == tx && retained.bytes == outbox.bytes,
             "S23_EXACT_HISTORY_PAYMENT_CHANGED",
         )?;
+        verified_pending_cut |= pending_history;
         println!(
             "S23_EXACT_RETAINED_HISTORY_RESUMED PASS exact_candidate=true genuine_history=true all_private_rows_equal=true metadata_equal=true checkpoint_latest=NOT_CLAIMED"
         );
@@ -5420,7 +5679,12 @@ fn complete_retained_submission(c: &Config) -> Check {
         }
         return finish_private_inclusion(&run, &selection, &mut receiver, command, work, true);
     }
-    let tip = download_until(&run.adapter, &selection, receiver.view.height(), deadline)?;
+    // The exact native5 replay already completed this initial finite history
+    // advance. Chasing another tip here would create a redundant publication;
+    // the later inclusion boundary retains its independent genuine observation.
+    let tip = initial_completion_history_tip(verified_pending_cut, receiver.view.height(), || {
+        download_until(&run.adapter, &selection, receiver.view.height(), deadline)
+    })?;
     need(
         tip >= receiver.view.height(),
         "S23_COMPLETION_HISTORY_REWIND",
@@ -6471,6 +6735,194 @@ fn completion_workspace_requires_explicit_index_and_exact_rescue_root() {
     assert!(completion_layout(root, Some(&root.join("s23-completion-03/extra")), Some(3)).is_err());
 }
 #[test]
+fn pending_history_resume_reuses_verified_cut_without_new_tip_fetch() {
+    let calls = std::cell::Cell::new(0);
+    assert_eq!(
+        initial_completion_history_tip(true, 42, || {
+            calls.set(calls.get() + 1);
+            Err("UNEXPECTED_NEW_TIP_FETCH")
+        })
+        .unwrap(),
+        42
+    );
+    assert_eq!(calls.get(), 0);
+    assert_eq!(
+        initial_completion_history_tip(false, 42, || {
+            calls.set(calls.get() + 1);
+            Ok(43)
+        })
+        .unwrap(),
+        43
+    );
+    assert_eq!(calls.get(), 1);
+}
+#[test]
+fn pending_history_resume_is_native5_selected4_companion_only() {
+    let root = Path::new(RESCUE_SCOPE);
+    let candidate = serde_json::json!({"directory":root.join("p/send/native-5"),
+        "statement_sha256":"66".repeat(32), "descriptor_sha256":"77".repeat(32),
+        "archive_sha256":"88".repeat(32)});
+    let value = serde_json::json!({
+        "schema":"cec-pndr-s23-adapter-v1", "root":root, "lab_run":root.join("n"),
+        "source":root.join("public"), "cases":root.join("devices"), "providers":root.join("p"),
+        "factors":root.join("originals"), "blocks":root.join("public/wallet-blocks"),
+        "engine_genesis":root.join("public/engine-genesis.json"), "engine_sha256_hex":"11".repeat(32),
+        "config_sha256_hex":"22".repeat(32), "clock":root.join("clock"), "coordinator":root.join("p/c.sock"),
+        "carrier":root.join("originals/transport.carrier"), "cold_destination":root.join("r"), "roles":{},
+        "flow_work":root.join("s23-flow-17"), "completion_work":root.join("s23-completion-12"), "completion_index":12,
+        "bootstrap_retained":{"certificate":root.join("p/send/native-1/committed"), "evidence":root.join("control/rescue-retained-02")},
+        "selected_history_resume":{"directory":root.join("p/send/native-4"), "statement_sha256":"11".repeat(32),
+            "descriptor_sha256":"22".repeat(32), "archive_sha256":"33".repeat(32), "committed_sha256":"44".repeat(32),
+            "predecessor_failure":SELECTED_HISTORY4_FAILURE, "predecessor_failure_sha256":"55".repeat(32)},
+        "selected4_completion":true, "pending_history_resume":candidate
+    });
+    let config: Config = serde_json::from_value(value.clone()).unwrap();
+    assert!(
+        config
+            .pending_history_resume_layout("complete_retained_submission")
+            .unwrap()
+    );
+    for phase in [
+        "preflight",
+        "receive",
+        "cold",
+        "verify_retained_history_candidate",
+    ] {
+        assert!(config.pending_history_resume_layout(phase).is_err());
+    }
+    for (key, input) in [
+        ("selected4_completion", serde_json::json!(false)),
+        ("selected_completion_tail", serde_json::json!(true)),
+        ("selected_history_resume", serde_json::Value::Null),
+        ("providers", serde_json::json!(root.join("p2"))),
+        ("exact_history_resume", candidate.clone()),
+    ] {
+        let mut changed = value.clone();
+        changed[key] = input;
+        let config: Config = serde_json::from_value(changed).unwrap();
+        assert!(
+            config
+                .pending_history_resume_layout("complete_retained_submission")
+                .is_err(),
+            "{key}"
+        );
+    }
+    let mut changed = value.clone();
+    changed["pending_history_resume"]["directory"] =
+        serde_json::json!(root.join("p/send/native-6"));
+    let config: Config = serde_json::from_value(changed).unwrap();
+    assert!(
+        config
+            .pending_history_resume_layout("complete_retained_submission")
+            .is_err()
+    );
+    for key in ["statement_sha256", "descriptor_sha256", "archive_sha256"] {
+        let mut changed = value.clone();
+        changed["pending_history_resume"][key] = serde_json::json!("invalid");
+        let config: Config = serde_json::from_value(changed).unwrap();
+        assert!(
+            config
+                .pending_history_resume_layout("complete_retained_submission")
+                .is_err()
+        );
+    }
+    let mut historical = value;
+    historical
+        .as_object_mut()
+        .unwrap()
+        .remove("pending_history_resume");
+    let config: Config = serde_json::from_value(historical).unwrap();
+    assert!(
+        !config
+            .pending_history_resume_layout("complete_retained_submission")
+            .unwrap()
+    );
+}
+#[test]
+fn pending_history_resume_pin_reader_preserves_exact_data_and_refuses_changed_pins() {
+    let root = std::env::temp_dir().join(format!(
+        "cec-history-pin-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    new_dir(&root).unwrap();
+    let candidate = ExactHistoryResume {
+        directory: root.clone(),
+        statement_sha256: hex::encode(digest(b"statement")),
+        descriptor_sha256: hex::encode(digest(b"descriptor")),
+        archive_sha256: hex::encode(digest(b"archive")),
+    };
+    for (leaf, pin) in [
+        ("statement", &candidate.statement_sha256),
+        ("descriptor", &candidate.descriptor_sha256),
+        ("archive", &candidate.archive_sha256),
+    ] {
+        let path = root.join(leaf);
+        write_private_new(&path, leaf.as_bytes()).unwrap();
+        let inode = fs::symlink_metadata(&path).unwrap().ino();
+        for _ in 0..2 {
+            assert_eq!(
+                read_history_resume_pin(&candidate, leaf, 100, pin)
+                    .unwrap()
+                    .as_slice(),
+                leaf.as_bytes()
+            );
+        }
+        assert_eq!(
+            read_history_resume_pin(&candidate, leaf, 100, &"00".repeat(32)).unwrap_err(),
+            "S23_EXACT_HISTORY_PIN"
+        );
+        assert_eq!(fs::symlink_metadata(&path).unwrap().ino(), inode);
+        assert_eq!(
+            read_private(&path, 100).unwrap().as_slice(),
+            leaf.as_bytes()
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+#[test]
+fn exact_history_statement_rejects_changed_parent_pair_and_kind() {
+    use cec_core::pndr_publication::{Closure, Statement};
+    let mut statement = Statement {
+        capacity: CAPACITY,
+        pair: [1; 32],
+        request: [2; 32],
+        kind: PUBLISH,
+        generation: 1,
+        session: [3; 32],
+        native: NativeBinding {
+            parent: [4; 32],
+            head: [5; 32],
+            private_manifest: [6; 32],
+            public_record: [7; 32],
+            command: [8; 32],
+            command_kind: 2,
+            archive_digest: [9; 32],
+            archive_length: 1,
+        },
+        intents: [[0; 140]; 2],
+        closure: std::array::from_fn(|_| Closure {
+            root: [0; 140],
+            members: vec![],
+            sets: vec![],
+        }),
+        expected: [[0; 112]; 2],
+        next_session: [0; 32],
+        next_grants: [[0; 32]; 2],
+    };
+    exact_history_statement_matches(&statement, [1; 32], [4; 32]).unwrap();
+    assert!(exact_history_statement_matches(&statement, [2; 32], [4; 32]).is_err());
+    assert!(exact_history_statement_matches(&statement, [1; 32], [5; 32]).is_err());
+    statement.native.command_kind = 1;
+    assert!(exact_history_statement_matches(&statement, [1; 32], [4; 32]).is_err());
+    statement.native.command_kind = 2;
+    statement.kind = cec_core::pndr_publication::FENCE;
+    assert!(exact_history_statement_matches(&statement, [1; 32], [4; 32]).is_err());
+}
+#[test]
 fn exact_history_resume_config_is_fixed_native2_and_submit_or_data_audit_only() {
     let root = Path::new(RESCUE_SCOPE);
     let mut candidate = ExactHistoryResume {
@@ -7170,6 +7622,39 @@ fn selected_history3_chain_requires_exact_intermediate_and_signed_contiguous_cut
     let ancestor = fourth.statement().native.clone();
     let current = terminal.statement().native.clone();
     let mut history = vec![original, middle, selected, fourth, fifth];
+    // Same immutable config after a downstream interruption recognizes native5
+    // itself and its later atomic completion, rather than replaying its DATA
+    // against a parent which is no longer the selected head.
+    let pending = history[4].statement().clone();
+    for selected in [history[4].statement(), terminal.statement()] {
+        pending_history_installed_binding(&pending, &history[4], selected, &history).unwrap();
+        initial_completion_history_tip(true, 42, || Err("CONSUMED_HISTORY_REPEATED")).unwrap();
+    }
+    assert!(
+        pending_history_installed_binding(&pending, &history[3], terminal.statement(), &history)
+            .is_err()
+    );
+    assert!(
+        pending_history_installed_binding(
+            &pending,
+            &history[4],
+            terminal.statement(),
+            &history[..4]
+        )
+        .is_err()
+    );
+    let mut changed = pending.clone();
+    changed.native.archive_digest = [99; 32];
+    assert!(
+        pending_history_installed_binding(&changed, &history[4], terminal.statement(), &history)
+            .is_err()
+    );
+    let mut changed_current = terminal.statement().clone();
+    changed_current.session = [99; 32];
+    assert!(
+        pending_history_installed_binding(&pending, &history[4], &changed_current, &history)
+            .is_err()
+    );
     completion_descendant(&current, &history, &ancestor).unwrap();
     assert!(completion_descendant(&current, &history[..4], &ancestor).is_err());
     let mut wrong_parent = current.clone();
@@ -7894,7 +8379,11 @@ fn config_load_launch_seam_child() {
     let expected = std::env::var("CEC_PNDR_S23_INERT_EXPECT").unwrap();
     let result = Config::load().and_then(|c| {
         c.aliases()?;
-        need(c.selected_completion_tail_mode()?, "S23_INERT_TAIL_MODE")
+        if c.pending_history_resume.is_some() {
+            need(c.pending_history_resume_mode()?, "S23_INERT_PENDING_MODE")
+        } else {
+            need(c.selected_completion_tail_mode()?, "S23_INERT_TAIL_MODE")
+        }
     });
     assert_eq!(
         result,
@@ -8335,6 +8824,7 @@ pub(crate) fn readiness_cold_original_loader(
         completion_work: None,
         completion_index: None,
         exact_history_resume: None,
+        pending_history_resume: None,
         selected_history_resume: None,
         selected4_completion: false,
         selected_completion_tail: true,

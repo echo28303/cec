@@ -1012,6 +1012,7 @@ class Run:
         renewed_reviews = {
             "native-runtime-rescue-renewed-01.json": "runtime-selection-review-renewed-01.json",
             "native-runtime-rescue-renewed-02.json": "runtime-selection-review-renewed-02.json",
+            "native-runtime-rescue-renewed-03.json": "runtime-selection-review-renewed-03.json",
         }
         if path.name.startswith("native-runtime-rescue-renewed-"):
             require(path.name in renewed_reviews, "S23_RENEWED_RUNTIME_SELECTION")
@@ -1078,7 +1079,8 @@ class Run:
                 "S23_RUNTIME_SELECTION_CHANGED")
         authority = read_json(SUPPORT / "programs/CEC-PNDR/conformance/s23/RESCUE-AUTHORITY.json", 32768)
         selection_name = Path(self.runtime_selection["path"]).name
-        renewed_names = ("native-runtime-rescue-renewed-01.json", "native-runtime-rescue-renewed-02.json")
+        renewed_names = ("native-runtime-rescue-renewed-01.json", "native-runtime-rescue-renewed-02.json",
+                         "native-runtime-rescue-renewed-03.json")
         if selection_name.startswith("native-runtime-rescue-renewed-"):
             require(selection_name in renewed_names, "S23_RENEWED_RUNTIME_SELECTION")
         renewed = selection_name in renewed_names

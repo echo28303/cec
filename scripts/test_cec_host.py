@@ -138,6 +138,9 @@ class HostTests(unittest.TestCase):
     def test_renewed_wallet_repair_uses_exact_prospective_native_selection(self):
         self.check_retained_lifetime('renewed-02', 'renewed-02')
 
+    def test_pending_history_repair_uses_exact_prospective_native_selection(self):
+        self.check_retained_lifetime('renewed-03', 'renewed-03')
+
     def check_retained_lifetime(self, runtime_suffix, review_suffix, selection_suffix=None):
         root = self.root / 'retained'
         control = root / 'control'

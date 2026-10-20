@@ -2942,6 +2942,631 @@ mod s23_native2_readonly {
         })
     }
 
+    // Native5 remains candidate DATA. This validates its retained binding and
+    // descriptor bytes, not a native replay seal or publication permission.
+    fn native5_binding(
+        pair: &w::Pair,
+        parent: &w::Statement,
+        candidate: &w::Statement,
+        binding: &[u8],
+        descriptor: &[u8],
+        archive: &[u8],
+    ) -> R {
+        let m = Metrics::default();
+        need(
+            parent.kind == w::PUBLISH
+                && parent.capacity == pair.capacity
+                && parent.pair == wire(pair.identity())?
+                && candidate.kind == w::PUBLISH
+                && candidate.capacity == pair.capacity
+                && candidate.pair == wire(pair.identity())?
+                && candidate.generation == parent.generation
+                && candidate.session == parent.session
+                && candidate.native.command_kind == 2
+                && candidate.native.parent == parent.native.head
+                && candidate.native.head != parent.native.head
+                && wire(w::NativeBinding::parse(binding))? == candidate.native
+                && !archive.is_empty()
+                && archive.len() as u64 == candidate.native.archive_length
+                && p::hash(archive, &m) == candidate.native.archive_digest,
+        )?;
+        let mut command = b"CEC-PNDR-NATIVE-SELECT-v1\0".to_vec();
+        command.extend(candidate.native.parent);
+        command.extend(candidate.native.private_manifest);
+        command.extend(candidate.native.public_record);
+        command.push(2);
+        need(p::hash(&command, &m) == candidate.native.command)?;
+        need(descriptor.len() <= 24576)?;
+        let mut r = laboratory::Cursor::new(descriptor);
+        r.tag(b"P4-JOINT-DATA-v1\0")?;
+        need(r.array::<160>()? == pair.original)?;
+        r.array::<8>()?; // Fee is verified by the retained native archive verifier.
+        need(u64::from_be_bytes(r.array()?) > 0)?;
+        r.array::<32>()?; // Native context remains the native verifier's duty.
+        let head = r.blob(4096)?;
+        need(!head.is_empty() && p::hash(head, &m) == candidate.native.head)?;
+        need(!r.blob(256)?.is_empty())?; // Never display the retained owner identity.
+        r.array::<32>()?;
+        r.array::<32>()?;
+        need(r.array::<32>()? == candidate.native.archive_digest)?;
+        r.array::<8>()?;
+        need(u64::from_be_bytes(r.array()?) == candidate.native.archive_length)?;
+        r.end()
+    }
+
+    fn optional_bounded_file(path: &Path, max: u64) -> R<Option<Vec<u8>>> {
+        match fs::symlink_metadata(path) {
+            Ok(_) => bounded_file(path, max).map(Some),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(Error::StorageUnavailable),
+        }
+    }
+
+    fn native5_grants(config: &[u8], e: &c::Enrollment) -> R<Vec<(p::Id, p::Id)>> {
+        let m = Metrics::default();
+        need(p::hash(config, &m) == *e.config_digest())?;
+        let (base11, _) = j::config_sections(config)?;
+        let (base, funding, _) = c::config_sections(base11)?;
+        let (capacity, offset) = store::namespace_config_capacity(base)?;
+        need(capacity == w::Capacity::S18LabV1)?;
+        let mut r = laboratory::Cursor::new(&base[offset..]);
+        need(
+            r.array::<32>()? == *e.pin().network()
+                && r.array::<32>()? == *e.namespace()
+                && r.array::<32>()? == *e.pin().public_key(),
+        )?;
+        let limits = Limits {
+            objects: u32::from_be_bytes(r.array()?),
+            bytes: u64::from_be_bytes(r.array()?),
+        };
+        let count = usize::from(r.byte()?);
+        need((2..=8).contains(&count))?;
+        let mut caps = Vec::new();
+        for _ in 0..count {
+            caps.push(p::Capability::parse_for_capacity(
+                r.take(p::CAP_LEN)?,
+                e.pin(),
+                &m,
+                capacity,
+            )?);
+        }
+        r.end()?;
+        let funded = a::FundedConfig::parse_with_pin(funding, e.pin(), &caps, limits, &m)?;
+        let mut grants = Vec::new();
+        for cap in caps.iter().filter(|cap| cap.grant().right == 1) {
+            let grant = cap.grant();
+            need(grant.namespace == *e.namespace())?;
+            let sponsors = funded
+                .permissions
+                .iter()
+                .filter(|permission| {
+                    permission.fields().right == 2 && permission.fields().stage == grant.id
+                })
+                .collect::<Vec<_>>();
+            need(sponsors.len() == 1)?;
+            grants.push((grant.id, sponsors[0].fields().grant));
+        }
+        need(grants.len() == 3)?;
+        Ok(grants)
+    }
+
+    fn native5_visible_material(
+        db: &rocksdb::DB,
+        e: &c::Enrollment,
+        config: &[u8],
+        baseline: &[u8],
+        dir: &Path,
+        parent: &w::Statement,
+        candidate: &w::Statement,
+        blobs: &[Vec<u8>],
+        domain: usize,
+    ) -> R<(Vec<u8>, bool, bool)> {
+        need(domain < 2 && blobs.len() == 17)?;
+        let (mut receipts, mut sets) = catalog_material(baseline, e)?;
+        let grants = native5_grants(config, e)?;
+        let slot_raw = bounded_file(&dir.join(format!("archive-slot-{domain}")), 1)?;
+        need(slot_raw.len() == 1 && slot_raw[0] < 2)?;
+        let archive_slot = usize::from(slot_raw[0]);
+        let mut added = Vec::new();
+        for (index, bytes) in blobs.iter().enumerate() {
+            let ordinal = if index == 16 { 127 } else { index };
+            let slot = if index == 16 { 2 } else { archive_slot };
+            let request: p::Id =
+                bounded_file(&dir.join(format!("request-{domain}-{ordinal:02}")), 32)?
+                    .try_into()
+                    .map_err(|_| Error::Invalid)?;
+            need(request != ZERO)?;
+            let raw = bounded_file(
+                &dir.join(format!("receipt-{domain}-{ordinal:02}")),
+                p::RECEIPT_LEN as u64,
+            )?;
+            let receipt =
+                p::Receipt::verify(&raw, e.pin(), e.namespace(), &request, &Metrics::default())?;
+            receipt.verify_bytes(bytes, &Metrics::default())?;
+            need(
+                receipt.fields().put_request == request
+                    && receipt.fields().put_grant == grants[slot].0
+                    && receipt.fields().generation == 1
+                    && row(db, &ids_key(b'O', &[e.namespace(), &request]), 65536)?.as_deref()
+                        == Some(bytes.as_slice()),
+            )?;
+            added.push(a::Association::from_receipt(&receipt));
+            receipts.push(receipt);
+        }
+        let closure = &candidate.closure[domain];
+        let previous = &parent.closure[domain];
+        let expected_members = previous
+            .members
+            .iter()
+            .copied()
+            .chain(added.iter().map(association).collect::<R<Vec<_>>>()?)
+            .collect::<Vec<_>>();
+        need(
+            closure.members == expected_members
+                && closure.root == association(&added[0])?
+                && candidate.intents[domain] == association(&added[16])?
+                && closure.sets.len() == previous.sets.len() + 3
+                && closure.sets[..previous.sets.len()] == previous.sets,
+        )?;
+        let mut control_protected = false;
+        let mut local_control_present = false;
+        for (index, batch) in [0, 1, 127].into_iter().enumerate() {
+            let slot = if batch == 127 { 2 } else { archive_slot };
+            let set: p::Id = bounded_file(&dir.join(format!("set-{domain}-{batch}")), 32)?
+                .try_into()
+                .map_err(|_| Error::Invalid)?;
+            need(set != ZERO)?;
+            let mut reference = [0; 64];
+            reference[..32].copy_from_slice(&grants[slot].1);
+            reference[32..].copy_from_slice(&set);
+            need(closure.sets[previous.sets.len() + index] == reference)?;
+            let local = optional_bounded_file(
+                &dir.join(format!("protected-{domain}-{batch}")),
+                a::MAX_PROTECTED as u64,
+            )?;
+            let stored = row(
+                db,
+                &ids_key(b'P', &[&grants[slot].1, &set]),
+                a::MAX_PROTECTED,
+            )?;
+            // Only the known B control reply may be absent locally. A missing
+            // DB row remains an unprotected materialization in capacity_project.
+            need(local.is_some() || (domain == 1 && batch == 127))?;
+            if let Some(local) = &local {
+                need(stored.as_deref() == Some(local.as_slice()))?;
+            }
+            let time = counter(&bounded_file(
+                &dir.join(format!("set-time-{domain}-{batch}")),
+                8,
+            )?)?;
+            let mut members = if batch == 127 {
+                vec![added[16].clone()]
+            } else {
+                added[batch * 8..batch * 8 + 8].to_vec()
+            };
+            members.sort_by_key(|member| member.object);
+            let units = a::set_units(&members)?;
+            let expected = a::ProtectedFields {
+                namespace: *e.namespace(),
+                account: *e.account(),
+                policy: *e.policy(),
+                original_grant: grants[slot].1,
+                original_request: set,
+                operation_grant: grants[slot].1,
+                operation_request: set,
+                previous: ZERO,
+                generation: 1,
+                admitted_at: time,
+                recorded_at: time,
+                until: time.checked_add(80).ok_or(Error::Invalid)?,
+                charge: a::cost(units, time, time.checked_add(80).ok_or(Error::Invalid)?)?,
+                units,
+                step: 0,
+                members,
+            }
+            .expected_body(e.pin())?;
+            let retained_expected = optional_bounded_file(
+                &dir.join(format!("expected-{domain}-{batch}")),
+                a::MAX_PROTECTED as u64,
+            )?;
+            need(retained_expected.is_some() || (domain == 1 && batch == 127))?;
+            if let Some(retained) = retained_expected {
+                need(retained == expected)?;
+            }
+            if let Some(raw) = stored {
+                sets.push(a::Protected::verify_saved_body(
+                    &raw,
+                    e.pin(),
+                    &expected,
+                    &Metrics::default(),
+                )?);
+                if batch == 127 {
+                    control_protected = true;
+                }
+            }
+            if batch == 127 {
+                local_control_present = local.is_some();
+            }
+        }
+        let mut material = b"PNDRS23OBS\x01".to_vec();
+        for receipt in receipts {
+            laboratory::blob(&mut material, receipt.bytes())?;
+        }
+        for set in sets {
+            laboratory::blob(&mut material, set.bytes())?;
+        }
+        Ok((material, control_protected, local_control_present))
+    }
+
+    fn native5_no_decision(projection: &Projection) -> R {
+        need(
+            !projection.present
+                && projection.phases == 0
+                && !projection.committed
+                && !projection.head_matches
+                && !projection.publication_matches
+                && !projection.pending_matches
+                && projection.record_ids == [ZERO; 5],
+        )
+    }
+
+    #[test]
+    #[ignore = "Explicit stopped original S23 native5/current4 readback; no writer admission"]
+    fn s23_native5_retained_current4_readback() -> R {
+        let root = Path::new(laboratory::PRIVATE_S23).join("rescue-01");
+        let control = root.join("control");
+        directory(&control)?;
+        let lock = private_file(&control.join("rescue-continuation.lock"), 0)?;
+        need(
+            unsafe {
+                libc::flock(
+                    std::os::fd::AsRawFd::as_raw_fd(&lock),
+                    libc::LOCK_EX | libc::LOCK_NB,
+                )
+            } == 0,
+        )?;
+        let leaf = match std::env::var("CEC_S23_NATIVE5_AUDIT_LEAF") {
+            Ok(leaf) => leaf,
+            Err(std::env::VarError::NotPresent) => "publication-native5-readback-01".to_owned(),
+            Err(_) => return Err(Error::Invalid),
+        };
+        let suffix = leaf
+            .strip_prefix("publication-native5-readback-")
+            .ok_or(Error::Invalid)?;
+        need(suffix.len() == 2 && suffix.bytes().all(|byte| byte.is_ascii_digit()))?;
+        let diagnostic = control.join(leaf);
+        io(fs::DirBuilder::new().mode(0o700).create(&diagnostic))?;
+        let bootstrap = mailbox::s23_bootstrap::Bootstrap::decode(&bounded_file(
+            &control.join("rescue-provider-retained-02/original-opened"),
+            mailbox::s23_bootstrap::MAX_BYTES as u64,
+        )?)?;
+        let (pair, catalogs) = original_sender_catalogs(bootstrap.original_kit())?;
+        let p = root.join("p");
+        let dir = p.join("send/native-5");
+        directory(&dir)?;
+        let parent = wire(w::Statement::parse_for_capacity(
+            &bounded_file(
+                &p.join("send/native-4/statement"),
+                pair.capacity.max_statement() as u64,
+            )?,
+            pair.capacity,
+        ))?;
+        let certificate = v::Transaction::parse(
+            &bounded_file(
+                &p.join("send/native-4/committed"),
+                pair.capacity.max_body() as u64,
+            )?,
+            &pair,
+        )?;
+        need(
+            certificate.statement == parent
+                && certificate.records.len() == 5
+                && parent.pair == wire(pair.identity())?,
+        )?;
+        wire(w::Committed::verify(
+            &pair,
+            parent.clone(),
+            std::array::from_fn(|index| certificate.records[index].bytes()),
+        ))?;
+        let candidate = wire(w::Statement::parse_for_capacity(
+            &bounded_file(&dir.join("statement"), pair.capacity.max_statement() as u64)?,
+            pair.capacity,
+        ))?;
+        let intent = bounded_file(&dir.join("intent"), pair.capacity.max_statement() as u64)?;
+        need(
+            wire(wire(candidate.intent())?.encode())? == intent
+                && bounded_file(
+                    &dir.join("control-restored"),
+                    pair.capacity.max_statement() as u64,
+                )? == intent,
+        )?;
+        let descriptor = bounded_file(&dir.join("descriptor"), 24576)?;
+        let archive = bounded_file(&dir.join("archive"), 4 * 1024 * 1024)?;
+        native5_binding(
+            &pair,
+            &parent,
+            &candidate,
+            &bounded_file(&dir.join("native-binding"), 201)?,
+            &descriptor,
+            &archive,
+        )?;
+        need(
+            optional_bounded_file(&dir.join("committed"), pair.capacity.max_body() as u64)?
+                .is_none(),
+        )?;
+        need(
+            bounded_file(&dir.join("restored-descriptor"), 24576)? == descriptor
+                && bounded_file(&dir.join("restored-archive"), 4 * 1024 * 1024)? == archive,
+        )?;
+        let capsule = bounded_file(&dir.join("capsule"), 5623)?;
+        let stream = bounded_file(&dir.join("stream"), 1500000)?;
+        let mut blobs = vec![capsule];
+        blobs.extend(stream.chunks(65536).map(<[u8]>::to_vec));
+        need(blobs.len() == 16 && blobs.iter().all(|blob| !blob.is_empty()))?;
+        blobs.push(bounded_file(&dir.join("control"), 65536)?);
+        need(!blobs[16].is_empty())?;
+        let mut outputs = Vec::new();
+        for (domain, name) in ["sa", "sb"].into_iter().enumerate() {
+            let config = bounded_file(&p.join(name).join("config"), j::MAX_CONFIG12 as u64)?;
+            let baseline = bounded_file(
+                &control.join(format!(
+                    "rescue-provider-scope-probe-01/catalog-material-{domain}-1"
+                )),
+                256 * (a::MAX_PROTECTED as u64 + 4) + 16,
+            )?;
+            outputs.push(inspect_with(
+                &p.join(name).join("db"),
+                &diagnostic.join(name),
+                |db| {
+                    let unpublished = project(db, &pair, &candidate, domain)?;
+                    native5_no_decision(&unpublished)?;
+                    need(row(db, &key(b'i', &candidate.request), 32)?.is_none())?;
+                    let (material, protected, local) = native5_visible_material(
+                        db,
+                        &catalogs[domain],
+                        &config,
+                        &baseline,
+                        &dir,
+                        &parent,
+                        &candidate,
+                        &blobs,
+                        domain,
+                    )?;
+                    let capacity = capacity_project(
+                        db,
+                        &catalogs[domain],
+                        &config,
+                        &material,
+                        &pair,
+                        &parent,
+                        &certificate,
+                        domain,
+                    )?;
+                    Ok((capacity, protected, local))
+                },
+            )?);
+        }
+        for (domain, (out, protected, local)) in outputs.iter().enumerate() {
+            println!(
+                "S23_NATIVE5_CURRENT4_READONLY domain={} visible_view_only=1 historical_coverage_known=0 db_bytes_unchanged=1 current4_certificate_valid=1 native5_binding_checked=1 native5_candidate_data_only=1 native_replay_verified=0 native5_tx_present=0 native5_phase_bits=0 current4_pending=0 native5_receipts=17 native5_archive_sets=2 native5_control_sets={} local_control_protection_present={} future_admission_proven=0 events={} event_limit={} objects={} object_limit={} bytes={} byte_limit={} publication_spent={} publication_members_held={} publication_bytes_held={} publication_transactions={} publication_transaction_limit={} prepaid_limit={} reservations_limit={} protected_sets_limit={} protected_members_limit={} protected_bytes_limit={} completion_records_limit={} completion_objects_reserved={} completion_bytes_reserved={}",
+                domain,
+                u8::from(*protected),
+                u8::from(*local),
+                out.events,
+                c::maximum_events(&out.policy)?,
+                out.objects,
+                out.limits.objects,
+                out.bytes,
+                out.limits.bytes,
+                out.publication[0],
+                out.publication[1],
+                out.publication[2],
+                out.publication[3],
+                w::MAX_TRANSACTIONS,
+                out.policy.prepaid,
+                out.policy.lifetime_reservations,
+                out.policy.protected_sets,
+                out.policy.protected_members,
+                out.policy.protected_bytes,
+                out.policy.completion_records,
+                out.policy.completion_objects,
+                out.policy.completion_bytes
+            );
+            for (counter, value) in out.accounting.iter().enumerate() {
+                println!(
+                    "S23_NATIVE5_CURRENT4_ACCOUNTING domain={domain} counter={counter} value={value}"
+                );
+            }
+            for (index, (objects, bytes, maximum_objects, maximum_bytes)) in
+                out.grants.iter().enumerate()
+            {
+                println!(
+                    "S23_NATIVE5_CURRENT4_GRANT domain={domain} index={index} objects={objects} bytes={bytes} object_limit={maximum_objects} byte_limit={maximum_bytes}"
+                );
+            }
+        }
+        drop(lock);
+        Ok(())
+    }
+
+    #[test]
+    fn s23_native5_readback_refuses_any_publication_decision_or_selection() -> R {
+        native5_no_decision(&Projection::default())?;
+        for changed in [
+            Projection {
+                present: true,
+                ..Projection::default()
+            },
+            Projection {
+                phases: 1,
+                ..Projection::default()
+            },
+            Projection {
+                committed: true,
+                ..Projection::default()
+            },
+            Projection {
+                head_matches: true,
+                ..Projection::default()
+            },
+            Projection {
+                publication_matches: true,
+                ..Projection::default()
+            },
+            Projection {
+                pending_matches: true,
+                ..Projection::default()
+            },
+            Projection {
+                record_ids: [[1; 32]; 5],
+                ..Projection::default()
+            },
+        ] {
+            need(native5_no_decision(&changed).is_err())?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn s23_native5_candidate_data_binding_refuses_changed_original_parent_kind_or_archive() -> R {
+        let m = Metrics::default();
+        let pair = w::Pair {
+            capacity: w::Capacity::S18LabV1,
+            original: [7; 160],
+            domains: [
+                w::Domain {
+                    service: [1; 32],
+                    key: ed25519_dalek::SigningKey::from_bytes(&[2; 32])
+                        .verifying_key()
+                        .to_bytes(),
+                    enrollment: [3; 32],
+                },
+                w::Domain {
+                    service: [4; 32],
+                    key: ed25519_dalek::SigningKey::from_bytes(&[5; 32])
+                        .verifying_key()
+                        .to_bytes(),
+                    enrollment: [6; 32],
+                },
+            ],
+        };
+        let parent = w::Statement {
+            capacity: pair.capacity,
+            pair: wire(pair.identity())?,
+            request: [8; 32],
+            kind: w::PUBLISH,
+            generation: 1,
+            session: [9; 32],
+            native: w::NativeBinding {
+                parent: [10; 32],
+                head: [11; 32],
+                private_manifest: [12; 32],
+                public_record: [13; 32],
+                command: [14; 32],
+                command_kind: 2,
+                archive_digest: [15; 32],
+                archive_length: 1,
+            },
+            intents: [[1; 140]; 2],
+            closure: std::array::from_fn(|_| w::Closure {
+                root: [1; 140],
+                members: vec![[1; 140]],
+                sets: vec![[2; 64]],
+            }),
+            expected: [[0; 112]; 2],
+            next_session: ZERO,
+            next_grants: [ZERO; 2],
+        };
+        let archive = b"disposable structural archive DATA";
+        let head = b"disposable structural head DATA";
+        let mut candidate = parent.clone();
+        candidate.native.parent = parent.native.head;
+        candidate.native.head = p::hash(head, &m);
+        candidate.native.archive_digest = p::hash(archive, &m);
+        candidate.native.archive_length = archive.len() as u64;
+        let mut command = b"CEC-PNDR-NATIVE-SELECT-v1\0".to_vec();
+        command.extend(candidate.native.parent);
+        command.extend(candidate.native.private_manifest);
+        command.extend(candidate.native.public_record);
+        command.push(2);
+        candidate.native.command = p::hash(&command, &m);
+        let mut descriptor = b"P4-JOINT-DATA-v1\0".to_vec();
+        descriptor.extend(pair.original);
+        descriptor.extend(1u64.to_be_bytes());
+        descriptor.extend(2u64.to_be_bytes());
+        descriptor.extend([16; 32]);
+        laboratory::blob(&mut descriptor, head)?;
+        laboratory::blob(&mut descriptor, b"disposable structural identity")?;
+        descriptor.extend([17; 32]);
+        descriptor.extend([18; 32]);
+        descriptor.extend(candidate.native.archive_digest);
+        descriptor.extend(1u64.to_be_bytes());
+        descriptor.extend(candidate.native.archive_length.to_be_bytes());
+        native5_binding(
+            &pair,
+            &parent,
+            &candidate,
+            &candidate.native.encode(),
+            &descriptor,
+            archive,
+        )?;
+        for change in 0..3 {
+            let mut changed = candidate.clone();
+            match change {
+                0 => changed.native.parent = [19; 32],
+                1 => changed.native.command_kind = 1,
+                _ => changed.kind = w::FENCE,
+            }
+            need(
+                native5_binding(
+                    &pair,
+                    &parent,
+                    &changed,
+                    &changed.native.encode(),
+                    &descriptor,
+                    archive,
+                )
+                .is_err(),
+            )?;
+        }
+        let mut wrong_descriptor = descriptor.clone();
+        wrong_descriptor[b"P4-JOINT-DATA-v1\0".len()] ^= 1;
+        need(
+            native5_binding(
+                &pair,
+                &parent,
+                &candidate,
+                &candidate.native.encode(),
+                &wrong_descriptor,
+                archive,
+            )
+            .is_err(),
+        )?;
+        need(
+            native5_binding(
+                &pair,
+                &parent,
+                &candidate,
+                &candidate.native.encode(),
+                &descriptor,
+                b"changed",
+            )
+            .is_err(),
+        )?;
+        need(
+            native5_binding(
+                &pair,
+                &parent,
+                &candidate,
+                &candidate.native.encode(),
+                &descriptor[..descriptor.len() - 1],
+                archive,
+            )
+            .is_err(),
+        )?;
+        Ok(())
+    }
+
     #[test]
     #[ignore = "Owner-authorized stopped S23 selected4 capacity inspection; independent source review required"]
     fn s23_selected4_retained_capacity_preflight() -> R {

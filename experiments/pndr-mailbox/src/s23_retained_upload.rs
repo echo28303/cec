@@ -1804,6 +1804,10 @@ impl Driver {
                     None,
                     committed,
                 )?;
+                // Incomplete prospective protections resume only through the
+                // ordinary exact publication path, never by reconciliation of
+                // a merely proposed closure here.
+                l::need(retained.protection_complete)?;
                 retained.matches(binding, descriptor, archive)?;
                 let encoded = if let Some(encoded) = &retained.committed {
                     encoded.clone()
@@ -1843,6 +1847,7 @@ struct RetainedNative2 {
     upload: [Upload; 2],
     files: Vec<(PathBuf, usize, p::Id)>,
     committed: Option<Vec<u8>>,
+    protection_complete: bool,
 }
 impl RetainedNative2 {
     fn check_frozen(&self) -> Result<()> {
@@ -1988,6 +1993,24 @@ fn inspect_native(
     )?;
     let directory = root.join(format!("send/native-{serial}"));
     pndr_mailbox::private_root(&directory)?;
+    // Only a prospectively bound descendant may retain an unfinished protection
+    // response. Legacy candidates and every committed selection remain complete.
+    let mut prospective_pending = serial >= 5 && !committed_required;
+    if prospective_pending {
+        for name in [
+            "native-binding",
+            "parent-committed",
+            "writer-0",
+            "writer-1",
+            "archive-slot-0",
+            "archive-slot-1",
+        ] {
+            prospective_pending &= directory
+                .join(name)
+                .try_exists()
+                .map_err(|_| Error::StorageUnavailable)?;
+        }
+    }
     let metrics = Metrics::default();
     let mut aliases = std::collections::BTreeSet::new();
     let mut files = Vec::new();
@@ -2111,6 +2134,7 @@ fn inspect_native(
         child_exit_success(&read(&format!("owner-{role}.exit"), 32)?)?;
     }
     let mut upload = [empty(), empty()];
+    let mut protection_complete = true;
     let mut ids = std::collections::BTreeSet::new();
     for domain in 0..2 {
         let service = senders[domain];
@@ -2207,6 +2231,7 @@ fn inspect_native(
             )?;
         }
         let batches = (copies.len() - 1).div_ceil(8);
+        let mut proposed_sets = Vec::new();
         for batch in (0..batches).chain(std::iter::once(127)) {
             let selected = if batch == 127 {
                 2
@@ -2254,20 +2279,39 @@ fn inspect_native(
             };
             let expected = read(&format!("expected-{domain}-{batch}"), a::MAX_PROTECTED)?;
             l::need(expected == fields.expected_body(service.catalog.pin())?)?;
-            let raw = read(&format!("protected-{domain}-{batch}"), a::MAX_PROTECTED)?;
-            a::Protected::verify(&raw, service.catalog.pin(), &fields, &metrics)?
-                .current_at(100)?;
             let mut reference = [0; 64];
             reference[..32].copy_from_slice(&fields.original_grant);
             reference[32..].copy_from_slice(&request);
+            proposed_sets.push(reference);
+            let protection = format!("protected-{domain}-{batch}");
+            if prospective_pending
+                && !directory
+                    .join(&protection)
+                    .try_exists()
+                    .map_err(|_| Error::StorageUnavailable)?
+            {
+                protection_complete = false;
+                continue;
+            }
+            let raw = read(&protection, a::MAX_PROTECTED)?;
+            a::Protected::verify(&raw, service.catalog.pin(), &fields, &metrics)?
+                .current_at(100)?;
             upload[domain].sets.push(reference);
             upload[domain].receipts.push((expected, raw));
         }
+        // The saved statement is an exact proposal, not a COMMIT. Authenticate
+        // every planned reference without adding absent protection to the
+        // retained catalog/committed-obligation inventory.
+        let proposed = Upload {
+            members: upload[domain].members.clone(),
+            sets: proposed_sets,
+            receipts: vec![],
+        };
         native2_closure(
             &original.closure[domain],
             &statement.closure[domain],
             statement.intents[domain],
-            &upload[domain],
+            &proposed,
             pair.capacity,
         )?;
     }
@@ -2280,6 +2324,7 @@ fn inspect_native(
         upload,
         files,
         committed,
+        protection_complete,
     };
     retained.check_frozen()?;
     Ok(retained)
@@ -4516,6 +4561,238 @@ mod rescue_complete_protection_tests {
     fn selected_native4_committed_suffix_reopens_complete_chain_without_new_uploads() -> Result<()>
     {
         native_fixture(true, true, true)
+    }
+
+    #[test]
+    fn prospective_native5_missing_protection_stays_pending_until_exact_completion() -> Result<()> {
+        fn stage<T>(label: &'static str, result: Result<T>) -> Result<T> {
+            result.map_err(|error| {
+                eprintln!("S23_PENDING_COMPONENT_STAGE={label}");
+                error
+            })
+        }
+        // Disposable public component keys and stores only. No listener, owner,
+        // wallet, retained rescue input, or publication command is invoked.
+        let base = Path::new(l::PRIVATE_S23).join(format!(
+            "component-pending-protection-{}-{}",
+            std::process::id(),
+            hex_id(&l::random()?)
+        ));
+        stage("FIXTURE_DIRECTORY", private_dir(&base))?;
+        let root = base.join("p");
+        private_dir(&root)?;
+        private_dir(&root.join("send"))?;
+        let directory = root.join("send/native-5");
+        private_dir(&directory)?;
+        let clock = base.join("clock");
+        l::write(&clock, &100u64.to_be_bytes())?;
+        let network = [141; 32];
+        let session = [142; 32];
+        let seeds = [[143; 32], [144; 32]];
+        let metrics = Arc::new(Metrics::default());
+        let mut originals = Vec::new();
+        let mut stores = Vec::new();
+        for (domain, name) in ["sa", "sb"].iter().enumerate() {
+            let original = stage(
+                "PROVISION",
+                l::provision_s18_capacity_domain(
+                    &root.join(name),
+                    network,
+                    session,
+                    &clock,
+                    &seeds[domain],
+                    false,
+                    w::Capacity::S18LabV1,
+                ),
+            )?;
+            stores.push(stage(
+                "STORE_OPEN",
+                Store::open_with_clock(
+                    &original.root,
+                    metrics.clone(),
+                    Arc::new(l::LogicalClock(clock.clone())),
+                ),
+            )?);
+            originals.push(original);
+        }
+        let mut original_bytes = [11; 160];
+        original_bytes[..32].copy_from_slice(&network);
+        let pair = pair(original_bytes, &originals[0], &originals[1], &metrics);
+        let services = originals.into_iter().map(service).collect::<Vec<_>>();
+        let old_member = |domain: u8, control: bool| {
+            encode_association(&a::Association {
+                object: [if control { 86 + domain } else { 80 + domain }; 32],
+                length: if control { 19 } else { 3 },
+                digest: [81 + domain; 32],
+                grant: [82 + domain; 32],
+                generation: 1,
+                request: [if control { 86 + domain } else { 80 + domain }; 32],
+            })
+        };
+        let previous = w::Statement {
+            capacity: pair.capacity,
+            pair: checked(pair.identity())?,
+            request: [21; 32],
+            kind: w::PUBLISH,
+            generation: 1,
+            session,
+            native: w::NativeBinding {
+                parent: [0; 32],
+                head: [22; 32],
+                private_manifest: [23; 32],
+                public_record: [24; 32],
+                command: [25; 32],
+                command_kind: 3,
+                archive_digest: [26; 32],
+                archive_length: 3,
+            },
+            intents: [old_member(0, true), old_member(1, true)],
+            closure: std::array::from_fn(|domain| w::Closure {
+                root: old_member(domain as u8, false),
+                members: vec![
+                    old_member(domain as u8, false),
+                    old_member(domain as u8, true),
+                ],
+                sets: vec![[83 + domain as u8; 64]],
+            }),
+            expected: [[0; 112]; 2],
+            next_session: [0; 32],
+            next_grants: [[0; 32]; 2],
+        };
+        let parent = stage(
+            "PARENT_CERTIFICATE",
+            fixture_certificate(&pair, &previous, &seeds, None),
+        )?;
+        let archive = b"public-pending-archive".to_vec();
+        let descriptor = b"public-pending-descriptor".to_vec();
+        let statement = stage(
+            "PROSPECTIVE_FIXTURE",
+            fixture_native_kind(
+                &base,
+                &directory,
+                &pair,
+                &previous,
+                &services,
+                &stores,
+                &metrics,
+                5,
+                archive.clone(),
+                descriptor.clone(),
+                [(0, vec![51; 17]), (1, vec![52; 29]), (2, vec![53; 19])],
+                2,
+            ),
+        )?;
+        l::write(
+            &directory.join("native-binding"),
+            &statement.native.encode(),
+        )?;
+        l::write(&directory.join("parent-committed"), &parent.encode()?)?;
+        for domain in 0..2 {
+            l::write(
+                &directory.join(format!("writer-{domain}")),
+                services[domain]
+                    .writer
+                    .as_ref()
+                    .ok_or(Error::Denied)?
+                    .bytes(),
+            )?;
+            l::write(&directory.join(format!("archive-slot-{domain}")), &[1])?;
+        }
+        let missing_path = directory.join("protected-1-127");
+        let missing = retained_evidence_file(&missing_path, a::MAX_PROTECTED, None)?.to_vec();
+        std::fs::remove_file(&missing_path).map_err(|_| Error::StorageUnavailable)?;
+        let inspect = |committed| {
+            inspect_native(
+                &root,
+                &pair,
+                &previous,
+                [&services[0], &services[1]],
+                5,
+                None,
+                committed,
+            )
+        };
+        let pending = stage("PENDING_INSPECTION", inspect(false))?;
+        pending.matches(&statement.native, &descriptor, &archive)?;
+        pending.check_frozen()?;
+        assert!(!pending.protection_complete && pending.committed.is_none());
+        assert_eq!(pending.upload[0].sets.len(), 2);
+        assert_eq!(pending.upload[1].members.len(), 3);
+        assert_eq!(pending.upload[1].sets.len(), 1);
+        assert_eq!(pending.upload[1].receipts.len(), 1);
+        assert!(
+            native2_closure(
+                &previous.closure[1],
+                &statement.closure[1],
+                statement.intents[1],
+                &pending.upload[1],
+                pair.capacity
+            )
+            .is_err()
+        );
+        // An absent proof is allowed only with the complete prospective binding;
+        // object receipts, exact set material and signed parent/writers stay strict.
+        for name in [
+            "native-binding",
+            "parent-committed",
+            "writer-0",
+            "writer-1",
+            "archive-slot-0",
+            "archive-slot-1",
+            "receipt-1-127",
+            "request-1-127",
+            "admission-1-127",
+            "expected-1-127",
+            "set-1-127",
+            "set-time-1-127",
+        ] {
+            let path = directory.join(name);
+            let raw = std::fs::read(&path).map_err(|_| Error::StorageUnavailable)?;
+            std::fs::remove_file(&path).map_err(|_| Error::StorageUnavailable)?;
+            assert!(inspect(false).is_err(), "missing prospective component");
+            l::write(&path, &raw)?;
+        }
+        for name in [
+            "native-binding",
+            "parent-committed",
+            "writer-0",
+            "archive-slot-1",
+            "control",
+            "expected-1-127",
+            "set-time-1-127",
+            "protected-0-127",
+        ] {
+            let path = directory.join(name);
+            let raw = std::fs::read(&path).map_err(|_| Error::StorageUnavailable)?;
+            let mut wrong = raw.clone();
+            *wrong.first_mut().ok_or(Error::Denied)? ^= 1;
+            std::fs::write(&path, &wrong).map_err(|_| Error::StorageUnavailable)?;
+            assert!(inspect(false).is_err(), "altered prospective component");
+            std::fs::write(&path, &raw).map_err(|_| Error::StorageUnavailable)?;
+        }
+        let committed = stage(
+            "CANDIDATE_CERTIFICATE",
+            fixture_certificate(&pair, &statement, &seeds, Some(&parent)),
+        )?
+        .encode()?;
+        l::write(&directory.join("committed"), &committed)?;
+        assert!(inspect(true).is_err());
+        assert!(inspect(false).is_err());
+        std::fs::remove_file(directory.join("committed")).map_err(|_| Error::StorageUnavailable)?;
+        l::write(&missing_path, &missing)?;
+        assert!(pending.check_frozen().is_err());
+        let completed_upload = stage("PROTECTION_COMPLETE_INSPECTION", inspect(false))?;
+        assert!(completed_upload.protection_complete && completed_upload.committed.is_none());
+        assert_eq!(completed_upload.upload[1].sets.len(), 2);
+        l::write(&directory.join("committed"), &committed)?;
+        let committed_upload = stage("COMMITTED_INSPECTION", inspect(true))?;
+        assert!(committed_upload.protection_complete);
+        assert_eq!(
+            committed_upload.committed.as_deref(),
+            Some(committed.as_slice())
+        );
+        drop(stores);
+        std::fs::remove_dir_all(base).map_err(|_| Error::StorageUnavailable)
     }
 
     fn fixture_discovery(
