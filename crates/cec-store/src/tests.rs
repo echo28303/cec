@@ -216,6 +216,238 @@ fn rand_seed() -> [u8; 32] {
     rand_core::OsRng.fill_bytes(&mut b);
     b
 }
+
+fn assert_no_publication_growth(writer: &DurableWriter, before: &serde_json::Value, image: Id) {
+    let after = writer.publication_retry_evidence();
+    for key in [
+        "sequence",
+        "guard_bytes",
+        "publication_events",
+        "signed_events",
+        "committed_sync_batches",
+    ] {
+        assert_eq!(before[key], after[key], "retry changed {key}");
+    }
+    for key in ["persist_state_clone_calls", "durable_records_emitted"] {
+        assert_eq!(
+            before["writer_metrics"]["counters"][key],
+            after["writer_metrics"]["counters"][key]
+        );
+    }
+    for key in ["guard_prepare", "database_write", "guard_commit"] {
+        assert_eq!(
+            before["writer_metrics"]["timings"][key]["calls"],
+            after["writer_metrics"]["timings"][key]["calls"]
+        );
+    }
+    assert_eq!(writer.evidence_image_hash().unwrap(), image);
+}
+
+/// Matched baseline/candidate measurement with real proofs, signatures and
+/// WAL+sync stores. Fixture/proof generation is outside the timed requests.
+#[test]
+#[ignore = "bounded genuine proofs and disposable synchronous durable stores"]
+fn native_exact_publication_retry_measurement() {
+    let root = run_directory("efficiency-publication");
+    println!("EFFICIENCY_PUBLICATION_RUN {}", root.display());
+    let (genesis, payment, rc, alternative) =
+        if let Some(source) = std::env::var_os("CEC_EFFICIENCY_PUBLICATION_SOURCE") {
+            let source = PathBuf::from(source);
+            for name in [
+                "descriptor.json",
+                "genesis.json",
+                "genesis.bin",
+                "payment.bin",
+                "reserve.rc",
+                "alternative.rc",
+            ] {
+                fs::copy(source.join(name), root.join(name)).unwrap();
+            }
+            copy_directory(&source.join("db-0"), &root.join("db-0"));
+            copy_directory(&source.join("identity-0"), &root.join("identity-0"));
+            (
+                load_genesis(&root),
+                fs::read(root.join("payment.bin")).unwrap(),
+                fs::read(root.join("reserve.rc")).unwrap(),
+                fs::read(root.join("alternative.rc")).unwrap(),
+            )
+        } else {
+            let (genesis, identities, payment, _) = unsigned_fixture(&root);
+            let writers = identities
+                .into_iter()
+                .enumerate()
+                .map(|(i, identity)| {
+                    DurableWriter::create(
+                        cfg(&root, i),
+                        identity,
+                        genesis.clone(),
+                        ProfileArtifacts::embedded(),
+                    )
+                    .unwrap()
+                })
+                .collect::<Vec<_>>();
+            let reserves = writers
+                .iter()
+                .map(|writer| must_vote(writer.reserve(&payment).unwrap()).vote)
+                .collect::<Vec<_>>();
+            let tx = cec_crypto::transaction_id(&payment);
+            let rc = certificate(&genesis, Phase::Reserve, tx, &reserves[..3]);
+            let alternative = certificate(&genesis, Phase::Reserve, tx, &reserves[1..]);
+            drop(writers);
+            fs::write(root.join("payment.bin"), &payment).unwrap();
+            fs::write(root.join("reserve.rc"), &rc).unwrap();
+            fs::write(root.join("alternative.rc"), &alternative).unwrap();
+            let fixture = root.join("matched-initial");
+            fs::DirBuilder::new().mode(0o700).create(&fixture).unwrap();
+            for name in [
+                "descriptor.json",
+                "genesis.json",
+                "genesis.bin",
+                "payment.bin",
+                "reserve.rc",
+                "alternative.rc",
+            ] {
+                fs::copy(root.join(name), fixture.join(name)).unwrap();
+            }
+            copy_directory(&root.join("db-0"), &fixture.join("db-0"));
+            copy_directory(&root.join("identity-0"), &fixture.join("identity-0"));
+            println!(
+                "EFFICIENCY_PUBLICATION_MATCHED_SOURCE {}",
+                fixture.display()
+            );
+            (genesis, payment, rc, alternative)
+        };
+    let tx = cec_crypto::transaction_id(&payment);
+    assert_ne!(rc, alternative);
+    let writer = open(&root, 0, &genesis);
+    assert_eq!(
+        writer.publication_retry_evidence()["writer_metrics"]["enabled"],
+        true,
+        "measurement requires CEC_P1_METRICS=1"
+    );
+    let before = writer.publication_retry_evidence();
+    let started = Instant::now();
+    let published = must_vote(writer.publish(&payment, &rc).unwrap());
+    println!(
+        "EFFICIENCY_PUBLICATION {}",
+        json!({
+            "stage": "first", "elapsed_ns": started.elapsed().as_nanos(),
+            "before": before, "after": writer.publication_retry_evidence(),
+        })
+    );
+    assert!(!published.delivered);
+    let before = writer.publication_retry_evidence();
+    let image = writer.evidence_image_hash().unwrap();
+    // One explicit unmeasured warm-up precedes the per-request samples.
+    assert_eq!(must_vote(writer.publish(&payment, &rc).unwrap()), published);
+    assert_no_publication_growth(&writer, &before, image);
+    for retries in [1, 10, 100] {
+        let before = writer.publication_retry_evidence();
+        let image = writer.evidence_image_hash().unwrap();
+        let mut samples = Vec::new();
+        for _ in 0..retries {
+            let started = Instant::now();
+            let retried = must_vote(writer.publish(&payment, &rc).unwrap());
+            samples.push(started.elapsed().as_nanos());
+            assert_eq!(retried, published);
+        }
+        println!(
+            "EFFICIENCY_PUBLICATION {}",
+            json!({
+                "stage": "warm_retries", "retries": retries, "samples_ns": samples,
+                "before": before, "after": writer.publication_retry_evidence(),
+            })
+        );
+        assert_no_publication_growth(&writer, &before, image);
+    }
+    let before = writer.publication_retry_evidence();
+    let image = writer.evidence_image_hash().unwrap();
+    let barrier = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| {
+        let barrier = &barrier;
+        let threads = (0..8)
+            .map(|_| {
+                let writer = &writer;
+                let payment = &payment;
+                let rc = &rc;
+                scope.spawn(move || {
+                    barrier.wait();
+                    must_vote(writer.publish(payment, rc).unwrap())
+                })
+            })
+            .collect::<Vec<_>>();
+        for thread in threads {
+            assert_eq!(thread.join().unwrap(), published);
+        }
+    });
+    assert_no_publication_growth(&writer, &before, image);
+    // Different valid RC bytes are legitimate retained evidence.
+    let before = writer.publication_retry_evidence();
+    assert_eq!(
+        must_vote(writer.publish(&payment, &alternative).unwrap()),
+        published
+    );
+    assert!(writer.status().unwrap().durable_sequence > before["sequence"].as_u64().unwrap());
+    assert!(
+        writer
+            .artifacts(ArtifactKind::ReservationCertificate, tx, 8)
+            .unwrap()
+            .contains(&alternative)
+    );
+    writer.mark_delivered(published.id).unwrap();
+    let before = writer.publication_retry_evidence();
+    let image = writer.evidence_image_hash().unwrap();
+    let delivered = must_vote(writer.publish(&payment, &rc).unwrap());
+    assert!(delivered.delivered);
+    assert_eq!(delivered.vote, published.vote);
+    assert_eq!(delivered.id, published.id);
+    assert_no_publication_growth(&writer, &before, image);
+    drop(writer);
+    let started = Instant::now();
+    let writer = open(&root, 0, &genesis);
+    let reopen_ns = started.elapsed().as_nanos();
+    let before = writer.publication_retry_evidence();
+    let image = writer.evidence_image_hash().unwrap();
+    let started = Instant::now();
+    assert_eq!(must_vote(writer.publish(&payment, &rc).unwrap()), delivered);
+    println!(
+        "EFFICIENCY_PUBLICATION {}",
+        json!({
+            "stage": "reopened_retry", "reopen_ns": reopen_ns,
+            "elapsed_ns": started.elapsed().as_nanos(),
+            "before": before, "after": writer.publication_retry_evidence(),
+        })
+    );
+    assert_no_publication_growth(&writer, &before, image);
+    drop(writer);
+    // Separately test a full pending-vote allowance without changing the
+    // resources of the matched reopen measurement above.
+    let writer = DurableWriter::open_with_limits(
+        cfg(&root, 0),
+        genesis.clone(),
+        ProfileArtifacts::embedded(),
+        WriterResourceLimits {
+            max_pending_votes: 1,
+            ..WriterResourceLimits::default()
+        },
+    )
+    .unwrap();
+    writer.enable_record_oracle();
+    assert_eq!(writer.pending_votes().unwrap().len(), 1);
+    let before = writer.publication_retry_evidence();
+    let image = writer.evidence_image_hash().unwrap();
+    assert_eq!(must_vote(writer.publish(&payment, &rc).unwrap()), delivered);
+    assert_no_publication_growth(&writer, &before, image);
+    // A failed return leaves persistence complete but poisons this live writer;
+    // subsequent exact retries must still respect the existing failure gate.
+    writer.inject(injected(Point::BeforeReturn, Action::Error, 1));
+    assert!(writer.publish(&payment, &rc).is_err());
+    assert!(matches!(
+        writer.publish(&payment, &rc),
+        Err(StoreError::SigningHalted)
+    ));
+    assert_no_publication_growth(&writer, &before, image);
+}
 fn injected(point: Point, action: Action, occurrence: usize) -> Fault {
     Fault {
         point,
@@ -1087,6 +1319,27 @@ fn native_durable_writer_lifecycle() {
         &Certificate::decode(&pc, genesis.descriptor().roster()).unwrap(),
     )
     .unwrap();
+    // Receipt-only retention of another RC is not an exact prior publication
+    // request. Persist its first Publish, then recognize subsequent retries.
+    let alternative_receipt = Receipt::encode(
+        &winner,
+        &Certificate::decode(&alternative, genesis.descriptor().roster()).unwrap(),
+        &Certificate::decode(&pc, genesis.descriptor().roster()).unwrap(),
+    )
+    .unwrap();
+    let writer1 = writers[1].as_ref().unwrap();
+    writer1.learn_receipt(&alternative_receipt).unwrap();
+    let before = writer1.status().unwrap().durable_sequence;
+    let alternate_vote = must_vote(writer1.publish(&winner, &alternative).unwrap());
+    assert_eq!(alternate_vote.vote, publish1.vote);
+    assert_eq!(writer1.status().unwrap().durable_sequence, before + 1);
+    let before = writer1.publication_retry_evidence();
+    let image = writer1.evidence_image_hash().unwrap();
+    assert_eq!(
+        must_vote(writer1.publish(&winner, &alternative).unwrap()),
+        alternate_vote
+    );
+    assert_no_publication_growth(writer1, &before, image);
     let mut entry = Vec::new();
     put_bytes(&mut entry, &receipt).unwrap();
     fs::write(root.join("winner.entry"), &entry).unwrap();

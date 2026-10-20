@@ -1891,6 +1891,66 @@ fn recover(store: &mut Store, guard: &mut Guard) -> Result<(), StoreError> {
     compare_database(store, &guard.batches)
 }
 impl Inner {
+    /// Recognize only a completed, exact publication already present in the
+    /// authenticated journal and synchronous database. Callers must first plan
+    /// the current transition; old signatures never override current policy.
+    fn completed_publication(&mut self, event: &Event, tx: Id) -> Result<bool, StoreError> {
+        let Event::Publish { payment, rc } = event else {
+            return Err(StoreError::Integrity);
+        };
+        let Some(vote) = self.state.votes.get(&(Phase::Publish, tx)) else {
+            // An unsigned durable intent still takes the ordinary persistence
+            // and signing path, including all crash/recovery boundaries.
+            return Ok(false);
+        };
+        let result = (|| {
+            if self.failed || self.guard.pending.is_some() {
+                return Err(StoreError::SigningHalted);
+            }
+            if !self.state.intents.contains(&(Phase::Publish, tx))
+                || self.state.unsigned_intents.contains(&(Phase::Publish, tx))
+                || vote.vote.phase != Phase::Publish
+                || vote.vote.tx != tx
+                || vote.vote.signer != self.state.signer
+                || self.state.outbox.get(&vote.id) != Some(vote)
+            {
+                return Err(StoreError::Integrity);
+            }
+            if self.store.get("meta", b"continuity")?
+                != Some(marker(self.guard.committed_seq, self.guard.committed_hash))
+                || self.store.get("tx", &tx)? != Some(payment.clone())
+                || self.store.get("publish_votes", &tx)?
+                    != Some(vote_value(&self.state, &vote.vote))
+                || self.store.get("outbox", &vote.id.to_be_bytes())? != Some(outbox_value(vote))
+            {
+                return Err(StoreError::HistoryUnavailable);
+            }
+            // A different certificate may already have been learned through a
+            // receipt. That does not establish this exact Publish request.
+            let encoded = event.encode()?;
+            let prior = self.guard.batches.iter().rev().find_map(|batch| {
+                let key = codec::event_key(batch.seq);
+                batch
+                    .records
+                    .iter()
+                    .find(|record| {
+                        record.family == 0 && record.key == key && record.value == encoded
+                    })
+                    .map(|_| batch.seq)
+            });
+            let Some(seq) = prior else { return Ok(false) };
+            if self.store.get("meta", &codec::event_key(seq))? != Some(encoded)
+                || self.store.get("rc", &keyed_variant(tx, rc))? != Some(rc.clone())
+            {
+                return Err(StoreError::HistoryUnavailable);
+            }
+            Ok(true)
+        })();
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
     fn check_new_intent(&self) -> Result<(), StoreError> {
         let pending = self.state.pending_intent_count;
         if self.guard.len()? >= self.resources.max_journal_bytes
@@ -2161,6 +2221,29 @@ impl Inner {
     }
 }
 impl DurableWriter {
+    #[cfg(test)]
+    pub(crate) fn publication_retry_evidence(&self) -> serde_json::Value {
+        let g = self.inner.lock().unwrap();
+        let mut publications = 0u64;
+        let mut signatures = 0u64;
+        for batch in &g.guard.batches {
+            match batch_event(batch).unwrap() {
+                Event::Publish { .. } => publications += 1,
+                Event::Signed(_) => signatures += 1,
+                _ => {}
+            }
+        }
+        serde_json::json!({
+            "sequence": g.guard.committed_seq,
+            "guard_bytes": g.guard.len().unwrap(),
+            "publication_events": publications,
+            "signed_events": signatures,
+            // Every committed batch traverses one WAL-enabled synchronous DB
+            // write, one synced guard prepare and one synced guard commit.
+            "committed_sync_batches": g.guard.batches.len(),
+            "writer_metrics": g.metrics.as_json(),
+        })
+    }
     #[cfg(test)]
     pub(crate) fn evidence_image_hash(&self) -> Result<Id, StoreError> {
         let rows = self.lock()?.store.image()?;
@@ -2644,6 +2727,24 @@ impl DurableWriter {
         };
         let validated = self.prevalidate(&event)?;
         let mut g = self.lock()?;
+        if g.failed {
+            return Err(StoreError::SigningHalted);
+        }
+        validated.check_current(&g.state.ledger, &event)?;
+        g.state.require_fast_path()?;
+        let payment = validated.payment.as_ref().ok_or(StoreError::Integrity)?;
+        let reserve = validated.reserve.as_ref().ok_or(StoreError::Integrity)?;
+        let tx = *payment.tx_id();
+        let mut planned = g.state.local.clone();
+        let planned_outcome = planned.publish(facts(payment), reserve)?;
+        if planned_outcome == Outcome::ExistingIntent
+            && planned == g.state.local
+            && g.completed_publication(&event, tx)?
+        {
+            // Retain sign's recovery fences, current delivered flag and return
+            // boundary. No new intent, signature, outbox or event is generated.
+            return g.sign(&self.crypto, Phase::Publish, tx);
+        }
         let result = g
             .persist(&self.crypto, event, Some(&validated))?
             .ok_or(StoreError::Integrity)?;
