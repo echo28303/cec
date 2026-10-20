@@ -24,6 +24,10 @@ RENEWED_SELECTION02 = "native-runtime-rescue-renewed-02.json"
 RENEWED_REVIEW02 = "runtime-selection-review-renewed-02.json"
 RENEWED_SELECTION03 = "native-runtime-rescue-renewed-03.json"
 RENEWED_REVIEW03 = "runtime-selection-review-renewed-03.json"
+RETAINED_SELECTION = "native-runtime-rescue-renewed-04.json"
+RETAINED_REVIEW = "runtime-selection-review-renewed-04.json"
+RETAINED_SUCCESSOR_SELECTION = "native-runtime-rescue-renewed-05.json"
+RETAINED_SUCCESSOR_REVIEW = "runtime-selection-review-renewed-05.json"
 
 
 def subject_code():
@@ -102,7 +106,7 @@ class RenewedAdmissionTests(unittest.TestCase):
             "execution_authorized": True,
             "selected_root": "C/.local/CEC-PNDR/S23/attempt-01/rescue-01",
             "public_admission": False, "public_tor": False, "real_funds": False,
-            "retained_continuations": {"evidence_driven_same_state": True, "maximum": None},
+            "retained_continuations": {"evidence_driven_same_state": True, "maximum": None, "debited": 16},
             "next": {"slice": "S24", "execution_authorized": False},
             "completion_amendment": {"owner_prompt_sha256": "5" * 64},
             "renewed_completion_amendment": {
@@ -110,6 +114,11 @@ class RenewedAdmissionTests(unittest.TestCase):
                 "owner_prompt_sha256": "5" * 64, "attempt13_authorized": True,
                 "tail_execution_authorized": True, "new_financial_contexts": False,
                 "same_signed_bytes_only": True, "reconciliation_first": True}}
+        self.authority["retained_completion_amendment"] = {
+            "schema": "cec-pndr-s23-retained-completion-amendment-v1",
+            "owner_prompt_sha256": "5" * 64, "attempt16_authorized": True,
+            "tail_execution_authorized": True, "new_financial_contexts": False,
+            "same_signed_bytes_only": True, "reconciliation_first": True}
         self.write(self.authority_path, self.authority)
 
     def select(self, selection=RENEWED_SELECTION, review=RENEWED_REVIEW, *, explicit=True):
@@ -131,7 +140,8 @@ class RenewedAdmissionTests(unittest.TestCase):
 
     def test_exact_renewed_pair_and_authority(self):
         for selection,review in ((RENEWED_SELECTION,RENEWED_REVIEW), (RENEWED_SELECTION02,RENEWED_REVIEW02),
-                                 (RENEWED_SELECTION03,RENEWED_REVIEW03)):
+                                 (RENEWED_SELECTION03,RENEWED_REVIEW03), (RETAINED_SELECTION,RETAINED_REVIEW),
+                                 (RETAINED_SUCCESSOR_SELECTION,RETAINED_SUCCESSOR_REVIEW)):
             with self.subTest(selection=selection):
                 selected = self.select(selection,review)
                 self.assertEqual(self.run.runtime_selection["path"], str(selected))
@@ -147,8 +157,10 @@ class RenewedAdmissionTests(unittest.TestCase):
             (RENEWED_SELECTION02, RENEWED_REVIEW, "S23_RUNTIME_REVIEW_FILE"),
             (RENEWED_SELECTION02, "runtime-selection-review-09.json", "S23_RENEWED_RUNTIME_REVIEW_FILE"),
             (RENEWED_SELECTION03, RENEWED_REVIEW02, "S23_RUNTIME_REVIEW_FILE"),
+            (RETAINED_SUCCESSOR_SELECTION, RETAINED_REVIEW, "S23_RUNTIME_REVIEW_FILE"),
+            (RETAINED_SELECTION, RETAINED_SUCCESSOR_REVIEW, "S23_RUNTIME_REVIEW_FILE"),
             (RENEWED_SELECTION03, "runtime-selection-review-09.json", "S23_RENEWED_RUNTIME_REVIEW_FILE"),
-            ("native-runtime-rescue-renewed-04.json", "runtime-selection-review-renewed-04.json", "S23_RENEWED_RUNTIME_SELECTION"),
+            ("native-runtime-rescue-renewed-06.json", "runtime-selection-review-renewed-06.json", "S23_RENEWED_RUNTIME_SELECTION"),
         ):
             with self.subTest(selection=selection, review=review):
                 with self.assertRaisesRegex(self.subject.LabError, "^" + code + "$"):
@@ -229,6 +241,37 @@ class RenewedAdmissionTests(unittest.TestCase):
                 self.write(self.authority_path, old)
                 with self.assertRaisesRegex(self.subject.LabError, "^S23_RUNTIME_AUTHORITY$"):
                     self.run.require_s23_runtime_authority()
+
+    def test_retained_selection_requires_new_amendment_and_preserves_counter(self):
+        self.select(RETAINED_SELECTION, RETAINED_REVIEW)
+        for key in self.authority["retained_completion_amendment"]:
+            changed = copy.deepcopy(self.authority)
+            del changed["retained_completion_amendment"][key]
+            self.write(self.authority_path, changed)
+            code = "S23_RUNTIME_AUTHORITY" if key == "owner_prompt_sha256" else "S23_RETAINED_RUNTIME_AUTHORITY"
+            with self.subTest(key=key), self.assertRaisesRegex(self.subject.LabError, "^" + code + "$"):
+                self.run.require_s23_runtime_authority()
+        for count in (14, True, 0x100000000):
+            changed = copy.deepcopy(self.authority)
+            changed["retained_continuations"]["debited"] = count
+            self.write(self.authority_path, changed)
+            with self.subTest(count=count), self.assertRaisesRegex(self.subject.LabError, "^S23_RETAINED_RUNTIME_AUTHORITY$"):
+                self.run.require_s23_runtime_authority()
+        changed = copy.deepcopy(self.authority)
+        changed["retained_continuations"]["debited"] = 25
+        # Older amendments stay historical; only the new one binds renewed04.
+        changed["renewed_completion_amendment"]["owner_prompt_sha256"] = "historical"
+        self.write(self.authority_path, changed)
+        self.run.require_s23_runtime_authority()
+
+    def test_retained_successor_preserves_prior_debit_before_next_launch(self):
+        self.select(RETAINED_SUCCESSOR_SELECTION, RETAINED_SUCCESSOR_REVIEW)
+        self.run.require_s23_runtime_authority()
+        changed = copy.deepcopy(self.authority)
+        changed["retained_continuations"]["debited"] = 15
+        self.write(self.authority_path, changed)
+        with self.assertRaisesRegex(self.subject.LabError, "^S23_RETAINED_RUNTIME_AUTHORITY$"):
+            self.run.require_s23_runtime_authority()
 
     def test_no_selection_needs_no_new_authority(self):
         self.authority_path.unlink()

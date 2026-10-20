@@ -336,6 +336,12 @@ def retained_runtime_selection(path):
         RETAINED_ROOT / 'control/runtime-rescue-renewed-03.json':
             (RETAINED_ROOT / 'control/native-runtime-rescue-renewed-03.json',
              'runtime-selection-review-renewed-03.json'),
+        RETAINED_ROOT / 'control/runtime-rescue-renewed-04.json':
+            (RETAINED_ROOT / 'control/native-runtime-rescue-renewed-04.json',
+             'runtime-selection-review-renewed-04.json'),
+        RETAINED_ROOT / 'control/runtime-rescue-renewed-05.json':
+            (RETAINED_ROOT / 'control/native-runtime-rescue-renewed-05.json',
+             'runtime-selection-review-renewed-05.json'),
     }
     tor.require(path in bindings, 'TOR_RETAINED_RUNTIME_SCOPE')
     return bindings[path]

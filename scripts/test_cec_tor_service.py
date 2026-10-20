@@ -84,7 +84,14 @@ class ServiceBoundaryTests(unittest.TestCase):
     def test_pending_history_repair_mounts_prospective_native_selection_on_both_sides(self):
         self.check_retained_lifetime('renewed-03', 'renewed-03')
 
-    def check_retained_lifetime(self, runtime_suffix, review_suffix, selection_suffix=None):
+    def test_retained16_mounts_exact_selection_at_actual_launch_boundary(self):
+        self.check_retained_lifetime('renewed-04', 'renewed-04', control_name='service-control-63')
+
+    def test_retained17_mounts_exact_successor_at_actual_launch_boundary(self):
+        self.check_retained_lifetime('renewed-05', 'renewed-05', control_name='service-control-64')
+
+    def check_retained_lifetime(self, runtime_suffix, review_suffix, selection_suffix=None,
+                                control_name='service-control-70'):
         control = self.root / 'control'
         control.mkdir(mode=0o700)
         config_path = control / f'runtime-rescue-{runtime_suffix}.json'
@@ -117,7 +124,7 @@ class ServiceBoundaryTests(unittest.TestCase):
              patch.object(service.tor, 'namespace_command', return_value=['bwrap']) as namespace, \
              patch.object(service.subprocess, 'run', return_value=SimpleNamespace(returncode=0)) as launch:
             self.assertEqual(service.host(self.state, endpoints, 25200, False,
-                'service-control-70', 9, 3, repair_path, config_path, digest), 0)
+                control_name, 9, 3, repair_path, config_path, digest), 0)
             namespace.assert_called_once_with(self.state, repair_path)
             command = launch.call_args.args[0]
             self.assertEqual(launch.call_args.kwargs['timeout'], 25900)
@@ -127,12 +134,12 @@ class ServiceBoundaryTests(unittest.TestCase):
             for path in (config_path, selection_path, repair_path):
                 start = command.index(str(path))
                 self.assertEqual(command[start - 1:start + 2], ['--ro-bind', str(path), str(path)])
-            service.checked_lifetime(25200, False, 'service-control-70', 9, 3,
+            service.checked_lifetime(25200, False, control_name, 9, 3,
                 config_path, digest, inside_namespace=True)
             for changes in ({'seconds': 25201}, {'prepare': True}, {'config_generation': 2},
                             {'tor_repair_pin': None}, {'endpoints': self.mapping},
                             {'runtime_sha256': '0' * 64}):
-                args = dict(seconds=25200, prepare=False, control_name='service-control-70',
+                args = dict(seconds=25200, prepare=False, control_name=control_name,
                     mapping_generation=9, config_generation=3, runtime_config=config_path,
                     runtime_sha256=digest, state=self.state, endpoints=endpoints, tor_repair_pin=repair_path)
                 args.update(changes)
@@ -140,10 +147,13 @@ class ServiceBoundaryTests(unittest.TestCase):
                     service.checked_lifetime(**args)
             write(config_path, {**config, 'private_api_root': str(self.root / 'p')})
             with self.assertRaisesRegex(RuntimeError, 'TOR_RETAINED_RUNTIME_BINDING'):
-                service.checked_lifetime(25200, False, 'service-control-70', 9, 3,
+                service.checked_lifetime(25200, False, control_name, 9, 3,
                     config_path, hashlib.sha256(config_path.read_bytes()).hexdigest(), inside_namespace=True)
             write(config_path, config)
-            wrong_selection = 'native-runtime-rescue-renewed-01.json' if runtime_suffix == 'renewed-02' else 'native-runtime-rescue-renewed-02.json'
+            wrong_selection = ('native-runtime-rescue-renewed-04.json' if runtime_suffix == 'renewed-05'
+                else 'native-runtime-rescue-renewed-05.json' if runtime_suffix == 'renewed-04'
+                else 'native-runtime-rescue-renewed-01.json' if runtime_suffix == 'renewed-02'
+                else 'native-runtime-rescue-renewed-02.json')
             write(config_path, {**config, 'runtime_selection': str(control/wrong_selection)})
             with self.assertRaisesRegex(RuntimeError, 'TOR_RETAINED_RUNTIME_BINDING'):
                 service.retained_runtime(config_path, hashlib.sha256(config_path.read_bytes()).hexdigest())
@@ -158,7 +168,7 @@ class ServiceBoundaryTests(unittest.TestCase):
             write(config_path, config)
             write(selection_path, {'schema': 'wrong revision'})
             with self.assertRaisesRegex(RuntimeError, 'TOR_RETAINED_RUNTIME_BINDING'):
-                service.checked_lifetime(25200, False, 'service-control-70', 9, 3,
+                service.checked_lifetime(25200, False, control_name, 9, 3,
                     config_path, digest, inside_namespace=True)
 
     def test_stopped_socket_inode_is_unavailable_but_listener_is_not(self):

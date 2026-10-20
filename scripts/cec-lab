@@ -1013,6 +1013,8 @@ class Run:
             "native-runtime-rescue-renewed-01.json": "runtime-selection-review-renewed-01.json",
             "native-runtime-rescue-renewed-02.json": "runtime-selection-review-renewed-02.json",
             "native-runtime-rescue-renewed-03.json": "runtime-selection-review-renewed-03.json",
+            "native-runtime-rescue-renewed-04.json": "runtime-selection-review-renewed-04.json",
+            "native-runtime-rescue-renewed-05.json": "runtime-selection-review-renewed-05.json",
         }
         if path.name.startswith("native-runtime-rescue-renewed-"):
             require(path.name in renewed_reviews, "S23_RENEWED_RUNTIME_SELECTION")
@@ -1080,12 +1082,27 @@ class Run:
         authority = read_json(SUPPORT / "programs/CEC-PNDR/conformance/s23/RESCUE-AUTHORITY.json", 32768)
         selection_name = Path(self.runtime_selection["path"]).name
         renewed_names = ("native-runtime-rescue-renewed-01.json", "native-runtime-rescue-renewed-02.json",
-                         "native-runtime-rescue-renewed-03.json")
+                         "native-runtime-rescue-renewed-03.json", "native-runtime-rescue-renewed-04.json",
+                         "native-runtime-rescue-renewed-05.json")
         if selection_name.startswith("native-runtime-rescue-renewed-"):
             require(selection_name in renewed_names, "S23_RENEWED_RUNTIME_SELECTION")
         renewed = selection_name in renewed_names
-        amendment = authority.get("renewed_completion_amendment" if renewed else "completion_amendment", {})
-        if renewed:
+        retained = selection_name in ("native-runtime-rescue-renewed-04.json",
+                                      "native-runtime-rescue-renewed-05.json")
+        amendment = authority.get("retained_completion_amendment" if retained
+                                  else "renewed_completion_amendment" if renewed else "completion_amendment", {})
+        if retained:
+            require(amendment.get("schema") == "cec-pndr-s23-retained-completion-amendment-v1"
+                    and amendment.get("attempt16_authorized") is True
+                    and amendment.get("tail_execution_authorized") is True
+                    and amendment.get("new_financial_contexts") is False
+                    and amendment.get("same_signed_bytes_only") is True
+                    and amendment.get("reconciliation_first") is True
+                    and type(authority.get("retained_continuations", {}).get("debited")) is int
+                    and (16 if selection_name == "native-runtime-rescue-renewed-05.json" else 15)
+                        <= authority["retained_continuations"]["debited"] <= 0xffffffff,
+                    "S23_RETAINED_RUNTIME_AUTHORITY")
+        elif renewed:
             require(amendment.get("schema") == "cec-pndr-s23-renewed-completion-amendment-v1"
                     and amendment.get("attempt13_authorized") is True
                     and amendment.get("tail_execution_authorized") is True

@@ -141,6 +141,12 @@ class HostTests(unittest.TestCase):
     def test_pending_history_repair_uses_exact_prospective_native_selection(self):
         self.check_retained_lifetime('renewed-03', 'renewed-03')
 
+    def test_retained16_uses_exact_prospective_native_selection(self):
+        self.check_retained_lifetime('renewed-04', 'renewed-04')
+
+    def test_retained17_uses_exact_successor_native_selection(self):
+        self.check_retained_lifetime('renewed-05', 'renewed-05')
+
     def check_retained_lifetime(self, runtime_suffix, review_suffix, selection_suffix=None):
         root = self.root / 'retained'
         control = root / 'control'
@@ -189,7 +195,9 @@ class HostTests(unittest.TestCase):
             # A renewed config cannot borrow the historical selection or vice versa.
             other_names = [name for name in ('native-runtime-rescue-completion-09.json',
                 'native-runtime-rescue-renewed-01.json', 'native-runtime-rescue-renewed-02.json',
-                'native-runtime-rescue-renewed-03.json') if name != selection.name]
+                'native-runtime-rescue-renewed-03.json',
+                'native-runtime-rescue-renewed-04.json',
+                'native-runtime-rescue-renewed-05.json') if name != selection.name]
             for name in other_names:
                 other = control / name
                 self.write(other, selection.read_bytes())
