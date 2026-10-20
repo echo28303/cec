@@ -25,10 +25,11 @@ use zeroize::Zeroizing;
 const TAG: &[u8] = b"PNDRS23P\x01";
 const MAX_HEADER: usize = 4096;
 const MAX_FILE: usize = 16384;
-const PATHS: [&str; 3] = [
+const PATHS: [&str; 4] = [
     "/pndr/receiving-bundle-sender",
     "/pndr/receiving-bundle-recipient",
     "/pndr/service-directory",
+    "/pndr/authority-renewal",
 ];
 pub struct Config {
     pub socket: PathBuf,
@@ -200,7 +201,7 @@ fn remaining(deadline: Instant) -> Result<Duration> {
 }
 struct State {
     host: String,
-    objects: [Zeroizing<Vec<u8>>; 3],
+    objects: Vec<Zeroizing<Vec<u8>>>,
     timeout: Duration,
 }
 fn request(mut stream: UnixStream, state: Arc<State>, service_deadline: Instant) -> Result<()> {
@@ -223,7 +224,7 @@ fn request(mut stream: UnixStream, state: Arc<State>, service_deadline: Instant)
         header.push(byte[0]);
     }
     let selected = parse_header(&header, &state.host)?;
-    let body = &state.objects[selected];
+    let body = state.objects.get(selected).ok_or(Error::Denied)?;
     let response = format!(
         "HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\ncontent-length: {}\r\nconnection: close\r\ncache-control: no-store\r\n\r\n",
         body.len()
@@ -245,13 +246,26 @@ fn request(mut stream: UnixStream, state: Arc<State>, service_deadline: Instant)
 }
 pub fn serve(config: Config, stop: &AtomicBool) -> Result<()> {
     config.validate()?;
+    let mut objects = vec![
+        read_private(&config.files[0], MAX_FILE)?,
+        read_private(&config.files[1], MAX_FILE)?,
+        read_private(&config.files[2], MAX_FILE)?,
+    ];
+    let floor = config.files[2]
+        .parent()
+        .ok_or(Error::Denied)?
+        .join("authority-floor");
+    if let Some(raw) =
+        crate::authority_store::read_selected(&floor, crate::authority_renewal::MAX_BYTES)
+            .map_err(|_| Error::Denied)?
+    {
+        let bundle = crate::authority_renewal::Bundle::decode(&raw).map_err(|_| Error::Denied)?;
+        objects[2] = Zeroizing::new(bundle.directory);
+        objects.push(Zeroizing::new(raw));
+    }
     let state = Arc::new(State {
         host: format!("{}:86", config.onion),
-        objects: [
-            read_private(&config.files[0], MAX_FILE)?,
-            read_private(&config.files[1], MAX_FILE)?,
-            read_private(&config.files[2], MAX_FILE)?,
-        ],
+        objects,
         timeout: config.request_timeout,
     });
     crate::private_root(config.socket.parent().ok_or(Error::Denied)?)?;

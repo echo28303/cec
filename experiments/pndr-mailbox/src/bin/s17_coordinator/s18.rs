@@ -1090,6 +1090,24 @@ fn provider18(r: &mut l::Cursor<'_>, capacity: w::Capacity) -> Result<()> {
     Ok(())
 }
 
+// The handler has already run exactly once. A dead requester loses only its
+// response connection; it neither proves non-exposure nor asks us to repeat
+// work. Keep the ordinary listener available for explicit exact reconciliation.
+pub(super) fn write_response(stream: &mut impl Write, response: &[u8]) -> Result<()> {
+    match stream.write_all(response) {
+        Ok(()) => Ok(()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            ) =>
+        {
+            Ok(())
+        }
+        Err(_) => Err(Error::PersistenceUncertain),
+    }
+}
+
 // A retirement request returns its stream without replying. The caller first
 // drops the owner authority and listener, then acknowledges completion.
 pub(super) fn serve_request(
@@ -1139,12 +1157,10 @@ pub(super) fn serve_request(
     } else {
         driver.handle(op[0], &body)
     };
-    stream
-        .write_all(&bounded_native_response(
-            driver.sender.pair.capacity,
-            result,
-        ))
-        .map_err(|_| Error::PersistenceUncertain)?;
+    write_response(
+        &mut stream,
+        &bounded_native_response(driver.sender.pair.capacity, result),
+    )?;
     Ok(None)
 }
 
@@ -1440,6 +1456,52 @@ fn run_plan(raw: &[u8], resume: bool) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dropped_response_peer_keeps_next_connection_usable() -> Result<()> {
+        let (mut server, client) = UnixStream::pair().map_err(|_| Error::StorageUnavailable)?;
+        drop(client);
+        write_response(&mut server, b"completed-handler-response")?;
+        drop(server);
+        let (mut server, mut client) = UnixStream::pair().map_err(|_| Error::StorageUnavailable)?;
+        let response = b"next-explicit-request-response";
+        write_response(&mut server, response)?;
+        let mut received = vec![0; response.len()];
+        client
+            .read_exact(&mut received)
+            .map_err(|_| Error::StorageUnavailable)?;
+        l::need(received == response)
+    }
+
+    #[test]
+    fn response_connection_reset_is_local_but_other_errors_remain_uncertain() {
+        struct FailedWrite(std::io::ErrorKind);
+        impl Write for FailedWrite {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::from(self.0))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        for kind in [
+            std::io::ErrorKind::BrokenPipe,
+            std::io::ErrorKind::ConnectionReset,
+        ] {
+            assert_eq!(write_response(&mut FailedWrite(kind), b"response"), Ok(()));
+        }
+        for kind in [
+            std::io::ErrorKind::TimedOut,
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::WouldBlock,
+            std::io::ErrorKind::WriteZero,
+        ] {
+            assert_eq!(
+                write_response(&mut FailedWrite(kind), b"response"),
+                Err(Error::PersistenceUncertain)
+            );
+        }
+    }
+
     use super::*;
 
     #[test]

@@ -254,6 +254,51 @@ fn selected4_genuine_driver_child() -> Result<()> {
     result
 }
 
+// Same ordinary S19 request dispatcher, with only the provider executable
+// selected explicitly so the test process never doubles as a service binary.
+#[test]
+#[ignore = "primary-owned disposable ordinary S19 lifecycle fixture only"]
+fn ordinary_resume_driver_child() -> Result<()> {
+    let plan = PathBuf::from(
+        std::env::var_os("CEC_PNDR_S23_PRE_NATIVE_PROVIDER_PLAN").ok_or(Error::Denied)?,
+    );
+    let executable = PathBuf::from(
+        std::env::var_os("CEC_PNDR_S23_PRE_NATIVE_PROVIDER_EXE").ok_or(Error::Denied)?,
+    );
+    let expected =
+        pin(&std::env::var_os("CEC_PNDR_S23_PRE_NATIVE_PROVIDER_SHA256").ok_or(Error::Denied)?)?;
+    l::need(immutable_executable_hash(&executable)? == expected)?;
+    let raw = l::read(&plan, 8192)?;
+    let mut reader = l::Cursor::new(&raw);
+    reader.tag(s19::TAG)?;
+    let role = reader.byte()?;
+    let root = reader.path()?;
+    l::need(l::is_s19_path(&root))?;
+    let driver = match role {
+        1 => {
+            let alice = reader.path()?;
+            let bob = reader.path()?;
+            let clock = reader.path()?;
+            let backend = reader.path()?;
+            let worker = worker_path(&mut reader)?;
+            let hash = reader.array()?;
+            reader.end()?;
+            provision(&root, alice, bob, clock, &executable, backend, worker, hash)?
+        }
+        3 | 4 => {
+            let kit = reader.path()?;
+            let backend = reader.path()?;
+            let clock = reader.path()?;
+            let worker = worker_path(&mut reader)?;
+            let hash = reader.array()?;
+            reader.end()?;
+            s19::load_original(&kit, &root, backend, clock, &worker, hash, role == 4)?
+        }
+        _ => return Err(Error::Denied),
+    };
+    s19::serve_driver(&root, driver)
+}
+
 // Disposable retained-fixture diagnosis only. STORE mode requires stopped
 // providers; SOCKET mode uses only the primary's existing providers and never
 // opens their databases. Neither mode provisions or protects/publishes data.

@@ -28,6 +28,9 @@ pub(crate) use cases::NativeSnapshot;
 #[cfg(feature = "pndr-local-network-candidate")]
 #[path = "pndr_s23_pre_native.rs"]
 mod pre_native;
+#[cfg(feature = "pndr-local-network-candidate")]
+#[path = "pndr_s23_readiness.rs"]
+mod readiness;
 #[path = "pndr_s17_resume.rs"]
 mod resume;
 
@@ -1601,7 +1604,12 @@ impl Fixture {
                 .map_err(|_| "NATIVE_REOPEN_IDENTITY")?,
             authority,
         )
-        .map_err(|_| "NATIVE_SHARED_REOPEN")?;
+        .map_err(|error| {
+            if std::env::var_os("CEC_PNDR_READINESS_PROVIDER_ROOT").is_some() {
+                eprintln!("S23_READINESS_REOPEN_CLASS {error:?}");
+            }
+            "NATIVE_SHARED_REOPEN"
+        })?;
         let store = WalletStore::open_joint(&indexed, head).map_err(|_| "NATIVE_SHARED_REOPEN")?;
         let view = VerifiedIncremental::restore(
             &self.genesis,

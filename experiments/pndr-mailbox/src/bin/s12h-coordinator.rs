@@ -2239,6 +2239,26 @@ impl Coordinator {
             .iter()
             .find(|c| c.fields().right == 1 && c.fields().grant == service.puts[slot].grant().id)
             .ok_or(Error::Denied)?;
+        // A materialization may be durable even when its reply was lost. The
+        // authenticated lifetime catalog recovers that exact request, without
+        // another reservation or a replacement ciphertext identity.
+        let ticket_path = dir.join(format!("ticket-{i}-{ordinal:02}"));
+        if !receipt_path.exists() && ticket_path.exists() {
+            let prefix = self.catalog(i)?;
+            if let Some(receipt) = prefix
+                .objects()
+                .iter()
+                .find(|r| r.fields().put_request == q)
+            {
+                receipt.verify_bytes(bytes, &self.m)?;
+                l::need(
+                    receipt.fields().object == q
+                        && receipt.fields().generation == 1
+                        && receipt.fields().put_grant == service.puts[slot].grant().id,
+                )?;
+                self.stable(&receipt_path, receipt.bytes())?;
+            }
+        }
         let receipt = if receipt_path.exists() {
             l::read(&receipt_path, p::RECEIPT_LEN)?.to_vec()
         } else {
@@ -2263,12 +2283,19 @@ impl Coordinator {
                 admitted_at: now,
                 expires: expiry,
             };
-            let ticket_raw = exchange!(
-                1,
-                stage,
-                q,
-                &a::reserve_body(q, fields.length, digest, expiry)
-            )?;
+            let ticket_raw = if ticket_path.exists() {
+                l::read(&ticket_path, a::TICKET_LEN)?.to_vec()
+            } else {
+                let raw = exchange!(
+                    1,
+                    stage,
+                    q,
+                    &a::reserve_body(q, fields.length, digest, expiry)
+                )?;
+                a::Ticket::verify(&raw, &service.enrollment.pin, &fields, &self.m)?;
+                self.stable(&ticket_path, &raw)?;
+                raw
+            };
             let ticket = traced!(
                 "ticket_verify",
                 a::Ticket::verify(&ticket_raw, &service.enrollment.pin, &fields, &self.m)
@@ -2309,7 +2336,11 @@ impl Coordinator {
         )?;
         traced!(
             "grant_verify",
-            l::need(verified.fields().put_grant == service.puts[slot].grant().id)
+            l::need(
+                verified.fields().put_grant == service.puts[slot].grant().id
+                    && verified.fields().object == q
+                    && verified.fields().generation == 1
+            )
         )?;
         Ok(a::Association::from_receipt(&verified))
     }
@@ -2372,24 +2403,39 @@ impl Coordinator {
             step: 0,
             members,
         };
-        let prefix = self.catalog(i)?;
-        l::schedule_preflight_for_capacity(
-            &prefix,
-            &[(
-                sponsor.fields().grant,
-                q,
-                fields.members.iter().map(|m| m.length).collect(),
-            )],
-            0,
-            self.pair.capacity,
-        )?;
         self.stable(
             &dir.join(format!("expected-{i}-{batch}")),
             &fields.expected_body(&service.enrollment.pin)?,
         )?;
-        let response = self.ten(i, 3, sponsor, q, &a::protect_body(until, &fields.members)?)?;
+        let receipt_path = dir.join(format!("protected-{i}-{batch}"));
+        let response = if receipt_path.exists() {
+            l::read(&receipt_path, a::MAX_PROTECTED)?.to_vec()
+        } else {
+            let prefix = self.catalog(i)?;
+            if let Some(retained) = prefix.retained_sets().iter().find(|set| {
+                set.fields().original_request == q
+                    && set.fields().original_grant == sponsor.fields().grant
+            }) {
+                // Full expected fields include members, request, grant, term,
+                // account/policy, charge and generation, never a mere marker.
+                a::Protected::verify(retained.bytes(), &service.enrollment.pin, &fields, &self.m)?;
+                retained.bytes().to_vec()
+            } else {
+                l::schedule_preflight_for_capacity(
+                    &prefix,
+                    &[(
+                        sponsor.fields().grant,
+                        q,
+                        fields.members.iter().map(|m| m.length).collect(),
+                    )],
+                    0,
+                    self.pair.capacity,
+                )?;
+                self.ten(i, 3, sponsor, q, &a::protect_body(until, &fields.members)?)?
+            }
+        };
         a::Protected::verify(&response, &service.enrollment.pin, &fields, &self.m)?;
-        self.stable(&dir.join(format!("protected-{i}-{batch}")), &response)?;
+        self.stable(&receipt_path, &response)?;
         Ok(reference)
     }
     fn control(&mut self, dir: &Path, slot: u8, preimage: &[u8]) -> Result<PathBuf> {
@@ -3112,6 +3158,11 @@ impl Coordinator {
             .records
             .iter()
             .any(|r| matches!(r.fields().phase, w::SETTLED_COMMIT | w::SETTLED_ABORT));
+        // Exact settled re-entry is observation only: its provider-signed
+        // decision and both completed effects are already retained.
+        if already_settled {
+            return Ok(retained);
+        }
         let decision = if let Some(d) = retained
             .records
             .into_iter()

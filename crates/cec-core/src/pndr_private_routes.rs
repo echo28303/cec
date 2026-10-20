@@ -482,6 +482,20 @@ impl Trust {
     /// ancestry establishes continuity only; only the fresh final record may
     /// become a usable route. Failure leaves the previous durable floor intact.
     pub fn verify_chain(&mut self, chain: &[&[u8]], now: u64) -> Result<&VerifiedManifest> {
+        let candidate = self.authenticate_chain(chain)?;
+        candidate.fresh(now)?;
+        self.floor = Some(candidate);
+        Ok(self.floor.as_ref().expect("accepted route floor"))
+    }
+    /// Authenticate an exact original-rooted chain as retained DATA, including
+    /// expired ancestry. The caller independently pins its original first bytes.
+    /// This grants no usable route: verify/route still require real freshness.
+    pub fn from_original_chain(binding: Binding, chain: &[&[u8]]) -> Result<Self> {
+        let mut trust = Self::new(binding)?;
+        trust.floor = Some(trust.authenticate_chain(chain)?);
+        Ok(trust)
+    }
+    fn authenticate_chain(&self, chain: &[&[u8]]) -> Result<VerifiedManifest> {
         if chain.is_empty() || chain.len() > 64 {
             return Err(Error::Bounds);
         }
@@ -492,10 +506,7 @@ impl Trust {
             Self::successor(old, &candidate)?;
             candidates.push(candidate);
         }
-        let candidate = candidates.pop().ok_or(Error::Bounds)?;
-        candidate.fresh(now)?;
-        self.floor = Some(candidate);
-        Ok(self.floor.as_ref().expect("accepted route floor"))
+        candidates.pop().ok_or(Error::Bounds)
     }
     fn successor(old: Option<&VerifiedManifest>, candidate: &VerifiedManifest) -> Result<()> {
         if let Some(old) = old {

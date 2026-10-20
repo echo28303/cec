@@ -102,7 +102,17 @@ fn save_sender(out: &mut Vec<u8>, s: &Service) -> Result<()> {
 /// Save once during original enrollment, before a financial candidate exists.
 pub(super) fn save_original(path: &Path, d: &Driver) -> Result<()> {
     l::need(l::is_s19_path(path) && d.publication_serial == 0 && d.upload.is_none())?;
-    l::write(path, &encode_original(d)?)
+    let raw = encode_original(d)?;
+    l::write(path, &raw)?;
+    // Normal same-workdir restart uses exactly the enrollment saved before any
+    // publication, rather than creating a new recovery session/FENCE.
+    d.sender.stable(
+        &path
+            .parent()
+            .ok_or(Error::Denied)?
+            .join("original-kit-binding"),
+        &p::hash(&raw, &d.sender.m),
+    )
 }
 pub(super) fn encode_original(d: &Driver) -> Result<zeroize::Zeroizing<Vec<u8>>> {
     l::need(d.publication_serial == 0 && d.upload.is_none())?;
@@ -270,6 +280,17 @@ pub(super) fn load_recipient(
     })
 }
 
+// The caller has already authenticated the original kit binding, both signed
+// pairs/credential sets and worker pin. This retains only their exact public
+// context/wallet160 DATA, never a signer, writer permit or prepared candidate.
+fn retain_original_context(path: &Path, original: &[u8; 160]) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => l::need(l::read(path, 160)?.as_slice() == original),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => l::write(path, original),
+        Err(_) => Err(Error::StorageUnavailable),
+    }
+}
+
 /// Construct an independent session from owner-retained originals. The caller
 /// supplies only original factors, approved executable pins and an empty root.
 pub(super) fn load_original(
@@ -339,11 +360,11 @@ pub(super) fn load_original_bytes(
     r.end()?;
     l::need(domains[0] != domains[1] && immutable_executable_hash(worker)? == worker_hash)?;
     let original = root.join("original");
-    if existing {
-        l::need(l::read(&original, 160)?.as_slice() == pair.original)?;
-    } else {
-        l::write(&original, &pair.original)?;
-    }
+    // Initial S19 provisioning may point directly to alice-original rather
+    // than retaining root/original. Same-root reopen may fill that absent DATA
+    // leaf only after all original authentication above; an existing leaf must
+    // still match exactly and is never replaced.
+    retain_original_context(&original, &pair.original)?;
     let sender = coordinator(
         pair,
         services.try_into().map_err(|_| Error::Invalid)?,

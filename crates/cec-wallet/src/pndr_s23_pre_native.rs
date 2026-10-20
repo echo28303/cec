@@ -1497,9 +1497,9 @@ fn indexed_receipt_parser_boundary() {
     assert!(result.is_ok(), "S23_PRE_NATIVE_FAILED");
 }
 
-struct OwnedFixtureChild {
-    child: std::process::Child,
-    capture: Option<PathBuf>,
+pub(super) struct OwnedFixtureChild {
+    pub(super) child: std::process::Child,
+    pub(super) capture: Option<PathBuf>,
 }
 impl Drop for OwnedFixtureChild {
     fn drop(&mut self) {

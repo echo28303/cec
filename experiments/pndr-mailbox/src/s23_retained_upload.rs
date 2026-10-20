@@ -1857,7 +1857,10 @@ impl RetainedNative2 {
             .0
             .parent()
             .ok_or(Error::Denied)?;
-        let actual = retained_directory_entries(directory, 256)?;
+        // Prospective native operations additionally retain each signed stage
+        // ticket. This is only a bounded local evidence-file limit; signed
+        // provider capacities and grants are unchanged.
+        let actual = retained_directory_entries(directory, 512)?;
         let mut expected = self
             .files
             .iter()
@@ -2011,6 +2014,29 @@ fn inspect_native(
     {
         l::need(read("native-binding", 201)? == statement.native.encode())?;
     }
+    if directory.join("parent-committed").exists() {
+        let parent =
+            v::Transaction::parse(&read("parent-committed", pair.capacity.max_body())?, pair)?;
+        certificate(pair, &parent)?;
+        l::need(parent.statement == *original)?;
+    }
+    for domain in 0..2 {
+        if directory.join(format!("writer-{domain}")).exists() {
+            let service = senders[domain];
+            let raw = read(&format!("writer-{domain}"), j::CAP_LEN12)?;
+            let writer = j::Capability12::parse(&raw, &service.enrollment.pin, &metrics)?;
+            l::need(
+                *writer.fields()
+                    == cap_fields(
+                        &service.enrollment,
+                        j::WRITER,
+                        statement.generation,
+                        statement.session,
+                        writer.fields().grant,
+                    ),
+            )?;
+        }
+    }
     let descriptor = read("descriptor", 24576)?;
     let archive = read("archive", 1_300_000)?;
     let committed = if committed_required {
@@ -2128,6 +2154,44 @@ fn inspect_native(
                     && fields.generation == 1
                     && fields.put_grant == service.puts[selected].grant().id,
             )?;
+            if directory
+                .join(format!("dispatch-{domain}-{ordinal:02}"))
+                .exists()
+            {
+                l::need(read(&format!("dispatch-{domain}-{ordinal:02}"), 32)? == request)?;
+            }
+            if directory
+                .join(format!("ticket-{domain}-{ordinal:02}"))
+                .exists()
+            {
+                let stage = service
+                    .funded
+                    .iter()
+                    .find(|permission| {
+                        permission.fields().right == 1
+                            && permission.fields().grant == service.puts[selected].grant().id
+                    })
+                    .ok_or(Error::Denied)?;
+                let ticket_fields = a::TicketFields {
+                    namespace: *service.catalog.namespace(),
+                    account: *service.catalog.account(),
+                    policy: *service.catalog.policy(),
+                    stage: stage.fields().grant,
+                    request,
+                    object: request,
+                    digest: fields.digest,
+                    generation: 1,
+                    length: fields.length,
+                    admitted_at: 100,
+                    expires: 140,
+                };
+                a::Ticket::verify(
+                    &read(&format!("ticket-{domain}-{ordinal:02}"), a::TICKET_LEN)?,
+                    service.catalog.pin(),
+                    &ticket_fields,
+                    &metrics,
+                )?;
+            }
             upload[domain]
                 .members
                 .push(a::Association::from_receipt(&receipt));

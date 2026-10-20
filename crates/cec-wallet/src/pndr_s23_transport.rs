@@ -898,11 +898,12 @@ impl Config {
             invoke_pinned_worker(p, h, &plan, work, b"S23_ENROLL PASS\n")?;
         }
         let raw = read_private(&output, 32595)?;
-        let b = if owner == 2 {
+        let mut b = if owner == 2 {
             Bootstrap::parse_recipient(&raw)?
         } else {
             Bootstrap::parse(&raw)?
         };
+        b.authority_floor = Some(work.join("authority-floor"));
         self.check_original(&b, genesis, owner)?;
         Ok(b)
     }
@@ -976,6 +977,7 @@ struct Bootstrap {
     enrollment: Zeroizing<Vec<u8>>,
     recipient_original: Zeroizing<Vec<u8>>,
     directory: Vec<u8>,
+    authority_floor: Option<PathBuf>,
 }
 impl Bootstrap {
     fn contact(
@@ -1078,12 +1080,14 @@ impl Bootstrap {
             routes::signed_digest(&first.manifest).map_err(|_| "S23_MANIFEST")? == first.digest,
             "S23_MANIFEST_DIGEST",
         )?;
-        let mut trust =
-            routes::Trust::new(first.binding.clone()).map_err(|_| "S23_ROUTE_BINDING")?;
-        let verified = trust
-            .verify(&first.manifest, now()?)
+        // Authenticate historical original DATA without supplying a synthetic
+        // freshness time or minting an application capability.
+        let trust = routes::Trust::from_retained(first.binding.clone(), &first.manifest)
             .map_err(|_| "S23_ORIGINAL_MANIFEST")?;
-        need(verified.manifest().sequence == 1, "S23_ORIGINAL_SEQUENCE")?;
+        let raw = trust.retained_bytes().ok_or("S23_ORIGINAL_MANIFEST")?;
+        let verified =
+            routes::Manifest::parse(&raw[..raw.len() - 64]).map_err(|_| "S23_ORIGINAL_MANIFEST")?;
+        need(verified.sequence == 1, "S23_ORIGINAL_SEQUENCE")?;
         for (role, key, alias, op) in [
             (RouteRole::Submission, native, "native-submit", 9),
             (RouteRole::PublicHistory, native, "native-history", 18),
@@ -1100,9 +1104,15 @@ impl Bootstrap {
                 1,
             ),
         ] {
-            verified
-                .route(role, &key, alias, op, now()?)
-                .map_err(|_| "S23_ORIGINAL_ROLE")?;
+            need(
+                verified.routes.iter().any(|route| {
+                    route.role == role
+                        && route.service_key == key
+                        && route.alias == alias
+                        && route.allows(op)
+                }),
+                "S23_ORIGINAL_ROLE",
+            )?;
         }
         Ok(Self {
             engine,
@@ -1119,6 +1129,7 @@ impl Bootstrap {
             enrollment: Zeroizing::new(enrollment),
             recipient_original: Zeroizing::new(recipient_original),
             directory,
+            authority_floor: None,
         })
     }
     fn parse_recipient(raw: &[u8]) -> Check<Self> {
@@ -1190,11 +1201,12 @@ impl Bootstrap {
             routes::signed_digest(&manifest).map_err(|_| "S23_MANIFEST")? == digest,
             "S23_MANIFEST_DIGEST",
         )?;
-        let mut trust = routes::Trust::new(binding.clone()).map_err(|_| "S23_ROUTE_BINDING")?;
-        let verified = trust
-            .verify(&manifest, now()?)
+        let trust = routes::Trust::from_retained(binding.clone(), &manifest)
             .map_err(|_| "S23_ORIGINAL_MANIFEST")?;
-        need(verified.manifest().sequence == 1, "S23_ORIGINAL_SEQUENCE")?;
+        let raw = trust.retained_bytes().ok_or("S23_ORIGINAL_MANIFEST")?;
+        let verified =
+            routes::Manifest::parse(&raw[..raw.len() - 64]).map_err(|_| "S23_ORIGINAL_MANIFEST")?;
+        need(verified.sequence == 1, "S23_ORIGINAL_SEQUENCE")?;
         for (role, key, alias, op) in [
             (RouteRole::Submission, native, "native-submit", 9),
             (RouteRole::PublicHistory, native, "native-history", 18),
@@ -1211,9 +1223,15 @@ impl Bootstrap {
                 1,
             ),
         ] {
-            verified
-                .route(role, &key, alias, op, now()?)
-                .map_err(|_| "S23_ORIGINAL_ROLE")?;
+            need(
+                verified.routes.iter().any(|route| {
+                    route.role == role
+                        && route.service_key == key
+                        && route.alias == alias
+                        && route.allows(op)
+                }),
+                "S23_ORIGINAL_ROLE",
+            )?;
         }
         cec_core::pndr_directory::DirectoryTrust::from_retained(
             binding.network,
@@ -1250,12 +1268,35 @@ impl Bootstrap {
             enrollment,
             recipient_original,
             directory,
+            authority_floor: None,
         })
     }
+    fn authority(&self) -> Check<cec_core::pndr_authority_renewal::Bundle> {
+        crate::private_network::resolve_authority(
+            &self.binding,
+            &self.manifest,
+            &self.directory,
+            &self.socks,
+            Duration::from_millis(u64::from(self.handshake)),
+            self.authority_floor
+                .as_deref()
+                .ok_or("S23_AUTHORITY_FLOOR")?,
+        )
+        .map_err(|_| "S23_AUTHORITY_RENEWAL")
+    }
     fn selection(&self, g: &ApplicationGenesis) -> Check<Arc<CheckedSelection>> {
-        let selection:Selection=serde_json::from_value(serde_json::json!({"policy":"PrivateTorV1","binding":{"network_id_hex":hex::encode(self.binding.network),"context_id_hex":hex::encode(self.binding.context),"enrollment_id_hex":hex::encode(self.binding.enrollment),"directory_key_hex":hex::encode(self.binding.directory_key)},"original_manifest_b64":cec_api::encode(&self.manifest),"original_manifest_digest_hex":hex::encode(self.digest),"submission":{"service_key_hex":hex::encode(self.native),"alias":"native-submit"},"public_history":{"service_key_hex":hex::encode(self.native),"alias":"native-history"},"socks_socket":self.socks,"connect_timeout_ms":self.handshake})).map_err(|_|"S23_SELECTION")?;
+        let mut config = serde_json::json!({"policy":"PrivateTorV1","binding":{"network_id_hex":hex::encode(self.binding.network),"context_id_hex":hex::encode(self.binding.context),"enrollment_id_hex":hex::encode(self.binding.enrollment),"directory_key_hex":hex::encode(self.binding.directory_key)},"original_manifest_b64":cec_api::encode(&self.manifest),"original_manifest_digest_hex":hex::encode(self.digest),"submission":{"service_key_hex":hex::encode(self.native),"alias":"native-submit"},"public_history":{"service_key_hex":hex::encode(self.native),"alias":"native-history"},"socks_socket":self.socks,"connect_timeout_ms":self.handshake,"renewal":{"original_directory_b64":cec_api::encode(&self.directory),"retained_floor":self.authority_floor}});
+        if self.authority_floor.is_none() {
+            config
+                .as_object_mut()
+                .ok_or("S23_SELECTION")?
+                .remove("renewal");
+        }
+        let selection: Selection = serde_json::from_value(config).map_err(|_| "S23_SELECTION")?;
         Ok(Arc::new(
-            selection.check(g).map_err(|_| "S23_SELECTED_NATIVE")?,
+            selection
+                .check_retained(g)
+                .map_err(|_| "S23_SELECTED_NATIVE")?,
         ))
     }
     fn get(
@@ -1266,9 +1307,12 @@ impl Bootstrap {
         label: &str,
         path: &str,
     ) -> Check<Vec<u8>> {
-        let mut trust = routes::Trust::new(self.binding.clone()).map_err(|_| "S23_BINDING")?;
+        let authority = self.authority()?;
+        let current = authority.terminal().map_err(|_| "S23_AUTHORITY")?;
+        let mut trust = routes::Trust::from_retained(self.binding.clone(), current)
+            .map_err(|_| "S23_BINDING")?;
         let verified = trust
-            .verify(&self.manifest, now()?)
+            .verify(current, now()?)
             .map_err(|_| "S23_ROUTE_TRUST")?;
         let route = verified
             .route(role, &self.binding.directory_key, alias, op, now()?)
@@ -1314,13 +1358,7 @@ impl Bootstrap {
         g: &ApplicationGenesis,
         logical_now: u64,
     ) -> Check<(CheckedReceivingPolicy, CheckedReceivingPolicy)> {
-        let directory = self.get(
-            RouteRole::Directory,
-            "service-directory",
-            3,
-            "service-directory",
-            "/pndr/service-directory",
-        )?;
+        let directory = self.authority()?.directory;
         let mut trust = cec_core::pndr_directory::DirectoryTrust::from_retained(
             self.binding.network,
             self.binding.directory_key,
@@ -7673,4 +7711,439 @@ fn private_transport_phase() {
             panic!("S23_PHASE_FAILED")
         }
     }
+}
+
+/// Prospective disposable cold-consumer check. The source service kit's signed
+/// DATA is retained byte-for-byte; only its four local address blobs are selected
+/// for this new original enrollment before its first carrier is sealed. No
+/// provider, wallet, publication or financial signer state is opened here.
+#[cfg(test)]
+pub(crate) fn readiness_cold_original_loader(
+    genesis: &ApplicationGenesis,
+    root: &Path,
+    source_kit: &Path,
+    original: &[u8; 160],
+    backend: &Path,
+    enrollment_worker: &Path,
+    enrollment_worker_hash: [u8; 32],
+) -> Check {
+    use cec_core::{pndr_authority_renewal as renewal, pndr_directory as directory};
+    use ed25519_dalek::{Signer, SigningKey};
+    use std::{
+        io::Write,
+        os::unix::{fs::PermissionsExt, net::UnixListener},
+    };
+    scoped(root)?;
+    need(
+        !root.starts_with(RESCUE_SCOPE),
+        "S23_READINESS_COLD_DISPOSABLE_SCOPE",
+    )?;
+    if root.try_exists().map_err(|_| "S23_READINESS_COLD_ROOT")? {
+        private_dir(root)?;
+        need(
+            fs::read_dir(root)
+                .map_err(|_| "S23_READINESS_COLD_ROOT")?
+                .next()
+                .is_none(),
+            "S23_READINESS_COLD_ROOT_NOT_EMPTY",
+        )?;
+    } else {
+        new_dir(root)?;
+    }
+    let source = read_private(source_kit, 16384)?;
+    let mut reader = Reader::new(&source);
+    need(
+        reader.take(10)? == b"PNDRS19SK\x01",
+        "S23_READINESS_COLD_KIT",
+    )?;
+    reader.blob(4096)?;
+    reader.blob(4096)?;
+    let mut kit = Zeroizing::new(source[..reader.at].to_vec());
+    for domain in 0..2 {
+        kit.extend(reader.take(32)?);
+        reader.blob(100)?; // unsigned owner-local address DATA, not a capability
+        let endpoint = root.join(format!("g{}/m.sock", domain * 2));
+        need(
+            endpoint.as_os_str().len() <= 100,
+            "S23_READINESS_COLD_PATH_BOUND",
+        )?;
+        blob(&mut kit, endpoint.to_str().ok_or("S23_PATH")?.as_bytes());
+        let start = reader.at;
+        reader.take(709 + 444 + 2 * 370)?;
+        need(reader.byte()? == 3, "S23_READINESS_COLD_KIT")?;
+        reader.take(3 * 226)?;
+        let credits = usize::from(reader.byte()?);
+        need((1..=16).contains(&credits), "S23_READINESS_COLD_KIT")?;
+        reader.take(credits * 338)?;
+        kit.extend(&source[start..reader.at]); // exact original signed DATA
+        reader.blob(100)?;
+        let endpoint = root.join(format!("g{}/m.sock", domain * 2 + 1));
+        need(
+            endpoint.as_os_str().len() <= 100,
+            "S23_READINESS_COLD_PATH_BOUND",
+        )?;
+        blob(&mut kit, endpoint.to_str().ok_or("S23_PATH")?.as_bytes());
+        let start = reader.at;
+        reader.take(709 + 226 + 2 * 338)?;
+        kit.extend(&source[start..reader.at]);
+    }
+    reader.end()?;
+    let (pair, _, _, services) = original_info(&kit)?;
+    need(pair.original == *original, "S23_READINESS_COLD_ORIGINAL")?;
+    let issuer = SigningKey::from_bytes(&[71; 32]);
+    let native = SigningKey::from_bytes(&[74; 32]).verifying_key().to_bytes();
+    let mut digest = Sha256::new();
+    digest.update(b"CEC-PNDR-S23-ORIGINAL-SERVICE-KIT-v1\0");
+    digest.update((kit.len() as u32).to_be_bytes());
+    digest.update(kit.as_slice());
+    let binding = routes::Binding::new(
+        genesis.ledger().context().network,
+        crate::private_network::context_identity(genesis),
+        digest.finalize().into(),
+        issuer.verifying_key().to_bytes(),
+    )
+    .map_err(|_| "S23_READINESS_COLD_BINDING")?;
+    let onion = format!("{}d.onion", "a".repeat(55));
+    let aliases = ["provider-sa", "provider-ra", "provider-sb", "provider-rb"];
+    let mut records = Vec::new();
+    for slot in 0..4 {
+        records.push(
+            routes::Route::new(
+                RouteRole::Provider,
+                services[slot].1,
+                aliases[slot].into(),
+                onion.clone(),
+                81 + slot as u16,
+                vec![0x0901],
+            )
+            .map_err(|_| "S23_READINESS_COLD_ROUTES")?,
+        );
+    }
+    for (role, key, alias, port, operations) in [
+        (RouteRole::Submission, native, "native-submit", 85, vec![9]),
+        (
+            RouteRole::PublicHistory,
+            native,
+            "native-history",
+            85,
+            vec![18, 19],
+        ),
+        (
+            RouteRole::ReceivingBundle,
+            binding.directory_key,
+            "receiving-bundle",
+            86,
+            vec![1, 2],
+        ),
+        (
+            RouteRole::Directory,
+            binding.directory_key,
+            "service-directory",
+            86,
+            vec![3],
+        ),
+    ] {
+        records.push(
+            routes::Route::new(role, key, alias.into(), onion.clone(), port, operations)
+                .map_err(|_| "S23_READINESS_COLD_ROUTES")?,
+        );
+    }
+    // Historical signed windows are DATA. The actual host clock is unchanged.
+    let manifest = routes::Manifest::new(binding.clone(), 1, [0; 32], 100, 200, records)
+        .map_err(|_| "S23_READINESS_COLD_ROUTES")?;
+    let mut manifest = manifest.encode().map_err(|_| "S23_READINESS_COLD_ROUTES")?;
+    let sig = issuer
+        .sign(&routes::signature_message(&manifest).map_err(|_| "S23_READINESS_COLD_ROUTES")?);
+    manifest.extend(sig.to_bytes());
+    let active = directory_provider_keys(
+        [services[0].1, services[2].1],
+        [services[1].1, services[3].1],
+    )?;
+    let descriptors = std::array::from_fn(|slot| {
+        let public_key = if slot < 2 {
+            active[slot]
+        } else {
+            SigningKey::from_bytes(&[75 + slot as u8; 32])
+                .verifying_key()
+                .to_bytes()
+        };
+        directory::Descriptor {
+            slot: slot as u8,
+            service: directory::service_id(&public_key),
+            public_key,
+            protocol: directory::MAILBOX_PROTOCOL,
+            suite: directory::ED25519_SHA256_SUITE,
+            operator: "disposable-laboratory".into(),
+            failure_domain: format!("domain-{slot}"),
+            endpoint: ["provider-sa", "provider-sb", "standby-c", "standby-d"][slot].into(),
+            limits: directory::Limits {
+                objects: 64,
+                bytes: 262144,
+                object_bytes: 65536,
+                catalog_records: 128,
+                control_records: 64,
+                migration_records: 32,
+                completion_objects: 16,
+                completion_bytes: 65536,
+                retention_seconds: 3600,
+            },
+        }
+    });
+    let roster = directory::Roster {
+        network: binding.network,
+        directory_key: binding.directory_key,
+        generation: 1,
+        not_before: 100,
+        expires_at: 200,
+        services: descriptors,
+    };
+    let mut directory = roster
+        .encode()
+        .map_err(|_| "S23_READINESS_COLD_DIRECTORY")?;
+    let sig = issuer.sign(
+        &directory::signature_message(&directory).map_err(|_| "S23_READINESS_COLD_DIRECTORY")?,
+    );
+    directory.extend(sig.to_bytes());
+    let sock_root = std::env::temp_dir().join(format!("cec-cold-{}", std::process::id()));
+    new_dir(&sock_root)?;
+    let socket = sock_root.join("socks");
+    let listener = UnixListener::bind(&socket).map_err(|_| "S23_READINESS_COLD_SOCKET")?;
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))
+        .map_err(|_| "S23_READINESS_COLD_SOCKET")?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|_| "S23_READINESS_COLD_SOCKET")?;
+    let mut payload = Zeroizing::new(b"PNDRS23B\x01".to_vec());
+    payload.extend(genesis.engine_sha256());
+    payload.extend(native);
+    for value in [72, 73] {
+        payload.extend(
+            SigningKey::from_bytes(&[value; 32])
+                .verifying_key()
+                .to_bytes(),
+        );
+    }
+    payload.extend(1u64.to_be_bytes());
+    payload.extend(1u64.to_be_bytes());
+    blob(&mut payload, &kit);
+    let manifest_digest =
+        routes::signed_digest(&manifest).map_err(|_| "S23_READINESS_COLD_ROUTES")?;
+    for slot in 0..4 {
+        let mut gateway = b"PNDRS23G\x01".to_vec();
+        gateway.push(1);
+        for value in [
+            binding.network,
+            binding.context,
+            binding.enrollment,
+            binding.directory_key,
+            manifest_digest,
+            services[slot].1,
+        ] {
+            gateway.extend(value);
+        }
+        gateway.push(aliases[slot].len() as u8);
+        gateway.extend(aliases[slot].as_bytes());
+        for path in [&socket, &services[slot].0] {
+            let path = path.to_str().ok_or("S23_PATH")?.as_bytes();
+            gateway.extend((path.len() as u16).to_be_bytes());
+            gateway.extend(path);
+        }
+        gateway.push(1);
+        for value in [3000u32, 1000, 10000, 2] {
+            gateway.extend(value.to_be_bytes());
+        }
+        gateway.extend((manifest.len() as u16).to_be_bytes());
+        gateway.extend(&manifest);
+        blob(&mut payload, &gateway);
+    }
+    blob(&mut payload, &directory);
+    let controller = root.join("controller");
+    new_dir(&controller)?;
+    let originals = root.join("originals");
+    new_dir(&originals)?;
+    let owner = originals.join("owner-1");
+    new_dir(&owner)?;
+    write_private_new(&owner.join("original"), original)?;
+    write_private_new(
+        &owner.join("original-recovery-backend"),
+        &read_private(backend, 16384)?,
+    )?;
+    let plain = controller.join("prospective-original-payload");
+    write_private_new(&plain, &payload)?;
+    let carrier = originals.join("transport.carrier");
+    let mut plan = b"PNDRS23E\x01".to_vec();
+    plan.push(1);
+    for path in [
+        &owner.join("original"),
+        &owner.join("original-recovery-backend"),
+        &plain,
+        &carrier,
+    ] {
+        blob(&mut plan, path.to_str().ok_or("S23_PATH")?.as_bytes());
+    }
+    let seal_plan = controller.join("seal.plan");
+    write_private_new(&seal_plan, &plan)?;
+    invoke_pinned_worker(
+        enrollment_worker,
+        enrollment_worker_hash,
+        &seal_plan,
+        &controller,
+        b"S23_ENROLL PASS\n",
+    )?;
+    // Only after the original carrier is sealed do we issue its same-root update.
+    let bundle = renewal::issue(&binding, &manifest, &directory, None, &issuer, now()?, 3600)
+        .map_err(|_| "S23_READINESS_COLD_ISSUE")?;
+    drop(issuer);
+    let response = bundle.encode().map_err(|_| "S23_READINESS_COLD_ISSUE")?;
+    let server = std::thread::spawn(move || -> Check {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    need(
+                        Instant::now() < deadline,
+                        "S23_READINESS_COLD_ACCEPT_TIMEOUT",
+                    )?;
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => return Err("S23_READINESS_COLD_SOCKET"),
+            }
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .map_err(|_| "S23_READINESS_COLD_SOCKET")?;
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .map_err(|_| "S23_READINESS_COLD_SOCKET")?;
+        let mut greeting = [0; 3];
+        stream
+            .read_exact(&mut greeting)
+            .map_err(|_| "S23_READINESS_COLD_SOCKS")?;
+        need(greeting == [5, 1, 2], "S23_READINESS_COLD_SOCKS")?;
+        stream
+            .write_all(&[5, 2])
+            .map_err(|_| "S23_READINESS_COLD_SOCKS")?;
+        stream
+            .read_exact(&mut [0; 67])
+            .map_err(|_| "S23_READINESS_COLD_SOCKS")?;
+        stream
+            .write_all(&[1, 0])
+            .map_err(|_| "S23_READINESS_COLD_SOCKS")?;
+        let mut connect = [0; 5];
+        stream
+            .read_exact(&mut connect)
+            .map_err(|_| "S23_READINESS_COLD_SOCKS")?;
+        need(connect[..4] == [5, 1, 0, 3], "S23_READINESS_COLD_SOCKS")?;
+        let mut target = vec![0; usize::from(connect[4]) + 2];
+        stream
+            .read_exact(&mut target)
+            .map_err(|_| "S23_READINESS_COLD_SOCKS")?;
+        need(
+            target[..target.len() - 2] == onion.as_bytes()[..]
+                && target[target.len() - 2..] == 86u16.to_be_bytes(),
+            "S23_READINESS_COLD_TARGET",
+        )?;
+        stream
+            .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+            .map_err(|_| "S23_READINESS_COLD_SOCKS")?;
+        let mut header = Vec::new();
+        while !header.ends_with(b"\r\n\r\n") {
+            need(header.len() < 4096, "S23_READINESS_COLD_HTTP")?;
+            let mut next = [0];
+            stream
+                .read_exact(&mut next)
+                .map_err(|_| "S23_READINESS_COLD_HTTP")?;
+            header.push(next[0]);
+        }
+        need(
+            header.starts_with(b"GET /pndr/authority-renewal HTTP/1.1\r\n")
+                && !String::from_utf8_lossy(&header)
+                    .to_ascii_lowercase()
+                    .contains("authorization"),
+            "S23_READINESS_COLD_HTTP",
+        )?;
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            response.len()
+        )
+        .map_err(|_| "S23_READINESS_COLD_HTTP")?;
+        stream
+            .write_all(&response)
+            .map_err(|_| "S23_READINESS_COLD_HTTP")
+    });
+    let mut roles = BTreeMap::new();
+    roles.insert(
+        "enrollment_worker".into(),
+        Role {
+            path: enrollment_worker.to_path_buf(),
+            sha256: hex::encode(enrollment_worker_hash),
+        },
+    );
+    // A trusted local fixture Config invokes the exact normal cold method. This
+    // does not exercise CLI selector/preflight; no production scope is relaxed.
+    let config = Config {
+        schema: "cec-pndr-s23-adapter-v1".into(),
+        root: root.to_path_buf(),
+        lab_run: root.to_path_buf(),
+        source: root.to_path_buf(),
+        cases: root.to_path_buf(),
+        providers: root.to_path_buf(),
+        factors: originals,
+        blocks: root.to_path_buf(),
+        engine_genesis: root.to_path_buf(),
+        engine_sha256_hex: hex::encode(genesis.engine_sha256()),
+        config_sha256_hex: hex::encode(genesis.ledger().context().config),
+        clock: root.to_path_buf(),
+        coordinator: root.to_path_buf(),
+        carrier,
+        cold_destination: root.to_path_buf(),
+        flow_work: None,
+        completion_work: None,
+        completion_index: None,
+        exact_history_resume: None,
+        selected_history_resume: None,
+        selected4_completion: false,
+        selected_completion_tail: true,
+        bootstrap_retained: None,
+        archive_audit_evidence: None,
+        outage_inspection_evidence: None,
+        roles,
+    };
+    let work = root.join("cold");
+    new_dir(&work)?;
+    let result = (|| -> Check {
+        let opened = config.open_original(&work, genesis, 1)?;
+        need(
+            opened.manifest == manifest && opened.digest == manifest_digest,
+            "S23_READINESS_COLD_ORIGINAL_PIN",
+        )?;
+        let selected = opened.selection(genesis)?;
+        let floor = read_private(&work.join("authority-floor"), renewal::MAX_BYTES)?;
+        need(
+            floor.as_slice() == bundle.encode().map_err(|_| "S23_READINESS_COLD_FLOOR")?,
+            "S23_READINESS_COLD_FLOOR",
+        )?;
+        let reopened = config.open_original(&work, genesis, 1)?;
+        let selected_again = reopened.selection(genesis)?;
+        need(
+            selected.durable_pin() == selected_again.durable_pin(),
+            "S23_READINESS_COLD_PIN_REOPEN",
+        )?;
+        need(
+            read_private(&source_kit, 16384)?.as_slice() == source.as_slice(),
+            "S23_READINESS_COLD_SOURCE_UNCHANGED",
+        )?;
+        Ok(())
+    })();
+    let served = server.join().map_err(|_| "S23_READINESS_COLD_SERVER")?;
+    fs::remove_file(&socket).map_err(|_| "S23_READINESS_COLD_SOCKET_CLEANUP")?;
+    fs::remove_dir(&sock_root).map_err(|_| "S23_READINESS_COLD_SOCKET_CLEANUP")?;
+    result?;
+    served?;
+    println!(
+        "S23_READINESS_COLD_ORIGINAL PASS actual_open_original=true actual_owner_carrier=true expired_original=true metadata_only_bootstrap=true persisted_floor_reopen=true immutable_pin=true source_signed_data_preserved=true provider_calls=0 financial_effects=0"
+    );
+    Ok(())
 }

@@ -36,7 +36,7 @@ use thiserror::Error;
 pub use timings::{NativeBuildStage, NativeBuildTimings};
 use verification::{Lane, VerificationService};
 pub use verification::{RootMembership, VerificationStats};
-use zeroize::Zeroizing;
+pub use zeroize::Zeroizing;
 
 pub use orchard::{
     Address, Note,

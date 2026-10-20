@@ -1,10 +1,9 @@
 //! Foreground S23 connector, or explicitly selected offline route-window inspection.
 //! No endpoint, bearer credential or owner material is accepted through argv/env.
+use pndr_mailbox::private_gateway as gateway;
 pub use pndr_mailbox::{
     Error, Metrics, admission, catalog, journal, migration, private_root, protocol, publication,
 };
-#[path = "../private_gateway.rs"]
-mod gateway;
 use std::{
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
@@ -48,10 +47,9 @@ fn inspect_windows(configs: &[gateway::Config]) -> gateway::Result<(u64, u64)> {
 }
 fn run() -> gateway::Result<Outcome> {
     let args: Vec<_> = std::env::args_os().collect();
-    if args
-        .get(1)
-        .is_some_and(|arg| arg == "--inspect-route-window")
-    {
+    if args.get(1).is_some_and(|arg| {
+        arg == "--inspect-route-window" || arg == "--inspect-effective-route-window"
+    }) {
         if args.len() != 6 {
             return Err(gateway::Error::Configuration);
         }
@@ -59,7 +57,19 @@ fn run() -> gateway::Result<Outcome> {
             .iter()
             .map(|path| gateway::Config::load(Path::new(path)))
             .collect::<gateway::Result<Vec<_>>>()?;
-        let (not_before, expires_at) = inspect_windows(&configs)?;
+        let mut window = inspect_windows(&configs)?;
+        if args[1] == "--inspect-effective-route-window" {
+            let mut effective = None;
+            for path in &args[2..] {
+                let value = gateway::effective_route_validity(Path::new(path))?;
+                if effective.is_some_and(|old| old != value) {
+                    return Err(gateway::Error::Trust);
+                }
+                effective = Some(value);
+            }
+            window = effective.ok_or(gateway::Error::Trust)?;
+        }
+        let (not_before, expires_at) = window;
         let observed = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| gateway::Error::Deadline)?
@@ -78,7 +88,8 @@ fn run() -> gateway::Result<Outcome> {
         libc::signal(libc::SIGTERM, stop as usize);
         libc::signal(libc::SIGINT, stop as usize);
     }
-    gateway::serve(config, &STOP)?;
+    drop(config);
+    gateway::serve_loaded(Path::new(&args[1]), &STOP)?;
     Ok(Outcome::Stopped)
 }
 fn main() {

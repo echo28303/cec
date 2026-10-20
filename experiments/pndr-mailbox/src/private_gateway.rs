@@ -688,8 +688,80 @@ impl Drop for SocketGuard {
 /// and owns the stop flag. No child subprocesses, background retry or extra IPC.
 /// Stops after the explicit lifetime/connection budget, or caller stop; joins all
 /// bounded workers and removes only its own unchanged listener inode.
+/// Load the immutable enrollment config and its independently retained,
+/// coordinated route/roster floor before opening a provider listener.
+pub fn effective_route_validity(path: &Path) -> Result<(u64, u64)> {
+    let config = Config::load(path)?;
+    let root = path.parent().ok_or(Error::Configuration)?;
+    let original = crate::s23_bootstrap::Bootstrap::decode(
+        &crate::authority_store::read(
+            &root.join("original-payload"),
+            crate::s23_bootstrap::MAX_BYTES,
+        )
+        .map_err(|_| Error::Configuration)?
+        .ok_or(Error::Configuration)?,
+    )
+    .map_err(|_| Error::Trust)?;
+    let state = checked_renewed(&config, &original.directory, &root.join("authority-floor"))?;
+    if now()? < state.not_before || now()? >= state.expires_at {
+        return Err(Error::Authorization);
+    }
+    Ok((state.not_before, state.expires_at))
+}
+pub fn serve_loaded(path: &Path, stop: &AtomicBool) -> Result<()> {
+    let config = Config::load(path)?;
+    let root = path.parent().ok_or(Error::Configuration)?;
+    if crate::authority_store::read_selected(
+        &root.join("authority-floor"),
+        crate::authority_renewal::MAX_BYTES,
+    )
+    .map_err(|_| Error::Trust)?
+    .is_none()
+    {
+        return serve(config, stop);
+    }
+    let original = crate::s23_bootstrap::Bootstrap::decode(
+        &crate::authority_store::read(
+            &root.join("original-payload"),
+            crate::s23_bootstrap::MAX_BYTES,
+        )
+        .map_err(|_| Error::Configuration)?
+        .ok_or(Error::Configuration)?,
+    )
+    .map_err(|_| Error::Trust)?;
+    let state = checked_renewed(&config, &original.directory, &root.join("authority-floor"))?;
+    serve_checked(config, stop, state)
+}
+fn checked_renewed(config: &Config, directory: &[u8], floor: &Path) -> Result<Checked> {
+    let mut state = config.checked()?;
+    if let Some(raw) =
+        crate::authority_store::read_selected(floor, crate::authority_renewal::MAX_BYTES)
+            .map_err(|_| Error::Trust)?
+    {
+        let bundle = crate::authority_renewal::Bundle::decode(&raw).map_err(|_| Error::Trust)?;
+        crate::authority_renewal::check(
+            &config.binding,
+            &config.manifest,
+            directory,
+            None,
+            &bundle,
+            now()?,
+        )
+        .map_err(|_| Error::Trust)?;
+        let terminal = bundle.terminal().map_err(|_| Error::Trust)?;
+        let manifest =
+            routes::Manifest::parse(&terminal[..terminal.len() - 64]).map_err(|_| Error::Trust)?;
+        state.not_before = manifest.not_before;
+        state.expires_at = manifest.expires_at;
+    }
+    Ok(state)
+}
 pub fn serve(config: Config, stop: &AtomicBool) -> Result<()> {
-    let state = Arc::new(config.checked()?);
+    let state = config.checked()?;
+    serve_checked(config, stop, state)
+}
+fn serve_checked(config: Config, stop: &AtomicBool, state: Checked) -> Result<()> {
+    let state = Arc::new(state);
     if now()? < state.not_before || now()? >= state.expires_at {
         return Err(Error::Authorization);
     }
@@ -858,6 +930,94 @@ mod tests {
             service_timeout: Duration::from_secs(60),
             max_connections: 100,
         }
+    }
+    #[test]
+    fn renewed_provider_loads_exact_floor_reopens_and_rejects_conflicts() {
+        let (binding, mut original, directory) = crate::authority_renewal::tests::fixture();
+        let issuer = SigningKey::from_bytes(&[1; 32]);
+        let mut manifest = routes::Manifest::parse(&original[..original.len() - 64]).unwrap();
+        let service_key = SigningKey::from_bytes(&[6; 32]).verifying_key().to_bytes();
+        manifest.routes.push(
+            routes::Route::new(
+                routes::RouteRole::Provider,
+                service_key,
+                "provider-a".into(),
+                format!("{}d.onion", "a".repeat(55)),
+                81,
+                vec![0x0901, 0x0902],
+            )
+            .unwrap(),
+        );
+        original = manifest.encode().unwrap();
+        let sig = issuer.sign(&routes::signature_message(&original).unwrap());
+        original.extend(sig.to_bytes());
+        let mut config = config();
+        config.binding = binding.clone();
+        config.manifest = original.clone();
+        config.expected_manifest_digest = routes::signed_digest(&original).unwrap();
+        config.service_key = service_key;
+        assert!(config.checked().unwrap().endpoint(0x0901).is_err());
+        let root =
+            std::env::temp_dir().join(format!("cec-provider-renewal-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let floor = root.join("authority-floor");
+        let updated = crate::authority_renewal::issue(
+            &binding,
+            &original,
+            &directory,
+            None,
+            &issuer,
+            now().unwrap(),
+            3600,
+        )
+        .unwrap();
+        let raw = updated.encode().unwrap();
+        crate::authority_store::accept(&floor, &raw, crate::authority_renewal::MAX_BYTES, |_| {
+            Ok(())
+        })
+        .unwrap();
+        for _ in 0..2 {
+            let selected = checked_renewed(&config, &directory, &floor).unwrap();
+            assert!(selected.endpoint(0x0901).is_ok());
+            assert!(selected.endpoint(0x0903).is_err());
+            assert_eq!(selected.pin.public_key(), &service_key);
+            assert_eq!(
+                selected.pin.service(),
+                &crate::pndr_directory::service_id(&service_key)
+            );
+        }
+        let mut conflict = updated.clone();
+        *conflict.directory.last_mut().unwrap() ^= 1;
+        let conflict = conflict.encode().unwrap();
+        assert!(
+            crate::authority_store::accept(
+                &floor,
+                &conflict,
+                crate::authority_renewal::MAX_BYTES,
+                |old| {
+                    let retained = crate::authority_renewal::Bundle::decode(old.unwrap()).unwrap();
+                    let candidate = crate::authority_renewal::Bundle::decode(&conflict).unwrap();
+                    crate::authority_renewal::check(
+                        &binding,
+                        &original,
+                        &directory,
+                        Some(&retained),
+                        &candidate,
+                        now().unwrap(),
+                    )
+                    .map_err(|_| std::io::Error::other("REJECTED"))
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(
+            crate::authority_store::read_selected(&floor, crate::authority_renewal::MAX_BYTES)
+                .unwrap()
+                .unwrap(),
+            raw
+        );
+        fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn transport_diagnostics_are_fixed_and_preserve_gateway_error_class() {

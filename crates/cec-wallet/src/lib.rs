@@ -54,6 +54,7 @@ pub(crate) mod pndr_seal;
 pub(crate) mod pndr_send_contact;
 #[cfg(feature = "pndr-send-candidate")]
 pub mod pndr_send_protection;
+mod private_authority_store;
 mod private_network;
 mod runtime_actor;
 mod runtime_backend;

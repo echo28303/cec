@@ -21,6 +21,8 @@
 //! can submit RootedPrivateSelection. Old selected-head bytes remain immutable.
 
 use serde::{Deserialize, Serialize};
+#[path = "joint_head_prepared.rs"]
+mod prepared;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
@@ -28,8 +30,8 @@ use std::{
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -717,6 +719,9 @@ impl OpenedJointHead {
         // Retry durability when reopening after an uncertain selected-head sync.
         opened.sync_directory(&opened.keyring)?;
         opened.sync_directory(&opened.objects)?;
+        if matches!(opened.publication, PublicationMode::Enrolled(_)) {
+            opened.resume_private_publication()?;
+        }
         if let PublicationMode::Enrolled(authority) = &opened.publication {
             authority
                 .check_native_context(&opened.expected_context, opened.expected_wallet)
@@ -971,6 +976,16 @@ impl OpenedJointHead {
         operation: impl FnOnce(&mut File) -> Result<T>,
     ) -> Result<T> {
         self.check_current()?;
+        self.with_retained_identity_reader(operation)
+    }
+    /// Internal DATA-only access under the owned lock and unchanged local
+    /// selector. Only prospective-intent authentication/reconciliation uses this
+    /// while providers may already have committed the exact successor.
+    fn with_retained_identity_reader<T>(
+        &self,
+        operation: impl FnOnce(&mut File) -> Result<T>,
+    ) -> Result<T> {
+        self.check_local_current()?;
         let mut file = open_file(&self.keyring.join("identity.txt"), false, 0o600, 256)?;
         let original = self.identity.metadata().map_err(|_| Error::Io)?;
         let current = file.metadata().map_err(|_| Error::Io)?;
@@ -1064,6 +1079,9 @@ impl OpenedJointHead {
         private: RootedPrivateSelection,
     ) -> Result<PreparedPublication> {
         self.check_writable()?;
+        // Never replace an interrupted operation with fresh randomized private
+        // ciphertext. Ordinary reopen reconciles the retained exact operation.
+        self.require_no_pending_private_publication()?;
         let (old, record) = match &self.selected {
             Selected::Joint(h, r) => (h.clone(), r.clone()),
             _ => return Err(Error::MigrationRequired),
@@ -1232,6 +1250,7 @@ impl OpenedJointHead {
         replay: ReplayCandidate,
     ) -> Result<PreparedPublication> {
         self.check_writable()?;
+        self.require_no_pending_private_publication()?;
         if replay.selected_hash != self.selected_hash {
             return Err(Error::Stale);
         }
@@ -1407,7 +1426,7 @@ impl OpenedJointHead {
             Ok(())
         }
     }
-    fn check_current(&self) -> Result<()> {
+    fn check_local_current(&self) -> Result<()> {
         self.ensure_usable()?;
         if read_counted(
             &self.keyring.join("current-head"),
@@ -1419,6 +1438,10 @@ impl OpenedJointHead {
         {
             return Err(Error::Stale);
         }
+        Ok(())
+    }
+    fn check_current(&self) -> Result<()> {
+        self.check_local_current()?;
         match &self.publication {
             PublicationMode::Enrolled(authority) => authority
                 .check_current(self.selected_hash)
@@ -1709,6 +1732,16 @@ impl OpenedJointHead {
         archive: Vec<u8>,
     ) -> Result<crate::pndr_archive::ProtectedArchive> {
         self.check_writable()?;
+        let token = self.verify_retained_publication_archive(prepared, archive)?;
+        self.check_writable()?;
+        Ok(token)
+    }
+    fn verify_retained_publication_archive(
+        &self,
+        prepared: &mut PreparedPublication,
+        archive: Vec<u8>,
+    ) -> Result<crate::pndr_archive::ProtectedArchive> {
+        self.check_local_current()?;
         if prepared.source != self.selected_hash {
             return Err(Error::Stale);
         }
@@ -1722,9 +1755,14 @@ impl OpenedJointHead {
         }
         prepared.binding.archive_digest = crate::pndr_archive::digest(&archive);
         prepared.binding.archive_length = archive.len() as u64;
-        let source_private =
-            serde_json::to_vec(&self.private_selection()?).map_err(|_| Error::Codec)?;
-        let token = self.with_identity_reader(|file| {
+        let source_private = match &self.selected {
+            Selected::Joint(head, _) if head.private_kind == 2 => {
+                serde_json::to_vec(&self.read_rooted_private(head.private_closure)?)
+                    .map_err(|_| Error::Codec)?
+            }
+            _ => return Err(Error::Unsupported),
+        };
+        let token = self.with_retained_identity_reader(|file| {
             let mut identity = Vec::new();
             Read::by_ref(file)
                 .take(257)
@@ -1747,7 +1785,7 @@ impl OpenedJointHead {
             }
             result
         })?;
-        self.check_writable()?;
+        self.check_local_current()?;
         if prepared.source != self.selected_hash {
             return Err(Error::Stale);
         }
@@ -1759,6 +1797,14 @@ impl OpenedJointHead {
         archive: Option<crate::pndr_archive::ProtectedArchive>,
     ) -> Result<()> {
         self.check_writable()?;
+        self.finish_retained_publication(prepared, archive)
+    }
+    fn finish_retained_publication(
+        &mut self,
+        prepared: PreparedPublication,
+        archive: Option<crate::pndr_archive::ProtectedArchive>,
+    ) -> Result<()> {
+        self.check_local_current()?;
         if prepared.source != self.selected_hash {
             return Err(Error::Stale);
         }
@@ -1773,6 +1819,11 @@ impl OpenedJointHead {
         }
         if self.requires_publication_archive() && archive.is_none() {
             return Err(Error::Poisoned);
+        }
+        if prepared.binding.command_kind == 1 {
+            if let Some(archive) = &archive {
+                self.retain_private_publication(&prepared, archive)?;
+            }
         }
         self.set_poisoned(true);
         let PreparedPublication {
@@ -2179,7 +2230,7 @@ fn durable_new(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{symlink, DirBuilderExt};
+    use std::os::unix::fs::{DirBuilderExt, symlink};
 
     struct Fixture {
         root: PathBuf,

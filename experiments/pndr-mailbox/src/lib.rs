@@ -797,3 +797,11 @@ pub mod private_gateway;
 pub mod s23_bootstrap;
 pub mod s23_migration;
 pub mod s23_public;
+
+// Shared renewal verifier; byte formats and policy are identical in wallet and gateway.
+pub use migration::pndr_directory;
+pub use private_gateway::routes as pndr_private_routes;
+#[path = "../../../crates/cec-core/src/pndr_authority_renewal.rs"]
+pub mod authority_renewal;
+#[path = "../../../crates/cec-wallet/src/private_authority_store.rs"]
+pub mod authority_store;

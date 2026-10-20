@@ -1,0 +1,1217 @@
+//! Prospective exact-byte publication recovery. These files are retained DATA;
+//! provider signatures and the original owner worker remain the authorities.
+use super::*;
+
+impl Driver {
+    pub(super) fn has_prospective_native_operation(
+        &self,
+        binding: &w::NativeBinding,
+    ) -> Result<bool> {
+        for serial in 1..=self.sender.pair.capacity.max_members() {
+            let dir = self.sender.work.join(format!("native-{serial}"));
+            if !dir.join("native-binding").exists() || !dir.join("writer-0").exists() {
+                continue;
+            }
+            let retained = checked(w::NativeBinding::parse(&l::read(
+                &dir.join("native-binding"),
+                201,
+            )?))?;
+            if retained.head == binding.head {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub(super) fn native_operation_serial(
+        &mut self,
+        binding: &w::NativeBinding,
+        descriptor: &[u8],
+        archive: &[u8],
+    ) -> Result<u64> {
+        l::need(
+            archive.len() as u64 == binding.archive_length
+                && p::hash(archive, &self.sender.m) == binding.archive_digest,
+        )?;
+        let mut operations = Vec::new();
+        for entry in std::fs::read_dir(&self.sender.work).map_err(|_| Error::StorageUnavailable)? {
+            let entry = entry.map_err(|_| Error::StorageUnavailable)?;
+            let name = entry.file_name();
+            let Some(suffix) = name.to_str().and_then(|name| name.strip_prefix("native-")) else {
+                continue;
+            };
+            let serial = suffix.parse::<u64>().map_err(|_| Error::Denied)?;
+            l::need(
+                serial > 0
+                    && serial <= self.sender.pair.capacity.max_members() as u64
+                    && suffix == serial.to_string(),
+            )?;
+            operations.push((serial, entry.path()));
+        }
+        operations.sort_by_key(|(serial, _)| *serial);
+        let mut matching = None;
+        let mut pending = None;
+        for (serial, dir) in operations {
+            pndr_mailbox::private_root(&dir)?;
+            // Historical captures predate durable intent. They remain governed
+            // by their separately authenticated bootstrap, never promoted here.
+            if !dir.join("native-binding").exists() {
+                l::need(serial <= self.publication_serial)?;
+                continue;
+            }
+            let saved = checked(w::NativeBinding::parse(&l::read(
+                &dir.join("native-binding"),
+                201,
+            )?))?;
+            if saved == *binding {
+                l::need(
+                    matching.is_none()
+                        && l::read(&dir.join("descriptor"), 24576)?.as_slice() == descriptor
+                        && l::read(&dir.join("archive"), 4 * 1024 * 1024)?.as_slice() == archive,
+                )?;
+                matching = Some(serial);
+            }
+            if dir.join("committed").exists() {
+                let tx = v::Transaction::parse(
+                    &l::read(&dir.join("committed"), self.sender.pair.capacity.max_body())?,
+                    &self.sender.pair,
+                )?;
+                certificate(&self.sender.pair, &tx)?;
+                l::need(tx.statement.native == saved && tx.statement.kind == w::PUBLISH)?;
+                if serial > self.publication_serial {
+                    self.hydrate_native_publication(&dir, &tx.statement)?;
+                }
+                self.publication_serial = self.publication_serial.max(serial);
+            } else {
+                l::need(pending.is_none())?;
+                pending = Some((serial, saved));
+            }
+        }
+        if let Some((serial, saved)) = pending {
+            l::need(
+                saved == *binding
+                    && matching == Some(serial)
+                    && serial == self.publication_serial.checked_add(1).ok_or(Error::Busy)?,
+            )?;
+        }
+        match matching {
+            Some(serial) => Ok(serial),
+            None => self.publication_serial.checked_add(1).ok_or(Error::Busy),
+        }
+    }
+
+    pub(super) fn resume_committed_native(
+        &mut self,
+        dir: &Path,
+        binding: &w::NativeBinding,
+        descriptor: &[u8],
+        archive: &[u8],
+    ) -> Result<Option<Vec<u8>>> {
+        let path = dir.join("committed");
+        match std::fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(Error::StorageUnavailable),
+            Ok(_) => (),
+        }
+        l::need(
+            l::read(&dir.join("native-binding"), 201)?.as_slice() == binding.encode()
+                && l::read(&dir.join("descriptor"), 24576)?.as_slice() == descriptor
+                && l::read(&dir.join("archive"), 4 * 1024 * 1024)?.as_slice() == archive,
+        )?;
+        let raw = l::read(&path, self.sender.pair.capacity.max_body())?;
+        let retained = v::Transaction::parse(&raw, &self.sender.pair)?;
+        certificate(&self.sender.pair, &retained)?;
+        l::need(retained.statement.kind == w::PUBLISH && retained.statement.native == *binding)?;
+        for domain in 0..2 {
+            // A committed operation must already have retained both original
+            // signed writer credentials before its first external reservation.
+            l::read(&dir.join(format!("writer-{domain}")), j::CAP_LEN12)?;
+        }
+        self.retain_native_writer(dir)?;
+        self.native_parent(dir, binding)?;
+        // Recheck exact owner-opened ciphertext and every signed obligation;
+        // hydration cannot reserve/protect when the required receipts are absent.
+        self.hydrate_native_publication(dir, &retained.statement)?;
+        Ok(Some(checked_committed_replay(
+            &self.sender,
+            &retained.statement,
+            &raw,
+        )?))
+    }
+
+    pub(super) fn retain_native_writer(&mut self, dir: &Path) -> Result<()> {
+        let mut writers = Vec::new();
+        for domain in 0..2 {
+            let service = &self.sender.services[domain];
+            let path = dir.join(format!("writer-{domain}"));
+            let raw = if path.exists() {
+                l::read(&path, j::CAP_LEN12)?.to_vec()
+            } else {
+                service
+                    .writer
+                    .as_ref()
+                    .ok_or(Error::Denied)?
+                    .bytes()
+                    .to_vec()
+            };
+            let writer = j::Capability12::parse(&raw, &service.enrollment.pin, &self.sender.m)?;
+            let fields = writer.fields();
+            l::need(
+                *fields
+                    == cap_fields(
+                        &service.enrollment,
+                        j::WRITER,
+                        fields.generation,
+                        fields.session,
+                        fields.grant,
+                    )
+                    && fields.generation > 0
+                    && service
+                        .writer
+                        .as_ref()
+                        .is_none_or(|existing| existing.bytes() == raw),
+            )?;
+            self.sender.stable(&path, &raw)?;
+            writers.push(writer);
+        }
+        l::need(
+            writers[0].fields().generation == writers[1].fields().generation
+                && writers[0].fields().session == writers[1].fields().session,
+        )?;
+        for (domain, writer) in writers.into_iter().enumerate() {
+            self.sender.services[domain].writer = Some(writer);
+        }
+        Ok(())
+    }
+
+    pub(super) fn native_parent(
+        &self,
+        dir: &Path,
+        binding: &w::NativeBinding,
+    ) -> Result<Option<v::Transaction>> {
+        checked_native_parent(&self.sender, dir, binding)
+    }
+
+    pub(super) fn publication_validation_dir(&self) -> Result<PathBuf> {
+        // Diagnostic crypto reopening is local bookkeeping, not another funded
+        // snapshot. Fresh outputs prevent an old success marker authorizing use.
+        let dir = self
+            .child_receipt_root
+            .join(format!("publication-validation-{}", hex_id(&l::random()?)));
+        self.sender.private_dir(&dir)?;
+        Ok(dir)
+    }
+
+    pub(super) fn prepare_native_archive(
+        &self,
+        dir: &Path,
+        descriptor: &[u8],
+        archive: &[u8],
+    ) -> Result<()> {
+        let capsule = dir.join("capsule");
+        let stream = dir.join("stream");
+        if !capsule.exists() && !stream.exists() {
+            self.invoke_owner(
+                dir,
+                2,
+                &[
+                    &dir.join("descriptor"),
+                    &dir.join("archive"),
+                    &capsule,
+                    &stream,
+                ],
+            )?;
+        }
+        l::need(capsule.exists() && stream.exists())?;
+        // Always authenticate exact retained ciphertext through the original
+        // worker, even after a fresh-process reopen with unsigned local files.
+        let (check, archive_name, descriptor_name) = if !dir.join("restored-archive").exists()
+            && !dir.join("restored-descriptor").exists()
+        {
+            (dir.to_path_buf(), "restored-archive", "restored-descriptor")
+        } else {
+            (self.publication_validation_dir()?, "archive", "descriptor")
+        };
+        self.invoke_owner(
+            &check,
+            3,
+            &[
+                &capsule,
+                &stream,
+                &check.join(archive_name),
+                &check.join(descriptor_name),
+            ],
+        )?;
+        l::need(
+            l::read(&check.join(archive_name), 4 * 1024 * 1024)?.as_slice() == archive
+                && l::read(&check.join(descriptor_name), 24576)?.as_slice() == descriptor,
+        )
+    }
+
+    pub(super) fn prepare_native_control(&self, dir: &Path, intent: &[u8]) -> Result<()> {
+        if !dir.join("control").exists() {
+            self.invoke_owner(dir, 4, &[&dir.join("intent"), &dir.join("control")])?;
+        }
+        let (check, name) = if !dir.join("control-restored").exists() {
+            (dir.to_path_buf(), "control-restored")
+        } else {
+            (self.publication_validation_dir()?, "intent")
+        };
+        self.invoke_owner(&check, 5, &[&dir.join("control"), &check.join(name)])?;
+        l::need(
+            l::read(
+                &check.join(name),
+                control_plain_bytes(self.sender.pair.capacity),
+            )?
+            .as_slice()
+                == intent,
+        )
+    }
+
+    pub(super) fn planned_native_member(
+        &self,
+        dir: &Path,
+        domain: usize,
+        ordinal: usize,
+        slot: usize,
+        bytes: &[u8],
+    ) -> Result<a::Association> {
+        let request = self
+            .sender
+            .id(&dir.join(format!("request-{domain}-{ordinal:02}")))?;
+        Ok(a::Association {
+            object: request,
+            length: u32::try_from(bytes.len()).map_err(|_| Error::Invalid)?,
+            digest: p::hash(bytes, &self.sender.m),
+            grant: self.sender.services[domain].puts[slot].grant().id,
+            generation: 1,
+            request,
+        })
+    }
+
+    pub(super) fn prepare_native_request_times(&self, dir: &Path, blobs: &[Vec<u8>]) -> Result<()> {
+        let now = self.sender.now()?.to_be_bytes();
+        for domain in 0..2 {
+            for ordinal in (0..blobs.len()).chain(std::iter::once(127)) {
+                let path = dir.join(format!("admission-{domain}-{ordinal:02}"));
+                if !path.exists() {
+                    self.sender.stable(&path, &now)?;
+                }
+            }
+            for batch in (0..blobs.len().div_ceil(8)).chain(std::iter::once(127)) {
+                let path = dir.join(format!("set-time-{domain}-{batch}"));
+                if !path.exists() {
+                    self.sender.stable(&path, &now)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn retain_native_protection(
+        &self,
+        dir: &Path,
+        domain: usize,
+        batch: usize,
+        reference: [u8; 64],
+        upload: &mut Upload,
+    ) -> Result<()> {
+        upload.sets.push(reference);
+        upload.receipts.push((
+            l::read(
+                &dir.join(format!("expected-{domain}-{batch}")),
+                a::MAX_PROTECTED,
+            )?
+            .to_vec(),
+            l::read(
+                &dir.join(format!("protected-{domain}-{batch}")),
+                a::MAX_PROTECTED,
+            )?
+            .to_vec(),
+        ));
+        Ok(())
+    }
+
+    pub(super) fn hydrate_native_publication(
+        &mut self,
+        dir: &Path,
+        statement: &w::Statement,
+    ) -> Result<()> {
+        l::need(
+            l::read(
+                &dir.join("statement"),
+                self.sender.pair.capacity.max_statement(),
+            )?
+            .as_slice()
+                == checked(statement.encode())?
+                && l::read(&dir.join("publication-request"), 32)?.as_slice() == statement.request,
+        )?;
+        let parent = if statement.native.parent == [0; 32] {
+            None
+        } else {
+            let tx = v::Transaction::parse(
+                &l::read(
+                    &dir.join("parent-committed"),
+                    self.sender.pair.capacity.max_body(),
+                )?,
+                &self.sender.pair,
+            )?;
+            certificate(&self.sender.pair, &tx)?;
+            l::need(
+                tx.statement.native.head == statement.native.parent
+                    && tx.statement.generation == statement.generation
+                    && tx.statement.session == statement.session,
+            )?;
+            if statement.native.command_kind == 1 {
+                l::need(
+                    tx.statement.native.public_record == statement.native.public_record
+                        && tx.statement.native.private_manifest
+                            != statement.native.private_manifest,
+                )?;
+            }
+            Some(tx)
+        };
+        let descriptor = l::read(&dir.join("descriptor"), 24576)?;
+        let archive = l::read(&dir.join("archive"), 4 * 1024 * 1024)?;
+        l::need(
+            archive.len() as u64 == statement.native.archive_length
+                && p::hash(&archive, &self.sender.m) == statement.native.archive_digest,
+        )?;
+        // Committed hydration must never manufacture missing sealed material.
+        // Its absence is incomplete retained DATA, even with a valid decision.
+        let capsule = l::read(&dir.join("capsule"), 65536)?;
+        let stream = l::read(&dir.join("stream"), 4 * 1024 * 1024)?;
+        let control = l::read(&dir.join("control"), 65536)?;
+        require_retained_native_requests(dir, 1 + stream.len().div_ceil(65536))?;
+        self.prepare_native_archive(dir, &descriptor, &archive)?;
+        let intent = l::read(
+            &dir.join("intent"),
+            self.sender.pair.capacity.max_statement(),
+        )?;
+        l::need(
+            checked(
+                checked(w::Intent::parse_for_capacity(
+                    &intent,
+                    self.sender.pair.capacity,
+                ))?
+                .finish(statement.intents),
+            )? == *statement,
+        )?;
+        self.prepare_native_control(dir, &intent)?;
+        let mut blobs = vec![capsule.to_vec()];
+        blobs.extend(stream.chunks(65536).map(|chunk| chunk.to_vec()));
+        let mut uploads: [Upload; 2] = std::array::from_fn(|_| Upload {
+            members: vec![],
+            sets: vec![],
+            receipts: vec![],
+        });
+        for domain in 0..2 {
+            let raw_slot = l::read(&dir.join(format!("archive-slot-{domain}")), 1)?;
+            let slot = usize::from(*raw_slot.first().ok_or(Error::Denied)?);
+            l::need(slot < self.sender.services[domain].puts.len())?;
+            for (index, bytes) in blobs
+                .iter()
+                .map(Vec::as_slice)
+                .chain(std::iter::once(control.as_slice()))
+                .enumerate()
+            {
+                let ordinal = if index == blobs.len() { 127 } else { index };
+                let selected = if ordinal == 127 { 2 } else { slot };
+                let request: p::Id =
+                    l::read(&dir.join(format!("request-{domain}-{ordinal:02}")), 32)?
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| Error::Invalid)?;
+                let admitted_at = u64::from_be_bytes(
+                    l::read(&dir.join(format!("admission-{domain}-{ordinal:02}")), 8)?
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| Error::Invalid)?,
+                );
+                let service = &self.sender.services[domain];
+                let stage = service
+                    .funded
+                    .iter()
+                    .find(|permission| {
+                        permission.fields().right == 1
+                            && permission.fields().grant == service.puts[selected].grant().id
+                    })
+                    .ok_or(Error::Denied)?;
+                let ticket_fields = a::TicketFields {
+                    namespace: *service.catalog.namespace(),
+                    account: *service.catalog.account(),
+                    policy: *service.catalog.policy(),
+                    stage: stage.fields().grant,
+                    request,
+                    object: request,
+                    digest: p::hash(bytes, &self.sender.m),
+                    generation: 1,
+                    length: u32::try_from(bytes.len()).map_err(|_| Error::Invalid)?,
+                    admitted_at,
+                    expires: admitted_at.checked_add(40).ok_or(Error::Invalid)?,
+                };
+                a::Ticket::verify(
+                    &l::read(
+                        &dir.join(format!("ticket-{domain}-{ordinal:02}")),
+                        a::TICKET_LEN,
+                    )?,
+                    service.catalog.pin(),
+                    &ticket_fields,
+                    &self.sender.m,
+                )?;
+                let expected = self.planned_native_member(dir, domain, ordinal, selected, bytes)?;
+                let receipt = p::Receipt::verify(
+                    &l::read(
+                        &dir.join(format!("receipt-{domain}-{ordinal:02}")),
+                        p::RECEIPT_LEN,
+                    )?,
+                    self.sender.services[domain].catalog.pin(),
+                    self.sender.services[domain].catalog.namespace(),
+                    &expected.request,
+                    &self.sender.m,
+                )?;
+                receipt.verify_bytes(bytes, &self.sender.m)?;
+                l::need(
+                    a::Association::from_receipt(&receipt) == expected
+                        && statement.closure[domain]
+                            .members
+                            .contains(&encode_association(&expected)),
+                )?;
+                uploads[domain].members.push(expected);
+            }
+            l::need(
+                encode_association(uploads[domain].members.last().ok_or(Error::Denied)?)
+                    == statement.intents[domain],
+            )?;
+            for batch in (0..blobs.len().div_ceil(8)).chain(std::iter::once(127)) {
+                let selected = if batch == 127 { 2 } else { slot };
+                let members = if batch == 127 {
+                    &uploads[domain].members[blobs.len()..]
+                } else {
+                    &uploads[domain].members[batch * 8..((batch + 1) * 8).min(blobs.len())]
+                };
+                // Cached protect rechecks every expected signed obligation and
+                // cannot perform a fresh operation when this receipt exists.
+                l::need(dir.join(format!("protected-{domain}-{batch}")).exists())?;
+                let reference = self.sender.protect(dir, domain, batch, selected, members)?;
+                l::need(statement.closure[domain].sets.contains(&reference))?;
+                self.retain_native_protection(dir, domain, batch, reference, &mut uploads[domain])?;
+            }
+        }
+        for domain in 0..2 {
+            let mut members = parent
+                .as_ref()
+                .map_or_else(Vec::new, |tx| tx.statement.closure[domain].members.clone());
+            let mut sets = parent
+                .as_ref()
+                .map_or_else(Vec::new, |tx| tx.statement.closure[domain].sets.clone());
+            members.extend(uploads[domain].members.iter().map(encode_association));
+            sets.extend(uploads[domain].sets.iter().copied());
+            l::need(
+                statement.closure[domain].members == members
+                    && statement.closure[domain].sets == sets
+                    && statement.closure[domain].root
+                        == encode_association(
+                            uploads[domain].members.first().ok_or(Error::Denied)?,
+                        )
+                    && members
+                        .iter()
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .len()
+                        == members.len()
+                    && sets.iter().collect::<std::collections::BTreeSet<_>>().len() == sets.len(),
+            )?;
+        }
+        self.record_native_uploads(&uploads)?;
+        let mut copies = vec![(0, blobs.remove(0))];
+        copies.extend(blobs.into_iter().map(|bytes| (1, bytes)));
+        copies.push((2, control.to_vec()));
+        for copy in copies {
+            if !self.native_copies.contains(&copy) {
+                self.native_copies.push(copy);
+            }
+        }
+        Ok(())
+    }
+}
+
+// Read-only completeness gate before hydration calls ordinary helpers whose
+// fresh-operation behavior may allocate IDs/times. Missing retained material
+// stays missing and guarded; filenames themselves supply no authority.
+fn require_retained_native_requests(dir: &Path, archive_objects: usize) -> Result<()> {
+    l::need(archive_objects > 0 && archive_objects <= 65)?;
+    let mut ids = std::collections::BTreeSet::new();
+    let publication: p::Id = l::read(&dir.join("publication-request"), 32)?
+        .as_slice()
+        .try_into()
+        .map_err(|_| Error::Invalid)?;
+    l::need(publication != [0; 32] && ids.insert(publication))?;
+    for domain in 0..2 {
+        for ordinal in (0..archive_objects).chain(std::iter::once(127)) {
+            let request: p::Id = l::read(&dir.join(format!("request-{domain}-{ordinal:02}")), 32)?
+                .as_slice()
+                .try_into()
+                .map_err(|_| Error::Invalid)?;
+            let time = u64::from_be_bytes(
+                l::read(&dir.join(format!("admission-{domain}-{ordinal:02}")), 8)?
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| Error::Invalid)?,
+            );
+            l::need(request != [0; 32] && ids.insert(request) && time > 0)?;
+            l::read(
+                &dir.join(format!("ticket-{domain}-{ordinal:02}")),
+                a::TICKET_LEN,
+            )?;
+        }
+        for batch in (0..archive_objects.div_ceil(8)).chain(std::iter::once(127)) {
+            let request: p::Id = l::read(&dir.join(format!("set-{domain}-{batch}")), 32)?
+                .as_slice()
+                .try_into()
+                .map_err(|_| Error::Invalid)?;
+            let time = u64::from_be_bytes(
+                l::read(&dir.join(format!("set-time-{domain}-{batch}")), 8)?
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| Error::Invalid)?,
+            );
+            l::need(request != [0; 32] && ids.insert(request) && time > 0)?;
+        }
+    }
+    Ok(())
+}
+
+// A complete local certificate is historical DATA. Only the matching signed
+// current selection and retained writer epoch permit this exact continuation.
+// Validate that reconciliation is already settled before invoking it, so this
+// path cannot allocate a publication or repair provider state with old authority.
+fn checked_committed_replay(
+    sender: &Coordinator,
+    statement: &w::Statement,
+    raw: &[u8],
+) -> Result<Vec<u8>> {
+    let retained = v::Transaction::parse(raw, &sender.pair)?;
+    certificate(&sender.pair, &retained)?;
+    l::need(retained.statement == *statement)?;
+    for service in &sender.services {
+        let writer = service.writer.as_ref().ok_or(Error::Denied)?.fields();
+        l::need(statement.generation == writer.generation && statement.session == writer.session)?;
+    }
+    let current = sender.current()?;
+    certificate(&sender.pair, &current)?;
+    l::need(current.statement == *statement && current.encode()?.as_slice() == raw)?;
+    let reconciled = sender.reconcile(statement, false)?;
+    certificate(&sender.pair, &reconciled)?;
+    let encoded = reconciled.encode()?;
+    l::need(encoded.as_slice() == raw)?;
+    let current = sender.current()?;
+    certificate(&sender.pair, &current)?;
+    l::need(current.statement == *statement && current.encode()?.as_slice() == raw)?;
+    Ok(encoded)
+}
+
+fn checked_native_parent(
+    sender: &Coordinator,
+    dir: &Path,
+    binding: &w::NativeBinding,
+) -> Result<Option<v::Transaction>> {
+    let path = dir.join("parent-committed");
+    let current = if binding.parent == [0; 32] {
+        // Bootstrap is still checked by normal provider PREPARE.
+        return Ok(None);
+    } else if path.exists() {
+        v::Transaction::parse(
+            &l::read(&path, sender.pair.capacity.max_body())?,
+            &sender.pair,
+        )?
+    } else {
+        let current = sender.current()?;
+        certificate(&sender.pair, &current)?;
+        l::need(current.statement.native.head == binding.parent)?;
+        sender.stable(&path, &current.encode()?)?;
+        current
+    };
+    certificate(&sender.pair, &current)?;
+    let writer = sender.services[0]
+        .writer
+        .as_ref()
+        .ok_or(Error::Denied)?
+        .fields();
+    l::need(
+        current.statement.native.head == binding.parent
+            && current.statement.generation == writer.generation
+            && current.statement.session == writer.session,
+    )?;
+    let selected = sender.current()?;
+    certificate(&sender.pair, &selected)?;
+    // A durable old COMMIT never gives a fenced writer a new local permit.
+    l::need(
+        selected.statement.generation == writer.generation
+            && selected.statement.session == writer.session
+            && selected.statement.kind == w::PUBLISH
+            && (selected.statement.native.head == binding.parent
+                || selected.statement.native == *binding),
+    )?;
+    if binding.command_kind == 1 {
+        l::need(
+            binding.public_record == current.statement.native.public_record
+                && binding.private_manifest != current.statement.native.private_manifest,
+        )?;
+    }
+    Ok(Some(current))
+}
+
+#[cfg(test)]
+pub(super) fn test_barrier(operation: &Path, boundary: &str) -> Result<()> {
+    if std::env::var_os("CEC_PNDR_READINESS_BARRIER").as_deref()
+        != Some(std::ffi::OsStr::new(boundary))
+    {
+        return Ok(());
+    }
+    let signal =
+        PathBuf::from(std::env::var_os("CEC_PNDR_READINESS_SIGNAL_DIR").ok_or(Error::Denied)?);
+    l::inside(&signal)?;
+    pndr_mailbox::private_root(&signal)?;
+    let reached = signal.join(format!("{boundary}-reached"));
+    if reached.exists() {
+        return Ok(());
+    }
+    // The signal contains no private operation or wallet identity.
+    let _ = operation;
+    l::write(&reached, b"DURABLE_BOUNDARY_REACHED\n")?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        if signal.join(format!("{boundary}-release")).exists() {
+            // Explicit injected refusal after the real durable effect. A parent
+            // may kill this process while parked to exercise process restart.
+            return Err(Error::StorageUnavailable);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Err(Error::StorageUnavailable)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::DirBuilderExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Provider {
+        stop: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<Result<()>>>,
+    }
+    impl Provider {
+        fn open(root: &Path, clock: &Path) -> Result<Self> {
+            let node = Node::open_with_clock(
+                root,
+                Arc::new(Metrics::default()),
+                Arc::new(l::LogicalClock(clock.to_path_buf())),
+            )?;
+            let stop = Arc::new(AtomicBool::new(false));
+            let run = stop.clone();
+            Ok(Self {
+                stop,
+                thread: Some(std::thread::spawn(move || node.serve(run))),
+            })
+        }
+        fn close(mut self) -> Result<()> {
+            self.stop.store(true, Ordering::SeqCst);
+            self.thread
+                .take()
+                .ok_or(Error::Invalid)?
+                .join()
+                .map_err(|_| Error::Invalid)?
+        }
+    }
+    impl Drop for Provider {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+    fn counts(root: &Path, clock: &Path) -> Result<[u64; 16]> {
+        let store = Store::open_with_clock(
+            root,
+            Arc::new(Metrics::default()),
+            Arc::new(l::LogicalClock(clock.to_path_buf())),
+        )
+        .map_err(|error| {
+            eprintln!("S23_GUARD_ACCOUNTING_FAIL stage=open error={error:?}");
+            error
+        })?;
+        store.audit().map_err(|error| {
+            eprintln!("S23_GUARD_ACCOUNTING_FAIL stage=audit error={error:?}");
+            error
+        })?;
+        drop(store);
+        // Read the maintained durable ledger only while this fresh provider is
+        // stopped, after its ordinary full integrity audit; no test-only service
+        // or unauthenticated response supplies accounting evidence.
+        let db =
+            rocksdb::DB::open_for_read_only(&rocksdb::Options::default(), root.join("db"), false)
+                .map_err(|_| Error::StorageUnavailable)?;
+        let raw = db
+            .get(a::ACCOUNTING)
+            .map_err(|_| Error::StorageUnavailable)?
+            .ok_or(Error::MissingObject)?;
+        l::need(raw.len() == 128)?;
+        let mut result = [0; 16];
+        for (index, bytes) in raw.chunks_exact(8).enumerate() {
+            result[index] = u64::from_be_bytes(bytes.try_into().map_err(|_| Error::Invalid)?);
+        }
+        Ok(result)
+    }
+
+    #[test]
+    #[ignore = "explicit fresh S19 owner-private component directory required"]
+    fn interrupted_upload_recovers_signed_receipts_after_provider_reopen_without_recharge()
+    -> Result<()> {
+        let parent =
+            PathBuf::from(std::env::var_os("CEC_PNDR_S19_PRIVATE_DIR").ok_or(Error::Denied)?);
+        l::need(l::is_s19_path(&parent))?;
+        pndr_mailbox::private_root(&parent)?;
+        let root = parent.join(format!("u-{}", &hex_id(&l::random()?)[..8]));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .map_err(|_| Error::StorageUnavailable)?;
+        let clock = root.join("clock");
+        l::write(&clock, &100u64.to_be_bytes())?;
+        let network = l::random()?;
+        let session = l::random()?;
+        let capacity = w::Capacity::S18LabV1;
+        let a = l::provision_s18_capacity_domain(
+            &root.join("a"),
+            network,
+            session,
+            &clock,
+            &l::random()?,
+            false,
+            capacity,
+        )?;
+        let b = l::provision_s18_capacity_domain(
+            &root.join("b"),
+            network,
+            session,
+            &clock,
+            &l::random()?,
+            false,
+            capacity,
+        )?;
+        let provider_root = a.root.clone();
+        let mut original = [7; 160];
+        original[..32].copy_from_slice(&network);
+        let pair = pair(original, &a, &b, &Metrics::default());
+        let coordinator = coordinator(
+            pair,
+            [service(a), service(b)],
+            root.join("send"),
+            root.join("original"),
+            clock.clone(),
+        );
+        coordinator.private_dir(&coordinator.work)?;
+        let operation = coordinator.work.join("native-1");
+        coordinator.private_dir(&operation)?;
+        let first = vec![37; 8192];
+        let second = vec![43; 4096];
+        let server = Provider::open(&provider_root, &clock)?;
+        let member = coordinator.deposit(&operation, 0, 0, 0, &first)?;
+        let reference = coordinator.protect(&operation, 0, 0, 0, std::slice::from_ref(&member))?;
+        server.close()?;
+        let before = counts(&provider_root, &clock)?;
+        l::need(before[0] == 1 && before[5] == 1)?;
+        // Preserve actual returned evidence while reproducing the missing-local
+        // reply boundary. No provider bytes or accounting are modified.
+        std::fs::rename(
+            operation.join("receipt-0-00"),
+            operation.join("lost-reply-receipt"),
+        )
+        .map_err(|_| Error::StorageUnavailable)?;
+        std::fs::rename(
+            operation.join("protected-0-0"),
+            operation.join("lost-reply-protected"),
+        )
+        .map_err(|_| Error::StorageUnavailable)?;
+        let server = Provider::open(&provider_root, &clock)?;
+        let resumed = coordinator.deposit(&operation, 0, 0, 0, &first)?;
+        l::need(resumed == member)?;
+        l::need(
+            coordinator.protect(&operation, 0, 0, 0, std::slice::from_ref(&resumed))? == reference,
+        )?;
+        l::need(
+            l::read(&operation.join("receipt-0-00"), p::RECEIPT_LEN)?
+                == l::read(&operation.join("lost-reply-receipt"), p::RECEIPT_LEN)?,
+        )?;
+        l::need(
+            l::read(&operation.join("protected-0-0"), a::MAX_PROTECTED)?
+                == l::read(&operation.join("lost-reply-protected"), a::MAX_PROTECTED)?,
+        )?;
+        // Cached evidence authenticates exact content, associations and members.
+        l::need(coordinator.deposit(&operation, 0, 0, 0, &second).is_err())?;
+        let mut foreign = resumed.clone();
+        foreign.digest = [93; 32];
+        l::need(
+            coordinator
+                .protect(&operation, 0, 0, 0, &[foreign])
+                .is_err(),
+        )?;
+        server.close()?;
+        l::need(counts(&provider_root, &clock)? == before)?;
+        // Only the missing continuation consumes a new finite reservation/set.
+        let server = Provider::open(&provider_root, &clock)?;
+        let next = coordinator.deposit(&operation, 0, 1, 0, &second)?;
+        coordinator.protect(&operation, 0, 1, 0, &[next])?;
+        server.close()?;
+        let after = counts(&provider_root, &clock)?;
+        l::need(
+            after[0] == before[0] + 1
+                && after[5] == before[5] + 1
+                && after[6] == before[6] + 1
+                && after[7] == before[7] + second.len() as u64
+                && after[8] > before[8],
+        )?;
+        eprintln!(
+            "S23_UPLOAD_RESUME_COMPONENT=PASS exact_receipts=true provider_reopens=2 duplicate_reservations=0 duplicate_sets=0 duplicate_charge=0"
+        );
+        Ok(())
+    }
+    #[test]
+    #[ignore = "explicit fresh S19 owner-private component directory required"]
+    fn committed_request_completeness_never_replaces_missing_or_conflicting_material() -> Result<()>
+    {
+        let parent =
+            PathBuf::from(std::env::var_os("CEC_PNDR_S19_PRIVATE_DIR").ok_or(Error::Denied)?);
+        l::need(l::is_s19_path(&parent))?;
+        pndr_mailbox::private_root(&parent)?;
+        let dir = parent.join(format!("m-{}", &hex_id(&l::random()?)[..8]));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|_| Error::StorageUnavailable)?;
+        l::write(&dir.join("publication-request"), &[1; 32])?;
+        let mut next = 2u8;
+        for domain in 0..2 {
+            for ordinal in [0, 127] {
+                l::write(
+                    &dir.join(format!("request-{domain}-{ordinal:02}")),
+                    &[next; 32],
+                )?;
+                next += 1;
+                l::write(
+                    &dir.join(format!("admission-{domain}-{ordinal:02}")),
+                    &100u64.to_be_bytes(),
+                )?;
+                // File-completeness DATA only; full signed ticket verification
+                // is a separate mandatory step in committed hydration.
+                l::write(
+                    &dir.join(format!("ticket-{domain}-{ordinal:02}")),
+                    &vec![1; a::TICKET_LEN],
+                )?;
+            }
+            for batch in [0, 127] {
+                l::write(&dir.join(format!("set-{domain}-{batch}")), &[next; 32])?;
+                next += 1;
+                l::write(
+                    &dir.join(format!("set-time-{domain}-{batch}")),
+                    &100u64.to_be_bytes(),
+                )?;
+            }
+        }
+        require_retained_native_requests(&dir, 1)?;
+        for name in [
+            "request-0-00",
+            "set-1-127",
+            "admission-0-127",
+            "set-time-1-0",
+            "ticket-1-00",
+        ] {
+            let path = dir.join(name);
+            let retained = dir.join(format!("{name}.retained-control"));
+            std::fs::rename(&path, &retained).map_err(|_| Error::StorageUnavailable)?;
+            let before = std::fs::read_dir(&dir)
+                .map_err(|_| Error::StorageUnavailable)?
+                .count();
+            l::need(require_retained_native_requests(&dir, 1).is_err())?;
+            l::need(
+                !path.try_exists().map_err(|_| Error::StorageUnavailable)?
+                    && std::fs::read_dir(&dir)
+                        .map_err(|_| Error::StorageUnavailable)?
+                        .count()
+                        == before,
+            )?;
+            std::fs::rename(&retained, &path).map_err(|_| Error::StorageUnavailable)?;
+        }
+        let path = dir.join("request-1-00");
+        let retained = dir.join("request-1-00.retained-control");
+        std::fs::rename(&path, &retained).map_err(|_| Error::StorageUnavailable)?;
+        l::write(&path, &[1; 32])?; // Duplicate publication identity is refused.
+        l::need(
+            require_retained_native_requests(&dir, 1).is_err()
+                && l::read(&path, 32)?.as_slice() == [1; 32],
+        )?;
+        std::fs::rename(&path, dir.join("request-1-00.conflicting-control"))
+            .map_err(|_| Error::StorageUnavailable)?;
+        std::fs::rename(&retained, &path).map_err(|_| Error::StorageUnavailable)?;
+        require_retained_native_requests(&dir, 1)
+    }
+
+    fn fixture_publication(
+        c: &Coordinator,
+        dir: &Path,
+        native: w::NativeBinding,
+        previous: Option<&w::Statement>,
+        fence: bool,
+    ) -> Result<v::Transaction> {
+        c.private_dir(dir)?;
+        let mut closures = Vec::new();
+        let mut intents = [[0; 140]; 2];
+        for domain in 0..2 {
+            let member = c.deposit(dir, domain, 127, 2, b"authenticated-provider-gate-fixture")?;
+            let reference = c.protect(dir, domain, 127, 2, std::slice::from_ref(&member))?;
+            intents[domain] = encode_association(&member);
+            let mut members = previous.map_or_else(Vec::new, |s| s.closure[domain].members.clone());
+            let mut sets = previous.map_or_else(Vec::new, |s| s.closure[domain].sets.clone());
+            members.push(intents[domain]);
+            sets.push(reference);
+            closures.push(w::Closure {
+                root: if fence {
+                    previous.ok_or(Error::Invalid)?.closure[domain].root
+                } else {
+                    intents[domain]
+                },
+                members,
+                sets,
+            });
+        }
+        let mut expected = [[0; 112]; 2];
+        if fence {
+            for domain in 0..2 {
+                let service = &c.services[domain];
+                let query = l::random()?;
+                let response = l::exchange(
+                    &service.endpoint,
+                    &j::request(j::OBSERVE, &service.read, query, &[])?,
+                    j::MAX_WIRE,
+                )?;
+                let raw = j::response_body(&response, j::OBSERVE, &query)?;
+                let observation =
+                    j::Observation::verify(raw, &service.enrollment, &query, None, &c.m)?;
+                let value = observation.expected();
+                let mut bytes = value.revision.to_be_bytes().to_vec();
+                bytes.extend(value.cut);
+                bytes.extend(value.selected);
+                bytes.extend(value.generation.to_be_bytes());
+                bytes.extend(value.session);
+                expected[domain] = bytes.try_into().map_err(|_| Error::Invalid)?;
+            }
+        }
+        let writer = c.services[0].writer.as_ref().ok_or(Error::Denied)?.fields();
+        let statement = w::Statement {
+            capacity: c.pair.capacity,
+            pair: checked(c.pair.identity())?,
+            request: c.id(&dir.join("publication-request"))?,
+            kind: if fence { w::FENCE } else { w::PUBLISH },
+            generation: writer.generation,
+            session: writer.session,
+            native,
+            intents,
+            closure: closures.try_into().map_err(|_| Error::Invalid)?,
+            expected,
+            next_session: if fence { l::random()? } else { [0; 32] },
+            next_grants: if fence {
+                [l::random()?, l::random()?]
+            } else {
+                [[0; 32]; 2]
+            },
+        };
+        let tx = c.reconcile(&statement, false)?;
+        certificate(&c.pair, &tx)?;
+        Ok(tx)
+    }
+
+    #[test]
+    #[ignore = "explicit fresh S19 owner-private component directory required"]
+    fn exact_resume_refuses_changed_parent_and_signed_fence_without_effects() -> Result<()> {
+        let parent =
+            PathBuf::from(std::env::var_os("CEC_PNDR_S19_PRIVATE_DIR").ok_or(Error::Denied)?);
+        l::need(l::is_s19_path(&parent))?;
+        pndr_mailbox::private_root(&parent)?;
+        let root = parent.join(format!("f-{}", &hex_id(&l::random()?)[..8]));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .map_err(|_| Error::StorageUnavailable)?;
+        let clock = root.join("clock");
+        l::write(&clock, &100u64.to_be_bytes())?;
+        let network = l::random()?;
+        let session = l::random()?;
+        let a = l::provision_s18_capacity_domain(
+            &root.join("a"),
+            network,
+            session,
+            &clock,
+            &l::random()?,
+            false,
+            w::Capacity::S18LabV1,
+        )?;
+        let b = l::provision_s18_capacity_domain(
+            &root.join("b"),
+            network,
+            session,
+            &clock,
+            &l::random()?,
+            false,
+            w::Capacity::S18LabV1,
+        )?;
+        let roots = [a.root.clone(), b.root.clone()];
+        let mut original = [7; 160];
+        original[..32].copy_from_slice(&network);
+        let pair = pair(original, &a, &b, &Metrics::default());
+        for (domain, provider) in roots.iter().enumerate() {
+            Store::open_with_clock(
+                provider,
+                Arc::new(Metrics::default()),
+                Arc::new(l::LogicalClock(clock.clone())),
+            )?
+            .enroll_publication(&pair, domain as u8, [0; 32])?;
+        }
+        let c = coordinator(
+            pair,
+            [service(a), service(b)],
+            root.join("send"),
+            root.join("original"),
+            clock.clone(),
+        );
+        c.private_dir(&c.work)?;
+        eprintln!("S23_GUARD_STAGE=open-providers");
+        let servers = [
+            Provider::open(&roots[0], &clock)?,
+            Provider::open(&roots[1], &clock)?,
+        ];
+        let first = w::NativeBinding {
+            parent: [0; 32],
+            head: [1; 32],
+            private_manifest: [2; 32],
+            public_record: [3; 32],
+            command: [4; 32],
+            command_kind: 3,
+            archive_digest: [5; 32],
+            archive_length: 1,
+        };
+        eprintln!("S23_GUARD_STAGE=bootstrap");
+        let initial = fixture_publication(&c, &c.work.join("p1"), first.clone(), None, false)?;
+        let candidate = w::NativeBinding {
+            parent: first.head,
+            head: [6; 32],
+            private_manifest: [7; 32],
+            public_record: first.public_record,
+            command: [8; 32],
+            command_kind: 1,
+            archive_digest: [9; 32],
+            archive_length: 1,
+        };
+        let pending = c.work.join("pending");
+        c.private_dir(&pending)?;
+        eprintln!("S23_GUARD_STAGE=parent-positive");
+        l::need(checked_native_parent(&c, &pending, &candidate)?.is_some())?;
+        let other = w::NativeBinding {
+            head: [10; 32],
+            private_manifest: [11; 32],
+            command: [12; 32],
+            ..candidate.clone()
+        };
+        eprintln!("S23_GUARD_STAGE=changed-publication");
+        let changed = fixture_publication(
+            &c,
+            &c.work.join("p2"),
+            other.clone(),
+            Some(&initial.statement),
+            false,
+        )?;
+        eprintln!("S23_GUARD_STAGE=close-providers");
+        for server in servers {
+            server.close()?;
+        }
+        eprintln!("S23_GUARD_STAGE=audit-counts");
+        let before = [counts(&roots[0], &clock)?, counts(&roots[1], &clock)?];
+        eprintln!("S23_GUARD_STAGE=open-providers");
+        let servers = [
+            Provider::open(&roots[0], &clock)?,
+            Provider::open(&roots[1], &clock)?,
+        ];
+        eprintln!("S23_GUARD_STAGE=negative-parent");
+        l::need(matches!(
+            checked_native_parent(&c, &pending, &candidate),
+            Err(Error::Invalid)
+        ))?;
+        l::need(c.current()?.statement == changed.statement)?;
+        eprintln!("S23_GUARD_STAGE=close-providers");
+        for server in servers {
+            server.close()?;
+        }
+        l::need([counts(&roots[0], &clock)?, counts(&roots[1], &clock)?] == before)?;
+        eprintln!("S23_GUARD_STAGE=open-providers");
+        let servers = [
+            Provider::open(&roots[0], &clock)?,
+            Provider::open(&roots[1], &clock)?,
+        ];
+        // Exact COMMIT replay is admissible while that same head/epoch is
+        // current. This isolates the subsequent FENCE refusal from the earlier
+        // changed-parent branch.
+        l::need(checked_native_parent(&c, &pending, &other)?.is_some())?;
+        l::need(
+            checked_committed_replay(&c, &changed.statement, &changed.encode()?)?
+                == changed.encode()?,
+        )?;
+        l::need(c.current()?.encode()? == changed.encode()?)?;
+        let mut fenced_native = other.clone();
+        fenced_native.parent = other.head;
+        eprintln!("S23_GUARD_STAGE=fence-publication");
+        let fence = fixture_publication(
+            &c,
+            &c.work.join("fence"),
+            fenced_native,
+            Some(&changed.statement),
+            true,
+        )?;
+        eprintln!("S23_GUARD_STAGE=close-providers");
+        for server in servers {
+            server.close()?;
+        }
+        let before = [counts(&roots[0], &clock)?, counts(&roots[1], &clock)?];
+        eprintln!("S23_GUARD_STAGE=open-providers");
+        let servers = [
+            Provider::open(&roots[0], &clock)?,
+            Provider::open(&roots[1], &clock)?,
+        ];
+        eprintln!("S23_GUARD_STAGE=negative-parent");
+        l::need(matches!(
+            checked_native_parent(&c, &pending, &candidate),
+            Err(Error::Invalid)
+        ))?;
+        l::need(matches!(
+            checked_native_parent(&c, &pending, &other),
+            Err(Error::Invalid)
+        ))?;
+        l::need(matches!(
+            checked_committed_replay(&c, &changed.statement, &changed.encode()?),
+            Err(Error::Invalid)
+        ))?;
+        let historical = c.reconcile(&changed.statement, false)?;
+        certificate(&c.pair, &historical)?;
+        l::need(historical.encode()? == changed.encode()?)?;
+        l::need(c.current()?.statement == fence.statement)?;
+        eprintln!("S23_GUARD_STAGE=close-providers");
+        for server in servers {
+            server.close()?;
+        }
+        l::need([counts(&roots[0], &clock)?, counts(&roots[1], &clock)?] == before)?;
+        eprintln!(
+            "S23_RESUME_GUARDS_COMPONENT=PASS changed_parent=refused signed_fence=refused selection_unchanged=true accounting_unchanged=true"
+        );
+        Ok(())
+    }
+}

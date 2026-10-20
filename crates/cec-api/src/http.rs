@@ -365,7 +365,7 @@ fn private_connect_diagnostic(error: crate::private_transport::PrivateTransportE
 }
 
 /// Fetch original signed bootstrap bytes through the explicitly selected route.
-/// Only these three public bootstrap objects are supported. Returned HTTP bytes
+/// Only fixed public bootstrap objects and the metadata-only renewal GET are supported. Returned HTTP bytes
 /// remain untrusted: existing enrollment/contact/directory signature and context
 /// verifiers must authenticate them before use. HTTP creates no trust event.
 pub fn blocking_get_private_bytes(
@@ -387,8 +387,8 @@ pub async fn get_private_bytes(
     max_response: usize,
     timeout: Duration,
 ) -> Result<Vec<u8>> {
-    if endpoint.role() != "public-bootstrap"
-        || !matches!(
+    let public = endpoint.role() == "public-bootstrap"
+        && matches!(
             (endpoint.operation(), endpoint.path()),
             ("receiving-bundle-sender", "/pndr/receiving-bundle-sender")
                 | (
@@ -396,7 +396,11 @@ pub async fn get_private_bytes(
                     "/pndr/receiving-bundle-recipient"
                 )
                 | ("service-directory", "/pndr/service-directory")
-        )
+        );
+    let metadata_only = endpoint.role() == "signed-metadata-only"
+        && endpoint.operation() == "authority-renewal"
+        && endpoint.path() == "/pndr/authority-renewal";
+    if !(public || metadata_only)
         || max_response == 0
         || max_response > MAX_RESPONSE
         || timeout.is_zero()
@@ -1475,6 +1479,18 @@ mod tests {
             ("public-bootstrap", "service-directory", "/v0"),
             (
                 "public-bootstrap",
+                "authority-renewal",
+                "/pndr/authority-renewal",
+            ),
+            ("native-api", "authority-renewal", "/pndr/authority-renewal"),
+            (
+                "signed-metadata-only",
+                "service-directory",
+                "/pndr/service-directory",
+            ),
+            ("signed-metadata-only", "authority-renewal", "/v0"),
+            (
+                "public-bootstrap",
                 "service-directory",
                 "/pndr/receiving-bundle-sender",
             ),
@@ -1523,8 +1539,16 @@ mod tests {
             ("service-directory", "/pndr/service-directory", false, false),
             ("service-directory", "/pndr/service-directory", true, false),
             ("service-directory", "/pndr/service-directory", false, true),
+            ("authority-renewal", "/pndr/authority-renewal", false, false),
+            ("authority-renewal", "/pndr/authority-renewal", true, false),
+            ("authority-renewal", "/pndr/authority-renewal", false, true),
         ] {
-            let fixture = PrivateFixture::with_operation("public-bootstrap", operation, path);
+            let role = if operation == "authority-renewal" {
+                "signed-metadata-only"
+            } else {
+                "public-bootstrap"
+            };
+            let fixture = PrivateFixture::with_operation(role, operation, path);
             let peer = async {
                 let mut stream = component_socks(&fixture.listener).await;
                 let mut raw = Vec::new();
@@ -1535,6 +1559,11 @@ mod tests {
                     raw.extend_from_slice(&next[..count]);
                 }
                 assert!(raw.starts_with(format!("GET {path} HTTP/1.1\r\n").as_bytes()));
+                assert!(
+                    !String::from_utf8_lossy(&raw)
+                        .to_ascii_lowercase()
+                        .contains("authorization")
+                );
                 let body: &[u8] = if oversized {
                     b"123456789"
                 } else {

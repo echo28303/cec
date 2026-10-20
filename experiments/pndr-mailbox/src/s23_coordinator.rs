@@ -100,9 +100,35 @@ fn inspect_operator_authority(r: &mut l::Cursor<'_>, root: &Path) -> Result<()> 
     let bootstrap = b::Bootstrap::decode(&l::read(&root.join("original-payload"), b::MAX_BYTES)?)?;
     checked_operator_authority(root, &operator, &bootstrap)?;
     let now = time()?;
+    let first = bootstrap.configs.first().ok_or(Error::Denied)?;
+    let update = pndr_mailbox::authority_store::read_selected(
+        &root.join("authority-floor"),
+        pndr_mailbox::authority_renewal::MAX_BYTES,
+    )
+    .map_err(|_| Error::Denied)?
+    .map(|raw| pndr_mailbox::authority_renewal::Bundle::decode(&raw).map_err(|_| Error::Denied))
+    .transpose()?;
+    if let Some(update) = &update {
+        pndr_mailbox::authority_renewal::check(
+            &first.binding,
+            &first.manifest,
+            &bootstrap.directory,
+            None,
+            update,
+            now,
+        )
+        .map_err(|_| Error::Denied)?;
+    }
     let mut minimum = u64::MAX;
     for config in &bootstrap.configs {
-        let (start, end) = config.route_validity().map_err(|_| Error::Denied)?;
+        let (start, end) = if let Some(update) = &update {
+            let raw = update.terminal().map_err(|_| Error::Denied)?;
+            let m =
+                g::routes::Manifest::parse(&raw[..raw.len() - 64]).map_err(|_| Error::Denied)?;
+            (m.not_before, m.expires_at)
+        } else {
+            config.route_validity().map_err(|_| Error::Denied)?
+        };
         minimum = minimum.min(remaining_authority(start, end, now, reserve)?);
     }
     let first = bootstrap.configs.first().ok_or(Error::Denied)?;
@@ -112,11 +138,19 @@ fn inspect_operator_authority(r: &mut l::Cursor<'_>, root: &Path) -> Result<()> 
         &bootstrap.directory,
     )
     .map_err(|_| Error::Denied)?;
+    let effective_directory = update
+        .as_ref()
+        .map(|u| u.directory.as_slice())
+        .unwrap_or(&bootstrap.directory);
     trust
-        .verify(&bootstrap.directory, now)
+        .verify(effective_directory, now)
         .map_err(|_| Error::Denied)?;
-    let roster = d::Roster::parse(&bootstrap.directory[..bootstrap.directory.len() - 64])
+    let roster = d::Roster::parse(&effective_directory[..effective_directory.len() - 64])
         .map_err(|_| Error::Denied)?;
+    let effective_lifetime = roster
+        .expires_at
+        .checked_sub(roster.not_before)
+        .ok_or(Error::Denied)?;
     minimum = minimum.min(remaining_authority(
         roster.not_before,
         roster.expires_at,
@@ -127,7 +161,7 @@ fn inspect_operator_authority(r: &mut l::Cursor<'_>, root: &Path) -> Result<()> 
     // Contacts are independently checked by the wallet's existing signed-bundle
     // verifier. Policy horizons alone never establish receipt currentness.
     println!(
-        "S23_OPERATOR_AUTHORITY PASS key_matches_original=true validity_seconds=86400 wall_minimum_remaining_seconds={minimum} required_remaining_seconds={reserve} route_configs=4 directory_rosters=1 renewal=NOT_IMPLEMENTED"
+        "S23_OPERATOR_AUTHORITY PASS key_matches_original=true validity_seconds={effective_lifetime} wall_minimum_remaining_seconds={minimum} required_remaining_seconds={reserve} route_configs=4 directory_rosters=1 renewal=SAME_ROOT_SUPPORTED"
     );
     println!(
         "S23_LOGICAL_FUNDING_VALIDITY PASS namespaces=4 original_config_digest_matches=true original_capability_signatures=true logical_now={logical_now} minimum_new_admission_until={admission_until} minimum_funded_until={funded_until} admission_remaining_ticks={} funded_remaining_ticks={} receipt_currentness=NOT_CHECKED",
@@ -1887,6 +1921,27 @@ fn retained(
         l::need(l::read(&root.join(name), b::MAX_BYTES)?.as_slice() == payload.as_slice())?;
     }
     let bootstrap = b::Bootstrap::decode(&payload)?;
+    // Restore the common coordinated transport floor before a retained
+    // coordinator can expose any operation. This is independent of writer/FENCE.
+    if let Some(raw) = pndr_mailbox::authority_store::read_selected(
+        &root.join("authority-floor"),
+        pndr_mailbox::authority_renewal::MAX_BYTES,
+    )
+    .map_err(|_| Error::Denied)?
+    {
+        let update =
+            pndr_mailbox::authority_renewal::Bundle::decode(&raw).map_err(|_| Error::Denied)?;
+        let first = bootstrap.configs.first().ok_or(Error::Denied)?;
+        pndr_mailbox::authority_renewal::check(
+            &first.binding,
+            &first.manifest,
+            &bootstrap.directory,
+            None,
+            &update,
+            time()?,
+        )
+        .map_err(|_| Error::Denied)?;
+    }
     let info = bootstrap.info()?;
     l::need(retained_original_file(&original, 160)?.as_slice() == info.sender.original)?;
     l::need(l::read(&root.join("enrollment"), 8192)?.as_slice() == info.enrollment.as_slice())?;

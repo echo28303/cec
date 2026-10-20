@@ -191,7 +191,7 @@ impl Config {
             .as_ref()
             .map(|selection| {
                 selection
-                    .check(genesis)
+                    .check_retained(genesis)
                     .map(Arc::new)
                     .map_err(|_| CliError::Configuration)
             })

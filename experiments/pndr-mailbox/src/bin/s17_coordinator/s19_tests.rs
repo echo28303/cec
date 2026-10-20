@@ -108,3 +108,30 @@ fn original_kit_keeps_recovery_scopes_and_excludes_writer() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "explicit fresh S19 private component directory required"]
+fn same_root_reopen_retains_missing_authenticated_original_context_without_replacement()
+-> Result<()> {
+    let parent = PathBuf::from(std::env::var_os("CEC_PNDR_S19_PRIVATE_DIR").ok_or(Error::Invalid)?);
+    l::need(l::is_s19_path(&parent))?;
+    pndr_mailbox::private_root(&parent)?;
+    let root = parent.join(format!("context-{}", &hex_id(&l::random()?)[..8]));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .map_err(|_| Error::StorageUnavailable)?;
+    let path = root.join("original");
+    let expected = [17; 160]; // Disposable public context DATA only.
+    l::need(!path.try_exists().map_err(|_| Error::StorageUnavailable)?)?;
+    retain_original_context(&path, &expected)?;
+    l::need(l::read(&path, 160)?.as_slice() == expected)?;
+    retain_original_context(&path, &expected)?;
+    l::need(retain_original_context(&path, &[29; 160]).is_err())?;
+    l::need(l::read(&path, 160)?.as_slice() == expected)?;
+    let linked = root.join("linked-original");
+    std::os::unix::fs::symlink(&path, &linked).map_err(|_| Error::StorageUnavailable)?;
+    l::need(retain_original_context(&linked, &expected).is_err())?;
+    l::need(l::read(&path, 160)?.as_slice() == expected)?;
+    Ok(())
+}
