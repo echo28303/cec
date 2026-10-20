@@ -26,6 +26,9 @@ mod capacity;
 mod cases;
 pub(crate) use cases::NativeSnapshot;
 #[cfg(feature = "pndr-local-network-candidate")]
+#[path = "pndr_s23_history_resume.rs"]
+mod history_resume;
+#[cfg(feature = "pndr-local-network-candidate")]
 #[path = "pndr_s23_pre_native.rs"]
 mod pre_native;
 #[cfg(feature = "pndr-local-network-candidate")]

@@ -64,6 +64,20 @@ pub enum Error {
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Non-authorizing stage of a failed publication/install. The ordinary API
+/// projects the identical underlying error; no additional operation is invoked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinishStage {
+    Current,
+    LocalCurrent,
+    RetainPrevious,
+    PrepareLocalSelection,
+    ProviderPublication,
+    BeforeLocalSelection,
+    LocalSelection,
+    AfterLocalSelection,
+}
+
 /// Expected context is checked against the protected selection, not asserted as
 /// replay authority. Genesis/profile verification remains the observer's job.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1796,172 +1810,199 @@ impl OpenedJointHead {
         prepared: PreparedPublication,
         archive: Option<crate::pndr_archive::ProtectedArchive>,
     ) -> Result<()> {
-        self.check_writable()?;
-        self.finish_retained_publication(prepared, archive)
+        self.finish_publication_diagnosed(prepared, archive)
+            .map_err(|(_, error)| error)
+    }
+    pub fn finish_publication_diagnosed(
+        &mut self,
+        prepared: PreparedPublication,
+        archive: Option<crate::pndr_archive::ProtectedArchive>,
+    ) -> std::result::Result<(), (FinishStage, Error)> {
+        self.check_writable()
+            .map_err(|error| (FinishStage::Current, error))?;
+        self.finish_retained_publication_diagnosed(prepared, archive)
     }
     fn finish_retained_publication(
         &mut self,
         prepared: PreparedPublication,
         archive: Option<crate::pndr_archive::ProtectedArchive>,
     ) -> Result<()> {
-        self.check_local_current()?;
-        if prepared.source != self.selected_hash {
-            return Err(Error::Stale);
-        }
-        let epoch = match &self.publication {
-            PublicationMode::Enrolled(authority) => {
-                Some(authority.epoch_identity().map_err(publication_error)?)
+        self.finish_retained_publication_diagnosed(prepared, archive)
+            .map_err(|(_, error)| error)
+    }
+    fn finish_retained_publication_diagnosed(
+        &mut self,
+        prepared: PreparedPublication,
+        archive: Option<crate::pndr_archive::ProtectedArchive>,
+    ) -> std::result::Result<(), (FinishStage, Error)> {
+        let mut stage = FinishStage::LocalCurrent;
+        let result = (|| {
+            self.check_local_current()?;
+            if prepared.source != self.selected_hash {
+                return Err(Error::Stale);
             }
-            _ => None,
-        };
-        if prepared.authority_epoch != epoch {
-            return Err(Error::Stale);
-        }
-        if self.requires_publication_archive() && archive.is_none() {
-            return Err(Error::Poisoned);
-        }
-        if prepared.binding.command_kind == 1 {
-            if let Some(archive) = &archive {
-                self.retain_private_publication(&prepared, archive)?;
+            let epoch = match &self.publication {
+                PublicationMode::Enrolled(authority) => {
+                    Some(authority.epoch_identity().map_err(publication_error)?)
+                }
+                _ => None,
+            };
+            if prepared.authority_epoch != epoch {
+                return Err(Error::Stale);
             }
-        }
-        self.set_poisoned(true);
-        let PreparedPublication {
-            head,
-            record,
-            encoded,
-            binding,
-            ..
-        } = prepared;
-        // Retain exact previous independent anchor in the keyring, not the wallet.
-        let history = self
-            .keyring
-            .join(format!("retained-head-{}", hex_hash(self.selected_hash)));
-        let retain_previous = !history.exists();
-        let retained_bytes = if retain_previous {
-            2 * self.selected_bytes.len() as i64
-        } else {
-            0
-        };
-        let retained_files = if retain_previous { 2 } else { 0 };
-        let publication = cec_ledger::page_store::publication_budget(
-            &self.keyring,
-            self.publication_budget.clone(),
-        );
-        let permit = publication
-            .as_ref()
-            .map(|budget| {
-                budget(
-                    &self.keyring,
-                    cec_ledger::page_store::PublicationGrowth {
-                        bytes: u64::try_from(retained_bytes)
-                            .map_err(|_| ())?
-                            .checked_add(encoded.len() as u64)
-                            .ok_or(())?,
-                        files: retained_files as u64 + 1,
-                        retained_bytes: retained_bytes + encoded.len() as i64
-                            - self.selected_bytes.len() as i64,
-                        retained_files,
-                        height: None,
-                    },
-                )
-            })
-            .transpose()
-            .map_err(|_| Error::Limit)?;
-        if !retain_previous {
+            if self.requires_publication_archive() && archive.is_none() {
+                return Err(Error::Poisoned);
+            }
+            if prepared.binding.command_kind == 1 {
+                if let Some(archive) = &archive {
+                    self.retain_private_publication(&prepared, archive)?;
+                }
+            }
+            self.set_poisoned(true);
+            let PreparedPublication {
+                head,
+                record,
+                encoded,
+                binding,
+                ..
+            } = prepared;
+            // Retain exact previous independent anchor in the keyring, not the wallet.
+            stage = FinishStage::RetainPrevious;
+            let history = self
+                .keyring
+                .join(format!("retained-head-{}", hex_hash(self.selected_hash)));
+            let retain_previous = !history.exists();
+            let retained_bytes = if retain_previous {
+                2 * self.selected_bytes.len() as i64
+            } else {
+                0
+            };
+            let retained_files = if retain_previous { 2 } else { 0 };
+            let publication = cec_ledger::page_store::publication_budget(
+                &self.keyring,
+                self.publication_budget.clone(),
+            );
+            let permit = publication
+                .as_ref()
+                .map(|budget| {
+                    budget(
+                        &self.keyring,
+                        cec_ledger::page_store::PublicationGrowth {
+                            bytes: u64::try_from(retained_bytes)
+                                .map_err(|_| ())?
+                                .checked_add(encoded.len() as u64)
+                                .ok_or(())?,
+                            files: retained_files as u64 + 1,
+                            retained_bytes: retained_bytes + encoded.len() as i64
+                                - self.selected_bytes.len() as i64,
+                            retained_files,
+                            height: None,
+                        },
+                    )
+                })
+                .transpose()
+                .map_err(|_| Error::Limit)?;
+            if !retain_previous {
+                if read_counted(
+                    &history,
+                    0o400,
+                    MAX_HEAD,
+                    &self._lock.work,
+                    ContentKind::Head,
+                )? != self.selected_bytes
+                {
+                    return Err(Error::Corrupt);
+                }
+                self.sync_directory(&self.keyring)?;
+            } else {
+                let temporary = temporary(&self.keyring, "retained-head");
+                durable_counted(
+                    &temporary,
+                    &self.selected_bytes,
+                    0o400,
+                    &self._lock.work,
+                    ContentKind::Head,
+                    permit.as_deref(),
+                    0,
+                    0,
+                )?;
+                self.sync_directory(&self.keyring)?;
+                fs::hard_link(&temporary, &history).map_err(|_| Error::Io)?;
+                if let Some(p) = &permit {
+                    p.materialized(retained_bytes, retained_files)
+                        .map_err(|_| Error::Limit)?;
+                }
+                self.sync_directory(&self.keyring)?;
+            }
+            stage = FinishStage::PrepareLocalSelection;
             if read_counted(
-                &history,
-                0o400,
+                &self.keyring.join("current-head"),
+                0o600,
                 MAX_HEAD,
                 &self._lock.work,
                 ContentKind::Head,
             )? != self.selected_bytes
             {
-                return Err(Error::Corrupt);
+                return Err(Error::Stale);
             }
-            self.sync_directory(&self.keyring)?;
-        } else {
-            let temporary = temporary(&self.keyring, "retained-head");
+            let temporary = temporary(&self.keyring, "selected-head");
             durable_counted(
                 &temporary,
-                &self.selected_bytes,
-                0o400,
+                &encoded,
+                0o600,
                 &self._lock.work,
                 ContentKind::Head,
                 permit.as_deref(),
-                0,
-                0,
+                retained_bytes,
+                retained_files,
             )?;
             self.sync_directory(&self.keyring)?;
-            fs::hard_link(&temporary, &history).map_err(|_| Error::Io)?;
+            let committed = if let PublicationMode::Enrolled(authority) = &self.publication {
+                stage = FinishStage::ProviderPublication;
+                let committed = authority
+                    .publish(&binding, archive.as_ref().ok_or(Error::Poisoned)?)
+                    .map_err(publication_error)?;
+                stage = FinishStage::BeforeLocalSelection;
+                authority
+                    .before_materialize(&binding)
+                    .map_err(publication_error)?;
+                Some(committed)
+            } else {
+                None
+            };
+            stage = FinishStage::LocalSelection;
+            fs::rename(&temporary, self.keyring.join("current-head")).map_err(|_| Error::Io)?;
             if let Some(p) = &permit {
-                p.materialized(retained_bytes, retained_files)
-                    .map_err(|_| Error::Limit)?;
+                p.materialized(
+                    retained_bytes + encoded.len() as i64 - self.selected_bytes.len() as i64,
+                    retained_files,
+                )
+                .map_err(|_| Error::Limit)?;
+            }
+            #[cfg(test)]
+            if self.fail_after_replace {
+                return Err(Error::Io);
             }
             self.sync_directory(&self.keyring)?;
-        }
-        if read_counted(
-            &self.keyring.join("current-head"),
-            0o600,
-            MAX_HEAD,
-            &self._lock.work,
-            ContentKind::Head,
-        )? != self.selected_bytes
-        {
-            return Err(Error::Stale);
-        }
-        let temporary = temporary(&self.keyring, "selected-head");
-        durable_counted(
-            &temporary,
-            &encoded,
-            0o600,
-            &self._lock.work,
-            ContentKind::Head,
-            permit.as_deref(),
-            retained_bytes,
-            retained_files,
-        )?;
-        self.sync_directory(&self.keyring)?;
-        let committed = if let PublicationMode::Enrolled(authority) = &self.publication {
-            let committed = authority
-                .publish(&binding, archive.as_ref().ok_or(Error::Poisoned)?)
-                .map_err(publication_error)?;
-            authority
-                .before_materialize(&binding)
-                .map_err(publication_error)?;
-            Some(committed)
-        } else {
-            None
-        };
-        fs::rename(&temporary, self.keyring.join("current-head")).map_err(|_| Error::Io)?;
-        if let Some(p) = &permit {
-            p.materialized(
-                retained_bytes + encoded.len() as i64 - self.selected_bytes.len() as i64,
-                retained_files,
-            )
-            .map_err(|_| Error::Limit)?;
-        }
-        #[cfg(test)]
-        if self.fail_after_replace {
-            return Err(Error::Io);
-        }
-        self.sync_directory(&self.keyring)?;
-        if let Some(p) = permit {
-            p.published().map_err(|_| Error::Limit)?;
-        }
-        self.selected_hash = hash(&encoded);
-        self.selected_bytes = encoded;
-        self.selected = Selected::Joint(head, record);
-        if let PublicationMode::Enrolled(authority) = &self.publication {
-            // This is post-install classification, not a second commit point.
-            // A fence after the shared decision preserves this historical head
-            // but may not turn delayed copying into current old-writer success.
-            authority
-                .after_materialize(committed.as_ref().ok_or(Error::Poisoned)?, &binding)
-                .map_err(publication_error)?;
-        }
-        self.set_poisoned(false);
-        Ok(())
+            if let Some(p) = permit {
+                p.published().map_err(|_| Error::Limit)?;
+            }
+            self.selected_hash = hash(&encoded);
+            self.selected_bytes = encoded;
+            self.selected = Selected::Joint(head, record);
+            if let PublicationMode::Enrolled(authority) = &self.publication {
+                // This is post-install classification, not a second commit point.
+                // A fence after the shared decision preserves this historical head
+                // but may not turn delayed copying into current old-writer success.
+                stage = FinishStage::AfterLocalSelection;
+                authority
+                    .after_materialize(committed.as_ref().ok_or(Error::Poisoned)?, &binding)
+                    .map_err(publication_error)?;
+            }
+            self.set_poisoned(false);
+            Ok(())
+        })();
+        result.map_err(|error| (stage, error))
     }
     fn sync_directory(&self, dir: &Path) -> Result<()> {
         let directory = directory_file(dir).map_err(|e| {

@@ -122,6 +122,8 @@ impl Driver {
         let retained = v::Transaction::parse(&raw, &self.sender.pair)?;
         certificate(&self.sender.pair, &retained)?;
         l::need(retained.statement.kind == w::PUBLISH && retained.statement.native == *binding)?;
+        #[cfg(test)]
+        let unchanged = self.kind2_reentry_snapshot(dir, binding)?;
         for domain in 0..2 {
             // A committed operation must already have retained both original
             // signed writer credentials before its first external reservation.
@@ -132,11 +134,116 @@ impl Driver {
         // Recheck exact owner-opened ciphertext and every signed obligation;
         // hydration cannot reserve/protect when the required receipts are absent.
         self.hydrate_native_publication(dir, &retained.statement)?;
-        Ok(Some(checked_committed_replay(
-            &self.sender,
-            &retained.statement,
-            &raw,
-        )?))
+        let reconciled = checked_committed_replay(&self.sender, &retained.statement, &raw)?;
+        #[cfg(test)]
+        if let Some(before) = unchanged {
+            l::need(self.kind2_reentry_snapshot(dir, binding)?.as_ref() == Some(&before))?;
+            let signals = PathBuf::from(
+                std::env::var_os("CEC_PNDR_READINESS_SIGNAL_DIR").ok_or(Error::Denied)?,
+            );
+            self.sender.stable(
+                &signals.join("kind2-reentry-unchanged"),
+                b"CATALOG_ACCOUNTING_PUBLICATION_UNCHANGED\n",
+            )?;
+        }
+        Ok(Some(reconciled))
+    }
+
+    /// Disposable kind2 test only: observe the live providers' WAL-backed view
+    /// sequentially around exact replay. No writable Store or repair/flush is
+    /// opened. Catalog signatures and current decisions are verified by the
+    /// ordinary reconciliation above; these counters measure additional effects.
+    #[cfg(test)]
+    fn kind2_reentry_snapshot(
+        &self,
+        dir: &Path,
+        binding: &w::NativeBinding,
+    ) -> Result<Option<Vec<u8>>> {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::DirBuilderExt;
+        if binding.command_kind != 2
+            || std::env::var("CEC_PNDR_READINESS_BARRIER").as_deref() != Ok("kind2-control")
+        {
+            return Ok(None);
+        }
+        let root = self.sender.work.parent().ok_or(Error::Denied)?;
+        l::need(
+            root.starts_with(Path::new(l::PRIVATE_S19).join("s23-kind2-01"))
+                && l::is_s19_path(root),
+        )?;
+        let signals =
+            PathBuf::from(std::env::var_os("CEC_PNDR_READINESS_SIGNAL_DIR").ok_or(Error::Denied)?);
+        l::need(signals.parent() == root.parent())?;
+        pndr_mailbox::private_root(&signals)?;
+        let mut result = Vec::new();
+        result.extend(self.publication_serial.to_be_bytes());
+        for (domain, name) in ["sa", "sb"].into_iter().enumerate() {
+            let catalog = self.sender.catalog(domain)?;
+            result.extend(catalog.count().to_be_bytes());
+            result.extend(catalog.renewal_count().to_be_bytes());
+            for receipt in catalog.objects() {
+                l::blob(&mut result, receipt.bytes())?;
+            }
+            for protected in catalog.retained_sets() {
+                l::blob(&mut result, protected.bytes())?;
+            }
+            let diagnostics = signals.join(format!("read-only-{}", hex_id(&l::random()?)));
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&diagnostics)
+                .map_err(|_| Error::StorageUnavailable)?;
+            let mut options = rocksdb::Options::default();
+            options.create_if_missing(false);
+            options.set_db_log_dir(&diagnostics);
+            options.set_wal_recovery_mode(rocksdb::DBRecoveryMode::AbsoluteConsistency);
+            options.set_paranoid_checks(true);
+            let db = rocksdb::DB::open_for_read_only(&options, root.join(name).join("db"), false)
+                .map_err(|_| Error::StorageUnavailable)?;
+            for (key, length) in [
+                (a::ACCOUNTING, 128),
+                (b"h\x01".as_slice(), 32),
+                (b"w\x01".as_slice(), 208),
+            ] {
+                let value = db
+                    .get(key)
+                    .map_err(|_| Error::StorageUnavailable)?
+                    .ok_or(Error::MissingObject)?;
+                l::need(value.len() == length)?;
+                l::blob(&mut result, &value)?;
+            }
+        }
+        let mut files = std::collections::BTreeMap::new();
+        for entry in std::fs::read_dir(dir).map_err(|_| Error::StorageUnavailable)? {
+            let entry = entry.map_err(|_| Error::StorageUnavailable)?;
+            let name = entry.file_name().into_string().map_err(|_| Error::Denied)?;
+            l::need(files.len() < 512)?;
+            let kind = entry.file_type().map_err(|_| Error::StorageUnavailable)?;
+            l::need(kind.is_file() || kind.is_dir())?;
+            let digest: [u8; 32] = if kind.is_file() {
+                Sha256::digest(l::read(&entry.path(), 4 * 1024 * 1024)?).into()
+            } else {
+                [0; 32]
+            };
+            files.insert(name, digest);
+        }
+        for (name, digest) in files {
+            l::blob(&mut result, name.as_bytes())?;
+            result.extend(digest);
+        }
+        let mut siblings = std::collections::BTreeSet::new();
+        for entry in std::fs::read_dir(&self.sender.work).map_err(|_| Error::StorageUnavailable)? {
+            let name = entry
+                .map_err(|_| Error::StorageUnavailable)?
+                .file_name()
+                .into_string()
+                .map_err(|_| Error::Denied)?;
+            l::need(siblings.len() < 512)?;
+            siblings.insert(name);
+        }
+        for name in siblings {
+            l::blob(&mut result, name.as_bytes())?;
+        }
+        Ok(Some(result))
     }
 
     pub(super) fn retain_native_writer(&mut self, dir: &Path) -> Result<()> {

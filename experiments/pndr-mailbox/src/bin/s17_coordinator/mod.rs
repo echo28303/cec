@@ -1156,299 +1156,348 @@ impl Driver {
         self.native_publish_selected(body, true)
     }
     fn native_publish_selected(&mut self, body: &[u8], selected4: bool) -> Result<Vec<u8>> {
-        let mut r = l::Cursor::new(body);
-        let binding = checked(w::NativeBinding::parse(r.take(201)?))?;
-        let descriptor = r.blob(24576)?;
-        let n = u64::from_be_bytes(r.array()?) as usize;
-        l::need(n > 0 && n <= 4 * 1024 * 1024)?;
-        let archive = r.take(n)?;
-        r.end()?;
-        if selected4 && !self.has_prospective_native_operation(&binding)? {
-            if let Some(result) =
-                self.resume_retained_selected_native(&binding, descriptor, archive)
-            {
-                return result;
+        let mut stage = "PARSE";
+        let result = (|| {
+            let mut r = l::Cursor::new(body);
+            let binding = checked(w::NativeBinding::parse(r.take(201)?))?;
+            let descriptor = r.blob(24576)?;
+            let n = u64::from_be_bytes(r.array()?) as usize;
+            l::need(n > 0 && n <= 4 * 1024 * 1024)?;
+            let archive = r.take(n)?;
+            r.end()?;
+            if selected4 && !self.has_prospective_native_operation(&binding)? {
+                if let Some(result) =
+                    self.resume_retained_selected_native(&binding, descriptor, archive)
+                {
+                    return result;
+                }
             }
-        }
-        if !self.has_prospective_native_operation(&binding)? {
-            if let Some(result) = s23::resume_retained_native2(self, &binding, descriptor, archive)
-            {
-                return result;
+            if !self.has_prospective_native_operation(&binding)? {
+                if let Some(result) =
+                    s23::resume_retained_native2(self, &binding, descriptor, archive)
+                {
+                    return result;
+                }
             }
-        }
-        let serial = self.native_operation_serial(&binding, descriptor, archive)?;
-        l::need(native_publication_serial_allowed(
-            self.sender.pair.capacity,
-            serial,
-            selected4,
-            &self.sender.work,
-        ))?;
-        let dir = self.sender.work.join(format!("native-{serial}"));
-        self.sender.private_dir(&dir)?;
-        if let Some(committed) =
-            self.resume_committed_native(&dir, &binding, descriptor, archive)?
-        {
-            self.publication_serial = self.publication_serial.max(serial);
-            return Ok(committed);
-        }
-        // Bind before owner work or provider traffic. Re-entry reuses exactly
-        // these bytes and durable request/slot IDs; it never picks another archive.
-        // New ordinary publications retain exact material and identities. Old
-        // failed directories without this prospective binding are never adopted.
-        self.sender
-            .stable(&dir.join("native-binding"), &binding.encode())?;
-        self.sender.stable(&dir.join("descriptor"), descriptor)?;
-        self.sender.stable(&dir.join("archive"), archive)?;
-        self.retain_native_writer(&dir)?;
-        let mut added_upload: [Upload; 2] = std::array::from_fn(|_| Upload {
-            members: vec![],
-            sets: vec![],
-            receipts: vec![],
-        });
-        let mut added_copies = Vec::new();
-        self.prepare_native_archive(&dir, descriptor, archive)?;
-        let mut blobs = vec![l::read(&dir.join("capsule"), 65536)?.to_vec()];
-        let stream = l::read(&dir.join("stream"), 4 * 1024 * 1024)?;
-        l::need(
-            self.sender.pair.capacity != w::Capacity::S18LabV1
-                || (stream.len() <= 1_500_000 && blobs[0].len() <= 5623),
-        )?;
-        for chunk in stream.chunks(65536) {
-            blobs.push(chunk.to_vec());
-        }
-        // Preflight both complete authenticated catalogs and retained closure
-        // bounds before admitting any part of this whole archive in either
-        // domain. Grant limits and the proposed control allocation stay fixed.
-        let current = self.native_parent(&dir, &binding)?;
-        let mut plans = Vec::with_capacity(2);
-        for domain in 0..2 {
-            let (members, sets) = current.as_ref().map_or_else(
-                || (Vec::new(), Vec::new()),
-                |current| {
-                    (
-                        current.statement.closure[domain].members.clone(),
-                        current.statement.closure[domain].sets.clone(),
-                    )
-                },
-            );
+            stage = "SERIAL";
+            let serial = self.native_operation_serial(&binding, descriptor, archive)?;
+            l::need(native_publication_serial_allowed(
+                self.sender.pair.capacity,
+                serial,
+                selected4,
+                &self.sender.work,
+            ))?;
+            let dir = self.sender.work.join(format!("native-{serial}"));
+            stage = "COMMITTED_REENTRY";
+            self.sender.private_dir(&dir)?;
+            if let Some(committed) =
+                self.resume_committed_native(&dir, &binding, descriptor, archive)?
+            {
+                self.publication_serial = self.publication_serial.max(serial);
+                return Ok(committed);
+            }
+            // Bind before owner work or provider traffic. Re-entry reuses exactly
+            // these bytes and durable request/slot IDs; it never picks another archive.
+            // New ordinary publications retain exact material and identities. Old
+            // failed directories without this prospective binding are never adopted.
+            stage = "EXACT_BINDING";
+            self.sender
+                .stable(&dir.join("native-binding"), &binding.encode())?;
+            self.sender.stable(&dir.join("descriptor"), descriptor)?;
+            self.sender.stable(&dir.join("archive"), archive)?;
+            self.retain_native_writer(&dir)?;
+            let mut added_upload: [Upload; 2] = std::array::from_fn(|_| Upload {
+                members: vec![],
+                sets: vec![],
+                receipts: vec![],
+            });
+            let mut added_copies = Vec::new();
+            stage = "OWNER_ARCHIVE";
+            self.prepare_native_archive(&dir, descriptor, archive)?;
+            let mut blobs = vec![l::read(&dir.join("capsule"), 65536)?.to_vec()];
+            let stream = l::read(&dir.join("stream"), 4 * 1024 * 1024)?;
             l::need(
-                members.len() + blobs.len() + 1 <= self.sender.pair.capacity.max_members()
-                    && sets.len() + blobs.len().div_ceil(8) + 1
-                        <= self.sender.pair.capacity.max_sets(),
+                self.sender.pair.capacity != w::Capacity::S18LabV1
+                    || (stream.len() <= 1_500_000 && blobs[0].len() <= 5623),
             )?;
-            let catalog = self.sender.catalog(domain)?;
-            let slot_path = dir.join(format!("archive-slot-{domain}"));
-            let slot = if slot_path
+            for chunk in stream.chunks(65536) {
+                blobs.push(chunk.to_vec());
+            }
+            // Preflight both complete authenticated catalogs and retained closure
+            // bounds before admitting any part of this whole archive in either
+            // domain. Grant limits and the proposed control allocation stay fixed.
+            stage = "PARENT_PREFLIGHT";
+            let current = self.native_parent(&dir, &binding)?;
+            // Re-entry must compare an existing signed set with the exact retained
+            // ciphertext length, not the prospective maximum used before sealing.
+            // The original owner opens this control against the reconstructed
+            // intent below, before any reserve/protect/publication operation.
+            let control_path = dir.join("control");
+            let control_length = if control_path
                 .try_exists()
                 .map_err(|_| Error::StorageUnavailable)?
             {
-                let raw = l::read(&slot_path, 1)?;
-                let slot = usize::from(*raw.first().ok_or(Error::Denied)?);
-                l::need(
-                    slot < 2 || self.sender.pair.capacity != w::Capacity::S18LabV1 && slot == 2,
+                let control = l::read(
+                    &control_path,
+                    control_bytes(self.sender.pair.capacity) as usize,
                 )?;
-                slot
+                l::need(!control.is_empty())?;
+                u32::try_from(control.len()).map_err(|_| Error::Invalid)?
             } else {
-                // A pre-repair partial request without a durable slot has an
-                // uncertain grant debit; do not guess another funding source.
-                for ordinal in (0..blobs.len()).chain(std::iter::once(127)) {
-                    l::need(
-                        !dir.join(format!("request-{domain}-{ordinal:02}"))
-                            .try_exists()
-                            .map_err(|_| Error::StorageUnavailable)?,
-                    )?;
-                }
-                let slot = native_archive_slot(
-                    self.sender.pair.capacity,
-                    &self.sender.services[domain].puts,
-                    catalog.objects(),
-                    &blobs,
-                )?;
-                self.sender.stable(&slot_path, &[slot as u8])?;
-                slot
+                control_bytes(self.sender.pair.capacity) as u32
             };
-            let mut planned = Vec::new();
-            for (batch, chunk) in blobs.chunks(8).enumerate() {
+            let mut plans = Vec::with_capacity(2);
+            for domain in 0..2 {
+                let (members, sets) = current.as_ref().map_or_else(
+                    || (Vec::new(), Vec::new()),
+                    |current| {
+                        (
+                            current.statement.closure[domain].members.clone(),
+                            current.statement.closure[domain].sets.clone(),
+                        )
+                    },
+                );
+                l::need(
+                    members.len() + blobs.len() + 1 <= self.sender.pair.capacity.max_members()
+                        && sets.len() + blobs.len().div_ceil(8) + 1
+                            <= self.sender.pair.capacity.max_sets(),
+                )?;
+                let catalog = self.sender.catalog(domain)?;
+                let slot_path = dir.join(format!("archive-slot-{domain}"));
+                let slot = if slot_path
+                    .try_exists()
+                    .map_err(|_| Error::StorageUnavailable)?
+                {
+                    let raw = l::read(&slot_path, 1)?;
+                    let slot = usize::from(*raw.first().ok_or(Error::Denied)?);
+                    l::need(
+                        slot < 2 || self.sender.pair.capacity != w::Capacity::S18LabV1 && slot == 2,
+                    )?;
+                    slot
+                } else {
+                    // A pre-repair partial request without a durable slot has an
+                    // uncertain grant debit; do not guess another funding source.
+                    for ordinal in (0..blobs.len()).chain(std::iter::once(127)) {
+                        l::need(
+                            !dir.join(format!("request-{domain}-{ordinal:02}"))
+                                .try_exists()
+                                .map_err(|_| Error::StorageUnavailable)?,
+                        )?;
+                    }
+                    let slot = native_archive_slot(
+                        self.sender.pair.capacity,
+                        &self.sender.services[domain].puts,
+                        catalog.objects(),
+                        &blobs,
+                    )?;
+                    self.sender.stable(&slot_path, &[slot as u8])?;
+                    slot
+                };
+                let mut planned = Vec::new();
+                for (batch, chunk) in blobs.chunks(8).enumerate() {
+                    planned.push(self.sender.proposed_set(
+                        &dir,
+                        domain,
+                        batch,
+                        slot,
+                        chunk.iter().map(|b| b.len() as u32).collect(),
+                    )?);
+                }
                 planned.push(self.sender.proposed_set(
                     &dir,
                     domain,
-                    batch,
-                    slot,
-                    chunk.iter().map(|b| b.len() as u32).collect(),
+                    127,
+                    2,
+                    vec![control_length],
                 )?);
-            }
-            planned.push(self.sender.proposed_set(
-                &dir,
-                domain,
-                127,
-                2,
-                vec![control_bytes(self.sender.pair.capacity) as u32],
-            )?);
-            let mut missing = 0u64;
-            for ordinal in (0..blobs.len()).chain(std::iter::once(127)) {
-                let request = self
-                    .sender
-                    .id(&dir.join(format!("request-{domain}-{ordinal:02}")))?;
-                if !catalog
-                    .objects()
-                    .iter()
-                    .any(|receipt| receipt.fields().put_request == request)
-                {
-                    missing = missing.checked_add(1).ok_or(Error::Busy)?;
+                let mut missing = 0u64;
+                for ordinal in (0..blobs.len()).chain(std::iter::once(127)) {
+                    let request = self
+                        .sender
+                        .id(&dir.join(format!("request-{domain}-{ordinal:02}")))?;
+                    if !catalog
+                        .objects()
+                        .iter()
+                        .any(|receipt| receipt.fields().put_request == request)
+                    {
+                        missing = missing.checked_add(1).ok_or(Error::Busy)?;
+                    }
                 }
+                l::schedule_preflight_for_capacity(
+                    &catalog,
+                    &planned,
+                    missing,
+                    self.sender.pair.capacity,
+                )?;
+                plans.push((members, sets, slot));
             }
-            l::schedule_preflight_for_capacity(
-                &catalog,
-                &planned,
-                missing,
-                self.sender.pair.capacity,
-            )?;
-            plans.push((members, sets, slot));
-        }
-        let mut closures = Vec::new();
-        for (domain, (mut members, mut sets, slot)) in plans.iter().cloned().enumerate() {
-            let mut new = Vec::new();
-            for (batch, chunk) in blobs.chunks(8).enumerate() {
-                l::need(chunk.iter().map(Vec::len).sum::<usize>() <= 524288)?;
-                let first = new.len();
-                for (offset, bytes) in chunk.iter().enumerate() {
-                    new.push(self.planned_native_member(
+            stage = "PLAN_CLOSURE";
+            let mut closures = Vec::new();
+            for (domain, (mut members, mut sets, slot)) in plans.iter().cloned().enumerate() {
+                let mut new = Vec::new();
+                for (batch, chunk) in blobs.chunks(8).enumerate() {
+                    l::need(chunk.iter().map(Vec::len).sum::<usize>() <= 524288)?;
+                    let first = new.len();
+                    for (offset, bytes) in chunk.iter().enumerate() {
+                        new.push(self.planned_native_member(
+                            &dir,
+                            domain,
+                            first + offset,
+                            slot,
+                            bytes,
+                        )?);
+                    }
+                    let proposal = self.sender.proposed_set(
                         &dir,
                         domain,
-                        first + offset,
+                        batch,
                         slot,
-                        bytes,
-                    )?);
+                        chunk.iter().map(|bytes| bytes.len() as u32).collect(),
+                    )?;
+                    let mut reference = [0; 64];
+                    reference[..32].copy_from_slice(&proposal.0);
+                    reference[32..].copy_from_slice(&proposal.1);
+                    sets.push(reference);
                 }
-                let proposal = self.sender.proposed_set(
-                    &dir,
-                    domain,
-                    batch,
-                    slot,
-                    chunk.iter().map(|bytes| bytes.len() as u32).collect(),
-                )?;
+                added_upload[domain].members.extend(new.iter().cloned());
+                let root = encode_association(&new[0]);
+                members.extend(new.iter().map(encode_association));
+                let proposal =
+                    self.sender
+                        .proposed_set(&dir, domain, 127, 2, vec![control_length])?;
                 let mut reference = [0; 64];
                 reference[..32].copy_from_slice(&proposal.0);
                 reference[32..].copy_from_slice(&proposal.1);
                 sets.push(reference);
+                closures.push(w::Closure {
+                    root,
+                    members,
+                    sets,
+                });
             }
-            added_upload[domain].members.extend(new.iter().cloned());
-            let root = encode_association(&new[0]);
-            members.extend(new.iter().map(encode_association));
-            let proposal = self.sender.proposed_set(
-                &dir,
-                domain,
-                127,
-                2,
-                vec![control_bytes(self.sender.pair.capacity) as u32],
-            )?;
-            let mut reference = [0; 64];
-            reference[..32].copy_from_slice(&proposal.0);
-            reference[32..].copy_from_slice(&proposal.1);
-            sets.push(reference);
-            closures.push(w::Closure {
-                root,
-                members,
-                sets,
-            });
-        }
-        let writer = self.sender.services[0]
-            .writer
-            .as_ref()
-            .ok_or(Error::Denied)?
-            .fields();
-        let mut statement = w::Statement {
-            capacity: self.sender.pair.capacity,
-            pair: checked(self.sender.pair.identity())?,
-            request: self.sender.id(&dir.join("publication-request"))?,
-            kind: w::PUBLISH,
-            generation: writer.generation,
-            session: writer.session,
-            native: binding,
-            intents: [[0; 140]; 2],
-            closure: closures.try_into().map_err(|_| Error::Invalid)?,
-            expected: [[0; 112]; 2],
-            next_session: [0; 32],
-            next_grants: [[0; 32]; 2],
-        };
-        let intent = checked(checked(w::Intent::new(statement.clone()))?.encode())?;
-        self.sender.stable(&dir.join("intent"), &intent)?;
-        added_copies.extend(
-            blobs
-                .iter()
-                .enumerate()
-                .map(|(index, bytes)| (if index == 0 { 0 } else { 1 }, bytes.clone())),
-        );
-        self.prepare_native_control(&dir, &intent)?;
-        let control = l::read(&dir.join("control"), 65536)?;
-        for domain in 0..2 {
-            let member = self.planned_native_member(&dir, domain, 127, 2, &control)?;
-            statement.intents[domain] = encode_association(&member);
-            statement.closure[domain]
-                .members
-                .push(statement.intents[domain]);
-        }
-        added_copies.push((2, control.to_vec()));
-        self.sender
-            .stable(&dir.join("statement"), &checked(statement.encode())?)?;
-        // Every sealed byte, object/set/publication ID, admission time, grant
-        // selection and the complete statement is durable before first reserve.
-        self.prepare_native_request_times(&dir, &blobs)?;
-        for (domain, (_, _, slot)) in plans.into_iter().enumerate() {
-            added_upload[domain].members.clear();
-            for (batch, chunk) in blobs.chunks(8).enumerate() {
-                let first = batch * 8;
-                let mut members = Vec::new();
-                for (offset, bytes) in chunk.iter().enumerate() {
-                    let ordinal = first + offset;
-                    let member = self.sender.deposit(&dir, domain, ordinal, slot, bytes)?;
-                    l::need(
-                        member == self.planned_native_member(&dir, domain, ordinal, slot, bytes)?,
-                    )?;
-                    members.push(member);
-                    #[cfg(test)]
-                    if statement.native.command_kind == 1
-                        && serial >= 2
-                        && domain == 0
-                        && ordinal == 0
-                    {
-                        publication::test_barrier(&dir, "upload")?;
+            let writer = self.sender.services[0]
+                .writer
+                .as_ref()
+                .ok_or(Error::Denied)?
+                .fields();
+            let mut statement = w::Statement {
+                capacity: self.sender.pair.capacity,
+                pair: checked(self.sender.pair.identity())?,
+                request: self.sender.id(&dir.join("publication-request"))?,
+                kind: w::PUBLISH,
+                generation: writer.generation,
+                session: writer.session,
+                native: binding,
+                intents: [[0; 140]; 2],
+                closure: closures.try_into().map_err(|_| Error::Invalid)?,
+                expected: [[0; 112]; 2],
+                next_session: [0; 32],
+                next_grants: [[0; 32]; 2],
+            };
+            stage = "EXACT_INTENT";
+            let intent = checked(checked(w::Intent::new(statement.clone()))?.encode())?;
+            self.sender.stable(&dir.join("intent"), &intent)?;
+            added_copies.extend(
+                blobs
+                    .iter()
+                    .enumerate()
+                    .map(|(index, bytes)| (if index == 0 { 0 } else { 1 }, bytes.clone())),
+            );
+            stage = "OWNER_CONTROL";
+            self.prepare_native_control(&dir, &intent)?;
+            let control = l::read(&dir.join("control"), 65536)?;
+            for domain in 0..2 {
+                let member = self.planned_native_member(&dir, domain, 127, 2, &control)?;
+                statement.intents[domain] = encode_association(&member);
+                statement.closure[domain]
+                    .members
+                    .push(statement.intents[domain]);
+            }
+            added_copies.push((2, control.to_vec()));
+            stage = "EXACT_STATEMENT";
+            self.sender
+                .stable(&dir.join("statement"), &checked(statement.encode())?)?;
+            // Every sealed byte, object/set/publication ID, admission time, grant
+            // selection and the complete statement is durable before first reserve.
+            stage = "REQUEST_TIMES";
+            self.prepare_native_request_times(&dir, &blobs)?;
+            stage = "PROTECT";
+            for (domain, (_, _, slot)) in plans.into_iter().enumerate() {
+                added_upload[domain].members.clear();
+                for (batch, chunk) in blobs.chunks(8).enumerate() {
+                    let first = batch * 8;
+                    let mut members = Vec::new();
+                    for (offset, bytes) in chunk.iter().enumerate() {
+                        let ordinal = first + offset;
+                        let member = self.sender.deposit(&dir, domain, ordinal, slot, bytes)?;
+                        l::need(
+                            member
+                                == self
+                                    .planned_native_member(&dir, domain, ordinal, slot, bytes)?,
+                        )?;
+                        members.push(member);
+                        #[cfg(test)]
+                        if statement.native.command_kind == 1
+                            && serial >= 2
+                            && domain == 0
+                            && ordinal == 0
+                        {
+                            publication::test_barrier(&dir, "upload")?;
+                        }
                     }
+                    let reference = self.sender.protect(&dir, domain, batch, slot, &members)?;
+                    added_upload[domain].members.extend(members);
+                    self.retain_native_protection(
+                        &dir,
+                        domain,
+                        batch,
+                        reference,
+                        &mut added_upload[domain],
+                    )?;
                 }
-                let reference = self.sender.protect(&dir, domain, batch, slot, &members)?;
-                added_upload[domain].members.extend(members);
+                let member = self.sender.deposit(&dir, domain, 127, 2, &control)?;
+                l::need(encode_association(&member) == statement.intents[domain])?;
+                #[cfg(test)]
+                if statement.native.command_kind == 2 && domain == 1 {
+                    publication::test_barrier(&dir, "kind2-control")?;
+                }
+                let reference =
+                    self.sender
+                        .protect(&dir, domain, 127, 2, std::slice::from_ref(&member))?;
+                l::need(statement.closure[domain].sets.last() == Some(&reference))?;
+                added_upload[domain].members.push(member);
                 self.retain_native_protection(
                     &dir,
                     domain,
-                    batch,
+                    127,
                     reference,
                     &mut added_upload[domain],
                 )?;
             }
-            let member = self.sender.deposit(&dir, domain, 127, 2, &control)?;
-            l::need(encode_association(&member) == statement.intents[domain])?;
-            let reference =
-                self.sender
-                    .protect(&dir, domain, 127, 2, std::slice::from_ref(&member))?;
-            l::need(statement.closure[domain].sets.last() == Some(&reference))?;
-            added_upload[domain].members.push(member);
-            self.retain_native_protection(&dir, domain, 127, reference, &mut added_upload[domain])?;
-        }
-        let tx = self.sender.reconcile(&statement, false)?;
-        certificate(&self.sender.pair, &tx)?;
-        #[cfg(test)]
-        if statement.native.command_kind == 1 && serial >= 2 {
-            publication::test_barrier(&dir, "commit")?;
-        }
-        self.sender.stable(&dir.join("committed"), &tx.encode()?)?;
-        self.record_native_uploads(&added_upload)?;
-        for copy in added_copies {
-            if !self.native_copies.contains(&copy) {
-                self.native_copies.push(copy);
+            stage = "PUBLICATION_DECISION";
+            let tx = self.sender.reconcile(&statement, false)?;
+            certificate(&self.sender.pair, &tx)?;
+            #[cfg(test)]
+            if statement.native.command_kind == 1 && serial >= 2 {
+                publication::test_barrier(&dir, "commit")?;
             }
+            stage = "RETAIN_DECISION";
+            self.sender.stable(&dir.join("committed"), &tx.encode()?)?;
+            self.record_native_uploads(&added_upload)?;
+            for copy in added_copies {
+                if !self.native_copies.contains(&copy) {
+                    self.native_copies.push(copy);
+                }
+            }
+            self.publication_serial = serial;
+            tx.encode()
+        })();
+        #[cfg(test)]
+        if let Err(error) = &result {
+            eprintln!("S23_NATIVE_PUBLICATION stage={stage} class={error:?}");
         }
-        self.publication_serial = serial;
-        tx.encode()
+        let _ = stage;
+        result
     }
     fn objects(&mut self, body: &[u8]) -> Result<Vec<u8>> {
         self.upload_objects(body)?;

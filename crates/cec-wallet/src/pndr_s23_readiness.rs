@@ -51,7 +51,7 @@ impl Transport for LostReply {
     }
 }
 
-fn reconnect(f: &Fixture, provider: &Path, lose: bool) -> Check<Arc<Authority>> {
+pub(super) fn reconnect(f: &Fixture, provider: &Path, lose: bool) -> Check<Arc<Authority>> {
     let enrollment = read_private(&provider.join("enrollment"), 16384)?;
     let (pair, _, _) = crate::pndr_send_protection::enrollment_context(&enrollment)
         .map_err(|_| "READINESS_ENROLLMENT")?;
@@ -231,7 +231,7 @@ fn wait_child(child: &mut pre_native::OwnedFixtureChild, killed: bool) -> Check 
     }
 }
 
-fn exact_operation(root: &Path) -> Check<std::collections::BTreeMap<String, [u8; 32]>> {
+pub(super) fn exact_operation(root: &Path) -> Check<std::collections::BTreeMap<String, [u8; 32]>> {
     use sha2::{Digest, Sha256};
     let mut snapshot = std::collections::BTreeMap::new();
     for entry in fs::read_dir(root).map_err(|_| "READINESS_EXACT_DIRECTORY")? {
@@ -285,7 +285,7 @@ fn exact_operation(root: &Path) -> Check<std::collections::BTreeMap<String, [u8;
     Ok(snapshot)
 }
 
-fn unchanged_operation(
+pub(super) fn unchanged_operation(
     root: &Path,
     before: &std::collections::BTreeMap<String, [u8; 32]>,
 ) -> Check {

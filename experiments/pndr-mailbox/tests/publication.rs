@@ -1411,6 +1411,20 @@ fn laboratory_schedule_counts_expired_sets_and_strict_profile_boundaries() -> R 
     need(prefix.retained_sets().len() == 7 && prefix.renewal_count() == 0)?;
     let before = mailbox::laboratory::schedule_preflight(&prefix, &[], 0)?;
     need(before == [7, 54, 884736, 54])?;
+    let retained = prefix.retained_sets()[0].fields();
+    let mut exact_retained = vec![(
+        retained.original_grant,
+        retained.original_request,
+        retained.members.iter().map(|m| m.length).collect(),
+    )];
+    need(mailbox::laboratory::schedule_preflight(&prefix, &exact_retained, 0)? == before)?;
+    // A prospective upper bound is not the exact signed retained set. Keep
+    // this refusal: resumed callers must project the original ciphertext size.
+    exact_retained[0].2[0] = 61129;
+    need(matches!(
+        mailbox::laboratory::schedule_preflight(&prefix, &exact_retained, 0),
+        Err(Error::Invalid)
+    ))?;
     let mut proposals = Vec::new();
     for n in 0..25 {
         proposals.push((random()?, random()?, vec![1; if n < 11 { 8 } else { 7 }]));

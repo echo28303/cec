@@ -3801,7 +3801,10 @@ impl Transaction<'_> {
         {
             return Err(WalletError::JournalRollback);
         }
-        match target.reader.read_object(target.reader.anchor.manifest)? {
+        match history_stage(
+            "TARGET_MANIFEST",
+            target.reader.read_object(target.reader.anchor.manifest),
+        )? {
             Object::Manifest {
                 generation: actual,
                 previous: parent,
@@ -3825,12 +3828,18 @@ impl Transaction<'_> {
         );
         // Audit both full closures, including blob references, before equality.
         let context = target.private.context.clone();
-        expected = crate::wallet_store::WalletStore::audit_publication_candidate(
-            expected,
-            &context,
-            target.private.wallet,
+        expected = history_stage(
+            "RECONSTRUCTED_AUDIT",
+            crate::wallet_store::WalletStore::audit_publication_candidate(
+                expected,
+                &context,
+                target.private.wallet,
+            ),
         )?;
-        IndexedStore::same_history_effects(&mut expected, &mut target.reader)?;
+        history_stage(
+            "RECONSTRUCTED_EQUALITY",
+            IndexedStore::same_history_effects(&mut expected, &mut target.reader),
+        )?;
         let target_root = target.reader.root.clone();
         let target_metadata = target.reader.metadata.clone();
         // The original store already durably retained these exact immutable
@@ -3842,41 +3851,63 @@ impl Transaction<'_> {
             target_metadata.clone(),
             target.selection.clone(),
         );
-        retained_here.load_joint_manifest()?;
-        retained_here = crate::wallet_store::WalletStore::audit_publication_candidate(
-            retained_here,
-            &context,
-            target.private.wallet,
+        history_stage("RETAINED_MANIFEST", retained_here.load_joint_manifest())?;
+        retained_here = history_stage(
+            "RETAINED_AUDIT",
+            crate::wallet_store::WalletStore::audit_publication_candidate(
+                retained_here,
+                &context,
+                target.private.wallet,
+            ),
         )?;
-        retained_here.audit_retained_history_original_closure()?;
-        IndexedStore::same_history_effects(&mut retained_here, &mut target.reader)?;
+        history_stage(
+            "RETAINED_ANCESTRY",
+            retained_here.audit_retained_history_original_closure(),
+        )?;
+        history_stage(
+            "RETAINED_EQUALITY",
+            IndexedStore::same_history_effects(&mut retained_here, &mut target.reader),
+        )?;
         let head = self
             .store
             .joint
             .as_mut()
             .ok_or(WalletError::NotSynchronized)?;
-        let replay = completed
-            .candidate(head)
-            .map_err(|_| WalletError::History)?;
-        let mut prepared = head
-            .prepare_joint(target.private, replay)
-            .map_err(joint_error)?;
+        let replay = history_stage(
+            "REPLAY_CANDIDATE",
+            completed.candidate(head).map_err(|_| WalletError::History),
+        )?;
+        let mut prepared = history_stage(
+            "PREPARE_CANDIDATE",
+            head.prepare_joint(target.private, replay)
+                .map_err(history_joint_error),
+        )?;
         if prepared.head_bytes() != target.selection.selected_head
             || prepared.metadata_objects() != target.selection.metadata_objects
         {
-            return Err(WalletError::JournalRollback);
+            return history_stage("PREPARED_EQUALITY", Err(WalletError::JournalRollback));
         }
-        let protected = head
-            .verify_publication_archive(&mut prepared, target.archive.to_vec())
-            .map_err(joint_error)?;
+        let protected = history_stage(
+            "VERIFY_ARCHIVE",
+            head.verify_publication_archive(&mut prepared, target.archive.to_vec())
+                .map_err(history_joint_error),
+        )?;
         if prepared.binding() != &target.binding || target.descriptor.is_empty() {
-            return Err(WalletError::JournalRollback);
+            return history_stage("BINDING_EQUALITY", Err(WalletError::JournalRollback));
         }
         // The pinned verifier has independently decoded exactly this archive;
         // the transport also compares its descriptor byte-for-byte with the
         // retained descriptor before reconciling the retained statement.
-        head.finish_publication(prepared, Some(protected))
-            .map_err(joint_error)?;
+        history_stage(
+            "PUBLISH_SELECT",
+            head.finish_publication_diagnosed(prepared, Some(protected))
+                .map_err(|(stage, error)| {
+                    #[cfg(all(test, feature = "pndr-send-candidate"))]
+                    eprintln!("S23_HISTORY_NATIVE stage={stage:?} class={error:?}");
+                    let _ = stage;
+                    joint_error(error)
+                }),
+        )?;
         self.store.anchor = anchor;
         self.store.root = target_root;
         self.store.metadata = target_metadata;
@@ -7739,4 +7770,37 @@ pub(crate) mod pndr_native {
         fs::remove_dir(marker).map_err(|_| WalletError::Io)?;
         Ok(())
     }
+}
+
+/// Fixed labels only, at the test executable's existing private-capture boundary.
+/// Preserve the typed product result, including the original failure if a later
+/// conservative abort also fails. Never format an error payload or private DATA.
+pub(crate) fn history_stage<T>(stage: &'static str, result: Result<T>) -> Result<T> {
+    #[cfg(all(test, feature = "pndr-send-candidate"))]
+    if let Err(error) = &result {
+        let class = match error {
+            WalletError::History => "HISTORY",
+            WalletError::JournalRollback => "JOURNAL",
+            WalletError::RecoveryGuarded => "GUARDED",
+            WalletError::PersistenceUncertain => "PERSISTENCE",
+            WalletError::Limit => "CAPACITY",
+            WalletError::Io => "IO",
+            WalletError::Permissions => "PERMISSIONS",
+            WalletError::Artifact => "ARTIFACT",
+            WalletError::NotSynchronized => "NOT_SYNCHRONIZED",
+            WalletError::Busy => "BUSY",
+            _ => "OTHER",
+        };
+        eprintln!("S23_HISTORY_STAGE stage={stage} class={class}");
+    }
+    #[cfg(not(all(test, feature = "pndr-send-candidate")))]
+    let _ = stage;
+    result
+}
+
+fn history_joint_error(error: cec_abci::joint_head::Error) -> WalletError {
+    // The joint error enum has unit variants only; never format private data.
+    #[cfg(all(test, feature = "pndr-send-candidate"))]
+    eprintln!("S23_HISTORY_JOINT class={error:?}");
+    joint_error(error)
 }

@@ -3,7 +3,7 @@
 //! decrypt either payment outputs or base-format genesis ciphertext.
 use crate::{
     Result, WalletError,
-    indexed_store::IndexedStore,
+    indexed_store::{IndexedStore, history_stage},
     secret_store::EncryptedStore,
     wallet_store::{PaymentPositionData, WalletStore},
     wallet_v2::WalletV2,
@@ -249,14 +249,15 @@ pub(crate) fn advance_completed(
         }
         // abort_coherent_update validates the actual selected head; an uncertain
         // publication stays a hard failure and cannot be reported as rollback.
-        wallet
-            .store
-            .abort_coherent_update()
+        history_stage("ABORT", wallet.store.abort_coherent_update())
             .map_err(|_| WalletError::JournalRollback)?;
         return Err(error);
     }
-    VerifiedIncremental::restore(genesis, wallet.store.joint_head()?, pages)
-        .map_err(|_| WalletError::History)
+    history_stage(
+        "VIEW_RESTORE",
+        VerifiedIncremental::restore(genesis, wallet.store.joint_head()?, pages)
+            .map_err(|_| WalletError::History),
+    )
 }
 
 /// Resume the exact already durable unselected history publication. The target
@@ -273,15 +274,24 @@ pub(crate) fn resume_retained_history(
     let end_height = target.height();
     // Arm only after the original current writer check. Any failure, including
     // replay, staging or publication uncertainty, removes the one-shot DATA.
-    crate::wallet_store::pndr_recovery::arm_exact_history_resume(&mut wallet.store, target)?;
+    history_stage(
+        "ARM_CURRENT",
+        crate::wallet_store::pndr_recovery::arm_exact_history_resume(&mut wallet.store, target),
+    )?;
     let result = (|| {
         // Preserve the ordinary replay's 30-minute child ceiling, additionally
         // capped by this continuation's original absolute parent deadline.
         let deadline =
             deadline.min(std::time::Instant::now() + std::time::Duration::from_secs(30 * 60));
-        let completed = incremental::begin_suffix(genesis, wallet.store.joint_head()?, paths.pages)
-            .and_then(|start| {
-                start.replay_with_cancel(
+        let start = history_stage(
+            "REPLAY_START",
+            incremental::begin_suffix(genesis, wallet.store.joint_head()?, paths.pages)
+                .map_err(|_| WalletError::History),
+        )?;
+        let completed = history_stage(
+            "SIGNED_REPLAY",
+            start
+                .replay_with_cancel(
                     genesis,
                     paths.pages,
                     paths.helper,
@@ -291,8 +301,8 @@ pub(crate) fn resume_retained_history(
                     std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                     deadline,
                 )
-            })
-            .map_err(|_| WalletError::History)?;
+                .map_err(|_| WalletError::History),
+        )?;
         advance_completed(wallet, genesis, completed, paths.pages)
     })();
     let unconsumed =
