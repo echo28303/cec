@@ -294,6 +294,15 @@ def roundtrip(hostname):
 GATED_FRESH_ROOT = Path('/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01/c23g01')
 
 
+def qualification_root(root):
+    """Bounded disposable names only; never an original runtime root."""
+    root = Path(root)
+    require(root == GATED_FRESH_ROOT or (root.parent == GATED_FRESH_ROOT.parent
+            and re.fullmatch(r'c23g[0-9]{2}', root.name) is not None),
+            'TOR_GATED_CONFIGURE_SCOPE')
+    return root
+
+
 def fresh_origin(path, expected_sha256):
     raw = repair_input(path, 4096)
     info = path.lstat()
@@ -302,17 +311,19 @@ def fresh_origin(path, expected_sha256):
     record = repair_json(raw)
     require(record.get('created_before_tor') is True
             and record == {'schema': 'cec-pndr-s23-gated-disposable-origin-v1',
-            'root': str(GATED_FRESH_ROOT), 'created_before_tor': True}, 'TOR_GATED_CONFIGURE_ORIGIN')
+            'root': str(qualification_root(record.get('root', ''))), 'created_before_tor': True}, 'TOR_GATED_CONFIGURE_ORIGIN')
+    return Path(record['root'])
 
 
 def configure_fresh(state, origin_sha256):
-    """Prepare only c23g01; the first actual service start remains fenced."""
-    require(state == GATED_FRESH_ROOT / 't' and state.resolve(strict=True) == state,
+    """Prepare a fresh bounded disposable root; service start remains fenced."""
+    root = qualification_root(state.parent)
+    require(state == root / 't' and state.resolve(strict=True) == state,
             'TOR_GATED_CONFIGURE_SCOPE')
-    private_directory(GATED_FRESH_ROOT)
+    private_directory(root)
     private_directory(state)
-    origin = GATED_FRESH_ROOT / 'origin.json'
-    fresh_origin(origin, origin_sha256)
+    origin = root / 'origin.json'
+    require(fresh_origin(origin, origin_sha256) == root, 'TOR_GATED_CONFIGURE_ORIGIN')
     require(not any(state.iterdir()), 'TOR_GATED_CONFIGURE_NOT_FRESH')
     command = namespace_command(state, REPAIR_PIN)
     command += ['--ro-bind', str(origin), '/gated-origin.json',

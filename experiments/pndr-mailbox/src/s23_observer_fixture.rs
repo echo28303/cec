@@ -125,10 +125,19 @@ pub(super) fn prepare(r: &mut l::Cursor<'_>) -> Result<()> {
     let workorder_sha256 = r.array()?;
     let runtime_sha256 = r.array()?;
     r.end()?;
-    let expected = Path::new(l::PRIVATE_S23).join("c23g01/p");
-    let expected_socks = Path::new(l::PRIVATE_S23).join("c23g01/t/client/socks");
+    let disposable = root.parent().ok_or(Error::Denied)?;
+    let name = disposable
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or(Error::Denied)?;
+    let scoped = disposable.parent() == Some(Path::new(l::PRIVATE_S23))
+        && name.len() == 6
+        && name.starts_with("c23g")
+        && name.as_bytes()[4..].iter().all(u8::is_ascii_digit);
+    let expected_socks = disposable.join("t/client/socks");
     l::need(
-        root == expected
+        scoped
+            && root == disposable.join("p")
             && socks == expected_socks
             && remaining > 0
             && remaining <= 1_800_000

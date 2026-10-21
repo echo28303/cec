@@ -1,5 +1,6 @@
 """Public component controls; no Tor, native service or private runtime reads."""
 import json
+import os
 import copy
 import hashlib
 from contextlib import ExitStack
@@ -1242,6 +1243,10 @@ class GatedSelectionTests(unittest.TestCase):
                 path.chmod(0o600)
                 stream.listen(1)
                 self.listeners.append(stream)
+                if phase == 'qualification':
+                    directory = service.endpoint_export(profile['root'], port)
+                    directory.mkdir(mode=0o700, parents=True)
+                    os.link(path, directory / 'm.sock')
             with patch.object(service.tor, 'namespace_command', return_value=['bwrap']), \
                  patch.object(service.subprocess, 'run', return_value=SimpleNamespace(returncode=0)) as run:
                 self.assertEqual(service.host(profile['state'], profile['backends_file'],
@@ -1249,8 +1254,13 @@ class GatedSelectionTests(unittest.TestCase):
                     gated_selection=profile['selection'], gated_sha256=self.digest(profile['selection'])), 0)
             command = run.call_args.args[0]
             destinations = [command[index + 2] for index, value in enumerate(command) if value == '--ro-bind']
-            self.assertIn('/backends/p81.sock', destinations)
-            self.assertIn('/backends/p83.sock', destinations)
+            for port in (81, 83):
+                if phase == 'qualification':
+                    self.assertIn(f'/backends/p{port}', destinations)
+                    self.assertIn(f'p{port}/m.sock', command)
+                    self.assertNotIn(mapping[str(port)], command)
+                else:
+                    self.assertIn(f'/backends/p{port}.sock', destinations)
             for port in (82, 84, 85, 86):
                 self.assertNotIn(f'/backends/p{port}.sock', destinations)
             self.assertIn('--gated-deadline', command)

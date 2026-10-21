@@ -198,6 +198,13 @@ def admit(path, digest, *, inside=False):
     """Recheck immutable candidate DATA on both sides of the namespace boundary."""
     tor.require(type(inside) is bool, 'TOR_GATED_SCOPE')
     matches = [(name, row) for name, row in PROFILES.items() if path == row['selection']]
+    if not matches and isinstance(path, Path) and path.name == 'tor-selection.json':
+        root = tor.qualification_root(path.parent)
+        profile = dict(PROFILES['qualification'])
+        profile.update(selection=path, root=root, state=root / 't',
+                       backends_file=root / 'mapping.json', runtime_config=root / 'runtime.json',
+                       runtime_selection=root / 'origin.json')
+        matches = [('qualification', profile)]
     tor.require(len(matches) == 1 and tor.repair_digest(digest), 'TOR_GATED_SCOPE')
     phase, profile = matches[0]
     record = tor.repair_json(checked_bytes(path, 32768, digest))
@@ -253,7 +260,7 @@ def admit(path, digest, *, inside=False):
                         and len(value.encode()) < 108 for value in backend.values())
                 and len(set(backend.values())) == 6,
                 'TOR_GATED_MAPPING')
-    mapping_root = DISPOSABLE if phase == 'qualification' else ORIGINAL
+    mapping_root = profile['root'] if phase == 'qualification' else ORIGINAL
     expected = {str(port): str(mapping_root / 'p' / role / 'm.sock')
                 for port, role in ((81, 'sa'), (82, 'ra'), (83, 'sb'), (84, 'rb'))}
     expected.update({'85': str(mapping_root / 'a/v000/api.sock'),
@@ -286,10 +293,10 @@ def admit(path, digest, *, inside=False):
                     'TOR_GATED_RUNTIME')
     else:
         tor.require(config == {'schema': 'cec-pndr-s23-gated-disposable-runtime-v1',
-                              'root': str(DISPOSABLE), 'state': record['state'],
+                              'root': str(profile['root']), 'state': record['state'],
                               'backends_file': record['backends_file']}
                     and selection == {'schema': 'cec-pndr-s23-gated-disposable-origin-v1',
-                                      'root': str(DISPOSABLE), 'created_before_tor': True}
+                                      'root': str(profile['root']), 'created_before_tor': True}
                     and selection.get('created_before_tor') is True,
                     'TOR_GATED_ORIGIN')
     return record

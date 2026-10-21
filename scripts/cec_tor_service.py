@@ -412,6 +412,27 @@ def mapping(path, live, live_ports=PORTS):
     return result
 
 
+def endpoint_export(root, port):
+    tor.require(port in (81, 83), 'TOR_ENDPOINT_PORT')
+    return Path(root) / 'endpoints' / str(port)
+
+
+def checked_endpoint_export(root, port, source):
+    """Only one owner socket alias enters Tor, never a provider database."""
+    directory = endpoint_export(root, port)
+    info = directory.lstat()
+    tor.require(directory.resolve(strict=True) == directory and stat.S_ISDIR(info.st_mode)
+                and info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700
+                and set(directory.iterdir()) == {directory / 'm.sock'}, 'TOR_ENDPOINT_DIRECTORY')
+    original, alias = source.lstat(), (directory / 'm.sock').lstat()
+    tor.require(stat.S_ISSOCK(original.st_mode) and stat.S_ISSOCK(alias.st_mode)
+                and original.st_uid == alias.st_uid == os.getuid()
+                and stat.S_IMODE(original.st_mode) == stat.S_IMODE(alias.st_mode) == 0o600
+                and (original.st_dev, original.st_ino) == (alias.st_dev, alias.st_ino)
+                and original.st_nlink == alias.st_nlink == 2, 'TOR_ENDPOINT_IDENTITY')
+    return directory
+
+
 def retained_runtime_selection(path):
     """Allow only the historical pair and this original context's renewed pair."""
     if path == RETAINED_CONFIG:
@@ -631,7 +652,12 @@ def host(state, endpoints, seconds, prepare, control_name='service-control-01', 
         for port, path in selected.items():
             if gated and port not in gated['ports']:
                 continue
-            command += ['--ro-bind', str(path), f'/backends/p{port}.sock']
+            if gated and gated['phase'] == 'qualification':
+                directory = checked_endpoint_export(gated['root'], port, path)
+                command += ['--ro-bind', str(directory), f'/backends/p{port}',
+                            '--symlink', f'p{port}/m.sock', f'/backends/p{port}.sock']
+            else:
+                command += ['--ro-bind', str(path), f'/backends/p{port}.sock']
     if gated:
         command += ['--ro-bind', str(Path(gate.__file__).resolve()), '/cec_s23_gated_tor.py']
         for path in (gated_selection, endpoints, Path(gated['runtime_config']),
