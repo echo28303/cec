@@ -1015,6 +1015,7 @@ class Run:
             "native-runtime-rescue-renewed-03.json": "runtime-selection-review-renewed-03.json",
             "native-runtime-rescue-renewed-04.json": "runtime-selection-review-renewed-04.json",
             "native-runtime-rescue-renewed-05.json": "runtime-selection-review-renewed-05.json",
+            "native-runtime-gated-completion-01.json": "runtime-selection-review-gated-completion-01.json",
         }
         if path.name.startswith("native-runtime-rescue-renewed-"):
             require(path.name in renewed_reviews, "S23_RENEWED_RUNTIME_SELECTION")
@@ -1073,12 +1074,42 @@ class Run:
         self._runtime_binaries = selected
         self.runtime_selection = {"path": str(path), "sha256": expected_sha256,
                                   "owner_prompt_sha256": value["owner_prompt_sha256"]}
+        if path.name == "native-runtime-gated-completion-01.json":
+            validator_sha = review.get("gated_authority_validator_sha256")
+            require(type(validator_sha) is str and re.fullmatch(r"[0-9a-f]{64}", validator_sha),
+                    "S23_GATED_AUTHORITY_VALIDATOR_PIN")
+            self.runtime_selection["gated_authority_validator_sha256"] = validator_sha
 
     def require_s23_runtime_authority(self):
         if getattr(self, "runtime_selection", None) is None:
             return
         require(digest(Path(self.runtime_selection["path"])) == self.runtime_selection["sha256"],
                 "S23_RUNTIME_SELECTION_CHANGED")
+        if Path(self.runtime_selection["path"]).name == "native-runtime-gated-completion-01.json":
+            # This successor does not reactivate or reinterpret RESCUE-AUTHORITY.
+            # The source-pinned pure validator replays the complete finite ledger.
+            here = SUPPORT / "programs/CEC-PNDR/conformance/s23"
+            source = here / "gated_completion_authority.py"
+            require(digest(source) == self.runtime_selection.get("gated_authority_validator_sha256"),
+                    "S23_GATED_AUTHORITY_VALIDATOR_CHANGED")
+            spec = importlib.util.spec_from_file_location("cec_lab_gated_authority", source)
+            validator = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(validator)
+            public = here / "GATED-COMPLETION-AUTHORITY.json"
+            private_path = self.path.parent / "control/gated-completion-authority.json"
+            private(private_path)
+            raw = private_path.read_bytes()
+            require(0 < len(raw) <= 512 * 1024 and public.read_bytes() == raw,
+                    "S23_GATED_AUTHORITY_COPIES")
+            value = validator.decode(raw)
+            validator.validate(value)
+            require(raw == validator.encoded(value) and value["state"] == "RUNNING"
+                    and value["phase"] in ("completion", "receive-accounting", "cold")
+                    and value["user_prompt_sha256"] == self.runtime_selection["owner_prompt_sha256"]
+                    and value["bindings"]["runtime_selection_sha256"] == self.runtime_selection["sha256"]
+                    and value["retained_continuations"]["debited"]
+                        == validator.INDICES[value["phase"]], "S23_GATED_RUNTIME_AUTHORITY")
+            return
         authority = read_json(SUPPORT / "programs/CEC-PNDR/conformance/s23/RESCUE-AUTHORITY.json", 32768)
         selection_name = Path(self.runtime_selection["path"]).name
         renewed_names = ("native-runtime-rescue-renewed-01.json", "native-runtime-rescue-renewed-02.json",

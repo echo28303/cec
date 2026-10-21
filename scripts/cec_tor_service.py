@@ -389,7 +389,7 @@ def start_fenced_service(network, deadline, evidence, known_bin):
     restart_fresh_service(network, deadline, evidence)
 
 
-def mapping(path, live):
+def mapping(path, live, live_ports=PORTS):
     tor.require(path.is_absolute() and path.resolve() == path, 'TOR_MAPPING_PATH')
     info = path.lstat()
     tor.require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
@@ -403,7 +403,7 @@ def mapping(path, live):
         endpoint = Path(value)
         tor.require(endpoint.is_absolute() and endpoint.resolve() == endpoint
                     and len(os.fsencode(endpoint)) < 108, 'TOR_BACKEND_PATH')
-        if live:
+        if live and port in live_ports:
             metadata = endpoint.lstat()
             tor.require(stat.S_ISSOCK(metadata.st_mode) and metadata.st_uid == os.getuid()
                         and metadata.st_mode & 0o077 == 0, 'TOR_BACKEND_SOCKET')
@@ -584,9 +584,20 @@ def checked_lifetime(seconds, prepare, control_name, mapping_generation, config_
 
 def host(state, endpoints, seconds, prepare, control_name='service-control-01', mapping_generation=1,
          config_generation=1, tor_repair_pin=None, runtime_config=None, runtime_sha256=None,
-         fresh_selection=None):
+         fresh_selection=None, gated_selection=None, gated_sha256=None):
     os.umask(0o077)
-    fresh_pin = checked_lifetime(seconds, prepare, control_name, mapping_generation, config_generation,
+    started = time.monotonic()
+    gated = None
+    if gated_selection is not None or gated_sha256 is not None:
+        import cec_s23_gated_tor as gate
+        tor.require(all(value is None for value in (tor_repair_pin, runtime_config,
+                    runtime_sha256, fresh_selection)), 'TOR_GATED_PROFILE_CONFLICT')
+        gated = gate.admit(gated_selection, gated_sha256)
+        gate.arguments(gated, seconds, prepare, control_name, mapping_generation,
+                       config_generation, state, endpoints)
+        fresh_pin = Path(gated['tor_repair_pin'])
+    else:
+        fresh_pin = checked_lifetime(seconds, prepare, control_name, mapping_generation, config_generation,
                      runtime_config, runtime_sha256, state=state, endpoints=endpoints,
                      tor_repair_pin=tor_repair_pin, fresh_selection=fresh_selection)
     # Explicit repaired selection may continue on the retained topology. Each
@@ -597,7 +608,8 @@ def host(state, endpoints, seconds, prepare, control_name='service-control-01', 
                 or (not prepare and 9 <= mapping_generation <= 99 and config_generation == 3
                     and repaired_control is not None and int(repaired_control[1]) >= 46),
                 'TOR_REPAIR_SERVICE_PROFILE')
-    selected = mapping(endpoints, live=not prepare)
+    selected = mapping(endpoints, live=not prepare,
+                       live_ports=gated['ports'] if gated else PORTS)
     state = state.absolute()
     tor.require(state.resolve() == state, 'TOR_STATE_ALIAS')
     tor.private_directory(state)
@@ -617,7 +629,17 @@ def host(state, endpoints, seconds, prepare, control_name='service-control-01', 
                 '--dir', '/backends']
     if not prepare:
         for port, path in selected.items():
+            if gated and port not in gated['ports']:
+                continue
             command += ['--ro-bind', str(path), f'/backends/p{port}.sock']
+    if gated:
+        command += ['--ro-bind', str(Path(gate.__file__).resolve()), '/cec_s23_gated_tor.py']
+        for path in (gated_selection, endpoints, Path(gated['runtime_config']),
+                     Path(gated['runtime_selection']), Path(gated['tor_repair_pin'])):
+            command += ['--ro-bind', str(path), str(path)]
+        if gated['phase'] in gate.FINANCIAL:
+            for name in ('authority_file', 'controller_file'):
+                command += ['--ro-bind', gated[name], gated[name]]
     if runtime_config is not None:
         selection_path, _ = retained_runtime_selection(runtime_config)
         for path in (runtime_config, selection_path, RETAINED_REPAIR):
@@ -633,7 +655,12 @@ def host(state, endpoints, seconds, prepare, control_name='service-control-01', 
         command += ['--prepare']
     elif fresh_selection is not None:
         command += ['--fresh-publication-fence']
-    return subprocess.run(command, check=False, timeout=seconds + 700).returncode
+    if gated:
+        command += ['--gated-selection', str(gated_selection), '--gated-sha256', gated_sha256,
+                    '--gated-deadline', str(started + seconds)]
+    return subprocess.run(command, check=False,
+                          timeout=max(.001, started + seconds - time.monotonic())
+                          if gated else seconds + 700).returncode
 
 
 def pinned_configuration(prepare, generation=1):
@@ -808,7 +835,8 @@ def preserve_stopped_start_logs(control, sequence):
             os.close(fd)
 
 
-def inside(seconds, prepare, control_name, generation=1, fresh_publication_fence=False):
+def inside(seconds, prepare, control_name, generation=1, fresh_publication_fence=False,
+           gated=None, gated_deadline=None, gated_binding=None):
     os.umask(0o077)
     tor.require(socket.if_nameindex() == [(1, 'lo')]
                 and len(Path('/proc/net/route').read_text().splitlines()) == 1
@@ -821,6 +849,10 @@ def inside(seconds, prepare, control_name, generation=1, fresh_publication_fence
     base = ['/tools/venv/bin/python', '-m', 'chutney.main', '--data-dir', str(tor.RUN / 'net')]
 
     def chutney(*args, limit=120):
+        if gated:
+            limit = min(limit, (gated_deadline if args == ('stop',) else deadline)
+                        - time.monotonic())
+            tor.require(limit > 0, 'TOR_SERVICE_DEADLINE')
         subprocess.run(base + list(args), check=True, timeout=limit, env=env)
 
     refresh_sequence = 0
@@ -831,16 +863,25 @@ def inside(seconds, prepare, control_name, generation=1, fresh_publication_fence
         # Pinned Chutney uses a 300s internal per-phase bootstrap ceiling.
         # Let it produce its own terminal result before the outer process guard.
         for phase, limit in ((1, 330), (2, 330)):
-            if phase == 2 and fresh_publication_fence:
+            if phase == 2 and (fresh_publication_fence or gated):
                 remaining = min(REFRESH_SECONDS, int(deadline - time.monotonic()))
                 tor.require(remaining > 0, 'TOR_REFRESH_DEADLINE')
                 refresh_sequence += 1
-                tor.require(refresh_sequence <= 2, 'TOR_REFRESH_START')
-                subprocess.run(['/tools/venv/bin/python', '/cec_tor_service.py',
+                tor.require(refresh_sequence <= (gated['full_starts'] if gated else 2),
+                            'TOR_REFRESH_START')
+                refresh_command = ['/tools/venv/bin/python', '/cec_tor_service.py',
                                 '--start-fenced-service', '--seconds', str(remaining),
                                 '--refresh-evidence', str(control / f'refresh-{refresh_sequence:02}'),
-                                '--config-generation', str(generation)],
-                               check=True, timeout=remaining + 5, env=env)
+                                '--config-generation', str(generation)]
+                if gated:
+                    tor.require(type(gated_binding) is tuple and len(gated_binding) == 2,
+                                'TOR_GATED_REFRESH_BINDING')
+                    refresh_command += ['--gated-refresh-control', control_name,
+                                        '--gated-selection', str(gated_binding[0]),
+                                        '--gated-sha256', gated_binding[1]]
+                subprocess.run(refresh_command, check=True,
+                               timeout=min(remaining + 5, deadline - time.monotonic())
+                               if gated else remaining + 5, env=env)
             else:
                 chutney('start', '--launch-phase', str(phase))
             try:
@@ -865,7 +906,7 @@ def inside(seconds, prepare, control_name, generation=1, fresh_publication_fence
                     with (diagnosis / f'{index:02}.vote').open('xb') as output:
                         output.write(raw)
                 raise
-        if fresh_publication_fence:
+        if fresh_publication_fence or gated:
             tor.require((tor.RUN / 'client/socks').is_socket(), 'TOR_SERVICE_SOCKS')
             return
         # Bootstrap can succeed using a retained, reasonably-live but expired
@@ -888,7 +929,13 @@ def inside(seconds, prepare, control_name, generation=1, fresh_publication_fence
     tor.private_directory(control)
     tor.require(not any(control.iterdir()), 'TOR_CONTROL_GENERATION_NOT_EMPTY')
     retire_previous_namespace_pids(control)
-    deadline = time.monotonic() + seconds
+    if gated:
+        tor.require(type(gated_deadline) is float and time.monotonic() < gated_deadline
+                    <= time.monotonic() + seconds, 'TOR_GATED_DEADLINE')
+        # One unchanged 45s shutdown allowance comes out of the whole session.
+        deadline = gated_deadline - 45
+    else:
+        deadline = time.monotonic() + seconds
     running = False
     stopped_once = False
     restarted_once = False
@@ -906,6 +953,8 @@ def inside(seconds, prepare, control_name, generation=1, fresh_publication_fence
                         and info.st_size <= 16 and info.st_mode & 0o077 == 0,
                         'TOR_SERVICE_CONTROL')
             action = request.read_bytes()
+            if gated and gated['phase'] != 'qualification':
+                tor.require(action == b'STOP\n', 'TOR_GATED_OBSERVER_TRANSITION')
             if action == b'OUTAGE\n' and running and not stopped_once:
                 chutney('stop', limit=45)
                 running, stopped_once = False, True
@@ -951,11 +1000,39 @@ if __name__ == '__main__':
     parser.add_argument('--retained-runtime-config', type=Path)
     parser.add_argument('--retained-runtime-sha256')
     parser.add_argument('--fresh-repair-selection', type=Path)
+    parser.add_argument('--gated-selection', type=Path)
+    parser.add_argument('--gated-sha256')
+    parser.add_argument('--gated-deadline', type=float)
+    parser.add_argument('--gated-refresh-control', choices=(
+        'gated-observe-01', 'gated-qualify-01', 'gated-complete-19', 'gated-receive-20', 'gated-cold-21'))
     args = parser.parse_args()
-    checked_lifetime(args.seconds, args.prepare, args.control_name, args.mapping_generation,
+    gated = None
+    if args.gated_selection is not None or args.gated_sha256 is not None:
+        import cec_s23_gated_tor as gate
+        gated_refresh = args.start_fenced_service and args.gated_refresh_control is not None
+        tor.require(all(value is None for value in (args.tor_repair_pin,
+                    args.retained_runtime_config, args.retained_runtime_sha256,
+                    args.fresh_repair_selection))
+                    and not args.fresh_publication_fence
+                    and (not args.start_fenced_service or gated_refresh)
+                    and not args.restart_fresh_service, 'TOR_GATED_PROFILE_CONFLICT')
+        tor.require(args.inside == (args.gated_deadline is not None), 'TOR_GATED_DEADLINE')
+        if args.inside or gated_refresh:
+            gated = gate.admit(args.gated_selection, args.gated_sha256, inside=True)
+            if gated_refresh:
+                tor.require(not args.inside and args.gated_refresh_control == gated['control_name'],
+                            'TOR_GATED_REFRESH_BINDING')
+            else:
+                gate.arguments(gated, args.seconds, args.prepare, args.control_name,
+                               args.mapping_generation, args.config_generation, inside=True)
+    else:
+        tor.require(args.gated_deadline is None, 'TOR_GATED_DEADLINE')
+        checked_lifetime(args.seconds, args.prepare, args.control_name, args.mapping_generation,
                      args.config_generation, args.retained_runtime_config, args.retained_runtime_sha256,
                      state=args.state, endpoints=args.backends, tor_repair_pin=args.tor_repair_pin,
                      inside_namespace=args.inside, fresh_selection=args.fresh_repair_selection)
+    tor.require(args.gated_refresh_control is None or (args.start_fenced_service and gated is not None),
+                'TOR_REFRESH_ARGUMENTS')
     tor.require(re.fullmatch(r'[a-z][a-z0-9-]{0,31}', args.control_name) is not None,
                 'TOR_CONTROL_GENERATION_NAME')
     if args.fresh_publication_fence:
@@ -986,7 +1063,10 @@ if __name__ == '__main__':
             if args.start_fenced_service:
                 tor.require(args.config_generation == 3 and args.mapping_generation == 1
                             and args.control_name == 'service-control-01'
-                            and args.refresh_evidence.parent == tor.RUN / 'service-control-01',
+                            and args.refresh_evidence.parent == tor.RUN /
+                                (args.gated_refresh_control or 'service-control-01')
+                            and (args.gated_refresh_control in (None, 'gated-qualify-01')
+                                 or args.refresh_evidence.name == 'refresh-01'),
                             'TOR_REFRESH_ARGUMENTS')
             tor.private_directory(args.refresh_evidence.parent)
             # The pinned Chutney library and its existing dependencies are in
@@ -1015,9 +1095,10 @@ if __name__ == '__main__':
     if args.inside:
         tor.require(args.tor_repair_pin is None, 'TOR_REPAIR_HOST_ONLY')
         raise SystemExit(inside(args.seconds, args.prepare, args.control_name, args.config_generation,
-                                args.fresh_publication_fence))
+                                args.fresh_publication_fence, gated, args.gated_deadline,
+                                (args.gated_selection, args.gated_sha256) if gated else None))
     tor.require(args.state is not None and args.backends is not None, 'TOR_SERVICE_ARGUMENTS')
     raise SystemExit(host(args.state, args.backends, args.seconds, args.prepare,
                          args.control_name, args.mapping_generation, args.config_generation,
                          args.tor_repair_pin, args.retained_runtime_config, args.retained_runtime_sha256,
-                         args.fresh_repair_selection))
+                         args.fresh_repair_selection, args.gated_selection, args.gated_sha256))

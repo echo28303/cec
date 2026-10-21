@@ -64,8 +64,13 @@ struct CompletePlan {
 const SELECTED2_PLAN_TAG: &[u8] = b"PNDRS23SEL2\x01";
 const SELECTED3_PLAN_TAG: &[u8] = b"PNDRS23SEL3\x01";
 const SELECTED4_PLAN_TAG: &[u8] = b"PNDRS23SEL4\x01";
+const GATED5_PLAN_TAG: &[u8] = b"PNDRS23GATE5\x01";
 struct Selected2Plan {
     hashes: [p::Id; 4],
+}
+struct Gated5Plan {
+    selected: [p::Id; 4],
+    pending: Option<[p::Id; 3]>,
 }
 struct ProbeState {
     deadline: Instant,
@@ -85,6 +90,7 @@ pub(super) struct Plan {
     selected2: Option<Selected2Plan>,
     selected3: Option<Selected2Plan>,
     selected4: Option<Selected2Plan>,
+    gated5: Option<Gated5Plan>,
 }
 impl Plan {
     pub(super) fn parse(r: &mut l::Cursor<'_>, serving: bool) -> Result<Self> {
@@ -102,6 +108,7 @@ impl Plan {
             selected2: None,
             selected3: None,
             selected4: None,
+            gated5: None,
         })
     }
     pub(super) fn parse_complete(r: &mut l::Cursor<'_>, serving: bool) -> Result<Self> {
@@ -144,6 +151,26 @@ impl Plan {
         plan.selected4 = Some(Selected2Plan { hashes });
         Ok(plan)
     }
+    pub(super) fn parse_gated5(r: &mut l::Cursor<'_>) -> Result<Self> {
+        // Preserve the explicitly pinned native4 ancestor and every existing
+        // owner/control/closure check. The successor does not rename that pin.
+        let mut plan = Self::parse_selected4(r)?;
+        r.tag(GATED5_PLAN_TAG)?;
+        let selected = [r.array()?, r.array()?, r.array()?, r.array()?];
+        let pending = match r.byte()? {
+            0 => None,
+            1 => Some([r.array()?, r.array()?, r.array()?]),
+            _ => return Err(Error::Denied),
+        };
+        l::need(
+            selected
+                .iter()
+                .chain(pending.iter().flatten())
+                .all(|h| *h != [0; 32]),
+        )?;
+        plan.gated5 = Some(Gated5Plan { selected, pending });
+        Ok(plan)
+    }
 }
 fn empty() -> Upload {
     Upload {
@@ -176,8 +203,12 @@ pub(super) struct Cache {
     suffix_discoveries: Vec<(PathBuf, usize, p::Id)>,
     fragment: Option<PathBuf>,
     completed_discovery: Option<PathBuf>,
+    gated5: bool,
 }
 impl Cache {
+    pub(super) fn gated5_admitted(&self) -> bool {
+        self.gated5
+    }
     pub(super) fn is_validated_selected_discovery(&self, path: &Path) -> bool {
         self.native3.is_some() && self.fragment.as_deref() == Some(path)
             || self.native4.is_some() && self.completed_discovery.as_deref() == Some(path)
@@ -398,6 +429,11 @@ fn selected4_work_names(send: &[std::ffi::OsString]) -> Result<usize> {
 }
 pub(super) fn selected4_layout(root: &Path) -> Result<RetainedWorkLayout> {
     selected4_work_layout(root).map(|(layout, _)| layout)
+}
+pub(super) fn gated5_layout(root: &Path) -> Result<RetainedWorkLayout> {
+    let (layout, serial) = selected4_work_layout(root)?;
+    l::need(matches!(serial, 5 | 6))?;
+    Ok(layout)
 }
 fn completed_discovery_layout(directory: &Path) -> Result<()> {
     complete_discovery_layout(directory, 4)
@@ -1414,6 +1450,40 @@ pub(super) fn inspect(
             suffix_discoveries.push((directory, width, shape));
         }
     }
+    if let Some(binding) = &plan.gated5 {
+        // Exactly selected5, optionally the UNCOMMITTED candidate6. A newly
+        // written intent cannot excuse provider-committed/local-parent state.
+        l::need(suffix.len() == 1)?;
+        let fifth = suffix.first().ok_or(Error::Denied)?;
+        let metrics = Metrics::default();
+        let statement = checked(fifth.statement.encode())?;
+        let committed = fifth.committed.as_deref().ok_or(Error::Denied)?;
+        l::need(
+            [
+                statement.as_slice(),
+                &fifth.descriptor,
+                &fifth.archive,
+                committed,
+            ]
+            .iter()
+            .zip(binding.selected)
+            .all(|(raw, hash)| p::hash(raw, &metrics) == hash),
+        )?;
+        match (&binding.pending, &pending_suffix) {
+            (None, None) => {}
+            (Some(hashes), Some(sixth)) => {
+                l::need(sixth.committed.is_none() && sixth.statement.native.command_kind == 2)?;
+                let statement = checked(sixth.statement.encode())?;
+                l::need(
+                    [statement.as_slice(), &sixth.descriptor, &sixth.archive]
+                        .iter()
+                        .zip(hashes)
+                        .all(|(raw, hash)| p::hash(raw, &metrics) == *hash),
+                )?;
+            }
+            _ => return Err(Error::Denied),
+        }
+    }
     Ok(Cache {
         manifest,
         inventory,
@@ -1437,6 +1507,7 @@ pub(super) fn inspect(
         suffix_discoveries,
         fragment,
         completed_discovery,
+        gated5: plan.gated5.is_some(),
     })
 }
 
@@ -2974,11 +3045,23 @@ pub(super) fn dispatch(
         // never replay the earlier native-1-only snapshot after this transition.
         return match op {
             32 if body.is_empty() => driver.handle(op, body),
-            3 if gate.version == RetainedVersion::RescueSelected4 => {
+            3 if matches!(
+                gate.version,
+                RetainedVersion::RescueSelected4 | RetainedVersion::RescueGated5
+            ) =>
+            {
                 let cache = gate.rescue.as_ref().ok_or(Error::Denied)?;
                 l::need(
                     selected4_publication_gate(
-                        gate.version,
+                        // Gated5 retains the same authenticated publication
+                        // machinery only after its additional exact parent /
+                        // pending checks. No unbounded version alias is stored.
+                        if gate.version == RetainedVersion::RescueGated5 && cache.gated5_admitted()
+                        {
+                            RetainedVersion::RescueSelected4
+                        } else {
+                            gate.version
+                        },
                         gate.state,
                         driver.sender.pair.capacity,
                         &driver.sender.work,
@@ -3889,6 +3972,50 @@ mod rescue_complete_protection_tests {
     use super::*;
 
     #[test]
+    fn gated5_plan_keeps_exact_historical_and_successor_pins() -> Result<()> {
+        let root = Path::new(l::PRIVATE_S23).join("rescue-01");
+        let mut raw = Vec::new();
+        l::blob(
+            &mut raw,
+            root.join("control/rescue-retained-01/upload-manifest.bin")
+                .as_os_str()
+                .as_encoded_bytes(),
+        )?;
+        raw.extend([1; 32]);
+        raw.extend([2; 32]);
+        raw.extend([3; 32]);
+        l::blob(
+            &mut raw,
+            root.join(format!("p/send/discovery-{}", "11".repeat(32)))
+                .as_os_str()
+                .as_encoded_bytes(),
+        )?;
+        raw.extend([4; 32]);
+        raw.extend(SELECTED4_PLAN_TAG);
+        raw.extend([5; 128]);
+        raw.extend(GATED5_PLAN_TAG);
+        raw.extend([6; 128]);
+        raw.push(1);
+        raw.extend([7; 96]);
+        let mut reader = l::Cursor::new(&raw);
+        let plan = Plan::parse_gated5(&mut reader)?;
+        reader.end()?;
+        assert!(plan.selected4.is_some() && plan.gated5.is_some());
+        assert_eq!(plan.gated5.as_ref().unwrap().selected, [[6; 32]; 4]);
+        assert_eq!(plan.gated5.as_ref().unwrap().pending, Some([[7; 32]; 3]));
+        let mut wrong = raw.clone();
+        let offset = wrong.len() - 97;
+        wrong[offset] = 2;
+        assert!(Plan::parse_gated5(&mut l::Cursor::new(&wrong)).is_err());
+        let mut wrong = raw.clone();
+        let offset = wrong.len() - 96;
+        wrong[offset..offset + 32].fill(0);
+        assert!(Plan::parse_gated5(&mut l::Cursor::new(&wrong)).is_err());
+        assert!(Plan::parse_gated5(&mut l::Cursor::new(&raw[..raw.len() - 1])).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn selected4_fixture_fence_allows_only_parent_to_selected_head() {
         let original = w::NativeBinding {
             parent: [1; 32],
@@ -3921,8 +4048,8 @@ mod rescue_complete_protection_tests {
     }
 
     #[test]
-    fn selected4_suffix_layout_requires_contiguous_bounded_ancestry_and_only_discovery_names()
-    -> Result<()> {
+    fn selected4_suffix_layout_requires_contiguous_bounded_ancestry_and_only_discovery_names(
+    ) -> Result<()> {
         let names = |serial: usize, observations: usize| {
             let mut names = vec![std::ffi::OsString::from("admitted-delivery")];
             names.extend((1..=serial).map(|n| std::ffi::OsString::from(format!("native-{n}"))));
@@ -4154,11 +4281,9 @@ mod rescue_complete_protection_tests {
             providers: [vec![], vec![]],
             ordinary_uploads: None,
         };
-        assert!(
-            legacy
-                .hydrate_ordinary_uploads(&mut delivery, &mut native)
-                .is_err()
-        );
+        assert!(legacy
+            .hydrate_ordinary_uploads(&mut delivery, &mut native)
+            .is_err());
         Ok(())
     }
 
@@ -4720,16 +4845,14 @@ mod rescue_complete_protection_tests {
         assert_eq!(pending.upload[1].members.len(), 3);
         assert_eq!(pending.upload[1].sets.len(), 1);
         assert_eq!(pending.upload[1].receipts.len(), 1);
-        assert!(
-            native2_closure(
-                &previous.closure[1],
-                &statement.closure[1],
-                statement.intents[1],
-                &pending.upload[1],
-                pair.capacity
-            )
-            .is_err()
-        );
+        assert!(native2_closure(
+            &previous.closure[1],
+            &statement.closure[1],
+            statement.intents[1],
+            &pending.upload[1],
+            pair.capacity
+        )
+        .is_err());
         // An absent proof is allowed only with the complete prospective binding;
         // object receipts, exact set material and signed parent/writers stay strict.
         for name in [
@@ -5261,27 +5384,29 @@ mod rescue_complete_protection_tests {
                             &observation,
                         ),
                     )?;
-                    assert!(
-                        selected2_observation(&pair, &transaction, domain, challenge, &observation)
-                            .is_err()
-                    );
+                    assert!(selected2_observation(
+                        &pair,
+                        &transaction,
+                        domain,
+                        challenge,
+                        &observation
+                    )
+                    .is_err());
                 }
                 let mut wrong_pins = Selected2Plan {
                     hashes: pins3.hashes,
                 };
                 wrong_pins.hashes[3][0] ^= 1;
-                assert!(
-                    inspect_native(
-                        &root,
-                        &pair,
-                        &candidate,
-                        [&services[0], &services[1]],
-                        3,
-                        Some(&wrong_pins),
-                        true
-                    )
-                    .is_err()
-                );
+                assert!(inspect_native(
+                    &root,
+                    &pair,
+                    &candidate,
+                    [&services[0], &services[1]],
+                    3,
+                    Some(&wrong_pins),
+                    true
+                )
+                .is_err());
                 let fragment = root
                     .join("send")
                     .join(format!("discovery-{}", "a".repeat(64)));
@@ -5408,30 +5533,26 @@ mod rescue_complete_protection_tests {
                             pending.check_frozen()?;
                         }
                         // An uncertain prepared descendant is never skipped.
-                        assert!(
-                            inspect_native(
-                                &root,
-                                &pair,
-                                &previous,
-                                [&services[0], &services[1]],
-                                serial,
-                                if serial == 4 { Some(&pins) } else { None },
-                                true
-                            )
-                            .is_err()
-                        );
+                        assert!(inspect_native(
+                            &root,
+                            &pair,
+                            &previous,
+                            [&services[0], &services[1]],
+                            serial,
+                            if serial == 4 { Some(&pins) } else { None },
+                            true
+                        )
+                        .is_err());
                         if serial > 4 {
                             let prefix = history[..4].iter().map(Vec::as_slice).collect::<Vec<_>>();
-                            assert!(
-                                inspect_committed_suffix(
-                                    &root,
-                                    &pair,
-                                    [&services[0], &services[1]],
-                                    &prefix,
-                                    serial as usize
-                                )
-                                .is_err()
-                            );
+                            assert!(inspect_committed_suffix(
+                                &root,
+                                &pair,
+                                [&services[0], &services[1]],
+                                &prefix,
+                                serial as usize
+                            )
+                            .is_err());
                         }
                         l::write(&directory.join("committed"), &committed)?;
                         let retained = inspect_native(
@@ -5448,30 +5569,26 @@ mod rescue_complete_protection_tests {
                                 hashes: pins.hashes,
                             };
                             wrong.hashes[3][0] ^= 1;
-                            assert!(
-                                inspect_native(
-                                    &root,
-                                    &pair,
-                                    &previous,
-                                    [&services[0], &services[1]],
-                                    serial,
-                                    Some(&wrong),
-                                    true
-                                )
-                                .is_err()
-                            );
-                            assert!(
-                                inspect_native(
-                                    &root,
-                                    &pair,
-                                    &previous,
-                                    [&services[0], &services[1]],
-                                    serial,
-                                    None,
-                                    true
-                                )
-                                .is_err()
-                            );
+                            assert!(inspect_native(
+                                &root,
+                                &pair,
+                                &previous,
+                                [&services[0], &services[1]],
+                                serial,
+                                Some(&wrong),
+                                true
+                            )
+                            .is_err());
+                            assert!(inspect_native(
+                                &root,
+                                &pair,
+                                &previous,
+                                [&services[0], &services[1]],
+                                serial,
+                                None,
+                                true
+                            )
+                            .is_err());
                         }
                         previous = native;
                         previous_tx = transaction;
@@ -5526,14 +5643,12 @@ mod rescue_complete_protection_tests {
                             .iter()
                             .map(|(_, bytes)| (p::hash(bytes, &metrics), bytes.to_vec()))
                             .collect();
-                        assert!(
-                            s19::existing_discovery(
-                                &root.join("send"),
-                                &control_map,
-                                pair.capacity
-                            )?
-                            .is_none()
-                        );
+                        assert!(s19::existing_discovery(
+                            &root.join("send"),
+                            &control_map,
+                            pair.capacity
+                        )?
+                        .is_none());
                         let discovery = root.join("send").join(format!("discovery-{serial:064x}"));
                         fixture_discovery(&root, &discovery, &controls)?;
                         inspect_complete_discovery(&root, &pair, &discovery, &controls)?;
@@ -5558,15 +5673,13 @@ mod rescue_complete_protection_tests {
                         // Control ordering is canonical digest order, independent
                         // of the caller's list order.
                         inspect_complete_discovery(&root, &pair, &discovery, &reversed)?;
-                        assert!(
-                            inspect_complete_discovery(
-                                &root,
-                                &pair,
-                                &discovery,
-                                &controls[..controls.len() - 1]
-                            )
-                            .is_err()
-                        );
+                        assert!(inspect_complete_discovery(
+                            &root,
+                            &pair,
+                            &discovery,
+                            &controls[..controls.len() - 1]
+                        )
+                        .is_err());
                     }
                     let cache = Cache {
                         manifest: Manifest {
@@ -5596,6 +5709,7 @@ mod rescue_complete_protection_tests {
                         suffix_discoveries: vec![],
                         fragment: None,
                         completed_discovery: None,
+                        gated5: false,
                     };
                     assert_eq!(cache.selected_serial(), 7);
                     assert_eq!(
@@ -5738,17 +5852,15 @@ mod rescue_complete_protection_tests {
         }
         assert_eq!(observations, [false, true]);
         assert!(repeated);
-        assert!(
-            complete_discovery_attempt(
-                &mut state,
-                true,
-                false,
-                &mut repeated,
-                &[],
-                |_| -> Result<()> { panic!("third discovery must not read providers") }
-            )
-            .is_err()
-        );
+        assert!(complete_discovery_attempt(
+            &mut state,
+            true,
+            false,
+            &mut repeated,
+            &[],
+            |_| -> Result<()> { panic!("third discovery must not read providers") }
+        )
+        .is_err());
         let mut probe_state = DiscoveryState::Pending;
         let mut probe_repeat = false;
         complete_discovery_attempt(
@@ -5764,17 +5876,15 @@ mod rescue_complete_protection_tests {
         )
         .unwrap();
         assert!(probe_state == DiscoveryState::Ready && !probe_repeat);
-        assert!(
-            complete_discovery_attempt(
-                &mut probe_state,
-                true,
-                true,
-                &mut probe_repeat,
-                &[],
-                |_| -> Result<()> { panic!("probe permits only its initial discovery") }
-            )
-            .is_err()
-        );
+        assert!(complete_discovery_attempt(
+            &mut probe_state,
+            true,
+            true,
+            &mut probe_repeat,
+            &[],
+            |_| -> Result<()> { panic!("probe permits only its initial discovery") }
+        )
+        .is_err());
         for (complete, probe, initial, body) in [
             (true, true, DiscoveryState::Ready, vec![]),
             (false, false, DiscoveryState::Ready, vec![]),
@@ -5783,17 +5893,15 @@ mod rescue_complete_protection_tests {
         ] {
             let mut state = initial;
             let mut repeated = false;
-            assert!(
-                complete_discovery_attempt(
-                    &mut state,
-                    complete,
-                    probe,
-                    &mut repeated,
-                    &body,
-                    |_| -> Result<()> { panic!("refused discovery must not read providers") }
-                )
-                .is_err()
-            );
+            assert!(complete_discovery_attempt(
+                &mut state,
+                complete,
+                probe,
+                &mut repeated,
+                &body,
+                |_| -> Result<()> { panic!("refused discovery must not read providers") }
+            )
+            .is_err());
         }
     }
 
@@ -5808,17 +5916,15 @@ mod rescue_complete_protection_tests {
             });
         assert_eq!(response, Err(Error::StorageUnavailable));
         assert!(repeated && state == DiscoveryState::Failed);
-        assert!(
-            complete_discovery_attempt(
-                &mut state,
-                true,
-                false,
-                &mut repeated,
-                &[],
-                |_| -> Result<()> { panic!("failed repeated snapshot cannot be replayed") }
-            )
-            .is_err()
-        );
+        assert!(complete_discovery_attempt(
+            &mut state,
+            true,
+            false,
+            &mut repeated,
+            &[],
+            |_| -> Result<()> { panic!("failed repeated snapshot cannot be replayed") }
+        )
+        .is_err());
     }
 
     #[test]
@@ -5919,12 +6025,10 @@ mod rescue_complete_protection_tests {
         });
         assert!(result.is_err());
         use std::os::unix::fs::FileTypeExt;
-        assert!(
-            std::fs::symlink_metadata(&socket)
-                .unwrap()
-                .file_type()
-                .is_socket()
-        );
+        assert!(std::fs::symlink_metadata(&socket)
+            .unwrap()
+            .file_type()
+            .is_socket());
         drop(replacement);
         std::fs::remove_file(&socket).unwrap();
         std::fs::remove_dir(&root).unwrap();
@@ -6082,6 +6186,7 @@ mod rescue_partial_upload_tests {
                 suffix_discoveries: vec![],
                 fragment: None,
                 completed_discovery: None,
+                gated5: false,
             },
             body,
         )
@@ -6123,15 +6228,13 @@ mod rescue_partial_upload_tests {
         let mut foreign = members.clone();
         foreign[1] = [4; 140];
         assert!(match_inventory(foreign, sets.clone(), members.clone(), sets.clone()).is_err());
-        assert!(
-            match_inventory(
-                members[..2].to_vec(),
-                sets.clone(),
-                members.clone(),
-                sets.clone()
-            )
-            .is_err()
-        );
+        assert!(match_inventory(
+            members[..2].to_vec(),
+            sets.clone(),
+            members.clone(),
+            sets.clone()
+        )
+        .is_err());
         let duplicated = vec![[1; 140], [1; 140], [3; 140]];
         assert!(
             match_inventory(duplicated.clone(), sets.clone(), duplicated, sets.clone()).is_err()

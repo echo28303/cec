@@ -9,6 +9,8 @@ use std::{
     os::fd::AsRawFd,
     time::{SystemTime, UNIX_EPOCH},
 };
+#[path = "s23_observer_fixture.rs"]
+mod observer_fixture;
 #[path = "s23_retained_upload.rs"]
 mod retained_upload;
 #[path = "s23_service_workload.rs"]
@@ -181,7 +183,7 @@ fn authority_reserve_allowed(root: &Path, reserve: u64) -> bool {
 }
 
 fn selected4_financial_listener(role: u8, root: &Path, capacity: w::Capacity) -> bool {
-    role == 26
+    matches!(role, 26 | 30)
         && root == Path::new(l::PRIVATE_S23).join("rescue-01/p")
         && capacity == w::Capacity::S18LabV1
 }
@@ -1123,6 +1125,7 @@ enum RetainedVersion {
     RescueSelected2,
     RescueSelected3,
     RescueSelected4,
+    RescueGated5,
 }
 
 fn retained_ready_marker(post_bootstrap: bool, version: RetainedVersion) -> &'static [u8] {
@@ -1132,6 +1135,7 @@ fn retained_ready_marker(post_bootstrap: bool, version: RetainedVersion) -> &'st
         RetainedVersion::RescueSelected2 => b"S23_RESCUE_SELECTED_HISTORY_COORDINATOR_READY\n",
         RetainedVersion::RescueSelected3 => b"S23_RESCUE_SELECTED_HISTORY3_COORDINATOR_READY\n",
         RetainedVersion::RescueSelected4 => b"S23_RESCUE_SELECTED_HISTORY4_COORDINATOR_READY\n",
+        RetainedVersion::RescueGated5 => b"S23_GATED_SELECTED5_COORDINATOR_READY\n",
         RetainedVersion::DescriptorRetry => {
             b"S23_RETAINED_DESCRIPTOR_RETRY_COORDINATOR_AUTHENTICATED\n"
         }
@@ -1153,6 +1157,10 @@ fn retained_bootstrap_layout(
 ) -> Result<RetainedWorkLayout> {
     if version == RetainedVersion::RescueUpload {
         return retained_upload::layout(root, post_bootstrap);
+    }
+    if version == RetainedVersion::RescueGated5 {
+        l::need(post_bootstrap)?;
+        return retained_upload::gated5_layout(root);
     }
     if version == RetainedVersion::RescueSelected4 {
         l::need(post_bootstrap)?;
@@ -1180,7 +1188,8 @@ fn retained_bootstrap_layout(
         RetainedVersion::RescueComplete => return Err(Error::Denied),
         RetainedVersion::RescueSelected2
         | RetainedVersion::RescueSelected3
-        | RetainedVersion::RescueSelected4 => {
+        | RetainedVersion::RescueSelected4
+        | RetainedVersion::RescueGated5 => {
             return Err(Error::Denied);
         }
     };
@@ -1965,7 +1974,9 @@ fn retained(
     let carrier = r.path()?;
     let recipient_carrier = r.path()?;
     let evidence = r.path()?;
-    let rescue_plan = if version == RetainedVersion::RescueSelected4 {
+    let rescue_plan = if version == RetainedVersion::RescueGated5 {
+        Some(retained_upload::Plan::parse_gated5(r)?)
+    } else if version == RetainedVersion::RescueSelected4 {
         Some(retained_upload::Plan::parse_selected4(r)?)
     } else if version == RetainedVersion::RescueSelected3 {
         Some(retained_upload::Plan::parse_selected3(r)?)
@@ -2193,6 +2204,7 @@ fn retained(
                     | RetainedVersion::RescueSelected2
                     | RetainedVersion::RescueSelected3
                     | RetainedVersion::RescueSelected4
+                    | RetainedVersion::RescueGated5
             ) {
                 retained_upload::complete_evidence_path(&evidence, true)?;
             } else {
@@ -2365,6 +2377,7 @@ fn local_dispatch(
                 | RetainedVersion::RescueSelected2
                 | RetainedVersion::RescueSelected3
                 | RetainedVersion::RescueSelected4
+                | RetainedVersion::RescueGated5
         )
     }) {
         return retained_upload::dispatch(
@@ -2423,6 +2436,9 @@ pub(super) fn run(raw: &[u8]) -> Result<()> {
     let mut r = l::Cursor::new(raw);
     r.tag(TAG)?;
     let role = r.byte()?;
+    if role == 29 {
+        return observer_fixture::prepare(&mut r);
+    }
     if role == 15 {
         return service_workload::run(&mut r);
     }
@@ -2466,7 +2482,7 @@ pub(super) fn run(raw: &[u8]) -> Result<()> {
         l::is_s23_path(&root)
             && matches!(
                 role,
-                1 | 3 | 4 | 5 | 7 | 9 | 11 | 13 | 18 | 21 | 23 | 24 | 26
+                1 | 3 | 4 | 5 | 7 | 9 | 11 | 13 | 18 | 21 | 23 | 24 | 26 | 30
             ),
     )?;
     pndr_mailbox::private_root(&root)?;
@@ -2474,7 +2490,7 @@ pub(super) fn run(raw: &[u8]) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound))?;
     // Original public contact records/factors may already be present. Require
     // exact fresh mutable outputs; never enumerate, delete or reset other inputs.
-    if !matches!(role, 4 | 5 | 7 | 9 | 11 | 18 | 21 | 23 | 24 | 26)
+    if !matches!(role, 4 | 5 | 7 | 9 | 11 | 18 | 21 | 23 | 24 | 26 | 30)
         && !selected_cold_root(role, &root)
     {
         for name in [
@@ -2531,6 +2547,7 @@ pub(super) fn run(raw: &[u8]) -> Result<()> {
         23 => retained(&mut r, &root, true, RetainedVersion::RescueSelected2)?,
         24 => retained(&mut r, &root, true, RetainedVersion::RescueSelected3)?,
         26 => retained(&mut r, &root, true, RetainedVersion::RescueSelected4)?,
+        30 => retained(&mut r, &root, true, RetainedVersion::RescueGated5)?,
         _ => return Err(Error::Invalid),
     };
     let deadline = Instant::now() + Duration::from_secs(900);
@@ -2997,17 +3014,15 @@ mod tests {
             && upload.sets.len() == 1
             && upload.receipts.len() == 1));
         let mut aliases = std::collections::BTreeSet::new();
-        assert!(
-            retained_admission_scope(
-                &fixture.dirs[0],
-                3,
-                [&fixture.catalogs[1][0], &fixture.catalogs[0][1]],
-                fixture.puts[0],
-                fixture.sponsors[0],
-                &mut aliases
-            )
-            .is_err()
-        );
+        assert!(retained_admission_scope(
+            &fixture.dirs[0],
+            3,
+            [&fixture.catalogs[1][0], &fixture.catalogs[0][1]],
+            fixture.puts[0],
+            fixture.sponsors[0],
+            &mut aliases
+        )
+        .is_err());
         Ok(())
     }
 
@@ -3076,8 +3091,8 @@ mod tests {
     }
 
     #[test]
-    fn retained_postupload_fresh_discovery_requires_exact_original_and_delivery_uploads()
-    -> Result<()> {
+    fn retained_postupload_fresh_discovery_requires_exact_original_and_delivery_uploads(
+    ) -> Result<()> {
         let fixture = AdmissionFixture::new()?;
         let admissions = fixture.check()?;
         let original = DiscoveryFixture::new()?;
@@ -3189,25 +3204,23 @@ mod tests {
         assert!(layout.postupload && layout.discoveries.len() == 2);
         // Each named discovery must independently pass the existing exact
         // original-intent check; an empty second directory cannot be trusted.
-        assert!(
-            check_retained_discovery(
-                &second,
-                &fixture.native,
-                &fixture.original,
-                &fixture.backend,
-                &fixture.statement,
-                w::Capacity::S18LabV1
-            )
-            .is_err()
-        );
+        assert!(check_retained_discovery(
+            &second,
+            &fixture.native,
+            &fixture.original,
+            &fixture.backend,
+            &fixture.statement,
+            w::Capacity::S18LabV1
+        )
+        .is_err());
         std::fs::remove_dir(recv).unwrap();
         assert!(retained_bootstrap_layout(&fixture.root, true, RetainedVersion::Original).is_err());
         Ok(())
     }
 
     #[test]
-    fn retained_outage_guarded_layout_requires_exactly_three_authenticated_discoveries()
-    -> Result<()> {
+    fn retained_outage_guarded_layout_requires_exactly_three_authenticated_discoveries(
+    ) -> Result<()> {
         use std::os::unix::fs::DirBuilderExt;
         let fixture = DiscoveryFixture::new()?;
         let check = |version| retained_bootstrap_layout(&fixture.root, true, version);
@@ -3921,24 +3934,22 @@ mod tests {
 
     #[test]
     fn retained_discovery_rejects_unknown_entries_metadata_and_foreign_plan() -> Result<()> {
-        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::os::unix::fs::{symlink, PermissionsExt};
         let fixture = DiscoveryFixture::new()?;
         fixture.check()?;
         let extra = fixture.dir.join("owner-0/unknown");
         std::fs::write(&extra, b"x").unwrap();
         assert!(fixture.check().is_err());
         std::fs::remove_file(extra).unwrap();
-        assert!(
-            check_retained_discovery(
-                &fixture.dir,
-                &fixture.native,
-                &fixture.root.join("foreign-original"),
-                &fixture.backend,
-                &fixture.statement,
-                w::Capacity::S18LabV1
-            )
-            .is_err()
-        );
+        assert!(check_retained_discovery(
+            &fixture.dir,
+            &fixture.native,
+            &fixture.root.join("foreign-original"),
+            &fixture.backend,
+            &fixture.statement,
+            w::Capacity::S18LabV1
+        )
+        .is_err());
         let control = fixture.dir.join("control-0");
         std::fs::set_permissions(&control, std::fs::Permissions::from_mode(0o640)).unwrap();
         assert!(fixture.check().is_err());

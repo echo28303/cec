@@ -1,9 +1,11 @@
 """Public component controls; no Tor, native service or private runtime reads."""
 import json
+import copy
 import hashlib
 from contextlib import ExitStack
 from pathlib import Path
 import socket
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -903,6 +905,421 @@ class FreshRepairSelectionTests(unittest.TestCase):
             service.host(self.roots[0] / 't', self.roots[0] / 'mapping.json',
                          1800, False, config_generation=3, tor_repair_pin=self.pin)
         self.repair.assert_not_called()
+
+
+
+class ConfigureOnlyTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = self.enterContext(tempfile.TemporaryDirectory(prefix='ctc-'))
+        self.root = Path(self.directory)
+        self.state = self.root / 't'
+        self.state.mkdir(mode=0o700)
+        self.origin = self.root / 'origin.json'
+        GatedSelectionTests.write(self.origin, {
+            'schema': 'cec-pndr-s23-gated-disposable-origin-v1',
+            'root': str(self.root), 'created_before_tor': True})
+        self.enterContext(patch.object(service.tor, 'GATED_FRESH_ROOT', self.root))
+
+    def test_exact_fresh_configure_namespace_has_no_start_and_rejects_reentry(self):
+        with patch.object(service.tor, 'namespace_command', return_value=['bwrap']) as namespace, \
+             patch.object(service.subprocess, 'run', return_value=SimpleNamespace(returncode=0)) as run:
+            digest = GatedSelectionTests.digest(self.origin)
+            self.assertEqual(service.tor.configure_fresh(self.state, digest), 0)
+            namespace.assert_called_once_with(self.state, service.tor.REPAIR_PIN)
+            command = run.call_args.args[0]
+            self.assertEqual(command[-4:], ['--inside', '--gated-configure-only', '--origin-sha256', digest])
+            self.assertNotIn('start', command)
+            (self.state / 'retained').write_bytes(b'preserve')
+            with self.assertRaisesRegex(RuntimeError, 'TOR_GATED_CONFIGURE_NOT_FRESH'):
+                service.tor.configure_fresh(self.state, digest)
+            with self.assertRaisesRegex(RuntimeError, 'TOR_GATED_CONFIGURE_SCOPE'):
+                service.tor.configure_fresh(self.root, digest)
+            self.assertEqual(run.call_count, 1)
+
+    def test_shared_generator_initializes_configures_and_verifies_only(self):
+        upstream = Path('/tools/chutney/networks/hs-v3-min')
+        actual_read = Path.read_text
+        calls = []
+        def chutney(*args, **kwargs):
+            calls.append(args)
+            if args[0] == 'configure':
+                for index, tag in enumerate('aaaarrrch'):
+                    node = self.state / f'net/nodes/{index:03}{tag}'
+                    node.mkdir(parents=True)
+                    (node / 'torrc').write_text('Sandbox 1\nSocksPort 0\nHiddenServicePort 80 old\n')
+        with patch.object(service.tor, 'RUN', self.state), \
+             patch.object(Path, 'read_text', autospec=True, side_effect=lambda path, *args, **kwargs:
+                'Authority.getN(4) + NonExitRelay.getN(3)' if path == upstream else actual_read(path, *args, **kwargs)), \
+             patch.object(service.subprocess, 'run') as run:
+            service.tor.configure(chutney)
+        self.assertEqual([call[0] for call in calls], ['init', 'configure'])
+        self.assertEqual(run.call_count, 9)
+        self.assertTrue(all('--verify-config' in call.args[0] for call in run.call_args_list))
+        self.assertTrue((self.state / 'reviewed-config.json').exists())
+        self.assertFalse((self.state / 'backend.sock').exists())
+        self.assertFalse((self.state / 'roundtrip.json').exists())
+
+    def test_configure_only_inside_returns_before_backend_or_service_start(self):
+        def connection(family, *_):
+            self.assertIn(family, (socket.AF_INET, socket.AF_INET6))
+            stream = MagicMock()
+            stream.__enter__.return_value = stream
+            stream.connect.side_effect = OSError('expected isolated egress denial')
+            return stream
+        with patch.object(service.tor, 'RUN', self.state), \
+             patch.object(service.socket, 'if_nameindex', return_value=[(1, 'lo')]), \
+             patch.object(Path, 'read_text', return_value='header\n'), \
+             patch.object(Path, 'exists', return_value=False), \
+             patch.object(service.socket, 'socket', side_effect=connection) as sockets, \
+             patch.object(service.tor, 'fresh_origin') as origin, \
+             patch.object(service.tor, 'configure') as configure, \
+             patch.object(service.tor, 'roundtrip') as roundtrip:
+            self.assertEqual(service.tor.inside(True, 'a' * 64), 0)
+        origin.assert_called_once_with(Path('/gated-origin.json'), 'a' * 64)
+        configure.assert_called_once()
+        self.assertEqual(sockets.call_count, 2)
+        roundtrip.assert_not_called()
+
+
+class GatedSelectionTests(unittest.TestCase):
+    """Disposable DATA fixtures; no retained reads, Tor processes or namespaces."""
+    def setUp(self):
+        import cec_s23_gated_tor as gate
+        self.gate = gate
+        self.directory = self.enterContext(tempfile.TemporaryDirectory(prefix='cgt-'))
+        self.base = Path(self.directory)
+        self.original = self.base / 'r'
+        self.disposable = self.base / 'q'
+        self.pin = self.base / 'repair.json'
+        (self.base / 'scripts').mkdir()
+        for name in gate.SOURCES:
+            (self.base / name).write_bytes((Path(service.__file__).parent.parent / name).read_bytes())
+        tool = self.base / '.local/tools/s23-acquisition/chutney/lib/chutney/main.py'
+        tool.parent.mkdir(parents=True)
+        tool.write_bytes(b'synthetic reviewed tool source')
+        self.enterContext(patch.object(gate, 'WORKSPACE', self.base))
+        self.enterContext(patch.object(gate, 'TOOL_ALIASES', {}))
+        self.enterContext(patch.object(gate, 'TOOL_SHA256', {
+            'chutney/lib/chutney/main.py': self.digest(tool)}))
+        self.write(self.pin, {'reviewed': 'synthetic'})
+        self.profiles = {}
+        self.records = {}
+        for phase, root in (('observer', self.original), ('qualification', self.disposable)):
+            root.mkdir(mode=0o700)
+            state = root / 't'
+            state.mkdir(mode=0o700)
+            profile = {'selection': root / 'selection.json', 'root': root,
+                'state': state, 'backends_file': root / 'mapping.json',
+                'runtime_config': root / 'runtime.json', 'runtime_selection': root / 'origin.json',
+                'control_name': 'gated-observe-01' if phase == 'observer' else 'gated-qualify-01',
+                'mapping_generation': 9 if phase == 'observer' else 1,
+                'service_mapping_generation': 8 if phase == 'observer' else 1,
+                'full_starts': 1 if phase == 'observer' else 2}
+            self.profiles[phase] = profile
+            if phase == 'observer':
+                mapping = {str(port): str(root / 'p' / role / 'm.sock')
+                           for port, role in ((81, 'sa'), (82, 'ra'), (83, 'sb'), (84, 'rb'))}
+                mapping.update({'85': str(root / 'a/v000/api.sock'), '86': str(root / 'u/public.sock')})
+                selection = {'schema': 'cec-pndr-s23-executable-selection-v1',
+                             'run': str(root / 'n'),
+                             'reviewed_selection_file': 'runtime-selection-review-renewed-05.json'}
+                self.write(profile['runtime_selection'], selection)
+                runtime = {'schema': 'cec-pndr-s23-rescue-runtime-v1', 'root': str(root),
+                    'run': str(root / 'n'), 'private_api_root': str(root / 'a'),
+                    'tor_state': str(state), 'tor_backends_file': str(profile['backends_file']),
+                    'mapping_generation': 9, 'service_mapping_generation': 8,
+                    'runtime_selection': str(profile['runtime_selection']),
+                    'runtime_selection_sha256': self.digest(profile['runtime_selection']),
+                    'tor_repair_pin': str(self.pin), 'tor_repair_pin_sha256': self.digest(self.pin)}
+            else:
+                mapping = {str(port): str(root / 'p' / role / 'm.sock')
+                           for port, role in ((81, 'sa'), (82, 'ra'), (83, 'sb'), (84, 'rb'))}
+                mapping.update({'85': str(root / 'a/v000/api.sock'), '86': str(root / 'u/public.sock')})
+                self.write(profile['runtime_selection'], {
+                    'schema': 'cec-pndr-s23-gated-disposable-origin-v1',
+                    'root': str(root), 'created_before_tor': True})
+                runtime = {'schema': 'cec-pndr-s23-gated-disposable-runtime-v1',
+                           'root': str(root), 'state': str(state),
+                           'backends_file': str(profile['backends_file'])}
+            self.write(profile['runtime_config'], runtime)
+            self.write(profile['backends_file'], mapping)
+            (state / ('service-backends-v9.json' if phase == 'observer' else
+                      'service-backends.json')).write_bytes(profile['backends_file'].read_bytes())
+            self.records[phase] = {'schema': 'cec-pndr-s23-gated-tor-selection-v1', 'phase': phase,
+                **{name: str(profile[name]) for name in ('root', 'state', 'backends_file',
+                   'runtime_config', 'runtime_selection')},
+                **{name: profile[name] for name in ('control_name', 'mapping_generation',
+                   'service_mapping_generation', 'full_starts')},
+                'config_generation': 3, 'seconds': 1800, 'ports': [81, 83],
+                'refresh_restarts_per_start': 1, 'tor_repair_pin': str(self.pin),
+                'repaired_tor_sha256': gate.TOR_SHA256,
+                **{name + '_sha256': self.digest(profile[field]) for name, field in
+                   (('backends', 'backends_file'), ('runtime_config', 'runtime_config'),
+                    ('runtime_selection', 'runtime_selection'))},
+                'tor_repair_pin_sha256': self.digest(self.pin),
+                'source_sha256': {name: self.digest(Path(service.__file__).parent.parent / name)
+                                  for name in gate.SOURCES}}
+            self.write(profile['selection'], self.records[phase])
+        for name, value in (('ORIGINAL', self.original), ('DISPOSABLE', self.disposable),
+                            ('REPAIR', self.pin), ('PROFILES', self.profiles)):
+            self.enterContext(patch.object(gate, name, value))
+        self.repair = self.enterContext(patch.object(service.tor, 'repair_executable',
+            return_value=self.base / gate.TOR_SHA256))
+        self.listeners = []
+        self.addCleanup(lambda: [stream.close() for stream in self.listeners])
+
+    @staticmethod
+    def write(path, value):
+        path.write_text(json.dumps(value, sort_keys=True) + '\n')
+        path.chmod(0o600)
+
+    @staticmethod
+    def digest(path):
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    def admit(self, phase='observer'):
+        profile = self.profiles[phase]
+        return self.gate.admit(profile['selection'], self.digest(profile['selection']))
+
+    def test_exact_profiles_bind_all_inputs_and_fixed_argument_types(self):
+        for phase in self.profiles:
+            profile = self.profiles[phase]
+            record = self.admit(phase)
+            args = dict(seconds=1800, prepare=False, control_name=profile['control_name'],
+                mapping_generation=profile['mapping_generation'], config_generation=3,
+                state=profile['state'], endpoints=profile['backends_file'])
+            self.gate.arguments(record, **args)
+            for change in ({'seconds': 1801}, {'seconds': True}, {'prepare': 0},
+                    {'mapping_generation': True}, {'mapping_generation': 8},
+                    {'config_generation': 2}, {'control_name': 'service-control-99'},
+                    {'state': self.original}, {'endpoints': self.pin}):
+                with self.subTest(phase=phase, change=change), self.assertRaisesRegex(
+                        RuntimeError, 'TOR_GATED_ARGUMENTS'):
+                    self.gate.arguments(record, **(args | change))
+
+    def test_wrong_manifest_or_digest_cannot_enter_candidate(self):
+        profile = self.profiles['observer']
+        for path, digest in ((self.pin, self.digest(self.pin)),
+                             (profile['selection'], '0' * 64), (None, None)):
+            with self.assertRaisesRegex(RuntimeError, 'TOR_GATED_'):
+                self.gate.admit(path, digest)
+
+    def test_changed_profile_source_mapping_runtime_and_binary_refuse(self):
+        profile = self.profiles['observer']
+        original = self.records['observer']
+        for changes in ({'root': str(self.disposable)}, {'mapping_generation': 8},
+                        {'service_mapping_generation': 9}, {'full_starts': 2},
+                        {'full_starts': True}, {'ports': [81, 83, 85]}, {'ports': [81.0, 83]},
+                        {'source_sha256': dict.fromkeys(self.gate.SOURCES, '0' * 64)},
+                        {'backends_sha256': '0' * 64}, {'runtime_config_sha256': '0' * 64},
+                        {'runtime_selection_sha256': '0' * 64}, {'tor_repair_pin_sha256': '0' * 64},
+                        {'unknown_authority': True}):
+            self.write(profile['selection'], original | changes)
+            with self.subTest(changes=changes), self.assertRaisesRegex(RuntimeError, 'TOR_GATED_'):
+                self.admit()
+        self.write(profile['selection'], original)
+        self.repair.return_value = self.base / ('0' * 64)
+        with self.assertRaisesRegex(RuntimeError, 'TOR_GATED_BINARY'):
+            self.admit()
+
+    def test_changed_retained_tool_source_refuses(self):
+        tool = self.base / '.local/tools/s23-acquisition/chutney/lib/chutney/main.py'
+        tool.write_bytes(b'changed tool source')
+        with self.assertRaisesRegex(RuntimeError, 'TOR_GATED_SOURCE'):
+            self.admit()
+
+    def financial_fixture(self, name):
+        phase, index, work, protected, capture = self.gate.FINANCIAL[name]
+        old = self.profiles['observer']
+        profile = {**old, 'selection': self.original / f'{name}-selection.json',
+                   'control_name': {'completion19': 'gated-complete-19',
+                                    'receive20': 'gated-receive-20', 'cold21': 'gated-cold-21'}[name],
+                   'authority_phase': phase, 'debit_index': index, 'workload_seconds': work,
+                   'seconds': protected, 'outer_capture_seconds': capture,
+                   'ports': list(service.PORTS)}
+        self.profiles[name] = profile
+        controller = self.base / 'controller.py'
+        controller.write_bytes(b'synthetic reviewed controller source')
+        authority_path = self.base / 'authority.json'
+        self.enterContext(patch.object(self.gate, 'CONTROLLER', controller))
+        self.enterContext(patch.object(self.gate, 'AUTHORITY', authority_path))
+        selection = json.loads(profile['runtime_selection'].read_bytes())
+        selection['reviewed_selection_file'] = 'runtime-selection-review-gated-completion-01.json'
+        self.write(profile['runtime_selection'], selection)
+        config = json.loads(profile['runtime_config'].read_bytes())
+        config['runtime_selection_sha256'] = self.digest(profile['runtime_selection'])
+        self.write(profile['runtime_config'], config)
+        record = self.records['observer'] | {
+            'phase': name, 'control_name': profile['control_name'], 'seconds': protected,
+            'ports': list(service.PORTS), 'debit_index': index, 'workload_seconds': work,
+            'outer_capture_seconds': capture, 'authority_file': str(authority_path),
+            'controller_file': str(controller), 'controller_sha256': self.digest(controller),
+            'candidate_sha256': 'c' * 64, 'execution_sources_sha256': 'd' * 64,
+            'runtime_selection_sha256': self.digest(profile['runtime_selection']),
+            'runtime_config_sha256': self.digest(profile['runtime_config'])}
+        bindings = {key: record[key] for key in ('runtime_config_sha256',
+            'runtime_selection_sha256', 'candidate_sha256', 'execution_sources_sha256')}
+        admission = {'schema': 'cec-pndr-s23-gated-phase-admission-v1', 'phase': phase,
+            'continuation_index': index, 'phase_limits_seconds': [work, protected, capture],
+            'bindings': bindings, 'independent_review_resolved': True,
+            'automatic_retry_authorized': False, 'payment_submissions_authorized': 0}
+        encoded = (json.dumps(admission, sort_keys=True, separators=(',', ':')) + '\n').encode()
+        authority = {'schema': 'cec-pndr-s23-gated-authority-v1',
+            'selected_root': 'C/.local/CEC-PNDR/S23/attempt-01/rescue-01',
+            'state': 'RUNNING', 'execution_authorized': True, 'phase': phase,
+            'retained_continuations': {'maximum': 21, 'debited': index},
+            'payment_submissions_authorized': 0, 'completion_invocations_maximum': 1,
+            'bindings': bindings, 'events': [{} for _ in range(index - 17)] + [
+                {'phase': phase, 'admission': admission, 'admission_sha256': hashlib.sha256(encoded).hexdigest(),
+                 'result': None, 'result_sha256': None}]}
+        self.write(authority_path, authority)
+        record['authority_sha256'] = self.digest(authority_path)
+        self.records[name] = record
+        self.write(profile['selection'], record)
+        return record, authority
+
+    def test_financial_profiles_bind_reserved_phase_debit_controller_and_protected_bounds(self):
+        for name in self.gate.FINANCIAL:
+            with self.subTest(phase=name):
+                record, authority = self.financial_fixture(name)
+                self.assertEqual(self.admit(name), record)
+                self.gate.financial_authority(authority, record)
+                self.assertLessEqual(record['seconds'], service.RETAINED_SECONDS)
+                self.assertEqual(record['seconds'], record['workload_seconds'] + 1260)
+                self.assertEqual(record['full_starts'], 1)
+                for changes in ({'phase': 'provider-observation'}, {'state': 'READY'},
+                        {'execution_authorized': False}, {'completion_invocations_maximum': 2},
+                        {'retained_continuations': {'maximum': 22, 'debited': record['debit_index']}},
+                        {'retained_continuations': {'maximum': 21, 'debited': 18}},
+                        {'bindings': authority['bindings'] | {'candidate_sha256': 'e' * 64}}):
+                    with self.assertRaisesRegex(RuntimeError, 'TOR_GATED_AUTHORITY'):
+                        self.gate.financial_authority(authority | changes, record)
+                changed = copy.deepcopy(authority)
+                changed['events'][-1]['admission']['continuation_index'] += 1
+                with self.assertRaisesRegex(RuntimeError, 'TOR_GATED_AUTHORITY'):
+                    self.gate.financial_authority(changed, record)
+                changed = copy.deepcopy(authority)
+                changed['events'][-1]['result'] = {'status': 'PASS'}
+                with self.assertRaisesRegex(RuntimeError, 'TOR_GATED_AUTHORITY'):
+                    self.gate.financial_authority(changed, record)
+
+    def test_namespace_rechecks_exact_sources_binary_and_all_data_pins(self):
+        real_check = self.gate.checked_bytes
+        def checked(path, maximum, digest=None, private=True):
+            if str(path) == '/tools/tor-0.4.9.14/src/app/tor':
+                self.assertEqual(digest, self.gate.TOR_SHA256)
+                return b'synthetic already-pinned executable'
+            return real_check(path, maximum, digest, private)
+        profile = self.profiles['observer']
+        with patch.object(self.gate, 'source_bytes') as source, \
+             patch.object(self.gate, 'checked_bytes', side_effect=checked):
+            record = self.gate.admit(profile['selection'], self.digest(profile['selection']), inside=True)
+        self.assertEqual(record, self.records['observer'])
+        self.assertEqual([call.args[0] for call in source.call_args_list],
+            [Path('/' + Path(name).name) for name in self.gate.SOURCES] +
+            [Path('/tools/chutney/lib/chutney/main.py')])
+        self.repair.assert_not_called()
+
+    def test_forged_runtime_labels_do_not_replace_exact_runtime_relations(self):
+        profile = self.profiles['observer']
+        config = json.loads(profile['runtime_config'].read_bytes())
+        for changes in ({'root': str(self.disposable)}, {'mapping_generation': 8},
+                        {'service_mapping_generation': 9}, {'runtime_selection_sha256': '0' * 64}):
+            self.write(profile['runtime_config'], config | changes)
+            self.write(profile['selection'], self.records['observer'] | {
+                'runtime_config_sha256': self.digest(profile['runtime_config'])})
+            with self.subTest(changes=changes), self.assertRaisesRegex(RuntimeError, 'TOR_GATED_RUNTIME'):
+                self.admit()
+
+    def test_only_sender_sockets_are_mounted_and_no_lifetime_margin_is_added(self):
+        for phase, profile in self.profiles.items():
+            mapping = json.loads(profile['backends_file'].read_bytes())
+            for port in (81, 83):
+                path = Path(mapping[str(port)])
+                path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                stream = socket.socket(socket.AF_UNIX)
+                stream.bind(str(path))
+                path.chmod(0o600)
+                stream.listen(1)
+                self.listeners.append(stream)
+            with patch.object(service.tor, 'namespace_command', return_value=['bwrap']), \
+                 patch.object(service.subprocess, 'run', return_value=SimpleNamespace(returncode=0)) as run:
+                self.assertEqual(service.host(profile['state'], profile['backends_file'],
+                    1800, False, profile['control_name'], profile['mapping_generation'], 3,
+                    gated_selection=profile['selection'], gated_sha256=self.digest(profile['selection'])), 0)
+            command = run.call_args.args[0]
+            destinations = [command[index + 2] for index, value in enumerate(command) if value == '--ro-bind']
+            self.assertIn('/backends/p81.sock', destinations)
+            self.assertIn('/backends/p83.sock', destinations)
+            for port in (82, 84, 85, 86):
+                self.assertNotIn(f'/backends/p{port}.sock', destinations)
+            self.assertIn('--gated-deadline', command)
+            self.assertLessEqual(run.call_args.kwargs['timeout'], 1800)
+            self.assertNotIn('--fresh-publication-fence', command)
+
+    def test_legacy_selection_mixing_refuses_before_namespace(self):
+        profile = self.profiles['observer']
+        with patch.object(service.tor, 'namespace_command') as namespace, \
+             self.assertRaisesRegex(RuntimeError, 'TOR_GATED_PROFILE_CONFLICT'):
+            service.host(profile['state'], profile['backends_file'], 1800, False,
+                profile['control_name'], 9, 3, tor_repair_pin=self.pin,
+                gated_selection=profile['selection'], gated_sha256=self.digest(profile['selection']))
+        namespace.assert_not_called()
+
+    def test_direct_gated_refresh_without_exact_candidate_refuses_before_any_launch(self):
+        result = service.subprocess.run([sys.executable, '-B', service.__file__,
+            '--start-fenced-service', '--seconds', '1', '--config-generation', '3',
+            '--gated-refresh-control', 'gated-observe-01', '--refresh-evidence',
+            '/run/s23/gated-observe-01/refresh-01'], capture_output=True, text=True, timeout=5)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('TOR_REFRESH_ARGUMENTS', result.stderr)
+
+    def test_observer_outage_refuses_after_one_fence_and_qualification_resumes_once(self):
+        for phase, profile in self.profiles.items():
+            state = profile['state']
+            control = state / profile['control_name']
+            control.mkdir(mode=0o700)
+            (state / 'client').mkdir(mode=0o700)
+            stream = socket.socket(socket.AF_UNIX)
+            stream.bind(str(state / 'client/socks'))
+            self.listeners.append(stream)
+            commands = []
+            def run(command, **kwargs):
+                commands.append(command)
+                if not (control / '01.request').exists():
+                    for index, action in enumerate(('OUTAGE', 'RESUME', 'STOP'), 1):
+                        (control / f'{index:02}.request').write_bytes((action + '\n').encode())
+                        (control / f'{index:02}.request').chmod(0o600)
+                return SimpleNamespace(returncode=0)
+            original_exists = Path.exists
+            with self.subTest(phase=phase), ExitStack() as stack:
+                for owner, name, value in ((service.tor, 'RUN', state),
+                        (service, 'pinned_configuration', Mock()),
+                        (service, 'retire_previous_namespace_pids', Mock()),
+                        (service, 'preserve_stopped_start_logs', Mock())):
+                    stack.enter_context(patch.object(owner, name, value))
+                stack.enter_context(patch.object(service.socket, 'if_nameindex', return_value=[(1, 'lo')]))
+                stack.enter_context(patch.object(service.Path, 'read_text', return_value='header\n'))
+                stack.enter_context(patch.object(service.Path, 'exists', autospec=True,
+                    side_effect=lambda path: False if path == Path('/etc/resolv.conf') else original_exists(path)))
+                stack.enter_context(patch.object(service.subprocess, 'run', side_effect=run))
+                args = (1800, False, profile['control_name'], 3, False, self.records[phase],
+                        float(service.time.monotonic() + 1799),
+                        (profile['selection'], self.digest(profile['selection'])))
+                if phase == 'observer':
+                    with self.assertRaisesRegex(RuntimeError, 'TOR_GATED_OBSERVER_TRANSITION'):
+                        service.inside(*args)
+                else:
+                    self.assertEqual(service.inside(*args), 0)
+            fences = [command for command in commands if '--start-fenced-service' in command]
+            self.assertEqual(len(fences), profile['full_starts'])
+            self.assertTrue(all('--gated-refresh-control' in command for command in fences))
+            for command in fences:
+                self.assertEqual(command[command.index('--gated-selection') + 1], str(profile['selection']))
+                self.assertEqual(command[command.index('--gated-sha256') + 1], self.digest(profile['selection']))
+            self.assertFalse(any('--restart-fresh-service' in command for command in commands))
+            self.assertTrue((control / 'closed').exists())
+            self.assertFalse((control / 'ready').exists())
 
 
 if __name__ == '__main__':

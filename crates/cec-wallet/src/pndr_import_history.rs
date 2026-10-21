@@ -355,6 +355,36 @@ fn check_completed(
     Ok(())
 }
 
+/// Consume an independently checked genuine replay for the exact retained
+/// candidate. This does not create replay authority from retained DATA. The
+/// ordinary source/metadata and complete private-equality gates remain in
+/// `advance_completed`; the caller can inspect inclusion before any staging.
+#[cfg(feature = "pndr-recovery-candidate")]
+pub(crate) fn resume_retained_history_completed(
+    wallet: &mut WalletV2,
+    genesis: &ApplicationGenesis,
+    pages: &Path,
+    target: crate::indexed_store::RetainedHistoryCandidate,
+    completed: CompletedReplay,
+    deadline: std::time::Instant,
+) -> Result<VerifiedIncremental> {
+    if std::time::Instant::now() >= deadline || target.height() != completed.height() {
+        return Err(WalletError::History);
+    }
+    check_completed(&mut wallet.store, genesis, &completed)?;
+    history_stage(
+        "ARM_CURRENT",
+        crate::wallet_store::pndr_recovery::arm_exact_history_resume(&mut wallet.store, target),
+    )?;
+    let result = advance_completed(wallet, genesis, completed, pages);
+    let unconsumed =
+        crate::wallet_store::pndr_recovery::disarm_exact_history_resume(&mut wallet.store);
+    match result {
+        Ok(_) if unconsumed => Err(WalletError::JournalRollback),
+        other => other,
+    }
+}
+
 fn check_completed_metadata(
     store: &mut WalletStore,
     genesis: &ApplicationGenesis,

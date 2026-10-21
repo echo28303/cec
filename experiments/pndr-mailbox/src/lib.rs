@@ -796,6 +796,7 @@ pub use store::publication::wire as pndr_publication;
 pub mod private_gateway;
 pub mod s23_bootstrap;
 pub mod s23_migration;
+pub mod s23_provider_observer;
 pub mod s23_public;
 
 // Shared renewal verifier; byte formats and policy are identical in wallet and gateway.

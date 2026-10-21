@@ -167,21 +167,23 @@ pub fn is_s17_path(path: &Path) -> bool {
 /// Owner-authorized disposable recovery closure topology. Exact fresh names;
 /// this does not admit any original S23 runtime or change signed grant limits.
 pub fn is_recovery_closure_fixture(path: &Path) -> bool {
-    ["i23c02", "i23c03", "i23c04", "i23c05", "i23c06", "i23c07", "i23c10", "i23c11", "i23c12", "i23c13", "i23c14"]
-        .iter()
-        .any(|name| {
-            let root = Path::new(PRIVATE_S17_RESUMPTION).join(name).join("f");
-            path == root
-                || ["sa", "ra", "sb", "rb", "clock"]
-                    .iter()
-                    .any(|leaf| path == root.join(leaf))
-        })
-        && path.components().all(|part| {
-            matches!(
-                part,
-                std::path::Component::Normal(_) | std::path::Component::RootDir
-            )
-        })
+    [
+        "i23c02", "i23c03", "i23c04", "i23c05", "i23c06", "i23c07", "i23c10", "i23c11", "i23c12",
+        "i23c13", "i23c14",
+    ]
+    .iter()
+    .any(|name| {
+        let root = Path::new(PRIVATE_S17_RESUMPTION).join(name).join("f");
+        path == root
+            || ["sa", "ra", "sb", "rb", "clock"]
+                .iter()
+                .any(|leaf| path == root.join(leaf))
+    }) && path.components().all(|part| {
+        matches!(
+            part,
+            std::path::Component::Normal(_) | std::path::Component::RootDir
+        )
+    })
 }
 pub fn is_s18_path(path: &Path) -> bool {
     path.is_absolute()

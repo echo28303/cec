@@ -290,30 +290,39 @@ def roundtrip(hostname):
         require(read_exact(stream, 7) == b'REAL_OK', 'TOR_PROBE_RESPONSE')
 
 
-def inside():
-    os.umask(0o077)
-    require(socket.if_nameindex() == [(1, 'lo')], 'TOR_NAMESPACE_INTERFACES')
-    require(len(Path('/proc/net/route').read_text().splitlines()) == 1,
-            'TOR_NAMESPACE_ROUTE')
-    require(not Path('/etc/resolv.conf').exists(), 'TOR_HOST_RESOLVER')
-    # Verify the confinement rather than merely trusting a namespace option.
-    denied = 0
-    for family, destination in ((socket.AF_INET, ('192.0.2.1', 9)),
-                                (socket.AF_INET6, ('2001:db8::1', 9))):
-        with socket.socket(family, socket.SOCK_STREAM) as probe:
-            probe.settimeout(1)
-            try:
-                probe.connect(destination)
-            except OSError:
-                denied += 1
-    require(denied == 2, 'TOR_NAMESPACE_EGRESS')
-    env = {'PATH': '/usr/bin', 'HOME': '/nonexistent',
-           'PYTHONPATH': '/tools/chutney/lib', 'PYTHONDONTWRITEBYTECODE': '1'}
-    base = ['/tools/venv/bin/python', '-m', 'chutney.main', '--data-dir', str(RUN / 'net')]
 
-    def chutney(*args, seconds=120):
-        subprocess.run(base + list(args), env=env, check=True, timeout=seconds)
+GATED_FRESH_ROOT = Path('/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01/c23g01')
 
+
+def fresh_origin(path, expected_sha256):
+    raw = repair_input(path, 4096)
+    info = path.lstat()
+    require(repair_digest(expected_sha256) and hashlib.sha256(raw).hexdigest() == expected_sha256
+            and info.st_nlink == 1 and info.st_mode & 0o077 == 0, 'TOR_GATED_CONFIGURE_ORIGIN')
+    record = repair_json(raw)
+    require(record.get('created_before_tor') is True
+            and record == {'schema': 'cec-pndr-s23-gated-disposable-origin-v1',
+            'root': str(GATED_FRESH_ROOT), 'created_before_tor': True}, 'TOR_GATED_CONFIGURE_ORIGIN')
+
+
+def configure_fresh(state, origin_sha256):
+    """Prepare only c23g01; the first actual service start remains fenced."""
+    require(state == GATED_FRESH_ROOT / 't' and state.resolve(strict=True) == state,
+            'TOR_GATED_CONFIGURE_SCOPE')
+    private_directory(GATED_FRESH_ROOT)
+    private_directory(state)
+    origin = GATED_FRESH_ROOT / 'origin.json'
+    fresh_origin(origin, origin_sha256)
+    require(not any(state.iterdir()), 'TOR_GATED_CONFIGURE_NOT_FRESH')
+    command = namespace_command(state, REPAIR_PIN)
+    command += ['--ro-bind', str(origin), '/gated-origin.json',
+                '/usr/bin/python3', '/cec_tor.py', '--inside', '--gated-configure-only',
+                '--origin-sha256', origin_sha256]
+    return subprocess.run(command, timeout=720, check=False).returncode
+
+
+def configure(chutney):
+    """Shared configuration/verification only: never start or probe a service."""
     topology = RUN / 'topology.py'
     config_pins = RUN / 'reviewed-config.json'
     if not (RUN / 'net/nodes').exists():
@@ -360,6 +369,39 @@ def inside():
                 and 'ExitRelay 1' not in raw, 'TOR_CONFIGURATION')
         subprocess.run(['/tools/tor-0.4.9.14/src/app/tor', '--verify-config', '-f', str(torrc)],
                        check=True, timeout=20)
+
+
+def inside(configure_only=False, origin_sha256=None):
+    os.umask(0o077)
+    require(socket.if_nameindex() == [(1, 'lo')], 'TOR_NAMESPACE_INTERFACES')
+    require(len(Path('/proc/net/route').read_text().splitlines()) == 1,
+            'TOR_NAMESPACE_ROUTE')
+    require(not Path('/etc/resolv.conf').exists(), 'TOR_HOST_RESOLVER')
+    # Verify the confinement rather than merely trusting a namespace option.
+    denied = 0
+    for family, destination in ((socket.AF_INET, ('192.0.2.1', 9)),
+                                (socket.AF_INET6, ('2001:db8::1', 9))):
+        with socket.socket(family, socket.SOCK_STREAM) as probe:
+            probe.settimeout(1)
+            try:
+                probe.connect(destination)
+            except OSError:
+                denied += 1
+    require(denied == 2, 'TOR_NAMESPACE_EGRESS')
+    env = {'PATH': '/usr/bin', 'HOME': '/nonexistent',
+           'PYTHONPATH': '/tools/chutney/lib', 'PYTHONDONTWRITEBYTECODE': '1'}
+    base = ['/tools/venv/bin/python', '-m', 'chutney.main', '--data-dir', str(RUN / 'net')]
+
+    def chutney(*args, seconds=120):
+        subprocess.run(base + list(args), env=env, check=True, timeout=seconds)
+
+    if configure_only:
+        require(origin_sha256 is not None, 'TOR_GATED_CONFIGURE_ARGUMENTS')
+        fresh_origin(Path('/gated-origin.json'), origin_sha256)
+        require(not any(RUN.iterdir()), 'TOR_GATED_CONFIGURE_NOT_FRESH')
+    configure(chutney)
+    if configure_only:
+        return 0
     backend = RUN / 'backend.sock'
     require(not backend.exists(), 'TOR_BACKEND_EXISTS')
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -410,8 +452,14 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--state', type=Path)
     parser.add_argument('--inside', action='store_true')
+    parser.add_argument('--gated-configure-only', action='store_true')
+    parser.add_argument('--origin-sha256')
     args = parser.parse_args()
+    require(args.gated_configure_only == (args.origin_sha256 is not None),
+            'TOR_GATED_CONFIGURE_ARGUMENTS')
     if args.inside:
-        raise SystemExit(inside())
+        require(args.state is None, 'TOR_GATED_CONFIGURE_ARGUMENTS')
+        raise SystemExit(inside(args.gated_configure_only, args.origin_sha256))
     require(args.state is not None, 'TOR_STATE_REQUIRED')
-    raise SystemExit(host(args.state))
+    raise SystemExit(configure_fresh(args.state, args.origin_sha256) if args.gated_configure_only
+                     else host(args.state))

@@ -52,6 +52,8 @@ const RESCUE_SCOPE: &str =
 const SELECTED_HISTORY_FAILURE: &str = "/media/echo/WD4TB1/privacy_coin/cec-support/programs/CEC-PNDR/conformance/s23/rescue-completion-exact-history-reopen-failure-08.json";
 const SELECTED_HISTORY3_FAILURE: &str = "/media/echo/WD4TB1/privacy_coin/cec-support/programs/CEC-PNDR/conformance/s23/rescue-completion-discovery-failure-09.json";
 const SELECTED_HISTORY4_FAILURE: &str = "/media/echo/WD4TB1/privacy_coin/cec-support/programs/CEC-PNDR/conformance/s23/rescue-completion-scope-discovery-failure-10.json";
+#[path = "pndr_s23_gated_completion.rs"]
+mod gated_completion;
 const CAPACITY: Capacity = Capacity::S18LabV1;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -91,6 +93,8 @@ struct Config {
     selected_history_resume: Option<SelectedHistoryResume>,
     #[serde(default)]
     selected4_completion: bool,
+    #[serde(default)]
+    gated_completion: Option<gated_completion::Admission>,
     #[serde(default)]
     selected_completion_tail: bool,
     #[serde(default)]
@@ -755,6 +759,7 @@ impl Config {
             self.exact_history_resume.is_some(),
             self.selected_history_resume.is_some(),
         )?;
+        gated_completion::preflight(self)?;
         self.selected4_completion_mode()?;
         self.pending_history_resume_mode()?;
         self.selected_completion_tail_mode()?;
@@ -2854,27 +2859,50 @@ fn retained_history_candidate(
             .map_err(|_| "S23_EXACT_HISTORY_SOURCE")?,
     )?;
     if pending {
-        need(
-            c.pending_history_resume_mode()?,
-            "S23_PENDING_HISTORY_LAYOUT",
-        )?;
-        // Admission must still describe the original current native4 writer.
-        // A provider-advanced/local-old case is not repaired by this DATA path.
+        let raw = if let Some(gated) = &c.gated_completion {
+            gated_completion::preflight(c)?;
+            need(
+                gated.pending.as_ref().is_some_and(|p| {
+                    p.directory == candidate.directory
+                        && p.statement_sha256 == candidate.statement_sha256
+                        && p.descriptor_sha256 == candidate.descriptor_sha256
+                        && p.archive_sha256 == candidate.archive_sha256
+                }),
+                "S23_GATED_PENDING_BINDING",
+            )?;
+            let raw = read_private(
+                &gated.selected.directory.join("committed"),
+                bootstrap.pair.capacity.max_body(),
+            )?;
+            need(
+                digest(&raw) == id(&gated.selected_committed_sha256)?,
+                "S23_GATED_SELECTED_CERTIFICATE",
+            )?;
+            raw
+        } else {
+            need(
+                c.pending_history_resume_mode()?,
+                "S23_PENDING_HISTORY_LAYOUT",
+            )?;
+            let selected = c
+                .selected_history_resume
+                .as_ref()
+                .ok_or("S23_SELECTED_HISTORY_REQUIRED")?;
+            let raw = read_private(
+                &selected.directory.join("committed"),
+                bootstrap.pair.capacity.max_body(),
+            )?;
+            need(
+                digest(&raw) == id(&selected.committed_sha256)?,
+                "S23_PENDING_HISTORY_PARENT",
+            )?;
+            raw
+        };
+        // Every DATA route must still describe the exact current writer. A
+        // provider-advanced/local-old case is never repaired by this path.
         store
             .check_native_writable()
             .map_err(|_| "S23_PENDING_HISTORY_CURRENT_WRITER")?;
-        let selected = c
-            .selected_history_resume
-            .as_ref()
-            .ok_or("S23_SELECTED_HISTORY_REQUIRED")?;
-        let raw = read_private(
-            &selected.directory.join("committed"),
-            bootstrap.pair.capacity.max_body(),
-        )?;
-        need(
-            digest(&raw) == id(&selected.committed_sha256)?,
-            "S23_PENDING_HISTORY_PARENT",
-        )?;
         let original_parent = recovery::committed(&raw, &bootstrap.pair)?;
         let saved_parent = recovery::committed(
             &read_private(
@@ -5503,6 +5531,9 @@ fn initial_completion_history_tip(
     }
 }
 fn complete_retained_submission(c: &Config) -> Check {
+    if c.gated_completion.is_some() {
+        return gated_completion::complete(c);
+    }
     let atomic_completion = c.selected4_completion_mode()?;
     let pending_history = c.pending_history_resume_mode()?;
     let _deadline_scope = c
@@ -8829,6 +8860,7 @@ pub(crate) fn readiness_cold_original_loader(
         pending_history_resume: None,
         selected_history_resume: None,
         selected4_completion: false,
+        gated_completion: None,
         selected_completion_tail: true,
         bootstrap_retained: None,
         archive_audit_evidence: None,
