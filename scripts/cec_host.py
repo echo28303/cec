@@ -287,7 +287,9 @@ def checked_s23_node_trace(manifest, selection, value):
     output = directory(value["directory"])
     need(output.name == "node-network-trace" and output.parent.name == "captures"
          and output.parent.parent.parent == S23_NODE_TRACE_RUN.parent
-         and re.fullmatch(r"scenario-completion-(submit|tail)-[0-9]{2,}", output.parent.parent.name)
+         and (re.fullmatch(r"scenario-completion-(submit|tail)-[0-9]{2,}", output.parent.parent.name)
+              or output.parent.parent.name in ("scenario-gated-completion-19",
+                  "scenario-gated-receive-accounting-20", "scenario-gated-cold-21"))
          and next(output.iterdir(), None) is None, "HOST_NODE_TRACE_FRESH_DIRECTORY")
     tracer = canonical(S23_NODE_TRACER)
     metadata = tracer.stat()

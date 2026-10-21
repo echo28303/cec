@@ -9,6 +9,7 @@ import argparse
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -666,6 +667,10 @@ def host(state, endpoints, seconds, prepare, control_name='service-control-01', 
         if gated['phase'] in gate.FINANCIAL:
             for name in ('authority_file', 'controller_file'):
                 command += ['--ro-bind', gated[name], gated[name]]
+        if 'authority_selector_file' in gated:
+            command += ['--ro-bind', gated['authority_selector_file'], '/gated_completion_authority.py']
+            if gated['phase'] not in gate.FINANCIAL:
+                command += ['--ro-bind', gated['authority_file'], gated['authority_file']]
     if runtime_config is not None:
         selection_path, _ = retained_runtime_selection(runtime_config)
         for path in (runtime_config, selection_path, RETAINED_REPAIR):
@@ -808,14 +813,109 @@ def retire_previous_namespace_pids(control):
             path.rename(saved / f'{index:02}.pid')
 
 
-def preserve_stopped_start_logs(control, sequence):
-    """Keep each stopped process's logs out of fresh bootstrap observations.
+def start_log_identity(info):
+    # Rename may change ctime; every other relevant property must survive.
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid,
+            info.st_nlink, info.st_size, info.st_mtime_ns)
 
-    Pinned Chutney scans entire notice/info logs, while Tor appends to them.
-    Historical100%/descriptor records must not establish a new process's
-    readiness. Preserve bytes; never change keys, state, caches or torrc pins.
+
+def require_no_log_writer(fd):
+    """Nonwaiting owner lease probe, in this single-threaded service helper.
+
+    Detect existing write opens even when unrelated /proc descriptors cannot
+    be inspected. Ownership/stop exclusion remains required after lease release.
     """
+    tor.require(len(list(Path('/proc/self/task').iterdir())) == 1,
+                'TOR_START_LOG_PROBE_THREADS')
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGIO})
+    leased = False
+    preexisting = signal.SIGIO in signal.sigpending()
+    broken = False
+    try:
+        tor.require(not preexisting, 'TOR_START_LOG_PROBE_SIGNAL')
+        try:
+            fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_RDLCK)
+            leased = True
+            tor.require(fcntl.fcntl(fd, fcntl.F_GETLEASE) == fcntl.F_RDLCK,
+                        'TOR_START_LOG_WRITER')
+        except OSError:
+            raise RuntimeError('TOR_START_LOG_WRITER_OR_UNSUPPORTED_LEASE') from None
+    finally:
+        try:
+            if leased:
+                fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_UNLCK)
+        finally:
+            try:
+                if not preexisting:
+                    broken = signal.sigtimedwait({signal.SIGIO}, 0) is not None
+            finally:
+                signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+    tor.require(not broken, 'TOR_START_LOG_WRITER')
+
+
+def stopped_start_log_inventory(control, sequence, *, nodes=None, deadline=None):
+    """Shared metadata-only preflight. Caller holds ownership and proves stop.
+
+    ``nodes`` permits the host caller's exact namespace-to-host translation.
+    No log body is read, and no size bound intended for parsers applies here.
+    """
+    deadline = time.monotonic() + 30 if deadline is None else deadline
+    tor.require(time.monotonic() < deadline, 'TOR_START_LOG_DEADLINE')
     tor.require(sequence in (1, 2), 'TOR_START_LOG_SEQUENCE')
+    tor.private_directory(control)
+    tor.require(control.resolve() == control.absolute(), 'TOR_START_LOG_ALIAS')
+    nodes = tor.RUN / 'net/nodes' if nodes is None else nodes
+    # Chutney's one selected nodes symlink is intentional; its target must
+    # remain a direct child of the exact net directory, with no ancestor alias.
+    tor.require(nodes.parent.resolve() == nodes.parent.absolute(), 'TOR_START_LOG_ALIAS')
+    selected = nodes.resolve(strict=True)
+    tor.require(selected.parent == nodes.parent.absolute()
+                and (selected == nodes.absolute() or selected.name.startswith('nodes.')),
+                'TOR_START_LOG_ALIAS')
+    tor.private_directory(selected)
+    configs = sorted(nodes.glob('*/torrc'))
+    tor.require(len(configs) == 9, 'TOR_START_LOG_TOPOLOGY')
+    saved = control / f'start-{sequence:02}-logs'
+    tor.require(not os.path.lexists(saved), 'TOR_START_LOG_ARCHIVE')
+    device = control.stat().st_dev
+    space = os.statvfs(control)
+    tor.require(space.f_bavail * space.f_frsize >= 1024 * 1024
+                and space.f_favail >= 2, 'TOR_START_LOG_HEADROOM')
+    inputs = []
+    for index, config in enumerate(configs):
+        tor.require(time.monotonic() < deadline, 'TOR_START_LOG_DEADLINE')
+        tor.private_directory(config.parent)
+        tor.require(config.parent.stat().st_dev == device, 'TOR_START_LOG_FILESYSTEM')
+        for name in ('notice.log', 'info.log', 'tor.stdout', 'tor.stderr'):
+            path = config.parent / name
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            tor.require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                        and info.st_nlink == 1 and info.st_mode & 0o077 == 0,
+                        'TOR_START_LOG_INPUT')
+            tor.require(info.st_dev == device, 'TOR_START_LOG_FILESYSTEM')
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                tor.require(start_log_identity(os.fstat(fd)) == start_log_identity(info),
+                            'TOR_START_LOG_CHANGED')
+                require_no_log_writer(fd)
+                tor.require(start_log_identity(path.lstat()) == start_log_identity(info),
+                            'TOR_START_LOG_CHANGED')
+            finally:
+                os.close(fd)
+            inputs.append((path, saved / f'{index:02}-{name}', start_log_identity(info)))
+    return saved, inputs
+
+
+def preserve_stopped_start_logs(control, sequence, *, deadline=None):
+    """Preserve stopped logs before fresh bootstrap, retaining partial progress.
+
+    This runs under the existing ownership lock in the private PID namespace.
+    Any failure leaves the archive in place and forbids automatic reentry.
+    """
+    deadline = time.monotonic() + 30 if deadline is None else deadline
     for process in Path('/proc').iterdir():
         if not process.name.isdecimal():
             continue
@@ -824,41 +924,51 @@ def preserve_stopped_start_logs(control, sequence):
         except (FileNotFoundError, ProcessLookupError):
             continue
         tor.require(Path(executable).name != 'tor', 'TOR_NAMESPACE_ALREADY_RUNNING')
-    nodes = tor.RUN / 'net/nodes'
-    configs = sorted(nodes.glob('*/torrc'))
-    tor.require(len(configs) == 9, 'TOR_START_LOG_TOPOLOGY')
-    saved = control / f'start-{sequence:02}-logs'
-    tor.require(not saved.exists() and not saved.is_symlink(), 'TOR_START_LOG_ARCHIVE')
-    inputs = []
-    for index, config in enumerate(configs):
-        tor.private_directory(config.parent)
-        tor.require(not config.parent.is_symlink(), 'TOR_START_LOG_ALIAS')
-        for name in ('notice.log', 'info.log', 'tor.stdout', 'tor.stderr'):
-            path = config.parent / name
-            try:
-                info = path.lstat()
-            except FileNotFoundError:
-                continue
-            tor.require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
-                        and info.st_nlink == 1 and info.st_mode & 0o077 == 0
-                        and info.st_size <= 64 * 1024 * 1024, 'TOR_START_LOG_INPUT')
-            inputs.append((path, saved / f'{index:02}-{name}'))
+    saved, inputs = stopped_start_log_inventory(control, sequence, deadline=deadline)
+
+    def sync_directory(directory):
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
     saved.mkdir(mode=0o700)
-    for source, destination in inputs:
-        tor.require(not destination.exists(), 'TOR_START_LOG_ARCHIVE')
-        source.rename(destination)
-        fd = os.open(destination, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-    # All old Tor processes have exited; make preservation durable before launch.
-    for directory in {control, saved, *(source.parent for source, _ in inputs)}:
-        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+    sync_directory(control)
+    # Bounded metadata journal identifies every intended move even if a later
+    # rename/fsync fails. A missing completion line is never permission to retry.
+    journal = os.open(saved / 'inventory.jsonl', os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                      | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        def record(value):
+            raw = (json.dumps(value, sort_keys=True) + '\n').encode()
+            with os.fdopen(os.dup(journal), 'ab', closefd=True) as stream:
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+        record({'inputs': [{'source': str(source), 'destination': destination.name,
+                            'identity': identity} for source, destination, identity in inputs]})
+        sync_directory(saved)
+        for source, destination, identity in inputs:
+            tor.require(time.monotonic() < deadline, 'TOR_START_LOG_DEADLINE')
+            fd = os.open(source, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                tor.require(start_log_identity(os.fstat(fd)) == identity
+                            == start_log_identity(source.lstat()), 'TOR_START_LOG_CHANGED')
+                require_no_log_writer(fd)
+                tor.require(not os.path.lexists(destination), 'TOR_START_LOG_ARCHIVE')
+                source.rename(destination)
+                tor.require(start_log_identity(destination.lstat()) == identity
+                            == start_log_identity(os.fstat(fd)), 'TOR_START_LOG_CHANGED')
+                os.fsync(fd)
+                sync_directory(source.parent)
+                sync_directory(saved)
+                record({'moved': destination.name})
+            finally:
+                os.close(fd)
+        record({'complete': True})
+    finally:
+        os.close(journal)
 
 
 def inside(seconds, prepare, control_name, generation=1, fresh_publication_fence=False,
@@ -885,7 +995,7 @@ def inside(seconds, prepare, control_name, generation=1, fresh_publication_fence
 
     def start():
         nonlocal refresh_sequence
-        preserve_stopped_start_logs(control, refresh_sequence + 1)
+        preserve_stopped_start_logs(control, refresh_sequence + 1, deadline=deadline)
         # Pinned Chutney uses a 300s internal per-phase bootstrap ceiling.
         # Let it produce its own terminal result before the outer process guard.
         for phase, limit in ((1, 330), (2, 330)):
@@ -1029,8 +1139,9 @@ if __name__ == '__main__':
     parser.add_argument('--gated-selection', type=Path)
     parser.add_argument('--gated-sha256')
     parser.add_argument('--gated-deadline', type=float)
-    parser.add_argument('--gated-refresh-control', choices=(
-        'gated-observe-01', 'gated-qualify-01', 'gated-complete-19', 'gated-receive-20', 'gated-cold-21'))
+    # The admitted selection supplies the exact control, including a fresh
+    # successor READ session; the refresh branch verifies equality below.
+    parser.add_argument('--gated-refresh-control')
     args = parser.parse_args()
     gated = None
     if args.gated_selection is not None or args.gated_sha256 is not None:

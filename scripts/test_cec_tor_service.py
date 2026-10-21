@@ -200,7 +200,7 @@ class ServiceBoundaryTests(unittest.TestCase):
             run.assert_not_called()
 
     def test_full_start_preserves_stopped_logs_and_refuses_unsafe_inputs(self):
-        for mutation in ('valid', 'live', 'alias', 'permissions', 'archive'):
+        for mutation in ('valid', 'live', 'alias', 'permissions', 'archive', 'hardlink', 'late-unsafe', 'deadline', 'node-root-alias', 'control-ancestor-alias'):
             with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 nodes = root / 'net/nodes'
@@ -222,13 +222,23 @@ class ServiceBoundaryTests(unittest.TestCase):
                     (nodes / '000a/notice.log').symlink_to(nodes / '000a/state')
                 if mutation == 'permissions':
                     (nodes / '000a/notice.log').chmod(0o644)
+                if mutation == 'hardlink':
+                    os.link(nodes / '000a/notice.log', root / 'alias')
+                if mutation == 'late-unsafe':
+                    (nodes / '008a/tor.stderr').chmod(0o644)
+                if mutation == 'node-root-alias':
+                    nodes.rename(root / 'other-nodes')
+                    nodes.symlink_to(root / 'other-nodes')
+                if mutation == 'control-ancestor-alias':
+                    (root / 'alias-root').symlink_to(root)
+                    control = root / 'alias-root/control'
                 if mutation == 'archive':
                     (control / 'start-01-logs').mkdir(mode=0o700)
                 with patch.object(service.tor, 'RUN', root), \
                      patch.object(service.os, 'readlink', return_value='/tools/tor' if mutation == 'live' else '/usr/bin/python3'):
                     if mutation != 'valid':
                         with self.assertRaises(RuntimeError):
-                            service.preserve_stopped_start_logs(control, 1)
+                            service.preserve_stopped_start_logs(control, 1, deadline=0 if mutation == 'deadline' else None)
                         self.assertTrue((nodes / '008a/notice.log').exists())
                         continue
                     service.preserve_stopped_start_logs(control, 1)
@@ -243,6 +253,95 @@ class ServiceBoundaryTests(unittest.TestCase):
                      patch.object(service.os, 'readlink', return_value='/usr/bin/python3'):
                     with self.assertRaisesRegex(RuntimeError, 'TOR_START_LOG_ARCHIVE'):
                         service.preserve_stopped_start_logs(control, 1)
+
+    def test_sparse_stopped_log_metadata_preflight_and_partial_archive(self):
+        nodes = self.state / 'net/nodes'
+        nodes.mkdir(parents=True, mode=0o700)
+        control = self.state / 'control'
+        control.mkdir(mode=0o700)
+        for index in range(9):
+            node = nodes / f'{index:03}a'
+            node.mkdir(mode=0o700)
+            (node / 'torrc').write_bytes(b'configuration')
+        small = nodes / '000a/notice.log'
+        small.write_bytes(b'unchanged')
+        small.chmod(0o600)
+        large = nodes / '008a/info.log'
+        with large.open('xb') as stream:
+            stream.write(b'first')
+            stream.truncate(64 * 1024 * 1024 + 1)
+            stream.seek(-4, 2)
+            stream.write(b'last')
+        large.chmod(0o600)
+        before = service.start_log_identity(large.stat())
+        with patch.object(service.tor, 'RUN', self.state), \
+             patch.object(service.os, 'readlink', return_value='/usr/bin/python3'), \
+             patch.object(Path, 'read_bytes', side_effect=AssertionError('no body read')):
+            writer = os.open(large, os.O_WRONLY)
+            try:
+                with self.assertRaisesRegex(RuntimeError, 'TOR_START_LOG_WRITER'):
+                    service.stopped_start_log_inventory(control, 1)
+            finally:
+                os.close(writer)
+            saved, inventory = service.stopped_start_log_inventory(control, 1)
+            self.assertEqual(len(inventory), 2)
+            self.assertFalse(saved.exists())
+            service.preserve_stopped_start_logs(control, 1)
+        moved = saved / '08-info.log'
+        self.assertEqual(service.start_log_identity(moved.stat()), before)
+        self.assertEqual((saved / '00-notice.log').read_bytes(), b'unchanged')
+        with moved.open('rb') as stream:
+            self.assertEqual(stream.read(5), b'first')
+            stream.seek(-4, 2)
+            self.assertEqual(stream.read(4), b'last')
+        records = [json.loads(line) for line in (saved / 'inventory.jsonl').read_text().splitlines()]
+        self.assertEqual(records[-1], {'complete': True})
+        # Fail the second move; retain first move and complete intended inventory.
+        small.write_bytes(b'next')
+        small.chmod(0o600)
+        large.write_bytes(b'next-large')
+        large.chmod(0o600)
+        rename = Path.rename
+        def fail_second(source, target):
+            if source == large:
+                raise OSError('injected rename failure')
+            return rename(source, target)
+        with patch.object(service.tor, 'RUN', self.state), \
+             patch.object(service.os, 'readlink', return_value='/usr/bin/python3'), \
+             patch.object(Path, 'rename', fail_second):
+            with self.assertRaisesRegex(OSError, 'injected'):
+                service.preserve_stopped_start_logs(control, 2)
+            with self.assertRaisesRegex(RuntimeError, 'TOR_START_LOG_ARCHIVE'):
+                service.preserve_stopped_start_logs(control, 2)
+        partial = control / 'start-02-logs'
+        self.assertEqual((partial / '00-notice.log').read_bytes(), b'next')
+        self.assertEqual(large.read_bytes(), b'next-large')
+        records = [json.loads(line) for line in (partial / 'inventory.jsonl').read_text().splitlines()]
+        self.assertEqual(len(records[0]['inputs']), 2)
+        self.assertEqual(records[-1], {'moved': '00-notice.log'})
+
+    def test_log_writer_probe_restores_signal_mask_and_releases_on_failure(self):
+        path = self.root / 'lease-test'
+        path.write_bytes(b'log')
+        fd = os.open(path, os.O_RDONLY)
+        original = service.fcntl.fcntl
+        mask = service.signal.pthread_sigmask(service.signal.SIG_BLOCK, set())
+        try:
+            for failure in ('break', 'get-failure'):
+                def inject(descriptor, command, argument=0):
+                    if command == service.fcntl.F_GETLEASE:
+                        if failure == 'get-failure':
+                            raise OSError('injected check failure')
+                        os.kill(os.getpid(), service.signal.SIGIO)
+                    return original(descriptor, command, argument)
+                with patch.object(service.fcntl, 'fcntl', inject):
+                    with self.assertRaisesRegex(RuntimeError, 'TOR_START_LOG_WRITER'):
+                        service.require_no_log_writer(fd)
+                self.assertEqual(original(fd, service.fcntl.F_GETLEASE), service.fcntl.F_UNLCK)
+                self.assertEqual(service.signal.pthread_sigmask(service.signal.SIG_BLOCK, set()), mask)
+                self.assertNotIn(service.signal.SIGIO, service.signal.sigpending())
+        finally:
+            os.close(fd)
 
     def test_previous_namespace_pid_preserved_without_touching_state(self):
         node = self.state / 'net/nodes/000a'

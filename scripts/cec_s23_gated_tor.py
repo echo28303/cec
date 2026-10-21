@@ -7,6 +7,7 @@ This module grants neither provider operations nor financial continuation.
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import stat
 
@@ -107,6 +108,8 @@ FINANCIAL = {'completion19': ('completion', 19, 21600, 22860, 22900),
              'cold21': ('cold', 21, 10800, 12060, 12100)}
 AUTHORITY = ORIGINAL / 'control/gated-completion-authority.json'
 CONTROLLER = WORKSPACE.parent / 'cec-support/programs/CEC-PNDR/conformance/s23/gated_complete.py'
+AUTHORITY_SELECTOR = CONTROLLER.with_name('gated_completion_authority.py')
+READ_SESSIONS = BASE / 'startup-recovery-01'
 for name, (phase, index, work, protected, capture) in FINANCIAL.items():
     PROFILES[name] = {
         **PROFILES['observer'],
@@ -120,8 +123,68 @@ for name, (phase, index, work, protected, capture) in FINANCIAL.items():
     }
 
 
-def financial_authority(authority, record):
+def read_session_profile(path):
+    """Exact successor READ paths; the consumed historical session stays fixed."""
+    path = Path(path)
+    match = re.fullmatch(r'read-session-([0-9]{2,})', path.parent.name)
+    tor.require(path.name == 'tor-selection.json' and path.parent.parent == READ_SESSIONS
+                and match is not None and int(match[1]) >= 2
+                and match[1] == f'{int(match[1]):02}'
+                and len('gated-observe-' + match[1]) <= 32, 'TOR_GATED_READ_SESSION')
+    index = int(match[1])
+    return {**PROFILES['observer'], 'selection': path, 'session_index': index,
+            'control_name': f'gated-observe-{index:02}'}
+
+
+def authority_selector(record, *, inside=False):
+    """Load only the independently pinned pure ledger validator/selector."""
+    import importlib.util
+    tor.require(record.get('authority_selector_file') == str(AUTHORITY_SELECTOR),
+                'TOR_GATED_AUTHORITY_SELECTOR')
+    path = Path('/gated_completion_authority.py') if inside else AUTHORITY_SELECTOR
+    source_bytes(path, record['authority_selector_sha256'])
+    spec = importlib.util.spec_from_file_location('cec_s23_authority_selector', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def active_authority(authority, record, selector, phase, *, read=False):
+    """Full v2 validation plus exact active event; no event-count assumptions."""
+    selector.validate(authority)
+    event = (selector.read_event(authority, record['session_index']) if read
+             else selector.phase_event(authority, phase))
+    tor.require(authority['schema'] == 'cec-pndr-s23-gated-authority-v2'
+                and authority['state'] == 'RUNNING' and authority['execution_authorized'] is True
+                and authority['phase'] == phase and event == authority['events'][-1]
+                and event['result'] is None and event['result_sha256'] is None,
+                'TOR_GATED_AUTHORITY')
+    bindings = authority['bindings']
+    names = ('runtime_config_sha256', 'runtime_selection_sha256', 'execution_sources_sha256')
+    if not read:
+        names += ('candidate_sha256',)
+    tor.require(all(bindings[name] == record[name] for name in names), 'TOR_GATED_AUTHORITY')
+    if read:
+        tor.require(authority['provider_observation_sessions_reserved'] == record['session_index']
+                    and event['admission']['session_index'] == record['session_index']
+                    and event['admission']['phase_limits_seconds'] == [1800, 600],
+                    'TOR_GATED_READ_SESSION')
+    else:
+        phase, index, work, protected, capture = FINANCIAL[record['phase']]
+        tor.require(authority['retained_continuations']['debited'] == index
+                    and event['admission']['continuation_index'] == index
+                    and event['admission']['phase_limits_seconds'] == [work, protected, capture],
+                    'TOR_GATED_AUTHORITY')
+    return event
+
+
+def financial_authority(authority, record, selector=None):
     """Minimal live reservation binding; the controller validates the full ledger."""
+    if authority.get('schema') == 'cec-pndr-s23-gated-authority-v2':
+        tor.require(record.get('schema') == 'cec-pndr-s23-gated-tor-selection-v2',
+                    'TOR_GATED_AUTHORITY')
+        return active_authority(authority, record, selector or authority_selector(record),
+                                FINANCIAL[record['phase']][0])
     phase, index, work, protected, capture = FINANCIAL[record['phase']]
     counter = authority.get('retained_continuations')
     bindings = authority.get('bindings')
@@ -194,10 +257,19 @@ def source_bytes(path, digest):
     return raw
 
 
-def admit(path, digest, *, inside=False):
-    """Recheck immutable candidate DATA on both sides of the namespace boundary."""
+def admit(path, digest, *, inside=False, prospective_authority=None):
+    """Recheck candidate DATA; prospective READ validation cannot launch a service.
+
+    The explicit host-only override validates a pure reservation before debit.
+    Service/CLI callers retain the default live-authority check on both sides.
+    """
     tor.require(type(inside) is bool, 'TOR_GATED_SCOPE')
+    tor.require(prospective_authority is None or
+                (inside is False and type(prospective_authority) is dict),
+                'TOR_GATED_PROSPECTIVE_HOST_ONLY')
     matches = [(name, row) for name, row in PROFILES.items() if path == row['selection']]
+    if not matches and isinstance(path, Path) and path.parent.parent == READ_SESSIONS:
+        matches = [('observer', read_session_profile(path))]
     if not matches and isinstance(path, Path) and path.name == 'tor-selection.json':
         root = tor.qualification_root(path.parent)
         profile = dict(PROFILES['qualification'])
@@ -208,7 +280,14 @@ def admit(path, digest, *, inside=False):
     tor.require(len(matches) == 1 and tor.repair_digest(digest), 'TOR_GATED_SCOPE')
     phase, profile = matches[0]
     record = tor.repair_json(checked_bytes(path, 32768, digest))
-    fixed = {'schema': 'cec-pndr-s23-gated-tor-selection-v1', 'phase': phase,
+    successor_read = 'session_index' in profile
+    successor = record.get('schema') == 'cec-pndr-s23-gated-tor-selection-v2'
+    tor.require(not successor_read or successor, 'TOR_GATED_READ_SESSION')
+    tor.require(not successor or successor_read or phase in FINANCIAL, 'TOR_GATED_SCOPE')
+    tor.require(prospective_authority is None or successor_read,
+                'TOR_GATED_PROSPECTIVE_READ_ONLY')
+    fixed = {'schema': 'cec-pndr-s23-gated-tor-selection-v2' if successor else
+             'cec-pndr-s23-gated-tor-selection-v1', 'phase': phase,
              **{name: str(profile[name]) for name in
                 ('root', 'state', 'backends_file', 'runtime_config', 'runtime_selection')},
              **{name: profile[name] for name in
@@ -219,6 +298,12 @@ def admit(path, digest, *, inside=False):
              'repaired_tor_sha256': TOR_SHA256}
     digest_fields = ('backends_sha256', 'runtime_config_sha256', 'runtime_selection_sha256',
                      'tor_repair_pin_sha256')
+    if successor:
+        fixed.update(authority_file=str(AUTHORITY), authority_selector_file=str(AUTHORITY_SELECTOR))
+        digest_fields += ('authority_selector_sha256',)
+    if successor_read:
+        fixed['session_index'] = profile['session_index']
+        digest_fields += ('execution_sources_sha256',)
     if phase in FINANCIAL:
         fixed.update(authority_file=str(AUTHORITY), controller_file=str(CONTROLLER),
                      debit_index=profile['debit_index'], workload_seconds=profile['workload_seconds'],
@@ -245,8 +330,18 @@ def admit(path, digest, *, inside=False):
         source_bytes(source, expected)
     if phase in FINANCIAL:
         source_bytes(CONTROLLER, record['controller_sha256'])
-        authority = tor.repair_json(checked_bytes(AUTHORITY, 256 * 1024, record['authority_sha256']))
-        financial_authority(authority, record)
+        authority = tor.repair_json(checked_bytes(AUTHORITY, (2 * 1024 * 1024 if successor
+                                                            else 256 * 1024),
+                                                  record['authority_sha256']))
+        tor.require(not successor or authority.get('schema') == 'cec-pndr-s23-gated-authority-v2',
+                    'TOR_GATED_AUTHORITY')
+        financial_authority(authority, record,
+                            authority_selector(record, inside=inside) if successor else None)
+    elif successor_read:
+        authority = (tor.repair_json(checked_bytes(AUTHORITY, 2 * 1024 * 1024))
+                     if prospective_authority is None else prospective_authority)
+        active_authority(authority, record, authority_selector(record, inside=inside),
+                         'provider-observation', read=True)
     checked_bytes(REPAIR, 16384, record['tor_repair_pin_sha256'], private=False)
     if inside:
         checked_bytes('/tools/tor-0.4.9.14/src/app/tor', 128 * 1024 * 1024,

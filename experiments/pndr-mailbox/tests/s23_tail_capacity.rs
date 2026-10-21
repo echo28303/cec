@@ -853,9 +853,9 @@ fn fixed_history(
     directory(&send)?;
     let mut histories = Vec::new();
     let mut leaves = BTreeSet::new();
-    let mut discoveries = 0;
+    let mut discoveries = Vec::new();
     for (index, entry) in io(fs::read_dir(&send))?.enumerate() {
-        need(index < count + 4 + usize::from(pending))?;
+        need(index < count + 5 + usize::from(pending))?;
         let entry = io(entry)?;
         directory(&entry.path())?;
         let name = entry
@@ -869,7 +869,7 @@ fn fixed_history(
                         .bytes()
                         .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
             )?;
-            discoveries += 1;
+            discoveries.push(entry.path());
         } else {
             need(
                 name == "admitted-delivery"
@@ -878,7 +878,7 @@ fn fixed_history(
         }
         need(leaves.insert(name))?;
     }
-    need(discoveries == 3 && leaves.contains("admitted-delivery"))?;
+    need(matches!(discoveries.len(), 3 | 4) && leaves.contains("admitted-delivery"))?;
     for ordinal in 1..=count {
         let directory = root.join(format!("p/send/native-{ordinal}"));
         let cert = certificate(&directory.join("committed"), pair)?;
@@ -907,9 +907,160 @@ fn fixed_history(
         }
         histories.push(cert);
     }
-    need(histories.len() == count && leaves.len() == count + 4 + usize::from(pending))?;
+    need(
+        histories.len() == count
+            && leaves.len() == count + 1 + discoveries.len() + usize::from(pending),
+    )?;
+    checked_history_discoveries(root, &discoveries, &histories[0].statement)?;
     remember_directory(&send)?;
     Ok(histories)
+}
+
+fn exact_directory_names(path: &Path, names: &[&str]) -> R {
+    directory(path)?;
+    let expected = names
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect::<BTreeSet<_>>();
+    let mut actual = BTreeMap::new();
+    for (index, entry) in io(fs::read_dir(path))?.enumerate() {
+        need(index < names.len())?;
+        let entry = io(entry)?;
+        let metadata = io(fs::symlink_metadata(entry.path()))?;
+        let kind = if metadata.is_dir() {
+            directory(&entry.path())?;
+            1
+        } else {
+            // Shape-only file entries do not claim content authentication.
+            // Every byte used by the oracle is separately bounded_file tracked.
+            let _file = private_file(&entry.path(), MAX_DB_FILE)?;
+            0
+        };
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| Error::Invalid)?;
+        need(name.len() <= 512 && actual.insert(name, kind).is_none())?;
+    }
+    need(actual.keys().cloned().collect::<BTreeSet<_>>() == expected)?;
+    let mut raw = (actual.len() as u32).to_be_bytes().to_vec();
+    for (name, kind) in actual {
+        laboratory::blob(&mut raw, name.as_bytes())?;
+        raw.push(kind);
+    }
+    remember_special(path, u64::MAX - 1, p::hash(&raw, &Metrics::default()))
+}
+
+fn original_discovery_matches(root: &Path, discovery: &Path, original: &w::Statement) -> R {
+    exact_directory_names(discovery, &["control-0", "intent-0", "owner-0"])?;
+    let owner = discovery.join("owner-0");
+    exact_directory_names(
+        &owner,
+        &[
+            "owner-5.request",
+            "owner-5.stdout",
+            "owner-5.stderr",
+            "owner-5.exit",
+        ],
+    )?;
+    let native = root.join("p/send/native-1");
+    let control = bounded_file(&discovery.join("control-0"), 65536)?;
+    let intent = bounded_file(
+        &discovery.join("intent-0"),
+        original.capacity.max_statement() as u64,
+    )?;
+    need(
+        control == bounded_file(&native.join("control"), 65536)?
+            && intent
+                == bounded_file(
+                    &native.join("intent"),
+                    original.capacity.max_statement() as u64,
+                )?,
+    )?;
+    need(
+        wire(
+            wire(w::Intent::parse_for_capacity(&intent, original.capacity))?
+                .finish(original.intents),
+        )? == *original,
+    )?;
+    let mut request = b"PNDRS17A\x02\x05".to_vec();
+    for path in [
+        root.join("originals/owner-1/original"),
+        root.join("originals/owner-1/original-recovery-backend"),
+        discovery.join("control-0"),
+        discovery.join("intent-0"),
+    ] {
+        laboratory::blob(&mut request, path.as_os_str().as_encoded_bytes())?;
+    }
+    need(
+        request.len() <= 4026
+            && bounded_file(&owner.join("owner-5.request"), 4026)? == request
+            && bounded_file(&owner.join("owner-5.stdout"), 4096)?
+                == b"S17_ARCHIVE_OWNER_COMPLETE=5\n"
+            && bounded_file(&owner.join("owner-5.stderr"), 0)?.is_empty(),
+    )?;
+    // Same binary success codec as the maintained coordinator. Elapsed time
+    // is retained DATA and adds no new admission condition.
+    let exit = bounded_file(&owner.join("owner-5.exit"), 32)?;
+    let mut reader = laboratory::Cursor::new(&exit);
+    reader.tag(b"PNDR-CHILD-EXIT-v1\n")?;
+    let status = i32::from_be_bytes(reader.array()?);
+    let _elapsed_ms = u64::from_be_bytes(reader.array()?);
+    let timed_out = reader.byte()?;
+    reader.end()?;
+    need(status == 0 && timed_out == 0)
+}
+
+fn checked_history_discoveries(root: &Path, discoveries: &[PathBuf], original: &w::Statement) -> R {
+    if discoveries.len() == 3 {
+        return Ok(()); // Preserve the preceding qualified layout contract.
+    }
+    need(discoveries.len() == 4)?;
+    // The retained startup state has two independent native1 reopen captures,
+    // alongside the existing complete native4/native5 discoveries. Authenticate
+    // both native1 captures rather than treating a larger count as permission.
+    // Full gated restore still independently authenticates all discoveries.
+    let mut originals = 0;
+    let mut complete_widths = BTreeSet::new();
+    for discovery in discoveries {
+        directory(discovery)?;
+        let mut entries = io(fs::read_dir(discovery))?;
+        let mut count = 0;
+        while let Some(entry) = entries.next() {
+            io(entry)?;
+            count += 1;
+            need(count <= 15)?;
+        }
+        if count == 3 {
+            original_discovery_matches(root, discovery, original)?;
+            originals += 1;
+        } else {
+            need(matches!(count, 12 | 15))?;
+            let width = count / 3;
+            need(complete_widths.insert(width))?;
+            let names = (0..width)
+                .flat_map(|ordinal| {
+                    ["control", "intent", "owner"].map(move |prefix| format!("{prefix}-{ordinal}"))
+                })
+                .collect::<Vec<_>>();
+            exact_directory_names(
+                discovery,
+                &names.iter().map(String::as_str).collect::<Vec<_>>(),
+            )?;
+            for ordinal in 0..width {
+                exact_directory_names(
+                    &discovery.join(format!("owner-{ordinal}")),
+                    &[
+                        "owner-5.request",
+                        "owner-5.stdout",
+                        "owner-5.stderr",
+                        "owner-5.exit",
+                    ],
+                )?;
+            }
+        }
+    }
+    need(originals == 2 && complete_widths == BTreeSet::from([4, 5]))
 }
 
 fn visible_material(db: &rocksdb::DB, e: &c::Enrollment) -> R<Vec<u8>> {
@@ -2153,6 +2304,7 @@ fn s23_precompletion_capacity_readonly() -> R {
         s23_bootstrap::MAX_BYTES as u64,
     )?)?;
     let (pair, _, catalogs) = all_catalogs(bootstrap.original_kit())?;
+    eprintln!("S23_PRECOMPLETION_STAGE stage=RETAINED_HISTORY_METADATA");
     let history = fixed_history(&root, &pair, 5, true)?;
     let current = history.last().ok_or(Error::Invalid)?;
     observed_parent(&binding, &pair, current)?;
@@ -2262,6 +2414,158 @@ fn s23_precompletion_capacity_readonly() -> R {
 #[cfg(test)]
 mod controls {
     use super::*;
+
+    #[test]
+    fn fourth_discovery_requires_two_exact_original_reopen_captures() -> R {
+        use std::io::Write;
+        struct Temporary(PathBuf);
+        impl Drop for Temporary {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let mut nonce = [0; 8];
+        getrandom::fill(&mut nonce).map_err(|_| Error::StorageUnavailable)?;
+        let temp = Temporary(std::env::temp_dir().join(format!(
+            "s23-capacity-discovery-{}-{}",
+            std::process::id(),
+            u64::from_be_bytes(nonce)
+        )));
+        let root = &temp.0;
+        let mkdir = |path: &Path| io(fs::DirBuilder::new().mode(0o700).create(path));
+        let write = |path: &Path, raw: &[u8]| -> R {
+            let mut file = io(OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path))?;
+            io(file.write_all(raw))
+        };
+        mkdir(root)?;
+        mkdir(&root.join("p"))?;
+        let send = root.join("p/send");
+        mkdir(&send)?;
+        let native = send.join("native-1");
+        mkdir(&native)?;
+        let member = association_bytes(&a::Association {
+            object: [10; 32],
+            length: 1,
+            digest: [11; 32],
+            grant: [12; 32],
+            generation: 1,
+            request: [13; 32],
+        })?;
+        let intent_member = association_bytes(&a::Association {
+            object: [20; 32],
+            length: 1,
+            digest: [21; 32],
+            grant: [22; 32],
+            generation: 1,
+            request: [23; 32],
+        })?;
+        let template = w::Statement {
+            capacity: w::Capacity::S18LabV1,
+            pair: [1; 32],
+            request: [2; 32],
+            kind: w::PUBLISH,
+            generation: 1,
+            session: [3; 32],
+            native: w::NativeBinding {
+                parent: ZERO,
+                head: [5; 32],
+                private_manifest: [6; 32],
+                public_record: [7; 32],
+                command: [8; 32],
+                command_kind: 3,
+                archive_digest: [9; 32],
+                archive_length: 1,
+            },
+            intents: [[0; w::MEMBER_BYTES]; 2],
+            closure: std::array::from_fn(|_| w::Closure {
+                root: member,
+                members: vec![member],
+                sets: vec![[14; 64]],
+            }),
+            expected: [[0; 112]; 2],
+            next_session: ZERO,
+            next_grants: [ZERO; 2],
+        };
+        let intent = wire(w::Intent::new(template))?;
+        let intent_raw = wire(intent.encode())?;
+        let original = wire(intent.finish([intent_member; 2]))?;
+        // The production caller authenticates this statement through its native1
+        // certificate first; this fixture exercises only the added evidence gate.
+        write(&native.join("control"), b"public component control")?;
+        write(&native.join("intent"), &intent_raw)?;
+        let discoveries = (0..4)
+            .map(|i| send.join(format!("discovery-{:064x}", i + 1)))
+            .collect::<Vec<_>>();
+        for (index, discovery) in discoveries.iter().enumerate() {
+            mkdir(discovery)?;
+            let width = [1, 1, 4, 5][index];
+            for ordinal in 0..width {
+                let owner = discovery.join(format!("owner-{ordinal}"));
+                mkdir(&owner)?;
+                write(
+                    &discovery.join(format!("control-{ordinal}")),
+                    b"public component control",
+                )?;
+                write(&discovery.join(format!("intent-{ordinal}")), &intent_raw)?;
+                let mut request = b"PNDRS17A\x02\x05".to_vec();
+                for path in [
+                    root.join("originals/owner-1/original"),
+                    root.join("originals/owner-1/original-recovery-backend"),
+                    discovery.join(format!("control-{ordinal}")),
+                    discovery.join(format!("intent-{ordinal}")),
+                ] {
+                    laboratory::blob(&mut request, path.as_os_str().as_encoded_bytes())?;
+                }
+                let mut exit = b"PNDR-CHILD-EXIT-v1\n".to_vec();
+                exit.extend(0i32.to_be_bytes());
+                exit.extend(123u64.to_be_bytes());
+                exit.push(0);
+                for (name, raw) in [
+                    ("request", request.as_slice()),
+                    ("stdout", b"S17_ARCHIVE_OWNER_COMPLETE=5\n".as_slice()),
+                    ("stderr", b"".as_slice()),
+                    ("exit", exit.as_slice()),
+                ] {
+                    write(&owner.join(format!("owner-5.{name}")), raw)?;
+                }
+            }
+        }
+        checked_history_discoveries(root, &discoveries, &original)?;
+        checked_history_discoveries(root, &discoveries[..3], &original)?;
+        let mut fifth = discoveries.clone();
+        fifth.push(send.join("discovery-extra"));
+        need(checked_history_discoveries(root, &fifth, &original).is_err())?;
+        for name in [
+            "control-0",
+            "intent-0",
+            "owner-0/owner-5.request",
+            "owner-0/owner-5.stdout",
+            "owner-0/owner-5.stderr",
+            "owner-0/owner-5.exit",
+        ] {
+            let path = discoveries[1].join(name);
+            let saved = io(fs::read(&path))?;
+            io(fs::write(&path, b"malformed"))?;
+            need(checked_history_discoveries(root, &discoveries, &original).is_err())?;
+            io(fs::write(&path, saved))?;
+        }
+        let exit_path = discoveries[0].join("owner-0/owner-5.exit");
+        let saved = io(fs::read(&exit_path))?;
+        for (offset, value) in [(b"PNDR-CHILD-EXIT-v1\n".len() + 3, 1), (saved.len() - 1, 1)] {
+            let mut failed = saved.clone();
+            failed[offset] = value;
+            io(fs::write(&exit_path, failed))?;
+            need(checked_history_discoveries(root, &discoveries, &original).is_err())?;
+        }
+        io(fs::write(&exit_path, saved))?;
+        write(&discoveries[0].join("unexpected"), b"")?;
+        need(checked_history_discoveries(root, &discoveries, &original).is_err())?;
+        Ok(())
+    }
 
     fn projection() -> CapacityProjection {
         let mut accounting = [0; 16];
@@ -2583,10 +2887,20 @@ mod controls {
         create(&binding, b"synthetic component binding")?;
         let input = root.join("frozen-input");
         create(&input, b"exact consumed bytes")?;
+        let mixed = root.join("discovery-component");
+        mkdir(&mixed)?;
+        create(&mixed.join("control-0"), b"shape-only component file")?;
+        mkdir(&mixed.join("owner-0"))?;
+        create(
+            &mixed.join("owner-0/owner-5.exit"),
+            b"shape-only component exit",
+        )?;
         let tracking = track_inputs(&root)?;
         let digest = p::hash(&bounded_file(&binding, 512)?, &Metrics::default());
         bounded_file(&input, 128)?;
         remember_special(&root.join("absent"), u64::MAX, ZERO)?;
+        exact_directory_names(&mixed, &["control-0", "owner-0"])?;
+        exact_directory_names(&mixed.join("owner-0"), &["owner-5.exit"])?;
         write_read_set(&diagnostic, 19, digest, &databases)?;
         drop(tracking);
         let helper = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2598,6 +2912,16 @@ sources={str(root/f'source-{i}'):c.digest((root/f'source-{i}').read_bytes()) for
 binding={'next_index':19,'binding_sha256':c.digest((root/'control/s23-gated-capacity-before-19.binding').read_bytes())}
 plan={'expected_binding':binding,'source_hashes':sources}
 receipt={'readset_sha256':c.digest((root/'control/publication-capacity-before-gated-19/read-set').read_bytes())}
+assert c.recheck_binding(root,'completion',plan,receipt)
+def refused():
+ try:c.recheck_binding(root,'completion',plan,receipt)
+ except ValueError:return
+ raise AssertionError('changed nested directory accepted')
+nested=root/'discovery-component/owner-0'
+extra=nested/'unexpected';extra.write_bytes(b'');extra.chmod(0o600)
+refused();extra.unlink()
+leaf=nested/'owner-5.exit';saved=leaf.read_bytes();leaf.unlink()
+refused();leaf.write_bytes(saved);leaf.chmod(0o600)
 assert c.recheck_binding(root,'completion',plan,receipt)
 (root/'frozen-input').write_bytes(b'changed')
 try:c.recheck_binding(root,'completion',plan,receipt)

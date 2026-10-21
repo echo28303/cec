@@ -87,3 +87,12 @@ Transport bookkeeping adds bounded local bundle/stage/lock files and at most
 metadata GET. It creates no financial recovery snapshot, provider object,
 reservation, ciphertext, catalog event, grant or funding charge. Existing provider
 fencing, release protection and financial checks remain independent.
+
+The guarded S23 successor checks transport authority through the public-metadata
+inspection role31: exact original provider root plus its unchanged reserve. It
+authenticates original signatures, the selected renewal floor and original finite
+funding without an issuer path or secret. The runtime reports
+`original_signatures_verified=true` and `issuer_key_access=false`; it does not
+claim to have reopened the signer. Role14 remains the separate historical
+operator inspection. Neither public inspection nor a gateway window check grants
+renewal, wallet, publication or payment authority.

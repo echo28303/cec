@@ -262,6 +262,38 @@ class HostTests(unittest.TestCase):
                 host.Manifest(original.path, runtime_selection=selection,
                     runtime_selection_sha256=host.digest(selection), node_trace=config)
 
+    def test_s23_node_trace_accepts_only_exact_gated_phase_paths(self):
+        original, _manifest, selection, config = self.traced_manifest()
+        def admitted(name, *, parent=None):
+            trace = (parent or self.root) / name / 'captures/node-network-trace'
+            trace.mkdir(parents=True, mode=0o700)
+            candidate = dict(config, directory=str(trace))
+            return trace, candidate
+        with mock.patch.object(host, 'S23_NODE_TRACE_RUN', self.opposite):
+            for name in ('scenario-gated-completion-19',
+                         'scenario-gated-receive-accounting-20', 'scenario-gated-cold-21'):
+                trace, candidate = admitted(name)
+                manifest = host.Manifest(original.path, runtime_selection=selection,
+                    runtime_selection_sha256=host.digest(selection), node_trace=candidate)
+                self.assertEqual(manifest.node_trace['directory'], str(trace))
+            for name in ('scenario-gated-completion-20', 'scenario-gated-receive-accounting-19',
+                         'scenario-gated-cold-20', 'scenario-gated-unknown-21',
+                         'scenario-gated-completion-019', 'scenario-gated-completion-19-extra'):
+                _trace, candidate = admitted(name)
+                with self.subTest(name=name), self.assertRaisesRegex(host.Refused, 'HOST_NODE_TRACE_FRESH_DIRECTORY'):
+                    host.Manifest(original.path, runtime_selection=selection,
+                        runtime_selection_sha256=host.digest(selection), node_trace=candidate)
+            trace, candidate = admitted('scenario-gated-completion-19', parent=self.root/'other-scope')
+            with self.assertRaisesRegex(host.Refused, 'HOST_NODE_TRACE_FRESH_DIRECTORY'):
+                host.Manifest(original.path, runtime_selection=selection,
+                    runtime_selection_sha256=host.digest(selection), node_trace=candidate)
+            trace = self.root/'scenario-gated-completion-19/captures/node-network-trace'
+            candidate = dict(config, directory=str(trace))
+            self.write(trace/'retained-output', b'public synthetic retained evidence')
+            with self.assertRaisesRegex(host.Refused, 'HOST_NODE_TRACE_FRESH_DIRECTORY'):
+                host.Manifest(original.path, runtime_selection=selection,
+                    runtime_selection_sha256=host.digest(selection), node_trace=candidate)
+
     def test_s23_node_trace_keeps_actual_node_record_and_engine_namespace_peer(self):
         _original, manifest, _selection, config = self.traced_manifest()
         # Execute only the existing spawn closure with mocked OS launch/census.

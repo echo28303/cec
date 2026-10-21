@@ -58,12 +58,22 @@ fn checked_operator_authority(
         config.binding.directory_key,
     )?;
     let key = issuer.verifying_key().to_bytes();
-    for config in &bootstrap.configs {
+    l::need(config.binding.directory_key == key)?;
+    checked_original_signed_authority(&bootstrap.configs, &bootstrap.directory)
+}
+
+/// Authenticate rooted original public metadata without opening an issuer home.
+/// This retains the original signature and one-day window checks independently
+/// of whether a separately administered same-root successor is installed.
+fn checked_original_signed_authority(configs: &[g::Config], directory: &[u8]) -> Result<()> {
+    let config = configs.first().ok_or(Error::Denied)?;
+    let key = config.binding.directory_key;
+    for config in configs {
         l::need(config.binding.directory_key == key)?;
         g::routes::Trust::from_retained(config.binding.clone(), &config.manifest)
             .map_err(|_| Error::Denied)?;
     }
-    d::DirectoryTrust::from_retained(config.binding.network, key, &bootstrap.directory)
+    d::DirectoryTrust::from_retained(config.binding.network, key, directory)
         .map_err(|_| Error::Denied)?;
     let manifest = g::routes::Manifest::parse(
         config
@@ -73,15 +83,8 @@ fn checked_operator_authority(
     )
     .map_err(|_| Error::Denied)?;
     let roster = d::Roster::parse(
-        bootstrap
-            .directory
-            .get(
-                ..bootstrap
-                    .directory
-                    .len()
-                    .checked_sub(64)
-                    .ok_or(Error::Denied)?,
-            )
+        directory
+            .get(..directory.len().checked_sub(64).ok_or(Error::Denied)?)
             .ok_or(Error::Denied)?,
     )
     .map_err(|_| Error::Denied)?;
@@ -101,6 +104,27 @@ fn inspect_operator_authority(r: &mut l::Cursor<'_>, root: &Path) -> Result<()> 
     selected_operator(root, &operator)?;
     let bootstrap = b::Bootstrap::decode(&l::read(&root.join("original-payload"), b::MAX_BYTES)?)?;
     checked_operator_authority(root, &operator, &bootstrap)?;
+    inspect_effective_authority(root, &bootstrap, reserve, true)
+}
+
+/// Closed administrative inspection role31: public original/floor/funding only.
+/// Its plan contains no operator path and cannot load or test an issuer seed.
+fn inspect_transport_authority(r: &mut l::Cursor<'_>, root: &Path) -> Result<()> {
+    let reserve = u64::from_be_bytes(r.array()?);
+    r.end()?;
+    l::need(root == Path::new(l::PRIVATE_S23).join("rescue-01/p"))?;
+    l::need(authority_reserve_allowed(root, reserve))?;
+    let bootstrap = b::Bootstrap::decode(&l::read(&root.join("original-payload"), b::MAX_BYTES)?)?;
+    checked_original_signed_authority(&bootstrap.configs, &bootstrap.directory)?;
+    inspect_effective_authority(root, &bootstrap, reserve, false)
+}
+
+fn inspect_effective_authority(
+    root: &Path,
+    bootstrap: &b::Bootstrap,
+    reserve: u64,
+    issuer_key_access: bool,
+) -> Result<()> {
     let now = time()?;
     let first = bootstrap.configs.first().ok_or(Error::Denied)?;
     let update = pndr_mailbox::authority_store::read_selected(
@@ -159,12 +183,18 @@ fn inspect_operator_authority(r: &mut l::Cursor<'_>, root: &Path) -> Result<()> 
         now,
         reserve,
     )?);
-    let (logical_now, admission_until, funded_until) = inspect_original_funding(root, &bootstrap)?;
+    let (logical_now, admission_until, funded_until) = inspect_original_funding(root, bootstrap)?;
     // Contacts are independently checked by the wallet's existing signed-bundle
     // verifier. Policy horizons alone never establish receipt currentness.
-    println!(
-        "S23_OPERATOR_AUTHORITY PASS key_matches_original=true validity_seconds={effective_lifetime} wall_minimum_remaining_seconds={minimum} required_remaining_seconds={reserve} route_configs=4 directory_rosters=1 renewal=SAME_ROOT_SUPPORTED"
-    );
+    if issuer_key_access {
+        println!(
+            "S23_OPERATOR_AUTHORITY PASS key_matches_original=true validity_seconds={effective_lifetime} wall_minimum_remaining_seconds={minimum} required_remaining_seconds={reserve} route_configs=4 directory_rosters=1 renewal=SAME_ROOT_SUPPORTED"
+        );
+    } else {
+        println!(
+            "S23_TRANSPORT_AUTHORITY PASS original_signatures_verified=true issuer_key_access=false validity_seconds={effective_lifetime} wall_minimum_remaining_seconds={minimum} required_remaining_seconds={reserve} route_configs=4 directory_rosters=1 renewal=SAME_ROOT_SUPPORTED"
+        );
+    }
     println!(
         "S23_LOGICAL_FUNDING_VALIDITY PASS namespaces=4 original_config_digest_matches=true original_capability_signatures=true logical_now={logical_now} minimum_new_admission_until={admission_until} minimum_funded_until={funded_until} admission_remaining_ticks={} funded_remaining_ticks={} receipt_currentness=NOT_CHECKED",
         admission_until - logical_now,
@@ -2459,6 +2489,9 @@ pub(super) fn run(raw: &[u8]) -> Result<()> {
     if role == 14 {
         return inspect_operator_authority(&mut r, &root);
     }
+    if role == 31 {
+        return inspect_transport_authority(&mut r, &root);
+    }
     if matches!(role, 6 | 8 | 10 | 12 | 17 | 20) {
         return inspect_retained_bootstrap(
             &mut r,
@@ -2807,6 +2840,136 @@ mod tests {
         trust.verify(&raw, end - 1).map_err(|_| Error::Denied)?;
         assert!(trust.verify(&raw, end).is_err());
         assert_eq!(seed.as_slice(), &[51; 32]);
+        Ok(())
+    }
+
+    #[test]
+    fn transport_authority_public_inspection_preserves_rooted_signatures_and_scope() -> Result<()> {
+        // Deterministic public component keys; no issuer file, Store, wallet,
+        // service, retained runtime, or original owner material is opened.
+        let signer = SigningKey::from_bytes(&[61; 32]);
+        let binding =
+            g::routes::Binding::new([1; 32], [2; 32], [3; 32], signer.verifying_key().to_bytes())
+                .map_err(|_| Error::Invalid)?;
+        let route = g::routes::Route::new(
+            g::routes::RouteRole::Provider,
+            SigningKey::from_bytes(&[62; 32]).verifying_key().to_bytes(),
+            "provider-a".to_owned(),
+            format!("{}d.onion", "a".repeat(55)),
+            81,
+            vec![1],
+        )
+        .map_err(|_| Error::Invalid)?;
+        let manifest = g::routes::Manifest::new(
+            binding.clone(),
+            1,
+            [0; 32],
+            100,
+            100 + FRESH_AUTHORITY_SECONDS,
+            vec![route],
+        )
+        .map_err(|_| Error::Invalid)?;
+        let mut signed_manifest = manifest.encode().map_err(|_| Error::Invalid)?;
+        signed_manifest.extend(
+            signer
+                .sign(&g::routes::signature_message(&signed_manifest).map_err(|_| Error::Invalid)?)
+                .to_bytes(),
+        );
+        let mut configs: Vec<_> = (0..4)
+            .map(|slot| g::Config {
+                policy: g::routes::Policy::PrivateTorV1,
+                binding: binding.clone(),
+                expected_manifest_digest: [1; 32],
+                manifest: signed_manifest.clone(),
+                service_key: [2; 32],
+                alias: format!("provider-{slot}"),
+                socks_socket: PathBuf::from("/public-component/socks"),
+                listen_socket: PathBuf::from(format!("/public-component/g{slot}/m.sock")),
+                capacity: w::Capacity::S18LabV1,
+                handshake_timeout: Duration::from_secs(90),
+                request_timeout: Duration::from_secs(90),
+                service_timeout: Duration::from_secs(1800),
+                max_connections: 4,
+            })
+            .collect();
+        let mut roster = d::Roster {
+            network: binding.network,
+            directory_key: binding.directory_key,
+            generation: 1,
+            not_before: 100,
+            expires_at: 100 + FRESH_AUTHORITY_SECONDS,
+            services: std::array::from_fn(|slot| {
+                let key = SigningKey::from_bytes(&[70 + slot as u8; 32])
+                    .verifying_key()
+                    .to_bytes();
+                d::Descriptor {
+                    slot: slot as u8,
+                    service: d::service_id(&key),
+                    public_key: key,
+                    protocol: d::MAILBOX_PROTOCOL,
+                    suite: d::ED25519_SHA256_SUITE,
+                    operator: format!("operator-{slot}"),
+                    failure_domain: format!("domain-{slot}"),
+                    endpoint: format!("provider-{slot}"),
+                    limits: d::Limits {
+                        objects: 32,
+                        bytes: 65536,
+                        object_bytes: 4096,
+                        catalog_records: 64,
+                        control_records: 32,
+                        migration_records: 16,
+                        completion_objects: 8,
+                        completion_bytes: 32768,
+                        retention_seconds: 1800,
+                    },
+                }
+            }),
+        };
+        let sign_directory = |roster: &d::Roster| -> Result<Vec<u8>> {
+            let mut raw = roster.encode().map_err(|_| Error::Invalid)?;
+            raw.extend(
+                signer
+                    .sign(&d::signature_message(&raw).map_err(|_| Error::Invalid)?)
+                    .to_bytes(),
+            );
+            Ok(raw)
+        };
+        let signed_directory = sign_directory(&roster)?;
+        checked_original_signed_authority(&configs, &signed_directory)?;
+        assert!(checked_original_signed_authority(&[], &signed_directory).is_err());
+        let mut damaged = signed_directory.clone();
+        *damaged.last_mut().ok_or(Error::Invalid)? ^= 1;
+        assert!(checked_original_signed_authority(&configs, &damaged).is_err());
+        *configs[3].manifest.last_mut().ok_or(Error::Invalid)? ^= 1;
+        assert!(checked_original_signed_authority(&configs, &signed_directory).is_err());
+        configs[3].manifest = signed_manifest;
+        roster.expires_at -= 1;
+        assert!(checked_original_signed_authority(&configs, &sign_directory(&roster)?).is_err());
+        roster.expires_at += 1;
+        configs[3].binding.directory_key =
+            SigningKey::from_bytes(&[63; 32]).verifying_key().to_bytes();
+        assert!(checked_original_signed_authority(&configs, &sign_directory(&roster)?).is_err());
+        let selected = Path::new(l::PRIVATE_S23).join("rescue-01/p");
+        for reserve in [0u64, 22_801] {
+            assert!(
+                inspect_transport_authority(&mut l::Cursor::new(&reserve.to_be_bytes()), &selected)
+                    .is_err()
+            );
+        }
+        assert!(
+            inspect_transport_authority(
+                &mut l::Cursor::new(&3600u64.to_be_bytes()),
+                &Path::new(l::PRIVATE_S23).join("rescue-01/s"),
+            )
+            .is_err()
+        );
+        let mut unexpected_operator = Vec::new();
+        path_blob(&mut unexpected_operator, Path::new("/unreachable-issuer"))?;
+        unexpected_operator.extend(3600u64.to_be_bytes());
+        assert!(
+            inspect_transport_authority(&mut l::Cursor::new(&unexpected_operator), &selected)
+                .is_err()
+        );
         Ok(())
     }
 
