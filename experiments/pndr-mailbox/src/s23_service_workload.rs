@@ -11,8 +11,43 @@ const SOURCE_ARCHIVE_BOUND: usize = 1_300_000;
 const STREAM_BYTES: usize = 1_500_000;
 const CAPSULE_BYTES: usize = 5623;
 const OBJECT_BYTES: usize = 65536;
+const FULL_OBSERVATION_SECONDS: u64 = 510;
+const OBSERVATION_SCHEMA: &str = "cec-pndr-s23-tor-object-get-observation-v1";
 const TOTAL_SECONDS: u64 = 3000;
 const RESULT_SCHEMA: &str = "cec-pndr-s23-service-workload-v1";
+const REPRO_SCHEMA: &str = "cec-pndr-s23-tor-object-get-reproduction-v1";
+const REPRO_INTERVAL_SECONDS: u64 = 30;
+const REPRO_DURATION_SECONDS: u64 = 510;
+
+// Independent files retain both boundaries if an operation fails. Only closed
+// stage labels and monotonic elapsed time leave the synthetic private fixture.
+fn phase_marker(root: &Path, stage: &str, boundary: &str, started: Instant) -> Result<()> {
+    l::write(
+        &root.join(format!("{stage}.{boundary}.phase")),
+        format!(
+            "S23_PHASE stage={stage} boundary={boundary} elapsed_ms={}\n",
+            started.elapsed().as_millis()
+        )
+        .as_bytes(),
+    )
+}
+
+fn phase<T>(
+    root: &Path,
+    stage: &str,
+    started: Instant,
+    action: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    phase_marker(root, stage, "begin", started)?;
+    let result = recorded_outcome(root, stage, action)?;
+    phase_marker(
+        root,
+        stage,
+        if result.is_ok() { "pass" } else { "fail" },
+        started,
+    )?;
+    result
+}
 
 fn phase_deadline(total: Instant, seconds: u64) -> Instant {
     total.min(Instant::now() + Duration::from_secs(seconds))
@@ -541,6 +576,7 @@ fn verify_read_evidence(
 }
 
 fn execute(root: &Path, socks: PathBuf, onion: String, total: Instant) -> Result<()> {
+    let started = Instant::now();
     let (mut driver, configs) = record(root, "provision", || fixture(root, socks, onion))?;
     record(root, "original-funding", || {
         check_fixture_funding(root, &driver)
@@ -549,7 +585,9 @@ fn execute(root: &Path, socks: PathBuf, onion: String, total: Instant) -> Result
         &root.join("fixture-ready"),
         b"S23_NONFINANCIAL_SERVICE_READY\n",
     )?;
-    wait_marker(root, "01-start", b"S23_SERVICE_BEGIN\n", total)?;
+    phase(root, "before-start", started, || {
+        wait_marker(root, "01-start", b"S23_SERVICE_BEGIN\n", total)
+    })?;
     ensure_live_authority(&configs, total)?;
     let (delivery_objects, archive) = synthetic_workload();
     let mut upload = vec![6];
@@ -559,17 +597,59 @@ fn execute(root: &Path, socks: PathBuf, onion: String, total: Instant) -> Result
             l::blob(&mut upload, bytes)?;
         }
     }
+    let mut object_observation = None;
     {
         let _scope = l::s23_request_scope(phase_deadline(total, 900));
-        record(root, "delivery-upload", || driver.upload_objects(&upload))?;
-        record(root, "archive-upload", || {
+        phase(root, "delivery-upload", started, || {
+            driver.upload_objects(&upload)
+        })?;
+        // Authenticate the existing object once before archive traffic. The
+        // archive remains inside its unchanged upload900 scope; its elapsed
+        // time contributes to the later rollover observation interval.
+        if root.as_os_str() == Path::new(l::PRIVATE_S23).join("c23t02/q").as_os_str() {
+            let members = &driver.upload.as_ref().ok_or(Error::Invalid)?[3].members;
+            l::need(members.len() == 3)?;
+            let member = members.first().ok_or(Error::Invalid)?.clone();
+            phase(root, "object-get-observation-route", started, || {
+                verify_object_get_route_binding(root, &driver, &configs)
+            })?;
+            {
+                let _request_scope = l::s23_request_scope(phase_deadline(total, 600));
+                phase(root, "observation-object-get-00", started, || {
+                    authenticated_object_get(&driver, &member, &delivery_objects[1][0])
+                })?;
+            }
+            // The baseline is only established after successful authenticated
+            // response verification, never from an attempted/failed read.
+            object_observation = Some((Instant::now(), member));
+        }
+        phase(root, "archive-upload", started, || {
             archive_upload(&mut driver, root, &archive)
         })?;
+    }
+    if let Some((observed, member)) = object_observation {
+        l::need(
+            driver.upload.as_ref().ok_or(Error::Invalid)?[3]
+                .members
+                .first()
+                == Some(&member),
+        )?;
+        // The same Association survives the archive mutation. Follow-up reads
+        // use their existing600 scopes under the unchanged overall deadline.
+        full_object_get_observation(
+            root,
+            &driver,
+            &member,
+            &delivery_objects[1][0],
+            total,
+            started,
+            observed,
+        )?;
     }
     let before_challenges = challenges(root, "challenges-before", None)?;
     let before = {
         let _scope = l::s23_request_scope(phase_deadline(total, 600));
-        record(root, "evidence-before", || {
+        phase(root, "evidence-before", started, || {
             driver.evidence(Some(&before_challenges))
         })?
     };
@@ -659,18 +739,270 @@ fn execute(root: &Path, socks: PathBuf, onion: String, total: Instant) -> Result
     Ok(())
 }
 
+// Root selection is lexical and exact: no aliases, descendants, dot segments,
+// sibling SOCKS sockets or retained-context paths select the fresh fixture.
+fn fresh_transport_scope(root: &Path, socks: &Path, name: &str) -> bool {
+    let base = Path::new(l::PRIVATE_S23).join(name);
+    root.as_os_str() == base.join("q").as_os_str()
+        && socks.as_os_str() == base.join("t/client/socks").as_os_str()
+}
+
+fn object_get_reproduction_scope(root: &Path, socks: &Path) -> bool {
+    fresh_transport_scope(root, socks, "c23t01")
+}
+
 fn closure_service_scope(root: &Path, socks: &Path) -> bool {
     root == Path::new(l::PRIVATE_S23).join("rescue-01/q")
-        || (["c23l01/q", "c23l01/q2", "c23l01/q3", "c23l01/q4"].iter().any(|name| root == Path::new(l::PRIVATE_S23).join(name))
+        || (["c23l01/q", "c23l01/q2", "c23l01/q3", "c23l01/q4"]
+            .iter()
+            .any(|name| root == Path::new(l::PRIVATE_S23).join(name))
             && socks == Path::new(l::PRIVATE_S23).join("c23l01/t/client/socks"))
+        || fresh_transport_scope(root, socks, "c23t02")
+        || object_get_reproduction_scope(root, socks)
 }
+
+fn authenticated_object_get(
+    driver: &Driver,
+    member: &a::Association,
+    expected: &[u8],
+) -> Result<()> {
+    // Launch06's fixed failing role: second-provider sender, gateway slot2,
+    // onion virtual port83. Each exchange invokes the unchanged connector,
+    // which chooses fresh SOCKS-auth isolation for every application request.
+    let service = &driver.sender.services[1];
+    let query = l::random()?;
+    let raw = l::exchange(
+        &service.endpoint,
+        &p::request(2, service.catalog.read(), query, member.object, &[])?,
+        p::MAX_RESPONSE + 4,
+    )?;
+    let (receipt, bytes) = p::verify_get(
+        &raw,
+        &query,
+        service.catalog.namespace(),
+        &member.object,
+        service.catalog.pin(),
+        &driver.sender.m,
+    )?;
+    receipt.verify_bytes(&bytes, &driver.sender.m)?;
+    l::need(
+        a::Association::from_receipt(&receipt) == *member
+            && bytes == expected
+            && member.length as usize == bytes.len()
+            && member.digest == p::hash(&bytes, &driver.sender.m),
+    )
+}
+
+fn verify_object_get_route_binding(
+    root: &Path,
+    driver: &Driver,
+    configs: &[g::Config],
+) -> Result<()> {
+    let retained_config = l::read(&root.join("gateway-2.config"), 65536)?;
+    l::need(
+        retained_config.as_slice() == configs[2].encode().map_err(|_| Error::Denied)?.as_slice(),
+    )?;
+    let selected = g::Config::decode(&retained_config).map_err(|_| Error::Denied)?;
+    let trust = g::routes::Trust::from_retained(selected.binding.clone(), &selected.manifest)
+        .map_err(|_| Error::Denied)?;
+    let signed = trust.retained_bytes().ok_or(Error::Denied)?;
+    let manifest =
+        g::routes::Manifest::parse(&signed[..signed.len() - 64]).map_err(|_| Error::Denied)?;
+    let route = manifest
+        .routes
+        .iter()
+        .find(|route| {
+            route.role == g::routes::RouteRole::Provider
+                && route.service_key == selected.service_key
+                && route.alias == selected.alias
+        })
+        .ok_or(Error::Denied)?;
+    l::need(
+        route.port == 83
+            && route
+                .operations
+                .contains(&g::operation_id(g::FAMILY_OBJECT, 2).ok_or(Error::Invalid)?),
+    )?;
+    l::need(
+        driver.sender.services[1].endpoint == configs[2].listen_socket
+            && configs[2].service_key == *driver.sender.services[1].catalog.pin().public_key()
+            && configs[2].alias == b::PROVIDER_ALIASES[2],
+    )
+}
+
+fn full_object_get_observation(
+    root: &Path,
+    driver: &Driver,
+    member: &a::Association,
+    expected: &[u8],
+    total: Instant,
+    started: Instant,
+    observed: Instant,
+) -> Result<()> {
+    let deadline = l::s23_scoped_deadline(total);
+    // One verified read preceded the archive. Count it once, then retain the
+    // same object through every fresh isolated follow-up request.
+    let mut reads = 1u64;
+    let outcome = phase(root, "object-get-observation", started, || {
+        loop {
+            let stage = format!("observation-object-get-{reads:02}");
+            {
+                // The upload900 scope has ended. Each read retains its
+                // existing600 scope, trimmed by the unchanged total deadline.
+                let _scope = l::s23_request_scope(phase_deadline(deadline, 600));
+                phase(root, &stage, started, || {
+                    authenticated_object_get(driver, member, expected)
+                })?;
+            }
+            reads += 1;
+            if observed.elapsed() >= Duration::from_secs(FULL_OBSERVATION_SECONDS) {
+                return Ok(());
+            }
+            let next = Instant::now() + Duration::from_secs(REPRO_INTERVAL_SECONDS);
+            while Instant::now() < next {
+                l::need(!STOP.load(Ordering::SeqCst) && Instant::now() < deadline)?;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    });
+    // Preserve the actual failed operation before controller cleanup. A FAIL
+    // file never awards the full launcher gate or starts challenged evidence.
+    let (status, fixed_class) = match &outcome {
+        Ok(()) => ("PASS", "null".to_owned()),
+        Err(error) => ("FAIL", (*error as u8).to_string()),
+    };
+    let result = format!(
+        concat!(
+            "{{\"schema\":\"{}\",\"status\":\"{}\",\"fixed_class\":{},",
+            "\"provider_domain\":1,\"gateway_slot\":2,\"virtual_port\":83,",
+            "\"fixed_route_binding_verified\":{},\"source\":\"existing-delivery-object\",",
+            "\"synthetic_object_bytes\":{},\"additional_uploads\":0,\"upload_replays\":0,\"failed_read_retries\":0,",
+            "\"authenticated_reads\":{},\"read_observation_ms\":{},\"elapsed_ms\":{},",
+            "\"read_interval_seconds\":{},\"minimum_observation_seconds\":{},",
+            "\"initial_authenticated_reads\":1,\"archive_workload_in_interval\":true,",
+            "\"read_interval_applies_to\":\"post-archive-followup-reads\",",
+            "\"response_equality\":{},\"receipt_signature_verified\":{},\"digest_verified\":{}}}\n"
+        ),
+        OBSERVATION_SCHEMA,
+        status,
+        fixed_class,
+        true,
+        expected.len(),
+        reads,
+        observed.elapsed().as_millis(),
+        started.elapsed().as_millis(),
+        REPRO_INTERVAL_SECONDS,
+        FULL_OBSERVATION_SECONDS,
+        outcome.is_ok(),
+        outcome.is_ok(),
+        outcome.is_ok()
+    );
+    l::write(&root.join("object-get-observation.json"), result.as_bytes())?;
+    outcome
+}
+
+fn execute_object_get_reproduction(
+    root: &Path,
+    socks: PathBuf,
+    onion: String,
+    total: Instant,
+) -> Result<()> {
+    let started = Instant::now();
+    let (driver, configs) = record(root, "provision", || fixture(root, socks, onion))?;
+    verify_object_get_route_binding(root, &driver, &configs)?;
+    l::write(
+        &root.join("fixture-ready"),
+        b"S23_NONFINANCIAL_SERVICE_READY\n",
+    )?;
+    phase(root, "before-start", started, || {
+        wait_marker(root, "01-start", b"S23_SERVICE_BEGIN\n", total)
+    })?;
+    ensure_live_authority(&configs, total)?;
+    let payload = synthetic(OBJECT_BYTES, 73);
+    let dir = root.join("archive");
+    // Exactly one reserve/materialize/protect sequence. Later iterations only
+    // read this same object; errors stop immediately and never replay writes.
+    let member = {
+        let _scope = l::s23_request_scope(phase_deadline(total, 900));
+        let member = phase(root, "object-deposit", started, || {
+            driver.sender.deposit(&dir, 1, 0, 1, &payload)
+        })?;
+        phase(root, "object-protect", started, || {
+            driver
+                .sender
+                .protect(&dir, 1, 0, 1, std::slice::from_ref(&member))
+        })?;
+        member
+    };
+    l::write(
+        &root.join("object-ready"),
+        b"S23_NONFINANCIAL_OBJECT_READY\n",
+    )?;
+    let read_started = Instant::now();
+    let mut reads = 0u64;
+    loop {
+        let stage = format!("object-get-{reads:02}");
+        {
+            let _scope = l::s23_request_scope(phase_deadline(total, 600));
+            phase(root, &stage, started, || {
+                authenticated_object_get(&driver, &member, &payload)
+            })?;
+        }
+        reads += 1;
+        if read_started.elapsed() >= Duration::from_secs(REPRO_DURATION_SECONDS) {
+            break;
+        }
+        // Fixed observation pacing, bounded by the original controller deadline.
+        // There is no outer retry of a failed operation, upload or protection.
+        let next = Instant::now() + Duration::from_secs(REPRO_INTERVAL_SECONDS);
+        while Instant::now() < next {
+            l::need(!STOP.load(Ordering::SeqCst) && Instant::now() < total)?;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    l::need(
+        driver.publication_serial == 0
+            && driver.children.is_empty()
+            && driver.draft.is_none()
+            && driver.native_copies.is_empty(),
+    )?;
+    let result = format!(
+        concat!(
+            "{{\"schema\":\"{}\",\"status\":\"PASS\",",
+            "\"provider_domain\":1,\"gateway_slot\":2,\"virtual_port\":83,",
+            "\"fixed_route_binding_verified\":true,",
+            "\"synthetic_objects_uploaded\":1,\"synthetic_object_bytes\":{},",
+            "\"authenticated_reads\":{},\"read_observation_ms\":{},\"elapsed_ms\":{},",
+            "\"read_interval_seconds\":{},\"minimum_observation_seconds\":{},",
+            "\"response_equality\":true,\"receipt_signature_verified\":true,\"digest_verified\":true,",
+            "\"failed_read_retries\":0,\"upload_replays\":0,",
+            "\"financial_initializations\":0,\"native_publications\":0,\"owner_worker_invocations\":0}}\n"
+        ),
+        REPRO_SCHEMA,
+        OBJECT_BYTES,
+        reads,
+        read_started.elapsed().as_millis(),
+        started.elapsed().as_millis(),
+        REPRO_INTERVAL_SECONDS,
+        REPRO_DURATION_SECONDS,
+    );
+    l::write(&root.join("result.json"), result.as_bytes())?;
+    l::write(
+        &root.join("06-complete"),
+        b"S23_NONFINANCIAL_OBJECT_GET_PASS\n",
+    )?;
+    println!("S23_OBJECT_GET_REPRODUCTION PASS");
+    Ok(())
+}
+
 #[cfg(test)]
 mod closure_scope_tests {
     use super::*;
     #[test]
     fn fresh_service_scope_requires_exact_root_and_socket() {
         let base = Path::new(l::PRIVATE_S23).join("c23l01");
-        let root = base.join("q"); let socks = base.join("t/client/socks");
+        let root = base.join("q");
+        let socks = base.join("t/client/socks");
         assert!(closure_service_scope(&root, &socks));
         assert!(closure_service_scope(&base.join("q2"), &socks));
         assert!(closure_service_scope(&base.join("q3"), &socks));
@@ -678,8 +1010,50 @@ mod closure_scope_tests {
         for bad in [base.join("q5"), root.join("nested"), root.join("../q")] {
             assert!(!closure_service_scope(&bad, &socks));
         }
-        assert!(!closure_service_scope(&root, &base.join("other/client/socks")));
+        assert!(!closure_service_scope(
+            &root,
+            &base.join("other/client/socks")
+        ));
         assert!(!closure_service_scope(&root, &socks.join("../socks")));
+    }
+    #[test]
+    fn transport_reproduction_and_full_scope_are_exact_and_distinct() {
+        for name in ["c23t01", "c23t02"] {
+            let base = Path::new(l::PRIVATE_S23).join(name);
+            let root = base.join("q");
+            let socks = base.join("t/client/socks");
+            assert!(closure_service_scope(&root, &socks));
+            assert_eq!(
+                object_get_reproduction_scope(&root, &socks),
+                name == "c23t01"
+            );
+            for bad in [
+                base.join("q2"),
+                root.join("nested"),
+                root.join("../q"),
+                root.join("."),
+                base.join("other/q"),
+            ] {
+                assert!(!closure_service_scope(&bad, &socks));
+            }
+            for bad in [
+                base.join("other/client/socks"),
+                socks.join("../socks"),
+                socks.join("."),
+                Path::new(l::PRIVATE_S23).join(if name == "c23t01" {
+                    "c23t02/t/client/socks"
+                } else {
+                    "c23t01/t/client/socks"
+                }),
+            ] {
+                assert!(!closure_service_scope(&root, &bad));
+            }
+        }
+        let unknown = Path::new(l::PRIVATE_S23).join("c23t03");
+        assert!(!closure_service_scope(
+            &unknown.join("q"),
+            &unknown.join("t/client/socks")
+        ));
     }
 }
 
@@ -711,7 +1085,12 @@ pub(super) fn run(r: &mut l::Cursor<'_>) -> Result<()> {
                 .is_some_and(|name| name == "client"),
     )?;
     g::routes::validate_onion(&onion).map_err(|_| Error::Denied)?;
-    let result = execute(
+    let execute_selected = if object_get_reproduction_scope(&root, &socks) {
+        execute_object_get_reproduction
+    } else {
+        execute
+    };
+    let result = execute_selected(
         &root,
         socks,
         onion,

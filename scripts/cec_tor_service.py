@@ -32,6 +32,11 @@ RETAINED_ROOT = Path('/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/at
 RETAINED_CONFIG = RETAINED_ROOT / 'control/runtime-rescue-completion-09.json'
 RETAINED_SELECTION = RETAINED_ROOT / 'control/native-runtime-rescue-completion-09.json'
 RETAINED_REPAIR = RETAINED_ROOT.parents[5] / 'cec-support/programs/CEC-PNDR/conformance/s23/rescue-tor-repair-01.json'
+FRESH_SELECTION = tor.C / '.local/CEC-PNDR/S23/tor-launcher-closure-01/selection.json'
+FRESH_ROOTS = tuple(tor.C / '.local/CEC-PNDR/S23/attempt-01' / name
+                    for name in ('c23t01', 'c23t02'))
+FRESH_PROFILE = 'S23_FRESH_DISPOSABLE_ONLY'
+FRESH_TOR_SHA256 = 'bbf2cf4171afaf4d5732d767cda142cc1437f65e85bdeb86bc1ee99d655e3b1a'
 REFRESH_SECONDS = 180
 TOR_BINARY = Path('/tools/tor-0.4.9.14/src/app/tor')
 CONSENSUS_KEY = b'dir/status-vote/current/consensus-microdesc'
@@ -69,10 +74,13 @@ def node_identity(node):
     tor.require(type(pid) is int and pid > 1, 'TOR_REFRESH_PROCESS')
     process = Path('/proc') / str(pid)
     before = (process / 'stat').read_text().rsplit(')', 1)[1].split()
+    arguments = [os.fsencode(TOR_BINARY), b'-f', os.fsencode(node.torrc_path)]
+    if getattr(node, '_s23_initial_publication_fence', False):
+        tor.require(node.is_hs, 'TOR_REFRESH_PROCESS')
+        arguments += [b'--PublishHidServDescriptors', b'0']
     tor.require(before[0] != 'Z' and process.stat().st_uid == os.getuid()
                 and (process / 'exe').resolve(strict=True) == TOR_BINARY
-                and (process / 'cmdline').read_bytes().split(b'\0') ==
-                    [os.fsencode(TOR_BINARY), b'-f', os.fsencode(node.torrc_path), b''],
+                and (process / 'cmdline').read_bytes().split(b'\0') == arguments + [b''],
                 'TOR_REFRESH_PROCESS')
     after = (process / 'stat').read_text().rsplit(')', 1)[1].split()
     tor.require(before[19] == after[19], 'TOR_REFRESH_PROCESS')
@@ -101,6 +109,9 @@ def control_reply(stream, command, deadline, shutdown_eof=False):
         raw.extend(part)
         tor.require(raw[:3] == b'250'[:min(len(raw), 3)], 'TOR_REFRESH_CONTROL')
         if raw == b'250 OK\r\n' or raw.endswith(b'\r\n250 OK\r\n'):
+            return bytes(raw)
+        if command == b'GETCONF PublishHidServDescriptors' and re.fullmatch(
+                rb'250 PublishHidServDescriptors=[01]\r\n', raw):
             return bytes(raw)
 
 
@@ -269,7 +280,20 @@ def restart_fresh_service(network, deadline, evidence):
     originals = {node.torrc_path: retained_file(node.torrc_path, 65536) for node in nodes}
     onion = retained_file(service.dir / 'hidden_service/hostname', 128)
     before = {node.torrc_path: node_identity(node) for node in nodes}
+    fenced = getattr(service, '_s23_initial_publication_fence', False)
+    if fenced:
+        while True:
+            tor.require(time.monotonic() < deadline, 'TOR_REFRESH_DEADLINE')
+            try:
+                publication_setting(service, False, deadline)
+                break
+            except OSError:
+                # Initial control socket/cookie readiness only; the exact
+                # argv already forbids publication throughout this interval.
+                time.sleep(min(.05, max(0, deadline - time.monotonic())))
     fresh_pair(service, client, deadline)
+    if fenced:
+        publication_setting(service, False, deadline)
     evidence.mkdir(mode=0o700)
     # Chutney's launcher normally truncates these on every start. Preserve this
     # startup's bounded diagnostics and PID bookkeeping before its extra restart.
@@ -290,13 +314,79 @@ def restart_fresh_service(network, deadline, evidence):
         service._controller.start()
     except Exception:
         raise RuntimeError('TOR_REFRESH_START') from None
+    if fenced:
+        service._s23_initial_publication_fence = False
     tor.require(node_identity(service) != before[service.torrc_path], 'TOR_REFRESH_PROCESS')
     fresh_pair(service, client, deadline)
+    if fenced:
+        publication_setting(service, True, deadline)
     tor.require(all(retained_file(node.torrc_path, 65536) == originals[node.torrc_path]
                     and (node is service or node_identity(node) == before[node.torrc_path])
                     for node in nodes)
                 and retained_file(service.dir / 'hidden_service/hostname', 128) == onion,
                 'TOR_REFRESH_RETAINED_STATE')
+    if fenced:
+        with (evidence / 'publication-fence.json').open('x') as output:
+            json.dump({'schema': 'cec-tor-fresh-publication-fence-v1',
+                       'initial_publication_disabled': True,
+                       'fresh_consensus_before_restart': True,
+                       'replacement_publication_enabled': True,
+                       'service_restarts': 1, 'configuration_and_hostname_preserved': True},
+                      output, sort_keys=True)
+            output.write('\n')
+
+
+def publication_setting(node, enabled, deadline):
+    """Read one fixed authenticated value; never manipulate publication here."""
+    identity = node_identity(node)
+    with authenticated_control(node, identity, deadline) as stream:
+        expected = b'250 PublishHidServDescriptors=' + (b'1' if enabled else b'0') + b'\r\n'
+        tor.require(control_reply(stream, b'GETCONF PublishHidServDescriptors', deadline)
+                    == expected, 'TOR_REFRESH_CONFIGURATION')
+    tor.require(node_identity(node) == identity, 'TOR_REFRESH_PROCESS')
+
+
+def start_fenced_service(network, deadline, evidence, known_bin):
+    """Fresh fixtures only: publish nothing from the HS incarnation we retire.
+
+    The one existing refresh restart still occurs, after authenticated fresh
+    consensus. The replacement starts with publication enabled and retained
+    fresh consensus/keys, without inheriting suppressed upload scheduling.
+    """
+    nodes = list(network.nodes)
+    expected = set((tor.RUN / 'net/nodes').glob('*/torrc'))
+    tor.require(len(nodes) == len(expected) == 9
+                and {node.torrc_path for node in nodes} == {p.resolve() for p in expected}
+                and sorted(node.tag for node in nodes) == ['a'] * 4 + ['c', 'h'] + ['r'] * 3
+                and all(node.config.backend.name == 'TOR'
+                        and node.config.launcher_backend.name == 'LOCAL'
+                        and Path(node.config.tor) == TOR_BINARY for node in nodes),
+                'TOR_REFRESH_TOPOLOGY')
+    services = [node for node in nodes if node.is_hs]
+    clients = [node for node in nodes if node.is_client and not node.is_hs]
+    tor.require(len(services) == len(clients) == 1, 'TOR_REFRESH_TOPOLOGY')
+    service, client = services[0], clients[0]
+    tor.require(all(node.config.launch_phase == (2 if node in (service, client) else 1)
+                    for node in nodes)
+                and not service._controller.isRunning() and not client._controller.isRunning(),
+                'TOR_REFRESH_PROCESS')
+    for node in nodes:
+        if node not in (service, client):
+            node_identity(node)
+    tor.require(time.monotonic() < deadline, 'TOR_REFRESH_DEADLINE')
+    service._s23_initial_publication_fence = True
+    try:
+        client._controller.start()
+        service._controller._launcher.launch_detached(
+            cmd=TOR_BINARY,
+            args=['-f', str(service.torrc_path), '--PublishHidServDescriptors', '0'],
+            known_bin=known_bin, stdout_path=service.dir / 'tor.stdout',
+            stderr_path=service.dir / 'tor.stderr', pid_path=service.pidfile)
+    except Exception:
+        raise RuntimeError('TOR_REFRESH_START') from None
+    # This performs the same bounded stop/reap/restart as the retained path.
+    # Failures propagate to the namespace owner's existing finally-stop path.
+    restart_fresh_service(network, deadline, evidence)
 
 
 def mapping(path, live):
@@ -382,9 +472,94 @@ def retained_runtime(path, expected_sha256):
     return config
 
 
+def fresh_selection_file(path, maximum):
+    """Stable canonical public binding, still restricted to the local owner."""
+    raw = tor.repair_input(path, maximum)
+    metadata = path.lstat()
+    tor.require(metadata.st_mode & 0o077 == 0 and metadata.st_nlink == 1,
+                'TOR_FRESH_SELECTION_METADATA')
+    return raw
+
+
+def fresh_repair_selection(path, state, endpoints):
+    """Authenticate only the two enumerated synthetic roots; no retained grant.
+
+    The preparation owner exclusively creates each root and origin record before
+    Tor initialization. The unchanged repair consumer authenticates the existing
+    reviewed source, regression evidence, build provenance and executable bytes.
+    No selection data or additional private paths enter the namespace.
+    """
+    tor.require(path == FRESH_SELECTION, 'TOR_FRESH_SELECTION_PATH')
+    record = tor.repair_json(fresh_selection_file(path, 16384))
+    fixed = {'schema': 'cec-pndr-s23-fresh-tor-repair-selection-v1',
+             'profile': FRESH_PROFILE, 'tor_repair_pin': str(tor.REPAIR_PIN),
+             'repaired_tor_sha256': FRESH_TOR_SHA256, 'mapping_generation': 1,
+             'config_generation': 3, 'control_name': 'service-control-01'}
+    tor.require(set(record) == set(fixed) | {'tor_repair_pin_sha256', 'fixtures'}
+                and all(record[name] == value for name, value in fixed.items())
+                and all(type(record[name]) is int for name in (
+                    'mapping_generation', 'config_generation'))
+                and tor.repair_digest(record['tor_repair_pin_sha256']),
+                'TOR_FRESH_SELECTION_BINDING')
+    rows = record['fixtures']
+    tor.require(type(rows) is list and len(rows) == len(FRESH_ROOTS),
+                'TOR_FRESH_SELECTION_ROOTS')
+    selected = None
+    for root, row in zip(FRESH_ROOTS, rows):
+        expected = {'root': str(root), 'state': str(root / 't'),
+                    'backends_file': str(root / 'mapping.json'),
+                    'origin_file': str(root / 'fresh-origin.json')}
+        tor.require(type(row) is dict
+                    and set(row) == set(expected) | {'backends_sha256', 'origin_sha256'}
+                    and all(row[name] == value for name, value in expected.items())
+                    and all(tor.repair_digest(row[name]) for name in (
+                        'backends_sha256', 'origin_sha256')), 'TOR_FRESH_SELECTION_ROOTS')
+        if state == root / 't' and endpoints == root / 'mapping.json':
+            selected = row
+    tor.require(selected is not None, 'TOR_FRESH_SELECTION_SCOPE')
+    root = Path(selected['root'])
+    tor.require(root.resolve(strict=True) == root
+                and state.resolve(strict=True) == state, 'TOR_FRESH_SELECTION_SCOPE')
+    tor.private_directory(root)
+    tor.private_directory(state)
+    origin = fresh_selection_file(root / 'fresh-origin.json', 4096)
+    origin_record = tor.repair_json(origin)
+    tor.require(hashlib.sha256(origin).hexdigest() == selected['origin_sha256']
+                and origin_record.get('created_before_tor') is True
+                and origin_record == {
+                    'schema': 'cec-pndr-s23-fresh-tor-root-v1', 'profile': FRESH_PROFILE,
+                    'root': str(root), 'state': str(state), 'created_before_tor': True},
+                'TOR_FRESH_SELECTION_ORIGIN')
+    backend = fresh_selection_file(endpoints, 8192)
+    tor.require(hashlib.sha256(backend).hexdigest() == selected['backends_sha256'],
+                'TOR_FRESH_SELECTION_BACKENDS')
+    backend_rows = tor.repair_json(backend)
+    tor.require(set(backend_rows) == {str(port) for port in PORTS}
+                and all(type(value) is str and Path(value).is_relative_to(root)
+                        and Path(value).resolve() == Path(value)
+                        for value in backend_rows.values()), 'TOR_FRESH_SELECTION_BACKENDS')
+    repair = tor.repair_input(tor.REPAIR_PIN, 16384)
+    tor.require(hashlib.sha256(repair).hexdigest() == record['tor_repair_pin_sha256'],
+                'TOR_FRESH_SELECTION_REPAIR_PIN')
+    binary = tor.repair_executable(tor.REPAIR_PIN)
+    tor.require(binary.name == FRESH_TOR_SHA256, 'TOR_FRESH_SELECTION_EXECUTABLE')
+    return tor.REPAIR_PIN
+
+
 def checked_lifetime(seconds, prepare, control_name, mapping_generation, config_generation,
                      runtime_config=None, runtime_sha256=None, *, state=None, endpoints=None,
-                     tor_repair_pin=None, inside_namespace=False):
+                     tor_repair_pin=None, inside_namespace=False, fresh_selection=None):
+    if fresh_selection is not None:
+        tor.require(not inside_namespace and tor_repair_pin is None,
+                    'TOR_FRESH_SELECTION_HOST_ONLY')
+        tor.require(runtime_config is None and runtime_sha256 is None,
+                    'TOR_FRESH_SELECTION_RETAINED_CONFLICT')
+        tor.require(type(seconds) is int and seconds == (60 if prepare else 1800)
+                    and type(prepare) is bool and mapping_generation == 1
+                    and type(mapping_generation) is int and config_generation == 3
+                    and type(config_generation) is int and control_name == 'service-control-01',
+                    'TOR_FRESH_SELECTION_PROFILE')
+        return fresh_repair_selection(fresh_selection, state, endpoints)
     opted_in = runtime_config is not None or runtime_sha256 is not None
     if not opted_in:
         tor.require(type(seconds) is int and 1 <= seconds <= MAX_SECONDS, 'TOR_SERVICE_TIMEOUT')
@@ -408,11 +583,12 @@ def checked_lifetime(seconds, prepare, control_name, mapping_generation, config_
 
 
 def host(state, endpoints, seconds, prepare, control_name='service-control-01', mapping_generation=1,
-         config_generation=1, tor_repair_pin=None, runtime_config=None, runtime_sha256=None):
+         config_generation=1, tor_repair_pin=None, runtime_config=None, runtime_sha256=None,
+         fresh_selection=None):
     os.umask(0o077)
-    checked_lifetime(seconds, prepare, control_name, mapping_generation, config_generation,
+    fresh_pin = checked_lifetime(seconds, prepare, control_name, mapping_generation, config_generation,
                      runtime_config, runtime_sha256, state=state, endpoints=endpoints,
-                     tor_repair_pin=tor_repair_pin)
+                     tor_repair_pin=tor_repair_pin, fresh_selection=fresh_selection)
     # Explicit repaired selection may continue on the retained topology. Each
     # mapping still needs an exact immutable pin and each control directory must
     # be empty; a generation number is not an execution or financial grant.
@@ -436,7 +612,7 @@ def host(state, endpoints, seconds, prepare, control_name='service-control-01', 
     else:
         tor.require(json.loads(outer_pin.read_bytes()) == exact,
                     'TOR_BACKEND_MAPPING_CHANGED')
-    command = tor.namespace_command(state, tor_repair_pin)
+    command = tor.namespace_command(state, fresh_pin or tor_repair_pin)
     command += ['--ro-bind', str(Path(__file__).resolve()), '/cec_tor_service.py',
                 '--dir', '/backends']
     if not prepare:
@@ -455,6 +631,8 @@ def host(state, endpoints, seconds, prepare, control_name='service-control-01', 
                     '--retained-runtime-sha256', runtime_sha256]
     if prepare:
         command += ['--prepare']
+    elif fresh_selection is not None:
+        command += ['--fresh-publication-fence']
     return subprocess.run(command, check=False, timeout=seconds + 700).returncode
 
 
@@ -630,7 +808,7 @@ def preserve_stopped_start_logs(control, sequence):
             os.close(fd)
 
 
-def inside(seconds, prepare, control_name, generation=1):
+def inside(seconds, prepare, control_name, generation=1, fresh_publication_fence=False):
     os.umask(0o077)
     tor.require(socket.if_nameindex() == [(1, 'lo')]
                 and len(Path('/proc/net/route').read_text().splitlines()) == 1
@@ -653,7 +831,18 @@ def inside(seconds, prepare, control_name, generation=1):
         # Pinned Chutney uses a 300s internal per-phase bootstrap ceiling.
         # Let it produce its own terminal result before the outer process guard.
         for phase, limit in ((1, 330), (2, 330)):
-            chutney('start', '--launch-phase', str(phase))
+            if phase == 2 and fresh_publication_fence:
+                remaining = min(REFRESH_SECONDS, int(deadline - time.monotonic()))
+                tor.require(remaining > 0, 'TOR_REFRESH_DEADLINE')
+                refresh_sequence += 1
+                tor.require(refresh_sequence <= 2, 'TOR_REFRESH_START')
+                subprocess.run(['/tools/venv/bin/python', '/cec_tor_service.py',
+                                '--start-fenced-service', '--seconds', str(remaining),
+                                '--refresh-evidence', str(control / f'refresh-{refresh_sequence:02}'),
+                                '--config-generation', str(generation)],
+                               check=True, timeout=remaining + 5, env=env)
+            else:
+                chutney('start', '--launch-phase', str(phase))
             try:
                 chutney('wait_for_bootstrap', '--launch-phase', str(phase), limit=limit)
             except subprocess.CalledProcessError:
@@ -676,6 +865,9 @@ def inside(seconds, prepare, control_name, generation=1):
                     with (diagnosis / f'{index:02}.vote').open('xb') as output:
                         output.write(raw)
                 raise
+        if fresh_publication_fence:
+            tor.require((tor.RUN / 'client/socks').is_socket(), 'TOR_SERVICE_SOCKS')
+            return
         # Bootstrap can succeed using a retained, reasonably-live but expired
         # consensus. Restart only the HS once its own authenticated Tor control
         # and the client's agree on fresh consensus, so initial descriptors are
@@ -747,6 +939,8 @@ if __name__ == '__main__':
     parser.add_argument('--backends', type=Path)
     parser.add_argument('--inside', action='store_true')
     parser.add_argument('--restart-fresh-service', action='store_true')
+    parser.add_argument('--start-fenced-service', action='store_true')
+    parser.add_argument('--fresh-publication-fence', action='store_true')
     parser.add_argument('--refresh-evidence', type=Path)
     parser.add_argument('--prepare', action='store_true')
     parser.add_argument('--seconds', type=int, default=7200)
@@ -756,25 +950,44 @@ if __name__ == '__main__':
     parser.add_argument('--tor-repair-pin', type=Path)
     parser.add_argument('--retained-runtime-config', type=Path)
     parser.add_argument('--retained-runtime-sha256')
+    parser.add_argument('--fresh-repair-selection', type=Path)
     args = parser.parse_args()
     checked_lifetime(args.seconds, args.prepare, args.control_name, args.mapping_generation,
                      args.config_generation, args.retained_runtime_config, args.retained_runtime_sha256,
                      state=args.state, endpoints=args.backends, tor_repair_pin=args.tor_repair_pin,
-                     inside_namespace=args.inside)
+                     inside_namespace=args.inside, fresh_selection=args.fresh_repair_selection)
     tor.require(re.fullmatch(r'[a-z][a-z0-9-]{0,31}', args.control_name) is not None,
                 'TOR_CONTROL_GENERATION_NAME')
-    if args.restart_fresh_service:
+    if args.fresh_publication_fence:
+        tor.require(args.inside and not args.prepare and not args.restart_fresh_service
+                    and not args.start_fenced_service and args.seconds == 1800
+                    and args.control_name == 'service-control-01'
+                    and args.mapping_generation == 1 and args.config_generation == 3
+                    and args.state is None and args.backends is None
+                    and args.fresh_repair_selection is None and args.tor_repair_pin is None
+                    and args.retained_runtime_config is None and args.retained_runtime_sha256 is None,
+                    'TOR_FRESH_PUBLICATION_PROFILE')
+    tor.require(not (args.restart_fresh_service and args.start_fenced_service),
+                'TOR_REFRESH_ARGUMENTS')
+    if args.restart_fresh_service or args.start_fenced_service:
         stage = 'TOR_REFRESH_ARGUMENTS'
         try:
             tor.require(not args.inside and not args.prepare
                         and args.tor_repair_pin is None
                         and args.retained_runtime_config is None and args.retained_runtime_sha256 is None
+                        and args.fresh_repair_selection is None
+                        and not args.fresh_publication_fence
                         and args.state is None and args.backends is None
                         and args.seconds <= REFRESH_SECONDS and args.refresh_evidence is not None
                         and args.refresh_evidence.name in ('refresh-01', 'refresh-02')
                         and args.refresh_evidence.parent.parent == tor.RUN
                         and args.refresh_evidence.resolve() == args.refresh_evidence,
                         'TOR_REFRESH_ARGUMENTS')
+            if args.start_fenced_service:
+                tor.require(args.config_generation == 3 and args.mapping_generation == 1
+                            and args.control_name == 'service-control-01'
+                            and args.refresh_evidence.parent == tor.RUN / 'service-control-01',
+                            'TOR_REFRESH_ARGUMENTS')
             tor.private_directory(args.refresh_evidence.parent)
             # The pinned Chutney library and its existing dependencies are in
             # this venv; the namespace's main Python intentionally has none.
@@ -785,7 +998,11 @@ if __name__ == '__main__':
             stage = 'TOR_REFRESH_NETWORK_LOAD'
             network = Network.from_data_dir(tor.RUN / 'net')
             stage = 'TOR_REFRESH_UNKNOWN'
-            restart_fresh_service(network, deadline, args.refresh_evidence)
+            if args.start_fenced_service:
+                from chutney.known_bins import TorBin
+                start_fenced_service(network, deadline, args.refresh_evidence, TorBin())
+            else:
+                restart_fresh_service(network, deadline, args.refresh_evidence)
         except BaseException as error:
             code = str(error)
             print(code if isinstance(error, RuntimeError) and code in REFRESH_CODES else stage)
@@ -797,8 +1014,10 @@ if __name__ == '__main__':
     tor.require(args.refresh_evidence is None, 'TOR_SERVICE_ARGUMENTS')
     if args.inside:
         tor.require(args.tor_repair_pin is None, 'TOR_REPAIR_HOST_ONLY')
-        raise SystemExit(inside(args.seconds, args.prepare, args.control_name, args.config_generation))
+        raise SystemExit(inside(args.seconds, args.prepare, args.control_name, args.config_generation,
+                                args.fresh_publication_fence))
     tor.require(args.state is not None and args.backends is not None, 'TOR_SERVICE_ARGUMENTS')
     raise SystemExit(host(args.state, args.backends, args.seconds, args.prepare,
                          args.control_name, args.mapping_generation, args.config_generation,
-                         args.tor_repair_pin, args.retained_runtime_config, args.retained_runtime_sha256))
+                         args.tor_repair_pin, args.retained_runtime_config, args.retained_runtime_sha256,
+                         args.fresh_repair_selection))

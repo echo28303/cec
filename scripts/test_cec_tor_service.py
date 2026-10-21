@@ -1,6 +1,7 @@
 """Public component controls; no Tor, native service or private runtime reads."""
 import json
 import hashlib
+from contextlib import ExitStack
 from pathlib import Path
 import socket
 import tempfile
@@ -453,6 +454,175 @@ class ServiceBoundaryTests(unittest.TestCase):
         self.assertEqual(before, {node.torrc_path: node.torrc_path.read_bytes() for node in network.nodes})
         self.assertEqual((hs.dir / 'hidden_service/retained-key').read_bytes(), b'never opened or replaced')
 
+    def test_fresh_fence_suppresses_retired_incarnation_before_same_budgeted_restart(self):
+        network, hs, client = self.refresh_fixture()
+        events, restarted = [], False
+        for node in network.nodes:
+            node.config.launch_phase = 2 if node in (hs, client) else 1
+            node._controller.isRunning.return_value = False
+            node.pidfile = node.dir / 'pid'
+        before = {path: path.read_bytes() for path in self.state.glob('net/nodes/*/*') if path.is_file()}
+        key = hs.dir / 'hidden_service/retained-key'
+        original_key = key.read_bytes()
+        def identity(node):
+            return (100 + network.nodes.index(node) + (100 if node is hs and restarted else 0), 'tick')
+        def restart():
+            nonlocal restarted
+            events.append('restart-default-publication')
+            restarted = True
+        def query(_stream, command, _deadline):
+            self.assertEqual(command, b'GETCONF PublishHidServDescriptors')
+            disabled = getattr(hs, '_s23_initial_publication_fence', False)
+            events.append('publication0' if disabled else 'publication1')
+            return b'250 PublishHidServDescriptors=' + (b'0' if disabled else b'1') + b'\r\n'
+        def fresh(_hs, _client, deadline):
+            self.assertEqual(deadline, 200)
+            self.assertIs(_hs, hs)
+            self.assertIs(_client, client)
+            events.append('fresh-before' if not restarted else 'fresh-after')
+        client._controller.start.side_effect = lambda: events.append('client-start')
+        hs._controller._launcher.launch_detached.side_effect = lambda **_: events.append('hs-start-publication0')
+        hs._controller.start.side_effect = restart
+        with patch.object(service.tor, 'RUN', self.state), \
+             patch.object(service, 'node_identity', side_effect=identity), \
+             patch.object(service, 'authenticated_control', return_value=MagicMock()), \
+             patch.object(service, 'control_reply', side_effect=query), \
+             patch.object(service, 'stop_one_service', side_effect=lambda *_: events.append('stop-reap')) as stop, \
+             patch.object(service, 'fresh_pair', side_effect=fresh), \
+             patch.object(service.time, 'monotonic', return_value=1):
+            service.start_fenced_service(network, 200, self.state / 'refresh', 'known-bin')
+        self.assertEqual(events, ['client-start', 'hs-start-publication0', 'publication0',
+            'fresh-before', 'publication0', 'stop-reap', 'restart-default-publication',
+            'fresh-after', 'publication1'])
+        stop.assert_called_once_with(hs, (108, 'tick'), 200, self.state / 'refresh')
+        hs._controller.start.assert_called_once_with()
+        hs._controller._launcher.launch_detached.assert_called_once_with(cmd=service.TOR_BINARY,
+            args=['-f', str(hs.torrc_path), '--PublishHidServDescriptors', '0'],
+            known_bin='known-bin', stdout_path=hs.dir / 'tor.stdout',
+            stderr_path=hs.dir / 'tor.stderr', pid_path=hs.pidfile)
+        self.assertEqual(before, {path: path.read_bytes() for path in before})
+        self.assertEqual(key.read_bytes(), original_key)
+        evidence = json.loads((self.state / 'refresh/publication-fence.json').read_bytes())
+        self.assertEqual(evidence['service_restarts'], 1)
+        self.assertIs(evidence['initial_publication_disabled'], True)
+        self.assertIs(evidence['replacement_publication_enabled'], True)
+
+    def test_fenced_publication_setting_refuses_wrong_value_before_stop_or_restart(self):
+        network, hs, _client = self.refresh_fixture()
+        hs._s23_initial_publication_fence = True
+        with patch.object(service.tor, 'RUN', self.state), \
+             patch.object(service, 'node_identity', return_value=(123, 'tick')), \
+             patch.object(service, 'authenticated_control', return_value=MagicMock()), \
+             patch.object(service, 'control_reply', return_value=b'250 PublishHidServDescriptors=1\r\n'), \
+             patch.object(service.time, 'monotonic', return_value=1), \
+             patch.object(service, 'stop_one_service') as stop, \
+             patch.object(service, 'fresh_pair') as fresh, \
+             self.assertRaisesRegex(RuntimeError, 'TOR_REFRESH_CONFIGURATION'):
+            service.restart_fresh_service(network, 200, self.state / 'refresh')
+        stop.assert_not_called()
+        fresh.assert_not_called()
+        hs._controller.start.assert_not_called()
+
+    def test_publication_reply_is_fixed_single_value_and_never_an_event_stream(self):
+        for pieces in ([b'250 PublishHid', b'ServDescriptors=0\r\n'],
+                       [b'250 PublishHidServDescriptors=1\r\n']):
+            stream = Mock()
+            stream.recv.side_effect = pieces
+            with patch.object(service.time, 'monotonic', return_value=1):
+                self.assertIn(service.control_reply(stream, b'GETCONF PublishHidServDescriptors', 2),
+                              (b'250 PublishHidServDescriptors=0\r\n', b'250 PublishHidServDescriptors=1\r\n'))
+        for reply in (b'650 STREAM secret\r\n', b'250 PublishHidServDescriptors=2\r\n',
+                      b'250 PublishHidServDescriptors=0\r\n650 STREAM secret\r\n'):
+            stream = Mock()
+            stream.recv.side_effect = [reply, b'']
+            with patch.object(service.time, 'monotonic', return_value=1), \
+                 self.assertRaisesRegex(RuntimeError, 'TOR_REFRESH_CONTROL'):
+                service.control_reply(stream, b'GETCONF PublishHidServDescriptors', 2)
+
+    def test_process_identity_accepts_only_exact_fenced_or_default_argv(self):
+        process = self.state / 'proc/123'
+        process.mkdir(mode=0o700, parents=True)
+        binary = self.state / 'tor'
+        binary.write_bytes(b'synthetic executable identity')
+        (process / 'exe').symlink_to(binary)
+        (process / 'stat').write_text('123 (fixture) ' + ' '.join(['S'] + ['0'] * 18 + ['tick']))
+        node = SimpleNamespace(torrc_path=self.state / 'torrc', is_hs=True, _controller=Mock())
+        node._controller.getPid.return_value = 123
+        normal = [service.os.fsencode(binary), b'-f', service.os.fsencode(node.torrc_path)]
+        for fenced, arguments, accepted in (
+                (False, normal, True), (True, normal + [b'--PublishHidServDescriptors', b'0'], True),
+                (False, normal + [b'--PublishHidServDescriptors', b'0'], False),
+                (True, normal, False), (True, normal + [b'--PublishHidServDescriptors', b'1'], False)):
+            node._s23_initial_publication_fence = fenced
+            (process / 'cmdline').write_bytes(b'\0'.join(arguments + [b'']))
+            with self.subTest(fenced=fenced, arguments=arguments), \
+                 patch.object(service, 'TOR_BINARY', binary), \
+                 patch.object(service, 'Path', side_effect=lambda path: self.state / 'proc' if path == '/proc' else Path(path)):
+                if accepted:
+                    self.assertEqual(service.node_identity(node), (123, 'tick'))
+                else:
+                    with self.assertRaisesRegex(RuntimeError, 'TOR_REFRESH_PROCESS'):
+                        service.node_identity(node)
+
+    def test_fresh_startup_runs_fence_before_phase2_bootstrap_and_cleans_up_on_failure(self):
+        for fenced, fail in ((False, False), (True, False), (True, True)):
+            control = self.state / f'control-{fenced}-{fail}'
+            control.mkdir(mode=0o700)
+            client_dir = self.state / 'client'
+            client_dir.mkdir(mode=0o700, exist_ok=True)
+            client_socket = client_dir / 'socks'
+            if not client_socket.exists():
+                listener = socket.socket(socket.AF_UNIX)
+                listener.bind(str(client_socket))
+                self.sockets.append(listener)
+            commands = []
+            def run(command, **_):
+                commands.append(command)
+                if '--start-fenced-service' in command and fail:
+                    raise service.subprocess.CalledProcessError(1, command)
+                request = control / '01.request'
+                if not request.exists():
+                    request.write_bytes(b'STOP\n')
+                    request.chmod(0o600)
+                return SimpleNamespace(returncode=0)
+            original_exists = Path.exists
+            with self.subTest(fenced=fenced, fail=fail), \
+                 patch.object(service.tor, 'RUN', self.state), \
+                 patch.object(service, 'pinned_configuration'), \
+                 patch.object(service, 'retire_previous_namespace_pids'), \
+                 patch.object(service, 'preserve_stopped_start_logs'), \
+                 patch.object(service.socket, 'if_nameindex', return_value=[(1, 'lo')]), \
+                 patch.object(service.Path, 'read_text', return_value='header\n'), \
+                 patch.object(service.Path, 'exists', autospec=True,
+                    side_effect=lambda path: False if path == Path('/etc/resolv.conf') else original_exists(path)), \
+                 patch.object(service.subprocess, 'run', side_effect=run):
+                if fail:
+                    with self.assertRaises(service.subprocess.CalledProcessError):
+                        service.inside(1800, False, control.name, 3, fenced)
+                else:
+                    self.assertEqual(service.inside(1800, False, control.name, 3, fenced), 0)
+            operations = []
+            for command in commands:
+                if '--start-fenced-service' in command:
+                    operations.append('fence')
+                    self.assertEqual(command[command.index('--seconds') + 1], '180')
+                elif '--restart-fresh-service' in command:
+                    operations.append('refresh')
+                else:
+                    tail = command[command.index(str(self.state / 'net')) + 1:]
+                    operations.append(' '.join(tail))
+            self.assertEqual(operations[:2], ['start --launch-phase 1', 'wait_for_bootstrap --launch-phase 1'])
+            if fenced:
+                self.assertEqual(operations[2], 'fence')
+                self.assertNotIn('refresh', operations)
+                self.assertNotIn('start --launch-phase 2', operations)
+                self.assertEqual(operations[3], 'stop' if fail else 'wait_for_bootstrap --launch-phase 2')
+            else:
+                self.assertEqual(operations[2:5], ['start --launch-phase 2', 'wait_for_bootstrap --launch-phase 2', 'refresh'])
+            self.assertEqual(operations[-1], 'stop')
+            self.assertTrue((control / 'closed').exists())
+            self.assertFalse((control / 'ready').exists())
+
     def test_duplicate_service_or_unowned_process_refuses_before_signal(self):
         network, hs, client = self.refresh_fixture()
         client.is_hs = True
@@ -536,6 +706,203 @@ class ServiceBoundaryTests(unittest.TestCase):
             retained = json.loads((evidence / 'shutdown-failure.json').read_bytes())
             self.assertEqual(retained['stage'], stage)
             self.assertEqual(retained['after']['state'], 'Z' if visible else 'S')
+
+
+class FreshRepairSelectionTests(unittest.TestCase):
+    """Synthetic public files only; never use a retained runtime or start Tor."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory(prefix='cec-fresh-')
+        self.addCleanup(self.directory.cleanup)
+        self.base = Path(self.directory.name)
+        self.roots = tuple(self.base / name for name in ('c23t01', 'c23t02'))
+        self.selection = self.base / 'selection.json'
+        self.pin = self.base / 'repair.json'
+        self.write(self.pin, {'synthetic': 'repair consumer validates evidence'})
+        self.rows = []
+        self.listeners = []
+        self.addCleanup(lambda: [value.close() for value in self.listeners])
+        for root in self.roots:
+            root.mkdir(mode=0o700)
+            (root / 't').mkdir(mode=0o700)
+            self.write(root / 'fresh-origin.json', {
+                'schema': 'cec-pndr-s23-fresh-tor-root-v1', 'profile': service.FRESH_PROFILE,
+                'root': str(root), 'state': str(root / 't'), 'created_before_tor': True})
+            self.write(root / 'mapping.json', {
+                str(port): str(root / f'p{port}.sock') for port in service.PORTS})
+            self.rows.append({'root': str(root), 'state': str(root / 't'),
+                'backends_file': str(root / 'mapping.json'),
+                'backends_sha256': self.digest(root / 'mapping.json'),
+                'origin_file': str(root / 'fresh-origin.json'),
+                'origin_sha256': self.digest(root / 'fresh-origin.json')})
+        self.record = {'schema': 'cec-pndr-s23-fresh-tor-repair-selection-v1',
+            'profile': service.FRESH_PROFILE, 'tor_repair_pin': str(self.pin),
+            'tor_repair_pin_sha256': self.digest(self.pin),
+            'repaired_tor_sha256': service.FRESH_TOR_SHA256,
+            'mapping_generation': 1, 'config_generation': 3,
+            'control_name': 'service-control-01', 'fixtures': self.rows}
+        self.write(self.selection, self.record)
+        self.stack = self.enterContext(ExitStack())
+        for owner, name, value in ((service, 'FRESH_SELECTION', self.selection),
+                (service, 'FRESH_ROOTS', self.roots), (service.tor, 'REPAIR_PIN', self.pin)):
+            self.stack.enter_context(patch.object(owner, name, value))
+        self.repair = self.stack.enter_context(patch.object(service.tor, 'repair_executable',
+            return_value=self.base / service.FRESH_TOR_SHA256))
+
+    @staticmethod
+    def write(path, value):
+        path.write_bytes((json.dumps(value, sort_keys=True) + '\n').encode())
+        path.chmod(0o600)
+
+    @staticmethod
+    def digest(path):
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    def arguments(self, index=0, prepare=True):
+        root = self.roots[index]
+        return dict(seconds=60 if prepare else 1800, prepare=prepare,
+            control_name='service-control-01', mapping_generation=1, config_generation=3,
+            state=root / 't', endpoints=root / 'mapping.json', fresh_selection=self.selection)
+
+    def test_prepare_and_service_share_exact_state_and_only_existing_mounts(self):
+        for root in self.roots:
+            with self.subTest(root=root.name), \
+                 patch.object(service.tor, 'namespace_command', side_effect=lambda *_: ['bwrap']) as namespace, \
+                 patch.object(service.subprocess, 'run', return_value=SimpleNamespace(returncode=0)) as run:
+                for prepare in (True, False):
+                    if not prepare:
+                        for port in service.PORTS:
+                            stream = socket.socket(socket.AF_UNIX)
+                            stream.bind(str(root / f'p{port}.sock'))
+                            (root / f'p{port}.sock').chmod(0o600)
+                            stream.listen(1)
+                            self.listeners.append(stream)
+                    self.assertEqual(service.host(root / 't', root / 'mapping.json',
+                        60 if prepare else 1800, prepare, config_generation=3,
+                        fresh_selection=self.selection), 0)
+                    namespace.assert_called_with(root / 't', self.pin)
+                    command = run.call_args.args[0]
+                    self.assertEqual(run.call_args.kwargs['timeout'], (60 if prepare else 1800) + 700)
+                    self.assertNotIn('--fresh-repair-selection', command)
+                    self.assertNotIn('--tor-repair-pin', command)
+                    self.assertNotIn(str(self.selection), command)
+                    self.assertNotIn(str(self.pin), command)
+                    self.assertNotIn(str(root / 'fresh-origin.json'), command)
+                    self.assertEqual('--fresh-publication-fence' in command, not prepare)
+                    mounts = [command[i + 1:i + 3] for i, value in enumerate(command)
+                              if value == '--ro-bind']
+                    expected = [[str(Path(service.__file__).resolve()), '/cec_tor_service.py']]
+                    if not prepare:
+                        expected += [[str(root / f'p{port}.sock'), f'/backends/p{port}.sock']
+                                     for port in service.PORTS]
+                    self.assertEqual(mounts, expected)
+        self.assertEqual(self.repair.call_count, 4)
+        self.repair.assert_called_with(self.pin)
+
+    def test_inside_retained_flags_and_nonexact_profiles_refuse_before_validation(self):
+        variants = ({'inside_namespace': True}, {'tor_repair_pin': self.pin},
+            {'runtime_config': self.base / 'retained.json'}, {'runtime_sha256': '0' * 64},
+            {'seconds': 61}, {'seconds': True}, {'config_generation': 1},
+            {'mapping_generation': 9}, {'mapping_generation': True},
+            {'control_name': 'service-control-46'}, {'prepare': 1})
+        for change in variants:
+            with self.subTest(change=change), self.assertRaisesRegex(RuntimeError, 'TOR_FRESH_SELECTION_'):
+                service.checked_lifetime(**(self.arguments() | change))
+        self.repair.assert_not_called()
+
+    def test_scope_cannot_borrow_retained_or_unknown_roots_or_alias_manifest(self):
+        variants = ({'state': service.RETAINED_ROOT / 't'},
+            {'state': self.base / 'c23t03/t'}, {'endpoints': self.roots[1] / 'mapping.json'},
+            {'fresh_selection': self.base / 'other.json'}, {'state': None})
+        for change in variants:
+            with self.subTest(change=change), self.assertRaisesRegex(RuntimeError, 'TOR_FRESH_SELECTION_'):
+                service.checked_lifetime(**(self.arguments() | change))
+        self.selection.rename(self.base / 'actual.json')
+        self.selection.symlink_to(self.base / 'actual.json')
+        with self.assertRaisesRegex(RuntimeError, 'TOR_REPAIR_INPUT_PATH'):
+            service.checked_lifetime(**self.arguments())
+        self.repair.assert_not_called()
+
+    def test_strict_schema_profile_root_numbers_and_binary_binding(self):
+        variants = ({'extra': True}, {'profile': service.tor.REPAIR_PROFILE},
+            {'mapping_generation': True}, {'config_generation': 4},
+            {'repaired_tor_sha256': service.tor.EXECUTABLES['tor'][1]},
+            {'tor_repair_pin': str(self.base / 'other.json')},
+            {'tor_repair_pin_sha256': '0' * 64}, {'fixtures': list(reversed(self.rows))},
+            {'fixtures': [self.rows[0]]},
+            {'fixtures': [{**self.rows[0], 'root': str(service.RETAINED_ROOT)}, self.rows[1]]})
+        for change in variants:
+            self.write(self.selection, self.record | change)
+            with self.subTest(change=change), self.assertRaisesRegex(RuntimeError, 'TOR_FRESH_SELECTION_'):
+                service.checked_lifetime(**self.arguments())
+        self.repair.assert_not_called()
+        self.write(self.selection, self.record)
+        self.repair.return_value = self.base / ('0' * 64)
+        with self.assertRaisesRegex(RuntimeError, 'TOR_FRESH_SELECTION_EXECUTABLE'):
+            service.checked_lifetime(**self.arguments())
+
+    def test_backend_origin_and_pin_tampering_refuse(self):
+        for filename, expected in (('mapping.json', 'BACKENDS'), ('fresh-origin.json', 'ORIGIN')):
+            path = self.roots[0] / filename
+            original = path.read_bytes()
+            path.write_bytes(original + b' ')
+            with self.subTest(filename=filename), \
+                 self.assertRaisesRegex(RuntimeError, 'TOR_FRESH_SELECTION_' + expected):
+                service.checked_lifetime(**self.arguments())
+            path.write_bytes(original)
+        self.pin.write_bytes(b'{"changed":true}\n')
+        with self.assertRaisesRegex(RuntimeError, 'TOR_FRESH_SELECTION_REPAIR_PIN'):
+            service.checked_lifetime(**self.arguments())
+        self.repair.assert_not_called()
+
+    def test_pinned_mapping_cannot_mount_retained_or_other_fixture_sockets(self):
+        path = self.roots[0] / 'mapping.json'
+        original = json.loads(path.read_bytes())
+        for socket_path in (service.RETAINED_ROOT / 'a/service.sock',
+                            self.roots[1] / 'p81.sock', self.roots[0] / '../outside.sock'):
+            self.write(path, original | {'81': str(socket_path)})
+            self.rows[0]['backends_sha256'] = self.digest(path)
+            self.write(self.selection, self.record)
+            with self.subTest(socket_path=socket_path), \
+                 self.assertRaisesRegex(RuntimeError, 'TOR_FRESH_SELECTION_BACKENDS'):
+                service.checked_lifetime(**self.arguments())
+        self.repair.assert_not_called()
+
+    def test_origin_claim_requires_literal_true_and_owner_only_immutable_input(self):
+        path = self.roots[0] / 'fresh-origin.json'
+        original = json.loads(path.read_bytes())
+        self.write(path, original | {'created_before_tor': 1})
+        self.rows[0]['origin_sha256'] = self.digest(path)
+        self.write(self.selection, self.record)
+        with self.assertRaisesRegex(RuntimeError, 'TOR_FRESH_SELECTION_ORIGIN'):
+            service.checked_lifetime(**self.arguments())
+        self.write(path, original)
+        self.rows[0]['origin_sha256'] = self.digest(path)
+        self.write(self.selection, self.record)
+        self.selection.chmod(0o644)
+        with self.assertRaisesRegex(RuntimeError, 'TOR_FRESH_SELECTION_METADATA'):
+            service.checked_lifetime(**self.arguments())
+        self.repair.assert_not_called()
+
+    def test_existing_repair_validator_failure_propagates_without_launch(self):
+        self.repair.side_effect = RuntimeError('TOR_REPAIR_BUILD_PROVENANCE')
+        with patch.object(service.tor, 'namespace_command') as namespace, \
+             patch.object(service.subprocess, 'run') as run, \
+             self.assertRaisesRegex(RuntimeError, 'TOR_REPAIR_BUILD_PROVENANCE'):
+            service.host(self.roots[0] / 't', self.roots[0] / 'mapping.json',
+                         60, True, config_generation=3, fresh_selection=self.selection)
+        namespace.assert_not_called()
+        run.assert_not_called()
+
+    def test_default_and_retained_repair_refusals_unchanged(self):
+        with patch.object(service.tor, 'namespace_command', return_value=['bwrap']) as namespace, \
+             patch.object(service.subprocess, 'run', return_value=SimpleNamespace(returncode=0)):
+            service.host(self.roots[0] / 't', self.roots[0] / 'mapping.json', 60, True)
+            namespace.assert_called_once_with(self.roots[0] / 't', None)
+        with self.assertRaisesRegex(RuntimeError, 'TOR_REPAIR_SERVICE_PROFILE'):
+            service.host(self.roots[0] / 't', self.roots[0] / 'mapping.json',
+                         1800, False, config_generation=3, tor_repair_pin=self.pin)
+        self.repair.assert_not_called()
 
 
 if __name__ == '__main__':
