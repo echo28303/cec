@@ -1913,6 +1913,33 @@ impl Store {
         }
         Ok(())
     }
+    /// Audited projection for the explicit local terminal-retention action.
+    /// RECOVERY authenticates the original arrangement; this has no wire opcode
+    /// and performs no signing or logical write. All original state fields,
+    /// funding counters and protected-object counts are included under one lock.
+    pub fn publication_terminal_retention_projection(&self, cap: &Capability12) -> Result<Vec<u8>> {
+        self.publication_auth(cap, &[j::RECOVERY])?;
+        let _guard = self.write.lock().map_err(|_| Error::StorageUnavailable)?;
+        self.guarded((|| {
+            let counts = self.audit_inner()?;
+            self.publication_auth(cap, &[j::RECOVERY])?;
+            if !self.publication_original_enrolled()?
+                || self.publication_scope()?.arrangement.is_some()
+            {
+                return Err(Error::Denied);
+            }
+            let state = self.publication_state()?;
+            if state.pending != ZERO {
+                return Err(Error::Busy);
+            }
+            let mut raw = self.publication_funding()?.encode();
+            raw.extend(state.encode());
+            raw.extend(counts.objects.to_be_bytes());
+            raw.extend(counts.bytes.to_be_bytes());
+            Ok(raw)
+        })())
+    }
+
     /// Carry A's authentic settlement to B before another operation starts.
     /// Exact retries remain available after FREEZE; new retained records obey
     /// the barrier. No signing, head change, hold release, grant, debit or authority follows.

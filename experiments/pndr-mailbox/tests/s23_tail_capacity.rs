@@ -8,14 +8,15 @@
 #[path = "../src/lib.rs"]
 mod mailbox;
 use mailbox::{
-    Error, Metrics, admission as a, catalog as c, protocol as p, publication as v,
-    store::{Limits, journal as j},
+    admission as a, catalog as c, protocol as p, publication as v,
+    store::{journal as j, Limits},
+    Error, Metrics,
 };
 // Required crate-root aliases for the existing path-included module pattern.
 use mailbox::{
-    Node, Result, admission, authority_renewal, authority_store, catalog, journal, laboratory,
-    migration, migration_client, pndr_directory, pndr_private_routes, pndr_publication,
-    private_gateway, private_root, protocol, publication, s23_bootstrap, store,
+    admission, authority_renewal, authority_store, catalog, journal, laboratory, migration,
+    migration_client, pndr_directory, pndr_private_routes, pndr_publication, private_gateway,
+    private_root, protocol, publication, s23_bootstrap, store, Node, Result,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -29,7 +30,11 @@ use v::wire as w;
 type R<T = ()> = mailbox::Result<T>;
 const ZERO: [u8; 32] = [0; 32];
 fn need(value: bool) -> R {
-    if value { Ok(()) } else { Err(Error::Invalid) }
+    if value {
+        Ok(())
+    } else {
+        Err(Error::Invalid)
+    }
 }
 fn wire<T>(value: w::Result<T>) -> R<T> {
     value.map_err(|_| Error::Invalid)
@@ -767,7 +772,17 @@ fn capacity_project(
         )?;
         grants.push((actual.0, actual.1, u64::from(g.max_objects), g.max_bytes));
     }
-    need(grant_counts.is_empty() && grants.len() == if current.is_some() { 3 } else { 1 })?;
+    // S23's original provision_domain creates three signed PUT grants for
+    // sender and delivery-only recipient namespaces; delivery_only changes
+    // their limits, not their count. Every actual quota remains checked above.
+    eprintln!(
+        "S23_TAIL_GRANT_CHECK domain={} sender={} authenticated_put_grants={} unmatched_materialization_grants={} required_put_grants=3",
+        domain,
+        u8::from(current.is_some()),
+        grants.len(),
+        grant_counts.len()
+    );
+    need(grant_counts.is_empty() && grants.len() == 3)?;
     Ok(CapacityProjection {
         accounting,
         publication,
@@ -793,7 +808,7 @@ fn capacity_project(
 
 // New observer code below. The preceding capacity_project has only these
 // deliberate generalizations: optional publication binding, original recipient
-// S11 config container, zero absent publication funding, one recipient grant,
+// S11 config container, zero absent publication funding, three original recipient grants,
 // and separately exposing the signed control grant maximum object length.
 // It retains the copied exact signed materialization/event/counter comparison.
 
@@ -1418,6 +1433,89 @@ fn projected_fence(
 // Exact SHA256 is pinned separately in the reviewed command. The binding does
 // not itself award a financial gate or turn a complete marker into a receipt.
 const BINDING_MAGIC: &[u8] = b"PNDRS23TCAP\x02";
+const RECOVERY_BINDING_MAGIC: &[u8] = b"PNDRS23TCAP\x03";
+const RECOVERY_FRESH_BINDING_MAGIC: &[u8] = b"PNDRS23TCAP\x04";
+const COMPLETED_TAIL_BINDING_MAGIC: &[u8] = b"PNDRS23TCAP\x05";
+struct RecoveryBinding {
+    record: u64,
+    attempt: u64,
+    completed: u64,
+    receive: u64,
+    observation: u64,
+    authority: PathBuf,
+    authority_hash: [u8; 32],
+}
+impl RecoveryBinding {
+    fn decode(r: &mut laboratory::Cursor<'_>) -> R<Self> {
+        let record = u64::from_be_bytes(r.array()?);
+        let attempt = u64::from_be_bytes(r.array()?);
+        let completed = u64::from_be_bytes(r.array()?);
+        let receive = u64::from_be_bytes(r.array()?);
+        let observation = u64::from_be_bytes(r.array()?);
+        let authority = r.path()?;
+        let authority_hash = r.array()?;
+        need(
+            [record, attempt, observation]
+                .iter()
+                .all(|v| *v > 0 && *v <= u32::MAX as u64)
+                && completed <= u32::MAX as u64
+                && receive <= u32::MAX as u64
+                && observation < attempt
+                && authority_hash != ZERO,
+        )?;
+        Ok(Self {
+            record,
+            attempt,
+            completed,
+            receive,
+            observation,
+            authority,
+            authority_hash,
+        })
+    }
+    fn check_input(&self, root: &Path) -> R {
+        let expected = root.join(format!(
+            "control/gated-capacity-storage-recovery-{:04}/authority.json",
+            self.record
+        ));
+        need(self.authority == expected)?;
+        directory(expected.parent().ok_or(Error::Invalid)?)?;
+        need(
+            p::hash(
+                &bounded_file(&expected, 2 * 1024 * 1024)?,
+                &Metrics::default(),
+            ) == self.authority_hash,
+        )
+    }
+}
+fn recovery_record() -> R<Option<u64>> {
+    match std::env::var("CEC_S23_CAPACITY_RECOVERY_INDEX") {
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(_) => Err(Error::Invalid),
+        Ok(text) => {
+            let index = text.parse::<u32>().map_err(|_| Error::Invalid)?;
+            need(index > 0 && text == format!("{index:04}"))?;
+            Ok(Some(u64::from(index)))
+        }
+    }
+}
+fn capacity_paths(control: &Path, logical: u64, record: Option<u64>) -> (PathBuf, PathBuf) {
+    if let Some(record) = record {
+        (
+            control.join(format!(
+                "s23-gated-capacity-before-storage-recovery-{record:04}.binding"
+            )),
+            control.join(format!(
+                "publication-capacity-before-storage-recovery-{record:04}"
+            )),
+        )
+    } else {
+        (
+            control.join(format!("s23-gated-capacity-before-{logical}.binding")),
+            control.join(format!("publication-capacity-before-gated-{logical}")),
+        )
+    }
+}
 struct TailBinding {
     stage: u8,
     completed: u64,
@@ -1426,6 +1524,8 @@ struct TailBinding {
     work: u64,
     native_count: usize,
     hashes: [[u8; 32]; 5],
+    recovery: Option<RecoveryBinding>,
+    fresh_work: bool,
 }
 fn input_bound(index: usize) -> R<u64> {
     match index {
@@ -1440,7 +1540,18 @@ fn input_bound(index: usize) -> R<u64> {
 impl TailBinding {
     fn decode(raw: &[u8]) -> R<Self> {
         let mut r = laboratory::Cursor::new(raw);
-        r.tag(BINDING_MAGIC)?;
+        let completed_tail = raw.starts_with(COMPLETED_TAIL_BINDING_MAGIC);
+        let fresh_work = completed_tail || raw.starts_with(RECOVERY_FRESH_BINDING_MAGIC);
+        let recovery = fresh_work || raw.starts_with(RECOVERY_BINDING_MAGIC);
+        r.tag(if completed_tail {
+            COMPLETED_TAIL_BINDING_MAGIC
+        } else if fresh_work {
+            RECOVERY_FRESH_BINDING_MAGIC
+        } else if recovery {
+            RECOVERY_BINDING_MAGIC
+        } else {
+            BINDING_MAGIC
+        })?;
         let stage = r.byte()?;
         let completed = u64::from_be_bytes(r.array()?);
         let receive = u64::from_be_bytes(r.array()?);
@@ -1452,6 +1563,11 @@ impl TailBinding {
         for hash in &mut hashes {
             *hash = r.array()?;
         }
+        let recovery = if recovery {
+            Some(RecoveryBinding::decode(&mut r)?)
+        } else {
+            None
+        };
         r.end()?;
         // This work order consumes exactly one completion after retained18.
         // Any intervening debit must be adjudicated rather than guessed free.
@@ -1462,6 +1578,24 @@ impl TailBinding {
             _ => false,
         })?;
         need([0, 1, 3, 4].iter().all(|i| hashes[*i] != ZERO))?;
+        if let Some(binding) = &recovery {
+            need(
+                (if completed_tail {
+                    binding.completed > 0 && binding.completed < binding.observation
+                } else {
+                    binding.observation < binding.completed
+                }) && binding.completed < binding.attempt
+                    && if stage == 1 {
+                        binding.receive == 0
+                    } else {
+                        (if completed_tail {
+                            binding.observation < binding.receive
+                        } else {
+                            binding.completed < binding.receive
+                        }) && binding.receive < binding.attempt
+                    },
+            )?;
+        }
         Ok(Self {
             stage,
             completed,
@@ -1470,10 +1604,15 @@ impl TailBinding {
             work,
             native_count,
             hashes,
+            recovery,
+            fresh_work,
         })
     }
     fn check_inputs(&self, root: &Path) -> R {
-        let files = [
+        if let Some(binding) = &self.recovery {
+            binding.check_input(root)?;
+        }
+        let mut files = [
             root.join("control/rescue-provider-retained-02/original-opened"),
             root.join(format!(
                 "scenario-gated-completion-{:02}/result.json",
@@ -1489,6 +1628,21 @@ impl TailBinding {
                 self.work
             )),
         ];
+        if let Some(binding) = &self.recovery {
+            files[1] = root.join(format!(
+                "scenario-gated-completion-recovery-{:04}/result.json",
+                binding.completed
+            ));
+            if self.stage == 2 {
+                files[2] = root.join(format!(
+                    "scenario-gated-receive-accounting-recovery-{:04}/result.json",
+                    binding.receive
+                ));
+            }
+            if self.fresh_work {
+                files[4] = self.completion_work(root)?.join("authenticated-receipt");
+            }
+        }
         for (index, path) in files.iter().enumerate() {
             if index != 2 || self.stage == 2 {
                 need(
@@ -1500,10 +1654,8 @@ impl TailBinding {
             }
         }
         need(
-            bounded_file(
-                &root.join(format!("s23-completion-{:02}/complete", self.work)),
-                128,
-            )? == b"S23_PHASE_COMPLETE\n",
+            bounded_file(&self.completion_work(root)?.join("complete"), 128)?
+                == b"S23_PHASE_COMPLETE\n",
         )?;
         if self.stage == 2 {
             need(
@@ -1511,6 +1663,17 @@ impl TailBinding {
             )?;
         }
         Ok(())
+    }
+    fn completion_work(&self, root: &Path) -> R<PathBuf> {
+        if self.fresh_work {
+            let binding = self.recovery.as_ref().ok_or(Error::Invalid)?;
+            Ok(root.join(format!(
+                "scenario-gated-completion-recovery-{:04}/wallet-completion",
+                binding.completed
+            )))
+        } else {
+            Ok(root.join(format!("s23-completion-{:02}", self.work)))
+        }
     }
 }
 fn hex_digest(raw: &str) -> R<[u8; 32]> {
@@ -1544,15 +1707,16 @@ fn s23_current_tail_capacity_readonly() -> R {
     directory(&control)?;
     let _lock = capacity_lock(&control)?;
     let _tracking = track_inputs(&root)?;
-    let binding_raw = bounded_file(
-        &control.join(format!("s23-gated-capacity-before-{index}.binding")),
-        512,
-    )?;
+    let record = recovery_record()?;
+    let (binding_path, diagnostic) =
+        capacity_paths(&control, index.parse().map_err(|_| Error::Invalid)?, record);
+    let binding_raw = bounded_file(&binding_path, if record.is_some() { 4096 } else { 512 })?;
     need(p::hash(&binding_raw, &Metrics::default()) == digest)?;
     let binding = TailBinding::decode(&binding_raw)?;
-    need(binding.next.to_string() == index)?;
+    need(
+        binding.next.to_string() == index && binding.recovery.as_ref().map(|v| v.record) == record,
+    )?;
     binding.check_inputs(&root)?;
-    let diagnostic = control.join(format!("publication-capacity-before-gated-{index}"));
     io(fs::DirBuilder::new().mode(0o700).create(&diagnostic))?;
     let original = bounded_file(
         &control.join("rescue-provider-retained-02/original-opened"),
@@ -1579,7 +1743,22 @@ fn s23_current_tail_capacity_readonly() -> R {
         let config = bounded_file(&service.join("config"), j::MAX_CONFIG12 as u64)?;
         let e = &catalogs[slot];
         let out = inspect_with(&service.join("db"), &diagnostic.join(name), |db| {
+            if !sender {
+                let head = exact(db, b"H\x01", 40)?;
+                eprintln!(
+                    "S23_TAIL_RECIPIENT_DIAGNOSTIC namespace_slot={} catalog_events={} catalog_anchor_matches={} publication_config_present={} publication_state_present={} publication_counts_present={} three_put_grants_authenticated={}",
+                    slot,
+                    counter(&head[..8])?,
+                    u8::from(head[8..] == e.anchor(&Metrics::default())),
+                    u8::from(row(db, b"v\x01", 65536)?.is_some()),
+                    u8::from(row(db, b"w\x01", 65536)?.is_some()),
+                    u8::from(row(db, b"h\x01", 65536)?.is_some()),
+                    u8::from(grant_plans(&config, e).is_ok())
+                );
+            }
+            eprintln!("S23_TAIL_ORACLE_STAGE namespace_slot={slot} stage=VISIBLE_MATERIAL");
             let material = visible_material(db, e)?;
+            eprintln!("S23_TAIL_ORACLE_STAGE namespace_slot={slot} stage=CAPACITY_PROJECT");
             let binding = if sender {
                 Some((&terminal.statement, terminal))
             } else {
@@ -1664,12 +1843,7 @@ fn s23_current_tail_capacity_readonly() -> R {
     }
     need(bounded_file(&root.join("clock"), 8)? == now.to_be_bytes())?;
     binding.check_inputs(&root)?;
-    need(
-        bounded_file(
-            &control.join(format!("s23-gated-capacity-before-{index}.binding")),
-            512,
-        )? == binding_raw,
-    )?;
+    need(bounded_file(&binding_path, if record.is_some() { 4096 } else { 512 })? == binding_raw)?;
     let databases = ["sa", "ra", "sb", "rb"]
         .iter()
         .zip(before.iter())
@@ -1685,14 +1859,17 @@ fn s23_current_tail_capacity_readonly() -> R {
 // Binding for the exact source path audited for zero additional recipient provider
 // allocations. External retained phase/artifact bindings remain mandatory; this
 // assertion alone does not prove execution of receive or native financial gates.
+// The private7 revision adds an enrolled publication reopen and factors exact
+// completion evidence; receive() and its adapter path are unchanged. Pending7
+// publication work remains separately projected by the successor capacity mode.
 fn bind_zero_allocation_source() -> R {
     need(
         p::hash(
             include_bytes!("../../../crates/cec-wallet/src/pndr_s23_transport.rs"),
             &Metrics::default(),
         ) == [
-            151, 183, 210, 136, 133, 36, 42, 163, 135, 101, 104, 176, 63, 211, 145, 119, 123, 174,
-            127, 203, 193, 67, 232, 191, 64, 166, 109, 19, 68, 214, 115, 38,
+            127, 131, 153, 162, 241, 17, 14, 83, 192, 166, 225, 20, 224, 46, 216, 108, 133, 94, 77,
+            4, 173, 219, 116, 49, 158, 243, 141, 74, 27, 101, 46, 78,
         ],
     )?;
     need(
@@ -1710,19 +1887,32 @@ fn bind_zero_allocation_source() -> R {
 // A finite stopped-state admission oracle. Exact retained candidate operations
 // reuse their original requests. Only source-defined subsequent work is bounded.
 const PRECOMPLETION_MAGIC: &[u8] = b"PNDRS23PCAP\x01";
+const RECOVERY_PRECOMPLETION_MAGIC: &[u8] = b"PNDRS23PCAP\x02";
+const SUCCESSOR_PRECOMPLETION_MAGIC: &[u8] = b"PNDRS23PCAP\x03";
 struct PrecompletionBinding {
     observation: PathBuf,
     hashes: [[u8; 32]; 10],
+    recovery: Option<RecoveryBinding>,
+    successor: bool,
+    selected_hashes: Option<[[u8; 32]; 3]>,
 }
 impl PrecompletionBinding {
     fn decode(raw: &[u8], root: &Path) -> R<Self> {
         let mut r = laboratory::Cursor::new(raw);
-        r.tag(PRECOMPLETION_MAGIC)?;
+        let successor = raw.starts_with(SUCCESSOR_PRECOMPLETION_MAGIC);
+        let recovery = successor || raw.starts_with(RECOVERY_PRECOMPLETION_MAGIC);
+        r.tag(if successor {
+            SUCCESSOR_PRECOMPLETION_MAGIC
+        } else if recovery {
+            RECOVERY_PRECOMPLETION_MAGIC
+        } else {
+            PRECOMPLETION_MAGIC
+        })?;
         need(u64::from_be_bytes(r.array()?) == 19)?;
         let observation = r.path()?;
         need(
             observation.is_absolute()
-                && observation.starts_with(root.join("control"))
+                && (recovery || observation.starts_with(root.join("control")))
                 && observation.components().all(|p| {
                     matches!(
                         p,
@@ -1735,15 +1925,45 @@ impl PrecompletionBinding {
             *hash = r.array()?;
             need(*hash != ZERO)?;
         }
+        let selected_hashes = if successor {
+            let mut selected = [[0; 32]; 3];
+            for hash in &mut selected {
+                *hash = r.array()?;
+                need(*hash != ZERO)?;
+            }
+            Some(selected)
+        } else {
+            None
+        };
+        let recovery = if recovery {
+            let binding = RecoveryBinding::decode(&mut r)?;
+            need(
+                binding.completed == 0
+                    && binding.receive == 0
+                    && observation.starts_with(root.join(format!(
+                        "scenario-gated-recovery-observation-recovery-{:04}",
+                        binding.observation
+                    ))),
+            )?;
+            Some(binding)
+        } else {
+            None
+        };
         r.end()?;
         Ok(Self {
             observation,
             hashes,
+            recovery,
+            successor,
+            selected_hashes,
         })
     }
     fn check_inputs(&self, root: &Path) -> R {
+        if let Some(binding) = &self.recovery {
+            binding.check_input(root)?;
+        }
         directory(&self.observation)?;
-        let dir = root.join("p/send/native-6");
+        let dir = root.join(format!("p/send/native-{}", self.current_ordinal() + 1));
         let files = [
             (
                 root.join("control/rescue-provider-retained-02/original-opened"),
@@ -1755,7 +1975,10 @@ impl PrecompletionBinding {
                 w::Capacity::S18LabV1.max_body() as u64,
             ),
             (
-                root.join("p/send/native-5/committed"),
+                root.join(format!(
+                    "p/send/native-{}/committed",
+                    self.current_ordinal()
+                )),
                 w::Capacity::S18LabV1.max_body() as u64,
             ),
             (
@@ -1772,7 +1995,32 @@ impl PrecompletionBinding {
         for (index, (path, bound)) in files.iter().enumerate() {
             need(p::hash(&bounded_file(path, *bound)?, &Metrics::default()) == self.hashes[index])?;
         }
+        if let Some(hashes) = self.selected_hashes {
+            let current = root.join("p/send/native-6");
+            for ((name, bound), hash) in [
+                ("statement", 51200),
+                ("descriptor", 24576),
+                ("archive", 4 * 1024 * 1024),
+            ]
+            .into_iter()
+            .zip(hashes)
+            {
+                need(
+                    p::hash(
+                        &bounded_file(&current.join(name), bound)?,
+                        &Metrics::default(),
+                    ) == hash,
+                )?;
+            }
+        }
         Ok(())
+    }
+    fn current_ordinal(&self) -> usize {
+        if self.successor {
+            6
+        } else {
+            5
+        }
     }
 }
 fn hex(raw: &[u8]) -> String {
@@ -1932,6 +2180,73 @@ fn new_publication(out: &mut CapacityProjection, bytes: usize, lengths: &[u64]) 
     out.publication[3] = sum(&[out.publication[3], 1])?;
     projection_valid(out)
 }
+fn pending_identity(parent: &w::Statement, candidate: &w::Statement, successor: bool) -> R {
+    need(
+        candidate.kind == w::PUBLISH
+            && candidate.pair == parent.pair
+            && candidate.capacity == parent.capacity
+            && candidate.generation == parent.generation
+            && candidate.session == parent.session
+            && candidate.native.parent == parent.native.head
+            && candidate.native.command_kind == if successor { 1 } else { 2 },
+    )?;
+    if successor {
+        need(
+            parent.native.command_kind == 2
+                && candidate.request != parent.request
+                && candidate.native.head != parent.native.head
+                && candidate.native.private_manifest != parent.native.private_manifest
+                && candidate.native.public_record == parent.native.public_record
+                && candidate.expected == [[0; 112]; 2]
+                && candidate.next_session == ZERO
+                && candidate.next_grants == [ZERO; 2],
+        )?;
+    }
+    Ok(())
+}
+fn pending_owner_outcomes(root: &Path, dir: &Path) -> R {
+    for (role, leaves) in [
+        (2u8, vec!["descriptor", "archive", "capsule", "stream"]),
+        (
+            3,
+            vec![
+                "capsule",
+                "stream",
+                "restored-archive",
+                "restored-descriptor",
+            ],
+        ),
+        (4, vec!["intent", "control"]),
+        (5, vec!["control", "control-restored"]),
+    ] {
+        let mut expected = b"PNDRS17A\x02".to_vec();
+        expected.push(role);
+        for path in [
+            root.join("originals/owner-1/original"),
+            root.join("originals/owner-1/original-recovery-backend"),
+        ]
+        .into_iter()
+        .chain(leaves.iter().map(|leaf| dir.join(leaf)))
+        {
+            laboratory::blob(&mut expected, path.as_os_str().as_encoded_bytes())?;
+        }
+        need(
+            bounded_file(&dir.join(format!("owner-{role}.request")), 8192)? == expected
+                && bounded_file(&dir.join(format!("owner-{role}.stdout")), 128)?
+                    == format!("S17_ARCHIVE_OWNER_COMPLETE={role}\n").as_bytes()
+                && bounded_file(&dir.join(format!("owner-{role}.stderr")), 0)?.is_empty(),
+        )?;
+        let raw = bounded_file(&dir.join(format!("owner-{role}.exit")), 32)?;
+        let mut exit = laboratory::Cursor::new(&raw);
+        exit.tag(b"PNDR-CHILD-EXIT-v1\n")?;
+        let status = i32::from_be_bytes(exit.array()?);
+        let _elapsed = u64::from_be_bytes(exit.array()?);
+        let timeout = exit.byte()?;
+        exit.end()?;
+        need(status == 0 && timeout == 0)?;
+    }
+    Ok(())
+}
 fn known_pending_plan(
     db: &rocksdb::DB,
     out: &mut CapacityProjection,
@@ -1944,16 +2259,36 @@ fn known_pending_plan(
     material: &[u8],
     domain: usize,
     now: u64,
+    successor: bool,
 ) -> R<(u64, u64)> {
-    need(
-        candidate.kind == w::PUBLISH
-            && candidate.pair == parent.pair
-            && candidate.generation == parent.generation
-            && candidate.session == parent.session
-            && candidate.native.parent == parent.native.head
-            && candidate.native.command_kind == 2,
-    )?;
-    let dir = root.join("p/send/native-6");
+    pending_identity(parent, candidate, successor)?;
+    let dir = root.join(if successor {
+        "p/send/native-7"
+    } else {
+        "p/send/native-6"
+    });
+    if successor {
+        pending_owner_outcomes(root, &dir)?;
+        need(certificate(&dir.join("parent-committed"), pair)?.statement == *parent)?;
+        let writer_raw = bounded_file(&dir.join(format!("writer-{domain}")), j::CAP_LEN12 as u64)?;
+        let writer = j::Capability12::parse(&writer_raw, e.pin(), &Metrics::default())?;
+        let fields = writer.fields();
+        need(
+            fields.namespace == *e.namespace()
+                && fields.account == *e.account()
+                && fields.policy == *e.policy()
+                && fields.right == j::WRITER
+                && fields.generation == candidate.generation
+                && fields.session == candidate.session
+                && exact(db, b"g\x01", j::CAP_LEN12)? == writer_raw,
+        )?;
+        need(
+            bounded_file(&dir.join("restored-descriptor"), 24576)?
+                == bounded_file(&dir.join("descriptor"), 24576)?
+                && bounded_file(&dir.join("restored-archive"), 4 * 1024 * 1024)?
+                    == bounded_file(&dir.join("archive"), 4 * 1024 * 1024)?,
+        )?;
+    }
     let raw_binding = bounded_file(&dir.join("native-binding"), w::NATIVE_BINDING_BYTES as u64)?;
     need(wire(w::NativeBinding::parse(&raw_binding))? == candidate.native)?;
     need(bounded_file(&dir.join("publication-request"), 32)?.as_slice() == candidate.request)?;
@@ -1961,7 +2296,7 @@ fn known_pending_plan(
     command.extend(candidate.native.parent);
     command.extend(candidate.native.private_manifest);
     command.extend(candidate.native.public_record);
-    command.push(2);
+    command.push(candidate.native.command_kind);
     need(p::hash(&command, &Metrics::default()) == candidate.native.command)?;
     let descriptor = bounded_file(&dir.join("descriptor"), 24576)?;
     let mut decoded = laboratory::Cursor::new(&descriptor);
@@ -2041,9 +2376,28 @@ fn known_pending_plan(
         if let Some(receipt) = receipts.iter().find(|r| r.fields().put_request == request) {
             need(
                 a::Association::from_receipt(receipt) == association
-                    && saved.as_deref() == Some(receipt.bytes()),
+                    && (if successor {
+                        saved.as_deref().is_none_or(|raw| raw == receipt.bytes())
+                    } else {
+                        saved.as_deref() == Some(receipt.bytes())
+                    }),
             )?;
             receipt.verify_bytes(bytes, &Metrics::default())?;
+            if successor {
+                let ticket = exact(
+                    db,
+                    &ids_key(b'V', &[&grants[grant].put, &request]),
+                    a::TICKET_LEN + 16,
+                )?;
+                let ticket =
+                    a::Ticket::parse(&ticket[..a::TICKET_LEN], e.pin(), &Metrics::default())?;
+                need(
+                    counter(&bounded_file(
+                        &dir.join(format!("admission-{domain}-{ordinal:02}")),
+                        8,
+                    )?)? == ticket.fields().admitted_at,
+                )?;
+            }
         } else {
             need(saved.is_none())?; // Never debit a lost historical receipt again.
             let admitted = counter(&bounded_file(
@@ -2255,6 +2609,28 @@ fn remaining_source_work(
         .checked_add(2 * (25 * 140 + 4 * 64))
         .ok_or(Error::Invalid)?;
     new_publication(out, terminal_statement, &lengths)?;
+    remaining_tail_work(
+        out,
+        current,
+        grants,
+        domain,
+        now,
+        lengths,
+        terminal_sets,
+        terminal_statement,
+    )
+}
+fn remaining_tail_work(
+    out: &mut CapacityProjection,
+    current: &w::Statement,
+    grants: &[GrantPlan],
+    domain: usize,
+    now: u64,
+    mut lengths: Vec<u64>,
+    terminal_sets: usize,
+    terminal_statement: usize,
+) -> R {
+    need(domain < 2 && grants.len() == 3 && grants[2].max_object >= 61129)?;
     // Required cold fence adds one funded control in EACH domain. The separate
     // receive/accounting path allocates no provider objects (source hash guard).
     new_object(out, 2, grants[2].max_object, 61129)?;
@@ -2291,13 +2667,15 @@ fn s23_precompletion_capacity_readonly() -> R {
     directory(&control)?;
     let _lock = capacity_lock(&control)?;
     let _tracking = track_inputs(&root)?;
-    let binding_path = control.join("s23-gated-capacity-before-19.binding");
+    let record = recovery_record()?;
+    let (binding_path, diagnostic) = capacity_paths(&control, 19, record);
     let raw = bounded_file(&binding_path, 4096)?;
     let hash = hex_digest(
         &std::env::var("CEC_S23_PRECOMPLETION_BINDING_SHA256").map_err(|_| Error::Invalid)?,
     )?;
     need(p::hash(&raw, &Metrics::default()) == hash)?;
     let binding = PrecompletionBinding::decode(&raw, &root)?;
+    need(binding.recovery.as_ref().map(|v| v.record) == record)?;
     binding.check_inputs(&root)?;
     let bootstrap = s23_bootstrap::Bootstrap::decode(&bounded_file(
         &control.join("rescue-provider-retained-02/original-opened"),
@@ -2305,16 +2683,27 @@ fn s23_precompletion_capacity_readonly() -> R {
     )?)?;
     let (pair, _, catalogs) = all_catalogs(bootstrap.original_kit())?;
     eprintln!("S23_PRECOMPLETION_STAGE stage=RETAINED_HISTORY_METADATA");
-    let history = fixed_history(&root, &pair, 5, true)?;
+    let ordinal = binding.current_ordinal();
+    let history = fixed_history(&root, &pair, ordinal, true)?;
     let current = history.last().ok_or(Error::Invalid)?;
+    if binding.successor {
+        need(
+            bounded_file(&root.join("p/send/native-6/statement"), 51200)?
+                == wire(current.statement.encode())?,
+        )?;
+    }
     observed_parent(&binding, &pair, current)?;
     need(
-        certificate(&root.join("p/send/native-6/parent-committed"), &pair)?.statement
+        certificate(
+            &root.join(format!("p/send/native-{}/parent-committed", ordinal + 1)),
+            &pair,
+        )?
+        .statement
             == current.statement,
     )?;
     let candidate = wire(w::Statement::parse_for_capacity(
         &bounded_file(
-            &root.join("p/send/native-6/statement"),
+            &root.join(format!("p/send/native-{}/statement", ordinal + 1)),
             pair.capacity.max_statement() as u64,
         )?,
         pair.capacity,
@@ -2325,7 +2714,6 @@ fn s23_precompletion_capacity_readonly() -> R {
         .map(|n| fingerprint(&root.join("p").join(n).join("db")))
         .into_iter()
         .collect::<R<Vec<_>>>()?;
-    let diagnostic = control.join("publication-capacity-before-gated-19");
     io(fs::DirBuilder::new().mode(0o700).create(&diagnostic))?;
     for (domain, name) in ["sa", "sb"].iter().enumerate() {
         let service = root.join("p").join(name);
@@ -2371,12 +2759,37 @@ fn s23_precompletion_capacity_readonly() -> R {
                 &material,
                 domain,
                 now,
+                binding.successor,
             )?;
             eprintln!("S23_PRECOMPLETION_STAGE domain={domain} stage=REMAINING_SOURCE_WORK");
-            remaining_source_work(&mut out, &candidate, &grants, domain, now)?;
+            if binding.successor {
+                let lengths = candidate.closure[domain]
+                    .members
+                    .iter()
+                    .map(|raw| association_from_wire(raw).map(|m| u64::from(m.length)))
+                    .collect::<R<Vec<_>>>()?;
+                remaining_tail_work(
+                    &mut out,
+                    &candidate,
+                    &grants,
+                    domain,
+                    now,
+                    lengths,
+                    candidate.closure[domain].sets.len(),
+                    wire(candidate.encode())?.len(),
+                )?;
+            } else {
+                remaining_source_work(&mut out, &candidate, &grants, domain, now)?;
+            }
+            let candidate_label = if binding.successor {
+                "current6_certificate=1 pending7_kind1=1"
+            } else {
+                "current5_certificate=1 uncommitted6=1"
+            };
             println!(
-                "S23_PRECOMPLETION_CAPACITY domain={} visible_view_only=1 db_bytes_unchanged=1 current5_certificate=1 uncommitted6=1 exact_retained_requests=1 reserved_work_reused_once=1 candidate_missing_objects={} candidate_missing_sets={} baseline_reservations={} projected_reservations={} baseline_events={} projected_events={} baseline_spent={} projected_spent={} projected_sets={} projected_members={} projected_bytes={} projected_publications={} completion_and_tails_capacity=1 future_admission_proven=0 native_replay_verified=0",
+                "S23_PRECOMPLETION_CAPACITY domain={} visible_view_only=1 db_bytes_unchanged=1 {} exact_retained_requests=1 reserved_work_reused_once=1 candidate_missing_objects={} candidate_missing_sets={} baseline_reservations={} projected_reservations={} baseline_events={} projected_events={} baseline_spent={} projected_spent={} projected_sets={} projected_members={} projected_bytes={} projected_publications={} completion_and_tails_capacity=1 future_admission_proven=0 native_replay_verified=0",
                 domain,
+                candidate_label,
                 missing,
                 sets,
                 initial.accounting[0],
@@ -2406,7 +2819,12 @@ fn s23_precompletion_capacity_readonly() -> R {
         .collect::<Vec<_>>();
     write_read_set(&diagnostic, 19, hash, &databases)?;
     println!(
-        "S23_PRECOMPLETION_CAPACITY_READONLY PASS current5_uncommitted6=true authenticated_visible_prefix=true candidate_delta_exact=true reserved_work_reused_once=true remaining_workload_source_bound=true completion_and_tails_capacity=true native_replay=NOT_RUN future_writer_admission=NOT_PROVEN monetary_acceptance=NOT_RUN"
+        "S23_PRECOMPLETION_CAPACITY_READONLY PASS {}=true authenticated_visible_prefix=true candidate_delta_exact=true reserved_work_reused_once=true remaining_workload_source_bound=true completion_and_tails_capacity=true native_replay=NOT_RUN future_writer_admission=NOT_PROVEN monetary_acceptance=NOT_RUN",
+        if binding.successor {
+            "current6_pending7_kind1"
+        } else {
+            "current5_uncommitted6"
+        }
     );
     Ok(())
 }
@@ -2414,6 +2832,56 @@ fn s23_precompletion_capacity_readonly() -> R {
 #[cfg(test)]
 mod controls {
     use super::*;
+
+    #[test]
+    fn capacity_source_bindings_cover_zero_allocation_and_remaining_work() -> R {
+        // Exercise both production pre-DB guards in the ordinary focused suite;
+        // a stale receive pin must not hide behind the ignored original oracle.
+        bind_zero_allocation_source()?;
+        bind_remaining_work_source()
+    }
+
+    #[test]
+    fn terminal_retention_descriptor_has_exact_finite_contract() -> R {
+        let mut raw = laboratory::S23_TERMINAL_RETENTION_TAG.to_vec();
+        raw.extend(6u32.to_be_bytes());
+        for byte in 1..=8u8 {
+            raw.extend([byte; 32]);
+        }
+        raw.push(0);
+        let checked = laboratory::S23TerminalRetention::parse(&raw)?;
+        need(
+            checked.attempt_index == 6
+                && checked.pins[4] == [5; 32]
+                && !checked.allow_already_exact,
+        )?;
+        let mut changed = raw.clone();
+        *changed.last_mut().ok_or(Error::Invalid)? = 1;
+        need(laboratory::S23TerminalRetention::parse(&changed)?.allow_already_exact)?;
+        for flag in [2, 255] {
+            *changed.last_mut().ok_or(Error::Invalid)? = flag;
+            need(laboratory::S23TerminalRetention::parse(&changed).is_err())?;
+        }
+        let prefix = laboratory::S23_TERMINAL_RETENTION_TAG.len();
+        let mut changed = raw.clone();
+        changed[prefix..prefix + 4].fill(0);
+        need(laboratory::S23TerminalRetention::parse(&changed).is_err())?;
+        for index in 0..8 {
+            let mut changed = raw.clone();
+            changed[prefix + 4 + index * 32..prefix + 4 + (index + 1) * 32].fill(0);
+            need(laboratory::S23TerminalRetention::parse(&changed).is_err())?;
+        }
+        let mut changed = raw.clone();
+        changed[0] ^= 1;
+        need(laboratory::S23TerminalRetention::parse(&changed).is_err())?;
+        changed = raw.clone();
+        changed.push(0);
+        need(laboratory::S23TerminalRetention::parse(&changed).is_err())?;
+        for length in 0..raw.len() {
+            need(laboratory::S23TerminalRetention::parse(&raw[..length]).is_err())?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn fourth_discovery_requires_two_exact_original_reopen_captures() -> R {
@@ -2673,6 +3141,48 @@ mod controls {
                 && remaining.events == out.events + 31
                 && remaining.publication[3] == out.publication[3] + 3,
         )?;
+        let mut pending = current.clone();
+        pending.request = [30; 32];
+        pending.native.parent = current.native.head;
+        pending.native.head = [31; 32];
+        pending.native.private_manifest = [32; 32];
+        pending.native.command_kind = 1;
+        pending_identity(&current, &pending, true)?;
+        need(pending_identity(&current, &pending, false).is_err())?;
+        for field in 0..7 {
+            let mut changed = pending.clone();
+            match field {
+                0 => changed.native.parent = ZERO,
+                1 => changed.native.public_record = ZERO,
+                2 => changed.native.command_kind = 2,
+                3 => changed.native.private_manifest = current.native.private_manifest,
+                4 => changed.request = current.request,
+                5 => changed.session = ZERO,
+                _ => changed.next_session = [1; 32],
+            }
+            need(pending_identity(&current, &changed, true).is_err())?;
+        }
+        // Pending kind1 is already the terminal publication. Only the unchanged
+        // cold fence/accounting tail remains; do not allocate another archive.
+        let mut successor = out.clone();
+        remaining_tail_work(
+            &mut successor,
+            &pending,
+            &grants,
+            0,
+            100,
+            vec![1024],
+            pending.closure[0].sets.len(),
+            wire(pending.encode())?.len(),
+        )?;
+        need(
+            successor.accounting[0] == out.accounting[0] + 1
+                && successor.accounting[5] == out.accounting[5] + 1
+                && successor.accounting[6] == out.accounting[6] + 1
+                && successor.accounting[7] == out.accounting[7] + 61129
+                && successor.events == out.events + 2
+                && successor.publication[3] == out.publication[3] + 2,
+        )?;
         let mut exhausted = out.clone();
         exhausted.grants[0].0 = 128;
         exhausted.grants[1].0 = 128;
@@ -2813,6 +3323,115 @@ mod controls {
         let offset = BINDING_MAGIC.len() + 1 + 40 + 2 * 32;
         raw[offset] = 1;
         need(TailBinding::decode(&raw).is_err())
+    }
+    fn recovery_suffix(raw: &mut Vec<u8>, root: &Path, completed: u64, received: u64) -> R {
+        for index in [41u64, 5, completed, received, 2] {
+            raw.extend(index.to_be_bytes());
+        }
+        laboratory::blob(
+            raw,
+            root.join("control/gated-capacity-storage-recovery-0041/authority.json")
+                .to_str()
+                .ok_or(Error::Invalid)?
+                .as_bytes(),
+        )?;
+        raw.extend([88; 32]);
+        Ok(())
+    }
+    #[test]
+    fn recovery_capacity_binding_separates_attempts_from_logical_phase_and_legacy() -> R {
+        let root_path = Path::new(laboratory::PRIVATE_S23).join("rescue-01");
+        let root = root_path.as_path();
+        for stage in [1, 2] {
+            let mut raw = binding_bytes(stage);
+            raw[..BINDING_MAGIC.len()].copy_from_slice(RECOVERY_BINDING_MAGIC);
+            let offset = raw.len();
+            recovery_suffix(&mut raw, root, 3, if stage == 2 { 4 } else { 0 })?;
+            let decoded = TailBinding::decode(&raw)?;
+            need(
+                decoded.completed == 19
+                    && decoded.work == 19
+                    && decoded.next == if stage == 2 { 21 } else { 20 },
+            )?;
+            let recovered = decoded.recovery.ok_or(Error::Invalid)?;
+            need(recovered.record == 41 && recovered.attempt == 5 && recovered.completed == 3)?;
+            for (field, invalid) in [(0, 0u64), (1, 3), (2, 0), (4, 3)] {
+                let mut changed = raw.clone();
+                changed[offset + field * 8..offset + (field + 1) * 8]
+                    .copy_from_slice(&invalid.to_be_bytes());
+                need(TailBinding::decode(&changed).is_err())?;
+            }
+            // New fields cannot reinterpret an old v2 binding's fixed paths.
+            raw[..BINDING_MAGIC.len()].copy_from_slice(BINDING_MAGIC);
+            need(TailBinding::decode(&raw).is_err())?;
+            raw[..BINDING_MAGIC.len()].copy_from_slice(RECOVERY_FRESH_BINDING_MAGIC);
+            let fresh = TailBinding::decode(&raw)?;
+            need(
+                fresh.completion_work(root)?
+                    == root.join("scenario-gated-completion-recovery-0003/wallet-completion"),
+            )?;
+            raw[..BINDING_MAGIC.len()].copy_from_slice(RECOVERY_BINDING_MAGIC);
+            need(
+                TailBinding::decode(&raw)?.completion_work(root)? == root.join("s23-completion-19"),
+            )?;
+            // V5 keeps the current adoption's fresh observation after an older
+            // completed wallet operation; old v3/v4 must still reject this order.
+            raw[..BINDING_MAGIC.len()].copy_from_slice(COMPLETED_TAIL_BINDING_MAGIC);
+            for (field, value) in [
+                (1, if stage == 2 { 15u64 } else { 14 }),
+                (2, 8),
+                (3, if stage == 2 { 14 } else { 0 }),
+                (4, 13),
+            ] {
+                raw[offset + field * 8..offset + (field + 1) * 8]
+                    .copy_from_slice(&value.to_be_bytes());
+            }
+            let completed_tail = TailBinding::decode(&raw)?;
+            need(
+                completed_tail.completion_work(root)?
+                    == root.join("scenario-gated-completion-recovery-0008/wallet-completion"),
+            )?;
+            for magic in [RECOVERY_BINDING_MAGIC, RECOVERY_FRESH_BINDING_MAGIC] {
+                let mut old = raw.clone();
+                old[..BINDING_MAGIC.len()].copy_from_slice(magic);
+                need(TailBinding::decode(&old).is_err())?;
+            }
+            for (field, invalid) in [(2, 0u64), (4, 8), (4, if stage == 2 { 15 } else { 14 })] {
+                let mut changed = raw.clone();
+                changed[offset + field * 8..offset + (field + 1) * 8]
+                    .copy_from_slice(&invalid.to_be_bytes());
+                need(TailBinding::decode(&changed).is_err())?;
+            }
+            if stage == 2 {
+                let mut changed = raw.clone();
+                changed[offset + 3 * 8..offset + 4 * 8].copy_from_slice(&12u64.to_be_bytes());
+                need(TailBinding::decode(&changed).is_err())?;
+            }
+        }
+        let observation = root.join("scenario-gated-recovery-observation-recovery-0002/observer");
+        let mut raw = RECOVERY_PRECOMPLETION_MAGIC.to_vec();
+        raw.extend(19u64.to_be_bytes());
+        laboratory::blob(
+            &mut raw,
+            observation.to_str().ok_or(Error::Invalid)?.as_bytes(),
+        )?;
+        for index in 1..=10 {
+            raw.extend([index; 32]);
+        }
+        let hash_end = raw.len();
+        recovery_suffix(&mut raw, root, 0, 0)?;
+        need(PrecompletionBinding::decode(&raw, root)?.recovery.is_some())?;
+        need(PrecompletionBinding::decode(&raw, root)?.current_ordinal() == 5)?;
+        raw[..PRECOMPLETION_MAGIC.len()].copy_from_slice(SUCCESSOR_PRECOMPLETION_MAGIC);
+        raw.splice(hash_end..hash_end, [42; 96]);
+        let successor = PrecompletionBinding::decode(&raw, root)?;
+        need(successor.successor && successor.current_ordinal() == 6)?;
+        let mut missing_authority = raw.clone();
+        missing_authority.truncate(missing_authority.len() - 32);
+        need(PrecompletionBinding::decode(&missing_authority, root).is_err())?;
+        let other = Path::new("/different/private-capacity-root");
+        need(PrecompletionBinding::decode(&raw, other).is_err())?;
+        Ok(())
     }
     #[test]
     fn digest_binding_refuses_malformed_or_changed_input() -> R {
@@ -2965,8 +3584,8 @@ fn bind_remaining_work_source() -> R {
             include_bytes!("../../../experiments/pndr-mailbox/src/s23_retained_upload.rs"),
             &Metrics::default(),
         ) == [
-            141, 149, 92, 231, 79, 231, 201, 200, 62, 27, 17, 230, 206, 94, 212, 123, 193, 215,
-            153, 107, 131, 39, 27, 17, 226, 83, 157, 120, 29, 248, 107, 149,
+            187, 156, 116, 145, 75, 33, 222, 245, 225, 45, 152, 126, 112, 208, 8, 37, 239, 28, 189,
+            37, 97, 183, 185, 88, 227, 46, 147, 118, 68, 93, 54, 86,
         ],
     )?;
     need(
@@ -2974,8 +3593,8 @@ fn bind_remaining_work_source() -> R {
             include_bytes!("../../../crates/cec-wallet/src/pndr_s23_gated_completion.rs"),
             &Metrics::default(),
         ) == [
-            166, 91, 250, 209, 54, 84, 222, 204, 152, 113, 83, 123, 45, 204, 153, 42, 89, 181, 126,
-            164, 242, 94, 116, 49, 215, 82, 17, 11, 85, 46, 114, 103,
+            226, 195, 22, 147, 77, 158, 0, 33, 124, 37, 136, 214, 243, 159, 52, 215, 68, 131, 138,
+            110, 123, 88, 129, 49, 95, 54, 143, 71, 140, 205, 206, 178,
         ],
     )?;
     Ok(())

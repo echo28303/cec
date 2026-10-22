@@ -57,7 +57,7 @@ pub fn s23_selected_coordinator_budget(
     retained_financial: bool,
     retained_cold: bool,
 ) -> Duration {
-    if retained_financial && matches!(op, 17 | 21) || retained_cold && matches!(op, 32 | 33) {
+    if retained_financial && matches!(op, 3 | 17 | 21) || retained_cold && matches!(op, 32 | 33) {
         Duration::from_secs(1800)
     } else {
         s23_coordinator_budget(op)
@@ -469,6 +469,176 @@ pub fn write(path: &Path, bytes: &[u8]) -> Result<()> {
         bytes,
         &Metrics::default(),
     )
+}
+
+/// Exact, nonfinancial S23 terminal-cache action. The controller separately
+/// reserves the action before any retained Store is opened.
+pub const S23_TERMINAL_RETENTION_TAG: &[u8] = b"PNDRS23TERM\x01";
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct S23TerminalRetention {
+    pub attempt_index: u32,
+    pub pins: [p::Id; 8],
+    pub allow_already_exact: bool,
+}
+impl S23TerminalRetention {
+    pub fn parse(raw: &[u8]) -> Result<Self> {
+        let mut r = Cursor::new(raw);
+        r.tag(S23_TERMINAL_RETENTION_TAG)?;
+        let attempt_index = u32::from_be_bytes(r.array()?);
+        let mut pins = [[0; 32]; 8];
+        for pin in &mut pins {
+            *pin = r.array()?;
+        }
+        let allow_already_exact = match r.byte()? {
+            0 => false,
+            1 => true,
+            _ => return Err(Error::Invalid),
+        };
+        r.end()?;
+        need(attempt_index > 0 && pins.iter().all(|pin| *pin != [0; 32]))?;
+        Ok(Self {
+            attempt_index,
+            pins,
+            allow_already_exact,
+        })
+    }
+}
+pub fn s23_terminal_sha256(raw: &[u8]) -> p::Id {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(raw).into()
+}
+
+/// Authenticate the full retained native6 certificate and canonical CURRENTs.
+/// A signed four-record prefix remains partial evidence; only A's five-record
+/// certificate is passed to the existing retention API.
+pub fn s23_terminal_precheck(
+    pair: &v::wire::Pair,
+    descriptor: &S23TerminalRetention,
+    retained: &[u8],
+    current_a: &[u8],
+    current_b: &[u8],
+) -> Result<bool> {
+    need(s23_terminal_sha256(retained) == descriptor.pins[3] && current_a == retained)?;
+    let tx = v::Transaction::parse(retained, pair)?;
+    need(tx.records.len() == 5 && tx.encode()?.as_slice() == retained)?;
+    let statement = tx.statement.encode().map_err(|_| Error::Invalid)?;
+    need(
+        s23_terminal_sha256(&statement) == descriptor.pins[2]
+            && tx.statement.kind == v::wire::PUBLISH
+            && tx.statement.native.command_kind == 2,
+    )?;
+    v::wire::Committed::verify(
+        pair,
+        tx.statement.clone(),
+        std::array::from_fn(|index| tx.records[index].bytes()),
+    )
+    .map_err(|_| Error::IntegrityFailure)?;
+    let prefix = v::Transaction {
+        statement: tx.statement.clone(),
+        records: tx.records[..4].to_vec(),
+    }
+    .encode()?;
+    need(s23_terminal_sha256(&prefix) == descriptor.pins[4])?;
+    // Parsing verifies each signature and statement binding independently.
+    let b = v::Transaction::parse(current_b, pair)?;
+    need(b.encode()?.as_slice() == current_b)?;
+    if current_b == retained {
+        need(descriptor.allow_already_exact)?;
+        Ok(true)
+    } else {
+        need(current_b == prefix)?;
+        Ok(false)
+    }
+}
+
+/// No signing or Store mutation. The one-shot role exclusively owns these
+/// stopped Stores; audit precedes this bounded funding/state projection.
+pub fn s23_terminal_state(store: &Store, recovery: &j::Capability12) -> Result<Vec<u8>> {
+    store.publication_terminal_retention_projection(recovery)
+}
+
+/// The sole mutable action receipt. Ordinary laboratory::write remains
+/// exclusive-create; replacing this fixed receipt is atomic and directory-synced.
+pub fn s23_terminal_receipt_write(path: &Path, raw: &[u8]) -> Result<()> {
+    inside(path)?;
+    terminal_receipt_replace(path, raw)
+}
+fn terminal_receipt_replace(path: &Path, raw: &[u8]) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let parent = path.parent().ok_or(Error::Invalid)?;
+    need(
+        path.file_name().and_then(|name| name.to_str()) == Some("terminal-retention.json")
+            && !raw.is_empty()
+            && raw.len() <= 4096,
+    )?;
+    super::private_root(parent)?;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => need(
+            meta.is_file()
+                && meta.uid() == unsafe { libc::geteuid() }
+                && meta.mode() & 0o777 == 0o600
+                && meta.nlink() == 1,
+        )?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        Err(_) => return Err(Error::StorageUnavailable),
+    }
+    let temporary = format!(
+        ".terminal-retention-{}",
+        super::s23_provider_observer::hex(&random()?)
+    );
+    super::private_write(parent, &temporary, raw, &Metrics::default())?;
+    let temporary = parent.join(temporary);
+    if std::fs::rename(&temporary, path).is_err() {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(Error::PersistenceUncertain);
+    }
+    std::fs::File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|_| Error::PersistenceUncertain)
+}
+
+#[cfg(test)]
+mod terminal_retention_receipt_tests {
+    use super::*;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    #[test]
+    fn terminal_receipt_replacement_is_durable_private_and_refuses_aliases() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "s23-terminal-receipt-{}",
+            super::super::s23_provider_observer::hex(&random()?)
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .map_err(|_| Error::StorageUnavailable)?;
+        struct Temporary(PathBuf);
+        impl Drop for Temporary {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _temporary = Temporary(root.clone());
+        let path = root.join("terminal-retention.json");
+        terminal_receipt_replace(&path, b"NOT_STARTED")?;
+        terminal_receipt_replace(&path, b"UNKNOWN")?;
+        need(std::fs::read(&path).map_err(|_| Error::StorageUnavailable)? == b"UNKNOWN")?;
+        terminal_receipt_replace(&path, b"APPLIED")?;
+        need(std::fs::read(&path).map_err(|_| Error::StorageUnavailable)? == b"APPLIED")?;
+        let alias = root.join("alias");
+        std::fs::hard_link(&path, &alias).map_err(|_| Error::StorageUnavailable)?;
+        need(terminal_receipt_replace(&path, b"changed").is_err())?;
+        std::fs::remove_file(alias).map_err(|_| Error::StorageUnavailable)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+            .map_err(|_| Error::StorageUnavailable)?;
+        need(terminal_receipt_replace(&path, b"changed").is_err())?;
+        std::fs::remove_file(&path).map_err(|_| Error::StorageUnavailable)?;
+        std::os::unix::fs::symlink(root.join("absent"), &path)
+            .map_err(|_| Error::StorageUnavailable)?;
+        need(terminal_receipt_replace(&path, b"changed").is_err())?;
+        need(terminal_receipt_replace(&root.join("other"), b"changed").is_err())?;
+        Ok(())
+    }
 }
 pub fn blob(v: &mut Vec<u8>, b: &[u8]) -> Result<()> {
     v.extend(
@@ -1316,7 +1486,7 @@ mod observation_error_tests {
                 s23_selected_coordinator_budget(op, false, false),
                 s23_coordinator_budget(op)
             );
-            if !matches!(op, 17 | 21) {
+            if !matches!(op, 3 | 17 | 21) {
                 assert_eq!(
                     s23_selected_coordinator_budget(op, true, false),
                     s23_coordinator_budget(op)
@@ -1369,6 +1539,56 @@ mod observation_error_tests {
                     Err(Error::PersistenceUncertain)
                 );
             }
+        }
+    }
+    #[test]
+    fn s23_retained_publication_admits_observed_protect_without_widening_parent() {
+        use super::*;
+        let now = Instant::now();
+        let gateway = Path::new(PRIVATE_S23).join("rescue-01/p/g0/m.sock");
+        let response = Duration::from_secs(120);
+        let elapsed = Duration::from_millis(581_352);
+        let selected = s23_selected_coordinator_budget(3, true, false);
+        assert_eq!(selected, Duration::from_secs(1800));
+        assert_eq!(
+            s23_selected_coordinator_budget(3, false, false),
+            Duration::from_secs(900)
+        );
+        assert_eq!(
+            s23_selected_coordinator_budget(3, false, true),
+            Duration::from_secs(900)
+        );
+        assert_eq!(
+            s23_gateway_response_budget(&gateway),
+            Some(Duration::from_secs(190))
+        );
+        {
+            // Legacy900 - response120 - observed581.352 leaves198.648s,
+            // below the unchanged full190+10s gateway admission requirement.
+            let _probe = s23_request_scope(now + s23_coordinator_budget(3) - response - elapsed);
+            assert_eq!(
+                s23_admit_gateway(&gateway),
+                Err(Error::PersistenceUncertain)
+            );
+        }
+        {
+            let _parent = s23_request_scope(now + Duration::from_secs(21600));
+            let handler = now + selected - response - elapsed;
+            let _financial = s23_request_scope(handler);
+            assert!(s23_admit_gateway(&gateway).is_ok());
+            let _cannot_widen = s23_request_scope(now + Duration::from_secs(21600));
+            assert_eq!(
+                s23_scoped_deadline(now + Duration::from_secs(21600)),
+                handler
+            );
+            let short = now + Duration::from_secs(199);
+            let _short = s23_request_scope(short);
+            let _cannot_widen = s23_request_scope(now + selected);
+            assert_eq!(s23_scoped_deadline(handler), short);
+            assert_eq!(
+                s23_admit_gateway(&gateway),
+                Err(Error::PersistenceUncertain)
+            );
         }
     }
     #[test]

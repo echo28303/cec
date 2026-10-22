@@ -147,16 +147,31 @@ class HostTests(unittest.TestCase):
     def test_retained17_uses_exact_successor_native_selection(self):
         self.check_retained_lifetime('renewed-05', 'renewed-05')
 
-    def check_retained_lifetime(self, runtime_suffix, review_suffix, selection_suffix=None):
+    def test_storage_recovery01_preserves_exact_retained_host_scope(self):
+        self.check_retained_lifetime('storage-recovery-01','gated-storage-recovery-01',runtime_family='gated')
+
+    def test_storage_recovery03_uses_exact_retained_host_scope_and_review(self):
+        self.check_retained_lifetime('storage-recovery-03','gated-storage-recovery-03',runtime_family='gated')
+
+    def test_storage_recovery04_uses_exact_retained_host_scope_and_review(self):
+        self.check_retained_lifetime('storage-recovery-04','gated-storage-recovery-04',runtime_family='gated')
+
+    def test_storage_recovery05_uses_exact_retained_host_scope_and_review(self):
+        self.check_retained_lifetime('storage-recovery-05','gated-storage-recovery-05',runtime_family='gated')
+
+    def test_storage_recovery06_uses_exact_retained_host_scope_and_review(self):
+        self.check_retained_lifetime('storage-recovery-06','gated-storage-recovery-06',runtime_family='gated')
+
+    def check_retained_lifetime(self, runtime_suffix, review_suffix, selection_suffix=None, *, runtime_family='rescue'):
         root = self.root / 'retained'
         control = root / 'control'
         control.mkdir(parents=True, mode=0o700)
-        selection = control / f'native-runtime-rescue-{selection_suffix or runtime_suffix}.json'
+        selection = control / f'native-runtime-{runtime_family}-{selection_suffix or runtime_suffix}.json'
         self.write(selection, json.dumps({'schema': 'cec-pndr-s23-executable-selection-v1',
             'run': str(root / 'n'), 'original_manifest_sha256': '0' * 64,
             'reviewed_selection_file': f'runtime-selection-review-{review_suffix}.json'}).encode())
         selected_sha = hashlib.sha256(selection.read_bytes()).hexdigest()
-        config = control / f'runtime-rescue-{runtime_suffix}.json'
+        config = control / f'runtime-{runtime_family}-{runtime_suffix}.json'
         self.write(config, json.dumps({'schema': 'cec-pndr-s23-rescue-runtime-v1',
             'root': str(root), 'run': str(root / 'n'), 'private_api_root': str(root / 'a'),
             'runtime_selection': str(selection), 'runtime_selection_sha256': selected_sha}).encode())
@@ -170,6 +185,9 @@ class HostTests(unittest.TestCase):
                 raw = ordinary.path.read_bytes()
                 selected = host.Manifest(ordinary.path, runtime_selection=selection,
                     runtime_selection_sha256=selected_sha, retained_runtime=optin)
+                manager = host.Host(selected, retained_limit=2)
+                self.assertEqual(manager.manifest.retained_runtime,optin)
+                self.assertEqual(manager.state['retained_starts'],0)
                 with mock.patch.object(host.subprocess, 'run', return_value=mock.Mock(returncode=0)) as launch:
                     host.start_scope(ordinary, 'validator', f'cec-host-{index + 1:032x}-validator.service')
                     self.assertIn('--property=RuntimeMaxSec=3600s', launch.call_args.args[0])
@@ -197,13 +215,35 @@ class HostTests(unittest.TestCase):
                 'native-runtime-rescue-renewed-01.json', 'native-runtime-rescue-renewed-02.json',
                 'native-runtime-rescue-renewed-03.json',
                 'native-runtime-rescue-renewed-04.json',
-                'native-runtime-rescue-renewed-05.json') if name != selection.name]
+                'native-runtime-rescue-renewed-05.json',
+                'native-runtime-gated-completion-01.json',
+                'native-runtime-gated-storage-recovery-01.json',
+                'native-runtime-gated-storage-recovery-03.json',
+                'native-runtime-gated-storage-recovery-04.json',
+                'native-runtime-gated-storage-recovery-05.json',
+                'native-runtime-gated-storage-recovery-06.json') if name != selection.name]
             for name in other_names:
                 other = control / name
                 self.write(other, selection.read_bytes())
                 with self.assertRaisesRegex(host.Refused, 'HOST_RETAINED_RUNTIME_SCOPE'):
                     host.Manifest(self.manifest().path, runtime_selection=other,
                         runtime_selection_sha256=selected_sha, retained_runtime=optin)
+            # The config/selection names alone cannot authorize a different review.
+            original_selection = selection.read_bytes()
+            wrong_selected = json.loads(original_selection)
+            wrong_selected['reviewed_selection_file'] = 'runtime-selection-review-unrelated.json'
+            self.write(selection,json.dumps(wrong_selected).encode())
+            wrong_sha = hashlib.sha256(selection.read_bytes()).hexdigest()
+            original_config = config.read_bytes()
+            wrong_config = json.loads(original_config)
+            wrong_config['runtime_selection_sha256'] = wrong_sha
+            self.write(config,json.dumps(wrong_config).encode())
+            with self.assertRaisesRegex(host.Refused,'HOST_RETAINED_RUNTIME_BINDING'):
+                host.Manifest(self.manifest().path,runtime_selection=selection,
+                    runtime_selection_sha256=wrong_sha,retained_runtime={
+                        'path':str(config),'sha256':hashlib.sha256(config.read_bytes()).hexdigest()})
+            self.write(selection,original_selection)
+            self.write(config,original_config)
             wrong = json.loads(config.read_bytes())
             wrong['private_api_root'] = str(root / 'p')
             self.write(config, json.dumps(wrong).encode())
@@ -271,14 +311,22 @@ class HostTests(unittest.TestCase):
             return trace, candidate
         with mock.patch.object(host, 'S23_NODE_TRACE_RUN', self.opposite):
             for name in ('scenario-gated-completion-19',
-                         'scenario-gated-receive-accounting-20', 'scenario-gated-cold-21'):
+                         'scenario-gated-receive-accounting-20', 'scenario-gated-cold-21',
+                         'scenario-gated-completion-recovery-0003',
+                         'scenario-gated-receive-accounting-recovery-0004',
+                         'scenario-gated-cold-recovery-10000'):
                 trace, candidate = admitted(name)
                 manifest = host.Manifest(original.path, runtime_selection=selection,
                     runtime_selection_sha256=host.digest(selection), node_trace=candidate)
                 self.assertEqual(manifest.node_trace['directory'], str(trace))
             for name in ('scenario-gated-completion-20', 'scenario-gated-receive-accounting-19',
                          'scenario-gated-cold-20', 'scenario-gated-unknown-21',
-                         'scenario-gated-completion-019', 'scenario-gated-completion-19-extra'):
+                         'scenario-gated-completion-019', 'scenario-gated-completion-19-extra',
+                         'scenario-gated-storage-audit-recovery-0001',
+                         'scenario-gated-recovery-observation-recovery-0002',
+                         'scenario-gated-completion-recovery-0000',
+                         'scenario-gated-completion-recovery-00003',
+                         'scenario-gated-completion-recovery-3'):
                 _trace, candidate = admitted(name)
                 with self.subTest(name=name), self.assertRaisesRegex(host.Refused, 'HOST_NODE_TRACE_FRESH_DIRECTORY'):
                     host.Manifest(original.path, runtime_selection=selection,

@@ -200,6 +200,25 @@ def fresh_pair(service, client, deadline):
         time.sleep(min(.2, max(0, deadline - time.monotonic())))
 
 
+def fresh_directories(nodes, deadline):
+    """Do not start phase2 downloaders against retained stale directories."""
+    tor.require(len(nodes) == 7 and sorted(node.tag for node in nodes) == ['a'] * 4 + ['r'] * 3,
+                'TOR_REFRESH_TOPOLOGY')
+    last_stage = 'TOR_REFRESH_CONVERGENCE'
+    while True:
+        if time.monotonic() >= deadline:
+            raise RefreshDeadline(last_stage)
+        try:
+            stamps = [authenticated_consensus(node, deadline) for node in nodes]
+            if all(stamp == stamps[0] for stamp in stamps[1:]):
+                return
+            last_stage = 'TOR_REFRESH_CONVERGENCE'
+        except (OSError, RuntimeError, ValueError) as error:
+            code = str(error)
+            last_stage = code if code in REFRESH_CODES else 'TOR_REFRESH_CONTROL_IO'
+        time.sleep(min(.2, max(0, deadline - time.monotonic())))
+
+
 def shutdown_state(identity):
     """Only typed stop diagnostics; never retain status text or signal masks."""
     process = Path('/proc') / str(identity[0])
@@ -371,9 +390,14 @@ def start_fenced_service(network, deadline, evidence, known_bin):
                     for node in nodes)
                 and not service._controller.isRunning() and not client._controller.isRunning(),
                 'TOR_REFRESH_PROCESS')
-    for node in nodes:
-        if node not in (service, client):
-            node_identity(node)
+    directories = [node for node in nodes if node not in (service, client)]
+    for node in directories:
+        node_identity(node)
+    # Bootstrap completion can use an expired retained consensus. Require all
+    # existing directory sources to agree on fresh authenticated RAM/cache
+    # content before either phase2 downloader can accrue stale-response backoff.
+    # This consumes the existing refresh deadline; it adds no retry allowance.
+    fresh_directories(directories, deadline)
     tor.require(time.monotonic() < deadline, 'TOR_REFRESH_DEADLINE')
     service._s23_initial_publication_fence = True
     try:

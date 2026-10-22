@@ -927,6 +927,119 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
+    fn preparation_constructor_requires_explicit_version_and_exact_original_paths() {
+        for (tag, expected) in [
+            (
+                b"PNDRS23OBSPREP\x01".as_slice(),
+                PreparationVersion::Selected5Pending6,
+            ),
+            (
+                b"PNDRS23OBSPREP\x02".as_slice(),
+                PreparationVersion::Selected6Pending7,
+            ),
+        ] {
+            let mut r = l::Cursor::new(tag);
+            assert_eq!(PreparationVersion::parse(&mut r).unwrap(), expected);
+            r.end().unwrap();
+            let paths = expected.paths();
+            let refs = paths.iter().map(PathBuf::as_path).collect::<Vec<_>>();
+            expected.check_paths(&refs).unwrap();
+            assert!(expected.check_paths(&refs[..5]).is_err());
+            let mut extra = refs.clone();
+            extra.push(refs[0]);
+            assert!(expected.check_paths(&extra).is_err());
+            for index in 0..6 {
+                let mut wrong = paths.clone();
+                wrong[index] = wrong[index].join("foreign");
+                assert!(
+                    expected
+                        .check_paths(&wrong.iter().map(PathBuf::as_path).collect::<Vec<_>>())
+                        .is_err()
+                );
+            }
+            let other = if expected == PreparationVersion::Selected5Pending6 {
+                PreparationVersion::Selected6Pending7
+            } else {
+                PreparationVersion::Selected5Pending6
+            };
+            assert!(other.check_paths(&refs).is_err());
+        }
+        for tag in [
+            b"PNDRS23OBSPREP".as_slice(),
+            b"PNDRS23OBSPREP\0",
+            b"PNDRS23OBSPREP\x03",
+            b"PNDRS23OBSPREX\x02",
+        ] {
+            assert!(PreparationVersion::parse(&mut l::Cursor::new(tag)).is_err());
+        }
+    }
+    #[test]
+    fn private7_preparation_keeps_original_read_epoch_and_exact_private_successor() {
+        let mut f = fixture();
+        // Reuse genuine signed enrollment/read credentials; no providers or
+        // wallets are opened by these constructor admission checks.
+        f.config.pair.capacity = w::Capacity::S18LabV1;
+        let pair_id = f.config.pair.identity().unwrap();
+        f.config.floors = [(0, pair_id); 2];
+        let mut selected = f.config.allowed_statements[0].clone();
+        selected.capacity = f.config.pair.capacity;
+        selected.pair = pair_id;
+        let mut target = selected.clone();
+        target.request = [90; 32];
+        target.native.parent = selected.native.head;
+        target.native.head = [91; 32];
+        target.native.command_kind = 1;
+        target.native.private_manifest = [92; 32];
+        for statement in [&mut selected, &mut target] {
+            let mut command = b"CEC-PNDR-NATIVE-SELECT-v1\0".to_vec();
+            command.extend(statement.native.parent);
+            command.extend(statement.native.private_manifest);
+            command.extend(statement.native.public_record);
+            command.push(statement.native.command_kind);
+            statement.native.command = sha256(&command);
+        }
+        f.config.allowed_statements = vec![selected, target];
+        PreparationVersion::Selected6Pending7
+            .check_statements(&f.config)
+            .unwrap();
+        for mutation in 0..11 {
+            let original = f.config.allowed_statements.clone();
+            match mutation {
+                0 => f.config.allowed_statements[0].native.command_kind = 1,
+                1 => f.config.allowed_statements[1].native.command_kind = 2,
+                2 => f.config.allowed_statements[1].native.parent = [93; 32],
+                3 => f.config.allowed_statements[1].native.public_record = [93; 32],
+                4 => {
+                    f.config.allowed_statements[1].native.private_manifest =
+                        original[0].native.private_manifest
+                }
+                5 => f.config.allowed_statements[1].generation += 1,
+                6 => f.config.allowed_statements[1].session = [93; 32],
+                7 => f.config.allowed_statements[1].pair = [93; 32],
+                8 => f.config.allowed_statements[1].request = original[0].request,
+                9 => f.config.allowed_statements[1].native.command[0] ^= 1,
+                _ => {
+                    f.config.allowed_statements.pop();
+                }
+            }
+            assert!(
+                PreparationVersion::Selected6Pending7
+                    .check_statements(&f.config)
+                    .is_err(),
+                "mutation {mutation}"
+            );
+            f.config.allowed_statements = original;
+        }
+        // V1 retains the original generic validation, including one-statement
+        // DATA configs; the v2-only private7 restrictions never reach it.
+        f.config.allowed_statements.pop();
+        f.config.allowed_statements[0].native.command[0] ^= 1;
+        PreparationVersion::Selected5Pending6
+            .check_statements(&f.config)
+            .unwrap();
+    }
+
+    #[test]
     fn complete_certificate_and_two_fresh_independent_snapshots() {
         let f = fixture();
         let result = valid(&f).unwrap();
@@ -1052,15 +1165,81 @@ pub fn write_expected(config: &Config, output: &Path) -> Result<()> {
     l::write(&output.join("observer-expected.json"), format!("{{\"pair\":\"{}\",\"generation\":{},\"session\":\"{}\",\"workorder_sha256\":\"{}\",\"runtime_sha256\":\"{}\"}}\n",hex(&checked(config.pair.identity())?),config.generation,hex(&config.session),hex(&config.workorder_sha256),hex(&config.runtime_sha256)).as_bytes())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreparationVersion {
+    Selected5Pending6,
+    Selected6Pending7,
+}
+impl PreparationVersion {
+    fn parse(r: &mut l::Cursor<'_>) -> Result<Self> {
+        r.tag(b"PNDRS23OBSPREP")?;
+        match r.byte()? {
+            1 => Ok(Self::Selected5Pending6),
+            2 => Ok(Self::Selected6Pending7),
+            _ => Err(Error::Denied),
+        }
+    }
+    fn paths(self) -> [PathBuf; 6] {
+        let root = Path::new(l::PRIVATE_S23).join("rescue-01");
+        let selected = match self {
+            Self::Selected5Pending6 => 5,
+            Self::Selected6Pending7 => 6,
+        };
+        [
+            root.join("p/original-payload"),
+            root.join("p/gateway-0.config"),
+            root.join("p/gateway-2.config"),
+            root.join("devices/owner-1/keyring/pndr-publication-v1"),
+            root.join(format!("p/send/native-{selected}/statement")),
+            root.join(format!("p/send/native-{}/statement", selected + 1)),
+        ]
+    }
+    fn check_paths(self, paths: &[&Path]) -> Result<()> {
+        need(paths.len() == 6 && paths.iter().zip(self.paths()).all(|(a, b)| *a == b))
+    }
+    fn check_statements(self, config: &Config) -> Result<()> {
+        // The existing constructor's semantics and generic observer encoding
+        // remain unchanged. Only the explicit v2 admission adds private7 rules.
+        config.validate()?;
+        if self == Self::Selected5Pending6 {
+            return Ok(());
+        }
+        need(
+            config.pair.capacity == w::Capacity::S18LabV1 && config.allowed_statements.len() == 2,
+        )?;
+        let selected = &config.allowed_statements[0];
+        let target = &config.allowed_statements[1];
+        need(
+            selected.native.command_kind == 2
+                && target.native.command_kind == 1
+                && target.request != selected.request
+                && target.native.parent == selected.native.head
+                && target.native.public_record == selected.native.public_record
+                && target.native.private_manifest != selected.native.private_manifest,
+        )?;
+        for statement in [selected, target] {
+            let mut command = b"CEC-PNDR-NATIVE-SELECT-v1\0".to_vec();
+            command.extend(statement.native.parent);
+            command.extend(statement.native.private_manifest);
+            command.extend(statement.native.public_record);
+            command.push(statement.native.command_kind);
+            need(sha256(&command) == statement.native.command)?;
+        }
+        Ok(())
+    }
+}
+
 /// Read-only original config producer plan:
-/// tag,workorder32,runtime32,valid_untilBE8,verifierSHA32,renewalBundleSHA32,
+/// tag (PNDRS23OBSPREP v1 or explicit v2),workorder32,runtime32,valid_untilBE8,
+/// verifierSHA32,renewalBundleSHA32,
 /// six (path blob32,sha25632): original-payload,gateway0,gateway2,
-/// pndr-publication-v1,parent-statement,candidate-statement.
+/// pndr-publication-v1,parent-statement,candidate-statement. V1 fixes native5/6;
+/// v2 fixes selected native6kind2 and retained native7kind1 DATA.
 /// The caller pins plan SHA and mounts every original input read-only. This
 /// function never opens a wallet, provider DB, signer, or Authority.
 pub fn prepare_original(plan: &[u8], output: &Path) -> Result<()> {
     let mut r = l::Cursor::new(plan);
-    r.tag(b"PNDRS23OBSPREP\x01")?;
+    let version = PreparationVersion::parse(&mut r)?;
     let workorder_sha256 = r.array()?;
     let runtime_sha256 = r.array()?;
     let valid_until_unix = u64::from_be_bytes(r.array()?);
@@ -1083,17 +1262,13 @@ pub fn prepare_original(plan: &[u8], output: &Path) -> Result<()> {
         inputs.push((path, raw));
     }
     r.end()?;
-    let original_root = Path::new(l::PRIVATE_S23).join("rescue-01");
-    need(
-        inputs[0].0 == original_root.join("p/original-payload")
-            && inputs[1].0 == original_root.join("p/gateway-0.config")
-            && inputs[2].0 == original_root.join("p/gateway-2.config")
-            && inputs[3].0 == original_root.join("devices/owner-1/keyring/pndr-publication-v1")
-            && inputs[4].0 == original_root.join("p/send/native-5/statement")
-            && inputs[5].0 == original_root.join("p/send/native-6/statement")
-            && verifier_sha256 != ZERO
-            && renewal_sha256 != ZERO,
+    version.check_paths(
+        &inputs
+            .iter()
+            .map(|(path, _)| path.as_path())
+            .collect::<Vec<_>>(),
     )?;
+    need(verifier_sha256 != ZERO && renewal_sha256 != ZERO)?;
     let bootstrap = crate::s23_bootstrap::Bootstrap::decode(&inputs[0].1)?;
     let info = bootstrap.info()?;
     let pair = info.sender;
@@ -1186,7 +1361,7 @@ pub fn prepare_original(plan: &[u8], output: &Path) -> Result<()> {
         retained_authority: Some((sha256(&inputs[0].1), renewal_sha256)),
         domains: domains.try_into().map_err(|_| Error::Invalid)?,
     };
-    config.validate()?;
+    version.check_statements(&config)?;
     config.check_gateways(now()?.checked_add(1).ok_or(Error::Invalid)?)?;
     l::inside(output)?;
     use std::os::unix::fs::DirBuilderExt;

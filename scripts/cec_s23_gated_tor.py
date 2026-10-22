@@ -110,6 +110,7 @@ AUTHORITY = ORIGINAL / 'control/gated-completion-authority.json'
 CONTROLLER = WORKSPACE.parent / 'cec-support/programs/CEC-PNDR/conformance/s23/gated_complete.py'
 AUTHORITY_SELECTOR = CONTROLLER.with_name('gated_completion_authority.py')
 READ_SESSIONS = BASE / 'startup-recovery-01'
+RECOVERY_SESSIONS = BASE / 'storage-recovery-01'
 for name, (phase, index, work, protected, capture) in FINANCIAL.items():
     PROFILES[name] = {
         **PROFILES['observer'],
@@ -134,6 +135,67 @@ def read_session_profile(path):
     index = int(match[1])
     return {**PROFILES['observer'], 'selection': path, 'session_index': index,
             'control_name': f'gated-observe-{index:02}'}
+
+
+def recovery_profile(path, stage, session_index=None):
+    """One exact recovery attempt, never a general post-financial READ permit."""
+    path = Path(path)
+    match = re.fullmatch(r'storage-recovery-([0-9]{4,})', path.parent.name)
+    tor.require(path.name == 'tor-selection.json' and path.parent.parent == RECOVERY_SESSIONS
+                and match is not None and int(match[1]) > 0
+                and match[1] == f'{int(match[1]):04}'
+                and len('gated-recovery-' + match[1]) <= 32, 'TOR_GATED_RECOVERY_ATTEMPT')
+    index = int(match[1])
+    names = {row[0]: name for name, row in FINANCIAL.items()}
+    tor.require(stage == 'recovery-observation' or stage in names, 'TOR_GATED_RECOVERY_STAGE')
+    name = 'observer' if stage == 'recovery-observation' else names[stage]
+    # Preserve every consumed attempt through READ11. Terminal7 retention
+    # uses runtime06; this filename selector grants no execution permit.
+    generation = ('01' if index <= 3 else '03' if index <= 5 else '04' if index <= 9
+                  else '05' if index <= 11 else '06')
+    profile = {**PROFILES[name], 'selection': path, 'attempt_index': index,
+               'attempt_id': f'storage-recovery-{index:04}', 'stage': stage,
+               'control_name': f'gated-recovery-{index:04}', 'phase': name,
+               'runtime_config': ORIGINAL / f'control/runtime-gated-storage-recovery-{generation}.json',
+               'runtime_selection': ORIGINAL / f'control/native-runtime-gated-storage-recovery-{generation}.json'}
+    if name == 'observer':
+        tor.require(type(session_index) is int and session_index >= 3,
+                    'TOR_GATED_RECOVERY_SESSION')
+        profile['session_index'] = session_index
+    else:
+        tor.require(session_index is None, 'TOR_GATED_RECOVERY_SESSION')
+    return profile
+
+
+def active_recovery_authority(authority, record, selector):
+    event = selector.active_recovery_attempt(authority)
+    read = record['stage'] == 'recovery-observation'
+    phase = 'observer' if read else next(name for name, row in FINANCIAL.items()
+                                       if row[0] == record['stage'])
+    tor.require(authority['schema'] == selector.SCHEMA_V3
+                and record['phase'] == phase
+                and event['stage'] == record['stage']
+                and event['attempt_id'] == record['attempt_id']
+                and event['attempt_index'] == record['attempt_index']
+                and event['result'] is None and event['result_sha256'] is None,
+                'TOR_GATED_RECOVERY_AUTHORITY')
+    names = ('runtime_config_sha256', 'runtime_selection_sha256', 'execution_sources_sha256')
+    if not read:
+        names += ('candidate_sha256',)
+    tor.require(all(authority['bindings'][name] == record[name] for name in names)
+                and event['admission']['phase_limits_seconds'] == selector.RECOVERY_LIMITS[record['stage']],
+                'TOR_GATED_RECOVERY_AUTHORITY')
+    if read:
+        tor.require(event['read_session_index'] == record['session_index']
+                    == authority['provider_observation_sessions_reserved'],
+                    'TOR_GATED_RECOVERY_SESSION')
+    else:
+        tor.require(event['admission']['continuation_index'] == record['debit_index']
+                    == authority['retained_continuations']['debited']
+                    and event['admission']['actual_continuation_debit']
+                    == authority['actual_continuations']['debited'],
+                    'TOR_GATED_RECOVERY_AUTHORITY')
+    return event
 
 
 def authority_selector(record, *, inside=False):
@@ -180,6 +242,10 @@ def active_authority(authority, record, selector, phase, *, read=False):
 
 def financial_authority(authority, record, selector=None):
     """Minimal live reservation binding; the controller validates the full ledger."""
+    if authority.get('schema') == 'cec-pndr-s23-gated-authority-v3':
+        tor.require(record.get('schema') == 'cec-pndr-s23-gated-tor-selection-v3',
+                    'TOR_GATED_RECOVERY_AUTHORITY')
+        return active_recovery_authority(authority, record, selector or authority_selector(record))
     if authority.get('schema') == 'cec-pndr-s23-gated-authority-v2':
         tor.require(record.get('schema') == 'cec-pndr-s23-gated-tor-selection-v2',
                     'TOR_GATED_AUTHORITY')
@@ -268,6 +334,11 @@ def admit(path, digest, *, inside=False, prospective_authority=None):
                 (inside is False and type(prospective_authority) is dict),
                 'TOR_GATED_PROSPECTIVE_HOST_ONLY')
     matches = [(name, row) for name, row in PROFILES.items() if path == row['selection']]
+    recovery = isinstance(path, Path) and path.parent.parent == RECOVERY_SESSIONS
+    if recovery:
+        selected = tor.repair_json(checked_bytes(path, 32768, digest))
+        profile = recovery_profile(path, selected.get('stage'), selected.get('session_index'))
+        matches = [(profile['phase'], profile)]
     if not matches and isinstance(path, Path) and path.parent.parent == READ_SESSIONS:
         matches = [('observer', read_session_profile(path))]
     if not matches and isinstance(path, Path) and path.name == 'tor-selection.json':
@@ -281,12 +352,16 @@ def admit(path, digest, *, inside=False, prospective_authority=None):
     phase, profile = matches[0]
     record = tor.repair_json(checked_bytes(path, 32768, digest))
     successor_read = 'session_index' in profile
-    successor = record.get('schema') == 'cec-pndr-s23-gated-tor-selection-v2'
+    successor = record.get('schema') in ('cec-pndr-s23-gated-tor-selection-v2',
+                                        'cec-pndr-s23-gated-tor-selection-v3')
+    tor.require((record.get('schema') == 'cec-pndr-s23-gated-tor-selection-v3') == recovery,
+                'TOR_GATED_RECOVERY_SCOPE')
     tor.require(not successor_read or successor, 'TOR_GATED_READ_SESSION')
     tor.require(not successor or successor_read or phase in FINANCIAL, 'TOR_GATED_SCOPE')
     tor.require(prospective_authority is None or successor_read,
                 'TOR_GATED_PROSPECTIVE_READ_ONLY')
-    fixed = {'schema': 'cec-pndr-s23-gated-tor-selection-v2' if successor else
+    fixed = {'schema': 'cec-pndr-s23-gated-tor-selection-v3' if recovery else
+             'cec-pndr-s23-gated-tor-selection-v2' if successor else
              'cec-pndr-s23-gated-tor-selection-v1', 'phase': phase,
              **{name: str(profile[name]) for name in
                 ('root', 'state', 'backends_file', 'runtime_config', 'runtime_selection')},
@@ -304,6 +379,8 @@ def admit(path, digest, *, inside=False, prospective_authority=None):
     if successor_read:
         fixed['session_index'] = profile['session_index']
         digest_fields += ('execution_sources_sha256',)
+    if recovery:
+        fixed.update({name: profile[name] for name in ('attempt_id', 'attempt_index', 'stage')})
     if phase in FINANCIAL:
         fixed.update(authority_file=str(AUTHORITY), controller_file=str(CONTROLLER),
                      debit_index=profile['debit_index'], workload_seconds=profile['workload_seconds'],
@@ -333,15 +410,19 @@ def admit(path, digest, *, inside=False, prospective_authority=None):
         authority = tor.repair_json(checked_bytes(AUTHORITY, (2 * 1024 * 1024 if successor
                                                             else 256 * 1024),
                                                   record['authority_sha256']))
-        tor.require(not successor or authority.get('schema') == 'cec-pndr-s23-gated-authority-v2',
+        tor.require(not successor or authority.get('schema') ==
+                    ('cec-pndr-s23-gated-authority-v3' if recovery else 'cec-pndr-s23-gated-authority-v2'),
                     'TOR_GATED_AUTHORITY')
         financial_authority(authority, record,
                             authority_selector(record, inside=inside) if successor else None)
     elif successor_read:
         authority = (tor.repair_json(checked_bytes(AUTHORITY, 2 * 1024 * 1024))
                      if prospective_authority is None else prospective_authority)
-        active_authority(authority, record, authority_selector(record, inside=inside),
-                         'provider-observation', read=True)
+        selector = authority_selector(record, inside=inside)
+        if recovery:
+            active_recovery_authority(authority, record, selector)
+        else:
+            active_authority(authority, record, selector, 'provider-observation', read=True)
     checked_bytes(REPAIR, 16384, record['tor_repair_pin_sha256'], private=False)
     if inside:
         checked_bytes('/tools/tor-0.4.9.14/src/app/tor', 128 * 1024 * 1024,
@@ -383,7 +464,9 @@ def admit(path, digest, *, inside=False, prospective_authority=None):
                     and selection.get('schema') == 'cec-pndr-s23-executable-selection-v1'
                     and selection.get('run') == config['run']
                     and selection.get('reviewed_selection_file') ==
-                        ('runtime-selection-review-gated-completion-01.json' if phase in FINANCIAL
+                        (profile['runtime_selection'].name.replace(
+                            'native-runtime-', 'runtime-selection-review-', 1) if recovery
+                         else 'runtime-selection-review-gated-completion-01.json' if phase in FINANCIAL
                          else 'runtime-selection-review-renewed-05.json'),
                     'TOR_GATED_RUNTIME')
     else:

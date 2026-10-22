@@ -7,14 +7,17 @@ execute their maintained method bodies against owner-only disposable files.
 import ast
 import copy
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
 import re
 import stat
+import sys
 import tempfile
 import types
 import unittest
+from unittest import mock
 
 
 DRIVER = Path(__file__).resolve().with_name("cec-lab")
@@ -121,10 +124,12 @@ class RenewedAdmissionTests(unittest.TestCase):
             "same_signed_bytes_only": True, "reconciliation_first": True}
         self.write(self.authority_path, self.authority)
 
-    def select(self, selection=RENEWED_SELECTION, review=RENEWED_REVIEW, *, explicit=True):
+    def select(self, selection=RENEWED_SELECTION, review=RENEWED_REVIEW, *, explicit=True, validator_sha=None):
         reviewed = {"status": "PASS", "runtime_build_id": "6" * 64,
                     "owner_prompt_sha256": "5" * 64,
                     "selected_roles": {role: row["sha256"] for role, row in self.roles.items()}}
+        if validator_sha is not None:
+            reviewed["gated_authority_validator_sha256"] = validator_sha
         review_path = self.control / review
         self.write(review_path, reviewed)
         value = {"schema": "cec-pndr-s23-executable-selection-v1", "run": str(self.run_path),
@@ -147,6 +152,37 @@ class RenewedAdmissionTests(unittest.TestCase):
                 self.assertEqual(self.run.runtime_selection["path"], str(selected))
                 self.assertEqual(self.run._runtime_binaries, self.roles)
                 self.run.require_s23_runtime_authority()
+
+    def test_exact_storage_recovery_pairs_pin_validator_and_reject_crossed_reviews(self):
+        for generation in ('03', '04', '05', '06'):
+            name=f'native-runtime-gated-storage-recovery-{generation}.json'
+            review=f'runtime-selection-review-gated-storage-recovery-{generation}.json'
+            path=self.select(name,review,validator_sha='9'*64)
+            self.assertEqual(self.run.runtime_selection['path'],str(path))
+            self.assertEqual(self.run._runtime_binaries,self.roles)
+            self.assertEqual(self.run.runtime_selection['gated_authority_validator_sha256'],'9'*64)
+            for other in ('01', '03', '04', '05', '06'):
+                if other == generation:
+                    continue
+                with self.subTest(generation=generation,other=other),self.assertRaises(self.subject.LabError):
+                    self.select(name,f'runtime-selection-review-gated-storage-recovery-{other}.json',validator_sha='9'*64)
+            with self.assertRaisesRegex(self.subject.LabError,'S23_GATED_AUTHORITY_VALIDATOR_PIN'):
+                self.select(name,review)
+        with self.assertRaises(self.subject.LabError):
+            self.select('native-runtime-gated-storage-recovery-07.json',
+                        'runtime-selection-review-gated-storage-recovery-07.json',validator_sha='9'*64)
+
+    def test_storage03_rechecks_generator_embedded_driver_source_provenance(self):
+        driver=self.root/'scripts/cec-lab'
+        self.write(driver,b'disposable embedded driver source')
+        self.build['provenance']['roles']['generator']['source_expected']={
+            'C/scripts/cec-lab':self.subject.digest(driver)}
+        self.select('native-runtime-gated-storage-recovery-03.json',
+                    'runtime-selection-review-gated-storage-recovery-03.json',validator_sha='9'*64)
+        self.write(driver,b'changed maintained driver requires matching generator provenance')
+        with self.assertRaisesRegex(self.subject.LabError,'S23_RUNTIME_SOURCE_CHANGED'):
+            self.select('native-runtime-gated-storage-recovery-03.json',
+                        'runtime-selection-review-gated-storage-recovery-03.json',validator_sha='9'*64)
 
     def test_cross_pairs_and_unrelated_review_names_refuse(self):
         for selection, review, code in (
@@ -276,6 +312,63 @@ class RenewedAdmissionTests(unittest.TestCase):
     def test_no_selection_needs_no_new_authority(self):
         self.authority_path.unlink()
         self.run.require_s23_runtime_authority()
+
+    def test_real_v3_audit_and_read_cannot_use_historical_financial_runtime(self):
+        support = DRIVER.parent.parent.parent / 'cec-support/programs/CEC-PNDR/conformance/s23'
+        with mock.patch.object(sys, 'path', [str(support), *sys.path]):
+            import gated_completion_authority as authority
+            import test_gated_completion_authority as fixtures
+        here = self.support / 'programs/CEC-PNDR/conformance/s23'
+        source = here / 'gated_completion_authority.py'
+        self.write(source, (support / source.name).read_bytes())
+        self.run.require_s23_runtime_authority.__func__.__globals__['importlib'] = importlib
+        selected = self.control / 'native-runtime-gated-completion-01.json'
+        recovery_selected = self.control / 'native-runtime-gated-storage-recovery-01.json'
+        recovery_selected03 = self.control / 'native-runtime-gated-storage-recovery-03.json'
+        recovery_selected04 = self.control / 'native-runtime-gated-storage-recovery-04.json'
+        recovery_selected05 = self.control / 'native-runtime-gated-storage-recovery-05.json'
+        recovery_selected06 = self.control / 'native-runtime-gated-storage-recovery-06.json'
+        for path in (selected, recovery_selected, recovery_selected03, recovery_selected04, recovery_selected05, recovery_selected06):
+            self.write(path, b'inert exact selection for admission-only test')
+        pin = self.subject.digest(selected)
+
+        def check(value, path, prompt):
+            self.run.runtime_selection = {'path': str(path), 'sha256': pin,
+                'owner_prompt_sha256': prompt,
+                'gated_authority_validator_sha256': self.subject.digest(source)}
+            raw = authority.encoded(value)
+            self.write(self.control / 'gated-completion-authority.json', raw)
+            self.write(here / 'GATED-COMPLETION-AUTHORITY.json', raw)
+            self.run.require_s23_runtime_authority()
+
+        # A real historical v2 financial reservation retains its admission.
+        old = fixtures.StartupRecoveryTests().advance(fixtures.startup_fixture()[0])
+        admission = fixtures.startup_admission(old,
+            bindings=dict(old['bindings'], runtime_selection_sha256=pin))
+        historical = authority.reserve(authority.encoded(old), 'completion', authority.encoded(admission))
+        check(historical, selected, historical['user_prompt_sha256'])
+
+        _, _, args, kwargs = fixtures.storage_fixture()
+        kwargs['bindings']['runtime_selection_sha256'] = pin
+        value = authority.storage_recovery_successor(*args, **kwargs)
+        for stage in ('storage-audit', 'recovery-observation', 'completion'):
+            running = authority.reserve_recovery(authority.encoded(value), stage,
+                authority.encoded(fixtures.storage_admission(value)))
+            # These are otherwise matching old prompt/runtime/debit identities;
+            # the historical runtime must refuse the entire new schema.
+            with self.subTest(stage=stage), self.assertRaisesRegex(
+                    self.subject.LabError, '^S23_GATED_RUNTIME_AUTHORITY$'):
+                check(running, selected, running['user_prompt_sha256'])
+            prompt = running['storage_recovery']['user_prompt_sha256']
+            for path in (recovery_selected,recovery_selected03,recovery_selected04,recovery_selected05,recovery_selected06):
+                if stage == 'completion':
+                    check(running,path,prompt)
+                else:
+                    with self.subTest(recovery=stage,selection=path.name), self.assertRaisesRegex(
+                            self.subject.LabError, '^S23_STORAGE_RECOVERY_RUNTIME_AUTHORITY$'):
+                        check(running,path,prompt)
+            value = authority.finish_recovery(authority.encoded(running),
+                authority.encoded(fixtures.storage_result(running)))
 
 
 if __name__ == "__main__":

@@ -473,6 +473,50 @@ class ServiceBoundaryTests(unittest.TestCase):
             service.fresh_pair(hs, client, 2)
         query.assert_not_called()
 
+    def test_directory_convergence_requires_all_seven_owned_fresh_sources(self):
+        network, _hs, _client = self.refresh_fixture()
+        directories = network.nodes[:7]
+        # The final source first disagrees, then is stale, before every source
+        # satisfies the existing authenticated-consensus contract together.
+        replies = ['new'] * 6 + ['old'] + ['new'] * 6 + [RuntimeError('TOR_REFRESH_CONSENSUS')] + ['new'] * 7
+        with patch.object(service, 'authenticated_consensus', side_effect=replies) as query, \
+             patch.object(service.time, 'monotonic', return_value=1), \
+             patch.object(service.time, 'sleep') as sleep:
+            service.fresh_directories(directories, 2)
+        self.assertEqual(query.call_args_list,
+                         [unittest.mock.call(node, 2) for node in directories] * 3)
+        self.assertEqual(sleep.call_count, 2)
+        for invalid in (directories[:-1], directories[:6] + [_client]):
+            with self.subTest(tags=[node.tag for node in invalid]), \
+                 patch.object(service, 'authenticated_consensus') as query, \
+                 self.assertRaisesRegex(RuntimeError, 'TOR_REFRESH_TOPOLOGY'):
+                service.fresh_directories(invalid, 2)
+            query.assert_not_called()
+
+    def test_directory_deadline_never_starts_phase2_or_restarts_service(self):
+        network, hs, client = self.refresh_fixture()
+        for node in network.nodes:
+            node.config.launch_phase = 2 if node in (hs, client) else 1
+            node._controller.isRunning.return_value = False
+        with patch.object(service.tor, 'RUN', self.state), \
+             patch.object(service, 'node_identity', return_value=(123, 'tick')), \
+             patch.object(service, 'authenticated_consensus',
+                          side_effect=RuntimeError('TOR_REFRESH_CONSENSUS')) as query, \
+             patch.object(service.time, 'monotonic', side_effect=[1, 1.1, 2]), \
+             patch.object(service.time, 'sleep') as sleep, \
+             patch.object(service, 'restart_fresh_service') as restart:
+            with self.assertRaises(service.RefreshDeadline) as raised:
+                service.start_fenced_service(network, 2, self.state / 'refresh', 'known-bin')
+        self.assertEqual(raised.exception.last_stage, 'TOR_REFRESH_CONSENSUS')
+        query.assert_called_once_with(network.nodes[0], 2)
+        self.assertLessEqual(sleep.call_args.args[0], .2)
+        client._controller.start.assert_not_called()
+        hs._controller._launcher.launch_detached.assert_not_called()
+        hs._controller.start.assert_not_called()
+        restart.assert_not_called()
+        self.assertFalse(getattr(hs, '_s23_initial_publication_fence', False))
+        self.assertFalse((self.state / 'refresh').exists())
+
     def test_authenticated_consensus_requires_cookie_bootstrap_and_exact_owned_peer(self):
         endpoint = self.state / 'control'
         peer_socket = socket.socket(socket.AF_UNIX)
@@ -582,6 +626,11 @@ class ServiceBoundaryTests(unittest.TestCase):
             self.assertIs(_hs, hs)
             self.assertIs(_client, client)
             events.append('fresh-before' if not restarted else 'fresh-after')
+        def directory_consensus(node, deadline):
+            self.assertIn(node, network.nodes[:7])
+            self.assertEqual(deadline, 200)
+            events.append('directory-fresh')
+            return 'same fresh signed body'
         client._controller.start.side_effect = lambda: events.append('client-start')
         hs._controller._launcher.launch_detached.side_effect = lambda **_: events.append('hs-start-publication0')
         hs._controller.start.side_effect = restart
@@ -591,9 +640,12 @@ class ServiceBoundaryTests(unittest.TestCase):
              patch.object(service, 'control_reply', side_effect=query), \
              patch.object(service, 'stop_one_service', side_effect=lambda *_: events.append('stop-reap')) as stop, \
              patch.object(service, 'fresh_pair', side_effect=fresh), \
+             patch.object(service, 'authenticated_consensus', side_effect=directory_consensus) as directories, \
              patch.object(service.time, 'monotonic', return_value=1):
             service.start_fenced_service(network, 200, self.state / 'refresh', 'known-bin')
-        self.assertEqual(events, ['client-start', 'hs-start-publication0', 'publication0',
+        self.assertEqual(directories.call_args_list,
+                         [unittest.mock.call(node, 200) for node in network.nodes[:7]])
+        self.assertEqual(events, ['directory-fresh'] * 7 + ['client-start', 'hs-start-publication0', 'publication0',
             'fresh-before', 'publication0', 'stop-reap', 'restart-default-publication',
             'fresh-after', 'publication1'])
         stop.assert_called_once_with(hs, (108, 'tick'), 200, self.state / 'refresh')

@@ -21,6 +21,50 @@ pub(super) struct Admission {
     observed_statement_sha256: String,
     workorder_sha256: String,
     observation_runtime_sha256: String,
+    #[serde(default)]
+    private_resume: Option<PrivateResume>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrivateResume {
+    attempt_index: u32,
+    attempt_id: String,
+    target: ExactHistoryResume,
+    prepared_intent_sha256: String,
+    authenticated_receipt_sha256: String,
+    reconciliation_sha256: String,
+}
+
+fn private_resume_work(c: &Config, a: &Admission) -> Check<Option<PathBuf>> {
+    match (&*a.schema, &a.private_resume) {
+        ("cec-pndr-s23-post18-completion-admission-v1", None) => Ok(None),
+        ("cec-pndr-s23-post18-private-resume-admission-v1", Some(resume)) => {
+            need(
+                resume.attempt_index > 0
+                    && resume.attempt_id == format!("storage-recovery-{:04}", resume.attempt_index)
+                    && a.selected.directory == c.root.join("p/send/native-6")
+                    && a.pending.is_none()
+                    && resume.target.directory == c.root.join("p/send/native-7"),
+                "S23_PRIVATE_RESUME_LAYOUT",
+            )?;
+            for pin in [
+                &resume.target.statement_sha256,
+                &resume.target.descriptor_sha256,
+                &resume.target.archive_sha256,
+                &resume.prepared_intent_sha256,
+                &resume.authenticated_receipt_sha256,
+                &resume.reconciliation_sha256,
+            ] {
+                id(pin)?;
+            }
+            Ok(Some(c.root.join(format!(
+                "scenario-gated-completion-recovery-{:04}/wallet-completion",
+                resume.attempt_index
+            ))))
+        }
+        _ => Err("S23_PRIVATE_RESUME_SCHEMA"),
+    }
 }
 
 pub(super) fn preflight(c: &Config) -> Check {
@@ -32,9 +76,9 @@ pub(super) fn preflight(c: &Config) -> Check {
 }
 fn preflight_phase(c: &Config, phase: &str) -> Check {
     let a = c.gated_completion.as_ref().ok_or("S23_GATED_REQUIRED")?;
+    let private_work = private_resume_work(c, a)?;
     need(
-        a.schema == "cec-pndr-s23-post18-completion-admission-v1"
-            && rescue_retained_complete(c)
+        rescue_retained_complete(c)
             && c.lab_run == c.root.join("n")
             && c.coordinator == c.root.join("p/c.sock")
             && c.bootstrap_retained.is_some()
@@ -46,7 +90,7 @@ fn preflight_phase(c: &Config, phase: &str) -> Check {
             && c.completion_index == Some(19)
             && c.completion_work.as_deref() == Some(c.root.join("s23-completion-19").as_path())
             && a.original_work == c.root.join("s23-completion-12")
-            && a.selected.directory == c.root.join("p/send/native-5")
+            && (private_work.is_some() || a.selected.directory == c.root.join("p/send/native-5"))
             && a.pending
                 .as_ref()
                 .is_none_or(|p| p.directory == c.root.join("p/send/native-6"))
@@ -227,6 +271,263 @@ fn observation_binding(a: &Admission, raw: &[u8]) -> Check {
     need(value == expected, "S23_GATED_OBSERVATION")
 }
 
+fn private_target_binding(
+    parent: &cec_core::pndr_publication::Statement,
+    target: &cec_core::pndr_publication::Statement,
+) -> Check {
+    need(
+        target.kind == PUBLISH
+            && target.native.command_kind == 1
+            && target.pair == parent.pair
+            && target.generation == parent.generation
+            && target.session == parent.session
+            && target.native.parent == parent.native.head
+            && target.native.head != parent.native.head
+            && target.native.public_record == parent.native.public_record
+            && target.native.private_manifest != parent.native.private_manifest,
+        "S23_PRIVATE_RESUME_TARGET",
+    )
+}
+
+/// Bounded DATA association only. The original owner signature is checked under
+/// the guarded lease below; enrolled open repeats the full native/archive/epoch
+/// validator before publication. This parser grants no authority.
+fn private_intent_binding(
+    raw: &[u8],
+    target: &NativeBinding,
+    descriptor: &[u8],
+    archive: &[u8],
+) -> Check {
+    const MAGIC: &[u8] = b"CEC-PNDR-PREPARED-PRIVATE-v1\0";
+    fn take<'a>(raw: &'a [u8], pos: &mut usize, end: usize, n: usize) -> Check<&'a [u8]> {
+        let next = pos.checked_add(n).ok_or("S23_PRIVATE_RESUME_INTENT")?;
+        need(next <= end, "S23_PRIVATE_RESUME_INTENT")?;
+        let bytes = &raw[*pos..next];
+        *pos = next;
+        Ok(bytes)
+    }
+    need(
+        raw.starts_with(MAGIC) && raw.len() >= MAGIC.len() + 32 + 4 + 4 + 8 + 64,
+        "S23_PRIVATE_RESUME_INTENT",
+    )?;
+    let end = raw.len() - 64;
+    let mut pos = MAGIC.len() + 32; // Epoch is authenticated and checked by enrolled open.
+    let n = u32::from_be_bytes(
+        take(raw, &mut pos, end, 4)?
+            .try_into()
+            .map_err(|_| "S23_PRIVATE_RESUME_INTENT")?,
+    ) as usize;
+    need(n > 0 && n <= 4096, "S23_PRIVATE_RESUME_INTENT")?;
+    need(
+        digest(take(raw, &mut pos, end, n)?) == target.head,
+        "S23_PRIVATE_RESUME_INTENT",
+    )?;
+    let n = u32::from_be_bytes(
+        take(raw, &mut pos, end, 4)?
+            .try_into()
+            .map_err(|_| "S23_PRIVATE_RESUME_INTENT")?,
+    ) as usize;
+    need(
+        n > 0 && n <= 24576 && take(raw, &mut pos, end, n)? == descriptor,
+        "S23_PRIVATE_RESUME_INTENT",
+    )?;
+    let n = u64::from_be_bytes(
+        take(raw, &mut pos, end, 8)?
+            .try_into()
+            .map_err(|_| "S23_PRIVATE_RESUME_INTENT")?,
+    );
+    need(
+        n == archive.len() as u64
+            && take(raw, &mut pos, end, archive.len())? == archive
+            && pos == end
+            && digest(archive) == target.archive_digest
+            && n == target.archive_length,
+        "S23_PRIVATE_RESUME_INTENT",
+    )
+}
+
+fn complete_private_resume(
+    c: &Config,
+    a: &Admission,
+    adapter: Adapter,
+    native: Arc<cec_abci::pndr_publication::Authority>,
+    mut receiver: Receiver,
+    selected: &cec_core::pndr_publication::Statement,
+    command: [u8; 32],
+    wallet: [u8; 32],
+    work: &Path,
+    projection: &[u8],
+    enrollment: &[u8],
+) -> Check {
+    let resume = a
+        .private_resume
+        .as_ref()
+        .ok_or("S23_PRIVATE_RESUME_REQUIRED")?;
+    let target_raw = read_history_resume_pin(
+        &resume.target,
+        "statement",
+        CAPACITY.max_statement(),
+        &resume.target.statement_sha256,
+    )?;
+    let target = cec_core::pndr_publication::Statement::parse_for_capacity(&target_raw, CAPACITY)
+        .map_err(|_| "S23_PRIVATE_RESUME_TARGET")?;
+    private_target_binding(selected, &target)?;
+    need(
+        read_private(&resume.target.directory.join("native-binding"), 201)?.as_slice()
+            == target.native.encode()
+            && digest(&read_private(
+                &resume.target.directory.join("parent-committed"),
+                CAPACITY.max_body(),
+            )?) == id(&a.selected_committed_sha256)?
+            && !resume
+                .target
+                .directory
+                .join("committed")
+                .try_exists()
+                .map_err(|_| "S23_PRIVATE_RESUME_METADATA")?,
+        "S23_PRIVATE_RESUME_TARGET",
+    )?;
+    let descriptor = read_history_resume_pin(
+        &resume.target,
+        "descriptor",
+        24576,
+        &resume.target.descriptor_sha256,
+    )?;
+    let archive = read_history_resume_pin(
+        &resume.target,
+        "archive",
+        4 * 1024 * 1024,
+        &resume.target.archive_sha256,
+    )?;
+    let owner = receiver.root.clone();
+    let intent_path = owner.join("keyring").join(format!(
+        "pndr-prepared-private-{}",
+        hex::encode(selected.native.head)
+    ));
+    let intent = read_private(&intent_path, 4 * 1024 * 1024 + 32768)?;
+    need(
+        digest(&intent) == id(&resume.prepared_intent_sha256)?,
+        "S23_PRIVATE_RESUME_INTENT_PIN",
+    )?;
+    private_intent_binding(&intent, &target.native, &descriptor, &archive)?;
+    receiver
+        .wallet
+        .store
+        .joint_head()
+        .map_err(|_| "S23_PRIVATE_RESUME_HEAD")?
+        .with_identity_reader(|file| {
+            let mut secret = Zeroizing::new(Vec::new());
+            Read::by_ref(file)
+                .take(257)
+                .read_to_end(&mut secret)
+                .map_err(|_| cec_abci::joint_head::Error::Io)?;
+            if cec_core::pndr_private_intent::verify(
+                &secret,
+                &intent[..intent.len() - 64],
+                &intent[intent.len() - 64..],
+            ) {
+                Ok(())
+            } else {
+                Err(cec_abci::joint_head::Error::Corrupt)
+            }
+        })
+        .map_err(|_| "S23_PRIVATE_RESUME_OWNER_INTENT")?;
+    let source = c.root.join("s23-completion-19");
+    let receipt = read_private(&source.join("authenticated-receipt"), 1024 * 1024)?;
+    let reconciliation = read_private(&source.join("reconciliation.json"), 8192)?;
+    need(
+        digest(&receipt) == id(&resume.authenticated_receipt_sha256)?
+            && digest(&reconciliation) == id(&resume.reconciliation_sha256)?,
+        "S23_PRIVATE_RESUME_SAVED_PINS",
+    )?;
+    validate_saved_reconciliation(
+        &source.join("reconciliation.json"),
+        receiver.view.height(),
+        true,
+    )?;
+    // This genuine native/receipt check happens BEFORE dropping the guarded
+    // lease or calling the enrolled opener, which can finish provider mutation.
+    authenticated_private_inclusion(
+        &mut receiver,
+        command,
+        &adapter.f.genesis.crypto(),
+        &receipt,
+    )?;
+    let outbox = receiver
+        .wallet
+        .store
+        .pndr_outbox(&command)
+        .map_err(|_| "S23_PRIVATE_RESUME_OUTBOX")?
+        .ok_or("S23_PRIVATE_RESUME_OUTBOX")?;
+    let public = receiver
+        .wallet
+        .store
+        .joint_head()
+        .map_err(|_| "S23_PRIVATE_RESUME_HEAD")?
+        .public_record_hash()
+        .map_err(|_| "S23_PRIVATE_RESUME_HEAD")?;
+    let height = receiver.view.height();
+    drop(receiver);
+    // The controller retains exclusive continuation ownership across the lease
+    // handoff. The maintained enrolled opener reauthenticates the owner intent,
+    // original epoch, rooted private closure and complete protected archive.
+    let mut receiver = reopen_publication(&adapter, owner, wallet, native)?;
+    let head = receiver
+        .wallet
+        .store
+        .joint_head()
+        .map_err(|_| "S23_PRIVATE_RESUME_HEAD")?;
+    let private = head
+        .private_selection()
+        .map_err(|_| "S23_PRIVATE_RESUME_HEAD")?;
+    need(
+        receiver.view.selection_hash() == target.native.head
+            && receiver.view.height() == height
+            && head
+                .public_record_hash()
+                .map_err(|_| "S23_PRIVATE_RESUME_HEAD")?
+                == public
+            && private.manifest_cipher_sha == target.native.private_manifest
+            && private.source_selection_sha == selected.native.head,
+        "S23_PRIVATE_RESUME_INSTALLED_TARGET",
+    )?;
+    let after = receiver
+        .wallet
+        .store
+        .pndr_outbox(&command)
+        .map_err(|_| "S23_PRIVATE_RESUME_OUTBOX")?
+        .ok_or("S23_PRIVATE_RESUME_OUTBOX")?;
+    need(
+        after.tx == outbox.tx && after.bytes == outbox.bytes,
+        "S23_PRIVATE_RESUME_EXACT_PAYMENT",
+    )?;
+    authenticated_private_inclusion(
+        &mut receiver,
+        command,
+        &adapter.f.genesis.crypto(),
+        &receipt,
+    )?;
+    let delivery = receiver
+        .wallet
+        .store
+        .pndr_delivery_state(1)
+        .map_err(|_| "S23_PRIVATE_RESUME_DELIVERY")?;
+    let nf = delivery.nullifier.ok_or("S23_PRIVATE_RESUME_DELIVERY")?;
+    write_private_new(&work.join("original-enrollment"), enrollment)?;
+    let run = Run::private_transport(
+        c.root.clone(),
+        adapter,
+        work.join("original-enrollment"),
+        c.clock.clone(),
+    );
+    // No second atomic import, history install or publication is constructed.
+    selected4_change_accounting(&run, &mut receiver, command, 1, nf)?;
+    retain_exact(&work.join("signed-projection.json"), projection)?;
+    retain_exact(&work.join("reconciliation.json"), &reconciliation)?;
+    retain_exact(&work.join("authenticated-receipt"), &receipt)?;
+    finish_atomic_completion_evidence(&mut receiver, command, work)
+}
+
 pub(super) fn complete(c: &Config) -> Check {
     preflight(c)?;
     let a = c.gated_completion.as_ref().ok_or("S23_GATED_REQUIRED")?;
@@ -240,12 +541,16 @@ pub(super) fn complete(c: &Config) -> Check {
     let original_projection = retry_bytes(a)?;
     let observation = read_private(&a.observation_result, 65536)?;
     observation_binding(a, &observation)?;
-    let work = c
+    let original_work = c
         .completion_work
         .as_deref()
         .ok_or("S23_COMPLETION_WORK_REQUIRED")?;
+    let private_work = private_resume_work(c, a)?;
+    let work = private_work.as_deref().unwrap_or(original_work);
     // An interrupted successor is a consumed invocation, not resumable by this
     // command. The bounded controller owns the single debit independently.
+    // The controller may precreate only this exact private empty child after
+    // reservation, so the wallet needs no writable capture/output parent mount.
     phase_work(work)?;
     let adapter = c.adapter(false)?;
     let b = c.open_original(work, &adapter.f.genesis, 1)?;
@@ -369,6 +674,21 @@ pub(super) fn complete(c: &Config) -> Check {
         )
         .map_err(|_| "S23_GATED_AUTHORITY")?,
     );
+    if a.private_resume.is_some() {
+        return complete_private_resume(
+            c,
+            a,
+            adapter,
+            native,
+            receiver,
+            selected.statement(),
+            pin.command,
+            pin.wallet,
+            work,
+            &original_projection,
+            &b.enrollment,
+        );
+    }
     retry_bytes(a)?;
     activate_selected_sender(&mut receiver, &native, "S23_GATED_ACTIVATION")?;
     let after_activation =
@@ -549,6 +869,113 @@ mod tests {
             "bootstrap_retained":{"certificate":root.join("control/cert"),"evidence":root.join("control/bootstrap-retained-07")},
             "gated_completion":admission_json(),"roles":{}})
     }
+    fn private_config() -> serde_json::Value {
+        let mut c = config();
+        let a = &mut c["gated_completion"];
+        a["schema"] = serde_json::json!("cec-pndr-s23-post18-private-resume-admission-v1");
+        a["selected"]["directory"] =
+            serde_json::json!(Path::new(RESCUE_SCOPE).join("p/send/native-6"));
+        a["pending"] = serde_json::Value::Null;
+        a["private_resume"] = serde_json::json!({
+            "attempt_index":6,"attempt_id":"storage-recovery-0006",
+            "target":{"directory":Path::new(RESCUE_SCOPE).join("p/send/native-7"),
+                "statement_sha256":"11".repeat(32),"descriptor_sha256":"22".repeat(32),
+                "archive_sha256":"33".repeat(32)},
+            "prepared_intent_sha256":"44".repeat(32),"authenticated_receipt_sha256":"55".repeat(32),
+            "reconciliation_sha256":"66".repeat(32)});
+        c
+    }
+    #[test]
+    fn private_resume_requires_exact_schema_six_to_seven_and_fresh_attempt_work() {
+        let value = private_config();
+        let c: Config = serde_json::from_value(value.clone()).unwrap();
+        preflight_phase(&c, "complete_retained_submission").unwrap();
+        assert_eq!(
+            private_resume_work(&c, c.gated_completion.as_ref().unwrap()).unwrap(),
+            Some(
+                Path::new(RESCUE_SCOPE)
+                    .join("scenario-gated-completion-recovery-0006/wallet-completion")
+            )
+        );
+        for mutation in 0..9 {
+            let mut changed = value.clone();
+            let a = &mut changed["gated_completion"];
+            match mutation {
+                0 => a["schema"] = serde_json::json!("cec-pndr-s23-post18-completion-admission-v1"),
+                1 => a["private_resume"]["attempt_index"] = serde_json::json!(0),
+                2 => a["private_resume"]["attempt_id"] = serde_json::json!("storage-recovery-6"),
+                3 => {
+                    a["private_resume"]["target"]["directory"] =
+                        serde_json::json!(Path::new(RESCUE_SCOPE).join("p/send/native-8"))
+                }
+                4 => {
+                    a["selected"]["directory"] =
+                        serde_json::json!(Path::new(RESCUE_SCOPE).join("p/send/native-5"))
+                }
+                5 => a["pending"] = admission_json()["pending"].clone(),
+                6 => a["private_resume"]["prepared_intent_sha256"] = serde_json::json!("invalid"),
+                7 => a["private_resume"] = serde_json::Value::Null,
+                _ => {
+                    changed["completion_work"] =
+                        serde_json::json!(Path::new(RESCUE_SCOPE).join("s23-completion-20"))
+                }
+            }
+            assert!(
+                preflight_phase(
+                    &serde_json::from_value(changed).unwrap(),
+                    "complete_retained_submission"
+                )
+                .is_err(),
+                "mutation {mutation}"
+            );
+        }
+        let mut unknown = value;
+        unknown["gated_completion"]["private_resume"]["fallback"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<Config>(unknown).is_err());
+    }
+    #[test]
+    fn private_intent_data_must_bind_exact_head_descriptor_archive_and_kind() {
+        let archive = b"retained-private-archive";
+        let descriptor = b"retained-descriptor";
+        let head = b"retained-native7-head";
+        let target = NativeBinding {
+            parent: [1; 32],
+            head: digest(head),
+            private_manifest: [2; 32],
+            public_record: [3; 32],
+            command: [4; 32],
+            command_kind: 1,
+            archive_digest: digest(archive),
+            archive_length: archive.len() as u64,
+        };
+        let mut intent = b"CEC-PNDR-PREPARED-PRIVATE-v1\0".to_vec();
+        intent.extend([5; 32]);
+        intent.extend((head.len() as u32).to_be_bytes());
+        intent.extend(head);
+        intent.extend((descriptor.len() as u32).to_be_bytes());
+        intent.extend(descriptor);
+        intent.extend((archive.len() as u64).to_be_bytes());
+        intent.extend(archive);
+        intent.extend([6; 64]); // DATA parser never treats this tag as authentication.
+        private_intent_binding(&intent, &target, descriptor, archive).unwrap();
+        for mutation in 0..5 {
+            let mut raw = intent.clone();
+            match mutation {
+                0 => raw[0] ^= 1,
+                1 => raw.truncate(raw.len() - 1),
+                2 => raw.insert(raw.len() - 64, 0),
+                3 => raw[b"CEC-PNDR-PREPARED-PRIVATE-v1\0".len() + 32 + 4] ^= 1,
+                _ => raw[b"CEC-PNDR-PREPARED-PRIVATE-v1\0".len() + 32..][..4]
+                    .copy_from_slice(&u32::MAX.to_be_bytes()),
+            }
+            assert!(
+                private_intent_binding(&raw, &target, descriptor, archive).is_err(),
+                "mutation {mutation}"
+            );
+        }
+        assert!(private_intent_binding(&intent, &target, b"other-descriptor", archive).is_err());
+        assert!(private_intent_binding(&intent, &target, descriptor, b"other-archive").is_err());
+    }
     #[test]
     fn gated_completion_exact_layout_rejects_historical_labels_and_extra_debit() {
         let value = config();
@@ -723,6 +1150,24 @@ mod tests {
         };
         a.observed_statement_sha256 = hex::encode(digest(&statement.encode().unwrap()));
         selected_binding(&a, &statement, &statement).unwrap();
+        let mut private_target = statement.clone();
+        private_target.native.parent = statement.native.head;
+        private_target.native.head = [20; 32];
+        private_target.native.private_manifest = [21; 32];
+        private_target.native.command_kind = 1;
+        private_target_binding(&statement, &private_target).unwrap();
+        for field in 0..6 {
+            let mut wrong = private_target.clone();
+            match field {
+                0 => wrong.native.parent = [22; 32],
+                1 => wrong.native.command_kind = 2,
+                2 => wrong.native.public_record = [22; 32],
+                3 => wrong.generation += 1,
+                4 => wrong.session = [22; 32],
+                _ => wrong.native.private_manifest = statement.native.private_manifest,
+            }
+            assert!(private_target_binding(&statement, &wrong).is_err());
+        }
         for field in 0..5 {
             let mut changed = statement.clone();
             match field {

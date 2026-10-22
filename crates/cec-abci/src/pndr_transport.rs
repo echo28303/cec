@@ -74,7 +74,7 @@ fn s23_request_budget(endpoint: &Path, capacity: Capacity, op: u8) -> Option<Dur
     }
     let remote = matches!(op, 1 | 2 | 17..=21 | 23 | 32..=34);
     Some(Duration::from_secs(
-        if matches!(op, 17 | 21)
+        if matches!(op, 3 | 17 | 21)
             && endpoint.as_os_str() == root.join("rescue-01/p/c.sock").as_os_str()
             || matches!(op, 32 | 33)
                 && endpoint.as_os_str() == root.join("rescue-01/s/c.sock").as_os_str()
@@ -610,7 +610,11 @@ mod tests {
         ] {
             assert_eq!(
                 s23_request_budget(&root.join(name), Capacity::S18LabV1, 3),
-                Some(Duration::from_secs(910))
+                Some(Duration::from_secs(if name == "rescue-01/p/c.sock" {
+                    1810
+                } else {
+                    910
+                }))
             );
             assert_eq!(
                 s23_request_budget(&root.join(name), Capacity::S18LabV1, 32),
@@ -688,16 +692,16 @@ mod tests {
     fn s23_publication_budget_requires_complete_parent_allowance() {
         let endpoint = Path::new(S23_ROOT).join("rescue-01/p/c.sock");
         let budget = s23_request_budget(&endpoint, Capacity::S18LabV1, 3).unwrap();
-        assert_eq!(budget, Duration::from_secs(910));
+        assert_eq!(budget, Duration::from_secs(1810));
         let now = Instant::now();
         {
-            let _short = request_deadline_scope(now + Duration::from_secs(909));
+            let _short = request_deadline_scope(now + Duration::from_secs(1809));
             assert_eq!(admitted_deadline(budget), Err(Error::Unavailable));
         }
         {
-            let _parent = request_deadline_scope(now + Duration::from_secs(1000));
+            let _parent = request_deadline_scope(now + Duration::from_secs(21600));
             assert!(admitted_deadline(budget).is_ok());
-            let short = now + Duration::from_secs(909);
+            let short = now + Duration::from_secs(1809);
             let _short = request_deadline_scope(short);
             let _cannot_widen = request_deadline_scope(now + Duration::from_secs(3300));
             assert_eq!(current_request_deadline(), Some(short));
@@ -707,7 +711,7 @@ mod tests {
     #[test]
     fn s23_retained_financial_budget_is_exact_and_requires_full_parent() {
         let root = Path::new(S23_ROOT);
-        for op in [17, 21] {
+        for op in [3, 17, 21] {
             let budget =
                 s23_request_budget(&root.join("rescue-01/p/c.sock"), Capacity::S18LabV1, op)
                     .unwrap();
@@ -715,7 +719,7 @@ mod tests {
             for name in ["p/c.sock", "rescue-01/s/c.sock", "rescue-01/j3/c.sock"] {
                 assert_eq!(
                     s23_request_budget(&root.join(name), Capacity::S18LabV1, op),
-                    Some(Duration::from_secs(610))
+                    Some(Duration::from_secs(if op == 3 { 910 } else { 610 }))
                 );
             }
             assert_eq!(

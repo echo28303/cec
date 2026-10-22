@@ -289,7 +289,12 @@ def checked_s23_node_trace(manifest, selection, value):
          and output.parent.parent.parent == S23_NODE_TRACE_RUN.parent
          and (re.fullmatch(r"scenario-completion-(submit|tail)-[0-9]{2,}", output.parent.parent.name)
               or output.parent.parent.name in ("scenario-gated-completion-19",
-                  "scenario-gated-receive-accounting-20", "scenario-gated-cold-21"))
+                  "scenario-gated-receive-accounting-20", "scenario-gated-cold-21")
+              or (re.fullmatch(r"scenario-gated-(completion|receive-accounting|cold)-recovery-[0-9]{4,}",
+                               output.parent.parent.name)
+                  and int(output.parent.parent.name.rsplit('-', 1)[1]) > 0
+                  and output.parent.parent.name.rsplit('-', 1)[1]
+                      == f"{int(output.parent.parent.name.rsplit('-', 1)[1]):04}"))
          and next(output.iterdir(), None) is None, "HOST_NODE_TRACE_FRESH_DIRECTORY")
     tracer = canonical(S23_NODE_TRACER)
     metadata = tracer.stat()
@@ -495,6 +500,16 @@ def checked_s23_retained_runtime(manifest, selection, value):
             (root / "control/native-runtime-rescue-renewed-05.json", "runtime-selection-review-renewed-05.json"),
         str(root / "control/runtime-gated-completion-01.json"):
             (root / "control/native-runtime-gated-completion-01.json", "runtime-selection-review-gated-completion-01.json"),
+        str(root / "control/runtime-gated-storage-recovery-01.json"):
+            (root / "control/native-runtime-gated-storage-recovery-01.json", "runtime-selection-review-gated-storage-recovery-01.json"),
+        str(root / "control/runtime-gated-storage-recovery-03.json"):
+            (root / "control/native-runtime-gated-storage-recovery-03.json", "runtime-selection-review-gated-storage-recovery-03.json"),
+        str(root / "control/runtime-gated-storage-recovery-04.json"):
+            (root / "control/native-runtime-gated-storage-recovery-04.json", "runtime-selection-review-gated-storage-recovery-04.json"),
+        str(root / "control/runtime-gated-storage-recovery-05.json"):
+            (root / "control/native-runtime-gated-storage-recovery-05.json", "runtime-selection-review-gated-storage-recovery-05.json"),
+        str(root / "control/runtime-gated-storage-recovery-06.json"):
+            (root / "control/native-runtime-gated-storage-recovery-06.json", "runtime-selection-review-gated-storage-recovery-06.json"),
     }
     need(value["path"] in bindings, "HOST_RETAINED_RUNTIME_SCOPE")
     config_path = Path(value["path"])

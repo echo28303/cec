@@ -1793,6 +1793,43 @@ fn reopen_guarded(adapter: &Adapter, root: PathBuf, wallet: [u8; 32]) -> Check<R
     })
 }
 
+/// Explicit caller-authenticated private-publication recovery only. Unlike the
+/// guarded opener, this can finish the exact retained owner intent on open.
+fn reopen_publication(
+    adapter: &Adapter,
+    root: PathBuf,
+    wallet: [u8; 32],
+    authority: Arc<cec_abci::pndr_publication::Authority>,
+) -> Check<Receiver> {
+    let c = adapter.f.genesis.ledger().context();
+    let indexed = root.join("wallet/indexed-objects-v2");
+    let head = OpenedJointHead::open_publication(
+        &root.join("keyring"),
+        &indexed.join("objects"),
+        JointContext {
+            network: c.network,
+            config: c.config,
+            profile: c.profile,
+            genesis: adapter.f.genesis.ledger().genesis_hash(),
+        },
+        wallet,
+        authority,
+    )
+    .map_err(|_| "S23_PRIVATE_RESUME_ENROLLED_OPEN")?;
+    let store = WalletStore::open_joint(&indexed, head).map_err(|_| "S23_PRIVATE_RESUME_STORE")?;
+    let view = VerifiedIncremental::restore(
+        &adapter.f.genesis,
+        store.joint_head().map_err(|_| "S23_PRIVATE_RESUME_HEAD")?,
+        &root.join("public-pages"),
+    )
+    .map_err(|_| "S23_PRIVATE_RESUME_VIEW")?;
+    Ok(Receiver {
+        wallet: WalletV2::from_store(store),
+        view,
+        root,
+    })
+}
+
 /// Private admission DATA only. Neither this file nor its hashes grant a writer;
 /// the original publication authority must still challenge both domains.
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
@@ -4976,27 +5013,30 @@ fn finish_private_inclusion(
             .finish_sender_change_enrolled(receiver, 0, command, 0)?;
     }
     if atomic_completion {
-        retain_exact(
-            &work.join("financial-projection.json"),
-            &recovery::terminal_financial_projection(receiver, command)?,
-        )?;
+        finish_atomic_completion_evidence(receiver, command, work)
     } else {
         write_private_new(
             &work.join("financial-projection.json"),
             &recovery::financial_projection(receiver, command)?,
         )?;
-    }
-    if atomic_completion {
-        need(
-            protect::coordinator_parent_deadline().is_some_and(|end| Instant::now() < end),
-            "S23_INCLUSION_TIMEOUT",
-        )?;
-    }
-    if atomic_completion {
-        retain_exact(&work.join("complete"), b"S23_PHASE_COMPLETE\n")
-    } else {
         marker(&work, "complete")
     }
+}
+
+fn finish_atomic_completion_evidence(
+    receiver: &mut Receiver,
+    command: [u8; 32],
+    work: &Path,
+) -> Check {
+    retain_exact(
+        &work.join("financial-projection.json"),
+        &recovery::terminal_financial_projection(receiver, command)?,
+    )?;
+    need(
+        protect::coordinator_parent_deadline().is_some_and(|end| Instant::now() < end),
+        "S23_INCLUSION_TIMEOUT",
+    )?;
+    retain_exact(&work.join("complete"), b"S23_PHASE_COMPLETE\n")
 }
 fn selected4_change_accounting(
     run: &Run,
@@ -6537,6 +6577,40 @@ fn retained_outage_handoff_drops_all_old_leases_before_guarded_compare() {
     )
     .unwrap();
     drop(guarded);
+}
+#[test]
+fn private_resume_work_accepts_only_empty_private_precreated_child() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let root = std::env::temp_dir().join(format!(
+        "cec-s23-private-work-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    new_dir(&root).unwrap();
+    let work = root.join("wallet-completion");
+    new_dir(&work).unwrap(); // Controller precreates only the mounted child.
+    let inode = fs::symlink_metadata(&work).unwrap().ino();
+    phase_work(&work).unwrap();
+    assert_eq!(fs::symlink_metadata(&work).unwrap().ino(), inode);
+    write_private_new(&work.join("retained-failure"), b"preserve").unwrap();
+    assert_eq!(phase_work(&work), Err("S23_WORK_EMPTY"));
+    assert_eq!(
+        read_private(&work.join("retained-failure"), 8)
+            .unwrap()
+            .as_slice(),
+        b"preserve"
+    );
+    let empty = root.join("wrong-mode");
+    new_dir(&empty).unwrap();
+    fs::set_permissions(&empty, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(phase_work(&empty).is_err());
+    let link = root.join("link");
+    symlink(&work, &link).unwrap();
+    assert!(phase_work(&link).is_err());
+    fs::remove_dir_all(root).unwrap();
 }
 #[test]
 fn selected4_preprojection_reentry_preserves_existing_phase_data() {

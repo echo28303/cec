@@ -213,7 +213,7 @@ fn authority_reserve_allowed(root: &Path, reserve: u64) -> bool {
 }
 
 fn selected4_financial_listener(role: u8, root: &Path, capacity: w::Capacity) -> bool {
-    matches!(role, 26 | 30)
+    matches!(role, 26 | 30 | 33)
         && root == Path::new(l::PRIVATE_S23).join("rescue-01/p")
         && capacity == w::Capacity::S18LabV1
 }
@@ -979,6 +979,14 @@ fn retained_sender_writer(
     service: &Service,
     context: &[u8],
 ) -> Result<j::Capability12> {
+    retained_sender_writer_open(root, clock, service, context).map(|(writer, _store)| writer)
+}
+fn retained_sender_writer_open(
+    root: &Path,
+    clock: &Path,
+    service: &Service,
+    context: &[u8],
+) -> Result<(j::Capability12, Store)> {
     let metrics = Arc::new(Metrics::default());
     let store = Store::open_with_clock(
         root,
@@ -1020,7 +1028,7 @@ fn retained_sender_writer(
         store.authorize10(permission)?;
     }
     l::need(l::read(&root.join("config"), j::MAX_CONFIG12)?.as_slice() == raw.as_slice())?;
-    Ok(writer)
+    Ok((writer, store))
 }
 fn retained_read_kit(services: [&Service; 2]) -> Result<Zeroizing<Vec<u8>>> {
     let mut out = Zeroizing::new(b"PNDRS17RK\x01".to_vec());
@@ -1156,6 +1164,7 @@ enum RetainedVersion {
     RescueSelected3,
     RescueSelected4,
     RescueGated5,
+    RescueGated6,
 }
 
 fn retained_ready_marker(post_bootstrap: bool, version: RetainedVersion) -> &'static [u8] {
@@ -1166,6 +1175,7 @@ fn retained_ready_marker(post_bootstrap: bool, version: RetainedVersion) -> &'st
         RetainedVersion::RescueSelected3 => b"S23_RESCUE_SELECTED_HISTORY3_COORDINATOR_READY\n",
         RetainedVersion::RescueSelected4 => b"S23_RESCUE_SELECTED_HISTORY4_COORDINATOR_READY\n",
         RetainedVersion::RescueGated5 => b"S23_GATED_SELECTED5_COORDINATOR_READY\n",
+        RetainedVersion::RescueGated6 => b"S23_GATED_SELECTED6_COORDINATOR_READY\n",
         RetainedVersion::DescriptorRetry => {
             b"S23_RETAINED_DESCRIPTOR_RETRY_COORDINATOR_AUTHENTICATED\n"
         }
@@ -1187,6 +1197,10 @@ fn retained_bootstrap_layout(
 ) -> Result<RetainedWorkLayout> {
     if version == RetainedVersion::RescueUpload {
         return retained_upload::layout(root, post_bootstrap);
+    }
+    if version == RetainedVersion::RescueGated6 {
+        l::need(post_bootstrap)?;
+        return retained_upload::gated6_layout(root);
     }
     if version == RetainedVersion::RescueGated5 {
         l::need(post_bootstrap)?;
@@ -1219,7 +1233,8 @@ fn retained_bootstrap_layout(
         RetainedVersion::RescueSelected2
         | RetainedVersion::RescueSelected3
         | RetainedVersion::RescueSelected4
-        | RetainedVersion::RescueGated5 => {
+        | RetainedVersion::RescueGated5
+        | RetainedVersion::RescueGated6 => {
             return Err(Error::Denied);
         }
     };
@@ -1319,7 +1334,13 @@ fn retained_evidence_file(
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(path)
-        .map_err(|_| Error::StorageUnavailable)?;
+        .map_err(|error| {
+            eprintln!(
+                "S23_RETAINED_FILE_FAILURE stage=OPEN errno={}",
+                error.raw_os_error().unwrap_or(0)
+            );
+            Error::StorageUnavailable
+        })?;
     let before = file.metadata().map_err(|_| Error::StorageUnavailable)?;
     l::need(
         before.is_file()
@@ -1990,12 +2011,662 @@ fn check_postupload_statement(raw: &[u8], capacity: w::Capacity) -> Result<w::St
 /// Role9 requires exactly four and enables the separate upload-only ACK after
 /// that live gate; the ACK cannot authorize protection or financial operations.
 /// Role11 retains the same semantics with a distinct exact five-discovery gate.
+fn retained_startup_row<T>(
+    version: RetainedVersion,
+    explicit_diagnostics: bool,
+    stage: &str,
+    result: &Result<T>,
+) -> Option<String> {
+    if explicit_diagnostics
+        || matches!(
+            version,
+            RetainedVersion::RescueGated5 | RetainedVersion::RescueGated6
+        )
+    {
+        let code = result.as_ref().err().map_or(0, |error| *error as u8);
+        Some(format!("S23_RETAINED_STARTUP stage={stage} code={code}"))
+    } else {
+        None
+    }
+}
+fn retained_startup<T>(
+    version: RetainedVersion,
+    explicit_diagnostics: bool,
+    stage: &str,
+    result: Result<T>,
+) -> Result<T> {
+    if let Some(row) = retained_startup_row(version, explicit_diagnostics, stage, &result) {
+        eprintln!("{row}");
+    }
+    result
+}
+
+struct TerminalRetentionOutcome {
+    descriptor: l::S23TerminalRetention,
+    descriptor_sha256: p::Id,
+    evidence: Option<PathBuf>,
+    disposition: &'static str,
+    stage: u8,
+    error_class: u8,
+    actual_calls: Option<u8>,
+    before_b_records: usize,
+    verified: bool,
+    stores: Vec<Store>,
+}
+impl TerminalRetentionOutcome {
+    fn save(&self) -> Result<()> {
+        self.save_with(l::s23_terminal_receipt_write)
+    }
+    fn save_with(&self, write: impl FnOnce(&Path, &[u8]) -> Result<()>) -> Result<()> {
+        let Some(evidence) = &self.evidence else {
+            return Ok(());
+        };
+        let logical = match self.disposition {
+            "APPLIED" => "true",
+            "UNKNOWN" => "null",
+            _ => "false",
+        };
+        let hex = pndr_mailbox::s23_provider_observer::hex;
+        let actual_calls = self
+            .actual_calls
+            .map_or_else(|| "null".to_owned(), |n| n.to_string());
+        let names = [
+            "authority_before_sha256",
+            "inherited_private_resume_sha256",
+            "selected6_statement_sha256",
+            "selected6_committed_sha256",
+            "expected_b_prefix_sha256",
+            "pending7_statement_sha256",
+            "pending7_descriptor_sha256",
+            "pending7_archive_sha256",
+        ];
+        let mut raw = format!(
+            "{{\"schema\":\"cec-pndr-s23-terminal-retention-receipt-v1\",\"attempt_index\":{},\"descriptor_sha256\":\"{}\",\"disposition\":\"{}\",\"stage\":{},\"error_class\":{},\"actual_calls\":{},\"logical_cache_write\":{},\"before_b_records\":{},\"post_current_exact\":{},\"funding_state_unchanged\":{},\"pending7_unchanged\":{},\"post_audit_pass\":{}",
+            self.descriptor.attempt_index,
+            hex(&self.descriptor_sha256),
+            self.disposition,
+            self.stage,
+            self.error_class,
+            actual_calls,
+            logical,
+            self.before_b_records,
+            self.verified,
+            self.verified,
+            self.verified,
+            self.verified
+        );
+        for (name, pin) in names.iter().zip(&self.descriptor.pins) {
+            raw.push_str(&format!(",\"{name}\":\"{}\"", hex(pin)));
+        }
+        raw.push_str("}\n");
+        write(&evidence.join("terminal-retention.json"), raw.as_bytes())
+    }
+    fn dispatch_with(
+        &mut self,
+        save: impl Fn(&Self) -> Result<()>,
+        action: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        self.disposition = "UNKNOWN";
+        self.stage = 5;
+        self.actual_calls = None;
+        save(self)?;
+        let result = action();
+        self.actual_calls = Some(1);
+        result?;
+        self.stage = 6;
+        save(self)
+    }
+    fn post_ready_marker(&self) -> Result<&'static [u8]> {
+        l::need(
+            self.verified
+                && self.actual_calls == Some(1)
+                && self.stage == 7
+                && self.error_class == 0
+                && matches!(self.disposition, "APPLIED" | "ALREADY_EXACT"),
+        )?;
+        Ok(b"S23_GATED_SELECTED6_TERMINAL_RETAINED\n")
+    }
+}
+
+const COMPLETED_TERMINAL_TAG: &[u8] = b"PNDRS23TERM7\x01";
+const COMPLETED_TERMINAL_READY: &[u8] = b"S23_GATED_COMPLETED_NATIVE7_TERMINAL_RETAINED\n";
+
+struct CompletedTerminalDescriptor {
+    attempt_index: u32,
+    output: PathBuf,
+    authority_before: p::Id,
+    selected: [p::Id; 4],
+    expected_b_prefix: p::Id,
+    allow_already_exact: bool,
+}
+fn completed_terminal_descriptor(
+    r: &mut l::Cursor<'_>,
+    root: &Path,
+    mut read: impl FnMut(&Path, usize) -> Result<Zeroizing<Vec<u8>>>,
+) -> Result<(CompletedTerminalDescriptor, p::Id)> {
+    l::need(root == Path::new(l::PRIVATE_S23).join("rescue-01/p"))?;
+    let path = r.path()?;
+    let digest = r.array()?;
+    let raw = read(&path, 1024)?;
+    l::need(l::s23_terminal_sha256(&raw) == digest)?;
+    let mut d = l::Cursor::new(&raw);
+    d.tag(COMPLETED_TERMINAL_TAG)?;
+    let attempt_index = u32::from_be_bytes(d.array()?);
+    let output = d.path()?;
+    let authority_before = d.array()?;
+    let selected = [d.array()?, d.array()?, d.array()?, d.array()?];
+    let expected_b_prefix = d.array()?;
+    let allow_already_exact = match d.byte()? {
+        0 => false,
+        1 => true,
+        _ => return Err(Error::Invalid),
+    };
+    d.end()?;
+    let control = root.parent().ok_or(Error::Invalid)?.join("control");
+    l::need(
+        attempt_index > 0
+            && authority_before != [0; 32]
+            && selected.iter().all(|pin| *pin != [0; 32])
+            && expected_b_prefix != [0; 32]
+            && path
+                == control.join(format!(
+                    "storage-recovery-{attempt_index:04}.terminal-retention7.bin"
+                ))
+            && output
+                == control.join(format!(
+                    "rescue-provider-storage-recovery-{attempt_index:04}"
+                )),
+    )?;
+    Ok((
+        CompletedTerminalDescriptor {
+            attempt_index,
+            output,
+            authority_before,
+            selected,
+            expected_b_prefix,
+            allow_already_exact,
+        },
+        digest,
+    ))
+}
+
+fn completed_terminal_precheck(
+    pair: &w::Pair,
+    descriptor: &CompletedTerminalDescriptor,
+    retained: &[u8],
+    current_a: &[u8],
+    current_b: &[u8],
+) -> Result<bool> {
+    l::need(l::s23_terminal_sha256(retained) == descriptor.selected[3] && current_a == retained)?;
+    let tx = v::Transaction::parse(retained, pair)?;
+    l::need(tx.records.len() == 5 && tx.encode()?.as_slice() == retained)?;
+    l::need(
+        l::s23_terminal_sha256(&checked(tx.statement.encode())?) == descriptor.selected[0]
+            && tx.statement.kind == w::PUBLISH
+            && tx.statement.native.command_kind == 1,
+    )?;
+    checked(w::Committed::verify(
+        pair,
+        tx.statement.clone(),
+        std::array::from_fn(|index| tx.records[index].bytes()),
+    ))?;
+    let prefix = v::Transaction {
+        statement: tx.statement.clone(),
+        records: tx.records[..4].to_vec(),
+    }
+    .encode()?;
+    l::need(l::s23_terminal_sha256(&prefix) == descriptor.expected_b_prefix)?;
+    let b = v::Transaction::parse(current_b, pair)?;
+    l::need(b.encode()?.as_slice() == current_b)?;
+    if current_b == retained {
+        l::need(descriptor.allow_already_exact)?;
+        Ok(true)
+    } else {
+        l::need(current_b == prefix)?;
+        Ok(false)
+    }
+}
+
+struct CompletedTerminalOutcome {
+    descriptor: CompletedTerminalDescriptor,
+    descriptor_sha256: p::Id,
+    evidence: Option<PathBuf>,
+    disposition: &'static str,
+    stage: u8,
+    error_class: u8,
+    actual_calls: Option<u8>,
+    before_b_records: usize,
+    verified: bool,
+    stores: Vec<Store>,
+}
+impl CompletedTerminalOutcome {
+    fn save(&self) -> Result<()> {
+        let Some(evidence) = &self.evidence else {
+            return Ok(());
+        };
+        let hex = pndr_mailbox::s23_provider_observer::hex;
+        let d = &self.descriptor;
+        let logical = match self.disposition {
+            "APPLIED" => "true",
+            "UNKNOWN" => "null",
+            _ => "false",
+        };
+        let calls = self
+            .actual_calls
+            .map_or_else(|| "null".to_owned(), |n| n.to_string());
+        let mut raw = format!(
+            "{{\"schema\":\"cec-pndr-s23-completed-tail-retention-outcome-v1\",\"attempt_index\":{},\"attempt_id\":\"storage-recovery-{:04}\",\"output_path\":\"{}\",\"descriptor_sha256\":\"{}\",\"authority_before_sha256\":\"{}\",\"expected_b_prefix_sha256\":\"{}\",\"allow_already_exact\":{},\"disposition\":\"{}\",\"stage\":{},\"error_class\":{},\"actual_calls\":{},\"logical_cache_write\":{},\"before_b_records\":{},\"post_current_exact\":{},\"funding_state_unchanged\":{},\"selected7_unchanged\":{},\"post_audit_pass\":{}",
+            d.attempt_index,
+            d.attempt_index,
+            d.output.display(),
+            hex(&self.descriptor_sha256),
+            hex(&d.authority_before),
+            hex(&d.expected_b_prefix),
+            d.allow_already_exact,
+            self.disposition,
+            self.stage,
+            self.error_class,
+            calls,
+            logical,
+            self.before_b_records,
+            self.verified,
+            self.verified,
+            self.verified,
+            self.verified
+        );
+        for (name, pin) in [
+            "selected7_statement_sha256",
+            "selected7_descriptor_sha256",
+            "selected7_archive_sha256",
+            "selected7_committed_sha256",
+        ]
+        .iter()
+        .zip(&d.selected)
+        {
+            raw.push_str(&format!(",\"{name}\":\"{}\"", hex(pin)));
+        }
+        raw.push_str("}\n");
+        l::s23_terminal_receipt_write(&evidence.join("terminal-retention.json"), raw.as_bytes())
+    }
+}
+
+// Only these two explicit retention roles retain the startup Store handles.
+// Ordinary retained roles, including the read-only role36, still close them.
+enum RetainedTerminalOutcome<'a> {
+    Selected6(&'a mut TerminalRetentionOutcome),
+    Selected7(&'a mut CompletedTerminalOutcome),
+}
+impl RetainedTerminalOutcome<'_> {
+    fn opened(&mut self, evidence: &Path) -> Result<()> {
+        match self {
+            Self::Selected6(outcome) => {
+                outcome.evidence = Some(evidence.to_path_buf());
+                outcome.stage = 1;
+                outcome.save()
+            }
+            Self::Selected7(outcome) => {
+                l::need(outcome.descriptor.output == evidence)?;
+                outcome.evidence = Some(evidence.to_path_buf());
+                outcome.stage = 1;
+                outcome.save()
+            }
+        }
+    }
+    fn stores(&mut self) -> &mut Vec<Store> {
+        match self {
+            Self::Selected6(outcome) => &mut outcome.stores,
+            Self::Selected7(outcome) => &mut outcome.stores,
+        }
+    }
+}
+
+fn terminal_pending(root: &Path, descriptor: &l::S23TerminalRetention) -> Result<()> {
+    let dir = root.join("send/native-7");
+    for ((name, maximum), expected) in [
+        ("statement", w::Capacity::S18LabV1.max_body()),
+        ("descriptor", 24576),
+        ("archive", 4 * 1024 * 1024),
+    ]
+    .into_iter()
+    .zip(&descriptor.pins[5..])
+    {
+        l::need(l::s23_terminal_sha256(&l::read(&dir.join(name), maximum)?) == *expected)?;
+    }
+    l::need(matches!(std::fs::symlink_metadata(dir.join("committed")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound))
+}
+
+fn terminal_descriptor(
+    r: &mut l::Cursor<'_>,
+    root: &Path,
+    mut read: impl FnMut(&Path, usize) -> Result<Zeroizing<Vec<u8>>>,
+) -> Result<(l::S23TerminalRetention, p::Id)> {
+    l::need(root == Path::new(l::PRIVATE_S23).join("rescue-01/p"))?;
+    let path = r.path()?;
+    let descriptor_sha256 = r.array()?;
+    let raw = read(&path, 512)?;
+    let descriptor = l::S23TerminalRetention::parse(&raw)?;
+    l::need(
+        path == root.parent().ok_or(Error::Invalid)?.join(format!(
+            "control/storage-recovery-{:04}.terminal-retention.bin",
+            descriptor.attempt_index
+        )) && descriptor_sha256 == l::s23_terminal_sha256(&raw),
+    )?;
+    Ok((descriptor, descriptor_sha256))
+}
+
+/// Explicit local cache retention only. There is no listener, gateway request,
+/// OBSERVE/signing operation, native caller, new publication or financial debit.
+fn retain_selected6_terminal(r: &mut l::Cursor<'_>, root: &Path) -> Result<()> {
+    eprintln!("S23_TERMINAL_RETENTION disposition=NOT_STARTED stage=0 code=0");
+    let (descriptor, descriptor_sha256) = terminal_descriptor(r, root, retained_original_file)?;
+    let mut outcome = TerminalRetentionOutcome {
+        descriptor,
+        descriptor_sha256,
+        evidence: None,
+        disposition: "NOT_STARTED",
+        stage: 0,
+        error_class: 0,
+        actual_calls: Some(0),
+        before_b_records: 0,
+        verified: false,
+        stores: Vec::new(),
+    };
+    let result = (|| {
+        let (driver, gate) = retained_impl(
+            r,
+            root,
+            true,
+            RetainedVersion::RescueGated6,
+            Some(RetainedTerminalOutcome::Selected6(&mut outcome)),
+            false,
+        )?;
+        outcome.stage = 2;
+        outcome.save()?;
+        terminal_pending(root, &outcome.descriptor)?;
+        let terminal = l::read(
+            &root.join("send/native-6/committed"),
+            driver.sender.pair.capacity.max_body(),
+        )?;
+        let transaction = v::Transaction::parse(&terminal, &driver.sender.pair)?;
+        let stores = std::mem::take(&mut outcome.stores);
+        l::need(stores.len() == 4)?;
+        let before_a = stores[0]
+            .publication_current(&driver.sender.services[0].read)?
+            .encode()?;
+        let before_b = stores[2]
+            .publication_current(&driver.sender.services[1].read)?
+            .encode()?;
+        let already = l::s23_terminal_precheck(
+            &driver.sender.pair,
+            &outcome.descriptor,
+            &terminal,
+            &before_a,
+            &before_b,
+        )?;
+        outcome.before_b_records = if already { 5 } else { 4 };
+        outcome.stage = 3;
+        outcome.save()?;
+        let before = [
+            l::s23_terminal_state(&stores[0], &driver.sender.services[0].recovery)?,
+            l::s23_terminal_state(&stores[2], &driver.sender.services[1].recovery)?,
+        ];
+        outcome.stage = 4;
+        outcome.save()?;
+        // Persist uncertainty BEFORE dispatch. A crash can never leave a
+        // durable NOT_STARTED receipt after the mutation was entered.
+        outcome.dispatch_with(
+            |value| value.save(),
+            || {
+                stores[2]
+                    .publication_retain_terminal(&driver.sender.services[1].recovery, &transaction)
+            },
+        )?;
+        for domain in 0..2 {
+            l::need(
+                l::s23_terminal_state(
+                    &stores[domain * 2],
+                    &driver.sender.services[domain].recovery,
+                )? == before[domain],
+            )?;
+            l::need(
+                stores[domain * 2]
+                    .publication_current(&driver.sender.services[domain].read)?
+                    .encode()?
+                    .as_slice()
+                    == terminal.as_slice(),
+            )?;
+        }
+        // Hold the same four Stores from retained startup through the action;
+        // normal engine recovery therefore has one lifecycle per Store.
+        for store in &stores {
+            store.audit()?;
+        }
+        terminal_pending(root, &outcome.descriptor)?;
+        l::need(
+            l::read(
+                &root.join("send/native-6/committed"),
+                driver.sender.pair.capacity.max_body(),
+            )?
+            .as_slice()
+                == terminal.as_slice(),
+        )?;
+        outcome.verified = true;
+        outcome.disposition = if already { "ALREADY_EXACT" } else { "APPLIED" };
+        outcome.stage = 7;
+        outcome.save()?;
+        // Preliminary reopen-ready never certifies terminal retention.
+        l::write(
+            &outcome
+                .evidence
+                .as_ref()
+                .ok_or(Error::Invalid)?
+                .join("terminal-retention-ready"),
+            outcome.post_ready_marker()?,
+        )?;
+        outcome.stage = 8;
+        outcome.save()?;
+        drop((stores, driver, gate));
+        Ok(())
+    })();
+    if let Err(error) = &result {
+        outcome.error_class = *error as u8;
+        let _ = outcome.save();
+    }
+    eprintln!(
+        "S23_TERMINAL_RETENTION disposition={} stage={} code={}",
+        outcome.disposition, outcome.stage, outcome.error_class
+    );
+    result
+}
+
+const COMPLETED_TAIL_TAG: &[u8] = b"PNDRS23TAIL\x01";
+const COMPLETED_TAIL_READY: &[u8] = b"S23_GATED_COMPLETED_NATIVE7_AUDIT_READY\n";
+
+fn completed_tail_binding(r: &mut l::Cursor<'_>, root: &Path) -> Result<[p::Id; 4]> {
+    l::need(root == Path::new(l::PRIVATE_S23).join("rescue-01/p"))?;
+    r.tag(COMPLETED_TAIL_TAG)?;
+    let hashes = [r.array()?, r.array()?, r.array()?, r.array()?];
+    l::need(hashes.iter().all(|pin| *pin != [0; 32]))?;
+    Ok(hashes)
+}
+
+fn audit_completed_tail(r: &mut l::Cursor<'_>, root: &Path) -> Result<()> {
+    // Parse the distinct admission before any original Store is opened. The
+    // remainder is exactly role26's original selected4 inspection, not GATE6.
+    let hashes = completed_tail_binding(r, root)?;
+    let (driver, gate) =
+        retained_impl(r, root, true, RetainedVersion::RescueSelected4, None, true)?;
+    gate.as_ref()
+        .and_then(|verified| verified.rescue.as_ref())
+        .ok_or(Error::Denied)?
+        .check_completed_tail7(root, &hashes)?;
+    let evidence = driver.child_receipt_root.clone();
+    drop((driver, gate));
+    // The selected4 reopen marker is preliminary. This unique marker follows
+    // all four normal Store opens/audits, exact terminal checks and clean drops.
+    l::write(&evidence.join("completed-tail-ready"), COMPLETED_TAIL_READY)?;
+    eprintln!("S23_RETAINED_STARTUP stage=COMPLETED_NATIVE7_AUDIT_ONLY code=0");
+    Ok(())
+}
+
+/// Copy only A's already authenticated native7 settlement to B. No listener,
+/// request loop, wallet/native role, signature or new publication is exposed.
+fn retain_completed_terminal(r: &mut l::Cursor<'_>, root: &Path) -> Result<()> {
+    eprintln!("S23_COMPLETED_TERMINAL_RETENTION disposition=NOT_STARTED stage=0 code=0");
+    let (descriptor, descriptor_sha256) =
+        completed_terminal_descriptor(r, root, retained_original_file)?;
+    let mut outcome = CompletedTerminalOutcome {
+        descriptor,
+        descriptor_sha256,
+        evidence: None,
+        disposition: "NOT_STARTED",
+        stage: 0,
+        error_class: 0,
+        actual_calls: Some(0),
+        before_b_records: 0,
+        verified: false,
+        stores: Vec::new(),
+    };
+    let result = (|| {
+        let (driver, gate) = retained_impl(
+            r,
+            root,
+            true,
+            RetainedVersion::RescueSelected4,
+            Some(RetainedTerminalOutcome::Selected7(&mut outcome)),
+            true,
+        )?;
+        outcome.stage = 2;
+        outcome.save()?;
+        let cache = gate
+            .as_ref()
+            .and_then(|verified| verified.rescue.as_ref())
+            .ok_or(Error::Denied)?;
+        cache.check_completed_tail7(root, &outcome.descriptor.selected)?;
+        let terminal = l::read(
+            &root.join("send/native-7/committed"),
+            driver.sender.pair.capacity.max_body(),
+        )?;
+        let transaction = v::Transaction::parse(&terminal, &driver.sender.pair)?;
+        let stores = std::mem::take(&mut outcome.stores);
+        l::need(stores.len() == 4)?;
+        let current_a = stores[0]
+            .publication_current(&driver.sender.services[0].read)?
+            .encode()?;
+        let current_b = stores[2]
+            .publication_current(&driver.sender.services[1].read)?
+            .encode()?;
+        let already = completed_terminal_precheck(
+            &driver.sender.pair,
+            &outcome.descriptor,
+            &terminal,
+            &current_a,
+            &current_b,
+        )?;
+        outcome.before_b_records = if already { 5 } else { 4 };
+        outcome.stage = 3;
+        outcome.save()?;
+        let before = [
+            l::s23_terminal_state(&stores[0], &driver.sender.services[0].recovery)?,
+            l::s23_terminal_state(&stores[2], &driver.sender.services[1].recovery)?,
+        ];
+        outcome.stage = 4;
+        outcome.save()?;
+        // Null is deliberate: after this durable write a crash cannot reveal
+        // whether the single Store call entered. No automatic retry follows.
+        outcome.disposition = "UNKNOWN";
+        outcome.actual_calls = None;
+        outcome.stage = 5;
+        outcome.save()?;
+        let applied = stores[2]
+            .publication_retain_terminal(&driver.sender.services[1].recovery, &transaction);
+        outcome.actual_calls = Some(1);
+        applied?;
+        outcome.stage = 6;
+        outcome.save()?;
+        for domain in 0..2 {
+            l::need(
+                l::s23_terminal_state(
+                    &stores[domain * 2],
+                    &driver.sender.services[domain].recovery,
+                )? == before[domain],
+            )?;
+            l::need(
+                stores[domain * 2]
+                    .publication_current(&driver.sender.services[domain].read)?
+                    .encode()?
+                    .as_slice()
+                    == terminal.as_slice(),
+            )?;
+        }
+        for store in &stores {
+            store.audit()?;
+        }
+        cache.check_completed_tail7(root, &outcome.descriptor.selected)?;
+        l::need(
+            l::read(
+                &root.join("send/native-7/committed"),
+                driver.sender.pair.capacity.max_body(),
+            )?
+            .as_slice()
+                == terminal.as_slice(),
+        )?;
+        outcome.verified = true;
+        outcome.disposition = if already { "ALREADY_EXACT" } else { "APPLIED" };
+        outcome.stage = 7;
+        outcome.save()?;
+        // Readiness certifies the one retained Store lifecycle has also ended.
+        drop((stores, driver, gate));
+        l::write(
+            &outcome
+                .evidence
+                .as_ref()
+                .ok_or(Error::Invalid)?
+                .join("completed-tail-retention-ready"),
+            COMPLETED_TERMINAL_READY,
+        )?;
+        outcome.stage = 8;
+        outcome.save()?;
+        Ok(())
+    })();
+    outcome.stores.clear();
+    if let Err(error) = &result {
+        outcome.error_class = *error as u8;
+        let _ = outcome.save();
+    }
+    eprintln!(
+        "S23_COMPLETED_TERMINAL_RETENTION disposition={} stage={} code={}",
+        outcome.disposition, outcome.stage, outcome.error_class
+    );
+    result
+}
+
 fn retained(
     r: &mut l::Cursor<'_>,
     root: &Path,
     post_bootstrap: bool,
     version: RetainedVersion,
 ) -> Result<(Driver, Option<RetainedPostBootstrap>)> {
+    retained_impl(r, root, post_bootstrap, version, None, false)
+}
+fn retained_impl(
+    r: &mut l::Cursor<'_>,
+    root: &Path,
+    post_bootstrap: bool,
+    version: RetainedVersion,
+    mut terminal_outcome: Option<RetainedTerminalOutcome<'_>>,
+    explicit_diagnostics: bool,
+) -> Result<(Driver, Option<RetainedPostBootstrap>)> {
+    l::need(
+        !explicit_diagnostics
+            || version == RetainedVersion::RescueSelected4
+                && (terminal_outcome.is_none()
+                    || matches!(
+                        &terminal_outcome,
+                        Some(RetainedTerminalOutcome::Selected7(_))
+                    )),
+    )?;
     let original = r.path()?;
     let backend = r.path()?;
     let clock = r.path()?;
@@ -2004,7 +2675,9 @@ fn retained(
     let carrier = r.path()?;
     let recipient_carrier = r.path()?;
     let evidence = r.path()?;
-    let rescue_plan = if version == RetainedVersion::RescueGated5 {
+    let rescue_plan = if version == RetainedVersion::RescueGated6 {
+        Some(retained_upload::Plan::parse_gated6(r)?)
+    } else if version == RetainedVersion::RescueGated5 {
         Some(retained_upload::Plan::parse_gated5(r)?)
     } else if version == RetainedVersion::RescueSelected4 {
         Some(retained_upload::Plan::parse_selected4(r)?)
@@ -2031,6 +2704,9 @@ fn retained(
             .next()
             .is_none(),
     )?;
+    if let Some(outcome) = terminal_outcome.as_mut() {
+        outcome.opened(&evidence)?;
+    }
     l::need(
         retained_original_file(&carrier, 65709)?.as_slice()
             == l::read(&root.join("original-transport-kit"), 65709)?.as_slice(),
@@ -2132,16 +2808,39 @@ fn retained(
             sender.endpoint == root.join(format!("g{}/m.sock", domain * 2))
                 && recipient.endpoint == root.join(format!("g{}/m.sock", domain * 2 + 1)),
         )?;
-        sender.writer = Some(retained_sender_writer(
-            &root.join(["sa", "sb"][domain]),
-            &clock,
-            &sender,
-            &context,
-        )?);
-        let store = Store::open_with_clock(
-            &root.join(["ra", "rb"][domain]),
-            Arc::new(Metrics::default()),
-            Arc::new(l::LogicalClock(clock.clone())),
+        let (writer, sender_store) = retained_startup(
+            version,
+            explicit_diagnostics,
+            [
+                "SENDER_A_OPEN_AUDIT_AUTHORIZE",
+                "SENDER_B_OPEN_AUDIT_AUTHORIZE",
+            ][domain],
+            if terminal_outcome.is_some() {
+                retained_sender_writer_open(
+                    &root.join(["sa", "sb"][domain]),
+                    &clock,
+                    &sender,
+                    &context,
+                )
+                .map(|(writer, store)| (writer, Some(store)))
+            } else {
+                retained_sender_writer(&root.join(["sa", "sb"][domain]), &clock, &sender, &context)
+                    .map(|writer| (writer, None))
+            },
+        )?;
+        sender.writer = Some(writer);
+        if let (Some(outcome), Some(store)) = (terminal_outcome.as_mut(), sender_store) {
+            outcome.stores().push(store);
+        }
+        let store = retained_startup(
+            version,
+            explicit_diagnostics,
+            ["RECIPIENT_A_OPEN_AUDIT", "RECIPIENT_B_OPEN_AUDIT"][domain],
+            Store::open_with_clock(
+                &root.join(["ra", "rb"][domain]),
+                Arc::new(Metrics::default()),
+                Arc::new(l::LogicalClock(clock.clone())),
+            ),
         )?;
         l::need(
             store.enrollment12()?.identity(&metrics) == recipient_pair.domains[domain].enrollment
@@ -2154,6 +2853,9 @@ fn retained(
         store.authorize(&recipient.put, 1)?;
         store.authorize10(&recipient.stage)?;
         store.authorize10(&recipient.sponsor)?;
+        if let Some(outcome) = terminal_outcome.as_mut() {
+            outcome.stores().push(store);
+        }
         services.push(sender);
         recipients.push(recipient);
     }
@@ -2235,20 +2937,31 @@ fn retained(
                     | RetainedVersion::RescueSelected3
                     | RetainedVersion::RescueSelected4
                     | RetainedVersion::RescueGated5
+                    | RetainedVersion::RescueGated6
             ) {
                 retained_upload::complete_evidence_path(&evidence, true)?;
             } else {
                 retained_upload::evidence_path(&evidence, true)?;
             }
-            let cache = retained_upload::inspect(
-                root,
-                &plan,
-                &driver.sender.pair,
-                &driver.sender.work.join("native-1"),
-                [&driver.sender.services[0], &driver.sender.services[1]],
-                [&driver.recipient.services[0], &driver.recipient.services[1]],
+            let cache = retained_startup(
+                version,
+                explicit_diagnostics,
+                "RETAINED_INSPECT",
+                retained_upload::inspect(
+                    root,
+                    &plan,
+                    &driver.sender.pair,
+                    &driver.sender.work.join("native-1"),
+                    [&driver.sender.services[0], &driver.sender.services[1]],
+                    [&driver.recipient.services[0], &driver.recipient.services[1]],
+                ),
             )?;
-            cache.check_inspection(&plan)?;
+            retained_startup(
+                version,
+                explicit_diagnostics,
+                "CACHE_INVENTORY",
+                cache.check_inspection(&plan),
+            )?;
             verified.rescue = Some(cache);
         }
         for prior in &layout.discoveries {
@@ -2261,13 +2974,18 @@ fn retained(
                 // checked against the authenticated retained chain above.
                 continue;
             }
-            check_retained_discovery(
-                prior,
-                &driver.sender.work.join("native-1"),
-                &driver.sender.original,
-                &driver.owner_backend,
-                &verified.statement,
-                driver.sender.pair.capacity,
+            retained_startup(
+                version,
+                explicit_diagnostics,
+                "DISCOVERY_VERIFY",
+                check_retained_discovery(
+                    prior,
+                    &driver.sender.work.join("native-1"),
+                    &driver.sender.original,
+                    &driver.owner_backend,
+                    &verified.statement,
+                    driver.sender.pair.capacity,
+                ),
             )?;
         }
         if layout.postupload {
@@ -2279,9 +2997,14 @@ fn retained(
             )?);
         }
     }
-    l::write(
-        &evidence.join("reopen-ready"),
-        retained_ready_marker(post_bootstrap, version),
+    retained_startup(
+        version,
+        explicit_diagnostics,
+        "READY_WRITE",
+        l::write(
+            &evidence.join("reopen-ready"),
+            retained_ready_marker(post_bootstrap, version),
+        ),
     )?;
     Ok((driver, gate))
 }
@@ -2408,6 +3131,7 @@ fn local_dispatch(
                 | RetainedVersion::RescueSelected3
                 | RetainedVersion::RescueSelected4
                 | RetainedVersion::RescueGated5
+                | RetainedVersion::RescueGated6
         )
     }) {
         return retained_upload::dispatch(
@@ -2492,6 +3216,29 @@ pub(super) fn run(raw: &[u8]) -> Result<()> {
     if role == 31 {
         return inspect_transport_authority(&mut r, &root);
     }
+    if role == 35 {
+        return retain_selected6_terminal(&mut r, &root);
+    }
+    if role == 36 {
+        return audit_completed_tail(&mut r, &root);
+    }
+    if role == 37 {
+        return retain_completed_terminal(&mut r, &root);
+    }
+    if matches!(role, 32 | 34) {
+        // Storage-only qualification shares the actual retained startup path,
+        // including normal engine recovery, application audits and readiness.
+        // It never waits for backends or constructs a financial listener.
+        let version = if role == 34 {
+            RetainedVersion::RescueGated6
+        } else {
+            RetainedVersion::RescueGated5
+        };
+        let (driver, gate) = retained(&mut r, &root, true, version)?;
+        drop((driver, gate));
+        eprintln!("S23_RETAINED_STARTUP stage=AUDIT_ONLY_COMPLETE code=0");
+        return Ok(());
+    }
     if matches!(role, 6 | 8 | 10 | 12 | 17 | 20) {
         return inspect_retained_bootstrap(
             &mut r,
@@ -2515,7 +3262,7 @@ pub(super) fn run(raw: &[u8]) -> Result<()> {
         l::is_s23_path(&root)
             && matches!(
                 role,
-                1 | 3 | 4 | 5 | 7 | 9 | 11 | 13 | 18 | 21 | 23 | 24 | 26 | 30
+                1 | 3 | 4 | 5 | 7 | 9 | 11 | 13 | 18 | 21 | 23 | 24 | 26 | 30 | 33
             ),
     )?;
     pndr_mailbox::private_root(&root)?;
@@ -2523,7 +3270,7 @@ pub(super) fn run(raw: &[u8]) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound))?;
     // Original public contact records/factors may already be present. Require
     // exact fresh mutable outputs; never enumerate, delete or reset other inputs.
-    if !matches!(role, 4 | 5 | 7 | 9 | 11 | 18 | 21 | 23 | 24 | 26 | 30)
+    if !matches!(role, 4 | 5 | 7 | 9 | 11 | 18 | 21 | 23 | 24 | 26 | 30 | 33)
         && !selected_cold_root(role, &root)
     {
         for name in [
@@ -2581,6 +3328,7 @@ pub(super) fn run(raw: &[u8]) -> Result<()> {
         24 => retained(&mut r, &root, true, RetainedVersion::RescueSelected3)?,
         26 => retained(&mut r, &root, true, RetainedVersion::RescueSelected4)?,
         30 => retained(&mut r, &root, true, RetainedVersion::RescueGated5)?,
+        33 => retained(&mut r, &root, true, RetainedVersion::RescueGated6)?,
         _ => return Err(Error::Invalid),
     };
     let deadline = Instant::now() + Duration::from_secs(900);
@@ -2653,6 +3401,288 @@ pub(super) fn run(raw: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completed_terminal_role37_descriptor_requires_exact_attempt_output_and_target() -> Result<()>
+    {
+        let root = Path::new(l::PRIVATE_S23).join("rescue-01/p");
+        let control = root.parent().ok_or(Error::Invalid)?.join("control");
+        let path = control.join("storage-recovery-0012.terminal-retention7.bin");
+        let output = control.join("rescue-provider-storage-recovery-0012");
+        let make = |attempt: u32, output: &Path, target: [p::Id; 4]| -> Result<Vec<u8>> {
+            let mut raw = COMPLETED_TERMINAL_TAG.to_vec();
+            raw.extend(attempt.to_be_bytes());
+            path_blob(&mut raw, output)?;
+            raw.extend([1; 32]);
+            for pin in target {
+                raw.extend(pin);
+            }
+            raw.extend([6; 32]);
+            raw.push(1);
+            Ok(raw)
+        };
+        let target = [[2; 32], [3; 32], [4; 32], [5; 32]];
+        let raw = make(12, &output, target)?;
+        let parse = |path: &Path, raw: &[u8], digest: p::Id| {
+            let mut plan = Vec::new();
+            path_blob(&mut plan, path)?;
+            plan.extend(digest);
+            plan.push(99);
+            let mut reader = l::Cursor::new(&plan);
+            let result = completed_terminal_descriptor(&mut reader, &root, |actual, limit| {
+                l::need(actual == path && limit == 1024)?;
+                Ok(Zeroizing::new(raw.to_vec()))
+            })?;
+            l::need(reader.byte()? == 99)?;
+            reader.end()?;
+            Ok::<_, Error>(result)
+        };
+        let (descriptor, digest) = parse(&path, &raw, l::s23_terminal_sha256(&raw))?;
+        assert_eq!(descriptor.attempt_index, 12);
+        assert_eq!(descriptor.output, output);
+        assert_eq!(descriptor.selected, target);
+        assert!(descriptor.allow_already_exact);
+        assert_eq!(digest, l::s23_terminal_sha256(&raw));
+        assert!(parse(&path, &raw, [0; 32]).is_err());
+        assert!(
+            parse(
+                &control.join("storage-recovery-0013.terminal-retention7.bin"),
+                &raw,
+                digest
+            )
+            .is_err()
+        );
+        let mut missing = target;
+        missing[3] = [0; 32];
+        for wrong in [
+            make(0, &output, target)?,
+            make(
+                12,
+                &control.join("rescue-provider-storage-recovery-0013"),
+                target,
+            )?,
+            make(12, &output, missing)?,
+            {
+                let mut wrong = raw.clone();
+                wrong[0] ^= 1;
+                wrong
+            },
+            {
+                let mut wrong = raw.clone();
+                wrong.push(0);
+                wrong
+            },
+            raw[..raw.len() - 1].to_vec(),
+        ] {
+            assert!(parse(&path, &wrong, l::s23_terminal_sha256(&wrong)).is_err());
+        }
+        assert_ne!(COMPLETED_TERMINAL_READY, COMPLETED_TAIL_READY);
+        assert_ne!(COMPLETED_TERMINAL_TAG, l::S23_TERMINAL_RETENTION_TAG);
+        Ok(())
+    }
+
+    #[test]
+    fn completed_tail_role36_diagnostics_follow_actual_results_without_relabeling() -> Result<()> {
+        let ok: Result<()> = Ok(());
+        let failed: Result<()> = Err(Error::IntegrityFailure);
+        for stage in [
+            "SENDER_A_OPEN_AUDIT_AUTHORIZE",
+            "RECIPIENT_A_OPEN_AUDIT",
+            "SENDER_B_OPEN_AUDIT_AUTHORIZE",
+            "RECIPIENT_B_OPEN_AUDIT",
+            "RETAINED_INSPECT",
+            "CACHE_INVENTORY",
+            "READY_WRITE",
+        ] {
+            assert_eq!(
+                retained_startup_row(RetainedVersion::RescueSelected4, true, stage, &ok),
+                Some(format!("S23_RETAINED_STARTUP stage={stage} code=0"))
+            );
+            assert_eq!(
+                retained_startup_row(RetainedVersion::RescueSelected4, false, stage, &ok),
+                None
+            );
+            assert_eq!(
+                retained_startup_row(RetainedVersion::RescueSelected4, true, stage, &failed),
+                Some(format!(
+                    "S23_RETAINED_STARTUP stage={stage} code={}",
+                    Error::IntegrityFailure as u8
+                ))
+            );
+        }
+        assert!(
+            retained_startup(
+                RetainedVersion::RescueSelected4,
+                true,
+                "RETAINED_INSPECT",
+                failed
+            )
+            .is_err()
+        );
+        retained_startup(
+            RetainedVersion::RescueSelected4,
+            true,
+            "CACHE_INVENTORY",
+            ok,
+        )?;
+        for version in [RetainedVersion::RescueGated5, RetainedVersion::RescueGated6] {
+            assert_eq!(
+                retained_startup_row(version, false, "READY_WRITE", &Ok(())),
+                Some("S23_RETAINED_STARTUP stage=READY_WRITE code=0".into())
+            );
+        }
+        assert_eq!(
+            retained_startup_row(RetainedVersion::Original, false, "READY_WRITE", &Ok(())),
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn completed_tail_role36_requires_exact_tag_root_and_four_nonzero_pins() -> Result<()> {
+        let root = Path::new(l::PRIVATE_S23).join("rescue-01/p");
+        let hashes = [[1; 32], [2; 32], [3; 32], [4; 32]];
+        let mut raw = COMPLETED_TAIL_TAG.to_vec();
+        for pin in hashes {
+            raw.extend(pin);
+        }
+        let mut cursor = l::Cursor::new(&raw);
+        assert_eq!(completed_tail_binding(&mut cursor, &root)?, hashes);
+        cursor.end()?;
+        assert!(completed_tail_binding(&mut l::Cursor::new(&raw), &root.join("other")).is_err());
+        for index in 0..4 {
+            let mut wrong = raw.clone();
+            wrong[COMPLETED_TAIL_TAG.len() + index * 32
+                ..COMPLETED_TAIL_TAG.len() + (index + 1) * 32]
+                .fill(0);
+            assert!(completed_tail_binding(&mut l::Cursor::new(&wrong), &root).is_err());
+        }
+        let mut wrong = raw.clone();
+        wrong[0] ^= 1;
+        assert!(completed_tail_binding(&mut l::Cursor::new(&wrong), &root).is_err());
+        for length in [0, COMPLETED_TAIL_TAG.len(), raw.len() - 1] {
+            assert!(completed_tail_binding(&mut l::Cursor::new(&raw[..length]), &root).is_err());
+        }
+        // A valid prefix with no retained remainder still refuses before any
+        // original open; it cannot fall back to a listener or role35 action.
+        assert!(audit_completed_tail(&mut l::Cursor::new(&raw), &root).is_err());
+        assert_ne!(
+            COMPLETED_TAIL_READY,
+            retained_ready_marker(true, RetainedVersion::RescueSelected4)
+        );
+        assert_ne!(
+            COMPLETED_TAIL_READY,
+            retained_ready_marker(true, RetainedVersion::RescueGated6)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_role35_descriptor_binding_and_unknown_dispatch_are_closed() -> Result<()> {
+        let root = Path::new(l::PRIVATE_S23).join("rescue-01/p");
+        let mut raw = l::S23_TERMINAL_RETENTION_TAG.to_vec();
+        raw.extend(6u32.to_be_bytes());
+        for pin in 1..=8u8 {
+            raw.extend([pin; 32]);
+        }
+        raw.push(0);
+        let digest = l::s23_terminal_sha256(&raw);
+        let path = root
+            .parent()
+            .ok_or(Error::Invalid)?
+            .join("control/storage-recovery-0006.terminal-retention.bin");
+        let plan = |path: &Path, digest: p::Id| -> Result<Vec<u8>> {
+            let mut result = Vec::new();
+            path_blob(&mut result, path)?;
+            result.extend(digest);
+            result.push(99);
+            Ok(result)
+        };
+        let encoded = plan(&path, digest)?;
+        let mut cursor = l::Cursor::new(&encoded);
+        let (descriptor, checked) = terminal_descriptor(&mut cursor, &root, |actual, limit| {
+            l::need(actual == path && limit == 512)?;
+            Ok(Zeroizing::new(raw.clone()))
+        })?;
+        assert_eq!(checked, digest);
+        assert_eq!(cursor.byte()?, 99);
+        for (path, hash) in [
+            (path.clone(), [0; 32]),
+            (
+                root.parent()
+                    .ok_or(Error::Invalid)?
+                    .join("control/storage-recovery-0007.terminal-retention.bin"),
+                digest,
+            ),
+        ] {
+            let encoded = plan(&path, hash)?;
+            assert!(
+                terminal_descriptor(&mut l::Cursor::new(&encoded), &root, |_, _| Ok(
+                    Zeroizing::new(raw.clone())
+                ))
+                .is_err()
+            );
+        }
+        let mut outcome = TerminalRetentionOutcome {
+            descriptor,
+            descriptor_sha256: digest,
+            evidence: Some(PathBuf::from("/public-fixture")),
+            disposition: "NOT_STARTED",
+            stage: 4,
+            error_class: 0,
+            actual_calls: Some(0),
+            before_b_records: 4,
+            verified: false,
+            stores: Vec::new(),
+        };
+        let saved = std::cell::RefCell::new(Vec::new());
+        let persist = |value: &TerminalRetentionOutcome| {
+            value.save_with(|_, raw| {
+                *saved.borrow_mut() = raw.to_vec();
+                Ok(())
+            })
+        };
+        assert!(
+            outcome
+                .dispatch_with(persist, || {
+                    let before =
+                        String::from_utf8(saved.borrow().clone()).map_err(|_| Error::Invalid)?;
+                    assert!(before.contains("\"disposition\":\"UNKNOWN\""));
+                    assert!(before.contains("\"actual_calls\":null"));
+                    assert!(before.contains("\"logical_cache_write\":null"));
+                    Err(Error::PersistenceUncertain)
+                })
+                .is_err()
+        );
+        assert_eq!(outcome.actual_calls, Some(1));
+        assert_eq!(outcome.disposition, "UNKNOWN");
+        assert!(outcome.post_ready_marker().is_err());
+        let called = std::cell::Cell::new(false);
+        assert!(
+            outcome
+                .dispatch_with(
+                    |_| Err(Error::StorageUnavailable),
+                    || {
+                        called.set(true);
+                        Ok(())
+                    }
+                )
+                .is_err()
+        );
+        assert!(!called.get());
+        assert!(outcome.post_ready_marker().is_err());
+        outcome.verified = true;
+        outcome.stage = 7;
+        outcome.disposition = "APPLIED";
+        outcome.actual_calls = Some(1);
+        assert_eq!(
+            outcome.post_ready_marker()?,
+            b"S23_GATED_SELECTED6_TERMINAL_RETAINED\n"
+        );
+        outcome.error_class = 1;
+        assert!(outcome.post_ready_marker().is_err());
+        Ok(())
+    }
 
     #[test]
     fn selected_cold_reentry_preserves_original_scope_and_op33_budget() -> Result<()> {
@@ -2743,6 +3773,28 @@ mod tests {
         let cold = Path::new(l::PRIVATE_S23).join("rescue-01/s");
         assert!(selected4_financial_listener(
             26,
+            &root,
+            w::Capacity::S18LabV1
+        ));
+        for role in [30, 33] {
+            assert!(selected4_financial_listener(
+                role,
+                &root,
+                w::Capacity::S18LabV1
+            ));
+            assert!(!selected4_financial_listener(
+                role,
+                &cold,
+                w::Capacity::S18LabV1
+            ));
+            assert!(!selected4_financial_listener(
+                role,
+                &root,
+                w::Capacity::Legacy
+            ));
+        }
+        assert!(!selected4_financial_listener(
+            34,
             &root,
             w::Capacity::S18LabV1
         ));
@@ -3177,15 +4229,17 @@ mod tests {
             && upload.sets.len() == 1
             && upload.receipts.len() == 1));
         let mut aliases = std::collections::BTreeSet::new();
-        assert!(retained_admission_scope(
-            &fixture.dirs[0],
-            3,
-            [&fixture.catalogs[1][0], &fixture.catalogs[0][1]],
-            fixture.puts[0],
-            fixture.sponsors[0],
-            &mut aliases
-        )
-        .is_err());
+        assert!(
+            retained_admission_scope(
+                &fixture.dirs[0],
+                3,
+                [&fixture.catalogs[1][0], &fixture.catalogs[0][1]],
+                fixture.puts[0],
+                fixture.sponsors[0],
+                &mut aliases
+            )
+            .is_err()
+        );
         Ok(())
     }
 
@@ -3254,8 +4308,8 @@ mod tests {
     }
 
     #[test]
-    fn retained_postupload_fresh_discovery_requires_exact_original_and_delivery_uploads(
-    ) -> Result<()> {
+    fn retained_postupload_fresh_discovery_requires_exact_original_and_delivery_uploads()
+    -> Result<()> {
         let fixture = AdmissionFixture::new()?;
         let admissions = fixture.check()?;
         let original = DiscoveryFixture::new()?;
@@ -3367,23 +4421,25 @@ mod tests {
         assert!(layout.postupload && layout.discoveries.len() == 2);
         // Each named discovery must independently pass the existing exact
         // original-intent check; an empty second directory cannot be trusted.
-        assert!(check_retained_discovery(
-            &second,
-            &fixture.native,
-            &fixture.original,
-            &fixture.backend,
-            &fixture.statement,
-            w::Capacity::S18LabV1
-        )
-        .is_err());
+        assert!(
+            check_retained_discovery(
+                &second,
+                &fixture.native,
+                &fixture.original,
+                &fixture.backend,
+                &fixture.statement,
+                w::Capacity::S18LabV1
+            )
+            .is_err()
+        );
         std::fs::remove_dir(recv).unwrap();
         assert!(retained_bootstrap_layout(&fixture.root, true, RetainedVersion::Original).is_err());
         Ok(())
     }
 
     #[test]
-    fn retained_outage_guarded_layout_requires_exactly_three_authenticated_discoveries(
-    ) -> Result<()> {
+    fn retained_outage_guarded_layout_requires_exactly_three_authenticated_discoveries()
+    -> Result<()> {
         use std::os::unix::fs::DirBuilderExt;
         let fixture = DiscoveryFixture::new()?;
         let check = |version| retained_bootstrap_layout(&fixture.root, true, version);
@@ -4097,22 +5153,24 @@ mod tests {
 
     #[test]
     fn retained_discovery_rejects_unknown_entries_metadata_and_foreign_plan() -> Result<()> {
-        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::os::unix::fs::{PermissionsExt, symlink};
         let fixture = DiscoveryFixture::new()?;
         fixture.check()?;
         let extra = fixture.dir.join("owner-0/unknown");
         std::fs::write(&extra, b"x").unwrap();
         assert!(fixture.check().is_err());
         std::fs::remove_file(extra).unwrap();
-        assert!(check_retained_discovery(
-            &fixture.dir,
-            &fixture.native,
-            &fixture.root.join("foreign-original"),
-            &fixture.backend,
-            &fixture.statement,
-            w::Capacity::S18LabV1
-        )
-        .is_err());
+        assert!(
+            check_retained_discovery(
+                &fixture.dir,
+                &fixture.native,
+                &fixture.root.join("foreign-original"),
+                &fixture.backend,
+                &fixture.statement,
+                w::Capacity::S18LabV1
+            )
+            .is_err()
+        );
         let control = fixture.dir.join("control-0");
         std::fs::set_permissions(&control, std::fs::Permissions::from_mode(0o640)).unwrap();
         assert!(fixture.check().is_err());

@@ -1945,7 +1945,9 @@ fn authenticated_prepare_pauses_before_lock_and_fence_makes_it_stale() -> R {
 #[test]
 fn publication_terminal_replication_preserves_b_complete_history() -> R {
     let mut f = Fixture::new("terminal-replication")?;
-    let first = f.bootstrap()?;
+    let mut first_statement = f.statement(w::PUBLISH)?;
+    first_statement.native.command_kind = 2;
+    let first = f.commit(&first_statement)?;
     let first_id = wire(first.statement().identity())?;
     let terminal = f
         .s(0)?
@@ -1958,10 +1960,112 @@ fn publication_terminal_replication_preserves_b_complete_history() -> R {
             .len()
             == 4,
     )?;
+    let terminal_raw = terminal.encode()?;
+    let prefix_raw = f
+        .s(1)?
+        .publication_current(&f.d[1].credentials.read)?
+        .encode()?;
+    let mut action = laboratory::S23TerminalRetention {
+        attempt_index: 6,
+        pins: [[1; 32]; 8],
+        allow_already_exact: false,
+    };
+    action.pins[2] = laboratory::s23_terminal_sha256(&wire(terminal.statement.encode())?);
+    action.pins[3] = laboratory::s23_terminal_sha256(&terminal_raw);
+    action.pins[4] = laboratory::s23_terminal_sha256(&prefix_raw);
+    need(!laboratory::s23_terminal_precheck(
+        &f.pair,
+        &action,
+        &terminal_raw,
+        &terminal_raw,
+        &prefix_raw,
+    )?)?;
+    let projection = f
+        .s(1)?
+        .publication_terminal_retention_projection(&f.d[1].credentials.recovery)?;
+    need(
+        f.s(1)?
+            .publication_terminal_retention_projection(&f.d[1].credentials.read)
+            == Err(Error::Denied),
+    )?;
+    need(
+        f.s(1)?
+            .publication_terminal_retention_projection(&f.d[1].credentials.writer)
+            == Err(Error::Denied),
+    )?;
+    for index in [2, 3, 4] {
+        let mut wrong = action.clone();
+        wrong.pins[index][0] ^= 1;
+        need(
+            laboratory::s23_terminal_precheck(
+                &f.pair,
+                &wrong,
+                &terminal_raw,
+                &terminal_raw,
+                &prefix_raw,
+            )
+            .is_err(),
+        )?;
+    }
+    let mut reordered = v::Transaction::parse(&prefix_raw, &f.pair)?;
+    reordered.records.swap(0, 1);
+    let reordered = reordered.encode()?;
+    let mut wrong = action.clone();
+    wrong.pins[4] = laboratory::s23_terminal_sha256(&reordered);
+    need(
+        laboratory::s23_terminal_precheck(
+            &f.pair,
+            &wrong,
+            &terminal_raw,
+            &terminal_raw,
+            &reordered,
+        )
+        .is_err(),
+    )?;
+    let mut corrupt = prefix_raw.clone();
+    *corrupt.last_mut().ok_or(Error::Invalid)? ^= 1;
+    wrong.pins[4] = laboratory::s23_terminal_sha256(&corrupt);
+    need(
+        laboratory::s23_terminal_precheck(&f.pair, &wrong, &terminal_raw, &terminal_raw, &corrupt)
+            .is_err(),
+    )?;
+    need(
+        laboratory::s23_terminal_precheck(
+            &f.pair,
+            &action,
+            &terminal_raw,
+            &prefix_raw,
+            &prefix_raw,
+        )
+        .is_err(),
+    )?;
     let before = f.s(1)?.test_publication_oracle()?;
     f.s(1)?
         .publication_retain_terminal(&f.d[1].credentials.recovery, &terminal)?;
     need(f.s(1)?.test_publication_oracle()? == before)?;
+    need(
+        f.s(1)?
+            .publication_terminal_retention_projection(&f.d[1].credentials.recovery)?
+            == projection,
+    )?;
+    need(
+        laboratory::s23_terminal_precheck(
+            &f.pair,
+            &action,
+            &terminal_raw,
+            &terminal_raw,
+            &terminal_raw,
+        )
+        .is_err(),
+    )?;
+    action.allow_already_exact = true;
+    need(laboratory::s23_terminal_precheck(
+        &f.pair,
+        &action,
+        &terminal_raw,
+        &terminal_raw,
+        &terminal_raw,
+    )?)?;
     f.s(1)?
         .publication_retain_terminal(&f.d[1].credentials.recovery, &terminal)?;
     f.reopen()?;

@@ -838,7 +838,7 @@ fn s23_selected_coordinator_budget(
     const ROOT: &str =
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01/rescue-01";
     if capacity == Capacity::S18LabV1
-        && (matches!(op, 17 | 21)
+        && (matches!(op, 3 | 17 | 21)
             && endpoint.as_os_str() == std::path::Path::new(ROOT).join("p/c.sock").as_os_str()
             || matches!(op, 32 | 33)
                 && endpoint.as_os_str() == std::path::Path::new(ROOT).join("s/c.sock").as_os_str())
@@ -1524,7 +1524,7 @@ mod evidence_wire_tests {
             time::{Duration, Instant},
         };
         let root = Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01");
-        for op in [17, 21] {
+        for op in [3, 17, 21] {
             let budget = s23_selected_coordinator_budget(
                 &root.join("rescue-01/p/c.sock"),
                 op,
@@ -1540,7 +1540,7 @@ mod evidence_wire_tests {
             ] {
                 assert_eq!(
                     s23_selected_coordinator_budget(&root.join(name), op, Capacity::S18LabV1),
-                    Duration::from_secs(600)
+                    Duration::from_secs(if op == 3 { 900 } else { 600 })
                 );
             }
             assert_eq!(
