@@ -17,7 +17,13 @@ use cec_core::Id;
 use cec_crypto::{PaymentContext, RootMembership};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::{fs, os::unix::fs::DirBuilderExt, path::Path};
+use std::{
+    fs,
+    os::unix::fs::DirBuilderExt,
+    path::Path,
+    sync::{Arc, atomic::AtomicBool},
+    time::Instant,
+};
 use zeroize::Zeroizing;
 
 pub(crate) struct HistoryPaths<'a> {
@@ -217,6 +223,85 @@ pub(crate) fn advance(
     )
     .map_err(|_| WalletError::History)?;
     advance_completed(wallet, genesis, completed, paths.pages)
+}
+
+fn replay_error_class(error: &cec_abci::observer::ReplayError) -> &'static str {
+    use cec_abci::observer::ReplayError;
+    match error {
+        ReplayError::Native(_) => "NATIVE",
+        ReplayError::Ledger(_) => "LEDGER",
+        ReplayError::Evidence => "EVIDENCE",
+        ReplayError::ProtectedState => "PROTECTED_STATE",
+        ReplayError::PagedAttempt { .. } => "PAGED_ATTEMPT",
+        ReplayError::Observed { source, .. } => replay_error_class(source),
+    }
+}
+
+/// Selected-tail progression retains the caller's original absolute deadline.
+/// Each turn selects a genuine verified prefix through the existing coherent
+/// update; failure never turns a partial prefix into completion of the target.
+pub(crate) fn advance_until(
+    wallet: &mut WalletV2,
+    genesis: &ApplicationGenesis,
+    paths: &HistoryPaths<'_>,
+    end_height: u64,
+    deadline: Instant,
+) -> Result<VerifiedIncremental> {
+    let head = wallet.store.joint_head().map_err(|error| {
+        // WalletError Display is a closed, payload-free class, not Debug data.
+        eprintln!("S23_RECIPIENT_HISTORY stage=BEGIN class={error} to={end_height}");
+        error
+    })?;
+    let from = head.replay_height().map_err(|_| {
+        eprintln!("S23_RECIPIENT_HISTORY stage=BEGIN class=PROTECTED_STATE to={end_height}");
+        WalletError::History
+    })?;
+    let delta = end_height
+        .checked_sub(from)
+        .filter(|delta| (1..=crate::runtime_history::MAX_TURN).contains(delta))
+        .ok_or_else(|| {
+            eprintln!(
+                "S23_RECIPIENT_HISTORY stage=BEGIN class=TURN_BOUND from={from} to={end_height}"
+            );
+            WalletError::History
+        })?;
+    if Instant::now() >= deadline {
+        eprintln!(
+            "S23_RECIPIENT_HISTORY stage=BEGIN class=DEADLINE from={from} to={end_height} delta={delta}"
+        );
+        return Err(WalletError::History);
+    }
+    let start = incremental::begin_suffix(genesis, head, paths.pages).map_err(|error| {
+        let class = replay_error_class(&error);
+        eprintln!("S23_RECIPIENT_HISTORY stage=BEGIN class={class} from={from} to={end_height} delta={delta}");
+        WalletError::History
+    })?;
+    let completed = start
+        .replay_with_cancel(
+            genesis,
+            paths.pages,
+            paths.helper,
+            paths.engine_genesis,
+            paths.blocks,
+            end_height,
+            Arc::new(AtomicBool::new(false)),
+            deadline,
+        )
+        .map_err(|error| {
+            let class = replay_error_class(&error);
+            eprintln!("S23_RECIPIENT_HISTORY stage=REPLAY class={class} from={from} to={end_height} delta={delta}");
+            WalletError::History
+        })?;
+    if Instant::now() >= deadline {
+        eprintln!(
+            "S23_RECIPIENT_HISTORY stage=INSTALL class=DEADLINE from={from} to={end_height} delta={delta}"
+        );
+        return Err(WalletError::History);
+    }
+    advance_completed(wallet, genesis, completed, paths.pages).map_err(|error| {
+        eprintln!("S23_RECIPIENT_HISTORY stage=INSTALL class={error} from={from} to={end_height} delta={delta}");
+        error
+    })
 }
 
 pub(crate) fn advance_completed(

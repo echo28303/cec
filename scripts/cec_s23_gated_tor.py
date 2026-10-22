@@ -150,9 +150,10 @@ def recovery_profile(path, stage, session_index=None):
     tor.require(stage == 'recovery-observation' or stage in names, 'TOR_GATED_RECOVERY_STAGE')
     name = 'observer' if stage == 'recovery-observation' else names[stage]
     # Preserve every consumed attempt through READ11. Terminal7 retention
-    # uses runtime06; this filename selector grants no execution permit.
+    # uses runtime06 through receive18 and runtime07 for receive19. Staged
+    # receive20/cold21 use runtime08; this selector grants no execution permit.
     generation = ('01' if index <= 3 else '03' if index <= 5 else '04' if index <= 9
-                  else '05' if index <= 11 else '06')
+                  else '05' if index <= 11 else '06' if index <= 18 else '07' if index == 19 else '08')
     profile = {**PROFILES[name], 'selection': path, 'attempt_index': index,
                'attempt_id': f'storage-recovery-{index:04}', 'stage': stage,
                'control_name': f'gated-recovery-{index:04}', 'phase': name,

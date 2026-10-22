@@ -1021,6 +1021,8 @@ class Run:
             "native-runtime-gated-storage-recovery-04.json": "runtime-selection-review-gated-storage-recovery-04.json",
             "native-runtime-gated-storage-recovery-05.json": "runtime-selection-review-gated-storage-recovery-05.json",
             "native-runtime-gated-storage-recovery-06.json": "runtime-selection-review-gated-storage-recovery-06.json",
+            "native-runtime-gated-storage-recovery-07.json": "runtime-selection-review-gated-storage-recovery-07.json",
+            "native-runtime-gated-storage-recovery-08.json": "runtime-selection-review-gated-storage-recovery-08.json",
         }
         if path.name.startswith("native-runtime-rescue-renewed-"):
             require(path.name in renewed_reviews, "S23_RENEWED_RUNTIME_SELECTION")
@@ -1080,26 +1082,43 @@ class Run:
         self.runtime_selection = {"path": str(path), "sha256": expected_sha256,
                                   "owner_prompt_sha256": value["owner_prompt_sha256"]}
         if path.name in ("native-runtime-gated-completion-01.json", "native-runtime-gated-storage-recovery-01.json",
-                "native-runtime-gated-storage-recovery-03.json", "native-runtime-gated-storage-recovery-04.json", "native-runtime-gated-storage-recovery-05.json", "native-runtime-gated-storage-recovery-06.json"):
+                "native-runtime-gated-storage-recovery-03.json", "native-runtime-gated-storage-recovery-04.json", "native-runtime-gated-storage-recovery-05.json", "native-runtime-gated-storage-recovery-06.json", "native-runtime-gated-storage-recovery-07.json", "native-runtime-gated-storage-recovery-08.json"):
             validator_sha = review.get("gated_authority_validator_sha256")
             require(type(validator_sha) is str and re.fullmatch(r"[0-9a-f]{64}", validator_sha),
                     "S23_GATED_AUTHORITY_VALIDATOR_PIN")
             self.runtime_selection["gated_authority_validator_sha256"] = validator_sha
+            if path.name == "native-runtime-gated-storage-recovery-08.json":
+                self.checked_s23_authority_validator()
 
-    def require_s23_runtime_authority(self):
+    def checked_s23_authority_validator(self):
+        """Read-only current launch pin check; no RUNNING authority is needed.
+
+        Historical selections remain loadable for reports. Current native
+        preflight and the actual signing boundary share this exact check.
+        """
         if getattr(self, "runtime_selection", None) is None:
-            return
+            return None
         require(digest(Path(self.runtime_selection["path"])) == self.runtime_selection["sha256"],
                 "S23_RUNTIME_SELECTION_CHANGED")
         if Path(self.runtime_selection["path"]).name in (
                 "native-runtime-gated-completion-01.json", "native-runtime-gated-storage-recovery-01.json",
-                "native-runtime-gated-storage-recovery-03.json", "native-runtime-gated-storage-recovery-04.json", "native-runtime-gated-storage-recovery-05.json", "native-runtime-gated-storage-recovery-06.json"):
+                "native-runtime-gated-storage-recovery-03.json", "native-runtime-gated-storage-recovery-04.json", "native-runtime-gated-storage-recovery-05.json", "native-runtime-gated-storage-recovery-06.json", "native-runtime-gated-storage-recovery-07.json", "native-runtime-gated-storage-recovery-08.json"):
+            source = SUPPORT / "programs/CEC-PNDR/conformance/s23/gated_completion_authority.py"
+            require(digest(source) == self.runtime_selection.get("gated_authority_validator_sha256"),
+                    "S23_GATED_AUTHORITY_VALIDATOR_CHANGED")
+            return source
+        return None
+
+    def require_s23_runtime_authority(self):
+        if getattr(self, "runtime_selection", None) is None:
+            return
+        source = self.checked_s23_authority_validator()
+        if Path(self.runtime_selection["path"]).name in (
+                "native-runtime-gated-completion-01.json", "native-runtime-gated-storage-recovery-01.json",
+                "native-runtime-gated-storage-recovery-03.json", "native-runtime-gated-storage-recovery-04.json", "native-runtime-gated-storage-recovery-05.json", "native-runtime-gated-storage-recovery-06.json", "native-runtime-gated-storage-recovery-07.json", "native-runtime-gated-storage-recovery-08.json"):
             # This successor does not reactivate or reinterpret RESCUE-AUTHORITY.
             # The source-pinned pure validator replays the complete finite ledger.
             here = SUPPORT / "programs/CEC-PNDR/conformance/s23"
-            source = here / "gated_completion_authority.py"
-            require(digest(source) == self.runtime_selection.get("gated_authority_validator_sha256"),
-                    "S23_GATED_AUTHORITY_VALIDATOR_CHANGED")
             spec = importlib.util.spec_from_file_location("cec_lab_gated_authority", source)
             validator = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(validator)
@@ -1112,7 +1131,7 @@ class Run:
             value = validator.decode(raw)
             validator.validate(value)
             if Path(self.runtime_selection["path"]).name in (
-                    "native-runtime-gated-storage-recovery-01.json", "native-runtime-gated-storage-recovery-03.json", "native-runtime-gated-storage-recovery-04.json", "native-runtime-gated-storage-recovery-05.json", "native-runtime-gated-storage-recovery-06.json"):
+                    "native-runtime-gated-storage-recovery-01.json", "native-runtime-gated-storage-recovery-03.json", "native-runtime-gated-storage-recovery-04.json", "native-runtime-gated-storage-recovery-05.json", "native-runtime-gated-storage-recovery-06.json", "native-runtime-gated-storage-recovery-07.json", "native-runtime-gated-storage-recovery-08.json"):
                 event = validator.active_recovery_attempt(value)
                 require(raw == validator.encoded(value) and value["schema"] == validator.SCHEMA_V3
                         and event["stage"] in ("completion", "receive-accounting", "cold")

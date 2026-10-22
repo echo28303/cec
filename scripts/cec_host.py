@@ -510,6 +510,10 @@ def checked_s23_retained_runtime(manifest, selection, value):
             (root / "control/native-runtime-gated-storage-recovery-05.json", "runtime-selection-review-gated-storage-recovery-05.json"),
         str(root / "control/runtime-gated-storage-recovery-06.json"):
             (root / "control/native-runtime-gated-storage-recovery-06.json", "runtime-selection-review-gated-storage-recovery-06.json"),
+        str(root / "control/runtime-gated-storage-recovery-07.json"):
+            (root / "control/native-runtime-gated-storage-recovery-07.json", "runtime-selection-review-gated-storage-recovery-07.json"),
+        str(root / "control/runtime-gated-storage-recovery-08.json"):
+            (root / "control/native-runtime-gated-storage-recovery-08.json", "runtime-selection-review-gated-storage-recovery-08.json"),
     }
     need(value["path"] in bindings, "HOST_RETAINED_RUNTIME_SCOPE")
     config_path = Path(value["path"])

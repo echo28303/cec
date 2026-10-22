@@ -41,6 +41,30 @@ fn wallet_error(stage: &'static str, error: crate::WalletError) -> &'static str 
     stage
 }
 
+/// Bound each selected-tail replay to the existing verifier turn limit and the
+/// same phase deadline. A stopped prefix can resume only from its selected view.
+fn selected_recipient_history_turns(
+    start: u64,
+    target: u64,
+    deadline: Instant,
+    mut advance: impl FnMut(u64, Instant) -> Check<u64>,
+) -> Check {
+    need(start <= target, "S23_REENTRY_RECIPIENT_HISTORY_CHANGED")?;
+    need(Instant::now() < deadline, "S23_RECIPIENT_HISTORY_DEADLINE")?;
+    let mut current = start;
+    while current < target {
+        need(Instant::now() < deadline, "S23_RECIPIENT_HISTORY_DEADLINE")?;
+        let next = current
+            .checked_add((target - current).min(crate::runtime_history::MAX_TURN))
+            .ok_or("S23_RECIPIENT_HISTORY_HEIGHT")?;
+        let selected = advance(next, deadline)?;
+        need(selected == next, "S23_RECIPIENT_HISTORY_PROGRESS")?;
+        need(Instant::now() < deadline, "S23_RECIPIENT_HISTORY_DEADLINE")?;
+        current = selected;
+    }
+    Ok(())
+}
+
 /// Retained phase artifacts are immutable evidence. Re-entry may consume exact
 /// bytes again, but neither a missing marker nor a partial file permits reset.
 pub(super) fn retain_exact(path: &Path, bytes: &[u8]) -> Check {
@@ -1867,13 +1891,27 @@ impl Adapter {
                 .try_into()
                 .map_err(|_| "S18_FINAL_HEIGHT")?,
         );
-        if !selected_completion_tail || r.view.height() < height {
+        if !selected_completion_tail {
             self.advance(&mut r, height)?;
         } else {
-            need(
-                r.view.height() == height,
-                "S23_REENTRY_RECIPIENT_HISTORY_CHANGED",
-            )?;
+            let deadline = protect::coordinator_parent_deadline()
+                .ok_or("S23_RECIPIENT_HISTORY_DEADLINE_REQUIRED")?;
+            selected_recipient_history_turns(r.view.height(), height, deadline, |next, end| {
+                r.view = pndr_import_history::advance_until(
+                    &mut r.wallet,
+                    &self.f.genesis,
+                    &HistoryPaths {
+                        helper: &self.f.helper,
+                        engine_genesis: &self.engine,
+                        blocks: &self.blocks,
+                        pages: &r.root.join("public-pages"),
+                    },
+                    next,
+                    end,
+                )
+                .map_err(|_| "S18_VERIFIED_HISTORY")?;
+                Ok(r.view.height())
+            })?;
         }
         let id = r
             .wallet
@@ -2109,6 +2147,51 @@ fn invoke_pinned_worker_with_budget(
         "S18_ORIGINAL_DISCOVERY_RESULT",
     )
 }
+#[test]
+fn selected_recipient_history_turns_bound_progress_resume_and_deadline() {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut selected = 0;
+    let mut turns = Vec::new();
+    let failed = selected_recipient_history_turns(selected, 3866, deadline, |next, end| {
+        assert_eq!(end, deadline);
+        turns.push(next);
+        if next == 3866 {
+            return Err("FIXTURE_SECOND_TURN_FAILED");
+        }
+        selected = next;
+        Ok(selected)
+    });
+    assert_eq!(failed, Err("FIXTURE_SECOND_TURN_FAILED"));
+    assert_eq!(turns, [2048, 3866]);
+    assert_eq!(selected, 2048);
+    turns.clear();
+    selected_recipient_history_turns(selected, 3866, deadline, |next, end| {
+        assert_eq!(end, deadline);
+        turns.push(next);
+        selected = next;
+        Ok(selected)
+    })
+    .unwrap();
+    assert_eq!(turns, [3866]);
+    assert_eq!(selected, 3866);
+    // Neither a rewind nor a callback returning an unselected/nonprogressing
+    // height can satisfy the captured target. An expired scope starts no turn.
+    assert!(
+        selected_recipient_history_turns(3866, 2048, deadline, |_, _| {
+            panic!("rewind must not dispatch")
+        })
+        .is_err()
+    );
+    assert!(selected_recipient_history_turns(0, 3866, deadline, |_, _| Ok(0)).is_err());
+    assert!(selected_recipient_history_turns(0, 3866, deadline, |next, _| Ok(next - 1)).is_err());
+    assert!(
+        selected_recipient_history_turns(0, 3866, Instant::now(), |_, _| {
+            panic!("expired deadline must not dispatch")
+        })
+        .is_err()
+    );
+}
+
 #[test]
 fn retained_phase_artifacts_require_exact_bytes_and_closed_worker_capture() {
     use std::os::unix::fs::PermissionsExt;
