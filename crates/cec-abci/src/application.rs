@@ -838,3 +838,6 @@ mod swap_proposal_tests;
 mod efficiency_02_reference;
 #[cfg(test)]
 mod efficiency_02_tests;
+
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+mod efficiency_03_tests;

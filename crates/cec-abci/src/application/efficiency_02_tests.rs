@@ -9,11 +9,11 @@ use cec_ledger::PreparedCheckpoint;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{fs, path::PathBuf, time::Instant};
-struct Fixture {
+pub(super) struct Fixture {
     descriptor: Vec<u8>,
     metadata: Vec<u8>,
     bundles: Vec<u8>,
-    entries: Vec<Vec<u8>>,
+    pub(super) entries: Vec<Vec<u8>>,
     alternate: Vec<u8>,
     pndr: bool,
 }
@@ -79,7 +79,7 @@ fn initialize(
 }
 
 impl Fixture {
-    fn load(pndr: bool) -> Self {
+    pub(super) fn load(pndr: bool) -> Self {
         let root = PathBuf::from(
             std::env::var_os("CEC_EFFICIENCY_02_FIXTURE_ROOT").expect("exact public fixture root"),
         );
@@ -127,7 +127,7 @@ impl Fixture {
             pndr,
         }
     }
-    fn ledger(&self, crypto: &NativeCrypto) -> Ledger {
+    pub(super) fn ledger(&self, crypto: &NativeCrypto) -> Ledger {
         initialize(
             crypto,
             &self.descriptor,
@@ -138,7 +138,7 @@ impl Fixture {
     }
 }
 
-fn application(ledger: &Ledger, crypto: Arc<NativeCrypto>) -> CecApplication {
+pub(super) fn application(ledger: &Ledger, crypto: Arc<NativeCrypto>) -> CecApplication {
     CecApplication::from_public_snapshot_for_test(
         Arc::new(ApplicationGenesis::from_verified_ledger_for_test(
             ledger.clone(),
@@ -150,7 +150,7 @@ fn application(ledger: &Ledger, crypto: Arc<NativeCrypto>) -> CecApplication {
     )
     .unwrap()
 }
-fn request(entries: &[Vec<u8>], bound: usize) -> RequestPrepareProposal {
+pub(super) fn request(entries: &[Vec<u8>], bound: usize) -> RequestPrepareProposal {
     RequestPrepareProposal {
         height: 1,
         max_tx_bytes: bound as i64,
@@ -171,14 +171,18 @@ fn selected(
     };
     response.txs.into_iter().map(|x| x.to_vec()).collect()
 }
-fn cached(app: &CecApplication, ledger: &Ledger, entries: &[Vec<u8>]) -> PreparedCheckpoint {
+pub(super) fn cached(
+    app: &CecApplication,
+    ledger: &Ledger,
+    entries: &[Vec<u8>],
+) -> PreparedCheckpoint {
     app.candidates
         .lock()
         .unwrap()
         .get(ledger, 1, entries)
         .expect("fully prepared candidate")
 }
-fn assert_ledger(a: &Ledger, b: &Ledger) {
+pub(super) fn assert_ledger(a: &Ledger, b: &Ledger) {
     assert_eq!(a.block_context(), b.block_context());
     assert_eq!(a.context(), b.context());
     assert_eq!(a.genesis_hash(), b.genesis_hash());
@@ -203,7 +207,7 @@ fn assert_ledger(a: &Ledger, b: &Ledger) {
         assert_eq!(x.payment().bytes(), y.payment().bytes());
     }
 }
-fn assert_prepared(a: &PreparedCheckpoint, b: &PreparedCheckpoint, parent: &Ledger) {
+pub(super) fn assert_prepared(a: &PreparedCheckpoint, b: &PreparedCheckpoint, parent: &Ledger) {
     assert_eq!(a.block_context(), b.block_context());
     assert_eq!(a.context(), b.context());
     assert_eq!(a.height(), b.height());
@@ -433,10 +437,11 @@ fn measure(
         offered + if reference { selected_count } else { 0 }
     );
     if fixture.pndr {
-        assert_eq!(after.proof_checks - before.proof_checks, requests);
+        let native_jobs = if warm { 0 } else { offered };
+        assert_eq!(after.proof_checks - before.proof_checks, native_jobs);
         assert_eq!(
             after.authorization_checks - before.authorization_checks,
-            requests * 3
+            native_jobs * 3
         );
     } else {
         assert_eq!(
@@ -448,7 +453,7 @@ fn measure(
     let strict = parent.prepare(crypto, 1, &entries).unwrap();
     assert_prepared(&prepared, &strict, &parent);
     let row = json!({"profile":if fixture.pndr {"PndrPublic"}else{"Legacy"},
-        "arm":if reference {"baseline"}else{"candidate"},"workers":workers,
+        "arm":if reference {"same_service_selection_reference"}else{"candidate"},"workers":workers,
         "cache_regime":if warm {"warm"}else{"cold"},"offered_distinct":offered,"selected":selected_count,
         "entry_verification_requests":requests,"second_pass_requests":requests-offered,
         "proof_checks":after.proof_checks-before.proof_checks,
@@ -487,7 +492,7 @@ fn suite(pndr: bool) {
                             .push(row["wall_ns"].as_str().unwrap().parse::<u128>().unwrap());
                     }
                 }
-                for (arm, values) in ["baseline", "candidate"]
+                for (arm, values) in ["same_service_selection_reference", "candidate"]
                     .into_iter()
                     .zip(timings.iter_mut())
                 {

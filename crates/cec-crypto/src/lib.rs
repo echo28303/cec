@@ -523,8 +523,6 @@ pub struct NativeCrypto {
     proving_key: ProvingKey,
     verifying_key: VerifyingKey,
     verification: VerificationService,
-    #[cfg(feature = "pndr-public-candidate")]
-    public_verification: pndr_public::VerificationCache,
     #[cfg(feature = "pndr-ledger-candidate")]
     checked_base: bool,
     #[cfg(feature = "pndr-ledger-candidate")]
@@ -544,8 +542,6 @@ impl NativeCrypto {
             proving_key,
             verifying_key,
             verification: VerificationService::default(),
-            #[cfg(feature = "pndr-public-candidate")]
-            public_verification: pndr_public::VerificationCache::default(),
             #[cfg(feature = "pndr-ledger-candidate")]
             checked_base: false,
             #[cfg(feature = "pndr-ledger-candidate")]
@@ -642,8 +638,6 @@ impl NativeCrypto {
             return Err(CryptoError::VerificationExecution);
         }
         self.verification = VerificationService::new(workers, queued);
-        #[cfg(feature = "pndr-public-candidate")]
-        self.public_verification.clear();
         Ok(())
     }
     pub fn verification_workers(&self) -> usize {

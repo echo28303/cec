@@ -417,8 +417,9 @@ pub struct CheckedPolicy<'a> {
 }
 impl CheckedPolicy<'_> {
     /// Public monetary effects only. No private capture, mailbox, Bundle or key input.
-    /// Immutable successes use a separate one-entry cache; current roots are
-    /// checked on every call before evidence reuse.
+    /// Immutable native verification evidence shares the bounded service with
+    /// legacy payments, under a distinct typed and fully bound cache identity.
+    /// Canonical/context and current-root checks still run on every call.
     pub fn verify<Rt: RootMembership + ?Sized>(&self, bytes: &[u8], roots: &Rt) -> R<Verified> {
         verify_lane(
             &self.profile.native,
@@ -487,25 +488,66 @@ pub(crate) fn verify_lane<Rt: RootMembership + ?Sized>(
     roots: &Rt,
     lane: Lane,
 ) -> R<Verified> {
+    verify_lane_inner(native, context, genesis, bytes, roots, lane, true)
+}
+
+/// Uncached strict verification used for differential component qualification.
+/// It is independent of positive entries and in-progress computations.
+#[cfg(test)]
+pub(crate) fn verify_lane_cold<Rt: RootMembership + ?Sized>(
+    native: &NativeCrypto,
+    context: &PaymentContext,
+    genesis: &[u8; 32],
+    bytes: &[u8],
+    roots: &Rt,
+    lane: Lane,
+) -> R<Verified> {
+    verify_lane_inner(native, context, genesis, bytes, roots, lane, false)
+}
+
+fn verify_lane_inner<Rt: RootMembership + ?Sized>(
+    native: &NativeCrypto,
+    context: &PaymentContext,
+    genesis: &[u8; 32],
+    bytes: &[u8],
+    roots: &Rt,
+    lane: Lane,
+    reuse: bool,
+) -> R<Verified> {
     native.verification.request();
     let c = parse_context(bytes, context, genesis)?;
-    let e = &c.effects;
     native.verification.state_recheck();
-    if !roots.contains_root(&e.anchor) {
+    if !roots.contains_root(&c.effects.anchor) {
         return Err(Reject::Anchor);
     }
-    // Only immutable cryptographic evidence is reusable. Canonical context and
-    // the caller's current root membership have already been checked above.
-    if let Some(verified) = native.public_verification.get(bytes, context, genesis) {
-        return Ok(verified);
-    }
-    let _permit = native.verification.permit(lane).map_err(|e| {
-        if e == CryptoError::VerificationBusy {
-            Reject::Busy
-        } else {
-            Reject::Execution
-        }
-    })?;
+    let job = |owned| {
+        verify_native(native, &c)?;
+        Ok(NativeEvidence { bytes: owned })
+    };
+    let evidence = if reuse {
+        native
+            .verification
+            .verify_pndr(bytes, context, *genesis, lane, job)?
+    } else {
+        native.verification.verify_pndr_cold(bytes, lane, job)?
+    };
+    Ok(Verified {
+        effects: c.effects,
+        tid: transaction_id(&evidence.bytes),
+        #[cfg(feature = "pndr-ledger-candidate")]
+        bytes: evidence.bytes,
+    })
+}
+
+/// Only successful direct native proof and every authorization can create this
+/// opaque token. It contains no legacy Bundle or private delivery information.
+#[derive(Clone)]
+pub(super) struct NativeEvidence {
+    bytes: std::sync::Arc<[u8]>,
+}
+
+fn verify_native(native: &NativeCrypto, c: &Candidate) -> R<()> {
+    let e = &c.effects;
     let ad = c.digest();
     for (i, a) in e.actions.iter().enumerate() {
         let rk = redpallas::VerificationKey::<redpallas::SpendAuth>::try_from(a.rk)
@@ -527,15 +569,7 @@ pub(crate) fn verify_lane<Rt: RootMembership + ?Sized>(
     let verified = direct_proof(e, &c.proof, &native.verifying_key);
     native.verification.proof_elapsed(started.elapsed());
     verified?;
-    let verified = Verified {
-        effects: c.effects,
-        tid: transaction_id(bytes),
-        bytes: std::sync::Arc::from(bytes),
-    };
-    native
-        .public_verification
-        .store(context, genesis, &verified);
-    Ok(verified)
+    Ok(())
 }
 
 #[cfg(feature = "pndr-ledger-candidate")]
@@ -584,46 +618,11 @@ impl From<Verified> for crate::CheckedPayment {
 /// Conversion into the common effect remains public-only; no legacy Bundle is constructed.
 #[derive(Clone)]
 pub struct Verified {
+    #[cfg(feature = "pndr-ledger-candidate")]
     bytes: std::sync::Arc<[u8]>,
     effects: Effects,
     tid: [u8; 32],
 }
-// Bounded to one genuine success per fixed NativeCrypto identity. This cache
-// conveys no root membership, inclusion, ownership or spendability evidence.
-// Poisoning merely disables this optimization; verification remains cold.
-#[derive(Default)]
-pub(crate) struct VerificationCache {
-    entry: std::sync::Mutex<Option<VerificationEntry>>,
-}
-struct VerificationEntry {
-    context: PaymentContext,
-    genesis: [u8; 32],
-    verified: Verified,
-}
-impl VerificationCache {
-    fn get(&self, bytes: &[u8], context: &PaymentContext, genesis: &[u8; 32]) -> Option<Verified> {
-        let guard = self.entry.lock().ok()?;
-        let entry = guard.as_ref()?;
-        (entry.context == *context
-            && entry.genesis == *genesis
-            && entry.verified.bytes.as_ref() == bytes)
-            .then(|| entry.verified.clone())
-    }
-    fn store(&self, context: &PaymentContext, genesis: &[u8; 32], verified: &Verified) {
-        if let Ok(mut guard) = self.entry.lock() {
-            *guard = Some(VerificationEntry {
-                context: context.clone(),
-                genesis: *genesis,
-                verified: verified.clone(),
-            });
-        }
-    }
-    pub(crate) fn clear(&mut self) {
-        // Exclusive reconfiguration also recovers a poisoned optimization lock.
-        self.entry = std::sync::Mutex::new(None);
-    }
-}
-
 impl Verified {
     pub fn effects(&self) -> &Effects {
         &self.effects
@@ -699,6 +698,10 @@ mod immutable_cache_tests {
         // Existing public fixtures contain genuine proofs; this test generates
         // no proof, signing material, private wallet or financial-state token.
         let mut profile = CheckedProfile::new().unwrap();
+        // Exercise the shared bounded service at a reduced test-only capacity.
+        // Startup remains checked; no independent positive cache is installed.
+        profile.native.verification =
+            crate::verification::VerificationService::with_cache_limits(1, 1, 1);
         let (bytes, context, genesis, root) = fixture(include_bytes!(
             "../../../artifacts/pndr-public-v1/vector-1.json"
         ));
@@ -714,14 +717,18 @@ mod immutable_cache_tests {
             let cold = profile.native.verification_stats();
             assert_eq!(cold.proof_checks, before.proof_checks + 1);
             assert_eq!(cold.authorization_checks, before.authorization_checks + 3);
+            assert_eq!(cold.cache_items, 1);
+            assert!(cold.retained_bytes <= cold.retained_limit);
             assert_eq!(policy.verify(&bytes, &roots).unwrap().tid(), verified.tid());
             let warm = profile.native.verification_stats();
             assert_eq!(warm.proof_checks, cold.proof_checks);
             assert_eq!(warm.authorization_checks, cold.authorization_checks);
+            assert_eq!(warm.hits, cold.hits + 1);
             assert_eq!(roots.calls.get(), 2);
             // A warmed success must never retain the earlier root decision.
             roots.allowed.set(false);
             assert!(matches!(policy.verify(&bytes, &roots), Err(Reject::Anchor)));
+            assert_eq!(profile.native.verification_stats().hits, warm.hits);
             roots.allowed.set(true);
             assert_eq!(policy.verify(&bytes, &roots).unwrap().tid(), verified.tid());
             assert_eq!(roots.calls.get(), 4);
@@ -733,29 +740,24 @@ mod immutable_cache_tests {
                     2 => foreign.profile_id[0] ^= 1,
                     _ => foreign.fee += 1,
                 }
-                assert!(
-                    profile
-                        .native
-                        .public_verification
-                        .get(&bytes, &foreign, &genesis)
-                        .is_none()
-                );
+                let before_foreign = profile.native.verification_stats();
                 assert!(
                     profile
                         .policy(foreign, genesis)
                         .and_then(|p| p.verify(&bytes, &roots))
                         .is_err()
                 );
+                let after_foreign = profile.native.verification_stats();
+                assert_eq!(after_foreign.hits, before_foreign.hits);
+                assert_eq!(after_foreign.proof_checks, before_foreign.proof_checks);
+                assert_eq!(
+                    after_foreign.authorization_checks,
+                    before_foreign.authorization_checks
+                );
             }
             let mut foreign_genesis = genesis;
             foreign_genesis[0] ^= 1;
-            assert!(
-                profile
-                    .native
-                    .public_verification
-                    .get(&bytes, &context, &foreign_genesis)
-                    .is_none()
-            );
+            let before_genesis = profile.native.verification_stats();
             assert!(matches!(
                 profile
                     .policy(context.clone(), foreign_genesis)
@@ -763,16 +765,16 @@ mod immutable_cache_tests {
                     .verify(&bytes, &roots),
                 Err(Reject::ConfigGenesis)
             ));
+            let after_genesis = profile.native.verification_stats();
+            assert_eq!(after_genesis.hits, before_genesis.hits);
+            assert_eq!(after_genesis.proof_checks, before_genesis.proof_checks);
+            assert_eq!(
+                after_genesis.authorization_checks,
+                before_genesis.authorization_checks
+            );
             let before_failure = profile.native.verification_stats();
             let mut changed = bytes.clone();
             *changed.last_mut().unwrap() ^= 1; // Canonical bytes, invalid binding authorization.
-            assert!(
-                profile
-                    .native
-                    .public_verification
-                    .get(&changed, &context, &genesis)
-                    .is_none()
-            );
             for _ in 0..2 {
                 assert!(matches!(
                     policy.verify(&changed, &roots),
@@ -785,6 +787,9 @@ mod immutable_cache_tests {
                 before_failure.authorization_checks + 6
             );
             assert_eq!(after_failure.proof_checks, before_failure.proof_checks);
+            assert_eq!(after_failure.misses, before_failure.misses + 2);
+            assert_eq!(after_failure.hits, before_failure.hits);
+            assert_eq!(after_failure.cache_items, 1);
             // Failures are not cached and do not evict the genuine success.
             assert_eq!(policy.verify(&bytes, &roots).unwrap().tid(), verified.tid());
             let after_good = profile.native.verification_stats();
@@ -793,6 +798,7 @@ mod immutable_cache_tests {
                 after_failure.authorization_checks
             );
             assert_eq!(after_good.proof_checks, after_failure.proof_checks);
+            assert_eq!(after_good.hits, after_failure.hits + 1);
             assert_eq!(after_good.active, 0);
         }
         #[cfg(feature = "pndr-ledger-candidate")]
@@ -825,31 +831,59 @@ mod immutable_cache_tests {
             profile.native.verification_stats().proof_checks,
             before_second.proof_checks + 1
         );
-        // Exactly one successful candidate is retained; independent scope and
-        // bytes replace rather than accumulate positive evidence.
-        assert!(
-            profile
-                .native
-                .public_verification
-                .get(&bytes, &context, &genesis)
-                .is_none()
+        // A second genuine success evicts the first from the shared service's
+        // one-entry test capacity. Verify behavior through the public path and
+        // charged-service counters, without inspecting a separate cache.
+        let second_cold = profile.native.verification_stats();
+        assert_eq!(second_cold.cache_items, 1);
+        assert_eq!(second_cold.evictions, before_second.evictions + 1);
+        assert!(second_cold.retained_bytes <= second_cold.retained_limit);
+        profile
+            .policy(second_context.clone(), second_genesis)
+            .unwrap()
+            .verify(&second, &[second_root])
+            .unwrap();
+        let second_warm = profile.native.verification_stats();
+        assert_eq!(second_warm.proof_checks, second_cold.proof_checks);
+        assert_eq!(
+            second_warm.authorization_checks,
+            second_cold.authorization_checks
         );
-        assert!(
-            profile
-                .native
-                .public_verification
-                .get(&second, &second_context, &second_genesis)
-                .is_some()
+        assert_eq!(second_warm.hits, second_cold.hits + 1);
+        profile
+            .policy(context, genesis)
+            .unwrap()
+            .verify(&bytes, &roots)
+            .unwrap();
+        let first_rechecked = profile.native.verification_stats();
+        assert_eq!(first_rechecked.proof_checks, second_warm.proof_checks + 1);
+        assert_eq!(
+            first_rechecked.authorization_checks,
+            second_warm.authorization_checks + 3
         );
+        assert_eq!(first_rechecked.evictions, second_warm.evictions + 1);
+        assert_eq!(first_rechecked.cache_items, 1);
+        assert!(first_rechecked.retained_bytes <= first_rechecked.retained_limit);
         profile.native.configure_verification(1, 1).unwrap();
-        assert!(
-            profile
-                .native
-                .public_verification
-                .entry
-                .lock()
-                .unwrap()
-                .is_none()
+        let reconfigured = profile.native.verification_stats();
+        assert_eq!(reconfigured.cache_items, 0);
+        assert_eq!(reconfigured.retained_bytes, 0);
+        assert_eq!(reconfigured.active, 0);
+        // Reconfiguration clears immutable evidence, requiring native work again.
+        profile
+            .policy(second_context, second_genesis)
+            .unwrap()
+            .verify(&second, &[second_root])
+            .unwrap();
+        let after_reconfiguration = profile.native.verification_stats();
+        assert_eq!(
+            after_reconfiguration.proof_checks,
+            reconfigured.proof_checks + 1
         );
+        assert_eq!(
+            after_reconfiguration.authorization_checks,
+            reconfigured.authorization_checks + 3
+        );
+        assert_eq!(after_reconfiguration.active, 0);
     }
 }
