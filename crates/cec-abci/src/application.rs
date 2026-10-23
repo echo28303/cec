@@ -102,7 +102,7 @@ fn require<T>(result: Result<T, impl std::fmt::Display>) -> T {
     }
 }
 
-fn reject_or_stop(error: LedgerError) {
+fn reject_or_stop(error: &LedgerError) {
     if matches!(
         error,
         LedgerError::ResourceLimit
@@ -305,7 +305,7 @@ impl Application for CecApplication {
         let code = match result {
             Ok(_) => 0,
             Err(error) => {
-                reject_or_stop(error);
+                reject_or_stop(&error);
                 1
             }
         };
@@ -339,15 +339,14 @@ impl Application for CecApplication {
         }
         offered.truncate(limits.max_checkpoint_transactions.saturating_mul(4));
         let raw = offered
-            .iter()
+            .into_iter()
             .map(|entry| entry.to_vec())
             .collect::<Vec<_>>();
-        let checked = snapshot.validate_checkpoint_candidates_with_context(&crypto, context, &raw);
-        let mut candidates = offered
-            .into_iter()
-            .zip(checked)
-            .filter_map(|(bytes, result)| match result {
-                Ok(entry) => Some((entry.entry_id(), bytes, entry)),
+        let checked = snapshot.proposal_candidates_with_context(&crypto, context, raw);
+        let mut candidates = checked
+            .iter()
+            .filter_map(|(index, bytes, result)| match result {
+                Ok(entry) => Some((entry.entry_id(), bytes, entry, index)),
                 Err(error) => {
                     reject_or_stop(error);
                     None
@@ -358,7 +357,7 @@ impl Application for CecApplication {
             terminal_priority(a.2.swap_control())
                 .cmp(&terminal_priority(b.2.swap_control()))
                 .then(a.0.cmp(&b.0))
-                .then(a.1.cmp(&b.1))
+                .then(a.1.cmp(b.1))
         });
         let mut ids = BTreeSet::new();
         let mut nullifiers = BTreeSet::new();
@@ -371,7 +370,7 @@ impl Application for CecApplication {
         let mut bytes = 0_usize;
         let mut native_bytes = 0_usize;
         let mut selected = Vec::new();
-        for (id, entry, checked) in candidates {
+        for (id, entry, checked, index) in candidates {
             if selected.len() == limits.max_checkpoint_transactions {
                 break;
             }
@@ -464,20 +463,18 @@ impl Application for CecApplication {
             ids.insert(id);
             bytes = next_bytes;
             native_bytes = next_native;
-            selected.push((id, entry));
+            selected.push((id, entry, index));
         }
         // Priority controls admission only. Consensus retains canonical ID order.
-        selected.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        selected.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(b.1)));
+        let indices = selected.iter().map(|entry| entry.2).collect::<Vec<_>>();
+        // Copy only the selected response bytes; trust remains inside the batch.
         let selected = selected
             .into_iter()
-            .map(|(_, entry)| entry)
+            .map(|(_, entry, _)| entry.to_vec().into())
             .collect::<Vec<_>>();
-        let raw = selected
-            .iter()
-            .map(|entry| entry.to_vec())
-            .collect::<Vec<_>>();
-        // Verify the full selected batch, including arithmetic/root semantics.
-        let prepared = require(snapshot.prepare_with_context(&crypto, context, &raw));
+        // Retain final preflight, ordered state fold and checkpoint materialization.
+        let prepared = require(checked.prepare_selected(&indices));
         require(
             self.candidates
                 .lock()
@@ -523,7 +520,7 @@ impl Application for CecApplication {
                             true
                         }
                         Err(error) => {
-                            reject_or_stop(error);
+                            reject_or_stop(&error);
                             false
                         }
                     }
@@ -663,6 +660,36 @@ mod p1_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn efficiency_02_fatal_validation_errors_stop() {
+        if let Ok(case) = std::env::var("CEC_EFFICIENCY_02_FATAL_CASE") {
+            let error = match case.as_str() {
+                "resource" => LedgerError::ResourceLimit,
+                "profile" => cec_crypto::CryptoError::ProfileMismatch.into(),
+                "missing" => cec_crypto::CryptoError::MissingProfile.into(),
+                "busy" => cec_crypto::CryptoError::VerificationBusy.into(),
+                "execution" => cec_crypto::CryptoError::VerificationExecution.into(),
+                _ => panic!("unknown child case"),
+            };
+            reject_or_stop(&error);
+            panic!("fatal validation error was downgraded");
+        }
+        for case in ["resource", "profile", "missing", "busy", "execution"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "application::tests::efficiency_02_fatal_validation_errors_stop",
+                    "--exact",
+                ])
+                .env("CEC_EFFICIENCY_02_FATAL_CASE", case)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(78), "{case}");
+        }
+        // Ordinary invalid offers still return to filtering.
+        reject_or_stop(&LedgerError::Order);
+        reject_or_stop(&cec_crypto::CryptoError::InvalidProof.into());
+    }
+
     #[test]
     fn native_protobuf_transaction_size_counts_length_boundaries() {
         for length in [0, 1, 127, 128, 16383, 16384] {
@@ -806,3 +833,8 @@ mod consensus_time_tests {
 
 #[cfg(test)]
 mod swap_proposal_tests;
+
+#[cfg(test)]
+mod efficiency_02_reference;
+#[cfg(test)]
+mod efficiency_02_tests;

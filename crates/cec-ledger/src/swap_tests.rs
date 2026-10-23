@@ -83,6 +83,11 @@ fn apply(
     entries: &[Vec<u8>],
 ) -> PreparedCheckpoint {
     let p = l.prepare_with_context(c, b, entries).unwrap();
+    let reused = l
+        .proposal_candidates_with_context(c, b, entries.to_vec())
+        .prepare_selected(&(0..entries.len()).collect::<Vec<_>>())
+        .unwrap();
+    crate::efficiency_02_tests::assert_equivalent(l, &p, &reused);
     l.activate(&p).unwrap();
     p
 }

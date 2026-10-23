@@ -1,9 +1,9 @@
 //! Deterministic, native-verified CEC genesis and checkpoint transitions.
 //! No network, database, clock, local reservations, worker cache or peer fetch.
 pub mod descriptor;
+pub mod genesis_import_observation;
 #[cfg(feature = "pndr-local-network-candidate")]
 pub mod local_authorization;
-pub mod genesis_import_observation;
 pub mod page_store;
 pub mod paged_state;
 mod recovery_v2;
@@ -50,6 +50,8 @@ pub enum LedgerError {
     Height,
     #[error("INVALID_TRANSACTION_ORDER")]
     Order,
+    #[error("INVALID_PROPOSAL_SELECTION")]
+    Selection,
     #[error("ALREADY_CHECKPOINTED")]
     Spent,
     #[error("CHECKPOINT_CAPACITY_EXCEEDED")]
@@ -330,6 +332,107 @@ pub struct Ledger {
     genesis: Arc<Vec<VerifiedGenesis>>,
     genesis_artifacts: Arc<GenesisArtifacts>,
     state: State,
+}
+
+/// Independently checked offers for one proposal, inseparably paired with their
+/// exact owned bytes and their originating immutable ledger and block context.
+/// This is local, consuming evidence: it is neither cloneable nor serializable,
+/// and cannot be supplied to another ledger or a different block context.
+/// Read-only checked metadata is useful for selection but grants no prepare API.
+///
+/// External code cannot construct or replace checked evidence:
+/// ```compile_fail
+/// use cec_ledger::ProposalCandidates;
+/// fn forge() { let _ = ProposalCandidates { ledger: todo!(), block: todo!(), entries: vec![] }; }
+/// ```
+/// Exact bytes are immutable while retained by the batch:
+/// ```compile_fail
+/// use cec_ledger::ProposalCandidates;
+/// fn alter(batch: &ProposalCandidates<'_>) { batch.iter().next().unwrap().1[0] ^= 1; }
+/// ```
+/// Preparation consumes the batch, so it cannot become a reusable cache:
+/// ```compile_fail
+/// use cec_ledger::ProposalCandidates;
+/// fn reuse(batch: ProposalCandidates<'_>) {
+///     let _ = batch.prepare_selected(&[]);
+///     let _ = batch.prepare_selected(&[]);
+/// }
+/// ```
+/// The originating ledger cannot be activated while checked evidence borrows it:
+/// ```compile_fail
+/// use cec_ledger::{Ledger, BlockContext};
+/// use cec_crypto::NativeCrypto;
+/// fn change(ledger: &mut Ledger, crypto: &NativeCrypto) {
+///     let batch = ledger.proposal_candidates_with_context(crypto, BlockContext::legacy(1), vec![]);
+///     let prepared = ledger.prepare(crypto, 1, &[]).unwrap();
+///     ledger.activate(&prepared).unwrap();
+///     let _ = batch.prepare_selected(&[]);
+/// }
+/// ```
+/// No foreign ledger, context, replacement raw bytes or checked results can be
+/// passed when selecting:
+/// ```compile_fail
+/// use cec_ledger::{ProposalCandidates, Ledger, BlockContext};
+/// fn rebind(batch: ProposalCandidates<'_>, other: &Ledger) {
+///     let _ = batch.prepare_selected(other, BlockContext::legacy(2), &[vec![0]], &[]);
+/// }
+/// ```
+pub struct ProposalCandidates<'ledger> {
+    ledger: &'ledger Ledger,
+    block: BlockContext,
+    entries: Vec<(Vec<u8>, Result<state_view::CheckedEntry>)>,
+}
+impl ProposalCandidates<'_> {
+    /// Input-order metadata. Indices always address this batch; an integer from
+    /// another batch cannot import that batch's bytes or validation authority.
+    pub fn iter(
+        &self,
+    ) -> impl ExactSizeIterator<
+        Item = (
+            usize,
+            &[u8],
+            std::result::Result<&state_view::CheckedEntry, &LedgerError>,
+        ),
+    > {
+        self.entries
+            .iter()
+            .enumerate()
+            .map(|(i, (raw, checked))| (i, raw.as_slice(), checked.as_ref()))
+    }
+
+    /// Prepare an ordered subset without independently verifying its entries
+    /// again. Bounds and uniqueness are checked before consuming any entries;
+    /// the complete selected-block preflight and ordered state fold still run.
+    pub fn prepare_selected(self, indices: &[usize]) -> Result<PreparedCheckpoint> {
+        let mut seen = BTreeSet::new();
+        for &index in indices {
+            if index >= self.entries.len() || !seen.insert(index) {
+                return Err(LedgerError::Selection);
+            }
+        }
+        let Self {
+            ledger,
+            block,
+            entries,
+        } = self;
+        let mut slots: Vec<_> = entries.into_iter().map(Some).collect();
+        let mut raw = Vec::with_capacity(indices.len());
+        let mut checked = Vec::with_capacity(indices.len());
+        for &index in indices {
+            let (bytes, result) = slots[index].take().ok_or(LedgerError::Selection)?;
+            raw.push(bytes);
+            checked.push(result);
+        }
+        // Release unselected raw and checked payloads before the final fold and
+        // materialization allocations. Selected bytes move into the checkpoint.
+        drop(slots);
+        let mut view = state_view::MemoryView { ledger };
+        let evaluation =
+            state_view::Evaluator::new(&mut view, ledger.descriptor(), ledger.context())
+                .with_block_context(block)
+                .evaluate_checked(block.height, &raw, checked)?;
+        ledger.materialize_checkpoint(raw, evaluation)
+    }
 }
 
 /// Only complete proposal verification constructs this token. Persistence may
@@ -743,6 +846,39 @@ impl Ledger {
             self.validate_entry(crypto, &entries[i])
         })
     }
+    /// Check offers once against this exact immutable snapshot and context.
+    /// The batch owns immutable raw bytes and one complete checked outcome per
+    /// offer. The ordinary 4x offer bound applies; selected-block limits remain
+    /// the final fold's job. No crypto handle or mutable state is retained.
+    pub fn proposal_candidates_with_context(
+        &self,
+        crypto: &NativeCrypto,
+        block: BlockContext,
+        entries: Vec<Vec<u8>>,
+    ) -> ProposalCandidates<'_> {
+        let offered_limit = self
+            .descriptor
+            .limits()
+            .max_checkpoint_transactions
+            .saturating_mul(4);
+        let checked = if entries.len() > offered_limit {
+            (0..entries.len())
+                .map(|_| Err(cec_core::Error::LimitExceeded.into()))
+                .collect()
+        } else {
+            parallel_indexed(entries.len(), crypto.verification_workers(), |i| {
+                let mut view = state_view::MemoryView { ledger: self };
+                state_view::Evaluator::new(&mut view, self.descriptor(), self.context())
+                    .with_block_context(block)
+                    .validate_checkpoint_entry(crypto, &entries[i])
+            })
+        };
+        ProposalCandidates {
+            ledger: self,
+            block,
+            entries: entries.into_iter().zip(checked).collect(),
+        }
+    }
     pub fn block_context(&self) -> BlockContext {
         self.state.block_context
     }
@@ -777,6 +913,16 @@ impl Ledger {
         let evaluation = state_view::Evaluator::new(&mut view, self.descriptor(), self.context())
             .with_block_context(block)
             .evaluate_checked(height, entries, checked)?;
+        self.materialize_checkpoint(entries.to_vec(), evaluation)
+    }
+    /// One materialization path for strict and same-proposal preparation.
+    fn materialize_checkpoint(
+        &self,
+        entries: Vec<Vec<u8>>,
+        evaluation: state_view::Evaluation,
+    ) -> Result<PreparedCheckpoint> {
+        let height = evaluation.height;
+        let mut view = state_view::MemoryView { ledger: self };
         let effects = evaluation.effects;
         let mut next = self.state.clone();
         next.height = height;
@@ -887,7 +1033,7 @@ impl Ledger {
             context: self.context,
             previous_hash: self.state_hash(),
             input_hash: evaluation.input_hash,
-            entries: Arc::new(entries.to_vec()),
+            entries: Arc::new(entries),
             payments: Arc::new(effects.payments),
             delta: Arc::new(delta),
             next,
@@ -921,6 +1067,9 @@ mod capacity_tests {
 
 #[cfg(test)]
 mod optimization_tests;
+
+#[cfg(test)]
+mod efficiency_02_tests;
 
 #[cfg(test)]
 mod recovery_v2_tests;

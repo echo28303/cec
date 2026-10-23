@@ -517,6 +517,8 @@ impl Page {
         page.shape()?;
         Ok(page)
     }
+    /// Independent scalar test oracle; production uses the retained checked levels.
+    #[cfg(test)]
     /// Same pinned scalar Orchard combine schedule, with implicit empty subtrees.
     /// Eight levels of this page are rebuilt from at most 256 supplied hashes.
     fn root_and_path(
@@ -549,13 +551,90 @@ impl Page {
     }
 }
 
+/// A page and its derived levels move together and become trusted only after
+/// the caller authenticates canonical bytes, object identity and reference shape.
+/// Level zero stays in Page::entries. Levels 1..8 contain at most 255 nodes in
+/// one exact-size allocation; no current descriptor or witness is cached here.
+struct CachedPage {
+    page: Page,
+    levels: Box<[MerkleHashOrchard]>,
+}
+impl std::ops::Deref for CachedPage {
+    type Target = Page;
+    fn deref(&self) -> &Page {
+        &self.page
+    }
+}
+impl CachedPage {
+    fn derive(page: Page, work: &mut TreePageWork) -> Result<Self> {
+        let mut hashes = page.hashes()?;
+        let mut width = hashes.len();
+        let mut nodes = 0;
+        for _ in 0..STRIDE {
+            width = width.div_ceil(2);
+            nodes += width;
+        }
+        let mut levels = Vec::with_capacity(nodes);
+        for local in 0..STRIDE {
+            let level = page.height - STRIDE + local;
+            let empty = MerkleHashOrchard::empty_root(Level::from(level));
+            let parents = hashes.len().div_ceil(2);
+            // Reuse the level-zero construction buffer. Earlier parent writes
+            // cannot overwrite a later pair, preserving the scalar schedule.
+            for parent in 0..parents {
+                let left = hashes[2 * parent];
+                let right = hashes.get(2 * parent + 1).copied().unwrap_or(empty);
+                hashes[parent] = MerkleHashOrchard::combine(Level::from(level), &left, &right);
+                add(&mut work.orchard_hash_calls, 1)?;
+            }
+            hashes.truncate(parents);
+            levels.extend_from_slice(&hashes);
+        }
+        ensure(hashes.len() == 1)?;
+        Ok(Self {
+            page,
+            levels: levels.into_boxed_slice(),
+        })
+    }
+    fn root(&self) -> MerkleHashOrchard {
+        // derive accepts only an eight-level reduction ending in one node.
+        self.levels[self.levels.len() - 1]
+    }
+    fn path(&self, mut index: usize) -> Result<[MerkleHashOrchard; 8]> {
+        let mut width = match &self.entries {
+            Entries::Leaves(v) => v.len(),
+            Entries::Children(v) => v.len(),
+        };
+        ensure(index < width)?;
+        let base = self.height - STRIDE;
+        let mut path = [MerkleHashOrchard::empty_leaf(); 8];
+        path[0] = match &self.entries {
+            Entries::Leaves(v) => v.get(index ^ 1).map(leaf).transpose()?,
+            Entries::Children(v) => v.get(index ^ 1).map(|r| node(&r.hash)).transpose()?,
+        }
+        .unwrap_or_else(|| MerkleHashOrchard::empty_root(Level::from(base)));
+        let mut offset = 0;
+        for local in 1..STRIDE {
+            width = width.div_ceil(2);
+            index /= 2;
+            path[local as usize] = if (index ^ 1) < width {
+                self.levels[offset + (index ^ 1)]
+            } else {
+                MerkleHashOrchard::empty_root(Level::from(base + local))
+            };
+            offset += width;
+        }
+        Ok(path)
+    }
+}
+
 /// Mutable descriptor handle over immutable public objects. Each handle owns a
 /// strictly bounded LRU. The surrounding authoritative ledger owns commit order;
 /// an append writes new objects before changing this handle's selected descriptor.
 pub struct PagedCommitmentTree {
     directory: PathBuf,
     descriptor: TreePageDescriptor,
-    cache: VecDeque<([u8; 32], Arc<Page>)>,
+    cache: VecDeque<([u8; 32], Arc<CachedPage>)>,
     cache_limit: usize,
     append_limit: usize,
     work: TreePageWork,
@@ -789,7 +868,7 @@ impl PagedCommitmentTree {
     fn path(&self, id: &[u8; 32]) -> PathBuf {
         self.directory.join(format!("{}.tree", hex::encode(id)))
     }
-    fn remember(&mut self, id: [u8; 32], page: Arc<Page>) -> Result<()> {
+    fn remember(&mut self, id: [u8; 32], page: Arc<CachedPage>) -> Result<()> {
         if self.cache.len() == self.cache_limit {
             self.cache.pop_front();
             add(&mut self.work.cache_evictions, 1)?;
@@ -802,7 +881,7 @@ impl PagedCommitmentTree {
             self.cache.remove(index);
         }
     }
-    fn load(&mut self, reference: Reference, height: u8, start: u64) -> Result<Arc<Page>> {
+    fn load(&mut self, reference: Reference, height: u8, start: u64) -> Result<Arc<CachedPage>> {
         self.observe(ObservationStage::LookupRead, |this| {
             if let Some(i) = this
                 .cache
@@ -814,7 +893,7 @@ impl PagedCommitmentTree {
                     page.height == height && page.start == start && page.count == reference.count,
                 )?;
                 // A caller's hash must match even when the object is already cached.
-                ensure(this.page_root(&page, None)?.0.to_bytes() == reference.hash)?;
+                ensure(page.root().to_bytes() == reference.hash)?;
                 this.cache.push_back((reference.object, page.clone()));
                 add(&mut this.work.cache_hits, 1)?;
                 return Ok(page);
@@ -859,24 +938,21 @@ impl PagedCommitmentTree {
             let page = this.observe(ObservationStage::EncodeValidate, |this| {
                 add(&mut this.work.object_hash_calls, 1)?;
                 ensure(raw.len() <= MAX_PAGE && digest(&raw) == reference.object)?;
-                let page = Arc::new(Page::decode(&raw)?);
+                let page = Page::decode(&raw)?;
                 ensure(
                     page.height == height && page.start == start && page.count == reference.count,
                 )?;
                 Ok(page)
             })?;
-            ensure(this.page_root(&page, None)?.0.to_bytes() == reference.hash)?;
+            let page = Arc::new(this.derive_page(page)?);
+            ensure(page.root().to_bytes() == reference.hash)?;
             this.remember(reference.object, page.clone())?;
             Ok(page)
         })
     }
-    fn page_root(
-        &mut self,
-        page: &Page,
-        index: Option<usize>,
-    ) -> Result<(MerkleHashOrchard, [MerkleHashOrchard; 8])> {
+    fn derive_page(&mut self, page: Page) -> Result<CachedPage> {
         self.observe(ObservationStage::OrchardCompute, |this| {
-            page.root_and_path(index, &mut this.work)
+            CachedPage::derive(page, &mut this.work)
         })
     }
     fn sync_file(&mut self, file: &File) -> Result<()> {
@@ -911,7 +987,8 @@ impl PagedCommitmentTree {
     }
     fn publish(&mut self, page: Page) -> Result<Reference> {
         self.observe(ObservationStage::PublicationWrite, |this| {
-            let hash = this.page_root(&page, None)?.0.to_bytes();
+            let page = this.derive_page(page)?;
+            let hash = page.root().to_bytes();
             let (raw, object) = this.observe(ObservationStage::EncodeValidate, |this| {
                 let raw = page.encode()?;
                 add(&mut this.work.object_hash_calls, 1)?;
@@ -1120,8 +1197,8 @@ impl PagedCommitmentTree {
             let page = self.load(reference, height, start)?;
             let base = height - STRIDE;
             let index = ((position - start) / span(base)) as usize;
-            let (hash, siblings) = self.page_root(&page, Some(index))?;
-            ensure(hash.to_bytes() == reference.hash)?;
+            let siblings = page.path(index)?;
+            ensure(page.root().to_bytes() == reference.hash)?;
             path[base as usize..height as usize].copy_from_slice(&siblings);
             match &page.entries {
                 Entries::Children(v) => {
@@ -1181,6 +1258,408 @@ mod tests {
             assert_eq!(actual.root(cmx), reference.root());
         }
     }
+    #[test]
+    fn cached_levels_match_independent_scalar_at_all_tiers_and_occupancies() {
+        for height in [8, 16, 24, 32] {
+            for occupancy in [1usize, 2, 3, 127, 128, 129, 255, 256] {
+                let child_span = span(height - STRIDE);
+                let entries = if height == STRIDE {
+                    Entries::Leaves(commitments(0, occupancy))
+                } else {
+                    Entries::Children(
+                        (0..occupancy)
+                            .map(|i| {
+                                let mut object = [0; 32];
+                                object[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                                Reference {
+                                    object,
+                                    hash: commitments(i, 1)[0],
+                                    count: if i + 1 == occupancy { 1 } else { child_span },
+                                }
+                            })
+                            .collect(),
+                    )
+                };
+                // Upper-tier pages are arithmetic fixtures, not ledger history.
+                let page = Page {
+                    height,
+                    start: if height == DEPTH { 0 } else { span(height) },
+                    count: (occupancy as u64 - 1) * child_span + 1,
+                    entries,
+                };
+                let page = if height == STRIDE {
+                    Page {
+                        count: occupancy as u64,
+                        ..page
+                    }
+                } else {
+                    page
+                };
+                let canonical = page.encode().unwrap();
+                let parsed = Page::decode(&canonical).unwrap();
+                let mut work = TreePageWork::default();
+                let cached = CachedPage::derive(parsed, &mut work).unwrap();
+                assert_eq!(cached.encode().unwrap(), canonical);
+                assert!(cached.levels.len() <= 255);
+                assert_eq!(work.orchard_hash_calls, cached.levels.len() as u64);
+                for index in [0, occupancy / 2, occupancy - 1] {
+                    let mut scalar_work = TreePageWork::default();
+                    let (root, path) = page.root_and_path(Some(index), &mut scalar_work).unwrap();
+                    assert_eq!(cached.root(), root, "height={height} occupancy={occupancy}");
+                    assert_eq!(
+                        cached.path(index).unwrap(),
+                        path,
+                        "height={height} occupancy={occupancy} index={index}"
+                    );
+                    assert_eq!(work.orchard_hash_calls, scalar_work.orchard_hash_calls);
+                }
+                assert!(matches!(
+                    cached.path(occupancy),
+                    Err(TreePageError::Corrupt)
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn authenticated_cached_references_reject_every_forged_binding() {
+        let directory = Directory::fresh();
+        let mut tree = PagedCommitmentTree::create(&directory.0.join("objects"), 4, 256).unwrap();
+        tree.append(&commitments(0, 256)).unwrap();
+        let reference = tree.descriptor().root.unwrap();
+        for fault in 0..4 {
+            tree.load(reference, DEPTH, 0).unwrap();
+            let mut forged = reference;
+            let (mut height, mut start) = (DEPTH, 0);
+            match fault {
+                0 => forged.hash = commitments(123, 1)[0],
+                1 => forged.count -= 1,
+                2 => height -= STRIDE,
+                _ => start = 1,
+            }
+            assert!(matches!(
+                tree.load(forged, height, start),
+                Err(TreePageError::Corrupt)
+            ));
+            // Failed reference checks do not admit the forged entry.
+            assert!(!tree.cache.iter().any(|(id, _)| *id == reference.object));
+        }
+        tree.load(reference, DEPTH, 0).unwrap();
+    }
+
+    #[test]
+    fn warm_four_page_witnesses_are_hash_and_io_free_and_cold_derives_once() {
+        let directory = Directory::fresh();
+        let path = directory.0.join("objects");
+        let mut tree = PagedCommitmentTree::create(&path, 4, 256).unwrap();
+        let leaves = commitments(0, 256);
+        tree.append(&leaves).unwrap();
+        let descriptor = tree.descriptor();
+        let mut reference = CommitmentTree::default();
+        reference.append(&leaves).unwrap();
+        let before = tree.work();
+        equivalent(&mut tree, &reference, &[0, 127, 255, 127]);
+        let mut expected = before;
+        expected.cache_hits += 16;
+        expected.witnesses += 4;
+        assert_eq!(tree.work(), expected);
+        let mut cold = PagedCommitmentTree::open(&path, &descriptor, 4, 256).unwrap();
+        equivalent(&mut cold, &reference, &[255]);
+        assert_eq!(cold.work().orchard_hash_calls, 255 + 3 * 8);
+        assert_eq!(cold.work().object_hash_calls, 4);
+        assert_eq!(cold.work().pages_read, 4);
+        let before = cold.work();
+        equivalent(&mut cold, &reference, &[0, 127, 255]);
+        let mut expected = before;
+        expected.cache_hits += 12;
+        expected.witnesses += 3;
+        assert_eq!(cold.work(), expected);
+    }
+
+    #[test]
+    fn cached_snapshot_survives_external_change_but_republication_revalidates() {
+        let directory = Directory::fresh();
+        let mut tree = PagedCommitmentTree::create(&directory.0.join("objects"), 4, 2).unwrap();
+        tree.append(&commitments(0, 2)).unwrap();
+        let reference = tree.descriptor().root.unwrap();
+        let cached = tree.load(reference, DEPTH, 0).unwrap();
+        let page = cached.page.clone();
+        let path = tree.path(&reference.object);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(&path, b"observed broken immutable object").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        let before = tree.work();
+        assert!(Arc::ptr_eq(
+            &cached,
+            &tree.load(reference, DEPTH, 0).unwrap()
+        ));
+        let mut expected = before;
+        expected.cache_hits += 1;
+        assert_eq!(tree.work(), expected);
+        assert!(matches!(tree.publish(page), Err(TreePageError::Corrupt)));
+        assert!(!tree.cache.iter().any(|(id, _)| *id == reference.object));
+        assert_eq!(fs::read(path).unwrap(), b"observed broken immutable object");
+    }
+
+    #[test]
+    fn concurrent_exact_page_publication_preserves_objects_and_checked_cache() {
+        let directory = Directory::fresh();
+        let path = directory.0.join("objects");
+        let first = PagedCommitmentTree::create(&path, 4, 256).unwrap();
+        let second =
+            PagedCommitmentTree::open(&path, &TreePageDescriptor::empty(), 4, 256).unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = [first, second]
+            .into_iter()
+            .map(|mut tree| {
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    tree.append(&commitments(0, 256)).unwrap();
+                    tree
+                })
+            })
+            .collect();
+        let mut trees: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(trees[0].descriptor(), trees[1].descriptor());
+        assert_eq!(trees.iter().map(|t| t.work().pages_written).sum::<u64>(), 4);
+        assert_eq!(
+            trees
+                .iter()
+                .map(|t| t.work().publication_reuses)
+                .sum::<u64>(),
+            4
+        );
+        let mut reference = CommitmentTree::default();
+        reference.append(&commitments(0, 256)).unwrap();
+        for tree in &mut trees {
+            equivalent(tree, &reference, &[0, 127, 255]);
+            assert_eq!(tree.cache_pages(), 4);
+        }
+        assert_eq!(fs::read_dir(&path).unwrap().count(), 4);
+    }
+
+    #[test]
+    fn cached_level_native_allocation_is_bounded() {
+        let page = Page {
+            height: 8,
+            start: 0,
+            count: 256,
+            entries: Entries::Leaves(commitments(0, 256)),
+        };
+        let cached = CachedPage::derive(page, &mut TreePageWork::default()).unwrap();
+        let node_size = std::mem::size_of::<MerkleHashOrchard>();
+        let added_payload = cached.levels.len() * node_size;
+        let added_fixed = std::mem::size_of::<CachedPage>() - std::mem::size_of::<Page>();
+        assert_eq!(cached.levels.len(), 255);
+        assert_eq!(cached.levels.len(), cached.levels.into_vec().capacity());
+        // Arc has two native atomic reference counters. Allocator metadata is
+        // implementation-specific and excluded from the native payload figures.
+        let arc_header = 2 * std::mem::size_of::<std::sync::atomic::AtomicUsize>();
+        // Existing append clones entries then grows them. Exercise the largest
+        // one-step growth at the page boundary; it is baseline entry storage,
+        // not newly retained hash-level storage.
+        let mut children = Vec::with_capacity(FANOUT - 1);
+        for i in 0..FANOUT {
+            let mut object = [0; 32];
+            object[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            children.push(Reference {
+                object,
+                hash: commitments(i, 1)[0],
+                count: 256,
+            });
+        }
+        let observed_child_capacity = children.capacity();
+        let children_page = Page {
+            height: 16,
+            start: 0,
+            count: 65536,
+            entries: Entries::Children(children),
+        };
+        children_page.shape().unwrap();
+        let grown = CachedPage::derive(children_page, &mut TreePageWork::default()).unwrap();
+        let Entries::Children(children) = &grown.entries else {
+            unreachable!()
+        };
+        assert_eq!(children.capacity(), observed_child_capacity);
+        // Current append clones <=256 entries before replacing/extending them;
+        // its doubling growth stays within this conservative 512-entry bound.
+        let entry_capacity_bound = 2 * FANOUT;
+        assert!(observed_child_capacity <= entry_capacity_bound);
+        let full_entry_bound = std::mem::size_of::<CachedPage>()
+            + entry_capacity_bound * std::mem::size_of::<Reference>()
+            + added_payload
+            + arc_header;
+        let observed_grown_entry = std::mem::size_of::<CachedPage>()
+            + observed_child_capacity * std::mem::size_of::<Reference>()
+            + added_payload
+            + arc_header;
+        // Conservative append peak: 64 retained + four recursion-held old Arcs
+        // + current derived publisher + collision/reload candidate. Entries may
+        // overlap in practice. Construction has one <=256-node scratch buffer.
+        let derive_scratch = 256 * node_size;
+        let peak_entry_count = MAX_CACHE + 4 + 2;
+        let slot = std::mem::size_of::<([u8; 32], Arc<CachedPage>)>();
+        // VecDeque may grow its backing allocation beyond the logical 64 slots.
+        // Reproduce its push/pop schedule to observe the actual native capacity.
+        let mut slots = VecDeque::new();
+        for i in 0..MAX_CACHE {
+            slots.push_back(i);
+        }
+        assert!(slots.capacity() <= 2 * MAX_CACHE);
+        let cache_slots = slots.capacity() * slot;
+        let fixed_handle = std::mem::size_of::<PagedCommitmentTree>();
+        // Each of at most four append recursion frames can retain an entries
+        // clone or append slice, and a publication frame can retain an encoded
+        // page while a collision load has a second bounded raw read buffer.
+        let append_entries_scratch = 4 * entry_capacity_bound * std::mem::size_of::<Reference>();
+        // Encoding grows geometrically; a changed file can exceed its initial
+        // metadata-sized read allocation by one bounded byte before rejection.
+        let raw_scratch = 4 * (MAX_PAGE + 1);
+        let peak_native_bound = peak_entry_count * full_entry_bound
+            + derive_scratch
+            + append_entries_scratch
+            + raw_scratch
+            + cache_slots
+            + fixed_handle;
+        println!(
+            "TREE_CACHE_MEMORY node_bytes={node_size} level_nodes=255 added_payload={added_payload} added_fixed={added_fixed} added_at_capacity={} cached_page_fixed={} arc_header={arc_header} observed_child_capacity={observed_child_capacity} observed_grown_entry={observed_grown_entry} entry_capacity_bound={entry_capacity_bound} entry_native_bound={full_entry_bound} max_entries={MAX_CACHE} conservative_append_peak_entries={peak_entry_count} derive_scratch={derive_scratch} append_entries_scratch={append_entries_scratch} raw_scratch={raw_scratch} cache_slot_bytes={slot} observed_cache_slot_capacity={} cache_slots_bytes={cache_slots} fixed_handle={fixed_handle} conservative_native_peak={peak_native_bound} page_encode_buffer_max={MAX_PAGE}",
+            MAX_CACHE * (added_payload + added_fixed),
+            std::mem::size_of::<CachedPage>(),
+            slots.capacity()
+        );
+    }
+
+    /// Matched baseline/candidate component harness. All fixtures are disposable,
+    /// timings exclude reference checks, and counters include open's root load.
+    #[test]
+    #[ignore = "explicit matched component measurement; no native ledger state"]
+    fn efficiency_tree_component_measurements() {
+        use std::time::Instant;
+        fn report(
+            label: &str,
+            sample: usize,
+            elapsed: std::time::Duration,
+            before: TreePageWork,
+            after: TreePageWork,
+        ) {
+            println!(
+                "TREE_COMPONENT label={label} sample={sample} ns={} orchard={} objects={} reads={} writes={} bytes_read={} bytes_written={} hits={} misses={} evictions={} syncs={} witnesses={}",
+                elapsed.as_nanos(),
+                after.orchard_hash_calls - before.orchard_hash_calls,
+                after.object_hash_calls - before.object_hash_calls,
+                after.pages_read - before.pages_read,
+                after.pages_written - before.pages_written,
+                after.bytes_read - before.bytes_read,
+                after.bytes_written - before.bytes_written,
+                after.cache_hits - before.cache_hits,
+                after.cache_misses - before.cache_misses,
+                after.cache_evictions - before.cache_evictions,
+                after.synchronous_flushes - before.synchronous_flushes,
+                after.witnesses - before.witnesses
+            );
+        }
+        let directory = Directory::fresh();
+        let path = directory.0.join("measure");
+        let leaves = commitments(0, 513);
+        let mut tree = PagedCommitmentTree::create(&path, 8, 1024).unwrap();
+        tree.append(&leaves).unwrap();
+        let descriptor = tree.descriptor();
+        let mut reference = CommitmentTree::default();
+        reference.append(&leaves).unwrap();
+        let expected: Vec<_> = [0, 127, 256, 512]
+            .into_iter()
+            .map(|p| (p, reference.witness(p).unwrap()))
+            .collect();
+        let check = |p: u64, witness: &MerklePath| {
+            let expected = &expected
+                .iter()
+                .find(|(position, _)| *position == p)
+                .unwrap()
+                .1;
+            assert_eq!(witness.position(), expected.position());
+            assert_eq!(witness.auth_path(), expected.auth_path());
+        };
+        // Warm-up is explicit and excluded from the measured samples.
+        for &(position, _) in &expected {
+            check(position, &tree.witness(position).unwrap());
+        }
+        for label in ["warm_shared", "warm_distinct"] {
+            for sample in 0..10 {
+                let position = if label == "warm_shared" {
+                    [0, 127][sample % 2]
+                } else {
+                    [0, 256, 512][sample % 3]
+                };
+                let before = tree.work();
+                let started = Instant::now();
+                let witness = tree.witness(position).unwrap();
+                let elapsed = started.elapsed();
+                report(label, sample, elapsed, before, tree.work());
+                check(position, &witness);
+            }
+        }
+        for label in ["cold_load", "reopen", "eviction"] {
+            for sample in 0..10 {
+                let started = Instant::now();
+                let mut opened = PagedCommitmentTree::open(
+                    &path,
+                    &descriptor,
+                    if label == "eviction" { 2 } else { 8 },
+                    1024,
+                )
+                .unwrap();
+                let witness = opened.witness(256).unwrap();
+                let elapsed = started.elapsed();
+                report(
+                    label,
+                    sample,
+                    elapsed,
+                    TreePageWork::default(),
+                    opened.work(),
+                );
+                check(256, &witness);
+                if label == "eviction" {
+                    let before = opened.work();
+                    let started = Instant::now();
+                    let witness = opened.witness(256).unwrap();
+                    let elapsed = started.elapsed();
+                    report("eviction_repeat", sample, elapsed, before, opened.work());
+                    check(256, &witness);
+                }
+            }
+        }
+        for count in [3, 256] {
+            for sample in 0..10 {
+                let path = directory.0.join(format!("append-{count}-{sample}"));
+                let mut ordinary = PagedCommitmentTree::create(&path, 4, 1024).unwrap();
+                let before = ordinary.work();
+                let started = Instant::now();
+                ordinary.append(&leaves[..count]).unwrap();
+                let witness = ordinary.witness((count - 1) as u64).unwrap();
+                let elapsed = started.elapsed();
+                report(
+                    if count == 3 {
+                        "append_witness_small"
+                    } else {
+                        "append_witness_full"
+                    },
+                    sample,
+                    elapsed,
+                    before,
+                    ordinary.work(),
+                );
+                let mut reference = CommitmentTree::default();
+                reference.append(&leaves[..count]).unwrap();
+                assert_eq!(ordinary.root().unwrap(), reference.root());
+                assert_eq!(
+                    witness.auth_path(),
+                    reference.witness((count - 1) as u64).unwrap().auth_path()
+                );
+            }
+        }
+    }
+
     #[test]
     fn explicit_owner_readonly_preserves_tree_bytes_and_readers() {
         let directory = Directory::fresh();
@@ -1404,7 +1883,8 @@ mod tests {
             observed.work().pages_written
         );
         assert_eq!(observation.publication_write.failures, 0);
-        assert_eq!(observation.orchard_compute.calls, 20);
+        // Four newly published pages derive once; warm witnesses derive nothing.
+        assert_eq!(observation.orchard_compute.calls, 4);
         // Orchard combines greatly outnumber page-level observations.
         assert!(observed.work().orchard_hash_calls > observation.orchard_compute.calls);
         assert_eq!(

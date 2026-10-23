@@ -10,6 +10,19 @@ use cec_crypto::{PaymentKind, RootMembership};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
+// Observation only: this counter exists solely in ledger unit-test binaries.
+// Ordered evaluation stays on the calling thread even when independent entry
+// validation uses workers. Count invocations, including rejected evaluations;
+// this is not a count of entries folded or completed checkpoints.
+#[cfg(test)]
+std::thread_local! {
+    static EVALUATION_INVOCATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+#[cfg(test)]
+pub(crate) fn evaluation_invocations() -> u64 {
+    EVALUATION_INVOCATIONS.with(std::cell::Cell::get)
+}
+
 #[derive(Clone)]
 pub struct SealData {
     pub seal_id: Id,
@@ -183,6 +196,9 @@ pub struct CheckedEntry {
     pub(crate) swap_work_id: Option<Id>,
 }
 impl CheckedEntry {
+    pub fn swap_control(&self) -> Option<&cec_core::swap::Control> {
+        self.swap_control.as_ref()
+    }
     pub fn entry_id(&self) -> Id {
         self.id
     }
@@ -653,6 +669,8 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         entries: &[Vec<u8>],
         mut check: impl FnMut(&mut Self, usize, &[u8]) -> Result<CheckedEntry>,
     ) -> Result<Evaluation> {
+        #[cfg(test)]
+        EVALUATION_INVOCATIONS.with(|count| count.set(count.get() + 1));
         let base = self.preflight(height, entries)?;
         let mut effects = Overlay {
             ordinary_outcomes: base.ordinary_outcomes,

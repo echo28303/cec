@@ -96,6 +96,15 @@ fn apply(ledger: &mut Ledger, crypto: &NativeCrypto, entries: Vec<Vec<u8>>) -> P
     let p = ledger
         .prepare(crypto, ledger.height() + 1, &entries)
         .unwrap();
+    let reused = ledger
+        .proposal_candidates_with_context(
+            crypto,
+            BlockContext::legacy(ledger.height() + 1),
+            entries.clone(),
+        )
+        .prepare_selected(&(0..entries.len()).collect::<Vec<_>>())
+        .unwrap();
+    crate::efficiency_02_tests::assert_equivalent(ledger, &p, &reused);
     ledger.activate(&p).unwrap();
     p
 }
