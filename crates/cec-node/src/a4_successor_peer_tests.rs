@@ -468,7 +468,15 @@ async fn case(
                 vec![response],
             )));
         }
-        let outcome = phase(node.clone(), payment.clone(), None, Phase::Reserve, round).await;
+        let outcome = phase(
+            node.clone(),
+            payment.clone(),
+            None,
+            Phase::Reserve,
+            round,
+            Arc::new(publish_reference::Preferences::default()),
+        )
+        .await;
         for remote in (1..3).rev() {
             networks[remote]
                 .as_mut()

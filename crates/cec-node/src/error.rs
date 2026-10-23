@@ -66,6 +66,7 @@ pub fn network(e: cec_network::fixed::NetworkError) -> Code {
     use cec_network::fixed::NetworkError as E;
     match e {
         E::Busy => Code::Busy,
+        E::UnsupportedFormat => Code::FastPathDisabled,
         E::Frame | E::Configuration | E::Peer => Code::Malformed,
         E::Timeout | E::Unavailable => Code::Unavailable,
     }

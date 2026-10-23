@@ -10,6 +10,7 @@ pub mod local_authorization;
 mod metrics;
 mod peer;
 mod publication;
+mod publish_reference;
 mod receipt_relay;
 mod recovery;
 pub mod runtime;
@@ -27,6 +28,8 @@ mod never_committed_root_tests;
 mod p1_native_fault_tests;
 #[cfg(test)]
 mod private_output_tests;
+#[cfg(test)]
+mod publish_reference_genuine_tests;
 
 pub use cec_api::Request as ApiRequest;
 

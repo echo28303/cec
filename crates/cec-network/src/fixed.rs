@@ -24,6 +24,7 @@ use tokio::{
 };
 
 const PROTOCOL: &str = "/cec/v0/1";
+const PUBLISH_REFERENCE_PROTOCOL: &str = "/cec/v0/1/publish-reference/1";
 // 1,024 finite requests with six independently charged frame pools at the
 // unchanged 65,536-byte peer limit require about 384 MiB of headroom.
 // Nine validators have an aggregate ceiling of 4.5 GiB; normal use is measured
@@ -50,6 +51,8 @@ pub enum NetworkError {
     Unavailable,
     #[error("REQUEST_TIMEOUT")]
     Timeout,
+    #[error("UNSUPPORTED_PUBLISH_REFERENCE_FORMAT")]
+    UnsupportedFormat,
 }
 pub type Result<T> = std::result::Result<T, NetworkError>;
 
@@ -106,6 +109,8 @@ impl Drop for FrameCharge {
 struct FrameBytes {
     bytes: Vec<u8>,
     charge: FrameCharge,
+    publish_reference_v1: bool,
+    require_publish_reference_v1: bool,
 }
 impl std::fmt::Debug for FrameBytes {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -118,7 +123,12 @@ impl FrameBytes {
     fn new(bytes: Vec<u8>, budget: &Arc<FrameBudget>) -> Result<Self> {
         // Caller-provided capacity can exceed its length; charge the allocation.
         let charge = budget.acquire(bytes.capacity())?;
-        Ok(Self { bytes, charge })
+        Ok(Self {
+            bytes,
+            charge,
+            publish_reference_v1: false,
+            require_publish_reference_v1: false,
+        })
     }
     fn into_bytes(self) -> Vec<u8> {
         self.bytes
@@ -247,7 +257,12 @@ impl Codec {
         }
         Frame::decode(&b, &self.context, self.max)
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
-        Ok(FrameBytes { bytes: b, charge })
+        Ok(FrameBytes {
+            bytes: b,
+            charge,
+            publish_reference_v1: false,
+            require_publish_reference_v1: false,
+        })
     }
     async fn write<T: AsyncWrite + Unpin + Send>(
         &self,
@@ -273,17 +288,22 @@ impl request_response::Codec for Codec {
     }
     async fn read_response<T: AsyncRead + Unpin + Send>(
         &mut self,
-        _: &StreamProtocol,
+        protocol: &StreamProtocol,
         io: &mut T,
     ) -> io::Result<FrameBytes> {
-        self.read(io).await
+        let mut response = self.read(io).await?;
+        response.publish_reference_v1 = protocol.as_ref() == PUBLISH_REFERENCE_PROTOCOL;
+        Ok(response)
     }
     async fn write_request<T: AsyncWrite + Unpin + Send>(
         &mut self,
-        _: &StreamProtocol,
+        protocol: &StreamProtocol,
         io: &mut T,
         b: FrameBytes,
     ) -> io::Result<()> {
+        if b.require_publish_reference_v1 && protocol.as_ref() != PUBLISH_REFERENCE_PROTOCOL {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
         self.write(io, b).await
     }
     async fn write_response<T: AsyncWrite + Unpin + Send>(
@@ -337,7 +357,7 @@ enum Command {
     Request {
         peer: PeerId,
         bytes: FrameBytes,
-        result: oneshot::Sender<Result<Vec<u8>>>,
+        result: oneshot::Sender<Result<AuthenticatedResponse>>,
     },
     Respond {
         id: request_response::InboundRequestId,
@@ -351,6 +371,12 @@ enum Command {
     },
     Stop,
 }
+#[derive(Debug, PartialEq, Eq)]
+pub struct AuthenticatedResponse {
+    pub bytes: Vec<u8>,
+    pub publish_reference_v1: bool,
+}
+
 #[derive(Clone)]
 pub struct NetworkHandle {
     commands: mpsc::Sender<Command>,
@@ -360,12 +386,32 @@ pub struct NetworkHandle {
 }
 impl NetworkHandle {
     pub async fn request(&self, peer: PeerId, bytes: Vec<u8>) -> Result<Vec<u8>> {
+        self.request_with_support(peer, bytes)
+            .await
+            .map(|response| response.bytes)
+    }
+    /// Capability belongs to this authenticated, correlated response stream.
+    /// It is not a peer cache or evidence that any payment was retained.
+    pub async fn request_with_support(
+        &self,
+        peer: PeerId,
+        bytes: Vec<u8>,
+    ) -> Result<AuthenticatedResponse> {
+        self.request_with_requirement(peer, bytes, false).await
+    }
+    pub async fn request_with_requirement(
+        &self,
+        peer: PeerId,
+        bytes: Vec<u8>,
+        require_publish_reference_v1: bool,
+    ) -> Result<AuthenticatedResponse> {
         if !self.config.peers.contains_key(&peer) {
             return Err(NetworkError::Peer);
         }
         Frame::decode(&bytes, &self.config.context, self.config.max_frame)
             .map_err(|_| NetworkError::Frame)?;
-        let bytes = FrameBytes::new(bytes, &self.budget)?;
+        let mut bytes = FrameBytes::new(bytes, &self.budget)?;
+        bytes.require_publish_reference_v1 = require_publish_reference_v1;
         let (tx, rx) = oneshot::channel();
         self.commands
             .try_send(Command::Request {
@@ -454,7 +500,12 @@ impl Incoming {
             body,
             self.handle.config.max_frame,
         )?;
-        let bytes = FrameBytes { bytes, charge };
+        let bytes = FrameBytes {
+            bytes,
+            charge,
+            publish_reference_v1: false,
+            require_publish_reference_v1: false,
+        };
         self.handle
             .commands
             .try_send(Command::Respond {
@@ -494,9 +545,29 @@ fn response_matches(
 
 type Pending = HashMap<
     request_response::OutboundRequestId,
-    (PeerId, [u8; 16], oneshot::Sender<Result<Vec<u8>>>),
+    (
+        PeerId,
+        [u8; 16],
+        oneshot::Sender<Result<AuthenticatedResponse>>,
+    ),
 >;
 type Inbound = HashMap<request_response::InboundRequestId, PeerId>;
+
+fn outbound_failure_code(error: &request_response::OutboundFailure) -> NetworkError {
+    match error {
+        request_response::OutboundFailure::Io(error)
+            if error.kind() == io::ErrorKind::Unsupported =>
+        {
+            NetworkError::UnsupportedFormat
+        }
+        request_response::OutboundFailure::Io(error)
+            if error.kind() == io::ErrorKind::InvalidData =>
+        {
+            NetworkError::Frame
+        }
+        _ => NetworkError::Unavailable,
+    }
+}
 
 fn has_request_capacity(
     config: &NetworkConfig,
@@ -514,6 +585,20 @@ fn has_request_capacity(
 }
 
 pub async fn start(key: identity::Keypair, config: NetworkConfig) -> Result<RunningNetwork> {
+    start_protocols(key, config, false).await
+}
+/// Opt in only when the application implements Publish-reference v1 handling.
+pub async fn start_with_publish_reference(
+    key: identity::Keypair,
+    config: NetworkConfig,
+) -> Result<RunningNetwork> {
+    start_protocols(key, config, true).await
+}
+async fn start_protocols(
+    key: identity::Keypair,
+    config: NetworkConfig,
+    reference_protocol: bool,
+) -> Result<RunningNetwork> {
     let own = key.public().to_peer_id();
     let listen = config
         .peers
@@ -533,7 +618,17 @@ pub async fn start(key: identity::Keypair, config: NetworkConfig) -> Result<Runn
                 max: config.max_frame,
                 budget: budget.clone(),
             },
-            [(StreamProtocol::new(PROTOCOL), ProtocolSupport::Full)],
+            if reference_protocol {
+                vec![
+                    (
+                        StreamProtocol::new(PUBLISH_REFERENCE_PROTOCOL),
+                        ProtocolSupport::Full,
+                    ),
+                    (StreamProtocol::new(PROTOCOL), ProtocolSupport::Full),
+                ]
+            } else {
+                vec![(StreamProtocol::new(PROTOCOL), ProtocolSupport::Full)]
+            },
             request_response::Config::default()
                 .with_request_timeout(config.request_timeout)
                 .with_max_concurrent_streams(bounds.streams_per_connection),
@@ -633,18 +728,20 @@ pub async fn start(key: identity::Keypair, config: NetworkConfig) -> Result<Runn
                             counters.received.fetch_add(request.len() as u64,Ordering::Relaxed);
                             if peer==own || !config.peers.contains_key(&peer) || !has_request_capacity(&config,&pending,&inbound,peer) {counters.rejected.fetch_add(1,Ordering::Relaxed);continue;}
                             inbound.insert(request_id,peer);
-                            let FrameBytes{bytes,charge}=request;
+                            let FrameBytes{bytes,charge,..}=request;
                             if incoming_tx.try_send(Incoming{id:request_id,peer,bytes,_charge:charge,channel,handle:task_handle.clone()}).is_err() {inbound.remove(&request_id);counters.rejected.fetch_add(1,Ordering::Relaxed);}
                         },
                         request_response::Message::Response{request_id,response}=>{
                             counters.received.fetch_add(response.len() as u64,Ordering::Relaxed);
                             if let Some((expected,correlation,result))=pending.remove(&request_id) {
                                 let valid=response_matches(&config, expected, correlation, peer, &response);
-                                let _=result.send(if valid {Ok(response.into_bytes())}else{Err(NetworkError::Frame)});
+                                let _=result.send(if valid {Ok(AuthenticatedResponse{publish_reference_v1:response.publish_reference_v1,bytes:response.into_bytes()})}else{Err(NetworkError::Frame)});
                             }
                         }
                     },
-                    SwarmEvent::Behaviour(BehaviourEvent::Messages(request_response::Event::OutboundFailure{request_id,..}))=>if let Some((_,_,result))=pending.remove(&request_id) {let _=result.send(Err(NetworkError::Unavailable));},
+                    SwarmEvent::Behaviour(BehaviourEvent::Messages(request_response::Event::OutboundFailure{request_id,error,..}))=>if let Some((_,_,result))=pending.remove(&request_id) {
+                        let code=outbound_failure_code(&error);
+                        let _=result.send(Err(code));},
                     SwarmEvent::Behaviour(BehaviourEvent::Messages(request_response::Event::InboundFailure{request_id,..}))=>{inbound.remove(&request_id);counters.rejected.fetch_add(1,Ordering::Relaxed);if let Some(c)=sent.remove(&request_id){let _=c.send(Err(NetworkError::Unavailable));}},
                     SwarmEvent::Behaviour(BehaviourEvent::Messages(request_response::Event::ResponseSent{request_id,..}))=>{inbound.remove(&request_id);if let Some(c)=sent.remove(&request_id){let _=c.send(Ok(()));}},
                     _=>{},
@@ -768,6 +865,135 @@ mod tests {
         right.shutdown().await;
         left.shutdown().await;
     }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn publish_reference_protocol_negotiation_and_current_stream_legacy_fallback() {
+        for supports in [false, true] {
+            let a = identity::Keypair::generate_ed25519();
+            let b = identity::Keypair::generate_ed25519();
+            let ai = a.public().to_peer_id();
+            let bi = b.public().to_peer_id();
+            let empty: Multiaddr = "/ip4/127.0.0.1/tcp/0".parse().unwrap();
+            let cfg = NetworkConfig {
+                context: context(),
+                peers: BTreeMap::from([(ai, empty.clone()), (bi, empty)]),
+                max_frame: 4096,
+                max_inflight: 4,
+                max_per_peer: 2,
+                request_timeout: Duration::from_secs(1),
+            };
+            let left = start_with_publish_reference(a, cfg.clone()).await.unwrap();
+            let mut right = start_protocols(b, cfg, supports).await.unwrap();
+            left.handle
+                .set_route(bi, right.listen_address.clone())
+                .unwrap();
+            let handle = left.handle.clone();
+            let pending = tokio::spawn(async move {
+                handle
+                    .request_with_support(
+                        bi,
+                        encode(&context(), 1, [7; 16], b"unchanged reserve", 4096).unwrap(),
+                    )
+                    .await
+            });
+            let request = right.incoming.recv().await.unwrap();
+            request
+                .respond_confirmed(2, b"unchanged vote")
+                .await
+                .unwrap();
+            let response = pending.await.unwrap().unwrap();
+            assert_eq!(response.publish_reference_v1, supports);
+            let handle = left.handle.clone();
+            let required = tokio::spawn(async move {
+                handle
+                    .request_with_requirement(
+                        bi,
+                        encode(&context(), 3, [8; 16], b"reference body", 4096).unwrap(),
+                        true,
+                    )
+                    .await
+            });
+            if supports {
+                let request = right.incoming.recv().await.unwrap();
+                request.respond_confirmed(4, b"publish vote").await.unwrap();
+                assert!(required.await.unwrap().unwrap().publish_reference_v1);
+            } else {
+                assert_eq!(
+                    required.await.unwrap(),
+                    Err(NetworkError::UnsupportedFormat)
+                );
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(100), right.incoming.recv())
+                        .await
+                        .is_err()
+                );
+                // The next existing application attempt can send complete
+                // Publish directly, without any implicit transport retry.
+                let handle = left.handle.clone();
+                let complete = tokio::spawn(async move {
+                    handle
+                        .request(
+                            bi,
+                            encode(
+                                &context(),
+                                3,
+                                [9; 16],
+                                b"full exact payment and same RC",
+                                4096,
+                            )
+                            .unwrap(),
+                        )
+                        .await
+                });
+                let request = right.incoming.recv().await.unwrap();
+                assert_eq!(
+                    Frame::decode(&request.bytes, &context(), 4096)
+                        .unwrap()
+                        .body,
+                    b"full exact payment and same RC"
+                );
+                request.respond_confirmed(4, b"publish vote").await.unwrap();
+                complete.await.unwrap().unwrap();
+            }
+            right.shutdown().await;
+            left.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn publish_reference_malformed_response_is_distinct_from_transient() {
+        use request_response::Codec as _;
+        let mut codec = Codec {
+            context: context(),
+            max: 4096,
+            budget: Arc::new(FrameBudget::default()),
+        };
+        let mut wrong = context();
+        wrong.config[0] ^= 1;
+        let raw = encode(&wrong, 14, [7; 16], &[1, 0, 2, 18, 0], 4096).unwrap();
+        let error = codec
+            .read_response(
+                &StreamProtocol::new(PUBLISH_REFERENCE_PROTOCOL),
+                &mut Cursor::new(raw),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            outbound_failure_code(&request_response::OutboundFailure::Io(error)),
+            NetworkError::Frame
+        );
+        assert_eq!(
+            outbound_failure_code(&request_response::OutboundFailure::Io(
+                io::ErrorKind::Unsupported.into()
+            )),
+            NetworkError::UnsupportedFormat
+        );
+        assert_eq!(
+            outbound_failure_code(&request_response::OutboundFailure::Timeout),
+            NetworkError::Unavailable
+        );
+    }
+
     #[test]
     fn recovery_frames_preserve_bound_context_and_type() {
         let context = context();
@@ -783,7 +1009,8 @@ mod tests {
             assert!(Frame::decode(&raw, &wrong, 100).is_err());
         }
         assert!(encode(&context, 13, [4; 16], &[], 100).is_ok());
-        assert!(encode(&context, 14, [4; 16], &[], 100).is_err());
+        assert!(encode(&context, 14, [4; 16], &[], 100).is_ok());
+        assert!(encode(&context, 15, [4; 16], &[], 100).is_err());
     }
     #[test]
     fn admission_budget_high_water_survives_release_and_refusal() {

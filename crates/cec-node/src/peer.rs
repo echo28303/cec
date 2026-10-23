@@ -163,6 +163,11 @@ pub fn handle(node: Arc<Node>, bytes: &[u8]) -> Result<(u8, Vec<u8>)> {
             vote(&node, payment, None)
         }
         3 => {
+            match crate::publish_reference::resolve(&node, frame.body) {
+                Ok(Some((payment, rc))) => return vote(&node, &payment, Some(rc)),
+                Ok(None) => {}
+                Err(code) => return Ok(crate::publish_reference::failure(code)),
+            }
             let payment = r.bytes(limits.max_transaction_bytes).map_err(error::core)?;
             let rc = r
                 .bytes(Certificate::max_size(node.descriptor.roster()).map_err(error::core)?)
@@ -232,7 +237,13 @@ pub fn unknown_anchor_hint(node: &Node, bytes: &[u8]) -> Option<Id> {
     let limits = node.descriptor.limits();
     let frame = Frame::decode(bytes, &node.context, limits.max_frame_bytes).ok()?;
     let mut reader = Reader::new(frame.body, limits.max_frame_bytes).ok()?;
+    let resolved = if frame.message_type == 3 {
+        crate::publish_reference::resolve(node, frame.body).ok()?
+    } else {
+        None
+    };
     let payment = match frame.message_type {
+        3 if resolved.is_some() => resolved.as_ref()?.0.as_slice(),
         1 | 3 | 11 => {
             let payment = reader.bytes(limits.max_transaction_bytes).ok()?;
             if frame.message_type == 3 {

@@ -524,7 +524,7 @@ where
     })
     .await
     .map_err(|_| Code::NotReady)?;
-    let mut network = fixed::start(
+    let mut network = fixed::start_with_publish_reference(
         key,
         NetworkConfig {
             context,

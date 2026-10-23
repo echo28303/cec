@@ -3,7 +3,7 @@
 use crate::{
     Node, error,
     metrics::{Diagnostic, Origin, Outcome, Stage},
-    peer, receipt_relay,
+    peer, publish_reference, receipt_relay,
 };
 use cec_api::{Code, Result};
 use cec_core::{
@@ -24,6 +24,9 @@ use std::{
 #[cfg(test)]
 #[path = "a4_successor_peer_tests.rs"]
 mod a4_successor_peer_tests;
+#[cfg(test)]
+#[path = "publish_reference_collector_tests.rs"]
+mod publish_reference_collector_tests;
 
 pub fn request_id() -> Result<[u8; 16]> {
     let mut id = [0; 16];
@@ -36,6 +39,18 @@ async fn request_observed(
     kind: u8,
     body: &[u8],
 ) -> std::result::Result<Vec<u8>, (Code, Origin)> {
+    request_with_support_observed(node, peer, kind, body, false, None)
+        .await
+        .map(|response| response.bytes)
+}
+async fn request_with_support_observed(
+    node: &Node,
+    peer: PeerId,
+    kind: u8,
+    body: &[u8],
+    require_reference: bool,
+    _obligation_body: Option<&[u8]>,
+) -> std::result::Result<fixed::AuthenticatedResponse, (Code, Origin)> {
     let packet = fixed::encode(
         &node.context,
         kind,
@@ -50,11 +65,11 @@ async fn request_observed(
     }
     #[cfg(test)]
     if kind == 3 {
-        crate::w08_gate::remote_publish_call(node, peer, body)
+        crate::w08_gate::remote_publish_call(node, peer, _obligation_body.unwrap_or(body))
             .map_err(|code| (code, Origin::Local))?;
     }
     node.network
-        .request(peer, packet)
+        .request_with_requirement(peer, packet, require_reference)
         .await
         .map_err(|error| (error::network(error), Origin::Transport))
 }
@@ -176,6 +191,7 @@ async fn phase(
     rc: Option<Arc<Vec<u8>>>,
     phase: Phase,
     attempt: u8,
+    preferences: Arc<publish_reference::Preferences>,
 ) -> Result<Certificate> {
     let started = Instant::now();
     let tx = node.payment_id(&payment)?;
@@ -206,6 +222,7 @@ async fn phase(
         let body = body.clone();
         let payment = payment.clone();
         let rc = rc.clone();
+        let preferences = preferences.clone();
         jobs.push(async move {
             let local = target == node.own_peer;
             let mut origin = if local {
@@ -272,7 +289,17 @@ async fn phase(
                         VoteOutcome::SafetyHalt => Err(Code::SafetyHalt),
                     }
                 } else {
-                    let raw = request_observed(
+                    let reference = phase == Phase::Publish && preferences.prefers(target);
+                    let reference_body = if reference {
+                        Some(publish_reference::request(
+                            tx,
+                            &payment,
+                            rc.as_ref().ok_or(Code::Malformed)?,
+                        )?)
+                    } else {
+                        None
+                    };
+                    let response = request_with_support_observed(
                         &node,
                         target,
                         match phase {
@@ -280,15 +307,41 @@ async fn phase(
                             Phase::Publish => 3,
                             Phase::Recover => 11,
                         },
-                        &body,
+                        reference_body.as_deref().unwrap_or(&body),
+                        reference,
+                        Some(&body),
                     )
                     .await
                     .map_err(|(code, source)| {
                         origin = source;
+                        // A current stream that negotiates only the legacy
+                        // protocol is refused before writing reference bytes.
+                        if reference
+                            && source == Origin::Transport
+                            && code == Code::FastPathDisabled
+                        {
+                            preferences.downgrade(target);
+                        }
                         code
                     })?;
                     origin = Origin::Remote;
-                    peer::parse_vote(&node, &raw, index as u32, phase, tx)
+                    if reference
+                        && let Some(failure) =
+                            publish_reference::parse_failure(&node, &response.bytes)?
+                    {
+                        if failure.permits_full_next_round() {
+                            preferences.downgrade(target);
+                        }
+                        return Err(failure.code());
+                    }
+                    let vote = peer::parse_vote(&node, &response.bytes, index as u32, phase, tx)?;
+                    if phase == Phase::Reserve {
+                        // The verified vote binds the complete submitted
+                        // payment's selected transaction ID; support belongs
+                        // to this authenticated Reserve response stream.
+                        preferences.reserved(target, response.publish_reference_v1);
+                    }
+                    Ok(vote)
                 }
             }
             .await;
@@ -503,6 +556,7 @@ async fn collect_inner(node: Arc<Node>, payment: Vec<u8>) -> Result<()> {
         crate::w08_gate::reject_receipt_shortcut(&node, &tx)?;
     }
     let payment = Arc::new(payment);
+    let preferences = Arc::new(publish_reference::Preferences::default());
     let mut reservation = if receipt.is_none() && !recovery {
         retained(node.clone(), tx, 2).await
     } else {
@@ -534,7 +588,16 @@ async fn collect_inner(node: Arc<Node>, payment: Vec<u8>) -> Result<()> {
                 }
             }
             if receipt.is_none() && recovery {
-                match phase(node.clone(), payment.clone(), None, Phase::Recover, attempt).await {
+                match phase(
+                    node.clone(),
+                    payment.clone(),
+                    None,
+                    Phase::Recover,
+                    attempt,
+                    preferences.clone(),
+                )
+                .await
+                {
                     Ok(certificate) => {
                         receipt = Some(
                             Receipt::encode_recovery(&payment, &certificate)
@@ -546,8 +609,15 @@ async fn collect_inner(node: Arc<Node>, payment: Vec<u8>) -> Result<()> {
                 }
             } else if receipt.is_none() {
                 if reservation.is_none()
-                    && let Ok(rc) =
-                        phase(node.clone(), payment.clone(), None, Phase::Reserve, attempt).await
+                    && let Ok(rc) = phase(
+                        node.clone(),
+                        payment.clone(),
+                        None,
+                        Phase::Reserve,
+                        attempt,
+                        preferences.clone(),
+                    )
+                    .await
                 {
                     reservation = Some(rc.encode().map_err(error::core)?);
                 }
@@ -562,6 +632,7 @@ async fn collect_inner(node: Arc<Node>, payment: Vec<u8>) -> Result<()> {
                         Some(Arc::new(rc.clone())),
                         Phase::Publish,
                         attempt,
+                        preferences.clone(),
                     )
                     .await;
                     #[cfg(test)]

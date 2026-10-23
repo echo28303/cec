@@ -2930,3 +2930,190 @@ fn native_node_api_v2_recovery_private_output_serialization() {
         Err(_) => panic!("NODE_PRIVATE_OUTPUT_V2_NATIVE_PANIC"),
     }
 }
+
+/// Fresh four-validator/quorum-three fixture shared by E05 genuine handler
+/// qualification and its frozen E03/E04 full-Publish control. No native engine
+/// or signing-block traffic is created; all keys/state remain in owner-only
+/// scratch directories. Build and proof creation are outside measured calls.
+pub(crate) struct PublishReferenceFixture {
+    pub nodes: Vec<Arc<Node>>,
+    pub transport_keys: Vec<identity::Keypair>,
+    pub payment: Vec<u8>,
+    pub recovery: Vec<u8>,
+    pub ledger: Ledger,
+    pub root: PathBuf,
+}
+
+pub(crate) async fn publish_reference_fixture() -> Check<PublishReferenceFixture> {
+    let root = scratch()?;
+    let crypto = checked(NativeCrypto::checked_new(), "E05_CRYPTO")?;
+    let identities = (0..4)
+        .map(|i| {
+            checked(
+                ProvisionedIdentity::provision(&root.join(format!("identity-{i}"))),
+                "E05_IDENTITY",
+            )
+        })
+        .collect::<Check<Vec<_>>>()?;
+    let transports = (0..4)
+        .map(|_| identity::Keypair::generate_ed25519())
+        .collect::<Vec<_>>();
+    let members = identities.iter().zip(&transports).map(|(id, transport)| {
+        let comet = checked(identity::Keypair::generate_ed25519().public().try_into_ed25519(), "E05_COMET")?.to_bytes();
+        Ok(json!({"cec_public_key_hex":hex::encode(id.public_key()),
+            "comet_public_key_hex":hex::encode(comet),"transport_peer_id":transport.public().to_peer_id().to_string()}))
+    }).collect::<Check<Vec<_>>>()?;
+    let mut nonce = [0; 32];
+    checked(getrandom::fill(&mut nonce), "E05_RNG")?;
+    let raw = checked(
+        cj::encode(&json!({
+            "schema_version":"cec-network-descriptor-v2","protocol_version":0,"epoch":0,
+            "recovery_contract":"cec-recovery-convergence-v2","network_nonce_hex":hex::encode(nonce),
+            "mode":"cec","profile_id_hex":hex::encode(cec_crypto::reference_profile_id()),
+            "roster":members,"fixed_fee_atomic":"1","consensus_limits":{
+                "max_transaction_bytes":10000,"max_frame_bytes":1048576,
+                "max_checkpoint_bytes":16777216,"max_checkpoint_transactions":1024}
+        })),
+        "E05_DESCRIPTOR",
+    )?;
+    let descriptor = checked(NetworkDescriptor::parse(&raw), "E05_DESCRIPTOR")?;
+    need(descriptor.roster().quorum() == 3, "E05_QUORUM")?;
+    let sender = generate_spending_key();
+    let recipient = generate_spending_key();
+    let sf = FullViewingKey::from(&sender);
+    let rf = FullViewingKey::from(&recipient);
+    let artifacts = checked(
+        generate_genesis(
+            &crypto,
+            &descriptor,
+            &[PaymentOutput::new(
+                sf.address_at(0_u32, Scope::External),
+                10001,
+            )],
+        ),
+        "E05_GENESIS",
+    )?;
+    let ledger = checked(
+        Ledger::initialize(&crypto, &raw, &artifacts.metadata, &artifacts.bundles),
+        "E05_LEDGER",
+    )?;
+    let genesis = Arc::new(v2_private_genesis(&root, &ledger)?);
+    let notes = ledger.genesis_entries()[0].trial_decrypt(&sf.to_ivk(Scope::External));
+    need(notes.len() == 1, "E05_NOTE")?;
+    let spend = || -> Check<SpendInput> {
+        Ok(SpendInput {
+            spending_key: Option::<cec_crypto::SpendingKey>::from(
+                cec_crypto::SpendingKey::from_bytes(*sender.to_bytes()),
+            )
+            .ok_or("E05_KEY")?,
+            note: notes[0].note.clone(),
+            path: checked(
+                ledger.tree().witness(notes[0].action_index as u64),
+                "E05_PATH",
+            )?,
+        })
+    };
+    let payment = checked(
+        crypto.build_payment(
+            &ledger.payment_context(),
+            &[spend()?],
+            &[PaymentOutput::new(
+                rf.address_at(0_u32, Scope::External),
+                10000,
+            )],
+            ledger.tree().root(),
+        ),
+        "E05_PAYMENT",
+    )?;
+    let recovery = checked(
+        crypto.build_recovery_payment(
+            &ledger.payment_context(),
+            &[spend()?],
+            &[PaymentOutput::new(
+                sf.address_at(1_u32, Scope::Internal),
+                10000,
+            )],
+            ledger.tree().root(),
+        ),
+        "E05_RECOVERY",
+    )?;
+    let transport = identity::Keypair::generate_ed25519();
+    let own_peer = transport.public().to_peer_id();
+    let network = checked(
+        fixed::start(
+            transport,
+            fixed::NetworkConfig {
+                context: ledger.context(),
+                peers: BTreeMap::from([(
+                    own_peer,
+                    checked("/ip4/127.0.0.1/tcp/0".parse(), "E05_LOOPBACK")?,
+                )]),
+                max_frame: 1048576,
+                max_inflight: 2,
+                max_per_peer: 1,
+                request_timeout: Duration::from_secs(1),
+            },
+        )
+        .await,
+        "E05_NETWORK",
+    )?;
+    let handle = network.handle.clone();
+    network.shutdown().await;
+    let nodes = identities
+        .into_iter()
+        .enumerate()
+        .map(|(i, identity)| {
+            let writer = Arc::new(checked(
+                DurableWriter::create(
+                    WriterConfig {
+                        database: root.join(format!("database-{i}")),
+                        identity: root.join(format!("identity-{i}")),
+                    },
+                    identity,
+                    ledger.clone(),
+                    ProfileArtifacts::embedded(),
+                ),
+                "E05_WRITER",
+            )?);
+            let (queue, _) = mpsc::channel(2);
+            let node = Arc::new(Node {
+                writer,
+                genesis: genesis.clone(),
+                descriptor: descriptor.clone(),
+                context: ledger.context(),
+                own_peer: transports[i].public().to_peer_id(),
+                network: handle.clone(),
+                engine: engine::Engine {
+                    address: SocketAddr::from(([127, 0, 0, 1], 0)),
+                    max_response: 1048576,
+                    expected_chain_id: ledger.chain_id(),
+                    expected_node_id: String::new(),
+                },
+                ready: AtomicBool::new(true),
+                workers: Arc::new(Semaphore::new(1)),
+                recovery_collectors: Arc::new(Semaphore::new(1)),
+                readers: Arc::new(Semaphore::new(1)),
+                queue,
+                collecting: Mutex::new(BTreeSet::new()),
+                failures: Mutex::new(BTreeMap::new()),
+                metrics: metrics::Metrics::default(),
+                metrics_authorization: "Bearer unavailable-test-fixture".into(),
+                run_id: "00000000000000000000000000000005".into(),
+                provenance: checked(health::provenance(), "E05_PROVENANCE")?,
+                database: root.join(format!("database-{i}")),
+                minimum_free_disk_bytes: 0,
+                anchor_sync: checked(crate::anchor_sync::Shared::new(), "E05_ANCHOR_SYNC")?,
+            });
+            checked(work::register(&node.workers, 1), "E05_WORKERS")?;
+            Ok(node)
+        })
+        .collect::<Check<Vec<_>>>()?;
+    Ok(PublishReferenceFixture {
+        nodes,
+        transport_keys: transports,
+        payment,
+        recovery,
+        ledger,
+        root,
+    })
+}
