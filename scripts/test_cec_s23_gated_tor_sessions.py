@@ -11,6 +11,34 @@ import cec_s23_gated_tor as gate
 
 
 class ReadSessionTests(unittest.TestCase):
+    def test_exact_cold23_uses_new_outer_pin_without_reinterpreting_cold22(self):
+        original = copy.deepcopy(gate.PROFILES)
+        for index, stage, generation, mapping in ((21, 'cold', '08', 9),
+                (22, 'cold', '09', 9), (23, 'cold', '10', 12),
+                (23, 'receive-accounting', '09', 9), (24, 'cold', '09', 9)):
+            profile = gate.recovery_profile(gate.RECOVERY_SESSIONS /
+                f'storage-recovery-{index:04}/tor-selection.json', stage)
+            self.assertEqual(profile['runtime_config'], gate.ORIGINAL /
+                f'control/runtime-gated-storage-recovery-{generation}.json')
+            self.assertEqual(profile['runtime_selection'], gate.ORIGINAL /
+                f'control/native-runtime-gated-storage-recovery-{generation}.json')
+            self.assertEqual(profile['mapping_generation'], mapping)
+            self.assertEqual(profile['service_mapping_generation'], 8)
+            if index >= 22:
+                self.assertEqual(profile['backends_file'], gate.ORIGINAL /
+                    f'control/tor-backends-gated-storage-recovery-{generation}.json')
+            if stage == 'cold':
+                self.assertEqual(profile['seconds'], original['cold21']['seconds'])
+                self.assertEqual(profile['ports'], list(range(81, 87)))
+                record = dict(profile, config_generation=3)
+                record.update(state=str(profile['state']), backends_file=str(profile['backends_file']))
+                gate.arguments(record, record['seconds'], False, record['control_name'],
+                    mapping, 3, record['state'], record['backends_file'])
+                with self.assertRaisesRegex(RuntimeError, 'TOR_GATED_ARGUMENTS'):
+                    gate.arguments(record, record['seconds'], False, record['control_name'],
+                        9 if mapping == 10 else 10, 3, record['state'], record['backends_file'])
+        self.assertEqual(gate.PROFILES, original)
+
     def test_recovery_runtime_preserves_consumed_prefix_and_separates_private_resume(self):
         for index, generation in ((1, '01'), (2, '01'), (3, '01'), (4, '03'), (5, '03'), (6, '04'), (7, '04'), (9, '04'), (10, '05'), (11, '05'), (12, '06'), (13, '06'), (14, '06'), (15, '06')):
             path = gate.RECOVERY_SESSIONS / f'storage-recovery-{index:04}' / 'tor-selection.json'

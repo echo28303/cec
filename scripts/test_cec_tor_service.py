@@ -58,6 +58,31 @@ class ServiceBoundaryTests(unittest.TestCase):
                 service.host(self.state, self.mapping, 30, False)
             self.assertEqual(run.call_count, calls)
 
+    def test_outer_mapping_preflight_distinguishes_preserved_v9_and_new_v10(self):
+        old = self.state / 'service-backends-v9.json'
+        old.write_text(json.dumps(self.paths))
+        old.chmod(0o600)
+        changed = dict(self.paths, **{'85': str(self.root / 'history.sock')})
+        new = self.state / 'service-backends-v10.json'
+        before = old.read_bytes()
+        self.assertEqual(service.checked_outer_mapping(self.state, 9, self.paths), old)
+        with self.assertRaises(FileNotFoundError):
+            service.checked_outer_mapping(self.state, 10, changed)
+        self.assertFalse(new.exists())
+        new.write_text(json.dumps(changed))
+        new.chmod(0o600)
+        self.assertEqual(service.checked_outer_mapping(self.state, 10, changed), new)
+        for generation, exact in ((9, changed), (10, self.paths)):
+            with self.subTest(generation=generation), self.assertRaisesRegex(
+                    RuntimeError, 'TOR_BACKEND_MAPPING_CHANGED'):
+                service.checked_outer_mapping(self.state, generation, exact)
+        self.assertEqual(old.read_bytes(), before)
+        self.assertEqual(json.loads(new.read_bytes()), changed)
+        for generation in (True, 0, 100):
+            with self.subTest(generation=generation), self.assertRaisesRegex(
+                    RuntimeError, 'TOR_MAPPING_GENERATION'):
+                service.checked_outer_mapping(self.state, generation, changed)
+
     def test_alias_non_socket_and_world_permissions_refuse(self):
         aliases = dict(self.paths)
         aliases['82'] = aliases['81']

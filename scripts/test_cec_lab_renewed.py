@@ -156,15 +156,15 @@ class RenewedAdmissionTests(unittest.TestCase):
     def test_exact_storage_recovery_pairs_pin_validator_and_reject_crossed_reviews(self):
         source=self.support/'programs/CEC-PNDR/conformance/s23/gated_completion_authority.py'
         self.write(source,b'inert source pin, never imported by selection')
-        for generation in ('03', '04', '05', '06', '07', '08'):
+        for generation in ('03', '04', '05', '06', '07', '08', '09', '10'):
             name=f'native-runtime-gated-storage-recovery-{generation}.json'
             review=f'runtime-selection-review-gated-storage-recovery-{generation}.json'
-            validator_sha=self.subject.digest(source) if generation=='08' else '9'*64
+            validator_sha=self.subject.digest(source) if generation in ('08','09','10') else '9'*64
             path=self.select(name,review,validator_sha=validator_sha)
             self.assertEqual(self.run.runtime_selection['path'],str(path))
             self.assertEqual(self.run._runtime_binaries,self.roles)
             self.assertEqual(self.run.runtime_selection['gated_authority_validator_sha256'],validator_sha)
-            for other in ('01', '03', '04', '05', '06', '07', '08'):
+            for other in ('01', '03', '04', '05', '06', '07', '08', '09', '10'):
                 if other == generation:
                     continue
                 with self.subTest(generation=generation,other=other),self.assertRaises(self.subject.LabError):
@@ -172,21 +172,21 @@ class RenewedAdmissionTests(unittest.TestCase):
             with self.assertRaisesRegex(self.subject.LabError,'S23_GATED_AUTHORITY_VALIDATOR_PIN'):
                 self.select(name,review)
         with self.assertRaises(self.subject.LabError):
-            self.select('native-runtime-gated-storage-recovery-09.json',
-                        'runtime-selection-review-gated-storage-recovery-09.json',validator_sha='9'*64)
+            self.select('native-runtime-gated-storage-recovery-11.json',
+                        'runtime-selection-review-gated-storage-recovery-11.json',validator_sha='9'*64)
 
-    def test_runtime08_current_pin_is_checked_before_reservation_with_finite_host_and_tor_pairs(self):
+    def test_runtime10_current_pin_is_checked_before_reservation_with_finite_host_and_tor_pairs(self):
         source=self.support/'programs/CEC-PNDR/conformance/s23/gated_completion_authority.py'
         self.write(source,b'current reviewed authority source; pure pin check only')
         pin=self.subject.digest(source)
-        path=self.select('native-runtime-gated-storage-recovery-08.json',
-            'runtime-selection-review-gated-storage-recovery-08.json',validator_sha=pin)
+        path=self.select('native-runtime-gated-storage-recovery-10.json',
+            'runtime-selection-review-gated-storage-recovery-10.json',validator_sha=pin)
         self.assertEqual(self.run.checked_s23_authority_validator(),source)
         self.assertFalse((source.parent/'GATED-COMPLETION-AUTHORITY.json').exists())
         # Exercise the real Host pair checker against this actual selected file.
         with mock.patch.object(sys,'path',[str(DRIVER.parent),*sys.path]):
             import cec_host
-        runtime_path=self.control/'runtime-gated-storage-recovery-08.json'
+        runtime_path=self.control/'runtime-gated-storage-recovery-10.json'
         config={'schema':'cec-pndr-s23-rescue-runtime-v1','root':str(self.control.parent),
             'run':str(self.run_path),'private_api_root':str(self.control.parent/'a'),
             'runtime_selection':str(path),'runtime_selection_sha256':self.subject.digest(path)}
@@ -207,7 +207,7 @@ class RenewedAdmissionTests(unittest.TestCase):
             'FINANCIAL':{'receive20':('receive-accounting',),'cold21':('cold',)},
             'PROFILES':{'receive20':{},'cold21':{},'observer':{}}}
         exec(compile(ast.Module(body=[node],type_ignores=[]),str(tor_path),'exec'),scope)
-        for index,generation in ((17,'06'),(18,'06'),(19,'07'),(20,'08'),(21,'08')):
+        for index,generation in ((17,'06'),(18,'06'),(19,'07'),(20,'08'),(21,'08'),(22,'09')):
             profile=scope['recovery_profile'](Path(f'/component/sessions/storage-recovery-{index:04}/tor-selection.json'),'receive-accounting')
             self.assertEqual(profile['runtime_config'].name,f'runtime-gated-storage-recovery-{generation}.json')
         # Actual Run selection and live launch share the same source-pin refusal.
@@ -222,8 +222,8 @@ class RenewedAdmissionTests(unittest.TestCase):
         ledger=fixtures.storage_fixture()[0];helper=fixtures.ReservedStorageRecoveryTests()
         while ledger['stage']!='receive-accounting':ledger=helper.advance(ledger)
         adapter=controls.MockRecoveryRuntime(ledger)
-        adapter.recovery_preflight=lambda *unused:self.select('native-runtime-gated-storage-recovery-08.json',
-            'runtime-selection-review-gated-storage-recovery-08.json',validator_sha=pin)
+        adapter.recovery_preflight=lambda *unused:self.select('native-runtime-gated-storage-recovery-10.json',
+            'runtime-selection-review-gated-storage-recovery-10.json',validator_sha=pin)
         before=adapter.raw
         with self.assertRaisesRegex(self.subject.LabError,'S23_GATED_AUTHORITY_VALIDATOR_CHANGED'):
             controller.run_recovery_stage(before,'receive-accounting',adapter.read_recovery_admission('receive-accounting'),adapter)

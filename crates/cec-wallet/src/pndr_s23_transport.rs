@@ -97,6 +97,10 @@ struct Config {
     gated_completion: Option<gated_completion::Admission>,
     #[serde(default)]
     selected_completion_tail: bool,
+    /// Exact public corpus is fetched through the checked route into a fresh
+    /// recovery destination. This flag never changes strict native verification.
+    #[serde(default)]
+    selected_exact_public_history: bool,
     #[serde(default)]
     bootstrap_retained: Option<RetainedBootstrap>,
     #[serde(default)]
@@ -612,19 +616,28 @@ impl Config {
             return Ok(false);
         }
         let cold = phase == "cold";
+        let cold_leaf = if self.selected_exact_public_history {
+            "r22"
+        } else {
+            "r"
+        };
+        need(
+            !self.selected_exact_public_history || cold,
+            "S23_EXACT_HISTORY_COLD_ONLY",
+        )?;
         need(
             matches!(phase, "receive" | "cold")
                 && self.root == Path::new(RESCUE_SCOPE)
                 && self.providers == self.root.join("p")
                 && self.lab_run == self.root.join("n")
                 && self.coordinator == self.root.join(if cold { "s/c.sock" } else { "p/c.sock" })
-                && self.cases == self.root.join(if cold { "r" } else { "devices" })
+                && self.cases == self.root.join(if cold { cold_leaf } else { "devices" })
                 && self.blocks
-                    == self.root.join(if cold {
-                        "r/wallet-blocks"
+                    == if cold {
+                        self.root.join(cold_leaf).join("wallet-blocks")
                     } else {
-                        "public/wallet-blocks"
-                    })
+                        self.root.join("public/wallet-blocks")
+                    }
                 && !self.selected4_completion
                 && self.exact_history_resume.is_none()
                 && self.pending_history_resume.is_none()
@@ -722,6 +735,10 @@ impl Config {
     }
     fn preflight(&self) -> Check {
         need(self.schema == "cec-pndr-s23-adapter-v1", "S23_SCHEMA")?;
+        need(
+            !self.selected_exact_public_history || self.selected_completion_tail,
+            "S23_EXACT_HISTORY_SELECTED_TAIL_REQUIRED",
+        )?;
         for p in [
             &self.root,
             &self.lab_run,
@@ -746,7 +763,12 @@ impl Config {
                         && (self.providers == self.root.join("contact-public")
                             || self.providers == self.root.join("contact-public2"))))
                 && self.factors == self.root.join("originals")
-                && self.cold_destination == self.root.join("r")
+                && self.cold_destination
+                    == self.root.join(if self.selected_exact_public_history {
+                        "r22"
+                    } else {
+                        "r"
+                    })
                 && self.carrier.starts_with(&self.factors),
             "S23_LAYOUT",
         )?;
@@ -7511,6 +7533,14 @@ fn selected_completion_tail_has_no_selected_wallet_or_answer_inputs() {
     });
     let cold: Config = serde_json::from_value(value.clone()).unwrap();
     assert!(cold.selected_completion_tail_layout("cold").unwrap());
+    let mut exact: Config = serde_json::from_value(value.clone()).unwrap();
+    exact.selected_exact_public_history = true;
+    assert!(exact.selected_completion_tail_layout("cold").is_err());
+    exact.cases = root.join("r22");
+    exact.blocks = root.join("r22/wallet-blocks");
+    exact.cold_destination = root.join("r22");
+    assert!(exact.selected_completion_tail_layout("cold").unwrap());
+    assert!(exact.selected_completion_tail_layout("receive").is_err());
     for phase in [
         "receive",
         "complete_retained_submission",
@@ -8936,6 +8966,7 @@ pub(crate) fn readiness_cold_original_loader(
         selected4_completion: false,
         gated_completion: None,
         selected_completion_tail: true,
+        selected_exact_public_history: false,
         bootstrap_retained: None,
         archive_audit_evidence: None,
         outage_inspection_evidence: None,

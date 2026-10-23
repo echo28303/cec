@@ -153,12 +153,19 @@ def recovery_profile(path, stage, session_index=None):
     # uses runtime06 through receive18 and runtime07 for receive19. Staged
     # receive20/cold21 use runtime08; this selector grants no execution permit.
     generation = ('01' if index <= 3 else '03' if index <= 5 else '04' if index <= 9
-                  else '05' if index <= 11 else '06' if index <= 18 else '07' if index == 19 else '08')
+                  else '05' if index <= 11 else '06' if index <= 18 else '07' if index == 19 else '08' if index <= 21 else '09')
     profile = {**PROFILES[name], 'selection': path, 'attempt_index': index,
                'attempt_id': f'storage-recovery-{index:04}', 'stage': stage,
                'control_name': f'gated-recovery-{index:04}', 'phase': name,
                'runtime_config': ORIGINAL / f'control/runtime-gated-storage-recovery-{generation}.json',
                'runtime_selection': ORIGINAL / f'control/native-runtime-gated-storage-recovery-{generation}.json'}
+    if index >= 22:
+        profile['backends_file'] = ORIGINAL / 'control/tor-backends-gated-storage-recovery-09.json'
+    if index == 23 and stage == 'cold':
+        profile.update(mapping_generation=12,
+            runtime_config=ORIGINAL / 'control/runtime-gated-storage-recovery-10.json',
+            runtime_selection=ORIGINAL / 'control/native-runtime-gated-storage-recovery-10.json',
+            backends_file=ORIGINAL / 'control/tor-backends-gated-storage-recovery-10.json')
     if name == 'observer':
         tor.require(type(session_index) is int and session_index >= 3,
                     'TOR_GATED_RECOVERY_SESSION')
@@ -440,7 +447,8 @@ def admit(path, digest, *, inside=False, prospective_authority=None):
     mapping_root = profile['root'] if phase == 'qualification' else ORIGINAL
     expected = {str(port): str(mapping_root / 'p' / role / 'm.sock')
                 for port, role in ((81, 'sa'), (82, 'ra'), (83, 'sb'), (84, 'rb'))}
-    expected.update({'85': str(mapping_root / 'a/v000/api.sock'),
+    exact_history = recovery and record.get('attempt_index') in (22, 23) and record.get('stage') == 'cold'
+    expected.update({'85': str(mapping_root / ('u/history.sock' if exact_history else 'a/v000/api.sock')),
                      '86': str(mapping_root / 'u/public.sock')})
     tor.require(backend == expected, 'TOR_GATED_MAPPING')
     config = tor.repair_json(checked_bytes(profile['runtime_config'], 32768,

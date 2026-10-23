@@ -628,6 +628,19 @@ def checked_lifetime(seconds, prepare, control_name, mapping_generation, config_
                     and tor_repair_pin == RETAINED_REPAIR, 'TOR_RETAINED_RUNTIME_PROFILE')
 
 
+def checked_outer_mapping(state, generation, exact):
+    """Read the immutable outer pin before admission or namespace startup."""
+    state = Path(state).absolute()
+    tor.require(state.resolve() == state, 'TOR_STATE_ALIAS')
+    tor.private_directory(state)
+    tor.require(type(generation) is int and 1 <= generation <= 99, 'TOR_MAPPING_GENERATION')
+    pin = state / ('service-backends.json' if generation == 1
+                   else f'service-backends-v{generation}.json')
+    tor.require(tor.repair_json(tor.repair_input(pin, 8192)) == exact,
+                'TOR_BACKEND_MAPPING_CHANGED')
+    return pin
+
+
 def host(state, endpoints, seconds, prepare, control_name='service-control-01', mapping_generation=1,
          config_generation=1, tor_repair_pin=None, runtime_config=None, runtime_sha256=None,
          fresh_selection=None, gated_selection=None, gated_sha256=None):
@@ -667,9 +680,7 @@ def host(state, endpoints, seconds, prepare, control_name='service-control-01', 
         with outer_pin.open('x') as output:
             json.dump(exact, output, sort_keys=True)
             output.write('\n')
-    else:
-        tor.require(json.loads(outer_pin.read_bytes()) == exact,
-                    'TOR_BACKEND_MAPPING_CHANGED')
+    checked_outer_mapping(state, mapping_generation, exact)
     command = tor.namespace_command(state, fresh_pin or tor_repair_pin)
     command += ['--ro-bind', str(Path(__file__).resolve()), '/cec_tor_service.py',
                 '--dir', '/backends']
