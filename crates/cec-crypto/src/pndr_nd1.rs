@@ -292,39 +292,122 @@ fn validate_role_generation(role: u8, generation: u64) -> Result<()> {
     Ok(())
 }
 
+/// Explicit sender policy. Legacy encodings are never resealed on retry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnvelopePolicy {
+    Legacy,
+    PaddedV2,
+}
+/// One measured class for the two ND1 shapes, including header and AEAD tag.
+/// Recovery/control objects are outside this policy; their existing bounds apply.
+pub const PADDED_FRAME_LEN: usize = 2048;
+const PADDED_PLAIN_LEN: usize = PADDED_FRAME_LEN - HEADER_LEN - 16;
+const PADDED_PREFIX: &[u8; 16] = b"PNDRND1E\x02\x00\x64\x7a\x00\x01\x00\x03";
+impl EnvelopePolicy {
+    pub fn frame_len(self, purpose: Purpose) -> usize {
+        match self {
+            Self::Legacy => purpose.frame_len(),
+            Self::PaddedV2 => PADDED_FRAME_LEN,
+        }
+    }
+    pub fn encode_plaintext(
+        self,
+        plaintext: &[u8],
+        context: &Context,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        context.validate_plaintext(plaintext)?;
+        if self == Self::Legacy {
+            return Ok(Zeroizing::new(plaintext.to_vec()));
+        }
+        let end = 4usize.checked_add(plaintext.len()).ok_or(Reject::Length)?;
+        if end > PADDED_PLAIN_LEN {
+            return Err(Reject::Length);
+        }
+        let mut out = Zeroizing::new(vec![0; PADDED_PLAIN_LEN]);
+        out[..4].copy_from_slice(&(plaintext.len() as u32).to_be_bytes());
+        out[4..end].copy_from_slice(plaintext);
+        Ok(out)
+    }
+    /// Called only after HPKE authentication. Length and canonical zero suffix
+    /// are encrypted and authenticated; neither is provider-readable metadata.
+    pub fn decode_plaintext<'a>(self, plaintext: &'a [u8], context: &Context) -> Result<&'a [u8]> {
+        let raw = if self == Self::Legacy {
+            plaintext
+        } else {
+            if plaintext.len() != PADDED_PLAIN_LEN {
+                return Err(Reject::Length);
+            }
+            let n = u32::from_be_bytes(plaintext[..4].try_into().unwrap()) as usize;
+            if n != context.purpose().plaintext_len() {
+                return Err(Reject::Length);
+            }
+            let end = 4usize.checked_add(n).ok_or(Reject::Length)?;
+            let raw = plaintext.get(4..end).ok_or(Reject::Length)?;
+            if plaintext
+                .get(end..)
+                .ok_or(Reject::Length)?
+                .iter()
+                .any(|b| *b != 0)
+            {
+                return Err(Reject::Encoding);
+            }
+            raw
+        };
+        context.validate_plaintext(raw)?;
+        Ok(raw)
+    }
+}
+
 pub struct Frame<'a> {
+    pub policy: EnvelopePolicy,
     pub header: &'a [u8],
     pub encapsulation: &'a [u8],
     pub ciphertext: &'a [u8],
 }
 pub fn frame_header(enc: &[u8], purpose: Purpose) -> Result<Vec<u8>> {
+    frame_header_for_policy(enc, purpose, EnvelopePolicy::Legacy)
+}
+pub fn frame_header_for_policy(
+    enc: &[u8],
+    purpose: Purpose,
+    policy: EnvelopePolicy,
+) -> Result<Vec<u8>> {
     if enc.len() != 1120 {
         return Err(Reject::Frame);
     }
     let mut out = Vec::with_capacity(HEADER_LEN);
-    out.extend(FRAME_PREFIX);
+    out.extend(match policy {
+        EnvelopePolicy::Legacy => FRAME_PREFIX,
+        EnvelopePolicy::PaddedV2 => PADDED_PREFIX,
+    });
     out.extend(1120u16.to_be_bytes());
-    out.extend(((purpose.plaintext_len() + 16) as u32).to_be_bytes());
+    out.extend(((policy.frame_len(purpose) - HEADER_LEN) as u32).to_be_bytes());
     out.extend(enc);
     Ok(out)
 }
-/// All declarations and purpose bounds are checked before allocation or HPKE.
+/// All declarations and version/class bounds are checked before allocation or HPKE.
 pub fn parse_frame(bytes: &[u8], purpose: Purpose) -> Result<Frame<'_>> {
-    if bytes.len() > FRAME_CAP || bytes.len() != purpose.frame_len() {
+    if bytes.len() > FRAME_CAP {
         return Err(Reject::Length);
     }
-    if bytes.get(..16) != Some(FRAME_PREFIX.as_slice()) {
-        return Err(Reject::Frame);
+    let policy = match bytes.get(..16) {
+        Some(p) if p == FRAME_PREFIX => EnvelopePolicy::Legacy,
+        Some(p) if p == PADDED_PREFIX => EnvelopePolicy::PaddedV2,
+        _ => return Err(Reject::Frame),
+    };
+    if bytes.len() != policy.frame_len(purpose) {
+        return Err(Reject::Length);
     }
     let enc = u16::from_be_bytes(bytes[16..18].try_into().map_err(|_| Reject::Length)?) as usize;
     let ct = u32::from_be_bytes(bytes[18..22].try_into().map_err(|_| Reject::Length)?) as usize;
     if enc != 1120
-        || ct != purpose.plaintext_len() + 16
+        || ct != policy.frame_len(purpose) - HEADER_LEN
         || 22usize.checked_add(enc).and_then(|n| n.checked_add(ct)) != Some(bytes.len())
     {
         return Err(Reject::Frame);
     }
     Ok(Frame {
+        policy,
         header: &bytes[..HEADER_LEN],
         encapsulation: &bytes[22..HEADER_LEN],
         ciphertext: &bytes[HEADER_LEN..],
@@ -364,7 +447,7 @@ impl OpenRequest {
         let context = Context::decode(r.take(INFO_LEN)?)?;
         let seed = Zeroizing::new(r.array()?);
         let n = u32::from_be_bytes(r.array()?) as usize;
-        if n > FRAME_CAP || n != context.purpose().frame_len() {
+        if n > FRAME_CAP {
             return Err(Reject::Length);
         }
         let frame = r.take(n)?;
@@ -450,6 +533,7 @@ pub fn decode_response<'a>(
 /// frames and the S16 open protocol retain their exact representations.
 pub const DELIVERY_PUBLIC_KEY_LEN: usize = 1216;
 const SEAL_REQUEST_TAG: &[u8] = b"CEC-ND1-SEAL-Q\x01";
+const PADDED_SEAL_REQUEST_TAG: &[u8] = b"CEC-ND1-SEAL-Q\x02";
 const SEAL_RESPONSE_TAG: &[u8] = b"CEC-ND1-SEAL-R\x01";
 pub struct SealRequest {
     pub association: [u8; 32],
@@ -459,8 +543,17 @@ pub struct SealRequest {
 }
 impl SealRequest {
     pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>> {
+        self.encode_for_policy(EnvelopePolicy::Legacy)
+    }
+    pub fn encode_for_policy(&self, policy: EnvelopePolicy) -> Result<Zeroizing<Vec<u8>>> {
         self.context.validate_plaintext(&self.plaintext)?;
-        let mut out = Zeroizing::new(SEAL_REQUEST_TAG.to_vec());
+        let mut out = Zeroizing::new(
+            match policy {
+                EnvelopePolicy::Legacy => SEAL_REQUEST_TAG,
+                EnvelopePolicy::PaddedV2 => PADDED_SEAL_REQUEST_TAG,
+            }
+            .to_vec(),
+        );
         out.extend(self.association);
         out.extend(self.context.encode().as_slice());
         out.extend(self.public_key);
@@ -472,13 +565,22 @@ impl SealRequest {
         Ok(out)
     }
     pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let (request, policy) = Self::decode_with_policy(bytes)?;
+        if policy != EnvelopePolicy::Legacy {
+            return Err(Reject::Version);
+        }
+        Ok(request)
+    }
+    pub fn decode_with_policy(bytes: &[u8]) -> Result<(Self, EnvelopePolicy)> {
         if bytes.len() > INPUT_CAP {
             return Err(Reject::Length);
         }
         let mut r = Reader::new(bytes);
-        if r.take(SEAL_REQUEST_TAG.len())? != SEAL_REQUEST_TAG {
-            return Err(Reject::Tag);
-        }
+        let policy = match r.take(SEAL_REQUEST_TAG.len())? {
+            tag if tag == SEAL_REQUEST_TAG => EnvelopePolicy::Legacy,
+            tag if tag == PADDED_SEAL_REQUEST_TAG => EnvelopePolicy::PaddedV2,
+            _ => return Err(Reject::Tag),
+        };
         let association = r.array()?;
         let context = Context::decode(r.take(INFO_LEN)?)?;
         let public_key = r.array()?;
@@ -489,12 +591,15 @@ impl SealRequest {
         let plaintext = r.take(n)?;
         r.end()?;
         context.validate_plaintext(plaintext)?;
-        Ok(Self {
-            association,
-            context,
-            public_key,
-            plaintext: Zeroizing::new(plaintext.to_vec()),
-        })
+        Ok((
+            Self {
+                association,
+                context,
+                public_key,
+                plaintext: Zeroizing::new(plaintext.to_vec()),
+            },
+            policy,
+        ))
     }
 }
 pub fn encode_seal_response(
@@ -516,6 +621,14 @@ pub fn decode_seal_response<'a>(
     binding: &[u8; 32],
     context: &Context,
 ) -> Result<&'a [u8]> {
+    decode_seal_response_for_policy(bytes, binding, context, EnvelopePolicy::Legacy)
+}
+pub fn decode_seal_response_for_policy<'a>(
+    bytes: &'a [u8],
+    binding: &[u8; 32],
+    context: &Context,
+    policy: EnvelopePolicy,
+) -> Result<&'a [u8]> {
     if bytes.len() > OUTPUT_CAP {
         return Err(Reject::Length);
     }
@@ -527,12 +640,14 @@ pub fn decode_seal_response<'a>(
         return Err(Reject::Binding);
     }
     let n = u32::from_be_bytes(r.array()?) as usize;
-    if n != context.purpose().frame_len() {
+    if n != policy.frame_len(context.purpose()) {
         return Err(Reject::Length);
     }
     let frame = r.take(n)?;
     r.end()?;
-    parse_frame(frame, context.purpose())?;
+    if parse_frame(frame, context.purpose())?.policy != policy {
+        return Err(Reject::Version);
+    }
     Ok(frame)
 }
 

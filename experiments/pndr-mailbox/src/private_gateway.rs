@@ -1171,6 +1171,22 @@ mod tests {
         ));
     }
     #[test]
+    fn s24_generic_refusal_remains_delivery_uncertain() {
+        let f = family(b"PNDRS09Q\x01").unwrap();
+        let h = Header {
+            operation: 2,
+            query: [4; 32],
+            length: 0,
+        };
+        let raw = p::response(0, &[0; 32], Err(crate::Error::Denied));
+        // This is the exact postdispatch validation mapping in connection().
+        assert_eq!(
+            validate_response(f, &h, &raw).map_err(|_| Error::DeliveryUncertain),
+            Err(Error::DeliveryUncertain)
+        );
+    }
+
+    #[test]
     fn response_association_preserves_errors_and_rejects_wrong_query() {
         let f = family(b"PNDRS10Q\x01").unwrap();
         let h = Header {

@@ -218,6 +218,25 @@ pub fn seal(
     context: &Context,
     timeout: Duration,
 ) -> Result<SealedEnvelope> {
+    seal_with_policy(
+        worker,
+        public_key,
+        plaintext,
+        context,
+        timeout,
+        codec::EnvelopePolicy::Legacy,
+    )
+}
+/// Prospective opt-in only, with a matching pinned worker and enrolled capacity.
+/// A refused profile is not retried as Legacy. Persist and retry the returned bytes.
+pub fn seal_with_policy(
+    worker: &PinnedSealWorker,
+    public_key: &[u8],
+    plaintext: &[u8],
+    context: &Context,
+    timeout: Duration,
+    policy: codec::EnvelopePolicy,
+) -> Result<SealedEnvelope> {
     context
         .validate_plaintext(plaintext)
         .map_err(|_| SealError::new(ErrorKind::Input))?;
@@ -240,17 +259,18 @@ pub fn seal(
         public_key,
         plaintext: Zeroizing::new(plaintext.to_vec()),
     }
-    .encode()
+    .encode_for_policy(policy)
     .map_err(|_| SealError::new(ErrorKind::Input))?;
     let binding = codec::request_binding(&raw);
     let mut evidence = exchange(worker, &raw, deadline)?;
-    let frame = match codec::decode_seal_response(&evidence.stdout, &binding, context) {
-        Ok(frame) => frame,
-        Err(_) => {
-            evidence.kind = ErrorKind::Output;
-            return Err(evidence);
-        }
-    };
+    let frame =
+        match codec::decode_seal_response_for_policy(&evidence.stdout, &binding, context, policy) {
+            Ok(frame) => frame,
+            Err(_) => {
+                evidence.kind = ErrorKind::Output;
+                return Err(evidence);
+            }
+        };
     Ok(SealedEnvelope {
         context: context.clone(),
         frame: Zeroizing::new(frame.to_vec()),
@@ -497,6 +517,42 @@ mod tests {
             good(file.write_all(bytes));
         }
     }
+    #[test]
+    #[ignore = "requires exclusive S24 private capture parent"]
+    fn s24_requested_profile_refuses_downgrade() {
+        let root = private_root();
+        let (context, plain) = data();
+        let public_key = [0; codec::DELIVERY_PUBLIC_KEY_LEN];
+        let worker = control(&root, "s24_legacy_only", "sys.stdout.buffer.write(r)");
+        let error = refused(seal_with_policy(
+            &worker,
+            &public_key,
+            &plain,
+            &context,
+            Duration::from_secs(5),
+            codec::EnvelopePolicy::PaddedV2,
+        ));
+        retain(&root, "downgrade", &error);
+        assert_eq!(error.kind(), ErrorKind::Output);
+        assert_eq!(error.exit_code(), Some(0));
+        assert_eq!(error.signal(), None);
+        let worker = control(
+            &root,
+            "s24_matching",
+            "assert q[:15] == b'CEC-ND1-SEAL-Q\\x02'\nf=b'PNDRND1E\\x02\\x00\\x64\\x7a\\x00\\x01\\x00\\x03'+struct.pack('>HI',1120,906)+bytes(1120+906)\nr=b'CEC-ND1-SEAL-R\\x01'+hashlib.sha256(q).digest()+struct.pack('>I',len(f))+f\nsys.stdout.buffer.write(r)",
+        );
+        let token = good(seal_with_policy(
+            &worker,
+            &public_key,
+            &plain,
+            &context,
+            Duration::from_secs(5),
+            codec::EnvelopePolicy::PaddedV2,
+        ));
+        assert_eq!(token.frame().len(), codec::PADDED_FRAME_LEN);
+        assert_eq!(token.child_exit_code(), 0);
+    }
+
     /// No secrets or crypto are used. Synthetic sentinel children exercise the
     /// actual pinned process caller before the real worker receives plaintext.
     #[test]

@@ -509,6 +509,7 @@ impl Node {
                         let mut s12e = false;
                         let mut s12pub = false;
                         let mut s13 = false;
+                        let mut authorized = false;
                         let result: Result<Vec<u8>> = (|| {
                             let mut prefix = [0; 4];
                             read_deadline(&mut stream, &mut prefix, deadline, &metrics)?;
@@ -556,6 +557,7 @@ impl Node {
                                         )
                                     },
                                 )?;
+                                authorized = true;
                                 metrics.add(metric::BODY_LIVE, header.length as u64);
                                 metrics
                                     .peak(metric::BODY_PEAK, metrics.snapshot()[metric::BODY_LIVE]);
@@ -586,6 +588,7 @@ impl Node {
                                     store.publication_capacity()?,
                                 )?;
                                 store.authorize_publication_header(&h.capability)?;
+                                authorized = true;
                                 metrics.add(metric::BODY_LIVE, h.length as u64);
                                 metrics
                                     .peak(metric::BODY_PEAK, metrics.snapshot()[metric::BODY_LIVE]);
@@ -618,6 +621,7 @@ impl Node {
                                     &metrics,
                                 )?;
                                 store.authorize12(&h.capability)?;
+                                authorized = true;
                                 // Stack bounded body: reject the length before any body allocation.
                                 let mut body = Zeroizing::new([0; journal::MAX_BODY]);
                                 read_deadline(
@@ -644,6 +648,7 @@ impl Node {
                                     &metrics,
                                 )?;
                                 store.authorize11(&h.capability)?;
+                                authorized = true;
                                 let mut body = Zeroizing::new([0; catalog::PAGE_REQUEST]);
                                 read_deadline(
                                     &mut stream,
@@ -669,6 +674,7 @@ impl Node {
                                     &metrics,
                                 )?;
                                 store.authorize10(&h.permission)?;
+                                authorized = true;
                                 metrics.add(metric::BODY_LIVE, h.length as u64);
                                 metrics
                                     .peak(metric::BODY_PEAK, metrics.snapshot()[metric::BODY_LIVE]);
@@ -700,6 +706,7 @@ impl Node {
                                 query.copy_from_slice(&fixed[236..268]);
                                 let h = Header::parse(declared, &fixed, &store.pin(), &metrics)?;
                                 store.authorize_legacy_header(&h)?;
+                                authorized = true;
                                 metrics.add(metric::BODY_LIVE, h.length as u64);
                                 metrics
                                     .peak(metric::BODY_PEAK, metrics.snapshot()[metric::BODY_LIVE]);
@@ -730,7 +737,13 @@ impl Node {
                         let raw = match result {
                             Ok(v) => Zeroizing::new(v),
                             Err(e) => {
-                                if s13 {
+                                if !authorized {
+                                    // No capability authority: one fixed refusal, no
+                                    // reflected query/operation or existence diagnostic.
+                                    // Clients must retain uncertainty after dispatch;
+                                    // this is not an authenticated not-sent assertion.
+                                    protocol::response(0, &[0; 32], Err(Error::Denied))
+                                } else if s13 {
                                     migration::response(op, &query, Err(e))
                                 } else if s12pub {
                                     publication::response(op, &query, Err(e))
@@ -806,3 +819,6 @@ pub use private_gateway::routes as pndr_private_routes;
 pub mod authority_renewal;
 #[path = "../../../crates/cec-wallet/src/private_authority_store.rs"]
 pub mod authority_store;
+
+#[cfg(test)]
+mod s24_metadata_tests;
