@@ -1,64 +1,87 @@
-# CEC-v0 local reference implementation
+# CEC
 
-The active P1 goal now requires exact Orchard 0.16.0. See the [owner-approved amendment](docs/p1-orchard-0.16.0-goal.md) for upstream key reuse, bounded same-level Merkle hashing, fresh profile qualification and the matched 0.16 reference/candidate comparison. Retained 0.15.5 results remain historical evidence.
+**Confidential Exclusion Consensus**
 
-Experimental local implementation of the original [specification](../CEC-v0-Specification-Pack/README.md) plus the owner-authorized [Ironwood revision](../cec-support/decisions/IRONWOOD-V3-PROFILE-REVISION.md), under the [full-build contract](../IMPLEMENTATION_PROMPT.md). The existing goal remains P0–P6 and all required A0–A5 evidence. No real funds or public deployment.
+CEC is a blockchain for private, everyday payments. The goal is to make digital cash easy to send, receive, recover, and exchange while keeping personal financial details confidential.
 
-The active implementation uses **CEC-IRONWOOD-V3** with `BundleVersion::ironwood_v3()`, V3 notes, the derived PostNu6_3 circuit, ordinary flags7 and genesis flags6. **A0–A3 retain their accepted Ironwood scopes. A4 remains incomplete/BLOCKED; A5 remains incomplete/NOT_RUN.** The accepted ordinary lifecycle covers payment, recipient verification, change, witness update, re-spend, pending-wallet restoration, exact-byte retry, restart and signed replay. Later API, outage and independent supply-audit evidence retain their own source/run identities. [Current status and remaining work](../cec-support/reports/IMPLEMENTATION_STATUS.md).
+CEC focuses on payments, with a dedicated protocol and no general-purpose virtual machine.
 
-The native-validation continuation uses the qualified C07 repairs as its baseline
-and requires a deterministic public evidence-processing contract before fresh
-W07 execution. The owner authorized up to six new W07 and four new W08
-initializations, with diagnosed repairs, source qualification and physical
-cleanup between attempts. W08 requires a complete accepted W07 closeout. The
-two historical failed W07 attempts remain immutable and outside this new budget.
-The [native-validation closeout](../cec-support/reports/NATIVE-VALIDATION-CLOSEOUT.md)
-records current progress, each separate acceptance result and remaining work.
+> **On-chain settlement with off-chain private note delivery.**
 
-The source now reports a bounded local payment backlog alongside the existing collector count. Pending means a retained payment without a local full receipt; final means a retained receipt not yet checkpointed. The census inspects at most64 retained transaction keys. Truncated or unavailable totals remain null; a committed prefix can keep a larger history truncated. These observations do not establish remote finality, unlock inputs, or imply wallet spendability. BFT native pending inventory remains unknown.
+**Current stage: active development toward testnet.** This repository contains the core network, wallet runtime, private delivery services, recovery mechanisms, and atomic-swap components. Several newer features require explicit development settings. This is not yet a production release for real funds.
 
-The backlog slice passed58 focused tests:43 API contracts,8 CLI forwarding tests,5 Store tests and2 Node output tests, including genuine proof/receipt/checkpoint transitions. The direct CLI qualification controller passed19 public tests and independent review. Matching final runtime builds and fresh CLI/network qualification remain pending. [Source/test integration and exact scopes](../cec-support/evidence/a4-primary-backlog-integration-20260921/canonical-01/INTEGRATION.json).
+## What CEC is building
 
-The production InitChain regression and historical API tools are retained in Git. The regression exercises a fresh zero-entry application after verifying the funded public corpus; its synthetic checkpoint is not native consensus finality. Historical API scripts retain their original source/path contracts. [InitChain validation](../cec-support/evidence/a4-init-chain-regression-astra-20260921/RESULT.json).
+- **Confidential payments.** The network checks that a payment is valid without publishing the private amounts and recipient details carried by its notes.
+- **Private delivery.** Encrypted payment information reaches the recipient separately from the public settlement record, including through services that can hold it while the recipient is offline.
+- **Reliable recovery.** Wallets preserve payment history and track uncertain or interrupted operations so they can resume safely.
+- **Direct exchange.** Atomic-swap components are being developed for exchanging native CEC with BTC, USDC on Base, and native ETH.
+- **Simple wallets.** The planned wallet applications will bring sending, receiving, recovery, staking, and swaps into an approachable interface.
 
-The nine mandatory fuzz targets retain their independently reviewed bounded scope and exact-source applicability. [Fuzz acceptance](../cec-support/reviews/native-a4-fuzz-corrected-independent-20260920/REVIEW.md). The results below are historical Ironwood evidence at their original sources and bounds; they do not substitute for the current formal campaign.
+## How a payment works
 
-The native and durable microbenchmarks now have accepted Ironwood evidence. All eight bounded synchronization cases passed across CEC and BFT control: successful recovery, unavailable sources, withheld blocks, and rejection of an altered-anchor input with an invalid proof. The positive cases also exercised recipient re-spending; each case retains signed replay, process cleanup and zero-swap evidence. CEC peer-network adversarial coverage and the remaining repeated matched workload experiments remain unfinished; these component results do not complete A4 or A5.
+A **note** is the private information a wallet needs to recognize and use a payment. CEC separates delivering that information from recording the payment on the blockchain.
 
-The six negative synchronization cases now also have [stopped-state audits](../cec-support/reports/IRONWOOD-STOPPED-SYNC-AUDIT-01.md): all 24 complete writer histories passed, with unchanged reservation journals and no durable admission of the rejected payments. Where the stopped checkpoint height exceeds the earlier signed replay, that later height is not claimed as signed-replayed.
+1. **The sender prepares a payment.** The wallet creates the private notes and a cryptographic proof that the payment follows the rules.
+2. **Validators check it.** CEC's exclusion process prevents conflicting spends from both succeeding and provides verifiable payment receipts.
+3. **The recipient gets the private details.** PNDR sends encrypted notes through the separate delivery system. A recipient who is offline can retrieve retained notes later.
+4. **The wallet verifies settlement.** CometBFT records the payment in an agreed, signed checkpoint. The recipient's wallet checks both the private note and the authenticated ledger history before treating the received funds as spendable.
 
-The first fresh independent-payment pilots passed for both CEC and BFT control: one warmup and three measured payments per mode, all independently verified, checkpointed and spendable. Both runs are stopped, and their eight-wallet export scans passed. These small loopback pilots retain incomplete network-byte accounting and are not a repeated performance comparison. [Exact pilot evidence and limits](../cec-support/reports/IRONWOOD-A5-INDEPENDENT-PILOT-01.md).
+**PNDR** stands for **Private Note Delivery and Recovery**. Its implementation includes encrypted delivery, recipient retrieval, retained-history recovery, and explicit tracking of delivery and protection status.
 
-The fresh namespace pair05 passed for both modes after correcting a forwarding-port collision with libp2p port reuse. Each completed one warmup and three measured real-wallet payments, with independent recipient verification, checkpoint spendability, four signed H7 replays and complete network accounting. All native processes and services are closed; export scans using all 16 wallets passed with unchanged histories and zero swap. This is a small pilot, not the repeated A5 comparison; ancillary work overlapped the control interval. [Exact namespace evidence and limits](../cec-support/reports/IRONWOOD-A5-NAMESPACE-PILOT-05.md).
+Delivery, settlement, and spendability have separate statuses. An early receipt or a successful network request does not by itself make funds spendable. Recovery also depends on the required retained data and backups; a seed alone is not a complete substitute for wallet history and private delivery data.
 
-A subsequent configured-route recovery fix retains the current static peer address for each new application request after a transport failure. Ten transport tests and the canonical locked format/check/Clippy/workspace-test/release checks passed; the default workspace run has 164 passing tests and 27 explicitly ignored tests. Fresh [namespace pair06](../cec-support/reports/IRONWOOD-A5-NAMESPACE-PILOT-06.md) passed the same payment/replay/resource/export/privacy pilot on this build. It did not inject a failed dial. The original publication02 failure remains unresolved; the route fix alone does not establish its cause or disposition.
+Storage providers can still observe which encrypted items are requested, when requests happen, and how much data moves. Private delivery does not hide every form of metadata.
 
-The fresh [dependent-chain namespace pair](../cec-support/reports/IRONWOOD-A5-DEPENDENT-NAMESPACE-PILOT-02.md) also passed: one warmup and four measured transfers per mode, including two recipient re-spends, four signed H8 replays, complete network accounting and successful scans using all sixteen wallets. The real driver checked received values and exact prior-note consumption locally. All processes are closed and swap observations were zero. These remain bounded lifecycle pilots; ancillary work overlapped them. The later W01 and W02 campaigns below provide separate finite matched independent and dependent workload evidence.
+## What is implemented today
 
-The [current-build publication reproduction](../cec-support/reports/IRONWOOD-PUBLICATION-CURRENT-R0-04.md) passed all seven original stages. Four validators served the exact payment, RC and genuine individual publication votes while retaining the conflicting reservation history and its unaffected input lock. Its signed replay covers H1; stopped semantic checks cover H4. All 27 recorded children and the exact service/cgroup are closed with zero swap. The final 100-file export passed validator/keyring and actual three-wallet scans, including the separately retained conflicting wallet and pending owned-output randomness; histories remained unchanged. The scan retains explicit exclusions. This result does not establish the earlier failure's cause, injected route recovery or live collector takeover before a PC exists.
+The following components are present in the development code. Local tests and experiments establish specific behavior; they do not establish public-network readiness.
 
-The subsequent [R1 publication recovery case](../cec-support/reports/IRONWOOD-PUBLICATION-R1-03.md) passed with three outbound CEC routes blocked and then released. The original observation and separately recorded recovery both passed, with genuine artifact verification and preserved conflicting reservation history. Four signed replays cover H13; stopped semantic checks cover H16. All 237 retained children exited successfully and are closed. The 447-file export and actual three-wallet scan passed with unchanged histories and zero swap, within the stated coverage exclusions. Earlier failed runs remain preserved.
+| Area | Current implementation |
+| --- | --- |
+| **Confidential payments** | Proof-checked payments, change, receipts, signed ledger replay, and spending after verified checkpoint inclusion. |
+| **Private delivery and recovery** | Opt-in PNDR components for encrypted notes, mailbox storage and retrieval, recovery protection, and recovery from retained history. |
+| **Persistent wallets** | A command-line wallet and encrypted runtime with indexed history, incremental synchronization, restart handling, exact payment retries, and backup/restore tools. |
+| **Contention recovery** | Opt-in mechanisms for resolving conflicting or stalled payments, with wallet policies and limits that preserve existing payment obligations. |
+| **Nodes and consensus** | Rust node software, validator networking, APIs, durable storage, and CometBFT integration. Current development networks use configured validator sets with equal voting weight. |
+| **Private transport** | Opt-in Tor/SOCKS routing for supported PNDR services, plus optional note-envelope padding and less revealing external error responses. |
+| **Atomic swaps** | Native CEC escrow, a shared swap engine, BTC/Base-USDC/ETH adapters, and local test tools. Each has its own qualification scope; public operation remains disabled. |
 
-The [admitted collector-loss and replacement case](../cec-support/reports/IRONWOOD-COLLECTOR-LOSS-02.md) now passes its bounded scope: the selected collector stops before a receipt is available, survivors retain genuine artifacts, and another collector completes the same payment bytes. The recipient independently verifies/decrypts the receipt and later checkpoint inclusion; original conflicting reservation histories survive the selected restart. Four signed replays cover H37, distinct from stopped H40 checks. All 149 retained children are closed. The 412-file export and actual three-wallet privacy scan passed with 225 matchers, unchanged histories and zero swap. Failed audit/scanner attempts remain retained alongside their narrow corrections. This preseeded case does not establish live split-reservation partitions, formed-receipt withholding with continued conflicts, every storage fault, or complete A4/A5 acceptance.
+Recent efficiency improvements are also merged. They reuse verified tree data, avoid redundant work when retrying an already saved publication, and reuse transaction checks within the same proposed block. These changes reduce repeated work while preserving verification and recovery rules; they are not a published network-throughput guarantee.
 
-The [declared independent-payment A5 block](../cec-support/reports/IRONWOOD-A5-W01-REPORT.md) has now run all eight matched attempts: two repetitions per mode for real-wallet and consensus-only workloads, with alternating order and fresh identities. All eight warmups passed; 47 of 48 measured payments passed and one CEC payment timed out after reservation. Its cause remains unproven. All runs are closed with signed replay, declared network accounting, private-value and export checks. [Scoped review and limitations](../cec-support/reports/IRONWOOD-A5-W01-SCOPED-REVIEW-01.md) retain the timeout, source-equivalence exception and corrected offline checker evidence. This completes collection of W01; the other required A4/A5 workload and fault classes remain unfinished.
+## Roadmap toward testnet
 
-The [declared dependent-payment W02 block](../cec-support/reports/IRONWOOD-A5-W02-SCOPED-REVIEW-01.md) also completed all four matched real-wallet runs on source 84e5b62/build16, in CEC/control/control/CEC order. Four warmups and 16 measured payments passed, including eight actual recipient re-spends. Every run is closed with four signed H10 replays, complete declared network accounting, eight-wallet privacy scans and private change/value/origin checks. The separately excluded smoke passed too. The report preserves stage-specific medians/tails and whole-service resource limits; four-action samples do not establish sustained capacity or a performance winner. The later W03/W04 block below supplies finite note-shape evidence; other A4/A5 fault/load/pending classes remain open.
+The main planned work includes:
 
-The [matched note-shape W03/W04 block](../cec-support/reports/IRONWOOD-A5-W03-W04-SCOPED-REVIEW-01.md) completed four formal real-wallet runs on source42106a9/build17. Four warmups and24 measured payments passed, exercising consolidation, single-input payments and change outputs. Each run has four signed H12 replays, complete declared accounting, eight-wallet privacy and immutable note/value/origin checks. The separate smoke is excluded. Class samples are small and do not establish sustained throughput. [B06](../cec-support/reports/IRONWOOD-A4-B06-RECONCILIATION-01.md) is also reconciled to already executed Ironwood runtime-genesis and bad-genesis-proof refusal evidence. A4 and the remaining A5 fault/load/pending requirements stay incomplete.
+- **Custom delegated proof of stake (DPoS) on CometBFT.** Add stake-based validator selection, delegation, rewards, and the rules for joining, leaving, and validator accountability.
+- **Native Assets and Migration (NAM).** Add selected supported assets with confidential accounting, payments involving multiple recipients or assets, and migration of existing notes. CEC remains the fee currency.
+- **Tauri wallet applications.** Build the user-facing light wallet and desktop node wallet, including payment requests, QR codes, activity, contacts, backups, and guided node operation.
+- **Wallet-integrated swaps.** Build the trading experience and offer discovery around the existing swap components.
+- **Public testnet services.** Prepare validator operations, network deployment, a faucet, an explorer, a website, and clear documentation for users, operators, developers, and agent integrations.
+- **Further hardening and measurement.** Continue privacy review, recovery and failure testing, and realistic network performance measurements as these features are integrated.
 
-The [finite backlog block](../cec-support/reports/IRONWOOD-A5-BACKLOG-SCOPED-REVIEW-01.md) completed four matched real-wallet runs on source 9ea8d57/build19, in CEC/control/control/CEC order. Four warmups passed. CEC completed 27/30 measured offers, retaining two timeouts and one local rejection; BFT control completed 30/30. Every run is stopped with signed replay, recorded resource accounting, 32-wallet privacy scans and private value checks. The 1.5s offered burst produced client queueing; it does not establish sustained node capacity. All unsuccessful CEC cases have unproven causes. A4 and the remaining A5 pressure/fault/contention/pending requirements remain unfinished.
+These are development goals, not claims that the features are already active.
 
-The active node now records bounded admission and transaction-phase diagnostics. The sampler and exporter retain those observations, local sequence gaps and unavailable data in the revised resource format. The combined component suites passed320 tests, including complete resource export and lossless diagnostic indexing in both modes; fresh compatible binaries, run identities and native qualification remain required before using this change in a matched campaign. These diagnostics do not establish payment finality or reconstruct the three historical backlog causes.
+## Explore the project
 
-Historical corrected-Orchard A0–A3 passes, unfinished A4/A5 work and old runs remain preserved. They do not count as Ironwood execution. New runs require fresh genesis, network identity, keys and state with matching frozen binaries/artifacts; never open or relabel an old database or wallet with the new build.
+Start with the guide closest to what you want to do:
 
-`cec-core` supplies canonical encoding, strict individual Ed25519 certificates and pure transitions. `cec-crypto` supplies the native Ironwood adapter using the upstream `orchard` library; `cec-ledger` supplies deterministic state and proof-checked genesis. `cec-store` provides durable signing history. `cec-abci` joins the pinned native engine and independently verifies signed replay. The network/node/API, [encrypted wallet](crates/cec-wallet/README.md) and [local lab](crates/cec-lab/README.md) retain their existing scope. A component test does not establish whole-network acceptance.
+| Goal | Guide |
+| --- | --- |
+| Understand or use the wallet runtime | [Wallet guide](crates/cec-wallet/README.md) |
+| Run an isolated development network | [Local network lab](crates/cec-lab/README.md) |
+| Manage local validator and mailbox services | [Hosting guide](crates/cec-lab/HOSTING.md) |
+| Explore the swap implementation | [Swap lab](crates/cec-swap-lab/README.md) and [swap protocol](docs/atomic-swaps-v1-amendment.md) |
+| Understand optional delivery padding | [PNDR metadata controls](experiments/pndr-private/S24-METADATA.md) |
+| Contribute code or work with coding agents | [Engineering instructions](AGENTS.md) |
 
-Routine local development runs from this checkout with measured CPU, memory and competing-workload budgets. It does not require `scripts/cec-ram-only.py`, zero-swap proofs or per-command cgroup receipts. Use the tracked [development entry point](scripts/cec-dev.py) for W07/W08 fixture generation, preflight and focused checks; the [operator guide](../cec-support/reports/LOCAL_OPERATOR_GUIDE.md) selects the exact qualified W07 observer and documents the current commands. Procedure details are in [build](scripts/qualification/native-validation/BUILD.md), [fixture](scripts/qualification/native-validation/FIXTURES.md), [smoke](scripts/qualification/native-validation/SMOKES.md) and [export](scripts/qualification/native-validation/EXPORT.md) instructions.
+### For developers
 
-The existing 19-stage formal qualification still requires its scoped `cec-zero-swap-command-v1` receipts, and selected native service contracts retain their own resource controls. Keep the existing wrapper only for those documented contracts while they require it; do not nest it inside a service that already owns the command. The [current native-validation closeout](../cec-support/reports/NATIVE-VALIDATION-CLOSEOUT.md) records the actual W07/W08 results and limitations. The separate [A4/A5 remaining-requirement pointer](../cec-support/reports/A4-A5-REMAINING.md) preserves the original gate boundary.
+The core is written in Rust. The current cryptographic implementation uses the Ironwood V3 profile with upstream Orchard 0.16.0, and CometBFT provides checkpoint consensus.
 
-Historical result paragraphs above retain the source and resource scope of their recorded runs. They do not make routine development subject to the historical zero-swap policy. A default workspace test skips required expensive tests; run those only through their explicit, applicable qualification contracts. Do not blindly enable all features.
+Use the pinned [Rust toolchain](rust-toolchain.toml) and [dependency lockfile](Cargo.lock). Running the local network also requires the matching native engine, verification helper, and profile artifacts described in the lab guide. The [artifact guide](crates/cec-lab/ARTIFACTS.md) explains how compatible builds are retained and reused.
 
-Private run data belongs in ignored `.local/`; reports and sanitized evidence belong in `../cec-support/`. Original specification files remain unchanged. Static membership, permanent contention stalls and checkpoint-based re-spending remain intentional limitations. Migration does not establish public-beta readiness or post-quantum recovery.
+Most implementation code is under [`crates/`](crates/). External swap contracts are under [`contracts/`](contracts/), and the PNDR delivery experiments are under [`experiments/`](experiments/).
+
+When contributing, follow the current feature specifications and [engineering instructions](AGENTS.md), keep changes focused, and validate the behavior they affect.
+
