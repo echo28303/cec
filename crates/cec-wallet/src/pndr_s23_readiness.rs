@@ -26,6 +26,14 @@ struct LostReply {
     lose: bool,
 }
 impl Transport for LostReply {
+    fn check_archive_admission(
+        &self,
+        archive_length: u64,
+        descriptor_length: usize,
+    ) -> publication::Result<()> {
+        self.inner
+            .check_archive_admission(archive_length, descriptor_length)
+    }
     fn observe(
         &self,
         challenge: crate::Id,

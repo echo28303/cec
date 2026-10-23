@@ -95,6 +95,10 @@ pub enum TypedRuntimeCommand {
     SwapNative {
         operation: SwapNativeCommand,
     },
+    #[cfg(feature = "pndr-send-candidate")]
+    ContactPayment {
+        operation: crate::pndr_api::Command,
+    },
     Release {
         command_id: String,
     },
@@ -633,6 +637,9 @@ pub struct RuntimeResponse {
     pub swap_lock_b64: Option<String>,
     #[serde(default)]
     pub swap_native: Option<SwapNativeResponse>,
+    #[cfg(feature = "pndr-send-candidate")]
+    #[serde(default)]
+    pub contact_payment: Option<crate::pndr_api::Response>,
 }
 
 impl RuntimeResponse {
@@ -653,6 +660,8 @@ impl RuntimeResponse {
             swap_lock_id_hex: None,
             swap_lock_b64: None,
             swap_native: None,
+            #[cfg(feature = "pndr-send-candidate")]
+            contact_payment: None,
         }
     }
     pub fn refused(code: ResponseCode) -> Self {
@@ -763,6 +772,8 @@ impl TypedRuntimeCommand {
     }
     pub fn command_id(&self) -> Option<&str> {
         match self {
+            #[cfg(feature = "pndr-send-candidate")]
+            Self::ContactPayment { operation } => operation.command_id(),
             Self::Send { command_id, .. }
             | Self::Prepare { command_id, .. }
             | Self::SwapPrepare { command_id, .. }
@@ -783,6 +794,8 @@ impl TypedRuntimeCommand {
     }
     fn validate(&self) -> Result<()> {
         let valid = match self {
+            #[cfg(feature = "pndr-send-candidate")]
+            Self::ContactPayment { operation } => operation.valid(),
             Self::SwapNative { operation } => {
                 let context = match operation {
                     SwapNativeCommand::ReceivedSpent { context, .. }
@@ -1442,6 +1455,21 @@ pub fn call_guarded(
         command,
         TypedRuntimeCommand::CommandStatus { .. } | TypedRuntimeCommand::SwapPrepared { .. }
     );
+    #[cfg(feature = "pndr-send-candidate")]
+    let contact_operation = match &command {
+        TypedRuntimeCommand::ContactPayment { operation } => Some(operation.clone()),
+        _ => None,
+    };
+    #[cfg(feature = "pndr-send-candidate")]
+    let command_query = matches!(&command, TypedRuntimeCommand::CommandStatus { .. });
+    #[cfg(feature = "pndr-send-candidate")]
+    let explicit_query = explicit_query
+        || matches!(
+            &command,
+            TypedRuntimeCommand::ContactPayment {
+                operation: crate::pndr_api::Command::Query { .. }
+            }
+        );
     let receive = matches!(command, TypedRuntimeCommand::Receive { .. });
     let spendability = matches!(command, TypedRuntimeCommand::ReceivedSpendability { .. });
     let native = matches!(command, TypedRuntimeCommand::SwapNative { .. });
@@ -1470,16 +1498,30 @@ pub fn call_guarded(
                 serde_json::from_slice::<RuntimeResponse>(&bytes)
                     .map_err(|_| IpcError::InvalidFrame)
             });
+    #[cfg(feature = "pndr-send-candidate")]
+    let contact_valid = response.as_ref().is_ok_and(|r| {
+        r.contact_payment.as_ref().is_none_or(|p| {
+            contact_operation
+                .as_ref()
+                .map_or(command_query && p.valid(), |operation| {
+                    p.valid_for(operation)
+                })
+        })
+    });
+    #[cfg(not(feature = "pndr-send-candidate"))]
+    let contact_valid = true;
     match response {
         Ok(response)
-            if response_valid_context(
-                &response,
-                id.as_deref(),
-                explicit_query,
-                history,
-                receive,
-                spendability,
-            ) && (native || response.swap_native.is_none())
+            if contact_valid
+                && response_valid_context(
+                    &response,
+                    id.as_deref(),
+                    explicit_query,
+                    history,
+                    receive,
+                    spendability,
+                )
+                && (native || response.swap_native.is_none())
                 && (swap_query
                     || response.swap_lock_b64.is_none() && response.swap_lock_id_hex.is_none()) =>
         {
@@ -2361,7 +2403,7 @@ mod tests {
 // Raw pieces borrow the already bounded zeroizing frame; only the reconstructed
 // bounded JSON is copied, also into a zeroizing buffer. No parser detail leaves
 // the IPC boundary. All duplicate fields/tags and unknown variants refuse.
-fn lossless_tagged_json<'de, D: serde::Deserializer<'de>>(
+pub(crate) fn lossless_tagged_json<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
     tag: &'static str,
 ) -> std::result::Result<Zeroizing<String>, D::Error> {
@@ -2464,6 +2506,10 @@ enum TypedRuntimeCommandWire {
     SwapNative {
         operation: SwapNativeCommand,
     },
+    #[cfg(feature = "pndr-send-candidate")]
+    ContactPayment {
+        operation: crate::pndr_api::Command,
+    },
     Release {
         command_id: String,
     },
@@ -2539,6 +2585,10 @@ impl<'de> Deserialize<'de> for TypedRuntimeCommand {
                 Self::SwapPrepared { command_id }
             }
             TypedRuntimeCommandWire::SwapNative { operation } => Self::SwapNative { operation },
+            #[cfg(feature = "pndr-send-candidate")]
+            TypedRuntimeCommandWire::ContactPayment { operation } => {
+                Self::ContactPayment { operation }
+            }
             TypedRuntimeCommandWire::Release { command_id } => Self::Release { command_id },
             TypedRuntimeCommandWire::Recover {
                 command_id,

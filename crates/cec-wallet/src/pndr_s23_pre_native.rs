@@ -25,6 +25,14 @@ struct ObservedTransport {
     fail_on_observation: AtomicUsize,
 }
 impl Transport for ObservedTransport {
+    fn check_archive_admission(
+        &self,
+        archive_length: u64,
+        descriptor_length: usize,
+    ) -> publication::Result<()> {
+        self.inner
+            .check_archive_admission(archive_length, descriptor_length)
+    }
     fn observe(
         &self,
         challenge: crate::Id,

@@ -147,8 +147,20 @@ impl WalletStore {
         disposition: ImportDisposition,
     ) -> Result<PlannedDelivery> {
         self.ensure_committed()?;
-        if cursor.len() > 512 || frame.len() != 1875 || reference.is_some_and(|r| r.len() != 1238) {
+        if cursor.len() > 512 {
             return Err(WalletError::Limit);
+        }
+        use cec_crypto::pndr_nd1::{self as nd1, Purpose};
+        let policy = nd1::parse_frame(frame, Purpose::Note)
+            .map_err(|_| WalletError::Artifact)?
+            .policy;
+        if let Some(reference) = reference {
+            let reference_policy = nd1::parse_frame(reference, Purpose::LaterReference)
+                .map_err(|_| WalletError::Artifact)?
+                .policy;
+            if reference_policy != policy {
+                return Err(WalletError::Artifact);
+            }
         }
         let mut progress = self.pndr_progress()?;
         if progress.delivered != 0 && progress.cursor == cursor {
@@ -221,6 +233,48 @@ impl WalletStore {
     pub(crate) fn pndr_association(&mut self, nf: &Id) -> Result<Option<ImportAssociation>> {
         self.ensure_committed()?;
         self.optional(&key(b"p/nd1-native/", nf))
+    }
+    /// Exact imported-output DATA index; ownership and current eligibility are
+    /// still verified by the wallet against its checked native payment/history.
+    pub(crate) fn pndr_imported_nullifier_at_position(
+        &mut self,
+        position: u64,
+    ) -> Result<Option<Id>> {
+        self.ensure_committed()?;
+        self.optional(&sequence_key(b"p/nd1-position/", position))
+    }
+    pub(crate) fn pndr_imported_nullifiers(
+        &mut self,
+        after: Option<Id>,
+        limit: u16,
+    ) -> Result<Vec<Id>> {
+        self.ensure_committed()?;
+        if limit == 0 || limit > 32 {
+            return Err(WalletError::Limit);
+        }
+        let prefix = b"p/nd1-native/";
+        let mut lower = after.map_or_else(|| prefix.to_vec(), |nf| key(prefix, &nf));
+        if after.is_some() {
+            lower.push(0);
+        }
+        let mut upper = prefix.to_vec();
+        *upper.last_mut().ok_or(WalletError::Artifact)? += 1;
+        let page = self.engine.range(
+            Some(&lower),
+            Some(&upper),
+            None,
+            usize::from(limit),
+            indexed_store::MAX_PAGE_BYTES,
+        )?;
+        let mut ids = Vec::with_capacity(page.rows.len());
+        for (row, raw) in page.rows {
+            let association: ImportAssociation = decode(&raw)?;
+            if row != key(prefix, &association.nullifier) {
+                return Err(WalletError::Artifact);
+            }
+            ids.push(association.nullifier);
+        }
+        Ok(ids)
     }
     #[cfg(test)]
     pub(crate) fn pndr_spent_association(&mut self, nf: &Id) -> Result<Option<OwnedSpendData>> {
@@ -394,5 +448,136 @@ impl WalletStore {
             self.commit(batch)?;
         }
         Ok(())
+    }
+}
+
+// Structural DATA fixture only. No HPKE/native validation or financial token.
+#[cfg(test)]
+pub(super) fn fixture_frame(
+    policy: cec_crypto::pndr_nd1::EnvelopePolicy,
+    purpose: cec_crypto::pndr_nd1::Purpose,
+    fill: u8,
+) -> Vec<u8> {
+    use cec_crypto::pndr_nd1::{self as nd1, EnvelopePolicy};
+    let mut bytes = vec![fill; policy.frame_len(purpose)];
+    let prefix: &[u8] = match policy {
+        EnvelopePolicy::Legacy => nd1::FRAME_PREFIX,
+        EnvelopePolicy::PaddedV2 => b"PNDRND1E\x02\x00\x64\x7a\x00\x01\x00\x03",
+    };
+    bytes[..16].copy_from_slice(prefix);
+    bytes[16..18].copy_from_slice(&1120u16.to_be_bytes());
+    let ciphertext = (bytes.len() - nd1::HEADER_LEN) as u32;
+    bytes[18..22].copy_from_slice(&ciphertext.to_be_bytes());
+    bytes
+}
+#[cfg(test)]
+mod retention_policy_tests {
+    use super::*;
+    use cec_crypto::pndr_nd1::{EnvelopePolicy, Purpose};
+    use std::{fs, os::unix::fs::DirBuilderExt};
+    #[test]
+    fn actual_retention_accepts_matched_legacy_and_padded_pairs_and_reopens() {
+        for policy in [EnvelopePolicy::Legacy, EnvelopePolicy::PaddedV2] {
+            let mut nonce = [0; 16];
+            OsRng.try_fill_bytes(&mut nonce).unwrap();
+            let root =
+                std::env::temp_dir().join(format!("cec-nd1-retention-{}", hex::encode(nonce)));
+            fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+            let mut store = WalletStore::create(
+                &root.join("wallet"),
+                &root.join("keyring"),
+                [9; 32],
+                [1; 32],
+                [2; 32],
+                Some(BindingData {
+                    config: [3; 32],
+                    genesis: [4; 32],
+                    fee: 7,
+                }),
+                true,
+                Admission {
+                    ordinary_active: 4,
+                    recovery_reserve: 2,
+                },
+            )
+            .unwrap();
+            let frame = fixture_frame(policy, Purpose::Note, 1);
+            let reference = fixture_frame(policy, Purpose::LaterReference, 2);
+            let sequence = store
+                .pndr_retain_delivery(b"one", &frame, Some(&reference), ImportDisposition::Pending)
+                .unwrap();
+            let generation = store.generation();
+            assert_eq!(sequence, 1);
+            assert_eq!(
+                store
+                    .pndr_retain_delivery(
+                        b"one",
+                        &frame,
+                        Some(&reference),
+                        ImportDisposition::Pending
+                    )
+                    .unwrap(),
+                sequence
+            );
+            assert_eq!(store.generation(), generation);
+            let other = fixture_frame(
+                if policy == EnvelopePolicy::Legacy {
+                    EnvelopePolicy::PaddedV2
+                } else {
+                    EnvelopePolicy::Legacy
+                },
+                Purpose::LaterReference,
+                3,
+            );
+            assert!(matches!(
+                store.pndr_retain_delivery(
+                    b"two",
+                    &frame,
+                    Some(&other),
+                    ImportDisposition::Pending
+                ),
+                Err(WalletError::Artifact)
+            ));
+            let mut malformed = frame.clone();
+            malformed[8] = 0xff;
+            assert!(matches!(
+                store.pndr_retain_delivery(
+                    b"two",
+                    &malformed,
+                    Some(&reference),
+                    ImportDisposition::Pending
+                ),
+                Err(WalletError::Artifact)
+            ));
+            assert!(matches!(
+                store.pndr_retain_delivery(
+                    &[0; 513],
+                    &frame,
+                    Some(&reference),
+                    ImportDisposition::Pending
+                ),
+                Err(WalletError::Limit)
+            ));
+            assert_eq!(store.generation(), generation);
+            assert_eq!(store.pndr_progress().unwrap().delivered, 1);
+            drop(store);
+            let mut reopened = WalletStore::open(
+                &root.join("wallet"),
+                &root.join("keyring"),
+                [1; 32],
+                [2; 32],
+            )
+            .unwrap();
+            let retained = reopened.pndr_delivery(sequence).unwrap();
+            assert_eq!(retained.frame, frame);
+            assert_eq!(retained.reference.as_deref(), Some(reference.as_slice()));
+            assert_eq!(reopened.pndr_progress().unwrap().delivered, 1);
+            assert!(
+                reopened.pndr_delivery_state(sequence).unwrap().disposition
+                    == ImportDisposition::Pending
+            );
+            drop(reopened);
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 }

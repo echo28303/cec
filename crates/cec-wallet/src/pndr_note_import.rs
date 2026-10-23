@@ -675,7 +675,9 @@ impl WalletV2 {
         }
         Ok(())
     }
-    fn pndr_eligible_note(
+    // Also used by status to recheck ownership/witnesses before separately
+    // applying fresh spend, seal and lock eligibility checks.
+    pub(super) fn pndr_eligible_note(
         &mut self,
         view: &mut VerifiedIncremental,
         data: &NoteData,

@@ -10,6 +10,1562 @@ use super::*;
 
 pub(super) const TAG: &[u8] = b"PNDRS18D\x01";
 pub(super) const CAPACITY_TAG: &[u8] = b"PNDRS18D\x02";
+pub(super) const S25_TAG: &[u8] = b"PNDRS25D\x01";
+// Exact role7 plan suffix: fixture-local carrier only, never a private-Tor
+// fallback. The original plan/enrollments/provider signatures remain mandatory.
+pub(super) const S25_LOCAL_MODE: &[u8] = b"CEC-S25-ISOLATED-LOCAL\x01";
+pub(super) const S25_FINAL_OBSERVE_MODE: &[u8] = b"CEC-S25-FINAL-OBSERVE-J6\x01";
+pub(super) const S25_AFTER_HISTORY_MODE: &[u8] = b"CEC-S25-AFTER-HISTORY-J5\x01";
+pub(super) const S25_COMMITTED_J4_MODE: &[u8] = b"CEC-S25-COMMITTED-NATIVE2-J4\x01";
+
+/// One fresh two-owner S25 coordinator. Role1: exact offline/p, Alice native160,
+/// Bob native160, offline/clock, owner backend, immutable owner worker blob+hash.
+/// Role2: the existing two-owner provider helper (sa/ra or sb/rb, clock).
+/// Role3: one separate request provider (qa or qb, clock). All paths are private.
+/// Role5: two finite pre-payment same-state service continuations, exact role1 plan.
+/// Role6: owner-authorized provider transport re-enrollment, same financial state.
+/// Role7: exact retained native1 + authenticated admitted-delivery reconstruction.
+/// No original S23 controller, authority, wallet or provider state is opened.
+fn s25_modes(
+    r: &mut l::Cursor<'_>,
+    role: u8,
+) -> Result<(
+    bool,
+    Option<publication::S25J4Selection>,
+    bool,
+    Option<publication::S25J5Selection>,
+    Option<w::NativeBinding>,
+    Option<publication::S25J6Selection>,
+    Option<w::NativeBinding>,
+)> {
+    if r.end().is_ok() {
+        return Ok((false, None, false, None, None, None, None));
+    }
+    consistent(role == 7)?;
+    r.tag(S25_LOCAL_MODE)?;
+    if r.end().is_ok() {
+        return Ok((true, None, false, None, None, None, None));
+    }
+    let discriminator = r.take(9)?;
+    if discriminator == &S25_FINAL_OBSERVE_MODE[..9] {
+        r.tag(&S25_FINAL_OBSERVE_MODE[9..])?;
+        let target = checked(w::NativeBinding::parse(r.take(201)?))?;
+        r.end()?;
+        Ok((true, None, true, None, None, None, Some(target)))
+    } else if discriminator == &publication::S25_J6_MODE[..9] {
+        r.tag(&publication::S25_J6_MODE[9..])?;
+        let selection = publication::S25J6Selection::parse_fields(r)?;
+        let target = selection.parent.clone();
+        Ok((true, None, true, None, Some(target), Some(selection), None))
+    } else if discriminator == &S25_AFTER_HISTORY_MODE[..9] {
+        r.tag(&S25_AFTER_HISTORY_MODE[9..])?;
+        let target = checked(w::NativeBinding::parse(r.take(201)?))?;
+        r.end()?;
+        Ok((true, None, true, None, Some(target), None, None))
+    } else if discriminator == &publication::S25_J5_MODE[..9] {
+        r.tag(&publication::S25_J5_MODE[9..])?;
+        Ok((
+            true,
+            None,
+            true,
+            Some(publication::S25J5Selection::parse_fields(r)?),
+            None,
+            None,
+            None,
+        ))
+    } else if discriminator == &S25_COMMITTED_J4_MODE[..9] {
+        r.tag(&S25_COMMITTED_J4_MODE[9..])?;
+        r.end()?;
+        Ok((true, None, true, None, None, None, None))
+    } else {
+        consistent(discriminator == &publication::S25_J4_MODE[..9])?;
+        r.tag(&publication::S25_J4_MODE[9..])?;
+        Ok((
+            true,
+            Some(publication::S25J4Selection::parse_fields(r)?),
+            false,
+            None,
+            None,
+            None,
+            None,
+        ))
+    }
+}
+pub(super) fn run_s25(raw: &[u8]) -> Result<()> {
+    let mut r = l::Cursor::new(raw);
+    r.tag(S25_TAG)?;
+    let role = r.byte()?;
+    // Roles4/5 contain only the exact retained role1 plan path. Role4 repairs
+    // empty-qa provisioning; role5 reopens bootstrapped pre-payment services.
+    if matches!(role, 4 | 5 | 6 | 7) {
+        let original_plan = r.path()?;
+        let (local_fixture, mut j4, committed_j4, mut j5, mut history_target, mut j6, final_target) =
+            s25_modes(&mut r, role)?;
+        consistent(original_plan == Path::new(l::PRIVATE_S25).join("coordinator.plan"))?;
+        let original = l::read(&original_plan, 16384)?;
+        consistent(original.starts_with(S25_TAG) && original.get(S25_TAG.len()) == Some(&1))?;
+        let selected = if final_target.is_some() {
+            j4 = Some(publication::S25J4Selection::retained()?);
+            j5 = Some(publication::S25J5Selection::retained()?);
+            let saved = publication::S25J6Selection::retained()?;
+            history_target = Some(saved.parent.clone());
+            j6 = Some(saved);
+            14
+        } else if j6.is_some() {
+            j4 = Some(publication::S25J4Selection::retained()?);
+            j5 = Some(publication::S25J5Selection::retained()?);
+            13
+        } else if history_target.is_some() {
+            j4 = Some(publication::S25J4Selection::retained()?);
+            j5 = Some(publication::S25J5Selection::retained()?);
+            12
+        } else if j5.is_some() {
+            j4 = Some(publication::S25J4Selection::retained()?);
+            11
+        } else if committed_j4 {
+            j4 = Some(publication::S25J4Selection::retained()?);
+            10
+        } else if j4.is_some() {
+            9
+        } else if local_fixture {
+            8
+        } else {
+            role
+        };
+        return run_s25_selected(
+            &original,
+            selected,
+            j4,
+            j5,
+            history_target,
+            j6,
+            final_target,
+        );
+    }
+    run_s25_selected(raw, 0, None, None, None, None, None)
+}
+fn run_s25_selected(
+    raw: &[u8],
+    continuation: u8,
+    j4: Option<publication::S25J4Selection>,
+    j5: Option<publication::S25J5Selection>,
+    history_target: Option<w::NativeBinding>,
+    j6: Option<publication::S25J6Selection>,
+    final_target: Option<w::NativeBinding>,
+) -> Result<()> {
+    use pndr_mailbox::s25_fixture;
+    let base = Path::new(l::PRIVATE_S25);
+    let root = base.join("p");
+    let clock = base.join("clock");
+    let retained_services = matches!(continuation, 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14);
+    let financial_reopen = matches!(continuation, 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14);
+    let local_fixture = matches!(continuation, 8 | 9 | 10 | 11 | 12 | 13 | 14);
+    let pending_j4 = continuation == 9;
+    let committed_j4 = matches!(continuation, 10 | 11 | 12 | 13 | 14);
+    let history_j5 = continuation == 11;
+    let after_history = matches!(continuation, 12 | 13 | 14);
+    let private_j6 = continuation == 13;
+    let final_observe = continuation == 14;
+    consistent(final_target.is_some() == final_observe)?;
+    consistent(j6.is_some() == (private_j6 || final_observe))?;
+    consistent(history_target.is_some() == after_history)?;
+    consistent(j5.is_some() == (history_j5 || after_history))?;
+    let has_native2 = pending_j4 || committed_j4;
+    consistent(j4.is_some() == has_native2)?;
+    let mut r = l::Cursor::new(raw);
+    r.tag(S25_TAG)?;
+    let role = r.byte()?;
+    unsafe {
+        libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t);
+    }
+    if role == 2 {
+        let roots = [r.path()?, r.path()?];
+        consistent(r.path()? == clock)?;
+        r.end()?;
+        consistent(
+            roots == [root.join("sa"), root.join("ra")]
+                || roots == [root.join("sb"), root.join("rb")],
+        )?;
+        return provider(&mut l::Cursor::new(&raw[S25_TAG.len() + 1..]));
+    }
+    if role == 3 {
+        let request_root = r.path()?;
+        consistent(request_root == root.join("qa") || request_root == root.join("qb"))?;
+        consistent(r.path()? == clock)?;
+        r.end()?;
+        let node = Node::open_with_clock(
+            &request_root,
+            Arc::new(Metrics::default()),
+            Arc::new(l::LogicalClock(clock)),
+        )?;
+        let flag = Arc::new(AtomicBool::new(false));
+        let serving = flag.clone();
+        let thread = std::thread::spawn(move || node.serve(serving));
+        while !STOP.load(Ordering::SeqCst) && !thread.is_finished() {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        flag.store(true, Ordering::SeqCst);
+        return thread.join().map_err(|_| Error::StorageUnavailable)?;
+    }
+    consistent(role == 1 && r.path()? == root)?;
+    let owners = [r.path()?, r.path()?];
+    consistent(r.path()? == clock)?;
+    let owner_backend = r.path()?;
+    let worker = PathBuf::from(std::str::from_utf8(r.blob(1000)?).map_err(|_| Error::Invalid)?);
+    let worker_hash = r.array()?;
+    r.end()?;
+    consistent(
+        owners[0] != owners[1]
+            && owners.iter().all(|p| l::is_s25_path(p))
+            && l::is_s25_path(&owner_backend)
+            && immutable_executable_hash(&worker)? == worker_hash,
+    )?;
+    let originals = [
+        l::read(&owners[0], 160)?.to_vec(),
+        l::read(&owners[1], 160)?.to_vec(),
+    ];
+    // Select the exact capture read-only before transport adoption, so the
+    // third retained start checks the new seq3 window rather than reusing a
+    // predecessor's expired admission gate. Creation remains below all checks.
+    let financial_capture = if financial_reopen {
+        Some(if final_observe {
+            s25_final_capture(&root)?
+        } else {
+            s25_financial_capture(&root)?
+        })
+    } else {
+        None
+    };
+    if financial_reopen && !has_native2 {
+        consistent(!financial_capture.as_ref().is_some_and(|path| {
+            matches!(
+                path.file_name().and_then(|n| n.to_str()),
+                Some(
+                    "financial-services-04"
+                        | "financial-services-05"
+                        | "financial-services-06"
+                        | "financial-services-07"
+                        | "financial-services-08"
+                        | "financial-services-09"
+                )
+            )
+        }))?;
+    }
+    if local_fixture {
+        if final_observe {
+            consistent(
+                publication::final_observation_carrier(
+                    financial_capture.as_ref().ok_or(Error::Invalid)?,
+                )
+                .is_some(),
+            )?;
+        } else if private_j6 {
+            consistent(financial_capture.as_ref() == Some(&root.join("financial-services-09")))?;
+        } else if after_history {
+            consistent(financial_capture.as_ref() == Some(&root.join("financial-services-08")))?;
+        } else if history_j5 {
+            consistent(financial_capture.as_ref() == Some(&root.join("financial-services-07")))?;
+        } else if committed_j4 {
+            s25_committed_carrier(financial_capture.as_ref().ok_or(Error::Invalid)?)?;
+        } else {
+            let name = if pending_j4 {
+                "financial-services-04"
+            } else {
+                "financial-services-03"
+            };
+            consistent(financial_capture.as_ref() == Some(&root.join(name)))?;
+        }
+    }
+    if let Some(selection) = &j4 {
+        consistent(selection.worker != worker && selection.worker_hash != worker_hash)?;
+    }
+    let financial_renewal_02 = financial_capture
+        .as_ref()
+        .is_some_and(|path| path == &root.join("financial-services-03"));
+    if continuation == 6 {
+        s25_fixture::check_transport_reenrollment()?;
+    } else if financial_reopen && !local_fixture {
+        if financial_renewal_02 {
+            s25_fixture::check_transport_renewal_02()?;
+        } else {
+            s25_fixture::check_transport_renewal()?;
+        }
+    }
+    let (financial, pending) = if financial_reopen {
+        let financial = if local_fixture {
+            s25_fixture::reopen_financial_services_local(&root, &clock, &originals)?
+        } else if financial_renewal_02 {
+            s25_fixture::reopen_financial_services_02(&root, &clock, &originals)?
+        } else {
+            s25_fixture::reopen_financial_services(&root, &clock, &originals)?
+        };
+        (financial, None)
+    } else if retained_services {
+        (
+            s25_fixture::reopen_services(&root, &clock, &originals)?,
+            None,
+        )
+    } else {
+        let provisioned = if continuation == 4 {
+            s25_fixture::continue_request_setup(&root, &clock, &originals)?
+        } else {
+            s25_fixture::provision(&root, &clock, &originals)?
+        };
+        (provisioned.financial, Some(provisioned.pending))
+    };
+    let [a, ar, b, br] = financial;
+    let endpoints = std::array::from_fn(|slot| root.join(format!("g{slot}/m.sock")));
+    let mut driver = if retained_services {
+        reopen_s25_driver(
+            &root,
+            owners[0].clone(),
+            clock.clone(),
+            owner_backend,
+            worker,
+            worker_hash,
+            originals,
+            a,
+            ar,
+            b,
+            br,
+            endpoints,
+            financial_reopen,
+            has_native2,
+            after_history,
+            final_observe,
+        )?
+    } else {
+        assemble_driver_with_endpoints(
+            &root,
+            owners[0].clone(),
+            clock.clone(),
+            owner_backend,
+            worker,
+            worker_hash,
+            originals,
+            a,
+            ar,
+            b,
+            br,
+            [l::random()?, l::random()?],
+            Some(endpoints),
+        )?
+    };
+    if let Some(selection) = &j4 {
+        if committed_j4 {
+            selection.validate_committed(&driver)?;
+        } else {
+            // This one new capture is only the first retry of the exact retained
+            // failed seal; partial/successful retry evidence is never overwritten.
+            selection.validate_pending(&driver)?;
+            consistent(
+                matches!(std::fs::symlink_metadata(root.join("send/native-2/owner-2-s25-j4-01")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+            )?;
+        }
+    }
+    if let Some(selection) = &j5 {
+        selection.validate_parent(&driver)?;
+    }
+    if let Some(target) = &history_target {
+        consistent(
+            retained(&root.join("send/native-4/native-binding"), 201)?.as_slice()
+                == target.encode(),
+        )?;
+    }
+    if let Some(selection) = &j6 {
+        selection.validate_parent(&driver)?;
+    }
+    if let Some(target) = &final_target {
+        consistent(
+            retained(&root.join("send/native-6/native-binding"), 201)?.as_slice()
+                == target.encode(),
+        )?;
+    }
+    let capture_root = if retained_services {
+        // Two exact, exclusive retained-state capture locations. The existing
+        // pre-payment/socket guards ran before this choice; no enrollment,
+        // funding, request kit, prior capture or failed marker is replaced.
+        let first = root.join("service-continuation-01");
+        let captures = if financial_reopen {
+            pndr_mailbox::private_root(&root.join("transport-reenrollment-services-01"))?;
+            financial_capture.clone().ok_or(Error::IntegrityFailure)?
+        } else if continuation == 6 {
+            pndr_mailbox::private_root(&root.join("service-continuation-02"))?;
+            root.join("transport-reenrollment-services-01")
+        } else {
+            match std::fs::symlink_metadata(&first) {
+                Ok(_) => {
+                    pndr_mailbox::private_root(&first)?;
+                    root.join("service-continuation-02")
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    consistent(matches!(
+                        std::fs::symlink_metadata(root.join("service-continuation-02")),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                    ))?;
+                    first
+                }
+                Err(_) => return Err(Error::StorageUnavailable),
+            }
+        };
+        std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+            .create(&captures)
+            .map_err(|_| Error::StorageUnavailable)?;
+        pndr_mailbox::private_root(&captures)?;
+        pndr_mailbox::private_root(&root)?
+            .sync_all()
+            .map_err(|_| Error::PersistenceUncertain)?;
+        driver.child_receipt_root = captures.clone();
+        captures
+    } else {
+        root.clone()
+    };
+    let executable = std::env::current_exe().map_err(|_| Error::StorageUnavailable)?;
+    for (index, names) in [
+        &["sa", "ra"][..],
+        &["sb", "rb"][..],
+        &["qa"][..],
+        &["qb"][..],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut plan = S25_TAG.to_vec();
+        plan.push(if index < 2 { 2 } else { 3 });
+        for name in names {
+            path_blob(&mut plan, &root.join(name))?;
+        }
+        path_blob(&mut plan, &clock)?;
+        let plan_path = root.join(format!("provider-{index}.plan"));
+        if retained_services {
+            consistent(retained(&plan_path, 8192)?.as_slice() == plan.as_slice())?;
+        } else {
+            l::write(&plan_path, &plan)?;
+        }
+        let capture = |suffix: &str| {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(capture_root.join(format!("provider-{index}.{suffix}")))
+                .map_err(|_| Error::StorageUnavailable)
+        };
+        let child = Command::new(&executable)
+            .arg(&plan_path)
+            .stdin(Stdio::null())
+            .stdout(capture("stdout")?)
+            .stderr(capture("stderr")?)
+            .spawn()
+            .map_err(|_| Error::StorageUnavailable)?;
+        driver.children.push(child);
+    }
+    let backend_deadline = Instant::now() + Duration::from_secs(30);
+    while !["sa", "ra", "sb", "rb", "qa", "qb"]
+        .iter()
+        .all(|name| root.join(name).join("m.sock").exists())
+    {
+        consistent(
+            !STOP.load(Ordering::SeqCst)
+                && Instant::now() < backend_deadline
+                && driver
+                    .children
+                    .iter_mut()
+                    .all(|child| matches!(child.try_wait(), Ok(None))),
+        )?;
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // This handoff lets the parent start the exact fresh Tor mapping. It claims
+    // only real provisioned service readiness, never protection or payment.
+    if !retained_services {
+        l::write(
+            &root.join("service-enrollment-ready"),
+            b"S25_FRESH_SERVICE_ENROLLMENT_READY\n",
+        )?;
+    }
+    let hostname_deadline = Instant::now() + Duration::from_secs(720);
+    let hostname_path = base.join("t/onion");
+    while !hostname_path.exists() {
+        consistent(
+            !STOP.load(Ordering::SeqCst)
+                && Instant::now() < hostname_deadline
+                && driver
+                    .children
+                    .iter_mut()
+                    .all(|child| matches!(child.try_wait(), Ok(None))),
+        )?;
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let hostname = l::read(&hostname_path, 64)?;
+    let onion = std::str::from_utf8(&hostname)
+        .map_err(|_| Error::Invalid)?
+        .trim();
+    if let Some(pending) = pending {
+        let prepared = pending.finish(&base.join("t/client/socks"), onion)?;
+        for (owner, horizon) in prepared.request_horizons.iter().enumerate() {
+            let mut limits = b"PNDRS25V\x01".to_vec();
+            limits.extend(horizon.new_admission_until.to_be_bytes());
+            limits.extend(horizon.max_funded_until.to_be_bytes());
+            limits.extend(horizon.stage_lifetime.to_be_bytes());
+            l::write(&root.join(format!("request-{owner}-horizons")), &limits)?;
+        }
+        l::write(
+            &root.join("bootstrap-ready"),
+            b"S25_FRESH_PRIVATE_ROUTES_READY\n",
+        )?;
+    } else {
+        // Validate the original hostname without reminting a route manifest or
+        // replacing any gateway config, request kit, floor or horizon record.
+        pndr_mailbox::private_gateway::routes::validate_onion(onion)
+            .map_err(|_| Error::IntegrityFailure)?;
+    }
+    if financial_reopen {
+        // The parent starts the retained Tor/gateway processes after raw socket
+        // readiness. No financial listener is exposed until authenticated state
+        // has been reconstructed through those exact existing gateway paths.
+        // Share the existing startup deadline; this adds no lifetime or retry.
+        let ready_deadline = hostname_deadline;
+        let local_ready = if final_observe {
+            Some(
+                root.join(
+                    publication::final_observation_carrier(&capture_root).ok_or(Error::Denied)?,
+                )
+                .join("ready"),
+            )
+        } else if private_j6 {
+            Some(root.join("isolated-local-carrier-07/ready"))
+        } else if after_history {
+            Some(root.join("isolated-local-carrier-06/ready"))
+        } else if history_j5 {
+            Some(root.join("isolated-local-carrier-05/ready"))
+        } else if committed_j4 {
+            Some(
+                root.join(s25_committed_carrier(&capture_root)?)
+                    .join("ready"),
+            )
+        } else if pending_j4 {
+            Some(root.join("isolated-local-carrier-02/ready"))
+        } else {
+            None
+        };
+        let ready = if local_fixture {
+            None
+        } else {
+            Some(
+                base.join("t")
+                    .join(s25_financial_control(&capture_root)?)
+                    .join("ready"),
+            )
+        };
+        while !driver.sender.services.iter().all(|s| s.endpoint.exists())
+            || !driver
+                .recipient
+                .services
+                .iter()
+                .all(|s| s.endpoint.exists())
+            || ready.as_ref().is_some_and(|path| !path.exists())
+            || local_fixture && !(0..6).all(|slot| root.join(format!("g{slot}/m.sock")).exists())
+            || local_ready.as_ref().is_some_and(|path| !path.exists())
+        {
+            consistent(
+                !STOP.load(Ordering::SeqCst)
+                    && Instant::now() < ready_deadline
+                    && driver
+                        .children
+                        .iter_mut()
+                        .all(|child| matches!(child.try_wait(), Ok(None))),
+            )?;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if let Some(ready) = ready {
+            consistent(retained(&ready, 64)?.as_slice() == b"TOR_READY\n")?;
+        }
+        // In the explicit local fixture all six retained alias sockets must be
+        // supplied by the bounded local carrier. This claims no Tor readiness;
+        // the exact same provider signatures/native1/catalog checks follow.
+        // The existing scoped transport enforces this absolute startup bound
+        // during every hydration exchange, including admission before dispatch.
+        let _startup_scope = l::s23_request_scope(ready_deadline);
+        if let Some(ready) = local_ready {
+            consistent(retained(&ready, 64)?.as_slice() == b"S25_ISOLATED_LOCAL_CARRIER_READY\n")?;
+        }
+        hydrate_s25_financial(
+            &mut driver,
+            has_native2,
+            j4.as_ref().filter(|_| committed_j4),
+            j5.as_ref().zip(history_target.as_ref()),
+            j6.as_ref().zip(final_target.as_ref()),
+        )?;
+        if pending_j4 {
+            driver.install_s25_j4_worker(j4.as_ref().ok_or(Error::Invalid)?)?;
+        }
+        if history_j5 {
+            driver.install_s25_j5_worker(j5.as_ref().ok_or(Error::Invalid)?)?;
+        }
+        if private_j6 {
+            let selection = j6.as_ref().ok_or(Error::Invalid)?;
+            // All four historical publications/current/catalogs have passed
+            // before the new private-only codec can be selected or admitted.
+            driver.install_s25_j6_worker(selection)?;
+            preflight::s25_j6_completion(&driver)?;
+        }
+        consistent(Instant::now() < ready_deadline && !STOP.load(Ordering::SeqCst))?;
+    }
+    let socket = root.join("c.sock");
+    consistent(socket.as_os_str().len() <= 100)?;
+    let listener = UnixListener::bind(&socket).map_err(|_| Error::StorageUnavailable)?;
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
+        .map_err(|_| Error::StorageUnavailable)?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|_| Error::StorageUnavailable)?;
+    let deadline = Instant::now() + Duration::from_secs(1800);
+    while !STOP.load(Ordering::SeqCst) && Instant::now() < deadline {
+        consistent(
+            driver
+                .children
+                .iter_mut()
+                .all(|child| matches!(child.try_wait(), Ok(None))),
+        )?;
+        // Existing listener denies S17 mutation/fault controls25..29. Driver
+        // supports normal1..4/17..24 and the new read-only35 preflight.
+        serve_request(&listener, &mut driver, true, false)?;
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(listener);
+    std::fs::remove_file(socket).map_err(|_| Error::StorageUnavailable)?;
+    Ok(())
+}
+
+/// Role5 reuses the exact original Driver enrollment. No publication enrollment,
+/// writer session, domain identity, original kit or work directory is created.
+fn reopen_s25_driver(
+    root: &Path,
+    alice: PathBuf,
+    clock: PathBuf,
+    owner_backend: PathBuf,
+    worker: PathBuf,
+    worker_hash: p::Id,
+    originals: [Vec<u8>; 2],
+    a: l::Original,
+    ar: l::Original,
+    b: l::Original,
+    br: l::Original,
+    endpoints: [PathBuf; 4],
+    financial_reopen: bool,
+    pending_j4: bool,
+    after_history: bool,
+    final_observe: bool,
+) -> Result<Driver> {
+    consistent(root == Path::new(l::PRIVATE_S25).join("p"))?;
+    // Continuation follows a clean original stop. Never unlink or replace a
+    // socket or take a listener away from an original live process.
+    for path in std::iter::once(root.join("c.sock"))
+        .chain(["sa", "ra", "sb", "rb", "qa", "qb"].map(|n| root.join(n).join("m.sock")))
+    {
+        consistent(matches!(
+            std::fs::symlink_metadata(path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        ))?;
+    }
+    if financial_reopen {
+        check_s25_financial_work(root, pending_j4, after_history, final_observe)?;
+        let base = Path::new(l::PRIVATE_S25);
+        for path in [base.join("a.sock"), base.join("b.sock")]
+            .into_iter()
+            .chain((0..6).map(|slot| root.join(format!("g{slot}/m.sock"))))
+        {
+            consistent(
+                matches!(std::fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+            )?;
+        }
+    } else {
+        // This role deliberately does not attempt to reconstruct ephemeral
+        // financial drafts or upload state. Any such retained work blocks it.
+        for name in ["send", "recv"] {
+            let work = root.join(name);
+            pndr_mailbox::private_root(&work)?;
+            consistent(
+                std::fs::read_dir(&work)
+                    .map_err(|_| Error::StorageUnavailable)?
+                    .next()
+                    .is_none(),
+            )?;
+        }
+    }
+    let enrolled = retained(&root.join("enrollment"), 8192)?;
+    let mut r = l::Cursor::new(&enrolled);
+    r.tag(b"PNDRS17EN\x01")?;
+    let sender_pair = checked(w::Pair::parse_for_capacity(
+        r.blob(4096)?,
+        w::Capacity::S18LabV1,
+    ))?;
+    let recipient_pair = checked(w::Pair::parse_for_capacity(
+        r.blob(4096)?,
+        w::Capacity::S18LabV1,
+    ))?;
+    consistent(
+        sender_pair.original.as_slice() == originals[0]
+            && recipient_pair.original.as_slice() == originals[1],
+    )?;
+    let mut domains = [[0; 32]; 2];
+    for domain in &mut domains {
+        r.take(96)?;
+        *domain = r.array()?;
+        r.take(32 * 5 + 8)?;
+        r.take(96)?;
+        consistent(r.array::<32>()? == *domain)?;
+        r.take(32 * 5 + 8)?;
+    }
+    r.end()?;
+    consistent(domains[0] != domains[1])?;
+    let m = Metrics::default();
+    consistent(
+        checked(pair(sender_pair.original, &a, &b, &m).encode())? == checked(sender_pair.encode())?
+            && checked(pair(recipient_pair.original, &ar, &br, &m).encode())?
+                == checked(recipient_pair.encode())?,
+    )?;
+    let mut sender = coordinator(
+        sender_pair,
+        [service(a), service(b)],
+        root.join("send"),
+        alice,
+        clock.clone(),
+    );
+    let mut recipient =
+        RecipientDelivery::reopen(recipient_pair, [ar, br], root.join("recv"), clock)?;
+    for slot in 0..2 {
+        sender.services[slot].endpoint = endpoints[slot * 2].clone();
+        recipient.services[slot].endpoint = endpoints[slot * 2 + 1].clone();
+    }
+    consistent(immutable_executable_hash(&worker)? == worker_hash)?;
+    let owner_worker = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&worker)
+        .map_err(|_| Error::StorageUnavailable)?;
+    let driver = Driver {
+        sender,
+        recipient,
+        domains,
+        children: vec![],
+        child_receipt_root: root.to_owned(),
+        upload: None,
+        draft: None,
+        owner_backend,
+        owner_worker,
+        publication_serial: 0,
+        native_upload: std::array::from_fn(|_| empty_upload()),
+        native_copies: vec![],
+        evidence_fault: controls::EvidenceFault::None,
+        same_failure_domain: false,
+        lose_escape_ack: false,
+        omit_reply: false,
+        upload_domains: 3,
+        skip_upload: None,
+    };
+    consistent(driver.original_enrollment()?.as_slice() == enrolled.as_slice())?;
+    verify_kit(
+        &root.join("sender-original"),
+        std::array::from_fn(|slot| {
+            (
+                driver.sender.services[slot].endpoint.as_path(),
+                &driver.sender.services[slot].catalog,
+            )
+        }),
+    )?;
+    verify_kit(
+        &root.join("recipient-original"),
+        std::array::from_fn(|slot| {
+            (
+                driver.recipient.services[slot].endpoint.as_path(),
+                &driver.recipient.services[slot].catalog,
+            )
+        }),
+    )?;
+    let writer = driver.sender.services[0]
+        .writer
+        .as_ref()
+        .ok_or(Error::IntegrityFailure)?
+        .fields();
+    let mut context = writer.generation.to_be_bytes().to_vec();
+    context.extend(writer.session);
+    consistent(retained(&root.join("writer-context"), 40)?.as_slice() == context)?;
+    Ok(driver)
+}
+
+fn s25_provider_exit_success(raw: &[u8]) -> bool {
+    // Driver::drop persists the actual provider wait status as four BE bytes;
+    // this is deliberately not the separate typed archive-worker exit record.
+    raw == 0i32.to_be_bytes()
+}
+fn s25_financial_control(capture: &Path) -> Result<&'static str> {
+    consistent(capture.parent() == Some(Path::new(l::PRIVATE_S25).join("p").as_path()))?;
+    match capture.file_name().and_then(|name| name.to_str()) {
+        Some("financial-services-01") => Ok("service-control-06"),
+        Some("financial-services-02") => Ok("service-control-07"),
+        Some("financial-services-03") => Ok("service-control-08"),
+        _ => Err(Error::Denied),
+    }
+}
+fn s25_committed_carrier(capture: &Path) -> Result<&'static str> {
+    consistent(capture.parent() == Some(Path::new(l::PRIVATE_S25).join("p").as_path()))?;
+    match capture.file_name().and_then(|name| name.to_str()) {
+        Some("financial-services-05") => Ok("isolated-local-carrier-03"),
+        Some("financial-services-06") => Ok("isolated-local-carrier-04"),
+        _ => Err(Error::Denied),
+    }
+}
+fn s25_final_capture(root: &Path) -> Result<PathBuf> {
+    // The unchanged predecessor selector authenticates every older capture and
+    // all owner/provider/gateway socket absence before the final closed09 gate.
+    consistent(s25_financial_capture(root)? == root.join("financial-services-09"))?;
+    let previous = root.join("financial-services-09");
+    pndr_mailbox::private_root(&previous)?;
+    for provider in 0..4 {
+        consistent(s25_provider_exit_success(&retained(
+            &previous.join(format!("provider-{provider}.exit")),
+            4,
+        )?))?;
+    }
+    let carrier = root.join("isolated-local-carrier-07");
+    pndr_mailbox::private_root(&carrier)?;
+    consistent(
+        retained(&carrier.join("closed"), 64)?.as_slice() == b"S25_ISOLATED_LOCAL_CARRIER_CLOSED\n"
+            && matches!(std::fs::symlink_metadata(carrier.join("ready")), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+    )?;
+    let first = root.join("financial-services-10");
+    let next = root.join("financial-services-11");
+    let last = root.join("financial-services-12");
+    let successor = root.join("financial-services-13");
+    let final_successor = root.join("financial-services-14");
+    consistent(
+        matches!(std::fs::symlink_metadata(&final_successor), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+    )?;
+    match std::fs::symlink_metadata(&first) {
+        Ok(_) => {
+            pndr_mailbox::private_root(&first)?;
+            for provider in 0..4 {
+                consistent(s25_provider_exit_success(&retained(
+                    &first.join(format!("provider-{provider}.exit")),
+                    4,
+                )?))?;
+            }
+            let carrier = root.join("isolated-local-carrier-08");
+            pndr_mailbox::private_root(&carrier)?;
+            consistent(
+                retained(&carrier.join("closed"), 64)?.as_slice()
+                    == b"S25_ISOLATED_LOCAL_CARRIER_CLOSED\n"
+                    && matches!(std::fs::symlink_metadata(carrier.join("ready")), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+            )?;
+            match std::fs::symlink_metadata(&next) {
+                Ok(_) => {
+                    pndr_mailbox::private_root(&next)?;
+                    for provider in 0..4 {
+                        consistent(s25_provider_exit_success(&retained(
+                            &next.join(format!("provider-{provider}.exit")),
+                            4,
+                        )?))?;
+                    }
+                    let carrier = root.join("isolated-local-carrier-09");
+                    pndr_mailbox::private_root(&carrier)?;
+                    consistent(
+                        retained(&carrier.join("closed"), 64)?.as_slice()
+                            == b"S25_ISOLATED_LOCAL_CARRIER_CLOSED\n"
+                            && matches!(std::fs::symlink_metadata(carrier.join("ready")), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+                    )?;
+                    match std::fs::symlink_metadata(&last) {
+                        Ok(_) => {
+                            pndr_mailbox::private_root(&last)?;
+                            for provider in 0..4 {
+                                consistent(s25_provider_exit_success(&retained(
+                                    &last.join(format!("provider-{provider}.exit")),
+                                    4,
+                                )?))?;
+                            }
+                            let carrier = root.join("isolated-local-carrier-10");
+                            pndr_mailbox::private_root(&carrier)?;
+                            consistent(
+                                retained(&carrier.join("closed"), 64)?.as_slice()
+                                    == b"S25_ISOLATED_LOCAL_CARRIER_CLOSED\n"
+                                    && matches!(std::fs::symlink_metadata(carrier.join("ready")), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+                            )?;
+                            match std::fs::symlink_metadata(&successor) {
+                                Ok(_) => {
+                                    pndr_mailbox::private_root(&successor)?;
+                                    for provider in 0..4 {
+                                        consistent(s25_provider_exit_success(&retained(
+                                            &successor.join(format!("provider-{provider}.exit")),
+                                            4,
+                                        )?))?;
+                                    }
+                                    let carrier = root.join("isolated-local-carrier-11");
+                                    pndr_mailbox::private_root(&carrier)?;
+                                    consistent(
+                                        retained(&carrier.join("closed"), 64)?.as_slice()
+                                            == b"S25_ISOLATED_LOCAL_CARRIER_CLOSED\n"
+                                            && matches!(std::fs::symlink_metadata(carrier.join("ready")), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+                                    )?;
+                                    Ok(final_successor)
+                                }
+                                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                                    Ok(successor)
+                                }
+                                Err(_) => Err(Error::StorageUnavailable),
+                            }
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            consistent(
+                                matches!(std::fs::symlink_metadata(&successor), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+                            )?;
+                            Ok(last)
+                        }
+                        Err(_) => Err(Error::StorageUnavailable),
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    consistent(
+                        matches!(std::fs::symlink_metadata(&last), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+                    )?;
+                    consistent(
+                        matches!(std::fs::symlink_metadata(&successor), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+                    )?;
+                    Ok(next)
+                }
+                Err(_) => Err(Error::StorageUnavailable),
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            consistent(
+                matches!(std::fs::symlink_metadata(&next), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+            )?;
+            consistent(
+                matches!(std::fs::symlink_metadata(&last), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+            )?;
+            consistent(
+                matches!(std::fs::symlink_metadata(&successor), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+            )?;
+            Ok(first)
+        }
+        Err(_) => Err(Error::StorageUnavailable),
+    }
+}
+fn s25_financial_capture(root: &Path) -> Result<PathBuf> {
+    consistent(root == Path::new(l::PRIVATE_S25).join("p"))?;
+    let first = root.join("financial-services-01");
+    match std::fs::symlink_metadata(&first) {
+        Ok(_) => {
+            pndr_mailbox::private_root(&first)?;
+            for provider in 0..4 {
+                consistent(s25_provider_exit_success(&retained(
+                    &first.join(format!("provider-{provider}.exit")),
+                    4,
+                )?))?;
+            }
+            // A failed Tor startup must not be reclassified as a second
+            // financial hydration attempt. Existing crypto validation captures
+            // prove that hydration had already begun and therefore block this
+            // one narrowly scoped startup successor.
+            for entry in std::fs::read_dir(&first).map_err(|_| Error::StorageUnavailable)? {
+                let entry = entry.map_err(|_| Error::StorageUnavailable)?;
+                let name = entry
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| Error::IntegrityFailure)?;
+                consistent(!name.starts_with("publication-validation-"))?;
+            }
+            let base = Path::new(l::PRIVATE_S25);
+            for path in [
+                base.join("a.sock"),
+                base.join("b.sock"),
+                root.join("c.sock"),
+            ]
+            .into_iter()
+            .chain(["sa", "ra", "sb", "rb", "qa", "qb"].map(|name| root.join(name).join("m.sock")))
+            .chain((0..6).map(|slot| root.join(format!("g{slot}/m.sock"))))
+            {
+                consistent(
+                    matches!(std::fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+                )?;
+            }
+            let second = root.join("financial-services-02");
+            match std::fs::symlink_metadata(&second) {
+                Ok(_) => {
+                    pndr_mailbox::private_root(&second)?;
+                    for provider in 0..4 {
+                        consistent(s25_provider_exit_success(&retained(
+                            &second.join(format!("provider-{provider}.exit")),
+                            4,
+                        )?))?;
+                    }
+                    // Unlike the first Tor-startup failure,02 authenticated
+                    // native1 before its owner session stopped without a new
+                    // candidate. Preserve all its hydration validation captures;
+                    // the same complete native1 auth must pass again in03.
+                    let third = root.join("financial-services-03");
+                    match std::fs::symlink_metadata(&third) {
+                        Ok(_) => {
+                            pndr_mailbox::private_root(&third)?;
+                            for provider in 0..4 {
+                                consistent(s25_provider_exit_success(&retained(
+                                    &third.join(format!("provider-{provider}.exit")),
+                                    4,
+                                )?))?;
+                            }
+                            let fourth = root.join("financial-services-04");
+                            match std::fs::symlink_metadata(&fourth) {
+                                Ok(_) => {
+                                    pndr_mailbox::private_root(&fourth)?;
+                                    for provider in 0..4 {
+                                        consistent(s25_provider_exit_success(&retained(
+                                            &fourth.join(format!("provider-{provider}.exit")),
+                                            4,
+                                        )?))?;
+                                    }
+                                    let fifth = root.join("financial-services-05");
+                                    match std::fs::symlink_metadata(&fifth) {
+                                        Ok(_) => {
+                                            pndr_mailbox::private_root(&fifth)?;
+                                            for provider in 0..4 {
+                                                consistent(s25_provider_exit_success(&retained(
+                                                    &fifth
+                                                        .join(format!("provider-{provider}.exit")),
+                                                    4,
+                                                )?))?;
+                                            }
+                                            let sixth = root.join("financial-services-06");
+                                            match std::fs::symlink_metadata(&sixth) {
+                                                Ok(_) => {
+                                                    pndr_mailbox::private_root(&sixth)?;
+                                                    for provider in 0..4 {
+                                                        consistent(s25_provider_exit_success(
+                                                            &retained(
+                                                                &sixth.join(format!(
+                                                                    "provider-{provider}.exit"
+                                                                )),
+                                                                4,
+                                                            )?,
+                                                        ))?;
+                                                    }
+                                                    let seventh =
+                                                        root.join("financial-services-07");
+                                                    match std::fs::symlink_metadata(&seventh) {
+                                                        Ok(_) => {
+                                                            pndr_mailbox::private_root(&seventh)?;
+                                                            for provider in 0..4 {
+                                                                consistent(s25_provider_exit_success(&retained(&seventh.join(format!("provider-{provider}.exit")), 4)?))?;
+                                                            }
+                                                            let eighth =
+                                                                root.join("financial-services-08");
+                                                            match std::fs::symlink_metadata(&eighth) {
+                                                                Ok(_) => {
+                                                                    pndr_mailbox::private_root(&eighth)?;
+                                                                    for provider in 0..4 {
+                                                                        consistent(s25_provider_exit_success(&retained(&eighth.join(format!("provider-{provider}.exit")), 4)?))?;
+                                                                    }
+                                                                    Ok(root.join("financial-services-09"))
+                                                                }
+                                                                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                                                                    consistent(matches!(std::fs::symlink_metadata(root.join("financial-services-09")), Err(error) if error.kind() == std::io::ErrorKind::NotFound))?;
+                                                                    Ok(eighth)
+                                                                }
+                                                                Err(_) => Err(Error::StorageUnavailable),
+                                                            }
+                                                        }
+                                                        Err(error)
+                                                            if error.kind()
+                                                                == std::io::ErrorKind::NotFound =>
+                                                        {
+                                                            for name in [
+                                                                "financial-services-08",
+                                                                "financial-services-09",
+                                                            ] {
+                                                                consistent(
+                                                                    matches!(std::fs::symlink_metadata(root.join(name)), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+                                                                )?;
+                                                            }
+                                                            Ok(seventh)
+                                                        }
+                                                        Err(_) => Err(Error::StorageUnavailable),
+                                                    }
+                                                }
+                                                Err(error)
+                                                    if error.kind()
+                                                        == std::io::ErrorKind::NotFound =>
+                                                {
+                                                    for name in [
+                                                        "financial-services-07",
+                                                        "financial-services-08",
+                                                        "financial-services-09",
+                                                    ] {
+                                                        consistent(
+                                                            matches!(std::fs::symlink_metadata(root.join(name)), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+                                                        )?;
+                                                    }
+                                                    Ok(sixth)
+                                                }
+                                                Err(_) => Err(Error::StorageUnavailable),
+                                            }
+                                        }
+                                        Err(error)
+                                            if error.kind() == std::io::ErrorKind::NotFound =>
+                                        {
+                                            for name in [
+                                                "financial-services-06",
+                                                "financial-services-07",
+                                                "financial-services-08",
+                                                "financial-services-09",
+                                            ] {
+                                                consistent(
+                                                    matches!(std::fs::symlink_metadata(root.join(name)), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+                                                )?;
+                                            }
+                                            Ok(fifth)
+                                        }
+                                        Err(_) => Err(Error::StorageUnavailable),
+                                    }
+                                }
+                                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                                    for name in [
+                                        "financial-services-05",
+                                        "financial-services-06",
+                                        "financial-services-07",
+                                        "financial-services-08",
+                                        "financial-services-09",
+                                    ] {
+                                        consistent(
+                                            matches!(std::fs::symlink_metadata(root.join(name)), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+                                        )?;
+                                    }
+                                    Ok(fourth)
+                                }
+                                Err(_) => Err(Error::StorageUnavailable),
+                            }
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            for name in [
+                                "financial-services-04",
+                                "financial-services-05",
+                                "financial-services-06",
+                                "financial-services-07",
+                                "financial-services-08",
+                                "financial-services-09",
+                            ] {
+                                consistent(
+                                    matches!(std::fs::symlink_metadata(root.join(name)), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+                                )?;
+                            }
+                            Ok(third)
+                        }
+                        Err(_) => Err(Error::StorageUnavailable),
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    for name in [
+                        "financial-services-03",
+                        "financial-services-04",
+                        "financial-services-05",
+                        "financial-services-06",
+                        "financial-services-07",
+                        "financial-services-08",
+                        "financial-services-09",
+                    ] {
+                        consistent(
+                            matches!(std::fs::symlink_metadata(root.join(name)), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+                        )?;
+                    }
+                    Ok(second)
+                }
+                Err(_) => Err(Error::StorageUnavailable),
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            for name in [
+                "financial-services-02",
+                "financial-services-03",
+                "financial-services-04",
+                "financial-services-05",
+                "financial-services-06",
+                "financial-services-07",
+                "financial-services-08",
+                "financial-services-09",
+            ] {
+                consistent(
+                    matches!(std::fs::symlink_metadata(root.join(name)), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+                )?;
+            }
+            Ok(first)
+        }
+        Err(_) => Err(Error::StorageUnavailable),
+    }
+}
+
+fn s25_final_j6_shape(serial: u64) -> Result<(usize, usize)> {
+    match serial {
+        5 => Ok((1_426_248, 1_540_471)),
+        6 => Ok((1_487_093, 1_607_391)),
+        _ => Err(Error::Denied),
+    }
+}
+fn s25_post_history_shape(serial: u64) -> Result<(u8, usize, usize)> {
+    match serial {
+        3 => Ok((2, 1_322_622, 1_520_680)),
+        4 => Ok((1, 1_355_401, 1_558_319)),
+        _ => Err(Error::Denied),
+    }
+}
+fn s25_final_entry_allowed(
+    scope: &str,
+    name: &str,
+    pending_j4: bool,
+    after_history: bool,
+    final_observe: bool,
+) -> bool {
+    s25_history_entry_allowed(scope, name, pending_j4, after_history)
+        || final_observe && scope == "send" && matches!(name, "native-5" | "native-6")
+}
+fn s25_history_entry_allowed(
+    scope: &str,
+    name: &str,
+    pending_j4: bool,
+    after_history: bool,
+) -> bool {
+    s25_pending_entry_allowed(scope, name, pending_j4)
+        || after_history && scope == "send" && matches!(name, "native-3" | "native-4")
+}
+fn s25_pending_entry_allowed(scope: &str, name: &str, pending_j4: bool) -> bool {
+    s25_financial_entry_allowed(scope, name) || pending_j4 && scope == "send" && name == "native-2"
+}
+fn s25_financial_entry_allowed(scope: &str, name: &str) -> bool {
+    matches!(
+        (scope, name),
+        ("send", "native-1" | "admitted-delivery") | ("recv", "admitted-delivery")
+    )
+}
+fn check_s25_financial_work(
+    root: &Path,
+    pending_j4: bool,
+    after_history: bool,
+    final_observe: bool,
+) -> Result<()> {
+    consistent(root == Path::new(l::PRIVATE_S25).join("p"))?;
+    for scope in ["send", "recv"] {
+        let work = root.join(scope);
+        pndr_mailbox::private_root(&work)?;
+        for entry in std::fs::read_dir(&work).map_err(|_| Error::StorageUnavailable)? {
+            let entry = entry.map_err(|_| Error::StorageUnavailable)?;
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| Error::IntegrityFailure)?;
+            consistent(s25_final_entry_allowed(
+                scope,
+                &name,
+                pending_j4,
+                after_history,
+                final_observe,
+            ))?;
+            pndr_mailbox::private_root(&entry.path())?;
+        }
+    }
+    pndr_mailbox::private_root(&root.join("send/native-1"))?;
+    pndr_mailbox::private_root(&root.join("recv/admitted-delivery"))?;
+    Ok(())
+}
+/// One S25-only reconstruction of the committed first native publication and
+/// each actually present delivery scope. Every missing signed association is a
+/// blocker; an absent scope is empty only after its live catalog agrees. This
+/// does not provision, reserve, upload, protect, fence or publish new data.
+fn hydrate_s25_financial(
+    driver: &mut Driver,
+    pending_j4: bool,
+    committed_j4: Option<&publication::S25J4Selection>,
+    after_history: Option<(&publication::S25J5Selection, &w::NativeBinding)>,
+    final_j6: Option<(&publication::S25J6Selection, &w::NativeBinding)>,
+) -> Result<()> {
+    consistent(
+        driver.sender.work == Path::new(l::PRIVATE_S25).join("p/send")
+            && driver.recipient.work == Path::new(l::PRIVATE_S25).join("p/recv")
+            && driver.sender.pair.capacity == w::Capacity::S18LabV1
+            && driver.recipient.pair.capacity == w::Capacity::S18LabV1,
+    )?;
+    check_s25_financial_work(
+        driver.sender.work.parent().ok_or(Error::Denied)?,
+        pending_j4,
+        after_history.is_some(),
+        final_j6.is_some(),
+    )?;
+    let dir = driver.sender.work.join("native-1");
+    let binding = checked(w::NativeBinding::parse(&retained(
+        &dir.join("native-binding"),
+        201,
+    )?))?;
+    consistent(binding.parent == [0; 32] && binding.command_kind == 3)?;
+    let raw = retained(
+        &dir.join("committed"),
+        driver.sender.pair.capacity.max_body(),
+    )?;
+    let transaction = v::Transaction::parse(&raw, &driver.sender.pair)?;
+    let mut committed = certificate(&driver.sender.pair, &transaction)?;
+    consistent(
+        transaction.statement.kind == w::PUBLISH && transaction.statement.native == binding,
+    )?;
+    driver.retain_native_writer(&dir)?;
+    consistent(driver.native_parent(&dir, &binding)?.is_none())?;
+    // Generic prospective publication recovery authenticates the original
+    // owner-opened archive/control and every original funded receipt/set.
+    driver.hydrate_native_publication(&dir, &transaction.statement)?;
+    driver.publication_serial = 1;
+    if let Some(selection) = committed_j4 {
+        driver.install_s25_j4_committed_worker(selection)?;
+        let second = driver.sender.work.join("native-2");
+        let raw = retained(
+            &second.join("committed"),
+            driver.sender.pair.capacity.max_body(),
+        )?;
+        let transaction = v::Transaction::parse(&raw, &driver.sender.pair)?;
+        committed = certificate(&driver.sender.pair, &transaction)?;
+        consistent(
+            transaction.statement.kind == w::PUBLISH
+                && transaction.statement.native == selection.binding,
+        )?;
+        driver.retain_native_writer(&second)?;
+        driver.hydrate_native_publication(&second, &transaction.statement)?;
+        driver.publication_serial = 2;
+    }
+    if let Some((selection, target)) = after_history {
+        // Only the already retained J5 pin is opened; no successor pin, archive,
+        // ciphertext, signing intent or publication is created on this path.
+        driver.install_s25_j5_retained_worker(selection)?;
+        for serial in 3..=4 {
+            let dir = driver.sender.work.join(format!("native-{serial}"));
+            let raw = retained(
+                &dir.join("committed"),
+                driver.sender.pair.capacity.max_body(),
+            )?;
+            let transaction = v::Transaction::parse(&raw, &driver.sender.pair)?;
+            let next = certificate(&driver.sender.pair, &transaction)?;
+            let binding = checked(w::NativeBinding::parse(&retained(
+                &dir.join("native-binding"),
+                201,
+            )?))?;
+            let (expected_kind, archive_length, stream_length) = s25_post_history_shape(serial)?;
+            let public_binding_matches = if expected_kind == 1 {
+                binding.public_record == committed.statement().native.public_record
+            } else {
+                binding.public_record != committed.statement().native.public_record
+            };
+            consistent(
+                transaction.statement.kind == w::PUBLISH
+                    && transaction.statement.native == binding
+                    && binding.parent == committed.statement().native.head
+                    && binding.command_kind == expected_kind
+                    && public_binding_matches
+                    && retained(
+                        &dir.join("parent-committed"),
+                        driver.sender.pair.capacity.max_body(),
+                    )?
+                    .as_slice()
+                        == retained(
+                            &driver
+                                .sender
+                                .work
+                                .join(format!("native-{}/committed", serial - 1)),
+                            driver.sender.pair.capacity.max_body(),
+                        )?
+                        .as_slice(),
+            )?;
+            consistent(retained(&dir.join("archive"), 1_367_352)?.len() == archive_length)?;
+            let capsule = retained(&dir.join("capsule"), 5623)?;
+            let stream = retained(&dir.join("stream"), 1_572_864)?;
+            consistent(
+                capsule.starts_with(b"PNDRS12R\x05")
+                    && stream.starts_with(b"PNDRS12J\x05")
+                    && stream.len() == stream_length,
+            )?;
+            if serial == 4 {
+                consistent(binding == *target)?;
+            }
+            driver.retain_native_writer(&dir)?;
+            // Generic committed hydration first requires existing capsule,
+            // stream, control and every retained request/receipt/protection;
+            // only fresh authenticated readback outputs are written.
+            driver.hydrate_native_publication(&dir, &transaction.statement)?;
+            driver.publication_serial = serial;
+            committed = next;
+        }
+    }
+    if let Some((selection, target)) = final_j6 {
+        driver.install_s25_j6_retained_worker(selection)?;
+        for serial in 5..=6 {
+            let dir = driver.sender.work.join(format!("native-{serial}"));
+            let raw = retained(
+                &dir.join("committed"),
+                driver.sender.pair.capacity.max_body(),
+            )?;
+            let transaction = v::Transaction::parse(&raw, &driver.sender.pair)?;
+            let next = certificate(&driver.sender.pair, &transaction)?;
+            let binding = checked(w::NativeBinding::parse(&retained(
+                &dir.join("native-binding"),
+                201,
+            )?))?;
+            consistent(
+                transaction.statement.kind == w::PUBLISH
+                    && transaction.statement.native == binding
+                    && publication::j6_private_publication_allowed(
+                        &selection.parent,
+                        &binding,
+                        serial,
+                    )
+                    && binding.parent == committed.statement().native.head
+                    && retained(
+                        &dir.join("parent-committed"),
+                        driver.sender.pair.capacity.max_body(),
+                    )?
+                    .as_slice()
+                        == retained(
+                            &driver
+                                .sender
+                                .work
+                                .join(format!("native-{}/committed", serial - 1)),
+                            driver.sender.pair.capacity.max_body(),
+                        )?
+                        .as_slice(),
+            )?;
+            let (archive_length, stream_length) = s25_final_j6_shape(serial)?;
+            consistent(retained(&dir.join("archive"), 1_516_887)?.len() == archive_length)?;
+            let capsule = retained(&dir.join("capsule"), 5623)?;
+            let stream = retained(&dir.join("stream"), 1_638_400)?;
+            consistent(
+                capsule.starts_with(b"PNDRS12R\x06")
+                    && stream.starts_with(b"PNDRS12J\x06")
+                    && stream.len() == stream_length,
+            )?;
+            if serial == 6 {
+                consistent(binding == *target)?;
+            }
+            driver.retain_native_writer(&dir)?;
+            // Existing ciphertext/control/receipts are required; the historical
+            // generic verifier opens and authenticates them without resealing.
+            driver.hydrate_native_publication(&dir, &transaction.statement)?;
+            driver.publication_serial = serial;
+            committed = next;
+        }
+    }
+    consistent(driver.native_copies.len() <= driver.sender.pair.capacity.max_members())?;
+    let send_prefix = [driver.sender.catalog(0)?, driver.sender.catalog(1)?];
+    let recv_prefix = [driver.recipient.catalog(0)?, driver.recipient.catalog(1)?];
+    let mut accounted: [Upload; 4] = std::array::from_fn(|_| empty_upload());
+    accounted[1] = driver.native_upload[0].clone();
+    accounted[3] = driver.native_upload[1].clone();
+    let mut uploads: [Upload; 4] = std::array::from_fn(|_| empty_upload());
+    for domain in 0..2 {
+        for scope in 0..2 {
+            let (work, endpoint, enrollment, prefix) = if scope == 0 {
+                let service = &driver.recipient.services[domain];
+                (
+                    &driver.recipient.work,
+                    &service.endpoint,
+                    &service.catalog,
+                    &recv_prefix[domain],
+                )
+            } else {
+                let service = &driver.sender.services[domain];
+                (
+                    &driver.sender.work,
+                    &service.endpoint,
+                    &service.catalog,
+                    &send_prefix[domain],
+                )
+            };
+            let delivery = work.join("admitted-delivery");
+            match std::fs::symlink_metadata(&delivery) {
+                Ok(_) => {
+                    let restored = hydrate_upload(
+                        &delivery,
+                        domain,
+                        endpoint,
+                        enrollment,
+                        prefix,
+                        &driver.sender.m,
+                    )
+                    .inspect_err(|_| {
+                        eprintln!("S25_FINANCIAL_HYDRATION_SCOPE={scope} DOMAIN={domain}")
+                    })?;
+                    merge_upload(&mut accounted[domain * 2 + scope], &restored.upload)?;
+                    uploads[domain * 2 + scope] = restored.upload;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                Err(_) => return Err(Error::StorageUnavailable),
+            }
+        }
+    }
+    consistent(uploads.iter().any(|upload| !upload.members.is_empty()))?;
+    for domain in 0..2 {
+        let service = &driver.sender.services[domain];
+        let query = l::random()?;
+        let response = driver.sender.call(
+            domain,
+            v::OBSERVE,
+            &service.read,
+            query,
+            &v::observe_body(0, checked(driver.sender.pair.identity())?),
+        )?;
+        let observation = v::Observation::parse(&response, &driver.sender.pair)?;
+        let snapshot = checked(w::Snapshot::verify(
+            &observation.snapshot,
+            &driver.sender.pair,
+            query,
+            domain as u8,
+        ))?;
+        observed_history_matches_snapshot(
+            &driver.sender.pair,
+            &observation.records,
+            snapshot.fields(),
+            domain,
+        )?;
+        let writer = service
+            .writer
+            .as_ref()
+            .ok_or(Error::IntegrityFailure)?
+            .fields();
+        consistent(
+            snapshot.fields().pending == [0; 32]
+                && snapshot.fields().generation == writer.generation
+                && snapshot.fields().session == writer.session,
+        )?;
+        let current = driver
+            .sender
+            .call(domain, v::CURRENT, &service.read, l::random()?, &[])?;
+        let current = v::Transaction::parse(&current, &driver.sender.pair)?;
+        current_matches_retained(&current, &committed, snapshot.fields(), domain)?;
+        for scope in 0..2 {
+            let prefix = if scope == 0 {
+                &recv_prefix[domain]
+            } else {
+                &send_prefix[domain]
+            };
+            let known = &accounted[domain * 2 + scope];
+            consistent(
+                prefix.renewal_count() == 0
+                    && prefix.objects().len() == known.members.len()
+                    && prefix.objects().iter().all(|receipt| {
+                        known
+                            .members
+                            .contains(&a::Association::from_receipt(receipt))
+                    })
+                    && prefix.retained_sets().len() == known.receipts.len()
+                    && prefix.retained_sets().iter().all(|receipt| {
+                        known.receipts.iter().any(|(_, raw)| receipt.bytes() == raw)
+                    }),
+            )?;
+        }
+    }
+    driver.upload = Some(uploads);
+    Ok(())
+}
 
 fn plan_capacity(raw: &[u8]) -> Result<w::Capacity> {
     if raw.starts_with(TAG) {
@@ -1456,6 +3012,244 @@ fn run_plan(raw: &[u8], resume: bool) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn s25_local_mode_is_an_exact_suffix_not_a_tor_fallback() -> Result<()> {
+        let (local, j4, committed, j5, target, j6, final_target) =
+            s25_modes(&mut l::Cursor::new(&[]), 7)?;
+        assert!(
+            !local
+                && j4.is_none()
+                && !committed
+                && j5.is_none()
+                && target.is_none()
+                && j6.is_none()
+        );
+        let (local, j4, committed, j5, target, j6, final_target) =
+            s25_modes(&mut l::Cursor::new(S25_LOCAL_MODE), 7)?;
+        assert!(
+            local && j4.is_none() && !committed && j5.is_none() && target.is_none() && j6.is_none()
+        );
+        assert!(s25_modes(&mut l::Cursor::new(S25_LOCAL_MODE), 6).is_err());
+        assert!(s25_modes(&mut l::Cursor::new(publication::S25_J4_MODE), 7).is_err());
+        let mut truncated = S25_LOCAL_MODE.to_vec();
+        truncated.extend(publication::S25_J4_MODE);
+        assert!(s25_modes(&mut l::Cursor::new(&truncated), 7).is_err());
+        let mut wrong = S25_LOCAL_MODE.to_vec();
+        *wrong.last_mut().ok_or(Error::Invalid)? = 2;
+        assert!(s25_modes(&mut l::Cursor::new(&wrong), 7).is_err());
+        let mut extra = S25_LOCAL_MODE.to_vec();
+        extra.push(0);
+        assert!(s25_modes(&mut l::Cursor::new(&extra), 7).is_err());
+        Ok(())
+    }
+    #[test]
+    fn committed_j4_requires_its_separate_exact_local_suffix() -> Result<()> {
+        let mut plan = S25_LOCAL_MODE.to_vec();
+        plan.extend(S25_COMMITTED_J4_MODE);
+        let (local, selection, committed, j5, target, j6, final_target) =
+            s25_modes(&mut l::Cursor::new(&plan), 7)?;
+        assert!(
+            local
+                && selection.is_none()
+                && committed
+                && j5.is_none()
+                && target.is_none()
+                && j6.is_none()
+        );
+        assert!(s25_modes(&mut l::Cursor::new(&plan), 6).is_err());
+        assert!(s25_modes(&mut l::Cursor::new(S25_COMMITTED_J4_MODE), 7).is_err());
+        let mut extra = plan.clone();
+        extra.push(0);
+        assert!(s25_modes(&mut l::Cursor::new(&extra), 7).is_err());
+        *plan.last_mut().ok_or(Error::Invalid)? = 2;
+        assert!(s25_modes(&mut l::Cursor::new(&plan), 7).is_err());
+        Ok(())
+    }
+    #[test]
+    fn retained_j6_cannot_be_selected_without_explicit_new_pin_and_native4() {
+        let mut plan = S25_LOCAL_MODE.to_vec();
+        plan.extend(publication::S25_J6_MODE);
+        assert!(s25_modes(&mut l::Cursor::new(&plan), 7).is_err());
+        assert!(s25_modes(&mut l::Cursor::new(&plan), 6).is_err());
+        assert!(s25_modes(&mut l::Cursor::new(publication::S25_J6_MODE), 7).is_err());
+    }
+    #[test]
+    fn history_j5_has_no_unpinned_or_legacy_suffix_fallback() {
+        let mut plan = S25_LOCAL_MODE.to_vec();
+        plan.extend(publication::S25_J5_MODE);
+        // The new codec cannot be selected by a bare suffix: the exact new
+        // worker hash and retained native2 parent binding are mandatory.
+        assert!(s25_modes(&mut l::Cursor::new(&plan), 7).is_err());
+        assert!(s25_modes(&mut l::Cursor::new(&plan), 6).is_err());
+        assert!(s25_modes(&mut l::Cursor::new(publication::S25_J5_MODE), 7).is_err());
+        *plan.last_mut().expect("fixed nonempty suffix") = 2;
+        assert!(s25_modes(&mut l::Cursor::new(&plan), 7).is_err());
+    }
+    #[test]
+    fn post_history_mode_binds_native4_and_never_admits_native5() -> Result<()> {
+        let target = w::NativeBinding {
+            parent: [1; 32],
+            head: [2; 32],
+            private_manifest: [3; 32],
+            public_record: [4; 32],
+            command: [5; 32],
+            command_kind: 1,
+            archive_digest: [6; 32],
+            archive_length: 1_355_401,
+        };
+        let mut plan = S25_LOCAL_MODE.to_vec();
+        plan.extend(S25_AFTER_HISTORY_MODE);
+        plan.extend(target.encode());
+        let (local, old, committed, new, parsed, j6, final_target) =
+            s25_modes(&mut l::Cursor::new(&plan), 7)?;
+        assert!(
+            local
+                && old.is_none()
+                && committed
+                && new.is_none()
+                && j6.is_none()
+                && final_target.is_none()
+        );
+        assert!(parsed.is_some_and(|binding| binding == target));
+        assert!(s25_modes(&mut l::Cursor::new(&plan), 6).is_err());
+        plan.push(0);
+        assert!(s25_modes(&mut l::Cursor::new(&plan), 7).is_err());
+        for name in ["native-3", "native-4"] {
+            assert!(s25_history_entry_allowed("send", name, true, true));
+            assert!(!s25_history_entry_allowed("send", name, true, false));
+            assert!(!s25_history_entry_allowed("recv", name, true, true));
+        }
+        assert!(!s25_history_entry_allowed("send", "native-5", true, true));
+        assert_eq!(s25_post_history_shape(3)?, (2, 1_322_622, 1_520_680));
+        assert_eq!(s25_post_history_shape(4)?, (1, 1_355_401, 1_558_319));
+        assert!(s25_post_history_shape(5).is_err());
+        Ok(())
+    }
+    #[test]
+    fn final_observe_binds_native6_and_never_admits_native7() -> Result<()> {
+        let target = w::NativeBinding {
+            parent: [1; 32],
+            head: [2; 32],
+            private_manifest: [3; 32],
+            public_record: [4; 32],
+            command: [5; 32],
+            command_kind: 1,
+            archive_digest: [6; 32],
+            archive_length: 1_487_093,
+        };
+        let mut plan = S25_LOCAL_MODE.to_vec();
+        plan.extend(S25_FINAL_OBSERVE_MODE);
+        plan.extend(target.encode());
+        let (local, old, committed, j5, history, j6, final_target) =
+            s25_modes(&mut l::Cursor::new(&plan), 7)?;
+        assert!(
+            local
+                && old.is_none()
+                && committed
+                && j5.is_none()
+                && history.is_none()
+                && j6.is_none()
+        );
+        assert!(final_target.is_some_and(|binding| binding == target));
+        assert!(s25_modes(&mut l::Cursor::new(&plan), 6).is_err());
+        plan.push(0);
+        assert!(s25_modes(&mut l::Cursor::new(&plan), 7).is_err());
+        for name in ["native-5", "native-6"] {
+            assert!(s25_final_entry_allowed("send", name, true, true, true));
+            assert!(!s25_final_entry_allowed("send", name, true, true, false));
+            assert!(!s25_final_entry_allowed("recv", name, true, true, true));
+        }
+        assert!(!s25_final_entry_allowed(
+            "send", "native-7", true, true, true
+        ));
+        assert_eq!(s25_final_j6_shape(5)?, (1_426_248, 1_540_471));
+        assert_eq!(s25_final_j6_shape(6)?, (1_487_093, 1_607_391));
+        assert!(s25_final_j6_shape(7).is_err());
+        Ok(())
+    }
+    #[test]
+    fn s25_financial_startup_successor_uses_only_its_exact_control_and_clean_exits() -> Result<()> {
+        let root = Path::new(l::PRIVATE_S25).join("p");
+        assert_eq!(
+            s25_financial_control(&root.join("financial-services-01"))?,
+            "service-control-06"
+        );
+        assert_eq!(
+            s25_financial_control(&root.join("financial-services-02"))?,
+            "service-control-07"
+        );
+        assert_eq!(
+            s25_financial_control(&root.join("financial-services-03"))?,
+            "service-control-08"
+        );
+        for path in [
+            root.join("financial-services-04"),
+            root.join("financial-services-05"),
+            root.join("financial-services-06"),
+            root.join("financial-services-07"),
+            root.join("financial-services-08"),
+            root.join("financial-services-2"),
+            Path::new(l::PRIVATE_S23).join("financial-services-02"),
+        ] {
+            assert!(s25_financial_control(&path).is_err());
+        }
+        assert!(s25_provider_exit_success(&0i32.to_be_bytes()));
+        assert!(!s25_provider_exit_success(&1i32.to_be_bytes()));
+        assert!(!s25_provider_exit_success(&15i32.to_be_bytes()));
+        assert!(!s25_provider_exit_success(&[]));
+        assert!(!s25_provider_exit_success(b"0"));
+        Ok(())
+    }
+    #[test]
+    fn committed_native2_has_only_two_exact_finite_carrier_captures() -> Result<()> {
+        let root = Path::new(l::PRIVATE_S25).join("p");
+        assert_eq!(
+            s25_committed_carrier(&root.join("financial-services-05"))?,
+            "isolated-local-carrier-03"
+        );
+        assert_eq!(
+            s25_committed_carrier(&root.join("financial-services-06"))?,
+            "isolated-local-carrier-04"
+        );
+        for path in [
+            root.join("financial-services-04"),
+            root.join("financial-services-07"),
+            root.join("financial-services-6"),
+            Path::new(l::PRIVATE_S23).join("p/financial-services-06"),
+        ] {
+            assert!(s25_committed_carrier(&path).is_err());
+        }
+        Ok(())
+    }
+    #[test]
+    fn s25_financial_reopen_layout_is_exact_and_does_not_admit_other_native_work() {
+        assert!(s25_financial_entry_allowed("send", "native-1"));
+        assert!(s25_financial_entry_allowed("send", "admitted-delivery"));
+        assert!(s25_financial_entry_allowed("recv", "admitted-delivery"));
+        for (scope, name) in [
+            ("recv", "native-1"),
+            ("send", "native-2"),
+            ("send", "native-01"),
+            ("send", "fence"),
+            ("send", "publication"),
+            ("send", "../native-1"),
+        ] {
+            assert!(!s25_financial_entry_allowed(scope, name));
+        }
+    }
+    #[test]
+    fn pending_j4_only_adds_the_exact_sender_native2_scope() {
+        assert!(s25_pending_entry_allowed("send", "native-2", true));
+        assert!(!s25_pending_entry_allowed("send", "native-2", false));
+        for (scope, name) in [
+            ("recv", "native-2"),
+            ("send", "native-3"),
+            ("send", "native-02"),
+            ("send", "../native-2"),
+        ] {
+            assert!(!s25_pending_entry_allowed(scope, name, true));
+        }
+    }
     #[test]
     fn dropped_response_peer_keeps_next_connection_usable() -> Result<()> {
         let (mut server, client) = UnixStream::pair().map_err(|_| Error::StorageUnavailable)?;

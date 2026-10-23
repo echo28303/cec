@@ -208,6 +208,10 @@ pub struct SignedBundle {
     id: [u8; 32],
 }
 impl SignedBundle {
+    /// Untrusted parsed fields; authentication still requires the retained contact floor.
+    pub fn body(&self) -> &BundleBody {
+        &self.body
+    }
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         if bytes.len() > CAP || bytes.len() != BUNDLE_LEN {
             return Err(Error::Bounds);
@@ -434,6 +438,12 @@ impl ProposedReceivingMaterial {
     }
 }
 impl ContactState {
+    pub fn contact_root(&self) -> ContactPublicKey {
+        self.root
+    }
+    pub fn trusted_context(&self) -> &TrustedContext {
+        &self.context
+    }
     pub fn generation(&self) -> u64 {
         self.generation
     }

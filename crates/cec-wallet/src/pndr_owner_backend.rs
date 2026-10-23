@@ -1,0 +1,1991 @@
+//! Thin S25 binding to the existing sole-owner runtime actor. Workers own only
+//! detached proof inputs or exact encryption inputs; the wallet stays here.
+use crate::{
+    Id, Result, WalletError,
+    pndr_api::{self as api, Command, Response},
+    pndr_contact_runtime::ContactRuntime,
+    pndr_owner_services::{
+        DiscoveredDeliveries, PndrOwnerServices, ProtectionJob, ProtectionNext, ProtectionResult,
+    },
+    pndr_request_runtime::{RequestJob, RequestResult, RequestRuntime},
+    pndr_seal::{self, PinnedSealWorker},
+    runtime_actor::{
+        ActorError, Apply, Backend, DeferReason, JobTicket, Pool, WorkJob, WorkerError,
+        WorkerResult,
+    },
+    runtime_ipc::{
+        ReceivedSpendabilityPayload, ResponseCode, ResponseStatus, RuntimeRequest, RuntimeResponse,
+        StatusPayload, SyncPhase, TypedRuntimeCommand,
+    },
+    wallet_store::{
+        pndr_import::ImportDisposition,
+        pndr_workflow_store::{IncomingRequestPayment, WorkflowOperation},
+    },
+    wallet_v2::{
+        WalletV2,
+        pndr_send::{PndrBegin, PndrProofIntent, PndrProofResult},
+    },
+};
+use cec_abci::incremental::VerifiedIncremental;
+use cec_abci::pndr_publication::Authority;
+use cec_crypto::{
+    NativeCrypto,
+    pndr_nd1::{self as nd1, Context, EnvelopePolicy, Purpose},
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::OpenOptions,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use zeroize::Zeroize;
+
+pub(crate) enum ReleaseTarget {
+    /// Explicit finite offline fixture: release once into a fresh private file.
+    Offline { path: PathBuf },
+    Private {
+        selection: Arc<crate::private_network::CheckedSelection>,
+        maximum: usize,
+        timeout: Duration,
+    },
+}
+pub(crate) struct PndrOwnerBackendConfig {
+    pub(crate) crypto: Arc<NativeCrypto>,
+    pub(crate) seal_worker: Arc<PinnedSealWorker>,
+    pub(crate) seal_timeout: Duration,
+    pub(crate) proof_timeout: Duration,
+    pub(crate) release: ReleaseTarget,
+    /// A replay bound, never an assertion of finality or a supplied receipt.
+    pub(crate) history_target: Option<u64>,
+    pub(crate) requests: Option<RequestRuntime>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Policy {
+    schema: String,
+    paused: bool,
+    generation: u64,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Begin,
+    ProofReady,
+    ProofFlight,
+    SealReady,
+    SealFlight,
+    RetainedReady,
+    ProtectionReady,
+    ProtectionFlight,
+    ReleaseReady,
+    ReleaseFlight,
+    Deferred,
+}
+struct Pending {
+    operation: WorkflowOperation,
+    phase: Phase,
+    intent: Option<PndrProofIntent>,
+    error: Option<ResponseCode>,
+    remote_started: bool,
+    native: Option<Arc<Authority>>,
+    protection: Option<ProtectionJob>,
+    initial_observed: bool,
+}
+pub(crate) struct OwnerProofJob {
+    intent: PndrProofIntent,
+    crypto: Arc<NativeCrypto>,
+}
+pub(crate) struct SealPart {
+    output: usize,
+    purpose: Purpose,
+    context: Context,
+    public_key: Vec<u8>,
+    payload: Vec<u8>,
+}
+impl Drop for SealPart {
+    fn drop(&mut self) {
+        self.public_key.zeroize();
+        self.payload.zeroize();
+    }
+}
+pub(crate) enum OwnerNetworkJob {
+    Protection(ProtectionJob),
+    Request {
+        command: Option<[u8; 16]>,
+        job: RequestJob,
+    },
+    Seal {
+        worker: Arc<PinnedSealWorker>,
+        timeout: Duration,
+        parts: Vec<SealPart>,
+    },
+    Discover {
+        services: Arc<PndrOwnerServices>,
+    },
+}
+pub(crate) enum OwnerNetworkResult {
+    Protection(ProtectionResult),
+    Request {
+        command: Option<[u8; 16]>,
+        result: RequestResult,
+    },
+    Sealed(Vec<(usize, Purpose, Vec<u8>)>),
+    Discovered(DiscoveredDeliveries),
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RequestWork {
+    Outgoing([u8; 16]),
+    Discovery,
+}
+pub(crate) struct PndrOwnerBackend {
+    wallet: WalletV2,
+    view: VerifiedIncremental,
+    contact: ContactRuntime,
+    services: Arc<PndrOwnerServices>,
+    config: PndrOwnerBackendConfig,
+    policy: Policy,
+    policy_id: Id,
+    pending: Option<Pending>,
+    inflight: Option<(JobTicket, Pool)>,
+    pending_request: Option<[u8; 16]>,
+    request_deferred: bool,
+    request_work: Option<RequestWork>,
+    discover_requested: bool,
+    request_discover_requested: bool,
+    request_discover_deferred: bool,
+    payment_discover_deferred: bool,
+    discovery_counts: Option<(u16, u16)>,
+    discovery_limit: u16,
+    last_discovery: Option<(u16, u16)>,
+}
+// Closed scalar diagnostics only: no identifiers, paths or private payloads.
+fn terminal_backend_error(stage: &'static str, error: &WalletError) -> ActorError {
+    let class = match error {
+        WalletError::Address => "address",
+        WalletError::Network => "network",
+        WalletError::Artifact => "artifact",
+        WalletError::NotSynchronized => "not_synchronized",
+        WalletError::History => "history",
+        WalletError::Receipt => "receipt",
+        WalletError::Request => "request",
+        WalletError::Crypto => "crypto",
+        WalletError::Note => "note",
+        WalletError::Insufficient => "insufficient",
+        WalletError::Consolidation => "consolidation",
+        WalletError::Arithmetic => "arithmetic",
+        WalletError::Limit => "limit",
+        WalletError::Io => "io",
+        WalletError::Permissions => "permissions",
+        WalletError::Busy => "busy",
+        WalletError::Encryption => "encryption",
+        WalletError::JournalRollback => "journal_rollback",
+        WalletError::PersistenceUncertain => "persistence_uncertain",
+        WalletError::Entropy => "entropy",
+        WalletError::UnknownOperation => "unknown_operation",
+        WalletError::RecoveryGuarded => "recovery_guarded",
+        WalletError::TerminalOperation => "terminal_operation",
+    };
+    ActorError::BackendAt { stage, class }
+}
+fn code(error: &WalletError) -> ResponseCode {
+    match error {
+        WalletError::Insufficient => ResponseCode::InsufficientValue,
+        WalletError::Consolidation => ResponseCode::ConsolidationRequired,
+        WalletError::Limit => ResponseCode::CapacityDeferred,
+        WalletError::NotSynchronized | WalletError::History => ResponseCode::HistoryNotReady,
+        WalletError::RecoveryGuarded | WalletError::PersistenceUncertain => {
+            ResponseCode::AuthorityGuarded
+        }
+        _ => ResponseCode::RuntimeRefused,
+    }
+}
+fn local(value: &str) -> Result<[u8; 16]> {
+    if !api::hex_id(value, 32) {
+        return Err(WalletError::Request);
+    }
+    hex::decode(value)
+        .map_err(|_| WalletError::Request)?
+        .try_into()
+        .map_err(|_| WalletError::Request)
+}
+fn request_ticket(command: &[u8; 16]) -> Id {
+    let mut hash = Sha256::new();
+    hash.update(b"CEC-PNDR-S25-REQUEST-WORK\x01");
+    hash.update(command);
+    hash.finalize().into()
+}
+fn project_remote_error(
+    item: &mut api::ActivityItem,
+    remote_started: bool,
+    error: Option<ResponseCode>,
+) {
+    if remote_started && error.is_some() {
+        item.protection = api::ProtectionState::NeedsAttention;
+        item.freshness = api::Freshness::Guarded;
+    }
+}
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+    #[test]
+    fn guarded_remote_failure_preserves_financial_and_initial_evidence() {
+        let mut item = api::ActivityItem {
+            activity_id: format!("outgoing:{}", "11".repeat(16)),
+            direction: api::ActivityDirection::Outgoing,
+            command_id: Some("11".repeat(16)),
+            sender_identity: api::SenderIdentity::Unverified,
+            transaction_id_hex: Some("22".repeat(32)),
+            root_hex: "33".repeat(32),
+            amount: 5,
+            request_id: None,
+            financial: api::FinancialState::VerifiedFinal,
+            delivery: api::DeliveryState::Protected,
+            protection: api::ProtectionState::Protected,
+            initial_protection: api::InitialProtection::Established,
+            display: api::DisplayState::Sent,
+            freshness: api::Freshness::Cached,
+            verified_height: 4,
+        };
+        project_remote_error(&mut item, false, Some(ResponseCode::AuthorityGuarded));
+        assert!(item.protection == api::ProtectionState::Protected);
+        assert!(item.freshness == api::Freshness::Cached);
+        project_remote_error(&mut item, true, None);
+        assert!(item.protection == api::ProtectionState::Protected);
+        project_remote_error(&mut item, true, Some(ResponseCode::AuthorityGuarded));
+        assert!(item.protection == api::ProtectionState::NeedsAttention);
+        assert!(item.freshness == api::Freshness::Guarded);
+        assert!(item.financial == api::FinancialState::VerifiedFinal);
+        assert!(item.initial_protection == api::InitialProtection::Established);
+        assert!(item.delivery == api::DeliveryState::Protected);
+        assert!(item.display == api::DisplayState::Sent);
+        assert!(item.valid());
+    }
+}
+
+#[cfg(test)]
+mod protection_responsiveness_tests {
+    use super::*;
+    use crate::runtime_actor::RuntimeActor;
+    use crate::runtime_ipc::ActorMessage;
+    use std::{fs, os::unix::fs::DirBuilderExt, sync::mpsc};
+
+    struct Model {
+        job: Option<ProtectionJob>,
+    }
+    impl Backend for Model {
+        type ProofJob = OwnerProofJob;
+        type NetworkJob = OwnerNetworkJob;
+        type ProofResult = PndrProofResult;
+        type NetworkResult = OwnerNetworkResult;
+        fn execute(
+            &mut self,
+            _: RuntimeRequest,
+        ) -> std::result::Result<RuntimeResponse, ActorError> {
+            Ok(RuntimeResponse::new(ResponseStatus::Observed))
+        }
+        fn select_work(
+            &mut self,
+            pool: Pool,
+        ) -> std::result::Result<Option<WorkJob<Self::ProofJob, Self::NetworkJob>>, ActorError>
+        {
+            if pool != Pool::Network {
+                return Ok(None);
+            }
+            Ok(self.job.take().map(|job| WorkJob::Network {
+                ticket: JobTicket {
+                    id: [7; 32],
+                    generation: 1,
+                },
+                job: OwnerNetworkJob::Protection(job),
+            }))
+        }
+        fn prove(_: Self::ProofJob) -> std::result::Result<Self::ProofResult, WorkerError> {
+            Err(WorkerError::Failed)
+        }
+        fn network(job: Self::NetworkJob) -> std::result::Result<Self::NetworkResult, WorkerError> {
+            PndrOwnerBackend::network(job)
+        }
+        fn apply_result(
+            &mut self,
+            _: JobTicket,
+            _: WorkerResult<Self::ProofResult, Self::NetworkResult>,
+        ) -> std::result::Result<Apply, ActorError> {
+            Ok(Apply::DeferredRetained)
+        }
+        fn defer(&mut self, _: JobTicket, _: DeferReason) -> std::result::Result<(), ActorError> {
+            Ok(())
+        }
+        fn cancel_all_durable(&mut self, _: DeferReason) -> std::result::Result<(), ActorError> {
+            Ok(())
+        }
+    }
+    struct Release(mpsc::SyncSender<()>);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            let _ = self.0.try_send(());
+        }
+    }
+    struct Directory(PathBuf);
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn blocked_protection_network_job_keeps_control_query_and_stop_responsive() {
+        // C: fake remote latency on the actual new OwnerNetworkJob seam and
+        // common actor pools. No wallet, provider verdict or monetary result.
+        let mut name = [0u8; 8];
+        use rand_core::RngCore;
+        rand_core::OsRng.fill_bytes(&mut name);
+        let directory =
+            Directory(std::env::temp_dir().join(format!("cec-s25-protect-{}", hex::encode(name))));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory.0)
+            .unwrap();
+        let (entered_tx, entered) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        let release = Release(release_tx);
+        let actor = RuntimeActor::start(
+            &directory.0.join("owner.sock"),
+            Model {
+                job: Some(ProtectionJob::BlockedRemote {
+                    entered: entered_tx,
+                    release: release_rx,
+                }),
+            },
+        )
+        .unwrap();
+        entered.recv_timeout(Duration::from_secs(2)).unwrap();
+        let channels = actor.channels();
+        for (lane, command, expected) in [
+            (
+                &channels.control,
+                TypedRuntimeCommand::Status,
+                ResponseStatus::Observed,
+            ),
+            (
+                &channels.normal,
+                TypedRuntimeCommand::ContactPayment {
+                    operation: Command::Query {
+                        command_id: "11".repeat(16),
+                    },
+                },
+                ResponseStatus::Observed,
+            ),
+            (
+                &channels.emergency,
+                TypedRuntimeCommand::Stop,
+                ResponseStatus::Stopped,
+            ),
+        ] {
+            let (reply, observed) = mpsc::sync_channel(1);
+            lane.send(ActorMessage { command, reply }).unwrap();
+            assert!(
+                observed
+                    .recv_timeout(Duration::from_secs(1))
+                    .unwrap()
+                    .status
+                    == expected
+            );
+        }
+        // All replies above arrived while the real worker job was blocked.
+        release.0.send(()).unwrap();
+        let report = actor.join().unwrap();
+        assert!(report.result.is_ok());
+        assert_eq!(report.stats.network_jobs_dispatched, 1);
+        assert_eq!(report.stats.proof_jobs_dispatched, 0);
+    }
+}
+impl PndrOwnerBackend {
+    pub(crate) fn new(
+        mut wallet: WalletV2,
+        mut view: VerifiedIncremental,
+        contact: ContactRuntime,
+        services: Arc<PndrOwnerServices>,
+        config: PndrOwnerBackendConfig,
+    ) -> Result<Self> {
+        if config.seal_timeout.is_zero()
+            || config.seal_timeout > Duration::from_secs(120)
+            || config.proof_timeout.is_zero()
+            || config.proof_timeout > Duration::from_secs(1800)
+            || view.context().network != contact.context.network
+            || view.context().config != contact.context.config
+            || view.context().profile != contact.context.profile
+            || view.genesis_hash() != contact.context.genesis
+            || services.genesis().ledger().context() != view.context()
+            || config.requests.as_ref().is_some_and(|requests| {
+                requests.config.incoming_floor.network != contact.context.network
+            })
+        {
+            return Err(WalletError::Network);
+        }
+        let private = match &config.release {
+            ReleaseTarget::Private {
+                selection,
+                maximum,
+                timeout,
+            } => {
+                if !selection.matches_genesis(services.genesis())
+                    || *maximum < cec_crypto::pndr_public::T_LEN
+                    || *maximum > 64 * 1024 * 1024
+                    || timeout.is_zero()
+                    || *timeout > Duration::from_secs(30)
+                {
+                    return Err(WalletError::Network);
+                }
+                Some(selection.durable_pin())
+            }
+            ReleaseTarget::Offline { path } => {
+                if !path.is_absolute()
+                    || path.components().any(|p| {
+                        matches!(
+                            p,
+                            std::path::Component::ParentDir | std::path::Component::CurDir
+                        )
+                    })
+                {
+                    return Err(WalletError::Request);
+                }
+                let parent = path.parent().ok_or(WalletError::Permissions)?;
+                let directory = std::fs::symlink_metadata(parent).map_err(|_| WalletError::Io)?;
+                if !directory.is_dir()
+                    || directory.uid() != unsafe { libc::geteuid() }
+                    || directory.mode() & 0o077 != 0
+                {
+                    return Err(WalletError::Permissions);
+                }
+                if let Ok(file) = std::fs::symlink_metadata(path) {
+                    if !file.is_file()
+                        || file.uid() != unsafe { libc::geteuid() }
+                        || file.mode() & 0o077 != 0
+                    {
+                        return Err(WalletError::Permissions);
+                    }
+                }
+                None
+            }
+        };
+        wallet.store.private_transport_pin(private)?;
+        wallet.refresh_view(&mut view)?;
+        let mut hash = Sha256::new();
+        hash.update(b"CEC-PNDR-S25-OWNER-POLICY\x01");
+        hash.update(contact.context.network);
+        hash.update(contact.context.genesis);
+        hash.update(contact.own_root);
+        let policy_id = hash.finalize().into();
+        let policy = match wallet.store.runtime_job_record(policy_id)? {
+            Some(raw) => {
+                serde_json::from_slice::<Policy>(&raw).map_err(|_| WalletError::Artifact)?
+            }
+            None => Policy {
+                schema: "cec-pndr-s25-owner-policy-v1".into(),
+                paused: false,
+                generation: 0,
+            },
+        };
+        if policy.schema != "cec-pndr-s25-owner-policy-v1" {
+            return Err(WalletError::Artifact);
+        }
+        // Reopen never infers permission to sign or release from a retained row.
+        Ok(Self {
+            wallet,
+            view,
+            contact,
+            services,
+            config,
+            policy,
+            policy_id,
+            pending: None,
+            inflight: None,
+            pending_request: None,
+            request_deferred: false,
+            request_work: None,
+            discover_requested: false,
+            request_discover_requested: false,
+            request_discover_deferred: false,
+            payment_discover_deferred: false,
+            discovery_counts: None,
+            discovery_limit: api::MAX_ACTIVITY,
+            last_discovery: None,
+        })
+    }
+    fn persist_policy(&mut self) -> Result<()> {
+        let bytes = serde_json::to_vec(&self.policy).map_err(|_| WalletError::Artifact)?;
+        self.wallet
+            .store
+            .runtime_job_write(self.policy_id, &bytes, false)
+    }
+    fn ticket(&mut self, id: Id, pool: Pool) -> Result<JobTicket> {
+        self.policy.generation = self
+            .policy
+            .generation
+            .checked_add(1)
+            .ok_or(WalletError::Limit)?;
+        self.persist_policy()?;
+        let ticket = JobTicket {
+            id,
+            generation: self.policy.generation,
+        };
+        self.inflight = Some((ticket, pool));
+        Ok(ticket)
+    }
+    fn response(
+        &mut self,
+        status: ResponseStatus,
+        payload: Response,
+        command: Option<String>,
+    ) -> Result<RuntimeResponse> {
+        if !payload.valid() {
+            return Err(WalletError::Artifact);
+        }
+        let mut response = RuntimeResponse::new(status);
+        response.command_id = command;
+        response.contact_payment = Some(payload);
+        Ok(response)
+    }
+    fn activity(&mut self, operation: &WorkflowOperation) -> Result<api::ActivityItem> {
+        if self.pending.as_ref().is_some_and(|p| {
+            p.phase == Phase::ProofFlight && p.operation.command != operation.command
+        }) {
+            return Err(WalletError::Busy);
+        }
+        let mut item = self.contact.activity(
+            &mut self.wallet,
+            &mut self.view,
+            &self.config.crypto,
+            operation,
+        )?;
+        if let Some(pending) = self
+            .pending
+            .as_ref()
+            .filter(|pending| pending.operation.command == operation.command)
+        {
+            project_remote_error(&mut item, pending.remote_started, pending.error);
+        }
+        Ok(item)
+    }
+    fn incoming_activity(&mut self, nf: Id) -> Result<Option<api::ActivityItem>> {
+        let note = self.wallet.store.note_data(&nf)?.ok_or(WalletError::Note)?;
+        // Sender change is an outgoing operation's internal consequence, not
+        // an incoming contact payment. Preserve it in the native wallet only.
+        if note.internal || note.value == 0 {
+            return Ok(None);
+        }
+        let association = self
+            .wallet
+            .store
+            .pndr_association(&nf)?
+            .ok_or(WalletError::Note)?;
+        if association.tid != note.origin
+            || association.nullifier != nf
+            || association.commitment != note.commitment
+            || association.action != note.action
+            || note.position != Some(association.position)
+            || association.network != self.contact.context.network
+            || association.genesis != self.contact.context.genesis
+            || association.profile != self.contact.context.profile
+        {
+            return Err(WalletError::Note);
+        }
+        let observed = match self.wallet.received_spendability(
+            &mut self.view,
+            &self.config.crypto,
+            note.origin,
+        ) {
+            Ok(observed) => Some(observed),
+            Err(WalletError::NotSynchronized | WalletError::RecoveryGuarded) => None,
+            Err(error) => return Err(error),
+        };
+        let spent = self
+            .view
+            .spend(&nf)
+            .map_err(|_| WalletError::History)?
+            .is_some();
+        let reserved = self.wallet.store.lock_data(&nf)?.is_some()
+            || self
+                .view
+                .sealed_by(&nf)
+                .map_err(|_| WalletError::History)?
+                .is_some();
+        let financial = if spent {
+            api::FinancialState::ReceivedSpent
+        } else if reserved {
+            api::FinancialState::OwnedReserved
+        } else if observed
+            .as_ref()
+            .is_some_and(|p| p.included && p.witness_verified_output_count > 0)
+        {
+            match self.wallet.pndr_eligible(&mut self.view, nf) {
+                Ok(input) => {
+                    drop(input);
+                    api::FinancialState::Available
+                }
+                Err(WalletError::NotSynchronized | WalletError::RecoveryGuarded) => {
+                    api::FinancialState::OwnedAwaitingEligibility
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            api::FinancialState::OwnedAwaitingEligibility
+        };
+        let memo: &[u8; 512] = association
+            .memo
+            .as_slice()
+            .try_into()
+            .map_err(|_| WalletError::Artifact)?;
+        let request_id = match crate::pndr_contact_runtime::optional_request_association(memo) {
+            Some((id, _)) => match self.wallet.store.pndr_workflow_request_payment(&id)? {
+                Some(payment) if payment.transaction == note.origin && payment.nullifier == nf => {
+                    Some(hex::encode(id))
+                }
+                _ => None,
+            },
+            None => None,
+        };
+        let initial = api::InitialProtection::NotEstablished;
+        let item = api::ActivityItem {
+            activity_id: format!("incoming:{}", hex::encode(nf)),
+            direction: api::ActivityDirection::Incoming,
+            command_id: None,
+            sender_identity: api::SenderIdentity::Unverified,
+            transaction_id_hex: Some(hex::encode(note.origin)),
+            root_hex: hex::encode(self.contact.own_root),
+            amount: note.value,
+            request_id,
+            financial,
+            delivery: api::DeliveryState::Retrieved,
+            protection: api::ProtectionState::NotEstablished,
+            initial_protection: initial,
+            display: api::project_display(financial, initial),
+            freshness: if observed.is_some() {
+                api::Freshness::Current
+            } else {
+                api::Freshness::Guarded
+            },
+            verified_height: self.view.height(),
+        };
+        if !item.valid() {
+            return Err(WalletError::Artifact);
+        }
+        Ok(Some(item))
+    }
+    /// Outgoing command IDs and canonical imported nullifiers occupy distinct
+    /// cursor domains. Each call examines at most `limit` indexed rows, so a
+    /// page of internal change notes may be empty with a continuation.
+    fn activity_page(&mut self, after: Option<&str>, limit: u16) -> Result<Response> {
+        if limit == 0 || limit > api::MAX_ACTIVITY {
+            return Err(WalletError::Limit);
+        }
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.phase == Phase::ProofFlight)
+        {
+            return Err(WalletError::Busy);
+        }
+        let cursor = after
+            .map(|value| api::activity_cursor(value).ok_or(WalletError::Request))
+            .transpose()?;
+        let mut items = Vec::new();
+        let incoming_after = match cursor {
+            Some(api::ActivityCursor::Incoming(nf)) => Some(nf),
+            cursor => {
+                let after = match cursor {
+                    Some(api::ActivityCursor::Outgoing(id)) => Some(id),
+                    _ => None,
+                };
+                let operations = self.wallet.store.pndr_workflow_operations(after, limit)?;
+                for operation in operations {
+                    items.push(self.activity(&operation)?);
+                }
+                if items.len() == usize::from(limit) {
+                    let next_after = items.last().map(|item| item.activity_id.clone());
+                    return Ok(Response::Activity { items, next_after });
+                }
+                None
+            }
+        };
+        let remaining = limit - u16::try_from(items.len()).map_err(|_| WalletError::Limit)?;
+        let nullifiers = self
+            .wallet
+            .store
+            .pndr_imported_nullifiers(incoming_after, remaining)?;
+        let next_after = if nullifiers.len() == usize::from(remaining) {
+            nullifiers
+                .last()
+                .map(|nf| format!("incoming:{}", hex::encode(nf)))
+        } else {
+            None
+        };
+        for nf in nullifiers {
+            if let Some(item) = self.incoming_activity(nf)? {
+                items.push(item);
+            }
+        }
+        Ok(Response::Activity { items, next_after })
+    }
+    fn frozen(&self) -> bool {
+        self.pending.is_some()
+            || self.pending_request.is_some() && !self.request_deferred
+            || self.inflight.is_some()
+    }
+    fn discovery_allowed(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_none_or(|pending| pending.phase == Phase::Deferred)
+    }
+    fn queue_discovery(&mut self) {
+        if self.discovery_counts.is_none() {
+            self.discovery_counts = Some((0, 0));
+            self.discover_requested = true;
+            self.request_discover_requested = self.config.requests.is_some();
+        }
+        // Explicit repeated discovery may retry the same retained nonfinancial
+        // stage. Worker failures alone never select an automatic retry.
+        self.request_discover_deferred = false;
+        self.payment_discover_deferred = false;
+    }
+    fn finish_discovery(&mut self) {
+        if !self.discover_requested && !self.request_discover_requested && self.inflight.is_none() {
+            if let Some(counts) = self.discovery_counts.take() {
+                self.last_discovery = Some(counts);
+            }
+        }
+    }
+    fn defer_request_work(&mut self, work: Option<RequestWork>) {
+        match work {
+            Some(RequestWork::Outgoing(_)) => self.request_deferred = true,
+            Some(RequestWork::Discovery) => {
+                self.request_discover_requested = true;
+                self.request_discover_deferred = true;
+            }
+            None => (),
+        }
+    }
+    fn commands(&mut self, command: TypedRuntimeCommand) -> Result<RuntimeResponse> {
+        match command {
+            TypedRuntimeCommand::Pause | TypedRuntimeCommand::Resume => {
+                self.policy.paused = matches!(command, TypedRuntimeCommand::Pause);
+                self.persist_policy()?;
+                Ok(RuntimeResponse::new(ResponseStatus::Observed))
+            }
+            TypedRuntimeCommand::Status => {
+                let (observed, _, _) = self.wallet.runtime_status()?;
+                let guarded = observed.seed_only_guard || observed.contradiction_guard;
+                let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+                response.payload = Some(StatusPayload {
+                    generation: self.policy.generation,
+                    verified_height: self.view.height(),
+                    private_scan_height: observed
+                        .private_floor
+                        .as_ref()
+                        .map_or(0, |floor| floor.height),
+                    pending_commands: u32::from(observed.active_ordinary)
+                        + u32::from(self.pending_request.is_some())
+                        + u32::from(
+                            self.pending
+                                .as_ref()
+                                .is_some_and(|p| p.phase == Phase::Begin),
+                        ),
+                    active_recovery_roots: observed.active_recovery,
+                    policy_enabled: false,
+                    paused: self.policy.paused,
+                    sync_phase: if guarded {
+                        SyncPhase::Guarded
+                    } else {
+                        SyncPhase::Cached
+                    },
+                    seed_only_guard: observed.seed_only_guard,
+                    contradiction_guard: observed.contradiction_guard,
+                    requested_target_height: self.config.history_target,
+                    untrusted_target_height: None,
+                });
+                Ok(response)
+            }
+            TypedRuntimeCommand::ReceivedSpendability { tx_id_hex } => {
+                if self.frozen() {
+                    return Err(WalletError::Busy);
+                }
+                if !api::hex_id(&tx_id_hex, 64) {
+                    return Err(WalletError::Request);
+                }
+                let tx: Id = hex::decode(&tx_id_hex)
+                    .map_err(|_| WalletError::Request)?
+                    .try_into()
+                    .map_err(|_| WalletError::Request)?;
+                let observed =
+                    self.wallet
+                        .received_spendability(&mut self.view, &self.config.crypto, tx)?;
+                let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+                response.received_spendability = Some(ReceivedSpendabilityPayload {
+                    included: observed.included,
+                    owned_output_count: observed.owned_output_count,
+                    witness_verified_output_count: observed.witness_verified_output_count,
+                    verified_height: observed.verified_height,
+                    private_scan_height: observed.private_scan_height,
+                });
+                Ok(response)
+            }
+            TypedRuntimeCommand::Sync => {
+                self.queue_discovery();
+                Ok(RuntimeResponse::new(ResponseStatus::Accepted))
+            }
+            TypedRuntimeCommand::ContactPayment { operation } => {
+                if !operation.valid() {
+                    return Err(WalletError::Request);
+                }
+                let now = self.services.trusted_now()?;
+                match operation {
+                    Command::VerifyContact {
+                        root_hex,
+                        label,
+                        history_b64,
+                    } => {
+                        if self.frozen() {
+                            return Err(WalletError::Busy);
+                        }
+                        let contact = self.contact.verify_contact(
+                            &mut self.wallet,
+                            &root_hex,
+                            &label,
+                            &history_b64,
+                            now,
+                        )?;
+                        self.response(
+                            ResponseStatus::Observed,
+                            Response::Contact { contact },
+                            None,
+                        )
+                    }
+                    Command::Contact { root_hex } => {
+                        // Current contact selection can advance retained floors.
+                        if self.frozen() {
+                            return Err(WalletError::Busy);
+                        }
+                        let contact = self.contact.contact(&mut self.wallet, &root_hex, now)?;
+                        self.response(
+                            ResponseStatus::Observed,
+                            Response::Contact { contact },
+                            None,
+                        )
+                    }
+                    Command::Quote {
+                        root_hex,
+                        amount,
+                        memo,
+                        request_id,
+                    } => {
+                        if self.frozen() {
+                            return Err(WalletError::Busy);
+                        }
+                        let quote = self.contact.quote(
+                            &mut self.wallet,
+                            &self.view,
+                            &root_hex,
+                            amount,
+                            &memo,
+                            request_id,
+                            now,
+                        )?;
+                        self.response(ResponseStatus::Observed, Response::Quote { quote }, None)
+                    }
+                    Command::Confirm { command_id, quote } => {
+                        let id = local(&command_id)?;
+                        if self.pending_request.is_some() && !self.request_deferred
+                            || self.request_work.is_some()
+                            || self.inflight.is_some()
+                                && self
+                                    .pending
+                                    .as_ref()
+                                    .is_none_or(|pending| pending.phase == Phase::Deferred)
+                        {
+                            return Err(WalletError::Busy);
+                        }
+                        if self
+                            .pending
+                            .as_ref()
+                            .is_some_and(|p| p.operation.command != id)
+                        {
+                            return Err(WalletError::Busy);
+                        }
+                        let (operation, _) = self.contact.confirm(
+                            &mut self.wallet,
+                            &self.view,
+                            &command_id,
+                            &quote,
+                            now,
+                        )?;
+                        let outbox = self.wallet.store.pndr_outbox(&operation.native_command)?;
+                        let has_outbox = outbox.is_some();
+                        let proof_dispatched = self
+                            .wallet
+                            .pndr_owner_proof_dispatched(operation.native_command)?;
+                        if let Some(pending) = &mut self.pending {
+                            if pending.phase == Phase::Deferred && !pending.remote_started {
+                                if has_outbox {
+                                    pending.phase = Phase::SealReady;
+                                } else if proof_dispatched {
+                                    return Err(WalletError::RecoveryGuarded);
+                                } else if pending.intent.is_some() {
+                                    pending.phase = Phase::ProofReady;
+                                } else {
+                                    pending.phase = Phase::Begin;
+                                }
+                                pending.error = None;
+                            }
+                        } else if has_outbox
+                            && self
+                                .view
+                                .applied(&outbox.as_ref().ok_or(WalletError::Artifact)?.tx)
+                                .map_err(|_| WalletError::History)?
+                                .is_none()
+                        {
+                            // An exact repeated confirmation may request a
+                            // stage check, never a second proof or encryption.
+                            // The scheduled guard authenticates the exact current
+                            // bootstrap or protected private-publication stage.
+                            // Verified application keeps Confirm observational.
+                            self.pending = Some(Pending {
+                                operation: operation.clone(),
+                                phase: Phase::RetainedReady,
+                                intent: None,
+                                error: None,
+                                remote_started: true,
+                                native: None,
+                                protection: None,
+                                initial_observed: false,
+                            });
+                        } else if !has_outbox {
+                            if proof_dispatched {
+                                return Err(WalletError::RecoveryGuarded);
+                            }
+                            self.pending = Some(Pending {
+                                operation: operation.clone(),
+                                phase: Phase::Begin,
+                                intent: None,
+                                error: None,
+                                remote_started: false,
+                                native: None,
+                                protection: None,
+                                initial_observed: false,
+                            });
+                        }
+                        // Acceptance creates no release authority. New sends
+                        // still precede reservation; retained sends require the
+                        // independently authenticated bootstrap-stage guard.
+                        let item = self.activity(&operation)?;
+                        self.response(
+                            ResponseStatus::Accepted,
+                            Response::Operation { operation: item },
+                            Some(command_id),
+                        )
+                    }
+                    Command::Query { command_id } => {
+                        if let Some(operation) = self
+                            .wallet
+                            .store
+                            .pndr_workflow_operation(&local(&command_id)?)?
+                        {
+                            let item = self.activity(&operation)?;
+                            self.response(
+                                ResponseStatus::Observed,
+                                Response::Operation { operation: item },
+                                Some(command_id),
+                            )
+                        } else {
+                            let request = self
+                                .config
+                                .requests
+                                .as_ref()
+                                .ok_or(WalletError::Request)?
+                                .query(
+                                    &mut self.wallet,
+                                    &mut self.view,
+                                    &self.contact,
+                                    &self.config.crypto,
+                                    &command_id,
+                                )?;
+                            self.response(
+                                ResponseStatus::Observed,
+                                Response::Request { request },
+                                Some(command_id),
+                            )
+                        }
+                    }
+                    Command::Activity { after, limit } => {
+                        let page = self.activity_page(after.as_deref(), limit)?;
+                        self.response(ResponseStatus::Observed, page, None)
+                    }
+                    Command::Discover { limit } => {
+                        // The existing original-kit delivery worker returns a
+                        // complete bounded batch. Smaller pagination is not an
+                        // advertised capability of this S25 composition.
+                        if limit != api::MAX_ACTIVITY {
+                            return Err(WalletError::Request);
+                        }
+                        self.discovery_limit = limit;
+                        if let Some((new_requests, new_payments)) = self.last_discovery.take() {
+                            self.response(
+                                ResponseStatus::Observed,
+                                Response::Discovery {
+                                    new_requests,
+                                    new_payments,
+                                },
+                                None,
+                            )
+                        } else {
+                            self.queue_discovery();
+                            Ok(RuntimeResponse::new(ResponseStatus::Accepted))
+                        }
+                    }
+                    Command::CreateRequest {
+                        command_id,
+                        root_hex,
+                        amount,
+                        memo,
+                        valid_until,
+                    } => {
+                        let id = local(&command_id)?;
+                        let retained = self
+                            .wallet
+                            .store
+                            .pndr_workflow_request_draft(&id)?
+                            .is_some();
+                        if self.pending_request.is_some_and(|p| p != id) && !self.request_deferred
+                            || !retained && self.frozen()
+                        {
+                            return Err(WalletError::Busy);
+                        }
+                        let requests = self.config.requests.as_ref().ok_or(WalletError::Request)?;
+                        requests.create(
+                            &mut self.wallet,
+                            &self.contact,
+                            &command_id,
+                            &root_hex,
+                            amount,
+                            &memo,
+                            valid_until,
+                            now,
+                        )?;
+                        let request = requests.query(
+                            &mut self.wallet,
+                            &mut self.view,
+                            &self.contact,
+                            &self.config.crypto,
+                            &command_id,
+                        )?;
+                        if self.wallet.store.pndr_workflow_receipt(&id)?.is_none() {
+                            self.pending_request = Some(id);
+                            self.request_deferred = false;
+                        }
+                        self.response(
+                            ResponseStatus::Accepted,
+                            Response::Request { request },
+                            Some(command_id),
+                        )
+                    }
+                    Command::InspectRequest { request_id } => {
+                        if self
+                            .pending
+                            .as_ref()
+                            .is_some_and(|p| p.phase == Phase::ProofFlight)
+                        {
+                            return Err(WalletError::Busy);
+                        }
+                        let request = self
+                            .config
+                            .requests
+                            .as_ref()
+                            .ok_or(WalletError::Request)?
+                            .inspect(
+                                &mut self.wallet,
+                                &mut self.view,
+                                &self.contact,
+                                &self.config.crypto,
+                                &request_id,
+                            )?;
+                        self.response(
+                            ResponseStatus::Observed,
+                            Response::Request { request },
+                            None,
+                        )
+                    }
+                    Command::DismissRequest { request_id } => {
+                        if self.frozen() {
+                            return Err(WalletError::Busy);
+                        }
+                        let id: Id = hex::decode(request_id)
+                            .map_err(|_| WalletError::Request)?
+                            .try_into()
+                            .map_err(|_| WalletError::Request)?;
+                        self.wallet.store.pndr_workflow_dismiss_request(&id)?;
+                        self.response(ResponseStatus::Observed, Response::Dismissed, None)
+                    }
+                }
+            }
+            _ => Err(WalletError::Request),
+        }
+    }
+    fn seal_parts(&mut self, command: &Id) -> Result<Vec<SealPart>> {
+        let outbox = self
+            .wallet
+            .store
+            .pndr_outbox(command)?
+            .ok_or(WalletError::UnknownOperation)?;
+        let request = self
+            .wallet
+            .store
+            .pndr_send_request(command)?
+            .ok_or(WalletError::Artifact)?;
+        self.wallet
+            .pndr_validate_saved_creation(&request, self.services.trusted_now()?)?;
+        self.wallet.refresh_view(&mut self.view)?;
+        let mut parts = Vec::new();
+        for (output, (package, reference)) in
+            outbox.packages.iter().zip(&outbox.references).enumerate()
+        {
+            let context = Context::decode(if output == 0 {
+                &request.recipient_context
+            } else {
+                &request.change_context
+            })
+            .map_err(|_| WalletError::Artifact)?;
+            let key = if output == 0 {
+                &request.recipient_key
+            } else {
+                &request.sender_key
+            };
+            for (purpose, payload) in [
+                (Purpose::Note, package),
+                (Purpose::LaterReference, reference),
+            ] {
+                if let Some(retained) = self.wallet.store.pndr_frame(command, output, purpose)? {
+                    // Exact retained retries preserve their original class.
+                    nd1::parse_frame(&retained, purpose).map_err(|_| WalletError::Artifact)?;
+                    continue;
+                }
+                let context = Context::new(
+                    context.network(),
+                    context.config(),
+                    context.profile(),
+                    context.genesis(),
+                    purpose,
+                    context.role(),
+                    context.generation(),
+                )
+                .map_err(|_| WalletError::Artifact)?;
+                parts.push(SealPart {
+                    output,
+                    purpose,
+                    context,
+                    public_key: key.clone(),
+                    payload: payload.clone(),
+                });
+            }
+        }
+        Ok(parts)
+    }
+    fn defer_pending(&mut self, error: &WalletError) {
+        if let Some(pending) = &mut self.pending {
+            pending.phase = Phase::Deferred;
+            pending.error = Some(code(error));
+        }
+    }
+    fn finish_frames(
+        &mut self,
+        command: Id,
+        frames: Vec<(usize, Purpose, Vec<u8>)>,
+    ) -> Result<Phase> {
+        // Commit each exact returned frame before any bootstrap/provider action.
+        let request = self
+            .wallet
+            .store
+            .pndr_send_request(&command)?
+            .ok_or(WalletError::Artifact)?;
+        self.wallet
+            .pndr_validate_saved_creation(&request, self.services.trusted_now()?)?;
+        self.wallet.refresh_view(&mut self.view)?;
+        for (output, purpose, frame) in frames {
+            if nd1::parse_frame(&frame, purpose)
+                .map_err(|_| WalletError::Artifact)?
+                .policy
+                != EnvelopePolicy::PaddedV2
+            {
+                return Err(WalletError::Artifact);
+            }
+            self.wallet
+                .store
+                .check_joint_selection(self.view.selection_hash())?;
+            self.wallet
+                .store
+                .pndr_retain_frame(command, output, purpose, &frame)?;
+            self.wallet.refresh_view(&mut self.view)?;
+        }
+        self.wallet
+            .store
+            .pndr_frames(&command)?
+            .ok_or(WalletError::Artifact)?;
+        if self.policy.paused {
+            return Ok(Phase::SealReady);
+        }
+        // Once publication/provider work may have begun, an error requires
+        // effects-based reconciliation of this exact operation, never a blind
+        // automatic second bootstrap or release after another confirmation.
+        self.pending
+            .as_mut()
+            .ok_or(WalletError::Artifact)?
+            .remote_started = true;
+        let native = self.services.bootstrap(&mut self.wallet, &mut self.view)?;
+        let protection = self
+            .services
+            .prepare_protection(&mut self.wallet, command)?;
+        let pending = self.pending.as_mut().ok_or(WalletError::Artifact)?;
+        pending.native = Some(native);
+        pending.protection = Some(protection);
+        Ok(Phase::ProtectionReady)
+    }
+    fn finish_release(&mut self, refreshed: ProtectionResult) -> Result<()> {
+        // Only a completed release-refresh job reaches this point. It cannot
+        // carry a wallet or replace the native current-writer/ESCAPE fences.
+        self.services
+            .check_protection_result(&mut self.wallet, &refreshed)?;
+        let pending = self.pending.as_ref().ok_or(WalletError::Artifact)?;
+        if pending.operation.native_command != refreshed.command() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let native = pending.native.clone().ok_or(WalletError::RecoveryGuarded)?;
+        match &self.config.release {
+            ReleaseTarget::Offline { path } => {
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(path)
+                    .map_err(|_| WalletError::Io)?;
+                let metadata = file.metadata().map_err(|_| WalletError::Io)?;
+                if !metadata.is_file()
+                    || metadata.uid() != unsafe { libc::geteuid() }
+                    || metadata.mode() & 0o077 != 0
+                {
+                    return Err(WalletError::Permissions);
+                }
+                let result = self.services.release_to(
+                    &mut self.wallet,
+                    &mut self.view,
+                    &native,
+                    refreshed,
+                    &mut file,
+                );
+                file.sync_all().map_err(|_| WalletError::Io)?;
+                result?;
+            }
+            ReleaseTarget::Private {
+                selection,
+                maximum,
+                timeout,
+            } => {
+                self.services.submit_private(
+                    &mut self.wallet,
+                    &mut self.view,
+                    &native,
+                    refreshed,
+                    selection,
+                    *maximum,
+                    *timeout,
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+impl Backend for PndrOwnerBackend {
+    type ProofJob = OwnerProofJob;
+    type NetworkJob = OwnerNetworkJob;
+    type ProofResult = PndrProofResult;
+    type NetworkResult = OwnerNetworkResult;
+    fn retain_late_observations(&self) -> bool {
+        // A completed late read is reusable only while neither selection lane
+        // can advance or defer work, including select_work(None) mutations.
+        // Completed last_discovery DATA alone schedules no background work.
+        self.pending.is_none()
+            && self.inflight.is_none()
+            && self.pending_request.is_none()
+            && self.request_work.is_none()
+            && !self.discover_requested
+            && !self.request_discover_requested
+            && self.discovery_counts.is_none()
+    }
+    fn execute(
+        &mut self,
+        request: RuntimeRequest,
+    ) -> std::result::Result<RuntimeResponse, ActorError> {
+        self.wallet
+            .refresh_view(&mut self.view)
+            .map_err(|error| terminal_backend_error("execute_before_refresh", &error))?;
+        let result = self.commands(request.command);
+        // Workflow/contact commits advance the same encrypted joint selection.
+        // Keep the genuine native view bound to that selected head before a
+        // later signing/import job; this creates no new financial observation.
+        self.wallet
+            .refresh_view(&mut self.view)
+            .map_err(|error| terminal_backend_error("execute_after_refresh", &error))?;
+        match result {
+            Ok(response) => Ok(response),
+            Err(error) => Ok(RuntimeResponse::refused(code(&error))),
+        }
+    }
+    fn select_work(
+        &mut self,
+        pool: Pool,
+    ) -> std::result::Result<Option<WorkJob<Self::ProofJob, Self::NetworkJob>>, ActorError> {
+        if self.policy.paused || self.inflight.is_some() {
+            return Ok(None);
+        }
+        if pool == Pool::Proof {
+            let Some(mut pending) = self.pending.take() else {
+                return Ok(None);
+            };
+            let result = (|| -> Result<Option<PndrProofIntent>> {
+                if matches!(pending.phase, Phase::Begin | Phase::ProofReady)
+                    && self
+                        .wallet
+                        .pndr_owner_proof_dispatched(pending.operation.native_command)?
+                {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+                if pending.phase == Phase::Begin {
+                    match self.contact.begin_confirmed(
+                        &mut self.wallet,
+                        &mut self.view,
+                        &pending.operation,
+                        self.services.trusted_now()?,
+                    )? {
+                        PndrBegin::Proof(intent) => {
+                            pending.intent = Some(intent);
+                            pending.phase = Phase::ProofReady;
+                            // Reservation advances the durable joint selection.
+                            // Bind proof preparation to that genuine selected head.
+                            self.wallet.refresh_view(&mut self.view)?;
+                        }
+                        PndrBegin::Retained => {
+                            pending.phase = Phase::Deferred;
+                            return Ok(None);
+                        }
+                    }
+                }
+                if pending.phase != Phase::ProofReady {
+                    return Ok(None);
+                }
+                let capacity = self.services.preflight_full_workflow(
+                    &mut self.wallet,
+                    pending.operation.native_command,
+                    6,
+                )?;
+                if !capacity.service_credit_authorization_verified {
+                    return Err(WalletError::Limit);
+                }
+                let trusted_now = self.services.trusted_now()?;
+                let quote_remaining = pending
+                    .operation
+                    .quote
+                    .valid_until
+                    .checked_sub(trusted_now)
+                    .filter(|seconds| *seconds > 0)
+                    .ok_or(WalletError::RecoveryGuarded)?;
+                let deadline = Instant::now()
+                    .checked_add(
+                        self.config
+                            .proof_timeout
+                            .min(Duration::from_secs(quote_remaining)),
+                    )
+                    .ok_or(WalletError::Limit)?;
+                let intent = pending.intent.as_mut().ok_or(WalletError::Artifact)?;
+                self.wallet.pndr_prepare_current_proof(
+                    &mut self.view,
+                    intent,
+                    trusted_now,
+                    deadline,
+                )?;
+                // Persist before handing spending material to any worker. A
+                // lost result or crash after this boundary remains guarded.
+                self.wallet.pndr_mark_owner_proof_dispatch(
+                    pending.operation.command,
+                    pending.operation.native_command,
+                )?;
+                // The dispatch history is part of the selected financial
+                // archive; bind the observer to that commit before dispatch.
+                self.wallet.refresh_view(&mut self.view)?;
+                Ok(pending.intent.take())
+            })();
+            match result {
+                Ok(Some(intent)) => {
+                    pending.phase = Phase::ProofFlight;
+                    let id = pending.operation.native_command;
+                    self.pending = Some(pending);
+                    let ticket = self.ticket(id, pool).map_err(|_| ActorError::Backend)?;
+                    Ok(Some(WorkJob::Proof {
+                        ticket,
+                        job: OwnerProofJob {
+                            intent,
+                            crypto: self.config.crypto.clone(),
+                        },
+                    }))
+                }
+                Ok(None) => {
+                    self.pending = Some(pending);
+                    Ok(None)
+                }
+                Err(error) => {
+                    pending.phase = Phase::Deferred;
+                    pending.error = Some(code(&error));
+                    self.pending = Some(pending);
+                    Ok(None)
+                }
+            }
+        } else if let Some(pending) = self
+            .pending
+            .as_ref()
+            .filter(|pending| pending.phase != Phase::Deferred)
+        {
+            if pending.phase == Phase::RetainedReady {
+                let operation = pending.operation.clone();
+                let prepared = (|| -> Result<_> {
+                    if let ReleaseTarget::Offline { path } = &self.config.release {
+                        match std::fs::symlink_metadata(path) {
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                            Ok(_) => return Err(WalletError::RecoveryGuarded),
+                            Err(_) => return Err(WalletError::Io),
+                        }
+                    }
+                    self.services.prepare_retained_protection(
+                        &mut self.wallet,
+                        &mut self.view,
+                        &operation,
+                    )
+                })();
+                match prepared {
+                    Ok((native, protection, initial_observed)) => {
+                        let pending = self.pending.as_mut().ok_or(ActorError::Backend)?;
+                        pending.native = Some(native);
+                        pending.initial_observed = initial_observed;
+                        pending.protection = Some(protection);
+                        pending.phase = Phase::ProtectionReady;
+                    }
+                    Err(error) => {
+                        if let ActorError::BackendAt { class, .. } =
+                            terminal_backend_error("retained_prepare", &error)
+                        {
+                            eprintln!("PNDR_OWNER_DEFER stage=RETAINED_PREPARE class={class}");
+                        }
+                        self.defer_pending(&error);
+                    }
+                }
+                return Ok(None);
+            }
+            if matches!(pending.phase, Phase::ProtectionReady | Phase::ReleaseReady) {
+                let id = pending.operation.native_command;
+                let phase = if pending.phase == Phase::ProtectionReady {
+                    Phase::ProtectionFlight
+                } else {
+                    Phase::ReleaseFlight
+                };
+                let job = self
+                    .pending
+                    .as_mut()
+                    .ok_or(ActorError::BackendAt {
+                        stage: "protection_selection",
+                        class: "missing_pending_or_job",
+                    })?
+                    .protection
+                    .take()
+                    .ok_or(ActorError::BackendAt {
+                        stage: "protection_selection",
+                        class: "missing_pending_or_job",
+                    })?;
+                let ticket = self
+                    .ticket(id, pool)
+                    .map_err(|error| terminal_backend_error("protection_ticket", &error))?;
+                self.pending
+                    .as_mut()
+                    .ok_or(ActorError::BackendAt {
+                        stage: "protection_selection",
+                        class: "missing_pending_or_job",
+                    })?
+                    .phase = phase;
+                return Ok(Some(WorkJob::Network {
+                    ticket,
+                    job: OwnerNetworkJob::Protection(job),
+                }));
+            }
+            if pending.phase != Phase::SealReady {
+                return Ok(None);
+            }
+            let id = pending.operation.native_command;
+            match self.seal_parts(&id) {
+                Ok(parts) => {
+                    let ticket = self.ticket(id, pool).map_err(|_| ActorError::Backend)?;
+                    self.pending.as_mut().ok_or(ActorError::Backend)?.phase = Phase::SealFlight;
+                    Ok(Some(WorkJob::Network {
+                        ticket,
+                        job: OwnerNetworkJob::Seal {
+                            worker: self.config.seal_worker.clone(),
+                            timeout: self.config.seal_timeout,
+                            parts,
+                        },
+                    }))
+                }
+                Err(error) => {
+                    self.defer_pending(&error);
+                    Ok(None)
+                }
+            }
+        } else if let Some(command) = self
+            .pending_request
+            .filter(|_| self.pending.is_none() && !self.request_deferred)
+        {
+            let selected = (|| -> Result<Option<RequestJob>> {
+                self.config
+                    .requests
+                    .as_ref()
+                    .ok_or(WalletError::Request)?
+                    .outgoing(
+                        &mut self.wallet,
+                        &self.contact,
+                        command,
+                        self.services.trusted_now()?,
+                    )
+            })();
+            match selected {
+                Ok(Some(job)) => {
+                    let ticket = self
+                        .ticket(request_ticket(&command), pool)
+                        .map_err(|_| ActorError::Backend)?;
+                    self.request_work = Some(RequestWork::Outgoing(command));
+                    Ok(Some(WorkJob::Network {
+                        ticket,
+                        job: OwnerNetworkJob::Request {
+                            command: Some(command),
+                            job,
+                        },
+                    }))
+                }
+                Ok(None) => {
+                    self.pending_request = None;
+                    Ok(None)
+                }
+                Err(_) => {
+                    self.request_deferred = true;
+                    Ok(None)
+                }
+            }
+        } else if self.request_discover_requested && !self.request_discover_deferred {
+            let selected = (|| -> Result<RequestJob> {
+                self.config
+                    .requests
+                    .as_ref()
+                    .ok_or(WalletError::Request)?
+                    .discovery(
+                        &mut self.wallet,
+                        &self.contact,
+                        self.services.trusted_now()?,
+                    )
+            })();
+            match selected {
+                Ok(job) => {
+                    let ticket = self
+                        .ticket(self.policy_id, pool)
+                        .map_err(|_| ActorError::Backend)?;
+                    self.request_discover_requested = false;
+                    self.request_work = Some(RequestWork::Discovery);
+                    Ok(Some(WorkJob::Network {
+                        ticket,
+                        job: OwnerNetworkJob::Request { command: None, job },
+                    }))
+                }
+                Err(_) => {
+                    #[cfg(test)]
+                    eprintln!("S25_REQUEST_DISCOVERY SELECT_FAILED");
+                    self.request_discover_deferred = true;
+                    Ok(None)
+                }
+            }
+        } else if self.discover_requested && !self.payment_discover_deferred {
+            self.discover_requested = false;
+            let ticket = self
+                .ticket(self.policy_id, pool)
+                .map_err(|_| ActorError::Backend)?;
+            Ok(Some(WorkJob::Network {
+                ticket,
+                job: OwnerNetworkJob::Discover {
+                    services: self.services.clone(),
+                },
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+    fn prove(job: Self::ProofJob) -> std::result::Result<Self::ProofResult, WorkerError> {
+        job.intent
+            .prove_current(&job.crypto)
+            .map_err(|_| WorkerError::Failed)
+    }
+    fn network(job: Self::NetworkJob) -> std::result::Result<Self::NetworkResult, WorkerError> {
+        match job {
+            OwnerNetworkJob::Protection(job) => job
+                .run()
+                .map(OwnerNetworkResult::Protection)
+                .map_err(|_| WorkerError::Failed),
+            OwnerNetworkJob::Request { command, job } => RequestRuntime::run(job)
+                .map(|result| OwnerNetworkResult::Request { command, result })
+                .map_err(|_| WorkerError::Failed),
+            OwnerNetworkJob::Seal {
+                worker,
+                timeout,
+                parts,
+            } => {
+                let mut frames = Vec::with_capacity(parts.len());
+                for part in parts {
+                    let envelope = pndr_seal::seal_with_policy(
+                        &worker,
+                        &part.public_key,
+                        &part.payload,
+                        &part.context,
+                        timeout,
+                        EnvelopePolicy::PaddedV2,
+                    )
+                    .map_err(|_| WorkerError::Failed)?;
+                    if nd1::parse_frame(envelope.frame(), part.purpose)
+                        .map_err(|_| WorkerError::Failed)?
+                        .policy
+                        != EnvelopePolicy::PaddedV2
+                    {
+                        return Err(WorkerError::Failed);
+                    }
+                    frames.push((part.output, part.purpose, envelope.frame().to_vec()));
+                }
+                Ok(OwnerNetworkResult::Sealed(frames))
+            }
+            OwnerNetworkJob::Discover { services } => services
+                .discover()
+                .map(OwnerNetworkResult::Discovered)
+                .map_err(|error| {
+                    if let ActorError::BackendAt { class, .. } =
+                        terminal_backend_error("payment_discovery", &error)
+                    {
+                        eprintln!("PNDR_OWNER_DEFER stage=PAYMENT_DISCOVERY class={class}");
+                    }
+                    WorkerError::Failed
+                }),
+        }
+    }
+    fn apply_result(
+        &mut self,
+        ticket: JobTicket,
+        result: WorkerResult<Self::ProofResult, Self::NetworkResult>,
+    ) -> std::result::Result<Apply, ActorError> {
+        let expected_pool = match &result {
+            WorkerResult::Proof(_) => Pool::Proof,
+            WorkerResult::Network(_) => Pool::Network,
+        };
+        if self.inflight != Some((ticket, expected_pool)) {
+            return Ok(Apply::StaleRetained);
+        }
+        self.inflight = None;
+        let request_work = self.request_work.take();
+        let applied = match result {
+            WorkerResult::Network(Ok(OwnerNetworkResult::Request { command, result })) => {
+                let matches = match (request_work, command) {
+                    (Some(RequestWork::Outgoing(expected)), Some(command)) => {
+                        expected == command
+                            && self.pending_request == Some(command)
+                            && ticket.id == request_ticket(&command)
+                    }
+                    (Some(RequestWork::Discovery), None) => {
+                        ticket.id == self.policy_id && self.discovery_allowed()
+                    }
+                    _ => false,
+                };
+                if !matches {
+                    return Ok(Apply::StaleRetained);
+                }
+                let stored = matches!(&result, RequestResult::Stored(_));
+                (|| -> Result<()> {
+                    let count = self
+                        .config
+                        .requests
+                        .as_ref()
+                        .ok_or(WalletError::Request)?
+                        .apply(
+                            &mut self.wallet,
+                            &self.contact,
+                            command,
+                            result,
+                            self.services.trusted_now()?,
+                        )?;
+                    if command.is_some() {
+                        self.request_deferred = false;
+                        if stored {
+                            self.pending_request = None;
+                        }
+                    } else {
+                        let counts = self
+                            .discovery_counts
+                            .as_mut()
+                            .ok_or(WalletError::Artifact)?;
+                        counts.0 = counts.0.checked_add(count).ok_or(WalletError::Limit)?;
+                        if u32::from(counts.0) + u32::from(counts.1)
+                            > u32::from(self.discovery_limit)
+                        {
+                            return Err(WalletError::Limit);
+                        }
+                        self.request_discover_deferred = false;
+                        self.finish_discovery();
+                    }
+                    Ok(())
+                })()
+            }
+            WorkerResult::Proof(Ok(result)) => {
+                let matches = self.pending.as_ref().is_some_and(|p| {
+                    p.operation.native_command == ticket.id && p.phase == Phase::ProofFlight
+                });
+                if !matches {
+                    return Ok(Apply::StaleRetained);
+                }
+                match self
+                    .wallet
+                    .pndr_commit_signed(&mut self.view, &self.config.crypto, result)
+                {
+                    Ok(_) => {
+                        self.pending.as_mut().ok_or(ActorError::Backend)?.phase = Phase::SealReady;
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            WorkerResult::Network(Ok(OwnerNetworkResult::Sealed(frames))) => {
+                if !self.pending.as_ref().is_some_and(|p| {
+                    p.operation.native_command == ticket.id && p.phase == Phase::SealFlight
+                }) {
+                    return Ok(Apply::StaleRetained);
+                }
+                match self.finish_frames(ticket.id, frames) {
+                    Ok(phase) => {
+                        self.pending.as_mut().ok_or(ActorError::Backend)?.phase = phase;
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            WorkerResult::Network(Ok(OwnerNetworkResult::Protection(result))) => {
+                let Some(pending) = self.pending.as_ref() else {
+                    return Ok(Apply::StaleRetained);
+                };
+                if pending.operation.native_command != ticket.id
+                    || result.command() != ticket.id
+                    || !matches!(
+                        pending.phase,
+                        Phase::ProtectionFlight | Phase::ReleaseFlight
+                    )
+                {
+                    return Ok(Apply::StaleRetained);
+                }
+                let release = pending.phase == Phase::ReleaseFlight;
+                let record_initial = !pending.initial_observed;
+                (|| -> Result<()> {
+                    self.services
+                        .check_protection_result(&mut self.wallet, &result)?;
+                    if self.policy.paused {
+                        // Keep DATA without selecting or escaping while paused.
+                        // Resume must perform another genuine fresh challenge.
+                        let pending = self.pending.as_mut().ok_or(WalletError::Artifact)?;
+                        pending.protection = Some(result.into_refresh());
+                        pending.phase = if release {
+                            Phase::ReleaseReady
+                        } else {
+                            Phase::ProtectionReady
+                        };
+                    } else if release {
+                        self.finish_release(result)?;
+                        self.pending = None;
+                    } else {
+                        let next = self.services.observe_protection(
+                            &mut self.wallet,
+                            &mut self.view,
+                            result,
+                            record_initial,
+                        )?;
+                        let pending = self.pending.as_mut().ok_or(WalletError::Artifact)?;
+                        pending.initial_observed = true;
+                        let (phase, job) = match next {
+                            ProtectionNext::Reprotect(job) => (Phase::ProtectionReady, job),
+                            ProtectionNext::ReleaseRefresh(job) => (Phase::ReleaseReady, job),
+                        };
+                        pending.phase = phase;
+                        pending.protection = Some(job);
+                    }
+                    Ok(())
+                })()
+            }
+            WorkerResult::Network(Ok(OwnerNetworkResult::Discovered(deliveries))) => {
+                if ticket.id != self.policy_id || !self.discovery_allowed() {
+                    return Ok(Apply::StaleRetained);
+                }
+                (|| -> Result<()> {
+                    let requests = self
+                        .discovery_counts
+                        .as_ref()
+                        .ok_or(WalletError::Artifact)?
+                        .0;
+                    if deliveries
+                        .len()
+                        .checked_add(usize::from(requests))
+                        .is_none_or(|n| n > usize::from(self.discovery_limit))
+                    {
+                        return Err(WalletError::Limit);
+                    }
+                    if let Some(height) = self.config.history_target {
+                        self.services.advance_history(
+                            &mut self.wallet,
+                            &mut self.view,
+                            height,
+                            Instant::now()
+                                .checked_add(Duration::from_secs(120))
+                                .ok_or(WalletError::Limit)?,
+                        )?;
+                    }
+                    let before = self.wallet.store.pndr_progress()?.delivered;
+                    let imported = self.services.import_discovered(
+                        &mut self.wallet,
+                        &mut self.view,
+                        deliveries,
+                    )?;
+                    for delivery in imported {
+                        if delivery.disposition != ImportDisposition::Imported {
+                            continue;
+                        }
+                        let Ok(Some((request_id, _))) =
+                            crate::pndr_contact_runtime::request_association(&delivery.memo)
+                        else {
+                            continue;
+                        };
+                        let Some(request) = self.wallet.store.pndr_workflow_request(&request_id)?
+                        else {
+                            continue;
+                        };
+                        if request.creation_command.is_none() {
+                            continue;
+                        }
+                        let value = IncomingRequestPayment {
+                            request_id,
+                            transaction: delivery.transaction,
+                            nullifier: delivery.nullifier.ok_or(WalletError::Artifact)?,
+                            delivery_sequence: delivery.sequence,
+                        };
+                        match self
+                            .wallet
+                            .store
+                            .pndr_workflow_associate_request_payment(&value)
+                        {
+                            Ok(()) => (),
+                            // A private memo is not request/payment authority.
+                            // An otherwise valid owned payment remains imported.
+                            Err(WalletError::Request | WalletError::Note) => (),
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    let after = self.wallet.store.pndr_progress()?.delivered;
+                    let count = after.checked_sub(before).ok_or(WalletError::Artifact)?;
+                    let count = u16::try_from(count).map_err(|_| WalletError::Limit)?;
+                    if count > api::MAX_ACTIVITY {
+                        return Err(WalletError::Limit);
+                    }
+                    let counts = self
+                        .discovery_counts
+                        .as_mut()
+                        .ok_or(WalletError::Artifact)?;
+                    counts.1 = counts.1.checked_add(count).ok_or(WalletError::Limit)?;
+                    if u32::from(counts.0) + u32::from(counts.1) > u32::from(self.discovery_limit) {
+                        return Err(WalletError::Limit);
+                    }
+                    self.payment_discover_deferred = false;
+                    self.finish_discovery();
+                    Ok(())
+                })()
+            }
+            _ => Err(WalletError::RecoveryGuarded),
+        };
+        self.wallet
+            .refresh_view(&mut self.view)
+            .map_err(|_| ActorError::Backend)?;
+        match applied {
+            Ok(()) => Ok(Apply::Applied),
+            Err(error) => {
+                #[cfg(test)]
+                if matches!(request_work, Some(RequestWork::Discovery)) {
+                    eprintln!("S25_REQUEST_DISCOVERY RESULT_FAILED");
+                }
+                self.defer_request_work(request_work);
+                if request_work.is_none() && ticket.id == self.policy_id && self.discovery_allowed()
+                {
+                    if let ActorError::BackendAt { class, .. } =
+                        terminal_backend_error("payment_discovery_apply", &error)
+                    {
+                        eprintln!("PNDR_OWNER_DEFER stage=PAYMENT_DISCOVERY_APPLY class={class}");
+                    }
+                    self.discover_requested = true;
+                    self.payment_discover_deferred = true;
+                }
+                if ticket.id != self.policy_id {
+                    self.defer_pending(&error);
+                }
+                Ok(Apply::DeferredRetained)
+            }
+        }
+    }
+    fn defer(
+        &mut self,
+        ticket: JobTicket,
+        _reason: DeferReason,
+    ) -> std::result::Result<(), ActorError> {
+        if self
+            .inflight
+            .is_some_and(|(expected, _)| expected == ticket)
+        {
+            self.inflight = None;
+            let work = self.request_work.take();
+            self.defer_request_work(work);
+            if work.is_none() && ticket.id == self.policy_id && self.discovery_allowed() {
+                self.discover_requested = true;
+                self.payment_discover_deferred = true;
+            }
+            if ticket.id != self.policy_id {
+                self.defer_pending(&WalletError::RecoveryGuarded);
+            }
+        }
+        Ok(())
+    }
+    fn cancel_all_durable(&mut self, reason: DeferReason) -> std::result::Result<(), ActorError> {
+        // Process shutdown invalidates work tickets, not the owner's retained
+        // pause preference. Reopening still never resumes a monetary operation
+        // from a stored row, but explicit discovery remains usable.
+        if reason == DeferReason::Paused {
+            self.policy.paused = true;
+            self.persist_policy().map_err(|_| ActorError::Backend)?;
+        }
+        // Results arriving during pause remain bound and may be retained by the
+        // actor. Stop invalidates tickets, preserving all durable locks/bytes.
+        if reason == DeferReason::Stopping {
+            self.inflight = None;
+            let work = self.request_work.take();
+            self.defer_request_work(work);
+            self.defer_pending(&WalletError::RecoveryGuarded);
+        }
+        Ok(())
+    }
+}

@@ -10,7 +10,7 @@ use std::{
             net::UnixStream,
         },
     },
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
@@ -154,77 +154,7 @@ impl Client {
     }
     /// Same-UID private socket transport for role-specific protocol controls.
     pub fn exchange(&self, request: &[u8]) -> Result<Vec<u8>> {
-        super::laboratory::s23_admit_gateway(&self.endpoint)?;
-        if !self.endpoint.is_absolute() || self.endpoint.as_os_str().len() > 100 {
-            return Err(Error::Denied);
-        }
-        super::private_root(self.endpoint.parent().ok_or(Error::Denied)?)?;
-        let metadata =
-            std::fs::symlink_metadata(&self.endpoint).map_err(|_| Error::StorageUnavailable)?;
-        if !metadata.file_type().is_socket()
-            || metadata.uid() != unsafe { libc::geteuid() }
-            || metadata.mode() & 0o777 != 0o600
-        {
-            return Err(Error::Denied);
-        }
-        let mut stream =
-            UnixStream::connect(&self.endpoint).map_err(|_| Error::StorageUnavailable)?;
-        let mut peer: libc::ucred = unsafe { std::mem::zeroed() };
-        let mut size = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-        if unsafe {
-            libc::getsockopt(
-                stream.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_PEERCRED,
-                &mut peer as *mut _ as *mut _,
-                &mut size,
-            )
-        } != 0
-            || peer.uid != unsafe { libc::geteuid() }
-        {
-            return Err(Error::Denied);
-        }
-        stream
-            .set_write_timeout(Some(Duration::from_secs(10)))
-            .map_err(|_| Error::StorageUnavailable)?;
-        super::laboratory::s23_admit_gateway(&self.endpoint)?;
-        super::laboratory::write_exchange_request(&mut stream, request)?;
-        EXCHANGES.fetch_add(1, Ordering::SeqCst);
-        // Original S23 aliases cover the separate connector's finite Tor
-        // handshake and remote I/O. No error changes identity or retries bytes;
-        // historical direct/local clients retain their 15s whole-response budget.
-        let response_budget = super::laboratory::s23_gateway_response_budget(&self.endpoint)
-            .unwrap_or(Duration::from_secs(15));
-        let deadline = super::laboratory::s23_scoped_deadline(Instant::now() + response_budget);
-        fn read(stream: &mut UnixStream, mut bytes: &mut [u8], deadline: Instant) -> Result<()> {
-            while !bytes.is_empty() {
-                let left = deadline
-                    .checked_duration_since(Instant::now())
-                    .filter(|d| !d.is_zero())
-                    .ok_or(Error::PersistenceUncertain)?;
-                stream
-                    .set_read_timeout(Some(left))
-                    .map_err(|_| Error::StorageUnavailable)?;
-                match stream.read(bytes) {
-                    Ok(0) => return Err(Error::PersistenceUncertain),
-                    Ok(n) => bytes = &mut bytes[n..],
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => (),
-                    Err(_) => return Err(Error::PersistenceUncertain),
-                }
-            }
-            Ok(())
-        }
-        let mut prefix = [0; 4];
-        read(&mut stream, &mut prefix, deadline)?;
-        let length = u32::from_be_bytes(prefix) as usize;
-        if length > m::MAX_BODY + 51 {
-            return Err(Error::Invalid);
-        }
-        let mut response = Vec::with_capacity(length + 4);
-        response.extend(prefix);
-        response.resize(length + 4, 0);
-        read(&mut stream, &mut response[4..], deadline)?;
-        Ok(response)
+        exchange_frame(&self.endpoint, request)
     }
     pub fn reserve(
         &self,
@@ -563,4 +493,78 @@ pub fn complete(
         package,
         selected_slot: intent.target,
     })
+}
+
+/// The maintained bounded authenticated Unix carrier, shared by typed provider
+/// clients. Routing authority belongs to their independently retained kits.
+pub fn exchange_frame(endpoint: &Path, request: &[u8]) -> Result<Vec<u8>> {
+    super::laboratory::s23_admit_gateway(endpoint)?;
+    if !endpoint.is_absolute() || endpoint.as_os_str().len() > 100 {
+        return Err(Error::Denied);
+    }
+    super::private_root(endpoint.parent().ok_or(Error::Denied)?)?;
+    let metadata = std::fs::symlink_metadata(endpoint).map_err(|_| Error::StorageUnavailable)?;
+    if !metadata.file_type().is_socket()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o777 != 0o600
+    {
+        return Err(Error::Denied);
+    }
+    let mut stream = UnixStream::connect(endpoint).map_err(|_| Error::StorageUnavailable)?;
+    let mut peer: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut size = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    if unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut peer as *mut _ as *mut _,
+            &mut size,
+        )
+    } != 0
+        || peer.uid != unsafe { libc::geteuid() }
+    {
+        return Err(Error::Denied);
+    }
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .map_err(|_| Error::StorageUnavailable)?;
+    super::laboratory::s23_admit_gateway(endpoint)?;
+    super::laboratory::write_exchange_request(&mut stream, request)?;
+    EXCHANGES.fetch_add(1, Ordering::SeqCst);
+    // Original S23 aliases cover the separate connector's finite Tor
+    // handshake and remote I/O. No error changes identity or retries bytes;
+    // historical direct/local clients retain their 15s whole-response budget.
+    let response_budget =
+        super::laboratory::s23_gateway_response_budget(endpoint).unwrap_or(Duration::from_secs(15));
+    let deadline = super::laboratory::s23_scoped_deadline(Instant::now() + response_budget);
+    fn read(stream: &mut UnixStream, mut bytes: &mut [u8], deadline: Instant) -> Result<()> {
+        while !bytes.is_empty() {
+            let left = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or(Error::PersistenceUncertain)?;
+            stream
+                .set_read_timeout(Some(left))
+                .map_err(|_| Error::StorageUnavailable)?;
+            match stream.read(bytes) {
+                Ok(0) => return Err(Error::PersistenceUncertain),
+                Ok(n) => bytes = &mut bytes[n..],
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => (),
+                Err(_) => return Err(Error::PersistenceUncertain),
+            }
+        }
+        Ok(())
+    }
+    let mut prefix = [0; 4];
+    read(&mut stream, &mut prefix, deadline)?;
+    let length = u32::from_be_bytes(prefix) as usize;
+    if length > m::MAX_BODY + 51 {
+        return Err(Error::Invalid);
+    }
+    let mut response = Vec::with_capacity(length + 4);
+    response.extend(prefix);
+    response.resize(length + 4, 0);
+    read(&mut stream, &mut response[4..], deadline)?;
+    Ok(response)
 }

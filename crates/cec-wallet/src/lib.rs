@@ -8,8 +8,12 @@ mod migration_v2;
 /// Explicit wallet-private assertions for the bounded native note-shape example.
 /// This is not a node API, transaction constructor, or alternate verifier.
 pub mod note_shapes;
+#[cfg(feature = "pndr-send-candidate")]
+pub mod pndr_api;
 #[cfg(feature = "pndr-recovery-candidate")]
 pub mod pndr_archive_verifier;
+#[cfg(feature = "pndr-send-candidate")]
+mod pndr_contact_runtime;
 #[cfg(feature = "pndr-note-import-candidate")]
 mod pndr_envelope;
 #[cfg(all(test, feature = "pndr-recovery-candidate"))]
@@ -22,6 +26,18 @@ mod pndr_integration;
 mod pndr_key_metrics;
 #[cfg(feature = "pndr-send-candidate")]
 pub(crate) mod pndr_optional_history;
+#[cfg(feature = "pndr-send-candidate")]
+mod pndr_owner_backend;
+#[cfg(feature = "pndr-send-candidate")]
+pub mod pndr_owner_runtime;
+#[cfg(feature = "pndr-send-candidate")]
+mod pndr_owner_services;
+#[cfg(feature = "pndr-send-candidate")]
+mod pndr_request_mailbox;
+#[cfg(feature = "pndr-send-candidate")]
+mod pndr_request_runtime;
+#[cfg(feature = "pndr-send-candidate")]
+mod pndr_request_worker;
 #[cfg(all(test, feature = "pndr-recovery-candidate"))]
 mod pndr_s13_integration;
 #[cfg(all(test, feature = "pndr-note-import-candidate"))]
@@ -48,6 +64,8 @@ mod pndr_s20_lifecycle;
 mod pndr_s21_lifecycle;
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]
 mod pndr_s23_transport;
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+mod pndr_s25_integration;
 #[cfg(feature = "pndr-send-candidate")]
 pub(crate) mod pndr_seal;
 #[cfg(feature = "pndr-send-candidate")]

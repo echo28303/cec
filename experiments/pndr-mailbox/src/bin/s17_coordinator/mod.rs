@@ -8,6 +8,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::Arc,
 };
+mod closure_snapshot;
 mod controls;
 mod delivery;
 #[cfg(test)]
@@ -16,7 +17,6 @@ mod native_batch_tests;
 mod pre_native_driver_tests;
 pub(super) mod preflight;
 mod publication;
-mod closure_snapshot;
 mod s18;
 mod s19;
 #[path = "../../s23_coordinator.rs"]
@@ -151,6 +151,66 @@ fn native_publication_serial_allowed(
     }
 }
 
+fn s25_upload_only_allowed(
+    sender_capacity: w::Capacity,
+    recipient_capacity: w::Capacity,
+    sender_work: &Path,
+    recipient_work: &Path,
+) -> bool {
+    sender_capacity == w::Capacity::S18LabV1
+        && recipient_capacity == w::Capacity::S18LabV1
+        && sender_work == Path::new(l::PRIVATE_S25).join("p/send")
+        && recipient_work == Path::new(l::PRIVATE_S25).join("p/recv")
+}
+
+#[cfg(test)]
+mod s25_upload_only_scope_tests {
+    use super::*;
+
+    #[test]
+    fn upload_only_requires_both_exact_s25_work_paths_and_capacities() {
+        let sender = Path::new(l::PRIVATE_S25).join("p/send");
+        let recipient = Path::new(l::PRIVATE_S25).join("p/recv");
+        let allowed = |sender_capacity, recipient_capacity, sender: &Path, recipient: &Path| {
+            s25_upload_only_allowed(sender_capacity, recipient_capacity, sender, recipient)
+        };
+        assert!(allowed(
+            w::Capacity::S18LabV1,
+            w::Capacity::S18LabV1,
+            &sender,
+            &recipient,
+        ));
+        for (a, b) in [
+            (w::Capacity::Legacy, w::Capacity::Legacy),
+            (w::Capacity::Legacy, w::Capacity::S18LabV1),
+            (w::Capacity::S18LabV1, w::Capacity::Legacy),
+        ] {
+            assert!(!allowed(a, b, &sender, &recipient));
+        }
+        for root in [
+            Path::new(l::PRIVATE_S23).to_owned(),
+            Path::new(l::PRIVATE_S25).join("other"),
+        ] {
+            let wrong_sender = root.join("p/send");
+            let wrong_recipient = root.join("p/recv");
+            for (a, b) in [
+                (wrong_sender.as_path(), recipient.as_path()),
+                (sender.as_path(), wrong_recipient.as_path()),
+                (wrong_sender.as_path(), wrong_recipient.as_path()),
+            ] {
+                assert!(!allowed(w::Capacity::S18LabV1, w::Capacity::S18LabV1, a, b));
+            }
+        }
+        for (a, b) in [
+            (recipient.as_path(), sender.as_path()),
+            (sender.as_path(), sender.as_path()),
+            (recipient.as_path(), recipient.as_path()),
+        ] {
+            assert!(!allowed(w::Capacity::S18LabV1, w::Capacity::S18LabV1, a, b));
+        }
+    }
+}
+
 #[cfg(test)]
 mod selected_publication_cap_tests {
     use super::*;
@@ -201,10 +261,24 @@ mod selected_publication_cap_tests {
 // Catalog receipts are lifetime consumption, including expired protection.
 // This is admission planning only: outstanding unreceipted reservations remain
 // the provider ledger's authority and a failed deposit is never rerouted.
-fn slot_eligibility(largest: u64, requested: (u64, u64), used: (u64, u64), control: (u64, u64), limits: (u64, u64, u64)) -> (bool, bool, bool) {
-    (largest <= limits.0,
-     used.0.checked_add(requested.0).and_then(|v| v.checked_add(control.0)).is_some_and(|v| v <= limits.1),
-     used.1.checked_add(requested.1).and_then(|v| v.checked_add(control.1)).is_some_and(|v| v <= limits.2))
+fn slot_eligibility(
+    largest: u64,
+    requested: (u64, u64),
+    used: (u64, u64),
+    control: (u64, u64),
+    limits: (u64, u64, u64),
+) -> (bool, bool, bool) {
+    (
+        largest <= limits.0,
+        used.0
+            .checked_add(requested.0)
+            .and_then(|v| v.checked_add(control.0))
+            .is_some_and(|v| v <= limits.1),
+        used.1
+            .checked_add(requested.1)
+            .and_then(|v| v.checked_add(control.1))
+            .is_some_and(|v| v <= limits.2),
+    )
 }
 fn native_archive_slot(
     capacity: w::Capacity,
@@ -271,8 +345,15 @@ fn native_archive_slot(
         let reserved_bytes = if slot == 2 { control_bytes } else { 0 };
         let (object_fit, count_fit, bytes_fit) = slot_eligibility(
             blobs.iter().map(|b| b.len()).max().unwrap_or(0) as u64,
-            (blobs.len() as u64, bytes), used[slot], (reserved_objects, reserved_bytes),
-            (u64::from(grant.max_object), u64::from(grant.max_objects), grant.max_bytes));
+            (blobs.len() as u64, bytes),
+            used[slot],
+            (reserved_objects, reserved_bytes),
+            (
+                u64::from(grant.max_object),
+                u64::from(grant.max_objects),
+                grant.max_bytes,
+            ),
+        );
         preflight::slot(
             slot,
             (blobs.len() as u64, bytes),
@@ -495,7 +576,10 @@ fn assemble_driver_with_endpoints(
     let mut recipient =
         RecipientDelivery::new(recipient_pair, [ar, br], root.join("recv"), clock.clone())?;
     if let Some(endpoints) = endpoints {
-        l::need(l::is_s23_path(root) && endpoints.iter().all(|path| l::is_s23_path(path)))?;
+        l::need(
+            (l::is_s23_path(root) && endpoints.iter().all(|path| l::is_s23_path(path)))
+                || (l::is_s25_path(root) && endpoints.iter().all(|path| l::is_s25_path(path))),
+        )?;
         sender.services[0].endpoint = endpoints[0].clone();
         recipient.services[0].endpoint = endpoints[1].clone();
         sender.services[1].endpoint = endpoints[2].clone();
@@ -1097,7 +1181,18 @@ impl Driver {
     }
     fn invoke_owner(&self, dir: &Path, role: u8, paths: &[&Path]) -> Result<()> {
         use std::os::{fd::AsRawFd, unix::process::CommandExt};
-        let mut plan = if self.sender.pair.capacity == w::Capacity::S18LabV1 {
+        let selected_j6 = matches!(role, 2 | 3) && self.s25_j6_worker_selected()?;
+        let selected_j5 = matches!(role, 2 | 3) && self.s25_j5_worker_selected()?;
+        let selected_j4 = matches!(role, 2 | 3) && self.s25_j4_worker_selected()?;
+        let capture = self.s25_j4_owner_capture(dir, role)?;
+        let dir = capture.as_path();
+        let mut plan = if selected_j6 {
+            b"PNDRS17A\x05".to_vec()
+        } else if selected_j5 {
+            b"PNDRS17A\x04".to_vec()
+        } else if selected_j4 {
+            b"PNDRS17A\x03".to_vec()
+        } else if self.sender.pair.capacity == w::Capacity::S18LabV1 {
             b"PNDRS17A\x02".to_vec()
         } else {
             b"PNDRS17A\x01".to_vec()
@@ -1230,6 +1325,7 @@ impl Driver {
             }
             stage = "SERIAL";
             let serial = self.native_operation_serial(&binding, descriptor, archive)?;
+            self.check_j6_private_publication(&binding, serial)?;
             l::need(native_publication_serial_allowed(
                 self.sender.pair.capacity,
                 serial,
@@ -1267,7 +1363,8 @@ impl Driver {
             let stream = l::read(&dir.join("stream"), 4 * 1024 * 1024)?;
             l::need(
                 self.sender.pair.capacity != w::Capacity::S18LabV1
-                    || (stream.len() <= 1_500_000 && blobs[0].len() <= 5623),
+                    || (stream.len() <= self.native_stream_limit()? as usize
+                        && blobs[0].len() <= 5623),
             )?;
             for chunk in stream.chunks(65536) {
                 blobs.push(chunk.to_vec());
@@ -1587,7 +1684,7 @@ impl Driver {
         self.evidence(None)
     }
     // Upload/admission only. The historical op18 wrapper still returns its
-    // complete evidence response. S23's explicitly authorized op34 separately
+    // complete evidence response. Explicitly scoped S23/S25 op34 dispatch
     // acknowledges this phase and leaves fresh challenged evidence to op21.
     fn upload_objects(&mut self, body: &[u8]) -> Result<()> {
         let mut r = l::Cursor::new(body);
@@ -1968,7 +2065,34 @@ impl Driver {
         tx.encode()
     }
     fn handle(&mut self, op: u8, body: &[u8]) -> Result<Vec<u8>> {
+        if publication::final_observation_context(&self.sender.work, &self.child_receipt_root)
+            && !publication::final_observation_operation_allowed(op)
+        {
+            return Err(Error::Denied);
+        }
+        // Retained J6 completion permits only observations and the two private
+        // publication/barrier steps. New upload, escape, history and fences
+        // cannot use this finite continuation as another monetary workflow.
+        if self.s25_j6_worker_selected()? && !publication::j6_service_operation_allowed(op) {
+            return Err(Error::Denied);
+        }
         match op {
+            // The existing upload-only ACK is not protection evidence. S25
+            // still independently challenges all scopes before release; other
+            // callers retain their original dispatch and authorization gates.
+            34 if s25_upload_only_allowed(
+                self.sender.pair.capacity,
+                self.recipient.pair.capacity,
+                &self.sender.work,
+                &self.recipient.work,
+            ) =>
+            {
+                self.upload_objects(body)
+                    .map(|()| b"PNDRS23UPLOAD\x01".to_vec())
+            }
+            // Read-only, fixed full-workflow admission for fresh S25 services.
+            // This operation cannot reserve, upload, publish, fence or escape.
+            35 => preflight::s25_workflow(self, body),
             32 if l::is_s19_path(&self.sender.work) || l::is_s23_path(&self.sender.work) => {
                 l::need(body.is_empty())?;
                 s19::discover(self)
@@ -2169,6 +2293,9 @@ fn run() -> Result<()> {
     }
     l::need(args.len() == 2)?;
     let raw = l::read(Path::new(&args[1]), 8192)?;
+    if raw.starts_with(b"PNDRS25D\x01") {
+        return s18::run_s25(&raw);
+    }
     if raw.starts_with(s23::TAG) {
         return s23::run(&raw);
     }

@@ -21,6 +21,8 @@ pub const PRIVATE_S18_NEXT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S18/attempt-02";
 pub const PRIVATE_S19: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S19/attempt-01";
 pub const PRIVATE_S23: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01";
+pub const PRIVATE_S25: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S25/attempt-01/offline";
 thread_local! {
     static S23_REQUEST_DEADLINE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
@@ -235,6 +237,17 @@ pub fn is_s23_path(path: &Path) -> bool {
             )
         })
 }
+/// One fresh S25 offline fixture; no original S23 runtime or authority is selected.
+pub fn is_s25_path(path: &Path) -> bool {
+    path.is_absolute()
+        && path.starts_with(PRIVATE_S25)
+        && path.components().all(|part| {
+            matches!(
+                part,
+                std::path::Component::Normal(_) | std::path::Component::RootDir
+            )
+        })
+}
 /// Only original S23 connector aliases receive the explicit whole-response
 /// allowance: configured 90s SOCKS + 90s remote I/O + 10s finite local margin.
 /// This selects a timeout, never transport/authentication authority or a retry.
@@ -440,7 +453,8 @@ pub fn inside(path: &Path) -> Result<()> {
                 || is_s17_path(path)
                 || is_s18_path(path)
                 || is_s19_path(path)
-                || is_s23_path(path))
+                || is_s23_path(path)
+                || is_s25_path(path))
             && path.components().all(|c| {
                 matches!(
                     c,
@@ -744,7 +758,7 @@ fn read_config(root: &Path) -> Result<Zeroizing<Vec<u8>>> {
 /// Authenticate existing finite funding from the exact original signed catalog
 /// digest. This opens only the public configuration; no database or seed.
 pub fn original_funding_policy(root: &Path, original: &c::Enrollment) -> Result<a::Policy> {
-    need(is_s23_path(root))?;
+    need(is_s23_path(root) || is_s25_path(root))?;
     let raw = read_config(root)?;
     let policy = original_funding_policy_bytes(&raw, original)?;
     need(read_config(root)?.as_slice() == raw.as_slice())?;
@@ -821,10 +835,17 @@ pub fn retained_s23_catalog(root: &Path, projection: &[u8]) -> Result<c::Enrollm
     need(read_config(root)?.as_slice() == raw.as_slice())?;
     Ok(catalog)
 }
-fn original_funding_policy_bytes(raw: &[u8], original: &c::Enrollment) -> Result<a::Policy> {
+pub(crate) fn original_funding_policy_bytes(
+    raw: &[u8],
+    original: &c::Enrollment,
+) -> Result<a::Policy> {
     let m = Metrics::default();
     need(p::hash(raw, &m) == *original.config_digest())?;
-    let (base11, _) = j::config_sections(raw)?;
+    let base11 = if raw.starts_with(b"PNDRJ12F\x01") {
+        j::config_sections(raw)?.0
+    } else {
+        raw
+    };
     let (base, funding, _) = c::config_sections(base11)?;
     let (capacity, offset) = super::store::namespace_config_capacity(base)?;
     need(capacity == original.read().grant().capacity)?;
@@ -893,6 +914,7 @@ fn provision_domain(
             || is_s19_path(root)
             || is_s21_path(root)
             || is_s23_path(root)
+            || is_s25_path(root)
             || is_recovery_closure_fixture(root),
     )?;
     let namespace = random()?;
@@ -2006,6 +2028,7 @@ pub fn provision_s18_capacity_domain(
                 && is_s18_path(clock_path))
                 || (is_s19_path(root) && is_s19_path(clock_path))
                 || (is_s23_path(root) && is_s23_path(clock_path))
+                || (is_s25_path(root) && is_s25_path(clock_path))
                 || (is_recovery_closure_fixture(root)
                     && is_recovery_closure_fixture(clock_path)
                     && root.parent() == clock_path.parent())),
@@ -2034,6 +2057,22 @@ pub fn original_capacity(original: &Original) -> v::wire::Capacity {
 /// this path never provisions or signs replacement credentials.
 pub fn reopen_s18_domain(root: &Path, clock_path: &Path) -> Result<Original> {
     need(is_s18_path(root) && is_s18_path(clock_path))?;
+    reopen_original_domain(root, clock_path)
+}
+/// Exact pre-service S25 repair only. It never widens the S18 reopen scope.
+pub(crate) fn reopen_s25_domain(root: &Path, clock_path: &Path) -> Result<Original> {
+    let base = Path::new(PRIVATE_S25);
+    need(
+        clock_path == base.join("clock")
+            && root.parent() == Some(base.join("p").as_path())
+            && root
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| matches!(name, "sa" | "ra" | "sb" | "rb")),
+    )?;
+    reopen_original_domain(root, clock_path)
+}
+fn reopen_original_domain(root: &Path, clock_path: &Path) -> Result<Original> {
     for name in ["config", "seed", "db"] {
         match std::fs::symlink_metadata(root.join(name)) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -2066,7 +2105,12 @@ pub fn reopen_s18_domain(root: &Path, clock_path: &Path) -> Result<Original> {
     need((2..=8).contains(&n))?;
     let mut capabilities = Vec::new();
     for _ in 0..n {
-        capabilities.push(p::Capability::parse(r.take(p::CAP_LEN)?, &pin, &m)?);
+        capabilities.push(p::Capability::parse_for_capacity(
+            r.take(p::CAP_LEN)?,
+            &pin,
+            &m,
+            capacity,
+        )?);
     }
     r.end()?;
     let seed = super::private_read(root, "seed", 32)?;

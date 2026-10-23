@@ -745,6 +745,9 @@ mod pndr_import_init_store;
 #[cfg(feature = "pndr-send-candidate")]
 #[path = "pndr_send_store.rs"]
 pub(crate) mod pndr_send_store;
+#[cfg(feature = "pndr-send-candidate")]
+#[path = "pndr_workflow_store.rs"]
+pub(crate) mod pndr_workflow_store;
 
 struct Batch {
     metadata: Metadata,
@@ -1418,6 +1421,8 @@ impl WalletStore {
         store.audit_pndr_send()?;
         #[cfg(feature = "pndr-send-candidate")]
         store.audit_pndr_contacts()?;
+        #[cfg(feature = "pndr-send-candidate")]
+        store.audit_pndr_workflow()?;
         crate::runtime_backend::audit_pndr_runtime_data(&mut store, wallet)?;
         Ok(store.engine)
     }
@@ -6008,8 +6013,16 @@ mod tests {
         // only by WalletV2's opaque actor path, never these fixture DATA rows.
         let (root, mut store, tx, scope, change, association) = atomic_sender_fixture();
         let expected_change = pndr_send_store::RetainedSenderChange::fixture(&change, &association);
-        let frame = vec![1; 1875];
-        let reference = vec![2; 1238];
+        let frame = pndr_import::fixture_frame(
+            cec_crypto::pndr_nd1::EnvelopePolicy::Legacy,
+            cec_crypto::pndr_nd1::Purpose::Note,
+            1,
+        );
+        let reference = pndr_import::fixture_frame(
+            cec_crypto::pndr_nd1::EnvelopePolicy::Legacy,
+            cec_crypto::pndr_nd1::Purpose::LaterReference,
+            2,
+        );
         let prior = store.generation();
         let events = store.metadata().unwrap().event_count;
         let operation = store.operation(&tx).unwrap().unwrap();
@@ -6034,6 +6047,19 @@ mod tests {
                 association.clone(),
             )
             .unwrap();
+        assert_eq!(
+            store
+                .pndr_imported_nullifier_at_position(change.position.unwrap())
+                .unwrap(),
+            Some(change.nullifier)
+        );
+        assert!(
+            store
+                .pndr_imported_nullifier_at_position(u64::MAX)
+                .unwrap()
+                .is_none()
+        );
+
         assert_eq!(store.generation(), prior + 1);
         assert_eq!(store.metadata().unwrap().event_count, events + 2);
         assert_eq!(store.metadata().unwrap().active_ordinary, 0);
@@ -6102,8 +6128,16 @@ mod tests {
     fn atomic_sender_completion_rejects_wrong_change_and_stale_plan_without_retirement() {
         let (root, mut store, tx, scope, change, association) = atomic_sender_fixture();
         let expected_change = pndr_send_store::RetainedSenderChange::fixture(&change, &association);
-        let frame = vec![1; 1875];
-        let reference = vec![2; 1238];
+        let frame = pndr_import::fixture_frame(
+            cec_crypto::pndr_nd1::EnvelopePolicy::Legacy,
+            cec_crypto::pndr_nd1::Purpose::Note,
+            1,
+        );
+        let reference = pndr_import::fixture_frame(
+            cec_crypto::pndr_nd1::EnvelopePolicy::Legacy,
+            cec_crypto::pndr_nd1::Purpose::LaterReference,
+            2,
+        );
         let planned = store
             .pndr_plan_delivery(
                 b"atomic-change",
@@ -6164,7 +6198,7 @@ mod tests {
         assert_eq!(store.generation(), after);
         assert!(store.lock_data(&scope[0]).unwrap().is_some());
         let mut changed_frame = frame;
-        changed_frame[0] ^= 1;
+        *changed_frame.last_mut().unwrap() ^= 1;
         assert!(
             store
                 .pndr_plan_delivery(
@@ -6200,8 +6234,16 @@ mod tests {
             let planned = store
                 .pndr_plan_delivery(
                     b"atomic-change",
-                    &vec![1; 1875],
-                    Some(&vec![2; 1238]),
+                    &pndr_import::fixture_frame(
+                        cec_crypto::pndr_nd1::EnvelopePolicy::Legacy,
+                        cec_crypto::pndr_nd1::Purpose::Note,
+                        1,
+                    ),
+                    Some(&pndr_import::fixture_frame(
+                        cec_crypto::pndr_nd1::EnvelopePolicy::Legacy,
+                        cec_crypto::pndr_nd1::Purpose::LaterReference,
+                        2,
+                    )),
                     pndr_import::ImportDisposition::Pending,
                 )
                 .unwrap();

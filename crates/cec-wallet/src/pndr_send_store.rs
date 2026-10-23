@@ -14,6 +14,8 @@ pub(crate) struct SendRequestData {
     pub recipient_key: Vec<u8>,
     pub sender_key: Vec<u8>,
     pub amount: u64,
+    #[serde(default)]
+    pub memo: Vec<u8>,
     pub fee: u64,
     pub checked_at: u64,
     pub recipient_until: u64,
@@ -179,6 +181,7 @@ impl WalletStore {
             || request.change_context.len() != nd1::INFO_LEN
             || request.recipient_key.len() != 1216
             || request.sender_key.len() != 1216
+            || request.memo.len() > 512
             || request.completion_reserve < 32768
         {
             return Err(WalletError::Artifact);
@@ -217,6 +220,9 @@ impl WalletStore {
             let request = self
                 .pndr_send_request(command)?
                 .ok_or(WalletError::Artifact)?;
+            if request.memo.len() > 512 {
+                return Err(WalletError::Artifact);
+            }
             if row.packages.len() != if intent.change > 0 { 2 } else { 1 } {
                 return Err(WalletError::Artifact);
             }
@@ -231,6 +237,10 @@ impl WalletStore {
                     &request.change_context
                 })
                 .map_err(|_| WalletError::Artifact)?;
+                let mut expected_memo = [0u8; 512];
+                if index == 0 {
+                    expected_memo[..request.memo.len()].copy_from_slice(&request.memo);
+                }
                 let expected_address = if index == 0 {
                     intent.receiver.clone()
                 } else {
@@ -251,6 +261,7 @@ impl WalletStore {
                     .to_vec()
                 };
                 if p.role != (index + 1) as u8
+                    || p.opening.memo != expected_memo
                     || p.role != c.role()
                     || p.generation != c.generation()
                     || p.opening.address.as_slice() != expected_address
@@ -485,7 +496,10 @@ impl WalletStore {
                     return Err(WalletError::Artifact);
                 }
                 let intent = self.intent_data(&request.command)?;
-                if request.amount != intent.amount || intent.original.is_some() {
+                if request.amount != intent.amount
+                    || intent.original.is_some()
+                    || request.memo.len() > 512
+                {
                     return Err(WalletError::Artifact);
                 }
                 if let Some(row) = self.pndr_outbox(&request.command)? {

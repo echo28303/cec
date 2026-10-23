@@ -2103,6 +2103,16 @@ impl PinnedArchiveWorker {
         paths: &[&Path],
         capacity: cec_core::pndr_publication::Capacity,
     ) -> Result<()> {
+        let request = match capacity {
+            cec_core::pndr_publication::Capacity::Legacy => b"PNDRS17A\x01".to_vec(),
+            cec_core::pndr_publication::Capacity::S18LabV1 if matches!(role, 4 | 5) => {
+                b"PNDRS17A\x02".to_vec()
+            }
+            _ => return Err(WalletError::Artifact),
+        };
+        self.invoke_with_tag(root, role, paths, &request)
+    }
+    fn invoke_with_tag(&self, root: &Path, role: u8, paths: &[&Path], tag: &[u8]) -> Result<()> {
         use std::{
             io::Write,
             os::{
@@ -2112,13 +2122,7 @@ impl PinnedArchiveWorker {
             process::{Command, Stdio},
             time::{Duration, Instant},
         };
-        let mut request = match capacity {
-            cec_core::pndr_publication::Capacity::Legacy => b"PNDRS17A\x01".to_vec(),
-            cec_core::pndr_publication::Capacity::S18LabV1 if matches!(role, 4 | 5) => {
-                b"PNDRS17A\x02".to_vec()
-            }
-            _ => return Err(WalletError::Artifact),
-        };
+        let mut request = tag.to_vec();
         request.push(role);
         for path in paths {
             let raw = path.to_str().ok_or(WalletError::Permissions)?.as_bytes();
@@ -2816,10 +2820,40 @@ impl PinnedArchiveWorker {
         stream_parts: &[Vec<u8>],
         private_root: &Path,
     ) -> Result<CheckedSenderArchive> {
+        self.audit_existing_sender_archive_for_codec(
+            store,
+            original,
+            backend,
+            command,
+            capsule,
+            stream_parts,
+            private_root,
+            cec_core::pndr_publication::Capacity::Legacy,
+            cec_abci::pndr_transport::ArchiveCodec::J3,
+        )
+    }
+    /// Explicitly selected capsule reader; J3 callers retain their original
+    /// grammar. Explicit J4/J5/J6 never infer a profile or retry another codec after failure.
+    pub(crate) fn audit_existing_sender_archive_for_codec(
+        &self,
+        store: &mut WalletStore,
+        original: &Original,
+        backend: &Path,
+        command: Id,
+        capsule: &[u8],
+        stream_parts: &[Vec<u8>],
+        private_root: &Path,
+        capacity: cec_core::pndr_publication::Capacity,
+        archive_codec: cec_abci::pndr_transport::ArchiveCodec,
+    ) -> Result<CheckedSenderArchive> {
+        let reader_tag = archive_reader_tag(capacity, archive_codec)?;
+        let stream_limit =
+            usize::try_from(archive_codec.sealed_stream_limit()).map_err(|_| WalletError::Limit)?;
+        let part_limit = stream_limit.div_ceil(65536);
         if capsule.is_empty()
             || capsule.len() > 5623
             || stream_parts.is_empty()
-            || stream_parts.len() > 23
+            || stream_parts.len() > part_limit
         {
             return Err(WalletError::Limit);
         }
@@ -2860,7 +2894,7 @@ impl PinnedArchiveWorker {
             }
             stream.extend_from_slice(part);
         }
-        if stream.len() > 1_500_000 {
+        if stream.len() > stream_limit {
             return Err(WalletError::Limit);
         }
         let root = self.new_root(private_root)?;
@@ -2872,7 +2906,7 @@ impl PinnedArchiveWorker {
         self.write_private(&stream_path, &stream)?;
         let archive_path = root.join("native.recovered");
         let descriptor_path = root.join("descriptor.recovered");
-        self.invoke(
+        self.invoke_with_tag(
             &root,
             3,
             &[
@@ -2883,6 +2917,7 @@ impl PinnedArchiveWorker {
                 &archive_path,
                 &descriptor_path,
             ],
+            reader_tag,
         )?;
         let descriptor = Zeroizing::new(crate::secret_store::read_private(
             &descriptor_path,
@@ -3080,3 +3115,50 @@ mod sender_restore;
 #[cfg(test)]
 #[path = "pndr_joint_tests.rs"]
 mod joint_tests;
+
+fn archive_reader_tag(
+    capacity: cec_core::pndr_publication::Capacity,
+    codec: cec_abci::pndr_transport::ArchiveCodec,
+) -> Result<&'static [u8]> {
+    use cec_abci::pndr_transport::ArchiveCodec;
+    use cec_core::pndr_publication::Capacity;
+    match (capacity, codec) {
+        (_, ArchiveCodec::J3) => Ok(b"PNDRS17A\x01"),
+        (Capacity::S18LabV1, ArchiveCodec::J4) => Ok(b"PNDRS17A\x03"),
+        (Capacity::S18LabV1, ArchiveCodec::J5) => Ok(b"PNDRS17A\x04"),
+        (Capacity::S18LabV1, ArchiveCodec::J6) => Ok(b"PNDRS17A\x05"),
+        _ => Err(WalletError::Artifact),
+    }
+}
+#[cfg(test)]
+mod archive_reader_codec_tests {
+    use super::*;
+    #[test]
+    fn archive_reader_requires_explicit_j4_and_approved_capacity() {
+        use cec_abci::pndr_transport::ArchiveCodec;
+        use cec_core::pndr_publication::Capacity;
+        for capacity in [Capacity::Legacy, Capacity::S18LabV1] {
+            assert_eq!(
+                archive_reader_tag(capacity, ArchiveCodec::J3).unwrap(),
+                b"PNDRS17A\x01"
+            );
+        }
+        assert_eq!(
+            archive_reader_tag(Capacity::S18LabV1, ArchiveCodec::J4).unwrap(),
+            b"PNDRS17A\x03"
+        );
+        assert!(archive_reader_tag(Capacity::Legacy, ArchiveCodec::J4).is_err());
+        assert_eq!(
+            archive_reader_tag(Capacity::S18LabV1, ArchiveCodec::J5).unwrap(),
+            b"PNDRS17A\x04"
+        );
+        assert!(archive_reader_tag(Capacity::Legacy, ArchiveCodec::J5).is_err());
+        assert_eq!(
+            archive_reader_tag(Capacity::S18LabV1, ArchiveCodec::J6).unwrap(),
+            b"PNDRS17A\x05"
+        );
+        assert!(archive_reader_tag(Capacity::Legacy, ArchiveCodec::J6).is_err());
+        assert_eq!(ArchiveCodec::J6.sealed_stream_limit(), 1_638_400);
+        assert_eq!(ArchiveCodec::J6.sealed_stream_limit().div_ceil(65536), 25);
+    }
+}

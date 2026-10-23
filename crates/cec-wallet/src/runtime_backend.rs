@@ -2617,6 +2617,12 @@ impl RuntimeBackend {
                 .ok_or(ActorError::Counter)?;
         }
         match command {
+            #[cfg(feature = "pndr-send-candidate")]
+            TypedRuntimeCommand::ContactPayment { .. } => {
+                // Only the explicitly enrolled PNDR owner backend may accept
+                // contact commands; the legacy raw-address backend fails closed.
+                Ok(RuntimeResponse::refused(ResponseCode::AuthorityGuarded))
+            }
             TypedRuntimeCommand::SwapNative { operation } => self.swap_native_command(operation),
             TypedRuntimeCommand::SwapPrepare {
                 command_id,
@@ -5336,11 +5342,21 @@ impl RuntimeBackend {
     pub(crate) fn protected_fixture_submission_count(&self) -> u64 {
         self.financial_submissions.load(Ordering::Acquire)
     }
-    pub(crate) fn protected_fixture_retained_command_intent(store: &mut crate::wallet_store::WalletStore, local: &str) -> crate::Result<Id> {
-        let raw = store.runtime_record(META_KEY)?.ok_or(WalletError::Artifact)?;
+    pub(crate) fn protected_fixture_retained_command_intent(
+        store: &mut crate::wallet_store::WalletStore,
+        local: &str,
+    ) -> crate::Result<Id> {
+        let raw = store
+            .runtime_record(META_KEY)?
+            .ok_or(WalletError::Artifact)?;
         let meta: Scheduler = decode(&raw).map_err(|_| WalletError::Artifact)?;
         let local = local_id(local).map_err(|_| WalletError::Artifact)?;
-        Ok(expand_command(&meta.network, &meta.profile, &meta.wallet, &local))
+        Ok(expand_command(
+            &meta.network,
+            &meta.profile,
+            &meta.wallet,
+            &local,
+        ))
     }
     /// Historical command DATA read through an owned store, including guarded
     /// forensic opens. It does not refresh the backend or authorize dispatch.

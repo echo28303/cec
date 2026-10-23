@@ -1,0 +1,749 @@
+//! Owner-private contact payment DTOs. These values carry data, never signing,
+//! finality, recipient identity, or spending authority. Only the durable actor
+//! authenticates the evidence from which a response is projected.
+use serde::{Deserialize, Serialize};
+
+pub const MAX_ACTIVITY: u16 = 32;
+pub const MAX_MEMO_BYTES: usize = 512;
+pub const MAX_CONTACT_HISTORY: usize = 4;
+
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Command {
+    /// Explicit owner trust event: independently confirm the entire root.
+    VerifyContact {
+        root_hex: String,
+        label: String,
+        history_b64: Vec<String>,
+    },
+    Contact {
+        root_hex: String,
+    },
+    Quote {
+        root_hex: String,
+        amount: u64,
+        memo: String,
+        request_id: Option<String>,
+    },
+    Confirm {
+        command_id: String,
+        quote: Quote,
+    },
+    Query {
+        command_id: String,
+    },
+    Activity {
+        after: Option<String>,
+        limit: u16,
+    },
+    CreateRequest {
+        command_id: String,
+        root_hex: String,
+        amount: u64,
+        memo: String,
+        valid_until: u64,
+    },
+    InspectRequest {
+        request_id: String,
+    },
+    DismissRequest {
+        request_id: String,
+    },
+    Discover {
+        limit: u16,
+    },
+}
+
+pub(crate) fn hex_id(value: &str, digits: usize) -> bool {
+    value.len() == digits
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+pub(crate) enum ActivityCursor {
+    Outgoing([u8; 16]),
+    Incoming([u8; 32]),
+}
+pub(crate) fn activity_cursor(value: &str) -> Option<ActivityCursor> {
+    if let Some(raw) = value.strip_prefix("incoming:") {
+        if !hex_id(raw, 64) {
+            return None;
+        }
+        return Some(ActivityCursor::Incoming(
+            hex::decode(raw).ok()?.try_into().ok()?,
+        ));
+    }
+    let raw = value.strip_prefix("outgoing:").unwrap_or(value);
+    if !hex_id(raw, 32) {
+        return None;
+    }
+    Some(ActivityCursor::Outgoing(
+        hex::decode(raw).ok()?.try_into().ok()?,
+    ))
+}
+fn memo_valid(value: &str) -> bool {
+    value.len() <= MAX_MEMO_BYTES && !value.chars().any(char::is_control)
+}
+fn request_id_valid(value: &Option<String>) -> bool {
+    value.as_ref().is_none_or(|v| hex_id(v, 64))
+}
+impl Command {
+    pub fn command_id(&self) -> Option<&str> {
+        match self {
+            Self::Confirm { command_id, .. }
+            | Self::CreateRequest { command_id, .. }
+            | Self::Query { command_id } => Some(command_id),
+            _ => None,
+        }
+    }
+    pub fn valid(&self) -> bool {
+        match self {
+            Self::VerifyContact {
+                root_hex,
+                label,
+                history_b64,
+            } => {
+                let bytes = cec_crypto::pndr_contacts::BUNDLE_BODY_LEN + 64;
+                hex_id(root_hex, 64)
+                    && !label.is_empty()
+                    && label.len() <= 128
+                    && !label.chars().any(char::is_control)
+                    && !history_b64.is_empty()
+                    && history_b64.len() <= MAX_CONTACT_HISTORY
+                    && history_b64.iter().all(|b| {
+                        b.len() == bytes.div_ceil(3) * 4
+                            && cec_api::decode(b, bytes)
+                                .is_ok_and(|raw| raw.len() == bytes && cec_api::encode(&raw) == *b)
+                    })
+            }
+            Self::Contact { root_hex } => hex_id(root_hex, 64),
+            Self::Quote {
+                root_hex,
+                amount,
+                memo,
+                request_id,
+            } => {
+                hex_id(root_hex, 64)
+                    && *amount > 0
+                    && memo_valid(memo)
+                    && request_id_valid(request_id)
+            }
+            Self::Confirm { command_id, quote } => hex_id(command_id, 32) && quote.valid(),
+            Self::Query { command_id } => hex_id(command_id, 32),
+            Self::Activity { after, limit } => {
+                *limit > 0
+                    && *limit <= MAX_ACTIVITY
+                    && after
+                        .as_ref()
+                        .is_none_or(|id| activity_cursor(id).is_some())
+            }
+            Self::CreateRequest {
+                command_id,
+                root_hex,
+                amount,
+                memo,
+                valid_until,
+            } => {
+                hex_id(command_id, 32)
+                    && hex_id(root_hex, 64)
+                    && *amount > 0
+                    && memo_valid(memo)
+                    && memo.len() <= 256
+                    && *valid_until > 0
+            }
+            Self::InspectRequest { request_id } | Self::DismissRequest { request_id } => {
+                hex_id(request_id, 64)
+            }
+            Self::Discover { limit } => *limit > 0 && *limit <= MAX_ACTIVITY,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Quote {
+    pub quote_id: String,
+    pub root_hex: String,
+    pub bundle_id_hex: String,
+    pub policy_commitment_hex: String,
+    pub network_hex: String,
+    pub config_hex: String,
+    pub profile_hex: String,
+    pub genesis_hex: String,
+    pub amount: u64,
+    pub fee: u64,
+    pub total_debit: u64,
+    pub memo: String,
+    pub request_id: Option<String>,
+    pub valid_until: u64,
+    pub service_allowance: ServiceAllowance,
+}
+impl Quote {
+    pub fn valid(&self) -> bool {
+        [
+            &self.quote_id,
+            &self.root_hex,
+            &self.bundle_id_hex,
+            &self.policy_commitment_hex,
+            &self.network_hex,
+            &self.config_hex,
+            &self.profile_hex,
+            &self.genesis_hex,
+        ]
+        .iter()
+        .all(|v| hex_id(v, 64))
+            && self.amount > 0
+            && self.amount.checked_add(self.fee) == Some(self.total_debit)
+            && self.valid_until > 0
+            && memo_valid(&self.memo)
+            && request_id_valid(&self.request_id)
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceAllowance {
+    Covered,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContactView {
+    pub root_hex: String,
+    pub label: String,
+    pub bundle_id_hex: String,
+    pub policy_commitment_hex: String,
+    pub bundle_generation: u64,
+    pub valid_until: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FinancialState {
+    IntentRetained,
+    Preparing,
+    OutcomeUncertain,
+    VerifiedFinal,
+    OwnedAwaitingEligibility,
+    Available,
+    OwnedReserved,
+    ReceivedSpent,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryState {
+    NotDispatched,
+    Protected,
+    Retrieved,
+    Unknown,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProtectionState {
+    NotEstablished,
+    Protected,
+    NeedsAttention,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InitialProtection {
+    NotEstablished,
+    Established,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisplayState {
+    WaitingToConnect,
+    Sending,
+    CheckingPayment,
+    Sent,
+    ReceivedAvailableShortly,
+    Available,
+    Reserved,
+    Spent,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Freshness {
+    Current,
+    Cached,
+    Guarded,
+}
+
+/// Shared projection of actor-derived dimensions. Current protection degradation
+/// does not undo verified financial finality or claim the recipient opened it.
+pub fn project_display(financial: FinancialState, initial: InitialProtection) -> DisplayState {
+    match financial {
+        FinancialState::IntentRetained => DisplayState::WaitingToConnect,
+        FinancialState::Preparing => DisplayState::Sending,
+        FinancialState::OutcomeUncertain => DisplayState::CheckingPayment,
+        FinancialState::VerifiedFinal if initial == InitialProtection::Established => {
+            DisplayState::Sent
+        }
+        FinancialState::VerifiedFinal => DisplayState::CheckingPayment,
+        FinancialState::OwnedAwaitingEligibility => DisplayState::ReceivedAvailableShortly,
+        FinancialState::Available => DisplayState::Available,
+        FinancialState::OwnedReserved => DisplayState::Reserved,
+        FinancialState::ReceivedSpent => DisplayState::Spent,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityDirection {
+    Outgoing,
+    Incoming,
+}
+
+/// Domain-tagged owner-private identity: incoming rows have no invented client
+/// command. Incoming root_hex is the receiver's own root, never a sender claim.
+/// Amount is the received note value; this view asserts no unknown sender fee.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActivityItem {
+    pub activity_id: String,
+    pub direction: ActivityDirection,
+    pub command_id: Option<String>,
+    pub sender_identity: SenderIdentity,
+    pub transaction_id_hex: Option<String>,
+    pub root_hex: String,
+    pub amount: u64,
+    pub request_id: Option<String>,
+    pub financial: FinancialState,
+    pub delivery: DeliveryState,
+    pub protection: ProtectionState,
+    pub initial_protection: InitialProtection,
+    pub display: DisplayState,
+    pub freshness: Freshness,
+    pub verified_height: u64,
+}
+impl ActivityItem {
+    pub fn valid(&self) -> bool {
+        (match self.direction {
+            ActivityDirection::Outgoing => {
+                self.command_id.as_ref().is_some_and(|id| {
+                    hex_id(id, 32) && self.activity_id == format!("outgoing:{id}")
+                }) && !matches!(
+                    self.financial,
+                    FinancialState::OwnedAwaitingEligibility
+                        | FinancialState::Available
+                        | FinancialState::OwnedReserved
+                        | FinancialState::ReceivedSpent
+                )
+            }
+            ActivityDirection::Incoming => {
+                self.command_id.is_none()
+                    && matches!(
+                        activity_cursor(&self.activity_id),
+                        Some(ActivityCursor::Incoming(_))
+                    )
+                    && self.transaction_id_hex.is_some()
+                    && matches!(
+                        self.financial,
+                        FinancialState::OwnedAwaitingEligibility
+                            | FinancialState::Available
+                            | FinancialState::OwnedReserved
+                            | FinancialState::ReceivedSpent
+                    )
+            }
+        }) && hex_id(&self.root_hex, 64)
+            && self.amount > 0
+            && self
+                .transaction_id_hex
+                .as_ref()
+                .is_none_or(|id| hex_id(id, 64))
+            && request_id_valid(&self.request_id)
+            && self.display == project_display(self.financial, self.initial_protection)
+            && (self.financial != FinancialState::VerifiedFinal
+                || self.transaction_id_hex.is_some())
+            && (self.financial != FinancialState::Available || self.freshness == Freshness::Current)
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RequestState {
+    Pending,
+    Dismissed,
+    Approved { command_id: String },
+    Paid { command_id: String },
+}
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SenderIdentity {
+    Unverified,
+}
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RequestView {
+    pub request_id: String,
+    /// Local outgoing creation association; absent on independently discovered
+    /// incoming requests. It grants no authority to approve or pay the request.
+    pub creation_command_id: Option<String>,
+    pub issuer_root_hex: String,
+    pub payer_root_hex: String,
+    pub amount: u64,
+    pub memo: String,
+    pub valid_until: u64,
+    pub state: RequestState,
+    /// A signed request authenticates its issuer, not a future payment sender.
+    pub sender_identity: SenderIdentity,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Response {
+    Contact {
+        contact: ContactView,
+    },
+    Quote {
+        quote: Quote,
+    },
+    Operation {
+        operation: ActivityItem,
+    },
+    Activity {
+        items: Vec<ActivityItem>,
+        next_after: Option<String>,
+    },
+    Request {
+        request: RequestView,
+    },
+    Discovery {
+        new_requests: u16,
+        new_payments: u16,
+    },
+    Dismissed,
+}
+impl Response {
+    /// Match private results to the exact explicit owner command. Structural
+    /// validation alone must not attach a foreign quote/request to this tap.
+    pub fn valid_for(&self, command: &Command) -> bool {
+        self.valid()
+            && match (self, command) {
+                (
+                    Self::Contact { contact },
+                    Command::Contact { root_hex } | Command::VerifyContact { root_hex, .. },
+                ) => &contact.root_hex == root_hex,
+                (
+                    Self::Quote { quote },
+                    Command::Quote {
+                        root_hex,
+                        amount,
+                        memo,
+                        request_id,
+                    },
+                ) => {
+                    &quote.root_hex == root_hex
+                        && quote.amount == *amount
+                        && &quote.memo == memo
+                        && &quote.request_id == request_id
+                }
+                (
+                    Self::Operation { operation },
+                    Command::Query { command_id } | Command::Confirm { command_id, .. },
+                ) => operation.command_id.as_ref() == Some(command_id),
+                (Self::Activity { items, .. }, Command::Activity { limit, .. }) => {
+                    items.len() <= usize::from(*limit)
+                }
+                (Self::Request { request }, Command::InspectRequest { request_id }) => {
+                    &request.request_id == request_id
+                }
+                (
+                    Self::Request { request },
+                    Command::CreateRequest {
+                        command_id,
+                        root_hex,
+                        amount,
+                        memo,
+                        valid_until,
+                        ..
+                    },
+                ) => {
+                    request.creation_command_id.as_ref() == Some(command_id)
+                        && &request.payer_root_hex == root_hex
+                        && request.amount == *amount
+                        && &request.memo == memo
+                        && request.valid_until == *valid_until
+                }
+                (Self::Request { request }, Command::Query { command_id }) => {
+                    request.creation_command_id.as_ref() == Some(command_id)
+                }
+                (
+                    Self::Discovery {
+                        new_requests,
+                        new_payments,
+                    },
+                    Command::Discover { limit },
+                ) => u32::from(*new_requests) + u32::from(*new_payments) <= u32::from(*limit),
+                (Self::Dismissed, Command::DismissRequest { .. }) => true,
+                _ => false,
+            }
+    }
+    pub fn valid(&self) -> bool {
+        match self {
+            Self::Contact { contact: c } => {
+                hex_id(&c.root_hex, 64)
+                    && !c.label.is_empty()
+                    && c.label.len() <= 128
+                    && !c.label.chars().any(char::is_control)
+                    && hex_id(&c.bundle_id_hex, 64)
+                    && hex_id(&c.policy_commitment_hex, 64)
+                    && c.bundle_generation > 0
+                    && c.valid_until > 0
+            }
+            Self::Quote { quote } => quote.valid(),
+            Self::Operation { operation } => operation.valid(),
+            Self::Activity { items, next_after } => {
+                items.len() <= usize::from(MAX_ACTIVITY)
+                    && items.iter().all(ActivityItem::valid)
+                    && next_after
+                        .as_ref()
+                        .is_none_or(|id| activity_cursor(id).is_some())
+            }
+            Self::Request { request: r } => {
+                hex_id(&r.request_id, 64)
+                    && r.creation_command_id
+                        .as_ref()
+                        .is_none_or(|id| hex_id(id, 32))
+                    && hex_id(&r.issuer_root_hex, 64)
+                    && hex_id(&r.payer_root_hex, 64)
+                    && r.amount > 0
+                    && memo_valid(&r.memo)
+                    && r.memo.len() <= 256
+                    && r.valid_until > 0
+                    && match &r.state {
+                        RequestState::Approved { command_id }
+                        | RequestState::Paid { command_id } => hex_id(command_id, 32),
+                        _ => true,
+                    }
+            }
+            Self::Discovery {
+                new_requests,
+                new_payments,
+            } => *new_requests <= MAX_ACTIVITY && *new_payments <= MAX_ACTIVITY,
+            Self::Dismissed => true,
+        }
+    }
+}
+
+/// Optional notification serialization is deliberately constant and carries no
+/// stable identifiers, amounts, contacts, memo, handles or derived hashes.
+pub fn generic_notification() -> &'static str {
+    "Wallet activity available"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn projection_does_not_promote_unprotected_or_uncertain_payment() {
+        assert!(
+            project_display(
+                FinancialState::VerifiedFinal,
+                InitialProtection::NotEstablished
+            ) == DisplayState::CheckingPayment
+        );
+        assert!(
+            project_display(
+                FinancialState::OutcomeUncertain,
+                InitialProtection::Established
+            ) == DisplayState::CheckingPayment
+        );
+        assert!(
+            project_display(
+                FinancialState::VerifiedFinal,
+                InitialProtection::Established
+            ) == DisplayState::Sent
+        );
+        assert_eq!(generic_notification(), "Wallet activity available");
+    }
+    #[test]
+    fn incoming_activity_has_its_own_identity_and_current_eligibility() {
+        let item = ActivityItem {
+            activity_id: format!("incoming:{}", "12".repeat(32)),
+            direction: ActivityDirection::Incoming,
+            command_id: None,
+            sender_identity: SenderIdentity::Unverified,
+            transaction_id_hex: Some("34".repeat(32)),
+            root_hex: "56".repeat(32),
+            amount: 23,
+            request_id: None,
+            financial: FinancialState::Available,
+            delivery: DeliveryState::Retrieved,
+            protection: ProtectionState::NotEstablished,
+            initial_protection: InitialProtection::NotEstablished,
+            display: DisplayState::Available,
+            freshness: Freshness::Current,
+            verified_height: 3,
+        };
+        assert!(item.valid());
+        let mut changed = item.clone();
+        changed.command_id = Some("ab".repeat(16));
+        assert!(!changed.valid());
+        changed = item.clone();
+        changed.freshness = Freshness::Cached;
+        assert!(!changed.valid());
+        changed = item;
+        changed.direction = ActivityDirection::Outgoing;
+        assert!(!changed.valid());
+        assert!(activity_cursor(&format!("incoming:{}", "ab".repeat(16))).is_none());
+        assert!(matches!(
+            activity_cursor(&format!("outgoing:{}", "ab".repeat(16))),
+            Some(ActivityCursor::Outgoing(_))
+        ));
+        assert!(matches!(
+            activity_cursor(&format!("incoming:{}", "ab".repeat(32))),
+            Some(ActivityCursor::Incoming(_))
+        ));
+        assert!(
+            project_display(
+                FinancialState::OwnedReserved,
+                InitialProtection::NotEstablished
+            ) == DisplayState::Reserved
+        );
+        assert!(
+            project_display(
+                FinancialState::ReceivedSpent,
+                InitialProtection::NotEstablished
+            ) == DisplayState::Spent
+        );
+    }
+    #[test]
+    fn request_and_quote_boundaries_are_strict() {
+        let command = Command::Quote {
+            root_hex: "ab".repeat(32),
+            amount: 1,
+            memo: String::new(),
+            request_id: None,
+        };
+        assert!(command.valid());
+        assert!(
+            serde_json::from_str::<Command>(
+                r#"{"operation":"discover","operation":"discover","limit":1}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<Command>(r#"{"operation":"discover","limit":1,"limit":2}"#)
+                .is_err()
+        );
+        assert!(
+            !(Command::Quote {
+                root_hex: "AB".repeat(32),
+                amount: 1,
+                memo: String::new(),
+                request_id: None
+            })
+            .valid()
+        );
+        assert!(
+            !(Command::Quote {
+                root_hex: "ab".repeat(32),
+                amount: 0,
+                memo: String::new(),
+                request_id: None
+            })
+            .valid()
+        );
+        assert!(
+            serde_json::from_str::<Command>(r#"{"operation":"discover","limit":1,"paid":true}"#)
+                .is_err()
+        );
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum CommandWire {
+    /// Explicit owner trust event: independently confirm the entire root.
+    VerifyContact {
+        root_hex: String,
+        label: String,
+        history_b64: Vec<String>,
+    },
+    Contact {
+        root_hex: String,
+    },
+    Quote {
+        root_hex: String,
+        amount: u64,
+        memo: String,
+        request_id: Option<String>,
+    },
+    Confirm {
+        command_id: String,
+        quote: Quote,
+    },
+    Query {
+        command_id: String,
+    },
+    Activity {
+        after: Option<String>,
+        limit: u16,
+    },
+    CreateRequest {
+        command_id: String,
+        root_hex: String,
+        amount: u64,
+        memo: String,
+        valid_until: u64,
+    },
+    InspectRequest {
+        request_id: String,
+    },
+    DismissRequest {
+        request_id: String,
+    },
+    Discover {
+        limit: u16,
+    },
+}
+
+impl<'de> Deserialize<'de> for Command {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = crate::runtime_ipc::lossless_tagged_json(deserializer, "operation")?;
+        let wire: CommandWire = serde_json::from_str(&raw).map_err(serde::de::Error::custom)?;
+        Ok(match wire {
+            CommandWire::VerifyContact {
+                root_hex,
+                label,
+                history_b64,
+            } => Self::VerifyContact {
+                root_hex,
+                label,
+                history_b64,
+            },
+            CommandWire::Contact { root_hex } => Self::Contact { root_hex },
+            CommandWire::Quote {
+                root_hex,
+                amount,
+                memo,
+                request_id,
+            } => Self::Quote {
+                root_hex,
+                amount,
+                memo,
+                request_id,
+            },
+            CommandWire::Confirm { command_id, quote } => Self::Confirm { command_id, quote },
+            CommandWire::Query { command_id } => Self::Query { command_id },
+            CommandWire::Activity { after, limit } => Self::Activity { after, limit },
+            CommandWire::CreateRequest {
+                command_id,
+                root_hex,
+                amount,
+                memo,
+                valid_until,
+            } => Self::CreateRequest {
+                command_id,
+                root_hex,
+                amount,
+                memo,
+                valid_until,
+            },
+            CommandWire::InspectRequest { request_id } => Self::InspectRequest { request_id },
+            CommandWire::DismissRequest { request_id } => Self::DismissRequest { request_id },
+            CommandWire::Discover { limit } => Self::Discover { limit },
+        })
+    }
+}

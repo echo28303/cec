@@ -3,6 +3,7 @@
 pub mod authority_vault;
 pub mod contacts;
 pub mod nd1;
+pub mod payment_requests;
 pub mod s13_enrollment;
 pub mod s23_enrollment;
 use cec_crypto::{FullViewingKey, pndr_private as native};

@@ -27,6 +27,18 @@ fn io<T>(r: std::io::Result<T>) -> Result<T> {
 #[path = "joint_transport_v3.rs"]
 pub mod joint_v3;
 
+/// Explicit bounded S25 J4 codec; callers must select it before attempting seal.
+#[path = "joint_transport_v4.rs"]
+pub mod joint_v4;
+
+/// Explicit bounded S25 J5 history codec; J3/J4 callers retain their limits.
+#[path = "joint_transport_v5.rs"]
+pub mod joint_v5;
+
+/// Explicit S25 J6 codec; the larger piece retains the 16KiB frame ceiling.
+#[path = "joint_transport_v6.rs"]
+pub mod joint_v6;
+
 pub mod joint {
     use super::*;
     const STREAM: &[u8] = b"PNDRS12J\x02";

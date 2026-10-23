@@ -292,12 +292,13 @@ def roundtrip(hostname):
 
 
 GATED_FRESH_ROOT = Path('/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01/c23g01')
+S25_FRESH_ROOT = Path('/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S25/attempt-01/offline')
 
 
 def qualification_root(root):
     """Bounded disposable names only; never an original runtime root."""
     root = Path(root)
-    require(root == GATED_FRESH_ROOT or (root.parent == GATED_FRESH_ROOT.parent
+    require(root == S25_FRESH_ROOT or root == GATED_FRESH_ROOT or (root.parent == GATED_FRESH_ROOT.parent
             and re.fullmatch(r'c23g[0-9]{2}', root.name) is not None),
             'TOR_GATED_CONFIGURE_SCOPE')
     return root
@@ -309,9 +310,12 @@ def fresh_origin(path, expected_sha256):
     require(repair_digest(expected_sha256) and hashlib.sha256(raw).hexdigest() == expected_sha256
             and info.st_nlink == 1 and info.st_mode & 0o077 == 0, 'TOR_GATED_CONFIGURE_ORIGIN')
     record = repair_json(raw)
+    root = qualification_root(record.get('root', ''))
+    schema = ('cec-pndr-s25-disposable-origin-v1' if root == S25_FRESH_ROOT
+              else 'cec-pndr-s23-gated-disposable-origin-v1')
     require(record.get('created_before_tor') is True
-            and record == {'schema': 'cec-pndr-s23-gated-disposable-origin-v1',
-            'root': str(qualification_root(record.get('root', ''))), 'created_before_tor': True}, 'TOR_GATED_CONFIGURE_ORIGIN')
+            and record == {'schema': schema,
+            'root': str(root), 'created_before_tor': True}, 'TOR_GATED_CONFIGURE_ORIGIN')
     return Path(record['root'])
 
 

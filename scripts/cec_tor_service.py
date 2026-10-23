@@ -37,6 +37,7 @@ FRESH_SELECTION = tor.C / '.local/CEC-PNDR/S23/tor-launcher-closure-01/selection
 FRESH_ROOTS = tuple(tor.C / '.local/CEC-PNDR/S23/attempt-01' / name
                     for name in ('c23t01', 'c23t02'))
 FRESH_PROFILE = 'S23_FRESH_DISPOSABLE_ONLY'
+S25_ROOT = tor.S25_FRESH_ROOT
 FRESH_TOR_SHA256 = 'bbf2cf4171afaf4d5732d767cda142cc1437f65e85bdeb86bc1ee99d655e3b1a'
 REFRESH_SECONDS = 180
 TOR_BINARY = Path('/tools/tor-0.4.9.14/src/app/tor')
@@ -592,9 +593,118 @@ def fresh_repair_selection(path, state, endpoints):
     return tor.REPAIR_PIN
 
 
+def s25_retained_identity(state, control_name):
+    """Exact closed S25 predecessor and unchanged private HS identity DATA.
+
+    A terminal deadline reaches the same finally-close path as STOP; no STOP
+    completion is inferred or required. Identity bytes/digests never leave this
+    process or enter the control evidence. No provisioning is permitted here.
+    """
+    predecessors = {
+        'service-control-02': ('service-control-01',),
+        'service-control-03': ('service-control-01', 'service-control-02'),
+        'service-control-04': ('service-control-01', 'service-control-02',
+                               'service-control-03'),
+        'service-control-05': ('service-control-01', 'service-control-02',
+                               'service-control-03', 'service-control-04'),
+        'service-control-06': ('service-control-01', 'service-control-02',
+                               'service-control-03', 'service-control-04',
+                               'service-control-05'),
+        'service-control-07': ('service-control-01', 'service-control-02',
+                               'service-control-03', 'service-control-04',
+                               'service-control-05', 'service-control-06'),
+        'service-control-08': ('service-control-01', 'service-control-02',
+                               'service-control-03', 'service-control-04',
+                               'service-control-05', 'service-control-06',
+                               'service-control-07'),
+    }
+    tor.require(control_name in predecessors, 'TOR_S25_RETAINED_PROFILE')
+    predecessors = predecessors[control_name]
+    for name in predecessors:
+        predecessor = state / name
+        tor.private_directory(predecessor)
+        tor.require(retained_file(predecessor / 'closed', 64) == b'TOR_SERVICE_CLOSED\n'
+                    and not os.path.lexists(predecessor / 'ready'),
+                    'TOR_S25_RETAINED_PREDECESSOR')
+    onion = retained_file(state / 'onion', 128)
+    tor.require(re.fullmatch(rb'[a-z2-7]{56}\.onion\n', onion) is not None,
+                'TOR_S25_RETAINED_HOSTNAME')
+    nodes = state / 'net/nodes'
+    if state != tor.RUN:
+        # Chutney retains a namespace-absolute symlink. Translate only its
+        # exact reviewed namespace basename into this same host state; resolving
+        # the host symlink directly would follow the unrelated /run hierarchy.
+        tor.require(state == S25_ROOT / 't', 'TOR_S25_RETAINED_NODES')
+        tor.private_directory(state / 'net')
+        metadata = nodes.lstat()
+        tor.require(stat.S_ISLNK(metadata.st_mode) and metadata.st_uid == os.getuid(),
+                    'TOR_S25_RETAINED_NODES')
+        target = os.readlink(nodes)
+        selected = re.fullmatch(r'/run/s23/net/(nodes\.[0-9]{1,20})', target)
+        tor.require(selected is not None, 'TOR_S25_RETAINED_NODES')
+        nodes = state / 'net' / selected[1]
+        tor.require(nodes.resolve(strict=True) == nodes, 'TOR_S25_RETAINED_NODES')
+        tor.private_directory(nodes)
+    hostnames = list(nodes.glob('*h/hidden_service/hostname'))
+    tor.require(len(hostnames) == 1 and retained_file(hostnames[0], 128) == onion,
+                'TOR_S25_RETAINED_HOSTNAME')
+    hidden = hostnames[0].parent
+    tor.private_directory(hidden)
+    identities = []
+    for name in ('hs_ed25519_secret_key', 'hs_ed25519_public_key'):
+        raw = retained_file(hidden / name, 128)
+        tor.require(bool(raw), 'TOR_S25_RETAINED_IDENTITY')
+        identities.append(hashlib.sha256(raw).digest())
+    return onion, tuple(identities)
+
+
 def checked_lifetime(seconds, prepare, control_name, mapping_generation, config_generation,
                      runtime_config=None, runtime_sha256=None, *, state=None, endpoints=None,
-                     tor_repair_pin=None, inside_namespace=False, fresh_selection=None):
+                     tor_repair_pin=None, inside_namespace=False, fresh_selection=None,
+                     s25_fresh=False, s25_retained=False):
+    tor.require(not (s25_fresh and s25_retained), 'TOR_S25_PROFILE_CONFLICT')
+    if s25_fresh or s25_retained:
+        tor.require(runtime_config is None and runtime_sha256 is None
+                    and tor_repair_pin is None and fresh_selection is None
+                    and type(seconds) is int and type(prepare) is bool
+                    and seconds == (60 if prepare else 1800)
+                    and (not s25_retained or not prepare
+                         or (control_name == 'service-control-07' and config_generation == 4))
+                    and type(mapping_generation) is int and mapping_generation == 1
+                    and type(config_generation) is int
+                    and ((s25_retained and control_name in ('service-control-07', 'service-control-08')
+                          and config_generation == 4)
+                         or (config_generation == 3
+                             and (control_name in ('service-control-02', 'service-control-03',
+                                                   'service-control-04', 'service-control-05',
+                                                   'service-control-06') if s25_retained
+                                  else control_name == 'service-control-01'))),
+                    'TOR_S25_RETAINED_PROFILE' if s25_retained else 'TOR_S25_FRESH_PROFILE')
+        if inside_namespace:
+            tor.require(state is None and endpoints is None, 'TOR_S25_FRESH_HOST_ONLY')
+            if s25_retained:
+                s25_retained_identity(tor.RUN, control_name)
+            return
+        tor.require(state == S25_ROOT / 't' and endpoints == S25_ROOT / 'mapping.json'
+                    and state.resolve(strict=True) == state, 'TOR_S25_FRESH_SCOPE')
+        tor.private_directory(S25_ROOT)
+        tor.private_directory(state)
+        origin = fresh_selection_file(S25_ROOT / 'origin.json', 4096)
+        tor.require(tor.repair_json(origin) == {
+            'schema': 'cec-pndr-s25-disposable-origin-v1', 'root': str(S25_ROOT),
+            'created_before_tor': True}, 'TOR_S25_FRESH_ORIGIN')
+        selected = tor.repair_json(fresh_selection_file(endpoints, 8192))
+        tor.require(selected == {str(81 + slot): str(S25_ROOT / 'p' / name / 'm.sock')
+                    for slot, name in enumerate(('sa', 'ra', 'sb', 'rb', 'qa', 'qb'))},
+                    'TOR_S25_FRESH_BACKENDS')
+        executable = tor.repair_executable(tor.REPAIR_PIN)
+        tor.require(executable.name == FRESH_TOR_SHA256, 'TOR_S25_FRESH_EXECUTABLE')
+        if s25_retained:
+            s25_retained_identity(state, control_name)
+            successor = state / control_name
+            tor.private_directory(successor)
+            tor.require(not any(successor.iterdir()), 'TOR_CONTROL_GENERATION_NOT_EMPTY')
+        return tor.REPAIR_PIN
     if fresh_selection is not None:
         tor.require(not inside_namespace and tor_repair_pin is None,
                     'TOR_FRESH_SELECTION_HOST_ONLY')
@@ -643,14 +753,16 @@ def checked_outer_mapping(state, generation, exact):
 
 def host(state, endpoints, seconds, prepare, control_name='service-control-01', mapping_generation=1,
          config_generation=1, tor_repair_pin=None, runtime_config=None, runtime_sha256=None,
-         fresh_selection=None, gated_selection=None, gated_sha256=None):
+         fresh_selection=None, gated_selection=None, gated_sha256=None, s25_fresh=False,
+         s25_retained=False):
     os.umask(0o077)
     started = time.monotonic()
     gated = None
     if gated_selection is not None or gated_sha256 is not None:
         import cec_s23_gated_tor as gate
         tor.require(all(value is None for value in (tor_repair_pin, runtime_config,
-                    runtime_sha256, fresh_selection)), 'TOR_GATED_PROFILE_CONFLICT')
+                    runtime_sha256, fresh_selection)) and not s25_fresh and not s25_retained,
+                    'TOR_GATED_PROFILE_CONFLICT')
         gated = gate.admit(gated_selection, gated_sha256)
         gate.arguments(gated, seconds, prepare, control_name, mapping_generation,
                        config_generation, state, endpoints)
@@ -658,7 +770,8 @@ def host(state, endpoints, seconds, prepare, control_name='service-control-01', 
     else:
         fresh_pin = checked_lifetime(seconds, prepare, control_name, mapping_generation, config_generation,
                      runtime_config, runtime_sha256, state=state, endpoints=endpoints,
-                     tor_repair_pin=tor_repair_pin, fresh_selection=fresh_selection)
+                     tor_repair_pin=tor_repair_pin, fresh_selection=fresh_selection,
+                     s25_fresh=s25_fresh, s25_retained=s25_retained)
     # Explicit repaired selection may continue on the retained topology. Each
     # mapping still needs an exact immutable pin and each control directory must
     # be empty; a generation number is not an execution or financial grant.
@@ -719,8 +832,12 @@ def host(state, endpoints, seconds, prepare, control_name='service-control-01', 
                     '--retained-runtime-sha256', runtime_sha256]
     if prepare:
         command += ['--prepare']
-    elif fresh_selection is not None:
+    elif fresh_selection is not None or s25_fresh:
         command += ['--fresh-publication-fence']
+    if s25_fresh:
+        command += ['--s25-fresh-service']
+    if s25_retained:
+        command += ['--s25-retained-service']
     if gated:
         command += ['--gated-selection', str(gated_selection), '--gated-sha256', gated_sha256,
                     '--gated-deadline', str(started + seconds)]
@@ -729,7 +846,7 @@ def host(state, endpoints, seconds, prepare, control_name='service-control-01', 
                           if gated else seconds + 700).returncode
 
 
-def pinned_configuration(prepare, generation=1):
+def pinned_configuration(prepare, generation=1, *, s25_stable_prepare=False):
     root = tor.RUN
     nodes = root / 'net/nodes'
     paths = [root / 'topology.py', *sorted(nodes.glob('*/torrc'))]
@@ -782,7 +899,7 @@ def pinned_configuration(prepare, generation=1):
                 output.write('\n')
         pin = next_pin
         tor.private_directory(root / 'client')
-    if generation == 3:
+    if generation >= 3:
         next_pin = root / 'service-config-v3.json'
         if prepare and not next_pin.exists():
             tor.require(json.loads(pin.read_bytes()) == current(), 'TOR_SERVICE_CONFIG_CHANGED')
@@ -804,7 +921,47 @@ def pinned_configuration(prepare, generation=1):
                 json.dump(current(), output, sort_keys=True)
                 output.write('\n')
         pin = next_pin
-    tor.require(generation in (1, 2, 3), 'TOR_CONFIG_GENERATION')
+    if generation == 4:
+        next_pin = root / 'service-config-v4.json'
+        saved = root / 'service-v3-authority-config'
+        authorities = list(sorted(nodes.glob('*a/torrc')))
+        tor.require(len(authorities) == 4, 'TOR_AUTHORITY_COUNT')
+        if prepare:
+            tor.require(s25_stable_prepare, 'TOR_S25_STABLE_PROFILE')
+        if prepare and not next_pin.exists():
+            tor.require(json.loads(pin.read_bytes()) == current(), 'TOR_SERVICE_CONFIG_CHANGED')
+            originals = {authority: authority.read_text() for authority in authorities}
+            tor.require(all('TestingTorNetwork 1\n' in raw
+                            and 'AuthDirTestReachability 0\n' in raw
+                            and 'AuthDirVoteStableGuaranteeMinUptime 0\n' in raw
+                            and 'AuthDirVoteStableGuaranteeMTBF ' not in raw
+                            for raw in originals.values()), 'TOR_TEST_AUTHORITY_CONFIG')
+            saved.mkdir(mode=0o700)
+            # Preserve all four gen3 inputs before changing any authority.
+            for index, authority in enumerate(authorities):
+                fd = os.open(saved / f'{index:02}.torrc', os.O_WRONLY | os.O_CREAT
+                             | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+                with os.fdopen(fd, 'w') as output:
+                    output.write(originals[authority])
+            for authority in authorities:
+                # Tor0.4.9.14 voteflags.c87-103 switches after retained MTBF
+                # history matures (rephist.c921:4h). Chutney's MinUptime0 only
+                # covers the earlier branch; the supported MTBF0 option keeps
+                # its laboratory all-Stable intent (dirauth_options.inc93).
+                authority.write_text(originals[authority] + 'AuthDirVoteStableGuaranteeMTBF 0\n')
+            with next_pin.open('x') as output:
+                json.dump(current(), output, sort_keys=True)
+                output.write('\n')
+        old_pins = json.loads(pin.read_bytes())
+        tor.private_directory(saved)
+        for index, authority in enumerate(authorities):
+            old = retained_file(saved / f'{index:02}.torrc', 65536)
+            tor.require(hashlib.sha256(old).hexdigest()
+                        == old_pins[str(authority.relative_to(root))]
+                        and authority.read_bytes() == old + b'AuthDirVoteStableGuaranteeMTBF 0\n',
+                        'TOR_SERVICE_CONFIG_CHANGED')
+        pin = next_pin
+    tor.require(generation in (1, 2, 3, 4), 'TOR_CONFIG_GENERATION')
     tor.require(json.loads(pin.read_bytes()) == current(), 'TOR_SERVICE_CONFIG_CHANGED')
     for path in paths[1:]:
         raw = path.read_text()
@@ -1007,12 +1164,15 @@ def preserve_stopped_start_logs(control, sequence, *, deadline=None):
 
 
 def inside(seconds, prepare, control_name, generation=1, fresh_publication_fence=False,
-           gated=None, gated_deadline=None, gated_binding=None):
+           gated=None, gated_deadline=None, gated_binding=None, s25_fresh=False,
+           s25_retained=False):
     os.umask(0o077)
     tor.require(socket.if_nameindex() == [(1, 'lo')]
                 and len(Path('/proc/net/route').read_text().splitlines()) == 1
                 and not Path('/etc/resolv.conf').exists(), 'TOR_SERVICE_EGRESS_BOUNDARY')
-    pinned_configuration(prepare, generation)
+    retained_identity = s25_retained_identity(tor.RUN, control_name) if s25_retained else None
+    pinned_configuration(prepare, generation,
+        s25_stable_prepare=s25_retained and control_name == 'service-control-07' and generation == 4)
     if prepare:
         return 0
     env = {'PATH': '/usr/bin', 'HOME': '/nonexistent',
@@ -1030,6 +1190,9 @@ def inside(seconds, prepare, control_name, generation=1, fresh_publication_fence
 
     def start():
         nonlocal refresh_sequence
+        if s25_retained:
+            tor.require(s25_retained_identity(tor.RUN, control_name) == retained_identity,
+                        'TOR_S25_RETAINED_IDENTITY_CHANGED')
         preserve_stopped_start_logs(control, refresh_sequence + 1, deadline=deadline)
         # Pinned Chutney uses a 300s internal per-phase bootstrap ceiling.
         # Let it produce its own terminal result before the outer process guard.
@@ -1095,6 +1258,9 @@ def inside(seconds, prepare, control_name, generation=1, fresh_publication_fence
                        check=True, timeout=remaining + 5, env=env)
         tor.require((tor.RUN / ('client/socks' if generation >= 2 else 'socks')).is_socket(),
                     'TOR_SERVICE_SOCKS')
+        if s25_retained:
+            tor.require(s25_retained_identity(tor.RUN, control_name) == retained_identity,
+                        'TOR_S25_RETAINED_IDENTITY_CHANGED')
 
     control = tor.RUN / control_name
     tor.private_directory(control)
@@ -1113,6 +1279,14 @@ def inside(seconds, prepare, control_name, generation=1, fresh_publication_fence
     try:
         start()
         running = True
+        if s25_fresh:
+            hostnames = list((tor.RUN / 'net/nodes').glob('*h/hidden_service/hostname'))
+            tor.require(len(hostnames) == 1, 'TOR_S25_FRESH_HOSTNAME')
+            onion = retained_file(hostnames[0], 128)
+            tor.require(re.fullmatch(rb'[a-z2-7]{56}\.onion\n', onion) is not None,
+                        'TOR_S25_FRESH_HOSTNAME')
+            with (tor.RUN / 'onion').open('xb') as output:
+                output.write(onion)
         (control / 'ready').write_bytes(b'TOR_READY\n')
         for sequence in range(1, 5):
             request = control / f'{sequence:02}.request'
@@ -1171,6 +1345,8 @@ if __name__ == '__main__':
     parser.add_argument('--retained-runtime-config', type=Path)
     parser.add_argument('--retained-runtime-sha256')
     parser.add_argument('--fresh-repair-selection', type=Path)
+    parser.add_argument('--s25-fresh-service', action='store_true')
+    parser.add_argument('--s25-retained-service', action='store_true')
     parser.add_argument('--gated-selection', type=Path)
     parser.add_argument('--gated-sha256')
     parser.add_argument('--gated-deadline', type=float)
@@ -1184,8 +1360,8 @@ if __name__ == '__main__':
         gated_refresh = args.start_fenced_service and args.gated_refresh_control is not None
         tor.require(all(value is None for value in (args.tor_repair_pin,
                     args.retained_runtime_config, args.retained_runtime_sha256,
-                    args.fresh_repair_selection))
-                    and not args.fresh_publication_fence
+                    args.fresh_repair_selection)) and not args.s25_fresh_service
+                    and not args.s25_retained_service and not args.fresh_publication_fence
                     and (not args.start_fenced_service or gated_refresh)
                     and not args.restart_fresh_service, 'TOR_GATED_PROFILE_CONFLICT')
         tor.require(args.inside == (args.gated_deadline is not None), 'TOR_GATED_DEADLINE')
@@ -1202,13 +1378,16 @@ if __name__ == '__main__':
         checked_lifetime(args.seconds, args.prepare, args.control_name, args.mapping_generation,
                      args.config_generation, args.retained_runtime_config, args.retained_runtime_sha256,
                      state=args.state, endpoints=args.backends, tor_repair_pin=args.tor_repair_pin,
-                     inside_namespace=args.inside, fresh_selection=args.fresh_repair_selection)
+                     inside_namespace=args.inside, fresh_selection=args.fresh_repair_selection,
+                     s25_fresh=args.s25_fresh_service,
+                     s25_retained=args.s25_retained_service)
     tor.require(args.gated_refresh_control is None or (args.start_fenced_service and gated is not None),
                 'TOR_REFRESH_ARGUMENTS')
     tor.require(re.fullmatch(r'[a-z][a-z0-9-]{0,31}', args.control_name) is not None,
                 'TOR_CONTROL_GENERATION_NAME')
     if args.fresh_publication_fence:
-        tor.require(args.inside and not args.prepare and not args.restart_fresh_service
+        tor.require(not args.s25_retained_service
+                    and args.inside and not args.prepare and not args.restart_fresh_service
                     and not args.start_fenced_service and args.seconds == 1800
                     and args.control_name == 'service-control-01'
                     and args.mapping_generation == 1 and args.config_generation == 3
@@ -1225,6 +1404,7 @@ if __name__ == '__main__':
                         and args.tor_repair_pin is None
                         and args.retained_runtime_config is None and args.retained_runtime_sha256 is None
                         and args.fresh_repair_selection is None
+                        and not args.s25_fresh_service and not args.s25_retained_service
                         and not args.fresh_publication_fence
                         and args.state is None and args.backends is None
                         and args.seconds <= REFRESH_SECONDS and args.refresh_evidence is not None
@@ -1268,9 +1448,11 @@ if __name__ == '__main__':
         tor.require(args.tor_repair_pin is None, 'TOR_REPAIR_HOST_ONLY')
         raise SystemExit(inside(args.seconds, args.prepare, args.control_name, args.config_generation,
                                 args.fresh_publication_fence, gated, args.gated_deadline,
-                                (args.gated_selection, args.gated_sha256) if gated else None))
+                                (args.gated_selection, args.gated_sha256) if gated else None,
+                                args.s25_fresh_service, args.s25_retained_service))
     tor.require(args.state is not None and args.backends is not None, 'TOR_SERVICE_ARGUMENTS')
     raise SystemExit(host(args.state, args.backends, args.seconds, args.prepare,
                          args.control_name, args.mapping_generation, args.config_generation,
                          args.tor_repair_pin, args.retained_runtime_config, args.retained_runtime_sha256,
-                         args.fresh_repair_selection, args.gated_selection, args.gated_sha256))
+                         args.fresh_repair_selection, args.gated_selection, args.gated_sha256,
+                         args.s25_fresh_service, args.s25_retained_service))

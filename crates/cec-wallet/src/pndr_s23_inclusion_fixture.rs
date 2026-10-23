@@ -39,6 +39,14 @@ fn mode(f: &Fixture) -> Check<Option<String>> {
 
 struct FaultTransport(Arc<dyn Transport>);
 impl Transport for FaultTransport {
+    fn check_archive_admission(
+        &self,
+        archive_length: u64,
+        descriptor_length: usize,
+    ) -> p::Result<()> {
+        self.0
+            .check_archive_admission(archive_length, descriptor_length)
+    }
     fn observe(&self, challenge: crate::Id, floors: [Floor; 2]) -> [p::Result<Observation>; 2] {
         self.0.observe(challenge, floors)
     }

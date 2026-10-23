@@ -2,6 +2,8 @@
 pub mod laboratory;
 pub mod migration_client;
 pub mod protocol;
+pub mod s25_fixture;
+pub mod s25_requests;
 pub mod store;
 pub use store::{admission, catalog, journal, migration, publication};
 

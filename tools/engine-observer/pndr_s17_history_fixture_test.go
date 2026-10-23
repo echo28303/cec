@@ -285,6 +285,22 @@ func TestPNDRS18BuildCapacityTerminal(t *testing.T) {
 	}
 }
 
+// S25 consumes one exact released request-approved payment. This is an offline
+// history suffix signed with the fresh fixture's own keys, not a running network
+// or a trusted verifier token. S18/S19 selection and their bounds remain intact.
+func TestPNDRS25BuildRequestPaymentTerminal(t *testing.T) {
+	directory := os.Getenv("CEC_PNDR_S25_OFFLINE_FIXTURE")
+	if directory == "" {
+		t.Skip("explicit offline S25 request payment job not selected")
+	}
+	if directory != "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S25/attempt-01/offline/source" {
+		t.Fatal("PNDR_S25_REQUEST_PAYMENT_SCOPE")
+	}
+	if err := pndrBuildBoundedTerminal(directory, "offline-hop-0-schedule.jsonl", "offline-hop-0-blocks", "offline-hop-0-manifest.json", 6, "blocks", 3, []int{1, 4}); err != nil {
+		t.Fatal("PNDR_S25_REQUEST_PAYMENT_TERMINAL_FAILED")
+	}
+}
+
 func pndrBuildBoundedTerminal(directory, scheduleName, blocksName, manifestName string, heights int64, prefixBlocks string, prefixHeights int, monetary []int) error {
 	if !filepath.IsAbs(directory) || filepath.Clean(directory) != directory || llwrCanonical(directory, false) != nil {
 		return errors.New("PNDR_S17_TERMINAL_PATH")

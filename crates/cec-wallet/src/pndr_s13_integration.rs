@@ -98,7 +98,7 @@ fn command_error_class(error: ActorError) -> u8 {
     match error {
         ActorError::Ipc => 1,
         ActorError::Thread => 2,
-        ActorError::Backend => 3,
+        ActorError::Backend | ActorError::BackendAt { .. } => 3,
         ActorError::Worker => 4,
         ActorError::Panic => 5,
         ActorError::Counter => 6,

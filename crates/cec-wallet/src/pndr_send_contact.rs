@@ -32,6 +32,12 @@ pub(crate) struct CheckedReceivingPolicy {
 }
 
 impl CheckedReceivingPolicy {
+    pub(crate) fn root(&self) -> Id {
+        self.root
+    }
+    pub(crate) fn generation(&self) -> u64 {
+        self.bundle_generation
+    }
     pub(crate) fn verify(
         signed_s08_bundle: &[u8],
         independent_contact_root: Id,

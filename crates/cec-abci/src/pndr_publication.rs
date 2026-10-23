@@ -63,6 +63,17 @@ pub struct Publication {
 /// the exact native archive before preparation. Its success is not trusted: all
 /// provider signatures, peer chains and exact native bindings are checked here.
 pub trait Transport: Send + Sync {
+    /// Pure admission for this transport's explicitly selected owner codec.
+    /// This grants no publication authority and must not seal, contact a
+    /// provider, or retain intent. Other backends keep their own format bounds;
+    /// wrappers must forward this check when they forward a concrete transport.
+    fn check_archive_admission(
+        &self,
+        _archive_length: u64,
+        _descriptor_length: usize,
+    ) -> Result<()> {
+        Ok(())
+    }
     fn observe(&self, challenge: Id, floors: [Floor; 2]) -> [Result<Observation>; 2];
     fn current_publication(&self) -> Result<Publication>;
     fn publish(
@@ -375,8 +386,14 @@ impl Authority {
         }
         Ok(())
     }
-    pub(crate) fn attach_history_recovery(&self, keyring: &Path, candidate: &NativeBinding) -> Result<Id> {
-        if candidate.command_kind != 2 { return Err(Error::Protocol); }
+    pub(crate) fn attach_history_recovery(
+        &self,
+        keyring: &Path,
+        candidate: &NativeBinding,
+    ) -> Result<Id> {
+        if candidate.command_kind != 2 {
+            return Err(Error::Protocol);
+        }
         let path = keyring.join(MARKER);
         let retained = decode_marker(&read_marker(&path)?.ok_or(Error::Guarded)?)?;
         if retained.epoch != self.marker_epoch()? {
@@ -397,17 +414,25 @@ impl Authority {
         let committed = self.verified(self.transport.current_publication()?)?;
         self.verify_epoch(committed.statement())?;
         let head = committed.statement().native.head;
-        self.check_history_recovery(candidate,head)?;
+        self.check_history_recovery(candidate, head)?;
         Ok(head)
     }
     pub(crate) fn check_history_recovery(&self, candidate: &NativeBinding, head: Id) -> Result<()> {
-        if candidate.command_kind != 2 || (head != candidate.parent && head != candidate.head) { return Err(Error::Stale); }
+        if candidate.command_kind != 2 || (head != candidate.parent && head != candidate.head) {
+            return Err(Error::Stale);
+        }
         let committed = self.verified(self.transport.current_publication()?)?;
         let statement = committed.statement();
         self.verify_epoch(statement)?;
-        if statement.kind != wire::PUBLISH || statement.native.head != head
-            || (head == candidate.head && statement.native != *candidate) { return Err(Error::Stale); }
-        if self.observe(head)? != statement.identity().map_err(|_| Error::Protocol)? { return Err(Error::Stale); }
+        if statement.kind != wire::PUBLISH
+            || statement.native.head != head
+            || (head == candidate.head && statement.native != *candidate)
+        {
+            return Err(Error::Stale);
+        }
+        if self.observe(head)? != statement.identity().map_err(|_| Error::Protocol)? {
+            return Err(Error::Stale);
+        }
         Ok(())
     }
     pub(crate) fn check_native_context(
@@ -650,6 +675,7 @@ impl Authority {
                 &self.pair.original,
                 self.verifier.binary_identity(),
             )?;
+            self.check_archive_admission(archive)?;
             let committed = self.verified(self.transport.publish(
                 candidate,
                 archive.descriptor(),
@@ -688,7 +714,7 @@ impl Authority {
         identity: &[u8],
         archive: Vec<u8>,
     ) -> Result<crate::pndr_archive::ProtectedArchive> {
-        self.verifier.verify(
+        let verified = self.verifier.verify(
             self.pair.original,
             binding,
             head,
@@ -696,7 +722,19 @@ impl Authority {
             source_private,
             identity,
             archive,
-        )
+        )?;
+        // The parser's generic 64MiB bound is not a sealing-codec allowance.
+        // Reject the actual selected transport's oversize before returning the
+        // token which finish_publication can retain in a publication WAL.
+        self.check_archive_admission(&verified)?;
+        Ok(verified)
+    }
+    pub(crate) fn check_archive_admission(
+        &self,
+        archive: &crate::pndr_archive::ProtectedArchive,
+    ) -> Result<()> {
+        self.transport
+            .check_archive_admission(archive.bytes().len() as u64, archive.descriptor().len())
     }
     pub(crate) fn before_materialize(&self, candidate: &NativeBinding) -> Result<()> {
         let result = self

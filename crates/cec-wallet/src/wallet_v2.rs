@@ -2293,6 +2293,15 @@ impl WalletV2 {
         crypto: &NativeCrypto,
         tx: Id,
     ) -> Result<ReceivedSpendability> {
+        // The verified descriptor selects its existing profile-specific guard.
+        // Do not route public-only payments through the Legacy profile gate.
+        #[cfg(feature = "pndr-note-import-candidate")]
+        let context = if view.network_descriptor().is_pndr_public_candidate() {
+            self.pndr_context(view)?
+        } else {
+            self.check_view(view)?
+        };
+        #[cfg(not(feature = "pndr-note-import-candidate"))]
         let context = self.check_view(view)?;
         let metadata = self.store.metadata()?;
         let private = metadata
@@ -2335,6 +2344,18 @@ impl WalletV2 {
             || position.first_position != row.first_position
         {
             return Err(WalletError::History);
+        }
+        #[cfg(feature = "pndr-note-import-candidate")]
+        if view.network_descriptor().is_pndr_public_candidate() {
+            return self.received_pndr_spendability(
+                view,
+                crypto,
+                &context,
+                tx,
+                &row.payment,
+                row.first_position,
+                output,
+            );
         }
         let payment = verify_payment(crypto, view, &context, &row.payment)?;
         if *payment.tx_id() != tx {
@@ -2381,6 +2402,82 @@ impl WalletV2 {
             if view.spend(&owned.nullifier).map_err(history)?.is_none()
                 && view.sealed_by(&owned.nullifier).map_err(history)?.is_none()
                 && self.store.lock_data(&owned.nullifier)?.is_none()
+            {
+                output.witness_verified_output_count += 1;
+            }
+        }
+        self.store.check_joint_selection(view.selection_hash())?;
+        output.included = true;
+        Ok(output)
+    }
+    #[cfg(feature = "pndr-note-import-candidate")]
+    fn received_pndr_spendability(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        crypto: &NativeCrypto,
+        context: &PaymentContext,
+        tx: Id,
+        bytes: &[u8],
+        first_position: u64,
+        mut output: ReceivedSpendability,
+    ) -> Result<ReceivedSpendability> {
+        let candidate = cec_crypto::pndr_public::parse(bytes).map_err(|_| WalletError::Artifact)?;
+        if !view
+            .accepted_root(&candidate.effects.anchor)
+            .map_err(history)?
+        {
+            return Err(WalletError::History);
+        }
+        let payment = crypto
+            .verify_checked_payment(
+                bytes,
+                context,
+                &view.genesis_hash(),
+                &SelectedRoot(candidate.effects.anchor),
+                view.network_descriptor().payment_profile(),
+            )
+            .map_err(|_| WalletError::Crypto)?;
+        if payment.legacy().is_some() || *payment.tx_id() != tx {
+            return Err(WalletError::Artifact);
+        }
+        // Public-only payments carry no LegacyBundle/decryption facade. Only
+        // genuine prior ND1 imports identify owned outputs at these two exact
+        // native positions; an absent import never manufactures a credit.
+        for (action, commitment) in payment.commitments().iter().enumerate() {
+            let position = first_position
+                .checked_add(action as u64)
+                .ok_or(WalletError::Arithmetic)?;
+            let Some(nf) = self.store.pndr_imported_nullifier_at_position(position)? else {
+                continue;
+            };
+            let note = self.store.note_data(&nf)?.ok_or(WalletError::Note)?;
+            let association = self.store.pndr_association(&nf)?.ok_or(WalletError::Note)?;
+            check_received_pndr_binding(
+                context,
+                &view.genesis_hash(),
+                tx,
+                &candidate.effects.id(),
+                action,
+                position,
+                commitment,
+                &nf,
+                &note,
+                &association,
+            )?;
+            if note.value == 0 {
+                continue;
+            }
+            // Reconstruct ownership and the current commitment/witness every
+            // call, including when a lock/spend makes the output unavailable.
+            let verified_note = self.pndr_eligible_note(view, &note, &association)?;
+            drop(verified_note);
+            output.owned_output_count = output
+                .owned_output_count
+                .checked_add(1)
+                .ok_or(WalletError::Limit)?;
+            if view.spend(&nf).map_err(history)?.is_none()
+                && view.sealed_by(&nf).map_err(history)?.is_none()
+                && self.store.lock_data(&nf)?.is_none()
             {
                 output.witness_verified_output_count += 1;
             }
@@ -2632,6 +2729,16 @@ impl WalletV2 {
         id: Id,
     ) -> Result<ProofIntent> {
         let context = self.check_view(view)?;
+        self.rebuild_reserved_in_context(view, id, context)
+    }
+    /// Internal reconstruction after the caller's existing profile-specific
+    /// observer gate. This does not select inputs, reserve, or consume counters.
+    fn rebuild_reserved_in_context(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        id: Id,
+        context: PaymentContext,
+    ) -> Result<ProofIntent> {
         if !matches!(self.store.intent_state(&id)?, Some(IntentState::Prepared)) {
             return Err(WalletError::TerminalOperation);
         }
@@ -3200,6 +3307,39 @@ fn choose(
         Err(WalletError::Insufficient)
     }
 }
+#[cfg(feature = "pndr-note-import-candidate")]
+fn check_received_pndr_binding(
+    context: &PaymentContext,
+    genesis: &Id,
+    tx: Id,
+    eid: &Id,
+    action: usize,
+    position: u64,
+    commitment: &Id,
+    nf: &Id,
+    note: &NoteData,
+    association: &crate::wallet_store::pndr_import::ImportAssociation,
+) -> Result<()> {
+    if association.network != context.network_id
+        || association.genesis != *genesis
+        || association.profile != context.profile_id
+        || association.tid != tx
+        || association.eid != *eid
+        || association.action as usize != action
+        || association.position != position
+        || association.commitment != *commitment
+        || association.nullifier != *nf
+        || note.origin != tx
+        || note.action as usize != action
+        || note.position != Some(position)
+        || note.commitment != *commitment
+        || note.nullifier != *nf
+    {
+        return Err(WalletError::Note);
+    }
+    Ok(())
+}
+
 fn verify_payment(
     crypto: &NativeCrypto,
     view: &mut VerifiedIncremental,
@@ -3353,3 +3493,117 @@ mod terminal_conservation_tests {
 #[cfg(test)]
 #[path = "runtime_v2_disposition_tests.rs"]
 mod dispositions;
+
+#[cfg(all(test, feature = "pndr-note-import-candidate"))]
+mod received_pndr_binding_tests {
+    use super::*;
+    use crate::wallet_store::pndr_import::ImportAssociation;
+    #[test]
+    fn imported_public_output_requires_exact_context_position_and_native_identity() {
+        // Binding DATA only; eligibility still requires genuine profile proof,
+        // owned-note reconstruction, witness and current spend/lock checks.
+        let context = PaymentContext {
+            network_id: [1; 32],
+            config_hash: [2; 32],
+            profile_id: [3; 32],
+            fee: 1,
+        };
+        let genesis = [4; 32];
+        let tx = [5; 32];
+        let nf = [6; 32];
+        let commitment = [7; 32];
+        let eid = [10; 32];
+        let note = NoteData {
+            origin: tx,
+            action: 1,
+            nullifier: nf,
+            commitment,
+            recipient: vec![0; 43],
+            value: 500,
+            rho: [8; 32],
+            rseed: [9; 32],
+            note_version: 3,
+            internal: false,
+            position: Some(11),
+        };
+        let association = ImportAssociation {
+            network: context.network_id,
+            genesis,
+            profile: context.profile_id,
+            eid,
+            tid: tx,
+            action: 1,
+            commitment,
+            nullifier: nf,
+            position: 11,
+            accepted_height: 5,
+            accepted_state: [11; 32],
+            memo: vec![],
+        };
+        assert!(
+            check_received_pndr_binding(
+                &context,
+                &genesis,
+                tx,
+                &eid,
+                1,
+                11,
+                &commitment,
+                &nf,
+                &note,
+                &association
+            )
+            .is_ok()
+        );
+        let mut changed = vec![association.clone(); 9];
+        changed[0].network = [20; 32];
+        changed[1].genesis = [20; 32];
+        changed[2].profile = [20; 32];
+        changed[3].tid = [20; 32];
+        changed[4].action = 0;
+        changed[5].position = 12;
+        changed[6].commitment = [20; 32];
+        changed[7].nullifier = [20; 32];
+        changed[8].eid = [20; 32];
+        for wrong in changed {
+            assert!(matches!(
+                check_received_pndr_binding(
+                    &context,
+                    &genesis,
+                    tx,
+                    &eid,
+                    1,
+                    11,
+                    &commitment,
+                    &nf,
+                    &note,
+                    &wrong
+                ),
+                Err(WalletError::Note)
+            ));
+        }
+        let mut changed = vec![note.clone(); 5];
+        changed[0].origin = [20; 32];
+        changed[1].action = 0;
+        changed[2].position = Some(12);
+        changed[3].commitment = [20; 32];
+        changed[4].nullifier = [20; 32];
+        for wrong in changed {
+            assert!(matches!(
+                check_received_pndr_binding(
+                    &context,
+                    &genesis,
+                    tx,
+                    &eid,
+                    1,
+                    11,
+                    &commitment,
+                    &nf,
+                    &wrong,
+                    &association
+                ),
+                Err(WalletError::Note)
+            ));
+        }
+    }
+}

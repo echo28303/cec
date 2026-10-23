@@ -125,7 +125,7 @@ fn actor_error(error: ActorError) -> &'static str {
     match error {
         ActorError::Ipc => "IPC",
         ActorError::Thread => "THREAD",
-        ActorError::Backend => "BACKEND",
+        ActorError::Backend | ActorError::BackendAt { .. } => "BACKEND",
         ActorError::Worker => "WORKER",
         ActorError::Panic => "PANIC",
         ActorError::Counter => "COUNTER",

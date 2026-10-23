@@ -417,7 +417,8 @@ pub struct CheckedPolicy<'a> {
 }
 impl CheckedPolicy<'_> {
     /// Public monetary effects only. No private capture, mailbox, Bundle or key input.
-    /// The existing bounded permit is used without the legacy payment cache.
+    /// Immutable successes use a separate one-entry cache; current roots are
+    /// checked on every call before evidence reuse.
     pub fn verify<Rt: RootMembership + ?Sized>(&self, bytes: &[u8], roots: &Rt) -> R<Verified> {
         verify_lane(
             &self.profile.native,
@@ -493,6 +494,11 @@ pub(crate) fn verify_lane<Rt: RootMembership + ?Sized>(
     if !roots.contains_root(&e.anchor) {
         return Err(Reject::Anchor);
     }
+    // Only immutable cryptographic evidence is reusable. Canonical context and
+    // the caller's current root membership have already been checked above.
+    if let Some(verified) = native.public_verification.get(bytes, context, genesis) {
+        return Ok(verified);
+    }
     let _permit = native.verification.permit(lane).map_err(|e| {
         if e == CryptoError::VerificationBusy {
             Reject::Busy
@@ -521,12 +527,15 @@ pub(crate) fn verify_lane<Rt: RootMembership + ?Sized>(
     let verified = direct_proof(e, &c.proof, &native.verifying_key);
     native.verification.proof_elapsed(started.elapsed());
     verified?;
-    Ok(Verified {
+    let verified = Verified {
         effects: c.effects,
         tid: transaction_id(bytes),
-        #[cfg(feature = "pndr-ledger-candidate")]
         bytes: std::sync::Arc::from(bytes),
-    })
+    };
+    native
+        .public_verification
+        .store(context, genesis, &verified);
+    Ok(verified)
 }
 
 #[cfg(feature = "pndr-ledger-candidate")]
@@ -575,11 +584,46 @@ impl From<Verified> for crate::CheckedPayment {
 /// Conversion into the common effect remains public-only; no legacy Bundle is constructed.
 #[derive(Clone)]
 pub struct Verified {
-    #[cfg(feature = "pndr-ledger-candidate")]
     bytes: std::sync::Arc<[u8]>,
     effects: Effects,
     tid: [u8; 32],
 }
+// Bounded to one genuine success per fixed NativeCrypto identity. This cache
+// conveys no root membership, inclusion, ownership or spendability evidence.
+// Poisoning merely disables this optimization; verification remains cold.
+#[derive(Default)]
+pub(crate) struct VerificationCache {
+    entry: std::sync::Mutex<Option<VerificationEntry>>,
+}
+struct VerificationEntry {
+    context: PaymentContext,
+    genesis: [u8; 32],
+    verified: Verified,
+}
+impl VerificationCache {
+    fn get(&self, bytes: &[u8], context: &PaymentContext, genesis: &[u8; 32]) -> Option<Verified> {
+        let guard = self.entry.lock().ok()?;
+        let entry = guard.as_ref()?;
+        (entry.context == *context
+            && entry.genesis == *genesis
+            && entry.verified.bytes.as_ref() == bytes)
+            .then(|| entry.verified.clone())
+    }
+    fn store(&self, context: &PaymentContext, genesis: &[u8; 32], verified: &Verified) {
+        if let Ok(mut guard) = self.entry.lock() {
+            *guard = Some(VerificationEntry {
+                context: context.clone(),
+                genesis: *genesis,
+                verified: verified.clone(),
+            });
+        }
+    }
+    pub(crate) fn clear(&mut self) {
+        // Exclusive reconfiguration also recovers a poisoned optimization lock.
+        self.entry = std::sync::Mutex::new(None);
+    }
+}
+
 impl Verified {
     pub fn effects(&self) -> &Effects {
         &self.effects
@@ -610,5 +654,202 @@ mod ledger_startup_tests {
             Err(CryptoError::ProfileMismatch)
         );
         assert!(native.checked_public_descriptor.get().is_none());
+    }
+}
+
+#[cfg(test)]
+mod immutable_cache_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn fixture(raw: &[u8]) -> (Vec<u8>, PaymentContext, [u8; 32], [u8; 32]) {
+        let v: serde_json::Value = serde_json::from_slice(raw).unwrap();
+        let field = |name: &str| -> [u8; 32] {
+            hex::decode(v[name].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap()
+        };
+        (
+            hex::decode(v["public_candidate_hex"].as_str().unwrap()).unwrap(),
+            PaymentContext {
+                network_id: field("network_hex"),
+                config_hash: field("config_hex"),
+                profile_id: field("profile_hex"),
+                fee: v["fee"].as_u64().unwrap(),
+            },
+            field("genesis_hex"),
+            field("trusted_root_hex"),
+        )
+    }
+    struct CurrentRoots {
+        root: [u8; 32],
+        allowed: Cell<bool>,
+        calls: Cell<u64>,
+    }
+    impl RootMembership for CurrentRoots {
+        fn contains_root(&self, root: &[u8; 32]) -> bool {
+            self.calls.set(self.calls.get() + 1);
+            self.allowed.get() && root == &self.root
+        }
+    }
+
+    #[test]
+    fn pndr_public_success_cache_rechecks_scope_bytes_and_current_roots() {
+        // Existing public fixtures contain genuine proofs; this test generates
+        // no proof, signing material, private wallet or financial-state token.
+        let mut profile = CheckedProfile::new().unwrap();
+        let (bytes, context, genesis, root) = fixture(include_bytes!(
+            "../../../artifacts/pndr-public-v1/vector-1.json"
+        ));
+        let roots = CurrentRoots {
+            root,
+            allowed: Cell::new(true),
+            calls: Cell::new(0),
+        };
+        {
+            let policy = profile.policy(context.clone(), genesis).unwrap();
+            let before = profile.native.verification_stats();
+            let verified = policy.verify(&bytes, &roots).unwrap();
+            let cold = profile.native.verification_stats();
+            assert_eq!(cold.proof_checks, before.proof_checks + 1);
+            assert_eq!(cold.authorization_checks, before.authorization_checks + 3);
+            assert_eq!(policy.verify(&bytes, &roots).unwrap().tid(), verified.tid());
+            let warm = profile.native.verification_stats();
+            assert_eq!(warm.proof_checks, cold.proof_checks);
+            assert_eq!(warm.authorization_checks, cold.authorization_checks);
+            assert_eq!(roots.calls.get(), 2);
+            // A warmed success must never retain the earlier root decision.
+            roots.allowed.set(false);
+            assert!(matches!(policy.verify(&bytes, &roots), Err(Reject::Anchor)));
+            roots.allowed.set(true);
+            assert_eq!(policy.verify(&bytes, &roots).unwrap().tid(), verified.tid());
+            assert_eq!(roots.calls.get(), 4);
+            for field in 0..4 {
+                let mut foreign = context.clone();
+                match field {
+                    0 => foreign.network_id[0] ^= 1,
+                    1 => foreign.config_hash[0] ^= 1,
+                    2 => foreign.profile_id[0] ^= 1,
+                    _ => foreign.fee += 1,
+                }
+                assert!(
+                    profile
+                        .native
+                        .public_verification
+                        .get(&bytes, &foreign, &genesis)
+                        .is_none()
+                );
+                assert!(
+                    profile
+                        .policy(foreign, genesis)
+                        .and_then(|p| p.verify(&bytes, &roots))
+                        .is_err()
+                );
+            }
+            let mut foreign_genesis = genesis;
+            foreign_genesis[0] ^= 1;
+            assert!(
+                profile
+                    .native
+                    .public_verification
+                    .get(&bytes, &context, &foreign_genesis)
+                    .is_none()
+            );
+            assert!(matches!(
+                profile
+                    .policy(context.clone(), foreign_genesis)
+                    .unwrap()
+                    .verify(&bytes, &roots),
+                Err(Reject::ConfigGenesis)
+            ));
+            let before_failure = profile.native.verification_stats();
+            let mut changed = bytes.clone();
+            *changed.last_mut().unwrap() ^= 1; // Canonical bytes, invalid binding authorization.
+            assert!(
+                profile
+                    .native
+                    .public_verification
+                    .get(&changed, &context, &genesis)
+                    .is_none()
+            );
+            for _ in 0..2 {
+                assert!(matches!(
+                    policy.verify(&changed, &roots),
+                    Err(Reject::BindingSignature)
+                ));
+            }
+            let after_failure = profile.native.verification_stats();
+            assert_eq!(
+                after_failure.authorization_checks,
+                before_failure.authorization_checks + 6
+            );
+            assert_eq!(after_failure.proof_checks, before_failure.proof_checks);
+            // Failures are not cached and do not evict the genuine success.
+            assert_eq!(policy.verify(&bytes, &roots).unwrap().tid(), verified.tid());
+            let after_good = profile.native.verification_stats();
+            assert_eq!(
+                after_good.authorization_checks,
+                after_failure.authorization_checks
+            );
+            assert_eq!(after_good.proof_checks, after_failure.proof_checks);
+            assert_eq!(after_good.active, 0);
+        }
+        #[cfg(feature = "pndr-ledger-candidate")]
+        {
+            // Checked native startup remains mandatory even with a genuine
+            // positive entry already resident under this exact verifier.
+            profile.native.checked_base = false;
+            assert!(matches!(
+                profile.native.verify_checked_payment(
+                    &bytes,
+                    &context,
+                    &genesis,
+                    &roots,
+                    crate::PaymentProfile::PndrPublic
+                ),
+                Err(CryptoError::ProfileMismatch)
+            ));
+            profile.native.checked_base = true;
+        }
+        let (second, second_context, second_genesis, second_root) = fixture(include_bytes!(
+            "../../../artifacts/pndr-public-v1/vector-2.json"
+        ));
+        let before_second = profile.native.verification_stats();
+        profile
+            .policy(second_context.clone(), second_genesis)
+            .unwrap()
+            .verify(&second, &[second_root])
+            .unwrap();
+        assert_eq!(
+            profile.native.verification_stats().proof_checks,
+            before_second.proof_checks + 1
+        );
+        // Exactly one successful candidate is retained; independent scope and
+        // bytes replace rather than accumulate positive evidence.
+        assert!(
+            profile
+                .native
+                .public_verification
+                .get(&bytes, &context, &genesis)
+                .is_none()
+        );
+        assert!(
+            profile
+                .native
+                .public_verification
+                .get(&second, &second_context, &second_genesis)
+                .is_some()
+        );
+        profile.native.configure_verification(1, 1).unwrap();
+        assert!(
+            profile
+                .native
+                .public_verification
+                .entry
+                .lock()
+                .unwrap()
+                .is_none()
+        );
     }
 }

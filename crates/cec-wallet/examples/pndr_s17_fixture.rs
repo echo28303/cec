@@ -871,8 +871,14 @@ fn finalize_next(helper: &Path, out: &Path, released: &Path, hop: u8) -> Check {
         && out.starts_with("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S19/attempt-01")
         && out.file_name() == Some(std::ffi::OsStr::new("source"))
         && out.canonicalize().is_ok_and(|canonical| canonical == out);
+    let s25 = hop == 0
+        && out
+            == Path::new(
+                "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S25/attempt-01/offline/source",
+            )
+        && out.canonicalize().is_ok_and(|canonical| canonical == out);
     need(
-        (s18 || s19) && released == out.join(format!("offline-hop-{hop}-candidate.bin")),
+        (s18 || s19 || s25) && released == out.join(format!("offline-hop-{hop}-candidate.bin")),
         "OFFLINE_CAPACITY_SCOPE",
     )?;
     let before_height = 3 + u64::from(hop) * 3;
@@ -963,7 +969,11 @@ fn finalize_next(helper: &Path, out: &Path, released: &Path, hop: u8) -> Check {
         "expected_final_state_hash_hex":hex::encode(memory.state_hash()),
         "expected_final_root_hex":hex::encode(memory.root())}),
     )?;
-    println!("S18_OFFLINE_FIXTURE TERMINAL_EVALUATION PASS");
+    if s25 {
+        println!("S25_OFFLINE_FIXTURE TERMINAL_EVALUATION PASS");
+    } else {
+        println!("S18_OFFLINE_FIXTURE TERMINAL_EVALUATION PASS");
+    }
     Ok(())
 }
 

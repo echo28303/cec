@@ -1,6 +1,12 @@
-//! S17/S18 owner-only original-kit J3 archive transport. Providers receive only
+//! S17/S18 J3 and explicitly selected S25 J4/J5/J6 original-kit archive transport.
+//! Providers receive only
 //! the resulting hybrid capsule and stream, never this worker or its backend.
-use pndr_private::authority_vault::{recovery_contents::financial_journal::joint_v3 as j3, *};
+use pndr_private::authority_vault::{
+    recovery_contents::financial_journal::{
+        joint_v3 as j3, joint_v4 as j4, joint_v5 as j5, joint_v6 as j6,
+    },
+    *,
+};
 use std::{
     fs::{self, File, OpenOptions},
     io::{Cursor, Read, Write},
@@ -9,16 +15,29 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-const ROOTS: [&str; 6] = [
+const ROOTS: [&str; 7] = [
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/attempt-01",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/resumption-01",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S18/attempt-01",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S18/attempt-02",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S19/attempt-01",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01",
+    "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S25/attempt-01/offline",
 ];
 const TAG: &[u8] = b"PNDRS17A\x01";
 const S18_TAG: &[u8] = b"PNDRS17A\x02";
+// Explicit approved S25 codec selection, never an automatic retry/fallback.
+const S25_J4_TAG: &[u8] = b"PNDRS17A\x03";
+const S25_J5_TAG: &[u8] = b"PNDRS17A\x04";
+const S25_J6_TAG: &[u8] = b"PNDRS17A\x05";
+const S25_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S25/attempt-01/offline";
+fn j4_scope(paths: &[&Path]) -> Result<()> {
+    for path in paths {
+        inside(path)?;
+        need(path.starts_with(S25_ROOT), Error::Permission)?;
+    }
+    Ok(())
+}
 const REQUEST_CAP: usize = 16384;
 const STREAM_CAP: usize = 1_500_000;
 // Public golden identity of the selected finite recovery profile, shared with
@@ -204,12 +223,24 @@ fn delivery_record(raw: &[u8], e: &Enrollment) -> Result<Vec<u8>> {
 fn run(raw: &[u8]) -> Result<u8> {
     let mut r = Request { bytes: raw, at: 0 };
     let tag = r.take(TAG.len())?;
-    need(tag == TAG || tag == S18_TAG, Error::Encoding)?;
+    need(
+        tag == TAG || tag == S18_TAG || tag == S25_J4_TAG || tag == S25_J5_TAG || tag == S25_J6_TAG,
+        Error::Encoding,
+    )?;
+    let j4 = tag == S25_J4_TAG;
+    let j5 = tag == S25_J5_TAG;
+    let j6 = tag == S25_J6_TAG;
     let s18 = tag == S18_TAG;
     let role = r.take(1)?[0];
-    need(matches!(role, 1..=8), Error::Permission)?;
+    need(
+        matches!(role, 1..=8) && (!(j4 || j5 || j6) || matches!(role, 2 | 3)),
+        Error::Permission,
+    )?;
     let original_path = r.path()?;
     let backend_path = r.path()?;
+    if j4 || j5 || j6 {
+        j4_scope(&[&original_path, &backend_path])?;
+    }
     let e = enrollment(&read(&original_path, 160)?)?;
     if role == 1 {
         r.end()?;
@@ -281,20 +312,75 @@ fn run(raw: &[u8]) -> Result<u8> {
         let capsule_out = r.path()?;
         let stream_out = r.path()?;
         r.end()?;
+        if j4 || j5 || j6 {
+            j4_scope(&[&descriptor, &archive, &capsule_out, &stream_out])?;
+        }
         need(capsule_out != stream_out, Error::Context)?;
         absent(&capsule_out)?;
         absent(&stream_out)?;
         let d = read(&descriptor, 4096)?;
-        let archive = read(&archive, j3::STREAM_CAP as usize)?;
-        let mut stream = Vec::new();
-        let (capsule, _) = j3::seal_archive(
-            &backend.sealing_grant()?,
-            &d,
-            &mut Cursor::new(&*archive),
-            &mut stream,
+        let archive = read(
+            &archive,
+            if j6 {
+                j6::STREAM_CAP
+            } else if j5 {
+                j5::STREAM_CAP
+            } else if j4 {
+                j4::STREAM_CAP
+            } else {
+                j3::STREAM_CAP
+            } as usize,
         )?;
-        need(stream.len() <= STREAM_CAP, Error::Bounds)?;
-        write(&capsule_out, &capsule.encode()?)?;
+        let mut stream = Vec::new();
+        let capsule = if j6 {
+            j6::seal_archive(
+                &backend.sealing_grant()?,
+                &d,
+                &mut Cursor::new(&*archive),
+                &mut stream,
+            )?
+            .0
+            .encode()?
+        } else if j5 {
+            j5::seal_archive(
+                &backend.sealing_grant()?,
+                &d,
+                &mut Cursor::new(&*archive),
+                &mut stream,
+            )?
+            .0
+            .encode()?
+        } else if j4 {
+            j4::seal_archive(
+                &backend.sealing_grant()?,
+                &d,
+                &mut Cursor::new(&*archive),
+                &mut stream,
+            )?
+            .0
+            .encode()?
+        } else {
+            j3::seal_archive(
+                &backend.sealing_grant()?,
+                &d,
+                &mut Cursor::new(&*archive),
+                &mut stream,
+            )?
+            .0
+            .encode()?
+        };
+        need(
+            stream.len()
+                <= if j6 {
+                    j6::SEALED_CAP as usize
+                } else if j5 {
+                    j5::SEALED_CAP as usize
+                } else {
+                    STREAM_CAP
+                },
+            Error::Bounds,
+        )?;
+        write(&capsule_out, &capsule)?;
         write(&stream_out, &stream)?;
     } else {
         let capsule = r.path()?;
@@ -302,19 +388,65 @@ fn run(raw: &[u8]) -> Result<u8> {
         let archive_out = r.path()?;
         let descriptor_out = r.path()?;
         r.end()?;
+        if j4 || j5 || j6 {
+            j4_scope(&[&capsule, &stream, &archive_out, &descriptor_out])?;
+        }
         need(archive_out != descriptor_out, Error::Context)?;
         absent(&archive_out)?;
         absent(&descriptor_out)?;
-        let capsule = j3::Capsule::decode(&read(&capsule, 5623)?)?;
-        let stream = read(&stream, STREAM_CAP)?;
-        let authenticated = j3::authenticate_to(
-            &backend,
-            &e,
-            &capsule,
-            &mut Cursor::new(&*stream),
-            &archive_out,
+        let capsule = read(&capsule, 5623)?;
+        let stream = read(
+            &stream,
+            if j6 {
+                j6::SEALED_CAP as usize
+            } else if j5 {
+                j5::SEALED_CAP as usize
+            } else {
+                STREAM_CAP
+            },
         )?;
-        authenticated.write_descriptor_owner_private_new(&descriptor_out)?;
+        if j6 && capsule.starts_with(b"PNDRS12R\x06") {
+            let capsule = j6::Capsule::decode(&capsule)?;
+            j6::authenticate_to(
+                &backend,
+                &e,
+                &capsule,
+                &mut Cursor::new(&*stream),
+                &archive_out,
+            )?
+            .write_descriptor_owner_private_new(&descriptor_out)?;
+        } else if (j5 || j6) && capsule.starts_with(b"PNDRS12R\x05") {
+            let capsule = j5::Capsule::decode(&capsule)?;
+            j5::authenticate_to(
+                &backend,
+                &e,
+                &capsule,
+                &mut Cursor::new(&*stream),
+                &archive_out,
+            )?
+            .write_descriptor_owner_private_new(&descriptor_out)?;
+        } else if (j4 || j5 || j6) && capsule.starts_with(b"PNDRS12R\x04") {
+            let capsule = j4::Capsule::decode(&capsule)?;
+            j4::authenticate_to(
+                &backend,
+                &e,
+                &capsule,
+                &mut Cursor::new(&*stream),
+                &archive_out,
+            )?
+            .write_descriptor_owner_private_new(&descriptor_out)?;
+        } else {
+            // Strict J3 decoding rejects every other tag; never retry after refusal.
+            let capsule = j3::Capsule::decode(&capsule)?;
+            j3::authenticate_to(
+                &backend,
+                &e,
+                &capsule,
+                &mut Cursor::new(&*stream),
+                &archive_out,
+            )?
+            .write_descriptor_owner_private_new(&descriptor_out)?;
+        }
     }
     need(
         before.as_slice() == read(&backend_path, 234)?.as_slice(),
@@ -392,6 +524,17 @@ mod tests {
 
     #[test]
     fn foreign_roles_and_paths_refuse_before_owner_access() {
+        for tag in [S25_J4_TAG, S25_J5_TAG, S25_J6_TAG] {
+            for role in [0, 1, 4, 5, 6, 7, 8, 9, 255] {
+                let mut raw = tag.to_vec();
+                raw.push(role);
+                assert!(matches!(run(&raw), Err(Error::Permission)));
+            }
+        }
+        for root in ROOTS {
+            let path = PathBuf::from(root).join("private/owner");
+            assert_eq!(j4_scope(&[&path]).is_ok(), root == S25_ROOT);
+        }
         for tag in [TAG, S18_TAG] {
             for role in [0, 9, 255] {
                 let mut raw = tag.to_vec();

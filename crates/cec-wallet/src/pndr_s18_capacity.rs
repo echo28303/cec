@@ -37,6 +37,58 @@ const RETAINED_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S18/attempt-02/offline-06";
 const CAPACITY: Capacity = Capacity::S18LabV1;
 
+#[test]
+fn s25_workflow_codec_budget_preserves_old_bounds_and_fits_j5_exactly() {
+    use crate::{WalletError, pndr_owner_services::workflow_capacity_budget};
+    use cec_abci::pndr_transport::ArchiveCodec;
+
+    // C: exercise the actual production projection, not a supplied coverage or
+    // funding verdict. The coordinator separately authenticates signed grants.
+    for codec in [ArchiveCodec::J3, ArchiveCodec::J4] {
+        let budget = workflow_capacity_budget(codec, 6).unwrap();
+        assert_eq!(budget.sender_members_upper, 154);
+        assert_eq!(budget.sender_sets_upper, 26);
+        assert_eq!(budget.sender_bytes_upper, 9_658_249);
+    }
+    let budget = workflow_capacity_budget(ArchiveCodec::J5, 6).unwrap();
+    assert_eq!(budget.sender_members_upper, 160);
+    assert_eq!(budget.sender_sets_upper, 32);
+    assert_eq!(budget.sender_bytes_upper, 10_095_433);
+    assert_eq!(budget.sender_members_upper, CAPACITY.max_members());
+    assert_eq!(budget.sender_sets_upper, CAPACITY.max_sets());
+    assert!(budget.sender_bytes_upper < 10 * 1024 * 1024);
+    for codec in [
+        ArchiveCodec::J3,
+        ArchiveCodec::J4,
+        ArchiveCodec::J5,
+        ArchiveCodec::J6,
+    ] {
+        for publications in [0, 7, usize::MAX] {
+            assert!(matches!(
+                workflow_capacity_budget(codec, publications),
+                Err(WalletError::Limit)
+            ));
+        }
+    }
+}
+
+#[test]
+fn s25_fresh_six_j6_exceeds_unchanged_workflow_capacity() {
+    use crate::pndr_owner_services::workflow_capacity_budget;
+    use cec_abci::pndr_transport::ArchiveCodec;
+
+    // C: the actual uniform fresh-workflow projection must not be confused
+    // with the separately authenticated retained-prefix completion allowance.
+    // The production caller retains these same member/set/byte comparisons.
+    let budget = workflow_capacity_budget(ArchiveCodec::J6, 6).unwrap();
+    assert_eq!(budget.sender_members_upper, 166);
+    assert_eq!(budget.sender_sets_upper, 32);
+    assert_eq!(budget.sender_bytes_upper, 10_488_649);
+    assert!(budget.sender_members_upper > CAPACITY.max_members());
+    assert!(budget.sender_sets_upper <= CAPACITY.max_sets());
+    assert!(budget.sender_bytes_upper > 10 * 1024 * 1024);
+}
+
 fn env_path(name: &str) -> Check<PathBuf> {
     std::env::var_os(name)
         .map(PathBuf::from)
@@ -52,7 +104,7 @@ fn role(name: &str) -> Check<(PathBuf, [u8; 32])> {
             .map_err(|_| "OFFLINE_CAPACITY_ROLE")?,
     ))
 }
-fn context(f: &Fixture, purpose: Purpose, role: u8) -> Check<Context> {
+pub(crate) fn context(f: &Fixture, purpose: Purpose, role: u8) -> Check<Context> {
     let c = f.genesis.ledger().context();
     Context::new(
         c.network,
@@ -76,14 +128,38 @@ fn wait(path: &Path) -> Check {
     }
     Ok(())
 }
-struct Owner {
-    receiver: Receiver,
-    original: Original,
-    backend: PathBuf,
+pub(crate) struct Owner {
+    pub(crate) receiver: Receiver,
+    pub(crate) original: Original,
+    pub(crate) backend: PathBuf,
     keys: [Option<CheckedRecoveryKey>; 2],
 }
 impl Owner {
-    fn new(
+    /// S25-only composition of already verified enrolled material. Provisioning
+    /// and continuation checks live in its owning fixture; S18's constructor and
+    /// key selection are unchanged.
+    pub(crate) fn from_s25_enrollment(
+        receiver: Receiver,
+        original: Original,
+        backend: PathBuf,
+        keys: [Option<CheckedRecoveryKey>; 2],
+    ) -> Check<Self> {
+        need(
+            receiver.root
+                == Path::new(
+                    "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S25/attempt-01/offline/cases/runtime-api/alice",
+                )
+                && keys.iter().all(Option::is_some),
+            "S25_ENROLLMENT_COMPOSITION_SCOPE",
+        )?;
+        Ok(Self {
+            receiver,
+            original,
+            backend,
+            keys,
+        })
+    }
+    pub(crate) fn new(
         f: &Fixture,
         mut receiver: Receiver,
         roles: &[u8],
@@ -136,13 +212,13 @@ impl Owner {
             keys,
         })
     }
-    fn key(&self, role: u8) -> Check<&CheckedRecoveryKey> {
+    pub(crate) fn key(&self, role: u8) -> Check<&CheckedRecoveryKey> {
         self.keys[usize::from(role - 1)]
             .as_ref()
             .ok_or("OFFLINE_CAPACITY_ENROLLED_ROLE")
     }
 }
-fn policy(
+pub(crate) fn policy(
     f: &Fixture,
     owner: &Owner,
     seed_owner: usize,
@@ -170,16 +246,31 @@ fn policy(
         900,
     )
 }
-struct Published {
-    authority: Arc<Authority>,
-    transport: Arc<UnixTransport>,
-    pair: Pair,
-    endpoint: PathBuf,
+pub(crate) struct Published {
+    pub(crate) authority: Arc<Authority>,
+    pub(crate) transport: Arc<UnixTransport>,
+    pub(crate) pair: Pair,
+    pub(crate) endpoint: PathBuf,
 }
-fn connect_authority(
+pub(crate) fn connect_authority(
     original: &Original,
     endpoint_root: &Path,
     verifier_root: &Path,
+) -> Check<Published> {
+    connect_authority_with_archive_codec(
+        original,
+        endpoint_root,
+        verifier_root,
+        cec_abci::pndr_transport::ArchiveCodec::J3,
+    )
+}
+/// Explicit archive admission for an amended laboratory deployment. Existing
+/// callers retain their original J3 bound and worker roles.
+pub(crate) fn connect_authority_with_archive_codec(
+    original: &Original,
+    endpoint_root: &Path,
+    verifier_root: &Path,
+    archive_codec: cec_abci::pndr_transport::ArchiveCodec,
 ) -> Check<Published> {
     let enrollment = read_private(&endpoint_root.join("enrollment"), 16384)?;
     let (pair, _, _) = protect::enrollment_context(&enrollment)
@@ -198,7 +289,7 @@ fn connect_authority(
     );
     let endpoint = endpoint_root.join("c.sock");
     let transport = Arc::new(
-        UnixTransport::new_for_capacity(&endpoint, pair.capacity)
+        UnixTransport::new_for_capacity_with_archive_codec(&endpoint, pair.capacity, archive_codec)
             .map_err(|_| "OFFLINE_CAPACITY_TRANSPORT")?,
     );
     let floor = Floor::genesis(&pair).map_err(|_| "OFFLINE_CAPACITY_FLOOR")?;

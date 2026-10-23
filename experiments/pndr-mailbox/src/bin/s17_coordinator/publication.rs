@@ -2,7 +2,517 @@
 //! provider signatures and the original owner worker remain the authorities.
 use super::*;
 
+pub(super) const S25_J4_MODE: &[u8] = b"CEC-S25-PENDING-NATIVE2-J4\x01";
+pub(super) struct S25J4Selection {
+    pub worker: PathBuf,
+    pub worker_hash: p::Id,
+    pub binding: w::NativeBinding,
+    pub descriptor_digest: p::Id,
+}
+impl S25J4Selection {
+    pub(super) fn parse(r: &mut l::Cursor<'_>) -> Result<Self> {
+        r.tag(S25_J4_MODE)?;
+        Self::parse_fields(r)
+    }
+    pub(super) fn parse_fields(r: &mut l::Cursor<'_>) -> Result<Self> {
+        let worker = PathBuf::from(std::str::from_utf8(r.blob(1000)?).map_err(|_| Error::Invalid)?);
+        let worker_hash = r.array()?;
+        let binding = checked(w::NativeBinding::parse(r.take(201)?))?;
+        let descriptor_digest = r.array()?;
+        r.end()?;
+        l::need(immutable_executable_hash(&worker)? == worker_hash)?;
+        Ok(Self {
+            worker,
+            worker_hash,
+            binding,
+            descriptor_digest,
+        })
+    }
+    pub(super) fn encoded(&self) -> Result<Vec<u8>> {
+        let mut raw = S25_J4_MODE.to_vec();
+        path_blob(&mut raw, &self.worker)?;
+        raw.extend(self.worker_hash);
+        raw.extend(self.binding.encode());
+        raw.extend(self.descriptor_digest);
+        Ok(raw)
+    }
+    fn path() -> PathBuf {
+        Path::new(l::PRIVATE_S25).join("p/native2-j4-selection-01")
+    }
+    pub(super) fn retained() -> Result<Self> {
+        let raw = l::read(&Self::path(), 8192)?;
+        Self::parse(&mut l::Cursor::new(&raw))
+    }
+    pub(super) fn validate_pending(&self, driver: &Driver) -> Result<()> {
+        self.validate_stage(driver, false)
+    }
+    pub(super) fn validate_committed(&self, driver: &Driver) -> Result<()> {
+        self.validate_stage(driver, true)
+    }
+    fn validate_stage(&self, driver: &Driver, committed: bool) -> Result<()> {
+        l::need(driver.sender.work == Path::new(l::PRIVATE_S25).join("p/send"))?;
+        let dir = driver.sender.work.join("native-2");
+        pndr_mailbox::private_root(&dir)?;
+        let binding = checked(w::NativeBinding::parse(&l::read(
+            &dir.join("native-binding"),
+            201,
+        )?))?;
+        let archive = l::read(&dir.join("archive"), 4 * 1024 * 1024)?;
+        let descriptor = l::read(&dir.join("descriptor"), 24576)?;
+        l::need(
+            binding == self.binding
+                && archive.len() == 1_302_984
+                && binding.archive_length == archive.len() as u64
+                && binding.archive_digest == p::hash(&archive, &driver.sender.m)
+                && p::hash(&descriptor, &driver.sender.m) == self.descriptor_digest,
+        )?;
+        let first = checked(w::NativeBinding::parse(&l::read(
+            &driver.sender.work.join("native-1/native-binding"),
+            201,
+        )?))?;
+        l::need(
+            binding.parent == first.head
+                && binding.head != binding.parent
+                && binding.public_record == first.public_record
+                && binding.command_kind == 1,
+        )?;
+        for domain in 0..2 {
+            let old = l::read(
+                &driver.sender.work.join(format!("native-1/writer-{domain}")),
+                j::CAP_LEN12,
+            )?;
+            let saved = l::read(&dir.join(format!("writer-{domain}")), j::CAP_LEN12)?;
+            l::need(
+                old.as_slice() == saved.as_slice()
+                    && driver.sender.services[domain]
+                        .writer
+                        .as_ref()
+                        .is_some_and(|w| w.bytes() == saved.as_slice()),
+            )?;
+        }
+        let mut expected = b"PNDRS17A\x02\x02".to_vec();
+        for path in [
+            &driver.sender.original,
+            &driver.owner_backend,
+            &dir.join("descriptor"),
+            &dir.join("archive"),
+            &dir.join("capsule"),
+            &dir.join("stream"),
+        ] {
+            path_blob(&mut expected, path)?;
+        }
+        l::need(
+            l::read(&dir.join("owner-2.request"), 8192)?.as_slice() == expected
+                && l::read(&dir.join("owner-2.stdout"), 128)?.as_slice()
+                    == b"S17_ARCHIVE_OWNER_REFUSED_CLASS=1\n"
+                && l::read(&dir.join("owner-2.stderr"), 4096)?.is_empty(),
+        )?;
+        let exit = l::read(&dir.join("owner-2.exit"), 64)?;
+        let mut r = l::Cursor::new(&exit);
+        r.tag(b"PNDR-CHILD-EXIT-v1\n")?;
+        l::need(i32::from_be_bytes(r.array()?) == 10 << 8)?;
+        r.take(8)?;
+        l::need(r.byte()? == 0)?;
+        r.end()?;
+        let retry = dir.join("owner-2-s25-j4-01");
+        if !retry.try_exists().map_err(|_| Error::StorageUnavailable)? {
+            l::need(!committed)?;
+            // Exact first retry is before ciphertext or any native2 admission.
+            let allowed = [
+                "native-binding",
+                "descriptor",
+                "archive",
+                "writer-0",
+                "writer-1",
+                "owner-2.request",
+                "owner-2.stdout",
+                "owner-2.stderr",
+                "owner-2.exit",
+            ];
+            for entry in std::fs::read_dir(&dir).map_err(|_| Error::StorageUnavailable)? {
+                let name = entry
+                    .map_err(|_| Error::StorageUnavailable)?
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| Error::Invalid)?;
+                l::need(allowed.contains(&name.as_str()))?;
+            }
+        } else {
+            pndr_mailbox::private_root(&retry)?;
+            let mut retry_expected = expected.clone();
+            retry_expected[8] = 3;
+            l::need(l::read(&retry.join("owner-2.request"), 8192)?.as_slice() == retry_expected)?;
+            child_exit_success(&l::read(&retry.join("owner-2.exit"), 64)?)?;
+            l::need(
+                l::read(&retry.join("owner-2.stdout"), 128)?.as_slice()
+                    == b"S17_ARCHIVE_OWNER_COMPLETE=2\n"
+                    && l::read(&retry.join("owner-2.stderr"), 4096)?.is_empty(),
+            )?;
+        }
+        if committed {
+            l::need(l::read(&Self::path(), 8192)?.as_slice() == self.encoded()?)?;
+            let capsule = l::read(&dir.join("capsule"), 5623)?;
+            let stream = l::read(&dir.join("stream"), 1_500_000)?;
+            l::need(capsule.starts_with(b"PNDRS12R\x04") && stream.starts_with(b"PNDRS12J\x04"))?;
+            let tx = v::Transaction::parse(
+                &l::read(
+                    &dir.join("committed"),
+                    driver.sender.pair.capacity.max_body(),
+                )?,
+                &driver.sender.pair,
+            )?;
+            certificate(&driver.sender.pair, &tx)?;
+            l::need(
+                tx.statement.kind == w::PUBLISH
+                    && tx.statement.native == self.binding
+                    && l::read(
+                        &dir.join("parent-committed"),
+                        driver.sender.pair.capacity.max_body(),
+                    )?
+                    .as_slice()
+                        == l::read(
+                            &driver.sender.work.join("native-1/committed"),
+                            driver.sender.pair.capacity.max_body(),
+                        )?
+                        .as_slice(),
+            )
+        } else {
+            // Pending retry never adopts an already committed publication.
+            l::need(
+                !dir.join("committed")
+                    .try_exists()
+                    .map_err(|_| Error::StorageUnavailable)?,
+            )
+        }
+    }
+}
+
+pub(super) const S25_J5_MODE: &[u8] = b"CEC-S25-HISTORY-COMPLETION-J5\x01";
+pub(super) struct S25J5Selection {
+    pub worker: PathBuf,
+    pub worker_hash: p::Id,
+    pub parent: w::NativeBinding,
+}
+impl S25J5Selection {
+    pub(super) fn parse_fields(r: &mut l::Cursor<'_>) -> Result<Self> {
+        let worker = PathBuf::from(std::str::from_utf8(r.blob(1000)?).map_err(|_| Error::Invalid)?);
+        let worker_hash = r.array()?;
+        let parent = checked(w::NativeBinding::parse(r.take(201)?))?;
+        r.end()?;
+        l::need(immutable_executable_hash(&worker)? == worker_hash)?;
+        Ok(Self {
+            worker,
+            worker_hash,
+            parent,
+        })
+    }
+    fn encoded(&self) -> Result<Vec<u8>> {
+        let mut raw = S25_J5_MODE.to_vec();
+        path_blob(&mut raw, &self.worker)?;
+        raw.extend(self.worker_hash);
+        raw.extend(self.parent.encode());
+        Ok(raw)
+    }
+    fn path() -> PathBuf {
+        Path::new(l::PRIVATE_S25).join("p/history-j5-selection-01")
+    }
+    pub(super) fn retained() -> Result<Self> {
+        let raw = l::read(&Self::path(), 8192)?;
+        let mut r = l::Cursor::new(&raw);
+        r.tag(S25_J5_MODE)?;
+        Self::parse_fields(&mut r)
+    }
+    pub(super) fn validate_parent(&self, driver: &Driver) -> Result<()> {
+        l::need(driver.sender.work == Path::new(l::PRIVATE_S25).join("p/send"))?;
+        let old = S25J4Selection::retained()?;
+        old.validate_committed(driver)?;
+        l::need(
+            self.parent == old.binding
+                && self.worker != old.worker
+                && self.worker_hash != old.worker_hash
+                && immutable_executable_hash(&self.worker)? == self.worker_hash,
+        )
+    }
+}
+
+pub(super) const S25_J6_MODE: &[u8] = b"CEC-S25-RETAINED-PRIVATE-J6\x01";
+pub(super) struct S25J6Selection {
+    pub worker: PathBuf,
+    pub worker_hash: p::Id,
+    pub parent: w::NativeBinding,
+}
+impl S25J6Selection {
+    pub(super) fn parse_fields(r: &mut l::Cursor<'_>) -> Result<Self> {
+        let worker = PathBuf::from(std::str::from_utf8(r.blob(1000)?).map_err(|_| Error::Invalid)?);
+        let worker_hash = r.array()?;
+        let parent = checked(w::NativeBinding::parse(r.take(201)?))?;
+        r.end()?;
+        l::need(immutable_executable_hash(&worker)? == worker_hash)?;
+        Ok(Self {
+            worker,
+            worker_hash,
+            parent,
+        })
+    }
+    fn encoded(&self) -> Result<Vec<u8>> {
+        let mut raw = S25_J6_MODE.to_vec();
+        path_blob(&mut raw, &self.worker)?;
+        raw.extend(self.worker_hash);
+        raw.extend(self.parent.encode());
+        Ok(raw)
+    }
+    fn path() -> PathBuf {
+        Path::new(l::PRIVATE_S25).join("p/private-j6-selection-01")
+    }
+    pub(super) fn retained() -> Result<Self> {
+        let raw = l::read(&Self::path(), 8192)?;
+        let mut r = l::Cursor::new(&raw);
+        r.tag(S25_J6_MODE)?;
+        Self::parse_fields(&mut r)
+    }
+    pub(super) fn validate_parent(&self, driver: &Driver) -> Result<()> {
+        l::need(driver.sender.work == Path::new(l::PRIVATE_S25).join("p/send"))?;
+        let old = S25J5Selection::retained()?;
+        l::need(
+            self.parent.command_kind == 1
+                && l::read(&driver.sender.work.join("native-4/native-binding"), 201)?.as_slice()
+                    == self.parent.encode()
+                && self.worker != old.worker
+                && self.worker_hash != old.worker_hash
+                && immutable_executable_hash(&self.worker)? == self.worker_hash,
+        )
+    }
+}
+pub(super) fn final_observation_carrier(capture: &Path) -> Option<&'static str> {
+    let root = Path::new(l::PRIVATE_S25).join("p");
+    if capture == root.join("financial-services-10") {
+        Some("isolated-local-carrier-08")
+    } else if capture == root.join("financial-services-11") {
+        Some("isolated-local-carrier-09")
+    } else if capture == root.join("financial-services-12") {
+        Some("isolated-local-carrier-10")
+    } else if capture == root.join("financial-services-13") {
+        Some("isolated-local-carrier-11")
+    } else if capture == root.join("financial-services-14") {
+        Some("isolated-local-carrier-12")
+    } else {
+        None
+    }
+}
+pub(super) fn final_observation_context(work: &Path, capture: &Path) -> bool {
+    work == Path::new(l::PRIVATE_S25).join("p/send") && final_observation_carrier(capture).is_some()
+}
+pub(super) fn final_observation_operation_allowed(op: u8) -> bool {
+    matches!(op, 1 | 2 | 21 | 23 | 24)
+}
+pub(super) fn j6_service_operation_allowed(op: u8) -> bool {
+    matches!(op, 1 | 2 | 3 | 4 | 21 | 23 | 24)
+}
+pub(super) fn j6_private_publication_allowed(
+    parent: &w::NativeBinding,
+    binding: &w::NativeBinding,
+    serial: u64,
+) -> bool {
+    matches!(serial, 5 | 6)
+        && binding.command_kind == 1
+        && binding.public_record == parent.public_record
+        && binding.head != binding.parent
+        && (serial != 5 || binding.parent == parent.head)
+}
+
 impl Driver {
+    pub(super) fn install_s25_j4_worker(&mut self, selection: &S25J4Selection) -> Result<()> {
+        selection.validate_pending(self)?;
+        l::need(immutable_executable_hash(&selection.worker)? == selection.worker_hash)?;
+        let raw = selection.encoded()?;
+        let path = S25J4Selection::path();
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => l::need(l::read(&path, 8192)?.as_slice() == raw)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => l::write(&path, &raw)?,
+            Err(_) => return Err(Error::StorageUnavailable),
+        }
+        self.owner_worker = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&selection.worker)
+            .map_err(|_| Error::StorageUnavailable)?;
+        l::need(self.s25_j4_worker_selected()?)
+    }
+    pub(super) fn install_s25_j4_committed_worker(
+        &mut self,
+        selection: &S25J4Selection,
+    ) -> Result<()> {
+        selection.validate_committed(self)?;
+        self.owner_worker = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&selection.worker)
+            .map_err(|_| Error::StorageUnavailable)?;
+        l::need(self.s25_j4_worker_selected()?)
+    }
+    pub(super) fn install_s25_j5_worker(&mut self, selection: &S25J5Selection) -> Result<()> {
+        selection.validate_parent(self)?;
+        l::need(self.publication_serial == 2 && self.s25_j4_worker_selected()?)?;
+        let raw = selection.encoded()?;
+        let path = S25J5Selection::path();
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => l::need(l::read(&path, 8192)?.as_slice() == raw)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => l::write(&path, &raw)?,
+            Err(_) => return Err(Error::StorageUnavailable),
+        }
+        self.owner_worker = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&selection.worker)
+            .map_err(|_| Error::StorageUnavailable)?;
+        l::need(self.s25_j5_worker_selected()?)
+    }
+    pub(super) fn install_s25_j5_retained_worker(
+        &mut self,
+        selection: &S25J5Selection,
+    ) -> Result<()> {
+        selection.validate_parent(self)?;
+        l::need(
+            self.publication_serial == 2
+                && self.s25_j4_worker_selected()?
+                && l::read(&S25J5Selection::path(), 8192)?.as_slice() == selection.encoded()?,
+        )?;
+        self.owner_worker = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&selection.worker)
+            .map_err(|_| Error::StorageUnavailable)?;
+        l::need(self.s25_j5_worker_selected()?)
+    }
+    pub(super) fn s25_j5_worker_selected(&self) -> Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+        if self.sender.work != Path::new(l::PRIVATE_S25).join("p/send") {
+            return Ok(false);
+        }
+        match std::fs::symlink_metadata(S25J5Selection::path()) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(_) => return Err(Error::StorageUnavailable),
+            Ok(_) => (),
+        }
+        let selection = S25J5Selection::retained()?;
+        let held = self
+            .owner_worker
+            .metadata()
+            .map_err(|_| Error::StorageUnavailable)?;
+        let named =
+            std::fs::symlink_metadata(&selection.worker).map_err(|_| Error::StorageUnavailable)?;
+        Ok(held.dev() == named.dev() && held.ino() == named.ino())
+    }
+    pub(super) fn install_s25_j6_worker(&mut self, selection: &S25J6Selection) -> Result<()> {
+        selection.validate_parent(self)?;
+        l::need(self.publication_serial == 4 && self.s25_j5_worker_selected()?)?;
+        let raw = selection.encoded()?;
+        let path = S25J6Selection::path();
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => l::need(l::read(&path, 8192)?.as_slice() == raw)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => l::write(&path, &raw)?,
+            Err(_) => return Err(Error::StorageUnavailable),
+        }
+        self.owner_worker = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&selection.worker)
+            .map_err(|_| Error::StorageUnavailable)?;
+        l::need(self.s25_j6_worker_selected()?)
+    }
+    pub(super) fn install_s25_j6_retained_worker(
+        &mut self,
+        selection: &S25J6Selection,
+    ) -> Result<()> {
+        selection.validate_parent(self)?;
+        l::need(
+            self.publication_serial == 4
+                && self.s25_j5_worker_selected()?
+                && l::read(&S25J6Selection::path(), 8192)?.as_slice() == selection.encoded()?,
+        )?;
+        self.owner_worker = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&selection.worker)
+            .map_err(|_| Error::StorageUnavailable)?;
+        l::need(self.s25_j6_worker_selected()?)
+    }
+    pub(super) fn s25_j6_worker_selected(&self) -> Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+        if self.sender.work != Path::new(l::PRIVATE_S25).join("p/send") {
+            return Ok(false);
+        }
+        match std::fs::symlink_metadata(S25J6Selection::path()) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(_) => return Err(Error::StorageUnavailable),
+            Ok(_) => (),
+        }
+        let selection = S25J6Selection::retained()?;
+        let held = self
+            .owner_worker
+            .metadata()
+            .map_err(|_| Error::StorageUnavailable)?;
+        let named =
+            std::fs::symlink_metadata(&selection.worker).map_err(|_| Error::StorageUnavailable)?;
+        Ok(held.dev() == named.dev() && held.ino() == named.ino())
+    }
+    pub(super) fn check_j6_private_publication(
+        &self,
+        binding: &w::NativeBinding,
+        serial: u64,
+    ) -> Result<()> {
+        if self.s25_j6_worker_selected()? {
+            let selection = S25J6Selection::retained()?;
+            l::need(j6_private_publication_allowed(
+                &selection.parent,
+                binding,
+                serial,
+            ))?;
+        }
+        Ok(())
+    }
+    pub(super) fn native_stream_limit(&self) -> Result<u32> {
+        Ok(if self.s25_j6_worker_selected()? {
+            1_638_400
+        } else if self.s25_j5_worker_selected()? {
+            1_572_864
+        } else {
+            1_500_000
+        })
+    }
+    pub(super) fn s25_j4_worker_selected(&self) -> Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+        if self.sender.work != Path::new(l::PRIVATE_S25).join("p/send") {
+            return Ok(false);
+        }
+        match std::fs::symlink_metadata(S25J4Selection::path()) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(_) => return Err(Error::StorageUnavailable),
+            Ok(_) => (),
+        }
+        let selection = S25J4Selection::retained()?;
+        let held = self
+            .owner_worker
+            .metadata()
+            .map_err(|_| Error::StorageUnavailable)?;
+        let named =
+            std::fs::symlink_metadata(&selection.worker).map_err(|_| Error::StorageUnavailable)?;
+        Ok(held.dev() == named.dev() && held.ino() == named.ino())
+    }
+    pub(super) fn s25_j4_owner_capture(&self, dir: &Path, role: u8) -> Result<PathBuf> {
+        if role != 2
+            || dir != self.sender.work.join("native-2")
+            || !self.s25_j4_worker_selected()?
+        {
+            return Ok(dir.to_path_buf());
+        }
+        let selection = S25J4Selection::retained()?;
+        selection.validate_pending(self)?;
+        let retry = dir.join("owner-2-s25-j4-01");
+        self.sender.private_dir(&retry)?;
+        Ok(retry)
+    }
+
     pub(super) fn has_prospective_native_operation(
         &self,
         binding: &w::NativeBinding,
@@ -1320,5 +1830,101 @@ mod tests {
             "S23_RESUME_GUARDS_COMPONENT=PASS changed_parent=refused signed_fence=refused selection_unchanged=true accounting_unchanged=true"
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod j6_completion_scope_tests {
+    use super::*;
+    #[test]
+    fn final_capture_permits_only_five_read_operations() {
+        let root = Path::new(l::PRIVATE_S25).join("p");
+        assert!(final_observation_context(
+            &root.join("send"),
+            &root.join("financial-services-10")
+        ));
+        assert!(!final_observation_context(
+            &root.join("send"),
+            &root.join("financial-services-09")
+        ));
+        assert!(!final_observation_context(
+            &root.join("recv"),
+            &root.join("financial-services-10")
+        ));
+        assert!(final_observation_context(
+            &root.join("send"),
+            &root.join("financial-services-11")
+        ));
+        assert_eq!(
+            final_observation_carrier(&root.join("financial-services-10")),
+            Some("isolated-local-carrier-08")
+        );
+        assert_eq!(
+            final_observation_carrier(&root.join("financial-services-11")),
+            Some("isolated-local-carrier-09")
+        );
+        assert!(final_observation_context(
+            &root.join("send"),
+            &root.join("financial-services-12")
+        ));
+        assert_eq!(
+            final_observation_carrier(&root.join("financial-services-12")),
+            Some("isolated-local-carrier-10")
+        );
+        assert!(final_observation_context(
+            &root.join("send"),
+            &root.join("financial-services-13")
+        ));
+        assert_eq!(
+            final_observation_carrier(&root.join("financial-services-13")),
+            Some("isolated-local-carrier-11")
+        );
+        assert!(final_observation_context(
+            &root.join("send"),
+            &root.join("financial-services-14")
+        ));
+        assert_eq!(
+            final_observation_carrier(&root.join("financial-services-14")),
+            Some("isolated-local-carrier-12")
+        );
+        assert!(final_observation_carrier(&root.join("financial-services-15")).is_none());
+        for op in 0u8..=u8::MAX {
+            assert_eq!(
+                final_observation_operation_allowed(op),
+                [1, 2, 21, 23, 24].contains(&op)
+            );
+        }
+    }
+    #[test]
+    fn j6_retained_gate_permits_only_private_native5_and6() {
+        let parent = w::NativeBinding {
+            parent: [1; 32],
+            head: [2; 32],
+            private_manifest: [3; 32],
+            public_record: [4; 32],
+            command: [5; 32],
+            command_kind: 1,
+            archive_digest: [6; 32],
+            archive_length: 1_355_401,
+        };
+        let mut next = parent.clone();
+        next.parent = parent.head;
+        next.head = [7; 32];
+        assert!(j6_private_publication_allowed(&parent, &next, 5));
+        assert!(j6_private_publication_allowed(&parent, &next, 6));
+        for serial in [0, 1, 2, 3, 4, 7, u64::MAX] {
+            assert!(!j6_private_publication_allowed(&parent, &next, serial));
+        }
+        next.command_kind = 2;
+        assert!(!j6_private_publication_allowed(&parent, &next, 5));
+        next.command_kind = 1;
+        next.public_record = [8; 32];
+        assert!(!j6_private_publication_allowed(&parent, &next, 5));
+        for op in [17, 18, 19, 20, 22, 25, 32, 33, 34, 35] {
+            assert!(!j6_service_operation_allowed(op));
+        }
+        for op in [1, 2, 3, 4, 21, 23, 24] {
+            assert!(j6_service_operation_allowed(op));
+        }
     }
 }

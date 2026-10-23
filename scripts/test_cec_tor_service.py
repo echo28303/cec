@@ -449,6 +449,77 @@ class ServiceBoundaryTests(unittest.TestCase):
         self.assertEqual(len(list((self.state / 'service-v2-authority-config').glob('*.torrc'))), 4)
         self.assertTrue(all('AuthDirTestReachability 0' in p.read_text() for p in nodes.glob('*a/torrc')))
 
+    def test_s25_stable_revision_preserves_gen3_and_only_changes_four_authorities(self):
+        for mutation in ('valid', 'uptime', 'existing-mtbf'):
+            with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                root.chmod(0o700)
+                nodes = root / 'net/nodes'
+                nodes.mkdir(parents=True, mode=0o700)
+                (root / 'client').mkdir(mode=0o700)
+                (root / 'topology.py').write_text('retained topology')
+                common = ('Sandbox 1\nUseDefaultFallbackDirs 0\nServerDNSResolvConfFile /dev/null\n'
+                          'TestingTorNetwork 1\n')
+                for name in ('000a','001a','002a','003a','004r','005r','006r','007c','008h'):
+                    node = nodes / name
+                    node.mkdir(mode=0o700)
+                    extra = ''
+                    if name.endswith('a'):
+                        extra = ('AssumeReachable 1\nAuthDirTestReachability 0\n'
+                                 'AuthDirVoteStableGuaranteeMinUptime 0\n')
+                        if mutation == 'uptime':
+                            extra = extra.replace('MinUptime 0', 'MinUptime 1')
+                        if mutation == 'existing-mtbf':
+                            extra += 'AuthDirVoteStableGuaranteeMTBF 5 days\n'
+                    (node / 'torrc').write_text(common + extra)
+                paths = [root / 'topology.py', *sorted(nodes.glob('*/torrc'))]
+                before = {path: path.read_bytes() for path in paths}
+                hashes = {str(path.relative_to(root)): hashlib.sha256(raw).hexdigest()
+                          for path, raw in before.items()}
+                for filename in ('service-config.json','service-config-v2.json','service-config-v3.json'):
+                    (root / filename).write_text(json.dumps(hashes))
+                old_pin = (root / 'service-config-v3.json').read_bytes()
+                with patch.object(service.tor, 'RUN', root), patch.object(service.subprocess, 'run'):
+                    with self.assertRaisesRegex(RuntimeError, 'TOR_S25_STABLE_PROFILE'):
+                        service.pinned_configuration(True, 4)
+                    if mutation != 'valid':
+                        with self.assertRaisesRegex(RuntimeError, 'TOR_TEST_AUTHORITY_CONFIG'):
+                            service.pinned_configuration(True, 4, s25_stable_prepare=True)
+                        self.assertEqual(before, {path:path.read_bytes() for path in paths})
+                        self.assertFalse((root / 'service-config-v4.json').exists())
+                        continue
+                    service.pinned_configuration(True, 4, s25_stable_prepare=True)
+                    service.pinned_configuration(False, 4)
+                    self.assertEqual((root / 'service-config-v3.json').read_bytes(), old_pin)
+                    for index, authority in enumerate(sorted(nodes.glob('*a/torrc'))):
+                        self.assertEqual((root / 'service-v3-authority-config' / f'{index:02}.torrc').read_bytes(), before[authority])
+                    for path in paths:
+                        suffix = b'AuthDirVoteStableGuaranteeMTBF 0\n' if path.parent.name.endswith('a') else b''
+                        self.assertEqual(path.read_bytes(), before[path] + suffix)
+                    changed = nodes / '000a/torrc'
+                    changed.write_bytes(changed.read_bytes() + b'UseEntryGuards 0\n')
+                    with self.assertRaisesRegex(RuntimeError, 'TOR_SERVICE_CONFIG_CHANGED'):
+                        service.pinned_configuration(False, 4)
+
+    def test_s25_config4_is_exact_control07_with_unchanged_finite_limits(self):
+        arguments = dict(seconds=1800, prepare=False, control_name='service-control-07',
+            mapping_generation=1, config_generation=4, inside_namespace=True, s25_retained=True)
+        with patch.object(service, 's25_retained_identity') as retained:
+            service.checked_lifetime(**arguments)
+            retained.assert_called_once_with(service.tor.RUN, 'service-control-07')
+            service.checked_lifetime(**(arguments | {'seconds':60, 'prepare':True}))
+            service.checked_lifetime(**(arguments | {'control_name':'service-control-08'}))
+            for change in ({'control_name':'service-control-08','seconds':60,'prepare':True},
+                           {'control_name':'service-control-08','config_generation':3}):
+                with self.subTest(change=change), self.assertRaisesRegex(RuntimeError, 'TOR_S25_RETAINED_PROFILE'):
+                    service.checked_lifetime(**(arguments | change))
+            for change in ({'control_name':'service-control-06'}, {'config_generation':3},
+                           {'seconds':1801}, {'mapping_generation':2},
+                           {'seconds':1800,'prepare':True}):
+                with self.subTest(change=change), self.assertRaisesRegex(RuntimeError, 'TOR_S25_RETAINED_PROFILE'):
+                    service.checked_lifetime(**(arguments | change))
+            service.checked_lifetime(**(arguments | {'control_name':'service-control-06','config_generation':3}))
+
     def test_control_reply_accepts_fragmentation_and_refuses_error_or_bound(self):
         stream = Mock()
         stream.recv.side_effect = [b'2', b'50 O', b'K\r\n']

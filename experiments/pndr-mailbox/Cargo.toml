@@ -61,3 +61,7 @@ required-features = ["s13-coordinator"]
 name = "s17-coordinator"
 path = "src/bin/s17-coordinator.rs"
 required-features = ["s13-coordinator"]
+
+[[bin]]
+name = "pndr-s25-transport-reenrollment"
+path = "src/bin/pndr-s25-transport-reenrollment.rs"

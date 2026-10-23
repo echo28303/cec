@@ -264,19 +264,79 @@ pub fn connect_owner_nonblocking(endpoint: &Path) -> Result<UnixStream> {
     validate_endpoint(endpoint)?;
     connect_selected(endpoint)
 }
+/// Owner startup selects the reviewed archive codec together with the pinned
+/// coordinator/owner worker. A candidate cannot select or widen these bounds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ArchiveCodec {
+    #[default]
+    J3,
+    J4,
+    J5,
+    J6,
+}
+impl ArchiveCodec {
+    /// Exact plaintext ceiling of the explicitly selected owner codec.
+    pub fn raw_archive_limit(self) -> u64 {
+        match self {
+            Self::J3 => 1_300_000,
+            Self::J4 => 1_304_372,
+            Self::J5 => 1_367_352,
+            Self::J6 => 1_516_887,
+        }
+    }
+    /// Conservative sealed-stream bound used by complete workflow admission.
+    /// Actual owner sealing independently enforces this same selected limit.
+    pub fn sealed_stream_limit(self) -> u64 {
+        match self {
+            Self::J3 | Self::J4 => 1_500_000,
+            Self::J5 => 1_572_864,
+            Self::J6 => 1_638_400,
+        }
+    }
+    fn check_archive_admission(self, archive_length: u64, descriptor_length: usize) -> Result<()> {
+        // Existing J3/J4/J5 and explicitly approved J6 plaintext bounds retain
+        // the unchanged 4096-byte descriptor. The actual owner codec enforces
+        // its selected sealed-stream bound; this is not a provider
+        // storage, funding, or ordinary-payment admission grant.
+        if archive_length == 0
+            || archive_length > self.raw_archive_limit()
+            || descriptor_length == 0
+            || descriptor_length > 4096
+        {
+            return Err(Error::Guarded);
+        }
+        Ok(())
+    }
+}
 pub struct UnixTransport {
     endpoint: PathBuf,
     capacity: Capacity,
+    archive_codec: ArchiveCodec,
 }
 impl UnixTransport {
     pub fn new(endpoint: &Path) -> Result<Self> {
         Self::new_for_capacity(endpoint, Capacity::Legacy)
     }
     pub fn new_for_capacity(endpoint: &Path, capacity: Capacity) -> Result<Self> {
+        Self::new_for_capacity_with_archive_codec(endpoint, capacity, ArchiveCodec::J3)
+    }
+    pub fn new_for_capacity_with_archive_codec(
+        endpoint: &Path,
+        capacity: Capacity,
+        archive_codec: ArchiveCodec,
+    ) -> Result<Self> {
         validate_endpoint(endpoint)?;
+        if matches!(
+            archive_codec,
+            ArchiveCodec::J4 | ArchiveCodec::J5 | ArchiveCodec::J6
+        ) && capacity != Capacity::S18LabV1
+        {
+            return Err(Error::Guarded);
+        }
         Ok(Self {
             endpoint: endpoint.to_path_buf(),
             capacity,
+            archive_codec,
         })
     }
     fn request(&self, op: u8, body: &[u8]) -> Result<Vec<u8>> {
@@ -388,6 +448,10 @@ fn selected_exchange(
     Ok(out)
 }
 impl Transport for UnixTransport {
+    fn check_archive_admission(&self, archive_length: u64, descriptor_length: usize) -> Result<()> {
+        self.archive_codec
+            .check_archive_admission(archive_length, descriptor_length)
+    }
     fn observe(&self, challenge: Id, floors: [Floor; 2]) -> [Result<Observation>; 2] {
         let mut request = challenge.to_vec();
         for floor in floors {
@@ -429,6 +493,7 @@ impl Transport for UnixTransport {
         descriptor: &[u8],
         archive: &[u8],
     ) -> Result<Publication> {
+        self.check_archive_admission(archive.len() as u64, descriptor.len())?;
         if descriptor.is_empty() || descriptor.len() > 24576 || archive.len() > 64 * 1024 * 1024 {
             return Err(Error::Protocol);
         }
@@ -594,6 +659,251 @@ mod tests {
             let _ = fs::remove_file(self.0.join("c.sock"));
             let _ = fs::remove_dir(&self.0);
         }
+    }
+
+    #[test]
+    fn archive_admission_preserves_j3_and_requires_explicit_bounded_j4() {
+        // C: codec admission boundaries, not native financial verification.
+        let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "pndr-codec-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let scratch = Scratch(root);
+        let endpoint = scratch.0.join("c.sock");
+        let listener = UnixListener::bind(&endpoint).unwrap();
+        fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let legacy = UnixTransport::new(&endpoint).unwrap();
+        assert_eq!(legacy.archive_codec, ArchiveCodec::J3);
+        for capacity in [Capacity::Legacy, Capacity::S18LabV1] {
+            let original = UnixTransport::new_for_capacity(&endpoint, capacity).unwrap();
+            assert_eq!(original.archive_codec, ArchiveCodec::J3);
+            assert_eq!(original.check_archive_admission(1_300_000, 4096), Ok(()));
+            assert_eq!(
+                original.check_archive_admission(1_300_001, 4096),
+                Err(Error::Guarded)
+            );
+            assert_eq!(
+                original.check_archive_admission(1_302_984, 1537),
+                Err(Error::Guarded)
+            );
+        }
+        assert!(matches!(
+            UnixTransport::new_for_capacity_with_archive_codec(
+                &endpoint,
+                Capacity::Legacy,
+                ArchiveCodec::J4
+            ),
+            Err(Error::Guarded)
+        ));
+        let selected = UnixTransport::new_for_capacity_with_archive_codec(
+            &endpoint,
+            Capacity::S18LabV1,
+            ArchiveCodec::J4,
+        )
+        .unwrap();
+        assert_eq!(selected.check_archive_admission(1_302_984, 1537), Ok(()));
+        assert_eq!(selected.check_archive_admission(1_304_372, 4096), Ok(()));
+        assert_eq!(
+            selected.check_archive_admission(1_304_373, 4096),
+            Err(Error::Guarded)
+        );
+        for codec in [ArchiveCodec::J3, ArchiveCodec::J4] {
+            for lengths in [(0, 1), (1, 0), (1, 4097)] {
+                assert_eq!(
+                    codec.check_archive_admission(lengths.0, lengths.1),
+                    Err(Error::Guarded)
+                );
+            }
+        }
+        // Even direct transport publication refuses before touching a provider.
+        // The authority and joint-head additionally enforce this same pure
+        // admission before a new publication WAL can be retained.
+        let archive = vec![0u8; 1_304_373];
+        let binding = NativeBinding {
+            parent: [0; 32],
+            head: [1; 32],
+            private_manifest: [2; 32],
+            public_record: [3; 32],
+            command: [4; 32],
+            command_kind: 1,
+            archive_digest: [5; 32],
+            archive_length: archive.len() as u64,
+        };
+        assert!(matches!(
+            selected.publish(&binding, &[0; 1537], &archive),
+            Err(Error::Guarded)
+        ));
+        assert!(matches!(
+            legacy.publish(&binding, &[0; 1537], &archive),
+            Err(Error::Guarded)
+        ));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn archive_admission_j5_is_explicit_and_preserves_predecessor_bounds() {
+        // C: selected codec boundaries, not financial/protection evidence.
+        let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "pndr-j5-codec-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let scratch = Scratch(root);
+        let endpoint = scratch.0.join("c.sock");
+        let listener = UnixListener::bind(&endpoint).unwrap();
+        fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let original = UnixTransport::new_for_capacity(&endpoint, Capacity::S18LabV1).unwrap();
+        assert_eq!(original.archive_codec, ArchiveCodec::J3);
+        for codec in [ArchiveCodec::J3, ArchiveCodec::J4] {
+            let old = UnixTransport::new_for_capacity_with_archive_codec(
+                &endpoint,
+                Capacity::S18LabV1,
+                codec,
+            )
+            .unwrap();
+            assert_eq!(
+                old.check_archive_admission(codec.raw_archive_limit(), 4096),
+                Ok(())
+            );
+            assert_eq!(
+                old.check_archive_admission(codec.raw_archive_limit() + 1, 4096),
+                Err(Error::Guarded)
+            );
+            assert_eq!(
+                old.check_archive_admission(1_322_851, 1537),
+                Err(Error::Guarded)
+            );
+            assert_eq!(codec.sealed_stream_limit(), 1_500_000);
+        }
+        assert!(matches!(
+            UnixTransport::new_for_capacity_with_archive_codec(
+                &endpoint,
+                Capacity::Legacy,
+                ArchiveCodec::J5,
+            ),
+            Err(Error::Guarded)
+        ));
+        let selected = UnixTransport::new_for_capacity_with_archive_codec(
+            &endpoint,
+            Capacity::S18LabV1,
+            ArchiveCodec::J5,
+        )
+        .unwrap();
+        assert_eq!(ArchiveCodec::J5.raw_archive_limit(), 1_367_352);
+        assert_eq!(ArchiveCodec::J5.sealed_stream_limit(), 1_572_864);
+        assert_eq!(selected.check_archive_admission(1_322_851, 1537), Ok(()));
+        assert_eq!(selected.check_archive_admission(1_367_352, 4096), Ok(()));
+        for (archive, descriptor) in [(1_367_353, 4096), (1, 4097), (0, 1), (1, 0)] {
+            assert_eq!(
+                selected.check_archive_admission(archive, descriptor),
+                Err(Error::Guarded)
+            );
+        }
+        let archive = vec![0u8; 1_367_353];
+        let binding = NativeBinding {
+            parent: [0; 32],
+            head: [1; 32],
+            private_manifest: [2; 32],
+            public_record: [3; 32],
+            command: [4; 32],
+            command_kind: 2,
+            archive_digest: [5; 32],
+            archive_length: archive.len() as u64,
+        };
+        assert!(matches!(
+            selected.publish(&binding, &[0; 1537], &archive),
+            Err(Error::Guarded)
+        ));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn archive_admission_j6_is_explicit_and_preserves_predecessor_bounds() {
+        // C: pure codec admission and refusal before provider contact.
+        let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "pndr-j6-codec-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let scratch = Scratch(root);
+        let endpoint = scratch.0.join("c.sock");
+        let listener = UnixListener::bind(&endpoint).unwrap();
+        fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            UnixTransport::new_for_capacity(&endpoint, Capacity::S18LabV1)
+                .unwrap()
+                .archive_codec,
+            ArchiveCodec::J3
+        );
+        for codec in [ArchiveCodec::J3, ArchiveCodec::J4, ArchiveCodec::J5] {
+            assert_eq!(
+                codec.check_archive_admission(codec.raw_archive_limit(), 4096),
+                Ok(())
+            );
+            assert_eq!(
+                codec.check_archive_admission(codec.raw_archive_limit() + 1, 4096),
+                Err(Error::Guarded)
+            );
+            assert_eq!(
+                codec.check_archive_admission(1_516_887, 1537),
+                Err(Error::Guarded)
+            );
+        }
+        assert!(matches!(
+            UnixTransport::new_for_capacity_with_archive_codec(
+                &endpoint,
+                Capacity::Legacy,
+                ArchiveCodec::J6,
+            ),
+            Err(Error::Guarded)
+        ));
+        let selected = UnixTransport::new_for_capacity_with_archive_codec(
+            &endpoint,
+            Capacity::S18LabV1,
+            ArchiveCodec::J6,
+        )
+        .unwrap();
+        assert_eq!(ArchiveCodec::J6.raw_archive_limit(), 1_516_887);
+        assert_eq!(ArchiveCodec::J6.sealed_stream_limit(), 1_638_400);
+        assert_eq!(selected.check_archive_admission(1_516_887, 4096), Ok(()));
+        for (archive, descriptor) in [(1_516_888, 4096), (1, 4097), (0, 1), (1, 0)] {
+            assert_eq!(
+                selected.check_archive_admission(archive, descriptor),
+                Err(Error::Guarded)
+            );
+        }
+        let archive = vec![0u8; 1_516_888];
+        let binding = NativeBinding {
+            parent: [0; 32],
+            head: [1; 32],
+            private_manifest: [2; 32],
+            public_record: [3; 32],
+            command: [4; 32],
+            command_kind: 2,
+            archive_digest: [5; 32],
+            archive_length: archive.len() as u64,
+        };
+        assert!(matches!(
+            selected.publish(&binding, &[0; 1537], &archive),
+            Err(Error::Guarded)
+        ));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 
     #[test]

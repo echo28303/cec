@@ -29,6 +29,7 @@ pub(crate) struct PndrProofIntent {
     context: PaymentContext,
     genesis: Id,
     generations: [u64; 2],
+    signing_deadline: Option<std::time::Instant>,
 }
 pub(crate) struct PndrProofResult {
     row: SignedOutboxData,
@@ -95,6 +96,14 @@ impl rand_core_10::TryRng for FixtureBuildRng {
     }
 }
 impl PndrProofIntent {
+    /// The actor mints this bounded job only after current policy validation.
+    /// Contact mutation stays fenced until this job is reconciled.
+    pub(crate) fn prove_current(self, crypto: &NativeCrypto) -> Result<PndrProofResult> {
+        if self.signing_deadline.is_none() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.prove(crypto)
+    }
     pub(crate) fn command_id(&self) -> Id {
         self.request.id
     }
@@ -274,12 +283,24 @@ impl PndrProofIntent {
             .iter()
             .map(|i| SpendAuthorizingKey::from(&i.spending_key))
             .collect::<Vec<_>>();
+        if self
+            .signing_deadline
+            .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
         let preview = proven
             .clone()
             .apply_signatures(&mut rng, [0; 32], &keys)
             .map_err(|_| WalletError::Crypto)?;
         let digest =
             public::authorization_digest(&effects, preview.authorization().proof().as_ref());
+        if self
+            .signing_deadline
+            .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
         let signed = proven
             .apply_signatures(&mut rng, digest, &keys)
             .map_err(|_| WalletError::Crypto)?;
@@ -324,6 +345,125 @@ impl PndrProofIntent {
 }
 
 impl WalletV2 {
+    /// A durable owner-runtime dispatch record is conservative: even a crash
+    /// between this record and worker delivery forbids reconstruction/reproof.
+    /// This history is selected and retained in the encrypted financial archive.
+    pub(crate) fn pndr_owner_proof_dispatched(&mut self, command: Id) -> Result<bool> {
+        self.store.pndr_workflow_proof_dispatched(&command)
+    }
+    pub(crate) fn pndr_mark_owner_proof_dispatch(
+        &mut self,
+        owner_command: [u8; 16],
+        command: Id,
+    ) -> Result<()> {
+        let operation = self
+            .store
+            .pndr_workflow_operation(&owner_command)?
+            .ok_or(WalletError::UnknownOperation)?;
+        if operation.native_command != command
+            || self.pndr_owner_proof_dispatched(command)?
+            || self.store.pndr_send_request(&command)?.is_none()
+            || self.store.pndr_outbox(&command)?.is_some()
+            || !matches!(
+                self.store.intent_state(&command)?,
+                Some(IntentState::Prepared)
+            )
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.store
+            .pndr_workflow_mark_proof_dispatch(owner_command, command)
+    }
+    /// Only an existing exact S25 confirmation may recover an undispatched
+    /// unsigned reservation. Native-only commands are never adopted here.
+    pub(crate) fn pndr_resume_owner_contact_send(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        operation: &crate::wallet_store::pndr_workflow_store::WorkflowOperation,
+        request: &PaymentRequest,
+        recipient: &CheckedReceivingPolicy,
+        sender: &CheckedReceivingPolicy,
+        trusted_now: u64,
+        memo: &[u8],
+    ) -> Result<PndrProofIntent> {
+        let command = operation.native_command;
+        if self
+            .store
+            .pndr_workflow_operation(&operation.command)?
+            .as_ref()
+            != Some(operation)
+            || self.pndr_owner_proof_dispatched(command)?
+            || self.store.pndr_send_request(&command)?.is_none()
+            || self.store.pndr_outbox(&command)?.is_some()
+            || !matches!(
+                self.store.intent_state(&command)?,
+                Some(IntentState::Prepared)
+            )
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        // This existing retained branch compares every signed policy, key,
+        // context, amount, fee and memo byte; it cannot reserve a second intent.
+        if !matches!(
+            self.pndr_begin_contact_send(
+                view,
+                command,
+                request,
+                recipient,
+                sender,
+                trusted_now,
+                memo,
+            )?,
+            PndrBegin::Retained
+        ) {
+            return Err(WalletError::Artifact);
+        }
+        let saved = self
+            .store
+            .pndr_send_request(&command)?
+            .ok_or(WalletError::Artifact)?;
+        self.pndr_validate_saved_creation(&saved, trusted_now)?;
+        self.refresh_view(view)?;
+        let context = self.pndr_context(view)?;
+        let ProofIntent {
+            request: intent,
+            inputs,
+            mut outputs,
+            context,
+            ..
+        } = self.rebuild_reserved_in_context(view, command, context)?;
+        if intent.original.is_some()
+            || intent.amount != request.amount
+            || intent.receiver.as_slice() != request.receiver.to_raw_address_bytes()
+            || saved.fee != context.fee
+            || saved.memo != memo
+        {
+            return Err(WalletError::Artifact);
+        }
+        let total = inputs.iter().try_fold(0u128, |total, input| {
+            total
+                .checked_add(u128::from(input.note.value().inner()))
+                .ok_or(WalletError::Arithmetic)
+        })?;
+        if total != u128::from(intent.amount) + u128::from(intent.change) + u128::from(context.fee)
+        {
+            return Err(WalletError::Artifact);
+        }
+        let recipient_context =
+            nd1::Context::decode(&saved.recipient_context).map_err(|_| WalletError::Artifact)?;
+        let sender_context =
+            nd1::Context::decode(&saved.change_context).map_err(|_| WalletError::Artifact)?;
+        outputs[0].memo[..saved.memo.len()].copy_from_slice(&saved.memo);
+        Ok(PndrProofIntent {
+            request: intent,
+            inputs,
+            outputs,
+            context,
+            genesis: view.genesis_hash(),
+            generations: [recipient_context.generation(), sender_context.generation()],
+            signing_deadline: None,
+        })
+    }
     /// One authenticated 1->2 local rotation selects the new contact floor and
     /// both delivery purposes in a single native private-index publication.
     pub(crate) fn pndr_rotate_contact_with_grants(
@@ -433,8 +573,21 @@ impl WalletV2 {
         sender: &CheckedReceivingPolicy,
         trusted_now: u64,
     ) -> Result<PndrBegin> {
+        self.pndr_begin_contact_send(view, command, request, recipient, sender, trusted_now, &[])
+    }
+    pub(crate) fn pndr_begin_contact_send(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        command: Id,
+        request: &PaymentRequest,
+        recipient: &CheckedReceivingPolicy,
+        sender: &CheckedReceivingPolicy,
+        trusted_now: u64,
+        memo: &[u8],
+    ) -> Result<PndrBegin> {
         let context = self.pndr_context(view)?;
         if request.amount == 0
+            || memo.len() > 512
             || request.network != context.network_id
             || request.receiver.to_raw_address_bytes() != recipient.destination()
         {
@@ -477,6 +630,7 @@ impl WalletV2 {
             recipient_context: recipient.context().encode().to_vec(),
             change_context: sender.context().encode().to_vec(),
             amount: request.amount,
+            memo: memo.to_vec(),
             fee: context.fee,
             checked_at: trusted_now,
             recipient_until: recipient.valid_until(),
@@ -524,7 +678,8 @@ impl WalletV2 {
             self.store
                 .pndr_reserve_send(selected.request, &data, selected.receipt_limit)?;
         let fvk = crate::retained_viewing_key(&self.spending_key()?);
-        let outputs = outputs(&intent, &fvk)?;
+        let mut outputs = outputs(&intent, &fvk)?;
+        outputs[0].memo[..memo.len()].copy_from_slice(memo);
         Ok(PndrBegin::Proof(PndrProofIntent {
             request: intent,
             inputs: selected.inputs,
@@ -535,7 +690,38 @@ impl WalletV2 {
                 recipient.context().generation(),
                 sender.context().generation(),
             ],
+            signing_deadline: None,
         }))
+    }
+    /// Before dispatching a proof worker, re-read the durable policy/floors and
+    /// restrict its signing deadline to the remaining authenticated lifetime.
+    /// The owner must prevent contact mutations until the result is reconciled.
+    pub(crate) fn pndr_prepare_current_proof(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        intent: &mut PndrProofIntent,
+        trusted_now: u64,
+        deadline: std::time::Instant,
+    ) -> Result<()> {
+        self.pndr_check_proof_intent(view, intent, trusted_now)?;
+        let request = self
+            .store
+            .pndr_send_request(&intent.request.id)?
+            .ok_or(WalletError::Artifact)?;
+        let remaining = request
+            .recipient_until
+            .min(request.sender_until)
+            .checked_sub(trusted_now)
+            .filter(|n| *n > 0)
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let policy_deadline = std::time::Instant::now()
+            .checked_add(Duration::from_secs(remaining))
+            .ok_or(WalletError::Limit)?;
+        if std::time::Instant::now() >= deadline {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        intent.signing_deadline = Some(deadline.min(policy_deadline));
+        Ok(())
     }
     /// Synchronous proof/signing owns the actor borrow while current persisted
     /// contact floors/time are checked; detached intents cannot sign themselves.
@@ -546,6 +732,15 @@ impl WalletV2 {
         intent: PndrProofIntent,
         trusted_now: u64,
     ) -> Result<PndrProofResult> {
+        self.pndr_check_proof_intent(view, &intent, trusted_now)?;
+        intent.prove(crypto)
+    }
+    fn pndr_check_proof_intent(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        intent: &PndrProofIntent,
+        trusted_now: u64,
+    ) -> Result<()> {
         let context = self.pndr_context(view)?;
         let request = self
             .store
@@ -559,7 +754,7 @@ impl WalletV2 {
         }
         self.pndr_validate_saved_creation(&request, trusted_now)?;
         self.refresh_view(view)?;
-        intent.prove(crypto)
+        Ok(())
     }
     pub(crate) fn pndr_commit_signed(
         &mut self,
@@ -623,6 +818,24 @@ impl WalletV2 {
         timeout: Duration,
         trusted_now: u64,
     ) -> Result<()> {
+        self.pndr_seal_outbox_with_policy(
+            view,
+            command,
+            worker,
+            timeout,
+            trusted_now,
+            nd1::EnvelopePolicy::Legacy,
+        )
+    }
+    pub(crate) fn pndr_seal_outbox_with_policy(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        command: Id,
+        worker: &PinnedSealWorker,
+        timeout: Duration,
+        trusted_now: u64,
+        envelope_policy: nd1::EnvelopePolicy,
+    ) -> Result<()> {
         self.pndr_context(view)?;
         if self.store.pndr_frames(&command)?.is_some() {
             return Ok(());
@@ -656,8 +869,15 @@ impl WalletV2 {
                 .pndr_frame(&command, i, nd1::Purpose::Note)?
                 .is_none()
             {
-                let note = pndr_seal::seal(worker, public_key, package, &context, timeout)
-                    .map_err(|_| WalletError::Crypto)?;
+                let note = pndr_seal::seal_with_policy(
+                    worker,
+                    public_key,
+                    package,
+                    &context,
+                    timeout,
+                    envelope_policy,
+                )
+                .map_err(|_| WalletError::Crypto)?;
                 self.store.check_joint_selection(view.selection_hash())?;
                 self.store
                     .pndr_retain_frame(command, i, nd1::Purpose::Note, note.frame())?;
@@ -678,9 +898,15 @@ impl WalletV2 {
                     context.generation(),
                 )
                 .map_err(|_| WalletError::Artifact)?;
-                let later =
-                    pndr_seal::seal(worker, public_key, reference, &reference_context, timeout)
-                        .map_err(|_| WalletError::Crypto)?;
+                let later = pndr_seal::seal_with_policy(
+                    worker,
+                    public_key,
+                    reference,
+                    &reference_context,
+                    timeout,
+                    envelope_policy,
+                )
+                .map_err(|_| WalletError::Crypto)?;
                 self.store.check_joint_selection(view.selection_hash())?;
                 self.store.pndr_retain_frame(
                     command,

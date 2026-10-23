@@ -278,6 +278,12 @@ pub(crate) fn digest(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 pub(crate) fn parse_frame(bytes: &[u8]) -> Result<(&[u8], &[u8], &[u8])> {
+    parse_frame_bounded(bytes, PLAINTEXT_CAP)
+}
+// Only the explicit J6 piece entry points select the larger plaintext limit.
+// The encrypted-frame ceiling, header/AAD and primitive remain unchanged.
+const JOINT_V6_PIECE_PLAIN_CAP: usize = 15_226;
+fn parse_frame_bounded(bytes: &[u8], plaintext_cap: usize) -> Result<(&[u8], &[u8], &[u8])> {
     if !(HEADER + 16..=FRAME_CAP).contains(&bytes.len()) {
         return Err(Error::Bounds);
     }
@@ -287,7 +293,7 @@ pub(crate) fn parse_frame(bytes: &[u8]) -> Result<(&[u8], &[u8], &[u8])> {
         return Err(Error::Encoding);
     }
     let n = u32::from_be_bytes(r.array()?) as usize;
-    if !(16..=PLAINTEXT_CAP + 16).contains(&n) || HEADER.checked_add(n) != Some(bytes.len()) {
+    if !(16..=plaintext_cap + 16).contains(&n) || HEADER.checked_add(n) != Some(bytes.len()) {
         return Err(Error::Bounds);
     }
     Ok((&bytes[..HEADER], &bytes[22..HEADER], &bytes[HEADER..]))
@@ -296,6 +302,9 @@ pub(crate) fn encrypt(pk: &[u8], plaintext: &[u8], info: &[u8]) -> Result<Vec<u8
     if plaintext.len() > PLAINTEXT_CAP {
         return Err(Error::Bounds);
     }
+    encrypt_checked(pk, plaintext, info)
+}
+fn encrypt_checked(pk: &[u8], plaintext: &[u8], info: &[u8]) -> Result<Vec<u8>> {
     let pk = Pk::from_bytes(pk).map_err(|_| Error::Key)?;
     let (enc, mut ctx) =
         hpke::setup_sender::<ChaCha20Poly1305, HkdfSha256, XWing>(&OpModeS::Base, &pk, info)
@@ -311,6 +320,15 @@ pub(crate) fn encrypt(pk: &[u8], plaintext: &[u8], info: &[u8]) -> Result<Vec<u8
 }
 pub(crate) fn decrypt(key: &Secret, frame: &[u8], info: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     let (aad, enc, ct) = parse_frame(frame)?;
+    decrypt_checked(key, aad, enc, ct, info)
+}
+fn decrypt_checked(
+    key: &Secret,
+    aad: &[u8],
+    enc: &[u8],
+    ct: &[u8],
+    info: &[u8],
+) -> Result<Zeroizing<Vec<u8>>> {
     let sk = Sk::from_bytes(key.0.as_ref()).map_err(|_| Error::Key)?;
     let enc = <XWing as Kem>::EncappedKey::from_bytes(enc).map_err(|_| Error::Encoding)?;
     let mut ctx = hpke::setup_receiver::<ChaCha20Poly1305, HkdfSha256, XWing>(
@@ -332,6 +350,37 @@ pub(crate) fn decrypt(key: &Secret, frame: &[u8], info: &[u8]) -> Result<Zeroizi
         }
         Err(_) => Err(Error::Crypto),
     }
+}
+// These are not a general caller-selected capacity API: only the exact J6
+// piece purpose is admitted. Root capsules keep the legacy helpers and bounds.
+fn joint_v6_piece_info(info: &[u8]) -> Result<()> {
+    let prefix = b"CEC-PNDR-S12H-JOINT\x02";
+    let purpose = prefix.len() + 160;
+    if info.len() != purpose + 3 + 32 + 8
+        || !info.starts_with(prefix)
+        || info.get(purpose..purpose + 3) != Some([6, 6, 1].as_slice())
+    {
+        return Err(Error::Domain);
+    }
+    Ok(())
+}
+pub(crate) fn encrypt_joint_v6_piece(pk: &[u8], plaintext: &[u8], info: &[u8]) -> Result<Vec<u8>> {
+    joint_v6_piece_info(info)?;
+    if plaintext.len() > JOINT_V6_PIECE_PLAIN_CAP {
+        return Err(Error::Bounds);
+    }
+    let frame = encrypt_checked(pk, plaintext, info)?;
+    parse_frame_bounded(&frame, JOINT_V6_PIECE_PLAIN_CAP)?;
+    Ok(frame)
+}
+pub(crate) fn decrypt_joint_v6_piece(
+    key: &Secret,
+    frame: &[u8],
+    info: &[u8],
+) -> Result<Zeroizing<Vec<u8>>> {
+    joint_v6_piece_info(info)?;
+    let (aad, enc, ct) = parse_frame_bounded(frame, JOINT_V6_PIECE_PLAIN_CAP)?;
+    decrypt_checked(key, aad, enc, ct, info)
 }
 fn mac_state(key: &[u8], info: &[u8], frame: &[u8]) -> Result<Hmac<Sha256>> {
     if info.len() > 1024 || frame.len() > FRAME_CAP {

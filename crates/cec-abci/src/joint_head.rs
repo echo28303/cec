@@ -1917,6 +1917,18 @@ impl OpenedJointHead {
                 return Err(Error::Poisoned);
             }
             if let Some(archive) = &archive {
+                // A verifier token authenticates exact archive DATA, not the
+                // active transport's codec allowance. Check that policy before
+                // retaining an otherwise irreversible exact publication WAL.
+                match &self.publication {
+                    PublicationMode::Enrolled(authority)
+                    | PublicationMode::Recovering(authority) => {
+                        authority
+                            .check_archive_admission(archive)
+                            .map_err(publication_error)?;
+                    }
+                    _ => return Err(Error::Unsupported),
+                }
                 if prepared.binding.command_kind == 1 {
                     self.retain_private_publication(&prepared, archive)?;
                 } else if prepared.binding.command_kind == 2 {

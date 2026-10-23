@@ -124,6 +124,238 @@ impl Fixture {
             Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S21/attempt-01"),
         )
     }
+    /// Fresh S25 owner-actor qualification only. The ordinary S17 source loader
+    /// still independently verifies genesis/history; no S23 runtime is imported.
+    pub(crate) fn load_s25_runtime() -> Check<Self> {
+        Self::load_s25_runtime_mode(false)
+    }
+    /// Bounded continuation of the retained pre-coordinator enrollment failure.
+    /// No service setup, command admission, proof, release or actor restart is
+    /// admitted here; the S25 caller additionally audits the enrolled wallet.
+    pub(crate) fn load_s25_runtime_pre_coordinator() -> Check<Self> {
+        Self::load_s25_runtime_mode(true)
+    }
+    /// Same-attempt completed financial readback only. This selects existing
+    /// files and never admits enrollment, services, commands or monetary work.
+    pub(crate) fn load_s25_completed_readback() -> Check<Self> {
+        let root =
+            Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S25/attempt-01/offline");
+        for (variable, expected) in [
+            ("CEC_PNDR_S17_FIXTURE_DIRECTORY", root.join("source")),
+            ("CEC_PNDR_S17_CASE_DIRECTORY", root.join("cases")),
+        ] {
+            let selected = std::env::var_os(variable)
+                .map(PathBuf::from)
+                .ok_or("FIXTURE_ENVIRONMENT")?;
+            need(
+                selected == expected && selected.canonicalize().is_ok_and(|p| p == selected),
+                "S25_READBACK_SCOPE",
+            )?;
+        }
+        let cases = root.join("cases/runtime-api");
+        for required in [
+            cases.join("released-ready"),
+            cases.join("alice-owner-observe.json"),
+            cases.join("bob-owner-observe.json"),
+            root.join("source/offline-hop-0-candidate.bin"),
+            root.join("source/offline-hop-0-manifest.json"),
+        ] {
+            read_private(&required, 128 * 1024)?;
+        }
+        for absent in [
+            cases.join("complete"),
+            cases.join("readback-complete"),
+            root.join("a.sock"),
+            root.join("b.sock"),
+        ] {
+            need(
+                matches!(fs::symlink_metadata(absent),Err(e) if e.kind()==std::io::ErrorKind::NotFound),
+                "S25_READBACK_REQUIRES_STOPPED_OWNERS",
+            )?;
+        }
+        Self::load_mode_in_scope("runtime-api", true, root)
+    }
+    /// One explicit same-state continuation after request discovery failed and
+    /// before any monetary command. The caller audits retained native/workflow
+    /// state before opening either public owner actor.
+    pub(crate) fn load_s25_pre_payment_continuation(attempt: u8) -> Check<Self> {
+        let root =
+            Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S25/attempt-01/offline");
+        for (variable, expected) in [
+            ("CEC_PNDR_S17_FIXTURE_DIRECTORY", root.join("source")),
+            ("CEC_PNDR_S17_CASE_DIRECTORY", root.join("cases")),
+        ] {
+            let selected = std::env::var_os(variable)
+                .map(PathBuf::from)
+                .ok_or("FIXTURE_ENVIRONMENT")?;
+            need(
+                selected == expected && selected.canonicalize().is_ok_and(|p| p == selected),
+                "S25_PREPAYMENT_SCOPE",
+            )?;
+        }
+        let cases = root.join("cases/runtime-api");
+        for required in [
+            cases.join("originals-ready"),
+            cases.join("alice-owner-initial.json"),
+            cases.join("bob-owner-initial.json"),
+            root.join("p/bootstrap-ready"),
+            root.join("gateways-ready"),
+        ] {
+            read_private(&required, 128 * 1024)?;
+        }
+        match attempt {
+            1 => need(
+                matches!(std::fs::symlink_metadata(cases.join("prepayment-continuation-started")),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound),
+                "S25_PREPAYMENT_FIRST_CONTINUATION_ALREADY_STARTED",
+            )?,
+            2 | 3 => {
+                need(
+                    read_private(&cases.join("prepayment-continuation-started"), 64)?.as_slice()
+                        == b"S25_PRIVATE_PHASE_READY\n",
+                    "S25_PREPAYMENT_PRIOR_CONTINUATION_REQUIRED",
+                )?;
+                if attempt == 3 {
+                    need(
+                        read_private(&cases.join("prepayment-continuation-started-02"), 64)?
+                            .as_slice()
+                            == b"S25_PRIVATE_PHASE_READY\n",
+                        "S25_PREPAYMENT_PRIOR_CONTINUATION_REQUIRED",
+                    )?;
+                }
+            }
+            _ => return Err("S25_PREPAYMENT_CONTINUATION_SELECTOR"),
+        }
+        if attempt != 3 {
+            need(
+                matches!(fs::symlink_metadata(cases.join("prepayment-continuation-started-02")),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound),
+                "S25_PREPAYMENT_SECOND_CONTINUATION_ALREADY_STARTED",
+            )?;
+        }
+        // These gates precede any private wallet open. This is not a general
+        // resume selector after confirmation, proof or financial publication.
+        for absent in [
+            root.join("a.sock"),
+            root.join("b.sock"),
+            root.join("source/offline-hop-0-candidate.bin"),
+            root.join("source/offline-hop-0-manifest.json"),
+            cases.join("released-ready"),
+            cases.join("complete"),
+            cases.join("alice-owner-observe.json"),
+            cases.join("bob-owner-observe.json"),
+            cases.join("prepayment-continuation-complete"),
+            cases.join("prepayment-continuation-completed-02"),
+            cases.join("prepayment-continuation-started-03"),
+            cases.join("prepayment-continuation-completed-03"),
+        ] {
+            need(
+                matches!(fs::symlink_metadata(absent), Err(e) if e.kind() == std::io::ErrorKind::NotFound),
+                "S25_NOT_STOPPED_PREPAYMENT_STATE",
+            )?;
+        }
+        Self::load_mode_in_scope("runtime-api", true, root)
+    }
+    /// Stopped same-attempt metadata audit after the sole confirmation. This
+    /// opens the existing unpublished history and admits no actor or proof.
+    pub(crate) fn load_s25_retained_financial_audit() -> Check<Self> {
+        let root =
+            Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S25/attempt-01/offline");
+        for (variable, expected) in [
+            ("CEC_PNDR_S17_FIXTURE_DIRECTORY", root.join("source")),
+            ("CEC_PNDR_S17_CASE_DIRECTORY", root.join("cases")),
+        ] {
+            let selected = std::env::var_os(variable)
+                .map(PathBuf::from)
+                .ok_or("FIXTURE_ENVIRONMENT")?;
+            need(
+                selected == expected && selected.canonicalize().is_ok_and(|p| p == selected),
+                "S25_AUDIT_SCOPE",
+            )?;
+        }
+        let cases = root.join("cases/runtime-api");
+        need(
+            read_private(&cases.join("prepayment-continuation-started-03"), 64)?.as_slice()
+                == b"S25_PRIVATE_PHASE_READY\n",
+            "S25_AUDIT_RETAINED_CONFIRMED_ATTEMPT",
+        )?;
+        for absent in [
+            root.join("a.sock"),
+            root.join("b.sock"),
+            root.join("source/offline-hop-0-candidate.bin"),
+            root.join("source/offline-hop-0-manifest.json"),
+            cases.join("released-ready"),
+            cases.join("complete"),
+            cases.join("prepayment-continuation-completed-03"),
+            cases.join("alice-owner-observe.json"),
+            cases.join("bob-owner-observe.json"),
+        ] {
+            need(
+                matches!(fs::symlink_metadata(absent),Err(e) if e.kind()==std::io::ErrorKind::NotFound),
+                "S25_AUDIT_REQUIRES_STOPPED_UNRELEASED_STATE",
+            )?;
+        }
+        Self::load_mode_in_scope("runtime-api", true, root)
+    }
+    pub(crate) fn load_s25_confirmed_continuation() -> Check<Self> {
+        let root = Path::new(
+            "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S25/attempt-01/offline/cases/runtime-api",
+        );
+        for name in [
+            "financial-continuation-started-01",
+            "financial-continuation-completed-01",
+        ] {
+            need(
+                matches!(fs::symlink_metadata(root.join(name)),Err(e) if e.kind()==std::io::ErrorKind::NotFound),
+                "S25_CONFIRMED_CONTINUATION_ALREADY_SELECTED",
+            )?;
+        }
+        Self::load_s25_retained_financial_audit()
+    }
+    fn load_s25_runtime_mode(existing: bool) -> Check<Self> {
+        let root =
+            Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S25/attempt-01/offline");
+        for (variable, expected) in [
+            ("CEC_PNDR_S17_FIXTURE_DIRECTORY", root.join("source")),
+            ("CEC_PNDR_S17_CASE_DIRECTORY", root.join("cases")),
+        ] {
+            let selected = std::env::var_os(variable)
+                .map(PathBuf::from)
+                .ok_or("FIXTURE_ENVIRONMENT")?;
+            need(
+                selected == expected
+                    && selected
+                        .canonicalize()
+                        .is_ok_and(|canonical| canonical == selected),
+                "S25_OFFLINE_FIXTURE_SCOPE",
+            )?;
+        }
+        if existing {
+            let cases = root.join("cases/runtime-api");
+            for absent in [
+                root.join("coordinator.plan"),
+                root.join("source/offline-hop-0-candidate.bin"),
+                cases.join("originals-ready"),
+                cases.join("bob"),
+                cases.join("alice/role-2"),
+            ] {
+                need(
+                    matches!(fs::symlink_metadata(absent),Err(e) if e.kind()==std::io::ErrorKind::NotFound),
+                    "S25_NOT_PRE_COORDINATOR",
+                )?;
+            }
+            private_dir(&cases.join("alice/role-1"))?; // Retain the rejected replacement-key artifacts.
+            private_dir(&root.join("p"))?;
+            need(
+                fs::read_dir(root.join("p"))
+                    .map_err(|_| "S25_PRE_COORDINATOR_SCOPE")?
+                    .next()
+                    .is_none(),
+                "S25_NOT_PRE_COORDINATOR",
+            )?;
+        }
+        Self::load_mode_in_scope("runtime-api", existing, root)
+    }
     pub(crate) fn load_existing_named(name: &str) -> Check<Self> {
         Self::load_mode(name, true)
     }
@@ -629,7 +861,24 @@ impl Fixture {
         now: u64,
         until: u64,
     ) -> Check<crate::pndr_send_contact::CheckedReceivingPolicy> {
-        use cec_crypto::pndr_contacts::{BUNDLE_BODY_LEN, ContactIssuer};
+        let issuer = cec_crypto::pndr_contacts::ContactIssuer::generate()
+            .map_err(|_| "CONTACT_ROOT_GENERATE")?;
+        self.original_policy_with_issuer(owner, role, delivery, refs, retain, now, until, &issuer)
+    }
+    /// The owner retains this independent application issuer through its explicit
+    /// private configuration. Existing callers still use the disposable wrapper.
+    pub(crate) fn original_policy_with_issuer(
+        &self,
+        owner: usize,
+        role: u8,
+        delivery: &[u8],
+        refs: &EnrollmentRefs,
+        retain: &Path,
+        now: u64,
+        until: u64,
+        issuer: &cec_crypto::pndr_contacts::ContactIssuer,
+    ) -> Check<crate::pndr_send_contact::CheckedReceivingPolicy> {
+        use cec_crypto::pndr_contacts::BUNDLE_BODY_LEN;
         need(
             delivery.len() == 1216
                 && [refs.directory, refs.arrangement, refs.policy, refs.locator]
@@ -648,7 +897,6 @@ impl Fixture {
         let address = FullViewingKey::from(&sk)
             .address_at(0u32, scope)
             .to_raw_address_bytes();
-        let issuer = ContactIssuer::generate().map_err(|_| "CONTACT_ROOT_GENERATE")?;
         let root = issuer.public_key().contact_exchange_bytes();
         let domain = self.genesis.ledger().context();
         let context = Context::new(
@@ -698,7 +946,6 @@ impl Fixture {
         write_private_new(&retain.join("independent-root.bin"), &root)?;
         write_private_new(&retain.join("signed-original-bundle.bin"), &body)?;
         // The sender never receives issuer authority or recipient delivery seed.
-        drop(issuer);
         let saved_root = read_private(&retain.join("independent-root.bin"), 32)?;
         crate::pndr_send_contact::CheckedReceivingPolicy::verify(
             &body,

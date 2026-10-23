@@ -454,9 +454,40 @@ impl RuntimeClient {
         };
         let request_raw = encode(&request)?;
         runtime_ipc::decode_request(&request_raw).map_err(|_| ClientError::Invalid)?;
+        // S25 confirmations/request creations use the stable actor ID as their
+        // opaque retained-file ID. Repeated taps and reopening therefore find
+        // exactly the same request before any delivery attempt. This file is
+        // reconnect data; the actor's encrypted journal remains authoritative.
+        #[cfg(feature = "pndr-send-candidate")]
+        let stable_id = match &request.command {
+            TypedRuntimeCommand::ContactPayment {
+                operation:
+                    operation @ (crate::pndr_api::Command::Confirm { .. }
+                    | crate::pndr_api::Command::CreateRequest { .. }),
+            } => operation.command_id(),
+            _ => None,
+        }
+        .map(str::to_owned);
+        #[cfg(not(feature = "pndr-send-candidate"))]
+        let stable_id: Option<String> = None;
+        let local_request_id = stable_id.clone().map(Ok).unwrap_or_else(random_id)?;
+        if stable_id.is_some() {
+            match fs::symlink_metadata(self.request_path(&local_request_id)?) {
+                Ok(_) => {
+                    let retained = self.load(&local_request_id)?;
+                    return if retained.request_sha256_hex() == hash(&request_raw) {
+                        Ok(retained)
+                    } else {
+                        Err(ClientError::Context)
+                    };
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(ClientError::Io),
+            }
+        }
         let record = RequestRecord {
             schema: REQUEST_SCHEMA.into(),
-            local_request_id: random_id()?,
+            local_request_id,
             socket_path_sha256_hex: self.socket_hash.clone(),
             request_sha256_hex: hash(&request_raw),
             request,
@@ -464,7 +495,18 @@ impl RuntimeClient {
         let path = self.request_path(&record.local_request_id)?;
         let bytes = encode(&record)?;
         self.reserve_public_metadata(&path, bytes.len() as u64, 1)?;
-        new_file(&path, &bytes)?;
+        if let Err(error) = new_file(&path, &bytes) {
+            // An identical simultaneous tap can win create_new. Never replace
+            // its bytes; compare the retained exact request instead.
+            if stable_id.is_some() {
+                if let Ok(retained) = self.load(&record.local_request_id) {
+                    if retained.request_sha256_hex() == record.request_sha256_hex {
+                        return Ok(retained);
+                    }
+                }
+            }
+            return Err(error);
+        }
         Ok(RetainedCommand { record })
     }
 
@@ -581,6 +623,21 @@ impl RuntimeClient {
             return Err(ClientError::Context);
         }
         let id = retained.command_id().ok_or(ClientError::Invalid)?;
+        #[cfg(feature = "pndr-send-candidate")]
+        if matches!(
+            &current.record.request.command,
+            TypedRuntimeCommand::ContactPayment { .. }
+        ) {
+            return runtime_ipc::call(
+                &self.socket,
+                TypedRuntimeCommand::ContactPayment {
+                    operation: crate::pndr_api::Command::Query {
+                        command_id: id.into(),
+                    },
+                },
+            )
+            .map_err(|_| ClientError::UnknownQueryOriginal);
+        }
         self.command_status(id)
     }
     pub fn command_status(&self, command_id: &str) -> Result<RuntimeResponse> {
@@ -617,6 +674,121 @@ impl RuntimeClient {
             address,
             amount,
         })
+    }
+
+    /// Read/verify/quote owner-private data. Spending confirmations and request
+    /// creation first use the durable retention methods below. Discovery is
+    /// asynchronous: use discover_contact_payments to observe its real admission
+    /// status instead of expecting a completed data payload from this method.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub fn contact_payment(
+        &self,
+        operation: crate::pndr_api::Command,
+    ) -> Result<crate::pndr_api::Response> {
+        if matches!(
+            operation,
+            crate::pndr_api::Command::Confirm { .. }
+                | crate::pndr_api::Command::CreateRequest { .. }
+                | crate::pndr_api::Command::Discover { .. }
+        ) {
+            return Err(ClientError::Invalid);
+        }
+        let response = runtime_ipc::call(
+            &self.socket,
+            TypedRuntimeCommand::ContactPayment { operation },
+        )
+        .map_err(|_| ClientError::UnknownQueryOriginal)?;
+        match response.status {
+            ResponseStatus::Observed => response
+                .contact_payment
+                .filter(crate::pndr_api::Response::valid)
+                .ok_or(ClientError::Invalid),
+            ResponseStatus::Deferred => Err(ClientError::Deferred),
+            ResponseStatus::Unknown => Err(ClientError::UnknownQueryOriginal),
+            _ => Err(ClientError::RuntimeRefused),
+        }
+    }
+
+    /// Queue or observe a bounded authenticated catalog-discovery pass. Accepted
+    /// means admitted background work, not a completed discovery or payment.
+    /// Repeat this nonfinancial command to observe the completed Discovery data,
+    /// or inspect Activity; all actual daemon statuses remain visible here.
+    /// Uses the existing finite IPC wait without synchronous completion polling.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub fn discover_contact_payments(&self, limit: u16) -> Result<RuntimeResponse> {
+        let operation = crate::pndr_api::Command::Discover { limit };
+        if !operation.valid() {
+            return Err(ClientError::Invalid);
+        }
+        runtime_ipc::call(
+            &self.socket,
+            TypedRuntimeCommand::ContactPayment { operation },
+        )
+        .map_err(|_| ClientError::UnknownQueryOriginal)
+    }
+
+    /// Retain the exact quote under a caller-stable ID before delivery. Obtain
+    /// the ID once with new_contact_command_id and retain/reuse it on reopen.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub fn retain_contact_confirmation(
+        &self,
+        command_id: String,
+        quote: crate::pndr_api::Quote,
+    ) -> Result<RetainedCommand> {
+        self.retain(TypedRuntimeCommand::ContactPayment {
+            operation: crate::pndr_api::Command::Confirm { command_id, quote },
+        })
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    pub fn new_contact_command_id(&self) -> Result<String> {
+        random_id()
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    pub fn retain_payment_request(
+        &self,
+        command_id: String,
+        root_hex: String,
+        amount: u64,
+        memo: String,
+        valid_until: u64,
+    ) -> Result<RetainedCommand> {
+        self.retain(TypedRuntimeCommand::ContactPayment {
+            operation: crate::pndr_api::Command::CreateRequest {
+                command_id,
+                root_hex,
+                amount,
+                memo,
+                valid_until,
+            },
+        })
+    }
+
+    /// Ordinary repeated taps query the original operation. A discarded or
+    /// missing reply never manufactures another ID or a replacement send.
+    /// The current query protocol has no distinct authenticated "never admitted"
+    /// result: Unknown may still describe an incomplete or unobserved original.
+    /// Consequently this helper does not resend an attempted command after an
+    /// unknown query, even when the first delivery might not have reached it.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub fn deliver_or_query_contact_payment(
+        &self,
+        retained: &RetainedCommand,
+    ) -> Result<RuntimeResponse> {
+        if !matches!(
+            &retained.record.request.command,
+            TypedRuntimeCommand::ContactPayment {
+                operation: crate::pndr_api::Command::Confirm { .. }
+                    | crate::pndr_api::Command::CreateRequest { .. }
+            }
+        ) {
+            return Err(ClientError::Invalid);
+        }
+        match self.deliver_once(retained) {
+            Err(ClientError::AlreadyAttempted) => self.query_original(retained),
+            result => result,
+        }
     }
     /// Retain one original ID before assigning a real durable receive counter.
     /// Delivery uncertainty is resolved by querying this same retained command.
@@ -789,6 +961,54 @@ mod tests {
             address: "transport-only-test-data".into(),
             amount: 1,
         }
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn contact_confirmation_reopen_keeps_exact_id_and_quote() {
+        use crate::pndr_api::{Quote, ServiceAllowance};
+        let fixture = Fixture::new();
+        let client = fixture.client();
+        let quote = Quote {
+            quote_id: "11".repeat(32),
+            root_hex: "22".repeat(32),
+            bundle_id_hex: "33".repeat(32),
+            policy_commitment_hex: "44".repeat(32),
+            network_hex: "55".repeat(32),
+            config_hex: "66".repeat(32),
+            profile_hex: "77".repeat(32),
+            genesis_hex: "88".repeat(32),
+            amount: 10,
+            fee: 1,
+            total_debit: 11,
+            memo: "private".into(),
+            request_id: Some("99".repeat(32)),
+            valid_until: 100,
+            service_allowance: ServiceAllowance::Covered,
+        };
+        let id = "ab".repeat(16);
+        let first = client
+            .retain_contact_confirmation(id.clone(), quote.clone())
+            .unwrap();
+        assert_eq!(first.command_id(), Some(id.as_str()));
+        assert_eq!(first.local_request_id(), id);
+        drop(client);
+        let reopened = fixture.client();
+        let same = reopened
+            .retain_contact_confirmation(id.clone(), quote.clone())
+            .unwrap();
+        assert_eq!(same.local_request_id(), first.local_request_id());
+        assert_eq!(same.request_sha256_hex(), first.request_sha256_hex());
+        let mut changed = quote;
+        changed.memo = "changed".into();
+        assert!(matches!(
+            reopened.retain_contact_confirmation(id.clone(), changed),
+            Err(ClientError::Context)
+        ));
+        assert_eq!(
+            reopened.load(&id).unwrap().request_sha256_hex(),
+            first.request_sha256_hex()
+        );
     }
 
     fn public_budget(

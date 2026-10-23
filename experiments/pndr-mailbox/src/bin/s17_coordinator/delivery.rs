@@ -315,6 +315,15 @@ impl RecipientDelivery {
 }
 
 fn catalog(endpoint: &Path, e: &c::Enrollment, m: &Metrics) -> Result<c::VerifiedCatalogPrefix> {
+    catalog_until(endpoint, e, m, None)
+}
+fn catalog_until(
+    endpoint: &Path,
+    e: &c::Enrollment,
+    m: &Metrics,
+    deadline: Option<Instant>,
+) -> Result<c::VerifiedCatalogPrefix> {
+    l::need(deadline.is_none_or(|deadline| Instant::now() < deadline))?;
     let challenge = l::random()?;
     let response = l::exchange(
         endpoint,
@@ -327,6 +336,7 @@ fn catalog(endpoint: &Path, e: &c::Enrollment, m: &Metrics) -> Result<c::Verifie
         c::Verifier::begin(e.clone(), raw, challenge, None, m).map_err(|_| Error::Denied)?;
     let mut offset = 0;
     while offset < head.count() {
+        l::need(deadline.is_none_or(|deadline| Instant::now() < deadline))?;
         let q = l::random()?;
         let limit = e.discover().max_page();
         let response = l::exchange(
@@ -367,7 +377,110 @@ pub(super) fn save_original(path: &Path, scopes: [(&Path, &c::Enrollment); 2]) -
     l::write(path, &out)
 }
 
+struct OriginalReadScope {
+    endpoint: PathBuf,
+    enrollment: c::Enrollment,
+}
+
+fn s25_parallel_original(kit: &Path, endpoints: [&Path; 2]) -> bool {
+    let root = Path::new(l::PRIVATE_S25).join("p");
+    (kit == root.join("sender-original")
+        && endpoints
+            == [
+                root.join("g0/m.sock").as_path(),
+                root.join("g2/m.sock").as_path(),
+            ])
+        || (kit == root.join("recipient-original")
+            && endpoints
+                == [
+                    root.join("g1/m.sock").as_path(),
+                    root.join("g3/m.sock").as_path(),
+                ])
+}
+fn original_retrieval_deadline(
+    kit: &Path,
+    endpoints: [&Path; 2],
+    started: Instant,
+) -> Option<Instant> {
+    s25_parallel_original(kit, endpoints)
+        .then(|| l::s23_scoped_deadline(started + Duration::from_secs(120)))
+}
+fn original_domains<T: Send>(
+    deadline: Option<Instant>,
+    read: impl Fn(usize) -> Result<T> + Sync,
+) -> Result<[T; 2]> {
+    match deadline {
+        Some(deadline) => parallel_original_domains(deadline, read),
+        // Legacy role3 remains serial with its caller's existing TLS/budget;
+        // selecting a different original kit installs no new deadline scope.
+        None => Ok([read(0)?, read(1)?]),
+    }
+}
+
+// Exactly two independent domains. A thread-local parent deadline is installed
+// explicitly in each child; neither a child nor joining can widen the shared
+// bound. Join both before propagating any failure or publishing their bytes.
+fn parallel_original_domains<T: Send>(
+    deadline: Instant,
+    read: impl Fn(usize) -> Result<T> + Sync,
+) -> Result<[T; 2]> {
+    let deadline = l::s23_scoped_deadline(deadline);
+    let run = |domain| {
+        let _deadline = l::s23_request_scope(deadline);
+        l::need(Instant::now() < deadline)?;
+        read(domain)
+    };
+    std::thread::scope(|threads| {
+        let first = threads.spawn(|| run(0));
+        let second = threads.spawn(|| run(1));
+        let first = first.join().map_err(|_| Error::StorageUnavailable);
+        let second = second.join().map_err(|_| Error::StorageUnavailable);
+        // Both joins have completed even if the first domain failed/panicked.
+        let values = [first??, second??];
+        l::need(Instant::now() < deadline)?;
+        Ok(values)
+    })
+}
+fn retrieve_original_domain(
+    scope: &OriginalReadScope,
+    deadline: Option<Instant>,
+) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    let m = Metrics::default();
+    let e = &scope.enrollment;
+    let selected = e.read().grant().capacity;
+    let prefix = match deadline {
+        Some(deadline) => catalog_until(&scope.endpoint, e, &m, Some(deadline))?,
+        None => catalog(&scope.endpoint, e, &m)?,
+    };
+    l::need(prefix.objects().len() <= selected.max_members())?;
+    let mut out = zeroize::Zeroizing::new(vec![prefix.objects().len() as u8]);
+    for receipt in prefix.objects() {
+        l::need(deadline.is_none_or(|deadline| Instant::now() < deadline))?;
+        let q = l::random()?;
+        let response = l::exchange(
+            &scope.endpoint,
+            &p::request(2, e.read(), q, receipt.fields().object, &[])?,
+            p::MAX_RESPONSE + 4,
+        )?;
+        let (actual, bytes) = p::verify_get(
+            &response,
+            &q,
+            e.namespace(),
+            &receipt.fields().object,
+            e.pin(),
+            &m,
+        )?;
+        l::need(actual.bytes() == receipt.bytes())?;
+        out.extend(encode_association(&a::Association::from_receipt(&actual)));
+        l::blob(&mut out, &bytes)?;
+    }
+    Ok(out)
+}
+
 pub(super) fn retrieve_original(r: &mut l::Cursor<'_>) -> Result<()> {
+    // Only the exact S25 kit/pair selects the amended parallel120s path.
+    // The entry instant keeps its proven bound inclusive of kit parsing.
+    let started = Instant::now();
     let kit = r.path()?;
     let output = r.path()?;
     r.end()?;
@@ -375,7 +488,7 @@ pub(super) fn retrieve_original(r: &mut l::Cursor<'_>) -> Result<()> {
     let mut r = l::Cursor::new(&raw);
     r.tag(b"PNDRS17RK\x01")?;
     let m = Metrics::default();
-    let mut out = zeroize::Zeroizing::new(b"PNDRS17RD\x01".to_vec());
+    let mut scopes = Vec::with_capacity(2);
     let mut capacity = None;
     for _ in 0..2 {
         let endpoint = r.path()?;
@@ -389,37 +502,150 @@ pub(super) fn retrieve_original(r: &mut l::Cursor<'_>) -> Result<()> {
         let generation = u64::from_be_bytes(r.array()?);
         let discover = c::Discover::parse(r.take(c::CAP_LEN11)?, &pin, &m)?;
         let read = p::Capability::parse(r.take(p::CAP_LEN)?, &pin, &m)?;
-        let e = c::Enrollment::new(
+        let enrollment = c::Enrollment::new(
             pin, namespace, cat, config, max, account, policy, generation, discover, read, &m,
         )?;
-        let selected = e.read().grant().capacity;
+        let selected = enrollment.read().grant().capacity;
         l::need(capacity.is_none_or(|prior| prior == selected))?;
         capacity = Some(selected);
-        let prefix = catalog(&endpoint, &e, &m)?;
-        l::need(prefix.objects().len() <= selected.max_members())?;
-        out.push(prefix.objects().len() as u8);
-        for receipt in prefix.objects() {
-            let q = l::random()?;
-            let response = l::exchange(
-                &endpoint,
-                &p::request(2, e.read(), q, receipt.fields().object, &[])?,
-                p::MAX_RESPONSE + 4,
-            )?;
-            let (actual, bytes) = p::verify_get(
-                &response,
-                &q,
-                e.namespace(),
-                &receipt.fields().object,
-                e.pin(),
-                &m,
-            )?;
-            l::need(actual.bytes() == receipt.bytes())?;
-            out.extend(encode_association(&a::Association::from_receipt(&actual)));
-            l::blob(&mut out, &bytes)?;
-        }
+        scopes.push(OriginalReadScope {
+            endpoint,
+            enrollment,
+        });
     }
+    // Validate the entire original kit before contacting either domain.
     r.end()?;
+    let deadline =
+        original_retrieval_deadline(&kit, [&scopes[0].endpoint, &scopes[1].endpoint], started);
+    let domains = original_domains(deadline, |domain| {
+        retrieve_original_domain(&scopes[domain], deadline)
+    })?;
+    let mut out = zeroize::Zeroizing::new(b"PNDRS17RD\x01".to_vec());
+    for domain in domains {
+        out.extend_from_slice(&domain);
+    }
     let limit = 10 + 2 * (1 + capacity.ok_or(Error::Denied)?.max_members() * (140 + 4 + 65536));
-    l::need(out.len() <= limit)?;
+    l::need(out.len() <= limit && deadline.is_none_or(|deadline| Instant::now() < deadline))?;
+    // No output exists until both full verified copies have succeeded.
     l::write(&output, &out)
+}
+
+#[cfg(test)]
+mod parallel_original_tests {
+    use super::*;
+    #[test]
+    fn parallel120_requires_the_exact_s25_original_kit_and_ordered_pair() {
+        let root = Path::new(l::PRIVATE_S25).join("p");
+        let pairs = [
+            [root.join("g0/m.sock"), root.join("g2/m.sock")],
+            [root.join("g1/m.sock"), root.join("g3/m.sock")],
+        ];
+        for (index, name) in ["sender-original", "recipient-original"]
+            .into_iter()
+            .enumerate()
+        {
+            let pair = [pairs[index][0].as_path(), pairs[index][1].as_path()];
+            assert!(s25_parallel_original(&root.join(name), [pair[0], pair[1]]));
+            assert!(!s25_parallel_original(&root.join(name), [pair[1], pair[0]]));
+            let wrong = &pairs[1 - index];
+            assert!(!s25_parallel_original(
+                &root.join(name),
+                [&wrong[0], &wrong[1]]
+            ));
+            for kit in [
+                Path::new(l::PRIVATE_S23).join("p").join(name),
+                root.join("other").join(name),
+                root.join(format!("{name}-other")),
+            ] {
+                assert!(!s25_parallel_original(&kit, [pair[0], pair[1]]));
+            }
+        }
+        assert!(!s25_parallel_original(
+            &root.join("sender-original"),
+            [&root.join("sa/m.sock"), &root.join("sb/m.sock")]
+        ));
+    }
+    #[test]
+    fn legacy_serial_retains_its_original1800s_deadline() -> Result<()> {
+        let started = Instant::now();
+        let parent = started + Duration::from_secs(1800);
+        let _scope = l::s23_request_scope(parent);
+        let root = Path::new(l::PRIVATE_S23).join("rescue-01/p");
+        let deadline = original_retrieval_deadline(
+            &root.join("recipient-original"),
+            [&root.join("g1/m.sock"), &root.join("g3/m.sock")],
+            started,
+        );
+        assert!(deadline.is_none());
+        let visited = std::sync::Mutex::new(Vec::new());
+        assert_eq!(
+            original_domains(deadline, |domain| {
+                assert_eq!(
+                    l::s23_scoped_deadline(started + Duration::from_secs(3600)),
+                    parent
+                );
+                visited.lock().unwrap().push(domain);
+                Ok(domain)
+            })?,
+            [0, 1]
+        );
+        assert_eq!(*visited.lock().unwrap(), vec![0, 1]);
+        let s25 = Path::new(l::PRIVATE_S25).join("p");
+        assert_eq!(
+            original_retrieval_deadline(
+                &s25.join("sender-original"),
+                [&s25.join("g0/m.sock"), &s25.join("g2/m.sock")],
+                started
+            ),
+            Some(started + Duration::from_secs(120))
+        );
+        assert_eq!(
+            l::s23_scoped_deadline(started + Duration::from_secs(3600)),
+            parent
+        );
+        Ok(())
+    }
+    #[test]
+    fn two_domains_overlap_propagate_parent_deadline_and_preserve_order() -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let _parent = l::s23_request_scope(deadline);
+        let entered = std::sync::atomic::AtomicUsize::new(0);
+        let copies = parallel_original_domains(deadline + Duration::from_secs(30), |domain| {
+            l::need(l::s23_scoped_deadline(Instant::now() + Duration::from_secs(60)) == deadline)?;
+            entered.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            while entered.load(std::sync::atomic::Ordering::SeqCst) != 2
+                && Instant::now() < deadline
+            {
+                std::thread::yield_now();
+            }
+            l::need(entered.load(std::sync::atomic::Ordering::SeqCst) == 2)?;
+            Ok(vec![domain as u8])
+        })?;
+        assert_eq!(copies, [vec![0], vec![1]]);
+        Ok(())
+    }
+    #[test]
+    fn failed_domain_still_joins_the_other_and_returns_no_partial_result() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let failed = AtomicBool::new(false);
+        let finished = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let result = parallel_original_domains(deadline, |domain| {
+            if domain == 0 {
+                failed.store(true, Ordering::SeqCst);
+                Err(Error::Denied)
+            } else {
+                while !failed.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
+                l::need(failed.load(Ordering::SeqCst))?;
+                finished.store(true, Ordering::SeqCst);
+                Ok(vec![1])
+            }
+        });
+        assert_eq!(result, Err(Error::Denied));
+        assert!(finished.load(Ordering::SeqCst));
+        let expired = parallel_original_domains(Instant::now(), |_| Ok(vec![0]));
+        assert_eq!(expired, Err(Error::Invalid));
+    }
 }

@@ -30,6 +30,10 @@ pub(crate) enum ActorError {
     Ipc,
     Thread,
     Backend,
+    BackendAt {
+        stage: &'static str,
+        class: &'static str,
+    },
     Worker,
     Panic,
     Counter,
@@ -110,6 +114,12 @@ pub(crate) trait Backend: Send + 'static {
     /// Consume completed bounded background work since the preceding actor turn.
     /// No job was dispatched, but that turn must not be treated as idle.
     fn take_background_progress(&mut self) -> bool {
+        false
+    }
+    /// Only quiescent backends may retain/replay an informational late read.
+    /// While true, select_work(None) must not mutate any observed state. This
+    /// never permits cached information to pass a native writer/release gate.
+    fn retain_late_observations(&self) -> bool {
         false
     }
     fn prove(job: Self::ProofJob) -> std::result::Result<Self::ProofResult, WorkerError>;
@@ -468,6 +478,9 @@ impl RuntimeActor {
     pub(crate) fn channels(&self) -> RuntimeChannels {
         self.channels.clone()
     }
+    pub(crate) fn is_finished(&self) -> bool {
+        self.thread.as_ref().is_none_or(JoinHandle::is_finished)
+    }
     pub(crate) fn join(mut self) -> std::result::Result<ActorReport, ActorError> {
         self.thread
             .take()
@@ -511,6 +524,92 @@ fn safe_execute<B: Backend>(
 }
 fn reply(message: ActorMessage, response: RuntimeResponse) {
     let _ = message.reply.try_send(response);
+}
+#[derive(PartialEq, Eq)]
+enum LateReadKey {
+    Status,
+    #[cfg(feature = "pndr-send-candidate")]
+    OutgoingQuery(String),
+}
+impl LateReadKey {
+    fn command(command: &TypedRuntimeCommand) -> Option<Self> {
+        match command {
+            TypedRuntimeCommand::Status => Some(Self::Status),
+            #[cfg(feature = "pndr-send-candidate")]
+            TypedRuntimeCommand::ContactPayment {
+                operation: crate::pndr_api::Command::Query { command_id },
+            } if crate::pndr_api::hex_id(command_id, 32) => {
+                Some(Self::OutgoingQuery(command_id.clone()))
+            }
+            _ => None,
+        }
+    }
+}
+/// One process-local completed observation, not a command journal or authority.
+/// Only a lost reply creates it, and successful delivery consumes it once.
+struct LateObservation {
+    key: LateReadKey,
+    response: RuntimeResponse,
+}
+impl LateObservation {
+    fn capture(key: LateReadKey, response: RuntimeResponse) -> Option<Self> {
+        if response.status != ResponseStatus::Observed || response.error_code.is_some() {
+            return None;
+        }
+        let mut expected = RuntimeResponse::new(ResponseStatus::Observed);
+        match &key {
+            LateReadKey::Status => {
+                let payload = response.payload.as_ref()?;
+                if !payload.valid() {
+                    return None;
+                }
+                expected.payload = Some(payload.clone());
+            }
+            #[cfg(feature = "pndr-send-candidate")]
+            LateReadKey::OutgoingQuery(command) => {
+                use crate::pndr_api::{ActivityDirection, Command, Response};
+                let Response::Operation { operation } = response.contact_payment.as_ref()? else {
+                    return None;
+                };
+                if operation.direction != ActivityDirection::Outgoing
+                    || response.command_id.as_ref() != Some(command)
+                    || !response
+                        .contact_payment
+                        .as_ref()?
+                        .valid_for(&Command::Query {
+                            command_id: command.clone(),
+                        })
+                {
+                    return None;
+                }
+                expected.command_id = response.command_id.clone();
+                expected.contact_payment = response.contact_payment.clone();
+            }
+        }
+        // Exact DTO shape and existing wire bound; do not cache unexpected
+        // payload kinds or silently discard fields from a backend response.
+        let raw = serde_json::to_vec(&response).ok()?;
+        if raw.len() > runtime_ipc::MAX_RESPONSE || raw != serde_json::to_vec(&expected).ok()? {
+            return None;
+        }
+        if let Some(payload) = expected.payload.as_mut() {
+            if payload.sync_phase != runtime_ipc::SyncPhase::Guarded {
+                payload.sync_phase = runtime_ipc::SyncPhase::Cached;
+            }
+        }
+        #[cfg(feature = "pndr-send-candidate")]
+        if let Some(crate::pndr_api::Response::Operation { operation }) =
+            expected.contact_payment.as_mut()
+        {
+            if operation.freshness != crate::pndr_api::Freshness::Guarded {
+                operation.freshness = crate::pndr_api::Freshness::Cached;
+            }
+        }
+        Some(Self {
+            key,
+            response: expected,
+        })
+    }
 }
 fn refuse_queue(queue: &Receiver<ActorMessage>) {
     while let Ok(message) = queue.try_recv() {
@@ -557,6 +656,7 @@ fn run<B: Backend>(
     let mut network_outstanding = 0usize;
     let mut turn = Pool::Proof;
     let mut cancellation_done = false;
+    let mut late_observation: Option<LateObservation> = None;
     let result = catch_unwind(AssertUnwindSafe(
         || -> std::result::Result<(), ActorError> {
             'actor: while !stopping.load(Ordering::Acquire) {
@@ -571,6 +671,9 @@ fn run<B: Backend>(
                         break 'actor;
                     }
                     return Err(ActorError::Worker);
+                }
+                if !backend.retain_late_observations() {
+                    late_observation = None;
                 }
                 // One per lane and one completion each turn prevents a continuous
                 // control stream from starving already completed durable work.
@@ -598,6 +701,7 @@ fn run<B: Backend>(
                             continue;
                         }
                         if matches!(&command, TypedRuntimeCommand::Stop) {
+                            drop(late_observation.take());
                             // A stopped acknowledgment is emitted only after the
                             // real backend has durably deferred its pending work.
                             match backend.cancel_all_durable(DeferReason::Stopping) {
@@ -618,6 +722,23 @@ fn run<B: Backend>(
                         }
                         let pause = matches!(&command, TypedRuntimeCommand::Pause);
                         let resume = matches!(&command, TypedRuntimeCommand::Resume);
+                        let read_key = LateReadKey::command(&command);
+                        if backend.retain_late_observations()
+                            && proof_outstanding == 0
+                            && network_outstanding == 0
+                            && late_observation
+                                .as_ref()
+                                .is_some_and(|cached| Some(&cached.key) == read_key.as_ref())
+                        {
+                            let cached = late_observation.as_ref().expect("LATE_READ_PRESENT");
+                            if message.reply.try_send(cached.response.clone()).is_ok() {
+                                late_observation = None;
+                            }
+                            // A disconnected next receiver does not destroy the
+                            // actual completed observation or trigger new work.
+                            continue;
+                        }
+                        late_observation = None;
                         match safe_execute(&mut backend, command) {
                             Ok(response) => {
                                 if matches!(
@@ -631,7 +752,18 @@ fn run<B: Backend>(
                                         paused = false;
                                     }
                                 }
-                                reply(message, response);
+                                if let Err(TrySendError::Disconnected(response)) =
+                                    message.reply.try_send(response)
+                                {
+                                    if backend.retain_late_observations()
+                                        && proof_outstanding == 0
+                                        && network_outstanding == 0
+                                    {
+                                        late_observation = read_key.and_then(|key| {
+                                            LateObservation::capture(key, response)
+                                        });
+                                    }
+                                }
                             }
                             Err(error) => {
                                 reply(
@@ -656,6 +788,7 @@ fn run<B: Backend>(
                 }
                 match completion_rx.try_recv() {
                     Ok(completion) => {
+                        late_observation = None;
                         progressed = true;
                         match completion.pool {
                             Pool::Proof => {
@@ -704,6 +837,7 @@ fn run<B: Backend>(
                     };
                     if (!paused || pool == Pool::Network) && count < PER_POOL_OUTSTANDING {
                         if let Some(job) = backend.select_work(pool)? {
+                            late_observation = None;
                             #[cfg(test)]
                             if let Some(probe) = &probe {
                                 probe.checkpoint(
@@ -778,9 +912,13 @@ fn run<B: Backend>(
                             stats.max_outstanding_network =
                                 stats.max_outstanding_network.max(network_outstanding);
                         }
+                        if !backend.retain_late_observations() {
+                            late_observation = None;
+                        }
                     }
                 }
                 if backend.take_background_progress() {
+                    late_observation = None;
                     progressed = true;
                     increment(&mut stats.background_progress_turns)?;
                 }
@@ -1255,3 +1393,283 @@ mod scan_progress_tests;
 #[cfg(feature = "pndr-send-candidate")]
 #[path = "pndr_send_actor.rs"]
 pub(crate) mod pndr_send_actor;
+
+#[cfg(test)]
+mod late_read_tests {
+    use super::*;
+    use crate::runtime_ipc::{StatusPayload, SyncPhase};
+    use std::{
+        fs,
+        os::unix::fs::DirBuilderExt,
+        time::{Instant, SystemTime, UNIX_EPOCH},
+    };
+
+    struct Model {
+        calls: Arc<AtomicUsize>,
+        slow: Arc<AtomicBool>,
+        turns: Arc<AtomicUsize>,
+        job: Arc<AtomicBool>,
+        busy: bool,
+        generation: u64,
+        entered: SyncSender<()>,
+        release: Receiver<()>,
+        applied: SyncSender<()>,
+    }
+    fn status(generation: u64) -> RuntimeResponse {
+        let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+        response.payload = Some(StatusPayload {
+            generation,
+            verified_height: 7,
+            private_scan_height: 7,
+            pending_commands: 0,
+            active_recovery_roots: 0,
+            policy_enabled: false,
+            paused: false,
+            sync_phase: SyncPhase::VerifiedTarget,
+            seed_only_guard: false,
+            contradiction_guard: false,
+            requested_target_height: Some(7),
+            untrusted_target_height: None,
+        });
+        response
+    }
+    impl Backend for Model {
+        type ProofJob = ();
+        type NetworkJob = ();
+        type ProofResult = ();
+        type NetworkResult = ();
+        fn before_actor_turn(&mut self) -> Result<(), ActorError> {
+            self.turns.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn retain_late_observations(&self) -> bool {
+            !self.busy && !self.job.load(Ordering::SeqCst)
+        }
+        fn execute(&mut self, request: RuntimeRequest) -> Result<RuntimeResponse, ActorError> {
+            if matches!(request.command, TypedRuntimeCommand::Status) {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if self.slow.swap(false, Ordering::SeqCst) {
+                    self.entered.try_send(()).map_err(|_| ActorError::Backend)?;
+                    self.release
+                        .recv_timeout(Duration::from_secs(5))
+                        .map_err(|_| ActorError::Backend)?;
+                }
+                Ok(status(self.generation))
+            } else {
+                self.generation += 1;
+                Ok(RuntimeResponse::new(ResponseStatus::Observed))
+            }
+        }
+        fn select_work(&mut self, pool: Pool) -> Result<Option<WorkJob<(), ()>>, ActorError> {
+            if pool == Pool::Network && self.job.swap(false, Ordering::SeqCst) {
+                self.busy = true;
+                return Ok(Some(WorkJob::Network {
+                    ticket: JobTicket {
+                        id: [1; 32],
+                        generation: 1,
+                    },
+                    job: (),
+                }));
+            }
+            Ok(None)
+        }
+        fn prove(_: ()) -> Result<(), WorkerError> {
+            Ok(())
+        }
+        fn network(_: ()) -> Result<(), WorkerError> {
+            Ok(())
+        }
+        fn apply_result(
+            &mut self,
+            _: JobTicket,
+            _: WorkerResult<(), ()>,
+        ) -> Result<Apply, ActorError> {
+            self.generation += 1;
+            self.busy = false;
+            self.applied.try_send(()).map_err(|_| ActorError::Backend)?;
+            Ok(Apply::Applied)
+        }
+        fn defer(&mut self, _: JobTicket, _: DeferReason) -> Result<(), ActorError> {
+            self.busy = false;
+            Ok(())
+        }
+        fn cancel_all_durable(&mut self, _: DeferReason) -> Result<(), ActorError> {
+            Ok(())
+        }
+    }
+    #[test]
+    fn actual_late_status_is_cached_once_and_invalidated_by_command_and_worker() {
+        let root = std::env::temp_dir().join(format!(
+            "cec-late-read-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let socket = root.join("a.sock");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let slow = Arc::new(AtomicBool::new(true));
+        let turns = Arc::new(AtomicUsize::new(0));
+        let job = Arc::new(AtomicBool::new(false));
+        let (entered, entered_rx) = mpsc::sync_channel(1);
+        let (release, release_rx) = mpsc::sync_channel(1);
+        let (applied, applied_rx) = mpsc::sync_channel(1);
+        let actor = RuntimeActor::start(
+            &socket,
+            Model {
+                calls: calls.clone(),
+                slow: slow.clone(),
+                turns: turns.clone(),
+                job: job.clone(),
+                busy: false,
+                generation: 0,
+                entered,
+                release: release_rx,
+                applied,
+            },
+        )
+        .unwrap();
+        let late = || {
+            slow.store(true, Ordering::SeqCst);
+            let socket = socket.clone();
+            let call = thread::spawn(move || {
+                runtime_ipc::call(&socket, TypedRuntimeCommand::Status).unwrap()
+            });
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            // The actual IPC server times out while the genuine actor execution
+            // remains gated. No timing guess or increased IPC deadline is used.
+            assert!(call.join().unwrap().status == ResponseStatus::Unknown);
+            let turn = turns.load(Ordering::SeqCst);
+            release.try_send(()).unwrap();
+            let end = Instant::now() + Duration::from_secs(5);
+            while turns.load(Ordering::SeqCst) <= turn {
+                assert!(Instant::now() < end);
+                thread::yield_now();
+            }
+        };
+        late();
+        let (gone, receiver) = mpsc::sync_channel(1);
+        drop(receiver);
+        assert!(
+            actor
+                .channels()
+                .control
+                .try_send(ActorMessage {
+                    command: TypedRuntimeCommand::Status,
+                    reply: gone,
+                })
+                .is_ok()
+        );
+        let cached = runtime_ipc::call(&socket, TypedRuntimeCommand::Status).unwrap();
+        assert!(cached.status == ResponseStatus::Observed);
+        assert!(cached.payload.unwrap().sync_phase == SyncPhase::Cached);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let fresh = runtime_ipc::call(&socket, TypedRuntimeCommand::Status).unwrap();
+        assert!(fresh.payload.unwrap().sync_phase == SyncPhase::VerifiedTarget);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        late();
+        runtime_ipc::call(&socket, TypedRuntimeCommand::Resume).unwrap();
+        let fresh = runtime_ipc::call(&socket, TypedRuntimeCommand::Status).unwrap();
+        assert_eq!(fresh.payload.as_ref().unwrap().generation, 1);
+        assert!(fresh.payload.unwrap().sync_phase == SyncPhase::VerifiedTarget);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+
+        late();
+        job.store(true, Ordering::SeqCst);
+        applied_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let fresh = runtime_ipc::call(&socket, TypedRuntimeCommand::Status).unwrap();
+        assert_eq!(fresh.payload.as_ref().unwrap().generation, 2);
+        assert!(fresh.payload.unwrap().sync_phase == SyncPhase::VerifiedTarget);
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
+        assert!(actor.shutdown().unwrap().result.is_ok());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn cache_rejects_other_payloads_and_preserves_guarded_provenance() {
+        assert!(LateReadKey::command(&TypedRuntimeCommand::Resume).is_none());
+        let mut guarded = status(1);
+        guarded.payload.as_mut().unwrap().seed_only_guard = true;
+        guarded.payload.as_mut().unwrap().sync_phase = SyncPhase::Guarded;
+        let cached = LateObservation::capture(LateReadKey::Status, guarded).unwrap();
+        assert!(cached.response.payload.unwrap().sync_phase == SyncPhase::Guarded);
+        let mut malformed = status(1);
+        malformed.receive_address = Some("unexpected".into());
+        assert!(LateObservation::capture(LateReadKey::Status, malformed).is_none());
+    }
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn cached_outgoing_sent_preserves_verified_evidence_and_exact_query() {
+        use crate::pndr_api::*;
+        let command = "11".repeat(16);
+        let item = ActivityItem {
+            activity_id: format!("outgoing:{command}"),
+            direction: ActivityDirection::Outgoing,
+            command_id: Some(command.clone()),
+            sender_identity: SenderIdentity::Unverified,
+            transaction_id_hex: Some("22".repeat(32)),
+            root_hex: "33".repeat(32),
+            amount: 1,
+            request_id: None,
+            financial: FinancialState::VerifiedFinal,
+            delivery: DeliveryState::Protected,
+            protection: ProtectionState::Protected,
+            initial_protection: InitialProtection::Established,
+            display: DisplayState::Sent,
+            freshness: Freshness::Current,
+            verified_height: 7,
+        };
+        let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+        response.command_id = Some(command.clone());
+        response.contact_payment = Some(Response::Operation { operation: item });
+        assert!(
+            LateObservation::capture(
+                LateReadKey::OutgoingQuery("44".repeat(16)),
+                response.clone()
+            )
+            .is_none()
+        );
+        let cached = LateObservation::capture(
+            LateReadKey::OutgoingQuery(command.clone()),
+            response.clone(),
+        )
+        .unwrap();
+        assert!(
+            cached
+                .response
+                .contact_payment
+                .as_ref()
+                .unwrap()
+                .valid_for(&Command::Query {
+                    command_id: command.clone()
+                })
+        );
+        let Some(Response::Operation { operation }) = cached.response.contact_payment else {
+            panic!("CACHE_FIXTURE_OPERATION")
+        };
+        assert!(
+            operation.freshness == Freshness::Cached
+                && operation.financial == FinancialState::VerifiedFinal
+                && operation.display == DisplayState::Sent
+        );
+        let Some(Response::Operation { operation }) = response.contact_payment.as_mut() else {
+            panic!("CACHE_FIXTURE_OPERATION")
+        };
+        operation.financial = FinancialState::Available;
+        operation.display = DisplayState::Available;
+        assert!(
+            LateObservation::capture(
+                LateReadKey::OutgoingQuery(command.clone()),
+                response.clone()
+            )
+            .is_none()
+        );
+        let Some(Response::Operation { operation }) = response.contact_payment.as_mut() else {
+            panic!("CACHE_FIXTURE_OPERATION")
+        };
+        operation.direction = ActivityDirection::Incoming;
+        assert!(LateObservation::capture(LateReadKey::OutgoingQuery(command), response).is_none());
+    }
+}
