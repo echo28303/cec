@@ -144,10 +144,24 @@ fn warm_mutations_context_and_roster_changes_match_strict_reference() {
     assert!(Certificate::decode(&trailing, &roster).is_err());
 }
 #[test]
-fn cache_eviction_has_complete_cold_strict_fallback() {
+fn cache_eviction_preserves_shared_handles_and_has_complete_cold_strict_fallback() {
     let (roster, context, keys) = fixture(1);
     let first = certificate(&context, &roster, &keys, [0; 32]);
-    first.verify(&context, &roster).unwrap();
+    let raw = first.encode().unwrap();
+    let roster_keys = roster.keys().collect::<Vec<_>>();
+    let verified = first.verify(&context, &roster).unwrap();
+    let cloned = verified.clone();
+    let warm = first.verify(&context, &roster).unwrap();
+    assert!(Arc::ptr_eq(&verified.data, &cloned.data));
+    assert!(Arc::ptr_eq(&verified.data, &warm.data));
+    assert!(std::ptr::eq(verified.certificate(), warm.certificate()));
+    assert!(std::ptr::eq(verified.roster_keys(), warm.roster_keys()));
+    assert_eq!(warm.phase(), Phase::Reserve);
+    assert_eq!(warm.tx_id(), [0; 32]);
+    assert_eq!(warm.context(), context);
+    assert_eq!(warm.roster_keys(), roster_keys);
+    assert_eq!(warm.certificate().encode().unwrap(), raw);
+    let retained = Arc::downgrade(&verified.data);
     for index in 1u64..258 {
         let mut tx = [0; 32];
         tx[..8].copy_from_slice(&index.to_le_bytes());
@@ -160,6 +174,19 @@ fn cache_eviction_has_complete_cold_strict_fallback() {
     assert!(snapshot["bytes"].as_u64().unwrap() <= 2 * 1024 * 1024);
     assert!(snapshot["evictions"].as_u64().unwrap() > 0);
     let before = roster.cache.signatures.load(Ordering::Relaxed);
-    first.verify(&context, &roster).unwrap();
+    let cold = first.verify(&context, &roster).unwrap();
     assert_eq!(roster.cache.signatures.load(Ordering::Relaxed) - before, 1);
+    assert!(!Arc::ptr_eq(&verified.data, &cold.data));
+    assert_eq!(cold.certificate(), verified.certificate());
+    drop(cold);
+    drop(warm);
+    drop(verified);
+    drop(first);
+    drop(roster);
+    assert_eq!(cloned.context(), context);
+    assert_eq!(cloned.roster_keys(), roster_keys);
+    assert_eq!(cloned.certificate().encode().unwrap(), raw);
+    assert!(retained.upgrade().is_some());
+    drop(cloned);
+    assert!(retained.upgrade().is_none());
 }

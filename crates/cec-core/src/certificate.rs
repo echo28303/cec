@@ -161,27 +161,42 @@ pub struct Certificate {
 
 /// Only `Certificate::verify` can construct this token. It authenticates the
 /// validator statement, never the monetary validity of a native payment.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct VerifiedCertificate {
+    data: Arc<VerifiedCertificateData>,
+}
+
+struct VerifiedCertificateData {
     certificate: Certificate,
     context: Context,
     roster_keys: Vec<Id>,
 }
+
+impl std::fmt::Debug for VerifiedCertificate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerifiedCertificate")
+            .field("certificate", &self.data.certificate)
+            .field("context", &self.data.context)
+            .field("roster_keys", &self.data.roster_keys)
+            .finish()
+    }
+}
+
 impl VerifiedCertificate {
     pub fn phase(&self) -> Phase {
-        self.certificate.phase
+        self.data.certificate.phase
     }
     pub fn tx_id(&self) -> Id {
-        self.certificate.tx
+        self.data.certificate.tx
     }
     pub fn context(&self) -> Context {
-        self.context
+        self.data.context
     }
     pub fn certificate(&self) -> &Certificate {
-        &self.certificate
+        &self.data.certificate
     }
     pub(crate) fn roster_keys(&self) -> &[Id] {
-        &self.roster_keys
+        &self.data.roster_keys
     }
 }
 
@@ -276,9 +291,11 @@ impl Certificate {
             }
         }
         let verified = VerifiedCertificate {
-            certificate: self.clone(),
-            context: *context,
-            roster_keys: roster.keys().collect(),
+            data: Arc::new(VerifiedCertificateData {
+                certificate: self.clone(),
+                context: *context,
+                roster_keys: roster.keys().collect(),
+            }),
         };
         roster
             .cache

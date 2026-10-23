@@ -685,14 +685,16 @@ fn recovery_peer_frames_and_headers_are_exactly_bounded() {
                 .is_err()
         );
     }
-    for ty in [11, 12, 13] {
+    // The current acknowledgement/reference frames (13/14) are accepted along
+    // with recovery frames; the next unassigned type remains refused.
+    for ty in [11, 12, 13, 14, 15] {
         let mut body = vec![0, 0, ty];
         body.extend(c.network);
         body.extend(c.config);
         body.extend([0; 16]);
         let mut raw = vec![];
         put_bytes(&mut raw, &body).unwrap();
-        assert_eq!(Frame::decode(&raw, &c, 1024).is_ok(), ty <= 12);
+        assert_eq!(Frame::decode(&raw, &c, 1024).is_ok(), ty <= 14);
     }
     assert_eq!(Phase::try_from(3), Ok(Phase::Recover));
     assert_eq!(Phase::try_from(4), Err(Error::Malformed));
