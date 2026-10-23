@@ -26,7 +26,7 @@ crate = "ed25519-dalek@3.0.0"
 deny = ["batch", "legacy_compatibility", "hazmat"]
 
 [[bans.features]]
-crate = "orchard@0.15.5"
+crate = "orchard@0.16.0"
 deny = ["test-dependencies", "unstable-frost"]
 
 [[bans.features]]

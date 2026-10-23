@@ -51,15 +51,6 @@ def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def write_new_or_same(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists():
-        if path.read_bytes() != data:
-            raise RuntimeError(f"PUBLIC_SEED_CONFLICT:{path}")
-        return
-    path.write_bytes(data)
-
-
 def wire_hash(tag: str, fields: list[bytes]) -> bytes:
     out = hashlib.sha256()
     encoded = tag.encode("ascii")
@@ -84,7 +75,7 @@ def length_value(data: bytes, offset: int) -> tuple[bytes, int]:
     return data[start:end], end
 
 
-def prepare() -> None:
+def prepare(*, refresh: bool = False) -> None:
     artifacts = ROOT / "artifacts"
     ledger = artifacts / "ledger-vectors"
     descriptor_raw = (ledger / "network-descriptor.json").read_bytes()
@@ -191,8 +182,6 @@ def prepare() -> None:
     for target, data in seeds.items():
         if len(data) > TARGETS[target]:
             raise RuntimeError(f"PUBLIC_SEED_EXCEEDS_BOUND:{target}")
-        write_new_or_same(PUBLIC / target / "public-seed", data)
-    write_new_or_same(PUBLIC / "genesis_input_validator" / "public-plan-seed", plan)
     manifest = {
         "schema": "cec-public-fuzz-corpus-v1",
         "classification": "public synthetic CEC conformance vectors only",
@@ -221,7 +210,34 @@ def prepare() -> None:
         "max_len": TARGETS["genesis_input_validator"],
     }
     encoded = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode()
-    write_new_or_same(PUBLIC / "manifest.json", encoded)
+    outputs = {PUBLIC / target / "public-seed": data for target, data in seeds.items()}
+    outputs[PUBLIC / "genesis_input_validator" / "public-plan-seed"] = plan
+    outputs[PUBLIC / "manifest.json"] = encoded
+    # Validate every output before touching the corpus. Refresh is explicit and
+    # replaces only these generated files; extra regressions remain untouched.
+    if not refresh:
+        for path, data in outputs.items():
+            if path.exists() and path.read_bytes() != data:
+                raise RuntimeError(f"PUBLIC_SEED_CONFLICT:{path}")
+    for path, data in outputs.items():
+        if not path.exists() or path.read_bytes() != data:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+
+
+def check_inputs() -> None:
+    prepare()
+    # cargo-fuzz 0.13.2 has no --locked flag. Resolve with its actual toolchain
+    # first so stale locks fail instead of being silently updated by a build.
+    result = subprocess.run(
+        ["cargo", "+nightly", "metadata", "--manifest-path", str(FUZZ / "Cargo.toml"),
+         "--locked", "--offline", "--format-version", "1"],
+        cwd=ROOT,
+        stdout=subprocess.DEVNULL,
+        check=False,
+    )
+    if result.returncode:
+        raise RuntimeError("FUZZ_LOCKFILE_NOT_CURRENT")
 
 
 def directory_bytes(path: Path) -> int:
@@ -328,6 +344,7 @@ def environment(policy: dict | None = None) -> dict[str, str]:
 
 
 def build() -> int:
+    check_inputs()
     policy = load_policy()
     envelope = cpu_envelope(policy)
     if not set(range(12, 16)) <= set(envelope["canonical_cpus"]):
@@ -372,6 +389,7 @@ def build() -> int:
 def run_target(target: str) -> int:
     if target not in TARGETS:
         raise RuntimeError("UNKNOWN_TARGET")
+    check_inputs()
     policy = load_policy()
     envelope = cpu_envelope(policy)
     if not set(range(12, 16)) <= set(envelope["canonical_cpus"]):
@@ -522,12 +540,17 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--prepare", action="store_true")
+    action.add_argument("--refresh-public-corpus", action="store_true",
+                        help="replace generated public seeds and manifest from current artifacts")
     action.add_argument("--build", action="store_true")
     action.add_argument("--target", choices=list(TARGETS))
     action.add_argument("--summarize", action="store_true")
     args = parser.parse_args()
     if args.prepare:
         prepare()
+        return 0
+    if args.refresh_public_corpus:
+        prepare(refresh=True)
         return 0
     if args.build:
         return build()
