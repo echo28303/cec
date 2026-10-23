@@ -472,13 +472,15 @@ impl Driver {
         Ok(())
     }
     pub(super) fn native_stream_limit(&self) -> Result<u32> {
-        Ok(if self.s25_j6_worker_selected()? {
-            1_638_400
-        } else if self.s25_j5_worker_selected()? {
-            1_572_864
-        } else {
-            1_500_000
-        })
+        Ok(
+            if s26::j6(&self.sender.work) || self.s25_j6_worker_selected()? {
+                1_638_400
+            } else if s26::j5(&self.sender.work) || self.s25_j5_worker_selected()? {
+                1_572_864
+            } else {
+                1_500_000
+            },
+        )
     }
     pub(super) fn s25_j4_worker_selected(&self) -> Result<bool> {
         use std::os::unix::fs::MetadataExt;
@@ -1227,6 +1229,63 @@ fn checked_committed_replay(
     Ok(encoded)
 }
 
+/// A complete authenticated FENCE authorizes exactly its declared successor.
+/// This prospective exception is confined to the S26 restored owner's service;
+/// other retained paths keep their original signed-FENCE refusal behavior.
+pub(super) fn s26_successor_fence_matches(
+    work: &Path,
+    proof: &w::Committed,
+    parent: p::Id,
+    writers: [(u64, p::Id, p::Id); 2],
+) -> bool {
+    let statement = proof.statement();
+    s26::j6(work)
+        && statement.kind == w::FENCE
+        && statement.native.head == parent
+        && statement.native.parent == parent
+        && writers
+            .iter()
+            .enumerate()
+            .all(|(domain, (generation, session, grant))| {
+                statement.generation.checked_add(1) == Some(*generation)
+                    && statement.next_session == *session
+                    && statement.next_grants[domain] == *grant
+            })
+}
+fn successor_fence_parent(
+    sender: &Coordinator,
+    proof: &w::Committed,
+    parent: p::Id,
+) -> Result<bool> {
+    if !s26::j6(&sender.work) || proof.statement().kind != w::FENCE {
+        return Ok(false);
+    }
+    let mut writers = [(0, [0; 32], [0; 32]); 2];
+    for (domain, service) in sender.services.iter().enumerate() {
+        let fields = service.writer.as_ref().ok_or(Error::Denied)?.fields();
+        l::need(
+            *fields
+                == cap_fields(
+                    &service.enrollment,
+                    j::WRITER,
+                    proof
+                        .statement()
+                        .generation
+                        .checked_add(1)
+                        .ok_or(Error::Invalid)?,
+                    proof.statement().next_session,
+                    proof.statement().next_grants[domain],
+                ),
+        )?;
+        writers[domain] = (fields.generation, fields.session, fields.grant);
+    }
+    Ok(s26_successor_fence_matches(
+        &sender.work,
+        proof,
+        parent,
+        writers,
+    ))
+}
 fn checked_native_parent(
     sender: &Coordinator,
     dir: &Path,
@@ -1248,24 +1307,32 @@ fn checked_native_parent(
         sender.stable(&path, &current.encode()?)?;
         current
     };
-    certificate(&sender.pair, &current)?;
+    let current_proof = certificate(&sender.pair, &current)?;
     let writer = sender.services[0]
         .writer
         .as_ref()
         .ok_or(Error::Denied)?
         .fields();
+    let current_successor = successor_fence_parent(sender, &current_proof, binding.parent)?;
     l::need(
         current.statement.native.head == binding.parent
-            && current.statement.generation == writer.generation
-            && current.statement.session == writer.session,
+            && (current_successor
+                || (current.statement.kind == w::PUBLISH
+                    && current.statement.generation == writer.generation
+                    && current.statement.session == writer.session)),
     )?;
     let selected = preflight::at(preflight::Stage::ParentRechecked, || sender.current())?;
-    certificate(&sender.pair, &selected)?;
-    // A durable old COMMIT never gives a fenced writer a new local permit.
+    let selected_proof = certificate(&sender.pair, &selected)?;
+    let selected_successor = successor_fence_parent(sender, &selected_proof, binding.parent)?;
+    // An old writer still refuses a FENCE. Only the already installed exact
+    // successor may continue that same authenticated parent/selection.
     l::need(
-        selected.statement.generation == writer.generation
-            && selected.statement.session == writer.session
-            && selected.statement.kind == w::PUBLISH
+        ((selected.statement.kind == w::PUBLISH
+            && selected.statement.generation == writer.generation
+            && selected.statement.session == writer.session)
+            || (selected_successor
+                && current_successor
+                && selected.statement == current.statement))
             && (selected.statement.native.head == binding.parent
                 || selected.statement.native == *binding),
     )?;
@@ -1276,6 +1343,173 @@ fn checked_native_parent(
         )?;
     }
     Ok(Some(current))
+}
+
+#[cfg(test)]
+mod successor_tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+
+    // Disposable public component data. All five actual publication-record
+    // signatures and links are authenticated before the successor predicate.
+    fn signed_fence() -> (w::Pair, w::Statement, [Vec<u8>; 5]) {
+        let keys = [
+            SigningKey::from_bytes(&[41; 32]),
+            SigningKey::from_bytes(&[42; 32]),
+        ];
+        let pair = w::Pair {
+            capacity: w::Capacity::S18LabV1,
+            original: [9; 160],
+            domains: std::array::from_fn(|domain| w::Domain {
+                service: [domain as u8 + 1; 32],
+                key: keys[domain].verifying_key().to_bytes(),
+                enrollment: [domain as u8 + 3; 32],
+            }),
+        };
+        let intents = [[11; 140], [12; 140]];
+        let statement = w::Statement {
+            capacity: pair.capacity,
+            pair: pair.identity().unwrap(),
+            request: [13; 32],
+            kind: w::FENCE,
+            generation: 1,
+            session: [14; 32],
+            native: w::NativeBinding {
+                parent: [15; 32],
+                head: [15; 32],
+                private_manifest: [16; 32],
+                public_record: [17; 32],
+                command: [18; 32],
+                command_kind: 3,
+                archive_digest: [19; 32],
+                archive_length: 1,
+            },
+            intents,
+            closure: std::array::from_fn(|domain| w::Closure {
+                root: intents[domain],
+                members: vec![intents[domain]],
+                sets: vec![[domain as u8 + 20; 64]],
+            }),
+            expected: [[0; 112]; 2],
+            next_session: [22; 32],
+            next_grants: [[23; 32], [24; 32]],
+        };
+        let mut raw: [Vec<u8>; 5] = std::array::from_fn(|_| Vec::new());
+        for index in 0..5 {
+            let domain = [0, 1, 0, 1, 0][index];
+            let previous = match index {
+                0 | 1 => statement.pair,
+                2 => w::digest(&raw[0]),
+                3 => w::digest(&raw[1]),
+                _ => w::digest(&raw[2]),
+            };
+            let fields = w::RecordFields {
+                pair: statement.pair,
+                request: statement.request,
+                statement: statement.identity().unwrap(),
+                revision: [1, 1, 2, 2, 3][index],
+                previous,
+                peer_record: if index == 0 {
+                    [0; 32]
+                } else {
+                    w::digest(&raw[index - 1])
+                },
+                phase: [
+                    w::PREPARED_A,
+                    w::PREPARED_B,
+                    w::COMMIT,
+                    w::RESOLVED_COMMIT,
+                    w::SETTLED_COMMIT,
+                ][index],
+                domain: domain as u8,
+            };
+            let mut body = fields.body().unwrap();
+            let signature = keys[domain].sign(&w::signature_message(&body));
+            body.extend(signature.to_bytes());
+            raw[index] = body;
+        }
+        (pair, statement, raw)
+    }
+
+    #[test]
+    fn authenticated_s26_successor_requires_exact_epoch_grants_and_head() {
+        let (pair, statement, raw) = signed_fence();
+        let proof =
+            w::Committed::verify(&pair, statement.clone(), raw.each_ref().map(Vec::as_slice))
+                .unwrap();
+        let work = Path::new(l::PRIVATE_S26).join("q/send");
+        let parent = statement.native.head;
+        let writers = [
+            (2, statement.next_session, statement.next_grants[0]),
+            (2, statement.next_session, statement.next_grants[1]),
+        ];
+        assert!(s26_successor_fence_matches(&work, &proof, parent, writers));
+        for domain in 0..2 {
+            let mut wrong = writers;
+            wrong[domain].0 = 1;
+            assert!(!s26_successor_fence_matches(&work, &proof, parent, wrong));
+            wrong[domain].0 = 3;
+            assert!(!s26_successor_fence_matches(&work, &proof, parent, wrong));
+            wrong = writers;
+            wrong[domain].1 = statement.session;
+            assert!(!s26_successor_fence_matches(&work, &proof, parent, wrong));
+            wrong = writers;
+            wrong[domain].2 = statement.next_grants[1 - domain];
+            assert!(!s26_successor_fence_matches(&work, &proof, parent, wrong));
+        }
+        assert!(!s26_successor_fence_matches(
+            &work, &proof, [99; 32], writers
+        ));
+        assert!(!s26_successor_fence_matches(
+            &Path::new(l::PRIVATE_S26).join("p/send"),
+            &proof,
+            parent,
+            writers
+        ));
+        assert!(!s26_successor_fence_matches(
+            &Path::new(l::PRIVATE_S25).join("p/send"),
+            &proof,
+            parent,
+            writers
+        ));
+        let old = [
+            (
+                statement.generation,
+                statement.session,
+                statement.next_grants[0],
+            ),
+            (
+                statement.generation,
+                statement.session,
+                statement.next_grants[1],
+            ),
+        ];
+        assert!(!s26_successor_fence_matches(&work, &proof, parent, old));
+    }
+
+    #[test]
+    fn s26_successor_refuses_incomplete_or_changed_certificate() {
+        let (pair, statement, raw) = signed_fence();
+        let mut changed = raw.clone();
+        changed[4].pop();
+        assert!(
+            w::Committed::verify(
+                &pair,
+                statement.clone(),
+                changed.each_ref().map(Vec::as_slice)
+            )
+            .is_err()
+        );
+        let mut changed = statement.clone();
+        changed.native.head = [99; 32];
+        changed.native.parent = changed.native.head;
+        assert!(w::Committed::verify(&pair, changed, raw.each_ref().map(Vec::as_slice)).is_err());
+        let mut changed = raw;
+        changed[3][40] ^= 1;
+        assert!(
+            w::Committed::verify(&pair, statement, changed.each_ref().map(Vec::as_slice)).is_err()
+        );
+    }
 }
 
 #[cfg(test)]

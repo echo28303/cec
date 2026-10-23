@@ -101,9 +101,11 @@ impl RecipientDelivery {
         clock: PathBuf,
     ) -> Result<Self> {
         let [a, b] = originals;
-        std::fs::create_dir(&work).map_err(|_| Error::StorageUnavailable)?;
-        std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o700))
-            .map_err(|_| Error::StorageUnavailable)?;
+        if !(l::is_s26_path(&work) && work.try_exists().map_err(|_| Error::StorageUnavailable)?) {
+            std::fs::create_dir(&work).map_err(|_| Error::StorageUnavailable)?;
+            std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o700))
+                .map_err(|_| Error::StorageUnavailable)?;
+        }
         pndr_mailbox::private_root(&work)?;
         Ok(Self {
             pair,
@@ -374,7 +376,11 @@ pub(super) fn save_original(path: &Path, scopes: [(&Path, &c::Enrollment); 2]) -
         out.extend(e.discover().bytes());
         out.extend(e.read().bytes());
     }
-    l::write(path, &out)
+    if l::is_s26_path(path) && path.try_exists().map_err(|_| Error::StorageUnavailable)? {
+        l::need(l::read(path, 16384)?.as_slice() == out.as_slice())
+    } else {
+        l::write(path, &out)
+    }
 }
 
 struct OriginalReadScope {

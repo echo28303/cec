@@ -424,10 +424,7 @@ impl Authority {
         let committed = self.verified(self.transport.current_publication()?)?;
         let statement = committed.statement();
         self.verify_epoch(statement)?;
-        if statement.kind != wire::PUBLISH
-            || statement.native.head != head
-            || (head == candidate.head && statement.native != *candidate)
-        {
+        if !history_recovery_binding(statement, candidate, head, self.generation, self.session) {
             return Err(Error::Stale);
         }
         if self.observe(head)? != statement.identity().map_err(|_| Error::Protocol)? {
@@ -908,8 +905,50 @@ impl Authority {
         Ok(())
     }
 }
+
+/// Only an authenticated same-head takeover FENCE can be the parent of this
+/// writer's first history publication. Candidate completion still requires its
+/// exact PUBLISH. Epoch/certificate/floor/current observation checks surround
+/// this predicate in check_history_recovery and remain mandatory.
+fn history_recovery_binding(
+    statement: &Statement,
+    candidate: &NativeBinding,
+    head: Id,
+    generation: u64,
+    session: Id,
+) -> bool {
+    if candidate.command_kind != 2
+        || statement.native.head != head
+        || (head != candidate.parent && head != candidate.head)
+    {
+        return false;
+    }
+    if statement.kind == wire::PUBLISH {
+        return head != candidate.head || statement.native == *candidate;
+    }
+    statement.kind == wire::FENCE
+        && head == candidate.parent
+        && statement.native.parent == candidate.parent
+        && statement.generation.checked_add(1) == Some(generation)
+        && statement.next_session == session
+}
 pub(crate) fn marker_present(keyring: &Path) -> Result<bool> {
     Ok(read_marker(&keyring.join(MARKER))?.is_some())
+}
+pub(crate) enum InitialPublicationMarker {
+    Absent,
+    Guarded,
+    Enrolled,
+}
+pub(crate) fn initial_publication_marker(keyring: &Path) -> Result<InitialPublicationMarker> {
+    match read_marker(&keyring.join(MARKER))? {
+        None => Ok(InitialPublicationMarker::Absent),
+        Some(raw) if raw == GUARDED => Ok(InitialPublicationMarker::Guarded),
+        Some(raw) => {
+            decode_marker(&raw)?;
+            Ok(InitialPublicationMarker::Enrolled)
+        }
+    }
 }
 pub(crate) fn initialize_guard(keyring: &Path) -> Result<()> {
     create_marker(&keyring.join(MARKER), GUARDED)
@@ -1067,6 +1106,93 @@ fn replace_marker(path: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn history_recovery_accepts_only_exact_successor_fence_parent() {
+        let candidate = NativeBinding {
+            parent: [10; 32],
+            head: [11; 32],
+            private_manifest: [12; 32],
+            public_record: [13; 32],
+            command: [14; 32],
+            command_kind: 2,
+            archive_digest: [15; 32],
+            archive_length: 100,
+        };
+        let mut parent = candidate.clone();
+        parent.head = candidate.parent;
+        parent.parent = candidate.parent;
+        let mut statement = Statement {
+            capacity: wire::Capacity::Legacy,
+            pair: [1; 32],
+            request: [2; 32],
+            kind: wire::FENCE,
+            generation: 1,
+            session: [21; 32],
+            native: parent,
+            closure: [0, 1].map(|_| wire::Closure {
+                root: [0; 140],
+                members: Vec::new(),
+                sets: Vec::new(),
+            }),
+            intents: [[0; 140]; 2],
+            expected: [[0; 112]; 2],
+            next_session: [22; 32],
+            next_grants: [[0; 32]; 2],
+        };
+        assert!(history_recovery_binding(
+            &statement,
+            &candidate,
+            candidate.parent,
+            2,
+            [22; 32]
+        ));
+        assert!(!history_recovery_binding(
+            &statement,
+            &candidate,
+            candidate.parent,
+            1,
+            [22; 32]
+        ));
+        assert!(!history_recovery_binding(
+            &statement,
+            &candidate,
+            candidate.parent,
+            2,
+            [23; 32]
+        ));
+        statement.native.parent = [9; 32];
+        assert!(!history_recovery_binding(
+            &statement,
+            &candidate,
+            candidate.parent,
+            2,
+            [22; 32]
+        ));
+        statement.native = candidate.clone();
+        assert!(!history_recovery_binding(
+            &statement,
+            &candidate,
+            candidate.head,
+            2,
+            [22; 32]
+        ));
+        statement.kind = wire::PUBLISH;
+        assert!(history_recovery_binding(
+            &statement,
+            &candidate,
+            candidate.head,
+            2,
+            [22; 32]
+        ));
+        statement.native.archive_digest = [99; 32];
+        assert!(!history_recovery_binding(
+            &statement,
+            &candidate,
+            candidate.head,
+            2,
+            [22; 32]
+        ));
+    }
     #[test]
     fn diagnostic_one_failure_keeps_exact_stage_error_and_source() {
         let mut d = Diagnostics::default();

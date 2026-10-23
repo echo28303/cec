@@ -23,6 +23,7 @@ pub const PRIVATE_S19: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PN
 pub const PRIVATE_S23: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01";
 pub const PRIVATE_S25: &str =
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S25/attempt-01/offline";
+pub const PRIVATE_S26: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S26/attempt-01";
 thread_local! {
     static S23_REQUEST_DEADLINE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
@@ -248,6 +249,17 @@ pub fn is_s25_path(path: &Path) -> bool {
             )
         })
 }
+/// Prospectively authorized S26 local enrollment, disjoint from retained slices.
+pub fn is_s26_path(path: &Path) -> bool {
+    path.is_absolute()
+        && path.starts_with(PRIVATE_S26)
+        && path.components().all(|part| {
+            matches!(
+                part,
+                std::path::Component::Normal(_) | std::path::Component::RootDir
+            )
+        })
+}
 /// Only original S23 connector aliases receive the explicit whole-response
 /// allowance: configured 90s SOCKS + 90s remote I/O + 10s finite local margin.
 /// This selects a timeout, never transport/authentication authority or a retry.
@@ -454,7 +466,8 @@ pub fn inside(path: &Path) -> Result<()> {
                 || is_s18_path(path)
                 || is_s19_path(path)
                 || is_s23_path(path)
-                || is_s25_path(path))
+                || is_s25_path(path)
+                || is_s26_path(path))
             && path.components().all(|c| {
                 matches!(
                     c,
@@ -758,7 +771,7 @@ fn read_config(root: &Path) -> Result<Zeroizing<Vec<u8>>> {
 /// Authenticate existing finite funding from the exact original signed catalog
 /// digest. This opens only the public configuration; no database or seed.
 pub fn original_funding_policy(root: &Path, original: &c::Enrollment) -> Result<a::Policy> {
-    need(is_s23_path(root) || is_s25_path(root))?;
+    need(is_s23_path(root) || is_s25_path(root) || is_s26_path(root))?;
     let raw = read_config(root)?;
     let policy = original_funding_policy_bytes(&raw, original)?;
     need(read_config(root)?.as_slice() == raw.as_slice())?;
@@ -915,6 +928,7 @@ fn provision_domain(
             || is_s21_path(root)
             || is_s23_path(root)
             || is_s25_path(root)
+            || is_s26_path(root)
             || is_recovery_closure_fixture(root),
     )?;
     let namespace = random()?;
@@ -2029,6 +2043,7 @@ pub fn provision_s18_capacity_domain(
                 || (is_s19_path(root) && is_s19_path(clock_path))
                 || (is_s23_path(root) && is_s23_path(clock_path))
                 || (is_s25_path(root) && is_s25_path(clock_path))
+                || (is_s26_path(root) && is_s26_path(clock_path))
                 || (is_recovery_closure_fixture(root)
                     && is_recovery_closure_fixture(clock_path)
                     && root.parent() == clock_path.parent())),
@@ -2070,6 +2085,11 @@ pub(crate) fn reopen_s25_domain(root: &Path, clock_path: &Path) -> Result<Origin
                 .and_then(|name| name.to_str())
                 .is_some_and(|name| matches!(name, "sa" | "ra" | "sb" | "rb")),
     )?;
+    reopen_original_domain(root, clock_path)
+}
+/// Operator-only reopen of the original signed S26 namespace and credentials.
+pub fn reopen_s26_domain(root: &Path, clock_path: &Path) -> Result<Original> {
+    need(is_s26_path(root) && is_s26_path(clock_path))?;
     reopen_original_domain(root, clock_path)
 }
 fn reopen_original_domain(root: &Path, clock_path: &Path) -> Result<Original> {

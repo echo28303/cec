@@ -66,6 +66,114 @@ pub(crate) fn create_fresh(
     )
 }
 
+/// Resume the exact initial enrollment after a lost setup reply or interrupted
+/// first selection. The retained encrypted seed/context and wrapping identity
+/// remain authoritative; an incompatible retry never creates a second wallet.
+pub(crate) fn create_or_resume_fresh_enrollment(
+    wallet_dir: &Path,
+    keyring_dir: &Path,
+    seed: Zeroizing<[u8; 32]>,
+    genesis: &ApplicationGenesis,
+    paths: &HistoryPaths<'_>,
+    end_height: u64,
+) -> Result<(WalletV2, VerifiedIncremental)> {
+    let descriptor = genesis.ledger().descriptor();
+    if !descriptor.is_pndr_public_candidate()
+        || descriptor.recovery_enabled()
+        || descriptor.swaps_enabled()
+        || genesis.ledger().height() != 0
+    {
+        return Err(WalletError::Network);
+    }
+    let context = genesis.ledger().context();
+    let binding = Context {
+        network: context.network,
+        config: context.config,
+        genesis: genesis.ledger().genesis_hash(),
+        profile: context.profile,
+    };
+    let raw = Zeroizing::new(
+        serde_json::to_vec(&FreshInitialization {
+            schema: "cec-pndr-offline-fresh-receiver-v1",
+            seed: &seed,
+            network: binding.network,
+            config: binding.config,
+            genesis: binding.genesis,
+            profile: binding.profile,
+            engine_genesis: genesis.engine_sha256(),
+        })
+        .map_err(|_| WalletError::Artifact)?,
+    );
+    let original = EncryptedStore::create_or_resume_initial(wallet_dir, keyring_dir, &raw)?;
+    let wallet_identity = original.migration_wallet_identity()?;
+    let (anchor, ciphertext) = original.migration_snapshot()?;
+    let original_selection: Id = Sha256::digest(&anchor).into();
+    let indexed = wallet_dir.join("indexed-objects-v2");
+    for dir in [indexed.clone(), indexed.join("objects")] {
+        match fs::symlink_metadata(&dir) {
+            Ok(_) => crate::secret_store::private_dir(&dir)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                crate::secret_store::create_private_dir(&dir)?;
+            }
+            Err(_) => return Err(WalletError::Io),
+        }
+    }
+    drop(original);
+    let head = OpenedJointHead::open(
+        keyring_dir,
+        &indexed.join("objects"),
+        binding,
+        wallet_identity,
+    )
+    .map_err(|_| WalletError::JournalRollback)?;
+    match head.private_selection() {
+        Ok(_) => {
+            let mut store = WalletStore::open_joint(&indexed, head)?;
+            if store.seed_copy()?.as_slice() != seed.as_slice() {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            let view = VerifiedIncremental::restore(genesis, store.joint_head()?, paths.pages)
+                .map_err(|_| WalletError::History)?;
+            Ok((WalletV2::from_store(store), view))
+        }
+        Err(cec_abci::joint_head::Error::MigrationRequired) => {
+            if head
+                .selection_hash()
+                .map_err(|_| WalletError::JournalRollback)?
+                != original_selection
+            {
+                return Err(WalletError::JournalRollback);
+            }
+            let completed = incremental::bootstrap(
+                genesis,
+                &head,
+                paths.pages,
+                paths.helper,
+                paths.engine_genesis,
+                paths.blocks,
+                end_height,
+            )
+            .map_err(|_| WalletError::History)?;
+            let mut engine = IndexedStore::stage_joint_migration(&indexed, head, &ciphertext)?;
+            let mut store = if engine.metadata()?.is_empty() {
+                WalletStore::stage_pndr_fresh(engine, *seed, genesis)?
+            } else {
+                let mut store = WalletStore::from_joint_engine(engine)?;
+                if store.seed_copy()?.as_slice() != seed.as_slice() {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+                store
+            };
+            store.begin_legacy_scan()?;
+            stage_public_effects(&mut store, genesis, completed, paths.pages)?;
+            let view = VerifiedIncremental::restore(genesis, store.joint_head()?, paths.pages)
+                .map_err(|_| WalletError::History)?;
+            Ok((WalletV2::from_store(store), view))
+        }
+        Err(_) => Err(WalletError::JournalRollback),
+    }
+}
+
 /// Fresh local-network adapter: same protected bootstrap, with the existing
 /// native verified-genesis scanner enabled for lab genesis funding only.
 #[cfg(feature = "pndr-local-network-candidate")]
@@ -622,6 +730,54 @@ pub(crate) fn reopen_publication_with_history(
     paths: &HistoryPaths<'_>,
     authority: std::sync::Arc<cec_abci::pndr_publication::Authority>,
 ) -> Result<(WalletV2, VerifiedIncremental)> {
+    reopen_publication_with_history_inner(indexed, keyring, wallet, genesis, paths, authority, None)
+}
+
+/// Same retained-publication recovery with the caller's existing absolute
+/// deadline. The signed replay and subsequent exact publication cannot obtain
+/// a fresh default wait merely because the owner resumed at this boundary.
+#[cfg(feature = "pndr-recovery-candidate")]
+pub(crate) fn reopen_publication_with_history_until(
+    indexed: &Path,
+    keyring: &Path,
+    wallet: Id,
+    genesis: &ApplicationGenesis,
+    paths: &HistoryPaths<'_>,
+    authority: std::sync::Arc<cec_abci::pndr_publication::Authority>,
+    deadline: Instant,
+) -> Result<(WalletV2, VerifiedIncremental)> {
+    history_recovery_deadline(Some(deadline))?;
+    let _scope = cec_abci::pndr_transport::request_deadline_scope(deadline);
+    reopen_publication_with_history_inner(
+        indexed,
+        keyring,
+        wallet,
+        genesis,
+        paths,
+        authority,
+        Some(deadline),
+    )
+}
+
+#[cfg(feature = "pndr-recovery-candidate")]
+fn history_recovery_deadline(deadline: Option<Instant>) -> Result<()> {
+    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        return Err(WalletError::History);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "pndr-recovery-candidate")]
+fn reopen_publication_with_history_inner(
+    indexed: &Path,
+    keyring: &Path,
+    wallet: Id,
+    genesis: &ApplicationGenesis,
+    paths: &HistoryPaths<'_>,
+    authority: std::sync::Arc<cec_abci::pndr_publication::Authority>,
+    deadline: Option<Instant>,
+) -> Result<(WalletV2, VerifiedIncremental)> {
+    history_recovery_deadline(deadline)?;
     let c = genesis.ledger().context();
     let context = Context {
         network: c.network,
@@ -640,11 +796,13 @@ pub(crate) fn reopen_publication_with_history(
             let store = WalletStore::open_joint(indexed, head)?;
             let view = VerifiedIncremental::restore(genesis, store.joint_head()?, paths.pages)
                 .map_err(|_| WalletError::History)?;
+            history_recovery_deadline(deadline)?;
             return Ok((WalletV2::from_store(store), view));
         }
         Err(cec_abci::joint_head::Error::Stale | cec_abci::joint_head::Error::Poisoned) => (),
         Err(_) => return Err(WalletError::JournalRollback),
     }
+    history_recovery_deadline(deadline)?;
     let recovery = cec_abci::joint_head::OpenedHistoryRecovery::open(
         keyring,
         &indexed.join("objects"),
@@ -661,17 +819,31 @@ pub(crate) fn reopen_publication_with_history(
         .map_err(|_| WalletError::JournalRollback)?;
     let (overlay, target_reader) = IndexedStore::history_overlay_pair(&recovery)?;
     let mut store = WalletStore::history_overlay_store(overlay)?;
-    let completed = incremental::begin_history_recovery(genesis, &recovery, paths.pages)
-        .map_err(|_| WalletError::History)?
-        .replay(
+    history_recovery_deadline(deadline)?;
+    let start = incremental::begin_history_recovery(genesis, &recovery, paths.pages)
+        .map_err(|_| WalletError::History)?;
+    let completed = match deadline {
+        Some(deadline) => start.replay_with_cancel(
             genesis,
             paths.pages,
             paths.helper,
             paths.engine_genesis,
             paths.blocks,
             target.height,
-        )
-        .map_err(|_| WalletError::History)?;
+            Arc::new(AtomicBool::new(false)),
+            deadline,
+        ),
+        None => start.replay(
+            genesis,
+            paths.pages,
+            paths.helper,
+            paths.engine_genesis,
+            paths.blocks,
+            target.height,
+        ),
+    }
+    .map_err(|_| WalletError::History)?;
+    history_recovery_deadline(deadline)?;
     if completed.source_selection_hash() != <Id>::from(Sha256::digest(&parent.selected_head))
         || completed.height() != target.height
     {
@@ -679,11 +851,33 @@ pub(crate) fn reopen_publication_with_history(
     }
     let mut completed = stage_public_effect_rows(&mut store, genesis, completed)?;
     store.finish_history_overlay(&mut completed, target_reader, &context, wallet)?;
+    history_recovery_deadline(deadline)?;
     let head = recovery
         .finish(completed)
         .map_err(|_| WalletError::JournalRollback)?;
     let store = WalletStore::open_joint(indexed, head)?;
     let view = VerifiedIncremental::restore(genesis, store.joint_head()?, paths.pages)
         .map_err(|_| WalletError::History)?;
+    history_recovery_deadline(deadline)?;
     Ok((WalletV2::from_store(store), view))
+}
+
+#[cfg(all(test, feature = "pndr-recovery-candidate"))]
+#[test]
+fn history_recovery_keeps_supplied_absolute_deadline() {
+    let expired = Instant::now()
+        .checked_sub(std::time::Duration::from_millis(1))
+        .unwrap();
+    assert!(matches!(
+        history_recovery_deadline(Some(expired)),
+        Err(WalletError::History)
+    ));
+    assert!(history_recovery_deadline(None).is_ok());
+    let active = Instant::now() + std::time::Duration::from_secs(60);
+    assert!(history_recovery_deadline(Some(active)).is_ok());
+    // Rechecking a failed original bound never manufactures a fresh wait.
+    assert!(matches!(
+        history_recovery_deadline(Some(expired)),
+        Err(WalletError::History)
+    ));
 }

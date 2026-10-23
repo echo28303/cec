@@ -66,6 +66,7 @@ pub(crate) struct OwnerServiceConfig {
     pub(crate) original: PathBuf,
     pub(crate) recovery_backend: PathBuf,
     pub(crate) endpoint_root: PathBuf,
+    pub(crate) writer_context: PathBuf,
     pub(crate) clock: PathBuf,
     pub(crate) recipient_key_cipher: PathBuf,
     pub(crate) sender_key_cipher: PathBuf,
@@ -531,6 +532,7 @@ impl PndrOwnerServices {
         if config.required_until == 0
             || [
                 &config.original,
+                &config.writer_context,
                 &config.recovery_backend,
                 &config.clock,
                 &config.recipient_key_cipher,
@@ -790,7 +792,7 @@ impl PndrOwnerServices {
         if pair.original != self.original()?.0 {
             return Err(WalletError::RecoveryGuarded);
         }
-        let writer = read(&self.config.endpoint_root.join("writer-context"), 40)?;
+        let writer = read(&self.config.writer_context, 40)?;
         if writer.len() != 40 {
             return Err(WalletError::Artifact);
         }
@@ -861,6 +863,8 @@ impl PndrOwnerServices {
         view: &mut VerifiedIncremental,
         operation: &WorkflowOperation,
     ) -> Result<(Arc<Authority>, ProtectionJob, bool)> {
+        #[cfg(test)]
+        eprintln!("PNDR_RETAINED_PREPARE local-guards");
         let command = operation.native_command;
         let initial_observed = wallet.store.pndr_workflow_initial_protection(&command)?;
         if !wallet.store.joint_head()?.requires_publication_archive()
@@ -926,6 +930,8 @@ impl PndrOwnerServices {
         }
         let snapshot = ProtectionSnapshot::capture(wallet, command)?;
         wallet.store.check_joint_selection(view.selection_hash())?;
+        #[cfg(test)]
+        eprintln!("PNDR_RETAINED_PREPARE current-publication");
         let authority = self.connect()?;
         if authority.generation() != 1 || authority.successor_anchor().is_some() {
             return Err(WalletError::RecoveryGuarded);
@@ -979,6 +985,8 @@ impl PndrOwnerServices {
             }
             ExposureObservation::Unknown => (),
         }
+        #[cfg(test)]
+        eprintln!("PNDR_RETAINED_PREPARE archive-protection");
         snapshot.check(ProtectionSnapshot::capture(wallet, command)?)?;
         let job = self.prepare_protection(wallet, command)?;
         snapshot.check(ProtectionSnapshot::capture(wallet, command)?)?;
@@ -1035,6 +1043,8 @@ impl PndrOwnerServices {
         wallet: &mut WalletV2,
         command: Id,
     ) -> Result<ProtectionJob> {
+        #[cfg(test)]
+        eprintln!("PNDR_PROTECTION_PREPARE inventory");
         let snapshot = ProtectionSnapshot::capture(wallet, command)?;
         let enrollment = self.enrollment()?;
         let (pair, _, _) = guarded(protection::enrollment_context(&enrollment))?;
@@ -1083,6 +1093,8 @@ impl PndrOwnerServices {
             pair.capacity,
             self.config.archive_codec,
         )?;
+        #[cfg(test)]
+        eprintln!("PNDR_PROTECTION_PREPARE frames-and-keys");
         let outbox = wallet
             .store
             .pndr_outbox(&command)?
@@ -1162,6 +1174,8 @@ impl PndrOwnerServices {
             local_state: archive.local_state(),
             nodes,
         };
+        #[cfg(test)]
+        eprintln!("PNDR_PROTECTION_PREPARE obligation");
         guarded(obligation.identity_for_capacity(pair.capacity))?;
         let mut upload = vec![u8::try_from(objects.len()).map_err(|_| WalletError::Limit)?];
         let mut slots = [0u8; 2];
@@ -1179,6 +1193,8 @@ impl PndrOwnerServices {
             self.config.clock.clone(),
             self.config.required_until,
         ))?;
+        #[cfg(test)]
+        eprintln!("PNDR_PROTECTION_PREPARE snapshot");
         snapshot.check(ProtectionSnapshot::capture(wallet, command)?)?;
         Ok(ProtectionJob::Upload {
             snapshot,

@@ -600,6 +600,30 @@ impl OpenedJointHead {
             PublicationMode::Enrolled(authority),
         )
     }
+    /// Resume initial enrollment using the retained native publication marker,
+    /// not a client status flag. An interrupted bootstrap remains guarded and
+    /// may only replay its exact selected native binding. An enrolled marker
+    /// requires ordinary current authority checks; it never falls back locally.
+    pub fn open_initial_publication(
+        keyring: &Path,
+        objects: &Path,
+        context: Context,
+        wallet: Hash,
+        authority: Arc<crate::pndr_publication::Authority>,
+    ) -> Result<Self> {
+        use crate::pndr_publication::InitialPublicationMarker;
+        match crate::pndr_publication::initial_publication_marker(keyring)
+            .map_err(publication_error)?
+        {
+            InitialPublicationMarker::Absent => Self::open(keyring, objects, context, wallet),
+            InitialPublicationMarker::Guarded => {
+                Self::open_guarded(keyring, objects, context, wallet)
+            }
+            InitialPublicationMarker::Enrolled => {
+                Self::open_publication(keyring, objects, context, wallet, authority)
+            }
+        }
+    }
     pub fn initialize_recovery_guard(keyring: &Path) -> Result<()> {
         private_dir_chain(keyring)?;
         crate::pndr_publication::initialize_guard(keyring).map_err(publication_error)

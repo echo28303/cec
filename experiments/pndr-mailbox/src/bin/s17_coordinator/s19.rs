@@ -319,7 +319,8 @@ pub(super) fn load_original_bytes(
 ) -> Result<Driver> {
     l::need(
         (l::is_s19_path(root) && l::is_s19_path(&backend))
-            || (l::is_s23_path(root) && l::is_s23_path(&backend)),
+            || (l::is_s23_path(root) && l::is_s23_path(&backend))
+            || (l::is_s26_path(root) && l::is_s26_path(&backend)),
     )?;
     l::need(raw.len() <= 16 * 1024)?;
     pndr_mailbox::private_root(root)?;
@@ -346,7 +347,7 @@ pub(super) fn load_original_bytes(
     let recipient_pair = checked(w::Pair::parse_for_capacity(r.blob(4096)?, pair.capacity))?;
     l::need(
         pair.original[..128] == recipient_pair.original[..128]
-            && pair.original != recipient_pair.original,
+            && (pair.original != recipient_pair.original || l::is_s26_path(root)),
     )?;
     let m = Metrics::default();
     let mut services = Vec::new();
@@ -354,8 +355,24 @@ pub(super) fn load_original_bytes(
     let mut domains = [[0; 32]; 2];
     for domain in 0..2 {
         domains[domain] = r.array()?;
-        services.push(load_sender(&mut r, &pair, domain, &m)?);
-        recipients.push(load_recipient(&mut r, &recipient_pair, domain, &m)?);
+        services.push(load_sender(&mut r, &pair, domain, &m).inspect_err(|error| {
+            if l::is_s26_path(root) {
+                eprintln!(
+                    "S26_ORIGINAL_KIT_FAIL role=sender domain={domain} class={}",
+                    *error as u8
+                );
+            }
+        })?);
+        recipients.push(
+            load_recipient(&mut r, &recipient_pair, domain, &m).inspect_err(|error| {
+                if l::is_s26_path(root) {
+                    eprintln!(
+                        "S26_ORIGINAL_KIT_FAIL role=recipient domain={domain} class={}",
+                        *error as u8
+                    );
+                }
+            })?,
+        );
     }
     r.end()?;
     l::need(domains[0] != domains[1] && immutable_executable_hash(worker)? == worker_hash)?;
@@ -463,6 +480,14 @@ pub(super) fn existing_discovery(
     controls: &std::collections::BTreeMap<p::Id, Vec<u8>>,
     capacity: w::Capacity,
 ) -> Result<Option<PathBuf>> {
+    existing_discovery_bound(work, controls, capacity, None)
+}
+fn existing_discovery_bound(
+    work: &Path,
+    controls: &std::collections::BTreeMap<p::Id, Vec<u8>>,
+    capacity: w::Capacity,
+    factor_binding: Option<&p::Id>,
+) -> Result<Option<PathBuf>> {
     pndr_mailbox::private_root(work)?;
     let mut candidates = Vec::new();
     let mut count = 0;
@@ -490,14 +515,14 @@ pub(super) fn existing_discovery(
         let mut entries = std::fs::read_dir(&directory).map_err(|_| Error::StorageUnavailable)?;
         let names = entries
             .by_ref()
-            .take(controls.len() * 3 + 1)
+            .take(controls.len() * 3 + 2)
             .map(|entry| {
                 entry
                     .map(|entry| entry.file_name())
                     .map_err(|_| Error::StorageUnavailable)
             })
             .collect::<Result<Vec<_>>>()?;
-        let expected = (0..controls.len())
+        let mut expected = (0..controls.len())
             .flat_map(|ordinal| {
                 [
                     format!("control-{ordinal}"),
@@ -507,6 +532,15 @@ pub(super) fn existing_discovery(
             })
             .map(std::ffi::OsString::from)
             .collect::<std::collections::BTreeSet<_>>();
+        if let Some(binding) = factor_binding {
+            expected.insert(std::ffi::OsString::from("owner-factor-binding"));
+            let path = directory.join("owner-factor-binding");
+            if !path.try_exists().map_err(|_| Error::StorageUnavailable)?
+                || l::read(&path, 32)?.as_slice() != binding
+            {
+                continue;
+            }
+        }
         if names.len() != expected.len() || names.iter().any(|name| !expected.contains(name)) {
             continue;
         }
@@ -557,7 +591,11 @@ pub(super) fn existing_discovery(
 
 fn discover_at(d: &mut Driver, stage: &mut u8) -> Result<Vec<u8>> {
     *stage = 1;
-    l::need(l::is_s19_path(&d.sender.work) || l::is_s23_path(&d.sender.work))?;
+    l::need(
+        l::is_s19_path(&d.sender.work)
+            || l::is_s23_path(&d.sender.work)
+            || l::is_s26_path(&d.sender.work),
+    )?;
     let catalogs = [d.sender.catalog(0)?, d.sender.catalog(1)?];
     *stage = 2;
     let mut fetched: [Vec<Vec<u8>>; 2] = [vec![], vec![]];
@@ -584,7 +622,24 @@ fn discover_at(d: &mut Driver, stage: &mut u8) -> Result<Vec<u8>> {
         }
     }
     l::need(!controls.is_empty() && controls.len() <= 64)?;
-    let dir = match existing_discovery(&d.sender.work, &controls, d.sender.pair.capacity)? {
+    // S26 explicitly rebinds imported recovery factors after simulated device
+    // loss. Cached owner plaintext must never stand in for opening that factor.
+    let factor_binding = if l::is_s26_path(&d.sender.work) {
+        let mut binding = Zeroizing::new(Vec::new());
+        path_blob(&mut binding, &d.sender.original)?;
+        path_blob(&mut binding, &d.owner_backend)?;
+        l::blob(&mut binding, &l::read(&d.sender.original, 160)?)?;
+        l::blob(&mut binding, &l::read(&d.owner_backend, 16384)?)?;
+        Some(p::hash(&binding, &d.sender.m))
+    } else {
+        None
+    };
+    let dir = match existing_discovery_bound(
+        &d.sender.work,
+        &controls,
+        d.sender.pair.capacity,
+        factor_binding.as_ref(),
+    )? {
         Some(directory) => directory,
         None => {
             let directory = d
@@ -595,7 +650,12 @@ fn discover_at(d: &mut Driver, stage: &mut u8) -> Result<Vec<u8>> {
             directory
         }
     };
+    if let Some(binding) = factor_binding {
+        d.sender
+            .stable(&dir.join("owner-factor-binding"), &binding)?;
+    }
     let mut transactions = Vec::new();
+    let mut authenticated_statements = Vec::new();
     let mut native_objects = std::collections::BTreeMap::new();
     let mut archive_heads = std::collections::BTreeSet::new();
     for (ordinal, cipher) in controls.values().enumerate() {
@@ -643,7 +703,13 @@ fn discover_at(d: &mut Driver, stage: &mut u8) -> Result<Vec<u8>> {
         }
         let transaction = d.sender.reconcile(&statement, true)?;
         *stage = 8;
-        certificate(&d.sender.pair, &transaction)?;
+        let committed = certificate(&d.sender.pair, &transaction)?;
+        if l::is_s26_path(&d.sender.work) {
+            authenticated_statements.push((
+                committed.records()[4].fields().revision,
+                committed.statement().clone(),
+            ));
+        }
         // B has the signed resolution but ordinary reconciliation returns
         // A's later settlement only to the caller. Retain that exact verified
         // terminal certificate through the existing recovery API before
@@ -712,10 +778,24 @@ fn discover_at(d: &mut Driver, stage: &mut u8) -> Result<Vec<u8>> {
         uploads[domain * 2] =
             discovered_upload(&recipient, d.recipient.services[domain].catalog.pin(), now)?;
     }
+    let (copies, serial) = if l::is_s26_path(&d.sender.work) {
+        s26::native_inventory(
+            &d.sender.work,
+            &d.sender.pair,
+            &current.statement,
+            &authenticated_statements,
+            &maps,
+        )?
+    } else {
+        (
+            native_objects.into_values().collect(),
+            archive_heads.len() as u64,
+        )
+    };
     d.upload = Some(uploads);
     d.native_upload = std::array::from_fn(|_| empty_upload());
-    d.native_copies = native_objects.into_values().collect();
-    d.publication_serial = archive_heads.len() as u64;
+    d.native_copies = copies;
+    d.publication_serial = serial;
     let mut out = zeroize::Zeroizing::new(b"PNDRS19RD\x01".to_vec());
     *stage = 11;
     l::blob(&mut out, &current.encode()?)?;
@@ -738,7 +818,11 @@ fn discover_at(d: &mut Driver, stage: &mut u8) -> Result<Vec<u8>> {
 }
 
 pub(super) fn takeover(d: &mut Driver) -> Result<Vec<u8>> {
-    l::need(l::is_s19_path(&d.sender.work) || l::is_s23_path(&d.sender.work))?;
+    l::need(
+        l::is_s19_path(&d.sender.work)
+            || l::is_s23_path(&d.sender.work)
+            || l::is_s26_path(&d.sender.work),
+    )?;
     let dir = d.sender.work.join("fence");
     l::need(
         d.upload.is_some()

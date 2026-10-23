@@ -1,0 +1,928 @@
+//! Owner-private software recovery packaging. The bundled software credential
+//! is spending-equivalent and is NOT encrypted at rest. A checksum is not
+//! encryption; local and recovery credentials are alternative recovery routes.
+//!
+//! This module authenticates an original enrollment kit. It never contacts a
+//! provider, opens a wallet writer, proves availability or claims currentness.
+use crate::{
+    Result, WalletError,
+    wallet_store::pndr_recovery::{Original, PinnedArchiveWorker},
+};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::Write,
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    path::{Component, Path, PathBuf},
+};
+use zeroize::Zeroizing;
+
+const MAGIC: &[u8] = b"CECS26KIT\x01";
+const MANIFEST: &[u8] = b"CEC-S26-KIT-MANIFEST\x01";
+const MAX_FILE: usize = 262_144;
+const MAX_KIT: usize = 3 * 1024 * 1024;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransportMode {
+    #[default]
+    Off,
+    Tor,
+}
+
+/// Independent original trust, never a latest-head answer. Do not derive this
+/// expectation from an untrusted kit being checked.
+#[derive(Clone, PartialEq, Eq)]
+pub struct KitTrust {
+    pub original: [u8; 160],
+    pub receive_root: [u8; 32],
+    pub change_root: [u8; 32],
+    pub required_until: u64,
+    pub transport: TransportMode,
+}
+
+/// Fixed original bootstrap roles. None is a local wallet/keyring, current
+/// cursor, per-payment list, latest object list or expected financial state.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum KitFileRole {
+    Enrollment = 1,
+    ReceiveDiscovery = 2,
+    ChangeDiscovery = 3,
+    ReceiveKeyCipher = 4,
+    ChangeKeyCipher = 5,
+    OwnerBootstrap = 6,
+    HistoryTrust = 7,
+    RequestBootstrap = 8,
+    ServiceRecovery = 9,
+}
+impl KitFileRole {
+    fn parse(n: u8) -> Result<Self> {
+        Ok(match n {
+            1 => Self::Enrollment,
+            2 => Self::ReceiveDiscovery,
+            3 => Self::ChangeDiscovery,
+            4 => Self::ReceiveKeyCipher,
+            5 => Self::ChangeKeyCipher,
+            6 => Self::OwnerBootstrap,
+            7 => Self::HistoryTrust,
+            8 => Self::RequestBootstrap,
+            9 => Self::ServiceRecovery,
+            _ => return Err(WalletError::Artifact),
+        })
+    }
+    pub fn file_name(self) -> &'static str {
+        match self {
+            Self::Enrollment => "enrollment",
+            Self::ReceiveDiscovery => "receive-discovery",
+            Self::ChangeDiscovery => "change-discovery",
+            Self::ReceiveKeyCipher => "receive-key-cipher",
+            Self::ChangeKeyCipher => "change-key-cipher",
+            Self::OwnerBootstrap => "owner-bootstrap",
+            Self::HistoryTrust => "history-trust",
+            Self::RequestBootstrap => "request-bootstrap",
+            Self::ServiceRecovery => "service-recovery",
+        }
+    }
+}
+pub struct KitFileSource {
+    pub role: KitFileRole,
+    pub path: PathBuf,
+}
+pub struct ArchiveWorkerPin {
+    pub path: PathBuf,
+    pub sha256: [u8; 32],
+}
+pub enum RecoveryFactor {
+    SoftwareRecoveryKitV1,
+    LoginOnly,
+    Unsupported,
+}
+pub struct KitExportRequest {
+    pub trust: KitTrust,
+    pub factor: RecoveryFactor,
+    pub software_backend: PathBuf,
+    pub files: Vec<KitFileSource>,
+    pub worker: ArchiveWorkerPin,
+    /// Must be absent, with an existing owner-private parent.
+    pub output: PathBuf,
+    /// Must be absent. Owned captures are retained here on failure too.
+    pub workspace: PathBuf,
+}
+pub struct KitCheckRequest {
+    pub trust: KitTrust,
+    pub factor: RecoveryFactor,
+    pub kit: PathBuf,
+    pub worker: ArchiveWorkerPin,
+    pub workspace: PathBuf,
+}
+pub struct KitImportRequest {
+    pub check: KitCheckRequest,
+    pub destination: PathBuf,
+}
+pub struct KitArtifact {
+    pub path: PathBuf,
+}
+/// Unauthenticated public identity DATA read from the retained kit. A caller
+/// accepting a replacement kit cannot detect replacement without a separately
+/// trusted original recovery card or identity fingerprint.
+pub struct KitIdentity {
+    pub trust: KitTrust,
+}
+pub struct KitCheckReport {
+    pub kit: PathBuf,
+    pub read_back_authenticated: bool,
+    pub original_files: usize,
+    pub transport: TransportMode,
+}
+pub struct SoftwareRecoveryKitV1;
+
+fn supported(factor: &RecoveryFactor) -> Result<()> {
+    match factor {
+        RecoveryFactor::SoftwareRecoveryKitV1 => Ok(()),
+        _ => Err(WalletError::RecoveryGuarded),
+    }
+}
+fn valid_trust(t: &KitTrust) -> Result<()> {
+    if t.original.chunks_exact(32).any(|id| id == [0; 32])
+        || t.receive_root == [0; 32]
+        || t.change_root == [0; 32]
+        || t.required_until == 0
+    {
+        return Err(WalletError::Artifact);
+    }
+    cec_crypto::pndr_contacts::ContactPublicKey::parse(t.receive_root)
+        .map_err(|_| WalletError::Artifact)?;
+    cec_crypto::pndr_contacts::ContactPublicKey::parse(t.change_root)
+        .map_err(|_| WalletError::Artifact)?;
+    Ok(())
+}
+fn safe_path(path: &Path) -> Result<()> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|p| matches!(p, Component::CurDir | Component::ParentDir))
+    {
+        return Err(WalletError::Permissions);
+    }
+    for ancestor in path.ancestors().skip(1) {
+        let m = fs::symlink_metadata(ancestor).map_err(|_| WalletError::Permissions)?;
+        if !m.is_dir() || m.file_type().is_symlink() {
+            return Err(WalletError::Permissions);
+        }
+    }
+    let m = fs::symlink_metadata(path.parent().ok_or(WalletError::Permissions)?)
+        .map_err(|_| WalletError::Permissions)?;
+    if m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
+        return Err(WalletError::Permissions);
+    }
+    Ok(())
+}
+fn read(path: &Path, max: usize) -> Result<Zeroizing<Vec<u8>>> {
+    safe_path(path)?;
+    let m = fs::symlink_metadata(path).map_err(|_| WalletError::Permissions)?;
+    if !m.is_file()
+        || m.file_type().is_symlink()
+        || m.nlink() != 1
+        || m.uid() != unsafe { libc::geteuid() }
+        || m.mode() & 0o7777 != 0o600
+        || m.len() > max as u64
+    {
+        return Err(WalletError::Permissions);
+    }
+    Ok(Zeroizing::new(crate::secret_store::read_private(
+        path, max,
+    )?))
+}
+fn new_directory(path: &Path) -> Result<()> {
+    safe_path(path)?;
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(path)
+        .map_err(|_| WalletError::Permissions)?;
+    File::open(path.parent().ok_or(WalletError::Permissions)?)
+        .and_then(|f| f.sync_all())
+        .map_err(|_| WalletError::Io)
+}
+fn write(path: &Path, bytes: &[u8]) -> Result<()> {
+    safe_path(path)?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|_| WalletError::Permissions)?;
+    file.write_all(bytes)
+        .and_then(|_| file.sync_all())
+        .map_err(|_| WalletError::Io)?;
+    File::open(path.parent().ok_or(WalletError::Permissions)?)
+        .and_then(|f| f.sync_all())
+        .map_err(|_| WalletError::Io)
+}
+fn blob(out: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
+    let n = u32::try_from(bytes.len()).map_err(|_| WalletError::Limit)?;
+    out.extend(n.to_be_bytes());
+    out.extend(bytes);
+    Ok(())
+}
+fn check_backend(raw: &[u8], t: &KitTrust) -> Result<()> {
+    if raw.len() != 234
+        || !raw.starts_with(b"PNDRS12K\x02")
+        || raw[9..169] != t.original
+        || raw[169] != 2
+    {
+        return Err(WalletError::Encryption);
+    }
+    Ok(())
+}
+struct Checked {
+    backend: Zeroizing<Vec<u8>>,
+    files: Vec<(KitFileRole, Zeroizing<Vec<u8>>)>,
+}
+fn required(files: &[(KitFileRole, Zeroizing<Vec<u8>>)]) -> Result<()> {
+    // The original owner bootstrap and public-history trust are essential too.
+    // ServiceRecovery contains the original provider recovery credentials.
+    // The optional request bootstrap is the sole additional original role.
+    if files.len() < 8
+        || files.len() > 9
+        || files.windows(2).any(|p| p[0].0 >= p[1].0)
+        || files
+            .iter()
+            .take(7)
+            .enumerate()
+            .any(|(i, p)| p.0 as usize != i + 1)
+        || !files
+            .iter()
+            .any(|(role, _)| *role == KitFileRole::ServiceRecovery)
+        || files
+            .iter()
+            .any(|(_, b)| b.is_empty() || b.len() > MAX_FILE)
+    {
+        return Err(WalletError::Artifact);
+    }
+    Ok(())
+}
+fn encode_trust(t: &KitTrust, out: &mut Vec<u8>) {
+    out.extend(t.original);
+    out.extend(t.receive_root);
+    out.extend(t.change_root);
+    out.extend(t.required_until.to_be_bytes());
+    out.push(match t.transport {
+        TransportMode::Off => 0,
+        TransportMode::Tor => 1,
+    });
+}
+fn manifest(trust: &KitTrust, c: &Checked) -> Result<Zeroizing<Vec<u8>>> {
+    valid_trust(trust)?;
+    required(&c.files)?;
+    check_backend(&c.backend, trust)?;
+    let mut m = Zeroizing::new(MANIFEST.to_vec());
+    encode_trust(trust, &mut m);
+    m.extend(Sha256::digest(c.backend.as_slice()));
+    m.push(c.files.len() as u8);
+    for (role, raw) in &c.files {
+        m.push(*role as u8);
+        m.extend((raw.len() as u32).to_be_bytes());
+        m.extend(Sha256::digest(raw.as_slice()));
+    }
+    Ok(m)
+}
+struct Reader<'a> {
+    raw: &'a [u8],
+    offset: usize,
+}
+impl<'a> Reader<'a> {
+    fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
+        self.take(N)?.try_into().map_err(|_| WalletError::Artifact)
+    }
+    fn number(&mut self) -> Result<u64> {
+        Ok(u64::from_be_bytes(self.array()?))
+    }
+    fn trust(&mut self) -> Result<KitTrust> {
+        let original = self
+            .take(160)?
+            .try_into()
+            .map_err(|_| WalletError::Artifact)?;
+        let receive_root = self
+            .take(32)?
+            .try_into()
+            .map_err(|_| WalletError::Artifact)?;
+        let change_root = self
+            .take(32)?
+            .try_into()
+            .map_err(|_| WalletError::Artifact)?;
+        let required_until = u64::from_be_bytes(
+            self.take(8)?
+                .try_into()
+                .map_err(|_| WalletError::Artifact)?,
+        );
+        let transport = match self.take(1)?[0] {
+            0 => TransportMode::Off,
+            1 => TransportMode::Tor,
+            _ => return Err(WalletError::Artifact),
+        };
+        let trust = KitTrust {
+            original,
+            receive_root,
+            change_root,
+            required_until,
+            transport,
+        };
+        valid_trust(&trust)?;
+        Ok(trust)
+    }
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        let end = self.offset.checked_add(n).ok_or(WalletError::Limit)?;
+        let b = self
+            .raw
+            .get(self.offset..end)
+            .ok_or(WalletError::Artifact)?;
+        self.offset = end;
+        Ok(b)
+    }
+    fn blob(&mut self, cap: usize) -> Result<&'a [u8]> {
+        let n = u32::from_be_bytes(
+            self.take(4)?
+                .try_into()
+                .map_err(|_| WalletError::Artifact)?,
+        ) as usize;
+        if n == 0 || n > cap {
+            return Err(WalletError::Limit);
+        }
+        self.take(n)
+    }
+}
+
+fn file(checked: &Checked, role: KitFileRole) -> Result<&[u8]> {
+    checked
+        .files
+        .iter()
+        .find(|(r, _)| *r == role)
+        .map(|(_, b)| b.as_slice())
+        .ok_or(WalletError::Artifact)
+}
+fn catalog(r: &mut Reader<'_>) -> Result<crate::pndr_send_protection::CatalogEnrollment> {
+    Ok(crate::pndr_send_protection::CatalogEnrollment {
+        network: r.array()?,
+        service: r.array()?,
+        key: r.array()?,
+        failure_domain: r.array()?,
+        namespace: r.array()?,
+        account: r.array()?,
+        policy: r.array()?,
+        catalog: r.array()?,
+        config: r.array()?,
+        max_events: r.number()?,
+    })
+}
+/// Verify the original capability signatures and their exact declared contexts.
+/// No provider is contacted and no available/current catalog is inferred here.
+fn discovery_original(
+    raw: &[u8],
+    pair: &cec_core::pndr_publication::Pair,
+    contexts: &[crate::pndr_send_protection::CatalogEnrollment],
+    scope: usize,
+) -> Result<()> {
+    use cec_core::pndr_publication::Capacity;
+    let mut r = Reader { raw, offset: 0 };
+    if r.take(10)? != b"PNDRS17RK\x01" {
+        return Err(WalletError::Artifact);
+    }
+    for domain in 0..2 {
+        let path = std::str::from_utf8(r.blob(1000)?).map_err(|_| WalletError::Permissions)?;
+        let endpoint = Path::new(path);
+        if !endpoint.is_absolute()
+            || endpoint
+                .components()
+                .any(|p| matches!(p, Component::CurDir | Component::ParentDir))
+        {
+            return Err(WalletError::Permissions);
+        }
+        let expected = &contexts[domain * 2 + scope];
+        for id in [
+            expected.network,
+            expected.key,
+            expected.namespace,
+            expected.catalog,
+            expected.config,
+            expected.account,
+            expected.policy,
+        ] {
+            if r.array::<32>()? != id {
+                return Err(WalletError::Network);
+            }
+        }
+        if r.number()? != expected.max_events {
+            return Err(WalletError::Artifact);
+        }
+        let generation = r.number()?;
+        if generation == 0 {
+            return Err(WalletError::Artifact);
+        }
+        let discover = r.take(243)?;
+        if &discover[..9] != b"PNDRS11C\x01"
+            || discover[9..41] != expected.network
+            || discover[41..73] != expected.service
+            || discover[73..105] != expected.namespace
+            || discover[105..137] != expected.catalog
+            || discover[169..177] != generation.to_be_bytes()
+            || discover[177] != 1
+            || !(1..=8).contains(&discover[178])
+        {
+            return Err(WalletError::Artifact);
+        }
+        cec_core::pndr_send_protection::verify_service_signature(
+            expected.key,
+            b"CEC-PNDR-S11-AUTH\x01",
+            1,
+            &discover[..179],
+            &discover[179..],
+        )
+        .map_err(|_| WalletError::RecoveryGuarded)?;
+        let read = r.take(226)?;
+        let prefix: &[u8] = match pair.capacity {
+            Capacity::Legacy => b"PNDRS09C\x01",
+            Capacity::S18LabV1 => b"PNDRS09C\x02",
+        };
+        let max_object = u32::from_be_bytes(
+            read[138..142]
+                .try_into()
+                .map_err(|_| WalletError::Artifact)?,
+        );
+        let max_bytes = u64::from_be_bytes(
+            read[142..150]
+                .try_into()
+                .map_err(|_| WalletError::Artifact)?,
+        );
+        let max_objects = u32::from_be_bytes(
+            read[150..154]
+                .try_into()
+                .map_err(|_| WalletError::Artifact)?,
+        );
+        let (objects_limit, bytes_limit) = match pair.capacity {
+            Capacity::Legacy => (64, 1_048_576),
+            Capacity::S18LabV1 => (256, 17 * 1_048_576),
+        };
+        if &read[..9] != prefix
+            || read[9..41] != expected.network
+            || read[41..73] != expected.service
+            || read[73..105] != expected.namespace
+            || read[137] != 2
+            || read[154..162] != generation.to_be_bytes()
+            || max_object == 0
+            || max_object > 65536
+            || max_objects == 0
+            || max_objects > objects_limit
+            || max_bytes == 0
+            || max_bytes > bytes_limit
+            || u64::from(max_object) > max_bytes
+        {
+            return Err(WalletError::Artifact);
+        }
+        cec_core::pndr_send_protection::verify_service_signature(
+            expected.key,
+            b"CEC-PNDR-S09-AUTH\x01",
+            1,
+            &read[..162],
+            &read[162..],
+        )
+        .map_err(|_| WalletError::RecoveryGuarded)?;
+    }
+    if r.offset != raw.len() {
+        return Err(WalletError::Artifact);
+    }
+    Ok(())
+}
+fn original_catalog_records(raw: &[u8]) -> Result<[(&[u8], &[u8]); 2]> {
+    let mut r = Reader { raw, offset: 0 };
+    if r.take(10)? != b"PNDRS17RK\x01" {
+        return Err(WalletError::Artifact);
+    }
+    let mut one =
+        || -> Result<(&[u8], &[u8])> { Ok((r.blob(1000)?, r.take(7 * 32 + 16 + 243 + 226)?)) };
+    let out = [one()?, one()?];
+    if r.offset != raw.len() {
+        return Err(WalletError::Artifact);
+    }
+    Ok(out)
+}
+/// Finite original-envelope structural walk. Nested role grant validation is
+/// performed by the provider's existing original recovery decoder at actual
+/// setup/restore readiness. Here no truncation, unknown role family, missing
+/// catalog dependency or trailing data can pass as a complete local backup.
+fn service_recovery_structure(
+    raw: &[u8],
+    sender: &cec_core::pndr_publication::Pair,
+    recipient: &cec_core::pndr_publication::Pair,
+    contexts: &[crate::pndr_send_protection::CatalogEnrollment],
+    receive: &[u8],
+    change: &[u8],
+) -> Result<()> {
+    use cec_core::pndr_publication::{Capacity, Pair};
+    if raw.len() > 16 * 1024 {
+        return Err(WalletError::Limit);
+    }
+    let mut r = Reader { raw, offset: 0 };
+    if r.take(10)? != b"PNDRS19SK\x01" {
+        return Err(WalletError::Artifact);
+    }
+    if Pair::parse_any(r.blob(4096)?).map_err(|_| WalletError::Artifact)? != *sender
+        || Pair::parse_any(r.blob(4096)?).map_err(|_| WalletError::Artifact)? != *recipient
+    {
+        return Err(WalletError::Network);
+    }
+    let receive = original_catalog_records(receive)?;
+    let change = original_catalog_records(change)?;
+    let prefix: &[u8] = match sender.capacity {
+        Capacity::Legacy => b"PNDRS09C\x01",
+        Capacity::S18LabV1 => b"PNDRS09C\x02",
+    };
+    for domain in 0..2 {
+        if r.array::<32>()? != contexts[domain * 2].failure_domain {
+            return Err(WalletError::Network);
+        }
+        if r.blob(1000)? != change[domain].0 || r.take(709)? != change[domain].1 {
+            return Err(WalletError::Network);
+        }
+        let journal = r.take(444)?;
+        if !journal.starts_with(b"PNDRJ12I\x01") {
+            return Err(WalletError::Artifact);
+        }
+        for right in [1, 3] {
+            let cap = r.take(370)?;
+            if !cap.starts_with(b"PNDRJ12C\x01") || cap[305] != right {
+                return Err(WalletError::Artifact);
+            }
+        }
+        if r.take(1)? != [3] {
+            return Err(WalletError::Artifact);
+        }
+        for _ in 0..3 {
+            let put = r.take(226)?;
+            if !put.starts_with(prefix) || put[137] != 1 {
+                return Err(WalletError::Artifact);
+            }
+        }
+        let count = r.take(1)?[0];
+        if count == 0 || count > 16 {
+            return Err(WalletError::Limit);
+        }
+        for _ in 0..count {
+            let permission = r.take(338)?;
+            if !permission.starts_with(b"PNDRS10C\x01") || !(1..=3).contains(&permission[273]) {
+                return Err(WalletError::Artifact);
+            }
+        }
+        if r.blob(1000)? != receive[domain].0 || r.take(709)? != receive[domain].1 {
+            return Err(WalletError::Network);
+        }
+        let put = r.take(226)?;
+        if !put.starts_with(prefix) || put[137] != 1 {
+            return Err(WalletError::Artifact);
+        }
+        for right in [1, 2] {
+            let permission = r.take(338)?;
+            if !permission.starts_with(b"PNDRS10C\x01") || permission[273] != right {
+                return Err(WalletError::Artifact);
+            }
+        }
+    }
+    if r.offset != raw.len() {
+        return Err(WalletError::Artifact);
+    }
+    Ok(())
+}
+fn semantic_check(
+    trust: &KitTrust,
+    checked: &Checked,
+    worker: &PinnedArchiveWorker,
+    backend: &Path,
+    workspace: &Path,
+) -> Result<()> {
+    use cec_core::pndr_publication::Pair;
+    use cec_crypto::pndr_nd1::Purpose;
+    let enrollment = file(checked, KitFileRole::Enrollment)?;
+    let (pair, _, _) = crate::pndr_send_protection::enrollment_context(enrollment)
+        .map_err(|_| WalletError::Artifact)?;
+    let mut r = Reader {
+        raw: enrollment,
+        offset: 0,
+    };
+    if r.take(10)? != b"PNDRS17EN\x01" {
+        return Err(WalletError::Artifact);
+    }
+    let sender = Pair::parse_any(r.blob(4096)?).map_err(|_| WalletError::Artifact)?;
+    let recipient = Pair::parse_any(r.blob(4096)?).map_err(|_| WalletError::Artifact)?;
+    if pair != sender
+        || sender.original != trust.original
+        || recipient.original != trust.original
+        || sender.capacity != recipient.capacity
+    {
+        return Err(WalletError::Network);
+    }
+    let mut contexts = Vec::new();
+    for _ in 0..4 {
+        contexts.push(catalog(&mut r)?);
+    }
+    if r.offset != enrollment.len() {
+        return Err(WalletError::Artifact);
+    }
+    for domain in 0..2 {
+        for scope in 0..2 {
+            let e = &contexts[domain * 2 + scope];
+            if e.network != trust.original[..32]
+                || e.max_events == 0
+                || e.max_events > 256
+                || e.failure_domain == [0; 32]
+                || e.namespace == [0; 32]
+                || e.catalog == [0; 32]
+                || e.config == [0; 32]
+                || e.account == [0; 32]
+                || e.policy == [0; 32]
+                || e.service != sender.domains[domain].service
+                || e.key != sender.domains[domain].key
+            {
+                return Err(WalletError::Network);
+            }
+        }
+        if contexts[domain * 2].failure_domain != contexts[domain * 2 + 1].failure_domain
+            || contexts[domain * 2].namespace == contexts[domain * 2 + 1].namespace
+        {
+            return Err(WalletError::Artifact);
+        }
+    }
+    if contexts[0].failure_domain == contexts[2].failure_domain {
+        return Err(WalletError::Artifact);
+    }
+    discovery_original(
+        file(checked, KitFileRole::ReceiveDiscovery)?,
+        &pair,
+        &contexts,
+        0,
+    )?;
+    discovery_original(
+        file(checked, KitFileRole::ChangeDiscovery)?,
+        &pair,
+        &contexts,
+        1,
+    )?;
+    let original = Original(trust.original);
+    for (role, expected_role) in [
+        (KitFileRole::ReceiveKeyCipher, 1),
+        (KitFileRole::ChangeKeyCipher, 2),
+    ] {
+        let recovered =
+            worker.recover_delivery_key(&original, backend, file(checked, role)?, workspace)?;
+        for purpose in [Purpose::Note, Purpose::LaterReference] {
+            let grant = recovered.grant(purpose);
+            let c = grant.context();
+            if c.role() != expected_role
+                || c.generation() != 1
+                || c.purpose() != purpose
+                || c.network() != trust.original[..32]
+                || c.config() != trust.original[32..64]
+                || c.profile() != trust.original[64..96]
+                || c.genesis() != trust.original[96..128]
+            {
+                return Err(WalletError::Network);
+            }
+        }
+    }
+    let owner = worker.open_owner_record(
+        &original,
+        backend,
+        file(checked, KitFileRole::OwnerBootstrap)?,
+        workspace,
+    )?;
+    let issuers = crate::pndr_owner_setup::contact_issuers(&original, &owner)?;
+    if issuers[0].public_key().contact_exchange_bytes() != trust.receive_root
+        || issuers[1].public_key().contact_exchange_bytes() != trust.change_root
+    {
+        return Err(WalletError::Network);
+    }
+    let history: crate::pndr_owner_restore::OriginalHistorySource =
+        serde_json::from_slice(file(checked, KitFileRole::HistoryTrust)?)
+            .map_err(|_| WalletError::Artifact)?;
+    if history.schema != crate::pndr_owner_restore::HISTORY_SOURCE_SCHEMA
+        || !history.address.ip().is_loopback()
+        || history.address.port() == 0
+        || history.engine_genesis_sha256_hex.len() != 64
+        || history
+            .engine_genesis_sha256_hex
+            .bytes()
+            .any(|b| !b.is_ascii_digit() && !(b'a'..=b'f').contains(&b))
+    {
+        return Err(WalletError::Artifact);
+    }
+    service_recovery_structure(
+        file(checked, KitFileRole::ServiceRecovery)?,
+        &sender,
+        &recipient,
+        &contexts,
+        file(checked, KitFileRole::ReceiveDiscovery)?,
+        file(checked, KitFileRole::ChangeDiscovery)?,
+    )?;
+    Ok(())
+}
+impl SoftwareRecoveryKitV1 {
+    /// Inspect original public identity DATA, without claiming authenticity.
+    /// Restore may use this when the user trusts custody of the original secret
+    /// kit. Enrollment self-check should supply its independent original trust.
+    pub fn read_identity(kit: &Path) -> Result<KitIdentity> {
+        let raw = read(kit, MAX_KIT)?;
+        let mut r = Reader {
+            raw: &raw,
+            offset: 0,
+        };
+        if r.take(MAGIC.len())? != MAGIC {
+            return Err(WalletError::Artifact);
+        }
+        Ok(KitIdentity { trust: r.trust()? })
+    }
+    pub fn export(request: &KitExportRequest) -> Result<KitArtifact> {
+        supported(&request.factor)?;
+        valid_trust(&request.trust)?;
+        let backend = read(&request.software_backend, 234)?;
+        let mut files = Vec::new();
+        for source in &request.files {
+            files.push((source.role, read(&source.path, MAX_FILE)?));
+        }
+        files.sort_by_key(|p| p.0);
+        let checked = Checked { backend, files };
+        let plain = manifest(&request.trust, &checked)?;
+        let worker = PinnedArchiveWorker::pin(&request.worker.path, request.worker.sha256)?;
+        new_directory(&request.workspace)?;
+        let backend_path = request.workspace.join("software-backend");
+        write(&backend_path, &checked.backend)?;
+        let cipher = worker.protect_owner_record(
+            &Original(request.trust.original),
+            &backend_path,
+            &plain,
+            &request.workspace,
+        )?;
+        let mut raw = Zeroizing::new(MAGIC.to_vec());
+        encode_trust(&request.trust, &mut raw);
+        blob(&mut raw, &checked.backend)?;
+        raw.push(checked.files.len() as u8);
+        for (role, bytes) in &checked.files {
+            raw.push(*role as u8);
+            blob(&mut raw, bytes)?;
+        }
+        blob(&mut raw, &cipher)?;
+        if raw.len() > MAX_KIT {
+            return Err(WalletError::Limit);
+        }
+        write(&request.output, &raw)?;
+        if read(&request.output, MAX_KIT)?.as_slice() != raw.as_slice() {
+            return Err(WalletError::Artifact);
+        }
+        Ok(KitArtifact {
+            path: request.output.clone(),
+        })
+    }
+    fn checked(request: &KitCheckRequest) -> Result<Checked> {
+        supported(&request.factor)?;
+        valid_trust(&request.trust)?;
+        let raw = read(&request.kit, MAX_KIT)?;
+        let mut r = Reader {
+            raw: &raw,
+            offset: 0,
+        };
+        if r.take(MAGIC.len())? != MAGIC || r.trust()? != request.trust {
+            return Err(WalletError::Network);
+        }
+        let backend = Zeroizing::new(r.blob(234)?.to_vec());
+        check_backend(&backend, &request.trust)?;
+        let n = r.take(1)?[0] as usize;
+        if !(8..=9).contains(&n) {
+            return Err(WalletError::Artifact);
+        }
+        let mut files = Vec::with_capacity(n);
+        for _ in 0..n {
+            let role = KitFileRole::parse(r.take(1)?[0])?;
+            files.push((role, Zeroizing::new(r.blob(MAX_FILE)?.to_vec())));
+        }
+        let cipher = r.blob(65_536)?;
+        if r.offset != raw.len() {
+            return Err(WalletError::Artifact);
+        }
+        let checked = Checked { backend, files };
+        let expected = manifest(&request.trust, &checked)?;
+        let worker = PinnedArchiveWorker::pin(&request.worker.path, request.worker.sha256)?;
+        new_directory(&request.workspace)?;
+        let backend_path = request.workspace.join("software-backend");
+        write(&backend_path, &checked.backend)?;
+        let actual = worker.open_owner_record(
+            &Original(request.trust.original),
+            &backend_path,
+            cipher,
+            &request.workspace,
+        )?;
+        if actual.as_slice() != expected.as_slice() {
+            return Err(WalletError::Artifact);
+        }
+        semantic_check(
+            &request.trust,
+            &checked,
+            &worker,
+            &backend_path,
+            &request.workspace,
+        )?;
+        Ok(checked)
+    }
+    /// Read and decrypt the actual selected kit in a fresh isolated workspace.
+    /// This verifies actual covered identities, capability signatures, both
+    /// delivery keys and owner contact authorities. It does not establish
+    /// future retention, service readiness or latest-state truth.
+    pub fn self_check(request: &KitCheckRequest) -> Result<KitCheckReport> {
+        let checked = Self::checked(request)?;
+        Ok(KitCheckReport {
+            kit: request.kit.clone(),
+            read_back_authenticated: true,
+            original_files: checked.files.len(),
+            transport: request.trust.transport,
+        })
+    }
+    /// Materialize only authenticated original inputs. No raw archive import
+    /// grants current writer or spending permission.
+    pub fn materialize(request: &KitImportRequest) -> Result<KitArtifact> {
+        let checked = Self::checked(&request.check)?;
+        new_directory(&request.destination)?;
+        write(
+            &request.destination.join("original"),
+            &request.check.trust.original,
+        )?;
+        write(
+            &request.destination.join("software-backend"),
+            &checked.backend,
+        )?;
+        for (role, bytes) in checked.files {
+            write(&request.destination.join(role.file_name()), &bytes)?;
+        }
+        // The durable marker is written last; interrupted imports stay partial.
+        write(
+            &request.destination.join("kit-materialized"),
+            b"CEC-S26-ORIGINAL-INPUTS-ONLY\n",
+        )?;
+        Ok(KitArtifact {
+            path: request.destination.clone(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn critical_service_recovery_is_required_with_or_without_requests() {
+        let mut files = [
+            KitFileRole::Enrollment,
+            KitFileRole::ReceiveDiscovery,
+            KitFileRole::ChangeDiscovery,
+            KitFileRole::ReceiveKeyCipher,
+            KitFileRole::ChangeKeyCipher,
+            KitFileRole::OwnerBootstrap,
+            KitFileRole::HistoryTrust,
+            KitFileRole::ServiceRecovery,
+        ]
+        .into_iter()
+        .map(|role| (role, Zeroizing::new(vec![1])))
+        .collect::<Vec<_>>();
+        assert!(required(&files).is_ok());
+        files.insert(7, (KitFileRole::RequestBootstrap, Zeroizing::new(vec![1])));
+        assert!(required(&files).is_ok());
+        files.pop();
+        assert!(required(&files).is_err());
+    }
+    #[test]
+    fn unsupported_routes_and_unknown_roles_refuse() {
+        assert!(supported(&RecoveryFactor::LoginOnly).is_err());
+        assert!(supported(&RecoveryFactor::Unsupported).is_err());
+        assert!(supported(&RecoveryFactor::SoftwareRecoveryKitV1).is_ok());
+        assert!(KitFileRole::parse(0).is_err());
+        assert!(KitFileRole::parse(9).is_ok());
+        assert!(KitFileRole::parse(10).is_err());
+        assert!(matches!(TransportMode::default(), TransportMode::Off));
+    }
+    #[test]
+    fn bounded_reader_refuses_truncation_oversize_and_empty() {
+        for raw in [
+            &[0, 0, 0][..],
+            &[0, 0, 0, 0],
+            &[0, 0, 0, 2, 1],
+            &[0, 0, 0, 3, 1, 2, 3],
+        ] {
+            assert!(Reader { raw, offset: 0 }.blob(2).is_err());
+        }
+        assert_eq!(
+            Reader {
+                raw: &[0, 0, 0, 1, 7],
+                offset: 0
+            }
+            .blob(2)
+            .unwrap(),
+            &[7]
+        );
+    }
+}

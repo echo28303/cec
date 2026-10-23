@@ -14,6 +14,7 @@ use std::{
 use zeroize::Zeroizing;
 
 const ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01";
+const S26_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S26/attempt-01";
 const TAG: &[u8] = b"PNDRS23E\x01";
 fn need(value: bool, error: Error) -> Result<()> {
     if value { Ok(()) } else { Err(error) }
@@ -22,7 +23,7 @@ fn inside(path: &Path) -> Result<()> {
     let text = path.to_str().ok_or(Error::Encoding)?;
     need(
         path.is_absolute()
-            && path.starts_with(ROOT)
+            && (path.starts_with(ROOT) || path.starts_with(S26_ROOT))
             && text.len() <= 1000
             && !text.as_bytes().contains(&0)
             && text
@@ -40,7 +41,7 @@ fn directory(path: &Path) -> Result<()> {
             meta.is_dir() && !meta.file_type().is_symlink(),
             Error::Storage,
         )?;
-        if ancestor.starts_with(ROOT) {
+        if ancestor.starts_with(ROOT) || ancestor.starts_with(S26_ROOT) {
             need(
                 meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o7777 == 0o700,
                 Error::Storage,

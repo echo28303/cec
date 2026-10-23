@@ -135,6 +135,27 @@ pub(crate) struct Owner {
     keys: [Option<CheckedRecoveryKey>; 2],
 }
 impl Owner {
+    pub(crate) fn from_s26_enrollment(
+        receiver: Receiver,
+        original: Original,
+        backend: PathBuf,
+        keys: [Option<CheckedRecoveryKey>; 2],
+    ) -> Check<Self> {
+        need(
+            receiver.root
+                == Path::new(
+                    "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S26/attempt-01/cases/journey/alice",
+                )
+                && keys.iter().all(Option::is_some),
+            "S26_ENROLLMENT_COMPOSITION_SCOPE",
+        )?;
+        Ok(Self {
+            receiver,
+            original,
+            backend,
+            keys,
+        })
+    }
     /// S25-only composition of already verified enrolled material. Provisioning
     /// and continuation checks live in its owning fixture; S18's constructor and
     /// key selection are unchanged.

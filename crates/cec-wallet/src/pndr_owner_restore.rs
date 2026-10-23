@@ -1,0 +1,780 @@
+//! Original-kit owner restoration. No old wallet/keyring, latest locator,
+//! incoming payment ID or controller financial answer is accepted here.
+//! Public history remains untrusted until the native exact-transcript replay.
+use crate::{
+    Result, WalletError,
+    pndr_import_history::{self, HistoryPaths},
+    pndr_owner_runtime::ArchiveCodecSettings,
+    pndr_owner_services::{OwnerServiceConfig, PndrOwnerServices, WorkerPin},
+    pndr_recovery_kit::{
+        ArchiveWorkerPin, KitCheckRequest, KitImportRequest, RecoveryFactor, SoftwareRecoveryKitV1,
+        TransportMode,
+    },
+    pndr_send_protection as protection,
+    runtime_history::{self, HistoryConfig},
+    wallet_store::{
+        WalletStore,
+        pndr_recovery::{Original, PinnedArchiveWorker},
+    },
+    wallet_v2::WalletV2,
+};
+use cec_abci::{
+    genesis::ApplicationGenesis,
+    incremental::VerifiedIncremental,
+    joint_head::{Context, OpenedJointHead},
+    pndr_publication::{Authority, Floor},
+    pndr_transport::UnixTransport,
+};
+use cec_core::pndr_publication::{Committed, FENCE, Pair, Statement};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    io::Write,
+    net::SocketAddr,
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    path::{Component, Path, PathBuf},
+    sync::{Arc, atomic::AtomicBool},
+    time::{Duration, Instant},
+};
+use zeroize::Zeroizing;
+
+/// Original public-history bootstrap saved in the authenticated kit. This is a
+/// local functional carrier; it does not authorize public Internet transport.
+/// The endpoint reports a captured tip; no latest target/hash is a restore input.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OriginalHistorySource {
+    pub schema: String,
+    pub engine_genesis_sha256_hex: String,
+    pub address: SocketAddr,
+}
+pub const HISTORY_SOURCE_SCHEMA: &str = "cec-pndr-original-history-source-v1";
+pub struct OwnerRestoreRequest {
+    /// Expected trust is the documented original public recovery card, or
+    /// trusted custody of the original saved kit; never a current-device file.
+    pub kit: KitCheckRequest,
+    /// Absent owner-private destination; partial failures remain guarded here.
+    pub destination: PathBuf,
+    /// Original declared owner-private coordinator endpoint, not a latest head.
+    pub coordinator: PathBuf,
+    pub archive_verifier: ArchiveWorkerPin,
+    pub envelope_worker: ArchiveWorkerPin,
+    pub provider_worker: ArchiveWorkerPin,
+    pub history_helper: ArchiveWorkerPin,
+    /// Generic public genesis bytes, authenticated against original HistoryTrust.
+    pub engine_genesis: PathBuf,
+    pub clock: PathBuf,
+    pub archive_codec: ArchiveCodecSettings,
+    pub timeout_seconds: u64,
+}
+/// Bounded output; no key material, payment identifiers or balance projection.
+pub struct OwnerRestoreReport {
+    pub destination: PathBuf,
+    pub original_inputs: PathBuf,
+    pub indexed_wallet: PathBuf,
+    pub keyring: PathBuf,
+    /// Successor epoch obtained from the authenticated provider fence. This is
+    /// owner-local DATA for the ordinary runtime, never the lost-device epoch.
+    pub writer_context: PathBuf,
+    pub public_pages: PathBuf,
+    pub history_cache: PathBuf,
+    pub verified_height: u64,
+    pub writer_generation: u64,
+    pub available_received: usize,
+    pub disk_reopened: bool,
+    pub history_policy: &'static str,
+}
+
+fn guarded<T>(r: std::result::Result<T, impl Sized>) -> Result<T> {
+    r.map_err(|_| WalletError::RecoveryGuarded)
+}
+fn safe(path: &Path) -> Result<()> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|p| matches!(p, Component::ParentDir | Component::CurDir))
+    {
+        return Err(WalletError::Permissions);
+    }
+    for p in path.ancestors().skip(1) {
+        let m = fs::symlink_metadata(p).map_err(|_| WalletError::Permissions)?;
+        if !m.is_dir() || m.file_type().is_symlink() {
+            return Err(WalletError::Permissions);
+        }
+    }
+    let m = fs::symlink_metadata(path.parent().ok_or(WalletError::Permissions)?)
+        .map_err(|_| WalletError::Permissions)?;
+    if m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
+        return Err(WalletError::Permissions);
+    }
+    Ok(())
+}
+fn directory(path: &Path) -> Result<()> {
+    safe(path)?;
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(path)
+        .map_err(|_| WalletError::Permissions)?;
+    File::open(path.parent().ok_or(WalletError::Permissions)?)
+        .and_then(|f| f.sync_all())
+        .map_err(|_| WalletError::Io)
+}
+fn write(path: &Path, raw: &[u8]) -> Result<()> {
+    safe(path)?;
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|_| WalletError::Permissions)?;
+    f.write_all(raw)
+        .and_then(|_| f.sync_all())
+        .map_err(|_| WalletError::Io)?;
+    File::open(path.parent().ok_or(WalletError::Permissions)?)
+        .and_then(|f| f.sync_all())
+        .map_err(|_| WalletError::Io)
+}
+fn read(path: &Path, max: usize) -> Result<Zeroizing<Vec<u8>>> {
+    safe(path)?;
+    Ok(Zeroizing::new(crate::secret_store::read_private(
+        path, max,
+    )?))
+}
+fn retain_exact(path: &Path, raw: &[u8]) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(_) if read(path, raw.len())?.as_slice() == raw => Ok(()),
+        Ok(_) => Err(WalletError::JournalRollback),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => write(path, raw),
+        Err(_) => Err(WalletError::Io),
+    }
+}
+struct Reader<'a> {
+    raw: &'a [u8],
+    at: usize,
+}
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        let end = self.at.checked_add(n).ok_or(WalletError::Limit)?;
+        let b = self.raw.get(self.at..end).ok_or(WalletError::Artifact)?;
+        self.at = end;
+        Ok(b)
+    }
+    fn byte(&mut self) -> Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+    fn blob(&mut self, max: usize) -> Result<&'a [u8]> {
+        let n = u32::from_be_bytes(
+            self.take(4)?
+                .try_into()
+                .map_err(|_| WalletError::Artifact)?,
+        ) as usize;
+        if n > max {
+            return Err(WalletError::Limit);
+        }
+        self.take(n)
+    }
+    fn end(&self) -> Result<()> {
+        if self.at == self.raw.len() {
+            Ok(())
+        } else {
+            Err(WalletError::Artifact)
+        }
+    }
+}
+fn committed(raw: &[u8], pair: &Pair) -> Result<Committed> {
+    let p = guarded(cec_abci::pndr_transport::publication(raw, pair.capacity))?;
+    let s = guarded(Statement::parse_for_capacity(&p.statement, pair.capacity))?;
+    guarded(Committed::verify(
+        pair,
+        s,
+        [
+            &p.records[0],
+            &p.records[1],
+            &p.records[2],
+            &p.records[3],
+            &p.records[4],
+        ],
+    ))
+}
+fn floors(c: &Committed) -> Result<[Floor; 2]> {
+    let mut out = [Floor::default(); 2];
+    for record in c.records() {
+        let f = record.fields();
+        let i = usize::from(f.domain);
+        if i >= 2 {
+            return Err(WalletError::Artifact);
+        }
+        if f.revision > out[i].revision {
+            out[i] = Floor {
+                revision: f.revision,
+                cut: record.identity(),
+            };
+        }
+    }
+    if out.iter().any(|f| f.revision == 0 || f.cut == [0; 32]) {
+        return Err(WalletError::Artifact);
+    }
+    Ok(out)
+}
+fn epoch(c: &Committed) -> Result<(u64, [u8; 32])> {
+    let s = c.statement();
+    if s.kind == FENCE {
+        Ok((
+            s.generation.checked_add(1).ok_or(WalletError::Limit)?,
+            s.next_session,
+        ))
+    } else {
+        Ok((s.generation, s.session))
+    }
+}
+type Objects = Vec<([u8; 140], Vec<u8>)>;
+struct Discovery {
+    current: Committed,
+    history: Vec<Committed>,
+    providers: [Objects; 2],
+}
+fn discover(endpoint: &Path, pair: &Pair) -> Result<Discovery> {
+    let raw = Zeroizing::new(guarded(protection::coordinator_request_for_capacity(
+        endpoint,
+        32,
+        &[],
+        pair.capacity,
+    ))?);
+    let mut r = Reader { raw: &raw, at: 0 };
+    if r.take(10)? != b"PNDRS19RD\x01" {
+        return Err(WalletError::Artifact);
+    }
+    let current = committed(r.blob(pair.capacity.max_body())?, pair)?;
+    let n = usize::from(r.byte()?);
+    if n == 0 || n > 16 {
+        return Err(WalletError::Limit);
+    }
+    let mut history = Vec::new();
+    for _ in 0..n {
+        history.push(committed(r.blob(pair.capacity.max_body())?, pair)?);
+    }
+    let mut providers: [Objects; 2] = [Vec::new(), Vec::new()];
+    for objects in &mut providers {
+        let n = usize::from(r.byte()?);
+        if n == 0 || n > pair.capacity.max_members() {
+            return Err(WalletError::Limit);
+        }
+        for _ in 0..n {
+            objects.push((
+                r.take(140)?.try_into().map_err(|_| WalletError::Artifact)?,
+                r.blob(65536)?.to_vec(),
+            ));
+        }
+    }
+    r.end()?;
+    // Verify the complete signed record chain from the original pair. Neither a
+    // lone historical certificate nor a missing suffix supplies currentness.
+    let mut chains: [BTreeMap<u64, ([u8; 32], [u8; 32])>; 2] = [BTreeMap::new(), BTreeMap::new()];
+    for c in history.iter().chain(std::iter::once(&current)) {
+        for record in c.records() {
+            let f = record.fields();
+            let i = usize::from(f.domain);
+            if i >= 2 {
+                return Err(WalletError::Artifact);
+            }
+            let value = (f.previous, record.identity());
+            if chains[i]
+                .insert(f.revision, value)
+                .is_some_and(|old| old != value)
+            {
+                return Err(WalletError::JournalRollback);
+            }
+        }
+    }
+    let selected = floors(&current)?;
+    for i in 0..2 {
+        let mut cut = guarded(pair.identity())?;
+        let mut revision = 0u64;
+        for (next, (previous, id)) in &chains[i] {
+            if *next != revision.checked_add(1).ok_or(WalletError::Limit)? || *previous != cut {
+                return Err(WalletError::JournalRollback);
+            }
+            revision = *next;
+            cut = *id;
+        }
+        if revision != selected[i].revision || cut != selected[i].cut {
+            return Err(WalletError::JournalRollback);
+        }
+    }
+    Ok(Discovery {
+        current,
+        history,
+        providers,
+    })
+}
+fn authority(
+    request: &OwnerRestoreRequest,
+    pair: Pair,
+    c: &Committed,
+    root: &Path,
+) -> Result<Arc<Authority>> {
+    directory(root)?;
+    let v = Arc::new(guarded(cec_abci::pndr_archive::Verifier::pin(
+        &request.archive_verifier.path,
+        request.archive_verifier.sha256,
+        root,
+        60,
+    ))?);
+    let (generation, session) = epoch(c)?;
+    let transport = Arc::new(guarded(
+        UnixTransport::new_for_capacity_with_archive_codec(
+            &request.coordinator,
+            pair.capacity,
+            request.archive_codec.into(),
+        ),
+    )?);
+    Ok(Arc::new(guarded(Authority::connect(
+        pair,
+        generation,
+        session,
+        floors(c)?,
+        transport,
+        v,
+    ))?))
+}
+fn worker(pin: &ArchiveWorkerPin) -> WorkerPin {
+    WorkerPin {
+        path: pin.path.clone(),
+        sha256: pin.sha256,
+    }
+}
+
+/// Restore and close/reopen using only original retained kit and declared real
+/// services. Errors preserve private captures and partial guarded destinations.
+pub fn restore(request: OwnerRestoreRequest) -> Result<OwnerRestoreReport> {
+    restore_mode(request, false)
+}
+
+/// Reconcile the same destination after its first post-takeover history
+/// publication was interrupted. Reauthenticates original retained inputs and
+/// the existing successor writer. It never issues another FENCE, initializes
+/// another archive/wallet, or accepts a lost-device path or latest target.
+/// `kit.workspace` must name a new absent owner-private checking workspace.
+pub fn resume(request: OwnerRestoreRequest) -> Result<OwnerRestoreReport> {
+    restore_mode(request, true)
+}
+
+fn restore_mode(request: OwnerRestoreRequest, resume_existing: bool) -> Result<OwnerRestoreReport> {
+    if request.timeout_seconds == 0 || request.timeout_seconds > 1800 {
+        return Err(WalletError::Limit);
+    }
+    // The optional Tor carrier cannot silently fall back to this local adapter.
+    if request.kit.trust.transport != TransportMode::Off {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let deadline = Instant::now() + Duration::from_secs(request.timeout_seconds);
+    let _deadline = cec_abci::pndr_transport::request_deadline_scope(deadline);
+    let original = Original(request.kit.trust.original);
+    if resume_existing {
+        crate::pndr_owner_setup::private_directory(&request.destination)?;
+    } else {
+        directory(&request.destination)?;
+    }
+    let inputs = request.destination.join("original-inputs");
+    let card = request.kit.trust.clone();
+    // Construct the import request without exposing raw factor material.
+    let imported = SoftwareRecoveryKitV1::materialize(&KitImportRequest {
+        check: KitCheckRequest {
+            trust: request.kit.trust.clone(),
+            factor: match &request.kit.factor {
+                RecoveryFactor::SoftwareRecoveryKitV1 => RecoveryFactor::SoftwareRecoveryKitV1,
+                RecoveryFactor::LoginOnly => RecoveryFactor::LoginOnly,
+                RecoveryFactor::Unsupported => RecoveryFactor::Unsupported,
+            },
+            kit: request.kit.kit.clone(),
+            worker: ArchiveWorkerPin {
+                path: request.kit.worker.path.clone(),
+                sha256: request.kit.worker.sha256,
+            },
+            workspace: request.kit.workspace.clone(),
+        },
+        destination: if resume_existing {
+            request.kit.workspace.join("original-inputs-readback")
+        } else {
+            inputs.clone()
+        },
+    })?;
+    if resume_existing {
+        // The actual exported/reselected original kit is checked afresh above.
+        // Existing imported factors must be the exact same original inputs;
+        // a caller cannot substitute a current keyring or a replacement factor.
+        for entry in fs::read_dir(&imported.path).map_err(|_| WalletError::Io)? {
+            let entry = entry.map_err(|_| WalletError::Io)?;
+            if read(&entry.path(), 262_144)?.as_slice()
+                != read(&inputs.join(entry.file_name()), 262_144)?.as_slice()
+            {
+                return Err(WalletError::JournalRollback);
+            }
+        }
+    }
+    let history_source: OriginalHistorySource =
+        serde_json::from_slice(&read(&imported.path.join("history-trust"), 4096)?)
+            .map_err(|_| WalletError::Artifact)?;
+    if history_source.schema != HISTORY_SOURCE_SCHEMA
+        || !history_source.address.ip().is_loopback()
+        || history_source.address.port() == 0
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let engine_hash: [u8; 32] = hex::decode(&history_source.engine_genesis_sha256_hex)
+        .map_err(|_| WalletError::Artifact)?
+        .try_into()
+        .map_err(|_| WalletError::Artifact)?;
+    let engine = read(&request.engine_genesis, 32 * 1024 * 1024)?;
+    if <[u8; 32]>::from(Sha256::digest(engine.as_slice())) != engine_hash {
+        return Err(WalletError::Network);
+    }
+    let engine_path = request.destination.join("engine-genesis.json");
+    if resume_existing {
+        if read(&engine_path, 32 * 1024 * 1024)?.as_slice() != engine.as_slice() {
+            return Err(WalletError::Network);
+        }
+    } else {
+        write(&engine_path, &engine)?;
+    }
+    let _helper_pin =
+        PinnedArchiveWorker::pin(&request.history_helper.path, request.history_helper.sha256)?;
+    let genesis = Arc::new(guarded(
+        ApplicationGenesis::load_pndr_evaluation_with_cancel(
+            &request.history_helper.path,
+            &engine_path,
+            engine_hash,
+            original.0[32..64]
+                .try_into()
+                .map_err(|_| WalletError::Artifact)?,
+            cec_crypto::ProfileArtifacts::embedded(),
+            Arc::new(AtomicBool::new(false)),
+            deadline,
+        ),
+    )?);
+    let context = genesis.ledger().context();
+    if original.0[..32] != context.network
+        || original.0[32..64] != context.config
+        || original.0[64..96] != context.profile
+        || original.0[96..128] != genesis.ledger().genesis_hash()
+    {
+        return Err(WalletError::Network);
+    }
+    let enrollment = read(&inputs.join("enrollment"), 16384)?;
+    let (pair, _, _) = guarded(protection::enrollment_context(&enrollment))?;
+    if pair.original != original.0 {
+        return Err(WalletError::Network);
+    }
+    let endpoint_root = request
+        .coordinator
+        .parent()
+        .ok_or(WalletError::Permissions)?
+        .to_path_buf();
+    if read(&endpoint_root.join("enrollment"), 16384)?.as_slice() != enrollment.as_slice() {
+        return Err(WalletError::Network);
+    }
+    // Replace only the owner coordinator's recovery-factor source using the
+    // actually imported original kit. Its provider stores/grants remain intact;
+    // no lost-device backend path may be a hidden recovery dependency.
+    let mut rebind = Vec::new();
+    for path in [
+        inputs.join("original"),
+        inputs.join("software-backend"),
+        inputs.join("service-recovery"),
+    ] {
+        let bytes = path.as_os_str().as_encoded_bytes();
+        let length = u32::try_from(bytes.len()).map_err(|_| WalletError::Limit)?;
+        rebind.extend(length.to_be_bytes());
+        rebind.extend(bytes);
+    }
+    if !resume_existing {
+        let rebound = guarded(protection::coordinator_request_for_capacity(
+            &request.coordinator,
+            36,
+            &rebind,
+            pair.capacity,
+        ))?;
+        if rebound.as_slice() != b"PNDRS26REBIND\x01" {
+            return Err(WalletError::RecoveryGuarded);
+        }
+    }
+    let quarantine = request.destination.join("restored");
+    let blocks = request.destination.join("history-cache");
+    if resume_existing {
+        crate::pndr_owner_setup::private_directory(&blocks)?;
+    } else {
+        directory(&blocks)?;
+    }
+    let tip = guarded(runtime_history::download_snapshot(
+        &HistoryConfig {
+            address: history_source.address,
+            private_network: None,
+            cache: blocks.clone(),
+            request_timeout: Duration::from_secs(30),
+        },
+        0,
+        Arc::new(AtomicBool::new(false)),
+        deadline,
+    ))?;
+    let pages = request.destination.join("public-pages");
+    let writer_context = request.destination.join("writer-context");
+    let discovered = discover(&request.coordinator, &pair)?;
+    let (mut wallet, mut view, native) = if resume_existing {
+        let current = discovered.current.statement();
+        let retained = read(&writer_context, 40)?;
+        let retained_generation = retained
+            .get(..8)
+            .and_then(|b| b.try_into().ok())
+            .map(u64::from_be_bytes)
+            .ok_or(WalletError::Artifact)?;
+        let retained_session: [u8; 32] = retained
+            .get(8..)
+            .ok_or(WalletError::Artifact)?
+            .try_into()
+            .map_err(|_| WalletError::Artifact)?;
+        let (generation, session) = epoch(&discovered.current)?;
+        if current.kind != FENCE
+            || current.native.parent != current.native.head
+            || retained_generation != generation
+            || retained_session != session
+        {
+            return Err(WalletError::JournalRollback);
+        }
+        let native = authority(
+            &request,
+            pair,
+            &discovered.current,
+            &request.kit.workspace.join("resume-writer-verifier"),
+        )?;
+        guarded(native.verify_existing(current.native.head))?;
+        native
+            .check_retained_epoch(&quarantine.join("keyring"))
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        let wallet_identity = original.0[128..]
+            .try_into()
+            .map_err(|_| WalletError::Artifact)?;
+        // The maintained recovery opener authenticates the durable exact kind2
+        // intent/archive, replays signed history and compares all private rows
+        // before finishing that same publication. No replay flag is decoded.
+        let (wallet, view) = pndr_import_history::reopen_publication_with_history_until(
+            &quarantine.join("data"),
+            &quarantine.join("keyring"),
+            wallet_identity,
+            &genesis,
+            &HistoryPaths {
+                helper: &request.history_helper.path,
+                engine_genesis: &engine_path,
+                blocks: &blocks,
+                pages: &pages,
+            },
+            native.clone(),
+            deadline,
+        )?;
+        (wallet, view, native)
+    } else {
+        let archive =
+            PinnedArchiveWorker::pin(&request.kit.worker.path, request.kit.worker.sha256)?;
+        let observer = authority(
+            &request,
+            pair.clone(),
+            &discovered.current,
+            &request.destination.join("observer-verifier"),
+        )?;
+        guarded(observer.verify_existing(discovered.current.statement().native.head))?;
+        let work = request.destination.join("archive-work");
+        directory(&work)?;
+        let guarded_wallet = archive.recover_discovered_sender_archive_for_codec(
+            &original,
+            &inputs.join("software-backend"),
+            &pair,
+            &discovered.current,
+            &discovered.history,
+            [&discovered.providers[0], &discovered.providers[1]],
+            &work,
+            &quarantine,
+            request.archive_codec.into(),
+        )?;
+        // This normal native path compares the exact original evidence root and
+        // descriptor after full signature/consensus-byte replay. No equal-app-hash
+        // substitute, serialized Verified token or controller expectation is used.
+        let bound = guarded_wallet.verify_history(
+            &genesis,
+            &pages,
+            &request.history_helper.path,
+            &engine_path,
+            &blocks,
+            Arc::new(AtomicBool::new(false)),
+            deadline,
+        )?;
+        if tip < bound.height() {
+            return Err(WalletError::NotSynchronized);
+        }
+        drop(observer);
+        let raw = guarded(protection::coordinator_request_for_capacity(
+            &request.coordinator,
+            33,
+            &[],
+            pair.capacity,
+        ))?;
+        let fence = committed(&raw, &pair)?;
+        let before = discovered.current.statement();
+        let after = fence.statement();
+        let mut same_head = before.native.clone();
+        same_head.parent = same_head.head;
+        if after.kind != FENCE
+            || after.native != same_head
+            || after.generation != before.generation
+            || after.session != before.session
+        {
+            return Err(WalletError::JournalRollback);
+        }
+        for i in 0..2 {
+            if !before.closure[i]
+                .members
+                .iter()
+                .all(|m| after.closure[i].members.contains(m))
+                || !before.closure[i]
+                    .sets
+                    .iter()
+                    .all(|s| after.closure[i].sets.contains(s))
+            {
+                return Err(WalletError::JournalRollback);
+            }
+        }
+        let native = authority(
+            &request,
+            pair,
+            &fence,
+            &request.destination.join("writer-verifier"),
+        )?;
+        guarded(native.verify_existing(after.native.head))?;
+        let (store, view) = bound.into_authorized(native.clone(), &genesis, &pages)?;
+        let mut epoch_bytes = native.generation().to_be_bytes().to_vec();
+        epoch_bytes.extend(native.session());
+        write(&writer_context, &epoch_bytes)?;
+        (WalletV2::from_store(store), view, native)
+    };
+    let actual_identity = wallet
+        .store
+        .joint_head()?
+        .wallet_identity()
+        .map_err(|_| WalletError::Artifact)?;
+    if actual_identity.as_slice() != &original.0[128..] {
+        return Err(WalletError::Network);
+    }
+    retain_exact(&quarantine.join("keyring/llwr-wallet-id"), &actual_identity)?;
+    let owner_root = request.destination.join("owner");
+    if resume_existing {
+        crate::pndr_owner_setup::private_directory(&owner_root)?;
+    } else {
+        directory(&owner_root)?;
+    }
+    let services = PndrOwnerServices::new(
+        OwnerServiceConfig {
+            archive_codec: request.archive_codec.into(),
+            owner_root,
+            original: inputs.join("original"),
+            recovery_backend: inputs.join("software-backend"),
+            endpoint_root,
+            writer_context: writer_context.clone(),
+            clock: request.clock.clone(),
+            recipient_key_cipher: inputs.join("receive-key-cipher"),
+            sender_key_cipher: inputs.join("change-key-cipher"),
+            discovery_original: inputs.join("receive-discovery"),
+            discovery_key_cipher: inputs.join("receive-key-cipher"),
+            archive_worker: worker(&request.kit.worker),
+            archive_verifier: worker(&request.archive_verifier),
+            envelope_worker: worker(&request.envelope_worker),
+            provider_worker: worker(&request.provider_worker),
+            history_helper: worker(&request.history_helper),
+            engine_genesis: engine_path,
+            history_blocks: blocks.clone(),
+            public_pages: pages.clone(),
+            required_until: card.required_until,
+        },
+        genesis.clone(),
+    )?;
+    services.advance_history(&mut wallet, &mut view, tip, deadline)?;
+    let deliveries = services.discover()?;
+    let imported = services.import_discovered(&mut wallet, &mut view, deliveries)?;
+    let available_received = imported.iter().filter(|d| d.spendable).count();
+    let nullifiers = imported
+        .iter()
+        .filter_map(|d| if d.spendable { d.nullifier } else { None })
+        .collect::<Vec<_>>();
+    let verified_height = view.height();
+    let selection = view.selection_hash();
+    guarded(native.verify_existing(selection))?;
+    drop((wallet, view));
+    let keyring = quarantine.join("keyring");
+    let indexed = quarantine.join("data");
+    native
+        .check_retained_epoch(&keyring)
+        .map_err(|_| WalletError::RecoveryGuarded)?;
+    let identity = read(&keyring.join("llwr-wallet-id"), 32)?;
+    let head = guarded(OpenedJointHead::open_publication(
+        &keyring,
+        &indexed.join("objects"),
+        Context {
+            network: context.network,
+            config: context.config,
+            profile: context.profile,
+            genesis: genesis.ledger().genesis_hash(),
+        },
+        identity
+            .as_slice()
+            .try_into()
+            .map_err(|_| WalletError::Artifact)?,
+        native.clone(),
+    ))?;
+    let store = WalletStore::open_joint(&indexed, head)?;
+    let mut reopened_view = guarded(VerifiedIncremental::restore(
+        &genesis,
+        store.joint_head()?,
+        &pages,
+    ))?;
+    let mut reopened = WalletV2::from_store(store);
+    if reopened_view.height() != verified_height || reopened_view.selection_hash() != selection {
+        return Err(WalletError::JournalRollback);
+    }
+    for nf in nullifiers {
+        reopened.pndr_eligible(&mut reopened_view, nf)?;
+    }
+    reopened.store.check_native_writable()?;
+    drop((reopened, reopened_view));
+    retain_exact(
+        &request.destination.join("restore-complete"),
+        b"CEC-S26-RESTORED-REOPENED\n",
+    )?;
+    Ok(OwnerRestoreReport {
+        destination: request.destination,
+        original_inputs: inputs,
+        indexed_wallet: indexed,
+        keyring,
+        writer_context,
+        public_pages: pages,
+        history_cache: blocks,
+        verified_height,
+        writer_generation: native.generation(),
+        available_received,
+        disk_reopened: true,
+        history_policy: "STRICT_EXACT_RETAINED_TRANSCRIPTS",
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn original_history_source_rejects_unknown_fields() {
+        assert!(serde_json::from_str::<OriginalHistorySource>(r#"{"schema":"cec-pndr-original-history-source-v1","engine_genesis_sha256_hex":"00","address":"127.0.0.1:1","latest_height":6}"#).is_err());
+        let mut r = Reader {
+            raw: &[0, 0, 0, 2, 1],
+            at: 0,
+        };
+        assert!(r.blob(65536).is_err());
+    }
+}

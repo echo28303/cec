@@ -156,7 +156,15 @@ fn archive_objects(
     current: &Statement,
     retained: &Statement,
     maps: &[BTreeMap<Association, &[u8]>; 2],
+    archive_codec: cec_abci::pndr_transport::ArchiveCodec,
 ) -> Result<Option<Vec<Vec<u8>>>> {
+    use cec_abci::pndr_transport::ArchiveCodec;
+    // Admission is selected once by the owner configuration. Match the pinned
+    // reader's retained-version compatibility without trying a second reader.
+    archive_reader_tag(current.capacity, archive_codec)?;
+    let max_objects = 1 + usize::try_from(archive_codec.sealed_stream_limit())
+        .map_err(|_| WalletError::Limit)?
+        .div_ceil(65536);
     if retained.kind != PUBLISH || retained.native.head != current.native.head {
         return Ok(None);
     }
@@ -175,8 +183,20 @@ fn archive_objects(
             .ok_or(WalletError::Artifact)?;
         // Ordinary delivery publications may name a delivery key as their
         // root. The native producer's publication names its owner capsule.
-        if !root.starts_with(b"PNDRS12R\x03") {
+        if !root.starts_with(b"PNDRS12R") {
             return Ok(None);
+        }
+        let maximum_version = match archive_codec {
+            ArchiveCodec::J3 => 3,
+            ArchiveCodec::J4 => 4,
+            ArchiveCodec::J5 => 5,
+            ArchiveCodec::J6 => 6,
+        };
+        if root
+            .get(8)
+            .is_none_or(|version| !(3..=maximum_version).contains(version))
+        {
+            return Err(WalletError::Artifact);
         }
         let start = closure
             .members
@@ -197,7 +217,7 @@ fn archive_objects(
             );
         }
     }
-    if groups[0] != groups[1] || groups[0].len() < 2 || groups[0].len() > 24 {
+    if groups[0] != groups[1] || groups[0].len() < 2 || groups[0].len() > max_objects {
         return Err(WalletError::Artifact);
     }
     Ok(Some(std::mem::take(&mut groups[0])))
@@ -232,6 +252,33 @@ impl PinnedArchiveWorker {
             private_root,
             absent_quarantine,
             false,
+            cec_abci::pndr_transport::ArchiveCodec::J3,
+        )
+    }
+
+    pub(crate) fn recover_discovered_sender_archive_for_codec(
+        &self,
+        original: &Original,
+        backend: &Path,
+        pair: &Pair,
+        current: &Committed,
+        committed_history: &[Committed],
+        providers: [&CatalogObjects; 2],
+        private_root: &Path,
+        absent_quarantine: &Path,
+        archive_codec: cec_abci::pndr_transport::ArchiveCodec,
+    ) -> Result<GuardedJointRecovery> {
+        self.recover_discovered_sender_archive_mode(
+            original,
+            backend,
+            pair,
+            current,
+            committed_history,
+            providers,
+            private_root,
+            absent_quarantine,
+            false,
+            archive_codec,
         )
     }
 
@@ -259,6 +306,7 @@ impl PinnedArchiveWorker {
             private_root,
             quarantine,
             true,
+            cec_abci::pndr_transport::ArchiveCodec::J3,
         )
     }
 
@@ -273,6 +321,7 @@ impl PinnedArchiveWorker {
         private_root: &Path,
         quarantine: &Path,
         resume_existing: bool,
+        archive_codec: cec_abci::pndr_transport::ArchiveCodec,
     ) -> Result<GuardedJointRecovery> {
         let selected = current.statement();
         if pair.original != original.0
@@ -311,7 +360,7 @@ impl PinnedArchiveWorker {
         let mut found = None;
         let mut publication = None;
         for statement in &retained {
-            if let Some(objects) = archive_objects(selected, statement, &maps)? {
+            if let Some(objects) = archive_objects(selected, statement, &maps, archive_codec)? {
                 if found.as_ref().is_some_and(|old| old != &objects) {
                     return Err(WalletError::JournalRollback);
                 }
@@ -321,7 +370,7 @@ impl PinnedArchiveWorker {
         }
         let objects = found.ok_or(WalletError::RecoveryGuarded)?;
         let publication = publication.ok_or(WalletError::RecoveryGuarded)?;
-        self.recover_sender_archive_bound_mode(
+        self.recover_sender_archive_bound_mode_for_codec(
             original,
             backend,
             &objects[0],
@@ -330,6 +379,8 @@ impl PinnedArchiveWorker {
             quarantine,
             Some(&publication),
             resume_existing,
+            pair.capacity,
+            archive_codec,
         )
     }
 }
@@ -359,9 +410,15 @@ mod tests {
         a
     }
     fn fixture() -> (Pair, Statement, [Vec<(Association, Vec<u8>)>; 2]) {
+        fixture_for_capsule(3)
+    }
+    fn fixture_for_capsule(version: u8) -> (Pair, Statement, [Vec<(Association, Vec<u8>)>; 2]) {
         let pair = pair();
+        let mut capsule = b"PNDRS12R".to_vec();
+        capsule.push(version);
+        capsule.extend(b"component-capsule");
         let objects = [
-            b"PNDRS12R\x03component-capsule".to_vec(),
+            capsule,
             vec![42; 64],
             b"PNDRS12V\x03component-control".to_vec(),
         ];
@@ -483,9 +540,14 @@ mod tests {
             check_retained_journal(&fence, &[], &[fence.clone()]),
             Err(WalletError::RecoveryGuarded)
         ));
-        let recovered = archive_objects(&fence, &publication, &maps)
-            .unwrap()
-            .unwrap();
+        let recovered = archive_objects(
+            &fence,
+            &publication,
+            &maps,
+            cec_abci::pndr_transport::ArchiveCodec::J3,
+        )
+        .unwrap()
+        .unwrap();
         assert!(
             recovered
                 == providers[0][..2]
@@ -493,6 +555,46 @@ mod tests {
                     .map(|(_, b)| b.clone())
                     .collect::<Vec<_>>()
         );
-        assert!(archive_objects(&fence, &fence, &maps).unwrap().is_none());
+        assert!(
+            archive_objects(
+                &fence,
+                &fence,
+                &maps,
+                cec_abci::pndr_transport::ArchiveCodec::J3
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+    #[test]
+    fn selected_archive_reader_preserves_retained_versions_and_refuses_future_capsules() {
+        use cec_abci::pndr_transport::ArchiveCodec;
+        for (version, codec, accepted) in [
+            (3, ArchiveCodec::J3, true),
+            (4, ArchiveCodec::J3, false),
+            (4, ArchiveCodec::J4, true),
+            (5, ArchiveCodec::J4, false),
+            (3, ArchiveCodec::J5, true),
+            (5, ArchiveCodec::J5, true),
+            (6, ArchiveCodec::J5, false),
+            (3, ArchiveCodec::J6, true),
+            (5, ArchiveCodec::J6, true),
+            (6, ArchiveCodec::J6, true),
+            (2, ArchiveCodec::J6, false),
+            (7, ArchiveCodec::J6, false),
+        ] {
+            let (pair, publication, providers) = fixture_for_capsule(version);
+            let maps = catalog_maps(&pair, [&providers[0], &providers[1]]).unwrap();
+            let result = archive_objects(&publication, &publication, &maps, codec);
+            if accepted {
+                assert!(result.unwrap().is_some());
+            } else {
+                assert!(matches!(result, Err(WalletError::Artifact)));
+            }
+        }
+        let (pair, mut publication, providers) = fixture_for_capsule(6);
+        publication.capacity = Capacity::Legacy;
+        let maps = catalog_maps(&pair, [&providers[0], &providers[1]]).unwrap();
+        assert!(archive_objects(&publication, &publication, &maps, ArchiveCodec::J6).is_err());
     }
 }

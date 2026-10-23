@@ -1075,6 +1075,96 @@ pub(crate) fn enrollment_context(
     Ok((sender, recip, send))
 }
 
+/// Enrollment readiness only. Challenge both original catalogs, authenticate
+/// every retained receipt/object and require the two original recovery keys.
+/// This deliberately produces no financial release or payment-status token.
+pub(crate) fn check_enrollment_protection(
+    endpoint: &std::path::Path,
+    enrollment: &[u8],
+    now: u64,
+    until: u64,
+    receive_key: &[u8],
+    change_key: &[u8],
+) -> Result<()> {
+    use rand_core::{OsRng, RngCore};
+    if now == 0 || until <= now || receive_key.is_empty() || change_key.is_empty() {
+        return Err(Error::Retention);
+    }
+    let (pair, _, _) = enrollment_context(enrollment)?;
+    let mut r = EvidenceReader {
+        bytes: enrollment,
+        at: 0,
+    };
+    r.tag(b"PNDRS17EN\x01")?;
+    r.blob(4096)?;
+    r.blob(4096)?;
+    let mut contexts = Vec::new();
+    for _ in 0..4 {
+        contexts.push(r.enrollment()?);
+    }
+    r.end()?;
+    let mut challenges = [[0; 32]; 4];
+    for challenge in &mut challenges {
+        OsRng
+            .try_fill_bytes(challenge)
+            .map_err(|_| Error::Authority)?;
+    }
+    let raw = coordinator_request_for_capacity(endpoint, 21, &challenges.concat(), pair.capacity)?;
+    let providers = decode_evidence(&raw, &pair, &contexts, &challenges)?;
+    let mut domains = BTreeSet::new();
+    for provider in &providers {
+        if provider.scopes.len() != 2 {
+            return Err(Error::Incomplete);
+        }
+        let domain = provider.scopes[0].enrollment.failure_domain;
+        if domain == [0; 32] || !domains.insert(domain) {
+            return Err(Error::Domain);
+        }
+        for scope in &provider.scopes {
+            if scope.enrollment.failure_domain != domain {
+                return Err(Error::Domain);
+            }
+            let required = if scope.scope == Scope::Recipient {
+                receive_key
+            } else {
+                change_key
+            };
+            if scope
+                .objects
+                .iter()
+                .filter(|(_, b)| b.as_slice() == required)
+                .count()
+                != 1
+            {
+                return Err(Error::Incomplete);
+            }
+            // The authenticated inventory is not a completeness oracle. Required
+            // key presence is independently fixed above; native archive closure
+            // is separately checked by the publication Authority.
+            let nodes = scope
+                .objects
+                .iter()
+                .map(|(_, b)| Dependency {
+                    scope: scope.scope,
+                    role: Role::RecoveryKey,
+                    digest: hash(b),
+                    length: b.len() as u32,
+                    generation: 1,
+                    ancestors: Vec::new(),
+                })
+                .collect();
+            let obligation = Obligation {
+                command: [0; 32],
+                candidate: [0; 32],
+                local_state: [0; 32],
+                nodes,
+            };
+            verify_scope(scope, &obligation, now, until, pair.capacity)?;
+        }
+    }
+    Ok(())
+}
+
 /// Owned real shared-authority adapter used by the actual actor coordinator.
 pub(crate) struct SharedNativeEscapeAuthority {
     pub authority: std::sync::Arc<cec_abci::pndr_publication::Authority>,

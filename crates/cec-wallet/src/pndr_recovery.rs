@@ -1864,7 +1864,18 @@ pub(crate) fn import_joint(
     absent_quarantine: &Path,
     known: Option<(u64, &[u8])>,
 ) -> Result<GuardedJointRecovery> {
-    let d = JointDescriptor::decode(raw, original)?;
+    // Fixed test-only boundary labels; never include original identities,
+    // descriptors, archive contents, paths or recovered material in diagnostics.
+    macro_rules! import_stage {
+        ($stage:literal, $result:expr) => {
+            $result.map_err(|error| {
+                #[cfg(test)]
+                eprintln!(concat!("PNDR_JOINT_IMPORT_FAILED stage=", $stage));
+                error
+            })?
+        };
+    }
+    let d = import_stage!("DESCRIPTOR", JointDescriptor::decode(raw, original));
     if let Some((generation, head)) = known {
         if d.selection.generation < generation
             || (d.selection.generation == generation && d.selection.head.as_slice() != head)
@@ -1872,27 +1883,52 @@ pub(crate) fn import_joint(
             return Err(WalletError::JournalRollback);
         }
     }
-    if pndr_native::archive_digest(archive)? != (d.inspection.archive, d.archive_length) {
+    if import_stage!("ARCHIVE_DIGEST", pndr_native::archive_digest(archive))
+        != (d.inspection.archive, d.archive_length)
+    {
+        #[cfg(test)]
+        eprintln!("PNDR_JOINT_IMPORT_FAILED stage=ARCHIVE_DIGEST_EQUAL");
         return Err(WalletError::Artifact);
     }
-    let engine = pndr_native::reconstruct_joint(
-        absent_quarantine,
-        archive,
-        &d.selection,
-        joint_context(original),
-    )?;
-    let mut store = WalletStore::from_joint_engine(engine)?;
-    d.check_store(&mut store)?;
-    audit_joint_runtime(&mut store)?;
-    let inspected = inspection(&mut store, archive)?;
+    let engine = import_stage!(
+        "RECONSTRUCT",
+        pndr_native::reconstruct_joint(
+            absent_quarantine,
+            archive,
+            &d.selection,
+            joint_context(original),
+        )
+    );
+    let mut store = import_stage!("FROM_ENGINE", WalletStore::from_joint_engine(engine));
+    import_stage!("BINDING", d.check_store(&mut store));
+    import_stage!("RUNTIME", audit_joint_runtime(&mut store));
+    let inspected = import_stage!("INSPECTION", inspection(&mut store, archive));
     if !equal_inspection(&inspected, &d.inspection) {
+        #[cfg(test)]
+        eprintln!("PNDR_JOINT_IMPORT_FAILED stage=INSPECTION_EQUAL");
         return Err(WalletError::Artifact);
     }
-    d.check_store(&mut store)?;
+    import_stage!("BINDING_FINAL", d.check_store(&mut store));
     Ok(GuardedJointRecovery {
         store,
         inspection: inspected,
     })
+}
+
+/// Diagnostic reimport of an actual retained native archive and its canonical
+/// owner-produced descriptor. The fresh destination remains guarded; success
+/// drops the recovered store without verifying history or activating a writer.
+/// This does not resume, rebuild or reconfirm the original financial command.
+#[cfg(test)]
+pub(crate) fn diagnose_existing_joint_archive(
+    original: &Original,
+    descriptor: &[u8],
+    archive: &Path,
+    absent_quarantine: &Path,
+) -> Result<()> {
+    let recovered = import_joint(original, descriptor, archive, absent_quarantine, None)?;
+    drop(recovered);
+    Ok(())
 }
 /// S13's fresh guarded import binds the authenticated movement's exact native
 /// effect before native reconstruction. Neither the selected service arrangement
@@ -2716,6 +2752,39 @@ impl PinnedArchiveWorker {
         selected: Option<&cec_core::pndr_publication::NativeBinding>,
         resume_existing: bool,
     ) -> Result<GuardedJointRecovery> {
+        self.recover_sender_archive_bound_mode_for_codec(
+            original,
+            backend,
+            capsule,
+            stream_parts,
+            private_root,
+            quarantine,
+            selected,
+            resume_existing,
+            cec_core::pndr_publication::Capacity::Legacy,
+            cec_abci::pndr_transport::ArchiveCodec::J3,
+        )
+    }
+
+    /// Explicit original-archive codec selection. Historical callers retain J3;
+    /// a changed codec never triggers fallback or a guessed wider stream bound.
+    fn recover_sender_archive_bound_mode_for_codec(
+        &self,
+        original: &Original,
+        backend: &Path,
+        capsule: &[u8],
+        stream_parts: &[Vec<u8>],
+        private_root: &Path,
+        quarantine: &Path,
+        selected: Option<&cec_core::pndr_publication::NativeBinding>,
+        resume_existing: bool,
+        capacity: cec_core::pndr_publication::Capacity,
+        archive_codec: cec_abci::pndr_transport::ArchiveCodec,
+    ) -> Result<GuardedJointRecovery> {
+        let reader_tag = archive_reader_tag(capacity, archive_codec)?;
+        let stream_limit =
+            usize::try_from(archive_codec.sealed_stream_limit()).map_err(|_| WalletError::Limit)?;
+        let part_limit = stream_limit.div_ceil(65536);
         if selected.is_some_and(|native| {
             !matches!(native.command_kind, 1 | 2 | 3)
                 || (native.command_kind == 3 && native.parent != [0; 32])
@@ -2725,7 +2794,7 @@ impl PinnedArchiveWorker {
         if capsule.is_empty()
             || capsule.len() > 5623
             || stream_parts.is_empty()
-            || stream_parts.len() > 23
+            || stream_parts.len() > part_limit
         {
             return Err(WalletError::Limit);
         }
@@ -2739,7 +2808,7 @@ impl PinnedArchiveWorker {
             }
             stream.extend_from_slice(part);
         }
-        if stream.len() > 1_500_000 {
+        if stream.len() > stream_limit {
             return Err(WalletError::Limit);
         }
         let root = self.new_root(private_root)?;
@@ -2751,7 +2820,7 @@ impl PinnedArchiveWorker {
         self.write_private(&stream_path, &stream)?;
         let archive = root.join("native.recovered");
         let descriptor = root.join("descriptor.recovered");
-        self.invoke(
+        self.invoke_with_tag(
             &root,
             3,
             &[
@@ -2762,6 +2831,7 @@ impl PinnedArchiveWorker {
                 &archive,
                 &descriptor,
             ],
+            reader_tag,
         )?;
         let raw = Zeroizing::new(crate::secret_store::read_private(
             &descriptor,
@@ -2846,6 +2916,15 @@ impl PinnedArchiveWorker {
         capacity: cec_core::pndr_publication::Capacity,
         archive_codec: cec_abci::pndr_transport::ArchiveCodec,
     ) -> Result<CheckedSenderArchive> {
+        macro_rules! audit_stage {
+            ($stage:literal, $result:expr) => {
+                $result.map_err(|error| {
+                    #[cfg(test)]
+                    eprintln!(concat!("PNDR_SENDER_ARCHIVE_AUDIT_FAILED stage=", $stage));
+                    error
+                })?
+            };
+        }
         let reader_tag = archive_reader_tag(capacity, archive_codec)?;
         let stream_limit =
             usize::try_from(archive_codec.sealed_stream_limit()).map_err(|_| WalletError::Limit)?;
@@ -2906,44 +2985,83 @@ impl PinnedArchiveWorker {
         self.write_private(&stream_path, &stream)?;
         let archive_path = root.join("native.recovered");
         let descriptor_path = root.join("descriptor.recovered");
-        self.invoke_with_tag(
-            &root,
-            3,
-            &[
-                &original_path,
-                backend,
-                &capsule_path,
-                &stream_path,
-                &archive_path,
-                &descriptor_path,
-            ],
-            reader_tag,
-        )?;
-        let descriptor = Zeroizing::new(crate::secret_store::read_private(
-            &descriptor_path,
-            DESCRIPTOR_CAP,
-        )?);
-        if !JointDescriptor::decode(&descriptor, original)?
-            .selection
-            .same(&selected)
+        audit_stage!(
+            "WORKER",
+            self.invoke_with_tag(
+                &root,
+                3,
+                &[
+                    &original_path,
+                    backend,
+                    &capsule_path,
+                    &stream_path,
+                    &archive_path,
+                    &descriptor_path,
+                ],
+                reader_tag,
+            )
+        );
+        let descriptor = Zeroizing::new(audit_stage!(
+            "DESCRIPTOR_READ",
+            crate::secret_store::read_private(&descriptor_path, DESCRIPTOR_CAP,)
+        ));
+        if !audit_stage!(
+            "DESCRIPTOR_DECODE",
+            JointDescriptor::decode(&descriptor, original)
+        )
+        .selection
+        .same(&selected)
         {
+            #[cfg(test)]
+            eprintln!("PNDR_SENDER_ARCHIVE_AUDIT_FAILED stage=DESCRIPTOR_SELECTION");
             return Err(WalletError::JournalRollback);
         }
-        let mut recovered = import_joint(
-            original,
-            &descriptor,
-            &archive_path,
-            &root.join("quarantine"),
-            None,
-        )?;
-        if recovered.store.pndr_send_local_state(&command)? != local_state
-            || recovered
-                .store
-                .pndr_outbox(&command)?
-                .is_none_or(|r| r.tx != outbox.tx || r.bytes != outbox.bytes)
-            || store.pndr_send_local_state(&command)? != local_state
-            || !pndr_native::capture_joint(&mut store.engine)?.same(&selected)
+        let mut recovered = audit_stage!(
+            "IMPORT",
+            import_joint(
+                original,
+                &descriptor,
+                &archive_path,
+                &root.join("quarantine"),
+                None,
+            )
+        );
+        if audit_stage!(
+            "RECOVERED_LOCAL_STATE_READ",
+            recovered.store.pndr_send_local_state(&command)
+        ) != local_state
         {
+            #[cfg(test)]
+            eprintln!("PNDR_SENDER_ARCHIVE_AUDIT_FAILED stage=RECOVERED_LOCAL_STATE_EQUAL");
+            return Err(WalletError::JournalRollback);
+        }
+        if audit_stage!(
+            "RECOVERED_OUTBOX_READ",
+            recovered.store.pndr_outbox(&command)
+        )
+        .is_none_or(|r| r.tx != outbox.tx || r.bytes != outbox.bytes)
+        {
+            #[cfg(test)]
+            eprintln!("PNDR_SENDER_ARCHIVE_AUDIT_FAILED stage=RECOVERED_OUTBOX_EQUAL");
+            return Err(WalletError::JournalRollback);
+        }
+        if audit_stage!(
+            "LIVE_LOCAL_STATE_READ",
+            store.pndr_send_local_state(&command)
+        ) != local_state
+        {
+            #[cfg(test)]
+            eprintln!("PNDR_SENDER_ARCHIVE_AUDIT_FAILED stage=LIVE_LOCAL_STATE_EQUAL");
+            return Err(WalletError::JournalRollback);
+        }
+        if !audit_stage!(
+            "LIVE_SELECTION_READ",
+            pndr_native::capture_joint(&mut store.engine)
+        )
+        .same(&selected)
+        {
+            #[cfg(test)]
+            eprintln!("PNDR_SENDER_ARCHIVE_AUDIT_FAILED stage=LIVE_SELECTION_EQUAL");
             return Err(WalletError::JournalRollback);
         }
         let mut objects = vec![capsule.to_vec()];

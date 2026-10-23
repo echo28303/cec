@@ -39,6 +39,122 @@ pub(crate) struct EncryptedStore {
 }
 
 impl EncryptedStore {
+    /// Resume only the original, purpose-tagged enrollment plaintext. Existing
+    /// identity and ciphertext are checked in place; neither is replaced. A
+    /// torn private record remains guarded rather than becoming a new wallet.
+    pub(crate) fn create_or_resume_initial(
+        wallet_dir: &Path,
+        keyring_dir: &Path,
+        plaintext: &[u8],
+    ) -> Result<Self> {
+        if plaintext.len() > MAX_SECRET_BYTES {
+            return Err(WalletError::Limit);
+        }
+        for dir in [wallet_dir, keyring_dir] {
+            match fs::symlink_metadata(dir) {
+                Ok(_) => private_dir(dir)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => create_private_dir(dir)?,
+                Err(_) => return Err(WalletError::Io),
+            }
+        }
+        separate_locations(wallet_dir, keyring_dir)?;
+        let lock_path = keyring_dir.join("writer.lock");
+        let lock = match fs::symlink_metadata(&lock_path) {
+            Ok(_) => acquire_lock(keyring_dir, false)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // The lock is the first record of an enrollment. Missing it
+                // beside later records is an inconsistent or replaced keyring.
+                if fs::read_dir(keyring_dir)
+                    .map_err(|_| WalletError::Io)?
+                    .next()
+                    .is_some()
+                    || fs::read_dir(wallet_dir)
+                        .map_err(|_| WalletError::Io)?
+                        .next()
+                        .is_some()
+                {
+                    return Err(WalletError::JournalRollback);
+                }
+                acquire_lock(keyring_dir, true)?
+            }
+            Err(_) => return Err(WalletError::Io),
+        };
+        let identity_path = keyring_dir.join("identity.txt");
+        let identity = match fs::symlink_metadata(&identity_path) {
+            Ok(_) => read_identity(keyring_dir)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if wallet_dir.join("wallet.age").exists()
+                    || keyring_dir.join("current-head").exists()
+                    || keyring_dir.join("llwr-wallet-id").exists()
+                    || wallet_dir.join("indexed-objects-v2").exists()
+                {
+                    return Err(WalletError::JournalRollback);
+                }
+                let identity = x25519::Identity::generate();
+                let encoded = identity.to_string();
+                write_new_atomic(&identity_path, encoded.expose_secret().as_bytes())?;
+                identity
+            }
+            Err(_) => return Err(WalletError::Io),
+        };
+        let cipher_path = wallet_dir.join("wallet.age");
+        let head_path = keyring_dir.join("current-head");
+        let cipher = match fs::symlink_metadata(&cipher_path) {
+            Ok(_) => {
+                let cipher = read_private(&cipher_path, MAX_CIPHERTEXT_BYTES)?;
+                if decrypt(&identity, &cipher)?.as_slice() != plaintext {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+                cipher
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if fs::symlink_metadata(&head_path).is_ok()
+                    || keyring_dir.join("llwr-wallet-id").exists()
+                    || wallet_dir.join("indexed-objects-v2").exists()
+                {
+                    return Err(WalletError::JournalRollback);
+                }
+                let cipher = age::encrypt(&identity.to_public(), plaintext)
+                    .map_err(|_| WalletError::Encryption)?;
+                if cipher.len() > MAX_CIPHERTEXT_BYTES {
+                    return Err(WalletError::Limit);
+                }
+                write_new_atomic(&cipher_path, &cipher)?;
+                cipher
+            }
+            Err(_) => return Err(WalletError::Io),
+        };
+        let current_hash = digest(&cipher);
+        match fs::symlink_metadata(&head_path) {
+            Ok(_) => {
+                if read_head(keyring_dir)? != current_hash {
+                    return Err(WalletError::JournalRollback);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if keyring_dir.join("llwr-wallet-id").exists()
+                    || wallet_dir.join("indexed-objects-v2").exists()
+                {
+                    return Err(WalletError::JournalRollback);
+                }
+                let mut head = HEAD_PREFIX.to_vec();
+                head.extend(current_hash);
+                write_new_atomic(&head_path, &head)?;
+            }
+            Err(_) => return Err(WalletError::Io),
+        }
+        Ok(Self {
+            wallet_dir: wallet_dir.to_path_buf(),
+            keyring_dir: keyring_dir.to_path_buf(),
+            identity,
+            _lock: lock,
+            current_hash,
+            poisoned: false,
+            #[cfg(test)]
+            failpoint: None,
+        })
+    }
+
     pub fn create(wallet_dir: &Path, keyring_dir: &Path, plaintext: &[u8]) -> Result<Self> {
         if plaintext.len() > MAX_SECRET_BYTES {
             return Err(WalletError::Limit);
@@ -410,6 +526,24 @@ fn write_new_sync(path: &Path, bytes: &[u8]) -> Result<()> {
     sync_parent(path)
 }
 
+/// First-enrollment records become visible only after the complete bytes are
+/// durable. A lost process may leave an unreferenced private temporary inode;
+/// it cannot leave a truncated identity, ciphertext, or head at the live path.
+fn write_new_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().ok_or(WalletError::Io)?;
+    private_dir(parent)?;
+    let mut random = [0; 16];
+    OsRng
+        .try_fill_bytes(&mut random)
+        .map_err(|_| WalletError::Entropy)?;
+    let temporary = parent.join(format!(".initial-{}.tmp", hex::encode(random)));
+    write_new_sync(&temporary, bytes)?;
+    fs::hard_link(&temporary, path).map_err(|_| WalletError::Io)?;
+    sync_parent(path)?;
+    fs::remove_file(&temporary).map_err(|_| WalletError::Io)?;
+    sync_parent(path)
+}
+
 pub(crate) fn atomic_replace(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     private_dir(dir)?;
     let mut random = [0; 16];
@@ -454,7 +588,7 @@ impl EncryptedStore {
                 OsRng
                     .try_fill_bytes(&mut id)
                     .map_err(|_| WalletError::Entropy)?;
-                write_new_sync(&path, &id)?;
+                write_new_atomic(&path, &id)?;
                 id.to_vec()
             }
             Err(_) => return Err(WalletError::Io),
@@ -484,5 +618,71 @@ impl EncryptedStore {
             return Err(WalletError::JournalRollback);
         }
         Ok((anchor, ciphertext))
+    }
+}
+
+#[cfg(test)]
+mod initial_enrollment_tests {
+    use super::*;
+
+    #[test]
+    fn interrupted_initial_records_keep_identity_and_ciphertext() {
+        let root = crate::tests::scratch();
+        let wallet = root.join("wallet");
+        let keyring = root.join("keyring");
+        create_private_dir(&wallet).unwrap();
+        create_private_dir(&keyring).unwrap();
+        drop(acquire_lock(&keyring, true).unwrap());
+        let identity = x25519::Identity::generate();
+        let encoded = identity.to_string();
+        write_new_sync(
+            &keyring.join("identity.txt"),
+            encoded.expose_secret().as_bytes(),
+        )
+        .unwrap();
+        let retained_identity = read_private(&keyring.join("identity.txt"), 256).unwrap();
+        let first =
+            EncryptedStore::create_or_resume_initial(&wallet, &keyring, b"original").unwrap();
+        let retained_cipher =
+            read_private(&wallet.join("wallet.age"), MAX_CIPHERTEXT_BYTES).unwrap();
+        drop(first);
+        let reopened =
+            EncryptedStore::create_or_resume_initial(&wallet, &keyring, b"original").unwrap();
+        assert_eq!(
+            read_private(&keyring.join("identity.txt"), 256).unwrap(),
+            retained_identity
+        );
+        assert_eq!(
+            read_private(&wallet.join("wallet.age"), MAX_CIPHERTEXT_BYTES).unwrap(),
+            retained_cipher
+        );
+        drop(reopened);
+        assert!(matches!(
+            EncryptedStore::create_or_resume_initial(&wallet, &keyring, b"replacement"),
+            Err(WalletError::RecoveryGuarded)
+        ));
+
+        let wallet2 = root.join("wallet2");
+        let keyring2 = root.join("keyring2");
+        create_private_dir(&wallet2).unwrap();
+        create_private_dir(&keyring2).unwrap();
+        drop(acquire_lock(&keyring2, true).unwrap());
+        let identity2 = x25519::Identity::generate();
+        let encoded2 = identity2.to_string();
+        write_new_sync(
+            &keyring2.join("identity.txt"),
+            encoded2.expose_secret().as_bytes(),
+        )
+        .unwrap();
+        let cipher = age::encrypt(&identity2.to_public(), b"original").unwrap();
+        write_new_sync(&wallet2.join("wallet.age"), &cipher).unwrap();
+        let resumed =
+            EncryptedStore::create_or_resume_initial(&wallet2, &keyring2, b"original").unwrap();
+        assert_eq!(read_head(&keyring2).unwrap(), digest(&cipher));
+        assert_eq!(
+            read_private(&wallet2.join("wallet.age"), MAX_CIPHERTEXT_BYTES).unwrap(),
+            cipher
+        );
+        drop(resumed);
     }
 }

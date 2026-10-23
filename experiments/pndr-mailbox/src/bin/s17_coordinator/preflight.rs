@@ -118,21 +118,30 @@ fn sponsor<'a>(
 /// materialization catalogs alone cannot disclose unreceipted reservations.
 /// No database, seed, provider ledger or service credential is read here.
 pub(super) fn s25_workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
+    workflow(driver, body, false)
+}
+pub(super) fn s26_workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
+    workflow(driver, body, true)
+}
+fn workflow(driver: &Driver, body: &[u8], s26: bool) -> Result<Vec<u8>> {
     quota(
-        l::is_s25_path(&driver.sender.work)
-            && driver.sender.pair.capacity == w::Capacity::S18LabV1
+        (if s26 {
+            super::s26::j5(&driver.sender.work)
+        } else {
+            l::is_s25_path(&driver.sender.work)
+        }) && driver.sender.pair.capacity == w::Capacity::S18LabV1
             && driver.recipient.pair.capacity == w::Capacity::S18LabV1
             && !driver.s25_j6_worker_selected()?
             && driver.publication_serial == 0
             && driver.native_copies.is_empty()
-            && driver.upload.is_none()
+            && (s26 || driver.upload.is_none())
             && driver.native_upload.iter().all(|upload| {
                 upload.members.is_empty() && upload.sets.is_empty() && upload.receipts.is_empty()
             }),
     )?;
     for work in [&driver.sender.work, &driver.recipient.work] {
         quota(
-            !work
+            s26 || !work
                 .join("admitted-delivery")
                 .try_exists()
                 .map_err(|_| Error::StorageUnavailable)?,
@@ -175,10 +184,13 @@ pub(super) fn s25_workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
         let sender = &driver.sender.services[domain];
         let sender_prefix = driver.sender.catalog(domain)?;
         quota(
-            sender_prefix.count() == 0
-                && sender_prefix.objects().is_empty()
-                && sender_prefix.retained_sets().is_empty()
-                && sender_prefix.renewal_count() == 0,
+            (if s26 {
+                sender_prefix.objects().is_empty() && sender_prefix.retained_sets().is_empty()
+            } else {
+                sender_prefix.count() == 0
+                    && sender_prefix.objects().is_empty()
+                    && sender_prefix.retained_sets().is_empty()
+            }) && sender_prefix.renewal_count() == 0,
         )?;
         let root = driver
             .sender
@@ -187,7 +199,7 @@ pub(super) fn s25_workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
             .ok_or(Error::Denied)?
             .join(if domain == 0 { "sa" } else { "sb" });
         let policy = l::original_funding_policy(&root, &sender.catalog)?;
-        let report = project(
+        let report = project_mode(
             &sender.catalog,
             &sender.puts,
             &sender.funded,
@@ -201,6 +213,7 @@ pub(super) fn s25_workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
             true,
             driver.native_stream_limit()?,
             false,
+            false,
             &driver.sender.m,
         )?;
         for value in report {
@@ -210,10 +223,14 @@ pub(super) fn s25_workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
         let recipient = &driver.recipient.services[domain];
         let recipient_prefix = driver.recipient.catalog(domain)?;
         quota(
-            recipient_prefix.count() == 0
-                && recipient_prefix.objects().is_empty()
-                && recipient_prefix.retained_sets().is_empty()
-                && recipient_prefix.renewal_count() == 0,
+            (if s26 {
+                recipient_prefix.objects().len() == 1
+                    && recipient_prefix.objects()[0].fields().length == recipient_key
+            } else {
+                recipient_prefix.count() == 0
+                    && recipient_prefix.objects().is_empty()
+                    && recipient_prefix.retained_sets().is_empty()
+            }) && recipient_prefix.renewal_count() == 0,
         )?;
         let root = driver
             .sender
@@ -223,7 +240,7 @@ pub(super) fn s25_workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
             .join(if domain == 0 { "ra" } else { "rb" });
         let policy = l::original_funding_policy(&root, &recipient.catalog)?;
         let permissions = [recipient.stage.clone(), recipient.sponsor.clone()];
-        let report = project(
+        let report = project_mode(
             &recipient.catalog,
             std::slice::from_ref(&recipient.put),
             &permissions,
@@ -237,6 +254,7 @@ pub(super) fn s25_workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
             false,
             driver.native_stream_limit()?,
             false,
+            s26,
             &driver.recipient.m,
         )?;
         for value in report {
@@ -264,6 +282,42 @@ fn project(
     retained: bool,
     metrics: &Metrics,
 ) -> Result<[u64; 6]> {
+    project_mode(
+        enrollment,
+        puts,
+        permissions,
+        prefix,
+        policy,
+        now,
+        until,
+        reserve,
+        snapshots,
+        key_length,
+        sender,
+        sealed_stream_limit,
+        retained,
+        false,
+        metrics,
+    )
+}
+
+fn project_mode(
+    enrollment: &c::Enrollment,
+    puts: &[p::Capability],
+    permissions: &[a::Permission],
+    prefix: &c::VerifiedCatalogPrefix,
+    policy: &a::Policy,
+    now: u64,
+    until: u64,
+    reserve: u64,
+    snapshots: usize,
+    key_length: u32,
+    sender: bool,
+    sealed_stream_limit: u32,
+    retained: bool,
+    s26: bool,
+    metrics: &Metrics,
+) -> Result<[u64; 6]> {
     quota(
         policy.capacity == w::Capacity::S18LabV1
             && policy.account == *enrollment.account()
@@ -281,6 +335,9 @@ fn project(
             && policy.completion_bytes >= 8 * 65536
             && puts.len() == if sender { 3 } else { 1 },
     )?;
+    // Only the S26 recipient has a prospectively protected key. The sender
+    // retains its unchanged complete key/note/reference triplet projection.
+    quota(!s26 || (!sender && !retained))?;
     quota(if retained {
         sender && snapshots == 2 && sealed_stream_limit == 1_638_400
     } else {
@@ -289,7 +346,7 @@ fn project(
     let read = enrollment.read().grant();
     quota(read.capacity == policy.capacity && read.right == 2)?;
     let mut used = vec![(0u64, 0u64); puts.len()];
-    if retained {
+    if retained || s26 {
         quota(prefix.renewal_count() == 0)?;
         for receipt in prefix.objects() {
             let fields = receipt.fields();
@@ -352,7 +409,14 @@ fn project(
     };
     // New S25 note and reference are exactly the opted-in padded2048 bytes.
     if !retained {
-        append(0, vec![key_length, 2048, 2048])?;
+        append(
+            0,
+            if s26 {
+                vec![2048, 2048]
+            } else {
+                vec![key_length, 2048, 2048]
+            },
+        )?;
     }
     if sender {
         let archive = archive_lengths(sealed_stream_limit)?;
@@ -362,41 +426,48 @@ fn project(
         let mut assigned = [0u64; 2];
         let archive_bytes = u64::from(sealed_stream_limit) + 5623;
         for _ in 0..snapshots {
-            let slot = [1usize, 0]
-                .into_iter()
-                .find(|slot| {
-                    let grant = puts[*slot].grant();
-                    let ordinary_objects = if retained {
-                        base_used[*slot].0
-                    } else if *slot == 0 {
-                        3
-                    } else {
-                        0
-                    };
-                    let ordinary_bytes = if retained {
-                        base_used[*slot].1
-                    } else if *slot == 0 {
-                        u64::from(key_length) + 4096
-                    } else {
-                        0
-                    };
-                    let e = slot_eligibility(
-                        65536,
-                        (archive_objects, archive_bytes),
-                        (
-                            assigned[*slot] * archive_objects + ordinary_objects,
-                            assigned[*slot] * archive_bytes + ordinary_bytes,
-                        ),
-                        (0, 0),
-                        (
-                            u64::from(grant.max_object),
-                            u64::from(grant.max_objects),
-                            grant.max_bytes,
-                        ),
-                    );
-                    e.0 && e.1 && e.2
-                })
-                .ok_or(Error::Busy)?;
+            let mut selected = None;
+            for slot in [1usize, 0] {
+                let grant = puts[slot].grant();
+                let ordinary_objects = if retained {
+                    base_used[slot].0
+                } else if slot == 0 {
+                    3
+                } else {
+                    0
+                };
+                let ordinary_bytes = if retained {
+                    base_used[slot].1
+                } else if slot == 0 {
+                    add(u64::from(key_length), 4096)?
+                } else {
+                    0
+                };
+                let occupied_objects = assigned[slot]
+                    .checked_mul(archive_objects)
+                    .and_then(|n| n.checked_add(ordinary_objects))
+                    .ok_or(Error::Busy)?;
+                let occupied_bytes = assigned[slot]
+                    .checked_mul(archive_bytes)
+                    .and_then(|n| n.checked_add(ordinary_bytes))
+                    .ok_or(Error::Busy)?;
+                let eligible = slot_eligibility(
+                    65536,
+                    (archive_objects, archive_bytes),
+                    (occupied_objects, occupied_bytes),
+                    (0, 0),
+                    (
+                        u64::from(grant.max_object),
+                        u64::from(grant.max_objects),
+                        grant.max_bytes,
+                    ),
+                );
+                if eligible.0 && eligible.1 && eligible.2 {
+                    selected = Some(slot);
+                    break;
+                }
+            }
+            let slot = selected.ok_or(Error::Busy)?;
             append(slot, archive.clone())?;
             assigned[slot] = add(assigned[slot], 1)?;
             append(2, vec![61129])?;
@@ -414,7 +485,7 @@ fn project(
         .iter()
         .try_fold(0u64, |sum, (_, _, lengths)| add(sum, lengths.len() as u64))?;
     let checked = l::schedule_preflight_for_capacity(prefix, &plan, new_objects, policy.capacity)?;
-    let events = if retained {
+    let events = if retained || s26 {
         add(prefix.count(), add(new_objects, plan.len() as u64)?)?
     } else {
         add(objects, plan.len() as u64)?
@@ -436,7 +507,7 @@ fn project(
     })?;
     // Cover protection at the maximum original funded horizon, every possible
     // publication transaction at full closure, and the retained32768 reserve.
-    let existing_charge = if retained {
+    let existing_charge = if retained || s26 {
         prefix
             .retained_sets()
             .iter()

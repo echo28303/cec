@@ -40,7 +40,7 @@ use zeroize::Zeroizing;
 
 pub const SCHEMA: &str = "cec-pndr-owner-runtime-v1";
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PinnedFile {
     pub path: PathBuf,
@@ -156,6 +156,10 @@ pub struct OwnerRuntimeConfig {
     pub schema: String,
     pub owner_root: PathBuf,
     pub wallet_directory: PathBuf,
+    /// Explicit restored archive layout. The publication-aware opener still
+    /// authenticates the selected head and current writer; DATA grants no lease.
+    #[serde(default)]
+    pub restored_indexed_directory: Option<PathBuf>,
     pub keyring_directory: PathBuf,
     pub socket: PathBuf,
     pub open_mode: OpenMode,
@@ -265,7 +269,7 @@ fn private_directory(path: &Path) -> Result<()> {
 }
 
 impl PinnedFile {
-    fn worker(&self) -> Result<WorkerPin> {
+    pub(crate) fn worker(&self) -> Result<WorkerPin> {
         canonical(&self.path)?;
         let hash = id(&self.sha256_hex)?;
         PinnedSealWorker::pin(&self.path, hash).map_err(|_| Error::ArtifactPin)?;
@@ -274,7 +278,7 @@ impl PinnedFile {
             sha256: hash,
         })
     }
-    fn private_bytes(&self, maximum: usize) -> Result<Zeroizing<Vec<u8>>> {
+    pub(crate) fn private_bytes(&self, maximum: usize) -> Result<Zeroizing<Vec<u8>>> {
         canonical(&self.path)?;
         let bytes = Zeroizing::new(
             crate::secret_store::read_private(&self.path, maximum)
@@ -285,7 +289,7 @@ impl PinnedFile {
         }
         Ok(bytes)
     }
-    fn private_path(&self, maximum: usize) -> Result<PathBuf> {
+    pub(crate) fn private_path(&self, maximum: usize) -> Result<PathBuf> {
         self.private_bytes(maximum)?;
         Ok(self.path.clone())
     }
@@ -434,7 +438,7 @@ impl OwnerRuntimeHandle {
         };
         let service = config.services;
         if service.enrollment.path != service.endpoint_root.join("enrollment")
-            || service.writer_context.path != service.endpoint_root.join("writer-context")
+            || !service.writer_context.path.starts_with(&config.owner_root)
         {
             return Err(Error::Configuration);
         }
@@ -448,6 +452,7 @@ impl OwnerRuntimeHandle {
                     original: service.original.private_path(160)?,
                     recovery_backend: service.recovery_backend.private_path(16384)?,
                     endpoint_root: service.endpoint_root,
+                    writer_context: service.writer_context.path,
                     clock: service.clock,
                     recipient_key_cipher: service.recipient_key_cipher.private_path(65536)?,
                     sender_key_cipher: service.sender_key_cipher.private_path(65536)?,
@@ -495,6 +500,9 @@ impl OwnerRuntimeHandle {
             }
         };
         let (wallet, view) = match config.open_mode {
+            OpenMode::Unpublished if config.restored_indexed_directory.is_some() => {
+                return Err(Error::Configuration);
+            }
             OpenMode::Unpublished => pndr_import_history::reopen(
                 &config.wallet_directory,
                 &config.keyring_directory,
@@ -513,7 +521,16 @@ impl OwnerRuntimeHandle {
                 )
                 .map_err(|_| Error::PrivateState)?;
                 let identity: Id = identity.try_into().map_err(|_| Error::PrivateState)?;
-                let indexed = config.wallet_directory.join("indexed-objects-v2");
+                let indexed = match config.restored_indexed_directory {
+                    Some(path) => {
+                        private_directory(&path)?;
+                        if !path.starts_with(&config.owner_root) {
+                            return Err(Error::Configuration);
+                        }
+                        path
+                    }
+                    None => config.wallet_directory.join("indexed-objects-v2"),
+                };
                 let context = genesis.ledger().context();
                 let head = OpenedJointHead::open_publication(
                     &config.keyring_directory,

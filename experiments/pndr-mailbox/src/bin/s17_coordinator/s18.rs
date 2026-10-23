@@ -2677,6 +2677,9 @@ pub(super) fn serve_request(
         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
         _ => return Err(Error::StorageUnavailable),
     };
+    if l::is_s26_path(&driver.sender.work) && !s26::peer_allowed(&stream) {
+        return Err(Error::Denied);
+    }
     stream
         .set_read_timeout(Some(Duration::from_secs(120)))
         .map_err(|_| Error::StorageUnavailable)?;

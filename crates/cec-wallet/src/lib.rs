@@ -29,9 +29,15 @@ pub(crate) mod pndr_optional_history;
 #[cfg(feature = "pndr-send-candidate")]
 mod pndr_owner_backend;
 #[cfg(feature = "pndr-send-candidate")]
+pub mod pndr_owner_restore;
+#[cfg(feature = "pndr-send-candidate")]
 pub mod pndr_owner_runtime;
 #[cfg(feature = "pndr-send-candidate")]
 mod pndr_owner_services;
+#[cfg(feature = "pndr-send-candidate")]
+pub mod pndr_owner_setup;
+#[cfg(feature = "pndr-send-candidate")]
+pub mod pndr_recovery_kit;
 #[cfg(feature = "pndr-send-candidate")]
 mod pndr_request_mailbox;
 #[cfg(feature = "pndr-send-candidate")]
@@ -66,6 +72,8 @@ mod pndr_s21_lifecycle;
 mod pndr_s23_transport;
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]
 mod pndr_s25_integration;
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+mod pndr_s26_integration;
 #[cfg(feature = "pndr-send-candidate")]
 pub(crate) mod pndr_seal;
 #[cfg(feature = "pndr-send-candidate")]

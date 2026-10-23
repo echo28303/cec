@@ -21,6 +21,7 @@ mod s18;
 mod s19;
 #[path = "../../s23_coordinator.rs"]
 mod s23;
+mod s26;
 use delivery::RecipientDelivery;
 
 // Closed local diagnostics for the explicitly enabled cfg(test) fixture only.
@@ -142,7 +143,9 @@ fn native_publication_serial_allowed(
     selected4: bool,
     work: &Path,
 ) -> bool {
-    if selected4 {
+    if s26::j6(work) {
+        capacity == w::Capacity::S18LabV1 && !selected4 && serial <= 5
+    } else if selected4 {
         capacity == w::Capacity::S18LabV1
             && work == Path::new(l::PRIVATE_S23).join("rescue-01/p/send")
             && serial <= 7
@@ -159,8 +162,10 @@ fn s25_upload_only_allowed(
 ) -> bool {
     sender_capacity == w::Capacity::S18LabV1
         && recipient_capacity == w::Capacity::S18LabV1
-        && sender_work == Path::new(l::PRIVATE_S25).join("p/send")
-        && recipient_work == Path::new(l::PRIVATE_S25).join("p/recv")
+        && [l::PRIVATE_S25, l::PRIVATE_S26].iter().any(|root| {
+            sender_work == Path::new(root).join("p/send")
+                && recipient_work == Path::new(root).join("p/recv")
+        })
 }
 
 #[cfg(test)]
@@ -180,6 +185,22 @@ mod s25_upload_only_scope_tests {
             &sender,
             &recipient,
         ));
+        let s26_sender = Path::new(l::PRIVATE_S26).join("p/send");
+        let s26_recipient = Path::new(l::PRIVATE_S26).join("p/recv");
+        assert!(allowed(
+            w::Capacity::S18LabV1,
+            w::Capacity::S18LabV1,
+            &s26_sender,
+            &s26_recipient
+        ));
+        for (a, b) in [
+            (&sender, &s26_recipient),
+            (&s26_sender, &recipient),
+            (&Path::new(l::PRIVATE_S26).join("q/send"), &s26_recipient),
+            (&s26_sender, &Path::new(l::PRIVATE_S26).join("q/recv")),
+        ] {
+            assert!(!allowed(w::Capacity::S18LabV1, w::Capacity::S18LabV1, a, b));
+        }
         for (a, b) in [
             (w::Capacity::Legacy, w::Capacity::Legacy),
             (w::Capacity::Legacy, w::Capacity::S18LabV1),
@@ -651,7 +672,11 @@ fn assemble_driver_with_endpoints(
             driver.domains[i],
         )?;
     }
-    l::write(&root.join("enrollment"), &enrolled)?;
+    if l::is_s26_path(root) {
+        driver.sender.stable(&root.join("enrollment"), &enrolled)?;
+    } else {
+        l::write(&root.join("enrollment"), &enrolled)?;
+    }
     let writer = driver.sender.services[0]
         .writer
         .as_ref()
@@ -659,7 +684,13 @@ fn assemble_driver_with_endpoints(
         .fields();
     let mut writer_context = writer.generation.to_be_bytes().to_vec();
     writer_context.extend(writer.session);
-    l::write(&root.join("writer-context"), &writer_context)?;
+    if l::is_s26_path(root) {
+        driver
+            .sender
+            .stable(&root.join("writer-context"), &writer_context)?;
+    } else {
+        l::write(&root.join("writer-context"), &writer_context)?;
+    }
     if l::is_s19_path(root) {
         s19::save_original(&root.join("original-recovery-kit"), &driver)?;
     }
@@ -1181,8 +1212,10 @@ impl Driver {
     }
     fn invoke_owner(&self, dir: &Path, role: u8, paths: &[&Path]) -> Result<()> {
         use std::os::{fd::AsRawFd, unix::process::CommandExt};
-        let selected_j6 = matches!(role, 2 | 3) && self.s25_j6_worker_selected()?;
-        let selected_j5 = matches!(role, 2 | 3) && self.s25_j5_worker_selected()?;
+        let selected_j6 = matches!(role, 2 | 3)
+            && (s26::j6(&self.sender.work) || self.s25_j6_worker_selected()?);
+        let selected_j5 = matches!(role, 2 | 3)
+            && (s26::j5(&self.sender.work) || self.s25_j5_worker_selected()?);
         let selected_j4 = matches!(role, 2 | 3) && self.s25_j4_worker_selected()?;
         let capture = self.s25_j4_owner_capture(dir, role)?;
         let dir = capture.as_path();
@@ -2092,12 +2125,24 @@ impl Driver {
             }
             // Read-only, fixed full-workflow admission for fresh S25 services.
             // This operation cannot reserve, upload, publish, fence or escape.
+            36 if s26::j6(&self.sender.work) => s26::rebind(self, body),
+            35 if l::is_s26_path(&self.sender.work) => s26::workflow(self, body),
             35 => preflight::s25_workflow(self, body),
-            32 if l::is_s19_path(&self.sender.work) || l::is_s23_path(&self.sender.work) => {
+            32 if l::is_s19_path(&self.sender.work)
+                || l::is_s23_path(&self.sender.work)
+                || l::is_s26_path(&self.sender.work) =>
+            {
                 l::need(body.is_empty())?;
                 s19::discover(self)
             }
-            33 if l::is_s19_path(&self.sender.work) || l::is_s23_path(&self.sender.work) => {
+            33 if s26::j6(&self.sender.work) => {
+                l::need(body.is_empty())?;
+                s26::takeover(self)
+            }
+            33 if l::is_s19_path(&self.sender.work)
+                || l::is_s23_path(&self.sender.work)
+                || l::is_s26_path(&self.sender.work) =>
+            {
                 l::need(body.is_empty())?;
                 s19::takeover(self)
             }
@@ -2293,6 +2338,9 @@ fn run() -> Result<()> {
     }
     l::need(args.len() == 2)?;
     let raw = l::read(Path::new(&args[1]), 8192)?;
+    if raw.starts_with(s26::TAG) {
+        return s26::run(&raw);
+    }
     if raw.starts_with(b"PNDRS25D\x01") {
         return s18::run_s25(&raw);
     }

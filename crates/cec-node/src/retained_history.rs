@@ -7,8 +7,15 @@
 //!  "checkpoints":[{"height":1,"block_sha256":"<64 lowercase hex>","block_bytes":123,
 //!                  "commit_sha256":"<64 lowercase hex>","commit_bytes":456}]}
 //! ```
+//! A prospective direct native-result corpus uses schema
+//! `cec-retained-checkpoint-history-v2` with the additional mandatory field
+//! `"checkpoint_format":"cometbft_result_v1"`. Its block files contain the exact
+//! CometBFT ResultBlock object (`block_id`, `block`); commit files contain the
+//! exact ResultCommit object (`signed_header`, `canonical`). No auto-detection,
+//! wrapping or reserialization occurs. V1 remains RPC-envelope-only.
+//!
 //! Rows are exactly the dense interval 1..=archived_height (at most 4096).
-//! Raw public RPC envelopes reside beside the manifest as `block-1.json` and
+//! Exact public JSON bytes reside beside the manifest as `block-1.json` and
 //! `commit-1.json`, etc., using canonical decimal heights. No path comes from
 //! manifest data. Files, including the manifest, are owned regular mode0400,
 //! with no symlink ancestors; stable metadata, exact lengths and hashes are
@@ -39,11 +46,48 @@ const PAGE_DATA_BYTES: usize = MAX_PAGE_BYTES - METADATA_BYTES;
 const O_NOFOLLOW: i32 = 0x20000; // Linux; same local-file policy as http_bench.
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Manifest {
-    schema: String,
-    archived_height: u64,
-    checkpoints: Vec<Entry>,
+#[serde(tag = "schema", deny_unknown_fields)]
+enum Manifest {
+    #[serde(rename = "cec-retained-checkpoint-history-v1")]
+    RpcV1 {
+        archived_height: u64,
+        checkpoints: Vec<Entry>,
+    },
+    #[serde(rename = "cec-retained-checkpoint-history-v2")]
+    DirectV2 {
+        checkpoint_format: DirectFormat,
+        archived_height: u64,
+        checkpoints: Vec<Entry>,
+    },
+}
+#[derive(Clone, Copy, Deserialize)]
+enum DirectFormat {
+    #[serde(rename = "cometbft_result_v1")]
+    CometBftResultV1,
+}
+#[derive(Clone, Copy)]
+enum CheckpointFormat {
+    RpcV1,
+    CometBftResultV1,
+}
+impl Manifest {
+    fn into_parts(self) -> (CheckpointFormat, u64, Vec<Entry>) {
+        match self {
+            Self::RpcV1 {
+                archived_height,
+                checkpoints,
+            } => (CheckpointFormat::RpcV1, archived_height, checkpoints),
+            Self::DirectV2 {
+                checkpoint_format: DirectFormat::CometBftResultV1,
+                archived_height,
+                checkpoints,
+            } => (
+                CheckpointFormat::CometBftResultV1,
+                archived_height,
+                checkpoints,
+            ),
+        }
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -62,6 +106,18 @@ struct PublicRpc {
     result: Map<String, Value>,
     #[serde(default)]
     error: Option<Value>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DirectBlock {
+    block_id: Value,
+    block: Value,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DirectCommit {
+    signed_header: Value,
+    canonical: Value,
 }
 struct Checkpoint {
     value: Value,
@@ -166,6 +222,26 @@ fn read_file(path: &Path, maximum: usize, exact: Option<usize>, owner: u32) -> R
     }
     Ok(raw)
 }
+fn block_shape(block_id: &Value, block: &Value, height: u64) -> Result<()> {
+    if !block_id.is_object()
+        || !block.is_object()
+        || block["header"]["height"].as_str() != Some(height.to_string().as_str())
+    {
+        return Err(Code::Malformed);
+    }
+    Ok(())
+}
+fn commit_shape(signed_header: &Value, canonical: &Value, height: u64) -> Result<()> {
+    let expected = height.to_string();
+    if !signed_header.is_object()
+        || !canonical.is_boolean()
+        || signed_header["commit"]["height"].as_str() != Some(expected.as_str())
+        || signed_header["header"]["height"].as_str() != Some(expected.as_str())
+    {
+        return Err(Code::Malformed);
+    }
+    Ok(())
+}
 fn rpc_shape(raw: &[u8], height: u64, block: bool) -> Result<()> {
     let rpc: PublicRpc = serde_json::from_slice(raw).map_err(|_| Code::Malformed)?;
     if rpc.jsonrpc != "2.0"
@@ -179,28 +255,34 @@ fn rpc_shape(raw: &[u8], height: u64, block: bool) -> Result<()> {
     } else {
         ["signed_header", "canonical"]
     };
-    if rpc.result.len() != keys.len() || keys.iter().any(|k| !rpc.result.contains_key(*k)) {
+    if rpc.result.len() != keys.len() || keys.iter().any(|key| !rpc.result.contains_key(*key)) {
         return Err(Code::Malformed);
     }
-    let h = if block {
-        if !rpc.result["block_id"].is_object() || !rpc.result["block"].is_object() {
-            return Err(Code::Malformed);
-        }
-        &rpc.result["block"]["header"]["height"]
+    if block {
+        block_shape(&rpc.result["block_id"], &rpc.result["block"], height)
     } else {
-        if !rpc.result["signed_header"].is_object()
-            || !rpc.result["canonical"].is_boolean()
-            || rpc.result["signed_header"]["commit"]["height"].as_str()
-                != Some(height.to_string().as_str())
-        {
-            return Err(Code::Malformed);
-        }
-        &rpc.result["signed_header"]["header"]["height"]
-    };
-    if h.as_str() != Some(height.to_string().as_str()) {
-        return Err(Code::Malformed);
+        commit_shape(
+            &rpc.result["signed_header"],
+            &rpc.result["canonical"],
+            height,
+        )
     }
-    Ok(())
+}
+fn checkpoint_shape(raw: &[u8], height: u64, block: bool, format: CheckpointFormat) -> Result<()> {
+    match format {
+        CheckpointFormat::RpcV1 => rpc_shape(raw, height, block),
+        CheckpointFormat::CometBftResultV1 => {
+            if block {
+                let result: DirectBlock =
+                    serde_json::from_slice(raw).map_err(|_| Code::Malformed)?;
+                block_shape(&result.block_id, &result.block, height)
+            } else {
+                let result: DirectCommit =
+                    serde_json::from_slice(raw).map_err(|_| Code::Malformed)?;
+                commit_shape(&result.signed_header, &result.canonical, height)
+            }
+        }
+    }
 }
 fn digest(raw: &[u8]) -> [u8; 32] {
     Sha256::digest(raw).into()
@@ -219,16 +301,14 @@ pub fn corpus(manifest_path: &Path, manifest_sha256: &[u8; 32]) -> Result<Corpus
         return Err(Code::InvalidProof);
     }
     let manifest: Manifest = serde_json::from_slice(&raw).map_err(|_| Code::Malformed)?;
-    if manifest.schema != "cec-retained-checkpoint-history-v1"
-        || !(1..=MAX_HEIGHT).contains(&manifest.archived_height)
-        || manifest.checkpoints.len() != manifest.archived_height as usize
-    {
+    let (format, archived_height, entries) = manifest.into_parts();
+    if !(1..=MAX_HEIGHT).contains(&archived_height) || entries.len() != archived_height as usize {
         return Err(Code::Malformed);
     }
     let root = manifest_path.parent().ok_or(Code::Malformed)?;
     let mut total = 0usize;
-    let mut checkpoints = Vec::with_capacity(manifest.checkpoints.len());
-    for (i, row) in manifest.checkpoints.into_iter().enumerate() {
+    let mut checkpoints = Vec::with_capacity(entries.len());
+    for (i, row) in entries.into_iter().enumerate() {
         let pair = row
             .block_bytes
             .checked_add(row.commit_bytes)
@@ -259,8 +339,8 @@ pub fn corpus(manifest_path: &Path, manifest_sha256: &[u8; 32]) -> Result<Corpus
         {
             return Err(Code::InvalidProof);
         }
-        rpc_shape(&block, row.height, true)?;
-        rpc_shape(&commit, row.height, false)?;
+        checkpoint_shape(&block, row.height, true, format)?;
+        checkpoint_shape(&commit, row.height, false, format)?;
         let value = json!({"height":row.height,"block_json_b64":cec_api::encode(&block),"commit_json_b64":cec_api::encode(&commit)});
         let bytes = serde_json::to_vec(&value)
             .map_err(|_| Code::Malformed)?
@@ -444,6 +524,80 @@ mod tests {
         fs::remove_file(&block).unwrap();
         std::os::unix::fs::symlink(f.root.join("block-2.json"), &block).unwrap();
         assert!(matches!(f.load(), Err(Code::Malformed)));
+    }
+
+    #[test]
+    fn explicit_v2_native_results_preserve_raw_bytes_and_refuse_format_mismatch() {
+        let mut f = Fixture::new();
+        // V1 positive control remains the original RPC-only manifest/bytes.
+        assert!(f.load().is_ok());
+        f.manifest["schema"] = "cec-retained-checkpoint-history-v2".into();
+        f.manifest["checkpoint_format"] = "cometbft_result_v1".into();
+        assert!(matches!(f.load(), Err(Code::Malformed))); // No implicit unwrapping.
+        let mut raw_pairs = Vec::new();
+        for height in 1u64..=2 {
+            // Deliberate whitespace/newlines establish exact-byte preservation.
+            // Shape-only public component DATA, not signed native evidence.
+            let block = format!("{{ \"block_id\": {{}}, \"block\": {{\"header\": {{\"height\": \"{height}\"}}}} }}\n").into_bytes();
+            let commit = format!("{{ \"signed_header\": {{\"header\": {{\"height\": \"{height}\"}}, \"commit\": {{\"height\": \"{height}\"}}}}, \"canonical\": true }}\n").into_bytes();
+            for (kind, raw) in [("block", &block), ("commit", &commit)] {
+                let path = f.root.join(format!("{kind}-{height}.json"));
+                fs::remove_file(&path).unwrap();
+                Fixture::put(&path, raw);
+                f.manifest["checkpoints"][height as usize - 1][format!("{kind}_sha256")] =
+                    hex::encode(digest(raw)).into();
+                f.manifest["checkpoints"][height as usize - 1][format!("{kind}_bytes")] =
+                    raw.len().into();
+            }
+            raw_pairs.push((block, commit));
+        }
+        let loaded = f.load().unwrap();
+        for (index, (block, commit)) in raw_pairs.iter().enumerate() {
+            let checkpoint = loaded
+                .handle(Request::GetCheckpoint {
+                    height: index as u64 + 1,
+                })
+                .into_result()
+                .unwrap();
+            assert_eq!(
+                &cec_api::decode(checkpoint["block_json_b64"].as_str().unwrap(), 4096).unwrap(),
+                block
+            );
+            assert_eq!(
+                &cec_api::decode(checkpoint["commit_json_b64"].as_str().unwrap(), 4096).unwrap(),
+                commit
+            );
+        }
+        f.manifest["checkpoint_format"] = "unknown".into();
+        assert!(matches!(f.load(), Err(Code::Malformed)));
+        f.manifest
+            .as_object_mut()
+            .unwrap()
+            .remove("checkpoint_format");
+        assert!(matches!(f.load(), Err(Code::Malformed)));
+        f.manifest["schema"] = "cec-retained-checkpoint-history-v1".into();
+        assert!(matches!(f.load(), Err(Code::Malformed))); // V1 still refuses direct results.
+        assert!(
+            checkpoint_shape(&raw_pairs[0].0, 2, true, CheckpointFormat::CometBftResultV1).is_err()
+        );
+        assert!(
+            checkpoint_shape(
+                br#"{"block_id":{},"block":{},"extra":true}"#,
+                1,
+                true,
+                CheckpointFormat::CometBftResultV1
+            )
+            .is_err()
+        );
+        assert!(
+            checkpoint_shape(
+                br#"{"block_id":{},"block":{},"block":{}}"#,
+                1,
+                true,
+                CheckpointFormat::CometBftResultV1
+            )
+            .is_err()
+        );
     }
 
     #[test]

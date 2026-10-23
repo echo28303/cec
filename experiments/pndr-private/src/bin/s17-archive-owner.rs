@@ -15,7 +15,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-const ROOTS: [&str; 7] = [
+const ROOTS: [&str; 8] = [
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/attempt-01",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/resumption-01",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S18/attempt-01",
@@ -23,7 +23,9 @@ const ROOTS: [&str; 7] = [
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S19/attempt-01",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S23/attempt-01",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S25/attempt-01/offline",
+    S26_ROOT,
 ];
+const S26_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S26/attempt-01";
 const TAG: &[u8] = b"PNDRS17A\x01";
 const S18_TAG: &[u8] = b"PNDRS17A\x02";
 // Explicit approved S25 codec selection, never an automatic retry/fallback.
@@ -34,7 +36,10 @@ const S25_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S25/
 fn j4_scope(paths: &[&Path]) -> Result<()> {
     for path in paths {
         inside(path)?;
-        need(path.starts_with(S25_ROOT), Error::Permission)?;
+        need(
+            path.starts_with(S25_ROOT) || path.starts_with(S26_ROOT),
+            Error::Permission,
+        )?;
     }
     Ok(())
 }
@@ -533,7 +538,10 @@ mod tests {
         }
         for root in ROOTS {
             let path = PathBuf::from(root).join("private/owner");
-            assert_eq!(j4_scope(&[&path]).is_ok(), root == S25_ROOT);
+            assert_eq!(
+                j4_scope(&[&path]).is_ok(),
+                root == S25_ROOT || root == S26_ROOT
+            );
         }
         for tag in [TAG, S18_TAG] {
             for role in [0, 9, 255] {

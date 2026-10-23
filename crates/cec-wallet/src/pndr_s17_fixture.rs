@@ -90,6 +90,20 @@ pub(crate) fn new_dir(path: &Path) -> Check {
         .map_err(|_| "FRESH_DIRECTORY_REQUIRED")
 }
 impl Fixture {
+    pub(crate) fn load_s26_journey() -> Check<Self> {
+        Self::load_mode_in_scope(
+            "journey",
+            false,
+            Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S26/attempt-01"),
+        )
+    }
+    pub(crate) fn load_existing_s26_journey() -> Check<Self> {
+        Self::load_mode_in_scope(
+            "journey",
+            true,
+            Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S26/attempt-01"),
+        )
+    }
     pub(crate) fn load() -> Check<Self> {
         Self::load_mode("native-main", false)
     }
