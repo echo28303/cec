@@ -3,7 +3,7 @@
 use crate::{
     Node, error,
     metrics::{Diagnostic, Origin, Outcome, Stage},
-    peer,
+    peer, receipt_relay,
 };
 use cec_api::{Code, Result};
 use cec_core::{
@@ -426,30 +426,22 @@ async fn publish_receipt(node: Arc<Node>, tx: Id, receipt: Vec<u8>) -> Result<()
         let receipt = receipt.clone();
         let target = member.transport_peer_id;
         jobs.push(async move {
-            for attempt in 0..3 {
-                let (origin, result) = match request_observed(&node, target, 5, &receipt).await {
-                    Ok(raw) => (Origin::Remote, receipt_ack(&node, &raw, &receipt)),
-                    Err((code, origin)) => (origin, Err(code)),
-                };
-                let mut diagnostic =
-                    Diagnostic::new(Some(tx), Stage::ReceiptRelay, origin, Outcome::Started)
-                        .result(&result);
-                diagnostic.attempt = Some(attempt);
-                diagnostic.peer_index = Some(index as u32);
-                node.metrics.diagnostic(diagnostic);
-                match result {
-                    Err(Code::Busy | Code::NotReady | Code::Unavailable) if attempt < 2 => {
-                        let mut jitter = [0];
-                        getrandom::fill(&mut jitter).map_err(|_| Code::Unavailable)?;
-                        tokio::time::sleep(Duration::from_millis(
-                            100 * (1 << attempt) + u64::from(jitter[0]),
-                        ))
-                        .await;
-                    }
-                    _ => return result,
-                }
-            }
-            Err(Code::Unavailable)
+            receipt_relay::relay(
+                &node.network,
+                &node.context,
+                node.descriptor.limits().max_frame_bytes,
+                target,
+                &receipt,
+                |attempt, origin, result| {
+                    let mut diagnostic =
+                        Diagnostic::new(Some(tx), Stage::ReceiptRelay, origin, Outcome::Started)
+                            .result(result);
+                    diagnostic.attempt = Some(attempt);
+                    diagnostic.peer_index = Some(index as u32);
+                    node.metrics.diagnostic(diagnostic);
+                },
+            )
+            .await
         });
     }
     // Receipt is already durably available regardless of relay or engine liveness.
@@ -479,29 +471,6 @@ async fn publish_receipt(node: Arc<Node>, tx: Id, receipt: Vec<u8>) -> Result<()
 #[cfg(test)]
 pub(crate) async fn test_publish_receipt(node: Arc<Node>, tx: Id, receipt: Vec<u8>) -> Result<()> {
     publish_receipt(node, tx, receipt).await
-}
-fn receipt_ack(node: &Node, raw: &[u8], receipt: &[u8]) -> Result<()> {
-    let frame = Frame::decode(raw, &node.context, node.descriptor.limits().max_frame_bytes)
-        .map_err(error::core)?;
-    let mut r =
-        Reader::new(frame.body, node.descriptor.limits().max_frame_bytes).map_err(error::core)?;
-    if frame.message_type == 10 {
-        let code = Code::try_from(r.u16().map_err(error::core)?)?;
-        r.finish().map_err(error::core)?;
-        return Err(code);
-    }
-    if frame.message_type != 9
-        || !matches!(
-            r.u16().map_err(error::core)?,
-            peer::FINAL | peer::CHECKPOINTED
-        )
-        || r.bytes(node.descriptor.limits().max_frame_bytes)
-            .map_err(error::core)?
-            != receipt
-    {
-        return Err(Code::Malformed);
-    }
-    r.finish().map_err(error::core)
 }
 async fn collect_inner(node: Arc<Node>, payment: Vec<u8>) -> Result<()> {
     let tx = node.payment_id(&payment)?;

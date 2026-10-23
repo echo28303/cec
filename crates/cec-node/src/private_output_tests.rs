@@ -879,7 +879,7 @@ fn vote(outcome: VoteOutcome) -> Check<cec_core::certificate::Vote> {
     }
 }
 
-async fn run_case() -> Check {
+async fn run_case(compact_relay_only: bool) -> Check {
     let started = Instant::now();
     let root = scratch()?;
     let crypto = checked(NativeCrypto::checked_new(), "CRYPTO_PROFILE")?;
@@ -1297,6 +1297,9 @@ async fn run_case() -> Check {
             && checked(submitted.try_recv(), "QUEUED_BYTES")? == payment,
         "QUEUED_EXACT_BYTES",
     )?;
+    if compact_relay_only {
+        return crate::receipt_relay::tests::genuine_handler(node.clone(), &payment).await;
+    }
     let reserve = vote(checked(writer.reserve(&payment), "DURABLE_RESERVE")?)?;
     let pending_health = get_health(&node, &mut scan).await?;
     complete_payment_backlog(&pending_health["payment_backlog"], 1, 0, 1)?;
@@ -2217,6 +2220,16 @@ fn payment_backlog_public_shape_contract() {
 #[test]
 #[ignore = "explicit real native Node.api serialization fixture; release, Rayon2, one test thread, 180s bound"]
 fn native_node_api_private_output_serialization() {
+    native_serialization_case(false)
+}
+
+#[test]
+#[ignore = "fresh genuine proof, durable writer and compact relay handlers; release, Rayon2, no engine"]
+fn native_compact_receipt_ack_durable_lost_reply_full_retrieval() {
+    native_serialization_case(true)
+}
+
+fn native_serialization_case(compact_relay_only: bool) {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {
         eprintln!("NODE_PRIVATE_OUTPUT_PANIC_REDACTED")
@@ -2229,7 +2242,7 @@ fn native_node_api_private_output_serialization() {
                 .build(),
             "TEST_RUNTIME",
         )?;
-        runtime.block_on(run_case())
+        runtime.block_on(run_case(compact_relay_only))
     });
     std::panic::set_hook(previous);
     match result {

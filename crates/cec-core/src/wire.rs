@@ -201,7 +201,7 @@ impl<'a> Frame<'a> {
             return Err(Error::Malformed);
         }
         let message_type = r.u8()?;
-        if !(1..=12).contains(&message_type) {
+        if !(1..=13).contains(&message_type) {
             return Err(Error::Malformed);
         }
         if r.fixed::<32>()? != context.network || r.fixed::<32>()? != context.config {

@@ -478,6 +478,20 @@ impl RunningNetwork {
         let _ = self.task.await;
     }
 }
+// Kept at the response dispatch boundary: ACK payloads cannot bypass peer,
+// per-attempt correlation, or authenticated network/config checks.
+fn response_matches(
+    config: &NetworkConfig,
+    expected: PeerId,
+    correlation: [u8; 16],
+    actual: PeerId,
+    response: &[u8],
+) -> bool {
+    expected == actual
+        && Frame::decode(response, &config.context, config.max_frame)
+            .is_ok_and(|frame| frame.request_id == correlation)
+}
+
 type Pending = HashMap<
     request_response::OutboundRequestId,
     (PeerId, [u8; 16], oneshot::Sender<Result<Vec<u8>>>),
@@ -625,7 +639,7 @@ pub async fn start(key: identity::Keypair, config: NetworkConfig) -> Result<Runn
                         request_response::Message::Response{request_id,response}=>{
                             counters.received.fetch_add(response.len() as u64,Ordering::Relaxed);
                             if let Some((expected,correlation,result))=pending.remove(&request_id) {
-                                let valid=expected==peer && Frame::decode(&response,&config.context,config.max_frame).is_ok_and(|f|f.request_id==correlation);
+                                let valid=response_matches(&config, expected, correlation, peer, &response);
                                 let _=result.send(if valid {Ok(response.into_bytes())}else{Err(NetworkError::Frame)});
                             }
                         }
@@ -681,6 +695,80 @@ mod tests {
         }
     }
     #[test]
+    fn compact_ack_transport_correlation_rejects_wrong_peer_request_or_context() {
+        let a = identity::Keypair::generate_ed25519().public().to_peer_id();
+        let b = identity::Keypair::generate_ed25519().public().to_peer_id();
+        let cfg = NetworkConfig {
+            context: context(),
+            peers: BTreeMap::new(),
+            max_frame: 4096,
+            max_inflight: 4,
+            max_per_peer: 2,
+            request_timeout: Duration::from_secs(1),
+        };
+        let response = encode(&context(), 13, [7; 16], &[1; 36], 4096).unwrap();
+        assert!(response_matches(&cfg, a, [7; 16], a, &response));
+        assert!(!response_matches(&cfg, a, [7; 16], b, &response));
+        assert!(!response_matches(&cfg, a, [8; 16], a, &response));
+        let mut wrong = context();
+        wrong.network[0] ^= 1;
+        assert!(!response_matches(
+            &cfg,
+            a,
+            [7; 16],
+            a,
+            &encode(&wrong, 13, [7; 16], &[1; 36], 4096).unwrap()
+        ));
+        wrong = context();
+        wrong.config[0] ^= 1;
+        assert!(!response_matches(
+            &cfg,
+            a,
+            [7; 16],
+            a,
+            &encode(&wrong, 13, [7; 16], &[1; 36], 4096).unwrap()
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn compact_ack_actual_response_dispatch_rejects_wrong_request_id() {
+        let a = identity::Keypair::generate_ed25519();
+        let b = identity::Keypair::generate_ed25519();
+        let ai = a.public().to_peer_id();
+        let bi = b.public().to_peer_id();
+        let empty: Multiaddr = "/ip4/127.0.0.1/tcp/0".parse().unwrap();
+        let cfg = NetworkConfig {
+            context: context(),
+            peers: BTreeMap::from([(ai, empty.clone()), (bi, empty)]),
+            max_frame: 4096,
+            max_inflight: 4,
+            max_per_peer: 2,
+            request_timeout: Duration::from_secs(1),
+        };
+        let left = start(a, cfg.clone()).await.unwrap();
+        let mut right = start(b, cfg).await.unwrap();
+        left.handle
+            .set_route(bi, right.listen_address.clone())
+            .unwrap();
+        let handle = left.handle.clone();
+        let pending = tokio::spawn(async move {
+            handle
+                .request(bi, encode(&context(), 5, [7; 16], &[1; 40], 4096).unwrap())
+                .await
+        });
+        let mut request = tokio::time::timeout(Duration::from_secs(3), right.incoming.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        // Test-only adversary changes the response correlation, preserving a
+        // valid frame and its authenticated Noise identity and response channel.
+        request.bytes[71] ^= 1;
+        request.respond_confirmed(13, &[1; 36]).await.unwrap();
+        assert_eq!(pending.await.unwrap(), Err(NetworkError::Frame));
+        right.shutdown().await;
+        left.shutdown().await;
+    }
+    #[test]
     fn recovery_frames_preserve_bound_context_and_type() {
         let context = context();
         for kind in [11, 12] {
@@ -694,7 +782,8 @@ mod tests {
             wrong.config[0] ^= 1;
             assert!(Frame::decode(&raw, &wrong, 100).is_err());
         }
-        assert!(encode(&context, 13, [4; 16], &[], 100).is_err());
+        assert!(encode(&context, 13, [4; 16], &[], 100).is_ok());
+        assert!(encode(&context, 14, [4; 16], &[], 100).is_err());
     }
     #[test]
     fn admission_budget_high_water_survives_release_and_refusal() {

@@ -187,9 +187,12 @@ pub fn handle(node: Arc<Node>, bytes: &[u8]) -> Result<(u8, Vec<u8>)> {
         }
         5 => {
             node.require_ready()?;
-            let receipt = frame.body;
-            node.writer.learn_receipt(receipt).map_err(error::store)?;
-            Ok((9, response_body(FINAL, receipt)?))
+            let compact = crate::receipt_relay::receipt(frame.body)?;
+            let receipt = compact.unwrap_or(frame.body);
+            // Verification and durable storage complete before either ACK.
+            crate::receipt_relay::retain_then_ack(receipt, compact.is_some(), |receipt| {
+                node.writer.learn_receipt(receipt).map_err(error::store)
+            })
         }
         6 => {
             let tx = r.fixed().map_err(error::core)?;
@@ -241,8 +244,11 @@ pub fn unknown_anchor_hint(node: &Node, bytes: &[u8]) -> Option<Id> {
             payment
         }
         5 => {
+            let receipt = crate::receipt_relay::receipt(frame.body)
+                .ok()?
+                .unwrap_or(frame.body);
             Receipt::decode_selected(
-                frame.body,
+                receipt,
                 &node.context,
                 node.descriptor.roster(),
                 limits.max_transaction_bytes,

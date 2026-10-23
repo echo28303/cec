@@ -10,6 +10,7 @@ pub mod local_authorization;
 mod metrics;
 mod peer;
 mod publication;
+mod receipt_relay;
 mod recovery;
 pub mod runtime;
 mod swap;
