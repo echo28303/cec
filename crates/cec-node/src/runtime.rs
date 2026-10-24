@@ -575,40 +575,36 @@ where
     // allocation/concurrency bound across TCP development and private Unix mode.
     let (api, private_api) = if let Some(path) = &config.private_api_unix {
         let private_api = if guarded_local_http {
-            cec_api::http::serve_unix_guarded_local(
+            cec_api::http::serve_unix_guarded_local_negotiated(
                 path,
                 api_limits.max_body_bytes,
                 api_limits.max_connections,
-                move |request, authorization| api_node.clone().api(request, authorization),
-            )
-            .await?
+                move |request, authorization, representation| api_node.clone().api_negotiated(request, authorization, representation),
+            ).await?
         } else {
-            cec_api::http::serve_unix(
+            cec_api::http::serve_unix_negotiated(
                 path,
                 api_limits.max_body_bytes,
                 api_limits.max_connections,
-                move |request, authorization| api_node.clone().api(request, authorization),
-            )
-            .await?
+                move |request, authorization, representation| api_node.clone().api_negotiated(request, authorization, representation),
+            ).await?
         };
         (None, Some(private_api))
     } else {
         let api = if guarded_local_http {
-            cec_api::http::serve_guarded_local(
+            cec_api::http::serve_guarded_local_negotiated(
                 config.api_address,
                 api_limits.max_body_bytes,
                 api_limits.max_connections,
-                move |request, authorization| api_node.clone().api(request, authorization),
-            )
-            .await?
+                move |request, authorization, representation| api_node.clone().api_negotiated(request, authorization, representation),
+            ).await?
         } else {
-            cec_api::http::serve(
+            cec_api::http::serve_negotiated(
                 config.api_address,
                 api_limits.max_body_bytes,
                 api_limits.max_connections,
-                move |request, authorization| api_node.clone().api(request, authorization),
-            )
-            .await?
+                move |request, authorization, representation| api_node.clone().api_negotiated(request, authorization, representation),
+            ).await?
         };
         (Some(api), None)
     };

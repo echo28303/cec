@@ -116,6 +116,49 @@ where
     F: Fn(Request, Option<String>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Response> + Send + 'static,
 {
+    serve_unix_negotiated(
+        path,
+        max_body,
+        max_connections,
+        move |request, authorization, _| {
+            let response = handler(request, authorization);
+            async move { NegotiatedResponse::Json(response.await) }
+        },
+    )
+    .await
+}
+pub async fn serve_unix_guarded_local<F, Fut>(
+    path: &Path,
+    max_body: usize,
+    max_connections: usize,
+    handler: F,
+) -> Result<UnixServer>
+where
+    F: Fn(Request, Option<String>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Response> + Send + 'static,
+{
+    serve_unix_guarded_local_negotiated(
+        path,
+        max_body,
+        max_connections,
+        move |request, authorization, _| {
+            let response = handler(request, authorization);
+            async move { NegotiatedResponse::Json(response.await) }
+        },
+    )
+    .await
+}
+
+pub async fn serve_unix_negotiated<F, Fut>(
+    path: &Path,
+    max_body: usize,
+    max_connections: usize,
+    handler: F,
+) -> Result<UnixServer>
+where
+    F: Fn(Request, Option<String>, Representation) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = NegotiatedResponse> + Send + 'static,
+{
     serve_unix_profile(
         path,
         max_body,
@@ -131,15 +174,15 @@ where
 /// Headers and the accepted connection are capped at 21600 seconds; after the
 /// complete request body, parsing, handler and response share thirty seconds.
 /// This function grants no protocol, funding, signing or network authorization.
-pub async fn serve_unix_guarded_local<F, Fut>(
+pub async fn serve_unix_guarded_local_negotiated<F, Fut>(
     path: &Path,
     max_body: usize,
     max_connections: usize,
     handler: F,
 ) -> Result<UnixServer>
 where
-    F: Fn(Request, Option<String>) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Response> + Send + 'static,
+    F: Fn(Request, Option<String>, Representation) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = NegotiatedResponse> + Send + 'static,
 {
     serve_unix_profile(
         path,
@@ -159,8 +202,8 @@ async fn serve_unix_profile<F, Fut>(
     profile: ConnectionProfile,
 ) -> Result<UnixServer>
 where
-    F: Fn(Request, Option<String>) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Response> + Send + 'static,
+    F: Fn(Request, Option<String>, Representation) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = NegotiatedResponse> + Send + 'static,
 {
     if max_connections == 0
         || max_connections > 128

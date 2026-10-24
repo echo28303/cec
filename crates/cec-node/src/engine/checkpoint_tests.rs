@@ -30,7 +30,7 @@ fn assert_wire(height: u64, tree_size: u64, block: &[u8], commit: &[u8]) {
         checkpoint.encoded_len(),
         serde_json::to_vec(&expected).unwrap().len()
     );
-    assert_eq!(checkpoint.value, expected);
+    assert_eq!(checkpoint.raw.clone().into_json(), expected);
     let record = record(height, tree_size);
     let mut expected = expected;
     expected["replay"] = replay(&record);
@@ -152,7 +152,19 @@ fn sized_checkpoint(height: u64, target: usize) -> Checkpoint {
             value["block_json_b64"] = json!("A".repeat(target - overhead));
             let encoded_len = serde_json::to_vec(&value).unwrap().len();
             assert_eq!(encoded_len, target);
-            return Checkpoint { value, encoded_len };
+            let raw = cec_api::checkpoints::Checkpoint {
+                height,
+                block: vec![0; (target - overhead) / 4 * 3].into(),
+                commit: Vec::new().into(),
+                replay: Some(cec_api::checkpoints::Replay {
+                    state_hash: [3; 32],
+                    root: [4; 32],
+                    tree_size,
+                    engine_block_hash: [6; 32],
+                }),
+            };
+            assert_eq!(raw.clone().into_json(), value);
+            return Checkpoint { raw, encoded_len };
         }
     }
     panic!("target cannot fit checkpoint schema");
@@ -306,5 +318,74 @@ async fn checkpoint_page_fetch_errors_propagate_after_accepted_entries() {
         .await;
         assert_eq!(response, Err(error));
         assert_eq!(calls, [1, 2], "fetch errors do not become partial success");
+    }
+}
+
+#[tokio::test]
+async fn raw_page_retains_lexical_bytes_and_legacy_admission_for_binary() {
+    let block = b" \n{\"result\":{\"z\":1,\"a\":\"\\u0061\"}}\n";
+    let commit = b"{\"result\": {}}  ";
+    let fetch = |height| {
+        ready(
+            Checkpoint::from_rpc(height, block, commit)
+                .and_then(|c| c.with_replay(&record(height, 3))),
+        )
+    };
+    let raw = checkpoint_page_raw(1, 2, 3, fetch).await.unwrap();
+    assert_eq!(raw.checkpoints[0].block.as_ref(), block);
+    assert_eq!(raw.checkpoints[0].commit.as_ref(), commit);
+    let binary = cec_api::checkpoints::encode(
+        cec_api::checkpoints::Operation::Stream {
+            from_height: 1,
+            limit: 2,
+        },
+        Ok(raw),
+    )
+    .unwrap();
+    assert_eq!(binary.len(), 32 + 2 * (120 + block.len() + commit.len()));
+    let decoded = cec_api::checkpoints::decode(
+        binary.into(),
+        cec_api::checkpoints::Operation::Stream {
+            from_height: 1,
+            limit: 2,
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        decoded
+            .into_json(cec_api::checkpoints::Operation::Stream {
+                from_height: 1,
+                limit: 2
+            })
+            .unwrap(),
+        checkpoint_page(1, 2, 3, fetch).await.unwrap()
+    );
+    let maximum = MAX_CHECKPOINT_PAGE_BYTES - CHECKPOINT_METADATA_BYTES;
+    for over in [0, 1] {
+        let first = 512;
+        let second = maximum - first - 2 + over;
+        let raw = checkpoint_page_raw(1, 2, 2, |height| {
+            ready(Ok(sized_checkpoint(
+                height,
+                if height == 1 { first } else { second },
+            )))
+        })
+        .await
+        .unwrap();
+        assert_eq!(raw.checkpoints.len(), if over == 0 { 2 } else { 1 });
+        assert_eq!(raw.next_height, if over == 0 { 3 } else { 2 });
+        assert!(
+            cec_api::checkpoints::encode(
+                cec_api::checkpoints::Operation::Stream {
+                    from_height: 1,
+                    limit: 2
+                },
+                Ok(raw)
+            )
+            .unwrap()
+            .len()
+                <= MAX_CHECKPOINT_PAGE_BYTES
+        );
     }
 }
