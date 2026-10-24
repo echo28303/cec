@@ -30,7 +30,7 @@ ROOT = Path(os.environ.get("CEC_LAB_REPOSITORY", Path(__file__).resolve().parent
 STORE = Path("/media/echo/WD4TB1/privacy_coin/cec/.local/artifact-store")
 HEX = re.compile(r"[0-9a-f]{64}\Z")
 AUX_ROLES = {"contention_fixture", "contention_delivery", "contention_controller"}
-SOURCES = ("scripts/cec-contention-recovery.py", "scripts/cec-lab", "scripts/cec-net-exec.py",
+SOURCES = ("scripts/cec-contention-recovery.py", "scripts/cec-lab", "scripts/cec_checkpoints.py", "scripts/cec-net-exec.py",
            "crates/cec-lab/examples/contention_recovery_fixture.rs",
            "crates/cec-network/examples/contention_recovery_delivery.rs",
            "crates/cec-lab/examples/contention-recovery-plan.json")
@@ -257,6 +257,11 @@ def command(argv, logs, label, seconds, commands, *, allow_failure=False, cleanu
     need(stdout.stat().st_size <= MAX_JSON and stderr.stat().st_size <= MAX_JSON, "COMMAND_OUTPUT_BOUND")
     return document(stdout) if code == 0 else None
 
+def checkpoint_helper():
+    # Use the driver's exact adjacent-file pin, including frozen invocations.
+    return module(Path(__file__).resolve().with_name("cec-lab"), "cec_checkpoint_driver").checkpoints
+
+
 def post(address, value, *, timeout=20):
     need(re.fullmatch(r"127\.0\.0\.1:[1-9][0-9]{0,4}", address) is not None, "HTTP_LOOPBACK")
     need(0 < int(address.rsplit(":",1)[1]) < 65536 and 0 < timeout <= 20,"HTTP_BOUND")
@@ -264,12 +269,17 @@ def post(address, value, *, timeout=20):
                                      headers={"Content-Type":"application/json"})
     with OPENER.open(request, timeout=timeout) as response:
         raw = response.read(MAX_HTTP_RESPONSE+1)
-    need(len(raw) <= MAX_HTTP_RESPONSE, "HTTP_RESPONSE_BOUND")
+        need(len(raw) <= MAX_HTTP_RESPONSE, "HTTP_RESPONSE_BOUND")
+        if value.get("operation") in ("get_checkpoint", "stream_checkpoints"):
+            return checkpoint_helper().decode(raw, value, response.headers)
     result = json.loads(raw)
     need(type(result) is dict, "HTTP_SHAPE")
     return result
 
 def result_value(result):
+    if hasattr(result, "require_page"):
+        page = result.require_page()
+        return page.checkpoints[0] if page.next_height == 0 else page
     need(type(result) is dict and set(result) == {"ok", "code", "data"}, "HTTP_ENVELOPE")
     if result["ok"] is True:
         need(result["code"] is None and isinstance(result["data"], dict), "HTTP_SUCCESS_ENVELOPE")

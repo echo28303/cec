@@ -811,20 +811,17 @@ class Experiment(C.Experiment):
                 for current in range(1,height+1):
                     ownership()
                     checkpoint=C.result_value(C.post(operator["api_address"],dict(operation="get_checkpoint",height=current),timeout=bounded(5)))
-                    need(checkpoint.get("height")==current,"SURVIVOR_CHECKPOINT_SEQUENCE");combined=0
-                    for field,name,bound in (("block_json_b64",f"block-{current}.json",self.lab.MAX_BLOCK_JSON),("commit_json_b64",f"commit-{current}.json",4*1024*1024)):
-                        text=checkpoint.get(field);need(type(text) is str and len(text)<=2*bound,"SURVIVOR_CHECKPOINT_RESPONSE_BOUND")
-                        try:raw=base64.b64decode(text,validate=True)
-                        except ValueError:raise Refused("SURVIVOR_CHECKPOINT_ENCODING") from None
-                        total+=len(raw);combined+=len(raw)
-                        need(len(raw)<=bound and combined<=self.lab.MAX_CHECKPOINT_JSON and total<=self.lab.MAX_FULL_HISTORY,"SURVIVOR_HISTORY_BYTE_BOUND")
+                    need(checkpoint.height==current,"SURVIVOR_CHECKPOINT_SEQUENCE")
+                    for raw,name,bound in ((checkpoint.block,f"block-{current}.json",self.lab.MAX_BLOCK_JSON),(checkpoint.commit,f"commit-{current}.json",4*1024*1024)):
+                        total+=len(raw)
+                        need(len(raw)<=bound and total<=self.lab.MAX_FULL_HISTORY,"SURVIVOR_HISTORY_BYTE_BOUND")
                         C.new(export/name,raw)
                 binding=self.run.manifest["binaries"]["generator"];binary=self.run.path/binding["file"]
                 need(C.digest(binary)==binding["sha256"],"SURVIVOR_PINNED_REPLAYER")
                 summary=C.command([str(binary),"__replay",str(self.run.path),str(export),str(height)],self.logs,self.label("survivor-replay-"+operator["operator_id"]),bounded(300),self.commands)
                 ownership()
                 need(all(type(summary.get(name)) is str and C.HEX.fullmatch(summary[name]) for name in ("state_hash_hex","root_hex","native_tip_hex")) and type(summary.get("tree_size")) is int and summary["tree_size"]>=0 and summary.get("verified_blocks")==height and summary.get("engine_genesis_sha256")==self.run.manifest["engine_genesis_sha256"],"SURVIVOR_SIGNED_REPLAY_SHAPE")
-                need(summary.get("status")=="VERIFIED_SIGNED_FULL_REPLAY" and summary.get("height")==height and all(summary.get(name)==checkpoint["replay"].get(name) for name in ("state_hash_hex","root_hex","tree_size")) and summary.get("native_tip_hex")==checkpoint["replay"].get("engine_block_hash_hex"),"SURVIVOR_SIGNED_REPLAY_NODE_DISAGREEMENT")
+                need(summary.get("status")=="VERIFIED_SIGNED_FULL_REPLAY" and summary.get("height")==height and summary.get("state_hash_hex")==checkpoint.replay.state_hash.hex() and summary.get("root_hex")==checkpoint.replay.root.hex() and summary.get("tree_size")==checkpoint.replay.tree_size and summary.get("native_tip_hex")==checkpoint.replay.engine_block_hash.hex(),"SURVIVOR_SIGNED_REPLAY_NODE_DISAGREEMENT")
                 summaries.append(summary)
             need(all(summary==summaries[0] for summary in summaries),"SURVIVOR_CROSS_REPLAY_DISAGREEMENT")
             history=dict(history=str(directory/"v000"),height=height)

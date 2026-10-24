@@ -860,12 +860,9 @@ def recheck_head(lab, run, verified):
             remaining = (deadline-time.monotonic_ns())/1e9
             need(remaining > 0, 'RECHECK_HEAD_DEADLINE')
             row = lab.request(operator['api_address'], {'operation':'get_checkpoint','height':height}, timeout=min(2,remaining))
-            need(isinstance(row, dict) and isinstance(row.get('replay'), dict), 'RECHECK_EMPTY_BLOCK_SHAPE')
-            need(row.get('height') == height and row.get('replay', {}).get('root_hex') == state['root_hex']
-                 and row['replay'].get('tree_size') == state['tree_size'], 'RECHECK_APPLICATION_STATE_CHANGED')
-            value = row.get('block_json_b64')
-            need(isinstance(value, str) and len(value) <= JSON_MAX_BYTES, 'RECHECK_EMPTY_BLOCK_BOUND')
-            data = base64.b64decode(value, validate=True)
+            need(row.height == height and row.replay.root.hex() == state['root_hex']
+                 and row.replay.tree_size == state['tree_size'], 'RECHECK_APPLICATION_STATE_CHANGED')
+            data = row.block
             need(len(data) <= JSON_MAX_BYTES, 'RECHECK_EMPTY_BLOCK_BOUND')
             block = json.loads(data)
             need(isinstance(block, dict) and block.get('error') is None
@@ -1203,7 +1200,7 @@ def fault_phase(lab, run, image, row, directory, evidence, phase, result):
     address = run.manifest['validators'][0]['api_address']
     for checkpoint_height, expected_hash in [(height-1, event['committed_state_hash']), (height, event['state_hash'])]:
         checkpoint = lab.request(address, {'operation':'get_checkpoint', 'height':checkpoint_height}, timeout=2)
-        need(checkpoint['height'] == checkpoint_height and checkpoint['replay']['state_hash_hex'] == expected_hash,
+        need(checkpoint.height == checkpoint_height and checkpoint.replay.state_hash.hex() == expected_hash,
             'FAULT_RECOVERY_STATE_HASH')
     verified = run.verify(); result['verified_height'] = verified['height']
     count = native_entry_occurrences(run, row, verified['height']); result['native_occurrences'] = count

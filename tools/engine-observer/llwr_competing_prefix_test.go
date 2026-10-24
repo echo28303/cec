@@ -141,11 +141,11 @@ type llwrCompetingReplay struct {
 func llwrCompetingReplayFrom(t *testing.T, fixture llwrCompetingFixture, directory string, end int64, prefix *nativePrefix) llwrCompetingReplay {
 	t.Helper()
 	var output bytes.Buffer
-	if err := runFrom(fixture.genesis, fixture.genesisSHA, directory, end, prefix, true, &output); err != nil {
+	if err := runFrom(fixture.genesis, fixture.genesisSHA, directory, end, prefix, &output); err != nil {
 		t.Fatal("native verifier rejected matching signed branch")
 	}
 	result := llwrCompetingReplay{blocks: make(map[int64]nativePrefix)}
-	decoder := json.NewDecoder(bytes.NewReader(output.Bytes()))
+	decoder := newReplayTestDecoder(output.Bytes())
 	start := int64(0)
 	if prefix != nil {
 		start = prefix.Height
@@ -171,12 +171,12 @@ func llwrCompetingReplayFrom(t *testing.T, fixture llwrCompetingFixture, directo
 			t.Fatal("native output is not one complete stream with EOF")
 		}
 		switch frame.Schema {
-		case "cec-native-observer-start-v1":
+		case "cec-native-observer-start-v2":
 			if started || frame.Prefix.Height != start || frame.GenesisBytes == 0 {
 				t.Fatal("native start population or work mismatch")
 			}
 			started, result.start, result.genesisBytes = true, frame.Prefix, frame.GenesisBytes
-		case "cec-native-observer-block-v1":
+		case "cec-native-observer-block-v2":
 			if !started || frame.Height != next || frame.Prefix.Height != next || frame.BlockHash != frame.Prefix.BlockHash {
 				t.Fatal("native verified block order or identity mismatch")
 			}
@@ -195,7 +195,7 @@ func llwrCompetingReplayFrom(t *testing.T, fixture llwrCompetingFixture, directo
 			result.commitBytes += frame.CommitBytes
 			result.commitsVerified += frame.CommitsVerified
 			next++
-		case "cec-native-observer-complete-v1":
+		case "cec-native-observer-complete-v2":
 			if !started || next != end+1 || frame.VerifiedHeight != end {
 				t.Fatal("native complete height or population mismatch")
 			}
@@ -235,13 +235,27 @@ func llwrCompetingAssertSigned(t *testing.T, fixture llwrCompetingFixture, direc
 func llwrCompetingAssertRefused(t *testing.T, fixture llwrCompetingFixture, directory string, prefix *nativePrefix, verifiedBeforeFailure int) {
 	t.Helper()
 	var output bytes.Buffer
-	err := runFrom(fixture.genesis, fixture.genesisSHA, directory, 3, prefix, true, &output)
+	err := runFrom(fixture.genesis, fixture.genesisSHA, directory, 3, prefix, &output)
 	if err == nil || !strings.Contains(err.Error(), "continuity") {
 		t.Fatal("genuinely signed incompatible branch was not refused for continuity")
 	}
-	if bytes.Count(output.Bytes(), []byte(`"schema":"cec-native-observer-block-v1"`)) != verifiedBeforeFailure ||
-		bytes.Contains(output.Bytes(), []byte(`"schema":"cec-native-observer-complete-v1"`)) {
-		t.Fatal("failed competing branch emitted unexpected verified blocks or Complete")
+	decoder := newReplayTestDecoder(output.Bytes())
+	verified := 0
+	for {
+		var metadata map[string]interface{}
+		err := decoder.Decode(&metadata)
+		if err == io.EOF {
+			break
+		}
+		if err != nil || decoder.kind == 3 {
+			t.Fatal("failed branch emitted malformed frame or Complete")
+		}
+		if decoder.kind == 2 {
+			verified++
+		}
+	}
+	if verified != verifiedBeforeFailure {
+		t.Fatal("failed branch verified count")
 	}
 }
 
@@ -324,7 +338,7 @@ func TestLLWRNativeNoChangeDoesNotStartMissingHistoryReplay(t *testing.T) {
 	// paths and zero emitted output prevent a fake full-history success claim.
 	var output bytes.Buffer
 	missing := filepath.Join(t.TempDir(), "does-not-exist")
-	if runFrom(missing, fixture.genesisSHA, missing, 3, &actual, true, &output) == nil || output.Len() != 0 {
+	if runFrom(missing, fixture.genesisSHA, missing, 3, &actual, &output) == nil || output.Len() != 0 {
 		t.Fatal("native no-change must refuse without a replay stream")
 	}
 	// A genuinely advancing suffix still validates h3 without h1/h2 files.

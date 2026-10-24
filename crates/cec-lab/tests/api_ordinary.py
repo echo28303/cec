@@ -1,4 +1,5 @@
 """Public ordinary API harness contracts. Native/HTTP doubles claim no live acceptance."""
+import checkpoint_fixture as CF
 import argparse
 import base64
 import contextlib
@@ -58,10 +59,9 @@ def result(p, phase='preflight', height=1, present=0):
 
 
 def checkpoint(height):
-    return {'height': height,
-        'block_json_b64': base64.b64encode(A.encoded({'result': {'block': {'header': {'height': str(height)}}}})).decode(),
-        'commit_json_b64': base64.b64encode(A.encoded({'result': {'signed_header': {'header': {'height': str(height)}}}})).decode(),
-        'replay': {'state_hash_hex': '7' * 64, 'root_hex': '8' * 64, 'tree_size': 2, 'engine_block_hash_hex': '9' * 64}}
+    return CF.checkpoint(height,
+        A.encoded({'result': {'block': {'header': {'height': str(height)}}}}),
+        A.encoded({'result': {'signed_header': {'header': {'height': str(height)}}}}))
 
 
 def payment_backlog(state='complete'):
@@ -335,18 +335,18 @@ class PublicContracts(unittest.TestCase):
             A.decode(raw + b' ')
         del raw
         value = checkpoint(1)
-        commit = base64.b64decode(value['commit_json_b64'])
-        block = base64.b64decode(value['block_json_b64'])
-        block += b' ' * (A.MAX_CHECKPOINT_JSON - len(commit) - len(block))
-        value['block_json_b64'] = base64.b64encode(block).decode()
+        block = value.block + b' ' * (A.MAX_BLOCK_JSON - len(value.block))
+        commit = value.commit + b' ' * (A.MAX_COMMIT_JSON - len(value.commit))
+        value = value._replace(block=block, commit=commit)
         observed = O.checkpoint_shape(object.__new__(O), value, 1)
-        self.assertEqual(sum(map(len, observed)), A.MAX_CHECKPOINT_JSON)
-        value['block_json_b64'] = base64.b64encode(block + b' ').decode()
-        with self.assertRaisesRegex(A.OrdinaryError, '^CHECKPOINT_COMBINED_BOUND$'):
-            O.checkpoint_shape(object.__new__(O), value, 1)
+        self.assertEqual(sum(map(len, observed)), A.MAX_BLOCK_JSON + A.MAX_COMMIT_JSON)
+        for changed in (value._replace(block=block+b' '), value._replace(commit=commit+b' ')):
+            with self.assertRaisesRegex(A.OrdinaryError, '^CHECKPOINT_FILE_BOUND$'):
+                O.checkpoint_shape(object.__new__(O), changed, 1)
 
     def test_maintained_http_reader_uses_larger_bound_and_closes_connection(self):
         o = object.__new__(O)
+        o.lab = types.SimpleNamespace(checkpoints=CF.cp)
         o.plan = plan(); o.request_count = 0; o.tokens = []; o.events = []
         o.owned = lambda _: {'api_address': '127.0.0.1:12345'}
         o.remaining = lambda maximum: maximum
@@ -393,14 +393,14 @@ class PublicContracts(unittest.TestCase):
                 if op == 'get_checkpoint': return checkpoint(kw['height'])
                 self.assertEqual(op, 'stream_checkpoints')
                 heights = range(kw['from_height'], min(19, kw['from_height'] + kw['limit']))
-                return {'checkpoints': [checkpoint(h) for h in heights], 'next_height': heights.stop, 'tip_height': 18}
+                return CF.page([checkpoint(h) for h in heights], heights.stop, 18)
             o.success = success
             folder, height, metadata = o.history(2)
             self.assertEqual(height, 18)
             self.assertEqual(len(list(folder.iterdir())), 36)
             pages = [kw for _, op, kw in calls if op == 'stream_checkpoints']
             self.assertEqual(pages, [{'from_height': 1, 'limit': 1}, {'from_height': 2, 'limit': 16}, {'from_height': 18, 'limit': 1}])
-            self.assertEqual(metadata, checkpoint(18)['replay'])
+            self.assertEqual(metadata, checkpoint(18).replay)
 
     def test_normal_submit_then_exact_checkpointed_retry_bytes(self):
         o = object.__new__(O); o.plan = plan(); o.payment = b'PUBLIC-SYNTHETIC-PAYMENT'

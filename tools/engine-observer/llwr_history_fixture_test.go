@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	_ "embed"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -733,130 +734,211 @@ func llwrShortHistory(t *testing.T) (string, string, string) {
 	return genesisPath, digest(raw), blocks
 }
 
+// Test-only structural walker. Production Rust reads each final entry buffer
+// directly from its controlled process; no production whole-frame collector.
+type replayTestDecoder struct {
+	raw        *bytes.Buffer
+	entries    types.Txs
+	kind       byte
+	strict     bool
+	entryBytes int
+	entryCount int
+}
+
+func newReplayTestDecoder(raw []byte) *replayTestDecoder {
+	return &replayTestDecoder{raw: bytes.NewBuffer(raw)}
+}
+func (d *replayTestDecoder) DisallowUnknownFields() { d.strict = true }
+func (d *replayTestDecoder) Decode(target interface{}) error {
+	d.entries = nil
+	if d.raw.Len() == 0 {
+		return io.EOF
+	}
+	if d.raw.Len() < 16 {
+		return io.ErrUnexpectedEOF
+	}
+	header := d.raw.Next(16)
+	if !bytes.Equal(header[:8], []byte{'C', 'E', 'C', 'O', 'B', 'S', '2', 0}) || header[8] < 1 || header[8] > 3 || !bytes.Equal(header[9:12], []byte{0, 0, 0}) {
+		return errors.New("TEST_FRAME_HEADER")
+	}
+	d.kind = header[8]
+	length := uint64(binary.BigEndian.Uint32(header[12:]))
+	maximum := uint64(128 * 1024)
+	if d.kind == 2 {
+		maximum = 64 * 1024 * 1024
+	}
+	if length > maximum || length > uint64(d.raw.Len()) {
+		return io.ErrUnexpectedEOF
+	}
+	payload := d.raw.Next(int(length))
+	metadata := payload
+	if d.kind == 2 {
+		if len(payload) < 8 {
+			return io.ErrUnexpectedEOF
+		}
+		m := uint64(binary.BigEndian.Uint32(payload[:4]))
+		if m > 128*1024 || m > uint64(len(payload)-8) {
+			return errors.New("TEST_FRAME_METADATA")
+		}
+		metadata = payload[4 : 4+int(m)]
+		payload = payload[4+int(m):]
+		count := uint64(binary.BigEndian.Uint32(payload[:4]))
+		payload = payload[4:]
+		if count > uint64(len(payload)/4) {
+			return errors.New("TEST_FRAME_COUNT")
+		}
+		d.entries = make(types.Txs, 0, int(count))
+		for i := uint64(0); i < count; i++ {
+			if len(payload) < 4 {
+				return io.ErrUnexpectedEOF
+			}
+			n := uint64(binary.BigEndian.Uint32(payload[:4]))
+			payload = payload[4:]
+			if n > uint64(len(payload)) {
+				return io.ErrUnexpectedEOF
+			}
+			d.entries = append(d.entries, payload[:int(n)])
+			payload = payload[int(n):]
+			d.entryBytes += int(n)
+			d.entryCount++
+		}
+		if len(payload) != 0 {
+			return errors.New("TEST_FRAME_TRAILING")
+		}
+	}
+	decoder := json.NewDecoder(bytes.NewReader(metadata))
+	if d.strict {
+		decoder.DisallowUnknownFields()
+	}
+	if err := decoder.Decode(target); err != nil {
+		return err
+	}
+	if decoder.Decode(new(interface{})) != io.EOF {
+		return errors.New("TEST_METADATA_TRAILING")
+	}
+	// Frame kind and current metadata schema are one contract, independent of
+	// the caller's target type. Never translate or encode another schema.
+	var probe struct {
+		Schema string `json:"schema"`
+	}
+	if json.Unmarshal(metadata, &probe) != nil {
+		return errors.New("TEST_METADATA")
+	}
+	schemas := []string{"", "cec-native-observer-start-v2", "cec-native-observer-block-v2", "cec-native-observer-complete-v2"}
+	if probe.Schema != schemas[d.kind] {
+		return errors.New("TEST_FRAME_SCHEMA_KIND")
+	}
+	return nil
+}
+
 func TestLLWRHistoryNativeShortFixture(t *testing.T) {
 	genesis, sha, blocks := llwrShortHistory(t)
-	for _, streaming := range []bool{false, true} {
-		version := "v0"
-		if streaming {
-			version = "v1"
-		}
-		t.Run(version, func(t *testing.T) {
-			var output bytes.Buffer
-			var err error
-			if streaming {
-				err = runFrom(genesis, sha, blocks, 2, nil, true, &output)
-			} else {
-				err = run(genesis, sha, blocks, 2, &output)
-			}
-			if err != nil {
-				t.Fatalf("production native observer rejected short fixture: %v", err)
-			}
-			// The stream has one start, exactly two authenticated block frames,
-			// and one completion. Metadata frames are not additional heights.
-			decoder := json.NewDecoder(bytes.NewReader(output.Bytes()))
-			decoder.DisallowUnknownFields()
-			var start struct {
-				Schema       string        `json:"schema"`
-				GenesisSHA   string        `json:"genesis_sha256"`
-				ChainID      string        `json:"chain_id"`
-				PublicKeys   []string      `json:"engine_public_keys_hex"`
-				EqualPower   int64         `json:"equal_power"`
-				EndHeight    int64         `json:"end_height"`
-				Prefix       *nativePrefix `json:"prefix"`
-				GenesisBytes uint64        `json:"genesis_bytes"`
-			}
-			if decoder.Decode(&start) != nil || start.Schema != "cec-native-observer-start-"+version || start.GenesisSHA != sha ||
-				start.ChainID != "llwr-structural-native-only" || start.EqualPower != 10 || start.EndHeight != 2 || len(start.PublicKeys) != 4 {
-				t.Fatal("native observer start frame mismatch")
-			}
-			genesisRaw, err := llwrRead(genesis, maxFileBytes)
-			if err != nil {
-				t.Fatal("short fixture genesis read")
-			}
-			checked, _, err := loadGenesis(genesisRaw)
-			if err != nil {
-				t.Fatal("short fixture genesis readback")
-			}
-			for index, validator := range checked.Validators {
-				if start.PublicKeys[index] != hex.EncodeToString(validator.PubKey.Bytes()) {
-					t.Fatal("native observer public roster mismatch")
-				}
-			}
-			if streaming && (start.Prefix == nil || start.Prefix.Height != 0 || start.Prefix.GenesisSHA != sha || start.GenesisBytes != uint64(len(genesisRaw))) {
-				t.Fatal("native observer genesis prefix mismatch")
-			}
-			if !streaming && (start.Prefix != nil || start.GenesisBytes != 0) {
-				t.Fatal("unexpected legacy stream prefix")
-			}
-			for height := int64(1); height <= 2; height++ {
-				var frame struct {
-					verifiedBlock
-					Prefix          *nativePrefix `json:"prefix"`
-					BlockBytes      uint64        `json:"block_bytes"`
-					CommitBytes     uint64        `json:"commit_bytes"`
-					CommitsVerified uint64        `json:"commits_verified"`
-				}
-				if decoder.Decode(&frame) != nil || frame.Schema != "cec-native-observer-block-"+version || frame.Height != height {
-					t.Fatal("native observer authenticated height population mismatch")
-				}
-				blockRaw, err := llwrRead(filepath.Join(blocks, fmt.Sprintf("block-%d.json", height)), maxFileBytes)
-				if err != nil {
-					t.Fatal("short fixture block read")
-				}
-				commitRaw, err := llwrRead(filepath.Join(blocks, fmt.Sprintf("commit-%d.json", height)), maxFileBytes)
-				if err != nil {
-					t.Fatal("short fixture commit read")
-				}
-				var block rpctypes.ResultBlock
-				if cmtjson.Unmarshal(blockRaw, &block) != nil {
-					t.Fatal("short fixture block readback")
-				}
-				if frame.BlockHashHex != hex.EncodeToString(block.Block.Hash()) || frame.HeaderAppHashHex != strings.Repeat(fmt.Sprintf("%02x", height), 32) ||
-					frame.BlockFileSHA256 != digest(blockRaw) || frame.CommitFileSHA256 != digest(commitRaw) ||
-					frame.NativeDataHashHex != hex.EncodeToString(block.Block.DataHash) || frame.NativeValidatorsHex != hex.EncodeToString(block.Block.ValidatorsHash) {
-					t.Fatal("native observer block identity/linkage evidence mismatch")
-				}
-				results := make([]*abci.ExecTxResult, len(block.Block.Txs))
-				for index := range results {
-					results[index] = &abci.ExecTxResult{}
-				}
-				if frame.NativePostResultsHex != hex.EncodeToString(types.NewResults(results).Hash()) {
-					t.Fatal("native observer results link mismatch")
-				}
-				if (height == 1 && (len(frame.EntriesHex) != 1 || frame.EntriesHex[0] != "010203")) || (height == 2 && len(frame.EntriesHex) != 0) {
-					t.Fatal("native observer actual transaction population mismatch")
-				}
-				if streaming {
-					prefix := frame.Prefix
-					commits := uint64(2)
-					if height == 1 {
-						commits = 1
-					}
-					if prefix == nil || prefix.Height != height || prefix.GenesisSHA != sha || prefix.ChainID != checked.ChainID ||
-						prefix.BlockHash != frame.BlockHashHex || prefix.PartSetTotal != block.BlockID.PartSetHeader.Total ||
-						prefix.PartSetHash != hex.EncodeToString(block.BlockID.PartSetHeader.Hash) ||
-						prefix.TimeSeconds != block.Block.Time.Unix() || prefix.TimeNanos != int32(block.Block.Time.Nanosecond()) ||
-						prefix.ResultsHash != frame.NativePostResultsHex || frame.BlockBytes != uint64(len(blockRaw)) ||
-						frame.CommitBytes != uint64(len(commitRaw)) || frame.CommitsVerified != commits {
-						t.Fatal("native observer full continuation/resource evidence mismatch")
-					}
-				} else if frame.Prefix != nil || frame.BlockBytes != 0 || frame.CommitBytes != 0 || frame.CommitsVerified != 0 {
-					t.Fatal("unexpected legacy block continuation")
-				}
-			}
-			var complete struct {
-				Schema string `json:"schema"`
-				Height int64  `json:"verified_height"`
-			}
-			if decoder.Decode(&complete) != nil || complete.Schema != "cec-native-observer-complete-"+version || complete.Height != 2 {
-				t.Fatal("native observer completion frame mismatch")
-			}
-			var extra json.RawMessage
-			if decoder.Decode(&extra) != io.EOF {
-				t.Fatal("unexpected native observer trailing frame")
-			}
-		})
+	var output bytes.Buffer
+	err := runFrom(genesis, sha, blocks, 2, nil, &output)
+	if err != nil {
+		t.Fatalf("production native observer rejected short fixture: %v", err)
 	}
+	// The stream has one start, exactly two authenticated block frames,
+	// and one completion. Metadata frames are not additional heights.
+	decoder := newReplayTestDecoder(output.Bytes())
+	decoder.DisallowUnknownFields()
+	var start struct {
+		Schema       string        `json:"schema"`
+		GenesisSHA   string        `json:"genesis_sha256"`
+		ChainID      string        `json:"chain_id"`
+		PublicKeys   []string      `json:"engine_public_keys_hex"`
+		EqualPower   int64         `json:"equal_power"`
+		EndHeight    int64         `json:"end_height"`
+		Prefix       *nativePrefix `json:"prefix"`
+		GenesisBytes uint64        `json:"genesis_bytes"`
+	}
+	if decoder.Decode(&start) != nil || start.Schema != "cec-native-observer-start-v2" || start.GenesisSHA != sha ||
+		start.ChainID != "llwr-structural-native-only" || start.EqualPower != 10 || start.EndHeight != 2 || len(start.PublicKeys) != 4 {
+		t.Fatal("native observer start frame mismatch")
+	}
+	genesisRaw, err := llwrRead(genesis, maxFileBytes)
+	if err != nil {
+		t.Fatal("short fixture genesis read")
+	}
+	checked, _, err := loadGenesis(genesisRaw)
+	if err != nil {
+		t.Fatal("short fixture genesis readback")
+	}
+	for index, validator := range checked.Validators {
+		if start.PublicKeys[index] != hex.EncodeToString(validator.PubKey.Bytes()) {
+			t.Fatal("native observer public roster mismatch")
+		}
+	}
+	if start.Prefix == nil || start.Prefix.Height != 0 || start.Prefix.GenesisSHA != sha || start.GenesisBytes != uint64(len(genesisRaw)) {
+		t.Fatal("native observer genesis prefix mismatch")
+	}
+	for height := int64(1); height <= 2; height++ {
+		var frame struct {
+			verifiedBlock
+			Prefix          *nativePrefix `json:"prefix"`
+			BlockBytes      uint64        `json:"block_bytes"`
+			CommitBytes     uint64        `json:"commit_bytes"`
+			CommitsVerified uint64        `json:"commits_verified"`
+		}
+		if decoder.Decode(&frame) != nil || frame.Schema != "cec-native-observer-block-v2" || frame.Height != height {
+			t.Fatal("native observer authenticated height population mismatch")
+		}
+		blockRaw, err := llwrRead(filepath.Join(blocks, fmt.Sprintf("block-%d.json", height)), maxFileBytes)
+		if err != nil {
+			t.Fatal("short fixture block read")
+		}
+		commitRaw, err := llwrRead(filepath.Join(blocks, fmt.Sprintf("commit-%d.json", height)), maxFileBytes)
+		if err != nil {
+			t.Fatal("short fixture commit read")
+		}
+		var block rpctypes.ResultBlock
+		if cmtjson.Unmarshal(blockRaw, &block) != nil {
+			t.Fatal("short fixture block readback")
+		}
+		if frame.BlockHashHex != hex.EncodeToString(block.Block.Hash()) || frame.HeaderAppHashHex != strings.Repeat(fmt.Sprintf("%02x", height), 32) ||
+			frame.BlockFileSHA256 != digest(blockRaw) || frame.CommitFileSHA256 != digest(commitRaw) ||
+			frame.NativeDataHashHex != hex.EncodeToString(block.Block.DataHash) || frame.NativeValidatorsHex != hex.EncodeToString(block.Block.ValidatorsHash) {
+			t.Fatal("native observer block identity/linkage evidence mismatch")
+		}
+		results := make([]*abci.ExecTxResult, len(block.Block.Txs))
+		for index := range results {
+			results[index] = &abci.ExecTxResult{}
+		}
+		if frame.NativePostResultsHex != hex.EncodeToString(types.NewResults(results).Hash()) {
+			t.Fatal("native observer results link mismatch")
+		}
+		if (height == 1 && (len(decoder.entries) != 1 || !bytes.Equal(decoder.entries[0], []byte{1, 2, 3}))) || (height == 2 && len(decoder.entries) != 0) {
+			t.Fatal("native observer actual transaction population mismatch")
+		}
+		{
+			prefix := frame.Prefix
+			commits := uint64(2)
+			if height == 1 {
+				commits = 1
+			}
+			if prefix == nil || prefix.Height != height || prefix.GenesisSHA != sha || prefix.ChainID != checked.ChainID ||
+				prefix.BlockHash != frame.BlockHashHex || prefix.PartSetTotal != block.BlockID.PartSetHeader.Total ||
+				prefix.PartSetHash != hex.EncodeToString(block.BlockID.PartSetHeader.Hash) ||
+				prefix.TimeSeconds != block.Block.Time.Unix() || prefix.TimeNanos != int32(block.Block.Time.Nanosecond()) ||
+				prefix.ResultsHash != frame.NativePostResultsHex || frame.BlockBytes != uint64(len(blockRaw)) ||
+				frame.CommitBytes != uint64(len(commitRaw)) || frame.CommitsVerified != commits {
+				t.Fatal("native observer full continuation/resource evidence mismatch")
+			}
+		}
+	}
+	var complete struct {
+		Schema string `json:"schema"`
+		Height int64  `json:"verified_height"`
+	}
+	if decoder.Decode(&complete) != nil || complete.Schema != "cec-native-observer-complete-v2" || complete.Height != 2 {
+		t.Fatal("native observer completion frame mismatch")
+	}
+	var extra json.RawMessage
+	if decoder.Decode(&extra) != io.EOF {
+		t.Fatal("unexpected native observer trailing frame")
+	}
+	t.Logf("CURRENT_FRAME_BYTES bytes=%d raw_entries=%d entry_count=%d signed_heights=2", output.Len(), decoder.entryBytes, decoder.entryCount)
+
 }
 
 func TestLLWRHistoryNativeRejectsTampering(t *testing.T) {
@@ -929,5 +1011,49 @@ func TestLLWRHistoryScheduleBoundsAndContinuity(t *testing.T) {
 				t.Fatalf("schedule acceptance mismatch: valid=%t error=%v", test.valid, err)
 			}
 		})
+	}
+}
+
+func replayEntriesMatchSchedule(entries types.Txs, encoded []string) bool {
+	if len(entries) != len(encoded) {
+		return false
+	}
+	for i, entry := range entries {
+		raw, err := hex.DecodeString(encoded[i])
+		if err != nil || !bytes.Equal(raw, entry) {
+			return false
+		}
+	}
+	return true
+}
+
+func TestCurrentReplayWalkerSchemaKind(t *testing.T) {
+	schemas := []string{"", "cec-native-observer-start-v2", "cec-native-observer-block-v2", "cec-native-observer-complete-v2"}
+	for kind := byte(1); kind <= 3; kind++ {
+		for schemaKind := byte(1); schemaKind <= 3; schemaKind++ {
+			metadata := []byte(`{"schema":"` + schemas[schemaKind] + `"}`)
+			payload := metadata
+			if kind == 2 {
+				payload = make([]byte, 4)
+				binary.BigEndian.PutUint32(payload, uint32(len(metadata)))
+				payload = append(payload, metadata...)
+				payload = append(payload, 0, 0, 0, 0)
+			}
+			header := make([]byte, 16)
+			copy(header, []byte("CECOBS2\x00"))
+			header[8] = kind
+			binary.BigEndian.PutUint32(header[12:], uint32(len(payload)))
+			decoder := newReplayTestDecoder(append(header, payload...))
+			var target struct {
+				Schema string `json:"schema"`
+			}
+			err := decoder.Decode(&target)
+			if kind == schemaKind && err != nil {
+				t.Fatal("current schema refused")
+			}
+			if kind != schemaKind && (err == nil || err.Error() != "TEST_FRAME_SCHEMA_KIND") {
+				t.Fatal("wrong kind/current schema not refused")
+			}
+		}
 	}
 }

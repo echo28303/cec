@@ -202,6 +202,41 @@ pub(crate) fn create_fresh_local_network(
     )
 }
 
+/// Test-only adapter for genuine native completions with a legacy DATA layout.
+/// Uses the same candidate gate, genesis discovery and public effects staging as
+/// create_fresh_inner; no completion or selected-head check is substituted.
+#[cfg(all(
+    test,
+    feature = "local-fault-tests",
+    feature = "pndr-recovery-candidate"
+))]
+pub(crate) fn qualification_initialize_pndr(
+    mut store: WalletStore,
+    genesis: &ApplicationGenesis,
+    mut completed: CompletedReplay,
+    pages: &Path,
+) -> Result<WalletV2> {
+    let descriptor = genesis.ledger().descriptor();
+    if !descriptor.is_pndr_public_candidate()
+        || descriptor.recovery_enabled()
+        || descriptor.swaps_enabled()
+        || genesis.ledger().height() != 0
+    {
+        return Err(WalletError::Network);
+    }
+    store.begin_initial_scan()?;
+    let seed = store.seed_copy()?;
+    let sk = cec_crypto::SpendingKey::from_zip32_seed(seed.as_ref(), 1, zip32::AccountId::ZERO)
+        .map_err(|_| WalletError::Crypto)?;
+    let fvk = crate::retained_viewing_key(&sk);
+    let mut wallet = WalletV2::from_store(store);
+    wallet.stage_verified_genesis_notes(genesis, &mut completed, &fvk, 0)?;
+    stage_public_effects(&mut wallet.store, genesis, completed, pages)?;
+    VerifiedIncremental::restore(genesis, wallet.store.joint_head()?, pages)
+        .map_err(|_| WalletError::History)?;
+    Ok(wallet)
+}
+
 fn create_fresh_inner(
     wallet_dir: &Path,
     keyring_dir: &Path,

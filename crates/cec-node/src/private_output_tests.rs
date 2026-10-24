@@ -142,6 +142,23 @@ impl Scan {
             "PUBLIC_OUTPUT_CANARY",
         )
     }
+    fn checkpoint_response(
+        &mut self,
+        operation: cec_api::checkpoints::Operation,
+        result: cec_api::Result<cec_api::checkpoints::Page>,
+    ) -> Check<cec_api::Result<cec_api::checkpoints::Page>> {
+        self.responses += 1;
+        need(self.responses <= 48, "RESPONSE_COUNT")?;
+        let raw = checked(
+            cec_api::checkpoints::encode(operation, result),
+            "CHECKPOINT_RESPONSE_SERIALIZATION",
+        )?;
+        self.raw(&raw)?;
+        checked(
+            cec_api::checkpoints::decode(raw.into(), operation),
+            "CHECKPOINT_RESPONSE_FRAME",
+        )
+    }
     fn response(&mut self, response: &Response) -> Check {
         self.responses += 1;
         need(self.responses <= 48, "RESPONSE_COUNT")?;
@@ -761,7 +778,7 @@ async fn success(
     auth: Option<String>,
     fields: &[&str],
 ) -> Check<Value> {
-    let response = node.clone().api(request, auth).await;
+    let response = crate::assert_json_response(node.clone().api(request, auth).await);
     scan.response(&response)?;
     need(response.ok, "EXPECTED_SUCCESS")?;
     let value = response.data.ok_or("EXPECTED_DATA")?;
@@ -797,12 +814,19 @@ async fn get_health(node: &Arc<Node>, scan: &mut Scan) -> Check<Value> {
     Ok(value)
 }
 async fn error_response(node: &Arc<Node>, scan: &mut Scan, request: Request, code: Code) -> Check {
-    let response = node.clone().api(request, None).await;
-    scan.response(&response)?;
-    need(
-        !response.ok && response.code == Some(code) && response.data.is_none(),
-        "EXPECTED_ERROR",
-    )
+    match node.clone().api(request, None).await {
+        cec_api::http::ServerResponse::Json(response) => {
+            scan.response(&response)?;
+            need(
+                !response.ok && response.code == Some(code) && response.data.is_none(),
+                "EXPECTED_ERROR",
+            )
+        }
+        cec_api::http::ServerResponse::Checkpoints { operation, result } => need(
+            scan.checkpoint_response(operation, result)? == Err(code),
+            "EXPECTED_CHECKPOINT_ERROR",
+        ),
+    }
 }
 fn write_private(path: &Path, bytes: &[u8]) -> Check {
     let mut file = checked(
@@ -1670,7 +1694,8 @@ async fn run_case(compact_relay_only: bool) -> Check {
         ),
         (Some(format!("Bearer {token}")), Code::Busy),
     ] {
-        let response = node.clone().api(Request::GetMetrics, authorization).await;
+        let response =
+            crate::assert_json_response(node.clone().api(Request::GetMetrics, authorization).await);
         scan.response(&response)?;
         need(
             !response.ok && response.code == Some(code) && response.data.is_none(),
@@ -1696,19 +1721,22 @@ async fn run_case(compact_relay_only: bool) -> Check {
                 == before_metrics_sequence,
         "METRICS_READ_ONLY_EPOCH",
     )?;
-    let stream = success(
-        &node,
-        &mut scan,
-        Request::StreamCheckpoints {
-            from_height: 1,
-            limit: 1,
-        },
-        None,
-        &["checkpoints", "next_height", "tip_height"],
-    )
-    .await?;
+    let cec_api::http::ServerResponse::Checkpoints { operation, result } = node
+        .clone()
+        .api(
+            Request::StreamCheckpoints {
+                from_height: 1,
+                limit: 1,
+            },
+            None,
+        )
+        .await
+    else {
+        return Err("CHECKPOINT_RESPONSE_FORMAT");
+    };
+    let stream = checked(scan.checkpoint_response(operation, result)?, "EMPTY_STREAM")?;
     need(
-        stream["checkpoints"].as_array().is_some_and(Vec::is_empty) && stream["tip_height"] == 0,
+        stream.checkpoints.is_empty() && stream.tip_height == 0 && stream.next_height == 1,
         "EMPTY_STREAM",
     )?;
     error_response(

@@ -500,6 +500,17 @@ impl CheckedSelection {
         timeout: Duration,
         deadline: Instant,
     ) -> cec_api::Result<Response> {
+        let deadline = self.request_deadline(timeout, deadline)?;
+        cec_api::http::post_blocking_private_until(
+            &self.socks,
+            &self.endpoint(request)?,
+            request,
+            max_response,
+            timeout,
+            deadline,
+        )
+    }
+    fn request_deadline(&self, timeout: Duration, deadline: Instant) -> cec_api::Result<Instant> {
         let deadline = cec_abci::pndr_transport::current_request_deadline()
             .map_or(deadline, |parent| parent.min(deadline));
         let required = self
@@ -513,7 +524,17 @@ impl CheckedSelection {
         {
             return Err(Code::Unavailable);
         }
-        cec_api::http::post_blocking_private_until(
+        Ok(deadline)
+    }
+    pub(crate) fn checkpoints_until(
+        &self,
+        request: &Request,
+        max_response: usize,
+        timeout: Duration,
+        deadline: Instant,
+    ) -> cec_api::Result<cec_api::checkpoints::Decoded> {
+        let deadline = self.request_deadline(timeout, deadline)?;
+        cec_api::http::post_checkpoints_blocking_private_until(
             &self.socks,
             &self.endpoint(request)?,
             request,
@@ -748,6 +769,10 @@ mod tests {
             (RouteRole::Submission, 16)
         );
         assert_eq!(
+            operation(&Request::GetCheckpoint { height: 1 }),
+            (RouteRole::PublicHistory, 17)
+        );
+        assert_eq!(
             operation(&Request::StreamCheckpoints {
                 from_height: 1,
                 limit: 1
@@ -756,6 +781,78 @@ mod tests {
         );
     }
 
+    #[test]
+    fn checkpoint_selection_keeps_signed_route_and_parent_budget() {
+        use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+        let (binding, original, _) = renewal_fixture();
+        let mut manifest = routes::Manifest::parse(&original[..original.len() - 64]).unwrap();
+        let timestamp = now().unwrap();
+        manifest.not_before = timestamp - 1;
+        manifest.expires_at = timestamp + 3600;
+        manifest
+            .routes
+            .iter_mut()
+            .find(|r| r.role == RouteRole::PublicHistory)
+            .unwrap()
+            .operations = vec![17, 18];
+        let mut signed = manifest.encode().unwrap();
+        signed.extend(
+            key(1)
+                .sign(&routes::signature_message(&signed).unwrap())
+                .to_bytes(),
+        );
+        let root = std::env::temp_dir().join(format!(
+            "cec-p3-selection-{}-{}",
+            std::process::id(),
+            timestamp
+        ));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = root.join("socks");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let selection = CheckedSelection {
+            binding,
+            current: signed.clone(),
+            submission_key: key(6).verifying_key().to_bytes(),
+            submission_alias: "native-submit".into(),
+            history_key: key(6).verifying_key().to_bytes(),
+            history_alias: "native-history".into(),
+            socks: PrivateTorConfig::new(&socket, Duration::from_secs(2)).unwrap(),
+            pin: signed,
+        };
+        for request in [
+            Request::GetCheckpoint { height: 1 },
+            Request::StreamCheckpoints {
+                from_height: 1,
+                limit: 1,
+            },
+        ] {
+            let endpoint = selection.endpoint(&request).unwrap();
+            assert_eq!(endpoint.path(), "/v0");
+            assert_eq!(endpoint.operation(), request.operation_name());
+            assert_eq!(endpoint.role(), "native-api");
+            // Parent scope wins over the later local deadline; insufficient
+            // SOCKS+HTTP allowance must refuse before any connection.
+            let _scope = cec_abci::pndr_transport::request_deadline_scope(
+                Instant::now() + Duration::from_secs(1),
+            );
+            assert!(matches!(
+                selection.checkpoints_until(
+                    &request,
+                    1024,
+                    Duration::from_secs(2),
+                    Instant::now() + Duration::from_secs(20)
+                ),
+                Err(Code::Unavailable)
+            ));
+            assert!(listener.accept().is_err());
+        }
+        assert!(selection.endpoint(&Request::GetHealth).is_err());
+        drop(listener);
+        std::fs::remove_file(socket).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
     #[test]
     fn configuration_never_infers_private_selection_or_accepts_another_policy() {
         assert!(serde_json::from_str::<Selection>(r#"{"policy":"LoopbackDevelopment"}"#).is_err());

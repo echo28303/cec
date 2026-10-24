@@ -260,7 +260,8 @@ mod tests {
                 busy_read_retries: u64::MAX,
                 last_api_error_code: Some(23),
                 last_transport_error_code: Some(19),
-                response_json_bytes: u64::MAX,
+                checkpoint_response_body_bytes: u64::MAX,
+                checkpoint_responses: u64::MAX,
                 block_bytes_downloaded: u64::MAX,
                 commit_bytes_downloaded: u64::MAX,
                 files_written: u64::MAX,
@@ -288,6 +289,10 @@ mod tests {
         data.omitted_spans = u64::MAX;
         let raw = serde_json::to_string(&data).unwrap();
         assert!(raw.len() < 16384);
+        let observed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        for name in ["checkpoint_response_body_bytes", "checkpoint_responses"] {
+            assert_eq!(observed["history_download"]["work"][name], u64::MAX);
+        }
         for secret in [
             "/home/",
             "/media/",

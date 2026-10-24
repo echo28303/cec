@@ -49,6 +49,15 @@ The following components are present in the development code. Local tests and ex
 
 Recent efficiency improvements are also merged. They reuse verified tree data, avoid redundant work when retrying an already saved publication, and reuse transaction checks within the same proposed block. These changes reduce repeated work while preserving verification and recovery rules; they are not a published network-throughput guarantee.
 
+This experimental source uses one current checkpoint response and paged payment
+format: CECCHK1, CECPAY02 and `cec-paged-ledger-v4`. Old JSON checkpoint clients
+and v1/v2/v3 paged stores are unsupported. Replacing executables does not upgrade
+old stores. See [current data formats and cutover](docs/current-data-formats.md)
+for the API/storage contract and preserved recovery guarantees.
+The [Phases 1–4 integration note](docs/efficiency-integration.md) records their
+integration with accepted S28 and the focused checks actually run.
+
+
 ## Roadmap toward testnet
 
 The main planned work includes:

@@ -2,6 +2,12 @@
 use crate::{COLUMN_FAMILIES, StoreError};
 use cec_core::{Id, wire::Reader};
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static RECORD_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 pub(crate) const MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_BATCH_ITEMS: usize = 1_000_000;
@@ -64,7 +70,60 @@ pub(crate) fn encode_records(records: &[Record]) -> Result<Vec<u8>, StoreError> 
     }
     Ok(out)
 }
+
+/// Exact encoded length with the same validation order as `encode_records`.
+/// In particular, a key that exceeds the aggregate limit wins over the value
+/// or a later record's invalid family.
+pub(crate) fn encoded_records_len(records: &[Record]) -> Result<usize, StoreError> {
+    if records.len() > MAX_BATCH_ITEMS {
+        return Err(StoreError::Limit);
+    }
+    u32::try_from(records.len()).map_err(|_| StoreError::Limit)?;
+    let mut length = 5usize;
+    for record in records {
+        record.family()?;
+        length = length.checked_add(1).ok_or(StoreError::Limit)?;
+        for value in [&record.key, &record.value] {
+            if value.len() > MAX_RECORD_BYTES {
+                return Err(StoreError::Limit);
+            }
+            u32::try_from(value.len()).map_err(|_| StoreError::Limit)?;
+            length = length
+                .checked_add(4)
+                .and_then(|n| n.checked_add(value.len()))
+                .filter(|n| *n <= MAX_RECORD_BYTES)
+                .ok_or(StoreError::Limit)?;
+        }
+    }
+    Ok(length)
+}
+
+/// A finalized record list and its checked size. No mutable access is exposed,
+/// so quota and completion-credit calculations refer to these exact records.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CheckedRecords {
+    records: Arc<[Record]>,
+    encoded_len: u64,
+}
+impl CheckedRecords {
+    pub(crate) fn new(records: Vec<Record>) -> Result<Self, StoreError> {
+        let encoded_len =
+            u64::try_from(encoded_records_len(&records)?).map_err(|_| StoreError::Limit)?;
+        Ok(Self {
+            records: records.into(),
+            encoded_len,
+        })
+    }
+    pub(crate) fn records(&self) -> &[Record] {
+        &self.records
+    }
+    pub(crate) fn encoded_len(&self) -> u64 {
+        self.encoded_len
+    }
+}
 pub(crate) fn decode_records(raw: &[u8]) -> Result<Vec<Record>, StoreError> {
+    #[cfg(test)]
+    RECORD_DECODES.with(|count| count.set(count.get() + 1));
     let mut r = Reader::new(raw, MAX_RECORD_BYTES)?;
     if r.u8()? != 1 {
         return Err(StoreError::Integrity);
@@ -100,3 +159,6 @@ pub(crate) fn event_key(seq: u64) -> Vec<u8> {
     key.extend(seq.to_be_bytes());
     key
 }
+
+#[cfg(test)]
+mod length_tests;

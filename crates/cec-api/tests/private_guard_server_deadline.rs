@@ -51,7 +51,9 @@ async fn exchange(
         seen.fetch_add(1, Ordering::SeqCst);
         async move {
             tokio::time::sleep(handler_delay).await;
-            Response::success(serde_json::json!({"component": true}))
+            cec_api::http::ServerResponse::Json(Response::success(
+                serde_json::json!({"component": true}),
+            ))
         }
     };
     let server = if selected_profile {

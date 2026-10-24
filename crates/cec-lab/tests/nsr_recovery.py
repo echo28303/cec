@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Pure adapter regression checks: disposable public bytes and mocked owners."""
+import checkpoint_fixture as CF
 import base64
 import contextlib
 import importlib.util
@@ -175,16 +176,16 @@ class RecoveryTests(unittest.TestCase):
 
     def adapter(self, run):
         commands = types.SimpleNamespace(directory=self.root, repository=self.root, active=[])
-        return R.Adapter(None, types.SimpleNamespace(MAX_BLOCK_JSON=1024, MAX_CHECKPOINT_JSON=2048,
+        return R.Adapter(None, types.SimpleNamespace(MAX_BLOCK_JSON=1024,
                         MAX_FULL_HISTORY=4096), None, None, run, commands, "/unexecuted-helper", self.root, 60)
 
     def test_capture_nine_complete_prefixes_and_exact_file_census(self):
         operators = [{"operator_id":"v%03d" % i,"api_address":"unused"} for i in range(9)]
-        block = base64.b64encode(b'{"public_block":1}').decode()
-        commit = base64.b64encode(b'{"public_commit":1}').decode()
+        block = b'{"public_block":1}'
+        commit = b'{"public_commit":1}'
         run = types.SimpleNamespace(manifest_hash="a"*64, manifest={"validators":operators},
             status=lambda:dict(ready=True,nodes=[dict(health=dict(height=1))]*9),
-            public_request=Mock(return_value=dict(height=1,block_json_b64=block,commit_json_b64=commit)))
+            public_request=Mock(return_value=CF.checkpoint(1,block,commit)))
         adapter = self.adapter(run); captured = adapter.capture("capture")
         self.assertEqual(captured["validators"], 9); self.assertEqual(run.public_request.call_count, 9)
         for row in captured["rows"]:
@@ -200,11 +201,10 @@ class RecoveryTests(unittest.TestCase):
 
     def test_capture_waits_for_authenticated_wallet_floor_without_rewind(self):
         operators=[dict(operator_id="v%03d"%i,api_address="unused") for i in range(9)]
-        payload=dict(block_json_b64=base64.b64encode(b'{"public":1}').decode(),
-                     commit_json_b64=base64.b64encode(b'{"public":2}').decode())
+        payload=CF.checkpoint(1,b'{"public":1}',b'{"public":2}')
         run=types.SimpleNamespace(manifest_hash="a"*64,manifest={"validators":operators},
             status=Mock(side_effect=[dict(ready=True,nodes=[dict(health=dict(height=h))]*9) for h in (2,3)]),
-            public_request=Mock(side_effect=lambda _,body,**kwargs:{**payload,"height":body["height"]}))
+            public_request=Mock(side_effect=lambda _,body,**kwargs:payload._replace(height=body["height"])))
         adapter=self.adapter(run);adapter.wallet_height=3
         with patch.object(R.time,"sleep"):
             capture=adapter.capture("catchup",minimum=adapter.wallet_height,wait_seconds=120)

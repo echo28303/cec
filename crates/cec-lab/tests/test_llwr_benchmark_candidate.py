@@ -1,4 +1,5 @@
 """Focused controller/data tests only; no native or wallet initialization."""
+import checkpoint_fixture as CF
 import copy
 import base64
 import importlib.machinery
@@ -231,9 +232,10 @@ class CandidateTests(unittest.TestCase):
             self.assertIn(address,{row["api_address"] for row in manifest["validators"]})
             self.assertEqual(body["operation"],"get_checkpoint")
             height=body["height"]
-            return dict(height=height,block_json_b64=base64.b64encode((corpus/f"block-{height}.json").read_bytes()).decode(),
-                commit_json_b64=base64.b64encode((corpus/f"commit-{height}.json").read_bytes()).decode(),
-                replay=dict(summaries[height],engine_block_hash_hex=summaries[height]["native_tip_hex"]))
+            summary=summaries[height]
+            return CF.checkpoint(height,(corpus/f"block-{height}.json").read_bytes(),
+                (corpus/f"commit-{height}.json").read_bytes(),CF.cp.Replay(bytes.fromhex(summary["state_hash_hex"]),
+                bytes.fromhex(summary["root_hex"]),summary["tree_size"],bytes.fromhex(summary["native_tip_hex"])))
         runtime = dict(roles={name:{key:row[key] for key in ("sha256","bytes")} for name,row in roles.items()})
         value=dict(runtime_build="a"*64,network_plan_sha256="b"*64,_scenario_plan_sha256="c"*64)
         output=runpath/"evidence/component-output";output.mkdir(mode=0o700)

@@ -114,7 +114,7 @@ pub async fn serve_unix<F, Fut>(
 ) -> Result<UnixServer>
 where
     F: Fn(Request, Option<String>) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Response> + Send + 'static,
+    Fut: Future<Output = ServerResponse> + Send + 'static,
 {
     serve_unix_profile(
         path,
@@ -139,7 +139,7 @@ pub async fn serve_unix_guarded_local<F, Fut>(
 ) -> Result<UnixServer>
 where
     F: Fn(Request, Option<String>) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Response> + Send + 'static,
+    Fut: Future<Output = ServerResponse> + Send + 'static,
 {
     serve_unix_profile(
         path,
@@ -160,7 +160,7 @@ async fn serve_unix_profile<F, Fut>(
 ) -> Result<UnixServer>
 where
     F: Fn(Request, Option<String>) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Response> + Send + 'static,
+    Fut: Future<Output = ServerResponse> + Send + 'static,
 {
     if max_connections == 0
         || max_connections > 128
@@ -258,7 +258,7 @@ mod tests {
                 authorization.as_deref(),
                 Some("Bearer component-capability")
             );
-            Response::success(serde_json::json!({"component": true}))
+            ServerResponse::Json(Response::success(serde_json::json!({"component": true})))
         })
         .await
         .unwrap();
@@ -293,7 +293,7 @@ mod tests {
         assert_eq!(validate_unix_listener_path(&path), Err(Code::Unavailable));
         fs::remove_file(&path).unwrap();
         let server = serve_unix(&path, 1024, 1, |_, _| async {
-            Response::error(Code::Malformed)
+            ServerResponse::Json(Response::error(Code::Malformed))
         })
         .await
         .unwrap();
@@ -309,7 +309,7 @@ mod tests {
         let fixture = Fixture::new();
         let path = fixture.path();
         let server = serve_unix(&path, 1024, 1, |_, _| async {
-            Response::error(Code::Malformed)
+            ServerResponse::Json(Response::error(Code::Malformed))
         })
         .await
         .unwrap();

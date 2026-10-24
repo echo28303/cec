@@ -28,7 +28,7 @@ UTILITY = PREFIX + 'ironwood_native_sync.py'
 BASE = PREFIX + 'ironwood_vertical_smoke.py'
 SERVICE = PREFIX + 'ironwood_publication_conflict.py'
 SOURCE_PINS = {
-    UTILITY: '7aae3cedece2646a7bac3dda80cd0caa6a9f4c04e1fc2daf29dc7886c349f5b1',
+    UTILITY: '3ea93ac9d6524e13e9c51a719084d27720fd4b3cd3578bcf9a28fc1ca94caabe',
     BASE: '3ee22d2611467d348eace583c47411056ac5899e2eb86fe3ddefc9411690a6c5',
     SERVICE: '4bd047561aff5f94f1965848a4ae492fc37f5398bdb2638f539cce90abc10aef',
     PREFIX + 'cold_backup.py': '8f797eaeed98895c945c2214356028f3811a932a43355b0c7fd6f0c0e4f3ecbf',

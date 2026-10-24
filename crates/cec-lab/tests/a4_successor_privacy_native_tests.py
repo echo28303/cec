@@ -244,7 +244,7 @@ class PrivacyBoundaries(unittest.TestCase):
                 def getresponse(self):return types.SimpleNamespace(status=200,read=lambda count:b'invalid-json')
                 def close(self):pass
             job={'schema':'cec-a4-privacy-api-probe-v1','operation':'get_network','address':'127.0.0.1:1234','parameters':{},'token':None,
-                'context':{'run_directory':str(run),'run_id':'a'*32,'network_id_hex':'b'*64,'config_hash_hex':'c'*64,'profile_id_hex':'d'*64,'matrix_source_sha256':'e'*64},'raw_output':str(runtime/'raw.json'),'summary_output':str(runtime/'summary.json'),
+                'context':{'run_directory':str(run),'run_id':'a'*32,'network_id_hex':'b'*64,'config_hash_hex':'c'*64,'profile_id_hex':'d'*64,'matrix_source_sha256':'e'*64,'checkpoint_source_sha256':'f'*64},'raw_output':str(runtime/'raw.json'),'summary_output':str(runtime/'summary.json'),
                 'source_sha256':hashlib.sha256((ROOT/M.SELF).read_bytes()).hexdigest()}
             with patch.object(M.http.client,'HTTPConnection',Connection),self.assertRaises(ValueError):M.probe(job)
             self.assertEqual((runtime/'raw.json').read_bytes(),b'invalid-json');self.assertFalse((runtime/'summary.json').exists())

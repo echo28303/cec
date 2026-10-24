@@ -1,6 +1,10 @@
 //! Age-only public native history evidence. No wallet/Sync/key/CEC evaluator.
 //! FULL observer from genesis authenticates native headers/signatures/data only.
-use cec_api::{Request, http::post_blocking};
+use cec_api::{
+    Request,
+    checkpoints::{MAX_BLOCK, MAX_BODY as MAX_HTTP, MAX_COMMIT, Page},
+    http::post_checkpoints_blocking,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -20,12 +24,9 @@ use std::{
 };
 type Result<T> = std::result::Result<T, &'static str>;
 const MAX_HEIGHT: u64 = 2048;
-const MAX_BLOCK: usize = 48 * 1024 * 1024;
-const MAX_COMMIT: usize = 4 * 1024 * 1024;
 // Match engine-observer maxFileBytes and cec_abci native genesis inspection.
 const MAX_GENESIS: usize = 64 * 1024 * 1024;
 const MAX_TOTAL: u64 = 4 * 1024 * 1024 * 1024;
-const MAX_HTTP: usize = 64 * 1024 * 1024;
 const CLEANUP: Duration = Duration::from_secs(10);
 const PUBLICATION: Duration = Duration::from_secs(5);
 #[derive(Clone, Deserialize)]
@@ -183,44 +184,12 @@ fn publish(path: &Path, bytes: &[u8], deadline: Instant) -> Result<()> {
     f.sync_all().map_err(|_| "M4_AGE_OUTPUT_SYNC")?;
     check_deadline(deadline)
 }
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ReplayMetadata {
-    state_hash_hex: String,
-    root_hex: String,
-    #[serde(rename = "tree_size")]
-    _tree_size: u64,
-    engine_block_hash_hex: String,
-}
-impl ReplayMetadata {
-    fn valid_shape(&self) -> bool {
-        hex32(&self.state_hash_hex) && hex32(&self.root_hex) && hex32(&self.engine_block_hash_hex)
-    }
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Checkpoint {
-    height: u64,
-    block_json_b64: String,
-    commit_json_b64: String,
-    // cec-node::checkpoint adds these public fields to Engine::checkpoint.
-    // Shape only: API assertions never replace the FULL native verifier or
-    // establish CEC state/root/tree/monetary acceptance in this module.
-    replay: ReplayMetadata,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Page {
-    checkpoints: Vec<Checkpoint>,
-    next_height: u64,
-    tip_height: u64,
-}
 fn page(address: SocketAddr, height: u64, deadline: Instant) -> Result<Page> {
     check_deadline(deadline)?;
     let remaining = deadline
         .checked_duration_since(Instant::now())
         .ok_or("M4_AGE_ABSOLUTE_DEADLINE")?;
-    let v = post_blocking(
+    let response = post_checkpoints_blocking(
         address,
         &Request::StreamCheckpoints {
             from_height: height,
@@ -229,15 +198,9 @@ fn page(address: SocketAddr, height: u64, deadline: Instant) -> Result<Page> {
         MAX_HTTP,
         remaining.min(Duration::from_secs(30)),
     )
-    .map_err(|_| "M4_AGE_PUBLIC_TRANSPORT")?
-    .into_result()
-    .map_err(|_| "M4_AGE_PUBLIC_REFUSED")?;
+    .map_err(|_| "M4_AGE_PUBLIC_TRANSPORT")?;
+    let p = response.result.map_err(|_| "M4_AGE_PUBLIC_REFUSED")?;
     check_deadline(deadline)?;
-    let p: Page = serde_json::from_value(v).map_err(|_| "M4_AGE_PUBLIC_PAGE")?;
-    need(
-        p.checkpoints.iter().all(|c| c.replay.valid_shape()),
-        "M4_AGE_PUBLIC_PAGE",
-    )?;
     need(
         p.tip_height > 0
             && p.tip_height <= MAX_HEIGHT
@@ -258,7 +221,7 @@ fn tip_equal(observed: u64, target: u64) -> Result<()> {
         Ok(())
     }
 }
-// Early shape-only compatibility probe. This carries no signature/age claim;
+// Early current-format shape probe. This carries no signature/age claim;
 // the full verifier below remains mandatory immediately before release.
 pub fn probe_public_page(address: SocketAddr, deadline: Instant) -> Result<()> {
     need(
@@ -292,37 +255,176 @@ fn reported_block_hash(bytes: &[u8]) -> Result<String> {
     need(hex32(&hash), "M4_AGE_TIP_HASH")?;
     Ok(hash)
 }
-fn checkpoint_bytes(p: &Page) -> Result<(Vec<u8>, Vec<u8>)> {
-    let c = &p.checkpoints[0];
-    let b = cec_api::decode(&c.block_json_b64, MAX_BLOCK).map_err(|_| "M4_AGE_BLOCK_BOUND")?;
-    let s = cec_api::decode(&c.commit_json_b64, MAX_COMMIT).map_err(|_| "M4_AGE_COMMIT_BOUND")?;
-    Ok((b, s))
+fn checkpoint_bytes(p: &Page) -> Result<(&[u8], &[u8])> {
+    let c = p.checkpoints.first().ok_or("M4_AGE_PUBLIC_PAGE_SHAPE")?;
+    Ok((&c.block, &c.commit))
 }
+
 #[derive(Deserialize)]
 #[serde(tag = "schema", deny_unknown_fields)]
 enum Frame {
-    #[serde(rename = "cec-native-observer-start-v0")]
+    #[serde(rename = "cec-native-observer-start-v2")]
     Start {
         genesis_sha256: String,
         chain_id: String,
         engine_public_keys_hex: Vec<String>,
         equal_power: u64,
         end_height: u64,
+        prefix: FramePrefix,
+        genesis_bytes: u64,
     },
-    #[serde(rename = "cec-native-observer-block-v0")]
+    #[serde(rename = "cec-native-observer-block-v2")]
     Block {
         height: u64,
         block_hash_hex: String,
         header_app_hash_hex: String,
-        entries_hex: Vec<String>,
         block_file_sha256: String,
         commit_file_sha256: String,
         native_data_hash_hex: String,
         native_validators_hash_hex: String,
         native_post_results_hash_hex: String,
+        prefix: FramePrefix,
+        block_bytes: u64,
+        commit_bytes: u64,
+        commits_verified: u64,
     },
-    #[serde(rename = "cec-native-observer-complete-v0")]
+    #[serde(rename = "cec-native-observer-complete-v2")]
     Complete { verified_height: u64 },
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FramePrefix {
+    schema: String,
+    height: u64,
+    genesis_sha256: String,
+    chain_id: String,
+    validators_hash_hex: String,
+    consensus_hash_hex: String,
+    block_version: u64,
+    app_version: u64,
+    block_hash_hex: String,
+    part_set_total: u32,
+    part_set_hash_hex: String,
+    time_seconds: i64,
+    time_nanos: i32,
+    results_hash_hex: String,
+}
+impl FramePrefix {
+    fn check(&self, input: &Inputs, height: u64) -> Result<()> {
+        need(
+            self.schema == "cec-native-prefix-v1"
+                && self.height == height
+                && self.genesis_sha256 == input.engine_genesis_sha256
+                && self.chain_id == input.chain_id
+                && hex32(&self.validators_hash_hex)
+                && hex32(&self.consensus_hash_hex)
+                && hex32(&self.results_hash_hex)
+                && (0..1_000_000_000).contains(&self.time_nanos)
+                && (-62135596800..=253402300799).contains(&self.time_seconds)
+                && if height == 0 {
+                    self.block_hash_hex.is_empty()
+                        && self.part_set_total == 0
+                        && self.part_set_hash_hex.is_empty()
+                } else {
+                    hex32(&self.block_hash_hex)
+                        && self.part_set_total > 0
+                        && hex32(&self.part_set_hash_hex)
+                },
+            "M4_AGE_NATIVE_PREFIX",
+        )
+    }
+}
+// This reader consumes an already captured bounded regular file after the
+// owned helper exits; it grants no native or CEC verification capability.
+fn replay_frame<R: Read>(
+    reader: &mut R,
+    deadline: Instant,
+) -> Result<Option<(Frame, Vec<Vec<u8>>)>> {
+    fn exact<R: Read>(reader: &mut R, mut bytes: &mut [u8], deadline: Instant) -> Result<()> {
+        while !bytes.is_empty() {
+            check_deadline(deadline)?;
+            let n = bytes.len().min(65536);
+            match reader.read(&mut bytes[..n]) {
+                Ok(0) => return Err("M4_AGE_NATIVE_TRUNCATED"),
+                Ok(n) => bytes = &mut bytes[n..],
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err("M4_AGE_NATIVE_OUTPUT"),
+            }
+        }
+        Ok(())
+    }
+    fn integer<R: Read>(reader: &mut R, remaining: &mut usize, deadline: Instant) -> Result<usize> {
+        *remaining = remaining
+            .checked_sub(4)
+            .ok_or("M4_AGE_NATIVE_FRAME_BOUND")?;
+        let mut n = [0; 4];
+        exact(reader, &mut n, deadline)?;
+        Ok(u32::from_be_bytes(n) as usize)
+    }
+    check_deadline(deadline)?;
+    let mut header = [0; 16];
+    loop {
+        match reader.read(&mut header[..1]) {
+            Ok(0) => return Ok(None),
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                check_deadline(deadline)?;
+                continue;
+            }
+            Err(_) => return Err("M4_AGE_NATIVE_OUTPUT"),
+        }
+    }
+    exact(reader, &mut header[1..], deadline)?;
+    need(
+        &header[..8] == b"CECOBS2\0" && (1..=3).contains(&header[8]) && header[9..12] == [0; 3],
+        "M4_AGE_NATIVE_FRAME_HEADER",
+    )?;
+    let mut remaining = u32::from_be_bytes(header[12..].try_into().unwrap()) as usize;
+    need(
+        remaining
+            <= if header[8] == 2 {
+                64 * 1024 * 1024
+            } else {
+                128 * 1024
+            },
+        "M4_AGE_NATIVE_FRAME_BOUND",
+    )?;
+    let m = if header[8] == 2 {
+        integer(reader, &mut remaining, deadline)?
+    } else {
+        remaining
+    };
+    need(
+        m <= 128 * 1024 && m <= remaining,
+        "M4_AGE_NATIVE_METADATA_BOUND",
+    )?;
+    let mut metadata = vec![0; m];
+    exact(reader, &mut metadata, deadline)?;
+    remaining -= m;
+    let frame: Frame = serde_json::from_slice(&metadata).map_err(|_| "M4_AGE_NATIVE_SCHEMA")?;
+    need(
+        matches!(
+            (&frame, header[8]),
+            (Frame::Start { .. }, 1) | (Frame::Block { .. }, 2) | (Frame::Complete { .. }, 3)
+        ),
+        "M4_AGE_NATIVE_FRAME_KIND",
+    )?;
+    let mut entries = Vec::new();
+    if header[8] == 2 {
+        let count = integer(reader, &mut remaining, deadline)?;
+        need(count <= remaining / 4, "M4_AGE_NATIVE_ENTRY_COUNT")?;
+        for _ in 0..count {
+            let n = integer(reader, &mut remaining, deadline)?;
+            need(n <= remaining, "M4_AGE_NATIVE_ENTRY_BOUND")?;
+            let mut entry = vec![0; n];
+            exact(reader, &mut entry, deadline)?;
+            remaining -= n;
+            entries.push(entry);
+        }
+    }
+    need(remaining == 0, "M4_AGE_NATIVE_FRAME_TRAILING")?;
+    check_deadline(deadline)?;
+    Ok(Some((frame, entries)))
 }
 struct Row {
     hash: String,
@@ -374,7 +476,7 @@ fn genesis(bytes: &[u8], chain: &str) -> Result<Genesis> {
         power: power.ok_or("M4_AGE_GENESIS_POWER")?,
     })
 }
-fn raw_entries(bytes: &[u8]) -> Result<Vec<String>> {
+fn raw_entries(bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
     let v: Value = serde_json::from_slice(bytes).map_err(|_| "M4_AGE_BLOCK_JSON")?;
     let v = v.get("result").unwrap_or(&v);
     let txs = &v["block"]["data"]["txs"];
@@ -387,12 +489,12 @@ fn raw_entries(bytes: &[u8]) -> Result<Vec<String>> {
         .map(|t| {
             let raw = cec_api::decode(t.as_str().ok_or("M4_AGE_BLOCK_TX")?, MAX_BLOCK)
                 .map_err(|_| "M4_AGE_BLOCK_TX")?;
-            Ok(hex::encode(raw))
+            Ok(raw)
         })
         .collect()
 }
 fn parse_stream<R: Read>(
-    reader: R,
+    mut reader: R,
     input: &Inputs,
     expected: &Genesis,
     head: u64,
@@ -400,11 +502,9 @@ fn parse_stream<R: Read>(
     pins: &mut BTreeMap<String, String>,
     deadline: Instant,
 ) -> Result<Vec<Row>> {
-    let mut frames = serde_json::Deserializer::from_reader(reader).into_iter::<Frame>();
-    match frames
-        .next()
+    match replay_frame(&mut reader, deadline)?
         .ok_or("M4_AGE_NATIVE_MISSING_START")?
-        .map_err(|_| "M4_AGE_NATIVE_SCHEMA")?
+        .0
     {
         Frame::Start {
             genesis_sha256,
@@ -412,35 +512,53 @@ fn parse_stream<R: Read>(
             engine_public_keys_hex,
             equal_power,
             end_height,
-        } => need(
-            genesis_sha256 == input.engine_genesis_sha256
-                && chain_id == input.chain_id
-                && engine_public_keys_hex == expected.keys
-                && equal_power == expected.power
-                && end_height == head,
-            "M4_AGE_NATIVE_START_BINDING",
-        )?,
+            prefix,
+            genesis_bytes,
+        } => {
+            prefix.check(input, 0)?;
+            need(
+                genesis_bytes > 0 && genesis_bytes <= MAX_GENESIS as u64,
+                "M4_AGE_NATIVE_GENESIS_BYTES",
+            )?;
+            need(
+                genesis_sha256 == input.engine_genesis_sha256
+                    && chain_id == input.chain_id
+                    && engine_public_keys_hex == expected.keys
+                    && equal_power == expected.power
+                    && end_height == head,
+                "M4_AGE_NATIVE_START_BINDING",
+            )?;
+        }
         _ => return Err("M4_AGE_NATIVE_START_ORDER"),
     }
     let mut rows = Vec::new();
     for height in 1..=head {
         check_deadline(deadline)?;
-        match frames
-            .next()
-            .ok_or("M4_AGE_NATIVE_MISSING_BLOCK")?
-            .map_err(|_| "M4_AGE_NATIVE_SCHEMA")?
-        {
+        let (frame, entries) =
+            replay_frame(&mut reader, deadline)?.ok_or("M4_AGE_NATIVE_MISSING_BLOCK")?;
+        match frame {
             Frame::Block {
                 height: h,
                 block_hash_hex,
                 header_app_hash_hex,
-                entries_hex,
                 block_file_sha256,
                 commit_file_sha256,
                 native_data_hash_hex,
                 native_validators_hash_hex,
                 native_post_results_hash_hex,
+                prefix,
+                block_bytes,
+                commit_bytes,
+                commits_verified,
             } => {
+                prefix.check(input, height)?;
+                need(
+                    prefix.block_hash_hex == block_hash_hex
+                        && prefix.validators_hash_hex == native_validators_hash_hex
+                        && prefix.results_hash_hex == native_post_results_hash_hex
+                        && commits_verified == if height == 1 { 1 } else { 2 },
+                    "M4_AGE_NATIVE_CONTINUATION",
+                )?;
                 need(
                     h == height
                         && hex32(&block_hash_hex)
@@ -453,32 +571,38 @@ fn parse_stream<R: Read>(
                 let b = export.join(format!("block-{height}.json"));
                 let c = export.join(format!("commit-{height}.json"));
                 let raw = pinned(&b, &block_file_sha256, MAX_BLOCK, deadline)?;
-                pinned(&c, &commit_file_sha256, MAX_COMMIT, deadline)?;
+                let commit = pinned(&c, &commit_file_sha256, MAX_COMMIT, deadline)?;
                 need(
-                    raw_entries(&raw)? == entries_hex,
+                    raw.len() as u64 == block_bytes && commit.len() as u64 == commit_bytes,
+                    "M4_AGE_NATIVE_FILE_COUNTS",
+                )?;
+                need(
+                    raw_entries(&raw)? == entries,
                     "M4_AGE_NATIVE_ENTRIES_BINDING",
                 )?;
                 pins.insert(b.to_string_lossy().into_owned(), block_file_sha256);
                 pins.insert(c.to_string_lossy().into_owned(), commit_file_sha256);
                 rows.push(Row {
                     hash: block_hash_hex,
-                    entries: entries_hex.len() as u64,
+                    entries: entries.len() as u64,
                 });
             }
             _ => return Err("M4_AGE_NATIVE_BLOCK_ORDER"),
         }
     }
-    match frames
-        .next()
+    match replay_frame(&mut reader, deadline)?
         .ok_or("M4_AGE_NATIVE_MISSING_COMPLETE")?
-        .map_err(|_| "M4_AGE_NATIVE_SCHEMA")?
+        .0
     {
         Frame::Complete { verified_height } => {
             need(verified_height == head, "M4_AGE_NATIVE_COMPLETE_HEIGHT")?
         }
         _ => return Err("M4_AGE_NATIVE_COMPLETE_ORDER"),
     }
-    need(frames.next().is_none(), "M4_AGE_NATIVE_TRAILING_FRAME")?;
+    need(
+        replay_frame(&mut reader, deadline)?.is_none(),
+        "M4_AGE_NATIVE_TRAILING_FRAME",
+    )?;
     check_deadline(deadline)?;
     Ok(rows)
 }
@@ -581,7 +705,7 @@ fn observer(
     let out = root.join("observer.stdout");
     let err = root.join("observer.stderr");
     let child = Command::new(&input.helper)
-        .args(["--genesis"])
+        .args(["--stream-v2", "--genesis"])
         .arg(&input.engine_genesis)
         .arg("--genesis-sha256")
         .arg(&input.engine_genesis_sha256)
@@ -871,7 +995,7 @@ pub fn verify(input: &Inputs, anchors: &[ClosedAnchor], deadline: Instant) -> Re
     let final_observation_started_ns = origin.elapsed().as_nanos().to_string();
     current_tip_bracket(input.api_address, head, &before_hash, work)?;
     let final_observation_completed_ns = origin.elapsed().as_nanos().to_string();
-    let evidence = json!({"schema":"cec-llwr-m4-age-only-public-evidence-v1","status":"PASS_NATIVE_ANCESTRY_AGE_ONLY","timing_policy":input.timing_policy,"target_status":if max_suffix<=655 && max_entries<=4 {"PASS"}else{"FAIL"},"target_max_suffix_checkpoints":655,"target_max_all_raw_suffix_entries":4,"hard_max_authenticated_height":MAX_HEIGHT,"run_id":input.run_id,"manifest_sha256":input.manifest_sha256,"authenticated_height":head,"authenticated_block_hash_hex":rows.last().ok_or("M4_AGE_HEAD_MISSING")?.hash,"anchor_population":1000,"all_held_barrier_ns":input.all_held_barrier_ns,"age_phase_started_ns":input.age_phase_started_ns,"max_suffix_checkpoints":max_suffix,"max_all_raw_suffix_entries":max_entries,"current_tip_bracket_equal":true,"final_tip_observation":{"scope":"POST_INPUT_AND_EXPORT_PIN_REVALIDATION_UNSIGNED_SEMANTIC_HEAD_MATCHES_AUTHENTICATED_FULL_HEAD","started_elapsed_ns":final_observation_started_ns,"completed_elapsed_ns":final_observation_completed_ns,"head_may_advance_after_return":true},"input_pins":pins,"public_export_bytes":total,"anchors":selected,"helper_mode":"FULL_FROM_GENESIS_NATIVE_V0","helper_exit_code":0,"helper_reaped":true,"before_after_equal":true,"application_validation":"NOT_PERFORMED_NATIVE_AGE_ONLY","elapsed_ns":origin.elapsed().as_nanos().to_string()});
+    let evidence = json!({"schema":"cec-llwr-m4-age-only-public-evidence-v1","status":"PASS_NATIVE_ANCESTRY_AGE_ONLY","timing_policy":input.timing_policy,"target_status":if max_suffix<=655 && max_entries<=4 {"PASS"}else{"FAIL"},"target_max_suffix_checkpoints":655,"target_max_all_raw_suffix_entries":4,"hard_max_authenticated_height":MAX_HEIGHT,"run_id":input.run_id,"manifest_sha256":input.manifest_sha256,"authenticated_height":head,"authenticated_block_hash_hex":rows.last().ok_or("M4_AGE_HEAD_MISSING")?.hash,"anchor_population":1000,"all_held_barrier_ns":input.all_held_barrier_ns,"age_phase_started_ns":input.age_phase_started_ns,"max_suffix_checkpoints":max_suffix,"max_all_raw_suffix_entries":max_entries,"current_tip_bracket_equal":true,"final_tip_observation":{"scope":"POST_INPUT_AND_EXPORT_PIN_REVALIDATION_UNSIGNED_SEMANTIC_HEAD_MATCHES_AUTHENTICATED_FULL_HEAD","started_elapsed_ns":final_observation_started_ns,"completed_elapsed_ns":final_observation_completed_ns,"head_may_advance_after_return":true},"input_pins":pins,"public_export_bytes":total,"anchors":selected,"helper_mode":"FULL_FROM_GENESIS_NATIVE_FRAMES_V2","helper_exit_code":0,"helper_reaped":true,"before_after_equal":true,"application_validation":"NOT_PERFORMED_NATIVE_AGE_ONLY","elapsed_ns":origin.elapsed().as_nanos().to_string()});
     publish(
         &input.output_directory.join("age-evidence.json"),
         &serde_json::to_vec_pretty(&evidence).map_err(|_| "M4_AGE_EVIDENCE_JSON")?,
@@ -885,20 +1009,39 @@ pub fn verify(input: &Inputs, anchors: &[ClosedAnchor], deadline: Instant) -> Re
 }
 
 #[cfg(test)]
+#[path = "../../test-support/checkpoint_records.rs"]
+mod checkpoint_records;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    fn node_checkpoint(height: u64, block: &[u8], commit: &[u8]) -> Value {
-        // Exact cec-node::checkpoint public field contract. Replay values here
-        // are synthetic and grant no CEC acceptance; signed block/commit bytes
-        // are authenticated independently by the FULL native fixture helper.
-        json!({"height":height,"block_json_b64":cec_api::encode(block),"commit_json_b64":cec_api::encode(commit),
-            "replay":{"state_hash_hex":"00".repeat(32),"root_hex":"00".repeat(32),"tree_size":0,"engine_block_hash_hex":reported_block_hash(block).unwrap()}})
-    }
-    fn node_page() -> Value {
+    fn node_page() -> Vec<u8> {
+        // Explicit synthetic DATA for the age-only transport checks.
         let block = serde_json::to_vec(&json!({"block_id":{"hash":"11".repeat(32)}})).unwrap();
-        json!({"checkpoints":[node_checkpoint(2,&block,b"{}")],"next_height":3,"tip_height":2})
+        cec_api::checkpoints::encode(
+            cec_api::checkpoints::Operation::Stream {
+                from_height: 2,
+                limit: 1,
+            },
+            Ok(Page {
+                checkpoints: vec![cec_api::checkpoints::Checkpoint {
+                    height: 2,
+                    block: block.into(),
+                    commit: b"{}".as_slice().into(),
+                    replay: cec_api::checkpoints::Replay {
+                        state_hash: [1; 32],
+                        root: [2; 32],
+                        tree_size: 0,
+                        engine_block_hash: [0x11; 32],
+                    },
+                }],
+                next_height: 3,
+                tip_height: 2,
+            }),
+        )
+        .unwrap()
     }
-    fn real_http_page(value: Value) -> Result<Page> {
+    fn real_http_page(bytes: Vec<u8>) -> Result<Page> {
         use std::io::{BufRead, BufReader};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -943,9 +1086,9 @@ mod tests {
                 }
             ));
             drop(reader);
-            let bytes = serde_json::to_vec(&cec_api::Response::success(value)).unwrap();
             let header = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                cec_api::checkpoints::MEDIA_TYPE,
                 bytes.len()
             );
             stream.write_all(header.as_bytes()).unwrap();
@@ -960,7 +1103,7 @@ mod tests {
         let mut value = node_page();
         // A validly shaped API hash is not native authority: retain the actual
         // signed block bytes for independent verification instead of this hint.
-        value["checkpoints"][0]["replay"]["engine_block_hash_hex"] = json!("22".repeat(32));
+        value[120..152].fill(0x22);
         let page = real_http_page(value).unwrap();
         assert_eq!(page.tip_height, 2);
         let (block, commit) = checkpoint_bytes(&page).unwrap();
@@ -968,85 +1111,34 @@ mod tests {
         assert_eq!(commit, b"{}");
     }
     #[test]
-    fn public_page_real_http_refuses_unknown_fields_at_every_contract_level() {
-        for pointer in ["", "/checkpoints/0", "/checkpoints/0/replay"] {
-            let mut value = node_page();
-            value
-                .pointer_mut(pointer)
-                .unwrap()
-                .as_object_mut()
-                .unwrap()
-                .insert("unknown".into(), json!(true));
-            assert_eq!(real_http_page(value).map(|_| ()), Err("M4_AGE_PUBLIC_PAGE"));
+    fn public_page_real_http_refuses_old_truncated_and_malformed_frames() {
+        let mut cases = vec![b"{\"ok\":true,\"data\":{}}".to_vec()];
+        let mut truncated = node_page();
+        truncated.truncate(151);
+        cases.push(truncated);
+        let mut trailing = node_page();
+        trailing.push(0);
+        cases.push(trailing);
+        for (offset, value) in [(32, 3u64), (16, 2), (24, 1)] {
+            let mut raw = node_page();
+            raw[offset..offset + 8].copy_from_slice(&value.to_be_bytes());
+            cases.push(raw);
         }
-    }
-    #[test]
-    fn public_page_real_http_refuses_missing_or_malformed_replay_metadata() {
-        let mut cases = Vec::new();
-        let mut missing = node_page();
-        missing["checkpoints"][0]
-            .as_object_mut()
-            .unwrap()
-            .remove("replay");
-        cases.push(missing);
-        for field in [
-            "state_hash_hex",
-            "root_hex",
-            "tree_size",
-            "engine_block_hash_hex",
-        ] {
-            let mut missing = node_page();
-            missing["checkpoints"][0]["replay"]
-                .as_object_mut()
-                .unwrap()
-                .remove(field);
-            cases.push(missing);
-        }
-        for (field, malformed) in [
-            ("state_hash_hex", json!("00")),
-            ("root_hex", json!("gg".repeat(32))),
-            ("engine_block_hash_hex", json!("AA".repeat(32))),
-            ("tree_size", json!(-1)),
-            ("tree_size", json!("0")),
-        ] {
-            let mut value = node_page();
-            value["checkpoints"][0]["replay"][field] = malformed;
-            cases.push(value);
-        }
-        let mut null = node_page();
-        null["checkpoints"][0]["replay"] = Value::Null;
-        cases.push(null);
-        for value in cases {
-            assert_eq!(real_http_page(value).map(|_| ()), Err("M4_AGE_PUBLIC_PAGE"));
-        }
-    }
-    #[test]
-    fn public_page_real_http_preserves_checkpoint_count_height_and_tip_bounds() {
-        let mut cases = Vec::new();
-        for (pointer, malformed) in [
-            ("/checkpoints/0/height", json!(3)),
-            ("/next_height", json!(2)),
-            ("/tip_height", json!(MAX_HEIGHT + 1)),
-            ("/tip_height", json!(1)),
-            ("/checkpoints", json!([])),
-        ] {
-            let mut value = node_page();
-            *value.pointer_mut(pointer).unwrap() = malformed;
-            cases.push(value);
-        }
-        let mut duplicated = node_page();
-        let checkpoint = duplicated["checkpoints"][0].clone();
-        duplicated["checkpoints"]
-            .as_array_mut()
-            .unwrap()
-            .push(checkpoint);
-        cases.push(duplicated);
-        for value in cases {
+        let mut count = node_page();
+        count[10..12].copy_from_slice(&2u16.to_be_bytes());
+        cases.push(count);
+        for raw in cases {
             assert_eq!(
-                real_http_page(value).map(|_| ()),
-                Err("M4_AGE_PUBLIC_PAGE_SHAPE")
+                real_http_page(raw).map(|_| ()),
+                Err("M4_AGE_PUBLIC_TRANSPORT")
             );
         }
+        let mut high = node_page();
+        high[24..32].copy_from_slice(&(MAX_HEIGHT + 1).to_be_bytes());
+        assert_eq!(
+            real_http_page(high).map(|_| ()),
+            Err("M4_AGE_PUBLIC_PAGE_SHAPE")
+        );
     }
     fn anchors(height: u64, hash: &str) -> Vec<ClosedAnchor> {
         (1..=1000)
@@ -1139,14 +1231,34 @@ mod tests {
         changed[866].entries = 5;
         assert!(qualify(&a, &changed, &"20".repeat(32)).is_err());
     }
+    fn framed(kind: u8, value: &Value, entries: &[&[u8]]) -> Vec<u8> {
+        let metadata = serde_json::to_vec(value).unwrap();
+        let mut payload = Vec::new();
+        if kind == 2 {
+            payload.extend_from_slice(&(metadata.len() as u32).to_be_bytes());
+        }
+        payload.extend_from_slice(&metadata);
+        if kind == 2 {
+            payload.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+            for entry in entries {
+                payload.extend_from_slice(&(entry.len() as u32).to_be_bytes());
+                payload.extend_from_slice(entry);
+            }
+        }
+        let mut raw = b"CECOBS2\0".to_vec();
+        raw.extend_from_slice(&[kind, 0, 0, 0]);
+        raw.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        raw.extend(payload);
+        raw
+    }
     #[test]
     fn native_stream_schema_duplicate_field_and_trailing_output_refuse() {
-        let valid = r#"{"schema":"cec-native-observer-complete-v0","verified_height":2}"#;
+        let valid = r#"{"schema":"cec-native-observer-complete-v2","verified_height":2}"#;
         assert!(serde_json::from_str::<Frame>(valid).is_ok());
         for bad in [
             r#"{"schema":"cec-native-observer-complete-v1","verified_height":2}"#,
-            r#"{"schema":"cec-native-observer-complete-v0","verified_height":2,"verified_height":3}"#,
-            r#"{"schema":"cec-native-observer-complete-v0","verified_height":2,"extra":true}"#,
+            r#"{"schema":"cec-native-observer-complete-v2","verified_height":2,"verified_height":3}"#,
+            r#"{"schema":"cec-native-observer-complete-v2","verified_height":2,"extra":true}"#,
         ] {
             assert!(serde_json::from_str::<Frame>(bad).is_err());
         }
@@ -1211,13 +1323,16 @@ mod tests {
                 ));
                 drop(reader);
                 let block = serde_json::to_vec(&json!({"block_id":{"hash":hash}})).unwrap();
-                let response = cec_api::Response::success(json!({
-                    "checkpoints":[node_checkpoint(2,&block,b"{}")],
-                    "next_height":3,"tip_height":tip
-                }));
-                let bytes = serde_json::to_vec(&response).unwrap();
+                let mut bytes = node_page();
+                // Structural probe: preserve its synthetic metadata and alter
+                // only the current frame's native hash text and tip.
+                let original =
+                    serde_json::to_vec(&json!({"block_id":{"hash":"11".repeat(32)}})).unwrap();
+                assert_eq!(block.len(), original.len());
+                bytes[152..152 + block.len()].copy_from_slice(&block);
+                bytes[24..32].copy_from_slice(&(tip as u64).to_be_bytes());
                 let header = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.cec.checkpoints.v1+octet-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
                     bytes.len()
                 );
                 stream.write_all(header.as_bytes()).unwrap();
@@ -1225,10 +1340,10 @@ mod tests {
             });
             let actual = current_tip_bracket(address, 2, &wanted, deadline);
             server.join().unwrap();
-            // A regression below requested height is rejected as page shape;
+            // A regression below requested height is rejected by the transport;
             // tip_equal independently retains the fixed regression class.
             if tip == 1 {
-                assert_eq!(actual, Err("M4_AGE_PUBLIC_PAGE_SHAPE"));
+                assert_eq!(actual, Err("M4_AGE_PUBLIC_TRANSPORT"));
             } else {
                 assert_eq!(actual, expected);
             }
@@ -1304,12 +1419,18 @@ mod tests {
             keys: vec!["60".repeat(32)],
             power: 10,
         };
-        let start = json!({"schema":"cec-native-observer-start-v0","genesis_sha256":input.engine_genesis_sha256,"chain_id":input.chain_id,"engine_public_keys_hex":expected.keys,"equal_power":10,"end_height":1});
-        let frame = json!({"schema":"cec-native-observer-block-v0","height":1,"block_hash_hex":"70".repeat(32),"header_app_hash_hex":"80".repeat(32),"entries_hex":["010203"],"block_file_sha256":digest(block),"commit_file_sha256":digest(commit),"native_data_hash_hex":"90".repeat(32),"native_validators_hash_hex":"a0".repeat(32),"native_post_results_hash_hex":"b0".repeat(32)});
-        let complete = json!({"schema":"cec-native-observer-complete-v0","verified_height":1});
-        let stream = format!("{start}\n{frame}\n{complete}\n");
+        let prefix = |height: u64| json!({"schema":"cec-native-prefix-v1","height":height,"genesis_sha256":input.engine_genesis_sha256,"chain_id":input.chain_id,"validators_hash_hex":"a0".repeat(32),"consensus_hash_hex":"a1".repeat(32),"block_version":1,"app_version":0,"block_hash_hex":if height==0 {String::new()}else{"70".repeat(32)},"part_set_total":if height==0 {0}else{1},"part_set_hash_hex":if height==0 {String::new()}else{"a2".repeat(32)},"time_seconds":1,"time_nanos":0,"results_hash_hex":"b0".repeat(32)});
+        let start = json!({"schema":"cec-native-observer-start-v2","genesis_sha256":input.engine_genesis_sha256,"chain_id":input.chain_id,"engine_public_keys_hex":expected.keys,"equal_power":10,"end_height":1,"prefix":prefix(0),"genesis_bytes":10});
+        let frame = json!({"schema":"cec-native-observer-block-v2","height":1,"block_hash_hex":"70".repeat(32),"header_app_hash_hex":"80".repeat(32),"block_file_sha256":digest(block),"commit_file_sha256":digest(commit),"native_data_hash_hex":"90".repeat(32),"native_validators_hash_hex":"a0".repeat(32),"native_post_results_hash_hex":"b0".repeat(32),"prefix":prefix(1),"block_bytes":block.len(),"commit_bytes":commit.len(),"commits_verified":1});
+        let complete = json!({"schema":"cec-native-observer-complete-v2","verified_height":1});
+        let stream = [
+            framed(1, &start, &[]),
+            framed(2, &frame, &[&[1, 2, 3]]),
+            framed(3, &complete, &[]),
+        ]
+        .concat();
         let rows = parse_stream(
-            stream.as_bytes(),
+            stream.as_slice(),
             &input,
             &expected,
             1,
@@ -1319,16 +1440,35 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rows[0].entries, 1);
+        let mut wrong_commit = frame.clone();
+        wrong_commit["commit_file_sha256"] = "ff".repeat(32).into();
+        let mut wrong_start = start.clone();
+        wrong_start["chain_id"] = "foreign-chain".into();
         for bad in [
-            format!("{start}\n{frame}\n"),
-            format!("{stream}{complete}\n"),
-            stream.replace("010203", "010204"),
-            stream.replace(&digest(commit), &"ff".repeat(32)),
-            stream.replace("synthetic-parser", "foreign-chain"),
+            [framed(1, &start, &[]), framed(2, &frame, &[&[1, 2, 3]])].concat(),
+            [stream.clone(), framed(3, &complete, &[])].concat(),
+            [
+                framed(1, &start, &[]),
+                framed(2, &frame, &[&[1, 2, 4]]),
+                framed(3, &complete, &[]),
+            ]
+            .concat(),
+            [
+                framed(1, &start, &[]),
+                framed(2, &wrong_commit, &[&[1, 2, 3]]),
+                framed(3, &complete, &[]),
+            ]
+            .concat(),
+            [
+                framed(1, &wrong_start, &[]),
+                framed(2, &frame, &[&[1, 2, 3]]),
+                framed(3, &complete, &[]),
+            ]
+            .concat(),
         ] {
             assert!(
                 parse_stream(
-                    bad.as_bytes(),
+                    bad.as_slice(),
                     &input,
                     &expected,
                     1,
@@ -1352,6 +1492,7 @@ mod tests {
         inputs: Inputs,
         anchors: Vec<ClosedAnchor>,
         public_history: PathBuf,
+        expected_config_hash: String,
         public_files: BTreeMap<String, String>,
         source_files: BTreeMap<PathBuf, String>,
         test_image_sha256: String,
@@ -1407,7 +1548,7 @@ mod tests {
         serde_json::to_vec(&value).unwrap()
     }
     fn public_fixture_server(
-        history: PathBuf,
+        records: Vec<cec_api::checkpoints::Checkpoint>,
         height: u64,
         tamper: bool,
         deadline: Instant,
@@ -1466,29 +1607,25 @@ mod tests {
                     panic!("M4_AGE_FIXTURE_PUBLIC_ONLY")
                 };
                 assert!((1..=height).contains(&from_height));
-                let block = file_bytes(
-                    &history.join(format!("block-{from_height}.json")),
-                    MAX_BLOCK,
-                    true,
-                    deadline,
-                )
-                .unwrap();
-                let mut commit = file_bytes(
-                    &history.join(format!("commit-{from_height}.json")),
-                    MAX_COMMIT,
-                    true,
-                    deadline,
-                )
-                .unwrap();
+                let mut checkpoint = records[(from_height - 1) as usize].clone();
+                assert_eq!(checkpoint.height, from_height);
                 if tamper && from_height == height {
-                    commit = corrupt_commit_signatures(&commit);
+                    checkpoint.commit = corrupt_commit_signatures(&checkpoint.commit).into();
                 }
-                let value = cec_api::Response::success(
-                    json!({"checkpoints":[node_checkpoint(from_height,&block,&commit)],"next_height":from_height+1,"tip_height":height}),
-                );
-                let bytes = serde_json::to_vec(&value).unwrap();
+                let bytes = cec_api::checkpoints::encode(
+                    cec_api::checkpoints::Operation::Stream {
+                        from_height,
+                        limit: 1,
+                    },
+                    Ok(Page {
+                        checkpoints: vec![checkpoint],
+                        next_height: from_height + 1,
+                        tip_height: height,
+                    }),
+                )
+                .unwrap();
                 let header = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.cec.checkpoints.v1+octet-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
                     bytes.len()
                 );
                 stream.write_all(header.as_bytes()).unwrap();
@@ -1549,12 +1686,27 @@ mod tests {
                 )
             }
         }
-        let server = public_fixture_server(
-            plan.public_history.clone(),
+        // Current wire metadata is constructed by authentic native/common
+        // replay before the age-only measurement begins. It is never invented
+        // from a final-tip summary for earlier heights.
+        let genesis = cec_abci::genesis::ApplicationGenesis::load(
+            &plan.inputs.helper,
+            &plan.inputs.engine_genesis,
+            cec_api::id(&plan.inputs.engine_genesis_sha256).unwrap(),
+            cec_api::id(&plan.expected_config_hash).unwrap(),
+            cec_crypto::ProfileArtifacts::embedded(),
+        )
+        .unwrap();
+        let records = checkpoint_records::verified_records(
+            &genesis,
+            &plan.inputs.helper,
+            &plan.inputs.engine_genesis,
+            &plan.public_history,
             plan.height,
-            plan.tamper_commit,
             deadline,
-        );
+        )
+        .unwrap();
+        let server = public_fixture_server(records, plan.height, plan.tamper_commit, deadline);
         let mut input = plan.inputs.clone();
         input.api_address = server.address;
         let result = verify(&input, &plan.anchors, deadline);

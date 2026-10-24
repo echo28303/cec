@@ -203,6 +203,18 @@ pub enum WalletError {
 }
 pub type Result<T> = std::result::Result<T, WalletError>;
 
+impl From<cec_swap_core::private_io::Error> for WalletError {
+    fn from(error: cec_swap_core::private_io::Error) -> Self {
+        use cec_swap_core::private_io::Error;
+        match error {
+            Error::Io => Self::Io,
+            Error::Permissions => Self::Permissions,
+            Error::Limit => Self::Limit,
+            Error::Encryption => Self::Encryption,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoteState {
     FinalNotYetSpendable,

@@ -1,16 +1,9 @@
-//! Structural public transport I/O, not valid monetary/native history.
-#[path = "../src/runtime_history.rs"]
-mod runtime_history;
-fn main() {
-    println!("STRUCTURAL_HISTORY_TRANSPORT_FIXTURE_RUN_WITH_CARGO_TEST");
-}
-
+//! Structural current-checkpoint HTTP/cache regressions; not monetary history.
 #[cfg(test)]
 mod tests {
-    use super::runtime_history::*;
+    use super::super::*;
     use cec_api::{Code, Request, Response};
     use rand_core::RngCore;
-    use serde_json::json;
     use std::{
         fs::{self, DirBuilder, File},
         io::{BufRead, BufReader, Read, Write},
@@ -67,8 +60,8 @@ mod tests {
             let refused = busy_responses.clone();
             // Fixed-size synthetic payload; fresh HTTP codec reads/writes happen
             // for every checkpoint. No sparse-file/counter-only approximation.
-            let block = cec_api::encode(&vec![0x5a; payload]);
-            let commit = cec_api::encode(b"STRUCTURAL_UNSIGNED_COMMIT");
+            let block = vec![0x5a; payload];
+            let commit = b"STRUCTURAL_UNSIGNED_COMMIT".to_vec();
             let thread = thread::spawn(move || {
                 let mut request_index = 0;
                 let mut workers = Vec::new();
@@ -104,6 +97,9 @@ mod tests {
                     );
                     let mut reply = move || {
                         let request = read_request(&mut stream);
+                        let operation = request
+                            .as_ref()
+                            .and_then(cec_api::checkpoints::Operation::from_request);
                         let response = match request {
                             Some(Request::StreamCheckpoints {
                                 from_height,
@@ -128,7 +124,7 @@ mod tests {
                                         refused.fetch_add(1, Ordering::Relaxed);
                                         refused_heights.lock().unwrap().insert(from_height);
                                     }
-                                    Response::error(code)
+                                    Err(code)
                                 } else {
                                     // Structural two-reader service pressure. The node's
                                     // real storage_read permit regression is separate.
@@ -138,26 +134,49 @@ mod tests {
                                     let checkpoints = if from_height > tip {
                                         Vec::new()
                                     } else {
-                                        vec![
-                                            json!({"height":if malformed {from_height + 1} else {from_height},
-                                    "block_json_b64":block,"commit_json_b64":commit}),
-                                        ]
+                                        vec![cec_api::checkpoints::Checkpoint {
+                                            height: from_height,
+                                            block: block.into(),
+                                            commit: commit.into(),
+                                            replay: cec_api::checkpoints::Replay {
+                                                state_hash: [1; 32],
+                                                root: [2; 32],
+                                                tree_size: 0,
+                                                engine_block_hash: [3; 32],
+                                            },
+                                        }]
                                     };
-                                    Response::success(
-                                        json!({"next_height":if checkpoints.is_empty(){from_height}else{from_height+1},
-                                "tip_height":tip,"checkpoints":checkpoints}),
-                                    )
+                                    Ok(cec_api::checkpoints::Page {
+                                        next_height: from_height
+                                            + u64::from(!checkpoints.is_empty()),
+                                        tip_height: tip,
+                                        checkpoints,
+                                    })
                                 };
                                 if admitted && reader_limit.is_some() {
                                     active_readers.fetch_sub(1, Ordering::AcqRel);
                                 }
                                 response
                             }
-                            _ => Response::error(Code::Malformed),
+                            _ => Err(Code::Malformed),
                         };
-                        let bytes = serde_json::to_vec(&response).unwrap();
+                        let (media, mut bytes) = match operation {
+                            Some(operation) => (
+                                cec_api::checkpoints::MEDIA_TYPE,
+                                cec_api::checkpoints::encode(operation, response).unwrap(),
+                            ),
+                            None => (
+                                "application/json",
+                                serde_json::to_vec(&Response::error(Code::Malformed)).unwrap(),
+                            ),
+                        };
+                        if malformed && bytes.starts_with(b"CECCHK1\0") && bytes.len() > 32 {
+                            // Inject a wrong-height current frame after the valid encoder.
+                            let h = u64::from_be_bytes(bytes[32..40].try_into().unwrap());
+                            bytes[32..40].copy_from_slice(&(h + 1).to_be_bytes());
+                        }
                         let header = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                            "HTTP/1.1 200 OK\r\nContent-Type: {media}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
                             bytes.len()
                         );
                         let _ = stream
@@ -370,7 +389,8 @@ mod tests {
         let bad = Server::new(1, 32, true);
         let bad_config = history_config(&bad, root());
         let failure = download(&bad_config, 0, 1).err().unwrap();
-        assert_eq!(failure.error, HistoryError::Evidence);
+        // Current transport rejects malformed framing before a Page reaches the cache.
+        assert_eq!(failure.error, HistoryError::Unavailable);
         assert_eq!(failure.work.files_written, 0);
     }
     #[test]
@@ -483,7 +503,8 @@ mod tests {
         let failure = download(&history_config(&server, root()), 0, 1)
             .err()
             .unwrap();
-        assert_eq!(failure.error, HistoryError::Evidence);
+        // Current transport rejects malformed framing before a Page reaches the cache.
+        assert_eq!(failure.error, HistoryError::Unavailable);
         assert_eq!(failure.work.requests_attempted, 1);
         assert_eq!(failure.work.busy_read_retries, 0);
         assert_eq!(failure.work.files_written, 0);

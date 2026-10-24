@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Synthetic harness-boundary tests; no native or monetary acceptance claims."""
+import checkpoint_fixture as CF
 import http.server
 import base64
 import importlib.machinery
@@ -19,7 +20,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 ROOT=Path(__file__).resolve().parents[3]
-loader=importlib.machinery.SourceFileLoader("recovery_convergence",str(ROOT/"scripts/cec-recovery-convergence.py"))
+loader=importlib.machinery.SourceFileLoader("recovery_convergence_under_test",str(ROOT/"scripts/cec-recovery-convergence.py"))
 spec=importlib.util.spec_from_loader(loader.name,loader)
 R=importlib.util.module_from_spec(spec);sys.modules[loader.name]=R;loader.exec_module(R)
 
@@ -564,7 +565,7 @@ class Boundaries(unittest.TestCase):
         experiment=self.experiment();experiment.remaining=Mock(return_value=120);experiment.logs=R.C.directory(experiment.directory/"logs")
         counter=[0]
         def label(action):counter[0]+=1;return f"s{counter[0]:03}-{action}"
-        experiment.label=Mock(side_effect=label);experiment.lab=types.SimpleNamespace(MAX_BLOCK_JSON=48*1024*1024,MAX_CHECKPOINT_JSON=48*1024*1024-65536,MAX_FULL_HISTORY=1024*1024*1024)
+        experiment.label=Mock(side_effect=label);experiment.lab=types.SimpleNamespace(MAX_BLOCK_JSON=48*1024*1024,MAX_FULL_HISTORY=1024*1024*1024)
         manifest=dict(validators=[dict(operator_id=f"v{i:03}",api_address=f"127.0.0.1:{9100+i}") for i in range(4)],config_hash_hex="a"*64,profile_id_hex="b"*64,engine_genesis_sha256="e"*64)
         binary=experiment.directory/"generator";R.C.new(binary,b"synthetic immutable generator")
         manifest["binaries"]=dict(generator=dict(file="generator",sha256=R.C.digest(binary)))
@@ -573,9 +574,11 @@ class Boundaries(unittest.TestCase):
         experiment.run.latest=Mock(side_effect=lambda rows,operator,kind:next((row for row in reversed(rows) if row["operator"]==operator and row["kind"]==kind),None))
         experiment.run.check_process=Mock(side_effect=lambda record:record["operator"]!="v001")
         summary=dict(status="VERIFIED_SIGNED_FULL_REPLAY",height=1,state_hash_hex="c"*64,root_hex="d"*64,tree_size=4,native_tip_hex="f"*64,verified_blocks=1,engine_genesis_sha256="e"*64)
-        checkpoint=dict(height=1,block_json_b64=base64.b64encode(b"synthetic signed block").decode(),commit_json_b64=base64.b64encode(b"synthetic quorum commit").decode(),replay=dict(state_hash_hex="c"*64,root_hex="d"*64,tree_size=4,engine_block_hash_hex="f"*64))
+        checkpoint=CF.checkpoint(1,b"synthetic signed block",b"synthetic quorum commit",CF.replay("c","d",4,"f"))
         health=dict(ready=True,signing_halted=False,height=1,config_hash_hex="a"*64,profile_id_hex="b"*64)
-        def post(address,body,**kwargs):return dict(ok=True,code=None,data=health if body["operation"]=="get_health" else checkpoint)
+        experiment.checkpoint_fixture=checkpoint
+        def post(address,body,**kwargs):
+            return dict(ok=True,code=None,data=health) if body["operation"]=="get_health" else CF.cp.Response(CF.page([experiment.checkpoint_fixture],0,0),None,0)
         recovery=experiment.directory/"oldR.bin";R.C.new(recovery,b"synthetic exact old R")
         decision=dict(resolve_applied=True,disposition="RecoverySelected",selected=["9"*64],recovery_tx_id_hex="9"*64,payment_sha256=R.C.digest(recovery))
         experiment.fixture=Mock(return_value=(decision,experiment.directory/"seal.json"))
@@ -600,7 +603,7 @@ class Boundaries(unittest.TestCase):
             experiment,summary,checkpoint,post,recovery=self.survivor_replay_experiment()
             if change=="cached":summary["status"]="CACHE_ONLY"
             elif change=="missing-fields":summary.pop("state_hash_hex")
-            elif change=="node-state":checkpoint["replay"]["state_hash_hex"]="0"*64
+            elif change=="node-state":experiment.checkpoint_fixture=checkpoint._replace(replay=checkpoint.replay._replace(state_hash=bytes(32)))
             elif change=="driver-live":experiment.run.check_process.side_effect=lambda record:True
             elif change=="wrong-selection":experiment.fixture.return_value[0]["selected"]=["0"*64]
             with patch.object(R.C,"post",side_effect=post),patch.object(R.C,"command",side_effect=R.Refused("GENUINE_SIGNATURE_REJECTED") if change=="verifier-failed" else None,return_value=summary):

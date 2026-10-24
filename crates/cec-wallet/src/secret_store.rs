@@ -7,7 +7,7 @@ use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
-    io::{Read, Write},
+    io::Write,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
@@ -415,20 +415,8 @@ fn decrypt(identity: &x25519::Identity, ciphertext: &[u8]) -> Result<Zeroizing<V
     if ciphertext.len() > MAX_CIPHERTEXT_BYTES {
         return Err(WalletError::Limit);
     }
-    let decryptor =
-        age::Decryptor::new_buffered(ciphertext).map_err(|_| WalletError::Encryption)?;
-    let reader = decryptor
-        .decrypt(std::iter::once(identity as &dyn age::Identity))
-        .map_err(|_| WalletError::Encryption)?;
-    let mut plaintext = Zeroizing::new(Vec::new());
-    reader
-        .take((MAX_SECRET_BYTES + 1) as u64)
-        .read_to_end(&mut plaintext)
-        .map_err(|_| WalletError::Encryption)?;
-    if plaintext.len() > MAX_SECRET_BYTES {
-        return Err(WalletError::Limit);
-    }
-    Ok(plaintext)
+    cec_swap_core::private_io::decrypt(identity, ciphertext, MAX_SECRET_BYTES)
+        .map_err(WalletError::from)
 }
 
 fn read_identity(dir: &Path) -> Result<x25519::Identity> {
@@ -546,31 +534,11 @@ fn separate_locations(wallet: &Path, keyring: &Path) -> Result<()> {
 }
 
 pub(crate) fn open_private(path: &Path) -> Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|_| WalletError::Io)?;
-    let meta = file.metadata().map_err(|_| WalletError::Io)?;
-    if !meta.is_file() || meta.mode() & 0o077 != 0 || meta.uid() != unsafe { libc::geteuid() } {
-        return Err(WalletError::Permissions);
-    }
-    Ok(file)
+    cec_swap_core::private_io::open_private(path).map_err(WalletError::from)
 }
 
 pub(crate) fn read_private(path: &Path, max: usize) -> Result<Vec<u8>> {
-    let file = open_private(path)?;
-    if file.metadata().map_err(|_| WalletError::Io)?.len() > max as u64 {
-        return Err(WalletError::Limit);
-    }
-    let mut out = Vec::new();
-    file.take((max + 1) as u64)
-        .read_to_end(&mut out)
-        .map_err(|_| WalletError::Io)?;
-    if out.len() > max {
-        return Err(WalletError::Limit);
-    }
-    Ok(out)
+    cec_swap_core::private_io::read_private(path, max).map_err(WalletError::from)
 }
 
 fn write_new_sync(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -646,6 +614,62 @@ fn digest(bytes: &[u8]) -> [u8; 32] {
 #[cfg(test)]
 mod initial_enrollment_tests {
     use super::*;
+    #[test]
+    fn shared_private_io_preserves_wallet_ancestor_policy_and_error_mapping() {
+        use cec_swap_core::private_io::Error as Shared;
+        use std::os::unix::fs::symlink;
+        for (source, expected) in [
+            (Shared::Io, "WALLET_IO_ERROR"),
+            (Shared::Permissions, "PRIVATE_FILE_PERMISSIONS_REQUIRED"),
+            (Shared::Limit, "LOCAL_WALLET_RESOURCE_LIMIT"),
+            (Shared::Encryption, "AGE_ENCRYPTION_ERROR"),
+        ] {
+            assert_eq!(WalletError::from(source).to_string(), expected);
+        }
+        let root = scratch();
+        create_private_dir(&root.join("actual")).unwrap();
+        let child = root.join("actual/child");
+        create_private_dir(&child).unwrap();
+        write_new_sync(&child.join("data"), b"abc").unwrap();
+        private_dir(&child).unwrap();
+        symlink(root.join("actual"), root.join("alias")).unwrap();
+        assert!(matches!(
+            private_dir(&root.join("alias/child")),
+            Err(WalletError::Permissions)
+        ));
+        assert!(matches!(
+            create_private_dir(&root.join("alias/new")),
+            Err(WalletError::Permissions)
+        ));
+        assert!(matches!(
+            private_dir(&root.join("actual/../actual/child")),
+            Err(WalletError::Permissions)
+        ));
+        // The generic reader retains its leaf-only policy; the wallet keeps
+        // its stronger directory check at the caller boundary.
+        assert_eq!(
+            read_private(&root.join("alias/child/data"), 3).unwrap(),
+            b"abc"
+        );
+        assert!(matches!(
+            read_private(&child.join("missing"), 3),
+            Err(WalletError::Io)
+        ));
+        assert!(matches!(
+            read_private(&child.join("data"), 2),
+            Err(WalletError::Limit)
+        ));
+        fs::set_permissions(child.join("data"), fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            read_private(&child.join("data"), 0),
+            Err(WalletError::Permissions)
+        ));
+        let identity = x25519::Identity::generate();
+        assert!(matches!(
+            decrypt(&identity, b"invalid"),
+            Err(WalletError::Encryption)
+        ));
+    }
     fn scratch() -> PathBuf {
         let mut bytes = [0; 16];
         OsRng.try_fill_bytes(&mut bytes).unwrap();

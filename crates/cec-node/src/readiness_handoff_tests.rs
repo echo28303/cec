@@ -214,16 +214,17 @@ async fn submitted_packet(
     receiver: &mut mpsc::Receiver<Vec<u8>>,
     payment: &[u8],
 ) -> TestResult<Vec<u8>> {
-    let admitted = node
-        .clone()
-        .api(
-            Request::SubmitPayment {
-                payment_b64: cec_api::encode(payment),
-            },
-            None,
-        )
-        .await
-        .into_result()?;
+    let admitted = crate::assert_json_response(
+        node.clone()
+            .api(
+                Request::SubmitPayment {
+                    payment_b64: cec_api::encode(payment),
+                },
+                None,
+            )
+            .await,
+    )
+    .into_result()?;
     assert_eq!(admitted["status"], "PENDING_UNKNOWN");
     let packet = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
         .await?
@@ -400,15 +401,17 @@ pub(super) async fn run_case(
         let active = collect_at_gate(node, packet, &gate).await?;
         // Duplicate admission while this packet remains pending never creates
         // a second queue item or increments the submitted counter.
-        node.clone()
-            .api(
-                Request::SubmitPayment {
-                    payment_b64: cec_api::encode(payment),
-                },
-                None,
-            )
-            .await
-            .into_result()?;
+        crate::assert_json_response(
+            node.clone()
+                .api(
+                    Request::SubmitPayment {
+                        payment_b64: cec_api::encode(payment),
+                    },
+                    None,
+                )
+                .await,
+        )
+        .into_result()?;
         assert!(matches!(
             receiver.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)

@@ -10,6 +10,7 @@ The suite has a 60 s work bound and at most 12 retained public child handles.
 from __future__ import annotations
 
 import argparse
+import checkpoint_fixture as CF
 import copy
 import hashlib
 import json
@@ -525,7 +526,7 @@ class AdapterTests(unittest.TestCase):
             calls.append((payload["operation"], limit, native))
             instance.calls += 1
             value = responses[min(instance.calls - 1, len(responses) - 1)]
-            return value, json.dumps(value).encode()
+            return value if type(value) is tuple else (value, json.dumps(value).encode())
         instance.http = http
         return instance, negative, now, calls
 
@@ -560,8 +561,13 @@ class AdapterTests(unittest.TestCase):
             self.assertLessEqual(len(calls), 101)
 
     def test_positive_checkpoint_artifact_and_exact_not_found_limits(self):
+        request = {"operation": "get_checkpoint", "height": 1}
+        checkpoint = CF.checkpoint()
+        raw = CF.frame(request, [checkpoint])
+        instance, _negative, _now, calls = self.read_fixture([(CF.cp.decode_frame(raw, request), raw)])
+        self.assertEqual(instance.api({"api_address": "127.0.0.1:1"}, request), checkpoint)
+        self.assertEqual(calls, [("get_checkpoint", 16 * 1024**2, False)])
         for operation, expected, envelope, limit in (
-            ("get_checkpoint", None, {"ok": True, "data": {"checkpoint_b64": "public"}, "code": None}, 16 * 1024**2),
             ("get_payment_status", None, {"ok": True, "data": {"status": "UNKNOWN"}, "code": None}, 65536),
             ("get_artifact", None, {"ok": True, "data": {"artifact_b64": "public"}, "code": None}, 65536),
             ("get_artifact", "NOT_FOUND", {"ok": False, "data": None, "code": "NOT_FOUND"}, 65536),

@@ -168,7 +168,7 @@ func TestLLWRRetainedPrefixNativeCertificateVariations(t *testing.T) {
 			out := filepath.Join(dir, kind)
 			llwrPrefixVariation(t, blocks, out, kind, 2)
 			var verified bytes.Buffer
-			err := runFrom(gp, digest(raw), out, 2, nil, true, &verified)
+			err := runFrom(gp, digest(raw), out, 2, nil, &verified)
 			valid := kind == "identical" || kind == "seven-noncanonical" || kind == "envelope"
 			if (err == nil) != valid {
 				t.Fatal("PREFIX_FIXTURE_NATIVE_DISPOSITION")
@@ -256,7 +256,7 @@ func TestLLWRBuildRetainedPrefixFixture(t *testing.T) {
 	llwrPrefixVariation(t, blocks, filepath.Join(directory, "lower-tip"), "identical", 1)
 	llwrPrefixVariation(t, blocks, filepath.Join(directory, "signed-round-one"), "signed-round-one", 3, keys)
 	var validRound bytes.Buffer
-	if runFrom(filepath.Join(directory, "engine-genesis.json"), digest(raw), filepath.Join(directory, "signed-round-one"), 3, nil, true, &validRound) != nil {
+	if runFrom(filepath.Join(directory, "engine-genesis.json"), digest(raw), filepath.Join(directory, "signed-round-one"), 3, nil, &validRound) != nil {
 		t.Fatal("PREFIX_FIXTURE_VALID_ROUND_NATIVE_AUTH")
 	}
 

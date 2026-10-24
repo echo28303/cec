@@ -1,4 +1,6 @@
 //! Fault injection exists only in this test target; production has no fault flag.
+#[path = "efficiency_phase2_tests.rs"]
+mod efficiency_phase2_tests;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Point {
     BeforePrepare,
@@ -317,7 +319,6 @@ fn native_exact_publication_retry_measurement() {
             );
             (genesis, payment, rc, alternative)
         };
-    let tx = cec_crypto::transaction_id(&payment);
     assert_ne!(rc, alternative);
     let writer = open(&root, 0, &genesis);
     assert_eq!(
@@ -360,6 +361,27 @@ fn native_exact_publication_retry_measurement() {
         );
         assert_no_publication_growth(&writer, &before, image);
     }
+    exercise_completed_publication_retries(
+        &root,
+        genesis,
+        writer,
+        &payment,
+        &rc,
+        &alternative,
+        published,
+    );
+}
+
+fn exercise_completed_publication_retries(
+    root: &Path,
+    genesis: Ledger,
+    writer: DurableWriter,
+    payment: &[u8],
+    rc: &[u8],
+    alternative: &[u8],
+    published: PendingVote,
+) {
+    let tx = cec_crypto::transaction_id(payment);
     let before = writer.publication_retry_evidence();
     let image = writer.evidence_image_hash().unwrap();
     let barrier = std::sync::Barrier::new(8);
@@ -387,12 +409,31 @@ fn native_exact_publication_retry_measurement() {
         must_vote(writer.publish(&payment, &alternative).unwrap()),
         published
     );
-    assert!(writer.status().unwrap().durable_sequence > before["sequence"].as_u64().unwrap());
+    assert_eq!(
+        writer.status().unwrap().durable_sequence,
+        before["sequence"].as_u64().unwrap() + 1
+    );
+    let after = writer.publication_retry_evidence();
+    assert_eq!(
+        after["publication_events"].as_u64().unwrap(),
+        before["publication_events"].as_u64().unwrap() + 1
+    );
+    assert_eq!(after["signed_events"], before["signed_events"]);
+    let before = writer.publication_retry_evidence();
+    let image = writer.evidence_image_hash().unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            must_vote(writer.publish(payment, alternative).unwrap()),
+            published
+        );
+    }
+    assert_no_publication_growth(&writer, &before, image);
     assert!(
         writer
             .artifacts(ArtifactKind::ReservationCertificate, tx, 8)
             .unwrap()
-            .contains(&alternative)
+            .iter()
+            .any(|bytes| bytes == alternative)
     );
     writer.mark_delivered(published.id).unwrap();
     let before = writer.publication_retry_evidence();
@@ -402,10 +443,12 @@ fn native_exact_publication_retry_measurement() {
     assert_eq!(delivered.vote, published.vote);
     assert_eq!(delivered.id, published.id);
     assert_no_publication_growth(&writer, &before, image);
+    let index_before = writer.publication_index_snapshot();
     drop(writer);
     let started = Instant::now();
     let writer = open(&root, 0, &genesis);
     let reopen_ns = started.elapsed().as_nanos();
+    assert_eq!(writer.publication_index_snapshot(), index_before);
     let before = writer.publication_retry_evidence();
     let image = writer.evidence_image_hash().unwrap();
     let started = Instant::now();

@@ -4,6 +4,7 @@
 One retained ordinary Python child exercises actual SIGTERM/wait/pidfd ownership.
 All API/checkpoint/fixture observations are explicitly synthetic structures.
 """
+import checkpoint_fixture as CF
 import base64
 import contextlib
 import copy
@@ -157,7 +158,7 @@ class CoordinatorTests(unittest.TestCase):
             calls=[]
             def data(role,body,until):
                 calls.append((role,body['height']))
-                return {'height':body['height'],'block_json_b64':'YmxvY2s=','commit_json_b64':'Y29tbWl0','replay':{'height':body['height']}},b''
+                return CF.checkpoint(body['height'],b'block',b'commit'),b''
             with mock.patch.object(value,'data',side_effect=data):
                 value.history_prefix('signed-empty-history',dict.fromkeys(F.ROLES,1),S.now_ns()+F.NS)
                 value.history_prefix('signed-history',dict.fromkeys(F.ROLES,2),S.now_ns()+F.NS)
@@ -165,11 +166,12 @@ class CoordinatorTests(unittest.TestCase):
             for role in F.ROLES:
                 self.assertEqual((d/'signed-empty-history'/role/'commit-1.json').read_bytes(),(d/'signed-history'/role/'commit-1.json').read_bytes())
             self.assertEqual(value.history_bytes,88);self.assertEqual(value.history_staged_bytes,132)
+            self.assertEqual(json.loads(json.dumps(value.stages))["signed-history"]["replay"][F.ROLES[0]]["root_hex"], "8"*64)
 
     def test_history_refuses_mismatched_height(self):
         with O.environment() as (_,__,d):
             value=subject();value.fixture=SimpleNamespace(directory=d)
-            with mock.patch.object(value,'data',return_value=({'height':True,'replay':{}},b'')):
+            with mock.patch.object(value,'data',return_value=(CF.checkpoint(2),b'')):
                 self.reject('F01_COORDINATOR_CHECKPOINT',lambda:value.history_prefix('signed-history',dict.fromkeys(F.ROLES,1),S.now_ns()+F.NS))
 
     def test_history_unknown_scope_or_boolean_height(self):
@@ -324,7 +326,7 @@ class CoordinatorTests(unittest.TestCase):
 
     def test_signed_replay_matches_exact_prefix_not_stopped_height(self):
         inclusion={'signed_height':37,'root_hex':H(1),'tree_size':4}
-        checkpoint={'root_hex':H(1),'tree_size':4,'state_hash_hex':H(2),'engine_block_hash_hex':H(3)}
+        checkpoint=CF.cp.Replay(bytes.fromhex(H(2)),bytes.fromhex(H(1)),4,bytes.fromhex(H(3)))
         value={'status':'VERIFIED_SIGNED_FULL_REPLAY','height':37,'verified_blocks':37,
             'root_hex':H(1),'tree_size':4,'state_hash_hex':H(2),'native_tip_hex':H(3),
             # cec_lab::replay serializes native ledger u128 monetary counters
@@ -338,6 +340,20 @@ class CoordinatorTests(unittest.TestCase):
                         ('burned_atomic',str(2**128)),('issued_atomic','1'*40)):
             other={**value,key:bad}
             self.reject('F01_COORDINATOR_SIGNED_REPLAY',lambda:F.coordinator_replay(other,inclusion,checkpoint,H(4)))
+
+    def test_inclusion_joins_each_typed_committed_replay(self):
+        value=subject();value.fixture_inputs=mock.Mock()
+        value.fixture=SimpleNamespace(seed={'pre_state_sha256':H(6)})
+        replay=CF.cp.Replay(bytes.fromhex(H(2)),bytes.fromhex(H(1)),4,bytes.fromhex(H(3)))
+        value.history={role:{37:(b'block',b'commit',replay)} for role in F.ROLES}
+        job={'action':'verify-inclusion','signed_height':37,'receipt_sha256':H(7)}
+        rows=[dict(operator=role,height=37,state_hash_hex=H(2),native_tip_hex=H(3),checkpoint_height=35,checkpoint_index=0) for role in F.ROLES]
+        result=dict(schema='public-synthetic',action='verify-inclusion',status='PASS',run_id=H(4),manifest_sha256=H(5),config_hash_hex=H(6),
+            pre_state_sha256=H(6),receipt_sha256=H(7),signed_height=37,root_hex=H(1),tree_size=4,
+            checkpoint_height=35,checkpoint_index=0,t_entries=1,u_entries=0,validators=rows)
+        value.fixture_result(result,job)
+        value.history[F.ROLES[-1]][37]=(b'block',b'commit',replay._replace(state_hash=bytes.fromhex(H(9))))
+        self.reject('F01_COORDINATOR_INCLUSION_REPLAY',lambda:value.fixture_result(result,job))
 
     def test_real_four_node_stop_group_uses_exact_retained_handles(self):
         with O.environment() as (run,__,d):

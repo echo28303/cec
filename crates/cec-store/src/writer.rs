@@ -1,5 +1,9 @@
 //! Serialized signing authority and exact replay. All native validation precedes
 //! intents; intents and computed votes have separate synchronous durable batches.
+#[path = "publication_index.rs"]
+mod publication_index;
+use publication_index::PublicationIndex;
+
 use crate::{
     StorageMetricsSnapshot, Store, StoreError,
     codec::{self, Record},
@@ -334,6 +338,7 @@ struct State {
 struct Inner {
     store: Store,
     guard: Guard,
+    publications: PublicationIndex,
     key: SigningKey,
     state: State,
     metrics: Arc<PerformanceMetrics>,
@@ -1237,7 +1242,7 @@ impl State {
         seq: u64,
         validated: Option<&Validated>,
         metrics: Option<&PerformanceMetrics>,
-    ) -> Result<(Vec<Record>, Option<Outcome>), StoreError> {
+    ) -> Result<(codec::CheckedRecords, Option<Outcome>), StoreError> {
         let replay_validation;
         let checked = if let Some(v) = validated {
             Some(v)
@@ -1708,7 +1713,7 @@ impl State {
         }
         records.push(Record::new("meta", codec::event_key(seq), event.encode()?));
         // Bound the complete atomic batch before touching the guard or database.
-        let encoded_len = codec::encode_records(&records)?.len() as u64;
+        let records = codec::CheckedRecords::new(records)?;
         if self.ledger.descriptor().recovery_v2_enabled() {
             let finishing = match event {
                 Event::ReportIntent(raw) | Event::ReportSigned(raw) => {
@@ -1742,7 +1747,12 @@ impl State {
                 self.recovery_credits.insert(
                     id,
                     credit
-                        .checked_sub(encoded_len.checked_add(190).ok_or(StoreError::Limit)?)
+                        .checked_sub(
+                            records
+                                .encoded_len()
+                                .checked_add(190)
+                                .ok_or(StoreError::Limit)?,
+                        )
                         .ok_or(StoreError::Busy)?,
                 );
             }
@@ -1808,6 +1818,7 @@ fn batch_event(batch: &PreparedBatch) -> Result<Event, StoreError> {
     let key = codec::event_key(batch.seq);
     let mut matches = batch
         .records
+        .records()
         .iter()
         .filter(|r| r.family().ok() == Some("meta") && r.key == key);
     let raw = matches.next().ok_or(StoreError::Integrity)?;
@@ -1841,7 +1852,7 @@ fn check_initialization(
         None,
         None,
     )?;
-    if first.records != expected {
+    if first.records.records() != expected.records() {
         return Err(StoreError::Integrity);
     }
     Ok(())
@@ -1849,7 +1860,7 @@ fn check_initialization(
 fn expected_image(batches: &[PreparedBatch]) -> Result<crate::DatabaseImage, StoreError> {
     let mut expected = BTreeMap::new();
     for b in batches {
-        for r in &b.records {
+        for r in b.records.records() {
             r.family()?;
             expected.insert((r.family, r.key.clone()), r.value.clone());
         }
@@ -1875,7 +1886,7 @@ fn recover(store: &mut Store, guard: &mut Guard) -> Result<(), StoreError> {
         };
         if db_marker == old {
             compare_database(store, &guard.batches)?;
-            store.write_records(&pending.records, pending.seq, pending.hash)?;
+            store.write_records(pending.records.records(), pending.seq, pending.hash)?;
         } else if db_marker == Some(marker(pending.seq, pending.hash)) {
             let mut expected = guard.batches.clone();
             expected.push(pending.clone());
@@ -1928,16 +1939,7 @@ impl Inner {
             // A different certificate may already have been learned through a
             // receipt. That does not establish this exact Publish request.
             let encoded = event.encode()?;
-            let prior = self.guard.batches.iter().rev().find_map(|batch| {
-                let key = codec::event_key(batch.seq);
-                batch
-                    .records
-                    .iter()
-                    .find(|record| {
-                        record.family == 0 && record.key == key && record.value == encoded
-                    })
-                    .map(|_| batch.seq)
-            });
+            let prior = self.publications.lookup(&self.guard.batches, &encoded)?;
             let Some(seq) = prior else { return Ok(false) };
             if self.store.get("meta", &codec::event_key(seq))? != Some(encoded)
                 || self.store.get("rc", &keyed_variant(tx, rc))? != Some(rc.clone())
@@ -2013,7 +2015,12 @@ impl Inner {
             let (reference_records, reference_outcome) =
                 reference.apply(crypto, &event, seq, validated, None)?;
             assert_eq!(outcome, reference_outcome);
-            assert_record_equivalence(&records, &reference_records, seq, self.guard.committed_hash);
+            assert_record_equivalence(
+                records.records(),
+                reference_records.records(),
+                seq,
+                self.guard.committed_hash,
+            );
             next.assert_derived_indexes();
             reference.assert_derived_indexes();
         }
@@ -2093,7 +2100,7 @@ impl Inner {
             {
                 let _span = metrics.span(Timing::DatabaseWrite);
                 self.store
-                    .write_records(&batch.records, batch.seq, batch.hash)?;
+                    .write_records(batch.records.records(), batch.seq, batch.hash)?;
             }
             #[cfg(test)]
             self.hit(crate::tests::Point::AfterDatabase)?;
@@ -2109,7 +2116,26 @@ impl Inner {
             self.failed = true;
             return Err(e);
         }
-        metrics.add(Counter::DurableRecordsEmitted, records.len() as u64);
+        // The durable closure (including AfterCommit) completed successfully.
+        // Failed live writers never gain eligible metadata; reopen rebuilds it.
+        let indexed = self
+            .guard
+            .batches
+            .len()
+            .checked_sub(1)
+            .ok_or(StoreError::Integrity)
+            .and_then(|index| {
+                self.publications
+                    .insert(index, &self.guard.batches[index], &event)
+            });
+        if let Err(error) = indexed {
+            self.failed = true;
+            return Err(error);
+        }
+        metrics.add(
+            Counter::DurableRecordsEmitted,
+            records.records().len() as u64,
+        );
         self.state = next;
         if self.state.ledger.descriptor().recovery_enabled()
             && !matches!(event, Event::Halt { .. })
@@ -2221,6 +2247,10 @@ impl Inner {
     }
 }
 impl DurableWriter {
+    #[cfg(test)]
+    pub(crate) fn publication_index_snapshot(&self) -> Vec<(Id, Vec<(usize, usize, u64)>)> {
+        self.inner.lock().unwrap().publications.snapshot()
+    }
     #[cfg(test)]
     pub(crate) fn publication_retry_evidence(&self) -> serde_json::Value {
         let g = self.inner.lock().unwrap();
@@ -2372,7 +2402,12 @@ impl DurableWriter {
                 None,
                 None,
             )?;
-            assert_record_equivalence(&records, &reference_records, 1, guard.committed_hash);
+            assert_record_equivalence(
+                records.records(),
+                reference_records.records(),
+                1,
+                guard.committed_hash,
+            );
             initialized.assert_derived_indexes();
             reference.assert_derived_indexes();
         }
@@ -2400,12 +2435,13 @@ impl DurableWriter {
         // exact interrupted initialization; it cannot reset an already-used key.
         let batch = guard.prepare(&records)?;
         let mut store = Store::create(&database)?;
-        store.write_records(&batch.records, batch.seq, batch.hash)?;
+        store.write_records(batch.records.records(), batch.seq, batch.hash)?;
         guard.commit()?;
         Ok(Self {
             inner: Mutex::new(Inner {
                 store,
                 guard,
+                publications: PublicationIndex::default(),
                 key,
                 state: initialized,
                 metrics: Arc::clone(&metrics),
@@ -2470,12 +2506,14 @@ impl DurableWriter {
             Store::create(&database)?
         };
         recover(&mut store, &mut guard)?;
-        for batch in &guard.batches {
+        let mut publications = PublicationIndex::default();
+        for (index, batch) in guard.batches.iter().enumerate() {
             let event = batch_event(batch)?;
             let (records, _) = state.apply(&crypto, &event, batch.seq, None, None)?;
-            if records != batch.records {
+            if records.records() != batch.records.records() {
                 return Err(StoreError::Integrity);
             }
+            publications.insert(index, batch, &event)?;
         }
         if state.ledger.descriptor().recovery_enabled()
             && guard
@@ -2509,6 +2547,7 @@ impl DurableWriter {
             inner: Mutex::new(Inner {
                 store,
                 guard,
+                publications,
                 key,
                 state,
                 metrics: Arc::clone(&metrics),

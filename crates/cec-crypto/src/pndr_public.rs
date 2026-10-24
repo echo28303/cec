@@ -698,6 +698,7 @@ mod immutable_cache_tests {
         // Existing public fixtures contain genuine proofs; this test generates
         // no proof, signing material, private wallet or financial-state token.
         let mut profile = CheckedProfile::new().unwrap();
+        assert!(profile.native.proving_key.get().is_none());
         // Exercise the shared bounded service at a reduced test-only capacity.
         // Startup remains checked; no independent positive cache is installed.
         profile.native.verification =
@@ -876,6 +877,7 @@ mod immutable_cache_tests {
             .verify(&second, &[second_root])
             .unwrap();
         let after_reconfiguration = profile.native.verification_stats();
+        assert!(profile.native.proving_key.get().is_none());
         assert_eq!(
             after_reconfiguration.proof_checks,
             reconfigured.proof_checks + 1

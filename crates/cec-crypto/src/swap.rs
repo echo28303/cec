@@ -361,7 +361,7 @@ impl NativeCrypto {
             return Err(CryptoError::Build);
         }
         let proven = unsigned
-            .create_proof(&self.proving_key, &mut *rng)
+            .create_proof(self.proving_key(), &mut *rng)
             .map_err(|_| CryptoError::Build)?;
         // Upstream exposes proof bytes only after authorization. Fresh preview
         // signatures over an unrelated zero digest stay in memory and are dropped.

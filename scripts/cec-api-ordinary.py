@@ -26,7 +26,6 @@ MAX_JSON = 64 * 1024 * 1024
 MAX_HISTORY = 1024 * 1024 * 1024
 MAX_BLOCK_JSON = 48 * 1024 * 1024
 MAX_COMMIT_JSON = 4 * 1024 * 1024
-MAX_CHECKPOINT_JSON = MAX_BLOCK_JSON - 64 * 1024
 # This N4 positive diagnostic retains its declared request/time/height scope.
 # The NSR campaign has a separate source-bound 4,096-height reader.
 MAX_HEIGHT = 512
@@ -478,12 +477,9 @@ def new_file(path, value):
 def history_hashes(directory, height, maximum):
     files, total = {}, 0
     for h in range(1, height + 1):
-        checkpoint_bytes = 0
         for kind in ('block', 'commit'):
             name = f'{kind}-{h}.json'
             data = read(directory / name, MAX_BLOCK_JSON if kind == 'block' else MAX_COMMIT_JSON)
-            checkpoint_bytes += len(data)
-            need(checkpoint_bytes <= MAX_CHECKPOINT_JSON, 'CHECKPOINT_COMBINED_BOUND')
             total += len(data)
             need(total <= maximum, 'TOTAL_HISTORY_BOUND')
             files[name] = sha(data)
@@ -572,6 +568,16 @@ def ordinary_class(common):
             finally:
                 connection.close()
             need(not any(secret in raw for secret in self.tokens), 'METRICS_TOKEN_ECHO')
+            try:
+                operation = json.loads(body)
+            except (ValueError, UnicodeDecodeError):
+                operation = None
+            if self.lab.checkpoints.is_checkpoint(operation):
+                value = self.lab.checkpoints.decode(raw, operation, response.headers)
+                self.events.append({'name': name, 'node_index': index, 'request_bytes': len(body),
+                    'response_bytes': len(raw), 'response_sha256': sha(raw), 'ok': value.code is None,
+                    'code': value.code, 'duration_ns': time.monotonic_ns() - start})
+                return value
             value = decode(raw)
             need(type(value) is dict and set(value) == {'ok', 'code', 'data'}
                  and type(value['ok']) is bool, 'API_ENVELOPE_SHAPE')
@@ -585,20 +591,13 @@ def ordinary_class(common):
             return value
 
         def checkpoint_shape(self, value, height):
-            need(type(value) is dict and set(value) == {'height', 'block_json_b64', 'commit_json_b64', 'replay'}
-                 and type(value['height']) is int and value['height'] == height, 'CHECKPOINT_API_SHAPE')
-            block = common.canonical_b64(value['block_json_b64'], MAX_BLOCK_JSON)
-            commit = common.canonical_b64(value['commit_json_b64'], MAX_COMMIT_JSON)
-            need(len(block) + len(commit) <= MAX_CHECKPOINT_JSON, 'CHECKPOINT_COMBINED_BOUND')
-            b, c = decode(block), decode(commit)
+            need(value.height == height, 'CHECKPOINT_API_SHAPE')
+            block,commit=value.block,value.commit
+            need(len(block)<=MAX_BLOCK_JSON and len(commit)<=MAX_COMMIT_JSON,'CHECKPOINT_FILE_BOUND')
+            b,c=decode(block),decode(commit)
             need(int(b['result']['block']['header']['height']) == height
-                 and int(c['result']['signed_header']['header']['height']) == height, 'NATIVE_CHECKPOINT_HEIGHT')
-            replay = value['replay']
-            need(type(replay) is dict and set(replay) == {'state_hash_hex', 'root_hex', 'tree_size', 'engine_block_hash_hex'}
-                 and type(replay['tree_size']) is int and replay['tree_size'] >= 0, 'REPLAY_METADATA_SHAPE')
-            for key in ('state_hash_hex', 'root_hex', 'engine_block_hash_hex'):
-                hexid(replay[key])
-            return block, commit
+                 and int(c['result']['signed_header']['header']['height']) == height,'NATIVE_CHECKPOINT_HEIGHT')
+            return block,commit
 
         def request(self, index, operation, **parameters):
             need(operation in OPERATIONS, 'POSITIVE_OPERATION_ALLOWLIST')
@@ -611,6 +610,9 @@ def ordinary_class(common):
 
         def success(self, index, operation, **parameters):
             value = self.request(index, operation, **parameters)
+            if operation in ('get_checkpoint', 'stream_checkpoints'):
+                page = value.require_page()
+                return page.checkpoints[0] if operation == 'get_checkpoint' else page
             need(value['ok'], 'ORDINARY_REQUEST_REJECTED')
             return value['data']
 
@@ -775,24 +777,23 @@ def ordinary_class(common):
                 # Explicit ordinary one-entry page, then bounded full pages.
                 limit = 1 if next_height == 1 else min(16, tip - next_height + 1)
                 page = self.success(0, 'stream_checkpoints', from_height=next_height, limit=limit)
-                keys(page, ('checkpoints', 'next_height', 'tip_height'), 'PAGE_FIELDS')
-                need(type(page['tip_height']) is int and page['tip_height'] >= tip
-                     and type(page['checkpoints']) is list and 0 < len(page['checkpoints']) <= limit, 'PAGE_BOUNDS')
-                for entry in page['checkpoints']:
+                need(type(page.tip_height) is int and page.tip_height >= tip
+                     and 0 < len(page.checkpoints) <= limit, 'PAGE_BOUNDS')
+                for entry in page.checkpoints:
                     block, commit = self.checkpoint_shape(entry, next_height)
                     total += len(block) + len(commit)
                     need(total <= self.plan['bounds']['max_history_bytes'], 'DOWNLOADED_HISTORY_BOUND')
                     for label, data in (('block', block), ('commit', commit)):
                         with (folder / f'{label}-{next_height}.json').open('xb') as stream:
                             stream.write(data)
-                    metadata = entry['replay']
+                    metadata = entry.replay
                     next_height += 1
-                need(type(page['next_height']) is int and page['next_height'] == next_height, 'PAGE_CONTIGUITY')
+                need(type(page.next_height) is int and page.next_height == next_height, 'PAGE_CONTIGUITY')
             for index in range(4):
                 entry = self.success(index, 'get_checkpoint', height=tip)
                 block, _commit = self.checkpoint_shape(entry, tip)
                 need(block == read(folder / f'block-{tip}.json', MAX_BLOCK_JSON)
-                     and entry['replay'] == metadata, 'DIRECT_CHECKPOINT_PAGE_JOIN')
+                     and entry.replay == metadata, 'DIRECT_CHECKPOINT_PAGE_JOIN')
             return folder, tip, metadata
 
         def matrix(self):
@@ -804,8 +805,8 @@ def ordinary_class(common):
             _rows_again, second = self.artifacts()
             need(first == second, 'RETAINED_ARTIFACT_BYTES_STABLE')
             final = self.native('final', folder, height, rows)
-            need(metadata == {'state_hash_hex': final['state_hash_hex'], 'root_hex': final['root_hex'],
-                              'tree_size': final['tree_size'], 'engine_block_hash_hex': final['native_tip_hex']},
+            need(metadata.state_hash.hex() == final['state_hash_hex'] and metadata.root.hex() == final['root_hex']
+                 and metadata.tree_size == final['tree_size'] and metadata.engine_block_hash.hex() == final['native_tip_hex'],
                  'NATIVE_REPLAY_API_METADATA_JOIN')
             self.result['final_observations'] = self.observations()
             need(self.operations == OPERATIONS, 'ALL_NINE_POSITIVE_OPERATIONS')

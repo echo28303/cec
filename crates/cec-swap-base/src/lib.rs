@@ -2,6 +2,8 @@
 //! RPC transport/signing is deliberately supplied by the wallet. No production defaults.
 pub mod local_rpc;
 #[cfg(feature = "engine-boundary")]
+pub mod evm_guards;
+#[cfg(feature = "engine-boundary")]
 pub mod pair;
 #[cfg(feature = "engine-boundary")]
 pub mod transaction;

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Public synthetic phase/clock/API fixtures only; no native or namespace claim."""
 from __future__ import annotations
+import checkpoint_fixture as CF
 import contextlib
 import hashlib
 import importlib.util
@@ -116,7 +117,7 @@ class Tests(unittest.TestCase):
             calls.append((self.clock.now,address,body))
             if len(calls)==1:self.clock.advance(3)
             if body['operation']=='get_health':return {'ready':True,'height':2}
-            return {'height':2,'replay':{'tree_size':2,'root_hex':'b'*64}}
+            return CF.checkpoint(2,metadata=CF.replay(root='b',tree_size=2))
         control=types.SimpleNamespace(request=request)
         with self.assertRaises(M.Failure):self.session.checkpoint_ready(control,start+100*NS)
         self.assertEqual(calls[8][0],start+4*NS)
@@ -124,7 +125,7 @@ class Tests(unittest.TestCase):
     def test_invalid_candidate_root_never_completes_readiness(self):
         def request(address,body,**kwargs):
             if body['operation']=='get_health':return {'ready':True,'height':2}
-            return {'height':2,'replay':{'tree_size':4,'root_hex':None}}
+            return CF.checkpoint(2,metadata=CF.replay(root='b',tree_size=4)._replace(root=b''))
         with self.assertRaises(M.Failure):self.session.checkpoint_ready(types.SimpleNamespace(request=request),self.clock.now+100*NS)
 
     def test_fixed_deadlines_and_strict_artifact_envelope(self):
@@ -260,7 +261,7 @@ class Composition(unittest.TestCase):
             def request(self,address,body,**kwargs):
                 self.sequence+=1
                 if body['operation']=='get_health':return {'ready':True,'height':2}
-                return {'height':2,'replay':{'tree_size':4,'root_hex':'b'*64}}
+                return CF.checkpoint(2,metadata=CF.replay(root='b',tree_size=4))
             def close(self,until):trace.append('control-close')
         class Life:
             def __init__(self,*args):pass

@@ -42,3 +42,8 @@ journals; it must receive the same signing key from encrypted actor recovery.
 The ignored `actual_anvil_crash_credit_withdrawal_restore_and_reorg` test executes
 native ETH against deployed escrow bytecode. Its CEC leg is explicitly a fixture,
 so its PASS is adapter component evidence, not full native CEC swap acceptance.
+
+Local pair guards and individual claim-calldata recognition share Base's
+`engine-boundary` helpers. ETH retains local signing/account policy and commits
+each observed disclosure immediately, before later scan RPCs can fail; its
+final commit still validates current/poison state when payload bytes match.

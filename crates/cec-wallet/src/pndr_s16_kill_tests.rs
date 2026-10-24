@@ -71,8 +71,66 @@ fn persist(path: &Path, bytes: &[u8]) -> Check {
     file.sync_all().map_err(|_| "KILL_CAPTURE_SYNC")
 }
 
+/// Structural capture parsing only; actual pinned process exit and the
+/// independent common observer remain the evidence and authority boundaries.
+fn native_audit_frames(mut raw: &[u8]) -> Check<Vec<serde_json::Value>> {
+    fn take<'a>(raw: &mut &'a [u8], n: usize) -> Check<&'a [u8]> {
+        need(raw.len() >= n, "NATIVE_AUDIT_FRAME_TRUNCATED")?;
+        let (part, rest) = raw.split_at(n);
+        *raw = rest;
+        Ok(part)
+    }
+    fn integer(raw: &mut &[u8]) -> Check<usize> {
+        Ok(u32::from_be_bytes(take(raw, 4)?.try_into().unwrap()) as usize)
+    }
+    let mut rows = Vec::new();
+    while !raw.is_empty() {
+        let header = take(&mut raw, 16)?;
+        need(
+            &header[..8] == b"CECOBS2\0" && (1..=3).contains(&header[8]) && header[9..12] == [0; 3],
+            "NATIVE_AUDIT_FRAME_HEADER",
+        )?;
+        let n = u32::from_be_bytes(header[12..].try_into().unwrap()) as usize;
+        need(
+            n <= if header[8] == 2 {
+                64 * 1024 * 1024
+            } else {
+                128 * 1024
+            },
+            "NATIVE_AUDIT_FRAME_LIMIT",
+        )?;
+        let mut payload = take(&mut raw, n)?;
+        let metadata = if header[8] == 2 {
+            let m = integer(&mut payload)?;
+            need(m <= 128 * 1024, "NATIVE_AUDIT_METADATA_LIMIT")?;
+            let metadata = take(&mut payload, m)?;
+            let count = integer(&mut payload)?;
+            need(count <= payload.len() / 4, "NATIVE_AUDIT_FRAME_COUNT")?;
+            for _ in 0..count {
+                let n = integer(&mut payload)?;
+                take(&mut payload, n)?;
+            }
+            need(payload.is_empty(), "NATIVE_AUDIT_FRAME_TRAILING")?;
+            metadata
+        } else {
+            payload
+        };
+        let value: serde_json::Value =
+            serde_json::from_slice(metadata).map_err(|_| "NATIVE_AUDIT_STREAM_ENCODING")?;
+        let schema = match header[8] {
+            1 => "cec-native-observer-start-v2",
+            2 => "cec-native-observer-block-v2",
+            _ => "cec-native-observer-complete-v2",
+        };
+        need(value["schema"] == schema, "NATIVE_AUDIT_FRAME_KIND")?;
+        rows.push(value);
+        need(rows.len() <= 6, "NATIVE_AUDIT_STREAM_COUNT")?;
+    }
+    Ok(rows)
+}
+
 /// Companion evidence for the typed observer's EOF refusal. An EOF before the
-/// next JSON row cannot by itself identify a normal native signature rejection;
+/// next complete frame cannot by itself identify a normal native signature rejection;
 /// these private captures retain the actual same-verifier exits and stages.
 pub(crate) fn audit_native_signature_refusal(
     fixture: &Fixture,
@@ -85,7 +143,8 @@ pub(crate) fn audit_native_signature_refusal(
         serde_json::from_slice(include_bytes!("../../../artifacts/abci-observer-lock.json"))
             .map_err(|_| "NATIVE_AUDIT_LOCK_CODEC")?;
     need(
-        lock["schema"] == "cec-native-observer-build-v0"
+        lock["schema"] == "cec-native-observer-build-v1"
+            && lock["replay_protocol"] == "cec-native-observer-frames-v2"
             && lock["status"] == "VERIFIED_LOCAL_BUILD"
             && lock["engine_lock_sha256"]
                 == hex::encode(Sha256::digest(include_bytes!(
@@ -142,7 +201,7 @@ pub(crate) fn audit_native_signature_refusal(
             .arg(hex::encode(fixture.genesis.engine_sha256()))
             .arg("--blocks")
             .arg(blocks)
-            .args(["--height", "4", "--stream-v1"])
+            .args(["--height", "4", "--stream-v2"])
             .env("GOMAXPROCS", "2")
             .stdin(Stdio::null())
             .stdout(Stdio::from(stdout))
@@ -198,33 +257,26 @@ pub(crate) fn audit_native_signature_refusal(
         )?;
         let stdout = read_private(&stdout_path, 16 * 1024 * 1024)?;
         let stderr = read_private(&stderr_path, 1024 * 1024)?;
-        let lines = stdout
-            .split(|b| *b == b'\n')
-            .filter(|line| !line.is_empty())
-            .map(|line| {
-                serde_json::from_slice::<serde_json::Value>(line)
-                    .map_err(|_| "NATIVE_AUDIT_STREAM_ENCODING")
-            })
-            .collect::<Check<Vec<_>>>()?;
+        let lines = native_audit_frames(&stdout)?;
         let blocks = if expected_exit == 0 { 4 } else { 1 };
         need(
             lines.len() == blocks + if expected_exit == 0 { 2 } else { 1 },
             "NATIVE_AUDIT_STREAM_COUNT",
         )?;
         need(
-            lines[0]["schema"] == "cec-native-observer-start-v1" && lines[0]["end_height"] == 4,
+            lines[0]["schema"] == "cec-native-observer-start-v2" && lines[0]["end_height"] == 4,
             "NATIVE_AUDIT_STREAM_START",
         )?;
         for height in 1..=blocks {
             need(
-                lines[height]["schema"] == "cec-native-observer-block-v1"
+                lines[height]["schema"] == "cec-native-observer-block-v2"
                     && lines[height]["height"] == height as u64,
                 "NATIVE_AUDIT_STREAM_HEIGHT",
             )?;
         }
         if expected_exit == 0 {
             need(
-                lines[5]["schema"] == "cec-native-observer-complete-v1"
+                lines[5]["schema"] == "cec-native-observer-complete-v2"
                     && lines[5]["verified_height"] == 4
                     && stderr.is_empty(),
                 "NATIVE_AUDIT_POSITIVE_COMPLETE",
@@ -588,4 +640,47 @@ fn native_import_sigkill_child() {
     if let Err(class) = child_run() {
         panic!("{class}");
     }
+}
+
+#[test]
+fn native_audit_framewalk_requires_exact_kind_boundaries_and_raw_payload() {
+    fn frame(kind: u8, metadata: &[u8], entry: Option<&[u8]>) -> Vec<u8> {
+        let mut payload = Vec::new();
+        if kind == 2 {
+            payload.extend_from_slice(&(metadata.len() as u32).to_be_bytes());
+        }
+        payload.extend_from_slice(metadata);
+        if kind == 2 {
+            payload.extend_from_slice(&u32::from(entry.is_some()).to_be_bytes());
+            if let Some(entry) = entry {
+                payload.extend_from_slice(&(entry.len() as u32).to_be_bytes());
+                payload.extend_from_slice(entry);
+            }
+        }
+        let mut raw = b"CECOBS2\0".to_vec();
+        raw.extend_from_slice(&[kind, 0, 0, 0]);
+        raw.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        raw.extend(payload);
+        raw
+    }
+    let start = frame(1, br#"{"schema":"cec-native-observer-start-v2"}"#, None);
+    let block = frame(
+        2,
+        br#"{"schema":"cec-native-observer-block-v2","height":1}"#,
+        Some(br#"{"schema":"cec-native-observer-complete-v2"}"#),
+    );
+    let complete = frame(3, br#"{"schema":"cec-native-observer-complete-v2"}"#, None);
+    let raw = [start, block, complete].concat();
+    assert_eq!(native_audit_frames(&raw).unwrap().len(), 3);
+    for n in [1, 15, raw.len() - 1] {
+        assert!(native_audit_frames(&raw[..n]).is_err());
+    }
+    for offset in [0, 8, 9, 12] {
+        let mut bad = raw.clone();
+        bad[offset] ^= 0xff;
+        assert!(native_audit_frames(&bad).is_err());
+    }
+    let mut bad = raw;
+    bad.push(0);
+    assert!(native_audit_frames(&bad).is_err());
 }

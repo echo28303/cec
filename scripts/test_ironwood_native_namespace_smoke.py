@@ -35,6 +35,7 @@ def module(name, path):
     return result
 
 
+CF = module('checkpoint_fixture_smoke', HERE.parent / 'crates/cec-lab/tests/checkpoint_fixture.py')
 S = module('native_namespace_smoke_tested', HERE / 'ironwood-native-namespace-smoke.py')
 R = module('native_namespace_smoke_routes', HERE / 'cec-net-routing.py')
 T = module('native_namespace_smoke_topology', HERE / 'cec-net-topology.py')
@@ -313,8 +314,7 @@ class NamespaceSmokeComponents(unittest.TestCase):
                    'root_hex': 'bb' * 32, 'tree_size': 4, 'spent_count': 2, 'issued_atomic': '100',
                    'burned_atomic': '0', 'native_tip_hex': 'cc' * 32, 'verified_blocks': 2,
                    'engine_genesis_sha256': self.fx[0]['engine_genesis_sha256']}
-        checkpoint = {'height': 2, 'replay': {'state_hash_hex': summary['state_hash_hex'], 'root_hex': summary['root_hex'],
-                                            'tree_size': 4, 'engine_block_hash_hex': summary['native_tip_hex']}}
+        checkpoint = CF.checkpoint(2,metadata=CF.replay('a','b',4,'c'))
         return summary, checkpoint
 
     def test_signed_h2_requires_full_replay_and_matching_native_state(self):
@@ -323,9 +323,9 @@ class NamespaceSmokeComponents(unittest.TestCase):
                            ('engine_genesis_sha256', '00' * 32)):
             changed = dict(summary); changed[field] = bad
             self.failure('SIGNED_H2_REPLAY_SCOPE', S.replay_summary, changed, checkpoint, summary['engine_genesis_sha256'])
-        changed = copy.deepcopy(checkpoint); changed['replay']['root_hex'] = 'ff' * 32
+        changed = checkpoint._replace(replay=checkpoint.replay._replace(root=bytes.fromhex('ff'*32)))
         self.failure('SIGNED_H2_NODE_DISAGREEMENT', S.replay_summary, summary, changed, summary['engine_genesis_sha256'])
-        changed = copy.deepcopy(checkpoint); changed['replay']['engine_block_hash_hex'] = 'ff' * 32
+        changed = checkpoint._replace(replay=checkpoint.replay._replace(engine_block_hash=bytes.fromhex('ff'*32)))
         self.failure('SIGNED_H2_NATIVE_ID', S.replay_summary, summary, changed, summary['engine_genesis_sha256'])
 
     def test_public_replay_projection_omits_amounts_spends_and_tree_size(self):
@@ -407,14 +407,11 @@ class NamespaceSmokeComponents(unittest.TestCase):
         self.assertEqual(S.response_header(header, S.MAX_JSON), S.MAX_JSON)
         self.failure('HTTP_LENGTH', S.response_header,
                      b'HTTP/1.1 200 OK\r\ncontent-length: ' + str(S.MAX_JSON + 1).encode(), S.MAX_JSON)
-        checkpoint = {'height': 2, 'block_json_b64': base64.b64encode(b'x' * (S.MAX_CHECKPOINT_JSON - 1)).decode(),
-                      'commit_json_b64': base64.b64encode(b'y').decode()}
+        checkpoint = CF.checkpoint(2,b'x' * S.MAX_BLOCK_JSON,b'y' * S.MAX_COMMIT_JSON)
         parts = S.checkpoint_parts(checkpoint, 2)
-        self.assertEqual(sum(len(raw) for _, raw, _ in parts), S.MAX_CHECKPOINT_JSON)
-        checkpoint['commit_json_b64'] = base64.b64encode(b'yy').decode()
-        self.failure('CHECKPOINT_COMBINED_BOUND', S.checkpoint_parts, checkpoint, 2)
-        checkpoint['block_json_b64'] = '!!!!'
-        self.failure('CHECKPOINT_BASE64', S.checkpoint_parts, checkpoint, 2)
+        self.assertEqual(sum(len(raw) for _, raw, _ in parts), S.MAX_BLOCK_JSON + S.MAX_COMMIT_JSON)
+        for changed in (checkpoint._replace(block=checkpoint.block+b'x'), checkpoint._replace(commit=checkpoint.commit+b'y')):
+            self.failure('CHECKPOINT_BYTES', S.checkpoint_parts, changed, 2)
 
     def test_current_checkpoint_request_dispatch_selects_64_mib_reader(self):
         S.PLAN['routes'] = self.fx[-1]
@@ -1074,6 +1071,44 @@ class NamespaceSmokeComponents(unittest.TestCase):
             patches['request'].assert_not_called()
         self.assertEqual(events, [('node', role) for role in S.VALIDATORS]
                          + [('info', role) for role in S.VALIDATORS] + [('engine', 'v000')])
+
+    def test_checkpoint_actual_loopback_current_frame_errors_and_old_refusal(self):
+        request={'operation':'get_checkpoint','height':2}
+        checkpoint=CF.checkpoint(2,b' \n{"native":1}',b'{"native":2} ')
+        cases=[(CF.frame(request,[checkpoint]),CF.cp.MEDIA_TYPE,None),
+               (CF.frame(request,code='BUSY'),CF.cp.MEDIA_TYPE,'API_BUSY'),
+               (b'{"ok":true,"data":{}}','application/json','API_CHECKPOINT_MALFORMED'),
+               (b'{"ok":true,"data":{}}',CF.cp.MEDIA_TYPE,'API_CHECKPOINT_MALFORMED')]
+        S.MODULES['cec-lab']=types.SimpleNamespace(checkpoints=CF.cp)
+        for raw,media,error in cases:
+            observed=[];errors=[]
+            with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as listener:
+                listener.bind(('127.0.0.1',0));listener.listen(1);listener.settimeout(2)
+                address='127.0.0.1:'+str(listener.getsockname()[1])
+                def serve():
+                    try:
+                        with listener.accept()[0] as conn:
+                            conn.settimeout(2);incoming=bytearray()
+                            while b'\r\n\r\n' not in incoming:
+                                incoming.extend(conn.recv(4096))
+                                self.assertLessEqual(len(incoming),8192)
+                            head,body=incoming.split(b'\r\n\r\n',1)
+                            count=int(next(line.split(b':',1)[1] for line in head.split(b'\r\n') if line.lower().startswith(b'content-length:')))
+                            while len(body)<count:body+=conn.recv(count-len(body))
+                            observed.append(json.loads(body))
+                            response=(f'HTTP/1.1 200 OK\r\nContent-Type: {media}\r\nContent-Length: {len(raw)}\r\nConnection: close\r\n\r\n').encode()+raw
+                            conn.sendall(response)
+                    except BaseException as failure:errors.append(type(failure).__name__)
+                worker=threading.Thread(target=serve);worker.start()
+                try:
+                    with patch.object(S,'remaining',return_value=2),patch.object(S,'check_logs'):
+                        if error:
+                            self.failure(error,S._request_http,address,request,time.monotonic()+2,CF.cp.MAX_BODY,False)
+                        else:
+                            self.assertEqual(S._request_http(address,request,time.monotonic()+2,CF.cp.MAX_BODY,False),checkpoint)
+                finally:
+                    worker.join(3);self.assertFalse(worker.is_alive())
+                self.assertEqual(observed,[request]);self.assertEqual(errors,[])
 
     def test_info_actual_public_loopback_bytes_with_bounded_owned_socket_cleanup(self):
         # Actual TCP and framing only. This server is a fixed public byte fixture,

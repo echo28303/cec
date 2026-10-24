@@ -1756,13 +1756,14 @@ fn history_failure_diagnostic(failure: &crate::runtime_history::HistoryFailure) 
     };
     let w = &failure.work;
     format!(
-        "S23_PRIVATE_HISTORY_FAILURE class={class} requests_attempted={} api_busy_responses={} busy_read_retries={} last_api_error_code={} last_transport_error_code={} response_json_bytes={} block_bytes_downloaded={} commit_bytes_downloaded={} files_written={} bytes_written={} file_sync_attempts={} directory_sync_attempts={}",
+        "S23_PRIVATE_HISTORY_FAILURE class={class} requests_attempted={} api_busy_responses={} busy_read_retries={} last_api_error_code={} last_transport_error_code={} checkpoint_response_body_bytes={} checkpoint_responses={} block_bytes_downloaded={} commit_bytes_downloaded={} files_written={} bytes_written={} file_sync_attempts={} directory_sync_attempts={}",
         w.requests_attempted,
         w.api_busy_responses,
         w.busy_read_retries,
         code(w.last_api_error_code),
         code(w.last_transport_error_code),
-        w.response_json_bytes,
+        w.checkpoint_response_body_bytes,
+        w.checkpoint_responses,
         w.block_bytes_downloaded,
         w.commit_bytes_downloaded,
         w.files_written,
@@ -8168,7 +8169,8 @@ fn private_history_failure_diagnostic_is_closed_and_reports_all_work() {
         busy_read_retries: 3,
         last_api_error_code: None,
         last_transport_error_code: Some(19),
-        response_json_bytes: 4,
+        checkpoint_response_body_bytes: 11,
+        checkpoint_responses: 12,
         block_bytes_downloaded: 5,
         commit_bytes_downloaded: 6,
         files_written: 7,
@@ -8176,7 +8178,7 @@ fn private_history_failure_diagnostic_is_closed_and_reports_all_work() {
         file_sync_attempts: 9,
         directory_sync_attempts: 10,
     };
-    let expected_work = " requests_attempted=1 api_busy_responses=2 busy_read_retries=3 last_api_error_code=NONE last_transport_error_code=19 response_json_bytes=4 block_bytes_downloaded=5 commit_bytes_downloaded=6 files_written=7 bytes_written=8 file_sync_attempts=9 directory_sync_attempts=10";
+    let expected_work = " requests_attempted=1 api_busy_responses=2 busy_read_retries=3 last_api_error_code=NONE last_transport_error_code=19 checkpoint_response_body_bytes=11 checkpoint_responses=12 block_bytes_downloaded=5 commit_bytes_downloaded=6 files_written=7 bytes_written=8 file_sync_attempts=9 directory_sync_attempts=10";
     for (error, class) in [
         (HistoryError::Configuration, "CONFIGURATION"),
         (HistoryError::Permissions, "PERMISSIONS"),

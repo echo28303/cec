@@ -32,6 +32,25 @@ import types
 import urllib.request
 import uuid
 
+CHECKPOINT_HELPER_SHA256 = "3d58d33cc8c0ee276108649a6cb0948e4923b662303904f83fe4cd9b653b3d32"
+
+
+def load_checkpoint_helper(path: Path):
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or path.is_symlink() or not 0 < info.st_size <= 65536:
+        raise ValueError("CHECKPOINT_HELPER_FILE")
+    raw = path.read_bytes()
+    if len(raw) != info.st_size or hashlib.sha256(raw).hexdigest() != CHECKPOINT_HELPER_SHA256:
+        raise ValueError("CHECKPOINT_HELPER_PIN")
+    module = types.ModuleType("cec_lab_checkpoints")
+    module.__file__ = str(path)
+    # Explicit verified bytes: never consult an ambient module cache/search path.
+    exec(compile(raw, str(path), "exec"), module.__dict__)
+    return module
+
+
+checkpoints = load_checkpoint_helper(Path(__file__).resolve().with_name("cec_checkpoints.py"))
+
 ROOT = Path(os.environ.get("CEC_LAB_REPOSITORY", str(Path(__file__).resolve().parents[1]))).resolve()
 
 
@@ -53,7 +72,6 @@ MAX_LOCAL_PLAN = 4 * 1024 * 1024
 MAX_NATIVE_BLOCK = 32 * 1024 * 1024
 MAX_APPLICATION_FRAME = 64 * 1024 * 1024
 MAX_BLOCK_JSON = 48 * 1024 * 1024
-MAX_CHECKPOINT_JSON = MAX_BLOCK_JSON - 64 * 1024
 MAX_FULL_HISTORY = 1024 * 1024 * 1024
 ACTIVE_PROFILE_NAME = "CEC-IRONWOOD-V3"
 PROFILE_FILES = ("crypto-profile.json", "crypto-lock.json", "verification-key.bin", "Cargo.lock")
@@ -714,6 +732,8 @@ def request(address: str, body: dict, *, token: str | None = None, timeout: int 
     query = urllib.request.Request("http://" + address + "/v0", data=encoded(body), headers=headers, method="POST")
     with OPENER.open(query, timeout=timeout) as response:
         payload = response.read(MAX_RESPONSE + 1)
+        if checkpoints.is_checkpoint(body):
+            return checkpoints.data(payload, body, response.headers)
     return api_payload(payload)
 
 
@@ -804,7 +824,10 @@ def request_unix(path: Path, body: dict, *, token: str | None = None, timeout: i
         connection.request("POST", "/v0", body=payload, headers=headers)
         response = connection.getresponse()
         require(200 <= response.status < 300, "API_REJECTED")
-        return api_payload(response.read(MAX_RESPONSE + 1))
+        raw = response.read(MAX_RESPONSE + 1)
+        if checkpoints.is_checkpoint(body):
+            return checkpoints.data(raw, body, response.headers)
+        return api_payload(raw)
     except http.client.HTTPException:
         raise LabError("PRIVATE_API_HTTP_MALFORMED") from None
     finally:
@@ -2013,17 +2036,11 @@ class Run:
                 checkpoint = None
                 for current in range(1, height + 1):
                     checkpoint = self.public_request(operator["api_address"], {"operation": "get_checkpoint", "height": current})
-                    require(checkpoint["height"] == current, "CHECKPOINT_SEQUENCE_MISMATCH")
-                    checkpoint_bytes = 0
-                    for field, filename, bound in [("block_json_b64", f"block-{current}.json", MAX_BLOCK_JSON),
-                                                   ("commit_json_b64", f"commit-{current}.json", 4 * 1024 * 1024)]:
-                        text = checkpoint[field]
-                        require(isinstance(text, str) and len(text) <= 2 * bound, "CHECKPOINT_RESPONSE_LIMIT")
-                        data = base64.b64decode(text, validate=True)
+                    require(checkpoint.height == current, "CHECKPOINT_SEQUENCE_MISMATCH")
+                    for data, filename in [(checkpoint.block, f"block-{current}.json"),
+                                           (checkpoint.commit, f"commit-{current}.json")]:
                         byte_count += len(data)
-                        checkpoint_bytes += len(data)
-                        require(checkpoint_bytes <= MAX_CHECKPOINT_JSON, "CHECKPOINT_JSON_COMBINED_LIMIT")
-                        require(len(data) <= bound and byte_count <= MAX_FULL_HISTORY, "FULL_HISTORY_BYTE_LIMIT")
+                        require(byte_count <= MAX_FULL_HISTORY, "FULL_HISTORY_BYTE_LIMIT")
                         write_new(directory / filename, data)
                 log = evidence / (operator["operator_id"] + "-observer.log")
                 argv = [self.binary("generator"), "__replay", str(self.path), str(directory), str(height)]
@@ -2033,9 +2050,11 @@ class Run:
                     else context.call("replay", self, argv, log, 300, workers))
                 summary = json.loads(log.read_text(), object_pairs_hook=pairs)
                 require(checkpoint is not None and summary["height"] == height, "REPLAY_HEIGHT_MISMATCH")
-                for field in ["state_hash_hex", "root_hex", "tree_size"]:
-                    require(summary[field] == checkpoint["replay"][field], "SIGNED_REPLAY_AND_NODE_STATE_DISAGREE")
-                require(summary["native_tip_hex"] == checkpoint["replay"]["engine_block_hash_hex"], "NATIVE_BLOCK_ID_DISAGREES")
+                for field, actual in [("state_hash_hex", checkpoint.replay.state_hash.hex()),
+                                      ("root_hex", checkpoint.replay.root.hex()),
+                                      ("tree_size", checkpoint.replay.tree_size)]:
+                    require(summary[field] == actual, "SIGNED_REPLAY_AND_NODE_STATE_DISAGREE")
+                require(summary["native_tip_hex"] == checkpoint.replay.engine_block_hash.hex(), "NATIVE_BLOCK_ID_DISAGREES")
                 summaries.append(summary)
             require(all(summary == summaries[0] for summary in summaries), "CROSS_NODE_REPLAY_DISAGREEMENT")
             result = {"status": "PASS", "height": height, "validators": len(summaries),
@@ -2132,7 +2151,7 @@ def capacity_report(plan: dict, generated: dict | None = None,
               "peak_phase_thread_opportunity": max(workers, initialization_workers),
               "phase_scope": "fresh generation completes before native runtime starts",
               "max_plan_bytes": MAX_LOCAL_PLAN, "max_api_response_bytes": MAX_RESPONSE,
-              "max_block_json_bytes": MAX_BLOCK_JSON, "max_combined_checkpoint_json_bytes": MAX_CHECKPOINT_JSON,
+              "max_block_json_bytes": MAX_BLOCK_JSON, "max_checkpoint_response_bytes": checkpoints.MAX_BODY,
               "max_history_bytes_per_validator": MAX_FULL_HISTORY,
               "checkpoint_interval_ms": local["checkpoint_interval_ms"],
               "native_commit_interval_ms": local["checkpoint_interval_ms"],
@@ -2178,6 +2197,15 @@ def capacity_report(plan: dict, generated: dict | None = None,
         output.update(native_max_data_bytes=contract["max_data_bytes"],
                       decoded_init_chain_bytes=init_bytes, required_application_frame_bytes=frame)
     return output
+
+
+def freeze_checkpoint_helper(run):
+    source = Path(__file__).resolve().with_name("cec_checkpoints.py")
+    load_checkpoint_helper(source)
+    target = run / "bin/cec_checkpoints.py"
+    write_new(target, source.read_bytes())
+    target.chmod(0o400)
+    load_checkpoint_helper(target)
 
 
 def initialize(args) -> dict:
@@ -2303,6 +2331,7 @@ def initialize(args) -> dict:
             store.materialize(original, target, selected_build["roles"][name]["bytes"])
             require(digest(target) == original, "BINARY_CHANGED_DURING_COPY")
             binaries[name] = {"file": "bin/" + filename, "sha256": original, "source": str(path.resolve())}
+        freeze_checkpoint_helper(run)
         require(binaries["generator"]["sha256"] == profile_command["binary_sha256"], "PROFILE_IDENTITY_BINARY_CHANGED")
         reviewed_guard_candidate(run / "engine-guard-candidate.json", run / binaries["engine_guard"]["file"],
                                  run / "original-engine-lock.json")
@@ -2530,7 +2559,7 @@ def initialize(args) -> dict:
         if native_proxies is not None:
             public_files.append("native-peer-proxies.json")
         immutable = public_files + ["input-plan.json", "normalized-plan.json", "generation-request.json", "resolved-network-input.json"]
-        immutable += ["engine-guard-candidate.json", "artifact-build.json"] + [f"validators/{n['operator_id']}/native-provisioning.json" for n in nodes]
+        immutable += ["bin/cec_checkpoints.py", "engine-guard-candidate.json", "artifact-build.json"] + [f"validators/{n['operator_id']}/native-provisioning.json" for n in nodes]
         immutable += [n["node_config"] for n in nodes]
         immutable += [f"validators/{n['operator_id']}/comet-home/config/{name}" for n in nodes
                       for name in ["priv_validator_key.json", "node_key.json"]]

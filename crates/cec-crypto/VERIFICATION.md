@@ -5,6 +5,15 @@ PNDR public-payment format use the same worker gate, bounded cache, in-flight
 map, waiter reservations and consensus priority lanes. Existing verification
 entry points and feature/admission gates are unchanged.
 
+Construction eagerly builds only the fixed Ironwood V3 verifying key. Genuine
+checked startup and verifier paths do not initialize the private per-instance
+`OnceLock<ProvingKey>`. Real proof builders share that key on first use without
+acquiring a verification permit or cache lock. The first proving request pays
+deferred setup (including repeated VK work inside upstream PK construction).
+The `ProofStarted` mark follows initialization, so the proof span retains its
+meaning; total build time and the preceding gap include first-use setup.
+Intentional proving fixtures and startup workflows still initialize the prover.
+
 A PNDR cache token is opaque and process-local. Only completion of the existing
 native Ironwood proof verification, both individual action authorizations and
 the binding authorization can create it. It stores shared canonical public

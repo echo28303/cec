@@ -1,7 +1,7 @@
 //! Paged complete PUBLIC ledger state. Selected descriptors are DATA, not
 //! independently authenticated native history. Only the observer's protected
 //! joint head may supply this state to a wallet's verified replay capability.
-use crate::genesis_import_observation::{measure, GenesisImportObservation, Stage};
+use crate::genesis_import_observation::{GenesisImportObservation, Stage, measure};
 use crate::page_store::{self, Budget, Change, Coverage, Cursor, PageStore, Root};
 use crate::state_view::{
     self, Evaluation, Evaluator, MemoryView, SealData, StateSummary, StateView,
@@ -11,9 +11,9 @@ use crate::{
 };
 use cec_core::{cj, recovery_v2::Disposition};
 use cec_crypto::tree_pages::{
-    PagedCommitmentTree, TreePageDescriptor, TreePageWork, MAX_PAGED_APPEND,
+    MAX_PAGED_APPEND, PagedCommitmentTree, TreePageDescriptor, TreePageWork,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -245,40 +245,7 @@ pub struct UnresolvedSealPage {
 fn unresolved_nf_key(nf: &Id, seal: &Id) -> Vec<u8> {
     [nf.as_slice(), seal.as_slice()].concat()
 }
-fn payment_encode(height: u64, index: u32, first: u64, p: &VerifiedPayment) -> Result<Vec<u8>> {
-    encode(
-        &json!({"schema":"cec-public-payment-v1","height":height,"index":index,"first_position":first,"tx":hex::encode(p.tx_id()),"payment":hex::encode(p.bytes())}),
-    )
-}
-fn payment_decode(raw: &[u8], descriptor: &NetworkDescriptor) -> Result<PublicPaymentRow> {
-    let v = decode(raw, 1024 * 1024)?;
-    fields(
-        &v,
-        &[
-            "schema",
-            "height",
-            "index",
-            "first_position",
-            "tx",
-            "payment",
-        ],
-    )?;
-    if v["schema"] != "cec-public-payment-v1" {
-        return corrupt();
-    }
-    let expected_len = descriptor.payment_bytes();
-    let payment = bytes(&v["payment"], expected_len)?;
-    if payment.len() != expected_len {
-        return corrupt();
-    }
-    Ok(PublicPaymentRow {
-        height: number(&v["height"])?,
-        index: u32::try_from(number(&v["index"])?).map_err(|_| LedgerError::PublicStateCorrupt)?,
-        first_position: number(&v["first_position"])?,
-        tx: id(&v["tx"])?,
-        payment,
-    })
-}
+mod payment_row;
 
 #[derive(Clone)]
 pub struct PagedStateDescriptor {
@@ -294,6 +261,20 @@ pub struct PagedStateDescriptor {
     swap_release_count: u64,
 }
 impl PagedStateDescriptor {
+    /// Check a protected current target before replay. This is a DATA binding
+    /// check only; the observer supplies authentication and selection authority.
+    pub fn check_reconstruction_target(&self, target: &PagedStateDescriptor) -> Result<()> {
+        target.check_shape()?;
+        if self.context != target.context
+            || self.genesis != target.genesis
+            || self.swap_root.is_some() != target.swap_root.is_some()
+            || self.height() >= target.height()
+            || self.summary.applied_count > target.summary.applied_count
+        {
+            return corrupt();
+        }
+        Ok(())
+    }
     pub fn block_context(&self) -> crate::BlockContext {
         self.block_context
     }
@@ -329,10 +310,9 @@ impl PagedStateDescriptor {
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
         let s = self.summary;
-        let mut value = json!({"schema":"cec-paged-ledger-v1","context":{"network":hex::encode(self.context.network),"config":hex::encode(self.context.config),"profile":hex::encode(self.context.profile)},"genesis":hex::encode(self.genesis),
+        let mut value = json!({"schema":"cec-paged-ledger-v4","context":{"network":hex::encode(self.context.network),"config":hex::encode(self.context.config),"profile":hex::encode(self.context.profile)},"genesis":hex::encode(self.genesis),
         "height":s.height,"root":hex::encode(s.root),"tree_size":s.tree_size,"history":hex::encode(s.history),"state_hash":hex::encode(s.state_hash),"issued":s.issued.to_string(),"burned":s.burned.to_string(),"spent_count":s.spent_count,"applied_count":s.applied_count,"root_count":s.root_count,"ordinary_outcomes":s.ordinary_outcomes,"sealed_count":s.sealed_count,"seal_count":s.seal_count,"control_count":s.control_count,"genesis_leaves":s.genesis_leaves,"recovery_digest":hex::encode(self.recovery_digest),"tree":hex::encode(self.tree.encode()),"indexes":self.roots.iter().map(|r|hex::encode(r.encode())).collect::<Vec<_>>() });
         if let Some(root) = &self.swap_root {
-            value["schema"] = json!("cec-paged-ledger-v2");
             value["swap_root"] = json!(hex::encode(root.encode()));
             value["swap_release_count"] = json!(self.swap_release_count);
             value["swap_digest"] = json!(hex::encode(
@@ -368,7 +348,10 @@ impl PagedStateDescriptor {
             "tree",
             "indexes",
         ];
-        let swaps = v["schema"] == "cec-paged-ledger-v2";
+        if v["schema"] != "cec-paged-ledger-v4" {
+            return corrupt();
+        }
+        let swaps = v.get("swap_root").is_some();
         if swaps {
             names.extend([
                 "swap_root",
@@ -378,9 +361,6 @@ impl PagedStateDescriptor {
             ]);
         }
         fields(&v, &names)?;
-        if !swaps && v["schema"] != "cec-paged-ledger-v1" {
-            return corrupt();
-        }
         fields(&v["context"], &["network", "config", "profile"])?;
         let context = Context {
             network: id(&v["context"]["network"])?,
@@ -457,11 +437,16 @@ impl PagedStateDescriptor {
             }
         }
         result.check_shape()?;
+        if result.encode()? != raw {
+            return corrupt();
+        }
         Ok(result)
     }
     fn check_shape(&self) -> Result<()> {
         let s = self.summary;
-        if s.tree_size != self.tree.len()
+        if self.swap_root.is_some() != self.swap_digest.is_some()
+            || (self.swap_root.is_none() && self.swap_release_count != 0)
+            || s.tree_size != self.tree.len()
             || s.root != self.tree.root().map_err(tree_error)?.to_bytes()
             || s.burned > s.issued
             || s.height.checked_add(1) != Some(s.root_count)
@@ -1202,6 +1187,12 @@ impl PagedLedger {
         let effects = evaluation.effects;
         let mut next = self.head.clone();
         next.block_context = evaluation.block_context;
+        let next_payment_count = base
+            .applied_count
+            .checked_add(
+                u64::try_from(effects.payments.len()).map_err(|_| LedgerError::Arithmetic)?,
+            )
+            .ok_or(LedgerError::Arithmetic)?;
         if self.descriptor.swaps_enabled() {
             next.swap_digest = Some(crate::swap::swap_digest(self, &effects)?);
             let mut changes = Vec::new();
@@ -1418,7 +1409,12 @@ impl PagedLedger {
             .map(|(i, p)| {
                 Ok(Change::Put(
                     key_u64(base.applied_count + i as u64),
-                    payment_encode(evaluation.height, i as u32, effects.payment_positions[i], p)?,
+                    payment_row::encode(
+                        evaluation.height,
+                        u32::try_from(i).map_err(|_| LedgerError::Arithmetic)?,
+                        effects.payment_positions[i],
+                        p,
+                    )?,
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -1435,7 +1431,7 @@ impl PagedLedger {
             state_hash: [0; 32],
             burned: effects.burned,
             spent_count: next.roots[SPENDS].count(),
-            applied_count: next.roots[APPLIED].count(),
+            applied_count: next_payment_count,
             root_count: base
                 .root_count
                 .checked_add(1)
@@ -1603,7 +1599,7 @@ impl PagedLedger {
         let raw = self
             .lookup(PAYMENTS, &key_u64(index))?
             .ok_or(LedgerError::PublicStateCorrupt)?;
-        let row = payment_decode(&raw, &self.descriptor)?;
+        let row = payment_row::decode(&raw, &self.descriptor)?;
         if self.descriptor.payment_id(&row.payment)? != row.tx {
             return corrupt();
         }
@@ -1930,6 +1926,7 @@ fn add_tree_work(mut total: TreePageWork, next: TreePageWork) -> Result<TreePage
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod current_formats_tests;
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     struct Directory(PathBuf);
@@ -2037,10 +2034,12 @@ mod tests {
         .unwrap();
         assert_eq!(expected, rebuilt.descriptor().encode().unwrap());
         assert_eq!(rebuilt.tree_work().unwrap().pages_written, 0);
-        assert!(rebuilt
-            .index_work()
-            .iter()
-            .all(|work| work.object_writes == 0));
+        assert!(
+            rebuilt
+                .index_work()
+                .iter()
+                .all(|work| work.object_writes == 0)
+        );
         assert_eq!(trace.snapshot()["spans"].as_array().unwrap().len(), 13);
     }
     #[test]
@@ -2084,9 +2083,11 @@ mod tests {
         for (nf, tx) in memory.spends() {
             assert_eq!(old_view.spend(nf).unwrap(), Some(*tx));
         }
-        assert!(old_view
-            .root_at(memory.accepted_roots().len() as u64)
-            .is_err());
+        assert!(
+            old_view
+                .root_at(memory.accepted_roots().len() as u64)
+                .is_err()
+        );
         let before_retry = old_view.stores[ROOTS].work();
         let prepared = old_view
             .prepare(&crypto, 1, std::slice::from_ref(&entry))
@@ -2307,7 +2308,7 @@ mod tests {
     fn genuine_v2_seal_resolve_paged_memory_exact_hash_fee_scope_and_raw_proof_reopen() {
         use cec_core::recovery_v2::{Report, Seal};
         use cec_crypto::{
-            generate_spending_key, FullViewingKey, PaymentOutput, Scope, SpendInput, SpendingKey,
+            FullViewingKey, PaymentOutput, Scope, SpendInput, SpendingKey, generate_spending_key,
         };
         use ed25519_dalek::{Signer, SigningKey};
         use libp2p_identity::Keypair;
@@ -2504,11 +2505,13 @@ mod tests {
         paged.activate(&b).unwrap();
         assert!(paged.unresolved_seals(None, 16).unwrap().rows.is_empty());
         for nf in &scope {
-            assert!(paged
-                .unresolved_seals_for_nullifier(nf, None, 16)
-                .unwrap()
-                .rows
-                .is_empty());
+            assert!(
+                paged
+                    .unresolved_seals_for_nullifier(nf, None, 16)
+                    .unwrap()
+                    .rows
+                    .is_empty()
+            );
             assert_eq!(paged.sealed_by(nf).unwrap(), Some(seal_id));
         }
         // Old rooted DATA remains readable; deleting current refs deletes no

@@ -792,6 +792,14 @@ pub struct WalletStore {
 }
 impl WalletStore {
     #[cfg(test)]
+    pub(crate) fn test_unsupported_archive_descriptors(&self, archive: &[u8]) {
+        indexed_store::tests::unsupported_archive_descriptors_refuse_before_body(
+            &self.engine,
+            archive,
+        );
+    }
+
+    #[cfg(test)]
     pub(crate) fn fail_once(&mut self, point: indexed_store::Failpoint) {
         self.engine.fail_once(point);
     }

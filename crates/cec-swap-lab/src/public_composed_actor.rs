@@ -86,10 +86,20 @@ fn align_owned_evm_clock(evm: &LocalEvm) -> Result<u64> {
 struct OwnedSignedHistory {
     server: cec_api::http::LocalFaultServer,
     frontier: Arc<AtomicU64>,
+    metadata: Arc<std::sync::Mutex<Vec<cec_api::checkpoints::Replay>>>,
     requests: Arc<AtomicU64>,
 }
 impl OwnedSignedHistory {
-    fn start(history: PathBuf, initial_frontier: u64) -> Result<Self> {
+    fn start(
+        history: PathBuf,
+        initial_frontier: u64,
+        replay: Vec<cec_api::checkpoints::Replay>,
+    ) -> Result<Self> {
+        if initial_frontier > replay.len() as u64 {
+            return Err("ACTOR_SIGNED_HISTORY_METADATA".into());
+        }
+        let metadata = Arc::new(std::sync::Mutex::new(replay));
+        let served_metadata = metadata.clone();
         let frontier = Arc::new(AtomicU64::new(initial_frontier));
         let requests = Arc::new(AtomicU64::new(0));
         let selected = frontier.clone();
@@ -102,60 +112,112 @@ impl OwnedSignedHistory {
                 let history = history.clone();
                 let tip = selected.load(Ordering::Acquire);
                 observed.fetch_add(1, Ordering::Relaxed);
-                async move { signed_history_page(&history, tip, request) }
+                let response = match served_metadata.try_lock() {
+                    Ok(records) => signed_history_page(&history, &records, tip, request),
+                    Err(_) => match cec_api::checkpoints::Operation::from_request(&request) {
+                        Some(operation) => cec_api::http::ServerResponse::Checkpoints {
+                            operation,
+                            result: Err(cec_api::Code::Busy),
+                        },
+                        None => cec_api::http::ServerResponse::Json(cec_api::Response::error(
+                            cec_api::Code::Busy,
+                        )),
+                    },
+                };
+                async move { response }
             },
         )
         .map_err(|_| "ACTOR_SIGNED_HISTORY_SERVICE_START")?;
         Ok(Self {
             server,
             frontier,
+            metadata,
             requests,
         })
     }
     fn address(&self) -> std::net::SocketAddr {
         self.server.address()
     }
-    fn advance(&self, height: u64) -> Result<()> {
-        if height > i64::MAX as u64 || height < self.frontier.load(Ordering::Acquire) {
+    fn advance(&self, height: u64, replay: Vec<cec_api::checkpoints::Replay>) -> Result<()> {
+        let mut records = self
+            .metadata
+            .lock()
+            .map_err(|_| "ACTOR_SIGNED_HISTORY_METADATA_LOCK")?;
+        if height > i64::MAX as u64
+            || height < self.frontier.load(Ordering::Acquire)
+            || height > replay.len() as u64
+            || !replay.starts_with(&records)
+        {
             return Err("ACTOR_SIGNED_HISTORY_SERVICE_REWIND".into());
         }
+        *records = replay;
         self.frontier.store(height, Ordering::Release);
         Ok(())
     }
 }
-fn signed_history_page(history: &Path, tip: u64, request: cec_api::Request) -> cec_api::Response {
-    use cec_api::{Code, Request, Response};
-    let Request::StreamCheckpoints {
-        from_height,
-        limit: 1,
-    } = request
-    else {
-        return Response::error(Code::Malformed);
+fn signed_history_page(
+    history: &Path,
+    metadata: &[cec_api::checkpoints::Replay],
+    tip: u64,
+    request: cec_api::Request,
+) -> cec_api::http::ServerResponse {
+    use cec_api::{
+        Code, Response,
+        checkpoints::{Checkpoint, Operation, Page},
+        http::ServerResponse,
     };
-    if from_height == 0 || from_height > tip.saturating_add(1) {
-        return Response::error(Code::Malformed);
-    }
-    if from_height > tip {
-        return Response::success(serde_json::json!({
-            "checkpoints":[],"next_height":from_height,"tip_height":tip
-        }));
-    }
-    let read = |prefix: &str, ceiling: u64| {
-        let path = history.join(format!("{prefix}-{from_height}.json"));
-        let metadata = fs::symlink_metadata(&path).ok()?;
-        if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > ceiling {
-            return None;
+    let Some(operation) = Operation::from_request(&request) else {
+        return ServerResponse::Json(Response::error(Code::Malformed));
+    };
+    let result = (|| {
+        operation.validate()?;
+        let Operation::Stream {
+            from_height,
+            limit: 1,
+        } = operation
+        else {
+            return Err(Code::Malformed);
+        };
+        if from_height > tip.saturating_add(1) {
+            return Err(Code::Malformed);
         }
-        let bytes = fs::read(path).ok()?;
-        (bytes.len() as u64 <= ceiling).then(|| cec_api::encode(&bytes))
-    };
-    let (Some(block), Some(commit)) = (read("block", 48 << 20), read("commit", 4 << 20)) else {
-        return Response::error(Code::Unavailable);
-    };
-    Response::success(serde_json::json!({
-        "checkpoints":[{"height":from_height,"block_json_b64":block,"commit_json_b64":commit}],
-        "next_height":from_height+1,"tip_height":tip
-    }))
+        if from_height > tip {
+            return Ok(Page {
+                checkpoints: vec![],
+                next_height: from_height,
+                tip_height: tip,
+            });
+        }
+        let read = |prefix: &str, ceiling: usize| -> cec_api::Result<Vec<u8>> {
+            let path = history.join(format!("{prefix}-{from_height}.json"));
+            let metadata = fs::symlink_metadata(&path).map_err(|_| Code::Unavailable)?;
+            if !metadata.is_file()
+                || metadata.file_type().is_symlink()
+                || metadata.len() > ceiling as u64
+            {
+                return Err(Code::Unavailable);
+            }
+            let bytes = fs::read(path).map_err(|_| Code::Unavailable)?;
+            if bytes.len() > ceiling {
+                return Err(Code::Unavailable);
+            }
+            Ok(bytes)
+        };
+        Ok(Page {
+            checkpoints: vec![Checkpoint {
+                height: from_height,
+                block: read("block", cec_api::checkpoints::MAX_BLOCK)?.into(),
+                commit: read("commit", cec_api::checkpoints::MAX_COMMIT)?.into(),
+                replay: metadata
+                    .get((from_height - 1) as usize)
+                    .cloned()
+                    .ok_or(Code::NotReady)?,
+            }],
+            next_height: from_height + 1,
+            tip_height: tip,
+        })
+    })();
+    ServerResponse::Checkpoints { operation, result }
 }
 /// Unix socket length is independent of the retained evidence-root length.
 /// This private directory contains no signing or recovery state.
@@ -320,52 +382,82 @@ fn owned_signed_history_service_preserves_bytes_frontier_and_read_only_scope() -
             )?;
         }
     }
-    let service = OwnedSignedHistory::start(directory.0.clone(), 1)?;
+    // Structural DATA only; the genuine actor uses its producer's authenticated metadata.
+    let metadata = vec![
+        cec_api::checkpoints::Replay {
+            state_hash: [1; 32],
+            root: [2; 32],
+            tree_size: 0,
+            engine_block_hash: [3; 32]
+        };
+        2
+    ];
+    let service = OwnedSignedHistory::start(directory.0.clone(), 1, metadata.clone())?;
     let request = |request| {
-        cec_api::http::post_blocking(service.address(), &request, 1 << 20, Duration::from_secs(3))
+        cec_api::http::post_checkpoints_blocking(
+            service.address(),
+            &request,
+            1 << 20,
+            Duration::from_secs(3),
+        )
     };
     let first = request(cec_api::Request::StreamCheckpoints {
         from_height: 1,
         limit: 1,
     })?
-    .into_result()?;
-    assert_eq!(first["tip_height"], 1);
-    for (field, prefix) in [("block_json_b64", "block"), ("commit_json_b64", "commit")] {
-        assert_eq!(
-            cec_api::decode(first["checkpoints"][0][field].as_str().unwrap(), 4096)?,
-            fs::read(directory.0.join(format!("{prefix}-1.json")))?
-        );
-    }
+    .result?;
+    assert_eq!(first.tip_height, 1);
+    assert_eq!(
+        first.checkpoints[0].block.as_ref(),
+        fs::read(directory.0.join("block-1.json"))?
+    );
+    assert_eq!(
+        first.checkpoints[0].commit.as_ref(),
+        fs::read(directory.0.join("commit-1.json"))?
+    );
+    assert_eq!(first.checkpoints[0].replay, metadata[0]);
     let end = request(cec_api::Request::StreamCheckpoints {
         from_height: 2,
         limit: 1,
     })?
-    .into_result()?;
-    assert_eq!(end["checkpoints"], serde_json::json!([]));
-    assert_eq!(end["next_height"], 2);
-    service.advance(2)?;
-    assert!(service.advance(1).is_err());
+    .result?;
+    assert!(end.checkpoints.is_empty());
+    assert_eq!(end.next_height, 2);
+    service.advance(2, metadata.clone())?;
+    assert!(service.advance(1, metadata.clone()).is_err());
+    let mut changed = metadata.clone();
+    changed[0].root[0] ^= 1;
+    assert!(service.advance(2, changed).is_err());
     let second = request(cec_api::Request::StreamCheckpoints {
         from_height: 2,
         limit: 1,
     })?
-    .into_result()?;
-    assert_eq!(second["checkpoints"][0]["height"], 2);
-    for command in [
-        cec_api::Request::SubmitPayment {
-            payment_b64: cec_api::encode(b"no signing authority"),
-        },
-        cec_api::Request::StreamCheckpoints {
+    .result?;
+    assert_eq!(second.checkpoints[0].height, 2);
+    assert_eq!(
+        request(cec_api::Request::StreamCheckpoints {
             from_height: 1,
-            limit: 2,
-        },
-    ] {
-        assert_eq!(request(command)?.code, Some(cec_api::Code::Malformed));
-    }
+            limit: 2
+        })?
+        .result,
+        Err(cec_api::Code::Malformed)
+    );
+    assert_eq!(
+        cec_api::http::post_blocking(
+            service.address(),
+            &cec_api::Request::SubmitPayment {
+                payment_b64: cec_api::encode(b"no signing authority")
+            },
+            4096,
+            Duration::from_secs(3)
+        )?
+        .code,
+        Some(cec_api::Code::Malformed)
+    );
     let address = service.address();
     drop(service);
     assert!(
-        cec_api::http::post_blocking(
+        cec_api::http::post_checkpoints_blocking(
             address,
             &cec_api::Request::StreamCheckpoints {
                 from_height: 1,
@@ -440,7 +532,11 @@ fn genuine_actor_eth_scope_excludes_sync_and_releases_original_ownership() -> Re
     // Current initialization settles before this role declares its original
     // budget. The same selected head advances through genuine runtime Sync.
     drop(wallets);
-    let history = OwnedSignedHistory::start(paths.history.clone(), admission_height)?;
+    let history = OwnedSignedHistory::start(
+        paths.history.clone(),
+        admission_height,
+        chain.borrow().checkpoint_replays.clone(),
+    )?;
     let mut configuration: serde_json::Value = serde_json::from_slice(&fs::read(&paths.config)?)?;
     configuration["api_address"] = serde_json::json!(history.address().to_string());
     fs::write(&paths.config, serde_json::to_vec(&configuration)?)?;
@@ -764,7 +860,7 @@ fn genuine_actor_eth_scope_excludes_sync_and_releases_original_ownership() -> Re
             "cap_seconds":45,"result":"SAME_CHECKPOINT_MATURED"
         }))?,
     )?;
-    history.advance(target)?;
+    history.advance(target, chain.borrow().checkpoint_replays.clone())?;
     let sync = runtime_ipc::call(&socket, TypedRuntimeCommand::Sync)?;
     if !matches!(
         sync.status,

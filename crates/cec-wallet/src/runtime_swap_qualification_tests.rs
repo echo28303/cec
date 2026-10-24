@@ -267,7 +267,15 @@ impl Schedule {
             "SWAP_SIGNED_REQUEST",
         );
         write600(&request, &raw);
-        run_signed_wrapper(plan, &request, &sha(&raw), root, &signers.native, name);
+        run_signed_wrapper(
+            plan,
+            &request,
+            &sha(&raw),
+            root,
+            &signers.native,
+            name,
+            f.genesis.ledger().descriptor().swaps_enabled(),
+        );
         f.config.history_cache = output;
     }
 }
@@ -278,6 +286,7 @@ fn run_signed_wrapper(
     root: &Path,
     seeds: &[u8],
     name: &str,
+    swaps: bool,
 ) {
     use std::{
         io::Write,
@@ -299,7 +308,11 @@ fn run_signed_wrapper(
     };
     let child = must(
         std::process::Command::new(&plan.wrapper_binary.path)
-            .arg("-test.run=^TestLLWRBackendFairnessSignedSwapReplayFixture$")
+            .arg(if swaps {
+                "-test.run=^TestLLWRBackendFairnessSignedSwapReplayFixture$"
+            } else {
+                "-test.run=^TestPhase3OrdinarySignedReplayFixture$"
+            })
             .arg("-test.timeout=300s")
             .env_clear()
             .env("GOMAXPROCS", "2")
@@ -1173,3 +1186,7 @@ fn genuine_public_native_time_and_recipient_readiness() {
     );
     plan.verify();
 }
+
+#[cfg(feature = "local-fault-tests")]
+#[path = "runtime_phase4_payment_tests.rs"]
+mod phase4_payment_tests;

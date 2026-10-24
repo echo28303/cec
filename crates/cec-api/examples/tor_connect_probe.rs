@@ -354,11 +354,13 @@ fn guarded_http(plan_path: &Path) -> Result<()> {
                     let invocation = seen.fetch_add(1, Ordering::SeqCst) + 1;
                     async move {
                         if invocation != 1 || !matches!(request, Request::GetHealth) {
-                            return Response::error(Code::Malformed);
+                            return cec_api::http::ServerResponse::Json(Response::error(
+                                Code::Malformed,
+                            ));
                         }
-                        Response::success(
+                        cec_api::http::ServerResponse::Json(Response::success(
                             serde_json::json!({"s23_nonfinancial_guarded_http_probe": true}),
-                        )
+                        ))
                     }
                 },
             ),

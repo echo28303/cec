@@ -114,7 +114,9 @@ fn guard_refusal_preserves_complete_pending_and_torn_history() {
         let root = directory("refused-guard");
         let path = root.join("guard.bin");
         let mut guard = Guard::create(&path, [1; 32], [2; 32]).unwrap();
-        guard.prepare(&parser_records()).unwrap();
+        guard
+            .prepare(&codec::CheckedRecords::new(parser_records()).unwrap())
+            .unwrap();
         if committed {
             guard.commit().unwrap();
         }
@@ -138,7 +140,9 @@ fn authorized_guard_recovery_retains_exact_torn_tail() {
     let root = directory("matching-guard");
     let path = root.join("guard.bin");
     let mut guard = Guard::create(&path, [1; 32], [2; 32]).unwrap();
-    guard.prepare(&parser_records()).unwrap();
+    guard
+        .prepare(&codec::CheckedRecords::new(parser_records()).unwrap())
+        .unwrap();
     drop(guard);
     let complete = fs::read(&path).unwrap();
     append_torn_frame(&path);
@@ -147,7 +151,10 @@ fn authorized_guard_recovery_retains_exact_torn_tail() {
         // The callback sees the still-unmodified bytes while the lock is held.
         assert_eq!(guard.len().unwrap(), old_length);
         assert!(File::open(&path).unwrap().try_lock().is_err());
-        assert_eq!(guard.pending.as_ref().unwrap().records, parser_records());
+        assert_eq!(
+            guard.pending.as_ref().unwrap().records.records(),
+            parser_records()
+        );
         Ok(())
     })
     .unwrap();
@@ -190,7 +197,9 @@ fn unbound_identity_requires_exact_pristine_bytes() {
         let path = identity.directory().join("cec-continuity.bin");
         if prepared {
             let (mut guard, ()) = Guard::open_checked(&path, |g| g.require_pristine()).unwrap();
-            guard.prepare(&parser_records()).unwrap();
+            guard
+                .prepare(&codec::CheckedRecords::new(parser_records()).unwrap())
+                .unwrap();
         }
         append_torn_frame(&path);
         let before = image(&root);

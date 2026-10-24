@@ -476,24 +476,7 @@ func TestS2BoundedSignedTimestampSchedules(t *testing.T) {
 		rows[i] = llwrScheduleRow{Schema: "cec-llwr-signed-schedule-row-v1", Height: int64(i + 1), HeaderAppHashHex: hex.EncodeToString(initial), PostAppHashHex: hex.EncodeToString(initial), EntriesHex: []string{}}
 	}
 	prefix := func(raw []byte, height int64) nativePrefix {
-		decoder := json.NewDecoder(bytes.NewReader(raw))
-		for {
-			var row struct {
-				Prefix nativePrefix `json:"prefix"`
-			}
-			err := decoder.Decode(&row)
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			if row.Prefix.Height == height {
-				return row.Prefix
-			}
-		}
-		t.Fatal("missing authenticated timestamp prefix")
-		return nativePrefix{}
+		return llwrSuffixPrefix(t, raw, height)
 	}
 	for count := 1; count <= 6; count++ {
 		root := t.TempDir()
@@ -506,7 +489,7 @@ func TestS2BoundedSignedTimestampSchedules(t *testing.T) {
 			t.Fatal(count, err)
 		}
 		var full bytes.Buffer
-		if err := runFrom(path, digest(encoded), directory, int64(count), nil, true, &full); err != nil {
+		if err := runFrom(path, digest(encoded), directory, int64(count), nil, &full); err != nil {
 			t.Fatal(count, err)
 		}
 		tip := prefix(full.Bytes(), int64(count))
@@ -516,7 +499,7 @@ func TestS2BoundedSignedTimestampSchedules(t *testing.T) {
 		if count > 1 {
 			first := prefix(full.Bytes(), int64(count-1))
 			var suffix bytes.Buffer
-			if err := runFrom(path, digest(encoded), directory, int64(count), &first, true, &suffix); err != nil {
+			if err := runFrom(path, digest(encoded), directory, int64(count), &first, &suffix); err != nil {
 				t.Fatal(err)
 			}
 			if prefix(suffix.Bytes(), int64(count)) != tip {
@@ -558,6 +541,12 @@ type llwrSwapSignedRequest struct {
 }
 
 func llwrSwapSignedPacket(raw []byte, requestPath string, seedInput io.Reader) error {
+	return llwrSignedPacketForRole(raw, requestPath, seedInput, "cec-network-descriptor-v3")
+}
+
+// The ordinary compatibility fixture shares bounded signing, never widens the
+// established swap-only fixture entry point.
+func llwrSignedPacketForRole(raw []byte, requestPath string, seedInput io.Reader, expectedRole string) error {
 	var request llwrSwapSignedRequest
 	if llwrDecode(raw, &request) != nil || request.Schema != "cec-swap-signed-prefix-request-v1" || len(request.Rows) < 1 || len(request.Rows) > 6 ||
 		request.Genesis != filepath.Join(filepath.Dir(requestPath), "engine-genesis.json") || request.Output == request.Genesis ||
@@ -592,7 +581,7 @@ func llwrSwapSignedPacket(raw []byte, requestPath string, seedInput io.Reader) e
 		return errors.New("S2_SIGNED_DESCRIPTOR")
 	}
 	var role map[string]interface{}
-	if json.Unmarshal(descriptor, &role) != nil || role["schema_version"] != "cec-network-descriptor-v3" {
+	if json.Unmarshal(descriptor, &role) != nil || role["schema_version"] != expectedRole {
 		return errors.New("S2_SIGNED_V3_ROLE")
 	}
 	// Reuse strict fresh-wrapper binding; require exact existing genesis bytes,
@@ -652,7 +641,7 @@ func llwrSwapSignedPacket(raw []byte, requestPath string, seedInput io.Reader) e
 		return errors.New("S2_SIGNED_BUILD")
 	}
 	var verified bytes.Buffer
-	if runFrom(request.Genesis, request.GenesisSHA, request.Output, int64(len(rows)), nil, true, &verified) != nil {
+	if runFrom(request.Genesis, request.GenesisSHA, request.Output, int64(len(rows)), nil, &verified) != nil {
 		return errors.New("S2_SIGNED_NATIVE_VERIFICATION")
 	}
 	manifest["schema"] = "cec-swap-signed-native-prefix-fixture-v1"
@@ -684,6 +673,12 @@ func llwrSwapSignedPacket(raw []byte, requestPath string, seedInput io.Reader) e
 }
 
 func TestLLWRBackendFairnessSignedSwapReplayFixture(t *testing.T) {
+	llwrSignedFixtureFromRequest(t, "cec-network-descriptor-v3")
+}
+func TestPhase3OrdinarySignedReplayFixture(t *testing.T) {
+	llwrSignedFixtureFromRequest(t, "cec-network-descriptor-v2")
+}
+func llwrSignedFixtureFromRequest(t *testing.T, expectedRole string) {
 	path := os.Getenv("CEC_S2_SIGNED_REPLAY_REQUEST")
 	if path == "" {
 		t.Skip("explicit private signed-v3 request absent")
@@ -695,7 +690,7 @@ func TestLLWRBackendFairnessSignedSwapReplayFixture(t *testing.T) {
 	if err != nil || digest(raw) != os.Getenv("CEC_S2_SIGNED_REPLAY_REQUEST_SHA256") {
 		t.Fatal("S2_SIGNED_REQUEST_PIN")
 	}
-	if err := llwrSwapSignedPacket(raw, path, os.Stdin); err != nil {
+	if err := llwrSignedPacketForRole(raw, path, os.Stdin, expectedRole); err != nil {
 		t.Fatal(err.Error())
 	}
 	again, err := llwrFairnessRead(path)
@@ -809,5 +804,8 @@ func TestS2SignedRequestRoleAndNativePacket(t *testing.T) {
 	data, _ := json.Marshal(r)
 	if llwrSwapSignedPacket(data, p, bytes.NewReader(seeds)) == nil {
 		t.Fatal("legacy role relabeled")
+	}
+	if err := llwrSignedPacketForRole(data, p, bytes.NewReader(seeds), "cec-network-descriptor-v2"); err != nil {
+		t.Fatal("ordinary compatibility packet", err)
 	}
 }

@@ -1199,6 +1199,7 @@ fn signed_parent(
     let mut native = NativeProcess::spawn(
         helper,
         &[
+            OsStr::new("--stream-v2"),
             OsStr::new("--genesis"),
             genesis_file.as_os_str(),
             OsStr::new("--genesis-sha256"),
@@ -1210,9 +1211,9 @@ fn signed_parent(
         ],
     )
     .expect("NSR_CACHE_SIGNED_BYTES_HELPER");
-    let start: Value = native.line().expect("NSR_CACHE_SIGNED_BYTES_START");
+    let start: Value = native.frame_json(1).expect("NSR_CACHE_SIGNED_BYTES_START");
     need(
-        start["schema"] == "cec-native-observer-start-v0"
+        start["schema"] == "cec-native-observer-start-v2"
             && start["chain_id"] == genesis.ledger().chain_id()
             && start["genesis_sha256"] == genesis_sha
             && start["end_height"] == final_height,
@@ -1221,35 +1222,24 @@ fn signed_parent(
     let mut entries = BTreeMap::new();
     let mut bytes = 0usize;
     for evidence in complete.blocks() {
-        let block: Value = native.line().expect("NSR_CACHE_SIGNED_BYTES_BLOCK");
+        let mut frame = native.frame(2).expect("NSR_CACHE_SIGNED_BYTES_BLOCK_FRAME");
+        let block: Value = frame.metadata().expect("NSR_CACHE_SIGNED_BYTES_BLOCK");
         need(
-            block["schema"] == "cec-native-observer-block-v0"
+            block["schema"] == "cec-native-observer-block-v2"
                 && block["height"] == evidence.height
                 && id(text(&block, "block_hash_hex")) == evidence.block_hash
                 && id(text(&block, "block_file_sha256")) == evidence.block_file_sha256
                 && id(text(&block, "commit_file_sha256")) == evidence.commit_file_sha256,
             "NSR_CACHE_SIGNED_BYTES_BINDING",
         );
-        let transactions = block["entries_hex"]
-            .as_array()
-            .expect("NSR_CACHE_SIGNED_BYTES_ENTRIES");
-        need(
-            transactions.len()
-                <= genesis
-                    .ledger()
-                    .descriptor()
-                    .limits()
-                    .max_checkpoint_transactions,
-            "NSR_CACHE_SIGNED_BYTES_COUNT",
-        );
-        for (index, transaction) in transactions.iter().enumerate() {
-            let entry = crate::genesis::decode_hex(
-                transaction
-                    .as_str()
-                    .expect("NSR_CACHE_SIGNED_ENTRY_ENCODING"),
-                genesis.ledger().descriptor().limits().max_checkpoint_bytes,
+        let limits = genesis.ledger().descriptor().limits();
+        let (transactions, _) = frame
+            .entries(
+                limits.max_checkpoint_transactions,
+                limits.max_checkpoint_bytes,
             )
             .expect("NSR_CACHE_SIGNED_ENTRY_BOUND");
+        for (index, entry) in transactions.into_iter().enumerate() {
             bytes = bytes
                 .checked_add(entry.len())
                 .expect("NSR_CACHE_SIGNED_BYTES_OVERFLOW");
@@ -1260,9 +1250,11 @@ fn signed_parent(
             entries.insert((evidence.height, index), entry);
         }
     }
-    let finish: Value = native.line().expect("NSR_CACHE_SIGNED_BYTES_COMPLETE");
+    let finish: Value = native
+        .frame_json(3)
+        .expect("NSR_CACHE_SIGNED_BYTES_COMPLETE");
     need(
-        finish["schema"] == "cec-native-observer-complete-v0"
+        finish["schema"] == "cec-native-observer-complete-v2"
             && finish["verified_height"] == final_height,
         "NSR_CACHE_SIGNED_BYTES_COMPLETE",
     );

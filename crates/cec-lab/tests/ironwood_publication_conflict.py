@@ -46,7 +46,7 @@ BINARIES = {
     "helper": "3b3219ad0ceb314f2bb0823cfaf0000aebfae57c2621e084727bed252fb2cf79",
 }
 SOURCE_PINS = {
-    UTILITY: "7aae3cedece2646a7bac3dda80cd0caa6a9f4c04e1fc2daf29dc7886c349f5b1",
+    UTILITY: "3ea93ac9d6524e13e9c51a719084d27720fd4b3cd3578bcf9a28fc1ca94caabe",
     PREFIX + "publication_availability.py": "10bb587e5924850ff0be8c474386c502f797772779828e089fbb8f81edf725cb",
     PREFIX + "cold_backup.py": "8f797eaeed98895c945c2214356028f3811a932a43355b0c7fd6f0c0e4f3ecbf",
     PREFIX + "native_history_faults.py": "fe154c72a155595d13bd7331ff58c5b95b442192cf74eb9f6ea37e95feeecd1c",

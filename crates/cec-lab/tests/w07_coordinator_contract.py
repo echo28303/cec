@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Public inert coordinator fixtures: no real children, sockets or native inputs."""
+import checkpoint_fixture as CF
 import ast
 import base64
 import contextlib
@@ -308,10 +309,7 @@ class CoordinatorTests(unittest.TestCase):
         def request(address,body,timeout):
             calls.append((address,body))
             if body['operation']=='get_health':return {'ready':True,'height':2}
-            return {'height':body['height'],'block_json_b64':base64.b64encode(b'public-block').decode(),
-                'commit_json_b64':base64.b64encode(b'public-commit').decode(),
-                'replay':{'state_hash_hex':'c'*64,'root_hex':'d'*64,'tree_size':0,
-                         'engine_block_hash_hex':('f' if mismatch else 'e')*64}}
+            return CF.checkpoint(body['height'],b'public-block',b'public-commit',CF.replay('c','d',0,'f' if mismatch else 'e'))
         run=NS(path=self.root,manifest=manifest,public_request=request,binary=lambda role:'/public/generator')
         return M.W07SignedHeads(run),calls
 

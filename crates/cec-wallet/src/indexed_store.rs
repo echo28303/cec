@@ -4667,19 +4667,7 @@ fn decode_with_identity(
     bytes: &[u8],
     bound: usize,
 ) -> Result<Zeroizing<Vec<u8>>> {
-    let decryptor = age::Decryptor::new_buffered(bytes).map_err(|_| WalletError::Encryption)?;
-    let mut reader = decryptor
-        .decrypt(std::iter::once(identity as &dyn age::Identity))
-        .map_err(|_| WalletError::Encryption)?;
-    let mut raw = Zeroizing::new(Vec::new());
-    (&mut reader)
-        .take((bound + 1) as u64)
-        .read_to_end(&mut raw)
-        .map_err(|_| WalletError::Encryption)?;
-    if raw.len() > bound {
-        return Err(WalletError::Limit);
-    }
-    Ok(raw)
+    cec_swap_core::private_io::decrypt(identity, bytes, bound).map_err(WalletError::from)
 }
 fn checked_restore_archive(
     input: &mut impl Read,
@@ -4763,11 +4751,8 @@ fn checked_restore_archive(
         .find(|(hash, _)| *hash == selected.public_record)
         .ok_or(WalletError::Artifact)?
         .1;
-    let record: serde_json::Value =
-        serde_json::from_slice(record).map_err(|_| WalletError::Artifact)?;
-    let closure: Hash =
-        serde_json::from_value(record.get("closure").ok_or(WalletError::Artifact)?.clone())
-            .map_err(|_| WalletError::Artifact)?;
+    let closure = cec_abci::joint_head::validate_archived_replay_record(record, context, wallet)
+        .map_err(|_| WalletError::Artifact)?;
     if closure == selected.private_closure
         || closure == selected.public_record
         || !metadata.iter().any(|(hash, _)| *hash == closure)
@@ -5221,26 +5206,7 @@ fn lock(keyring: &Path, create: bool) -> Result<WriterLock> {
     Ok(lock)
 }
 fn read_private(path: &Path, max: usize) -> Result<Vec<u8>> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|_| WalletError::Io)?;
-    let meta = file.metadata().map_err(|_| WalletError::Io)?;
-    if !meta.is_file() || meta.mode() & 0o077 != 0 || meta.uid() != unsafe { libc::geteuid() } {
-        return Err(WalletError::Permissions);
-    }
-    if meta.len() > max as u64 {
-        return Err(WalletError::Limit);
-    }
-    let mut bytes = Vec::new();
-    file.take((max + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|_| WalletError::Io)?;
-    if bytes.len() > max {
-        return Err(WalletError::Limit);
-    }
-    Ok(bytes)
+    cec_swap_core::private_io::read_private(path, max).map_err(WalletError::from)
 }
 fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = new_file(path)?;
@@ -5265,8 +5231,178 @@ fn random_name() -> Result<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    /// Exercise the actual first restore pass with a genuine exported archive.
+    /// All altered descriptor/record/head hashes are recomputed in memory; no
+    /// keyring, archive or selected object is modified.
+    pub(crate) fn unsupported_archive_descriptors_refuse_before_body(
+        store: &IndexedStore,
+        archive: &[u8],
+    ) {
+        let head = store.joint.as_ref().unwrap();
+        let actual = head.selected_head_bytes().unwrap();
+        let context = head.expected_context();
+        let wallet = head.wallet_identity().unwrap();
+        checked_restore_archive(
+            &mut std::io::Cursor::new(archive),
+            &actual,
+            &context,
+            wallet,
+            &store.identity,
+            None,
+        )
+        .unwrap();
+        let selected: RestoreHead =
+            serde_json::from_slice(actual.strip_prefix(b"CEC-WALLET-JOINT-HEAD-v2\n").unwrap())
+                .unwrap();
+        let mut input = std::io::Cursor::new(archive);
+        let mut magic = vec![0; JOINT_EXPORT.len()];
+        input.read_exact(&mut magic).unwrap();
+        assert_eq!(read_bounded_bytes(&mut input, 4096).unwrap(), actual);
+        assert_eq!(read_u32(&mut input).unwrap(), 3);
+        let metadata = (0..3)
+            .map(|_| {
+                (
+                    read_hash(&mut input).unwrap(),
+                    read_bounded_bytes(&mut input, 1024 * 1024).unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let body = &archive[input.position() as usize..];
+        let record = &metadata
+            .iter()
+            .find(|(id, _)| *id == selected.public_record)
+            .unwrap()
+            .1;
+        let record_value: serde_json::Value = serde_json::from_slice(record).unwrap();
+        let descriptor: Vec<u8> =
+            serde_json::from_value(record_value["paged_descriptor"].clone()).unwrap();
+        let old_descriptor_sha = digest(&descriptor);
+        let value: serde_json::Value = serde_json::from_slice(&descriptor).unwrap();
+        for schema in [
+            "cec-paged-ledger-v1",
+            "cec-paged-ledger-v2",
+            "cec-paged-ledger-v3",
+            "unknown",
+            "removed-cutoff",
+        ] {
+            let mut changed = value.clone();
+            if schema == "removed-cutoff" {
+                changed["payment_binary_from"] = 0.into();
+            } else {
+                changed["schema"] = schema.into();
+            }
+            let changed = cec_core::cj::encode(&changed).unwrap();
+            let changed_sha = digest(&changed);
+            // Preserve ReplayRecord's exact struct-field order, so refusal is
+            // from the unsupported descriptor, not noncanonical outer JSON.
+            let record_text = std::str::from_utf8(record)
+                .unwrap()
+                .replace(
+                    &serde_json::to_string(&descriptor).unwrap(),
+                    &serde_json::to_string(&changed).unwrap(),
+                )
+                .replace(
+                    &serde_json::to_string(&old_descriptor_sha).unwrap(),
+                    &serde_json::to_string(&changed_sha).unwrap(),
+                );
+            let record_raw = record_text.as_bytes();
+            let record_sha = digest(record_raw);
+            let actual = std::str::from_utf8(&actual)
+                .unwrap()
+                .replace(
+                    &serde_json::to_string(&selected.public_record).unwrap(),
+                    &serde_json::to_string(&record_sha).unwrap(),
+                )
+                .into_bytes();
+            let mut altered = Zeroizing::new(JOINT_EXPORT.to_vec());
+            write_bounded_bytes(&mut *altered, &actual, 4096).unwrap();
+            altered.extend(3u32.to_le_bytes());
+            for (id, bytes) in &metadata {
+                let (id, bytes) = if *id == selected.public_record {
+                    (record_sha, record_raw)
+                } else if *id == old_descriptor_sha {
+                    (changed_sha, changed.as_slice())
+                } else {
+                    (*id, bytes.as_slice())
+                };
+                altered.extend(id);
+                write_bounded_bytes(&mut *altered, bytes, 1024 * 1024).unwrap();
+            }
+            let body_start = altered.len();
+            altered.extend(body);
+            let mut rejected = std::io::Cursor::new(altered.as_slice());
+            assert!(matches!(
+                checked_restore_archive(
+                    &mut rejected,
+                    &actual,
+                    &context,
+                    wallet,
+                    &store.identity,
+                    None
+                ),
+                Err(WalletError::Artifact)
+            ));
+            assert_eq!(
+                rejected.position(),
+                body_start as u64,
+                "descriptor rejected before private archive decoding or live installation"
+            );
+            // The real restore entry point must refuse before creating its
+            // destination or encrypted resume sidecar. Use a fresh unrelated
+            // disposable identity: no selected wallet's signing/wrapping key is
+            // copied, and unsupported schema must fail before decryption.
+            let scratch = fixture();
+            let keyring = scratch.join("keyring");
+            make_dir(&keyring).unwrap();
+            let fresh_identity = x25519::Identity::generate().to_string();
+            let write = |path: &Path, bytes: &[u8]| {
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(path)
+                    .unwrap();
+                file.write_all(bytes).unwrap();
+                file.sync_all().unwrap();
+            };
+            write(
+                &keyring.join("identity.txt"),
+                fresh_identity.expose_secret().as_bytes(),
+            );
+            write(&keyring.join("current-head"), &actual);
+            write(&keyring.join("writer.lock"), &[]);
+            let archive_path = scratch.join("unsupported.archive");
+            write(&archive_path, &altered);
+            let destination = scratch.join("restored");
+            let sidecar = restore_stage_path(&destination, &keyring).unwrap();
+            assert!(
+                matches!(
+                    IndexedStore::restore_joint_with_control(
+                        &destination,
+                        &keyring,
+                        &archive_path,
+                        context.clone(),
+                        wallet,
+                        Arc::new(AtomicBool::new(false)),
+                        Instant::now() + std::time::Duration::from_secs(30),
+                    ),
+                    Err(WalletError::Artifact)
+                ),
+                "unsupported restore fixture retained at {}",
+                scratch.display()
+            );
+            assert!(!destination.exists());
+            assert!(!sidecar.exists());
+            assert_eq!(
+                read_private(&keyring.join("current-head"), 4096).unwrap(),
+                actual
+            );
+            fs::remove_dir_all(scratch).unwrap();
+        }
+        assert_eq!(head.selected_head_bytes().unwrap(), actual);
+    }
     #[test]
     fn s28_exact_framed_ancestry_and_finite_completion_reserve() {
         let mut output = ExportStream::count(s28_export_limits());

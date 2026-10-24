@@ -2,7 +2,7 @@
 //! to retained guard history, not coordinated rollback of every local copy.
 use crate::{
     StoreError,
-    codec::{self, MAX_RECORD_BYTES, Record},
+    codec::{self, CheckedRecords, MAX_RECORD_BYTES},
 };
 use cec_core::{Id, wire::Reader};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -17,7 +17,7 @@ const HEADER_LEN: u64 = 80;
 pub(crate) struct PreparedBatch {
     pub seq: u64,
     pub hash: Id,
-    pub records: Vec<Record>,
+    pub records: CheckedRecords,
 }
 pub(crate) struct Guard {
     file: File,
@@ -70,10 +70,9 @@ impl Guard {
 
     /// Exact growth for one prepare frame plus its commit frame. Both frames
     /// include their length prefix and checksum; records are already bounded.
-    pub fn projected_len(&self, records: &[Record]) -> Result<u64, StoreError> {
-        let encoded = codec::encode_records(records)?.len() as u64;
+    pub fn projected_len(&self, records: &codec::CheckedRecords) -> Result<u64, StoreError> {
         self.len()?
-            .checked_add(encoded)
+            .checked_add(records.encoded_len())
             .and_then(|length| length.checked_add(190))
             .ok_or(StoreError::Limit)
     }
@@ -212,11 +211,7 @@ impl Guard {
         let seq = r.u64()?;
         match kind {
             1 => {
-                if self.pending.is_some()
-                    || seq != self.committed_seq.checked_add(1).ok_or(StoreError::Limit)?
-                {
-                    return Err(StoreError::Integrity);
-                }
+                self.check_prepare_sequence(seq)?;
                 let previous = r.fixed::<32>()?;
                 let hash = r.fixed::<32>()?;
                 let raw = r.bytes(MAX_RECORD_BYTES)?;
@@ -227,27 +222,46 @@ impl Guard {
                 {
                     return Err(StoreError::Integrity);
                 }
-                self.pending = Some(PreparedBatch {
-                    seq,
-                    hash,
-                    records: codec::decode_records(raw)?,
-                });
+                let records = CheckedRecords::new(codec::decode_records(raw)?)?;
+                self.accept_prepared(previous, PreparedBatch { seq, hash, records })?;
             }
             2 => {
                 let hash = r.fixed::<32>()?;
                 r.finish()?;
-                let pending = self.pending.take().ok_or(StoreError::Integrity)?;
-                if seq != pending.seq || hash != pending.hash {
-                    return Err(StoreError::Integrity);
-                }
-                self.committed_seq = seq;
-                self.committed_hash = hash;
-                self.batches.push(pending);
+                self.accept_commit(seq, hash)?;
             }
             _ => return Err(StoreError::Integrity),
         }
         Ok(())
     }
+    fn check_prepare_sequence(&self, seq: u64) -> Result<(), StoreError> {
+        if self.pending.is_some()
+            || seq != self.committed_seq.checked_add(1).ok_or(StoreError::Limit)?
+        {
+            return Err(StoreError::Integrity);
+        }
+        Ok(())
+    }
+    fn accept_prepared(&mut self, previous: Id, batch: PreparedBatch) -> Result<(), StoreError> {
+        self.check_prepare_sequence(batch.seq)?;
+        if previous != self.committed_hash {
+            return Err(StoreError::Integrity);
+        }
+        self.pending = Some(batch);
+        Ok(())
+    }
+    fn accept_commit(&mut self, seq: u64, hash: Id) -> Result<(), StoreError> {
+        let pending = self.pending.take().ok_or(StoreError::Integrity)?;
+        if seq != pending.seq || hash != pending.hash {
+            return Err(StoreError::Integrity);
+        }
+        self.committed_seq = seq;
+        self.committed_hash = hash;
+        self.batches.push(pending);
+        Ok(())
+    }
+    // Disk replay parses retained bytes independently. Live callers install the
+    // typed transition only after these exact frame bytes have been synchronized.
     fn append(&mut self, body: &[u8]) -> Result<(), StoreError> {
         self.file.seek(SeekFrom::End(0))?;
         self.file.write_all(&(body.len() as u32).to_le_bytes())?;
@@ -255,21 +269,19 @@ impl Guard {
         self.file
             .write_all(&codec::digest(b"CEC-GUARD-FRAME-1", &[body]))?;
         self.file.sync_all()?;
-        self.accept_frame(body)
+        Ok(())
     }
-    pub fn prepare(&mut self, records: &[Record]) -> Result<PreparedBatch, StoreError> {
+    pub fn prepare(&mut self, records: &CheckedRecords) -> Result<PreparedBatch, StoreError> {
         if self.pending.is_some() {
             return Err(StoreError::Integrity);
         }
-        let raw = codec::encode_records(records)?;
+        let raw = codec::encode_records(records.records())?;
         let seq = self.committed_seq.checked_add(1).ok_or(StoreError::Limit)?;
-        let hash = codec::digest(
-            b"CEC-GUARD-EVENT-1",
-            &[&seq.to_le_bytes(), &self.committed_hash, &raw],
-        );
+        let previous = self.committed_hash;
+        let hash = codec::digest(b"CEC-GUARD-EVENT-1", &[&seq.to_le_bytes(), &previous, &raw]);
         let mut body = vec![1];
         body.extend(seq.to_le_bytes());
-        body.extend(self.committed_hash);
+        body.extend(previous);
         body.extend(hash);
         // Frame overhead is separate from the bounded batch payload.
         body.extend(
@@ -278,18 +290,26 @@ impl Guard {
                 .to_le_bytes(),
         );
         body.extend(raw);
-        self.append(&body)?;
-        Ok(PreparedBatch {
+        let batch = PreparedBatch {
             seq,
             hash,
-            records: records.to_vec(),
-        })
+            records: records.clone(),
+        };
+        self.append(&body)?;
+        self.accept_prepared(previous, batch.clone())?;
+        Ok(batch)
     }
     pub fn commit(&mut self) -> Result<(), StoreError> {
         let p = self.pending.as_ref().ok_or(StoreError::Integrity)?;
+        let (seq, hash) = (p.seq, p.hash);
         let mut body = vec![2];
         body.extend(p.seq.to_le_bytes());
         body.extend(p.hash);
-        self.append(&body)
+        self.append(&body)?;
+        self.accept_commit(seq, hash)
     }
 }
+
+#[cfg(test)]
+#[path = "guard_efficiency_tests.rs"]
+mod efficiency_tests;

@@ -631,16 +631,11 @@ class Adapter:
                 self.remaining()
                 checkpoint = self.run.public_request(operator["api_address"],
                     dict(operation="get_checkpoint", height=current), timeout=min(10, self.remaining()))
-                need(checkpoint.get("height") == current, "RECOVERY_CAPTURE_HEIGHT")
-                combined = 0
-                for field, kind, bound in (("block_json_b64", "block", self.lab.MAX_BLOCK_JSON),
-                                           ("commit_json_b64", "commit", 4*1024**2)):
-                    text = checkpoint.get(field)
-                    need(type(text) is str and len(text) <= 2*bound, "RECOVERY_CAPTURE_ENCODING_BOUND")
-                    raw = base64.b64decode(text, validate=True)
-                    combined += len(raw); total += len(raw)
-                    need(len(raw) <= bound and combined <= self.lab.MAX_CHECKPOINT_JSON
-                         and total <= self.lab.MAX_FULL_HISTORY, "RECOVERY_CAPTURE_BYTE_BOUND")
+                need(checkpoint.height == current, "RECOVERY_CAPTURE_HEIGHT")
+                for raw, kind, bound in ((checkpoint.block, "block", self.lab.MAX_BLOCK_JSON),
+                                         (checkpoint.commit, "commit", 4*1024**2)):
+                    total += len(raw)
+                    need(len(raw) <= bound and total <= self.lab.MAX_FULL_HISTORY, "RECOVERY_CAPTURE_BYTE_BOUND")
                     path = folder/(kind+"-"+str(current)+".json")
                     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                     with os.fdopen(fd, "wb") as stream: stream.write(raw); stream.flush(); os.fsync(stream.fileno())

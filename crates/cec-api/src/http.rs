@@ -1,5 +1,6 @@
 //! Hyper owns HTTP parsing; all endpoints, buffers, concurrency and durations
 //! are bounded here. No redirects, proxy environment, DNS or arbitrary URLs.
+use crate::checkpoints::{self, Decoded, Operation};
 use crate::private_transport::{PrivateEndpoint, PrivateTorConfig};
 use crate::{Code, Request, Response, Result};
 use bytes::Bytes;
@@ -33,8 +34,8 @@ use guarded_diagnostic::{Diagnostic, Stage};
 mod unix;
 pub use unix::{UnixServer, serve_unix, serve_unix_guarded_local, validate_unix_listener_path};
 
-// Checkpoint RPC JSON and its second base64 layer exceed the individual
-// payment envelope. Keep a finite shared ceiling matching the node page cap;
+// Current checkpoint responses can exceed an individual payment envelope.
+// Keep a finite shared ceiling matching the node page cap;
 // request admission still uses the server's smaller configured body budget.
 const MAX_RESPONSE: usize = 64 * 1024 * 1024;
 struct AbortConnection<T>(JoinHandle<T>);
@@ -52,6 +53,27 @@ pub async fn post_raw(
     timeout: Duration,
     authorization: Option<&str>,
 ) -> Result<Vec<u8>> {
+    post_raw_response(
+        address,
+        path,
+        body,
+        max_response,
+        timeout,
+        authorization,
+        false,
+    )
+    .await
+    .map(|r| r.to_vec())
+}
+async fn post_raw_response(
+    address: SocketAddr,
+    path: &str,
+    body: Vec<u8>,
+    max_response: usize,
+    timeout: Duration,
+    authorization: Option<&str>,
+    checkpoints: bool,
+) -> Result<Bytes> {
     if !address.ip().is_loopback()
         || address.port() == 0
         || !matches!(path, "/v0" | "/")
@@ -79,6 +101,9 @@ pub async fn post_raw(
                 .header("host", address.to_string())
                 .header("content-type", "application/json")
                 .header("connection", "close");
+            if checkpoints {
+                builder = builder.header("accept", checkpoints::MEDIA_TYPE);
+            }
             if let Some(value) = authorization {
                 builder = builder.header("authorization", value);
             }
@@ -92,6 +117,9 @@ pub async fn post_raw(
             if !response.status().is_success() {
                 return Err(Code::Unavailable);
             }
+            if checkpoints {
+                checkpoints::validate_response_headers(response.headers())?;
+            }
             let bytes = Limited::new(response.into_body(), max_response)
                 .collect()
                 .await
@@ -99,7 +127,7 @@ pub async fn post_raw(
                 .to_bytes();
             observation.response_bytes = Some(bytes.len());
             observation.succeeded = true;
-            Ok(bytes.to_vec())
+            Ok(bytes)
         }
         .await
     };
@@ -136,6 +164,67 @@ pub fn post_blocking(
         .build()
         .map_err(|_| Code::Unavailable)?
         .block_on(post(address, request, max_response, timeout))
+}
+
+pub async fn post_checkpoints(
+    address: SocketAddr,
+    request: &Request,
+    max_response: usize,
+    timeout: Duration,
+) -> Result<Decoded> {
+    let operation = Operation::from_request(request).ok_or(Code::Malformed)?;
+    operation.validate()?;
+    let body = serde_json::to_vec(request).map_err(|_| Code::Malformed)?;
+    let raw = post_raw_response(address, "/v0", body, max_response, timeout, None, true).await?;
+    checkpoints::decode_response(raw, operation)
+}
+pub fn post_checkpoints_blocking(
+    address: SocketAddr,
+    request: &Request,
+    max_response: usize,
+    timeout: Duration,
+) -> Result<Decoded> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| Code::Unavailable)?
+        .block_on(post_checkpoints(address, request, max_response, timeout))
+}
+pub fn post_checkpoints_blocking_private_until(
+    config: &PrivateTorConfig,
+    endpoint: &PrivateEndpoint,
+    request: &Request,
+    max_response: usize,
+    timeout: Duration,
+    deadline: Instant,
+) -> Result<Decoded> {
+    let operation = Operation::from_request(request).ok_or(Code::Malformed)?;
+    operation.validate()?;
+    let body = serde_json::to_vec(request).map_err(|_| Code::Malformed)?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| Code::Unavailable)?
+        .block_on(async {
+            let raw = post_private_body(
+                config,
+                endpoint,
+                "/v0",
+                body,
+                max_response,
+                timeout,
+                None,
+                Some(deadline),
+                None,
+                None,
+                true,
+                || Ok(()),
+            )
+            .await?;
+            let decoded = checkpoints::decode_response(raw, operation);
+            remaining_private(deadline)?;
+            decoded
+        })
 }
 
 // The guard is evaluated when bytes can leave the process, including retries
@@ -573,9 +662,11 @@ pub async fn post_raw_private(
         None,
         None,
         None,
+        false,
         || Ok(()),
     )
     .await
+    .map(|r| r.to_vec())
 }
 
 async fn private_stream(
@@ -741,8 +832,9 @@ async fn post_private_body<F: FnMut() -> Result<()>>(
     deadline: Option<Instant>,
     io_budget: Option<guarded_budget::Budget>,
     diagnostic: Option<&Diagnostic>,
+    checkpoints: bool,
     mut guard: F,
-) -> Result<Vec<u8>> {
+) -> Result<Bytes> {
     if let Some(diagnostic) = diagnostic {
         diagnostic.stage(Stage::RequestValidation);
     }
@@ -820,6 +912,9 @@ async fn post_private_body<F: FnMut() -> Result<()>>(
                 )
                 .header("content-type", "application/json")
                 .header("connection", "close");
+            if checkpoints {
+                builder = builder.header("accept", checkpoints::MEDIA_TYPE);
+            }
             if let Some(value) = authorization {
                 builder = builder.header("authorization", value);
             }
@@ -847,12 +942,15 @@ async fn post_private_body<F: FnMut() -> Result<()>>(
             if let Some(diagnostic) = diagnostic {
                 diagnostic.stage(Stage::HttpBody);
             }
+            if checkpoints {
+                checkpoints::validate_response_headers(response.headers())?;
+            }
             let raw = Limited::new(response.into_body(), max_response)
                 .collect()
                 .await
                 .map_err(|_| Code::Malformed)?
                 .to_bytes();
-            Ok(raw.to_vec())
+            Ok(raw)
         };
         let drive = async {
             let _ = connection.await;
@@ -911,6 +1009,7 @@ pub async fn post_guarded_private<F: FnMut() -> Result<()>>(
         None,
         None,
         None,
+        false,
         guard,
     )
     .await?;
@@ -946,6 +1045,7 @@ pub async fn post_private_until(
         Some(deadline),
         None,
         None,
+        false,
         || Ok(()),
     )
     .await?;
@@ -1010,6 +1110,7 @@ pub fn post_blocking_guarded_private_until<F: FnMut() -> Result<()>>(
                     Some(deadline),
                     Some(io_budget.clone()),
                     Some(&diagnostic),
+                    false,
                     || {
                         diagnostic.guard(initial_guard, || {
                             remaining_private(deadline)
@@ -1136,7 +1237,7 @@ pub fn serve_blocking_for_local_fault<F, Fut>(
 ) -> Result<LocalFaultServer>
 where
     F: Fn(Request, Option<String>) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Response> + Send + 'static,
+    Fut: Future<Output = ServerResponse> + Send + 'static,
 {
     if tokio::runtime::Handle::try_current().is_ok() {
         return Err(Code::Malformed);
@@ -1187,6 +1288,30 @@ fn json_response(response: Response) -> hyper::Response<Full<Bytes>> {
     out
 }
 
+pub enum ServerResponse {
+    Json(Response),
+    Checkpoints {
+        operation: Operation,
+        result: Result<checkpoints::Page>,
+    },
+}
+fn server_response(response: ServerResponse) -> hyper::Response<Full<Bytes>> {
+    match response {
+        ServerResponse::Json(response) => json_response(response),
+        ServerResponse::Checkpoints { operation, result } => {
+            let bytes = checkpoints::encode(operation, result).unwrap_or_else(|code| {
+                checkpoints::encode(operation, Err(code)).expect("fixed error frame")
+            });
+            let mut response = hyper::Response::new(Full::new(Bytes::from(bytes)));
+            response.headers_mut().insert(
+                "content-type",
+                hyper::header::HeaderValue::from_static(checkpoints::MEDIA_TYPE),
+            );
+            response
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum ConnectionProfile {
     Default,
@@ -1203,7 +1328,7 @@ async fn serve_connection<S, F, Fut>(stream: S, max_body: usize, handler: Arc<F>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     F: Fn(Request, Option<String>) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Response> + Send + 'static,
+    Fut: Future<Output = ServerResponse> + Send + 'static,
 {
     serve_connection_profile(
         stream,
@@ -1224,7 +1349,7 @@ async fn serve_connection_profile<S, F, Fut>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     F: Fn(Request, Option<String>) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Response> + Send + 'static,
+    Fut: Future<Output = ServerResponse> + Send + 'static,
 {
     let guarded = matches!(profile, ConnectionProfile::GuardedLocal);
     let connection_allowance = Duration::from_secs(if guarded {
@@ -1254,7 +1379,7 @@ async fn serve_connection_profile<S, F, Fut>(
                     || request.uri().path() != "/v0"
                     || request.uri().query().is_some()
                 {
-                    return Response::error(Code::Malformed);
+                    return ServerResponse::Json(Response::error(Code::Malformed));
                 }
                 let authorization = request
                     .headers()
@@ -1262,22 +1387,35 @@ async fn serve_connection_profile<S, F, Fut>(
                     .and_then(|h| h.to_str().ok())
                     .map(str::to_owned);
                 let Ok(body) = Limited::new(request.into_body(), max_body).collect().await else {
-                    return Response::error(Code::Malformed);
+                    return ServerResponse::Json(Response::error(Code::Malformed));
                 };
                 if let Some(budget) = &response_budget {
                     // Full headers/body may wait for guarded client writes, but
                     // parsing, handler and response share only thirty seconds.
                     if budget.limit(Duration::from_secs(30)).is_err() {
-                        return Response::error(Code::Unavailable);
+                        return ServerResponse::Json(Response::error(Code::Unavailable));
                     }
                 }
                 let Ok(request) = serde_json::from_slice::<Request>(&body.to_bytes()) else {
-                    return Response::error(Code::Malformed);
+                    return ServerResponse::Json(Response::error(Code::Malformed));
                 };
-                handler(request, authorization).await
+                let operation = Operation::from_request(&request);
+                match (operation, handler(request, authorization).await) {
+                    (Some(expected), ServerResponse::Checkpoints { operation, result })
+                        if expected == operation =>
+                    {
+                        ServerResponse::Checkpoints { operation, result }
+                    }
+                    (Some(operation), _) => ServerResponse::Checkpoints {
+                        operation,
+                        result: Err(Code::Malformed),
+                    },
+                    (None, ServerResponse::Json(response)) => ServerResponse::Json(response),
+                    (None, _) => ServerResponse::Json(Response::error(Code::Malformed)),
+                }
             }
             .await;
-            Ok::<_, Infallible>(json_response(response))
+            Ok::<_, Infallible>(server_response(response))
         }
     });
     let mut builder = hyper::server::conn::http1::Builder::new();
@@ -1320,7 +1458,7 @@ pub async fn serve<F, Fut>(
 ) -> Result<Server>
 where
     F: Fn(Request, Option<String>) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Response> + Send + 'static,
+    Fut: Future<Output = ServerResponse> + Send + 'static,
 {
     serve_profile(
         address,
@@ -1332,8 +1470,8 @@ where
     .await
 }
 
-/// Select only after the node's explicit local PNDR/genesis admission. A
-/// request header cannot select this profile. Ordinary TCP stays unchanged.
+/// Select only after the node's explicit local PNDR/genesis admission.
+/// A request header cannot select this profile.
 pub async fn serve_guarded_local<F, Fut>(
     address: SocketAddr,
     max_body: usize,
@@ -1342,7 +1480,7 @@ pub async fn serve_guarded_local<F, Fut>(
 ) -> Result<Server>
 where
     F: Fn(Request, Option<String>) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Response> + Send + 'static,
+    Fut: Future<Output = ServerResponse> + Send + 'static,
 {
     serve_profile(
         address,
@@ -1363,7 +1501,7 @@ async fn serve_profile<F, Fut>(
 ) -> Result<Server>
 where
     F: Fn(Request, Option<String>) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Response> + Send + 'static,
+    Fut: Future<Output = ServerResponse> + Send + 'static,
 {
     if !address.ip().is_loopback()
         || max_connections == 0
@@ -1619,6 +1757,7 @@ mod tests {
             Some(deadline),
             Some(budget.clone()),
             Some(&diagnostic),
+            false,
             || {
                 let result = diagnostic.guard(initial, || Ok(()));
                 initial = false;
@@ -1627,7 +1766,7 @@ mod tests {
         );
         let (result, ()) = tokio::join!(client, peer);
         assert!(matches!(result, Err(Code::Unavailable)));
-        let line = diagnostic.line(result.unwrap_err(), budget.remaining_ms());
+        let line = diagnostic.line(result.err().unwrap(), budget.remaining_ms());
         assert!(line.starts_with("API_GUARDED_HTTP_DIAGNOSTIC stage=HTTP_STATUS class=UNAVAILABLE api_code=19 http_status=503 socks_reply=UNKNOWN initial_guard_count=1 write_guard_count="));
         assert!(line.ends_with("handler_entry=UNKNOWN remote_receipt=UNKNOWN"));
         assert!(!line.contains("write_guard_count=0 "));
@@ -2061,14 +2200,16 @@ mod tests {
                     address.parse().unwrap(),
                     body,
                     connections,
-                    |_, _| async { Response::success(serde_json::json!({"bounded":true})) }
+                    |_, _| async {
+                        ServerResponse::Json(Response::success(serde_json::json!({"bounded":true})))
+                    }
                 ),
                 Err(Code::Malformed)
             ));
         }
         let server =
             serve_blocking_for_local_fault("127.0.0.1:0".parse().unwrap(), 128, 1, |_, _| async {
-                Response::success(serde_json::json!({"bounded":true}))
+                ServerResponse::Json(Response::success(serde_json::json!({"bounded":true})))
             })
             .unwrap();
         let address = server.address();
@@ -2087,7 +2228,7 @@ mod tests {
     async fn local_fault_blocking_server_refuses_nested_runtime() {
         assert!(matches!(
             serve_blocking_for_local_fault("127.0.0.1:0".parse().unwrap(), 128, 1, |_, _| async {
-                Response::success(serde_json::json!({"bounded":true}))
+                ServerResponse::Json(Response::success(serde_json::json!({"bounded":true})))
             }),
             Err(Code::Malformed)
         ));
@@ -2164,7 +2305,7 @@ mod tests {
     #[tokio::test]
     async fn guarded_request_completes_with_live_authorization() {
         let server = serve("127.0.0.1:0".parse().unwrap(), 128, 1, |_, _| async {
-            Response::success(serde_json::json!({"guarded":true}))
+            ServerResponse::Json(Response::success(serde_json::json!({"guarded":true})))
         })
         .await
         .unwrap();
@@ -2215,7 +2356,11 @@ mod tests {
                         let (stream, _) = listener.accept().await.unwrap();
                         let handler = Arc::new(move |_, _| {
                             handler_entered.fetch_add(1, Ordering::SeqCst);
-                            async { Response::success(serde_json::json!({"guarded":true})) }
+                            async {
+                                ServerResponse::Json(Response::success(
+                                    serde_json::json!({"guarded":true}),
+                                ))
+                            }
                         });
                         let connection =
                             serve_connection_profile(stream, 128, handler, profile, Instant::now());
@@ -2292,7 +2437,11 @@ mod tests {
                     server_accepted.fetch_add(1, Ordering::SeqCst);
                     let handler = Arc::new(move |_, _| {
                         server_entered.fetch_add(1, Ordering::SeqCst);
-                        async { Response::success(serde_json::json!({"ready":true})) }
+                        async {
+                            ServerResponse::Json(Response::success(
+                                serde_json::json!({"ready":true}),
+                            ))
+                        }
                     });
                     serve_connection_profile(
                         stream,
@@ -2482,7 +2631,7 @@ mod tests {
     #[tokio::test]
     async fn explicit_guarded_local_tcp_listener_completes_live_request() {
         let server = serve_guarded_local("127.0.0.1:0".parse().unwrap(), 128, 1, |_, _| async {
-            Response::success(serde_json::json!({"guarded":true}))
+            ServerResponse::Json(Response::success(serde_json::json!({"guarded":true})))
         })
         .await
         .unwrap();
@@ -2537,7 +2686,7 @@ mod tests {
             Some(Code::Busy)
         );
         let server = serve("127.0.0.1:0".parse().unwrap(), 128, 1, |_, _| async {
-            sized_response(MAX_RESPONSE)
+            ServerResponse::Json(sized_response(MAX_RESPONSE))
         })
         .await
         .unwrap();
@@ -2590,10 +2739,10 @@ mod tests {
             128,
             2,
             |request, _| async move {
-                match request {
+                ServerResponse::Json(match request {
                     Request::GetHealth => Response::success(serde_json::json!({"status":"up"})),
                     _ => Response::error(Code::Malformed),
-                }
+                })
             },
         )
         .await
@@ -2642,5 +2791,9 @@ mod tests {
             .is_err()
         );
         server.shutdown().await;
+    }
+    mod checkpoint_transport_tests {
+        use super::*;
+        include!("http_checkpoint_tests.rs");
     }
 }

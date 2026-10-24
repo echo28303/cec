@@ -1,7 +1,11 @@
-//! Bounded public evidence download for the native runtime. Downloaded JSON,
+//! Bounded public evidence download for the native runtime. Downloaded files,
 //! server heights and cached bytes are DATA; only the pinned native observer
 //! and common CEC evaluator can authorize a completed replay.
-use cec_api::{Code, Request, http::post_blocking};
+use cec_api::{
+    Code, Request,
+    checkpoints::{MAX_BLOCK, MAX_BODY as MAX_HTTP, MAX_COMMIT, Page},
+    http::post_checkpoints_blocking,
+};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -17,9 +21,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAX_HTTP: usize = 64 * 1024 * 1024;
-const MAX_BLOCK: usize = 48 * 1024 * 1024;
-const MAX_COMMIT: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_TURN: u64 = 2048;
 const BUSY_READ_BACKOFF: Duration = Duration::from_millis(25);
 
@@ -52,7 +53,8 @@ pub(crate) struct HistoryWork {
     pub busy_read_retries: u64,
     pub last_api_error_code: Option<u16>,
     pub last_transport_error_code: Option<u16>,
-    pub response_json_bytes: u64,
+    pub checkpoint_response_body_bytes: u64,
+    pub checkpoint_responses: u64,
     pub block_bytes_downloaded: u64,
     pub commit_bytes_downloaded: u64,
     pub files_written: u64,
@@ -71,18 +73,6 @@ pub(crate) struct HistoryResult {
 pub(crate) struct HistoryFailure {
     pub error: HistoryError,
     pub work: HistoryWork,
-}
-#[derive(Deserialize)]
-struct Checkpoint {
-    height: u64,
-    block_json_b64: String,
-    commit_json_b64: String,
-}
-#[derive(Deserialize)]
-struct Page {
-    checkpoints: Vec<Checkpoint>,
-    next_height: u64,
-    tip_height: u64,
 }
 pub(crate) struct CacheOwner(File);
 impl Drop for CacheOwner {
@@ -190,7 +180,7 @@ fn checkpoint_page(
     cancel: &AtomicBool,
     deadline: Instant,
     work: &mut HistoryWork,
-) -> Result<serde_json::Value, HistoryError> {
+) -> Result<Page, HistoryError> {
     checkpoint_page_with_limit(config, height, 1, cancel, deadline, work)
 }
 fn checkpoint_page_with_limit(
@@ -200,7 +190,7 @@ fn checkpoint_page_with_limit(
     cancel: &AtomicBool,
     deadline: Instant,
     work: &mut HistoryWork,
-) -> Result<serde_json::Value, HistoryError> {
+) -> Result<Page, HistoryError> {
     let mut retry = false;
     loop {
         control(cancel, deadline)?;
@@ -217,9 +207,9 @@ fn checkpoint_page_with_limit(
         };
         let response = match &config.private_network {
             Some(selection) => {
-                selection.post_until(&request, MAX_HTTP, config.request_timeout, deadline)
+                selection.checkpoints_until(&request, MAX_HTTP, config.request_timeout, deadline)
             }
-            None => post_blocking(
+            None => post_checkpoints_blocking(
                 config.address,
                 &request,
                 MAX_HTTP,
@@ -227,7 +217,7 @@ fn checkpoint_page_with_limit(
             ),
         }
         .map_err(|code| record_transport_failure(code, deadline, Instant::now(), work))?;
-        match response.into_result() {
+        match observe_checkpoint_response(response, deadline, work)? {
             Ok(value) => return Ok(value),
             Err(code) => {
                 work.last_api_error_code = Some(code as u16);
@@ -244,6 +234,18 @@ fn checkpoint_page_with_limit(
             }
         }
     }
+}
+fn observe_checkpoint_response(
+    response: cec_api::checkpoints::Decoded,
+    _deadline: Instant,
+    work: &mut HistoryWork,
+) -> Result<cec_api::Result<Page>, HistoryError> {
+    add(&mut work.checkpoint_responses, 1)?;
+    add(
+        &mut work.checkpoint_response_body_bytes,
+        response.body_bytes as u64,
+    )?;
+    Ok(response.result)
 }
 fn publish(
     cache: &Path,
@@ -571,7 +573,7 @@ fn s23_checkpoint_page(
     work: &mut HistoryWork,
     data: &mut S23DataWork,
     reconnect_wait: &mut dyn FnMut(&AtomicBool, Instant) -> Result<(), HistoryError>,
-) -> Result<serde_json::Value, HistoryError> {
+) -> Result<Page, HistoryError> {
     loop {
         match checkpoint_page_with_limit(config, next, limit, cancel, deadline, work) {
             Ok(value) => {
@@ -600,16 +602,13 @@ fn s23_checkpoint_page(
 }
 
 fn s23_page(
-    value: serde_json::Value,
+    page: Page,
     next: u64,
     after: u64,
     limit: u16,
     captured_tip: Option<u64>,
-    work: &mut HistoryWork,
+    _work: &mut HistoryWork,
 ) -> Result<Page, HistoryError> {
-    let bytes = serde_json::to_vec(&value).map_err(|_| HistoryError::Evidence)?;
-    add(&mut work.response_json_bytes, bytes.len() as u64)?;
-    let page: Page = serde_json::from_value(value).map_err(|_| HistoryError::Evidence)?;
     if page.tip_height > i64::MAX as u64
         || page.tip_height < after
         || captured_tip.is_some_and(|tip| page.tip_height < tip)
@@ -749,10 +748,8 @@ fn s23_snapshot_data_with_reconnect_wait(
             if checkpoint.height != next {
                 return Err(HistoryError::Evidence);
             }
-            let block = cec_api::decode(&checkpoint.block_json_b64, MAX_BLOCK)
-                .map_err(|_| HistoryError::Evidence)?;
-            let commit = cec_api::decode(&checkpoint.commit_json_b64, MAX_COMMIT)
-                .map_err(|_| HistoryError::Evidence)?;
+            let block = checkpoint.block;
+            let commit = checkpoint.commit;
             add(&mut work.block_bytes_downloaded, block.len() as u64)?;
             add(&mut work.commit_bytes_downloaded, commit.len() as u64)?;
             Some((block, commit))
@@ -822,12 +819,7 @@ pub(crate) fn download_suffix_budgeted(
         loop {
             control(&cancel, deadline)?;
             let response = checkpoint_page(config, next, &cancel, deadline, &mut work)?;
-            // HTTP's envelope has already been bounded. These are observed
-            // re-encoded JSON bytes, not an invented exact wire-byte counter.
-            let bytes = serde_json::to_vec(&response).map_err(|_| HistoryError::Evidence)?;
-            add(&mut work.response_json_bytes, bytes.len() as u64)?;
-            let page: Page =
-                serde_json::from_value(response).map_err(|_| HistoryError::Evidence)?;
+            let page = response;
             control(&cancel, deadline)?;
             if page.tip_height > i64::MAX as u64
                 || page.checkpoints.len() > 1
@@ -857,10 +849,8 @@ pub(crate) fn download_suffix_budgeted(
                 return Err(HistoryError::Evidence);
             }
             let checkpoint = &page.checkpoints[0];
-            let block = cec_api::decode(&checkpoint.block_json_b64, MAX_BLOCK)
-                .map_err(|_| HistoryError::Evidence)?;
-            let commit = cec_api::decode(&checkpoint.commit_json_b64, MAX_COMMIT)
-                .map_err(|_| HistoryError::Evidence)?;
+            let block = &checkpoint.block;
+            let commit = &checkpoint.commit;
             add(&mut work.block_bytes_downloaded, block.len() as u64)?;
             add(&mut work.commit_bytes_downloaded, commit.len() as u64)?;
             control(&cancel, deadline)?;
@@ -916,17 +906,55 @@ mod inner_limit_tests {
     use super::*;
     use std::os::unix::fs::DirBuilderExt;
 
-    fn s23_test_page(first: u64, count: u64, tip: u64) -> serde_json::Value {
-        serde_json::json!({
-            "checkpoints": (first..first + count).map(|height| serde_json::json!({
-                "height":height,"block_json_b64":cec_api::encode(b"{}"),
-                "commit_json_b64":cec_api::encode(b"{}")
-            })).collect::<Vec<_>>(),
-            "next_height":first + count,"tip_height":tip
-        })
+    fn s23_test_page(first: u64, count: u64, tip: u64) -> Page {
+        // Shape-only DATA for bounded transport tests, never signed-history evidence.
+        Page {
+            checkpoints: (first..first + count)
+                .map(|height| cec_api::checkpoints::Checkpoint {
+                    height,
+                    block: b"{}".as_slice().into(),
+                    commit: b"{}".as_slice().into(),
+                    replay: cec_api::checkpoints::Replay {
+                        state_hash: [1; 32],
+                        root: [2; 32],
+                        tree_size: 0,
+                        engine_block_hash: [3; 32],
+                    },
+                })
+                .collect(),
+            next_height: first + count,
+            tip_height: tip,
+        }
     }
     fn s23_test_server(
-        plan: Vec<(u64, u16, Option<serde_json::Value>)>,
+        plan: Vec<(u64, u16, Option<Page>)>,
+    ) -> (SocketAddr, std::thread::JoinHandle<Vec<(u64, u16)>>) {
+        checkpoint_test_server(
+            plan.into_iter()
+                .map(|(height, limit, page)| {
+                    (
+                        height,
+                        limit,
+                        page.map(|page| {
+                            (
+                                cec_api::checkpoints::MEDIA_TYPE,
+                                cec_api::checkpoints::encode(
+                                    cec_api::checkpoints::Operation::Stream {
+                                        from_height: height,
+                                        limit,
+                                    },
+                                    Ok(page),
+                                )
+                                .unwrap(),
+                            )
+                        }),
+                    )
+                })
+                .collect(),
+        )
+    }
+    fn checkpoint_test_server(
+        plan: Vec<(u64, u16, Option<(&'static str, Vec<u8>)>)>,
     ) -> (SocketAddr, std::thread::JoinHandle<Vec<(u64, u16)>>) {
         use std::io::{BufRead, BufReader, Read};
         let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -976,9 +1004,8 @@ mod inner_limit_tests {
                 };
                 assert_eq!((from_height, limit), (expected_height, expected_limit));
                 observed.push((from_height, limit));
-                if let Some(value) = response {
-                    let body = serde_json::to_vec(&cec_api::Response::success(value)).unwrap();
-                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", body.len()).unwrap();
+                if let Some((media, body)) = response {
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {media}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", body.len()).unwrap();
                     stream.write_all(&body).unwrap();
                 }
                 // None deliberately disconnects this idempotent public read.
@@ -1016,6 +1043,121 @@ mod inner_limit_tests {
                 height,
             )
             .unwrap();
+        }
+    }
+
+    #[test]
+    fn checkpoint_busy_only_retries_and_counts_complete_current_responses() {
+        use cec_api::checkpoints::{MEDIA_TYPE, Operation, encode};
+        let operation = Operation::Stream {
+            from_height: 1,
+            limit: 1,
+        };
+        let response = |code: Option<Code>| {
+            (
+                MEDIA_TYPE,
+                encode(
+                    operation,
+                    match code {
+                        Some(code) => Err(code),
+                        None => Ok(s23_test_page(1, 0, 0)),
+                    },
+                )
+                .unwrap(),
+            )
+        };
+        let (address, server) = checkpoint_test_server(vec![
+            (1, 1, Some(response(Some(Code::Busy)))),
+            (1, 1, Some(response(None))),
+        ]);
+        let config = s23_test_config(address, Path::new("unused"));
+        let mut work = HistoryWork::default();
+        let page = checkpoint_page(
+            &config,
+            1,
+            &AtomicBool::new(false),
+            Instant::now() + Duration::from_secs(3),
+            &mut work,
+        )
+        .unwrap();
+        assert!(page.checkpoints.is_empty());
+        assert_eq!(server.join().unwrap(), [(1, 1), (1, 1)]);
+        assert_eq!(
+            (
+                work.requests_attempted,
+                work.api_busy_responses,
+                work.busy_read_retries
+            ),
+            (2, 1, 1)
+        );
+        assert_eq!(work.last_api_error_code, Some(Code::Busy as u16));
+        assert_eq!(
+            (
+                work.checkpoint_responses,
+                work.checkpoint_response_body_bytes
+            ),
+            (2, 64)
+        );
+        let (address, server) =
+            checkpoint_test_server(vec![(1, 1, Some(response(Some(Code::NotFound))))]);
+        let config = s23_test_config(address, Path::new("unused"));
+        let mut work = HistoryWork::default();
+        assert_eq!(
+            checkpoint_page(
+                &config,
+                1,
+                &AtomicBool::new(false),
+                Instant::now() + Duration::from_secs(3),
+                &mut work
+            ),
+            Err(HistoryError::ApiRefused)
+        );
+        assert_eq!(server.join().unwrap(), [(1, 1)]);
+        assert_eq!(
+            (
+                work.requests_attempted,
+                work.api_busy_responses,
+                work.busy_read_retries
+            ),
+            (1, 0, 0)
+        );
+        assert_eq!(work.last_api_error_code, Some(Code::NotFound as u16));
+        assert_eq!(
+            (
+                work.checkpoint_responses,
+                work.checkpoint_response_body_bytes
+            ),
+            (1, 32)
+        );
+        for media in [MEDIA_TYPE, "application/json"] {
+            let (address, server) = checkpoint_test_server(vec![(
+                1,
+                1,
+                Some((media, b"{\"ok\":true,\"data\":{}}".to_vec())),
+            )]);
+            let config = s23_test_config(address, Path::new("unused"));
+            let mut work = HistoryWork::default();
+            assert!(
+                checkpoint_page(
+                    &config,
+                    1,
+                    &AtomicBool::new(false),
+                    Instant::now() + Duration::from_secs(3),
+                    &mut work
+                )
+                .is_err()
+            );
+            assert_eq!(server.join().unwrap(), [(1, 1)]);
+            assert_eq!((work.requests_attempted, work.busy_read_retries), (1, 0));
+            assert_eq!(work.last_transport_error_code, Some(Code::Malformed as u16));
+            assert_eq!(
+                (
+                    work.api_busy_responses,
+                    work.checkpoint_responses,
+                    work.checkpoint_response_body_bytes
+                ),
+                (0, 0, 0)
+            );
         }
     }
 
@@ -1296,13 +1438,13 @@ mod inner_limit_tests {
             Err(HistoryError::Evidence)
         ));
         let mut gap = s23_test_page(1, 2, 2);
-        gap["checkpoints"][1]["height"] = 3.into();
+        gap.checkpoints[1].height = 3;
         assert!(matches!(
             s23_page(gap, 1, 0, 8, None, &mut work),
             Err(HistoryError::Evidence)
         ));
         let mut false_next = s23_test_page(1, 2, 2);
-        false_next["next_height"] = 4.into();
+        false_next.next_height = 4;
         assert!(matches!(
             s23_page(false_next, 1, 0, 8, None, &mut work),
             Err(HistoryError::Evidence)
@@ -1338,7 +1480,8 @@ mod inner_limit_tests {
             busy_read_retries: 0,
             last_api_error_code: Some(Code::NotReady as u16),
             last_transport_error_code: None,
-            response_json_bytes: 1000,
+            checkpoint_response_body_bytes: 1000,
+            checkpoint_responses: 0,
             block_bytes_downloaded: 2000,
             commit_bytes_downloaded: 3000,
             files_written: 320,
@@ -1441,15 +1584,15 @@ mod inner_limit_tests {
                 assert_eq!(from_height, requests.len() as u64);
                 // Turn one fixes its target at 2, then observes 3. Turn two
                 // fixes at 4, then observes 5; the captured snapshot stays 3.
-                let response = cec_api::Response::success(serde_json::json!({
-                    "next_height": from_height + 1,
-                    "tip_height": from_height + 1,
-                    "checkpoints": [{"height": from_height,
-                        "block_json_b64": cec_api::encode(b"{}"),
-                        "commit_json_b64": cec_api::encode(b"{}") }]
-                }));
-                let body = serde_json::to_vec(&response).unwrap();
-                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", body.len()).unwrap();
+                let body = cec_api::checkpoints::encode(
+                    cec_api::checkpoints::Operation::Stream {
+                        from_height,
+                        limit: 1,
+                    },
+                    Ok(s23_test_page(from_height, 1, from_height + 1)),
+                )
+                .unwrap();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", cec_api::checkpoints::MEDIA_TYPE, body.len()).unwrap();
                 stream.write_all(&body).unwrap();
             }
             requests
@@ -1858,3 +2001,11 @@ mod inner_limit_tests {
         fs::remove_dir(directory).unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "runtime_history_checkpoint_tests.rs"]
+mod checkpoint_tests;
+
+#[cfg(test)]
+#[path = "runtime_history_transport_tests.rs"]
+mod transport_tests;

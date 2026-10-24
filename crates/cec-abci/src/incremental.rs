@@ -19,6 +19,9 @@ use std::{
     time::Instant,
 };
 
+#[cfg(test)]
+mod frames_genuine_tests;
+
 fn storage<T>(result: page_store::Result<T>) -> Result<T, ReplayError> {
     result.map_err(|_| ReplayError::ProtectedState)
 }
@@ -451,6 +454,11 @@ pub fn begin_history_recovery(
     let data = recovery
         .continuation()
         .map_err(|_| ReplayError::ProtectedState)?;
+    let target = recovery
+        .reconstruction_target()
+        .map_err(|_| ReplayError::ProtectedState)?;
+    let parent = PagedStateDescriptor::decode(&data.paged_descriptor)?;
+    parent.check_reconstruction_target(&target)?;
     let RestoredPublic {
         ledger,
         prefix,
@@ -962,6 +970,7 @@ pub fn bootstrap_with_cancel(
         None,
     )
 }
+
 /// Timing DATA only; this neither creates nor substitutes replay authority.
 pub struct GenesisImportObservation {
     pub started: Instant,
@@ -1280,7 +1289,8 @@ impl JointRecoveryFailure {
                 ReplayError::Native(source) => {
                     100 + match source {
                         crate::native::NativeError::Io(_) => 1,
-                        crate::native::NativeError::Encoding(_) => 2,
+                        crate::native::NativeError::Encoding(_)
+                        | crate::native::NativeError::Protocol => 2,
                         crate::native::NativeError::BinaryPin => 3,
                         crate::native::NativeError::Limit => 4,
                         crate::native::NativeError::Rejected => 5,
@@ -1493,6 +1503,29 @@ impl GuardedRecoveryReplay {
     }
 }
 
+fn validate_reconstruction_target(
+    genesis: &ApplicationGenesis,
+    retained: &joint_head::RetainedReplay,
+) -> Result<PagedStateDescriptor, ReplayError> {
+    if <Id>::from(Sha256::digest(&retained.paged_descriptor)) != retained.paged_descriptor_sha {
+        return Err(ReplayError::ProtectedState);
+    }
+    let target = PagedStateDescriptor::decode(&retained.paged_descriptor)?;
+    if target.context() != genesis.ledger().context()
+        || target.genesis() != genesis.ledger().genesis_hash()
+        || target.swap_root().is_some() != genesis.ledger().descriptor().swaps_enabled()
+        || target.height() != retained.height
+        || target.state_hash() != retained.app_hash
+        || target.encode()? != retained.paged_descriptor
+    {
+        return Err(ReplayError::ProtectedState);
+    }
+    let evidence = Root::decode(&retained.block_evidence_descriptor)
+        .map_err(|_| ReplayError::ProtectedState)?;
+    check_retained_root_bindings(&target, &evidence, retained)?;
+    Ok(target)
+}
+
 /// Verify recovered owner-authenticated joint DATA against independent genuine
 /// public history. No caller-provided projection or expected replay flag exists.
 pub fn recover_joint_with_cancel(
@@ -1536,6 +1569,8 @@ pub fn recover_joint_with_cancel(
         Ok((lease, retained, expected_prefix, basis))
     })()
     .map_err(|source| recovery_failure(JointRecoveryStage::Basis, source))?;
+    validate_reconstruction_target(genesis, &retained)
+        .map_err(|source| recovery_failure(JointRecoveryStage::Basis, source))?;
     let completed = full_from_genesis(
         genesis,
         new_public_directory,
@@ -1688,6 +1723,7 @@ fn repair_with_cancel_inner(
         context: genesis.ledger().context(),
         genesis_hash: genesis.ledger().genesis_hash(),
     };
+    validate_reconstruction_target(genesis, &retained)?;
     let completed = full_from_genesis(
         genesis,
         new_public_directory,

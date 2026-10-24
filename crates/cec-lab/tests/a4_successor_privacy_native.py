@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fixed genuine memo payment; capture is not native/privacy acceptance."""
 from __future__ import annotations
-import base64, hashlib, http.client, importlib.util, json, os, re, signal, stat, sys, time
+import base64, hashlib, http.client, importlib.util, json, os, re, signal, stat, sys, time, types
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[3]
 SELF='crates/cec-lab/tests/a4_successor_privacy_native.py'
@@ -166,7 +166,7 @@ def validate_authority(value, plan, freezes, B, run=None):
     need(type(value) is dict and set(value) == fields and value["schema"] == AUTHORITY_SCHEMA
          and value["state"] == "REVIEWED_COMPONENT_PASS_NATIVE_NOT_RUN", "PRIVACY_AUTHORITY_SCHEMA")
     need(type(value["source_commit"]) is str and re.fullmatch("[0-9a-f]{40}", value["source_commit"])
-         and type(value["source_sha256"]) is dict and {SELF, HELPER} <= value["source_sha256"].keys()
+         and type(value["source_sha256"]) is dict and {SELF, HELPER, "scripts/cec_checkpoints.py"} <= value["source_sha256"].keys()
          and all(type(k) is str and not Path(k).is_absolute() and ".." not in Path(k).parts and digest(v)
                  for k, v in value["source_sha256"].items())
          and value["source_sha256"] == freezes["source_sha256"], "PRIVACY_FULL_SOURCE_BINDING")
@@ -281,8 +281,7 @@ def api_shape(operation,value,context):
         'get_health':{'ready','height','state_hash_hex','config_hash_hex','profile_id_hex','signing_halted','reserve_count','reserve_budget','durable_sequence','backlog','payment_backlog','verification_active','verification_queued','version','version_hashes','disk','minimum_free_disk_bytes'},
         'submit_payment':{'tx_id_hex','status','receipt_b64','checkpoint_height','last_error'},
         'get_payment_status':{'tx_id_hex','status','receipt_b64','checkpoint_height','last_error'},
-        'get_artifact':{'tx_id_hex','kind','artifact_b64'},
-        'get_checkpoint':{'height','block_json_b64','commit_json_b64','replay'}}
+        'get_artifact':{'tx_id_hex','kind','artifact_b64'}}
     need(operation in expected and set(d)==expected[operation],'PRIVACY_API_OPERATION_FIELDS')
     if operation=='get_network':
         need(d['mode']=='cec'and all(d[key]==context[key]for key in('network_id_hex','config_hash_hex','profile_id_hex')),'PRIVACY_NETWORK_CONTEXT')
@@ -301,7 +300,6 @@ def api_shape(operation,value,context):
     if operation=='get_payment_status':
         need(d['status']in('PENDING_UNKNOWN','FINAL_NOT_YET_SPENDABLE','CHECKPOINTED')and d['last_error']is None,'PRIVACY_PAYMENT_STATUS')
     if operation=='get_artifact':need(d['kind']=='receipt'and type(d['artifact_b64'])is str and d['artifact_b64'],'PRIVACY_REAL_RECEIPT')
-    if operation=='get_checkpoint':need(d['height']==context['height'],'PRIVACY_CHECKPOINT_HEIGHT')
     amount_context(value)
 
 def probe(job):
@@ -311,8 +309,8 @@ def probe(job):
     operation=job['operation'];allowed={'get_network','get_health','get_metrics','submit_payment','get_payment_status','get_artifact','get_checkpoint','malformed','unauthenticated_metrics'}
     need(operation in allowed and type(job['parameters'])is dict,'PRIVACY_PROBE_OPERATION')
     host,port=job['address'].rsplit(':',1);need(host=='127.0.0.1'and port.isdecimal()and 0<int(port)<65536,'PRIVACY_LOOPBACK_ONLY')
-    context=job['context'];need(type(context)is dict and {'run_directory','run_id','network_id_hex','config_hash_hex','profile_id_hex','matrix_source_sha256'}<=set(context)
-        and set(context)<={'run_directory','run_id','network_id_hex','config_hash_hex','profile_id_hex','matrix_source_sha256','tx_id_hex','height'},'PRIVACY_PROBE_EXACT_CONTEXT')
+    context=job['context'];need(type(context)is dict and {'run_directory','run_id','network_id_hex','config_hash_hex','profile_id_hex','matrix_source_sha256','checkpoint_source_sha256'}<=set(context)
+        and set(context)<={'run_directory','run_id','network_id_hex','config_hash_hex','profile_id_hex','matrix_source_sha256','checkpoint_source_sha256','tx_id_hex','height'},'PRIVACY_PROBE_EXACT_CONTEXT')
     run=Path(context['run_directory']);need(run.parent==ROOT/'.local/runs' and run.resolve(strict=True)==run,'PRIVACY_PROBE_RUN_SCOPE')
     runtime=run/'evidence'/('concurrent-'+CASE)/'runtime'
     for key in('raw_output','summary_output'):
@@ -338,10 +336,26 @@ def probe(job):
         need(response.status==200 and 0<len(raw)<=MAX_JSON,'PRIVACY_RAW_RESPONSE_BOUND')
         if token is not None:
             material=token.encode();need(not any(p in raw for p in(material,material.hex().encode(),base64.b64encode(material))),'PRIVACY_TOKEN_ECHO')
-        value=parse(raw);api_shape(operation,value,job['context'])
+        if operation=='get_checkpoint':
+            path='scripts/cec_checkpoints.py'
+            helper_raw=read(ROOT/path,private=False)
+            need(hashlib.sha256(helper_raw).hexdigest()==context['checkpoint_source_sha256'],
+                 'PRIVACY_CHECKPOINT_SOURCE')
+            codec=types.ModuleType('privacy_current_checkpoints')
+            codec.__file__=str(ROOT/path)
+            exec(compile(helper_raw,codec.__file__,'exec'),codec.__dict__)
+            checkpoint=codec.data(raw,{'operation':operation,**job['parameters']},response.headers)
+            need(checkpoint.height==context['height'],'PRIVACY_CHECKPOINT_HEIGHT')
+            # The raw binary body above is the privacy scan input. This is only
+            # a compact capture summary, with no native payload conversion.
+            available=True;data={'height':checkpoint.height,'block_bytes':len(checkpoint.block),
+                'commit_bytes':len(checkpoint.commit)}
+        else:
+            value=parse(raw);api_shape(operation,value,job['context'])
+            available=value['ok'];data=value['data']
         new(Path(job['summary_output']),encoded({'schema':'cec-a4-privacy-api-capture-v1','status':'PASS',
             'operation':operation,'raw_response':ref(job['raw_output']),'bytes':len(raw),'amount_context':'PASS',
-            'available':value['ok'],'data':value['data']}))
+            'available':available,'data':data}))
     finally:connection.close()
     print('PRIVACY_API_CAPTURE_PASS')
 
@@ -420,6 +434,7 @@ class NativePrivacySession:
             'status':'RUNNING','performance_population':False,'native_gate_promotion':False,'stages':{}}
         self.context={'run_directory':str(run.path),'run_id':run.manifest['run_id'],
             'matrix_source_sha256':self.authority['source_sha256']['scripts/cec-api-matrix.py'],
+            'checkpoint_source_sha256':self.authority['source_sha256']['scripts/cec_checkpoints.py'],
             'network_id_hex':run.manifest['network_id_hex'],'config_hash_hex':run.manifest['config_hash_hex'],'profile_id_hex':run.manifest['profile_id_hex']}
         for key in('sender_config','recipient_config','payment_request'):
             raw=bound(declaration[key]);p=Path(declaration[key]['path'])

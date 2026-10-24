@@ -22,7 +22,7 @@ import time
 import types
 
 SELF = Path(__file__).resolve()
-BASE_SHA = 'a292d81cd9f2ee98c03328eebec6626c407c975cd0478e8f3b8b12fdb04de324'
+BASE_SHA = '87e0a1fe37599b483d873fe1f8c5a16888f4d477b61db7463e3f5abf0f60d2ea'
 PINS = {'cec-net-delivery-gate.py': '99b2904bbb580c45508df1cb6908e570895c75a2a83374c96ae9f02be7326cda',
         'cec-publication-delivery-adapter.py': '448797f0d4097ce42e816ee808f4c073b3a4b30b4dfd08039c4710092f3de8d1',
         'cec-publication-recovery-observer.py': '338af44c866ebae4c0a77a360d2b9214a2c9c3be0309d408b98dbcfb7543d741',
@@ -30,11 +30,11 @@ PINS = {'cec-net-delivery-gate.py': '99b2904bbb580c45508df1cb6908e570895c75a2a83
 ORIGINAL = 'crates/cec-lab/tests/publication_availability.py'
 FIXTURE_VALIDATOR = 'crates/cec-lab/tests/ironwood_publication_conflict.py'
 HELD_INPUTS = {ORIGINAL: '10bb587e5924850ff0be8c474386c502f797772779828e089fbb8f81edf725cb',
-    FIXTURE_VALIDATOR: '83fbd358cdf3e3c71a0b09f46f0429b2061f0edb5769601dab5fbcba24788559'}
+    FIXTURE_VALIDATOR: '1c8cca6274a31eb0705a6dff7b6dd671ab797590fa6d22a82a3be4b928d9e734'}
 COLLECTOR_INPUTS = {
     'scripts/cec-collector-loss-lifecycle.py': '9c2d561d9fb0e43ab79b4886af953c4d9e19205b676fee56a7332bed8d47c3e7',
     'scripts/cec-collector-loss-restart.py': 'f8ea0c274ae0670d6d6a302601abdc704a2bee26da48e2d97c7bc25ad988ffcb',
-    'scripts/cec-collector-loss-session.py': '7f817bb9df02936cb90ef3e37b26ac78b82f95a51b5664e7dff80a45b149fa98',
+    'scripts/cec-collector-loss-session.py': '3ec433999aad0ba96aa57c24ac8f950028b5c82d6a4f8218351dcc0606cf94a0',
     'scripts/cec-publication-collector-client.py': 'effffbcdb4666e3e3adf87d4652ed9c04f3a55a6557a9ccb4799a8f17a2a9e4c'}
 CASE_SCHEMAS = {
     'cec-publication-namespace-template-v1': ('cec-publication-namespace-freeze-v1', 'publication-r1'),

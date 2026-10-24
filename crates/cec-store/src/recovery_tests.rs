@@ -63,7 +63,14 @@ fn recovery_journal_bound_accounts_for_actual_prepare_and_commit_frames() {
             b"bounded-recovery-test",
             vec![0x53; length],
         )];
+        let records = codec::CheckedRecords::new(records).unwrap();
+        let before = guard.len().unwrap();
         let projected = guard.projected_len(&records).unwrap();
+        assert_eq!(projected - before, records.encoded_len() + 190);
+        assert_eq!(
+            records.encoded_len(),
+            codec::encode_records(records.records()).unwrap().len() as u64
+        );
         guard.prepare(&records).unwrap();
         assert!(guard.len().unwrap() < projected);
         guard.commit().unwrap();

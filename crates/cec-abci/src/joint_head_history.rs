@@ -191,6 +191,21 @@ impl OpenedHistoryRecovery {
             height: self.target.record.height,
         })
     }
+    /// Authenticated prospective target DATA under this exact recovery scope.
+    /// This accessor grants no replay or selection authority.
+    pub(crate) fn reconstruction_target(
+        &self,
+    ) -> Result<cec_ledger::paged_state::PagedStateDescriptor> {
+        self.scope.check()?;
+        let target = cec_ledger::paged_state::PagedStateDescriptor::decode(
+            &self.target.record.paged_descriptor,
+        )
+        .map_err(|_| Error::Corrupt)?;
+        if target.encode().map_err(|_| Error::Corrupt)? != self.target.record.paged_descriptor {
+            return Err(Error::Corrupt);
+        }
+        Ok(target)
+    }
     pub(crate) fn continuation(&self) -> Result<RetainedReplay> {
         self.scope.check()?;
         self.inner.replay_data_unchecked()

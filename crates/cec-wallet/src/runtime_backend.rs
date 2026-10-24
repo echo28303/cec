@@ -691,9 +691,13 @@ fn add_history(total: &mut HistoryWork, next: HistoryWork) -> Result<(), ActorEr
         .requests_attempted
         .checked_add(next.requests_attempted)
         .ok_or(ActorError::Counter)?;
-    total.response_json_bytes = total
-        .response_json_bytes
-        .checked_add(next.response_json_bytes)
+    total.checkpoint_response_body_bytes = total
+        .checkpoint_response_body_bytes
+        .checked_add(next.checkpoint_response_body_bytes)
+        .ok_or(ActorError::Counter)?;
+    total.checkpoint_responses = total
+        .checkpoint_responses
+        .checked_add(next.checkpoint_responses)
         .ok_or(ActorError::Counter)?;
     total.block_bytes_downloaded = total
         .block_bytes_downloaded
@@ -1429,7 +1433,7 @@ impl RuntimeBackend {
             "elapsed_ns":u64::try_from(self.report_origin.elapsed().as_nanos()).ok(),
             "scope":"current process; component counters include selected and unselected operations within their actual lifetimes",
             "physical_disk_bytes":null,"physical_disk_bytes_reason":"application reads and writes do not expose physical device IO",
-            "history":fields_json!(history;requests_attempted,response_json_bytes,block_bytes_downloaded,commit_bytes_downloaded,
+            "history":fields_json!(history;requests_attempted,checkpoint_response_body_bytes,checkpoint_responses,block_bytes_downloaded,commit_bytes_downloaded,
                 files_written,bytes_written,file_sync_attempts,directory_sync_attempts),
             "control_failed_jobs":self.work.control_failed_jobs,
             "scan_chunks_completed":self.work.scan_chunks_completed,"scan_elapsed_ns":self.work.scan_elapsed_ns,
@@ -3911,6 +3915,31 @@ mod tests {
         next.requests_attempted = 1;
         assert!(add_history(&mut total, next).is_err());
         assert_eq!(total.requests_attempted, u64::MAX);
+    }
+    #[test]
+    fn checkpoint_counters_aggregate_and_refuse_overflow() {
+        let mut total = HistoryWork::default();
+        let next = HistoryWork {
+            checkpoint_response_body_bytes: 100,
+            checkpoint_responses: 2,
+            ..Default::default()
+        };
+        add_history(&mut total, next).unwrap();
+        assert_eq!(
+            (
+                total.checkpoint_response_body_bytes,
+                total.checkpoint_responses
+            ),
+            (100, 2)
+        );
+        for field in 0..2 {
+            let mut total = HistoryWork::default();
+            match field {
+                0 => total.checkpoint_response_body_bytes = u64::MAX,
+                _ => total.checkpoint_responses = u64::MAX,
+            };
+            assert!(add_history(&mut total, next).is_err());
+        }
     }
     #[test]
     fn backwards_and_forwards_boot_clock_rebase_preserves_bounded_retries() {

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """P1 supervisor regressions using synthetic metadata; no native/crypto claims."""
+import checkpoint_fixture as CF
 from contextlib import ExitStack
 import ast
 import importlib.machinery
@@ -761,7 +762,7 @@ class HarnessTests(unittest.TestCase):
             run.start = Mock(side_effect=start)
             def request(_address, body, **_):
                 height = body['height']
-                return dict(height=height, replay={'state_hash_hex':('b' if height == 1 else 'a')*64})
+                return CF.checkpoint(height,metadata=CF.replay(state='b' if height == 1 else 'a'))
             lab = types.SimpleNamespace(subprocess=p1.subprocess, request=request)
             row = dict(tx_id_hex='c'*64, sha256='d'*64)
             summary = dict(image_sha256=p1.sha(image)); error = None
@@ -1174,14 +1175,14 @@ class RecheckProbeTests(unittest.TestCase):
             node['health'].update(height=13,state_hash_hex='c'*64)
         run=types.SimpleNamespace(status=lambda:status,manifest={'validators':[dict(api_address='synthetic') for _ in range(9)]})
         block=dict(result={'block':{'header':{'height':'13'},'data':{'txs':None}}})
-        reply=dict(height=13,replay={'root_hex':'b'*64,'tree_size':32},block_json_b64=p1.base64.b64encode(p1.encode(block)).decode())
+        reply=CF.checkpoint(13,p1.encode(block),metadata=CF.replay(root='b',tree_size=32))
         lab=types.SimpleNamespace(request=Mock(return_value=reply))
         identity=p1.recheck_head(lab,run,verified)
         self.assertEqual(identity,dict(root_hex='b'*64,tree_size=32,spent_count=16,issued_atomic='1000',burned_atomic='15'))
         self.assertEqual(lab.request.call_count,9)
-        for update,code in [({'replay':{'root_hex':'d'*64,'tree_size':32}},'RECHECK_APPLICATION_STATE_CHANGED'),
-                            ({'block_json_b64':p1.base64.b64encode(p1.encode(dict(result={'block':{'header':{'height':'13'},'data':{'txs':['public tx']}}}))).decode()},'RECHECK_NONEMPTY_EXTENSION')]:
-            lab.request.return_value={**reply,**update}
+        for update,code in [({'replay':CF.replay(root='d',tree_size=32)},'RECHECK_APPLICATION_STATE_CHANGED'),
+                            ({'block':p1.encode(dict(result={'block':{'header':{'height':'13'},'data':{'txs':['public tx']}}}))},'RECHECK_NONEMPTY_EXTENSION')]:
+            lab.request.return_value=reply._replace(**update)
             with self.assertRaisesRegex(p1.Refused,'^'+code+'$'):
                 p1.recheck_head(lab,run,verified)
         for height,halted in ((11,False),(45,False),(13,True)):
@@ -1234,8 +1235,7 @@ class RecheckProbeTests(unittest.TestCase):
         run=types.SimpleNamespace(status=lambda:status,manifest={'validators':[dict(api_address='synthetic') for _ in range(9)]})
         for malformed in ({'result':None},{'result':{'block':None}},
                           {'result':{'block':{'header':None,'data':{'txs':None}}}}):
-            reply=dict(height=13,replay={'root_hex':'b'*64,'tree_size':32},
-                       block_json_b64=p1.base64.b64encode(p1.encode(malformed)).decode())
+            reply=CF.checkpoint(13,p1.encode(malformed),metadata=CF.replay(root='b',tree_size=32))
             lab=types.SimpleNamespace(request=Mock(return_value=reply))
             with self.assertRaisesRegex(p1.Refused,'^RECHECK_EMPTY_BLOCK_SHAPE$'):
                 p1.recheck_head(lab,run,verified)

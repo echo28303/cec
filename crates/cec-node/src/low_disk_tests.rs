@@ -219,16 +219,17 @@ fn durable_vote(writer: &DurableWriter, payment: &[u8], rc: Option<&[u8]>) -> Te
 }
 
 async fn dry_run(node: &Arc<Node>, payment: &[u8], tx: Id) -> TestResult {
-    let data = node
-        .clone()
-        .api(
-            Request::DryRun {
-                payment_b64: cec_api::encode(payment),
-            },
-            None,
-        )
-        .await
-        .into_result()?;
+    let data = crate::assert_json_response(
+        node.clone()
+            .api(
+                Request::DryRun {
+                    payment_b64: cec_api::encode(payment),
+                },
+                None,
+            )
+            .await,
+    )
+    .into_result()?;
     assert_eq!(data["status"], "VALID_NOT_RESERVED");
     assert_eq!(data["tx_id_hex"], hex::encode(tx));
     Ok(())
@@ -251,17 +252,18 @@ async fn retained_reads(
     .zip(artifacts)
     .enumerate()
     {
-        let data = node
-            .clone()
-            .api(
-                Request::GetArtifact {
-                    tx_id_hex: hex::encode(tx),
-                    kind,
-                },
-                None,
-            )
-            .await
-            .into_result()?;
+        let data = crate::assert_json_response(
+            node.clone()
+                .api(
+                    Request::GetArtifact {
+                        tx_id_hex: hex::encode(tx),
+                        kind,
+                    },
+                    None,
+                )
+                .await,
+        )
+        .into_result()?;
         assert!(cec_api::decode(data["artifact_b64"].as_str().unwrap(), max)? == expected);
         let mut body = tx.to_vec();
         body.push(index as u8 + 1);
@@ -271,16 +273,17 @@ async fn retained_reads(
         assert_eq!(found, 1);
         assert!(actual == expected);
     }
-    let data = node
-        .clone()
-        .api(
-            Request::GetPaymentStatus {
-                tx_id_hex: hex::encode(tx),
-            },
-            None,
-        )
-        .await
-        .into_result()?;
+    let data = crate::assert_json_response(
+        node.clone()
+            .api(
+                Request::GetPaymentStatus {
+                    tx_id_hex: hex::encode(tx),
+                },
+                None,
+            )
+            .await,
+    )
+    .into_result()?;
     assert_eq!(
         data["status"],
         if checkpointed {
@@ -640,10 +643,7 @@ async fn case(readiness_handoff: bool) -> TestResult {
         submitted.try_recv(),
         Err(mpsc::error::TryRecvError::Empty)
     ));
-    let health = node
-        .clone()
-        .api(Request::GetHealth, None)
-        .await
+    let health = crate::assert_json_response(node.clone().api(Request::GetHealth, None).await)
         .into_result()?;
     assert_eq!(health["disk"]["status"], "AVAILABLE");
     assert!(health["disk"]["available_bytes"].as_u64().unwrap() < minimum);
@@ -782,15 +782,17 @@ async fn case(readiness_handoff: bool) -> TestResult {
     );
     retained_reads(&node, tx, artifacts, true).await?;
     assert_eq!(
-        node.clone()
-            .api(
-                Request::DryRun {
-                    payment_b64: cec_api::encode(&payment)
-                },
-                None
-            )
-            .await
-            .code,
+        crate::assert_json_response(
+            node.clone()
+                .api(
+                    Request::DryRun {
+                        payment_b64: cec_api::encode(&payment)
+                    },
+                    None
+                )
+                .await
+        )
+        .code,
         Some(Code::AlreadyCheckpointed)
     );
     assert!(durable_view(&node.writer, &config.identity, tx, &nfs)? == checkpointed);

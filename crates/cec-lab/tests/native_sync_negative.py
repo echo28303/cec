@@ -26,7 +26,7 @@ import uuid
 ROOT = Path(os.environ.get('CEC_LAB_REPOSITORY', str(Path(__file__).resolve().parents[3]))).resolve()
 os.environ['CEC_LAB_REPOSITORY'] = str(ROOT)
 sys.dont_write_bytecode = True
-POSITIVE = '6cd2436b0da057811f64249ebfefd2aed22e12bba52a41cf1225afbff10f8b46'
+POSITIVE = '8704b283f1877741c9a87af7385b61e288b9b063a95e7b00ca6209990effbfb8'
 PLAN = 'fd4ca0ddc93a42b5d2691f2cf63ae320914cf739d163aeb78c1a46a54bffe182'
 RAM_GUARD = '02e195c7c7c73809277ff6ebbda04a5ac59ef3b06a69301e4788292575f06228'
 _base_path = ROOT / 'crates/cec-lab/tests/native_sync.py'
@@ -388,9 +388,12 @@ class Experiment(base.Experiment):
                 # The inherited transport retains every response, enforces
                 # the original HTTP count/byte limits and fixed /v0 route.
                 value, raw = self.http(operator['api_address'], payload, limit, native=False)
-                require(isinstance(value, dict) and set(value) == {'ok', 'data', 'code'}
-                        and type(value['ok']) is bool, 'API_ENVELOPE')
-                busy = value['ok'] is False and value['data'] is None and value['code'] == 'BUSY'
+                if operation == 'get_checkpoint':
+                    busy = value.code == 'BUSY'
+                else:
+                    require(isinstance(value, dict) and set(value) == {'ok', 'data', 'code'}
+                            and type(value['ok']) is bool, 'API_ENVELOPE')
+                    busy = value['ok'] is False and value['data'] is None and value['code'] == 'BUSY'
                 self.read_observation_attempts.append({'http_call': self.calls, 'operation': operation,
                     'response_sha256': hashlib.sha256(raw).hexdigest(), 'busy': busy,
                     'elapsed_seconds': time.monotonic() - self.budget.started})
@@ -400,6 +403,8 @@ class Experiment(base.Experiment):
                 if busy:
                     time.sleep(min(0.02, max(0, until - time.monotonic())))
                     continue
+                if operation == 'get_checkpoint':
+                    return value.require_page().checkpoints[0]
                 if expected_error is not None:
                     require(value['ok'] is False and value['data'] is None
                             and value['code'] == expected_error, 'EXPECTED_API_REFUSAL')
@@ -555,7 +560,7 @@ class Experiment(base.Experiment):
             health = self.health(self.target, may_be_unready=True)
             if health['ready'] and health['height'] >= self.first_checkpoint_height:
                 checkpoint = self.api(self.target, {'operation': 'get_checkpoint', 'height': self.first_checkpoint_height})
-                require(checkpoint['replay'] == self.first_checkpoint, 'ACTUAL_ABCI_COMMIT_ROOT_AND_HASH_CATCHUP')
+                require(checkpoint.replay == self.first_checkpoint, 'ACTUAL_ABCI_COMMIT_ROOT_AND_HASH_CATCHUP')
                 break
             require(time.monotonic() - started < 60, 'SEPARATE_CLEANUP_RECOVERY_BOUND')
             if not cleanup:
@@ -581,7 +586,7 @@ class Experiment(base.Experiment):
         require(self.retained_artifacts('cleanup' if cleanup else 'probe-catchup') == self.old_artifacts,
                 'OLD_CEC_ARTIFACTS_CHANGED_AFTER_SYNC')
         result = {'cleanup_only': cleanup, 'duration_seconds': time.monotonic() - started,
-                  'native_transfer': transfer, 'caught_up_checkpoint': checkpoint['replay'],
+                  'native_transfer': transfer, 'caught_up_checkpoint': {'state_hash_hex':checkpoint.replay.state_hash.hex(),'root_hex':checkpoint.replay.root.hex(),'tree_size':checkpoint.replay.tree_size,'engine_block_hash_hex':checkpoint.replay.engine_block_hash.hex()},
                   'second_transaction_submitted_after_catchup': False}
         self.save('cleanup-recovery.json' if cleanup else 'probe-ordinary-catchup.json', result)
         return result
@@ -604,14 +609,14 @@ class Experiment(base.Experiment):
 
     def negative_replay(self):
         first = self.fixture('replay', history_directory=str(self.first_history), history_height=self.first_checkpoint_height)
-        require(all(first['ledger'][key] == self.first_checkpoint[key] for key in ['state_hash_hex', 'root_hex', 'tree_size']),
+        require(first['ledger']['state_hash_hex'] == self.first_checkpoint.state_hash.hex() and first['ledger']['root_hex'] == self.first_checkpoint.root.hex() and first['ledger']['tree_size'] == self.first_checkpoint.tree_size,
                 'GENUINE_FIRST_PAYMENT_SIGNED_REPLAY')
         if self.scenario == 'sources-unavailable':
             history, expected = self.collect_history(self.target, self.base_height, 'target-unchanged-prefix')
             target = self.fixture('replay', history_directory=str(history), history_height=self.base_height)
             require(target['ledger']['state_hash_hex'] == self.base_hash
                     and target['ledger']['root_hex'] == self.first['anchor_hex']
-                    and target['native_tip_hex'] == expected['engine_block_hash_hex'], 'UNCHANGED_TARGET_SIGNED_PREFIX')
+                    and target['native_tip_hex'] == expected.engine_block_hash.hex(), 'UNCHANGED_TARGET_SIGNED_PREFIX')
             return {'scope': 'retained genuine quorum T1 replay and live unchanged target prefix; stopped peer heads not queried',
                     'first_payment': first, 'target': target}
         tips = [self.health(op, may_be_unready=True)['height'] for op in self.operators]
@@ -622,8 +627,8 @@ class Experiment(base.Experiment):
         for operator in self.operators:
             history, expected = self.collect_history(operator, height, operator['operator_id'] + '-negative-final')
             replay = self.fixture('replay', history_directory=str(history), history_height=height)
-            require(all(replay['ledger'][key] == expected[key] for key in ['state_hash_hex', 'root_hex', 'tree_size'])
-                    and replay['native_tip_hex'] == expected['engine_block_hash_hex'], 'SIGNED_REPLAY_NODE_HASH')
+            require(replay['ledger']['state_hash_hex'] == expected.state_hash.hex() and replay['ledger']['root_hex'] == expected.root.hex() and replay['ledger']['tree_size'] == expected.tree_size
+                    and replay['native_tip_hex'] == expected.engine_block_hash.hex(), 'SIGNED_REPLAY_NODE_HASH')
             require(all(replay['ledger'][key] == first['ledger'][key]
                         for key in ['root_hex', 'tree_size', 'spent_count', 'burned_atomic']), 'NO_EXTRA_MONETARY_EFFECT')
             results.append(replay)

@@ -2,6 +2,8 @@
 //! Distinct fresh unfunded wallets; isolated loopback HTTP where required.
 //! No live native-network/API calls or original private wallet/signing keys.
 use super::*;
+#[path = "../test-support/checkpoint_records.rs"]
+mod checkpoint_records;
 use crate::runtime_actor::{ActorReport, RuntimeActor};
 use crate::runtime_ipc::ActorMessage;
 use std::sync::{Condvar, mpsc};
@@ -478,7 +480,7 @@ struct SyncCostServer {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 impl SyncCostServer {
-    fn new(history: PathBuf, tip: u64) -> Self {
+    fn new(history: Vec<cec_api::checkpoints::Checkpoint>, tip: u64) -> Self {
         use std::io::{BufRead, BufReader, Read, Write};
         let listener = must(std::net::TcpListener::bind("127.0.0.1:0"), "SYNC_COST_BIND");
         must(listener.set_nonblocking(true), "SYNC_COST_NONBLOCK");
@@ -535,17 +537,26 @@ impl SyncCostServer {
                 let checkpoints = if from_height > tip {
                     vec![]
                 } else {
-                    vec![serde_json::json!({"height":from_height,
-                        "block_json_b64":cec_api::encode(&read_bounded(&history.join(format!("block-{from_height}.json")), 4*1024*1024)),
-                        "commit_json_b64":cec_api::encode(&read_bounded(&history.join(format!("commit-{from_height}.json")), 4*1024*1024))})]
+                    vec![history[(from_height - 1) as usize].clone()]
                 };
-                let response = cec_api::Response::success(
-                    serde_json::json!({"next_height":if checkpoints.is_empty(){from_height}else{from_height+1},"tip_height":tip,"checkpoints":checkpoints}),
+                let next_height = from_height + u64::from(!checkpoints.is_empty());
+                let bytes = must(
+                    cec_api::checkpoints::encode(
+                        cec_api::checkpoints::Operation::Stream {
+                            from_height,
+                            limit: 1,
+                        },
+                        Ok(cec_api::checkpoints::Page {
+                            checkpoints,
+                            next_height,
+                            tip_height: tip,
+                        }),
+                    ),
+                    "SYNC_COST_RESPONSE_CODEC",
                 );
-                let bytes = must(serde_json::to_vec(&response), "SYNC_COST_RESPONSE_CODEC");
-                check(bytes.len() <= 48 * 1024 * 1024, "SYNC_COST_RESPONSE_BOUND");
                 let header = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                    "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                    cec_api::checkpoints::MEDIA_TYPE,
                     bytes.len()
                 );
                 must(
@@ -624,7 +635,19 @@ fn run_sync_cost_retained_from(
     chunk_limit: usize,
 ) -> (serde_json::Value, RuntimeBackend) {
     let mut backend = prepared.unwrap_or_else(|| fixture.migrate_at_height(measured_source));
-    let server = SyncCostServer::new(plan.public_history.clone(), measured_target);
+    // Public fixture setup precedes every measured Sync interval.
+    let records = must(
+        checkpoint_records::verified_records(
+            &fixture.genesis,
+            &plan.observer.path,
+            &plan.engine_genesis.path,
+            &plan.public_history,
+            measured_target,
+            Instant::now() + Duration::from_secs(1800),
+        ),
+        "SYNC_COST_CURRENT_METADATA",
+    );
+    let server = SyncCostServer::new(records, measured_target);
     let cache = plan.output.join(format!("{mode}-download-cache"));
     private_dir(&cache);
     let source = &backend.config;

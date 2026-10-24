@@ -178,10 +178,16 @@ def bounded_public_read(lab, address, body, timeout=5, diagnostics=None):
         with lab.OPENER.open(q,timeout=min(timeout,max(.01,deadline-time.monotonic()))) as response:
             raw=response.read(lab.MAX_RESPONSE+1)
         lab.require(len(raw)<=lab.MAX_RESPONSE,'API_RESPONSE_LIMIT')
-        value=json.loads(raw,object_pairs_hook=lab.pairs)
-        if value.get('ok') is True and value.get('code') is None and isinstance(value.get('data'),dict):
-            return value['data']
-        code=value.get('code')
+        if body['operation']=='get_checkpoint':
+            value=lab.checkpoints.decode(raw,body,response.headers)
+            if value.code is None:
+                return value.require_page().checkpoints[0]
+            code=value.code
+        else:
+            value=json.loads(raw,object_pairs_hook=lab.pairs)
+            if value.get('ok') is True and value.get('code') is None and isinstance(value.get('data'),dict):
+                return value['data']
+            code=value.get('code')
         if diagnostics is not None:
             diagnostics.append(dict(operation=body['operation'],height=body.get('height'),attempt=attempt,
                 code=code if code in ('BUSY','NOT_READY','NOT_FOUND','MALFORMED') else 'API_REJECTED',ts_ns=NS()))

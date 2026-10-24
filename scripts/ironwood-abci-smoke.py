@@ -490,7 +490,8 @@ def checked_input(path, expected, budget):
          and public_lock["verification_key_fingerprint"]["value_hex"] == profile["artifact_sha256"]["verification-key.bin"]
          and public_lock["cargo_lock_sha256"] == profile["artifact_sha256"]["Cargo.lock"], "QUALIFIED_PROFILE_FILES")
     engine, helper, guard = (parse(blobs[name]) for name in ["engine_lock", "observer_lock", "candidate_lock"])
-    need(engine["schema"] == "cec-abci-engine-lock-v0" and helper["schema"] == "cec-native-observer-build-v0"
+    need(engine["schema"] == "cec-abci-engine-lock-v0" and helper["schema"] == "cec-native-observer-build-v1"
+         and helper["replay_protocol"] == "cec-native-observer-frames-v2"
          and helper["status"] == "VERIFIED_LOCAL_BUILD"
          and helper["engine_lock_sha256"] == value["engine_lock"]["sha256"]
          and helper["engine_commit"] == engine["engine"]["commit"]
