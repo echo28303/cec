@@ -297,6 +297,186 @@ fn caller_observation_remaining(budget: Duration, elapsed: Duration) -> Check<Du
         .ok_or("S28_CALLER_OBSERVATION_BUDGET_EXHAUSTED")
 }
 
+fn private_control_prefix(path: &Path, maximum: usize) -> Check<Vec<u8>> {
+    use std::{
+        io::Read,
+        os::unix::fs::{MetadataExt, OpenOptionsExt},
+    };
+    let mut file = check(
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path),
+        "S28_PRIVATE_RECOVERY_PREFIX_OPEN",
+    )?;
+    let metadata = check(file.metadata(), "S28_PRIVATE_RECOVERY_METADATA")?;
+    need(
+        metadata.is_file()
+            && metadata.uid() == unsafe { libc::geteuid() }
+            && matches!(metadata.mode() & 0o7777, 0o600 | 0o400)
+            && metadata.nlink() == 1
+            && metadata.len() >= 32
+            && metadata.len() <= maximum as u64,
+        "S28_PRIVATE_RECOVERY_PREFIX_BOUND",
+    )?;
+    let mut prefix = vec![0; 32];
+    check(
+        file.read_exact(&mut prefix),
+        "S28_PRIVATE_RECOVERY_PREFIX_READ",
+    )?;
+    Ok(prefix)
+}
+
+fn signed_frame_identities(
+    frames: &[crate::wallet_store::pndr_send_store::DeliveryFrames],
+) -> Check<Value> {
+    need(frames.len() == 2, "S28_SIGNED_FRAME_PAIR_COUNT")?;
+    let mut identities = Vec::with_capacity(4);
+    for (output, delivery) in frames.iter().enumerate() {
+        for (purpose, name, bytes) in [
+            (Purpose::Note, "note", &delivery.note),
+            (Purpose::LaterReference, "reference", &delivery.reference),
+        ] {
+            need(
+                check(
+                    cec_crypto::pndr_nd1::parse_frame(bytes, purpose),
+                    "S28_SIGNED_FRAME_PARSE",
+                )?
+                .policy
+                    == cec_crypto::pndr_nd1::EnvelopePolicy::PaddedV2,
+                "S28_SIGNED_FRAME_POLICY",
+            )?;
+            identities.push(json!({"output":output,"purpose":name,"length":bytes.len(),"sha256":hex::encode(Sha256::digest(bytes))}));
+        }
+    }
+    Ok(json!(identities))
+}
+
+/// Compare immutable pending DATA under the existing current lease. Historical
+/// selection reads remain DATA: they cannot restore a writer or native view.
+fn signed_selection_transition(
+    store: &mut WalletStore,
+    command: [u8; 32],
+    baseline: &Value,
+) -> Check<Value> {
+    let old_head = hash(
+        baseline["selected_head"]
+            .as_str()
+            .ok_or("S28_SIGNED_BASELINE_HEAD")?,
+    )?;
+    let old_generation = baseline["private_generation"]
+        .as_u64()
+        .ok_or("S28_SIGNED_BASELINE_GENERATION")?;
+    let current_head = check(store.joint_head(), "S28_SIGNED_CURRENT_HEAD")?
+        .selection_hash()
+        .map_err(|_| "S28_SIGNED_CURRENT_HEAD")?;
+    let current_generation = store.generation();
+    need(
+        old_generation <= current_generation,
+        "S28_SIGNED_SELECTION_REWIND",
+    )?;
+    let mut selection = current_head;
+    let mut generation = current_generation;
+    let mut transitions = 0usize;
+    while selection != old_head {
+        need(
+            transitions < cec_core::pndr_publication::S28Local::MAX_PRIVATE_GENERATIONS
+                && generation > old_generation,
+            "S28_SIGNED_BASELINE_NOT_ANCESTOR",
+        )?;
+        let (_, private, _) = check(
+            check(store.joint_head(), "S28_SIGNED_CURRENT_HEAD")?
+                .retained_private_backup(selection),
+            "S28_SIGNED_RETAINED_SELECTION",
+        )?;
+        need(
+            private.generation == generation && private.source_selection_sha != selection,
+            "S28_SIGNED_SELECTION_CHAIN",
+        )?;
+        selection = private.source_selection_sha;
+        generation = generation
+            .checked_sub(1)
+            .ok_or("S28_SIGNED_SELECTION_CHAIN")?;
+        transitions += 1;
+    }
+    need(
+        generation == old_generation,
+        "S28_SIGNED_BASELINE_GENERATION",
+    )?;
+    let head = check(store.joint_head(), "S28_SIGNED_CURRENT_HEAD")?;
+    let context = head.expected_context().clone();
+    let wallet = head
+        .wallet_identity()
+        .map_err(|_| "S28_SIGNED_CURRENT_WALLET")?;
+    let frozen = check(
+        store.resume_export(old_head, old_generation),
+        "S28_SIGNED_BASELINE_EXPORT",
+    )?;
+    let original = frozen
+        .retained_signed_projection_diagnosed(&context, wallet, command)
+        .map_err(|(stage, error)| {
+            eprintln!("S28_SIGNED_BASELINE stage={stage} class={error}");
+            "S28_SIGNED_BASELINE_DATA"
+        })?;
+    let original: Value = check(
+        serde_json::from_slice(&original),
+        "S28_SIGNED_BASELINE_PROJECTION",
+    )?;
+    let original_pending = json!([
+        original[1],
+        original[2],
+        original[3],
+        original[4],
+        original[5]
+    ]);
+    let current_pending = check(
+        pndr_recovery::retained_pending_projection(store, command),
+        "S28_SIGNED_CURRENT_PROJECTION",
+    )?;
+    let current_pending: Value = check(
+        serde_json::from_slice(&current_pending),
+        "S28_SIGNED_CURRENT_PROJECTION",
+    )?;
+    need(
+        original_pending == current_pending,
+        "S28_SIGNED_IMMUTABLE_MATERIAL_CHANGED",
+    )?;
+    let old_frames: Vec<crate::wallet_store::pndr_send_store::DeliveryFrames> = check(
+        serde_json::from_value(original[4].clone()),
+        "S28_SIGNED_BASELINE_FRAMES",
+    )?;
+    let old_outbox: crate::wallet_store::pndr_send_store::SignedOutboxData = check(
+        serde_json::from_value(original[3].clone()),
+        "S28_SIGNED_BASELINE_OUTBOX",
+    )?;
+    need(
+        baseline["transaction"] == hex::encode(old_outbox.tx)
+            && baseline["native_bytes_sha256"] == hex::encode(Sha256::digest(&old_outbox.bytes)),
+        "S28_SIGNED_BASELINE_CANDIDATE",
+    )?;
+    let current_frames = check(store.pndr_frames(&command), "S28_SIGNED_CURRENT_FRAMES")?
+        .ok_or("S28_SIGNED_CURRENT_FRAMES")?;
+    let original_frames = signed_frame_identities(&old_frames)?;
+    let current_frames = signed_frame_identities(&current_frames)?;
+    need(
+        original_frames == current_frames,
+        "S28_SIGNED_FRAME_BYTES_CHANGED",
+    )?;
+    check(
+        store.check_joint_selection(current_head),
+        "S28_SIGNED_SELECTION_UNCHANGED",
+    )?;
+    Ok(
+        json!({"schema":"cec-pndr-s28-signed-selection-transition-v1",
+        "original_head":hex::encode(old_head),"original_generation":old_generation,
+        "current_head":hex::encode(current_head),"current_generation":current_generation,
+        "authenticated_transitions":transitions,"selected_ancestry_verified":true,
+        "immutable_pending_projection_sha256":hex::encode(Sha256::digest(check(serde_json::to_vec(&original_pending), "S28_SIGNED_PROJECTION_DIGEST")?)),
+        "original_frame_identities":original_frames,"current_frame_identities":current_frames,
+        "immutable_material_unchanged":true,"release_authority":"NONE"}),
+    )
+}
+
 fn signed_resume_material_matches(original: &Value, current: &Value) -> bool {
     [original, current].iter().all(|value| {
         value["schema"] == "cec-pndr-s28-signed-reconciliation-v1"
@@ -314,8 +494,6 @@ fn signed_resume_material_matches(original: &Value, current: &Value) -> bool {
         "workflow_command",
         "native_command",
         "quote_sha256",
-        "selected_head",
-        "private_generation",
         "delivery_frames",
         "exact_received_input",
         "original_client_request_sha256",
@@ -323,6 +501,18 @@ fn signed_resume_material_matches(original: &Value, current: &Value) -> bool {
     ]
     .iter()
     .all(|key| !original[*key].is_null() && original[*key] == current[*key])
+        && current["selection_transition"]["schema"]
+            == "cec-pndr-s28-signed-selection-transition-v1"
+        && current["selection_transition"]["selected_ancestry_verified"] == true
+        && current["selection_transition"]["immutable_material_unchanged"] == true
+        && current["selection_transition"]["original_head"] == original["selected_head"]
+        && current["selection_transition"]["original_generation"] == original["private_generation"]
+        && current["selection_transition"]["current_head"] == current["selected_head"]
+        && current["selection_transition"]["current_generation"] == current["private_generation"]
+        && current["selection_transition"]["original_frame_identities"]
+            == current["frame_identities"]
+        && current["selection_transition"]["current_frame_identities"]
+            == current["frame_identities"]
 }
 fn signed_resume_parent_gate(
     record: &Value,
@@ -1005,6 +1195,15 @@ impl Run {
                         == hex::encode(Sha256::digest(&outbox.bytes)),
                 "S28_SIGNED_RESUME_FINAL_MATERIAL_CHANGED",
             )?;
+            let frames = check(
+                r.wallet.store.pndr_frames(&command),
+                "S28_SIGNED_RESUME_FINAL_FRAMES",
+            )?
+            .ok_or("S28_SIGNED_RESUME_FINAL_FRAMES")?;
+            need(
+                expected["frame_identities"] == signed_frame_identities(&frames)?,
+                "S28_SIGNED_RESUME_FINAL_FRAME_BYTES_CHANGED",
+            )?;
         }
         public_inspection::capture_sender(&self.a, &mut r, n - 1, command)?;
         let intent = check(r.wallet.store.intent_data(&command), "S28_INTENT")?;
@@ -1038,6 +1237,17 @@ impl Run {
 
     fn inspect_bob_signed(
         &self,
+    ) -> (
+        Value,
+        Check,
+        Option<crate::wallet_store::pndr_workflow_store::WorkflowOperation>,
+    ) {
+        self.inspect_bob_signed_against(None)
+    }
+
+    fn inspect_bob_signed_against(
+        &self,
+        baseline: Option<&Value>,
     ) -> (
         Value,
         Check,
@@ -1164,6 +1374,14 @@ impl Run {
             }
             let complete_frames = frame_states.iter().all(|state| *state == "padded_v2");
             report["delivery_frames_complete"] = json!(complete_frames);
+            if complete_frames {
+                let frames = check(
+                    owner.wallet.store.pndr_frames(&operation.native_command),
+                    "S28_BOB_RECONCILE_FRAME_IDENTITIES",
+                )?
+                .ok_or("S28_BOB_RECONCILE_FRAME_IDENTITIES")?;
+                report["frame_identities"] = signed_frame_identities(&frames)?;
+            }
             report["classification"] = json!(if outbox.is_none() {
                 "NO_SIGNED_OUTBOX"
             } else if complete_frames {
@@ -1334,6 +1552,13 @@ impl Run {
             )?;
             need(lock_ok, "S28_BOB_RECONCILE_LOCK_DISPOSITION")?;
             need(complete_frames, "S28_BOB_RECONCILE_PARTIAL_DELIVERY_FRAMES")?;
+            if let Some(baseline) = baseline {
+                report["selection_transition"] = signed_selection_transition(
+                    &mut owner.wallet.store,
+                    operation.native_command,
+                    baseline,
+                )?;
+            }
             retained_operation = Some(operation.clone());
             report["status"] = json!("PASS");
             report["signed_candidate_material_complete"] = json!(true);
@@ -1393,7 +1618,7 @@ impl Run {
             signed_resume_parent_gate(&effects, &original, &classification_sha256),
             "S28_SIGNED_RESUME_PARENT_GATE",
         )?;
-        let (current, inspected, operation) = self.inspect_bob_signed();
+        let (current, inspected, operation) = self.inspect_bob_signed_against(Some(&original));
         save(&self.root.join(format!("{label}-material.json")), &current)?;
         inspected?;
         need(
@@ -1629,17 +1854,158 @@ impl Run {
         self.observe(1, target, true, &label)
     }
 
+    fn effect_descriptor(&self, leg: usize) -> Check<Value> {
+        need((1..=2).contains(&leg), "S28_EFFECT_LEG")?;
+        let submitted = self.root.join(format!("submitted-{leg}.json"));
+        let mut descriptor: Value = match std::fs::symlink_metadata(&submitted) {
+            Ok(_) => check(
+                serde_json::from_slice(&read_private(&submitted, 65536)?),
+                "S28_EFFECT_DESCRIPTOR",
+            )?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && leg == 2 => {
+                let value: Value = check(
+                    serde_json::from_slice(&read_private(
+                        &self.root.join("bob-inclusion-reconciled.json"),
+                        65536,
+                    )?),
+                    "S28_EFFECT_RECONCILED_DESCRIPTOR",
+                )?;
+                need(
+                    value["schema"] == "cec-pndr-s28-verified-inclusion-descriptor-v1"
+                        && value["release_authority"] == "NONE"
+                        && value["inclusion_height"].as_u64().is_some_and(|height| {
+                            height > 0
+                                && value["verified_through"]
+                                    .as_u64()
+                                    .is_some_and(|through| through >= height)
+                        })
+                        && value["sources"]
+                            .as_array()
+                            .is_some_and(|sources| sources.len() == 9),
+                    "S28_EFFECT_RECONCILED_BINDING",
+                )?;
+                value
+            }
+            Err(_) => return Err("S28_EFFECT_DESCRIPTOR"),
+        };
+        let command = descriptor["command"].as_str().ok_or("S28_EFFECT_COMMAND")?;
+        need(api::hex_id(command, 32), "S28_EFFECT_COMMAND")?;
+        hash(
+            descriptor["transaction"]
+                .as_str()
+                .ok_or("S28_EFFECT_TRANSACTION")?,
+        )?;
+        if leg == 2 {
+            let original: Value = check(
+                serde_json::from_slice(&read_private(
+                    &self.root.join("bob-reconcile-signed-01.json"),
+                    65536,
+                )?),
+                "S28_EFFECT_CANDIDATE",
+            )?;
+            need(
+                descriptor["transaction"] == original["transaction"]
+                    && descriptor["command"] == original["workflow_command"],
+                "S28_EFFECT_EXACT_RETAINED_BOB",
+            )?;
+            if descriptor["schema"] == "cec-pndr-s28-verified-inclusion-descriptor-v1" {
+                need(
+                    descriptor["native_bytes_sha256"] == original["native_bytes_sha256"]
+                        && descriptor["native_command"] == original["native_command"],
+                    "S28_EFFECT_EXACT_RETAINED_BOB",
+                )?;
+            }
+            descriptor["native_bytes_sha256"] = original["native_bytes_sha256"].clone();
+            descriptor["native_command"] = original["native_command"].clone();
+        }
+        Ok(descriptor)
+    }
+
+    fn bind_bob_included(&self, target: u64) -> Check {
+        let descriptor = self.effect_descriptor(2)?;
+        need(
+            descriptor["schema"] == "cec-pndr-s28-verified-inclusion-descriptor-v1",
+            "S28_INCLUDED_RECONCILED_SOURCE",
+        )?;
+        let tx = hash(
+            descriptor["transaction"]
+                .as_str()
+                .ok_or("S28_EFFECT_TRANSACTION")?,
+        )?;
+        let config = self.config(2, target, true, true)?;
+        let mut owner = self.published(2, &config)?;
+        let operations = check(
+            owner
+                .wallet
+                .store
+                .pndr_workflow_operations(None, api::MAX_ACTIVITY),
+            "S28_INCLUDED_WORKFLOW",
+        )?;
+        need(
+            operations.len() == 1
+                && descriptor["command"] == hex::encode(operations[0].command)
+                && descriptor["native_command"] == hex::encode(operations[0].native_command),
+            "S28_INCLUDED_EXACT_WORKFLOW",
+        )?;
+        let command = operations[0].native_command;
+        check(
+            self.services(&config)?.advance_history(
+                &mut owner.wallet,
+                &mut owner.view,
+                target,
+                Instant::now() + Duration::from_secs(120),
+            ),
+            "S28_INCLUDED_ADVANCE_HISTORY",
+        )?;
+        let outbox = check(
+            owner.wallet.store.pndr_outbox(&command),
+            "S28_INCLUDED_OUTBOX",
+        )?
+        .ok_or("S28_INCLUDED_OUTBOX")?;
+        need(
+            outbox.tx == tx
+                && descriptor["native_bytes_sha256"] == hex::encode(Sha256::digest(&outbox.bytes))
+                && owner.view.height() == target,
+            "S28_INCLUDED_EXACT_CANDIDATE",
+        )?;
+        let applied = check(owner.view.applied(&tx), "S28_INCLUDED_APPLIED")?
+            .ok_or("S28_INCLUDED_APPLIED")?;
+        need(
+            descriptor["inclusion_height"].as_u64() == Some(applied.0),
+            "S28_INCLUDED_HEIGHT",
+        )?;
+        drop(check(
+            owner.wallet.pndr_inspect_inclusion(
+                &mut owner.view,
+                &self.a.f.genesis.crypto(),
+                command,
+            ),
+            "S28_INCLUDED_NATIVE_INCLUSION",
+        )?);
+        let frames = check(
+            owner.wallet.store.pndr_frames(&command),
+            "S28_INCLUDED_FRAMES",
+        )?
+        .ok_or("S28_INCLUDED_FRAMES")?;
+        let frame_identities = signed_frame_identities(&frames)?;
+        drop(owner);
+        self.capture_checkpointed_sender(2, &config, Some(&json!({"transaction":hex::encode(tx),
+            "native_command":hex::encode(command),"native_bytes_sha256":descriptor["native_bytes_sha256"],
+            "frame_identities":frame_identities})))?;
+        save(
+            &self.root.join("bob-included-control-binding.json"),
+            &json!({
+            "schema":"cec-pndr-s28-included-private-control-binding-v1", "status":"PASS",
+            "effect_source":"bob-inclusion-reconciled.json", "verified_height":target,
+            "actual_inclusion_height":applied.0,"actual_inclusion_index":applied.1,
+            "native_inclusion_verified":true,"private_sender_controls_captured":true,
+            "new_confirm_proof_seal_release":false,"submission_reply_reconstructed":false}),
+        )
+    }
+
     fn observe(&self, n: usize, target: u64, change: bool, label: &str) -> Check {
         let config = self.config(n, target, true, change)?;
-        let parent: Value = check(
-            serde_json::from_slice(&read_private(
-                &self
-                    .root
-                    .join(format!("submitted-{}.json", if change { n } else { n - 1 })),
-                65536,
-            )?),
-            "S28_EFFECT_ID",
-        )?;
+        let parent = self.effect_descriptor(if change { n } else { n - 1 })?;
         let expected_tx = parent["transaction"]
             .as_str()
             .ok_or("S28_EFFECT_ID")?
@@ -1714,18 +2080,7 @@ impl Run {
             .ok_or("S28_PNDR_TARGET_INCLUSION")?;
         let (notes, locks) = check(r.wallet.store.inspection_notes_and_locks(), "S28_NOTES")?;
         if !change {
-            let transaction = check(
-                serde_json::from_slice::<Value>(&read_private(
-                    &self.root.join(format!("submitted-{}.json", n - 1)),
-                    65536,
-                )?),
-                "S28_PARENT_EFFECT",
-            )?;
-            let tx = hash(
-                transaction["transaction"]
-                    .as_str()
-                    .ok_or("S28_PARENT_EFFECT")?,
-            )?;
+            let tx = expected_id;
             let owned = notes
                 .iter()
                 .filter(|note| note.origin == tx && !note.internal)
@@ -1829,14 +2184,8 @@ impl Run {
         Ok(())
     }
     fn accounting(&self, target: u64) -> Check {
-        let first: Value = check(
-            serde_json::from_slice(&read_private(&self.root.join("submitted-1.json"), 65536)?),
-            "S28_FIRST_EFFECT",
-        )?;
-        let second: Value = check(
-            serde_json::from_slice(&read_private(&self.root.join("submitted-2.json"), 65536)?),
-            "S28_SECOND_EFFECT",
-        )?;
+        let first = self.effect_descriptor(1)?;
+        let second = self.effect_descriptor(2)?;
         let txs = [
             hash(first["transaction"].as_str().ok_or("S28_EFFECT_ID")?)?,
             hash(second["transaction"].as_str().ok_or("S28_EFFECT_ID")?)?,
@@ -2131,7 +2480,7 @@ impl Run {
             }
         }
         for endpoint in ["p", "q", "r"] {
-            for serial in 1..=10 {
+            for serial in 1..=cec_core::pndr_publication::S28Local::MAX_PUBLICATIONS {
                 for name in ["capsule", "control"] {
                     let path = self
                         .root
@@ -2141,14 +2490,18 @@ impl Run {
                         .try_exists()
                         .map_err(|_| "S28_PRIVATE_RECOVERY_METADATA")?
                     {
-                        let raw = read_private(&path, 65536)?;
-                        need(raw.len() >= 32, "S28_PRIVATE_RECOVERY_PREFIX")?;
-                        controls.push(raw[..32].to_vec());
+                        controls.push(private_control_prefix(
+                            &path,
+                            cec_core::pndr_publication::Capacity::S28LocalV1.max_object(),
+                        )?);
                     }
                 }
             }
         }
-        need(controls.len() <= 640, "S28_CORPUS_COUNT")?;
+        need(
+            controls.len() <= 256 + 3 * cec_core::pndr_publication::S28Local::MAX_PUBLICATIONS * 2,
+            "S28_CORPUS_COUNT",
+        )?;
         let mut total = 0u64;
         for entry in entries {
             let relative = entry["path"].as_str().ok_or("S28_PUBLIC_SET")?;
@@ -2333,7 +2686,15 @@ fn signed_resume_binds_material_and_preserves_unknown_native_outcome() {
         "delivery_frames":["padded_v2","padded_v2","padded_v2","padded_v2"], "exact_received_input":true,
         "original_client_request_sha256":"request", "original_client_receipt_sha256":"receipt",
     });
-    assert!(signed_resume_material_matches(&candidate, &candidate));
+    let mut current = candidate.clone();
+    current["selected_head"] = json!("successor");
+    current["private_generation"] = json!(33);
+    current["frame_identities"] = json!(["note0", "reference0", "note1", "reference1"]);
+    current["selection_transition"] = json!({"schema":"cec-pndr-s28-signed-selection-transition-v1",
+        "selected_ancestry_verified":true,"immutable_material_unchanged":true,
+        "original_head":"head","original_generation":32,"current_head":"successor","current_generation":33,
+        "original_frame_identities":current["frame_identities"],"current_frame_identities":current["frame_identities"]});
+    assert!(signed_resume_material_matches(&candidate, &current));
     for key in [
         "native_bytes_sha256",
         "workflow_command",
@@ -2343,7 +2704,7 @@ fn signed_resume_binds_material_and_preserves_unknown_native_outcome() {
         "original_client_request_sha256",
         "original_client_receipt_sha256",
     ] {
-        let mut changed = candidate.clone();
+        let mut changed = current.clone();
         changed[key] = json!("different");
         assert!(!signed_resume_material_matches(&candidate, &changed));
     }
@@ -2353,7 +2714,7 @@ fn signed_resume_binds_material_and_preserves_unknown_native_outcome() {
         ("retained_frame_count", json!(3)),
         ("local_verified_prefix_included", json!(true)),
     ] {
-        let mut changed = candidate.clone();
+        let mut changed = current.clone();
         changed[key] = value;
         assert!(!signed_resume_material_matches(&candidate, &changed));
     }
@@ -2411,6 +2772,7 @@ fn native_lifecycle_phase() {
             "bob-send" => run.send(2, target, "bob-send"),
             "bob-reconcile-signed" => run.reconcile_bob_signed(),
             "bob-resume-signed" => run.resume_bob_signed(target),
+            "bob-bind-included" => run.bind_bob_included(target),
             "alice-finish" => run.observe(1, target, true, "alice-finish"),
             "alice-resume-finish" => run.resume_alice_finish(target),
             "bob-receive" => run.observe(2, target, false, "bob-receive"),

@@ -1017,6 +1017,14 @@ pub fn replay_identity(run: &Path, blocks: &Path, height: u64) -> Result<Value> 
         let mut result = result;
         result["accepted_ordinary_tx_ids"] =
             json!(ledger.applied().keys().map(hex::encode).collect::<Vec<_>>());
+        // Positions come from the same authenticated deterministic replay as
+        // the accepted IDs. Consumers must still distinguish a finalized H
+        // from an effect present only in its consumed follow-on block H+1.
+        result["accepted_ordinary_effects"] = json!(
+            ledger.applied().iter().map(|(transaction, (height, index))| {
+                json!({"transaction":hex::encode(transaction),"height":height,"index":index})
+            }).collect::<Vec<_>>()
+        );
         result
     } else {
         result
