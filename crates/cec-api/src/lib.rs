@@ -1,4 +1,4 @@
-//! Bounded loopback JSON envelopes. These bytes are never signed CEC objects.
+//! Bounded JSON envelopes and binary checkpoint DATA; never signed CEC objects.
 //! This crate has no wallet keys, proof witnesses, database, or signing API.
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};

@@ -32,6 +32,7 @@ For each substantial change, briefly record what can be removed or simplified. â
 - Build the smallest complete path that demonstrates the intended behavior across its actual interfaces. Temporary code must still be correct within its stated scope.
 - Fix observed correctness defects and current blockers. Defer speculative scale tuning, exhaustive fault combinations, broad compatibility layers, and framework building until they are needed.
 - Remove obsolete code and its orphaned tests together after checking live callers and retained-state obligations. Never delete a failing test solely to conceal a defect.
+- For replacements in this experimental chain, remove obsolete readers, writers, migration paths, fallback, negotiation, flags and compatibility-only fixtures unless the owner explicitly requests backward compatibility. Unsupported old inputs must fail without conversion or reset. Preserve current monetary, privacy, signing and recovery guarantees and retained historical evidence; plan a coordinated current-format cutover separately.
 - Do not start a future roadmap feature merely to avoid improving the current one. When the future design is uncertain, choose a small reversible implementation and continue.
 - Do not preserve old limits or experimental restrictions as permanent architecture. Change protocol rules through the approved design process; do not silently bypass them to make a run pass.
 

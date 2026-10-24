@@ -1,5 +1,20 @@
 # Current wallet formats
 
+Current checkpoint operations use only CECCHK1 binary responses with original
+native files and mandatory committed replay metadata. Current payment rows use
+only CECPAY02; paged stores use only strict `cec-paged-ledger-v4`, without a
+cutoff or layout policy. JSON checkpoint clients, JSON payment rows and paged
+v1/v2/v3 descriptors are unsupported and never converted or reset. See the
+[current API/storage contract](../../docs/current-data-formats.md) for exact
+bounds, ingress checks and current-format reconstruction requirements.
+
+Experimental replacements remove obsolete code and migrate current callers
+together, without backward compatibility unless the user explicitly requests
+it. Earlier heights in the supported format still require genuine recovery,
+with the original selected head and exact prospective publication bindings.
+A matched executable set and suitable current-format state require a separately
+authorized coordinated cutover; replacing binaries does not upgrade old stores.
+
 S27b prospectively retires pre-Joint wallet serialization, format converters,
 legacy-to-Joint migration, and the direct v1 CLI. Current software opens only
 its supported current encrypted store and exact authenticated context. It never
@@ -38,6 +53,8 @@ loopback member endpoint. It uses the ordinary protected outbox and write-time
 release gates; explicit private/Tor selections retain their own fail-closed
 policy. This is local experimental admission, not public-network activation.
 
+The following S28 status records this branch's fixed C01 baseline; the later
+owner-reported S28 PASS commit is recorded in the [Phase 4 handoff](../../docs/efficiency-phase4.md).
 S28 reached nine genuine native participants but did not qualify its payment
 lifecycle. Its selected full-snapshot capacity was insufficient, and its finite
 signed funding horizon expired with both permitted initializations consumed.

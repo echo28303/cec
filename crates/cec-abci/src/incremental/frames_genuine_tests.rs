@@ -9,7 +9,7 @@ use std::{
 // Exercises the real native and common CEC constructors; no protected selection
 // is minted by this unselected replay comparison.
 #[test]
-#[ignore = "owned signed public fixture and exact immutable observer pair required"]
+#[ignore = "owned signed public fixture and exact immutable observer required"]
 fn genuine_v2_full_suffix_memory_and_paged_replay() {
     let fixture = PathBuf::from(std::env::var_os("CEC_PHASE3_SIGNED_PUBLIC_ROOT").unwrap());
     let helper = PathBuf::from(std::env::var_os("CEC_PHASE3_OBSERVER").unwrap());
@@ -33,17 +33,8 @@ fn genuine_v2_full_suffix_memory_and_paged_replay() {
         cec_crypto::ProfileArtifacts::embedded(),
     )
     .unwrap();
-    if let Some(old) = std::env::var_os("CEC_PHASE3_OLD_OBSERVER") {
-        let mut work = crate::native::VerifierPinWork::default();
-        assert!(matches!(
-            crate::native::NativeProcess::spawn_accounted(Path::new(&old), &[], None, &mut work),
-            Err(crate::native::NativeError::BinaryPin)
-        ));
-        assert_eq!(work.files, 1);
-        assert!(work.bytes > 0);
-    }
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.local/efficiency-phase3/native-replay")
+        .join("../../.local/efficiency-phase4/native-replay")
         .join(format!(
             "{}-{}",
             std::process::id(),
@@ -182,7 +173,7 @@ fn genuine_v2_full_suffix_memory_and_paged_replay() {
         Some(2.into())
     );
     assert_eq!(full_evidence, suffix_evidence);
-    let result = serde_json::json!({"schema":"cec-efficiency-phase3-native-replay-v1","status":"PASS","signed_heights":3,"full_memory":true,"suffix_memory":true,"full_paged":true,"suffix_paged":true,"suffix_old_files_absent":true,"state_hash_hex":hex::encode(expected),"helper_sha256":hex::encode(Sha256::digest(fs::read(&helper).unwrap())),"selection":"NOT_PERFORMED"});
+    let result = serde_json::json!({"schema":"cec-efficiency-phase4-native-replay-v1","status":"PASS","signed_heights":3,"full_memory":true,"suffix_memory":true,"full_paged":true,"suffix_paged":true,"suffix_old_files_absent":true,"state_hash_hex":hex::encode(expected),"helper_sha256":hex::encode(Sha256::digest(fs::read(&helper).unwrap())),"selection":"NOT_PERFORMED"});
     fs::write(
         root.join("results.json"),
         serde_json::to_vec_pretty(&result).unwrap(),

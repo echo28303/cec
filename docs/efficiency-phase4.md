@@ -11,8 +11,10 @@ part of this work. The owner's subsequent S28 PASS notification and main commit
 Detailed commands, exits, source maps, failures and private test evidence remain
 in `.local/efficiency-phase4/`. `BASE-AND-ISOLATION.json` records predecessor
 verification; `STATUS.json` tracks the 20 package criteria. Historical Phase 1–3
-reports remain unchanged. Required P4.2/P4.3 and final integration criteria are
-NOT_RUN until their own implementation and qualification finish.
+reports remain unchanged. The three sequential units are implemented and locally
+qualified. `HANDOFF.json` records final commits, all 20 acceptance results,
+artifact/source identities and exact-tree patch replay. S28 integration remains
+NOT_RUN and requires a separate workspace and its own affected qualification.
 
 ## P4.1 — sole current checkpoint response
 
@@ -105,9 +107,9 @@ Other evidence remains bound to its exact per-run source map. Structural work
 reduction is removal of JSON/base64 production/parsing and projection accounting;
 no latency, TPS, RSS or build-time improvement is claimed.
 
-P4.1 criteria ONE, SIZE, ERR, CALLERS and GENUINE are PASS. Full Phase 4 acceptance
-and compatibility with accepted S28 require the remaining sequential units and
-the later separate integration workspace. Old checkpoint clients are unsupported.
+P4.1 criteria ONE, SIZE, ERR, CALLERS and GENUINE are PASS. Old checkpoint clients
+are unsupported. Compatibility with accepted S28 remains a separate integration
+claim, outside this phase's qualification.
 
 ## P4.2 — sole payment row and paged descriptor
 
@@ -204,4 +206,123 @@ links stayed within each scratch tree and preserved all 237 original fixture
 files, their content/metadata, archives and status/stderr evidence. No secure
 erasure is claimed. `P4.2-QUARANTINE-{INVENTORY,RETIREMENT}.json` records the
 checks, including unrelated host processes whose file descriptors were not
-inspectable. P4.2's six criteria are PASS; P4.3 remains NOT_RUN.
+inspectable. P4.2's six criteria are PASS.
+
+## P4.3 — tooling deletion and final current-format qualification
+
+Removed the optional `CEC_PHASE3_OLD_OBSERVER` executable role. The current
+genuine replay fixture now requires only the current pinned observer. P4.1 had
+already deleted the Go v1-equivalent oracle before its first affected execution;
+the current schema/kind mismatch check, bounded frame walker, raw counts,
+native time/quorum/continuity and process lifecycle remain. Final caller review
+found one active Python sync component still authoring the old checkpoint JSON
+fixture; it now uses the shared binary helper and its selected component passes.
+
+`DELETION-INVENTORY.json` records eight removed groups across runtime, tooling
+and fixtures, with explicit current survivors. Current Comet RPC/native files,
+public schedule input, prefix inspection and observer frames-v2 remain distinct
+contracts. Minimal invalid-version bytes test refusal only. Historical source
+captures remain inert DATA, without compile/import/execute callers. General
+base64, JSON and existing feature gates still serve current operations; no
+dependency has become unused solely through these deletions. All Cargo
+manifests, Cargo.lock, cryptographic profiles and feature defaults are unchanged.
+
+`AGENTS.md`, the README, the wallet current-format guide and
+[`current-data-formats.md`](current-data-formats.md) now state the authorized
+experimental replacement policy: remove obsolete readers, writers, migration,
+fallback and compatibility-only tooling unless the owner explicitly authorizes
+compatibility. Current recovery and monetary/privacy protections still apply.
+
+### Final validation and applicability
+
+| Evidence stem | Result and scope |
+| --- | --- |
+| `p4.3-python-checkpoint-caller` | PASS 1 current sync component under its existing RAM wrapper; no native children |
+| `p4.3-wallet-current-checkpoints` | PASS 36; 2 ignored: current wallet checkpoint module, release `local-fault-tests,pndr-send-candidate` |
+| `p4.3-native-protocol` | PASS 10: current frame/bounds/schema, wrong pins, deadlines, cancellation, exit and reaping |
+| `p4.3-genuine-native-current` | PASS 1: three signed heights, full/suffix memory and current paged replay, exact roots/state/native evidence, no old observer dependency |
+| `p4.3-node-current-build`, `p4.3-archive-verifier-build` | PASS targeted final builds: node `pndr-ledger-candidate`; real verifier `pndr-send-candidate` without local faults |
+| `p4.3-final-node` | PASS 1 using final immutable node test image: actual Node.api serialization, 37 response bodies and application checkpoint; no live HTTP/network claim |
+| `p4.3-final-checkpoint` | PASS 1 using final immutable wallet/observer: both consumers, three signed heights, six exact files, three native/common replays and authenticated tamper refusal |
+| `p4.3-final-history` | PASS 1 using final immutable wallet, Go fixture, observer and real archive verifier: exact archived v4 recovery and current refusal assertions |
+
+Native/ABCI checks use release `local-fault-tests,pndr-local-network-candidate`.
+Rust is 1.98.1; the maintained observer build uses Go 1.27.1. Cargo jobs 4,
+Rayon 2, Go workers 2 and one Rust test thread bound resource use. Per-command
+records include exact argv, environment, source maps, locks, exits and counts.
+P4.3's production Rust change is only an API module documentation line; its
+ABCI change removes the old-observer test branch. The P4.2 genuine selected-head
+repair, full recovery, payment/descriptor and default/swap/PNDR evidence therefore
+remains applicable to byte-identical runtime implementations. The final rebuilt
+node/wallet/verifier images additionally ran the selected checks above. Evidence
+is a composition of these focused runs, not a new complete network campaign.
+
+Final immutable artifact build:
+`d48e3c78389705bd6e86ab7b49e873c8ee9c3bb7f0453713e1b267fa0b354e23`.
+
+| Role | SHA-256 |
+| --- | --- |
+| Wallet test executable | `6a561954812f060d1028240f5ab0d001796911d5d9767d4ba6c7299cdd415eef` |
+| Node test executable | `825e831cd00c63d5560e39d103fae0a99e20365da3a70ac509b4d4456f3f591a` |
+| Real archive verifier | `3b38c286021c9e120c0523af39cba3ae052b109032280495248e282d678e2e0a` |
+| Production Go observer | `89f3cd466167a38caacb5a7fa78183136fd61c98b3a6a76197dddb27c1dfcf51` |
+| Current Go fixture test executable | `1bf0d07090e2eaf637f1b6d8b0bfca94c1bdee816232f623a06beb639be08f10` |
+
+`FINAL-PAIR-{PROVENANCE,ARTIFACTS,PINS}.json` binds these objects, source maps and
+build configurations. The observer object is reused byte-for-byte, not relabeled
+as a new executable. The node and wallet entries are qualification test images,
+not a deployment bundle. Required release integration must build a matched
+deployable node/wallet/observer/archive-verifier/tool set from its accepted tree.
+
+The final historical scenario made five successful real verifier invocations.
+`P4.3-QUARANTINE-{INVENTORY,RETIREMENT}.json` records retirement of their five
+guarded scratch directories and five identity-bearing stdout files, with all
+237 original fixture files and their content/metadata unchanged. Both P4.2 and
+P4.3 scratch sets have zero remaining copied verifier identities. Original test
+wallets, signing/history, archives, status/stderr and failed evidence remain
+private and intact. Owned qualification children exited; no host or S28 process
+was stopped. Uninspectable unrelated host file descriptors are recorded.
+
+Independent final read-only reviews accepted current callers, removal inventory,
+strict ingress, exact recovery, policy and evidence applicability. The Python
+fixture finding was corrected and its selected path rerun. Routing was preserved;
+unexposed actual model/effort/service tier is UNKNOWN. Per-unit review records
+retain reviewer scopes and reviewed hashes.
+
+The two ignored wallet module cases are reported literally: the genuine case was
+selected explicitly; the greater-than-1-GiB structural stress fixture was not run.
+The long M4 fixture, unrelated optional resource-policy qualification, broad fuzz
+or network campaigns, matched performance benchmarks, S28 integration, deployment
+and activation are NOT_RUN. Earlier failed selectors and baseline limitations
+remain in the command indexes. No unresolved failure blocks the 20 required
+Phase 4 criteria. Removed copies/encoders/dispatch and actual current byte counts
+are structural evidence; no latency, TPS, RSS or build-time improvement is claimed.
+The changed Rust test passes formatting and the patch passes whitespace checks.
+The API module's whole-file formatting check reports the same two pre-existing
+assertion layouts at C01 and the final source; this unit changes only its module
+documentation. That scoped baseline formatting failure is retained and left
+unchanged in `P4.3-SOURCE-GATE.json`.
+
+## Integration handoff
+
+The local sequence is P4.1 `c02565225752a007c42c7698914706369f088f75`, P4.2
+`c0a0e956d318111fa3af2ff6dc39526bfad1b79b`, then the P4.3 commit identified in
+`HANDOFF.json`. The three Phase-4-only format patches and `SHA256SUMS` are under
+`.local/efficiency-phase4/patches/`. `PATCH-REPLAY.json` binds each patch and
+verifies ordered replay from C01 to the exact final tree using a separate Git
+index, without changing any checkout. Keep this clean branch, private evidence
+and immutable artifacts intact.
+
+Later integration starts from S28's actual accepted final main HEAD in a separate
+workspace and replays Phase 1, Phase 2, Phase 3 C01 and Phase 4 exactly once.
+`HANDOFF.json` includes every ordered predecessor commit. The observed accepted
+S28 reference is `cb3e39179cdfab6caa47d376031522a11286c932`; it does not move this
+phase's fixed base. Textual overlaps include `AGENTS.md`, `crates/cec-api/src/http.rs`,
+`crates/cec-wallet/src/indexed_store.rs` and `scripts/cec-lab`.
+
+Preserve S28 monetary, privacy and recovery behavior while retaining these
+authorized current formats. Rerun checks invalidated by integration; a clean
+merge is not compatibility evidence. Old checkpoint clients and v1/v2/v3 paged
+stores are unsupported. Replacing binaries does not upgrade old stores; plan a
+coordinated experimental cutover using suitable current-format state. No merge,
+push, PR, deployment, activation or later phase is performed by this handoff.
