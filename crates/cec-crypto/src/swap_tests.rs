@@ -1,4 +1,5 @@
 use super::*;
+use rand_core::RngCore;
 use std::time::Instant;
 
 fn terms() -> SwapPublicTerms {

@@ -426,7 +426,7 @@ fn build_fixture(profile: &CheckedProfile, shape: usize, counts: &mut Counts) ->
     counts.proof_attempts += 1;
     println!("S14_OPERATION PROOF START");
     let proven = unsigned
-        .create_proof(&profile.native.proving_key, &mut rng)
+        .create_proof(profile.native.proving_key(), &mut rng)
         .map_err(|_| "NATIVE_PROOF")?;
     counts.proofs_completed += 1;
     println!("S14_OPERATION PROOF PASS");

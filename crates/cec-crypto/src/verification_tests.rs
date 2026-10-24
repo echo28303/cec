@@ -559,6 +559,7 @@ fn single_entry_larger_than_retention_cap_uses_uncached_complete_job() {
 fn genuine_warm_cache_preserves_complete_native_checks_and_state_rechecks() {
     let c = context();
     let mut crypto = NativeCrypto::checked_new().unwrap();
+    assert!(crypto.proving_key.get().is_none());
     crypto.configure_verification(2, 4).unwrap();
     let root = unverified_anchor_hint(PAYMENT, &c).unwrap().root();
     let payment = crypto.verify_payment(PAYMENT, &c, &[root]).unwrap();
@@ -678,6 +679,7 @@ fn genuine_warm_cache_preserves_complete_native_checks_and_state_rechecks() {
     assert_eq!(crypto.verification_stats().proof_checks, 3);
     assert_eq!(crypto.verification_stats().retained_bytes, retained);
     assert_eq!(crypto.verification_stats().inflight, 0);
+    assert!(crypto.proving_key.get().is_none());
 }
 #[test]
 #[ignore = "genuine native public vectors with simultaneous single-flight positive verification"]

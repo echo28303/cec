@@ -412,7 +412,8 @@ fn native_ironwood_output_versions_and_viewing_scopes() {
 fn native_genesis_payment_respend_and_negative_matrix() {
     let start = Instant::now();
     let crypto = NativeCrypto::new();
-    eprintln!("native fixed keys built in {:?}", start.elapsed());
+    assert!(crypto.proving_key.get().is_none());
+    eprintln!("native verifying key built in {:?}", start.elapsed());
     let sender = generate_spending_key();
     let receiver = generate_spending_key();
     let third = generate_spending_key();
@@ -436,6 +437,7 @@ fn native_genesis_payment_respend_and_negative_matrix() {
             )],
         )
         .unwrap();
+    let first_proving_key = crypto.proving_key.get().unwrap();
     let genesis_verified = crypto.verify_genesis(&genesis, &boot, 0, 100).unwrap();
     assert_eq!(genesis[0], 0x06);
     assert_v3_decryption_domain(
@@ -780,6 +782,7 @@ fn native_genesis_payment_respend_and_negative_matrix() {
             .is_err()
     );
     negative_checks += 1;
+    assert!(std::ptr::eq(first_proving_key, crypto.proving_key()));
     if let Ok(dir) = std::env::var("CEC_PUBLIC_VECTOR_DIR") {
         let dir = std::path::Path::new(&dir);
         fs::create_dir_all(dir).unwrap();
@@ -909,9 +912,40 @@ fn native_genesis_payment_respend_and_negative_matrix() {
 }
 
 #[test]
-#[ignore = "build native fixed keys and verify embedded startup known answers"]
+#[ignore = "build fixed verifier and verify embedded startup known answers"]
 fn native_startup_known_answers() {
-    NativeCrypto::checked_new().unwrap();
+    let crypto = NativeCrypto::checked_new().unwrap();
+    assert!(crypto.proving_key.get().is_none());
+}
+
+#[test]
+#[ignore = "real native key construction, concurrent first use without redundant proofs"]
+fn native_proving_key_initializes_once_per_shared_instance() {
+    let crypto = Arc::new(NativeCrypto::new());
+    let independent = NativeCrypto::new();
+    assert!(crypto.proving_key.get().is_none());
+    let barrier = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let crypto = Arc::clone(&crypto);
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    crypto.proving_key() as *const ProvingKey as usize
+                })
+            })
+            .collect();
+        for handle in handles {
+            let address = handle.join().unwrap();
+            assert_eq!(address, crypto.proving_key() as *const ProvingKey as usize);
+        }
+    });
+    assert!(independent.proving_key.get().is_none());
+    assert!(!std::ptr::eq(
+        crypto.proving_key(),
+        independent.proving_key()
+    ));
 }
 
 /// Document 04 section 9 and document 11 section 3 require ciphertext replacement.

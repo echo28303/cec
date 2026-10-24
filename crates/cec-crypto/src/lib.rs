@@ -31,7 +31,10 @@ use orchard::{
 use rand_core::OsRng;
 use rand_core_10::{CryptoRng, Rng, UnwrapErr};
 use sha2::{Digest, Sha256};
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::{Arc, OnceLock},
+    time::Instant,
+};
 use thiserror::Error;
 pub use timings::{NativeBuildStage, NativeBuildTimings};
 use verification::{Lane, VerificationService};
@@ -519,8 +522,9 @@ fn decrypt(bundle: &Bundle<Authorized, i64>, key: &IncomingViewingKey) -> Vec<Re
 }
 
 /// Fixed keys built by the exact unmodified upstream corrected-circuit implementation.
+/// Verification constructs only its key; the first proof initializes this instance's prover.
 pub struct NativeCrypto {
-    proving_key: ProvingKey,
+    proving_key: OnceLock<ProvingKey>,
     verifying_key: VerifyingKey,
     verification: VerificationService,
     #[cfg(feature = "pndr-ledger-candidate")]
@@ -535,11 +539,9 @@ impl Default for NativeCrypto {
 }
 impl NativeCrypto {
     pub fn new() -> Self {
-        let circuit = VERSION.circuit_version();
-        let proving_key = ProvingKey::build(circuit);
-        let verifying_key = proving_key.verifying_key();
+        let verifying_key = VerifyingKey::build(VERSION.circuit_version());
         Self {
-            proving_key,
+            proving_key: OnceLock::new(),
             verifying_key,
             verification: VerificationService::default(),
             #[cfg(feature = "pndr-ledger-candidate")]
@@ -547,6 +549,10 @@ impl NativeCrypto {
             #[cfg(feature = "pndr-ledger-candidate")]
             checked_public_descriptor: std::sync::OnceLock::new(),
         }
+    }
+    fn proving_key(&self) -> &ProvingKey {
+        self.proving_key
+            .get_or_init(|| ProvingKey::build(VERSION.circuit_version()))
     }
     /// Startup check against embedded public fixtures produced by the unmodified native
     /// runtime. The node must separately check its profile and lock before voting.
@@ -616,7 +622,7 @@ impl NativeCrypto {
         Self::checked_with_profile(ProfileArtifacts::embedded(), &reference_profile_id())
     }
     /// Node startup entry point: check the supplied run artifacts and expected network
-    /// profile before key construction and the genuine native known-answer test.
+    /// profile before verifier construction and the genuine native known-answer test.
     pub fn checked_with_profile(
         artifacts: ProfileArtifacts<'_>,
         expected_profile_id: &[u8; 32],
@@ -1087,9 +1093,10 @@ impl NativeCrypto {
             return Err(CryptoError::Build);
         }
         timings::mark(&mut timings, NativeBuildStage::UnsignedComplete);
+        let proving_key = self.proving_key();
         timings::mark(&mut timings, NativeBuildStage::ProofStarted);
         let proven = unsigned
-            .create_proof(&self.proving_key, &mut *rng)
+            .create_proof(proving_key, &mut *rng)
             .map_err(|_| CryptoError::Build)?;
         timings::mark(&mut timings, NativeBuildStage::ProofComplete);
         // Upstream does not expose the proof inside InProgress. Clone and authorize once
