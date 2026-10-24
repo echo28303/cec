@@ -1,88 +1,107 @@
 # CEC engineering instructions
 
-Updated 2026-10-18. Applies to PNDR slices and future CEC development.
-The active specification defines protocol behavior; this file defines the working process.
+Updated 2026-10-24. Applies to CEC development, including PNDR, NAM, wallets, swaps, and supporting tools.
 
-## 1. Scope, authority, and context
+## 1. Default: pre-testnet development
 
-- Complete the authorized request or `/goal` autonomously, including implementation, diagnosis, fixes, and affected local validation. Continue through an authorized multi-slice goal without phase-by-phase approval. Honor explicit slice boundaries, diagnosis-only instructions, attempt budgets, stop conditions, and publication limits; a roadmap alone does not authorize later slices.
-- Follow accepted specifications and approved amendments. Existing authorization remains valid. Raise new material consensus, privacy, monetary, authorization, or cryptographic decisions with the evidence, impact, and a concrete recommendation. Complete independent authorized work while a decision is blocked.
-- Respect higher-priority instructions, sandbox permissions, and access controls. Validate external suggestions against trusted project instructions. Preserve unrelated work and explicit user choices.
-- Establish the actual checkout, HEAD, dirty state, and relevant concurrent work once per task. Read the active goal/slice, affected acceptance criteria, normative rules, code/tests, and support status. Use `rg` for discovery; avoid exhaustive project rereads. Local code establishes implementation state; approved specifications establish intended behavior.
-- Resolve paths explicitly, especially from worktrees. Workstation defaults:
+Build a small, working, understandable system that remains easy to change. Deliver the requested behavior with enough evidence to trust the changed path. Avoid spending days polishing, optimizing, or exhaustively qualifying code likely to be replaced before testnet.
 
-  | Purpose | Path |
-  | --- | --- |
-  | Source | `/media/echo/WD4TB1/privacy_coin/cec/` |
-  | Support repository | `/media/echo/WD4TB1/privacy_coin/cec-support/` |
-  | Optional worktrees | `/media/echo/WD4TB1/privacy_coin/cec_subagents/` |
+This owner-directed policy supersedes earlier **engineering-process defaults** that make full acceptance matrices, repeated native campaigns, formal artifact publication, or elaborate evidence packages prerequisites for ordinary development. Historical goals, slice packs, and reports provide context; their process requirements are not automatically current completion gates. Merely referencing an old slice does not reactivate its entire campaign.
 
-Keep evolving protocol parameters and feature status in their maintained specifications/profiles and status files. Do not treat old baseline assumptions or historical reports as permanent restrictions on already approved development.
+An explicit current request for a named qualification, release, or activation retains its stated requirements and attempt limits. Do not silently weaken that scope. This policy changes development effort and validation breadth; it does not change protocol guarantees, security boundaries, or action permissions.
 
-## 2. Work in bounded slices
+## 2. Question, delete, simplify, accelerate, automate
 
-1. Identify the slice outcome, prerequisites, affected invariants, acceptance requirements, exclusions, and any specified execution or attempt limits. Reuse the existing plan and requirement IDs.
-2. Implement a coherent change using established code and helpers. Fix causes at the appropriate boundary; avoid unrelated refactors and new frameworks for isolated problems.
-3. Validate changed behavior, then affected integrations. Resolve local configuration, fixture, dependency, and capacity problems before spending expensive native attempts.
-4. Review the integrated candidate, close its evidence gaps, and update the maintained slice status and relevant requirement-to-test mapping once results are meaningful.
+Apply this order to code, requirements, tests, tooling, and reporting before extending them:
 
-Distinguish implemented code, laboratory qualification, and network activation. Preserve admission controls and experimental defaults until activation is authorized and its required gates pass. A decision or feasibility slice may finish with a justified selection or deferral when its criteria allow it.
+1. **Question.** Identify the actual outcome and who or what currently requires it. Challenge inherited assumptions, obsolete compatibility, and speculative future needs.
+2. **Delete.** Look for unnecessary components, duplicate work, unused paths, redundant representations, and process steps. Remove them when current consumers and obligations permit.
+3. **Simplify.** Prefer a direct implementation and existing primitives. Add abstractions or configuration only for a demonstrated need.
+4. **Accelerate.** Improve the remaining workflow or a measured bottleneck when it materially helps the current goal.
+5. **Automate.** Automate necessary, stable repetition when its saved effort justifies maintaining the automation.
 
-Do not silently enlarge authenticated limits, drop recovery dependencies, weaken acceptance criteria, or advance a blocked slice to make a scenario pass. Present a concrete bounded resolution when an owner decision is required.
+Adapted from the [five-step framework](https://youstartups.com/elon-musk-algorithm) for this project. There is no deletion quota. Restore an incorrect deletion; never manufacture removals or remove a safeguard merely to satisfy the framework.
 
-## 3. Validate efficiently
+For each substantial change, briefly record what can be removed or simplified. “Nothing useful to remove here” is acceptable when justified. Do not create a separate audit or approval ceremony for this decision.
 
-Use **edit → smallest meaningful check/test → affected integration → final review**.
+## 3. Spend effort where it will survive
 
-- Choose a targeted compile check or test for the affected crate, module, or behavior. Avoid redundant compile steps when the selected test already provides that coverage. Apply relevant formatting/lint checks. Use dev/test profiles for iteration, or optimized profiles when they reduce total time; preserve settings required by the claim.
-- Map acceptance requirements to actual assertions and results. One case may cover several requirements, and several focused runs may collectively establish coverage when the acceptance contract permits it. Record that composition honestly; test counts alone do not prove coverage.
-- Add or update focused regressions when needed to cover changed behavior or a concrete failure risk; reuse adequate existing coverage. Harness/fixture changes need checks exercising the changed path. Documentation-only edits need relevant consistency, path, command, or schema checks; they do not justify unrelated native campaigns.
-- Expand validation for affected dependencies and boundaries, especially consensus, proofs, persistence, recovery, concurrency, and adversarial inputs. Run specified native, ignored, fuzz, fault, or release gates explicitly. Component checks do not replace required end-to-end scenarios. Avoid indiscriminate `--all-features`.
-- Run broader suites at stable integration points when required by an acceptance gate or justified by affected integration risks. Before a native run, verify executable roles, profile/configuration bindings, launch arguments, fixtures, capacity, and state/port compatibility. Fix recurring setup errors in maintained helpers.
-- Reuse evidence only with demonstrated applicability to the candidate's source, dependencies, features, configuration, and scenario. After edits, rerun checks they can invalidate. Formal qualification must satisfy its exact source/artifact bindings; do not relabel earlier evidence.
-- Retain failed runs and diagnostics. Retry within the task budget only after a correction, new hypothesis, or identified transient cause. Do not repeatedly launch fresh networks to rediscover the same blocker. Once coverage and required gates are satisfied, stop optional testing.
+- Read the active task and the affected code, contracts, and known replacement plans. Avoid exhaustive project rereads. Use `rg` for discovery.
+- Establish checkout, branch, HEAD, dirty state, and concurrent work once. Keep the implementation plan short: intended behavior, simplification choice, concrete risks, and the checks that answer them.
+- Before substantial optimization or hardening, ask whether the component will survive the next planned architectural change. If not, prefer a minimal correctness fix or defer the improvement with a specific revisit trigger.
+- Build the smallest complete path that demonstrates the intended behavior across its actual interfaces. Temporary code must still be correct within its stated scope.
+- Fix observed correctness defects and current blockers. Defer speculative scale tuning, exhaustive fault combinations, broad compatibility layers, and framework building until they are needed.
+- Remove obsolete code and its orphaned tests together after checking live callers and retained-state obligations. Never delete a failing test solely to conceal a defect.
+- Do not start a future roadmap feature merely to avoid improving the current one. When the future design is uncertain, choose a small reversible implementation and continue.
+- Do not preserve old limits or experimental restrictions as permanent architecture. Change protocol rules through the approved design process; do not silently bypass them to make a run pass.
 
-Measure performance claims with comparable workloads and configurations. Separate build/setup time from execution; retain failures and workload denominators. Report only measured timings, sizes, and improvements.
+## 4. Use the smallest meaningful verification
 
-## 4. Preserve correctness and privacy
+Choose checks for the behavior that changed and the concrete failures it could introduce. Reuse adequate existing coverage. Add a regression only when it detects something the existing checks miss.
 
-Apply the active approved contracts; changing their guarantees requires the corresponding approved revision.
+| Change | Default evidence |
+| --- | --- |
+| Documentation, comments, or a trivial mechanical edit | Review the diff and relevant paths, commands, or format. No unrelated build or network run. |
+| A local behavior or deletion | A targeted existing test or focused group covering the affected contract and callers. |
+| An interaction across components | A representative integration through the changed path when component checks cannot establish it. |
+| Money, proofs, authorization, privacy, signing, persistence, or recovery | A genuine valid case plus the relevant refusal, accounting, or durable-state check for the specific risk changed. Add an interruption test only where the changed behavior requires it. |
+| Explicit formal qualification or activation | The specifically requested acceptance contract and its recorded scope. |
 
-- Preserve atomic multi-input reservation, conservative capacity accounting, durable signing intent before signatures, and immutable reservation/vote history. Certificate supersession must not erase prior votes. Timeouts, restarts, anchor changes, or collector loss must not release inputs outside approved recovery rules. Missing private signing history forbids further voting with that key; public replay cannot reconstruct it.
-- Derive checkpoint validity and app hashes from committed state and proposed bytes. Preserve required historical roots, anti-rewind checks, network/profile/configuration/genesis/fee bindings, note/witness/nullifier checks, and the active proof/signature verification rules. Certificates do not establish monetary validity. Retain required upstream `orchard` dependencies.
-- For PNDR, check the affected public settlement, confidential delivery, retrieval, and recovery contracts. Keep finality, recovery protection, recipient retrieval, and spendability distinct; wallet status must reflect the evidence actually available. Preserve authenticated payment/ciphertext bindings, recipient authorization, replay protection, and approved retention, acknowledgment, deletion, and recovery obligations. Restoration claims must account for required retained data as well as keys.
-- Use fresh identities, keys, and state for independent signing experiments. Restart/recovery scenarios retain their original state. Treat wallet scan/status calls as potentially state-changing; preserve verified, compatible snapshots and monotonic history across handoffs. Never reset wallets or signing history to evade a failure.
-- Keep mock cryptography and malicious signers confined to test targets. Preserve counterexamples and checks. Tests of durability must use the required durable storage behavior.
-- Keep secrets, seeds, keys, witnesses, credentials, and private wallet/runtime data out of Git, routine logs, reports, agent prompts, and external uploads. Use disposable test secrets, reviewed public fixtures, and bounded error classes that identify the failing stage without exposing private data.
+These are selection rules, not a new mandatory matrix. One existing case can cover several risks. Use real cryptography and native integration where needed to demonstrate actual payment, settlement, or recovery behavior; mocks do not establish those claims.
 
-## 5. Reuse builds and immutable artifacts
+- Use **edit → focused check → affected integration if needed → finish**. Do not automatically run format, check, Clippy, unit tests, workspace tests, and release builds as separate gates for every change.
+- A test that compiles the affected target normally replaces a separate compile check. Apply relevant formatting/lint checks to changed code; avoid unrelated cleanup.
+- Reuse compatible fixtures, caches, and applicable prior results. Rerun checks only when the edit could invalidate their evidence. Never relabel old results as fresh execution.
+- Broad suites, long fuzzing, soak tests, large validator matrices, repeated crash permutations, and peak-load benchmarks require a concrete unresolved risk or an expressly active qualification.
+- Before an expensive run, identify the question it will answer and the smallest run that can answer it. Resolve known fixture, configuration, capacity, and launch problems first.
+- Retry a failed expensive attempt only after a correction, new hypothesis, or identified transient cause. Repeated setup failures call for focused diagnosis, not another complete network launch.
+- Stop when the requested behavior works, the identified risks and affected integration have adequate evidence, and no known material defect remains in the changed path. Additional passing tests are not a separate objective.
 
-- Reuse compatible Cargo targets, dependency caches, and public fixtures. Coordinate shared outputs; isolate incompatible builds. Avoid routine `cargo clean`, cache duplication, and a cold target per agent. Ordinary iteration does not require publishing every intermediate executable.
-- Use the canonical shared ignored artifact store through `scripts/cec_artifacts.py`, honoring `CEC_ARTIFACT_STORE` or the main checkout's `.local/artifact-store`. Follow `crates/cec-lab/ARTIFACTS.md` and `scripts/cec-lab` for managed runs, publication, pinning, verification, and retention.
-- Publish each distinct executable once as an independent verified immutable object. Never hard-link mutable compiler outputs into frozen objects or runs. Pin compatible executables and runtime helpers by exact hashes; preserve provenance, permissions, and documented sharing checks. Missing/corrupt pins fail without substitution or automatic rebuilding.
-- Share executable objects and public fixtures; isolate wallet/signing state, databases, WALs, and logs. Preserve historical evidence and unique artifacts. Reclaim only verified disposable or redundant owned data using the maintained retention procedure.
-- Record actual dirty state for development. Keep a qualification run's source/artifact inputs stable; never overwrite an executable in use or alter a checkout under exact-state validation. Rebuild affected dependencies when inputs change.
+A failure of a necessary correctness check must be fixed or reported as a blocker; expense alone does not turn it into optional work. Unrequested broader qualification may remain `NOT_RUN` without blocking ordinary implementation. Record deferred work briefly with a trigger such as interface stabilization or the pre-testnet integration milestone.
 
-## 6. Coordinate agents and resources
+## 5. Preserve the guarantees while simplifying the implementation
 
-- Proactively delegate useful bounded work to native Codex subagents. Preserve the user's selected primary model/effort and explicit task/configured routing. Otherwise prefer the latest supported Sol model at High for ordinary children. Use the effective concurrency limit as a ceiling, not a quota.
-- The primary assigns work, reviews results, and integrates. Give each child its objective, checkout/source context, file ownership, budget, and acceptance check. Use one writer per file set and read-only reviewers. Avoid duplicate builds/reviews, unnecessary worktrees, recursive spawning, and nested agent CLIs. Preserve unintegrated work before closing disposable workspaces.
-- Obtain independent review for sensitive changes when available; resolve material findings before acceptance. Authorized Daybreak-specific operations use a native GPT-5.6-Sol/High child with approved access. If unavailable, continue eligible ordinary work and report that operation blocked; never reroute refusals to evade restrictions.
-- Before heavy batches, inspect current CPU limits, available memory, disk headroom, and competing jobs. Coordinate build jobs, test concurrency, Rayon, and Go workers across agents. Tune using measured behavior and keep the workstation responsive. Run matched benchmarks without competing heavy workloads.
-- Use practical timeouts and clear process ownership. Manage native daemons and fault scenarios with existing supervision or process groups as appropriate; preserve required isolation and authentication. Clean up owned children and services on failure as well as success.
+Keep exact parameters and evolving feature rules in their maintained specifications, not duplicated here.
 
-## 7. Local operations and repository hygiene
+- **Valid money and authenticated context:** preserve value/fee accounting, proof and signature verification, nullifier rules, capacity accounting, and required network/genesis/profile/configuration bindings. Derive ledger results from authenticated committed state and proposed bytes.
+- **Safe signing and spending:** preserve atomic reservations, durable intent before signatures or irreversible effects, prior signing history, and locks during uncertainty. A timeout, missing reply, restart, or collector failure is not authority to refund, release inputs, or create a new payment. Missing or incomplete private signing history forbids further voting with that key; public replay cannot reconstruct it.
+- **Verified history and recovery:** preserve anti-rewind checks and recovery guards. Independent signing experiments use fresh identities; restart/recovery scenarios retain their original state. Never reset history to evade a failure.
+- **Private delivery:** preserve payment/ciphertext bindings, recipient authorization, and required delivery/recovery obligations. Keep submission, finality, protection, retrieval, and spendability distinct. Recovery claims must include required retained data as well as keys.
+- **Private information:** keep secrets, private notes, witnesses, credentials, and wallet/runtime state out of Git, routine logs, and public exports. Confine mock cryptography and malicious signers to test targets.
 
-Routine in-scope local implementation, dependency/toolchain setup, available sudo, Git checkpoints, and CEC-owned services are preauthorized. Prefer reversible scoped changes; document meaningful host changes and rollback. Never request or store sudo passwords. Preserve configured approvals, tools, model/service tier, and notifications unless asked to change them.
+Repeated validation may be consolidated only when the remaining check owns the same authenticated data and context. Keep checks at separate trust boundaries when they establish different guarantees. Raise a material protocol or security change with its impact and a concrete recommendation; continue independent authorized work.
 
-Pushes, PRs, branch merges, releases, external publication, and paid provisioning require task authorization; do not ask again when it is already present. Local artifact creation for authorized validation is in scope. Verify the intended repository and remote before network Git operations; the source repository's SSH origin is `git@github.com:echo28303/cec.git`. Support is a separate repository.
+## 6. Reuse builds and keep operational work light
 
-Preserve unrelated edits; avoid destructive reset/clean/stash. Keep test APIs on loopback and test networks isolated. No unrelated upgrades, global pruning, blanket permission/firewall changes, public deployment, or real funds without explicit scope. Delete only verified disposable owned paths after checking active processes and evidence retention.
+- Reuse compatible Cargo targets, dependency caches, public fixtures, and existing helpers. Avoid routine `cargo clean`, duplicate build trees, or a new framework for a one-off experiment.
+- Ordinary development checks may use normal local build outputs. Do not publish every intermediate binary as a qualification artifact.
+- Managed lab runs still use `scripts/cec_artifacts.py`, `CEC_ARTIFACT_STORE` or the main checkout's `.local/artifact-store`, and [the artifact guide](crates/cec-lab/ARTIFACTS.md). Respect their actual pinning contracts; do not bypass them to shorten a run.
+- Never overwrite an executable in use or hard-link mutable build outputs into frozen artifacts. Keep source and artifact identities honest when reusing evidence.
+- Share executable objects and public fixtures; isolate private wallet/signing state, databases, and logs. Preserve important historical evidence and enough diagnostics to explain failures, without repeatedly packaging or re-auditing it.
+- Use practical timeouts and clear process ownership. Stop owned services and child processes after work. Delete only verified disposable owned data after checking retention needs and active use.
 
-## 8. Completion and evidence
+## 7. Delegate useful work, not ceremony
 
-Keep concise commands, exits, source/dirty identity, relevant configuration, and diagnostics. Keep verbose logs local and private. Update current contracts, API documentation, and support status when behavior or meaningful results change; leave historical evidence intact.
+Use native subagents proactively for independent implementation, focused diagnosis, or a bounded review. Preserve the selected primary model and explicit routing; otherwise prefer the latest supported Sol model at High for ordinary children.
 
-Report **PASS / FAIL / BLOCKED / NOT_RUN** accurately, with the criterion and evidence each status describes. State skipped/ignored tests, missing prerequisites, and unknown outcomes. Do not describe focused coverage as a single campaign, implementation as activation, or unmeasured outcomes as successes or zeros.
+Give each child a clear outcome, file ownership, and stopping condition. Use one writer per file set. Avoid duplicate builds, repeated reviews, unnecessary worktrees, and agents assigned merely to fill concurrency slots. Review sensitive changes independently when that is likely to catch a material error; a separate report is not required for every iteration.
 
-Finish with the changes, actual validation and evidence locations, remaining risks/blockers, source state, and any active owned processes/worktrees. Name the next authorized step when applicable. Continue until the authorized goal is complete or a genuine blocker remains. Let the configured notification hook handle notifications.
+Before expensive parallel work, inspect actual CPU, memory, disk, and competing jobs. Use available capacity productively and coordinate worker counts. Keep matched performance comparisons free of competing heavy work. Authorized Daybreak-specific work uses an appropriately authorized GPT-5.6-Sol/High child; unavailable access is a blocker for that operation, not a reason to bypass restrictions.
+
+## 8. Scope, commits, and completion
+
+Complete authorized work autonomously. Honor current slice boundaries, stop conditions, attempt limits, and publication scope; a roadmap alone is not authorization to implement it.
+
+| Repository purpose | Workstation default |
+| --- | --- |
+| Source | `/media/echo/WD4TB1/privacy_coin/cec/` |
+| Support | `/media/echo/WD4TB1/privacy_coin/cec-support/` |
+| Optional worktrees | `/media/echo/WD4TB1/privacy_coin/cec_subagents/` |
+
+Resolve paths explicitly from worktrees. Routine in-scope local edits, dependency setup, available sudo, Git commits, and CEC-owned development services are authorized within existing permissions. Preserve unrelated work, configured tools, approval settings, model choices, and notifications. Never request or store sudo passwords. Keep development networks isolated and test APIs on loopback.
+
+Commit completed scoped changes in each affected repository unless instructed otherwise; keep source and support commits separate. Verify the intended remote before network Git operations. Pushes, PRs, merges, releases, deployment, paid resources, and real-fund actions require task authorization; do not ask again when it is already present. Keep experimental admission and public activation disabled unless separately authorized.
+
+Update maintained documentation when behavior changes. One concise completion note normally suffices: what changed or was removed, checks actually run, remaining limitations or deferred work, commits, and any owned processes/worktrees still active. Keep verbose logs private. Do not create duplicate status reports or evidence catalogs without a concrete need.
+
+Report `PASS`, `FAIL`, `BLOCKED`, and `NOT_RUN` with their actual scope. Distinguish implementation demonstrated, formal qualification incomplete, and activation unauthorized. Never claim a skipped campaign passed. Finish the authorized task once its useful evidence is sufficient.
