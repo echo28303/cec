@@ -6,7 +6,7 @@
 use super::public_composed_evm::{LocalEvm, LoopbackEvmTransport};
 use super::public_composed_joint::JointRoles;
 use super::public_composed_lifecycle::Lifecycle;
-use super::public_composed_native::{FreshNative, NativeHandle, SignedNativeTransport};
+use super::public_composed_native::{FreshNative, NativeHandle};
 use super::public_composed_preflight::initial_role_manifest;
 use super::public_composed_recovery::{
     open_budgeted_runtime_client, qualification_export_composed_role,
@@ -38,9 +38,8 @@ use cec_swap_eth::{
     public_evidence::{Certificates, GENESIS, SEPOLIA},
 };
 use cec_wallet::{
-    Wallet,
-    swap_actor_client::ActorCecWallet,
-    swap_native::{NativeCecWallet, VerifiedNativeRecipientSpendabilitySnapshot},
+    CurrentWallet, swap_actor_client::ActorCecWallet,
+    swap_native::VerifiedNativeRecipientSpendabilitySnapshot,
 };
 use ed25519_dalek::SigningKey;
 use serde_json::{Value, json};
@@ -199,8 +198,7 @@ pub(super) fn set_clock(now: u64) {
     SAFETY_NOW.with(|cell| cell.set(now));
 }
 
-enum ComposedNative<'a> {
-    Direct(NativeCecWallet<'a, SignedNativeTransport>),
+enum ComposedNative {
     Joint(ActorCecWallet),
     JointCaptured(
         ActorCecWallet,
@@ -212,10 +210,9 @@ struct CapturedNativePreparation {
     intent: Hash,
     funding_valid_until: u64,
 }
-impl ComposedNative<'_> {
+impl ComposedNative {
     fn leg(&mut self) -> &mut dyn NativeCecLeg {
         match self {
-            Self::Direct(native) => native,
             Self::Joint(native) | Self::JointCaptured(native, _) => native,
         }
     }
@@ -224,7 +221,6 @@ impl ComposedNative<'_> {
         agreement: &Agreement,
     ) -> cec_swap_core::Result<VerifiedNativeRecipientSpendabilitySnapshot> {
         match self {
-            Self::Direct(native) => native.recipient_spendability(agreement),
             Self::Joint(native) | Self::JointCaptured(native, _) => {
                 native.recipient_spendability(agreement)
             }
@@ -236,14 +232,13 @@ impl ComposedNative<'_> {
         snapshot: &VerifiedNativeRecipientSpendabilitySnapshot,
     ) -> cec_swap_core::Result<()> {
         match self {
-            Self::Direct(native) => native.accept_recipient_spendability(agreement, snapshot),
             Self::Joint(native) | Self::JointCaptured(native, _) => {
                 native.accept_recipient_spendability(agreement, snapshot)
             }
         }
     }
 }
-impl NativeCecLeg for ComposedNative<'_> {
+impl NativeCecLeg for ComposedNative {
     fn begin_public_operation(
         &mut self,
         agreement: &Agreement,
@@ -371,7 +366,7 @@ impl NativeCecLeg for ComposedNative<'_> {
         self.leg().submit_native(effect, permit)
     }
 }
-type Pair<'a> = PublicPairAdapter<ComposedNative<'a>, QualificationRpc, FaultPersistence>;
+type Pair = PublicPairAdapter<ComposedNative, QualificationRpc, FaultPersistence>;
 type SharedGasEstimateProbe = Arc<std::sync::Mutex<GasEstimateProbe>>;
 #[derive(Clone)]
 struct GasEstimateRequest {
@@ -1055,10 +1050,10 @@ impl AdapterPersistence for FaultPersistence {
         self.inner.exposure_capacity()
     }
 }
-struct RoleRuntime<'a> {
+struct RoleRuntime {
     root: PathBuf,
     engine: SwapEngine,
-    adapter: Pair<'a>,
+    adapter: Pair,
     budget: SharedRoleBudget,
     monitor: Monitor<EncryptedMonitorStore>,
     plan: RecoveryPlan,
@@ -1071,7 +1066,7 @@ struct RoleRuntime<'a> {
 
 /// A restart closes the complete role, rather than retaining any public writer
 /// through the reopen. The empty interval remains inspectable on failure.
-struct JointRoleOwner(Option<RoleRuntime<'static>>);
+struct JointRoleOwner(Option<RoleRuntime>);
 impl JointRoleOwner {
     fn evidence(&self) -> Result<Value> {
         self.0
@@ -1081,7 +1076,7 @@ impl JointRoleOwner {
     }
 }
 impl std::ops::Deref for JointRoleOwner {
-    type Target = RoleRuntime<'static>;
+    type Target = RoleRuntime;
     fn deref(&self) -> &Self::Target {
         self.0.as_ref().expect("COMPOSED_JOINT_ROLE_OWNER_REQUIRED")
     }
@@ -1407,14 +1402,14 @@ pub(super) fn output(label: &str) -> Result<PathBuf> {
     private_directory(&path)?;
     Ok(path)
 }
-pub(super) fn fresh(root: &Path, t0: u64) -> Result<(NativeHandle, [Wallet; 2])> {
+pub(super) fn fresh(root: &Path, t0: u64) -> Result<(NativeHandle, [CurrentWallet; 2])> {
     fresh_with_background_profile(root, t0, false)
 }
 fn fresh_with_background_profile(
     root: &Path,
     t0: u64,
     delayed_background: bool,
-) -> Result<(NativeHandle, [Wallet; 2])> {
+) -> Result<(NativeHandle, [CurrentWallet; 2])> {
     let template = PathBuf::from(std::env::var("CEC_ETH_PUBLIC_WORKLOAD_TEMPLATE")?);
     let builder = PathBuf::from(std::env::var("CEC_ETH_PUBLIC_WORKLOAD_BUILDER")?);
     let (chain, mut wallets) = if delayed_background {
@@ -1535,39 +1530,7 @@ fn declared_usage() -> Usage {
         native_heights: 11_521,
     }
 }
-fn create_role<'a>(
-    chain: &NativeHandle,
-    wallet: &'a mut Wallet,
-    crypto: &'a NativeCrypto,
-    evm: &LocalEvm,
-    quote: &SignedAgreement,
-    role: Role,
-    secret: Option<Secret>,
-    salt: &Secret,
-    branches: &BranchArtifacts,
-) -> Result<RoleRuntime<'a>> {
-    create_role_with_native(
-        chain,
-        evm,
-        quote,
-        role,
-        secret,
-        salt,
-        branches,
-        clock,
-        |_| {
-            Ok(ComposedNative::Direct(NativeCecWallet::new(
-                wallet,
-                crypto,
-                FreshNative::transport(chain, role),
-                branches.lock.clone(),
-                Secret::from_bytes(*salt.as_bytes()),
-                role,
-            )))
-        },
-    )
-}
-fn create_role_with_native<'a>(
+fn create_role_with_native(
     chain: &NativeHandle,
     evm: &LocalEvm,
     quote: &SignedAgreement,
@@ -1576,8 +1539,8 @@ fn create_role_with_native<'a>(
     salt: &Secret,
     branches: &BranchArtifacts,
     observation_clock: fn() -> u64,
-    native_factory: impl FnOnce(&SharedRoleBudget) -> Result<ComposedNative<'a>>,
-) -> Result<RoleRuntime<'a>> {
+    native_factory: impl FnOnce(&SharedRoleBudget) -> Result<ComposedNative>,
+) -> Result<RoleRuntime> {
     let agreement = &quote.terms;
     let swap = quote.verify()?;
     let root = chain.borrow().role(role).root.clone();
@@ -1823,7 +1786,7 @@ fn create_role_with_native<'a>(
         last_tick: None,
     })
 }
-impl RoleRuntime<'_> {
+impl RoleRuntime {
     fn reconcile(&mut self) -> Result<()> {
         self.last_tick = None;
         self.engine
@@ -2008,15 +1971,6 @@ impl RoleRuntime<'_> {
         )
     }
 }
-fn align(chain: &NativeHandle, evm: &LocalEvm) -> Result<()> {
-    let now = chain.borrow().safety_seconds.max(evm.now().local()?);
-    set_clock(now);
-    if evm.now().local()? < now {
-        evm.mine_at(now).local()?;
-    }
-    Ok(())
-}
-
 struct RestartBinding {
     root: PathBuf,
     policy: PublicPolicy,
@@ -2034,7 +1988,7 @@ struct RestartBinding {
     monitor_disk: Value,
     gas_probe: SharedGasEstimateProbe,
 }
-fn restart_binding(runtime: &RoleRuntime<'_>) -> Result<RestartBinding> {
+fn restart_binding(runtime: &RoleRuntime) -> Result<RestartBinding> {
     use cec_swap_core::public_monitor::DurableMonitorStore;
     let (engine_head, engine_digest) = runtime.engine.public_durable_recovery_identity()?;
     Ok(RestartBinding {
@@ -2055,37 +2009,12 @@ fn restart_binding(runtime: &RoleRuntime<'_>) -> Result<RestartBinding> {
         gas_probe: runtime.adapter.rpc.gas_probe.clone(),
     })
 }
-fn reopen_role<'a>(
-    chain: &NativeHandle,
-    wallet: &'a mut Wallet,
-    crypto: &'a NativeCrypto,
-    evm: &LocalEvm,
-    salt: &Secret,
-    branches: &BranchArtifacts,
-    binding: RestartBinding,
-) -> Result<RoleRuntime<'a>> {
-    reopen_role_with_native(
-        evm,
-        clock,
-        |_, role| {
-            Ok(ComposedNative::Direct(NativeCecWallet::new(
-                wallet,
-                crypto,
-                FreshNative::transport(chain, role),
-                branches.lock.clone(),
-                Secret::from_bytes(*salt.as_bytes()),
-                role,
-            )))
-        },
-        binding,
-    )
-}
-fn reopen_role_with_native<'a>(
+fn reopen_role_with_native(
     evm: &LocalEvm,
     observation_clock: fn() -> u64,
-    native_factory: impl FnOnce(&SharedRoleBudget, Role) -> Result<ComposedNative<'a>>,
+    native_factory: impl FnOnce(&SharedRoleBudget, Role) -> Result<ComposedNative>,
     binding: RestartBinding,
-) -> Result<RoleRuntime<'a>> {
+) -> Result<RoleRuntime> {
     use cec_swap_core::public_monitor::DurableMonitorStore;
     let role = if binding.plan.account == evm.role_address(Role::CecContributor) {
         Role::CecContributor
@@ -2173,59 +2102,8 @@ fn reopen_role_with_native<'a>(
         last_tick: None,
     })
 }
-fn open_wallets(chain: &NativeHandle) -> Result<[Wallet; 2]> {
-    let chain = chain.borrow();
-    Ok([
-        Wallet::open(&chain.roles[0].wallet, &chain.roles[0].keyring)?,
-        Wallet::open(&chain.roles[1].wallet, &chain.roles[1].keyring)?,
-    ])
-}
-fn operations_evidence(runtime: &RoleRuntime<'_>) -> Result<Value> {
+fn operations_evidence(runtime: &RoleRuntime) -> Result<Value> {
     Ok(Value::Array(runtime.engine.public_operations(runtime.swap)?.into_iter().map(|operation|json!({"intent":hex::encode(operation.intent),"action":operation.action,"payload_digest":hex::encode(operation.payload_digest),"fee":operation.fee.to_string(),"signer":operation.signer,"acknowledged":operation.acknowledged})).collect()))
-}
-fn refresh_role_census(
-    chain: &NativeHandle,
-    runtime: &RoleRuntime<'_>,
-    class: WriteClass,
-) -> Result<Value> {
-    refresh_budget_census(
-        chain,
-        &runtime.budget,
-        runtime.engine.role(runtime.swap)?,
-        &runtime.engine.agreement(runtime.swap)?,
-        class,
-    )
-}
-fn refresh_budget_census(
-    chain: &NativeHandle,
-    budget: &SharedRoleBudget,
-    role: Role,
-    agreement: &Agreement,
-    class: WriteClass,
-) -> Result<Value> {
-    let paths = chain.borrow().role(role).clone();
-    let roots = [
-        (&paths.wallet, NativeCensusDomain::Native),
-        (&paths.keyring, NativeCensusDomain::Metadata),
-        (&paths.history, NativeCensusDomain::Native),
-        (&paths.pages, NativeCensusDomain::Native),
-    ]
-    .into_iter()
-    .map(|(path, domain)| {
-        Ok(NativeCensusRoot {
-            member: path
-                .strip_prefix(&paths.root)?
-                .to_str()
-                .ok_or("COMPOSED_CENSUS_PATH")?
-                .into(),
-            domain,
-        })
-    })
-    .collect::<Result<Vec<_>>>()?;
-    let census = measure_live_native_census(&paths.root, &roots, chain.borrow().visible_height)?;
-    let binding = budget.native_census_binding(agreement, &census.roots)?;
-    budget.observe_live_native_census(census.usage, binding, &census.roots, class)?;
-    Ok(serde_json::to_value(census)?)
 }
 // Prepared off-path while the intermediate qualification executable builds.
 // This is source only, not measured history or acceptance evidence.
@@ -2264,16 +2142,16 @@ fn typed_adapter_recovery_bytes(raw: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>
     let recovery: AdapterRecovery = serde_json::from_slice(raw)?;
     Ok(zeroize::Zeroizing::new(serde_json::to_vec(&recovery)?))
 }
-fn account_view(runtime: &RoleRuntime<'_>) -> Result<AccountView> {
+fn account_view(runtime: &RoleRuntime) -> Result<AccountView> {
     let raw = zeroize::Zeroizing::new(runtime.adapter.recovery_bytes()?);
     // Input, signed bytes, secret and EOA private key are ignored by serde:
     // the diagnostic owns only public plans and aggregate lineage facts.
     Ok(serde_json::from_slice::<RecoveryView>(&raw)?.account)
 }
-fn public_history(runtime: &RoleRuntime<'_>) -> Result<Value> {
+fn public_history(runtime: &RoleRuntime) -> Result<Value> {
     Ok(account_history(account_view(runtime)?))
 }
-fn durable_public_history(runtime: &RoleRuntime<'_>) -> Result<Value> {
+fn durable_public_history(runtime: &RoleRuntime) -> Result<Value> {
     let raw = zeroize::Zeroizing::new(runtime.adapter.persistence.inner.recovery_bytes()?);
     Ok(account_history(
         serde_json::from_slice::<RecoveryView>(&raw)?.account,
@@ -2287,62 +2165,6 @@ fn account_history(account: AccountView) -> Value {
             "gas":p.plan.gas,"created_at":p.created_at,"last_replacement_at":p.last_replacement_at,
             "signed":p.signed.is_some(),"broadcast_attempts":p.broadcast_attempts,"retirement":p.retirement,"finalized":p.finalized,
             "canonical_receipt_success":p.receipt.as_ref().map(|r|r.success)})).collect::<Vec<_>>() })
-}
-fn latest_preparation(runtime: &RoleRuntime<'_>, action: Action) -> Result<PreparationView> {
-    account_view(runtime)?
-        .prepared
-        .into_values()
-        .filter(|p| p.action == action)
-        .max_by_key(|p| (p.plan.nonce, p.last_replacement_at, p.intent))
-        .ok_or_else(|| "COMPOSED_MAX_LATEST_PREPARATION".into())
-}
-fn replacement_fee(preparation: &PreparationView) -> Result<u128> {
-    let max = preparation
-        .plan
-        .max_fee
-        .checked_mul(9)
-        .and_then(|n| n.checked_add(7))
-        .ok_or("COMPOSED_MAX_REPLACEMENT_FEE")?
-        / 8;
-    max.checked_mul(preparation.plan.gas as u128)
-        .ok_or_else(|| "COMPOSED_MAX_REPLACEMENT_FEE".into())
-}
-fn replace_once(runtime: &mut RoleRuntime<'_>, evm: &LocalEvm, action: Action) -> Result<Receipt> {
-    let old = latest_preparation(runtime, action)?;
-    let previous = runtime
-        .engine
-        .public_operations(runtime.swap)?
-        .into_iter()
-        .find(|p| p.intent == old.intent)
-        .ok_or("COMPOSED_MAX_PREVIOUS_EFFECT")?;
-    let intent = *Secret::generate()?.as_bytes();
-    let fee = replacement_fee(&old)?;
-    let request = runtime
-        .root
-        .join("actor/requests")
-        .join(format!("{}.json", hex::encode(intent)));
-    save(
-        &request,
-        &json!({"action":"replace","intent":hex::encode(intent),"agreement":hex::encode(runtime.swap),
-        "previous_payload":hex::encode(previous.payload_digest),"new_total_fee":fee.to_string()}),
-    )?;
-    register_metadata_tree(&runtime.budget, &request)?;
-    let mut signers = OwnedSigners {
-        evm,
-        role: runtime.engine.role(runtime.swap)?,
-        native: runtime.native_signer.clone(),
-        eth: runtime.eth_signer.clone(),
-    };
-    Ok(runtime.engine.replace(
-        runtime.engine.version(),
-        intent,
-        runtime.swap,
-        previous.payload_digest,
-        fee,
-        &runtime.eth_signer,
-        &mut runtime.adapter,
-        &mut signers,
-    )?)
 }
 fn advance_native_timeline(chain: &NativeHandle, seconds: u64) -> Result<()> {
     let (start, actual, visible) = {
@@ -2385,15 +2207,6 @@ impl QualificationTimeline {
             earlier_short_phases: Vec::new(),
         }
     }
-    fn begin_short_phase(&mut self, phase_start: u64) {
-        // Short expiry tests explicitly omit a continuous watch campaign. Keep
-        // their actual earlier records; this changes no engine/budget baseline.
-        self.earlier_short_phases.push(json!({"phase_start":self.t0,
-            "scheduled_polls":self.scheduled_polls,"actual_records":std::mem::take(&mut self.recorded),
-            "receipt_followups":std::mem::take(&mut self.receipt_followups)}));
-        self.t0 = phase_start;
-        self.scheduled_polls = 0;
-    }
     fn next_elapsed(&self) -> Result<u64> {
         let n = self
             .scheduled_polls
@@ -2410,12 +2223,7 @@ impl QualificationTimeline {
             .checked_add(self.next_elapsed()?)
             .ok_or_else(|| "COMPOSED_TIMELINE_OVERFLOW".into())
     }
-    fn observe<'a>(
-        &mut self,
-        a: &mut RoleRuntime<'a>,
-        b: &mut RoleRuntime<'a>,
-        evm: &LocalEvm,
-    ) -> Result<()> {
+    fn observe(&mut self, a: &mut RoleRuntime, b: &mut RoleRuntime, evm: &LocalEvm) -> Result<()> {
         let scheduled_at = self.next_time()?;
         if clock() < scheduled_at || clock() - scheduled_at > 15 {
             return Err("COMPOSED_TIMELINE_REAL_POLL_BOUNDARY".into());
@@ -2431,12 +2239,7 @@ impl QualificationTimeline {
         }
         self.record_current(due_ticks, a, b)
     }
-    fn record_current(
-        &mut self,
-        due_ticks: u64,
-        a: &RoleRuntime<'_>,
-        b: &RoleRuntime<'_>,
-    ) -> Result<()> {
+    fn record_current(&mut self, due_ticks: u64, a: &RoleRuntime, b: &RoleRuntime) -> Result<()> {
         let scheduled_at = self.next_time()?;
         if clock() < scheduled_at || clock() - scheduled_at > 15 || due_ticks > 2 {
             return Err("COMPOSED_TIMELINE_REAL_POLL_BOUNDARY".into());
@@ -2465,376 +2268,6 @@ impl QualificationTimeline {
             "native_height_b":b_native.cursor.height,"native_block_hash_b":hex::encode(b_native.cursor.block_hash)}));
         Ok(())
     }
-    fn advance_before<'a>(
-        &mut self,
-        chain: &NativeHandle,
-        evm: &LocalEvm,
-        target: u64,
-        a: &mut RoleRuntime<'a>,
-        b: &mut RoleRuntime<'a>,
-    ) -> Result<()> {
-        while self.next_time()? < target {
-            let next = self.next_time()?;
-            if next < clock() {
-                return Err("COMPOSED_TIMELINE_UNRECORDED_POLL".into());
-            }
-            advance_native_timeline(chain, next)?;
-            evm.mine_at(next).local()?;
-            set_clock(next);
-            self.observe(a, b, evm)?;
-        }
-        advance_native_timeline(chain, target)?;
-        evm.mine_at(target).local()?;
-        set_clock(target);
-        Ok(())
-    }
-}
-fn settle_receipt_at_scheduled_watch<'a>(
-    timeline: &mut QualificationTimeline,
-    chain: &NativeHandle,
-    evm: &LocalEvm,
-    a: &mut RoleRuntime<'a>,
-    b: &mut RoleRuntime<'a>,
-    phase: &str,
-) -> Result<()> {
-    let target = timeline.next_time()?;
-    if target >= clock() {
-        timeline.advance_before(chain, evm, target, a, b)?;
-    }
-    // Catch-up belongs to the maintained monitor. A foreground observation
-    // alone authenticates headers but cannot claim that new events were scanned.
-    timeline.observe(a, b, evm)?;
-    align(chain, evm)?;
-    let before = [a.budget.usage()?, b.budget.usage()?];
-    a.reconcile()?;
-    b.reconcile()?;
-    for role in [&*a, &*b] {
-        if !role
-            .engine
-            .public_observation(role.swap)?
-            .scan_coverage
-            .complete
-        {
-            return Err("COMPOSED_RECEIPT_SCHEDULED_CATCHUP_INCOMPLETE".into());
-        }
-    }
-    timeline
-        .receipt_followups
-        .push(json!({"phase":phase,"scheduled_at":target,
-        "actual_followup_at":clock(),"ancillary_foreground_reconciles":2,
-        "role_a_usage_delta":usage_delta(before[0],a.budget.usage()?)?,
-        "role_b_usage_delta":usage_delta(before[1],b.budget.usage()?)?}));
-    Ok(())
-}
-
-fn maximum_versions<'a>(
-    timeline: &mut QualificationTimeline,
-    chain: &NativeHandle,
-    evm: &LocalEvm,
-    a: &mut RoleRuntime<'a>,
-    b: &mut RoleRuntime<'a>,
-    role: Role,
-    action: Action,
-    broadcast_final: bool,
-) -> Result<Option<Receipt>> {
-    let mut final_receipt = None;
-    for ordinal in 1..=3 {
-        let old = latest_preparation(
-            if role == Role::CecContributor {
-                &*a
-            } else {
-                &*b
-            },
-            action,
-        )?;
-        let eligible = if ordinal == 1 {
-            old.created_at.checked_add(180)
-        } else {
-            old.last_replacement_at.checked_add(60)
-        }
-        .ok_or("COMPOSED_MAX_TIME")?;
-        let elapsed = eligible
-            .checked_sub(timeline.t0)
-            .ok_or("COMPOSED_MAX_TIME")?;
-        let target = timeline.t0 + elapsed.checked_add(29).ok_or("COMPOSED_MAX_TIME")? / 30 * 30;
-        timeline.advance_before(chain, evm, target, a, b)?;
-        let runtime = if role == Role::CecContributor {
-            &mut *a
-        } else {
-            &mut *b
-        };
-        runtime
-            .adapter
-            .rpc
-            .fail_before_send
-            .store(true, Ordering::SeqCst);
-        assert!(replace_once(runtime, evm, action).is_err());
-        align(chain, evm)?;
-        // The replacement is durable before this same-time scheduled monitor
-        // observation; the candidate sees its genuine updated replacement age.
-        timeline.observe(a, b, evm)?;
-    }
-    let runtime = if role == Role::CecContributor {
-        &mut *a
-    } else {
-        &mut *b
-    };
-    let last = latest_preparation(runtime, action)?;
-    let same_nonce = account_view(runtime)?
-        .prepared
-        .into_values()
-        .filter(|p| p.plan.nonce == last.plan.nonce)
-        .count();
-    assert_eq!(same_nonce, 4);
-    assert!(
-        account_view(runtime)?
-            .prepared
-            .values()
-            .filter(|p| p.plan.nonce == last.plan.nonce)
-            .all(|p| p.signed.is_some())
-    );
-    assert!(
-        replace_once(runtime, evm, action).is_err(),
-        "a fifth version must be rejected by unchanged candidate gates"
-    );
-    assert_eq!(
-        account_view(runtime)?
-            .prepared
-            .values()
-            .filter(|p| p.plan.nonce == last.plan.nonce)
-            .count(),
-        4
-    );
-    if broadcast_final {
-        let request: Value = serde_json::from_slice(&fs::read(
-            runtime
-                .root
-                .join("actor/requests")
-                .join(format!("{}.json", hex::encode(last.intent))),
-        )?)?;
-        let previous: Hash = hex::decode(
-            request["previous_payload"]
-                .as_str()
-                .ok_or("COMPOSED_MAX_RETRY_REQUEST")?,
-        )?
-        .try_into()
-        .map_err(|_| "COMPOSED_MAX_RETRY_REQUEST")?;
-        let fee: u128 = request["new_total_fee"]
-            .as_str()
-            .ok_or("COMPOSED_MAX_RETRY_REQUEST")?
-            .parse()?;
-        let mut signers = OwnedSigners {
-            evm,
-            role,
-            native: runtime.native_signer.clone(),
-            eth: runtime.eth_signer.clone(),
-        };
-        runtime
-            .adapter
-            .rpc
-            .fail_before_send
-            .store(false, Ordering::SeqCst);
-        evm.next_transaction_at_current_timestamp(evm.now().local()?)
-            .local()?;
-        final_receipt = Some(runtime.engine.replace(
-            runtime.engine.version(),
-            last.intent,
-            runtime.swap,
-            previous,
-            fee,
-            &runtime.eth_signer,
-            &mut runtime.adapter,
-            &mut signers,
-        )?);
-    }
-    Ok(final_receipt)
-}
-
-fn canonical_failed_attempt_with_max_versions<'a>(
-    timeline: &mut QualificationTimeline,
-    chain: &NativeHandle,
-    evm: &LocalEvm,
-    a: &mut RoleRuntime<'a>,
-    b: &mut RoleRuntime<'a>,
-    action: Action,
-) -> Result<Value> {
-    b.adapter
-        .rpc
-        .adversarial_estimate_once
-        .store(true, Ordering::SeqCst);
-    b.adapter.rpc.fail_before_send.store(true, Ordering::SeqCst);
-    assert!(b.execute(evm, action).is_err());
-    assert!(
-        !b.adapter
-            .rpc
-            .adversarial_estimate_once
-            .load(Ordering::SeqCst)
-    );
-    let initial = latest_preparation(b, action)?;
-    assert_eq!(initial.plan.gas, 25200);
-    let actual_estimate = b
-        .adapter
-        .rpc
-        .adversarial_estimate_actual
-        .lock()
-        .map_err(|_| "COMPOSED_ADVERSARIAL_ESTIMATE_DIAGNOSTIC")?
-        .take()
-        .ok_or("COMPOSED_ADVERSARIAL_ESTIMATE_NOT_MEASURED")?;
-    let diagnostic = json!({"action":action,"agreement":hex::encode(b.swap),"intent":hex::encode(initial.intent),
-        "actual_owned_rpc_estimate":actual_estimate,"adversarial_nonsecret_answer":21000,"signed_gas":25200});
-    let path = b.root.join("actor/requests").join(format!(
-        "{}-adversarial-gas.json",
-        hex::encode(initial.intent)
-    ));
-    save(&path, &diagnostic)?;
-    register_metadata_tree(&b.budget, &path)?;
-    if timeline.next_time()? == clock() {
-        timeline.observe(a, b, evm)?;
-    }
-    let submission = maximum_versions(
-        timeline,
-        chain,
-        evm,
-        a,
-        b,
-        Role::ExternalContributor,
-        action,
-        true,
-    )?
-    .ok_or("COMPOSED_MAX_CANONICAL_FAILURE")?;
-    align(chain, evm)?;
-    a.reconcile()?;
-    b.reconcile()?;
-    let receipt = evm
-        .receipt(submission.locator.as_slice().try_into()?)
-        .local()?;
-    assert_eq!(receipt["status"], "0x0");
-    assert_eq!(
-        u64::from_str_radix(
-            receipt["gasUsed"]
-                .as_str()
-                .ok_or("COMPOSED_MAX_FAILURE_GAS")?
-                .trim_start_matches("0x"),
-            16
-        )?,
-        25200
-    );
-    if action == Action::FundExternal {
-        settle_receipt_at_scheduled_watch(timeline, chain, evm, a, b, "canonical-failed-fund")?;
-    }
-    let last = latest_preparation(b, action)?;
-    assert!(last.finalized && last.receipt.as_ref().is_some_and(|r| !r.success));
-    Ok(
-        json!({"action":action,"adversarial_nonsecret_estimate":21000,
-        "actual_owned_rpc_estimate":actual_estimate,
-        "candidate_unmodified_gas_margin":"ceil(6/5)","signed_gas":25200,
-        "actual_canonical_out_of_gas_receipt":receipt,"nonce":last.plan.nonce,
-        "retained_signed_versions":4,"scope":"explicit adversarial gas estimate case; separate from honest L19 gas qualification"}),
-    )
-}
-
-fn complete_horizon<'a>(
-    chain: &NativeHandle,
-    evm: &LocalEvm,
-    t0: u64,
-    a: &mut RoleRuntime<'a>,
-    b: &mut RoleRuntime<'a>,
-    timeline: &QualificationTimeline,
-) -> Result<Value> {
-    let started = Instant::now();
-    assert!(timeline.earlier_short_phases.is_empty());
-    chain.borrow_mut().freeze_visibility();
-    chain.borrow_mut().advance_to(11_520)?;
-    chain.borrow_mut().publish()?;
-    let producer_root = chain.borrow().root.clone();
-    let mut elapsed = 0u64;
-    let mut changing_polls = 0u64;
-    let mut changing_monitor_due_ticks = 0u64;
-    let bootstrap_due_ticks = timeline
-        .recorded
-        .iter()
-        .map(|record| {
-            record["monitor_due_ticks"]
-                .as_u64()
-                .ok_or("COMPOSED_TIMELINE_COUNTER")
-        })
-        .collect::<std::result::Result<Vec<_>, _>>()?
-        .into_iter()
-        .sum::<u64>();
-    let bootstrap_polls = timeline.scheduled_polls;
-    let mut census_bound = chain.borrow().visible_height;
-    let first_visible = chain.borrow().visible_height;
-    let mut census_a = Value::Null;
-    let mut census_b = Value::Null;
-    for (interval, number) in [(30u64, 5400u64), (5, 2160)] {
-        for _ in 0..number {
-            elapsed += interval;
-            let now = t0.checked_add(elapsed).ok_or("COMPOSED_TIME_OVERFLOW")?;
-            if now <= clock() {
-                let index = if elapsed <= 162000 {
-                    elapsed / 30
-                } else {
-                    5400 + (elapsed - 162000) / 5
-                };
-                if index <= timeline.scheduled_polls {
-                    continue;
-                }
-                return Err("COMPOSED_HORIZON_UNRECORDED_BOOTSTRAP".into());
-            }
-            let target = (1 + elapsed / 15).min(11_520);
-            let mut last = evm.now().local()?;
-            while last.checked_add(15).ok_or("COMPOSED_TIME_OVERFLOW")? < now {
-                last += 15;
-                evm.mine_at(last).local()?;
-            }
-            evm.mine_at(now).local()?;
-            chain.borrow_mut().set_visible_height(target)?;
-            set_clock(now);
-            for role in [&mut *a, &mut *b] {
-                if now >= role.monitor.state().next_poll {
-                    role.tick(evm)?;
-                    changing_monitor_due_ticks += 1;
-                } else {
-                    // A completed account has no fabricated urgent obligation.
-                    // The prescribed extra watch still consumes real changing
-                    // evidence, while the maintained scheduler retains its due time.
-                    role.reconcile()?;
-                }
-            }
-            let a_native = a
-                .engine
-                .public_observation(a.swap)?
-                .cec_verified
-                .ok_or("COMPOSED_NATIVE_CURRENT")?;
-            let b_native = b
-                .engine
-                .public_observation(b.swap)?
-                .cec_verified
-                .ok_or("COMPOSED_NATIVE_CURRENT")?;
-            assert_eq!(a_native.cursor.height, target);
-            assert_eq!(b_native.cursor.height, target);
-            assert!(now - a_native.time.seconds <= 15);
-            assert_eq!(a_native.cursor.block_hash, b_native.cursor.block_hash);
-            if target >= census_bound + 2048 || elapsed == 172800 {
-                census_a = refresh_role_census(chain, a, WriteClass::Routine)?;
-                census_b = refresh_role_census(chain, b, WriteClass::Routine)?;
-                census_bound = target;
-            }
-            changing_polls += 1;
-        }
-    }
-    assert_eq!(elapsed, 172800);
-    assert_eq!(changing_polls + bootstrap_polls, 7560);
-    assert_eq!(chain.borrow().ordinary_count, 16);
-    assert_eq!(chain.borrow().visible_height, 11520);
-    chain.borrow_mut().resume_live_visibility()?;
-    Ok(
-        json!({"injected_horizon_seconds":elapsed,"changing_poll_records":changing_polls,"same_stream_bootstrap_polls":bootstrap_polls,"actual_bootstrap_records":timeline.recorded,"receipt_followups":timeline.receipt_followups,
-        "ancillary_receipt_foreground_reconciles":2*timeline.receipt_followups.len(),"total_scheduled_polls":changing_polls+bootstrap_polls,
-        "scheduled_role_watch_calls":2*(changing_polls+bootstrap_polls),
-        "actual_scheduled_monitor_due_ticks":changing_monitor_due_ticks+bootstrap_due_ticks,
-        "actual_scheduled_extra_direct_watch_calls":2*(changing_polls+bootstrap_polls)-changing_monitor_due_ticks-bootstrap_due_ticks,"native_first_visible_height":first_visible,"native_horizon_prefix":11520,"reserved_final_recipient_payment_height":11521,"genuine_ordinary_payments":16,"original_role_a_live_census":census_a,"original_role_b_live_census":census_b,"producer_root":producer_root,"producer_scope":"separately owned signed network source; immutable role aliases counted in their original native histories; all producer files retained","run_ms":started.elapsed().as_millis(),"permitted_signed_history":"actual permitted same-agreement branches only; no synthetic failed receipts or impossible nonce combinations"}),
-    )
 }
 fn source_binding() -> Result<Value> {
     // These bytes are part of the compiled executable, so qualification cannot
@@ -3031,766 +2464,7 @@ fn portable_recovery(lifecycle: &Lifecycle, chain: &NativeHandle, root: &Path) -
         json!({"scope":"ordinary maintained Bundle export/import; source paths unavailable; original role identities, private signing history and independently retained latest heads; genuine protected native restore/cache repair/readiness","roles":results}),
     )
 }
-fn success(
-    label: &str,
-    crash_restart: bool,
-    long_horizon: bool,
-    recover: bool,
-    maximum: bool,
-    sparse_native_precheck: bool,
-) -> Result<()> {
-    assert!(!(sparse_native_precheck && (long_horizon || maximum || crash_restart)));
-    let started = Instant::now();
-    let root = output(label)?;
-    let mut lifecycle =
-        Lifecycle::fresh().map_err(|e| staged_error("COMPOSED_LIFECYCLE_FRESH", e))?;
-    let evm = LocalEvm::spawn_with_keys(1_800_000_000, lifecycle.evm_keys()?).local()?;
-    let t0 = evm.now().local()?;
-    set_clock(t0);
-    let (chain, mut wallets) =
-        fresh(&root, t0).map_err(|e| staged_error("COMPOSED_NATIVE_FRESH", e))?;
-    let crypto = chain.borrow().crypto.clone();
-    lifecycle
-        .initialize(&chain, &evm)
-        .map_err(|e| staged_error("COMPOSED_ORIGINAL_ACTOR_INITIALIZE", e))?;
-    let secret = lifecycle.secret()?;
-    let quote = agreement_with_identity(
-        &chain,
-        &evm,
-        t0,
-        &secret,
-        Some((
-            lifecycle.identity_signing_key(Role::CecContributor),
-            lifecycle.identity_signing_key(Role::ExternalContributor),
-            lifecycle.nonce(),
-        )),
-    )?;
-    lifecycle
-        .persist_quote(&quote)
-        .map_err(|e| staged_error("COMPOSED_ORIGINAL_QUOTE_PERSIST", e))?;
-    let salt = lifecycle.salt()?;
-    let lock = chain
-        .borrow()
-        .prepare_lock(&mut wallets[0], &quote, &salt)
-        .map_err(|e| staged_error("COMPOSED_NATIVE_PREPARE_LOCK", e))?;
-    let branches =
-        branches(&chain, lock).map_err(|e| staged_error("COMPOSED_NATIVE_BRANCH_PROOFS", e))?;
-    for role in [Role::CecContributor, Role::ExternalContributor] {
-        cec_lab::write_new(
-            &chain.borrow().role(role).root.join("swap-lock.bin"),
-            &branches.lock,
-        )?;
-    }
-    let [a_wallet, b_wallet] = &mut wallets;
-    let mut a = create_role(
-        &chain,
-        a_wallet,
-        &crypto,
-        &evm,
-        &quote,
-        Role::CecContributor,
-        Some(secret),
-        &salt,
-        &branches,
-    )
-    .map_err(|e| staged_error("COMPOSED_CREATE_ORIGINAL_ROLE_A", e))?;
-    let mut b = create_role(
-        &chain,
-        b_wallet,
-        &crypto,
-        &evm,
-        &quote,
-        Role::ExternalContributor,
-        None,
-        &salt,
-        &branches,
-    )
-    .map_err(|e| staged_error("COMPOSED_CREATE_ORIGINAL_ROLE_B", e))?;
-    save(
-        &root.join("initial-preflight.json"),
-        &json!({
-            "schema":"cec-public-composed-initial-census-v1.1",
-            "sources":source_binding()?, "declaration":declared_usage(),
-            "qualification":false,
-            "projection_status":"planning declaration pending exact maximum workload serializer proof",
-            "role_a":a.evidence().map_err(|e| staged_error("COMPOSED_INITIAL_EVIDENCE_A", e))?, "role_b":b.evidence().map_err(|e| staged_error("COMPOSED_INITIAL_EVIDENCE_B", e))?,
-            "same_original_actor_material":true,
-            "ordinary_network_producer_scope":"separately owned W; full original A/B alias/cache census is charged to their shared role budgets"
-        }),
-    )?;
-    for (role, name) in [(&a, "A"), (&b, "B")] {
-        let paths = chain.borrow().role(role.engine.role(role.swap)?).clone();
-        let manifest = initial_role_manifest(
-            &role.root,
-            &role.budget,
-            &root.join(format!("initial-manifest-{name}")),
-            chain.borrow().visible_height,
-            &[paths.history, paths.pages, paths.genesis],
-        )?;
-        save(
-            &root.join(format!("initial-manifest-{name}.json")),
-            &manifest,
-        )?;
-    }
-    // Begin the actual thirty-second watch cadence after acceptance. The
-    // original baseline and horizon remain unchanged. Both signed native
-    // checkpoints and actual EVM headers advance before the first observation.
-    let mut timeline = QualificationTimeline::new(t0);
-    let first_poll = timeline.next_time()?;
-    advance_native_timeline(&chain, first_poll)?;
-    evm.mine_at(t0.checked_add(15).ok_or("COMPOSED_TIME_OVERFLOW")?)
-        .local()?;
-    evm.mine_at(first_poll).local()?;
-    set_clock(first_poll);
-    let before_initial_tick = [a.budget.usage()?, b.budget.usage()?];
-    a.tick(&evm)
-        .map_err(|e| staged_error("COMPOSED_INITIAL_MONITOR_A", e))?;
-    b.tick(&evm)
-        .map_err(|e| staged_error("COMPOSED_INITIAL_MONITOR_B", e))?;
-    let initial_native_census = json!({
-        "role_a":refresh_role_census(&chain,&a,WriteClass::Routine)?,
-        "role_b":refresh_role_census(&chain,&b,WriteClass::Routine)?});
-    assert_eq!(a.monitor.state().last_clock, Some(first_poll));
-    assert_eq!(b.monitor.state().last_clock, Some(first_poll));
-    // These are the real first scheduled ticks already executed above. Recording
-    // them must not dispatch a duplicate watch or omit the first thirty seconds.
-    timeline.record_current(2, &a, &b)?;
-    save(
-        &root.join("actual-initial-watch-growth.json"),
-        &json!({
-        "schema":"cec-public-composed-watch-growth-v1.1","sources":source_binding()?,
-        "result":"MEASURED_INITIAL_REAL_TICKS_ONLY","injected_at":clock(),
-        "first_scheduled_poll":timeline.recorded[0],
-        "original_accepted_clock":t0,"initial_native_census":initial_native_census,
-        "role_a_before":before_initial_tick[0],"role_b_before":before_initial_tick[1],
-        "role_a_after":a.budget.usage()?,"role_b_after":b.budget.usage()?,
-        "role_a_delta":usage_delta(before_initial_tick[0],a.budget.usage()?)?,
-        "role_b_delta":usage_delta(before_initial_tick[1],b.budget.usage()?)?,
-        "qualification":false,"maximum_future_serializer_and_restoration":"UNKNOWN"}),
-    )?;
-    let cec_funding = a
-        .execute(&evm, Action::FundCec)
-        .map_err(|e| staged_error("COMPOSED_REAL_NATIVE_FUND", e))?;
-    assert_eq!(chain.borrow().visible_height, 5);
-    assert_eq!(
-        chain.borrow().safety_seconds,
-        t0.checked_add(60).ok_or("COMPOSED_TIME_OVERFLOW")?
-    );
-    align(&chain, &evm)?;
-    timeline.observe(&mut a, &mut b, &evm)?;
-    let funding_intent = *Secret::generate()?.as_bytes();
-    let mut restart_evidence = Value::Null;
-    if crash_restart {
-        let submitted_before = evm.submissions().local()?.len();
-        let fault = match label {
-            "l16-before-sign" => FaultPoint::BeforeSign,
-            "l16-after-real-broadcast" => FaultPoint::AfterBroadcast,
-            "l16-before-final-receipt" => FaultPoint::BeforeFinalReceipt,
-            "l16-before-engine-ack" => FaultPoint::BeforeEngineAck,
-            _ => FaultPoint::SignedBeforeBody,
-        };
-        let original_nonce = account_view(&b)?.latest_nonce;
-        if fault == FaultPoint::SignedBeforeBody {
-            b.adapter.rpc.fail_before_send.store(true, Ordering::SeqCst);
-            assert!(
-                b.execute_intent(&evm, Action::FundExternal, funding_intent)
-                    .is_err()
-            );
-        } else {
-            let interrupted =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
-                    if fault == FaultPoint::BeforeFinalReceipt {
-                        b.execute_intent(&evm, Action::FundExternal, funding_intent)?;
-                        align(&chain, &evm)?;
-                        b.adapter
-                            .persistence
-                            .interruption
-                            .store(fault as u8, Ordering::SeqCst);
-                        b.reconcile()?;
-                    } else {
-                        b.adapter
-                            .persistence
-                            .interruption
-                            .store(fault as u8, Ordering::SeqCst);
-                        b.execute_intent(&evm, Action::FundExternal, funding_intent)?;
-                    }
-                    Ok(())
-                }));
-            assert!(
-                interrupted.is_err(),
-                "the exact configured interruption must execute"
-            );
-        }
-        let broadcast_before_restart = evm.submissions().local()?.len() - submitted_before;
-        assert_eq!(
-            broadcast_before_restart,
-            usize::from(matches!(
-                fault,
-                FaultPoint::AfterBroadcast
-                    | FaultPoint::BeforeFinalReceipt
-                    | FaultPoint::BeforeEngineAck
-            ))
-        );
-        let persistent_raw = zeroize::Zeroizing::new(b.adapter.persistence.inner.recovery_bytes()?);
-        let persisted: RecoveryView = serde_json::from_slice(&persistent_raw)?;
-        assert_eq!(persisted.account.prepared.len(), 1);
-        assert_eq!(
-            persisted
-                .account
-                .prepared
-                .values()
-                .next()
-                .ok_or("COMPOSED_INTERRUPTION_INTENT")?
-                .plan
-                .nonce,
-            original_nonce
-        );
-        assert_eq!(
-            persisted
-                .account
-                .prepared
-                .values()
-                .next()
-                .ok_or("COMPOSED_INTERRUPTION_INTENT")?
-                .signed
-                .is_some(),
-            fault != FaultPoint::BeforeSign
-        );
-        if fault == FaultPoint::BeforeFinalReceipt {
-            assert!(
-                persisted
-                    .account
-                    .prepared
-                    .values()
-                    .all(|p| p.receipt.is_none() && !p.finalized)
-            );
-        }
-        let a_binding = restart_binding(&a)?;
-        let b_binding = restart_binding(&b)?;
-        let signed_before = digest(&persistent_raw);
-        let typed_recovery_before = typed_adapter_recovery_bytes(&persistent_raw)?;
-        let signing_history_before = durable_public_history(&b)?;
-        let operations_before = operations_evidence(&b)?;
-        let a_head = a.budget.head()?;
-        let b_head = b.budget.head()?;
-        drop(a);
-        drop(b);
-        drop(wallets);
-        wallets = open_wallets(&chain)?;
-        let [a_wallet, b_wallet] = &mut wallets;
-        let started = Instant::now();
-        a = reopen_role(&chain, a_wallet, &crypto, &evm, &salt, &branches, a_binding)?;
-        b = reopen_role(&chain, b_wallet, &crypto, &evm, &salt, &branches, b_binding)?;
-        assert_eq!(
-            digest(&b.adapter.persistence.inner.recovery_bytes()?),
-            signed_before
-        );
-        let reopened_raw = zeroize::Zeroizing::new(b.adapter.recovery_bytes()?);
-        let typed_recovery_after = typed_adapter_recovery_bytes(&reopened_raw)?;
-        assert!(
-            typed_recovery_before.as_slice() == typed_recovery_after.as_slice(),
-            "COMPOSED_RESTART_COMPLETE_RECOVERY_SEMANTICS_CHANGED"
-        );
-        assert_eq!(public_history(&b)?, signing_history_before);
-        assert_eq!(operations_evidence(&b)?, operations_before);
-        restart_evidence = json!({"phase":match fault {
-            FaultPoint::BeforeSign=>"exact unsigned plan durably persisted before signature",
-            FaultPoint::SignedBeforeBody=>"exact signed plan durably persisted before EVM body",
-            FaultPoint::AfterBroadcast=>"real EVM body accepted before returned ACK persistence",
-            FaultPoint::BeforeFinalReceipt=>"real finalized receipt verified before canonical receipt persistence",
-            FaultPoint::BeforeEngineAck=>"real adapter ACK durable before engine ACK persistence",
-        },"both_native_wallets_reopened":true,"authenticated_original_budget_heads":[a_head,b_head],"signed_recovery_digest":hex::encode(signed_before),"complete_typed_recovery_digest":hex::encode(digest(&typed_recovery_before)),"original_durable_recovery_bytes_equal":true,"complete_recovery_semantics_equal":true,"exact_nonce_preparation_signed_history_equal":true,"operations_equal":true,"new_body_submissions_before_restart":broadcast_before_restart,"fault_point":format!("{fault:?}"),"model":"deterministic in-process durable interruption; all original writer leases and wallet handles dropped","reopen_ms":started.elapsed().as_millis()});
-    }
-    let eth_funding = if maximum {
-        // Retrying the original unknown intent preserves its already signed bytes.
-        b.adapter.rpc.fail_before_send.store(true, Ordering::SeqCst);
-        assert!(
-            b.execute_intent(&evm, Action::FundExternal, funding_intent)
-                .is_err()
-        );
-        maximum_versions(
-            &mut timeline,
-            &chain,
-            &evm,
-            &mut a,
-            &mut b,
-            Role::ExternalContributor,
-            Action::FundExternal,
-            true,
-        )?
-        .ok_or("COMPOSED_MAX_FUNDING_RECEIPT")?
-    } else {
-        let before_resume = evm.submissions().local()?.len();
-        let receipt = b.execute_intent(&evm, Action::FundExternal, funding_intent)?;
-        if crash_restart {
-            let prior = restart_evidence["new_body_submissions_before_restart"]
-                .as_u64()
-                .ok_or("COMPOSED_INTERRUPTION_BODY_COUNT")?;
-            assert_eq!(
-                evm.submissions().local()?.len() - before_resume,
-                usize::from(prior == 0)
-            );
-            assert_eq!(account_view(&b)?.prepared.len(), 1);
-            restart_evidence["resume_new_body_submissions"] =
-                json!(evm.submissions().local()?.len() - before_resume);
-            restart_evidence["same_intent_same_nonce_no_new_signed_version"] = json!(true);
-        }
-        receipt
-    };
-    align(&chain, &evm)?;
-    settle_receipt_at_scheduled_watch(
-        &mut timeline,
-        &chain,
-        &evm,
-        &mut a,
-        &mut b,
-        "external-fund",
-    )?;
-    assert!(matches!(a.engine.status(a.swap)?.cec, LegState::Funded(_)));
-    assert!(matches!(
-        a.engine.status(a.swap)?.external,
-        LegState::Funded(_)
-    ));
-    assert!(
-        b.adapter
-            .native
-            .recipient_spendability(&quote.terms)
-            .is_err()
-    );
-    let mut maximum_evidence = json!({});
-    let mut pre_retirement_cec_claim = None;
-    let eth_claim = if maximum {
-        a.adapter.rpc.fail_before_send.store(true, Ordering::SeqCst);
-        assert!(a.execute(&evm, Action::ClaimExternal).is_err());
-        maximum_versions(
-            &mut timeline,
-            &chain,
-            &evm,
-            &mut a,
-            &mut b,
-            Role::CecContributor,
-            Action::ClaimExternal,
-            false,
-        )?;
-        let retained = latest_preparation(&a, Action::ClaimExternal)?;
-        let relay = evm
-            .relay_claim(
-                Terms {
-                    funder: evm.role_address(Role::ExternalContributor),
-                    recipient: evm.role_address(Role::CecContributor),
-                    refund_recipient: evm.role_address(Role::ExternalContributor),
-                    amount: quote.terms.external_gross,
-                    hashlock: quote.terms.hashlock,
-                    refund_at: quote.terms.external_expiry,
-                    nonce: quote.terms.nonce,
-                    offer: quote.verify()?,
-                }
-                .id(SEPOLIA, evm.pins().escrow),
-                &lifecycle.secret()?,
-            )
-            .local()?;
-        align(&chain, &evm)?;
-        a.reconcile()?;
-        b.reconcile()?;
-        // The recipient independently collects the relayed public calldata.
-        // Complete its actual native branch before the next monitor tick could
-        // legitimately dispatch the same public protective claim.
-        pre_retirement_cec_claim = Some(b.execute(&evm, Action::ClaimCec)?);
-        align(&chain, &evm)?;
-        settle_receipt_at_scheduled_watch(
-            &mut timeline,
-            &chain,
-            &evm,
-            &mut a,
-            &mut b,
-            "relayed-claim-before-exact-retirement",
-        )?;
-        a.adapter
-            .rpc
-            .fail_before_send
-            .store(false, Ordering::SeqCst);
-        let retirement_intent = *Secret::generate()?.as_bytes();
-        let request = a
-            .root
-            .join("actor/requests")
-            .join(format!("{}.json", hex::encode(retirement_intent)));
-        save(
-            &request,
-            &json!({"action":"retire-exact-nonce","agreement":hex::encode(a.swap),"intent":hex::encode(retirement_intent),"original_intent":hex::encode(retained.intent),"nonce":retained.plan.nonce}),
-        )?;
-        register_metadata_tree(&a.budget, &request)?;
-        let retirement = a.engine.retire_public_nonce(
-            a.engine.version(),
-            retirement_intent,
-            a.swap,
-            retained.intent,
-            &mut a.adapter,
-        )?;
-        align(&chain, &evm)?;
-        a.reconcile()?;
-        b.reconcile()?;
-        let actual_receipt = evm
-            .receipt(retirement.locator.as_slice().try_into()?)
-            .local()?;
-        assert_eq!(actual_receipt["status"], "0x0");
-        maximum_evidence = json!({"claim_relay_receipt":receipt_report(&relay),"retirement_receipt":actual_receipt,
-            "retirement_scope":"exact retained old claim bytes canonically revert after actual relay; nonce is genuinely consumed",
-            "relayer":hex::encode(evm.relayer_address()),"relayer_initial_balance":evm.relayer_initial_balance().to_string(),
-            "relayer_resource_scope":"separate owned fixture network participant, not either role account"});
-        retirement
-    } else {
-        a.execute(&evm, Action::ClaimExternal)?
-    };
-    align(&chain, &evm)?;
-    a.reconcile()?;
-    b.reconcile()?;
-    let cec_claim = if let Some(receipt) = pre_retirement_cec_claim {
-        receipt
-    } else {
-        let receipt = b.execute(&evm, Action::ClaimCec)?;
-        align(&chain, &evm)?;
-        settle_receipt_at_scheduled_watch(
-            &mut timeline,
-            &chain,
-            &evm,
-            &mut a,
-            &mut b,
-            "external-claim-and-native-release",
-        )?;
-        receipt
-    };
-    align(&chain, &evm)?;
-    a.reconcile()?;
-    b.reconcile()?;
-    assert!(
-        b.engine
-            .public_observation(b.swap)?
-            .cec_verified
-            .as_ref()
-            .is_some_and(|e| e.recipient_spendable)
-    );
-    assert!(
-        a.adapter
-            .native
-            .recipient_spendability(&quote.terms)
-            .is_err()
-    );
-    let recipient_snapshot = b.adapter.native.recipient_spendability(&quote.terms)?;
-    let captured_at = recipient_snapshot.captured_at();
-    assert!(
-        b.adapter
-            .native
-            .accept_recipient_spendability(&quote.terms, &recipient_snapshot)
-            .is_err()
-    );
-    let mut wrong_agreement = quote.terms.clone();
-    wrong_agreement.nonce[0] ^= 1;
-    assert!(
-        a.adapter
-            .native
-            .accept_recipient_spendability(&wrong_agreement, &recipient_snapshot)
-            .is_err()
-    );
-    a.adapter
-        .native
-        .accept_recipient_spendability(&quote.terms, &recipient_snapshot)?;
-    a.reconcile()?;
-    assert!(
-        a.engine
-            .public_observation(a.swap)?
-            .cec_verified
-            .as_ref()
-            .is_some_and(|e| e.recipient_spendable)
-    );
-    let mut before = evm
-        .balance(evm.role_address(Role::CecContributor))
-        .local()?;
-    if maximum {
-        let rejecting = evm.rejecting_destination(Role::CecContributor).local()?;
-        align(&chain, &evm)?;
-        let action = Action::WithdrawExternal {
-            destination: rejecting,
-        };
-        a.adapter.rpc.fail_before_send.store(true, Ordering::SeqCst);
-        assert!(a.execute(&evm, action).is_err());
-        let failed = maximum_versions(
-            &mut timeline,
-            &chain,
-            &evm,
-            &mut a,
-            &mut b,
-            Role::CecContributor,
-            action,
-            true,
-        )?
-        .ok_or("COMPOSED_MAX_FAILED_WITHDRAWAL")?;
-        align(&chain, &evm)?;
-        a.reconcile()?;
-        b.reconcile()?;
-        let failed_receipt = evm.receipt(failed.locator.as_slice().try_into()?).local()?;
-        assert_eq!(failed_receipt["status"], "0x0");
-        assert!(matches!(
-            a.engine.status(a.swap)?.external,
-            LegState::WithdrawalCredit {
-                withdrawal: WithdrawalState::Failed { .. },
-                ..
-            }
-        ));
-        maximum_evidence["failed_withdrawal_receipt"] = failed_receipt;
-        maximum_evidence["rejecting_beneficiary_owned_target"] = json!(hex::encode(rejecting));
-    }
-    if maximum {
-        before = evm
-            .balance(evm.role_address(Role::CecContributor))
-            .local()?;
-    }
-    let withdrawal_action = Action::WithdrawExternal {
-        destination: evm.role_address(Role::CecContributor),
-    };
-    let withdrawal = if maximum {
-        a.adapter.rpc.fail_before_send.store(true, Ordering::SeqCst);
-        assert!(a.execute(&evm, withdrawal_action).is_err());
-        maximum_versions(
-            &mut timeline,
-            &chain,
-            &evm,
-            &mut a,
-            &mut b,
-            Role::CecContributor,
-            withdrawal_action,
-            true,
-        )?
-        .ok_or("COMPOSED_MAX_FINAL_WITHDRAWAL")?
-    } else {
-        a.execute(&evm, withdrawal_action)?
-    };
-    align(&chain, &evm)?;
-    settle_receipt_at_scheduled_watch(
-        &mut timeline,
-        &chain,
-        &evm,
-        &mut a,
-        &mut b,
-        "paid-withdrawal",
-    )?;
-    let receipt = evm
-        .receipt(withdrawal.locator.as_slice().try_into()?)
-        .local()?;
-    let gas = u128::from_str_radix(
-        receipt["gasUsed"]
-            .as_str()
-            .ok_or("COMPOSED_GAS")?
-            .trim_start_matches("0x"),
-        16,
-    )?;
-    let price = u128::from_str_radix(
-        receipt["effectiveGasPrice"]
-            .as_str()
-            .ok_or("COMPOSED_GAS_PRICE")?
-            .trim_start_matches("0x"),
-        16,
-    )?;
-    let after = evm
-        .balance(evm.role_address(Role::CecContributor))
-        .local()?;
-    assert_eq!(
-        after
-            .checked_add(gas.checked_mul(price).ok_or("COMPOSED_GAS_OVERFLOW")?)
-            .ok_or("COMPOSED_BALANCE_OVERFLOW")?,
-        before + quote.terms.external_gross
-    );
-    if maximum {
-        assert!(
-            a.adapter
-                .native
-                .accept_recipient_spendability(&quote.terms, &recipient_snapshot)
-                .is_err()
-        );
-        maximum_evidence["old_recipient_snapshot_after_new_cursor_refused"] = json!(true);
-    }
-    for role in [&a, &b] {
-        assert_eq!(role.engine.status(role.swap)?.workflow, Workflow::Completed);
-        let observation = role.engine.public_observation(role.swap)?;
-        assert!(observation.scan_coverage.complete);
-        assert!(
-            observation
-                .eth
-                .as_ref()
-                .is_some_and(|e| e.canonical_payment && e.unresolved_obligations == 0)
-        );
-    }
-    let mut horizon_evidence = Value::Null;
-    if long_horizon {
-        horizon_evidence = complete_horizon(&chain, &evm, t0, &mut a, &mut b, &timeline)?;
-    } else if sparse_native_precheck {
-        // This isolates actual full native retention/migration cost. It does not
-        // substitute sparse watches for the prescribed L22 workload.
-        chain.borrow_mut().freeze_visibility();
-        chain.borrow_mut().advance_to(11_520)?;
-        chain.borrow_mut().publish()?;
-        chain.borrow_mut().set_visible_height(11_520)?;
-        let native_end = t0.checked_add(172800).ok_or("COMPOSED_TIME_OVERFLOW")?;
-        evm.mine_at(native_end).local()?;
-        set_clock(native_end);
-        a.reconcile()?;
-        b.reconcile()?;
-        for role in [&a, &b] {
-            assert_eq!(
-                role.engine
-                    .public_observation(role.swap)?
-                    .cec_verified
-                    .ok_or("COMPOSED_PRECHECK_NATIVE_PREFIX")?
-                    .cursor
-                    .height,
-                11520
-            );
-        }
-        assert_eq!(chain.borrow().ordinary_count, 16);
-        chain.borrow_mut().resume_live_visibility()?;
-        horizon_evidence = json!({"result":"PRECHECK_NATIVE_SPARSE_FULL_HEIGHT_ONLY",
-            "injected_horizon_seconds":172800,"native_prefix_height":11520,
-            "reserved_final_recipient_payment_height":11521,"genuine_ordinary_payments":16,
-            "actual_bootstrap_scheduled_polls":timeline.scheduled_polls,
-            "additional_full_height_role_observations":2,"additional_horizon_evm_mines":1,
-            "required_7560_watch_qualification":"NOT_RUN","maximum_signed_history":"NOT_RUN",
-            "maximum_retained_eth_headers":"NOT_RUN",
-            "original_role_a_live_census":refresh_role_census(&chain,&a,WriteClass::EssentialRecovery)?,
-            "original_role_b_live_census":refresh_role_census(&chain,&b,WriteClass::EssentialRecovery)?,
-            "producer_scope":"separately owned genuine signed network source; every original role alias retained and counted"});
-    }
-    if maximum {
-        let account = account_view(&a)?;
-        assert_eq!(account.prepared.len(), 12);
-        assert_eq!(
-            account
-                .prepared
-                .values()
-                .map(|p| p.plan.nonce)
-                .collect::<std::collections::BTreeSet<_>>()
-                .len(),
-            3
-        );
-        let before = account.prepared.len();
-        for action in [
-            Action::ClaimExternal,
-            Action::WithdrawExternal {
-                destination: evm.role_address(Role::CecContributor),
-            },
-        ] {
-            assert!(a.execute(&evm, action).is_err());
-            assert_eq!(account_view(&a)?.prepared.len(), before);
-        }
-        maximum_evidence["terminal_extra_financial_attempts_refused"] = json!(2);
-    }
-    let a_evidence = a.evidence()?;
-    let b_evidence = b.evidence()?;
-    let terminal_budget_usage = [a.budget.usage()?, b.budget.usage()?];
-    let a_maximum_history = public_history(&a)?;
-    let b_maximum_history = public_history(&b)?;
-    let a_budget = a.budget.clone();
-    let b_budget = b.budget.clone();
-    drop(a);
-    drop(b);
-    let pending_payment =
-        chain
-            .borrow()
-            .prepare_recipient_payment(&mut wallets[1], Role::ExternalContributor, 99)?;
-    {
-        let mut pending_recipient = NativeCecWallet::new(
-            &mut wallets[1],
-            &crypto,
-            FreshNative::transport(&chain, Role::ExternalContributor),
-            branches.lock.clone(),
-            Secret::from_bytes(*salt.as_bytes()),
-            Role::ExternalContributor,
-        );
-        assert!(
-            pending_recipient
-                .recipient_spendability(&quote.terms)
-                .is_err()
-        );
-    }
-    let recipient_payment = chain.borrow_mut().commit_recipient_payment(
-        &mut wallets[1],
-        Role::ExternalContributor,
-        &pending_payment,
-    )?;
-    if sparse_native_precheck {
-        assert_eq!(chain.borrow().visible_height, 11521);
-        assert_eq!(chain.borrow().ledger.height(), 11521);
-        assert_eq!(
-            chain.borrow().safety_seconds,
-            t0.checked_add(172800).ok_or("COMPOSED_TIME_OVERFLOW")?
-        );
-    }
-    chain
-        .borrow()
-        .synchronize(&mut wallets[0], Role::CecContributor)?;
-    {
-        let mut spent_recipient = NativeCecWallet::new(
-            &mut wallets[1],
-            &crypto,
-            FreshNative::transport(&chain, Role::ExternalContributor),
-            branches.lock.clone(),
-            Secret::from_bytes(*salt.as_bytes()),
-            Role::ExternalContributor,
-        );
-        assert!(
-            spent_recipient
-                .recipient_spendability(&quote.terms)
-                .is_err()
-        );
-    }
-    let final_native_census = json!({
-        "role_a":refresh_budget_census(&chain,&a_budget,Role::CecContributor,&quote.terms,WriteClass::EssentialRecovery)?,
-        "role_b":refresh_budget_census(&chain,&b_budget,Role::ExternalContributor,&quote.terms,WriteClass::EssentialRecovery)?,
-        "role_a_usage":a_budget.usage()?, "role_b_usage":b_budget.usage()?,
-        "actual_final_native_height":chain.borrow().visible_height,
-        "recipient_pending_capability_refused":true,"recipient_spent_capability_refused":true});
-    let final_role_budgets = json!({
-        "stage":"after actual recipient ordinary payment and final original native census; before portable recovery",
-        "role_a":{"usage":a_budget.usage()?,"forecast":a_budget.forecast()?,"head":a_budget.head()?,
-            "usage_growth_since_terminal_evidence":usage_delta(terminal_budget_usage[0],a_budget.usage()?)?},
-        "role_b":{"usage":b_budget.usage()?,"forecast":b_budget.forecast()?,"head":b_budget.head()?,
-            "usage_growth_since_terminal_evidence":usage_delta(terminal_budget_usage[1],b_budget.usage()?)?}
-    });
-    drop(a_budget);
-    drop(b_budget);
-    drop(wallets);
-    if maximum {
-        maximum_evidence["original_role_a_actual_denominator"] =
-            json!({"nonces":3,"signed_versions":12});
-        maximum_evidence["role_a_history"] = a_maximum_history;
-        maximum_evidence["role_b_history"] = b_maximum_history;
-    }
-    let recovery_evidence = if recover {
-        save(
-            &root.join("pre-portable-financial-measurement.json"),
-            &json!({"schema":"cec-eth-public-composed-intermediate-v1.1","selector":label,
-                "stage":"actual financial assertions and recipient payment complete; portable recovery not started",
-                "overall_qualification":"NOT_COMPLETE","sources":source_binding()?,
-                "agreement":hex::encode(quote.verify()?),"policy":hex::encode(PolicyVersion::V1_1.digest()),
-                "role_evidence_stage":"terminal workflow before recipient ordinary payment and final native census",
-                "role_a":a_evidence,"role_b":b_evidence,"final_role_budgets":final_role_budgets,
-                "final_original_native_census":final_native_census,"recipient_ordinary_payment":hex::encode(recipient_payment),
-                "withdrawal_receipt":receipt,"withdrawal_balance_before":before.to_string(),"withdrawal_balance_after":after.to_string(),
-                "permitted_maximum_history":maximum_evidence,"horizon":horizon_evidence}),
-        )?;
-        portable_recovery(&lifecycle, &chain, &root)?
-    } else {
-        Value::Null
-    };
-    save(
-        &root.join("measurement.json"),
-        &json!({"schema":"cec-eth-public-composed-v1.1","selector":label,"result":if sparse_native_precheck {"PASS_PRECHECK_NATIVE_SPARSE_FULL_HEIGHT_ONLY"} else {"PASS_LOCAL_COMPOSED_REACHED_SCENARIO"},"sources":source_binding()?,"policy":hex::encode(PolicyVersion::V1_1.digest()),"role_evidence_stage":"terminal workflow before recipient ordinary payment and final native census","role_a":a_evidence,"role_b":b_evidence,"final_role_budgets":final_role_budgets,"restart":restart_evidence,"horizon":horizon_evidence,"actual_cadence":{"phase_start":timeline.t0,"scheduled_polls":timeline.scheduled_polls,"records":timeline.recorded,"receipt_followups":timeline.receipt_followups,"earlier_short_phases":timeline.earlier_short_phases},"portable_recovery":recovery_evidence,"permitted_maximum_history":maximum_evidence,"cec_funding":hex::encode(cec_funding.locator),"eth_funding":hex::encode(eth_funding.locator),"eth_claim":hex::encode(eth_claim.locator),"cec_claim":hex::encode(cec_claim.locator),"withdrawal_receipt":receipt,"withdrawal_balance_before":before.to_string(),"withdrawal_balance_after":after.to_string(),"recipient_ordinary_payment":hex::encode(recipient_payment),"final_original_native_census":final_native_census,"recipient_handoff":{"scope":"cooperating local recipient authenticated same-checkpoint opaque snapshot","captured_at":captured_at,"wrong_agreement_refused":true,"wrong_receiver_role_refused":true,"pre_release_capture_refused":true},"rpc_counts":evm.method_counts().local()?,"submitted_transactions":evm.submissions().local()?.iter().map(hex::encode).collect::<Vec<_>>(),"elapsed_ms":started.elapsed().as_millis(),"scope":"owned loopback Anvil EVM with synthetic Sepolia genesis and finality tags; genuine native signed checkpoints and real recipient ordinary spend"}),
-    )?;
-    Ok(())
-}
-
-fn joint_policy_projection_report(
-    role: &RoleRuntime<'_>,
-    scheduler_now: u64,
-) -> Result<(bool, Value)> {
+fn joint_policy_projection_report(role: &RoleRuntime, scheduler_now: u64) -> Result<(bool, Value)> {
     let version = role.budget.policy_version()?;
     let usage = role.budget.usage()?;
     let forecast = role.budget.forecast()?;
@@ -3894,15 +2568,14 @@ fn precheck_same_original_joint_roles_admission_and_30s_poll_growth() -> Result<
 fn precheck_new_delayed122_original_joint_first_polls_and_native_preparation() -> Result<()> {
     original_joint_early_preflight("precheck-new-delayed122-original-joint", true)
 }
-// Separate fresh Joint monetary consumers. Original Direct selectors and their
-// retained evidence remain distinct; this is never a suffix migration of one.
+// Fresh current actors own both native monetary roles and their original histories.
 fn joint_watch(
     chain: &NativeHandle,
     joint: &JointRoles,
     evm: &LocalEvm,
     timeline: &mut QualificationTimeline,
-    a: &mut RoleRuntime<'static>,
-    b: &mut RoleRuntime<'static>,
+    a: &mut RoleRuntime,
+    b: &mut RoleRuntime,
     advance_prefix: bool,
 ) -> Result<()> {
     let raw = timeline.next_time()?;
@@ -3943,13 +2616,12 @@ fn joint_actual_cadence(timeline: &QualificationTimeline) -> Result<Value> {
         "scope":"ancillary final observations and restart refreshes are separate from scheduled rounds; existing financial foreground operations remain in original authenticated stores"}),
     )
 }
-fn joint_actor<'n>(native: &'n ComposedNative<'_>) -> Result<&'n ActorCecWallet> {
+fn joint_actor<'n>(native: &'n ComposedNative) -> Result<&'n ActorCecWallet> {
     match native {
         ComposedNative::Joint(actor) | ComposedNative::JointCaptured(actor, _) => Ok(actor),
-        ComposedNative::Direct(_) => Err("COMPOSED_ORIGINAL_JOINT_REQUIRED".into()),
     }
 }
-fn refresh_joint_role_census(runtime: &mut RoleRuntime<'_>, class: WriteClass) -> Result<Value> {
+fn refresh_joint_role_census(runtime: &mut RoleRuntime, class: WriteClass) -> Result<Value> {
     let agreement = runtime.engine.agreement(runtime.swap)?;
     runtime
         .adapter
@@ -4011,7 +2683,7 @@ fn original_retention_snapshots(chain: &NativeHandle) -> Value {
 fn stopped_joint_role_accounting(
     joint: &JointRoles,
     chain: &NativeHandle,
-    runtime: &RoleRuntime<'_>,
+    runtime: &RoleRuntime,
 ) -> Result<Value> {
     joint.require_stopped()?;
     let client_root = runtime.root.join("actor/recipient-payment-client");
@@ -4163,7 +2835,7 @@ fn stopped_joint_role_accounting(
         "reservation_and_forecast_are_physical_measurements":false}),
     )
 }
-fn joint_role_gas(evm: &LocalEvm, runtime: &RoleRuntime<'_>) -> Result<(u128, Vec<Value>)> {
+fn joint_role_gas(evm: &LocalEvm, runtime: &RoleRuntime) -> Result<(u128, Vec<Value>)> {
     let raw = zeroize::Zeroizing::new(runtime.adapter.recovery_bytes()?);
     let recovery: AdapterRecovery = serde_json::from_slice(&raw)?;
     let mut hashes = std::collections::BTreeSet::new();
@@ -4200,7 +2872,7 @@ fn joint_role_gas(evm: &LocalEvm, runtime: &RoleRuntime<'_>) -> Result<(u128, Ve
     }
     Ok((cost, receipts))
 }
-fn gas_estimate_measurement(runtime: &RoleRuntime<'_>) -> Result<Value> {
+fn gas_estimate_measurement(runtime: &RoleRuntime) -> Result<Value> {
     let raw = zeroize::Zeroizing::new(runtime.adapter.recovery_bytes()?);
     let recovery: AdapterRecovery = serde_json::from_slice(&raw)?;
     let probe = runtime
@@ -4257,7 +2929,7 @@ fn joint_native_retained_objects(root: &Path, role: Role) -> Result<BTreeMap<Pat
     let mut pending = vec![
         root.join("history"),
         root.join("wallets").join(name).join("indexed-objects-v2"),
-        root.join("wallets").join(name).join("wallet.age"),
+        root.join("wallets").join(name).join("enrollment.age"),
     ];
     for entry in fs::read_dir(root.join("keyrings").join(name))? {
         let entry = entry?;
@@ -4604,7 +3276,7 @@ fn interrupt_and_restart_original_joint(
     save(&root.join("restart-reopened-original-roles.json"), &result)?;
     Ok((result, resumed_funding))
 }
-fn horizon_role_watch_evidence(runtime: &RoleRuntime<'_>) -> Result<Value> {
+fn horizon_role_watch_evidence(runtime: &RoleRuntime) -> Result<Value> {
     let observation = runtime.engine.public_observation(runtime.swap)?;
     let monitor = runtime.monitor.state();
     Ok(
@@ -4630,8 +3302,8 @@ fn complete_original_joint_success_horizon(
     joint: &JointRoles,
     evm: &LocalEvm,
     timeline: &mut QualificationTimeline,
-    a: &mut RoleRuntime<'static>,
-    b: &mut RoleRuntime<'static>,
+    a: &mut RoleRuntime,
+    b: &mut RoleRuntime,
     target_polls: u64,
 ) -> Result<Value> {
     if !matches!(target_polls, 62 | 7560)
@@ -5984,9 +4656,8 @@ fn original_joint_early_preflight(label: &str, delayed_background: bool) -> Resu
         )?;
     }
     drop(wallets);
-    // The original role keys, history, quote and native roots are migrated
-    // before either original admission or the first counted watch. No suffix
-    // of a Direct campaign is used as Joint evidence.
+    // Current role keys, history, quote and native roots are settled before
+    // original admission or the first counted watch.
     let mut joint = JointRoles::start(&chain, t0)?;
     require_joint_preflight_no_native_financial_requests(&joint)?;
     set_clock(joint.upper_now()?);
@@ -6296,9 +4967,8 @@ fn isolated_original_joint_prepared_loan_expiry(label: &str, virtual_advance: bo
         )?;
     }
     drop(wallets);
-    // The original role keys, history, quote and native roots are migrated
-    // before either original admission or the first counted watch. No suffix
-    // of a Direct campaign is used as Joint evidence.
+    // Current role keys, history, quote and native roots are settled before
+    // original admission or the first counted watch.
     let mut joint = JointRoles::start(&chain, t0)?;
     require_joint_preflight_no_native_financial_requests(&joint)?;
     set_clock(joint.upper_now()?);
@@ -6572,692 +5242,4 @@ fn original_joint_prepared_native_loan_virtual31_expiry_before_http() -> Result<
 #[ignore = "separate fresh original Joint actors; actual31s original-loan expiry with raw clock paused"]
 fn original_joint_prepared_native_loan_real31_expiry_before_http() -> Result<()> {
     isolated_original_joint_prepared_loan_expiry("joint-original-loan-real31", false)
-}
-
-#[test]
-#[ignore = "fresh genuine native proofs and owned Anvil; exact private output and workload inputs required"]
-fn l01_success_same_agreement_real_evm_native_shared_roles() -> Result<()> {
-    success("l01-success", false, false, false, false, false)
-}
-#[test]
-#[ignore = "same original role journals and wallets; injected crash after signing before body"]
-fn l16_signed_before_body_crash_reopen_exact_intent_real_evm_native() -> Result<()> {
-    success("l16-signed-before-body", true, false, false, false, false)
-}
-#[test]
-#[ignore = "original unsigned persisted preparation interrupted before actual signature"]
-fn l16_before_sign_reopen_original_intent_real_native_evm() -> Result<()> {
-    success("l16-before-sign", true, false, false, false, false)
-}
-#[test]
-#[ignore = "actual EVM body accepted before deterministic interruption and original ACK persistence"]
-fn l16_after_real_broadcast_reopen_no_extra_body() -> Result<()> {
-    success("l16-after-real-broadcast", true, false, false, false, false)
-}
-#[test]
-#[ignore = "actual receipt independently verified then interrupted before canonical receipt persistence"]
-fn l16_before_final_receipt_persistence_reopen_exact_history() -> Result<()> {
-    success("l16-before-final-receipt", true, false, false, false, false)
-}
-#[test]
-#[ignore = "actual adapter ACK durably persisted then interrupted before engine ACK commit"]
-fn l16_before_engine_ack_reopen_no_extra_body() -> Result<()> {
-    success("l16-before-engine-ack", true, false, false, false, false)
-}
-#[test]
-#[ignore = "actual maximal reachable signed lineages, rejecting beneficiary target and relayed exact-nonce retirement"]
-fn maximum_reachable_histories_short_actual_same_roles() -> Result<()> {
-    success("maximum-short-same-roles", true, false, true, true, false)
-}
-#[test]
-#[ignore = "same-role 48h actual signed native prefixes and 7560 changing polls"]
-fn l22_same_agreement_48h_shared_roles_actual_native_evm_monitor() -> Result<()> {
-    success("l22-48h-same-agreement", true, true, true, true, false)
-}
-
-#[test]
-#[ignore = "actual original actor records and private state; genuine protected Bundle restore and cache repair"]
-fn l23_same_agreement_portable_export_import_original_roles() -> Result<()> {
-    success(
-        "l23-portable-original-roles",
-        true,
-        false,
-        true,
-        false,
-        false,
-    )
-}
-
-#[test]
-#[ignore = "native full-height retention/migration precheck only; sparse ETH watches are not L22 qualification"]
-fn precheck_sparse_full_native_height_same_original_roles_portable() -> Result<()> {
-    success(
-        "precheck-native-sparse-full-height",
-        false,
-        false,
-        true,
-        false,
-        true,
-    )
-}
-
-fn refund(both_funded: bool, maximum: bool, long_horizon: bool) -> Result<()> {
-    let started = Instant::now();
-    let label = if long_horizon {
-        "l22-48h-max-refund-same-agreement"
-    } else if maximum {
-        "maximum-refund-short-same-roles"
-    } else if both_funded {
-        "l02-both-refund"
-    } else {
-        "l02-cec-refund"
-    };
-    let root = output(label)?;
-    let mut lifecycle =
-        Lifecycle::fresh().map_err(|e| staged_error("COMPOSED_LIFECYCLE_FRESH", e))?;
-    let evm = LocalEvm::spawn_with_keys(1_800_000_000, lifecycle.evm_keys()?).local()?;
-    let t0 = evm.now().local()?;
-    set_clock(t0);
-    let (chain, mut wallets) =
-        fresh(&root, t0).map_err(|e| staged_error("COMPOSED_NATIVE_FRESH", e))?;
-    let crypto = chain.borrow().crypto.clone();
-    lifecycle
-        .initialize(&chain, &evm)
-        .map_err(|e| staged_error("COMPOSED_ORIGINAL_ACTOR_INITIALIZE", e))?;
-    let secret = lifecycle.secret()?;
-    let quote = agreement_with_identity(
-        &chain,
-        &evm,
-        t0,
-        &secret,
-        Some((
-            lifecycle.identity_signing_key(Role::CecContributor),
-            lifecycle.identity_signing_key(Role::ExternalContributor),
-            lifecycle.nonce(),
-        )),
-    )?;
-    lifecycle
-        .persist_quote(&quote)
-        .map_err(|e| staged_error("COMPOSED_ORIGINAL_QUOTE_PERSIST", e))?;
-    let salt = lifecycle.salt()?;
-    let lock = chain
-        .borrow()
-        .prepare_lock(&mut wallets[0], &quote, &salt)
-        .map_err(|e| staged_error("COMPOSED_NATIVE_PREPARE_LOCK", e))?;
-    let branches =
-        branches(&chain, lock).map_err(|e| staged_error("COMPOSED_NATIVE_BRANCH_PROOFS", e))?;
-    for role in [Role::CecContributor, Role::ExternalContributor] {
-        cec_lab::write_new(
-            &chain.borrow().role(role).root.join("swap-lock.bin"),
-            &branches.lock,
-        )?;
-    }
-    let [a_wallet, b_wallet] = &mut wallets;
-    let mut a = create_role(
-        &chain,
-        a_wallet,
-        &crypto,
-        &evm,
-        &quote,
-        Role::CecContributor,
-        Some(secret),
-        &salt,
-        &branches,
-    )
-    .map_err(|e| staged_error("COMPOSED_CREATE_ORIGINAL_ROLE_A", e))?;
-    let mut b = create_role(
-        &chain,
-        b_wallet,
-        &crypto,
-        &evm,
-        &quote,
-        Role::ExternalContributor,
-        None,
-        &salt,
-        &branches,
-    )
-    .map_err(|e| staged_error("COMPOSED_CREATE_ORIGINAL_ROLE_B", e))?;
-    save(
-        &root.join("initial-preflight.json"),
-        &json!({
-            "schema":"cec-public-composed-initial-census-v1.1",
-            "sources":source_binding()?, "declaration":declared_usage(),
-            "qualification":false,
-            "projection_status":"planning declaration pending exact maximum workload serializer proof",
-            "role_a":a.evidence().map_err(|e| staged_error("COMPOSED_INITIAL_EVIDENCE_A", e))?, "role_b":b.evidence().map_err(|e| staged_error("COMPOSED_INITIAL_EVIDENCE_B", e))?,
-            "same_original_actor_material":true,
-            "ordinary_network_producer_scope":"separately owned W; full original A/B alias/cache census is charged to their shared role budgets"
-        }),
-    )?;
-    for (role, name) in [(&a, "A"), (&b, "B")] {
-        let paths = chain.borrow().role(role.engine.role(role.swap)?).clone();
-        let manifest = initial_role_manifest(
-            &role.root,
-            &role.budget,
-            &root.join(format!("initial-manifest-{name}")),
-            chain.borrow().visible_height,
-            &[paths.history, paths.pages, paths.genesis],
-        )?;
-        save(
-            &root.join(format!("initial-manifest-{name}.json")),
-            &manifest,
-        )?;
-    }
-    // Begin the actual thirty-second watch cadence after acceptance. The
-    // original baseline and horizon remain unchanged. Both signed native
-    // checkpoints and actual EVM headers advance before the first observation.
-    let mut timeline = QualificationTimeline::new(t0);
-    let first_poll = timeline.next_time()?;
-    advance_native_timeline(&chain, first_poll)?;
-    evm.mine_at(t0.checked_add(15).ok_or("COMPOSED_TIME_OVERFLOW")?)
-        .local()?;
-    evm.mine_at(first_poll).local()?;
-    set_clock(first_poll);
-    let before_initial_tick = [a.budget.usage()?, b.budget.usage()?];
-    a.tick(&evm)
-        .map_err(|e| staged_error("COMPOSED_INITIAL_MONITOR_A", e))?;
-    b.tick(&evm)
-        .map_err(|e| staged_error("COMPOSED_INITIAL_MONITOR_B", e))?;
-    let initial_native_census = json!({
-        "role_a":refresh_role_census(&chain,&a,WriteClass::Routine)?,
-        "role_b":refresh_role_census(&chain,&b,WriteClass::Routine)?});
-    assert_eq!(a.monitor.state().last_clock, Some(first_poll));
-    assert_eq!(b.monitor.state().last_clock, Some(first_poll));
-    // These are the real first scheduled ticks already executed above. Recording
-    // them must not dispatch a duplicate watch or omit the first thirty seconds.
-    timeline.record_current(2, &a, &b)?;
-    save(
-        &root.join("actual-initial-watch-growth.json"),
-        &json!({
-        "schema":"cec-public-composed-watch-growth-v1.1","sources":source_binding()?,
-        "result":"MEASURED_INITIAL_REAL_TICKS_ONLY","injected_at":clock(),
-        "first_scheduled_poll":timeline.recorded[0],
-        "original_accepted_clock":t0,"initial_native_census":initial_native_census,
-        "role_a_before":before_initial_tick[0],"role_b_before":before_initial_tick[1],
-        "role_a_after":a.budget.usage()?,"role_b_after":b.budget.usage()?,
-        "role_a_delta":usage_delta(before_initial_tick[0],a.budget.usage()?)?,
-        "role_b_delta":usage_delta(before_initial_tick[1],b.budget.usage()?)?,
-        "qualification":false,"maximum_future_serializer_and_restoration":"UNKNOWN"}),
-    )?;
-    a.execute(&evm, Action::FundCec)
-        .map_err(|e| staged_error("COMPOSED_REAL_NATIVE_FUND", e))?;
-    assert_eq!(chain.borrow().visible_height, 5);
-    assert_eq!(
-        chain.borrow().safety_seconds,
-        t0.checked_add(60).ok_or("COMPOSED_TIME_OVERFLOW")?
-    );
-    align(&chain, &evm)?;
-    timeline.observe(&mut a, &mut b, &evm)?;
-    let mut maximum_evidence = Value::Null;
-    let mut eth_refund = Value::Null;
-    if both_funded {
-        if maximum {
-            maximum_evidence = json!({"first_funding_attempt":
-                canonical_failed_attempt_with_max_versions(&mut timeline, &chain, &evm,
-                    &mut a, &mut b, Action::FundExternal)?});
-            b.adapter.rpc.fail_before_send.store(true, Ordering::SeqCst);
-            assert!(b.execute(&evm, Action::FundExternal).is_err());
-            maximum_versions(
-                &mut timeline,
-                &chain,
-                &evm,
-                &mut a,
-                &mut b,
-                Role::ExternalContributor,
-                Action::FundExternal,
-                true,
-            )?
-            .ok_or("COMPOSED_MAX_REFUND_FUNDING")?;
-        } else {
-            b.execute(&evm, Action::FundExternal)?;
-        }
-        align(&chain, &evm)?;
-        settle_receipt_at_scheduled_watch(
-            &mut timeline,
-            &chain,
-            &evm,
-            &mut a,
-            &mut b,
-            "external-fund-before-refund-horizon",
-        )?;
-        if long_horizon {
-            chain.borrow_mut().freeze_visibility();
-            let native_cec_expiry_height = 1 + (quote.terms.cec_expiry - t0).div_ceil(15);
-            chain.borrow_mut().advance_to(native_cec_expiry_height)?;
-            chain.borrow_mut().publish()?;
-            timeline.advance_before(&chain, &evm, quote.terms.external_expiry, &mut a, &mut b)?;
-        } else {
-            chain
-                .borrow_mut()
-                .advance_to_seconds(quote.terms.external_expiry)?;
-            chain.borrow_mut().publish()?;
-            evm.mine_at(quote.terms.external_expiry).local()?;
-            set_clock(quote.terms.external_expiry);
-            timeline.begin_short_phase(quote.terms.external_expiry);
-        }
-        assert_eq!(evm.now().local()?, quote.terms.external_expiry);
-        b.reconcile()?;
-        let refund = if maximum {
-            maximum_evidence["first_refund_attempt"] = canonical_failed_attempt_with_max_versions(
-                &mut timeline,
-                &chain,
-                &evm,
-                &mut a,
-                &mut b,
-                Action::RefundExternal,
-            )?;
-            b.adapter.rpc.fail_before_send.store(true, Ordering::SeqCst);
-            assert!(b.execute(&evm, Action::RefundExternal).is_err());
-            if timeline.next_time()? == clock() {
-                timeline.observe(&mut a, &mut b, &evm)?;
-            }
-            maximum_versions(
-                &mut timeline,
-                &chain,
-                &evm,
-                &mut a,
-                &mut b,
-                Role::ExternalContributor,
-                Action::RefundExternal,
-                false,
-            )?;
-            let retained = latest_preparation(&b, Action::RefundExternal)?;
-            let relay = evm
-                .relay_refund(
-                    Terms {
-                        funder: evm.role_address(Role::ExternalContributor),
-                        recipient: evm.role_address(Role::CecContributor),
-                        refund_recipient: evm.role_address(Role::ExternalContributor),
-                        amount: quote.terms.external_gross,
-                        hashlock: quote.terms.hashlock,
-                        refund_at: quote.terms.external_expiry,
-                        nonce: quote.terms.nonce,
-                        offer: quote.verify()?,
-                    }
-                    .id(SEPOLIA, evm.pins().escrow),
-                )
-                .local()?;
-            align(&chain, &evm)?;
-            settle_receipt_at_scheduled_watch(
-                &mut timeline,
-                &chain,
-                &evm,
-                &mut a,
-                &mut b,
-                "relayed-refund-before-exact-retirement",
-            )?;
-            b.adapter
-                .rpc
-                .fail_before_send
-                .store(false, Ordering::SeqCst);
-            let retirement_intent = *Secret::generate()?.as_bytes();
-            let request = b
-                .root
-                .join("actor/requests")
-                .join(format!("{}.json", hex::encode(retirement_intent)));
-            save(
-                &request,
-                &json!({"action":"retire-exact-nonce","agreement":hex::encode(b.swap),
-                "intent":hex::encode(retirement_intent),"original_intent":hex::encode(retained.intent),"nonce":retained.plan.nonce}),
-            )?;
-            register_metadata_tree(&b.budget, &request)?;
-            let retirement = b.engine.retire_public_nonce(
-                b.engine.version(),
-                retirement_intent,
-                b.swap,
-                retained.intent,
-                &mut b.adapter,
-            )?;
-            align(&chain, &evm)?;
-            a.reconcile()?;
-            b.reconcile()?;
-            let receipt = evm
-                .receipt(retirement.locator.as_slice().try_into()?)
-                .local()?;
-            assert_eq!(receipt["status"], "0x0");
-            maximum_evidence["relay_and_retirement"] = json!({"refund_relay_receipt":relay,"retirement_receipt":receipt,
-                "retirement_scope":"exact retained refund bytes canonically revert after actual relay; original nonce consumed",
-                "relayer":hex::encode(evm.relayer_address()),"relayer_resource_scope":"separate owned network participant"});
-            retirement
-        } else {
-            evm.next_transaction_at_current_timestamp(quote.terms.external_expiry)
-                .local()?;
-            let receipt = b.execute(&evm, Action::RefundExternal)?;
-            assert_eq!(
-                evm.receipt_block_timestamp(receipt.locator.as_slice().try_into()?)
-                    .local()?,
-                quote.terms.external_expiry
-            );
-            receipt
-        };
-        align(&chain, &evm)?;
-        if !maximum {
-            settle_receipt_at_scheduled_watch(
-                &mut timeline,
-                &chain,
-                &evm,
-                &mut a,
-                &mut b,
-                "external-refund-at-equality",
-            )?;
-        }
-        b.reconcile()?;
-        assert!(matches!(
-            b.engine.status(b.swap)?.external,
-            LegState::WithdrawalCredit { .. }
-        ));
-        if maximum {
-            let rejecting = evm
-                .rejecting_destination(Role::ExternalContributor)
-                .local()?;
-            align(&chain, &evm)?;
-            let action = Action::WithdrawExternal {
-                destination: rejecting,
-            };
-            b.adapter.rpc.fail_before_send.store(true, Ordering::SeqCst);
-            assert!(b.execute(&evm, action).is_err());
-            let failed = maximum_versions(
-                &mut timeline,
-                &chain,
-                &evm,
-                &mut a,
-                &mut b,
-                Role::ExternalContributor,
-                action,
-                true,
-            )?
-            .ok_or("COMPOSED_MAX_REFUND_FAILED_WITHDRAWAL")?;
-            align(&chain, &evm)?;
-            a.reconcile()?;
-            b.reconcile()?;
-            let receipt = evm.receipt(failed.locator.as_slice().try_into()?).local()?;
-            assert_eq!(receipt["status"], "0x0");
-            assert!(matches!(
-                b.engine.status(b.swap)?.external,
-                LegState::WithdrawalCredit {
-                    withdrawal: WithdrawalState::Failed { .. },
-                    ..
-                }
-            ));
-            maximum_evidence["failed_withdrawal_receipt"] = receipt;
-            maximum_evidence["rejecting_beneficiary_owned_target"] = json!(hex::encode(rejecting));
-        }
-        let before = evm
-            .balance(evm.role_address(Role::ExternalContributor))
-            .local()?;
-        let action = Action::WithdrawExternal {
-            destination: evm.role_address(Role::ExternalContributor),
-        };
-        let withdrawal = if maximum {
-            b.adapter.rpc.fail_before_send.store(true, Ordering::SeqCst);
-            assert!(b.execute(&evm, action).is_err());
-            maximum_versions(
-                &mut timeline,
-                &chain,
-                &evm,
-                &mut a,
-                &mut b,
-                Role::ExternalContributor,
-                action,
-                true,
-            )?
-            .ok_or("COMPOSED_MAX_REFUND_PAID_WITHDRAWAL")?
-        } else {
-            b.execute(&evm, action)?
-        };
-        align(&chain, &evm)?;
-        settle_receipt_at_scheduled_watch(
-            &mut timeline,
-            &chain,
-            &evm,
-            &mut a,
-            &mut b,
-            "refund-paid-withdrawal",
-        )?;
-        let receipt = evm
-            .receipt(withdrawal.locator.as_slice().try_into()?)
-            .local()?;
-        let gas = u128::from_str_radix(
-            receipt["gasUsed"]
-                .as_str()
-                .ok_or("COMPOSED_GAS")?
-                .trim_start_matches("0x"),
-            16,
-        )?;
-        let price = u128::from_str_radix(
-            receipt["effectiveGasPrice"]
-                .as_str()
-                .ok_or("COMPOSED_GAS_PRICE")?
-                .trim_start_matches("0x"),
-            16,
-        )?;
-        let after = evm
-            .balance(evm.role_address(Role::ExternalContributor))
-            .local()?;
-        assert_eq!(
-            after + gas.checked_mul(price).ok_or("COMPOSED_GAS_OVERFLOW")?,
-            before + quote.terms.external_gross
-        );
-        assert!(b.engine.status(b.swap)?.external.terminal());
-        eth_refund = json!({"refund":hex::encode(refund.locator),"withdrawal_receipt":receipt,"balance_before":before.to_string(),"balance_after":after.to_string()});
-    }
-    if long_horizon {
-        timeline.advance_before(&chain, &evm, quote.terms.cec_expiry, &mut a, &mut b)?;
-    } else {
-        chain
-            .borrow_mut()
-            .advance_to_seconds(quote.terms.cec_expiry)?;
-        chain.borrow_mut().publish()?;
-        evm.mine_at(quote.terms.cec_expiry).local()?;
-        set_clock(quote.terms.cec_expiry);
-        timeline.begin_short_phase(quote.terms.cec_expiry);
-    }
-    assert_eq!(chain.borrow().safety_seconds, quote.terms.cec_expiry);
-    a.reconcile()?;
-    if long_horizon {
-        chain.borrow_mut().resume_live_visibility()?;
-    }
-    let refund = a.execute(&evm, Action::RefundCec)?;
-    let release_inclusion_seconds = chain.borrow().safety_seconds;
-    align(&chain, &evm)?;
-    a.reconcile()?;
-    b.reconcile()?;
-    assert!(matches!(
-        a.engine.status(a.swap)?.cec,
-        LegState::Refunded { .. }
-    ));
-    assert!(
-        a.engine
-            .public_observation(a.swap)?
-            .cec_verified
-            .as_ref()
-            .is_some_and(|e| e.recipient_spendable)
-    );
-    let recipient_snapshot = a.adapter.native.recipient_spendability(&quote.terms)?;
-    assert!(
-        a.adapter
-            .native
-            .accept_recipient_spendability(&quote.terms, &recipient_snapshot)
-            .is_err()
-    );
-    let mut wrong_agreement = quote.terms.clone();
-    wrong_agreement.nonce[0] ^= 1;
-    assert!(
-        b.adapter
-            .native
-            .accept_recipient_spendability(&wrong_agreement, &recipient_snapshot)
-            .is_err()
-    );
-    b.adapter
-        .native
-        .accept_recipient_spendability(&quote.terms, &recipient_snapshot)?;
-    a.reconcile()?;
-    b.reconcile()?;
-    settle_receipt_at_scheduled_watch(
-        &mut timeline,
-        &chain,
-        &evm,
-        &mut a,
-        &mut b,
-        "native-refund-final-external-catchup",
-    )?;
-    for role in [&a, &b] {
-        assert_eq!(
-            role.engine.status(role.swap)?.workflow,
-            if both_funded {
-                Workflow::Refunded
-            } else {
-                Workflow::CecRefundedExternalUnfunded
-            }
-        );
-        if both_funded {
-            assert!(
-                role.engine
-                    .public_observation(role.swap)?
-                    .eth
-                    .as_ref()
-                    .is_some_and(|e| e.canonical_payment && e.unresolved_obligations == 0)
-            );
-        }
-    }
-    assert!(!a.engine.status(a.swap)?.secret_exposed);
-    assert!(!b.engine.status(b.swap)?.secret_exposed);
-    if long_horizon {
-        if timeline.next_time()? <= clock() {
-            timeline.observe(&mut a, &mut b, &evm)?;
-        }
-    }
-    let horizon_evidence = if long_horizon {
-        complete_horizon(&chain, &evm, t0, &mut a, &mut b, &timeline)?
-    } else {
-        Value::Null
-    };
-    if maximum {
-        let account = account_view(&b)?;
-        assert_eq!(account.prepared.len(), 24);
-        assert_eq!(
-            account
-                .prepared
-                .values()
-                .map(|p| p.plan.nonce)
-                .collect::<std::collections::BTreeSet<_>>()
-                .len(),
-            6
-        );
-        let before = account.prepared.len();
-        for action in [
-            Action::FundExternal,
-            Action::RefundExternal,
-            Action::WithdrawExternal {
-                destination: evm.role_address(Role::ExternalContributor),
-            },
-        ] {
-            assert!(b.execute(&evm, action).is_err());
-            assert_eq!(account_view(&b)?.prepared.len(), before);
-        }
-        maximum_evidence["original_role_b_actual_denominator"] = json!({"nonces":6,"signed_versions":24,
-            "terminal_extra_financial_attempts_refused":3});
-        maximum_evidence["role_a_history"] = public_history(&a)?;
-        maximum_evidence["role_b_history"] = public_history(&b)?;
-    }
-    let a_evidence = a.evidence()?;
-    let b_evidence = b.evidence()?;
-    let terminal_budget_usage = [a.budget.usage()?, b.budget.usage()?];
-    let a_budget = a.budget.clone();
-    let b_budget = b.budget.clone();
-    drop(a);
-    drop(b);
-    let pending_payment =
-        chain
-            .borrow()
-            .prepare_recipient_payment(&mut wallets[0], Role::CecContributor, 99)?;
-    {
-        let mut recipient = NativeCecWallet::new(
-            &mut wallets[0],
-            &crypto,
-            FreshNative::transport(&chain, Role::CecContributor),
-            branches.lock.clone(),
-            Secret::from_bytes(*salt.as_bytes()),
-            Role::CecContributor,
-        );
-        assert!(recipient.recipient_spendability(&quote.terms).is_err());
-    }
-    let recipient_payment = chain.borrow_mut().commit_recipient_payment(
-        &mut wallets[0],
-        Role::CecContributor,
-        &pending_payment,
-    )?;
-    chain
-        .borrow()
-        .synchronize(&mut wallets[1], Role::ExternalContributor)?;
-    {
-        let mut recipient = NativeCecWallet::new(
-            &mut wallets[0],
-            &crypto,
-            FreshNative::transport(&chain, Role::CecContributor),
-            branches.lock.clone(),
-            Secret::from_bytes(*salt.as_bytes()),
-            Role::CecContributor,
-        );
-        assert!(recipient.recipient_spendability(&quote.terms).is_err());
-    }
-    let final_native_census = json!({
-        "role_a":refresh_budget_census(&chain,&a_budget,Role::CecContributor,&quote.terms,WriteClass::EssentialRecovery)?,
-        "role_b":refresh_budget_census(&chain,&b_budget,Role::ExternalContributor,&quote.terms,WriteClass::EssentialRecovery)?,
-        "role_a_usage":a_budget.usage()?, "role_b_usage":b_budget.usage()?,
-        "actual_final_native_height":chain.borrow().visible_height,
-        "recipient_pending_capability_refused":true,"recipient_spent_capability_refused":true});
-    let final_role_budgets = json!({
-        "stage":"after actual recipient ordinary payment and final original native census; before portable recovery",
-        "role_a":{"usage":a_budget.usage()?,"forecast":a_budget.forecast()?,"head":a_budget.head()?,
-            "usage_growth_since_terminal_evidence":usage_delta(terminal_budget_usage[0],a_budget.usage()?)?},
-        "role_b":{"usage":b_budget.usage()?,"forecast":b_budget.forecast()?,"head":b_budget.head()?,
-            "usage_growth_since_terminal_evidence":usage_delta(terminal_budget_usage[1],b_budget.usage()?)?}
-    });
-    drop(a_budget);
-    drop(b_budget);
-    drop(wallets);
-    let recovery_evidence = if maximum {
-        save(
-            &root.join("pre-portable-financial-measurement.json"),
-            &json!({"schema":"cec-eth-public-composed-intermediate-v1.1","selector":"L02","variant":label,
-                "stage":"actual financial assertions and recipient payment complete; portable recovery not started",
-                "overall_qualification":"NOT_COMPLETE","sources":source_binding()?,
-                "agreement":hex::encode(quote.verify()?),"policy":hex::encode(PolicyVersion::V1_1.digest()),
-                "role_evidence_stage":"terminal workflow before recipient ordinary payment and final native census",
-                "role_a":a_evidence,"role_b":b_evidence,"final_role_budgets":final_role_budgets,
-                "final_original_native_census":final_native_census,"recipient_ordinary_payment":hex::encode(recipient_payment),
-        "cec_refund":hex::encode(&refund.locator),"eth_refund":eth_refund,
-                "permitted_maximum_history":maximum_evidence,"horizon":horizon_evidence}),
-        )?;
-        portable_recovery(&lifecycle, &chain, &root)?
-    } else {
-        Value::Null
-    };
-    save(
-        &root.join("measurement.json"),
-        &json!({"schema":"cec-eth-public-composed-v1.1","selector":"L02","variant":label,"result":"PASS_LOCAL_COMPOSED","sources":source_binding()?,"policy":hex::encode(PolicyVersion::V1_1.digest()),"role_evidence_stage":"terminal workflow before recipient ordinary payment and final native census","role_a":a_evidence,"role_b":b_evidence,"final_role_budgets":final_role_budgets,"cec_refund":hex::encode(refund.locator),"eth_refund":eth_refund,"recipient_ordinary_payment":hex::encode(recipient_payment),"native_policy_eligibility_equality":quote.terms.cec_expiry,"native_release_inclusion_seconds":release_inclusion_seconds,"final_original_native_census":final_native_census,"horizon":horizon_evidence,"actual_cadence":{"phase_start":timeline.t0,"scheduled_polls":timeline.scheduled_polls,"records":timeline.recorded,"receipt_followups":timeline.receipt_followups,"earlier_short_phases":timeline.earlier_short_phases},"permitted_maximum_history":maximum_evidence,"portable_recovery":recovery_evidence,"eth_expiry_equality":if both_funded && !maximum {Some(quote.terms.external_expiry)} else {None},"rpc_counts":evm.method_counts().local()?,"elapsed_ms":started.elapsed().as_millis(),"scope":"owned loopback Anvil EVM with synthetic Sepolia genesis/finality; genuine signed native history; same accepted agreement and full original role state"}),
-    )?;
-    Ok(())
-}
-#[test]
-#[ignore = "fresh native proofs, exact expiry horizon and owned Anvil"]
-fn l02_cec_only_refund_equality_real_native_shared_role() -> Result<()> {
-    refund(false, false, false)
-}
-#[test]
-#[ignore = "fresh native proofs, both expiry horizons and owned Anvil"]
-fn l02_both_funded_refund_equality_real_evm_native_shared_roles() -> Result<()> {
-    refund(true, false, false)
-}
-
-#[test]
-#[ignore = "same original B refund account maximum replacements, actual relay retirement and failed/paid withdrawals"]
-fn maximum_refund_histories_short_actual_same_roles() -> Result<()> {
-    refund(true, true, false)
-}
-#[test]
-#[ignore = "same-agreement B maximum refund history within genuine 48h shared role cadence and portable recovery"]
-fn l22_same_agreement_48h_maximum_refund_native_evm_monitor() -> Result<()> {
-    refund(true, true, true)
 }

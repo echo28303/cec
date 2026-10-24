@@ -4,6 +4,7 @@
 #[allow(dead_code)]
 #[path = "../src/lib.rs"]
 mod subject;
+// Keep crate-qualified current dependencies in this private-seam test crate.
 use c::test_support as seam;
 use cec_crypto::{FullViewingKey, SpendingKey, pndr_contacts as contact};
 use std::{
@@ -21,6 +22,7 @@ use std::{
     time::{Duration, Instant},
 };
 use subject::authority_vault::{self as v, recovery_contents as c, *};
+use subject::{authority_vault, contacts, nd1};
 use zeroize::Zeroizing;
 
 // Table order, except the fresh restore is deliberately last.

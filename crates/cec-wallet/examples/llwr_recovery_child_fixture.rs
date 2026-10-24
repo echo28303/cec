@@ -3,9 +3,9 @@
 use cec_abci::genesis::EngineAppState;
 use cec_core::cj;
 use cec_crypto::{NativeCrypto, PaymentOutput, ProfileArtifacts};
-use cec_ledger::{generate_genesis, Ledger, NetworkDescriptor, RECOVERY_V2_CONTRACT};
+use cec_ledger::{Ledger, NetworkDescriptor, RECOVERY_V2_CONTRACT, generate_genesis};
 use cec_store::{DurableWriter, ProvisionedIdentity, WriterConfig};
-use cec_wallet::{address::decode_address, Wallet};
+use cec_wallet::{address::decode_address, wallet_setup::WalletSetup};
 use ed25519_dalek::SigningKey;
 use libp2p_identity::Keypair;
 use rand_core::{OsRng, RngCore};
@@ -23,11 +23,7 @@ use zeroize::Zeroizing;
 
 type Result<T> = std::result::Result<T, &'static str>;
 fn need(ok: bool, code: &'static str) -> Result<()> {
-    if ok {
-        Ok(())
-    } else {
-        Err(code)
-    }
+    if ok { Ok(()) } else { Err(code) }
 }
 fn seed() -> Result<Zeroizing<[u8; 32]>> {
     let mut value = Zeroizing::new([0; 32]);
@@ -176,7 +172,7 @@ fn run() -> Result<()> {
         "CHILD_FIXTURE_V2",
     )?;
     let crypto = NativeCrypto::checked_new().map_err(|_| "CHILD_FIXTURE_CRYPTO")?;
-    let mut wallet = Wallet::create(
+    let mut wallet = WalletSetup::create(
         &out.join("sender-wallet"),
         &out.join("sender-keyring"),
         descriptor.network_id(),

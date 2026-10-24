@@ -72,7 +72,7 @@ enum Failure {
     HeadForeign,
     HeadStale,
     HeadCorrupt,
-    HeadMigration,
+    HeadInitialization,
     HeadPoisoned,
     HeadUnsupported,
 }
@@ -105,7 +105,7 @@ impl Failure {
             Self::HeadForeign => "PNDR_INTEGRATION_HEAD_FOREIGN",
             Self::HeadStale => "PNDR_INTEGRATION_HEAD_STALE",
             Self::HeadCorrupt => "PNDR_INTEGRATION_HEAD_CORRUPT",
-            Self::HeadMigration => "PNDR_INTEGRATION_HEAD_MIGRATION",
+            Self::HeadInitialization => "PNDR_INTEGRATION_HEAD_INITIALIZATION",
             Self::HeadPoisoned => "PNDR_INTEGRATION_HEAD_POISONED",
             Self::HeadUnsupported => "PNDR_INTEGRATION_HEAD_UNSUPPORTED",
         }
@@ -121,7 +121,7 @@ fn head_failure(error: HeadError) -> Failure {
         HeadError::Foreign => Failure::HeadForeign,
         HeadError::Stale => Failure::HeadStale,
         HeadError::Corrupt => Failure::HeadCorrupt,
-        HeadError::MigrationRequired => Failure::HeadMigration,
+        HeadError::InitializationRequired => Failure::HeadInitialization,
         HeadError::Poisoned => Failure::HeadPoisoned,
         HeadError::Unsupported => Failure::HeadUnsupported,
     }

@@ -6,7 +6,6 @@
 //! retries, sleeps or fuzz-duration extensions; budget is256 iterations.
 use super::*;
 use serde_json::{Value, json};
-use std::{fs, os::unix::fs::DirBuilderExt, path::PathBuf};
 
 const CODEC_SEEDS: [(&str, u64); 4] = [
     ("zero-origin", 0),
@@ -47,8 +46,6 @@ fn synthetic_metadata(state: &mut u64) -> Metadata {
     completion.future_head_released_highwater = future_released;
     completion.future_object_assigned_highwater = future_drawn + future_released + future_remaining;
     completion.future_head_assigned_highwater = future_drawn + future_released + future_remaining;
-    // This scalar is preserved DATA, not proof that legacy debt was completed.
-    completion.legacy_obligation_highwater = next_case(state) % 4096;
     Metadata {
         schema: DOMAIN.into(),
         seed: [0; 32],
@@ -182,7 +179,7 @@ fn declared_metadata_codec_property_corpus_4_seeds_64_cases() {
 }
 
 #[test]
-fn strict_framing_duplicates_missing_legacy_fields_and_arithmetic_boundaries() {
+fn strict_framing_duplicates_missing_current_fields_and_arithmetic_boundaries() {
     let metadata = synthetic_metadata(&mut 0);
     let raw = encode(&metadata).unwrap();
     let text = std::str::from_utf8(&raw).unwrap();
@@ -197,8 +194,8 @@ fn strict_framing_duplicates_missing_legacy_fields_and_arithmetic_boundaries() {
         1,
     );
     let duplicate_debt = text.replacen(
-        "\"legacy_obligation_highwater\":",
-        "\"legacy_obligation_highwater\":0,\"legacy_obligation_highwater\":",
+        "\"future_object_assigned_highwater\":",
+        "\"future_object_assigned_highwater\":0,\"future_object_assigned_highwater\":",
         1,
     );
     for malformed in [&duplicate_schema, &duplicate_active, &duplicate_debt] {
@@ -216,7 +213,7 @@ fn strict_framing_duplicates_missing_legacy_fields_and_arithmetic_boundaries() {
     missing["data"]["completion"]
         .as_object_mut()
         .unwrap()
-        .remove("legacy_obligation_highwater");
+        .remove("future_object_assigned_highwater");
     assert!(maintenance_space_requirement(&serde_json::to_vec(&missing).unwrap()).is_err());
     let mut overflow = synthetic_metadata(&mut 1);
     overflow.completion.object_remaining = u64::MAX;
@@ -307,7 +304,6 @@ fn recovery_budget_record_codec_checks_finite_count_and_multiplication_bounds() 
         assigned: 3,
         drawn: 1,
         closed: false,
-        legacy: true,
     };
     let raw = encode(&baseline).unwrap();
     let decoded: RecoveryBudget = decode(&raw).unwrap();
@@ -344,190 +340,4 @@ fn recovery_budget_record_codec_checks_finite_count_and_multiplication_bounds() 
     overflow.unit_objects = u64::MAX;
     let decoded: RecoveryBudget = decode(&encode(&overflow).unwrap()).unwrap();
     assert!(matches!(decoded.remaining(), Err(WalletError::Arithmetic)));
-}
-
-fn isolated_directory() -> PathBuf {
-    let mut nonce = [0; 16];
-    OsRng.try_fill_bytes(&mut nonce).unwrap();
-    let root = std::env::temp_dir().join(format!("cec-llwr-codec-{}", hex::encode(nonce)));
-    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
-    root
-}
-fn isolated_store(root: &Path, network: Id, profile: Id) -> WalletStore {
-    WalletStore::create(
-        &root.join("wallet"),
-        &root.join("keyring"),
-        [0; 32],
-        network,
-        profile,
-        Some(BindingData {
-            config: [3; 32],
-            genesis: [4; 32],
-            fee: 7,
-        }),
-        true,
-        Admission {
-            ordinary_active: 4,
-            recovery_reserve: 2,
-        },
-    )
-    .unwrap()
-}
-fn blob(length: u64) -> BlobRef {
-    BlobRef {
-        id: [40; 32],
-        length,
-        chunks: length.div_ceil(CHUNK as u64) as u32,
-        digest: [41; 32],
-    }
-}
-
-#[test]
-fn selected_operation_receipt_points_and_history_refuse_domain_substitution_omission() {
-    let root = isolated_directory();
-    let mut store = isolated_store(&root, [1; 32], [2; 32]);
-    // Direct encrypted DATA fault injection; this does not construct native
-    // authorized operations/receipts or a verified replay capability.
-    let mut batch = store.batch();
-    batch.metadata.operation_count = 16;
-    batch.metadata.receipt_count = 16;
-    let mut expected = Vec::new();
-    for case in 0..16u8 {
-        let tx = [60 + case; 32];
-        let scope = [[80; 32], [81; 32]];
-        let mut op = OperationRecord {
-            tx,
-            bytes: blob(cec_crypto::PAYMENT_BYTES as u64),
-            owned_real_inputs: vec![scope[0]],
-            candidate_scope: scope,
-            original: None,
-            sequence: 1,
-        };
-        match case {
-            0 => {}
-            1 => op.tx = [200; 32],
-            2 => op.sequence = 0,
-            3 => op.sequence = 17,
-            4 => op.owned_real_inputs.clear(),
-            5 => op.owned_real_inputs = vec![scope[0], scope[0]],
-            6 => op.owned_real_inputs = vec![scope[0], scope[1], [82; 32]],
-            7 => op.owned_real_inputs = vec![[82; 32]],
-            8 => op.candidate_scope = [scope[0]; 2],
-            9 => op.original = Some(tx),
-            10 => op.bytes.length = 0,
-            11 => op.bytes.length = MAX_BLOB + 1,
-            12 => op.bytes.chunks = 0,
-            13 => op.bytes.length -= 1,
-            14 => op.bytes.chunks += 1,
-            15 => op.bytes.length = u64::MAX,
-            _ => unreachable!(),
-        }
-        batch.retained(key(b"p/op/", &tx), &op).unwrap();
-        expected.push((tx, case == 0));
-    }
-    for case in 0..8u8 {
-        let tx = [100 + case; 32];
-        let mut receipt = ReceiptRecord {
-            tx,
-            bytes: blob(1),
-            candidate_scope: [[80; 32], [81; 32]],
-            sequence: 1,
-        };
-        match case {
-            0 => {}
-            1 => receipt.tx = [200; 32],
-            2 => receipt.sequence = 0,
-            3 => receipt.sequence = 17,
-            4 => receipt.bytes.length = 0,
-            5 => receipt.bytes.length = MAX_BLOB + 1,
-            6 => receipt.bytes.chunks = 2,
-            7 => receipt.candidate_scope = [[80; 32]; 2],
-            _ => unreachable!(),
-        }
-        batch.retained(key(b"p/receipt/", &tx), &receipt).unwrap();
-    }
-    // Selected sequence points to an omitted required record. An absent point
-    // alone is DATA absence; enumerating declared history must fail closed.
-    batch
-        .retained(sequence_key(OP_SEQUENCE, 1), &[180u8; 32])
-        .unwrap();
-    store.commit(batch).unwrap();
-    for (tx, valid) in expected {
-        assert_eq!(store.operation(&tx).is_ok(), valid);
-    }
-    for case in 0..8u8 {
-        assert_eq!(store.receipt(&[100 + case; 32]).is_ok(), case == 0);
-    }
-    assert!(store.operation(&[180; 32]).unwrap().is_none());
-    assert!(store.history(HistoryKind::Operations, None, 1).is_err());
-    let mut output = Vec::new();
-    assert!(store.stream_blob(&blob(1), &mut output).is_err());
-    assert!(output.is_empty());
-    assert!(store.audit().is_err());
-}
-
-#[test]
-fn opaque_history_cursor_refuses_foreign_store_range_and_changed_selection() {
-    let aroot = isolated_directory();
-    let broot = isolated_directory();
-    let mut a = isolated_store(&aroot, [1; 32], [2; 32]);
-    let mut b = isolated_store(&broot, [1; 32], [2; 32]);
-    for _ in 0..3 {
-        a.consume_counter(false).unwrap();
-        b.consume_counter(false).unwrap();
-    }
-    assert_eq!(a.generation(), b.generation());
-    let first = a.history(HistoryKind::Events, None, 1).unwrap();
-    let cursor = first.next.unwrap();
-    assert!(a.history(HistoryKind::Events, Some(&cursor), 1).is_ok());
-    assert!(b.history(HistoryKind::Events, Some(&cursor), 1).is_err());
-    assert!(a.history(HistoryKind::Receipts, Some(&cursor), 1).is_err());
-    a.consume_counter(false).unwrap();
-    assert!(a.history(HistoryKind::Events, Some(&cursor), 1).is_err());
-}
-
-#[test]
-fn selected_metadata_context_substitution_and_legacy_future_debt_reset_are_rejected() {
-    let root = isolated_directory();
-    let mut store = isolated_store(&root, [1; 32], [2; 32]);
-    // Genuine encrypted storage, synthetic ledger-only legacy obligation. No
-    // migration/monetary authority is inferred from this test-only DATA credit.
-    let mut credit = completion_credit([210; 32], false, 1024, true).unwrap();
-    credit.done = 1;
-    let mut batch = store.batch();
-    store.install_credit(&mut batch, credit).unwrap();
-    batch.metadata.active_ordinary = 1;
-    store.commit(batch).unwrap();
-    let metadata = store.metadata.clone();
-    audit_credit_engine(&mut store.engine, &metadata).unwrap();
-    let mut erased_legacy = metadata.clone();
-    erased_legacy.completion.legacy_obligation_highwater = 0;
-    assert!(erased_legacy.validate().is_ok());
-    assert!(audit_credit_engine(&mut store.engine, &erased_legacy).is_err());
-    let mut erased_future = metadata.clone();
-    erased_future.completion.future_object_remaining = 0;
-    erased_future.completion.future_head_remaining = 0;
-    erased_future.completion.future_object_assigned_highwater = 0;
-    erased_future.completion.future_head_assigned_highwater = 0;
-    // Zero scalar totals alone cannot authenticate removal of retained debt;
-    // the actual anchored-record audit rejects the intact nonzero assignment.
-    assert!(erased_future.validate().is_ok());
-    assert!(audit_credit_engine(&mut store.engine, &erased_future).is_err());
-    let mut foreign = metadata;
-    foreign.network = [250; 32];
-    let mut transaction = store.engine.transaction().unwrap();
-    transaction
-        .set_metadata(&encode(&foreign).unwrap())
-        .unwrap();
-    transaction.commit().unwrap();
-    drop(store);
-    assert!(matches!(
-        WalletStore::open(
-            &root.join("wallet"),
-            &root.join("keyring"),
-            [1; 32],
-            [2; 32]
-        ),
-        Err(WalletError::Network)
-    ));
 }

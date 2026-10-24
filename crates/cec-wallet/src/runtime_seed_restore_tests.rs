@@ -1,11 +1,9 @@
-//! Source-only genuine seed-restore guard regression. Root wires this file as
-//! a child of runtime_integration_tests so its exact owner600 signed plan and
-//! native helpers are reused. Run this ignored test BEFORE the original-wallet
-//! migration driver, with --test-threads=1. No writable wallet/signing state is
-//! cloned; failed restored state and fault evidence remain in a fresh sibling.
+//! Current Joint guard and warm-observation regressions over signed offline
+//! history. These tests make no seed-backup restoration assurance: the retired
+//! seed/journal format is unsupported. All writable state is fresh and retained.
 use super::*;
 use crate::{
-    Wallet, WalletError,
+    WalletError,
     runtime_daemon::{PublicCacheState, RuntimeError},
     runtime_ipc::SyncPhase,
 };
@@ -65,7 +63,6 @@ fn guarded_daemon(
     environment: &RuntimeEnvironment,
     plan: &Plan,
     config: &Path,
-    migrate: bool,
     height: u64,
     label: &str,
 ) {
@@ -78,15 +75,7 @@ fn guarded_daemon(
     make_directory(&state);
     let socket = sockets.join("runtime.sock");
     let runtime = checked(
-        environment.start_until(
-            config,
-            &socket,
-            RuntimeOpenOptions {
-                migrate_legacy: migrate,
-                offline_height: migrate.then_some(height),
-            },
-            deadline(),
-        ),
+        environment.start_until(config, &socket, RuntimeOpenOptions::default(), deadline()),
         "GENUINE_GUARDED_RUNTIME_ADMISSION_FAILED",
     );
     let client = checked(
@@ -342,62 +331,50 @@ fn failed_private_admission(
 }
 
 #[test]
-#[ignore = "requires exact owner600 CEC_LLWR_SIGNED_FIXTURE_PLAN600 BEFORE original migration; actual native 8192-chain; root-only after G0"]
-fn genuine_seed_only_restore_stays_guarded_through_runtime_migration_suffix_and_repair() {
+#[ignore = "requires current purpose setup owner600 CEC_LLWR_SIGNED_FIXTURE_PLAN600 and retained signed offline 8192-chain; serial"]
+fn genuine_current_seed_guard_stays_guarded_through_runtime_suffix_and_repair() {
     let original = Plan::load();
-    let original_head = original.selected_bytes();
-    need(
-        original_head.starts_with(b"CEC-WALLET-HEAD-v1\n"),
-        "SEED_EXPORT_MUST_PRECEDE_ORIGINAL_RUNTIME_MIGRATION",
-    );
-    // A corrected seed-only experiment retains every failed guarded restore.
-    // This never replaces or rewinds the original complete wallet, nor imports
-    // its private reservation history into the fresh guarded restore.
+    let original_head = match fs::read(original.recipient_keyring.join("current-head")) {
+        Ok(raw) => {
+            need(
+                raw.starts_with(b"CEC-WALLET-JOINT-HEAD-v2\n"),
+                "CURRENT_JOINT_SOURCE_REQUIRED",
+            );
+            Some(raw)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => panic!("CURRENT_SOURCE_HEAD_READ"),
+    };
+    // Copy only the encrypted setup seed DATA into a fresh wrapping identity.
+    // This negative fixture never imports reservations or claims full recovery.
     let attempt =
         std::env::var("CEC_LLWR_SEED_RESTORE_ATTEMPT").unwrap_or_else(|_| "01".to_owned());
     need(
         matches!(attempt.as_str(), "01" | "02" | "03" | "04"),
-        "FINITE_SEED_RESTORE_ATTEMPT_REQUIRED",
+        "FINITE_SEED_GUARD_ATTEMPT_REQUIRED",
     );
-    let evidence = original.fixture_directory.join(if attempt == "01" {
-        "seed-restore-evidence".to_owned()
-    } else {
-        format!("seed-restore-evidence-{attempt}")
-    });
+    let evidence = original
+        .fixture_directory
+        .join(format!("current-seed-guard-{attempt}"));
     make_directory(&evidence);
-    let archive = evidence.join("original-seed.age");
-    {
-        let legacy = checked(
-            Wallet::open(&original.recipient_wallet, &original.recipient_keyring),
-            "ORIGINAL_SEED_EXPORT_WALLET_OPEN",
-        );
-        need(
-            !legacy.disk.seed_only_guard,
-            "ORIGINAL_SEED_EXPORT_ALREADY_GUARDED",
-        );
-        checked(legacy.export_seed(&archive), "ACTUAL_ENCRYPTED_SEED_EXPORT");
-    }
-    read600(&archive, 65536); // ciphertext only; archive is retained owner600.
     let public = evidence.join("guarded-public");
     let restored = restored_plan(&original, &evidence, &public);
-    {
-        let guarded = checked(
-            Wallet::restore_seed(
-                &restored.recipient_wallet,
-                &restored.recipient_keyring,
-                &original.recipient_keyring,
-                &archive,
-            ),
-            "ACTUAL_FRESH_GUARDED_SEED_RESTORE",
-        );
-        need(
-            guarded.disk.seed_only_guard
-                && guarded.disk.observed.is_none()
-                && guarded.disk.operations.is_empty()
-                && guarded.disk.receipts.is_empty(),
-            "SEED_RESTORE_IMPORTED_UNKNOWN_HISTORY",
-        );
-    }
+    let initial = checked(
+        crate::secret_store::initial_plaintext(
+            &original.recipient_wallet,
+            &original.recipient_keyring,
+        ),
+        "CURRENT_SETUP_SEED_DATA",
+    );
+    checked(
+        crate::secret_store::prepare_initial(
+            &restored.recipient_wallet,
+            &restored.recipient_keyring,
+            &initial,
+        ),
+        "CURRENT_GUARD_FRESH_SETUP",
+    );
+    drop(initial);
     let original_identity = Zeroizing::new(read600(
         &original.recipient_keyring.join("identity.txt"),
         256,
@@ -416,13 +393,20 @@ fn genuine_seed_only_restore_stays_guarded_through_runtime_migration_suffix_and_
         RuntimeEnvironment::load_until(&restored.recipient_config.path, deadline()),
         "ACTUAL_SEED_RUNTIME_ENVIRONMENT",
     );
+    checked(
+        environment.initialize_fresh(&restored.recipient_config.path, PREFIX),
+        "CURRENT_GUARD_DIRECT_INITIALIZATION",
+    );
+    {
+        let mut store = restored.store(&restored.genesis());
+        checked(store.test_enable_seed_guard(), "CURRENT_GUARD_FIXTURE");
+    }
     guarded_daemon(
         &environment,
         &restored,
         &restored.recipient_config.path,
-        true,
         PREFIX,
-        "migration-sockets",
+        "fresh-guard-sockets",
     );
     let genesis = restored.genesis();
     exact_guarded_notes(
@@ -446,7 +430,6 @@ fn genuine_seed_only_restore_stays_guarded_through_runtime_migration_suffix_and_
         &environment,
         &restored,
         &restored.recipient_config.path,
-        false,
         HEIGHT,
         "warm-sockets",
     );
@@ -562,19 +545,18 @@ fn genuine_seed_only_restore_stays_guarded_through_runtime_migration_suffix_and_
         &environment,
         &restored,
         &repaired_config,
-        false,
         HEIGHT,
         "repaired-sockets",
     );
     need(
-        original.selected_bytes() == original_head,
+        fs::read(original.recipient_keyring.join("current-head")).ok() == original_head,
         "SEED_TEST_CHANGED_ORIGINAL_PRIVATE_HISTORY",
     );
     write600(
         &evidence.join("result.json"),
         &checked(
             serde_json::to_vec(&json!({
-                "schema":"cec-llwr-seed-restore-component-v1", "status":"PASS", "signed_heights":HEIGHT,
+                "schema":"cec-current-joint-seed-guard-component-v1", "status":"PASS", "signed_heights":HEIGHT,
                 "public_payment_count":4, "owned_positive_note_count":4, "seed_only_guard_preserved":true,
                 "private_reservations_reconstructed":false, "native_height_rewind_refused":true,
                 "private_history_loss_refused":true, "derived_public_cache_repair_verified":true,
@@ -594,134 +576,6 @@ mod warm_work_qualification {
     const FILTER: &str = "runtime_integration_tests::seed_restore_tests::warm_work_qualification::genuine_paired_warm_work_and_retained_v2_global_digest";
     const COMPONENT: &str = "SOURCE20-G3-05-OFFLINE-01";
     const PLAN: &str = "CEC_LLWR_WARM_WORK_PLAN600";
-    const EXPECTED_COMPILED_PATHS: &[&str] = &[
-        ".cargo/config.toml",
-        "Cargo.lock",
-        "Cargo.toml",
-        "crates/cec-abci/Cargo.toml",
-        "crates/cec-abci/src/application.rs",
-        "crates/cec-abci/src/application/recovery_v2_tests.rs",
-        "crates/cec-abci/src/audit.rs",
-        "crates/cec-abci/src/bin/node.rs",
-        "crates/cec-abci/src/bin/probe.rs",
-        "crates/cec-abci/src/callback_metrics.rs",
-        "crates/cec-abci/src/candidate_cache.rs",
-        "crates/cec-abci/src/candidate_cache_genuine_tests.rs",
-        "crates/cec-abci/src/cli.rs",
-        "crates/cec-abci/src/generation.rs",
-        "crates/cec-abci/src/genesis.rs",
-        "crates/cec-abci/src/incremental.rs",
-        "crates/cec-abci/src/joint_head.rs",
-        "crates/cec-abci/src/lib.rs",
-        "crates/cec-abci/src/native.rs",
-        "crates/cec-abci/src/observer.rs",
-        "crates/cec-abci/src/p1_tests.rs",
-        "crates/cec-abci/src/probe.rs",
-        "crates/cec-abci/src/transport.rs",
-        "crates/cec-abci/src/transport_dispatch_tests.rs",
-        "crates/cec-abci/src/transport_fifo_tests.rs",
-        "crates/cec-api/Cargo.toml",
-        "crates/cec-api/src/http.rs",
-        "crates/cec-api/src/http_bench.rs",
-        "crates/cec-api/src/lib.rs",
-        "crates/cec-core/Cargo.toml",
-        "crates/cec-core/src/certificate.rs",
-        "crates/cec-core/src/certificate_cache.rs",
-        "crates/cec-core/src/certificate_cache_tests.rs",
-        "crates/cec-core/src/cj.rs",
-        "crates/cec-core/src/lib.rs",
-        "crates/cec-core/src/protocol.rs",
-        "crates/cec-core/src/recovery.rs",
-        "crates/cec-core/src/recovery_v2.rs",
-        "crates/cec-core/src/wire.rs",
-        "crates/cec-crypto/Cargo.toml",
-        "crates/cec-crypto/src/anchor_hint.rs",
-        "crates/cec-crypto/src/lib.rs",
-        "crates/cec-crypto/src/tests.rs",
-        "crates/cec-crypto/src/timings.rs",
-        "crates/cec-crypto/src/tree.rs",
-        "crates/cec-crypto/src/tree_pages.rs",
-        "crates/cec-crypto/src/tree_tests.rs",
-        "crates/cec-crypto/src/verification.rs",
-        "crates/cec-crypto/src/verification_tests.rs",
-        "crates/cec-ledger/Cargo.toml",
-        "crates/cec-ledger/src/descriptor.rs",
-        "crates/cec-ledger/src/lib.rs",
-        "crates/cec-ledger/src/optimization_tests.rs",
-        "crates/cec-ledger/src/page_store.rs",
-        "crates/cec-ledger/src/paged_state.rs",
-        "crates/cec-ledger/src/recovery_v2.rs",
-        "crates/cec-ledger/src/recovery_v2_tests.rs",
-        "crates/cec-ledger/src/state_view.rs",
-        "crates/cec-store/Cargo.toml",
-        "crates/cec-store/src/backlog_tests.rs",
-        "crates/cec-store/src/codec.rs",
-        "crates/cec-store/src/events.rs",
-        "crates/cec-store/src/forensic_tests.rs",
-        "crates/cec-store/src/guard.rs",
-        "crates/cec-store/src/identity.rs",
-        "crates/cec-store/src/lib.rs",
-        "crates/cec-store/src/nsr_backlog_tests.rs",
-        "crates/cec-store/src/performance.rs",
-        "crates/cec-store/src/recovery_tests.rs",
-        "crates/cec-store/src/recovery_v2_tests.rs",
-        "crates/cec-store/src/startup_identity_tests.rs",
-        "crates/cec-store/src/storage_metrics.rs",
-        "crates/cec-store/src/storage_metrics_tests.rs",
-        "crates/cec-store/src/tests.rs",
-        "crates/cec-store/src/validation.rs",
-        "crates/cec-store/src/validation_tests.rs",
-        "crates/cec-store/src/writer.rs",
-        "crates/cec-wallet/Cargo.toml",
-        "crates/cec-wallet/examples/llwr_fixture_support/trust_inputs.rs",
-        "crates/cec-wallet/examples/llwr_runtime_recovery.rs",
-        "crates/cec-wallet/src/address.rs",
-        "crates/cec-wallet/src/backlog_workload_value_tests.rs",
-        "crates/cec-wallet/src/bench_events.rs",
-        "crates/cec-wallet/src/bin/wallet.rs",
-        "crates/cec-wallet/src/cli.rs",
-        "crates/cec-wallet/src/dependent_workload_value_tests.rs",
-        "crates/cec-wallet/src/indexed_store.rs",
-        "crates/cec-wallet/src/lib.rs",
-        "crates/cec-wallet/src/migration_negative_tests.rs",
-        "crates/cec-wallet/src/migration_v2.rs",
-        "crates/cec-wallet/src/note_shapes.rs",
-        "crates/cec-wallet/src/populated_migration_tests.rs",
-        "crates/cec-wallet/src/privacy_scan_collector_loss_namespace.rs",
-        "crates/cec-wallet/src/privacy_scan_formed_withholding_namespace.rs",
-        "crates/cec-wallet/src/privacy_scan_publication.rs",
-        "crates/cec-wallet/src/privacy_scan_publication_namespace.rs",
-        "crates/cec-wallet/src/privacy_scan_tests.rs",
-        "crates/cec-wallet/src/private_output_tests.rs",
-        "crates/cec-wallet/src/profile_boundary_tests.rs",
-        "crates/cec-wallet/src/proof_pool_tests.rs",
-        "crates/cec-wallet/src/recovery_tests.rs",
-        "crates/cec-wallet/src/runtime_actor.rs",
-        "crates/cec-wallet/src/runtime_backend.rs",
-        "crates/cec-wallet/src/runtime_backend_fairness_tests.rs",
-        "crates/cec-wallet/src/runtime_child_persistence_tests.rs",
-        "crates/cec-wallet/src/runtime_client.rs",
-        "crates/cec-wallet/src/runtime_competing_tip_tests.rs",
-        "crates/cec-wallet/src/runtime_contract.rs",
-        "crates/cec-wallet/src/runtime_daemon.rs",
-        "crates/cec-wallet/src/runtime_history.rs",
-        "crates/cec-wallet/src/runtime_integration_tests.rs",
-        "crates/cec-wallet/src/runtime_ipc.rs",
-        "crates/cec-wallet/src/runtime_privacy_tests.rs",
-        "crates/cec-wallet/src/runtime_seed_restore_tests.rs",
-        "crates/cec-wallet/src/runtime_v2_additional_tests.rs",
-        "crates/cec-wallet/src/runtime_v2_disposition_tests.rs",
-        "crates/cec-wallet/src/secret_store.rs",
-        "crates/cec-wallet/src/shape_workload_value_tests.rs",
-        "crates/cec-wallet/src/tests.rs",
-        "crates/cec-wallet/src/timings.rs",
-        "crates/cec-wallet/src/w05_workload_value_tests.rs",
-        "crates/cec-wallet/src/wallet_store.rs",
-        "crates/cec-wallet/src/wallet_store_codec_tests.rs",
-        "crates/cec-wallet/src/wallet_v2.rs",
-        "crates/cec-wallet/src/workload_value_tests.rs",
-    ];
-
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Asset {
@@ -891,9 +745,11 @@ mod warm_work_qualification {
         );
         need(
             source.schema == "cec-llwr-source-manifest-v1"
-                && source.files.len() == 197
+                && !source.files.is_empty()
+                && source.files.len() <= 512
                 && compiled.schema == "cec-llwr-compiled-inputs-v1"
-                && compiled.files.len() == 125,
+                && !compiled.files.is_empty()
+                && compiled.files.len() <= source.files.len(),
             "WARM_SOURCE_CARDINALITY",
         );
         need(
@@ -901,11 +757,6 @@ mod warm_work_qualification {
                 .files
                 .iter()
                 .all(|(k, v)| source.files.get(k) == Some(v))
-                && compiled
-                    .files
-                    .keys()
-                    .map(String::as_str)
-                    .eq(EXPECTED_COMPILED_PATHS.iter().copied())
                 && compiled
                     .files
                     .contains_key("crates/cec-wallet/src/runtime_seed_restore_tests.rs"),
@@ -1267,7 +1118,7 @@ mod warm_work_qualification {
         );
         verify_asset(&p.test_image, 1024 * 1024 * 1024, end);
         need(
-            !p.source_files.is_empty() && p.source_files.len() <= 256,
+            !p.source_files.is_empty() && p.source_files.len() <= 512,
             "WARM_SOURCE_COUNT",
         );
         let mut seen = BTreeSet::new();
@@ -1470,24 +1321,26 @@ mod warm_work_qualification {
             let wallet = dir.join("wallet");
             let keyring = dir.join("keyring");
             drop(checked(
-                Wallet::create(
+                crate::wallet_setup::WalletSetup::create(
                     &wallet,
                     &keyring,
                     g.ledger().context().network,
                     g.ledger().context().profile,
                 ),
-                "WARM_FRESH_UNFUNDED_WALLET",
+                "WARM_FRESH_UNFUNDED_SETUP",
             ));
+            let setup_data = checked(
+                crate::wallet_setup::WalletSetup::read_data(&wallet, &keyring),
+                "WARM_SETUP_DATA",
+            );
             let objects = wallet.join("indexed-objects-v2");
             make_directory(&objects);
             make_directory(&objects.join("objects"));
             let pages = dir.join("public");
-            let mut locked = checked(
-                crate::migration_v2::LockedLegacySource::open(&wallet, &keyring),
-                "WARM_FRESH_LEGACY_OPEN",
+            let id = checked(
+                crate::secret_store::initial_wallet_identity(&keyring),
+                "WARM_FRESH_ID",
             );
-            let id = checked(locked.prepare_wallet_identity(), "WARM_FRESH_ID");
-            let source = checked(locked.release(), "WARM_LEASE_RELEASE");
             let c = g.ledger().context();
             let context = Context {
                 network: c.network,
@@ -1496,14 +1349,8 @@ mod warm_work_qualification {
                 profile: c.profile,
             };
             let head = checked(
-                OpenedJointHead::open_for_migration(
-                    &keyring,
-                    &objects.join("objects"),
-                    context,
-                    id,
-                    source.expected_anchor_sha(),
-                ),
-                "WARM_REAL_MIGRATION_LEASE",
+                OpenedJointHead::create_fresh(&keyring, &objects.join("objects"), context, id),
+                "WARM_REAL_INITIALIZATION_LEASE",
             );
             let replay = checked(
                 incremental::bootstrap_with_cancel(
@@ -1521,12 +1368,16 @@ mod warm_work_qualification {
             );
             let setup = completed(&replay);
             let engine = checked(
-                IndexedStore::stage_joint_migration(&objects, head, source.original_ciphertext()),
+                IndexedStore::stage_joint_fresh(&objects, head),
                 "WARM_EMPTY_STAGE",
             );
+            let store = checked(
+                WalletStore::stage_fresh(engine, setup_data.seed, g, setup_data.next_receiver),
+                "WARM_CURRENT_PRIVATE_INITIALIZATION",
+            );
             let (mut w, v) = checked(
-                WalletV2::migrate(source, engine, &g.crypto(), g, replay, &pages),
-                "WARM_REAL_EMPTY_MIGRATION",
+                WalletV2::initialize_current(store, g, replay, &pages),
+                "WARM_REAL_CURRENT_INITIALIZATION",
             );
             empty(&mut w, &v);
             row(

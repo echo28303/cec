@@ -9,10 +9,8 @@ fn capacity_contract_is_explicit_and_identity_bound() {
     let current = NetworkDescriptor::parse(&descriptor()).unwrap();
     assert!(current.swaps_enabled() && current.swap_capacity_protected());
     let mut legacy: serde_json::Value = serde_json::from_slice(&descriptor()).unwrap();
-    legacy["swap_contract"] = json!(descriptor::LEGACY_SWAP_CONTRACT);
-    let old = NetworkDescriptor::parse(&cj::encode(&legacy).unwrap()).unwrap();
-    assert!(old.swaps_enabled() && !old.swap_capacity_protected());
-    assert_ne!(current.boot_id(), old.boot_id());
+    legacy["swap_contract"] = json!("cec-frozen-native-swaps-v1");
+    assert!(NetworkDescriptor::parse(&cj::encode(&legacy).unwrap()).is_err());
     legacy["swap_contract"] = json!("unknown-swap-contract");
     assert!(NetworkDescriptor::parse(&cj::encode(&legacy).unwrap()).is_err());
     legacy["schema_version"] = json!("cec-network-descriptor-v2");
@@ -101,18 +99,11 @@ fn evaluate<V: StateView>(
 #[test]
 #[ignore = "genuine disjoint payment and two swap proofs; optimized boundary component"]
 fn genuine_swap_capacity_preserves_disjoint_ordinary_entitlement() {
-    capacity_case(descriptor(), true);
+    capacity_case();
 }
 
-#[test]
-#[ignore = "genuine proofs under historical descriptor; optimized replay compatibility component"]
-fn legacy_swap_capacity_rule_remains_replayable() {
-    let mut value: serde_json::Value = serde_json::from_slice(&descriptor()).unwrap();
-    value["swap_contract"] = json!(descriptor::LEGACY_SWAP_CONTRACT);
-    capacity_case(cj::encode(&value).unwrap(), false);
-}
-
-fn capacity_case(raw: Vec<u8>, protected: bool) {
+fn capacity_case() {
+    let raw = descriptor();
     let c = NativeCrypto::new();
     let d = NetworkDescriptor::parse(&raw).unwrap();
     let key = generate_spending_key();
@@ -225,7 +216,7 @@ fn capacity_case(raw: Vec<u8>, protected: bool) {
 
     let limit = crate::recovery_v2::ordinary_limit(initial.tree_size(), d.roster()).unwrap();
     let path = std::env::temp_dir().join(format!(
-        "cec-swap-capacity-{}-{protected}-{}",
+        "cec-swap-capacity-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -297,11 +288,6 @@ fn capacity_case(raw: Vec<u8>, protected: bool) {
                         assert_eq!(e.swaps[&seals[1].id().unwrap()].reserved_leaves(), 2);
                         assert_eq!(e.burned, 2 + u128::from(mixed));
                     }
-                } else if !protected && !mixed {
-                    // Historical v1 accepts the funding that v1.1 rejects. Its
-                    // interpretation must remain stable during replay.
-                    assert!(a.is_ok());
-                    assert!(b.is_ok());
                 } else {
                     assert!(matches!(a, Err(LedgerError::Capacity)));
                     assert!(matches!(b, Err(LedgerError::Capacity)));
@@ -384,19 +370,17 @@ fn capacity_case(raw: Vec<u8>, protected: bool) {
         l.checkpoint_capacity_with_swap_locks(0, 0, false, safe)
             .is_ok()
     );
-    assert_eq!(
+    assert!(
         l.checkpoint_capacity_with_swap_locks(0, 0, false, safe + 1)
             .is_err(),
-        protected,
     );
     assert!(
         l.checkpoint_capacity_with_swap_locks(1, 1, false, safe)
             .is_ok()
     );
-    assert_eq!(
+    assert!(
         l.checkpoint_capacity_with_swap_locks(1, 1, false, safe + 1)
             .is_err(),
-        protected,
     );
 
     assert_eq!(l.state_hash(), before);

@@ -1,6 +1,6 @@
 //! Production X APIs and private process components only; no native financial
 //! fixture, signed provider receipt, history token or joined gate is asserted.
-use cec_crypto::{FullViewingKey, PaymentContext, SpendingKey, pndr_private::public::Policy};
+use cec_crypto::{FullViewingKey, PaymentContext, SpendingKey};
 use pndr_private::{self as x, authority_vault::*};
 use std::{
     fs::{self, OpenOptions},
@@ -298,15 +298,13 @@ fn valid_oldest_record_omission_removes_key_one_and_refuses_semantic_completenes
 }
 fn context(e: &Enrollment, g: u64) -> x::Context {
     x::Context::new(
-        &Policy {
-            context: PaymentContext {
-                network_id: e.network,
-                config_hash: e.config,
-                profile_id: e.profile,
-                fee: 0,
-            },
-            genesis: e.genesis,
+        &PaymentContext {
+            network_id: e.network,
+            config_hash: e.config,
+            profile_id: e.profile,
+            fee: 0,
         },
+        e.genesis,
         x::Purpose::Note,
         1,
         g,
@@ -468,77 +466,60 @@ fn successor_actual_owner_refuses_changed_native_or_delivery_keys_with_fixed_pos
         2
     );
 }
-fn private_root(supplied: Option<&std::ffi::OsStr>) -> PathBuf {
-    const S13_W: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S13/attempt-01";
-    let root = supplied.map(PathBuf::from).unwrap_or_else(|| {
-        PathBuf::from("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S12h/attempt-01")
-    });
-    assert!(
-        root.is_absolute()
-            && (supplied.is_none() || (root.starts_with(S13_W) && root != Path::new(S13_W)))
-            && root.as_os_str().as_encoded_bytes().first() == Some(&b'/')
-            && root.as_os_str().as_encoded_bytes()[1..]
-                .split(|byte| *byte == b'/')
-                .all(|part| !part.is_empty()
-                    && part != b"."
-                    && part != b".."
-                    && !part.contains(&0)),
-        "OWNER_COMPONENT_PRIVATE_ROOT_PATH"
-    );
-    root
+fn private_root(supplied: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let supplied = supplied?;
+    let root = PathBuf::from(supplied);
+    let raw = supplied.as_encoded_bytes();
+    (root.is_absolute()
+        && root != Path::new("/")
+        && raw.len() <= 1000
+        && raw.first() == Some(&b'/')
+        && raw[1..]
+            .split(|byte| *byte == b'/')
+            .all(|part| !part.is_empty() && part != b"." && part != b".." && !part.contains(&0)))
+    .then_some(root)
 }
 fn private_dir(stem: &str) -> PathBuf {
     let supplied = std::env::var_os("PNDR_S12H_PRIVATE_DIR");
-    let root = private_root(supplied.as_deref());
-    let metadata = fs::symlink_metadata(&root).expect("OWNER_COMPONENT_PRIVATE_ROOT_METADATA");
-    assert!(
-        metadata.is_dir()
-            && !metadata.file_type().is_symlink()
-            && metadata.uid() == unsafe { libc::geteuid() }
-            && metadata.mode() & 0o7777 == 0o700,
-        "OWNER_COMPONENT_PRIVATE_ROOT_OWNER_MODE"
-    );
-    for ancestor in root.ancestors() {
+    let path = if let Some(supplied) = supplied {
+        let root = private_root(Some(&supplied)).expect("OWNER_COMPONENT_EXPLICIT_ROOT_PATH");
+        let metadata = fs::symlink_metadata(&root).expect("OWNER_COMPONENT_PRIVATE_ROOT_METADATA");
         assert!(
-            !fs::symlink_metadata(ancestor)
-                .expect("OWNER_COMPONENT_PRIVATE_ROOT_ANCESTOR")
-                .file_type()
-                .is_symlink(),
-            "OWNER_COMPONENT_PRIVATE_ROOT_SYMLINK"
+            metadata.is_dir()
+                && !metadata.file_type().is_symlink()
+                && metadata.uid() == unsafe { libc::geteuid() }
+                && metadata.mode() & 0o7777 == 0o700
         );
+        root.join(format!("{stem}-{}", std::process::id()))
+    } else {
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce).expect("OWNER_COMPONENT_TEMP_ENTROPY");
+        let nonce: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+        std::env::temp_dir().join(format!("cec-{stem}-{}-{nonce}", std::process::id()))
+    };
+    for ancestor in path.parent().unwrap().ancestors() {
+        let metadata =
+            fs::symlink_metadata(ancestor).expect("OWNER_COMPONENT_PRIVATE_ROOT_ANCESTOR");
+        assert!(metadata.is_dir() && !metadata.file_type().is_symlink());
     }
-    let p = root.join(format!("{stem}-{}", std::process::id()));
     fs::DirBuilder::new()
         .mode(0o700)
-        .create(&p)
+        .create(&path)
         .expect("OWNER_COMPONENT_PRIVATE_DIRECTORY_CREATE");
-    p
+    path
 }
 #[test]
-fn private_root_override_is_explicit_and_legacy_default_is_preserved() {
-    let legacy = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S12h/attempt-01";
-    assert_eq!(private_root(None), PathBuf::from(legacy));
-    let fresh =
-        "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S13/attempt-01/regression-owner";
+fn private_root_requires_explicit_normalized_owner_selection() {
+    assert_eq!(private_root(None), None);
+    let fresh = "/tmp/cec-current-owner-test";
     assert_eq!(
         private_root(Some(std::ffi::OsStr::new(fresh))),
-        PathBuf::from(fresh)
+        Some(PathBuf::from(fresh))
     );
     for invalid in [
-        "",
-        "relative",
-        "/",
-        "/tmp/private",
-        legacy,
-        "/a/../b",
-        "/a/./b",
-        "/a//b",
-        "/a/",
-        "/a\0b",
+        "", "relative", "/", "/a/../b", "/a/./b", "/a//b", "/a/", "/a\0b",
     ] {
-        assert!(
-            std::panic::catch_unwind(|| private_root(Some(std::ffi::OsStr::new(invalid)))).is_err()
-        );
+        assert!(private_root(Some(std::ffi::OsStr::new(invalid))).is_none());
     }
 }
 fn write(path: &Path, bytes: &[u8]) {
@@ -564,6 +545,7 @@ fn path(out: &mut Vec<u8>, p: &Path) {
 fn authentic_middle_fork_process_fixture() {
     use pndr_private::authority_vault::recovery_contents as c;
     use sha2::{Digest, Sha256};
+    std::env::var_os("PNDR_S12H_PRIVATE_DIR").expect("ORIGINAL_COMPONENT_EXPLICIT_ROOT_REQUIRED");
     let dir = private_dir("owner-authentic-fork-component");
     let supplied = std::env::var_os("PNDR_W01_INPUT").expect("ORIGINAL_INPUT_REQUIRED");
     let mut input = OpenOptions::new()
@@ -629,6 +611,7 @@ fn authentic_middle_fork_process_fixture() {
         let pp = dir.join(format!("{label}.plan"));
         write(&pp, &plan);
         let output = Command::new(env!("CARGO_BIN_EXE_s12h-owner"))
+            .env("PNDR_S12H_PRIVATE_DIR", &dir)
             .arg(pp)
             .output()
             .unwrap();
@@ -854,6 +837,9 @@ fn original_backend_persists_without_new_keys_and_refuses_wrong_scope() {
     write(&malformed, &raw);
     assert!(SoftwareBackend::read_owner_private(&malformed, &e(), Route::Recovery).is_err());
     assert!(b.write_owner_private_new(&p).is_err());
+    if std::env::var_os("PNDR_S12H_PRIVATE_DIR").is_none() {
+        fs::remove_dir_all(dir).unwrap();
+    }
 }
 #[test]
 fn two_actual_rotations_preserve_old_key_and_complete_current_archive() {
@@ -1106,9 +1092,7 @@ fn private_process_control_retry_keeps_exact_ciphertext_and_preimage() {
     let invoke = |plan: &Path, name: &str| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_s12h-owner"));
         command.arg(plan);
-        if let Some(root) = std::env::var_os("PNDR_S12H_PRIVATE_DIR") {
-            command.env("PNDR_S12H_PRIVATE_DIR", root);
-        }
+        command.env("PNDR_S12H_PRIVATE_DIR", &dir);
         let output = command.output().unwrap();
         write(&dir.join(format!("{name}-stdout")), &output.stdout);
         write(&dir.join(format!("{name}-stderr")), &output.stderr);
@@ -1132,4 +1116,7 @@ fn private_process_control_retry_keeps_exact_ciphertext_and_preimage() {
     write(&plan, &p);
     invoke(&plan, "open");
     assert_eq!(fs::read(&restored).unwrap(), vec![0x71; 17000]);
+    if std::env::var_os("PNDR_S12H_PRIVATE_DIR").is_none() {
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

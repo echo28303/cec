@@ -1402,34 +1402,26 @@ impl WalletStore {
 mod tests {
     use super::*;
     use cec_crypto::pndr_contacts::{ContactIssuer, PaymentRequestBody};
-    use std::{fs, os::unix::fs::DirBuilderExt, path::PathBuf};
-
-    fn fixture() -> PathBuf {
-        let mut random = [0; 16];
-        OsRng.try_fill_bytes(&mut random).unwrap();
-        let root = std::env::temp_dir().join(format!("cec-s25-workflow-{}", hex::encode(random)));
-        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
-        root
+    fn fixture() -> crate::pndr_s17_fixture::Fixture {
+        crate::pndr_current_state_tests::load().expect("WORKFLOW_CURRENT_FIXTURE")
     }
-    fn create(root: &Path) -> WalletStore {
-        WalletStore::create(
+    fn create(fixture: &crate::pndr_s17_fixture::Fixture) -> WalletStore {
+        let receiver = fixture
+            .fresh("workflow", 2, 3)
+            .expect("WORKFLOW_CURRENT_JOINT");
+        drop(receiver.view);
+        receiver.wallet.store
+    }
+    fn reopen(fixture: &crate::pndr_s17_fixture::Fixture, root: &Path) -> WalletStore {
+        let (wallet, view) = crate::pndr_import_history::reopen(
             &root.join("wallet"),
             &root.join("keyring"),
-            [0x25; 32],
-            [1; 32],
-            [2; 32],
-            Some(BindingData {
-                config: [3; 32],
-                genesis: [4; 32],
-                fee: 7,
-            }),
-            true,
-            Admission {
-                ordinary_active: 8,
-                recovery_reserve: 8,
-            },
+            &fixture.genesis,
+            &root.join("public-pages"),
         )
-        .unwrap()
+        .expect("WORKFLOW_CURRENT_REOPEN");
+        drop(view);
+        wallet.store
     }
     fn request(issuer: &ContactIssuer, payer: &ContactIssuer) -> PaymentRequestBody {
         let spending =
@@ -1458,13 +1450,17 @@ mod tests {
         }
     }
     #[test]
+    #[ignore = "S27b fresh scratch and existing genuine offline signed fixture required"]
     fn proof_dispatch_is_selected_retained_and_survives_reopen() {
         // Structural persistence check only. Insert the ordinary put() rows
         // directly so this test needs no native reservation, signing or service.
-        let root = fixture();
-        let mut store = create(&root);
+        let fixture = fixture();
+        let root = fixture.cases.join("workflow");
+        let mut store = create(&fixture);
         let command = [9; 16];
         let native = [10; 32];
+        let context = store.workflow_context().unwrap();
+        let fee = store.metadata.binding.as_ref().unwrap().fee;
         let operation = WorkflowOperation {
             command,
             native_command: native,
@@ -1473,13 +1469,13 @@ mod tests {
                 root_hex: hex::encode([12; 32]),
                 bundle_id_hex: hex::encode([13; 32]),
                 policy_commitment_hex: hex::encode([14; 32]),
-                network_hex: hex::encode([1; 32]),
-                config_hex: hex::encode([3; 32]),
-                profile_hex: hex::encode([2; 32]),
-                genesis_hex: hex::encode([4; 32]),
+                network_hex: hex::encode(context.network),
+                config_hex: hex::encode(context.config),
+                profile_hex: hex::encode(context.profile),
+                genesis_hex: hex::encode(context.genesis),
                 amount: 23,
-                fee: 7,
-                total_debit: 30,
+                fee,
+                total_debit: 23 + fee,
                 memo: String::new(),
                 request_id: None,
                 valid_until: 200,
@@ -1530,13 +1526,7 @@ mod tests {
         assert!(store.pndr_workflow_proof_dispatched(&native).unwrap());
         store.audit_pndr_workflow().unwrap();
         drop(store);
-        let mut store = WalletStore::open(
-            &root.join("wallet"),
-            &root.join("keyring"),
-            [1; 32],
-            [2; 32],
-        )
-        .unwrap();
+        let mut store = reopen(&fixture, &root);
         assert!(store.pndr_workflow_proof_dispatched(&native).unwrap());
         assert!(!store.pndr_workflow_proof_dispatched(&[15; 32]).unwrap());
         let selected = store.generation();
@@ -1548,15 +1538,16 @@ mod tests {
         assert_eq!(store.generation(), selected);
         store.audit_pndr_workflow().unwrap();
         drop(store);
-        fs::remove_dir_all(root).unwrap();
     }
     #[test]
+    #[ignore = "S27b fresh scratch and existing genuine offline signed fixture required"]
     fn discovery_retains_nonzero_empty_anchor_and_rejected_objects() {
         // Component persistence check; no catalog authenticity is asserted here.
-        let root = fixture();
-        let mut store = create(&root);
+        let fixture = fixture();
+        let root = fixture.cases.join("workflow");
+        let mut store = create(&fixture);
         let mut floor = crate::pndr_request_mailbox::RequestCatalogFloor {
-            network: [1; 32],
+            network: store.metadata.network,
             service: [9; 32],
             namespace: [10; 32],
             catalog: [11; 32],
@@ -1590,17 +1581,19 @@ mod tests {
                 .is_err()
         );
         drop(store);
-        fs::remove_dir_all(root).unwrap();
     }
     #[test]
+    #[ignore = "S27b fresh scratch and existing genuine offline signed fixture required"]
     fn request_creation_dedup_and_exact_reopen() {
         // Structural encrypted-index evidence only: no financial state is made.
-        let root = fixture();
+        let fixture = fixture();
+        let root = fixture.cases.join("workflow");
         let issuer = ContactIssuer::generate().unwrap();
         let payer = ContactIssuer::generate().unwrap();
-        let body = request(&issuer, &payer);
+        let mut body = request(&issuer, &payer);
         let command = [9; 16];
-        let mut store = create(&root);
+        let mut store = create(&fixture);
+        body.context = store.workflow_context().unwrap();
         assert!(store.pndr_workflow_begin_request(command, &body).unwrap().1);
         assert!(
             store
@@ -1655,13 +1648,7 @@ mod tests {
         );
         store.audit_pndr_workflow().unwrap();
         drop(store);
-        let mut store = WalletStore::open(
-            &root.join("wallet"),
-            &root.join("keyring"),
-            [1; 32],
-            [2; 32],
-        )
-        .unwrap();
+        let mut store = reopen(&fixture, &root);
         assert!(
             store
                 .pndr_workflow_request_draft(&command)
@@ -1705,7 +1692,6 @@ mod tests {
         );
         store.audit_pndr_workflow().unwrap();
         drop(store);
-        fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn request_quote_binding_rejects_material_changes() {

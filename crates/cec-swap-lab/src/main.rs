@@ -38,9 +38,10 @@ use cec_swap_core::{
     terms::*,
 };
 use cec_wallet::{
-    Wallet,
+    runtime_daemon::RuntimeEnvironment,
+    runtime_ipc::{self, TypedRuntimeCommand},
+    swap_actor_client::actor_command_id,
     swap_consumer::SwapConsumer,
-    swap_native::{HttpNativeTransport, NativeCecWallet},
 };
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
@@ -179,16 +180,75 @@ impl ActorConfig {
             scheme: SignerScheme::CecNative,
         }
     }
-    fn wallet(&self) -> Result<(Wallet, NativeCrypto, HttpNativeTransport)> {
-        let mut w = Wallet::open(
-            &self.run.join("wallets").join(self.name()),
-            &self.run.join("keyrings").join(self.name()),
+    fn actor_socket(&self) -> Result<&Path> {
+        self.actor_socket
+            .as_deref()
+            .ok_or_else(|| "SWAP_LAB_ACTOR_SOCKET".into())
+    }
+    /// Read the actor's selected authenticated prefix without opening a second
+    /// native wallet writer. Unsigned target hints never select the replay tip.
+    fn native_history(&self) -> Result<cec_abci::observer::VerifiedReplay> {
+        let socket = self.actor_socket()?;
+        let response = runtime_ipc::call(socket, TypedRuntimeCommand::Status)?;
+        check(
+            response.error_code.is_none(),
+            "SWAP_LAB_ACTOR_STATUS_REFUSED",
         )?;
-        let crypto = NativeCrypto::checked_new()?;
-        let mut t = HttpNativeTransport::open(&self.wallet_config())?;
-        t.refresh_with_diagnostics(&mut w)
-            .map_err(|error| format!("SWAP_CEC_NATIVE_OPEN_SYNC_{error}"))?;
-        Ok((w, crypto, t))
+        let status = response.payload.ok_or("SWAP_LAB_ACTOR_STATUS_REQUIRED")?;
+        check(
+            status.valid()
+                && !status.seed_only_guard
+                && !status.contradiction_guard
+                && status.verified_height > 0
+                && status.private_scan_height == status.verified_height,
+            "SWAP_LAB_ACTOR_PREFIX_REQUIRED",
+        )?;
+        let configuration = self.wallet_config();
+        let environment = RuntimeEnvironment::load(&configuration)?;
+        let config: Value = read(&configuration)?;
+        let path = |name: &str| -> Result<PathBuf> {
+            Ok(PathBuf::from(
+                config[name].as_str().ok_or("SWAP_LAB_WALLET_CONFIG")?,
+            ))
+        };
+        Ok(cec_abci::observer::VerifiedReplay::replay(
+            environment.validated_genesis(),
+            &path("native_observer")?,
+            &path("engine_genesis_file")?,
+            &path("history_cache")?,
+            status.verified_height,
+        )?)
+    }
+    fn receive(&self) -> Result<String> {
+        let socket = self.actor_socket()?;
+        let command_id = actor_command_id(digest(self.directory.as_os_str().as_encoded_bytes()));
+        let mut response = runtime_ipc::call(
+            socket,
+            TypedRuntimeCommand::Receive {
+                command_id: command_id.clone(),
+            },
+        )?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+        loop {
+            check(
+                response.error_code.is_none(),
+                "SWAP_LAB_ACTOR_RECEIVE_REFUSED",
+            )?;
+            if let Some(address) = response.receive_address {
+                return Ok(address);
+            }
+            check(
+                std::time::Instant::now() < deadline,
+                "SWAP_LAB_ACTOR_RECEIVE_TIMEOUT",
+            )?;
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            response = runtime_ipc::call(
+                socket,
+                TypedRuntimeCommand::CommandStatus {
+                    command_id: command_id.clone(),
+                },
+            )?;
+        }
     }
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -1030,6 +1090,57 @@ fn run(config: &Path, op: Operation) -> Result<Value> {
             return Err(cec_swap_core::Error::ProductionDisabled.into());
         }
     }
+    if op.action == "verify-received" {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct ExpectedPayment {
+            address: String,
+            amount: u64,
+        }
+        let expected: ExpectedPayment = read(op.request.as_deref().ok_or("SWAP_LAB_REQUEST")?)?;
+        let transaction = op.transaction.as_deref().ok_or("SWAP_LAB_TRANSACTION")?;
+        let tx = cec_api::id(transaction)?;
+        let configuration = c.wallet_config();
+        let environment = RuntimeEnvironment::load(&configuration)?;
+        let request = cec_wallet::PaymentRequest::from_address(
+            &expected.address,
+            &environment.validated_genesis().ledger().context().network,
+            expected.amount,
+        )?;
+        // The launcher must join the recipient actor first. Opening the same
+        // current protected store refuses while its original writer is live.
+        let mut wallet = cec_wallet::CurrentWallet::open(&configuration)?;
+        wallet.receive_checkpointed(&tx, &request)?;
+        check(
+            wallet.received_spendability(&tx, &request)?,
+            "SWAP_LAB_EXPECTED_PAYMENT_NOT_SPENDABLE",
+        )?;
+        return Ok(
+            json!({"state":"EXPECTED_PAYMENT_SPENDABLE", "tx_id_hex":transaction,
+            "request_matches_verified":true,"current_protected_wallet":true}),
+        );
+    }
+    // Runtime supervision and ordinary recipient observations do not require a
+    // swap journal or quote. They retain the same sole current wallet owner.
+    if matches!(
+        op.action.as_str(),
+        "actor-status" | "actor-stop" | "actor-receive" | "actor-received-spendability"
+    ) {
+        if op.action == "actor-receive" {
+            return Ok(json!({"receive_address":c.receive()?}));
+        }
+        let command = match op.action.as_str() {
+            "actor-status" => TypedRuntimeCommand::Status,
+            "actor-stop" => TypedRuntimeCommand::Stop,
+            _ => TypedRuntimeCommand::ReceivedSpendability {
+                tx_id_hex: op.transaction.clone().ok_or("SWAP_LAB_TRANSACTION")?,
+            },
+        };
+        return Ok(serde_json::to_value(runtime_ipc::call(
+            c.actor_socket()?,
+            command,
+        )?)?);
+    }
     if op.action == "eth-identity" {
         check(c.pair == "eth", "SWAP_LAB_ETH_CONFIG")?;
         let escrow: [u8; 20] = read(op.request.as_deref().ok_or("SWAP_LAB_REQUEST")?)?;
@@ -1065,25 +1176,13 @@ fn run(config: &Path, op: Operation) -> Result<Value> {
             &c,
             op.request.as_deref().ok_or("SWAP_LAB_REQUEST")?,
         )?;
-        // A restored Joint wallet requires authenticated cache repair and a
-        // newly supervised daemon before it can reconcile the pair engine.
-        if imported.get("native_format").and_then(Value::as_str) == Some("joint") {
-            return Ok(imported);
-        }
-        let resumed = run(
-            config,
-            Operation {
-                action: "resume".to_owned(),
-                request: None,
-                output: None,
-                intent: None,
-                transaction: None,
-                fault: None,
-            },
+        // Current restore returns before any runtime restart or financial
+        // reconciliation; the launcher must repair the exact protected cache.
+        check(
+            imported.get("native_format").and_then(Value::as_str) == Some("joint"),
+            "SWAP_LAB_CURRENT_NATIVE_FORMAT",
         )?;
-        return Ok(
-            json!({"state":"PORTABLE_IMPORT_RECONCILED","import":imported,"resumed":resumed}),
-        );
+        return Ok(imported);
     }
     if op.action == "base-identity" {
         let addresses: [[u8; 20]; 2] = read(op.request.as_deref().ok_or("SWAP_LAB_REQUEST")?)?;
@@ -1096,10 +1195,10 @@ fn run(config: &Path, op: Operation) -> Result<Value> {
     }
     if op.action == "init" {
         check(!c.directory.exists(), "SWAP_LAB_ACTOR_ALREADY_EXISTS")?;
-        let (mut w, _, _) = c.wallet()?;
+        let history = c.native_history()?;
         let raw = cec_wallet::address::decode_address(
-            &w.receiver()?,
-            &w.synchronized_ledger()?.context().network,
+            &c.receive()?,
+            &history.ledger().context().network,
         )?
         .to_raw_address_bytes()
         .to_vec();
@@ -1161,8 +1260,8 @@ fn run(config: &Path, op: Operation) -> Result<Value> {
         let me: PublicActor = read(&c.directory.join("public.json"))?;
         let peer: PublicActor = read(&input.peer)?;
         check(peer.role == Role::ExternalContributor, "SWAP_LAB_ROLE")?;
-        let (w, _, _) = c.wallet()?;
-        let l = w.synchronized_ledger()?;
+        let history = c.native_history()?;
+        let l = history.ledger();
         let now: u64 = l
             .block_context()
             .time
@@ -1310,8 +1409,8 @@ fn run(config: &Path, op: Operation) -> Result<Value> {
             operator::load(op.request.as_deref().ok_or("SWAP_LAB_REQUEST")?)?;
         let public: PublicActor = read(&c.directory.join("public.json"))?;
         let own_identity = checked_own_identity(&s.signing, public.identity)?;
-        let (w, _, _) = c.wallet()?;
-        let ledger = w.synchronized_ledger()?;
+        let history = c.native_history()?;
+        let ledger = history.ledger();
         let a = &invitation.quote.terms;
         if c.pair == "eth" {
             let identity = c.eth_identity.as_ref().ok_or("SWAP_LAB_ETH_CONFIG")?;
@@ -1390,142 +1489,14 @@ fn run(config: &Path, op: Operation) -> Result<Value> {
             json!({"state":"INDEPENDENT_SIGNED_QUOTE_VERIFIED","agreement":hex::encode(agreement)}),
         );
     }
-    let q = s.quote.as_ref().ok_or("SWAP_LAB_QUOTE")?;
+    s.quote.as_ref().ok_or("SWAP_LAB_QUOTE")?;
     if op.action == "halt-claim-probe" {
         #[cfg(feature = "local-fault-tests")]
         return halted::run(&c, &s, &op);
         #[cfg(not(feature = "local-fault-tests"))]
         return Err("SWAP_LAB_HALT_PROBE_FEATURE_REQUIRED".into());
     }
-    if c.actor_socket.is_some() {
-        return rooted::run(&c, &s, &op);
-    }
-    let (mut wallet, crypto, mut transport) = c.wallet()?;
-    if op.action == "prepare" {
-        match wallet.prepare_signed_escrow(
-            &crypto,
-            op.intent.ok_or("SWAP_LAB_INTENT")?,
-            q,
-            s.salt.as_ref().ok_or("SWAP_LAB_SALT")?,
-            q.terms.cec_activation_cutoff,
-            q.terms.cec_minimum_remaining,
-        )? {
-            cec_wallet::swap::EscrowPreparation::Ready(lock) => {
-                cec_lab::write_new(op.output.as_deref().ok_or("SWAP_LAB_OUTPUT")?, lock.bytes())?;
-                return Ok(
-                    json!({"state":"REAL_BRANCHES_DURABLE","lock_id":hex::encode(lock.lock_id()),"bytes":lock.bytes().len()}),
-                );
-            }
-            cec_wallet::swap::EscrowPreparation::SelfPreparation(_) => {
-                return Err("SWAP_LAB_EXPECT_TWO_GENESIS_INPUTS".into());
-            }
-        }
-    }
-    let raw = fs::read(c.run.join("swap-lock.bin"))?;
-    let lock = crypto.verify_swap_lock(
-        &raw,
-        &wallet.synchronized_ledger()?.payment_context(),
-        &q.terms.cec_genesis,
-        wallet.synchronized_ledger()?.accepted_roots(),
-    )?;
-    let branches = BranchArtifacts {
-        claim: lock.branch_bytes(SwapBranch::Claim).to_vec(),
-        refund: lock.branch_bytes(SwapBranch::Refund).to_vec(),
-        lock: raw.clone(),
-    };
-    if op.action == "accounting" {
-        return native_accounting(wallet.synchronized_ledger()?, &lock);
-    }
-    if op.action == "audit-final-history" {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct FinalInput {
-            blocks: PathBuf,
-            height: u64,
-            ordinary_transaction: String,
-            #[serde(default)]
-            network_run: Option<PathBuf>,
-        }
-        let input: FinalInput = read(op.request.as_deref().ok_or("SWAP_LAB_REQUEST")?)?;
-        let network_run = input.network_run.as_deref().unwrap_or(&c.run);
-        let genesis = cec_lab::load_genesis(network_run)?;
-        check(
-            genesis.ledger().genesis_hash() == q.terms.cec_genesis,
-            "SWAP_LAB_FINAL_GENESIS",
-        )?;
-        let replay = cec_abci::observer::VerifiedReplay::replay(
-            &genesis,
-            &network_run.join("bin/cec-engine-observer"),
-            &network_run.join("engine-genesis.json"),
-            &input.blocks,
-            input.height,
-        )?;
-        let ledger = replay.ledger();
-        let tx = cec_api::id(&input.ordinary_transaction)?;
-        let inclusion = ledger
-            .applied()
-            .get(&tx)
-            .ok_or("SWAP_LAB_FINAL_RESPEND_MISSING")?;
-        check(
-            inclusion.0 <= input.height && ledger.spends().values().any(|id| id == &tx),
-            "SWAP_LAB_FINAL_RESPEND_NULLIFIERS",
-        )?;
-        let mut value = native_accounting(ledger, &lock)?;
-        check(value["fees"] == "2", "SWAP_LAB_FINAL_FEE_ACCOUNTING")?;
-        value["state"] = json!("FINAL_SIGNED_HISTORY_SWAP_AND_RESPEND_VERIFIED");
-        value["ordinary_transaction"] = json!(input.ordinary_transaction);
-        value["ordinary_inclusion_height"] = json!(inclusion.0);
-        value["native_tip_hex"] = json!(hex::encode(replay.native_tip()));
-        return Ok(value);
-    }
-    if op.action == "respend-check" {
-        let tx = cec_api::id(op.transaction.as_deref().ok_or("SWAP_LAB_TRANSACTION")?)?;
-        let (branch, raw) = if c.role == Role::CecContributor {
-            (SwapBranch::Refund, &q.terms.cec_refund_destination)
-        } else {
-            (SwapBranch::Claim, &q.terms.cec_claim_destination)
-        };
-        let checksum = cec_core::wire::hash("NETWORK", &[&q.terms.cec_network, raw])?;
-        let address = format!(
-            "cec0:{}:{}:{}",
-            hex::encode(q.terms.cec_network),
-            hex::encode(raw),
-            hex::encode(&checksum[..8])
-        );
-        let expected = cec_wallet::PaymentRequest::from_address(
-            &address,
-            &q.terms.cec_network,
-            q.terms.cec_min_receive,
-        )?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
-        loop {
-            transport
-                .refresh_with_diagnostics(&mut wallet)
-                .map_err(|error| format!("SWAP_CEC_NATIVE_RESPEND_SYNC_{error}"))?;
-            if wallet.received_swap_spent_by(&crypto, *lock.lock_id(), branch, &expected, tx)? {
-                return Ok(
-                    json!({"state":"GENUINE_RELEASED_NOTE_SPENT","lock_id":hex::encode(lock.lock_id()),"ordinary_tx_id":hex::encode(tx),"checkpoint_height":wallet.synchronized_ledger()?.height(),"ordinary_inclusion_height":wallet.synchronized_ledger()?.applied().get(&tx).ok_or("SWAP_LAB_RESPEND_INCLUSION")?.0,"branch":if c.role==Role::CecContributor{"refund"}else{"claim"}}),
-                );
-            }
-            check(
-                std::time::Instant::now() < deadline,
-                "SWAP_LAB_RESPEND_DEADLINE",
-            )?;
-            std::thread::sleep(std::time::Duration::from_secs(1));
-        }
-    }
-    transport
-        .refresh_with_diagnostics(&mut wallet)
-        .map_err(|error| format!("SWAP_CEC_NATIVE_PREFLIGHT_SYNC_{error}"))?;
-    let native = NativeCecWallet::new(
-        &mut wallet,
-        &crypto,
-        transport,
-        raw,
-        s.salt.clone().ok_or("SWAP_LAB_SALT")?,
-        c.role,
-    );
-    pair_with_native(&c, &s, &op, native, branches)
+    rooted::run(&c, &s, &op)
 }
 fn pair_with_native<C: NativeCecLeg>(
     c: &ActorConfig,
@@ -1678,7 +1649,7 @@ fn main() {
     if argsvec.as_slice() == ["--help"] || argsvec.as_slice() == ["--capabilities"] {
         println!(
             "{}",
-            json!({"schema":"cec-swap-lab-actor-v1","usage":"cec-swap-lab OWNER_ONLY_CONFIG_JSON < OWNER_ONLY_OPERATION_JSON","commands":["init","offer","sign","import","inspect-quote","list","status","prepare","accept","observe","watch","resume","fund-cec","fund-external","claim","refund","withdraw","withdraw-to","track-funding","accounting","external-accounting","signer-capabilities","respend-check","audit-final-history","cancel-unfunded","export-recovery","import-recovery","export-bundle","import-bundle","export-public-bundle","import-public-bundle","actor-status","actor-send","actor-stop"],"pairs":["btc","base","eth"],"production_enabled":false,"local_fault_tests":cfg!(feature="local-fault-tests"),"fault_exit":98,"faults":["before-prepare","after-prepare","before-submit","after-submit"]})
+            json!({"schema":"cec-swap-lab-actor-v1","usage":"cec-swap-lab OWNER_ONLY_CONFIG_JSON < OWNER_ONLY_OPERATION_JSON","commands":["init","offer","sign","import","inspect-quote","list","status","prepare","accept","observe","watch","resume","fund-cec","fund-external","claim","refund","withdraw","withdraw-to","track-funding","accounting","external-accounting","signer-capabilities","respend-check","audit-final-history","cancel-unfunded","export-recovery","import-recovery","export-bundle","import-bundle","export-public-bundle","import-public-bundle","actor-status","actor-send","actor-stop","actor-receive","actor-received-spendability","verify-received"],"pairs":["btc","base","eth"],"production_enabled":false,"local_fault_tests":cfg!(feature="local-fault-tests"),"fault_exit":98,"faults":["before-prepare","after-prepare","before-submit","after-submit"]})
         );
         return;
     }
@@ -1737,6 +1708,48 @@ mod tests {
             assert!(!root.join("absent-run").exists());
             assert!(!root.join("absent-actor").exists());
         }
+    }
+
+    #[test]
+    fn native_initialization_requires_actor_before_wallet_or_actor_mutation() {
+        let root = std::env::temp_dir().join(format!(
+            "cec-swap-current-actor-{}",
+            hex::encode(random().unwrap())
+        ));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let config = root.join("config.json");
+        write(
+            &config,
+            &json!({
+                "run":root.join("absent-native-run"),"directory":root.join("absent-actor"),
+                "role":"CecContributor","pair":"btc","bitcoin_cli":null,
+                "bitcoin_datadir":null,"bitcoin_port":null,"base_endpoint":null,
+                "base_identity":null,"base_address":null,"eth_endpoint":null,
+                "eth_identity":null,"eth_address":null,"confirmations":1,
+                "public_profile":null,"engine_directory":null,"engine_keyring":null,
+                "actor_socket":null
+            }),
+        )
+        .unwrap();
+        let before = fs::read(&config).unwrap();
+        let error = run(
+            &config,
+            Operation {
+                action: "init".into(),
+                request: None,
+                output: None,
+                intent: None,
+                transaction: None,
+                fault: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "SWAP_LAB_ACTOR_SOCKET");
+        assert_eq!(fs::read(&config).unwrap(), before);
+        assert!(!root.join("absent-native-run").exists());
+        assert!(!root.join("absent-actor").exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

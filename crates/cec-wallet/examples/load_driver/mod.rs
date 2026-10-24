@@ -301,7 +301,7 @@ fn check_empty_recipients(
     for (index, action) in run.plan.actions.iter().enumerate() {
         let mut timing = CommandTimings::new(origin);
         let outcome = checked(
-            cli::run_with_timings(
+            current_wallet_command::run_with_timings(
                 &args("status", &action.recipient_config, None, None)?,
                 &mut timing,
             ),
@@ -368,7 +368,7 @@ fn prepare_consensus_only(
         let config = &run.configs[&action.sender_config];
         let mut command_timing = CommandTimings::new(origin);
         let scanned = checked(
-            cli::run_with_timings(
+            current_wallet_command::run_with_timings(
                 &args("scan", &action.sender_config, None, None)?,
                 &mut command_timing,
             ),
@@ -380,12 +380,12 @@ fn prepare_consensus_only(
         )?);
         let (verified, _history_lock) = history(config, &run.genesis, height(&scanned)?)?;
         let mut wallet = checked(
-            Wallet::open(&config.wallet_dir, &config.keyring_dir),
+            Wallet::open(&config.configuration_path),
             "PREGEN_WALLET_OPEN",
         )?;
         verified.scan(&mut wallet, &run.genesis)?;
         require(
-            wallet.pending_ids().next().is_none(),
+            checked(wallet.pending_ids(), "CURRENT_PENDING_IDS")?.is_empty(),
             "PREGEN_PENDING_OPERATION",
         )?;
         let mut timings = WalletTimings::new(origin);

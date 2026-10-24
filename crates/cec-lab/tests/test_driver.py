@@ -45,6 +45,9 @@ class DriverGuards(unittest.TestCase):
         (node / "comet-home/config").mkdir(mode=0o700, parents=True)
         (node / "comet-home/data").mkdir(mode=0o700)
         (node / "identity").mkdir(mode=0o700)
+        (node / "native-guard").mkdir(mode=0o700)
+        lab.write_new(node / "native-guard/owner.lock", b"")
+        lab.write_new(node / "native-guard/journal.bin", b"public synthetic native journal fixture")
         # Fixed, explicitly public canaries. No actual cryptographic API uses them.
         for name, seed in [("priv_validator_key.json", b"P" * 64), ("node_key.json", b"N" * 64)]:
             value = {"priv_key": {"type": "tendermint/PrivKeyEd25519", "value": base64.b64encode(seed).decode()}}
@@ -53,30 +56,47 @@ class DriverGuards(unittest.TestCase):
                              pub_key={"type": "tendermint/PubKeyEd25519", "value": base64.b64encode(seed[32:]).decode()})
             lab.write_new(node / "comet-home/config" / name, lab.encoded(value))
         lab.write_new(node / "comet-home/data/priv_validator_state.json", lab.encoded({"height": "0", "round": 0, "step": 0}))
-        lab.write_new(self.path / "generated-public.json", lab.encoded({"validators": [{
+        lab.write_new(self.path / "generated-public.json", lab.encoded({
+            "schema": "cec-lab-generated-v0", "mode": "synthetic", "network_id_hex": "55" * 32,
+            "config_hash_hex": "synthetic", "profile_id_hex": "synthetic", "validators": [{
             "operator_id": "v000", "comet_public_key_hex": (b"P" * 32).hex()}]}))
         lab.write_new(node / "identity/cec-signing-key.bin", b"S" * 32)
         lab.write_new(node / "transport-key.bin", b"\x08\x01\x12\x40" + b"T" * 64)
         lab.write_new(node / "metrics-token", b"1" * 64)
         lab.write_new(self.path / "operation.lock", b"")
+        for name in ["cpu-envelope.json", "resource-policy.json"]:
+            lab.write_new(self.path / name, b'{"scope":"synthetic metadata; never used for native launch"}')
+        (self.path / "profile").mkdir(mode=0o700)
+        for name in lab.PROFILE_FILES:
+            source = ROOT / "Cargo.lock" if name == "Cargo.lock" else ROOT / "artifacts" / name
+            shutil.copyfile(source, self.path / "profile" / name)
         fields = {key: "synthetic" for key in ["engine_genesis_sha256", "config_hash_hex", "profile_id_hex",
                  "mode", "code_commit", "wallet_protection", "schema_source_sha256", "driver_sha256"]}
         manifest = {**fields, "schema": "cec-lab-manifest-v0", "run_id": self.run_id,
+                    "network_id_hex": "55" * 32,
                     "sentinel_sha256": lab.digest(self.path / "RUN-SENTINEL.json"),
                     "immutable_files_sha256": {str(p.relative_to(self.path)): lab.digest(p) for p in [
-                        node / "comet-home/config/priv_validator_key.json", node / "comet-home/config/node_key.json"]},
+                        node / "comet-home/config/priv_validator_key.json", node / "comet-home/config/node_key.json",
+                        self.path / "generated-public.json", self.path / "cpu-envelope.json", self.path / "resource-policy.json"]},
                     "binaries": {}, "public_files": [], "native_signing_guard_version": 1,
                     "validators": [{"operator_id": "v000", "api_address": "127.0.0.1:1",
                         "engine_home": "validators/v000/comet-home",
+                        "native_guard_directory": "validators/v000/native-guard",
                         "engine_node_id": hashlib.sha256(b"N" * 32).digest()[:20].hex()}],
                     "resources": {}, "dirty_tree": []}
+        manifest["immutable_files_sha256"].update({"profile/" + name: lab.digest(self.path / "profile" / name)
+                                                 for name in lab.PROFILE_FILES})
         lab.write_new(self.path / "manifest.json", lab.encoded(manifest))
         manifest_hash = lab.digest(self.path / "manifest.json")
         lab.write_new(self.path / "manifest.sha256", manifest_hash.encode())
         lab.write_new(self.path / "processes.json", lab.encoded({"run_id": self.run_id,
                       "manifest_sha256": manifest_hash, "processes": [{"operator": "v000",
                       "kind": "node", "terminal": "TEST_NOT_STARTED", "log": "logs/canary.log"}]}))
-        run = lab.Run(self.path)
+        # Isolate structural guard tests from complete run admission. These
+        # canaries are deliberately not valid runnable native experiments.
+        run = lab.Run.__new__(lab.Run)
+        run.path, run.manifest, run.manifest_hash = self.path, manifest, manifest_hash
+        run._context, run._runtime_binaries, run.runtime_selection = None, {}, None
         operator = run.manifest["validators"][0]
         run.save_native_guard(operator, run.native_state(operator), False, "synthetic_initial_state")
         return run
@@ -106,6 +126,7 @@ class DriverGuards(unittest.TestCase):
 
     def test_secret_scan_failure_stays_private_and_stopped_port_gets_no_token(self):
         run = self.minimal_run()
+        run.manifest["guarded_engine"] = lab.guarded_engine_provenance()
         lab.write_new(self.path / "logs/canary.log", b"public test canary: " + (b"S" * 32).hex().encode())
         destination = ROOT.parent / "cec-support/evidence/lab-driver-tests" / self.run_id
         with patch.object(lab, "request", side_effect=AssertionError("stopped API must not be contacted")):
@@ -118,6 +139,7 @@ class DriverGuards(unittest.TestCase):
 
     def test_sanitized_report_moves_scanned_files_only(self):
         run = self.minimal_run()
+        run.manifest["guarded_engine"] = lab.guarded_engine_provenance()
         lab.write_new(self.path / "logs/canary.log", b"public operation completed\n")
         destination = ROOT.parent / "cec-support/evidence/lab-driver-tests" / self.run_id
         with patch.object(lab, "request", side_effect=AssertionError("stopped API must not be contacted")):
@@ -236,14 +258,13 @@ class DriverGuards(unittest.TestCase):
                        for node in validators for name in ["priv_validator_key.json", "node_key.json"]]
         for path in native_keys:
             with self.subTest(path=path):
-                self.assertEqual(lab.immutable_file_mode(path, True, validators), 0o600)
-                self.assertEqual(lab.immutable_file_mode(path, False, validators), 0o400)
+                self.assertEqual(lab.immutable_file_mode(path, validators), 0o600)
         for path in ["manifest.json", "manifest.sha256", "engine-guard-candidate.json", "original-engine-lock.json",
                      "validators/v000/node.json", "validators/v000/native-provisioning.json",
                      "validators/v000/comet-home/config/genesis.json", "validators/v000/comet-home/config/config.toml",
                      "validators/v999/comet-home/config/node_key.json", "elsewhere/node_key.json"]:
             with self.subTest(path=path):
-                self.assertEqual(lab.immutable_file_mode(path, True, validators), 0o400)
+                self.assertEqual(lab.immutable_file_mode(path, validators), 0o400)
 
     def test_engine_guard_checks_frozen_binary_and_original_lock_pins(self):
         candidate, executable, original = (self.path / name for name in ["candidate.json", "candidate-bin", "original.json"])
@@ -319,19 +340,41 @@ class DriverGuards(unittest.TestCase):
         self.assertEqual(retained, {str(p.relative_to(self.path)): p.read_bytes()
                                     for p in self.path.rglob("*") if p.is_file()})
 
-    def test_legacy_inspection_and_owned_stop_remain_available(self):
+    def test_unguarded_manifest_refuses_before_mutation(self):
         run = self.minimal_run()
         private_files = [self.path / "validators/v000/comet-home/config/priv_validator_key.json",
                          self.path / "validators/v000/comet-home/data/priv_validator_state.json",
                          self.path / "validators/v000/identity/cec-signing-key.bin"]
         before = [p.read_bytes() for p in private_files]
-        with patch.object(lab.subprocess, "Popen", side_effect=AssertionError("inspection must not launch")), \
-             patch.object(lab, "request", side_effect=AssertionError("stopped run has no API")), \
-             patch.object(lab.signal, "pidfd_send_signal", side_effect=AssertionError("no live recorded identity")):
-            self.assertFalse(run.status()["ready"])
-            self.assertEqual(run.stop()["status"], "STOPPED")
-            self.assertEqual(lab.Run(self.path).manifest_hash, run.manifest_hash)
+        with patch.object(lab.subprocess, "Popen", side_effect=AssertionError("refusal must not launch")), \
+             patch.object(lab, "request", side_effect=AssertionError("refusal must not query")), \
+             patch.object(lab.signal, "pidfd_send_signal", side_effect=AssertionError("refusal must not signal")):
+            with self.assertRaisesRegex(lab.LabError, "RUN_ENGINE_GUARD_PROVENANCE"):
+                lab.Run(self.path)
         self.assertEqual(before, [p.read_bytes() for p in private_files])
+
+    def test_retired_manifest_omissions_refuse_before_executable_or_state_changes(self):
+        run = self.minimal_run()
+        original = json.loads(json.dumps(run.manifest))
+        cases = [(lambda value: value.pop("network_id_hex"), "NETWORK_IDENTITY_REQUIRED"),
+                 (lambda value: value.pop("native_signing_guard_version"), "NATIVE_SIGNING_GUARD_REQUIRED"),
+                 (lambda value: value["immutable_files_sha256"].pop("cpu-envelope.json"), "RESOURCE_ENVELOPE_REQUIRED"),
+                 (lambda value: value["immutable_files_sha256"].pop("resource-policy.json"), "RESOURCE_ENVELOPE_REQUIRED")]
+        for change, code in cases:
+            manifest = json.loads(json.dumps(original))
+            change(manifest)
+            lab.atomic_json(self.path / "manifest.json", manifest)
+            (self.path / "manifest.sha256").write_text(lab.digest(self.path / "manifest.json"))
+            before = {str(path.relative_to(self.path)): path.read_bytes()
+                      for path in self.path.rglob("*") if path.is_file()}
+            with self.subTest(code=code), patch.object(lab.subprocess, "run") as query, \
+                 patch.object(lab.subprocess, "Popen") as child:
+                with self.assertRaisesRegex(lab.LabError, code):
+                    lab.Run(self.path)
+            query.assert_not_called()
+            child.assert_not_called()
+            self.assertEqual(before, {str(path.relative_to(self.path)): path.read_bytes()
+                                    for path in self.path.rglob("*") if path.is_file()})
 
     def test_current_cli_refuses_legacy_start_and_frozen_scenario_before_dispatch(self):
         self.minimal_run()
@@ -343,7 +386,7 @@ class DriverGuards(unittest.TestCase):
                  patch.object(lab.subprocess, "run", side_effect=AssertionError("no frozen legacy dispatch")) as dispatch:
                 self.assertEqual(lab.main(), 1)
                 self.assertEqual(json.loads(stderr.getvalue()), {"status":"FAIL",
-                    "error":"REFERENCE_REQUIRES_FULL_NATIVE_SIGNING_GUARD"})
+                    "error":"RUN_ENGINE_GUARD_PROVENANCE"})
                 child.assert_not_called()
                 dispatch.assert_not_called()
 
@@ -422,7 +465,6 @@ class DriverGuards(unittest.TestCase):
         run = self.minimal_run()
         run.manifest["guarded_engine"] = lab.guarded_engine_provenance()
         run.manifest["validators"][0]["native_guard_directory"] = "validators/v000/native-guard"
-        lab.new_directory(self.path / "validators/v000/native-guard")
         self.anchor_fixture(run)
         lab.new_directory(self.path / "bin")
         public_files = {
@@ -475,9 +517,7 @@ class DriverGuards(unittest.TestCase):
         run = self.minimal_run()
         home = self.path / run.manifest["validators"][0]["engine_home"]
         guard = home.parent / "native-guard"
-        lab.new_directory(guard)
-        lab.write_new(guard / "owner.lock", b"")
-        lab.write_new(guard / "journal.bin", b"explicit synthetic journal; no native signer uses this fixture")
+        (guard / "journal.bin").write_bytes(b"explicit synthetic journal; no native signer uses this fixture")
         before = lab.provisioned_native_files(home, guard)
         lab.require_provision_retained(before, home, guard)
         paths = [home / "config/priv_validator_key.json", home / "config/node_key.json",
@@ -503,7 +543,7 @@ class DriverGuards(unittest.TestCase):
         run.manifest["validators"][0]["native_guard_directory"] = "validators/v000/native-guard"
         lab.atomic_json(self.path / "manifest.json", run.manifest)
         (self.path / "manifest.sha256").write_text(lab.digest(self.path / "manifest.json"))
-        with self.assertRaisesRegex(lab.LabError, "RUN_ENGINE_GUARD_DOWNGRADE"):
+        with self.assertRaisesRegex(lab.LabError, "RUN_ENGINE_GUARD_PROVENANCE"):
             lab.Run(self.path)
         run.manifest["guarded_engine"] = {"schema": "self-selected-unreviewed"}
         lab.atomic_json(self.path / "manifest.json", run.manifest)
@@ -517,10 +557,8 @@ class DriverGuards(unittest.TestCase):
         operator["native_guard_directory"] = "validators/v000/native-guard"
         run.manifest["guarded_engine"] = lab.guarded_engine_provenance()
         directory = self.path / operator["native_guard_directory"]
-        lab.new_directory(directory)
-        lab.write_new(directory / "owner.lock", b"")
         journal = directory / "journal.bin"
-        lab.write_new(journal, b"explicit synthetic completed journal")
+        journal.write_bytes(b"explicit synthetic completed journal")
         initial = journal.read_bytes()
         run.save_native_guard(operator, run.native_state(operator), False, "synthetic_stopped_journal")
         journal.write_bytes(initial + b"x")

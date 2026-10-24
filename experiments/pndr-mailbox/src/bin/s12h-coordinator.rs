@@ -2878,6 +2878,17 @@ impl Coordinator {
         if self.s13.is_some() {
             return s13::owner(self, role, fields);
         }
+        let root = owner_private_root(
+            &self.work,
+            &[
+                Some(self.original.as_path()),
+                Some(self.backend.as_path()),
+                Some(self.kit.as_path()),
+                Some(self.state.as_path()),
+                self.local.as_deref(),
+                self.fork_initial.as_deref(),
+            ],
+        )?;
         let id = self.serial;
         self.serial = self.serial.checked_add(1).ok_or(Error::Busy)?;
         let plan = self.work.join(format!("owner-{id:04}.plan"));
@@ -2905,6 +2916,7 @@ impl Coordinator {
         bounded_child(
             std::process::Command::new(&self.owner)
                 .arg(plan)
+                .env("PNDR_S12H_PRIVATE_DIR", root)
                 .stdin(std::process::Stdio::null())
                 .stdout(out)
                 .stderr(err),
@@ -3300,6 +3312,38 @@ fn prelock_response_budget(
 fn path_blob(out: &mut Vec<u8>, p: &Path) -> Result<()> {
     l::blob(out, p.to_str().ok_or(Error::Invalid)?.as_bytes())
 }
+// The plan already scopes every owner input. Select only their common private
+// allocation; the child never inherits or substitutes an experiment default.
+fn owner_private_root(work: &Path, paths: &[Option<&Path>]) -> Result<PathBuf> {
+    l::inside(work)?;
+    let mut root = work.to_path_buf();
+    for path in paths.iter().flatten() {
+        l::inside(path)?;
+        while !path.starts_with(&root) {
+            l::need(root.pop())?;
+        }
+    }
+    l::inside(&root)?;
+    let raw = root.as_os_str().as_encoded_bytes();
+    l::need(
+        raw.len() <= 1000
+            && raw.first() == Some(&b'/')
+            && raw[1..].split(|byte| *byte == b'/').all(|part| {
+                !part.is_empty() && part != b"." && part != b".." && !part.contains(&0)
+            }),
+    )?;
+    let allocation = pndr_mailbox::private_root(&root)?;
+    l::need(
+        allocation
+            .metadata()
+            .map_err(|_| Error::StorageUnavailable)?
+            .permissions()
+            .mode()
+            & 0o7777
+            == 0o700,
+    )?;
+    Ok(root)
+}
 fn grant_slot(version: usize, ordinal: usize) -> usize {
     if version == 0 {
         if ordinal < 15 || ordinal == 23 { 0 } else { 1 }
@@ -3501,6 +3545,17 @@ fn load(plan: &Path) -> Result<(Coordinator, PathBuf)> {
     l::need(fork_initial.is_none() || (local.is_some() && writers.is_some() && !data_enabled))?;
     l::need(!data_enabled || (local.is_none() && writers.is_none()))?;
     pndr_mailbox::private_root(&work)?;
+    let owner_root = owner_private_root(
+        &work,
+        &[
+            Some(original.as_path()),
+            Some(backend.as_path()),
+            Some(kit.as_path()),
+            Some(state.as_path()),
+            local.as_deref(),
+            fork_initial.as_deref(),
+        ],
+    )?;
     let pair = checked(w::Pair::parse(&l::read(&pairpath, 2048)?))?;
     l::need(l::read(&original, 160)?.as_slice() == pair.original)?;
     let m = Metrics::default();
@@ -3540,6 +3595,7 @@ fn load(plan: &Path) -> Result<(Coordinator, PathBuf)> {
                 bounded_child(
                     std::process::Command::new(&owner)
                         .arg(plan)
+                        .env("PNDR_S12H_PRIVATE_DIR", &owner_root)
                         .stdin(std::process::Stdio::null())
                         .stdout(stdout)
                         .stderr(stderr),

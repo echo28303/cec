@@ -396,27 +396,13 @@ fn socket_directory() -> PathBuf {
     make_directory(&path);
     path
 }
-fn actual_daemon(
-    environment: &RuntimeEnvironment,
-    plan: &Plan,
-    config: &Path,
-    migrate: bool,
-    height: u64,
-) {
+fn actual_daemon(environment: &RuntimeEnvironment, plan: &Plan, config: &Path, height: u64) {
     let directory = socket_directory();
     let state = directory.join("client");
     make_directory(&state);
     let socket = directory.join("runtime.sock");
     let runtime = checked(
-        environment.start_until(
-            config,
-            &socket,
-            RuntimeOpenOptions {
-                migrate_legacy: migrate,
-                offline_height: migrate.then_some(height),
-            },
-            deadline(),
-        ),
+        environment.start_until(config, &socket, RuntimeOpenOptions::default(), deadline()),
         "ACTUAL_DAEMON_ADMISSION_FAILED",
     );
     let client = checked(
@@ -1067,119 +1053,108 @@ fn child(plan: &Plan, mode: &str, config_file: &Path) {
     } else {
         Failpoint::KillHeadDurable
     };
-    if mode.starts_with("migration-") {
-        // Root-owned one-shot cfg(test) hook; the actual daemon still constructs
-        // the engine only after its real protected-head/source checks.
-        IndexedStore::fail_next_joint_migration(boundary);
-        let environment = checked(
-            RuntimeEnvironment::load_until(config_file, deadline()),
-            "CHILD_GENESIS_BOOTSTRAP",
-        );
-        actual_daemon(&environment, plan, config_file, true, PREFIX);
-    } else {
-        let genesis = plan.genesis();
-        let (mut wallet, mut view) = plan.wallet(&genesis, &public);
-        if mode.starts_with("suffix-") {
-            drop(view);
-            let completed = checked(
-                checked(
-                    wallet.begin_runtime_suffix(&genesis, &public),
-                    "CHILD_SUFFIX_START",
-                )
-                .replay_with_cancel(
-                    &genesis,
-                    &public,
-                    &plan.native_observer.path,
-                    &plan.engine_genesis.path,
-                    &plan.history_cache,
-                    PREFIX + 1,
-                    cancelled(),
-                    deadline(),
-                ),
-                "CHILD_GENUINE_SUFFIX",
-            );
-            let mut scan = checked(wallet.begin_runtime_scan(completed), "CHILD_SCAN_BEGIN");
-            if mode.ends_with("object") {
-                wallet.fail_once(boundary);
-            }
-            let mut turns = 0;
-            while !checked(
-                wallet.scan_runtime_chunk(&genesis.crypto(), &mut scan, 1),
-                "CHILD_SCAN_CHUNK",
-            ) {
-                turns += 1;
-                need(turns <= 64, "CHILD_SCAN_BOUND");
-            }
-            if !mode.ends_with("object") {
-                wallet.fail_once(boundary);
-            }
-            let _ = checked(
-                wallet.commit_runtime_replay(scan, &genesis, &public),
-                "CHILD_JOINT_SUFFIX_COMMIT",
-            );
-        } else if mode.starts_with("receive-") {
-            wallet.fail_once(boundary);
-            let _ = checked(
-                wallet.receive_for_command(RECEIVER_REQUEST),
-                "CHILD_RECEIVER_ASSIGNMENT",
-            );
-        } else if mode.starts_with("intent-") {
-            let address = checked(
-                wallet.receiver_status(RECEIVER_REQUEST),
-                "CHILD_RECEIVER_READ",
+    let genesis = plan.genesis();
+    let (mut wallet, mut view) = plan.wallet(&genesis, &public);
+    if mode.starts_with("suffix-") {
+        drop(view);
+        let completed = checked(
+            checked(
+                wallet.begin_runtime_suffix(&genesis, &public),
+                "CHILD_SUFFIX_START",
             )
-            .unwrap_or_else(|| panic!("CHILD_ORIGINAL_RECEIVER_REQUIRED"));
-            let request = checked(
-                PaymentRequest::from_address(&address, &view.context().network, 1),
-                "CHILD_PAYMENT_REQUEST",
-            );
-            let selected = checked(
-                wallet.select_payment(&mut view, REQUEST, &request),
-                "CHILD_GENUINE_PAYMENT_SELECTION",
-            );
-            drop(view);
+            .replay_with_cancel(
+                &genesis,
+                &public,
+                &plan.native_observer.path,
+                &plan.engine_genesis.path,
+                &plan.history_cache,
+                PREFIX + 1,
+                cancelled(),
+                deadline(),
+            ),
+            "CHILD_GENUINE_SUFFIX",
+        );
+        let mut scan = checked(wallet.begin_runtime_scan(completed), "CHILD_SCAN_BEGIN");
+        if mode.ends_with("object") {
             wallet.fail_once(boundary);
-            need(
-                matches!(
-                    checked(
-                        wallet.reserve_selected(selected),
-                        "CHILD_INTENT_RESERVATION"
-                    ),
-                    ReservedSend::Proof(_)
-                ),
-                "CHILD_NEW_INTENT_EXPECTED",
-            );
-        } else if mode.starts_with("outbox-") {
-            let proof = checked(
-                wallet.retry_reserved(&mut view, REQUEST),
-                "CHILD_EXACT_RESERVED_INTENT",
-            );
-            let proof = checked(proof.prove(&genesis.crypto()), "CHILD_GENUINE_PROOF_BUILD");
-            let proof = checked(
-                wallet.check_proof(&genesis.crypto(), &mut view, proof),
-                "CHILD_GENUINE_PROOF_RECHECK",
-            );
-            drop(view);
-            let source_receipt = checked(
-                OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                    .open(
-                        plan.evidence_directory
-                            .join(format!("{mode}-selection-basis")),
-                    ),
-                "CHILD_FINAL_OPERATION_SOURCE_RECEIPT",
-            );
-            wallet.fail_next_operation_selection(REQUEST, boundary, Some(source_receipt));
-            let _ = checked(
-                wallet.publish_checked(proof),
-                "CHILD_AUTHORIZED_OUTBOX_PUBLICATION",
-            );
-        } else {
-            panic!("CHILD_MODE_REFUSED");
         }
+        let mut turns = 0;
+        while !checked(
+            wallet.scan_runtime_chunk(&genesis.crypto(), &mut scan, 1),
+            "CHILD_SCAN_CHUNK",
+        ) {
+            turns += 1;
+            need(turns <= 64, "CHILD_SCAN_BOUND");
+        }
+        if !mode.ends_with("object") {
+            wallet.fail_once(boundary);
+        }
+        let _ = checked(
+            wallet.commit_runtime_replay(scan, &genesis, &public),
+            "CHILD_JOINT_SUFFIX_COMMIT",
+        );
+    } else if mode.starts_with("receive-") {
+        wallet.fail_once(boundary);
+        let _ = checked(
+            wallet.receive_for_command(RECEIVER_REQUEST),
+            "CHILD_RECEIVER_ASSIGNMENT",
+        );
+    } else if mode.starts_with("intent-") {
+        let address = checked(
+            wallet.receiver_status(RECEIVER_REQUEST),
+            "CHILD_RECEIVER_READ",
+        )
+        .unwrap_or_else(|| panic!("CHILD_ORIGINAL_RECEIVER_REQUIRED"));
+        let request = checked(
+            PaymentRequest::from_address(&address, &view.context().network, 1),
+            "CHILD_PAYMENT_REQUEST",
+        );
+        let selected = checked(
+            wallet.select_payment(&mut view, REQUEST, &request),
+            "CHILD_GENUINE_PAYMENT_SELECTION",
+        );
+        drop(view);
+        wallet.fail_once(boundary);
+        need(
+            matches!(
+                checked(
+                    wallet.reserve_selected(selected),
+                    "CHILD_INTENT_RESERVATION"
+                ),
+                ReservedSend::Proof(_)
+            ),
+            "CHILD_NEW_INTENT_EXPECTED",
+        );
+    } else if mode.starts_with("outbox-") {
+        let proof = checked(
+            wallet.retry_reserved(&mut view, REQUEST),
+            "CHILD_EXACT_RESERVED_INTENT",
+        );
+        let proof = checked(proof.prove(&genesis.crypto()), "CHILD_GENUINE_PROOF_BUILD");
+        let proof = checked(
+            wallet.check_proof(&genesis.crypto(), &mut view, proof),
+            "CHILD_GENUINE_PROOF_RECHECK",
+        );
+        drop(view);
+        let source_receipt = checked(
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(
+                    plan.evidence_directory
+                        .join(format!("{mode}-selection-basis")),
+                ),
+            "CHILD_FINAL_OPERATION_SOURCE_RECEIPT",
+        );
+        wallet.fail_next_operation_selection(REQUEST, boundary, Some(source_receipt));
+        let _ = checked(
+            wallet.publish_checked(proof),
+            "CHILD_AUTHORIZED_OUTBOX_PUBLICATION",
+        );
+    } else {
+        panic!("CHILD_MODE_REFUSED");
     }
     panic!("ACTUAL_SIGKILL_BOUNDARY_NOT_REACHED");
 }
@@ -1253,43 +1228,33 @@ fn kill_child(mode: &str, config: &Path) {
 fn genuine_runtime_signed_fixture_lifecycle_and_sigkill() {
     let plan = Plan::load();
     make_directory(&plan.evidence_directory); // A retained run is never reset/reused.
-    let original_head = plan.selected_bytes();
     need(
-        original_head.starts_with(b"CEC-WALLET-HEAD-v1\n"),
-        "ORIGINAL_RECIPIENT_ALREADY_ADVANCED_NO_RESET",
+        matches!(
+            fs::symlink_metadata(plan.recipient_keyring.join("current-head")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        ),
+        "ORIGINAL_RECIPIENT_ALREADY_INITIALIZED_NO_RESET",
     );
     let environment = checked(
         RuntimeEnvironment::load_until(&plan.recipient_config.path, deadline()),
         "GENUINE_RUNTIME_ENVIRONMENT",
     );
     let original_counters = {
-        let legacy = checked(
-            crate::Wallet::open(&plan.recipient_wallet, &plan.recipient_keyring),
-            "ORIGINAL_AUTHENTICATED_WALLET_REOPEN",
+        let setup = checked(
+            crate::wallet_setup::WalletSetup::read_data(
+                &plan.recipient_wallet,
+                &plan.recipient_keyring,
+            ),
+            "ORIGINAL_PURPOSE_SETUP_REQUIRED",
         );
-        need(
-            !legacy.disk.seed_only_guard && legacy.disk.operations.is_empty(),
-            "ORIGINAL_FULL_RECIPIENT_REQUIRED",
-        );
-        (legacy.disk.next_receiver, legacy.disk.next_change)
+        (setup.next_receiver, [0; 11])
     };
-    let mut public = plan.evidence_directory.join("migration-public");
-    let mut config = plan.config_variant("migration", &public);
-    for boundary in ["object", "manifest", "head"] {
-        kill_child(&format!("migration-{boundary}"), &config);
-        if boundary != "head" {
-            need(
-                plan.selected_bytes() == original_head,
-                "MIGRATION_PRESELECT_KILL_CHANGED_LEGACY_HEAD",
-            );
-        } else {
-            need(
-                plan.selected_bytes()
-                    .starts_with(b"CEC-WALLET-JOINT-HEAD-v2\n"),
-                "MIGRATION_HEAD_KILL_DID_NOT_SELECT_COMPLETE_JOINT",
-            );
-        }
-    }
+    let mut public = plan.evidence_directory.join("current-public");
+    let mut config = plan.config_variant("current-initialization", &public);
+    checked(
+        environment.initialize_fresh(&config, PREFIX),
+        "DIRECT_CURRENT_NATIVE_INITIALIZATION",
+    );
     let genesis = plan.genesis();
     let mut store = plan.store(&genesis);
     checked(
@@ -1312,7 +1277,7 @@ fn genuine_runtime_signed_fixture_lifecycle_and_sigkill() {
     drop(store);
     need(
         counters(&plan, &genesis) == original_counters,
-        "MIGRATION_REWOUND_OR_DEBITED_PRIVATE_COUNTERS",
+        "INITIALIZATION_REWOUND_OR_DEBITED_PRIVATE_COUNTERS",
     );
     compare(
         &plan,
@@ -1321,7 +1286,7 @@ fn genuine_runtime_signed_fixture_lifecycle_and_sigkill() {
         &oracle(&plan, &genesis, PREFIX),
         0,
     );
-    actual_daemon(&environment, &plan, &config, false, PREFIX);
+    actual_daemon(&environment, &plan, &config, PREFIX);
     let suffix_head = plan.selected_bytes();
     for boundary in ["object", "manifest", "head"] {
         kill_child(&format!("suffix-{boundary}"), &config);
@@ -1398,7 +1363,7 @@ fn genuine_runtime_signed_fixture_lifecycle_and_sigkill() {
         plan.selected_bytes() == selected,
         "NO_CHANGE_SELECTED_A_NEW_HEAD",
     );
-    actual_daemon(&environment, &plan, &config, false, HEIGHT);
+    actual_daemon(&environment, &plan, &config, HEIGHT);
     compare(&plan, &genesis, &public, &full, 4);
     let store = plan.store(&genesis);
     let mut retained_view = checked(
@@ -1752,7 +1717,7 @@ fn genuine_runtime_signed_fixture_lifecycle_and_sigkill() {
             serde_json::to_vec(&json!({
                 "schema":"cec-llwr-genuine-runtime-integration-result-v1",
                 "classification":"offline signed native/common replay and actual original private wallet; no live native campaign",
-                "signed_heights":HEIGHT,"monetary_effects":4,"retained_genuine_receipts":4,"sigkill_boundaries":15,
+                "signed_heights":HEIGHT,"monetary_effects":4,"retained_genuine_receipts":4,"sigkill_boundaries":12,"direct_current_initializations":1,
                 "same_original_recipient":true,"financial_snapshot_reset":false,
                 "test_active_ordinary_limit":1,"test_recovery_reserve":1,"genuine_receipt_history_page_rows":1,
                 "genuine_receipt_exact_bytes_pre_and_post_archive":4,"second_genuine_intent_capacity_refusal":true,

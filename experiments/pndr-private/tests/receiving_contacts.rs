@@ -3,9 +3,11 @@
 #[allow(dead_code)]
 #[path = "../src/lib.rs"]
 mod subject;
+// Keep crate-qualified current dependencies in this private-seam test crate.
 use cec_crypto::{FullViewingKey, Scope, SpendingKey, pndr_contacts as sig};
 use sha2::{Digest, Sha256};
 use std::{io::Read, path::PathBuf, time::Instant};
+use subject::{authority_vault, contacts, nd1};
 use subject::{authority_vault as v, contacts::*};
 use zeroize::Zeroizing;
 

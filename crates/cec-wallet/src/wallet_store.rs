@@ -76,9 +76,6 @@ pub struct CompletionBudget {
     pub head_consumed_highwater: u64,
     pub ordinary_open: u16,
     pub recovery_open: u16,
-    /// Pre-v2 outstanding obligations, retained as a highwater even after genuine
-    /// completion. Only native terminal completion may conclude this debt.
-    pub legacy_obligation_highwater: u64,
     pub emergency_object_highwater: u64,
     pub emergency_head_highwater: u64,
     /// Independently backed future children of EVERY admitted original. These
@@ -101,7 +98,6 @@ struct CompletionCredit {
     objects: [u64; CREDIT_PHASES],
     heads: [u64; CREDIT_PHASES],
     done: u8,
-    legacy: bool,
     recovery_root: Option<Id>,
     draw_sequence: u32,
 }
@@ -118,7 +114,6 @@ struct RecoveryBudget {
     assigned: u32,
     drawn: u32,
     closed: bool,
-    legacy: bool,
 }
 impl RecoveryBudget {
     fn remaining(&self) -> Result<(u64, u64)> {
@@ -153,7 +148,6 @@ struct RecoveryTopup {
     total: u32,
     objects: u64,
     heads: u64,
-    legacy: bool,
 }
 fn recovery_unit(credit: &CompletionCredit) -> Result<(u64, u64)> {
     // Include the reservation batch itself as well as all child completion
@@ -185,7 +179,7 @@ fn future_total(ledger: &CompletionBudget) -> Result<(u64, u64)> {
 }
 fn protected_space(metadata: &Metadata) -> Result<(u64, u64)> {
     let (future_objects, future_heads) = future_total(&metadata.completion)?;
-    let emergency = completion_credit([0; 32], false, MAX_BLOB, false)?;
+    let emergency = completion_credit([0; 32], false, MAX_BLOB)?;
     Ok((
         metadata
             .completion
@@ -218,12 +212,7 @@ pub(crate) fn maintenance_space_requirement(raw: &[u8]) -> Result<u64> {
     let (objects, heads) = protected_space(&metadata)?;
     objects.checked_add(heads).ok_or(WalletError::Arithmetic)
 }
-fn completion_credit(
-    id: Id,
-    recovery: bool,
-    receipt_limit: u64,
-    legacy: bool,
-) -> Result<CompletionCredit> {
+fn completion_credit(id: Id, recovery: bool, receipt_limit: u64) -> Result<CompletionCredit> {
     if receipt_limit == 0 || receipt_limit > MAX_BLOB {
         return Err(WalletError::Limit);
     }
@@ -256,7 +245,6 @@ fn completion_credit(
         objects: [proof.0, receipt.0, terminal.0, receipt.0],
         heads: [proof.1, receipt.1, terminal.1, receipt.1],
         done: 0,
-        legacy,
         recovery_root: None,
         draw_sequence: 0,
     })
@@ -317,7 +305,9 @@ struct NativeControlEvent {
     phase: NativeControlPhase,
     budget: NativeControlBudget,
 }
-fn future_refund_identity(fund: &NativeControlIdentity) -> Result<NativeControlIdentity> {
+pub(crate) fn future_refund_identity(
+    fund: &NativeControlIdentity,
+) -> Result<NativeControlIdentity> {
     let payload = cec_core::swap::Control::Refund {
         lock_id: fund.lock_id,
     }
@@ -739,7 +729,6 @@ pub(crate) mod pndr_contact_store;
 #[cfg(feature = "pndr-note-import-candidate")]
 #[path = "pndr_import_store.rs"]
 pub(crate) mod pndr_import;
-#[cfg(feature = "pndr-note-import-candidate")]
 #[path = "pndr_import_init_store.rs"]
 mod pndr_import_init_store;
 #[cfg(feature = "pndr-send-candidate")]
@@ -886,456 +875,6 @@ impl WalletStore {
         self.final_operation_failure = Some((tx, point, Some(source_head_receipt)));
         Ok(())
     }
-    pub(crate) fn stage_legacy(
-        mut engine: IndexedStore,
-        source: &crate::migration_v2::LegacySource,
-        binding: BindingData,
-        recovery_v2: bool,
-        admission: Admission,
-        scopes: &[(Id, [Id; 2])],
-        receipt_limit: u64,
-    ) -> Result<Self> {
-        let disk = source.disk_data();
-        crate::validate_disk(disk)?;
-        if receipt_limit == 0 || receipt_limit > MAX_BLOB {
-            return Err(WalletError::Limit);
-        }
-        let legacy_receipt_limit = if disk.seed_only_guard {
-            MAX_BLOB
-        } else {
-            receipt_limit
-        };
-        admission.validate()?;
-        engine.check_joint_selection(source.expected_anchor_sha())?;
-        if engine
-            .joint_head()?
-            .wallet_identity()
-            .map_err(|_| WalletError::History)?
-            != source.wallet_identity()
-            || !engine.coherent_update_pending()
-        {
-            return Err(WalletError::JournalRollback);
-        }
-        let context = engine.joint_head()?.expected_context();
-        if context.network != disk.network
-            || context.profile != disk.profile
-            || binding.config != context.config
-            || binding.genesis != context.genesis
-            || disk.binding.as_ref().is_some_and(|old| {
-                old.config != binding.config
-                    || old.genesis != binding.genesis
-                    || old.fee != binding.fee
-            })
-        {
-            return Err(WalletError::Network);
-        }
-        let floor = disk.observed.as_ref().map(|o| CursorData {
-            height: o.height,
-            state_hash: o.state_hash,
-        });
-        let metadata = Metadata {
-            schema: DOMAIN.into(),
-            seed: disk.seed,
-            network: disk.network,
-            profile: disk.profile,
-            binding: Some(binding),
-            recovery_v2,
-            next_receiver: disk.next_receiver,
-            next_change: disk.next_change,
-            seed_only_guard: disk.seed_only_guard,
-            contradiction_guard: disk.contradiction_guard,
-            contradiction: disk.contradiction_evidence.as_ref().map(|r| r.tx),
-            observed_floor: floor.clone(),
-            private_floor: floor,
-            operation_count: 0,
-            receipt_count: 0,
-            event_count: 0,
-            intent_count: 0,
-            resolution_cursor: disk.resolution_cursor as u64,
-            public_scan_count: 0,
-            swap_scan_count: 0,
-            swap_credit_objects: 0,
-            swap_credit_heads: 0,
-            swap_count: 0,
-            native_control_count: 0,
-            native_control_objects: 0,
-            native_control_heads: 0,
-            native_control_counts: [0; 4],
-            active_ordinary: 0,
-            active_recovery: 0,
-            completion: CompletionBudget::default(),
-            admission,
-        };
-        metadata.validate()?;
-        let metadata = if engine.metadata()?.is_empty() {
-            metadata
-        } else {
-            let resumed: Metadata = decode(engine.metadata()?)?;
-            resumed.validate()?;
-            if resumed.seed != metadata.seed
-                || resumed.network != metadata.network
-                || resumed.profile != metadata.profile
-                || encode(&resumed.binding)?.as_slice() != encode(&metadata.binding)?.as_slice()
-                || resumed.next_receiver != metadata.next_receiver
-                || resumed.next_change != metadata.next_change
-                || resumed.seed_only_guard != metadata.seed_only_guard
-                || (metadata.contradiction_guard
-                    && (!resumed.contradiction_guard
-                        || resumed.contradiction != metadata.contradiction))
-                || resumed.observed_floor != metadata.observed_floor
-                || resumed.private_floor != metadata.private_floor
-                || resumed.resolution_cursor != metadata.resolution_cursor
-                || resumed.operation_count > disk.operations.len() as u64
-                || resumed.intent_count != 0
-            {
-                return Err(WalletError::Artifact);
-            }
-            resumed
-        };
-        let mut store = Self {
-            engine,
-            metadata,
-            committed_metadata: None,
-            committed_generation: 0,
-            #[cfg(test)]
-            final_operation_failure: None,
-            #[cfg(test)]
-            intent_reservation_failure: None,
-        };
-        store.commit(store.batch())?;
-        if let Some((anchor, cipher, blob)) =
-            store.optional::<(Id, Id, BlobRef)>(b"p/legacy-exact-source")?
-        {
-            if anchor != source.expected_anchor_sha()
-                || cipher != source.original_cipher_sha()
-                || !store.blob_equals(&blob, source.original_plaintext())?
-            {
-                return Err(WalletError::Artifact);
-            }
-        } else {
-            if store.metadata.operation_count != 0 || store.metadata.receipt_count != 0 {
-                return Err(WalletError::Artifact);
-            }
-            let blob = store.stage_blob(
-                &mut std::io::Cursor::new(source.original_plaintext()),
-                source.original_plaintext().len() as u64,
-            )?;
-            let mut batch = store.batch();
-            batch.retained(
-                b"p/legacy-exact-source".to_vec(),
-                &(
-                    source.expected_anchor_sha(),
-                    source.original_cipher_sha(),
-                    blob,
-                ),
-            )?;
-            store.commit(batch)?;
-        }
-        if let Some((source_sha, operations, receipts)) =
-            store.optional::<(Id, u64, u64)>(b"p/legacy-converted")?
-        {
-            if source_sha != source.original_cipher_sha()
-                || operations != disk.operations.len() as u64
-                || operations != store.metadata.operation_count
-                || receipts != store.metadata.receipt_count
-            {
-                return Err(WalletError::Artifact);
-            }
-            for legacy in &disk.operations {
-                let exact: crate::Operation =
-                    store.required(&key(b"p/legacy-operation/", &legacy.tx))?;
-                let record = store.operation(&legacy.tx)?.ok_or(WalletError::Artifact)?;
-                let scope = scopes
-                    .iter()
-                    .find(|(tx, _)| *tx == legacy.tx)
-                    .map(|(_, s)| *s)
-                    .ok_or(WalletError::Artifact)?;
-                if exact != *legacy
-                    || record.candidate_scope != scope
-                    || record.owned_real_inputs != legacy.inputs
-                    || record.original != legacy.recovery_of
-                    || !store.blob_equals(&record.bytes, &legacy.bytes)?
-                {
-                    return Err(WalletError::Artifact);
-                }
-            }
-            for legacy in &disk.operations {
-                let record = store.operation(&legacy.tx)?.ok_or(WalletError::Artifact)?;
-                store.ensure_legacy_credit(&record, legacy, legacy_receipt_limit)?;
-            }
-            for legacy in disk
-                .receipts
-                .iter()
-                .chain(disk.contradiction_evidence.iter())
-            {
-                let receipt = store.receipt(&legacy.tx)?.ok_or(WalletError::Artifact)?;
-                if !store.blob_equals(&receipt.bytes, &legacy.bytes)? {
-                    return Err(WalletError::Artifact);
-                }
-            }
-            return Ok(store);
-        }
-        for legacy in &disk.operations {
-            let scope = scopes
-                .iter()
-                .find(|(tx, _)| *tx == legacy.tx)
-                .map(|(_, s)| *s)
-                .ok_or(WalletError::Artifact)?;
-            if let Some(old) = store.operation(&legacy.tx)? {
-                let exact: crate::Operation =
-                    store.required(&key(b"p/legacy-operation/", &legacy.tx))?;
-                if exact != *legacy
-                    || old.candidate_scope != scope
-                    || old.owned_real_inputs != legacy.inputs
-                    || old.original != legacy.recovery_of
-                    || !store.blob_equals(&old.bytes, &legacy.bytes)?
-                {
-                    return Err(WalletError::Artifact);
-                }
-                let expected = (disk
-                    .operations
-                    .iter()
-                    .position(|o| o.tx == legacy.tx)
-                    .ok_or(WalletError::Artifact)? as u64)
-                    + 1;
-                if old.sequence != expected {
-                    return Err(WalletError::Artifact);
-                }
-                store.ensure_legacy_credit(&old, legacy, legacy_receipt_limit)?;
-                continue;
-            }
-            let blob = store.stage_blob(
-                &mut std::io::Cursor::new(&legacy.bytes),
-                legacy.bytes.len() as u64,
-            )?;
-            let mut batch = store.batch();
-            let sequence = batch
-                .metadata
-                .operation_count
-                .checked_add(1)
-                .ok_or(WalletError::Limit)?;
-            let record = OperationRecord {
-                tx: legacy.tx,
-                bytes: blob,
-                owned_real_inputs: legacy.inputs.clone(),
-                candidate_scope: scope,
-                original: legacy.recovery_of,
-                sequence,
-            };
-            batch.retained(key(b"p/op/", &legacy.tx), &record)?;
-            batch.retained(sequence_key(OP_SEQUENCE, sequence), &legacy.tx)?;
-            // Exact original row preserves state/invalidation/order even where
-            // derived hot references omit authenticated invalidated work.
-            batch.retained(key(b"p/legacy-operation/", &legacy.tx), legacy)?;
-            let state = match legacy.state {
-                crate::OperationState::Pending => CurrentState::Pending,
-                crate::OperationState::Final => CurrentState::Final,
-                crate::OperationState::Checkpointed => CurrentState::Checkpointed,
-                crate::OperationState::Conflicted => CurrentState::Conflicted,
-                crate::OperationState::Recovered => CurrentState::Recovered,
-                crate::OperationState::Guarded => CurrentState::Guarded,
-            };
-            let event = batch.event(EventData::Operation {
-                tx: legacy.tx,
-                original: legacy.recovery_of,
-            })?;
-            batch.current(
-                state_key(&legacy.tx)?,
-                &StateData {
-                    state,
-                    latest_event: event,
-                },
-            )?;
-            let active = crate::operation_locks_inputs(legacy.state, recovery_v2)
-                && legacy.invalidated.is_none();
-            for nf in scope {
-                let mut reverse = key(b"p/candidate/", &nf);
-                reverse.extend(legacy.tx);
-                batch.retained(reverse, &legacy.tx)?;
-                if active {
-                    batch.current(candidate_current_key(&nf, &legacy.tx)?, &legacy.tx)?;
-                }
-            }
-            if active {
-                let mut credit = completion_credit(
-                    legacy.tx,
-                    legacy.recovery_of.is_some(),
-                    legacy_receipt_limit,
-                    true,
-                )?;
-                credit.done = 1;
-                store.install_credit(&mut batch, credit)?;
-                batch.current(current_key(b"active/", &legacy.tx)?, &legacy.tx)?;
-                if legacy.recovery_of.is_none() {
-                    batch.current(current_key(b"original/", &legacy.tx)?, &legacy.tx)?;
-                }
-                if legacy.recovery_of.is_some() {
-                    batch.metadata.active_recovery = batch
-                        .metadata
-                        .active_recovery
-                        .checked_add(1)
-                        .ok_or(WalletError::Limit)?;
-                } else {
-                    batch.metadata.active_ordinary = batch
-                        .metadata
-                        .active_ordinary
-                        .checked_add(1)
-                        .ok_or(WalletError::Limit)?;
-                }
-            }
-            batch.metadata.operation_count = sequence;
-            store.commit(batch)?;
-        }
-        for parent in disk.operations.iter().filter(|o| o.recovery_of.is_none()) {
-            let mut lineage = Lineage {
-                original: parent.tx,
-                child_count: 0,
-                live_child: None,
-            };
-            for child in disk
-                .operations
-                .iter()
-                .filter(|o| o.recovery_of == Some(parent.tx))
-            {
-                lineage.child_count = lineage
-                    .child_count
-                    .checked_add(1)
-                    .ok_or(WalletError::Limit)?;
-                let mut batch = store.batch();
-                let mut childkey = key(b"p/child/", &parent.tx);
-                childkey.extend(lineage.child_count.to_be_bytes());
-                batch.retained(childkey, &child.tx)?;
-                if crate::operation_locks_inputs(child.state, recovery_v2)
-                    && child.invalidated.is_none()
-                {
-                    if lineage.live_child.replace(child.tx).is_some() {
-                        return Err(WalletError::Artifact);
-                    }
-                }
-                if let Some(invalidation) = &child.invalidated {
-                    batch.retained(key(b"p/legacy-invalidation/", &child.tx), invalidation)?;
-                    batch.current(
-                        current_key(b"invalidation/", &child.tx)?,
-                        &ChildInvalidationData {
-                            child: child.tx,
-                            nullifier: invalidation.nullifier,
-                            spending_tx: invalidation.spending_tx,
-                            height: invalidation.height,
-                            state_hash: invalidation.state_hash,
-                        },
-                    )?;
-                }
-                store.commit(batch)?;
-            }
-            let mut batch = store.batch();
-            batch.retained(key(b"p/lineage/", &parent.tx), &lineage)?;
-            batch.current(current_key(b"lineage/", &parent.tx)?, &lineage)?;
-            if crate::operation_locks_inputs(parent.state, recovery_v2) {
-                for nf in &parent.inputs {
-                    let child = lineage.live_child.filter(|tx| {
-                        disk.operations
-                            .iter()
-                            .any(|c| c.tx == *tx && c.inputs.contains(nf))
-                    });
-                    batch.current(
-                        lock_key(nf)?,
-                        &LockData {
-                            original: parent.tx,
-                            current_child: child,
-                        },
-                    )?;
-                }
-            }
-            store.commit(batch)?;
-        }
-        // Native locks were genuinely decoded by WalletV2 before conversion.
-        // Retain their exact bytes and owner locks even after a terminal outcome;
-        // migration never turns a legacy active escrow into spendable inputs.
-        if disk.escrows.len() > 128 {
-            return Err(WalletError::Limit);
-        }
-        for old in &disk.escrows {
-            let mut batch = store.batch();
-            for nf in &old.inputs {
-                if store.lock_data(nf)?.is_some() {
-                    return Err(WalletError::RecoveryGuarded);
-                }
-                batch.current(
-                    lock_key(nf)?,
-                    &LockData {
-                        original: old.intent,
-                        current_child: None,
-                    },
-                )?;
-            }
-            batch.retained(
-                key(b"p/swap-outbox/", &old.intent),
-                &SwapOutboxData {
-                    id: old.intent,
-                    request_digest: old.request_digest,
-                    lock_id: old.lock_id,
-                    inputs: old.inputs,
-                    bytes: old.bytes.clone(),
-                },
-            )?;
-            let credit = completion_credit(
-                old.intent,
-                false,
-                cec_crypto::swap::SWAP_LOCK_BYTES as u64,
-                true,
-            )?;
-            batch.metadata.swap_count += 1;
-            batch.metadata.swap_credit_objects = batch
-                .metadata
-                .swap_credit_objects
-                .checked_add(credit_sum(&credit.objects, 0)?)
-                .ok_or(WalletError::Arithmetic)?;
-            batch.metadata.swap_credit_heads = batch
-                .metadata
-                .swap_credit_heads
-                .checked_add(credit_sum(&credit.heads, 0)?)
-                .ok_or(WalletError::Arithmetic)?;
-            store.commit(batch)?;
-        }
-        for preparation in &disk.escrow_preparations {
-            let mut batch = store.batch();
-            batch.retained(
-                key(b"p/swap-self-preparation/", &preparation.intent),
-                preparation,
-            )?;
-            store.commit(batch)?;
-        }
-        if disk.swap_restore_uncertain {
-            let mut batch = store.batch();
-            batch.current(runtime_key(b"native-restored-funding-guard")?, &true)?;
-            store.commit(batch)?;
-        }
-        // Receipt scopes were genuinely decoded by WalletV2 before this data import.
-        for receipt in disk
-            .receipts
-            .iter()
-            .chain(disk.contradiction_evidence.iter())
-        {
-            let scope = scopes
-                .iter()
-                .find(|(tx, _)| *tx == receipt.tx)
-                .map(|(_, s)| *s)
-                .ok_or(WalletError::Artifact)?;
-            store.retain_receipt_data(receipt.tx, &receipt.bytes, scope)?;
-        }
-        let mut batch = store.batch();
-        batch.retained(
-            b"p/legacy-converted".to_vec(),
-            &(
-                source.original_cipher_sha(),
-                store.metadata.operation_count,
-                store.metadata.receipt_count,
-            ),
-        )?;
-        store.commit(batch)?;
-        Ok(store)
-    }
-
     pub(crate) fn open_joint(directory: &Path, head: OpenedJointHead) -> Result<Self> {
         Self::from_joint_engine(IndexedStore::open_joint(directory, head)?)
     }
@@ -1536,13 +1075,13 @@ impl WalletStore {
         self.publish_selected_space()?;
         Ok(())
     }
-    pub(crate) fn audit_migration_stage(&mut self) -> Result<()> {
+    pub(crate) fn audit_initial_stage(&mut self) -> Result<()> {
         if !self.synchronizing() {
             return Err(WalletError::Busy);
         }
         audit_export_engine(&mut self.engine)
     }
-    pub(crate) fn begin_legacy_scan(&mut self) -> Result<()> {
+    pub(crate) fn begin_initial_scan(&mut self) -> Result<()> {
         self.ensure_committed()?;
         if !self.engine.coherent_update_pending() {
             return Err(WalletError::NotSynchronized);
@@ -2331,108 +1870,6 @@ impl WalletStore {
         Ok(generation)
     }
 
-    pub fn create(
-        directory: &Path,
-        keyring: &Path,
-        seed: [u8; 32],
-        network: Id,
-        profile: Id,
-        binding: Option<BindingData>,
-        recovery_v2: bool,
-        admission: Admission,
-    ) -> Result<Self> {
-        admission.validate()?;
-        let metadata = Metadata {
-            schema: DOMAIN.into(),
-            seed,
-            network,
-            profile,
-            binding,
-            recovery_v2,
-            next_receiver: [0; 11],
-            next_change: [0; 11],
-            seed_only_guard: false,
-            contradiction_guard: false,
-            contradiction: None,
-            observed_floor: None,
-            private_floor: None,
-            operation_count: 0,
-            receipt_count: 0,
-            event_count: 0,
-            intent_count: 0,
-            resolution_cursor: 0,
-            public_scan_count: 0,
-            swap_scan_count: 0,
-            swap_credit_objects: 0,
-            swap_credit_heads: 0,
-            swap_count: 0,
-            native_control_count: 0,
-            native_control_objects: 0,
-            native_control_heads: 0,
-            native_control_counts: [0; 4],
-            active_ordinary: 0,
-            active_recovery: 0,
-            completion: CompletionBudget::default(),
-            admission,
-        };
-        let engine = IndexedStore::create(directory, keyring, context(network, profile))?;
-        let mut store = Self {
-            engine,
-            metadata: metadata.clone(),
-            committed_metadata: None,
-            committed_generation: 0,
-            #[cfg(test)]
-            final_operation_failure: None,
-            #[cfg(test)]
-            intent_reservation_failure: None,
-        };
-        store.commit(Batch {
-            metadata,
-            retained: Vec::new(),
-            current: Vec::new(),
-            removed: Vec::new(),
-        })?;
-        Ok(store)
-    }
-    pub fn open(directory: &Path, keyring: &Path, network: Id, profile: Id) -> Result<Self> {
-        let mut engine = IndexedStore::open(directory, keyring, context(network, profile))?;
-        let metadata: Metadata = decode(engine.metadata()?)?;
-        metadata.validate()?;
-        if metadata.network != network || metadata.profile != profile {
-            return Err(WalletError::Network);
-        }
-        let generation = engine.generation();
-        let mut store = Self {
-            engine,
-            metadata,
-            committed_metadata: None,
-            committed_generation: generation,
-            #[cfg(test)]
-            final_operation_failure: None,
-            #[cfg(test)]
-            intent_reservation_failure: None,
-        };
-        store.publish_selected_space()?;
-        // Bounded high-water witnesses. Complete audit is explicit, not reopen.
-        if store.metadata.event_count != 0 {
-            let event: EventRecord =
-                store.required(&sequence_key(EVENT_SEQUENCE, store.metadata.event_count))?;
-            if event.sequence != store.metadata.event_count {
-                return Err(WalletError::Artifact);
-            }
-        }
-        if store.metadata.operation_count != 0 {
-            let _: Id =
-                store.required(&sequence_key(OP_SEQUENCE, store.metadata.operation_count))?;
-        }
-        if store.metadata.receipt_count != 0 {
-            let _: Id = store.required(&sequence_key(
-                RECEIPT_SEQUENCE,
-                store.metadata.receipt_count,
-            ))?;
-        }
-        Ok(store)
-    }
     pub fn metadata(&mut self) -> Result<&Metadata> {
         self.engine.metadata()?;
         Ok(self.committed_metadata.as_ref().unwrap_or(&self.metadata))
@@ -3442,7 +2879,7 @@ impl WalletStore {
             }
         }
         transaction.set_metadata(&raw)?;
-        select_draft_private(transaction)?;
+        select_private(transaction)?;
         Ok(())
     }
     /// Point-only financial DATA classification. A missing CURRENT proof
@@ -3497,7 +2934,6 @@ impl WalletStore {
         budget.remaining()?;
         if budget.root != root
             || !budget.closed
-            || budget.legacy
             || self
                 .engine
                 .read(current_key(b"recovery-budget/", &root)?.as_bytes())?
@@ -3535,13 +2971,11 @@ impl WalletStore {
         if drawn != child
             || assigned.id != child
             || !assigned.recovery
-            || assigned.legacy
             || assigned.recovery_root != Some(root)
             || assigned.draw_sequence != 1
             || assigned.done != 0
             || final_credit.id != child
             || !final_credit.recovery
-            || final_credit.legacy
             || final_credit.done != 15
             || final_credit.recovery_root != assigned.recovery_root
             || final_credit.draw_sequence != assigned.draw_sequence
@@ -3632,6 +3066,38 @@ impl WalletStore {
         }
         Ok(note)
     }
+    /// One authenticated bounded page of the complete current note inventory.
+    /// A caller may fold pages for balances without imposing an arbitrary
+    /// lifetime-note ceiling or treating a partial page as the full inventory.
+    pub(crate) fn current_note_page(
+        &mut self,
+        cursor: Option<&Cursor>,
+        limit: usize,
+    ) -> Result<(Vec<NoteData>, Option<Cursor>)> {
+        self.ensure_committed()?;
+        self.metadata()?;
+        let prefix = CurrentIndexKey::new(b"note/")?;
+        let page = self.engine.prefix(
+            prefix.as_bytes(),
+            cursor,
+            limit,
+            indexed_store::MAX_PAGE_BYTES,
+        )?;
+        let mut notes = Vec::with_capacity(page.rows.len());
+        for (key, raw) in page.rows {
+            let note: NoteData = decode(&raw)?;
+            if key != current_key(b"note/", &note.nullifier)?.as_bytes()
+                || key.len() != prefix.as_bytes().len() + 32
+                || note.action > 1
+                || note.recipient.len() != 43
+            {
+                return Err(WalletError::Note);
+            }
+            notes.push(note);
+        }
+        Ok((notes, page.next))
+    }
+
     /// Bounded complete current note/lock DATA for owner-local inspection.
     /// Unlike note-value candidates, this includes locked/spent/zero notes.
     pub(crate) fn inspection_notes_and_locks(
@@ -3941,12 +3407,7 @@ impl WalletStore {
         // Keep native escrow completion backing separate from ordinary/recovery
         // lineage credits. Until authenticated terminal compaction is supported,
         // this conservative backing is retained through terminal tombstones.
-        let credit = completion_credit(
-            intent.id,
-            false,
-            cec_crypto::swap::SWAP_LOCK_BYTES as u64,
-            false,
-        )?;
+        let credit = completion_credit(intent.id, false, cec_crypto::swap::SWAP_LOCK_BYTES as u64)?;
         let objects = credit_sum(&credit.objects, 0)?;
         let heads = credit_sum(&credit.heads, 0)?;
         let (protected_objects, protected_heads) = protected_space(&self.metadata)?;
@@ -4623,30 +4084,6 @@ impl WalletStore {
         }
         Ok(())
     }
-    fn ensure_legacy_credit(
-        &mut self,
-        record: &OperationRecord,
-        legacy: &crate::Operation,
-        receipt_limit: u64,
-    ) -> Result<()> {
-        if !crate::operation_locks_inputs(legacy.state, self.metadata.recovery_v2)
-            || legacy.invalidated.is_some()
-        {
-            return Ok(());
-        }
-        if self
-            .optional::<CompletionCredit>(current_key(b"completion/", &record.tx)?.as_bytes())?
-            .is_some()
-        {
-            return Ok(());
-        }
-        let mut credit =
-            completion_credit(record.tx, record.original.is_some(), receipt_limit, true)?;
-        credit.done = 1;
-        let mut batch = self.batch();
-        self.install_credit(&mut batch, credit)?;
-        self.commit(batch)
-    }
     fn check_admission_headroom(&mut self, objects: u64, heads: u64) -> Result<()> {
         // Publish prospective backing before any authorizing objects are
         // staged. A failed/uncertain admission leaves this conservative value.
@@ -4677,7 +4114,7 @@ impl WalletStore {
     ) -> Result<CompletionCredit> {
         self.metadata()?;
         let recovery = original.is_some();
-        let mut credit = completion_credit(id, recovery, receipt_limit, false)?;
+        let mut credit = completion_credit(id, recovery, receipt_limit)?;
         #[cfg(feature = "pndr-send-candidate")]
         if self.metadata.profile == cec_crypto::pndr_public::descriptor_id() {
             // S17 keeps four individually durable frames backed until authentic
@@ -4841,7 +4278,6 @@ impl WalletStore {
                 total,
                 objects,
                 heads,
-                legacy: budget.legacy,
             },
         )?;
         batch.current(current_key(b"recovery-budget/", &budget.root)?, &budget)
@@ -4866,7 +4302,6 @@ impl WalletStore {
                 assigned: 0,
                 drawn: 0,
                 closed: false,
-                legacy: credit.legacy,
             };
             self.topup_recovery_budget(batch, budget, 1)?;
         } else if let Some(root) = credit.recovery_root {
@@ -4935,12 +4370,6 @@ impl WalletStore {
         } else {
             ledger.ordinary_open = ledger
                 .ordinary_open
-                .checked_add(1)
-                .ok_or(WalletError::Arithmetic)?;
-        }
-        if credit.legacy {
-            ledger.legacy_obligation_highwater = ledger
-                .legacy_obligation_highwater
                 .checked_add(1)
                 .ok_or(WalletError::Arithmetic)?;
         }
@@ -5091,7 +4520,7 @@ impl WalletStore {
         Ok(())
     }
     fn charge_emergency(&mut self, batch: &mut Batch, phase: usize) -> Result<()> {
-        let credit = completion_credit([0; 32], false, MAX_BLOB, false)?;
+        let credit = completion_credit([0; 32], false, MAX_BLOB)?;
         // Completed evidence loans do not create future obligations. Preserve
         // their separate highwater; fresh admissions always protect the floor.
         batch.metadata.completion.emergency_object_highwater = batch
@@ -5133,7 +4562,7 @@ impl WalletStore {
             let mut transaction = self.engine.transaction()?;
             transaction.put_retained(&chunk_key(&id, index), &raw)?;
             transaction.set_metadata(&encode(&self.metadata)?)?;
-            select_draft_private(transaction)?;
+            select_private(transaction)?;
             remaining -= size as u64;
         }
         let mut extra = [0; 1];
@@ -5149,7 +4578,7 @@ impl WalletStore {
         let mut transaction = self.engine.transaction()?;
         transaction.put_retained(&key(b"p/blob/", &id), &encode(&blob)?)?;
         transaction.set_metadata(&encode(&self.metadata)?)?;
-        select_draft_private(transaction)?;
+        select_private(transaction)?;
         Ok(blob)
     }
     fn blob_equals(&mut self, blob: &BlobRef, bytes: &[u8]) -> Result<bool> {
@@ -5183,6 +4612,25 @@ impl WalletStore {
         self.stream_blob(blob, &mut comparison)?;
         Ok(comparison.equal && comparison.offset == bytes.len())
     }
+    /// Negative fixture only: audit supplied metadata against the actual current
+    /// retained native rows. No metadata, head, or financial state is changed.
+    #[cfg(test)]
+    pub(crate) fn audit_native_metadata_for_test(&mut self, metadata: &Metadata) -> Result<()> {
+        self.ensure_committed()?;
+        audit_native_swap_backing(&mut self.engine, metadata)?;
+        audit_native_control_backing(&mut self.engine, metadata)
+    }
+
+    /// Negative fixture only: irreversibly guard an actual current Joint state.
+    /// It imports no unknown private history and provides no recovery assurance.
+    #[cfg(test)]
+    pub(crate) fn test_enable_seed_guard(&mut self) -> Result<()> {
+        self.ensure_committed()?;
+        let mut batch = self.batch();
+        batch.metadata.seed_only_guard = true;
+        self.commit(batch)
+    }
+
     fn batch(&self) -> Batch {
         Batch {
             metadata: self.metadata.clone(),
@@ -5228,7 +4676,7 @@ impl WalletStore {
         if overlay {
             transaction.commit_history_overlay()?;
         } else {
-            select_draft_private(transaction)?;
+            select_private(transaction)?;
         }
         self.metadata = batch.metadata;
         if !self.synchronizing() && !self.engine.coherent_update_pending() {
@@ -5282,7 +4730,6 @@ fn audit_recovery_budget_engine(engine: &mut IndexedStore, metadata: &Metadata) 
             let remaining = budget.remaining()?;
             if budget.root != topup.root
                 || budget.assigned < topup.total
-                || budget.legacy != topup.legacy
                 || budget.closed
                     != engine
                         .read(&key(b"p/recovery-budget-final/", &budget.root))?
@@ -5312,7 +4759,6 @@ fn audit_recovery_budget_engine(engine: &mut IndexedStore, metadata: &Metadata) 
                 )?;
                 if credit.id != budget.root
                     || credit.recovery
-                    || credit.legacy != budget.legacy
                     || recovery_unit(&credit)? != (budget.unit_objects, budget.unit_heads)
                 {
                     return Err(WalletError::Artifact);
@@ -5368,7 +4814,6 @@ fn audit_recovery_budget_engine(engine: &mut IndexedStore, metadata: &Metadata) 
                     )?;
                     if credit.id != child
                         || !credit.recovery
-                        || credit.legacy
                         || credit.recovery_root != Some(budget.root)
                         || credit.draw_sequence != sequence
                         || recovery_unit(&credit)?.0 > budget.unit_objects
@@ -5382,10 +4827,7 @@ fn audit_recovery_budget_engine(engine: &mut IndexedStore, metadata: &Metadata) 
                 prior.extend(previous.to_be_bytes());
                 let prior: RecoveryTopup =
                     decode(&engine.read(&prior)?.ok_or(WalletError::Artifact)?)?;
-                if prior.root != budget.root
-                    || prior.total != previous
-                    || prior.legacy != budget.legacy
-                {
+                if prior.root != budget.root || prior.total != previous {
                     return Err(WalletError::Artifact);
                 }
             }
@@ -5469,7 +4911,6 @@ fn audit_credit_engine(engine: &mut IndexedStore, metadata: &Metadata) -> Result
                 || assigned.recovery != credit.recovery
                 || assigned.objects != credit.objects
                 || assigned.heads != credit.heads
-                || assigned.legacy != credit.legacy
                 || assigned.recovery_root != credit.recovery_root
                 || assigned.draw_sequence != credit.draw_sequence
             {
@@ -5505,7 +4946,6 @@ fn audit_credit_engine(engine: &mut IndexedStore, metadata: &Metadata) -> Result
     let mut cursor = None;
     let mut assigned_objects = 0u64;
     let mut assigned_heads = 0u64;
-    let mut legacy = 0u64;
     loop {
         let page = engine.prefix(
             b"p/credit-assignment/",
@@ -5527,7 +4967,6 @@ fn audit_credit_engine(engine: &mut IndexedStore, metadata: &Metadata) -> Result
                 || current.objects != assigned.objects
                 || current.heads != assigned.heads
                 || current.recovery != assigned.recovery
-                || current.legacy != assigned.legacy
                 || current.recovery_root != assigned.recovery_root
                 || current.draw_sequence != assigned.draw_sequence
                 || current.done & !15 != 0
@@ -5550,7 +4989,6 @@ fn audit_credit_engine(engine: &mut IndexedStore, metadata: &Metadata) -> Result
             }
             if let Some(root) = assigned.recovery_root {
                 if !assigned.recovery
-                    || assigned.legacy
                     || assigned.draw_sequence == 0
                     || assigned.draw_sequence > MAX_RECOVERY_CANDIDATES
                 {
@@ -5562,7 +5000,7 @@ fn audit_credit_engine(engine: &mut IndexedStore, metadata: &Metadata) -> Result
                 if child != assigned.id {
                     return Err(WalletError::Artifact);
                 }
-            } else if assigned.draw_sequence != 0 || (assigned.recovery && !assigned.legacy) {
+            } else if assigned.draw_sequence != 0 || assigned.recovery {
                 return Err(WalletError::Artifact);
             }
             assigned_objects = assigned_objects
@@ -5571,9 +5009,6 @@ fn audit_credit_engine(engine: &mut IndexedStore, metadata: &Metadata) -> Result
             assigned_heads = assigned_heads
                 .checked_add(credit_sum(&assigned.heads, 0)?)
                 .ok_or(WalletError::Arithmetic)?;
-            if assigned.legacy {
-                legacy = legacy.checked_add(1).ok_or(WalletError::Arithmetic)?;
-            }
         }
         cursor = page.next;
         if cursor.is_none() {
@@ -5582,7 +5017,6 @@ fn audit_credit_engine(engine: &mut IndexedStore, metadata: &Metadata) -> Result
     }
     if assigned_objects != ledger.object_assigned_highwater
         || assigned_heads != ledger.head_assigned_highwater
-        || legacy != ledger.legacy_obligation_highwater
     {
         return Err(WalletError::Artifact);
     }
@@ -5749,12 +5183,7 @@ fn audit_native_swap_backing(engine: &mut IndexedStore, metadata: &Metadata) -> 
             }
         }
     }
-    let credit = completion_credit(
-        [0; 32],
-        false,
-        cec_crypto::swap::SWAP_LOCK_BYTES as u64,
-        false,
-    )?;
+    let credit = completion_credit([0; 32], false, cec_crypto::swap::SWAP_LOCK_BYTES as u64)?;
     let count = u64::try_from(ids.len()).map_err(|_| WalletError::Arithmetic)?;
     if ids.len() != usize::from(metadata.swap_count)
         || credit_sum(&credit.objects, 0)?.checked_mul(count) != Some(metadata.swap_credit_objects)
@@ -5784,13 +5213,6 @@ fn decode<T: DeserializeOwned>(raw: &[u8]) -> Result<T> {
         return Err(WalletError::Artifact);
     }
     Ok(record.data)
-}
-fn context(network: Id, profile: Id) -> Id {
-    let mut hash = Sha256::new();
-    hash.update(DOMAIN);
-    hash.update(network);
-    hash.update(profile);
-    hash.finalize().into()
 }
 fn key(prefix: &[u8], id: &Id) -> Vec<u8> {
     let mut key = prefix.to_vec();
@@ -5839,2154 +5261,10 @@ fn increment(counter: &mut [u8; 11]) -> Result<()> {
     Err(WalletError::Arithmetic)
 }
 
-/// The only draft backend selection seam. It deliberately cannot pretend to
-/// stage a manifest under the joint-head lease: the frozen prototype engine
-/// does not expose that operation. Integration must replace this concrete seam
-/// with private stage + joint selection, reusing the existing identity/lease.
-fn select_draft_private(transaction: indexed_store::Transaction<'_>) -> Result<u64> {
+/// Select current private data under the existing protected Joint lease.
+/// Coherent history updates remain provisional until their final public commit.
+fn select_private(transaction: indexed_store::Transaction<'_>) -> Result<u64> {
     transaction.commit()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::{fs, os::unix::fs::DirBuilderExt, path::PathBuf};
-    include!("wallet_store_swap_tests.rs");
-
-    // Structural storage fixtures deliberately do not claim native proof,
-    // authenticated receipt, spendability or network acceptance.
-    fn fixture() -> PathBuf {
-        let mut random = [0; 16];
-        OsRng.try_fill_bytes(&mut random).unwrap();
-        let root = std::env::temp_dir().join(format!("cec-llwr-domain-{}", hex::encode(random)));
-        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
-        root
-    }
-    fn binding() -> BindingData {
-        BindingData {
-            config: [3; 32],
-            genesis: [4; 32],
-            fee: 7,
-        }
-    }
-    fn create(root: &Path, ordinary: u16, recovery: u16) -> WalletStore {
-        WalletStore::create(
-            &root.join("wallet"),
-            &root.join("keyring"),
-            *b"domain-private-seed-canary-32byt",
-            [1; 32],
-            [2; 32],
-            Some(binding()),
-            true,
-            Admission {
-                ordinary_active: ordinary,
-                recovery_reserve: recovery,
-            },
-        )
-        .unwrap()
-    }
-    fn reopen(root: &Path) -> WalletStore {
-        WalletStore::open(
-            &root.join("wallet"),
-            &root.join("keyring"),
-            [1; 32],
-            [2; 32],
-        )
-        .unwrap()
-    }
-    fn structural(index: u64, recovery: bool) -> (Id, Vec<u8>, [Id; 2]) {
-        let mut raw = vec![0; cec_crypto::PAYMENT_BYTES];
-        let header = cec_crypto::PaymentContext {
-            network_id: [1; 32],
-            config_hash: [3; 32],
-            profile_id: [2; 32],
-            fee: 7,
-        }
-        .header_bytes_for(if recovery {
-            cec_crypto::PaymentKind::Recovery
-        } else {
-            cec_crypto::PaymentKind::Ordinary
-        })
-        .unwrap();
-        raw[..cec_crypto::HEADER_BYTES].copy_from_slice(&header);
-        raw[cec_crypto::HEADER_BYTES..cec_crypto::HEADER_BYTES + 8]
-            .copy_from_slice(&index.to_le_bytes());
-        let first: Id = Sha256::digest(index.to_le_bytes()).into();
-        let second: Id = Sha256::digest([index.to_le_bytes().as_slice(), b"dummy"].concat()).into();
-        (cec_crypto::transaction_id(&raw), raw, [first, second])
-    }
-    fn insert(store: &mut WalletStore, index: u64) -> (Id, [Id; 2]) {
-        let (tx, raw, scope) = structural(index, false);
-        assert!(
-            store
-                .retain_operation_data(tx, &raw, &[scope[0]], scope, None)
-                .unwrap()
-        );
-        (tx, scope)
-    }
-    fn note() -> NoteData {
-        NoteData {
-            origin: [13; 32],
-            action: 0,
-            nullifier: [14; 32],
-            commitment: [15; 32],
-            recipient: vec![16; 43],
-            value: 5,
-            rho: [17; 32],
-            rseed: [18; 32],
-            note_version: 2,
-            internal: false,
-            position: None,
-        }
-    }
-    #[test]
-    #[cfg(feature = "pndr-send-candidate")]
-    fn retained_projection_keeps_request_data_error_and_access_stage() {
-        let root = fixture();
-        let mut store = create(&root, 1, 1);
-        let before = store.generation();
-        assert!(matches!(
-            pndr_recovery::retained_signed_projection_diagnosed(&mut store, [91; 32]),
-            Err(("REQUEST", WalletError::Artifact))
-        ));
-        assert!(matches!(
-            pndr_recovery::retained_signed_projection(&mut store, [91; 32]),
-            Err(WalletError::Artifact)
-        ));
-        assert_eq!(store.generation(), before);
-        drop(store);
-        fs::remove_dir_all(root).unwrap();
-    }
-    #[cfg(feature = "pndr-send-candidate")]
-    fn atomic_sender_fixture() -> (
-        PathBuf,
-        WalletStore,
-        Id,
-        [Id; 2],
-        NoteData,
-        pndr_import::ImportAssociation,
-    ) {
-        let root = fixture();
-        let mut store = create(&root, 1, 1);
-        let (tx, raw, scope) = structural(99001, false);
-        let mut input = note();
-        input.nullifier = scope[0];
-        input.position = Some(0);
-        store.retain_note_data(input).unwrap();
-        store
-            .retain_operation_data(tx, &raw, &[scope[0]], scope, None)
-            .unwrap();
-        let mut change = note();
-        change.origin = tx;
-        change.action = 1;
-        change.nullifier = [55; 32];
-        change.internal = true;
-        change.position = Some(1);
-        let association = pndr_import::ImportAssociation {
-            network: [1; 32],
-            genesis: [4; 32],
-            profile: [2; 32],
-            eid: [88; 32],
-            tid: tx,
-            action: 1,
-            commitment: change.commitment,
-            nullifier: change.nullifier,
-            position: 1,
-            accepted_height: 1,
-            accepted_state: [89; 32],
-            memo: vec![],
-        };
-        (root, store, tx, scope, change, association)
-    }
-    #[cfg(feature = "pndr-send-candidate")]
-    fn atomic_sender_state(nf: Id) -> pndr_import::DeliveryState {
-        pndr_import::DeliveryState {
-            disposition: pndr_import::ImportDisposition::Imported,
-            next_payment: 0,
-            nullifier: Some(nf),
-        }
-    }
-    #[test]
-    #[cfg(feature = "pndr-send-candidate")]
-    fn atomic_sender_completion_selects_terminal_delivery_and_change_once() {
-        // Structural storage regression; native/envelope validation is provided
-        // only by WalletV2's opaque actor path, never these fixture DATA rows.
-        let (root, mut store, tx, scope, change, association) = atomic_sender_fixture();
-        let expected_change = pndr_send_store::RetainedSenderChange::fixture(&change, &association);
-        let frame = pndr_import::fixture_frame(
-            cec_crypto::pndr_nd1::EnvelopePolicy::Legacy,
-            cec_crypto::pndr_nd1::Purpose::Note,
-            1,
-        );
-        let reference = pndr_import::fixture_frame(
-            cec_crypto::pndr_nd1::EnvelopePolicy::Legacy,
-            cec_crypto::pndr_nd1::Purpose::LaterReference,
-            2,
-        );
-        let prior = store.generation();
-        let events = store.metadata().unwrap().event_count;
-        let operation = store.operation(&tx).unwrap().unwrap();
-        let planned = store
-            .pndr_plan_delivery(
-                b"atomic-change",
-                &frame,
-                Some(&reference),
-                pndr_import::ImportDisposition::Pending,
-            )
-            .unwrap();
-        assert_eq!(store.generation(), prior);
-        assert_eq!(store.pndr_progress().unwrap().delivered, 0);
-        store
-            .pndr_complete_sender_import(
-                tx,
-                &expected_change,
-                &[scope[0]],
-                planned,
-                atomic_sender_state(change.nullifier),
-                change.clone(),
-                association.clone(),
-            )
-            .unwrap();
-        assert_eq!(
-            store
-                .pndr_imported_nullifier_at_position(change.position.unwrap())
-                .unwrap(),
-            Some(change.nullifier)
-        );
-        assert!(
-            store
-                .pndr_imported_nullifier_at_position(u64::MAX)
-                .unwrap()
-                .is_none()
-        );
-
-        assert_eq!(store.generation(), prior + 1);
-        assert_eq!(store.metadata().unwrap().event_count, events + 2);
-        assert_eq!(store.metadata().unwrap().active_ordinary, 0);
-        assert!(store.state_data(&tx).unwrap().unwrap().state == CurrentState::Checkpointed);
-        assert!(store.lock_data(&scope[0]).unwrap().is_none());
-        assert!(store.note_data(&scope[0]).unwrap().is_some());
-        assert_eq!(
-            encode(&store.operation(&tx).unwrap().unwrap())
-                .unwrap()
-                .as_slice(),
-            encode(&operation).unwrap().as_slice()
-        );
-        let progress = store.pndr_progress().unwrap();
-        assert_eq!(
-            (progress.delivered, progress.reconciled, progress.completed),
-            (1, 1, 1)
-        );
-        assert_eq!(store.pndr_delivery(1).unwrap().frame, frame);
-        assert_eq!(
-            store.pndr_delivery(1).unwrap().reference.as_deref(),
-            Some(reference.as_slice())
-        );
-        assert!(
-            store.pndr_delivery_state(1).unwrap().disposition
-                == pndr_import::ImportDisposition::Imported
-        );
-        assert_eq!(
-            store.note_data(&change.nullifier).unwrap().unwrap().value,
-            change.value
-        );
-        assert!(store.pndr_association(&change.nullifier).unwrap().is_some());
-        let current = store.generation();
-        let planned = store
-            .pndr_plan_delivery(
-                b"atomic-change",
-                &frame,
-                Some(&reference),
-                pndr_import::ImportDisposition::Pending,
-            )
-            .unwrap();
-        store
-            .pndr_complete_sender_import(
-                tx,
-                &expected_change,
-                &[scope[0]],
-                planned,
-                atomic_sender_state(change.nullifier),
-                change,
-                association,
-            )
-            .unwrap();
-        assert_eq!(store.generation(), current);
-        drop(store);
-        let mut store = reopen(&root);
-        assert_eq!(store.generation(), current);
-        assert!(store.state_data(&tx).unwrap().unwrap().state == CurrentState::Checkpointed);
-        assert!(
-            store.pndr_delivery_state(1).unwrap().disposition
-                == pndr_import::ImportDisposition::Imported
-        );
-        drop(store);
-        fs::remove_dir_all(root).unwrap();
-    }
-    #[test]
-    #[cfg(feature = "pndr-send-candidate")]
-    fn atomic_sender_completion_rejects_wrong_change_and_stale_plan_without_retirement() {
-        let (root, mut store, tx, scope, change, association) = atomic_sender_fixture();
-        let expected_change = pndr_send_store::RetainedSenderChange::fixture(&change, &association);
-        let frame = pndr_import::fixture_frame(
-            cec_crypto::pndr_nd1::EnvelopePolicy::Legacy,
-            cec_crypto::pndr_nd1::Purpose::Note,
-            1,
-        );
-        let reference = pndr_import::fixture_frame(
-            cec_crypto::pndr_nd1::EnvelopePolicy::Legacy,
-            cec_crypto::pndr_nd1::Purpose::LaterReference,
-            2,
-        );
-        let planned = store
-            .pndr_plan_delivery(
-                b"atomic-change",
-                &frame,
-                Some(&reference),
-                pndr_import::ImportDisposition::Pending,
-            )
-            .unwrap();
-        let prior = store.generation();
-        let mut wrong = change.clone();
-        wrong.origin = [99; 32];
-        assert!(
-            store
-                .pndr_complete_sender_import(
-                    tx,
-                    &expected_change,
-                    &[scope[0]],
-                    planned,
-                    atomic_sender_state(change.nullifier),
-                    wrong,
-                    association.clone()
-                )
-                .is_err()
-        );
-        assert_eq!(store.generation(), prior);
-        assert!(store.lock_data(&scope[0]).unwrap().is_some());
-        assert_eq!(store.pndr_progress().unwrap().delivered, 0);
-        let stale = store
-            .pndr_plan_delivery(
-                b"atomic-change",
-                &frame,
-                Some(&reference),
-                pndr_import::ImportDisposition::Pending,
-            )
-            .unwrap();
-        store
-            .pndr_retain_delivery(
-                b"other-change",
-                &frame,
-                Some(&reference),
-                pndr_import::ImportDisposition::Pending,
-            )
-            .unwrap();
-        let after = store.generation();
-        assert!(
-            store
-                .pndr_complete_sender_import(
-                    tx,
-                    &expected_change,
-                    &[scope[0]],
-                    stale,
-                    atomic_sender_state(change.nullifier),
-                    change,
-                    association
-                )
-                .is_err()
-        );
-        assert_eq!(store.generation(), after);
-        assert!(store.lock_data(&scope[0]).unwrap().is_some());
-        let mut changed_frame = frame;
-        *changed_frame.last_mut().unwrap() ^= 1;
-        assert!(
-            store
-                .pndr_plan_delivery(
-                    b"other-change",
-                    &changed_frame,
-                    Some(&reference),
-                    pndr_import::ImportDisposition::Pending
-                )
-                .is_err()
-        );
-        assert_eq!(store.generation(), after);
-        drop(store);
-        let mut store = reopen(&root);
-        assert!(store.lock_data(&scope[0]).unwrap().is_some());
-        assert!(
-            store.pndr_delivery_state(1).unwrap().disposition
-                == pndr_import::ImportDisposition::Pending
-        );
-        drop(store);
-        fs::remove_dir_all(root).unwrap();
-    }
-    #[test]
-    #[cfg(feature = "pndr-send-candidate")]
-    fn atomic_sender_completion_durable_failure_reopens_all_old_or_all_new() {
-        for (point, installed) in [
-            (indexed_store::Failpoint::ManifestDurable, false),
-            (indexed_store::Failpoint::HeadDurable, true),
-        ] {
-            let (root, mut store, tx, scope, change, association) = atomic_sender_fixture();
-            let expected_change =
-                pndr_send_store::RetainedSenderChange::fixture(&change, &association);
-            let prior = store.generation();
-            let planned = store
-                .pndr_plan_delivery(
-                    b"atomic-change",
-                    &pndr_import::fixture_frame(
-                        cec_crypto::pndr_nd1::EnvelopePolicy::Legacy,
-                        cec_crypto::pndr_nd1::Purpose::Note,
-                        1,
-                    ),
-                    Some(&pndr_import::fixture_frame(
-                        cec_crypto::pndr_nd1::EnvelopePolicy::Legacy,
-                        cec_crypto::pndr_nd1::Purpose::LaterReference,
-                        2,
-                    )),
-                    pndr_import::ImportDisposition::Pending,
-                )
-                .unwrap();
-            store.fail_once(point);
-            assert!(
-                store
-                    .pndr_complete_sender_import(
-                        tx,
-                        &expected_change,
-                        &[scope[0]],
-                        planned,
-                        atomic_sender_state(change.nullifier),
-                        change.clone(),
-                        association
-                    )
-                    .is_err()
-            );
-            drop(store);
-            let mut store = reopen(&root);
-            assert_eq!(store.generation(), prior + u64::from(installed));
-            assert_eq!(
-                store.state_data(&tx).unwrap().unwrap().state == CurrentState::Checkpointed,
-                installed
-            );
-            assert_eq!(store.lock_data(&scope[0]).unwrap().is_none(), installed);
-            assert_eq!(
-                store.note_data(&change.nullifier).unwrap().is_some(),
-                installed
-            );
-            assert_eq!(
-                store.pndr_progress().unwrap().delivered,
-                u64::from(installed)
-            );
-            if installed {
-                assert!(
-                    store.pndr_delivery_state(1).unwrap().disposition
-                        == pndr_import::ImportDisposition::Imported
-                );
-            }
-            assert!(store.note_data(&scope[0]).unwrap().is_some());
-            drop(store);
-            fs::remove_dir_all(root).unwrap();
-        }
-    }
-    #[test]
-    fn owner_inspection_includes_locked_and_zero_notes_without_selection_mutation() {
-        let root = fixture();
-        let mut store = create(&root, 1, 1);
-        let mut data = note();
-        data.value = 20;
-        store.retain_note_data(data.clone()).unwrap();
-        let mut zero = note();
-        zero.origin = [21; 32];
-        zero.nullifier = [22; 32];
-        zero.commitment = [23; 32];
-        zero.value = 0;
-        store.retain_note_data(zero).unwrap();
-        store
-            .reserve_intent(IntentData {
-                id: [91; 32],
-                original: None,
-                snapshot: CursorData {
-                    height: 0,
-                    state_hash: [92; 32],
-                },
-                anchor: [93; 32],
-                inputs: vec![data.nullifier],
-                receiver: vec![94; 43],
-                amount: 5,
-                change: 8,
-                change_index: None,
-                sequence: 0,
-                witnesses: vec![WitnessData {
-                    position: 0,
-                    siblings: vec![[0; 32]; 32],
-                }],
-                selection_hash: [95; 32],
-            })
-            .unwrap();
-        let generation = store.generation();
-        let (notes, locks) = store.inspection_notes_and_locks().unwrap();
-        assert_eq!(notes.len(), 2);
-        assert!(
-            notes
-                .iter()
-                .any(|n| n.nullifier == data.nullifier && n.value == 20)
-        );
-        assert!(notes.iter().any(|n| n.value == 0));
-        assert_eq!(locks.len(), 1);
-        assert_eq!(locks[0].0, data.nullifier);
-        assert_eq!(store.generation(), generation);
-        drop(store);
-        let mut store = reopen(&root);
-        assert_eq!(store.inspection_notes_and_locks().unwrap().0.len(), 2);
-        assert_eq!(store.generation(), generation);
-        drop(store);
-        fs::remove_dir_all(root).unwrap();
-    }
-    #[test]
-    fn owner_inspection_refuses_inventory_above_its_declared_bound() {
-        let root = fixture();
-        let mut store = create(&root, 1, 1);
-        for index in 0..33u8 {
-            let mut data = note();
-            data.origin = [index; 32];
-            data.nullifier = [index.wrapping_add(40); 32];
-            data.commitment = [index.wrapping_add(80); 32];
-            store.retain_note_data(data).unwrap();
-        }
-        let generation = store.generation();
-        assert!(matches!(
-            store.inspection_notes_and_locks(),
-            Err(WalletError::Limit)
-        ));
-        assert_eq!(store.generation(), generation);
-        drop(store);
-        fs::remove_dir_all(root).unwrap();
-    }
-    #[test]
-    fn every_original_keeps_first_child_backing_beyond_two_shared_slots() {
-        let root = fixture();
-        let mut store = create(&root, 3, 1);
-        let parents: Vec<_> = (1400..1403).map(|i| insert(&mut store, i)).collect();
-        let initial = store.metadata().unwrap().completion.clone();
-        let credit = completion_credit([0; 32], true, MAX_BLOB, false).unwrap();
-        let unit = recovery_unit(&credit).unwrap();
-        assert_eq!(
-            initial.future_object_remaining,
-            unit.0.checked_mul(3).unwrap()
-        );
-        assert_eq!(
-            initial.future_head_remaining,
-            unit.1.checked_mul(3).unwrap()
-        );
-        // At EXACT protected-space threshold, drawing each backed child moves
-        // capacity rather than requiring a fourth/additional allocation. The
-        // same real admission/install functions serve native intent reserve.
-        for (index, (parent, scope)) in parents.into_iter().enumerate() {
-            let before = protected_space(store.metadata().unwrap()).unwrap();
-            let (child, raw, mut child_scope) = structural(1410 + index as u64, true);
-            child_scope[0] = scope[0];
-            let c = store
-                .admission_credit(child, Some(parent), MAX_BLOB)
-                .unwrap();
-            let mut prospective = store.batch();
-            store.install_credit(&mut prospective, c).unwrap();
-            let after = protected_space(&prospective.metadata).unwrap();
-            assert!(after.0 <= before.0 && after.1 <= before.1);
-            store
-                .retain_operation_data(child, &raw, &[scope[0]], child_scope, Some(parent))
-                .unwrap();
-            assert_eq!(
-                store
-                    .metadata()
-                    .unwrap()
-                    .completion
-                    .future_object_drawn_highwater,
-                unit.0.checked_mul(index as u64 + 1).unwrap()
-            );
-            // Structural DATA inclusion exercises real durable root retirement;
-            // native monetary finality is exclusively WalletV2's opaque path.
-            store
-                .retire_included(child, Some(parent), &[scope[0]], None)
-                .unwrap();
-            store.audit().unwrap();
-            drop(store);
-            store = reopen(&root);
-            assert_eq!(
-                store.metadata().unwrap().completion.future_object_remaining,
-                unit.0.checked_mul(2 - index as u64).unwrap()
-            );
-        }
-        assert_eq!(
-            store
-                .metadata()
-                .unwrap()
-                .completion
-                .future_object_released_highwater,
-            0
-        );
-        assert_eq!(
-            store.metadata().unwrap().completion.future_object_remaining,
-            0
-        );
-        store.audit().unwrap();
-    }
-    #[test]
-    fn root_topup_is_durable_idempotent_and_only_episode_terminal_releases_unused() {
-        let root = fixture();
-        let mut store = create(&root, 1, 1);
-        let (parent, scope) = insert(&mut store, 1430);
-        store.ensure_recovery_budget(parent, 3).unwrap();
-        let selected = store.generation();
-        store.ensure_recovery_budget(parent, 2).unwrap();
-        assert_eq!(store.generation(), selected);
-        let before = store.metadata().unwrap().completion.clone();
-        let (child, raw, mut child_scope) = structural(1431, true);
-        child_scope[0] = scope[0];
-        store
-            .retain_operation_data(child, &raw, &[scope[0]], child_scope, Some(parent))
-            .unwrap();
-        drop(store);
-        let mut store = reopen(&root);
-        let budget: RecoveryBudget = store
-            .required(
-                current_key(b"recovery-budget/", &parent)
-                    .unwrap()
-                    .as_bytes(),
-            )
-            .unwrap();
-        assert_eq!(budget.assigned, 3);
-        assert_eq!(budget.drawn, 1);
-        assert!(!budget.closed);
-        assert_eq!(
-            store.metadata().unwrap().completion.future_object_remaining,
-            budget.unit_objects.checked_mul(2).unwrap()
-        );
-        store
-            .retire_included(child, Some(parent), &[scope[0]], None)
-            .unwrap();
-        let closed = store.metadata().unwrap().completion.clone();
-        assert_eq!(
-            closed.future_object_assigned_highwater,
-            before.future_object_assigned_highwater
-        );
-        assert_eq!(closed.future_object_drawn_highwater, budget.unit_objects);
-        assert_eq!(
-            closed.future_object_released_highwater,
-            budget.unit_objects.checked_mul(2).unwrap()
-        );
-        assert_eq!(closed.future_object_remaining, 0);
-        assert!(store.ensure_recovery_budget(parent, 4).is_err());
-        store.audit().unwrap();
-        drop(store);
-        let mut store = reopen(&root);
-        store.audit().unwrap();
-    }
-    #[test]
-    fn child_completion_never_refills_future_draws_and_additional_work_needs_topup() {
-        let root = fixture();
-        let mut store = create(&root, 1, 1);
-        let (parent, _) = insert(&mut store, 1440);
-        store.ensure_recovery_budget(parent, 2).unwrap();
-        for i in 0..2u8 {
-            // Credit-layer structural fixture: invoke actual one-shot draw and
-            // terminal credit functions, no fake replay/monetary capability.
-            // Native child invalidation uses this exact terminal charge while
-            // preserving its original episode; its domain fixture is separate.
-            let id = [200 + i; 32];
-            let c = store.admission_credit(id, Some(parent), MAX_BLOB).unwrap();
-            let mut batch = store.batch();
-            store.install_credit(&mut batch, c).unwrap();
-            batch.metadata.active_recovery += 1;
-            store.commit(batch).unwrap();
-            let mut batch = store.batch();
-            store.charge_credit(&mut batch, id, 2, true).unwrap();
-            batch.metadata.active_recovery -= 1;
-            store.commit(batch).unwrap();
-            let m = store.metadata().unwrap().clone();
-            audit_credit_engine(&mut store.engine, &m).unwrap();
-            drop(store);
-            store = reopen(&root);
-            let budget: RecoveryBudget = store
-                .required(
-                    current_key(b"recovery-budget/", &parent)
-                        .unwrap()
-                        .as_bytes(),
-                )
-                .unwrap();
-            assert_eq!(budget.drawn, u32::from(i) + 1);
-            assert!(!budget.closed);
-        }
-        let before = store.generation();
-        assert!(matches!(
-            store.admission_credit([202; 32], Some(parent), MAX_BLOB),
-            Err(WalletError::Limit)
-        ));
-        assert_eq!(store.generation(), before);
-        assert_eq!(
-            store.metadata().unwrap().completion.future_object_remaining,
-            0
-        );
-        assert_eq!(
-            store
-                .metadata()
-                .unwrap()
-                .completion
-                .future_object_released_highwater,
-            0
-        );
-        store.ensure_recovery_budget(parent, 3).unwrap();
-        assert!(
-            store
-                .admission_credit([202; 32], Some(parent), MAX_BLOB)
-                .is_ok()
-        );
-        let m = store.metadata().unwrap().clone();
-        audit_credit_engine(&mut store.engine, &m).unwrap();
-    }
-    #[test]
-    fn recovery_backing_checked_overflow_and_corrupt_conservation_refuse() {
-        let root = fixture();
-        let mut store = create(&root, 1, 1);
-        let mut batch = store.batch();
-        let before = batch.retained.len();
-        let huge = RecoveryBudget {
-            root: [190; 32],
-            unit_objects: u64::MAX,
-            unit_heads: 1,
-            assigned: 1,
-            drawn: 0,
-            closed: false,
-            legacy: false,
-        };
-        assert!(matches!(
-            store.topup_recovery_budget(&mut batch, huge, 3),
-            Err(WalletError::Arithmetic)
-        ));
-        assert_eq!(batch.retained.len(), before);
-        let mut ledger = CompletionBudget::default();
-        ledger.future_object_remaining = 1;
-        assert!(future_total(&ledger).is_err());
-        assert!(matches!(
-            store.ensure_recovery_budget([0; 32], 257),
-            Err(WalletError::Limit)
-        ));
-        let raw = vec![0; indexed_store::MAX_METADATA + 1];
-        assert!(matches!(
-            maintenance_space_requirement(&raw),
-            Err(WalletError::Limit)
-        ));
-    }
-    #[test]
-    fn completion_credit_backpressure_keeps_receipt_emergency_and_child_room() {
-        let root = fixture();
-        let mut store = create(&root, 1, 1);
-        let (parent, scope) = insert(&mut store, 1200);
-        let initial = store.metadata().unwrap().completion.clone();
-        assert_eq!(initial.ordinary_open, 1);
-        assert!(initial.object_remaining > 0);
-        let (other, raw, other_scope) = structural(1201, false);
-        assert!(matches!(
-            store.retain_operation_data(other, &raw, &[other_scope[0]], other_scope, None),
-            Err(WalletError::Limit)
-        ));
-        assert!(store.operation(&other).unwrap().is_none());
-        // Genuine completion entrypoints bypass fresh admission. Structural
-        // bytes exercise credit/index atomicity, not monetary proof acceptance.
-        assert!(
-            store
-                .retain_receipt_data(parent, b"existing completion", scope)
-                .unwrap()
-        );
-        let after_receipt = store.metadata().unwrap().completion.clone();
-        assert!(after_receipt.object_remaining < initial.object_remaining);
-        assert_eq!(
-            after_receipt.object_assigned_highwater,
-            initial.object_assigned_highwater
-        );
-        assert!(
-            store
-                .retain_receipt_data([246; 32], b"unexpected evidence", [[247; 32], [248; 32]])
-                .unwrap()
-        );
-        assert!(
-            store
-                .metadata()
-                .unwrap()
-                .completion
-                .emergency_object_highwater
-                > 0
-        );
-        let (child, raw, mut child_scope) = structural(1202, true);
-        child_scope[0] = scope[0];
-        store
-            .retain_operation_data(child, &raw, &[scope[0]], child_scope, Some(parent))
-            .unwrap();
-        assert_eq!(store.metadata().unwrap().completion.recovery_open, 1);
-        store
-            .retire_included(child, Some(parent), &[scope[0]], None)
-            .unwrap();
-        let closed = store.metadata().unwrap().completion.clone();
-        assert_eq!(closed.object_remaining, 0);
-        assert_eq!(closed.head_remaining, 0);
-        assert_eq!(closed.ordinary_open, 0);
-        assert_eq!(closed.recovery_open, 0);
-        assert_eq!(
-            closed.object_assigned_highwater,
-            closed.object_consumed_highwater
-        );
-        assert!(
-            store
-                .engine
-                .read(&key(b"p/credit-assignment/", &parent))
-                .unwrap()
-                .is_some()
-        );
-        assert!(
-            store
-                .engine
-                .read(&key(b"p/credit-final/", &parent))
-                .unwrap()
-                .is_some()
-        );
-        assert!(
-            store
-                .engine
-                .read(current_key(b"completion/", &parent).unwrap().as_bytes())
-                .unwrap()
-                .is_none()
-        );
-        insert(&mut store, 1203);
-        assert_eq!(store.metadata().unwrap().completion.ordinary_open, 1);
-        assert!(
-            store
-                .metadata()
-                .unwrap()
-                .completion
-                .object_assigned_highwater
-                > closed.object_assigned_highwater
-        );
-        store.audit().unwrap();
-        drop(store);
-        let mut store = reopen(&root);
-        assert_eq!(store.metadata().unwrap().completion.ordinary_open, 1);
-        store.audit().unwrap();
-    }
-    #[test]
-    fn actual_filesystem_headroom_refuses_unfulfillable_admission_without_objects() {
-        let root = fixture();
-        let mut store = create(&root, 1, 1);
-        let before = store.work();
-        let generation = store.generation();
-        assert!(matches!(
-            store.check_admission_headroom(u64::MAX / 2, u64::MAX / 2),
-            Err(WalletError::Limit)
-        ));
-        assert_eq!(store.generation(), generation);
-        assert_eq!(store.work().encryption_calls, before.encryption_calls);
-        assert_eq!(
-            store
-                .metadata()
-                .unwrap()
-                .completion
-                .object_assigned_highwater,
-            0
-        );
-        assert!(matches!(
-            completion_credit([0; 32], false, MAX_BLOB + 1, false),
-            Err(WalletError::Limit)
-        ));
-    }
-    #[test]
-    fn logical_note_seek_survives_scheduler_only_generation_but_financial_metadata_changes() {
-        let root = fixture();
-        let mut store = create(&root, 1, 1);
-        for i in 0..140u64 {
-            let mut data = note();
-            data.origin =
-                Sha256::digest([b"origin".as_slice(), i.to_be_bytes().as_slice()].concat()).into();
-            data.nullifier =
-                Sha256::digest([b"nf".as_slice(), i.to_be_bytes().as_slice()].concat()).into();
-            data.commitment =
-                Sha256::digest([b"cm".as_slice(), i.to_be_bytes().as_slice()].concat()).into();
-            data.position = Some(i);
-            store.retain_note_data(data).unwrap();
-        }
-        // Indexed synthetic note DATA only. Native ownership is rechecked by
-        // actual WalletV2, never inferred from this range/cursor regression.
-        let (first, cursor) = store.candidate_ids_seek(None, 128).unwrap();
-        assert_eq!(first.len(), 128);
-        let cursor = cursor.unwrap();
-        let generation = store.generation();
-        let metadata = store.financial_metadata_bytes().unwrap();
-        store
-            .runtime_commit(&[(
-                b"meta".to_vec(),
-                Some(Zeroizing::new(b"scheduler-only".to_vec())),
-            )])
-            .unwrap();
-        assert!(store.generation() > generation);
-        assert!(store.financial_metadata_bytes().unwrap().as_slice() == metadata.as_slice());
-        let (rest, next) = store.candidate_ids_seek(Some(&cursor), 128).unwrap();
-        assert_eq!(rest.len(), 12);
-        assert!(next.is_none());
-        assert!(rest.iter().all(|nf| !first.contains(nf)));
-        store.receiver_for_command([249; 32]).unwrap();
-        assert!(store.financial_metadata_bytes().unwrap().as_slice() != metadata.as_slice());
-        assert_eq!(
-            store.metadata().unwrap().next_receiver,
-            [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-        );
-    }
-    #[test]
-    fn private_transport_pin_survives_reopen_and_refuses_downgrade() {
-        let root = fixture();
-        let mut store = create(&root, 4, 2);
-        store.private_transport_pin(None).unwrap();
-        store
-            .private_transport_pin(Some(b"original-private-policy"))
-            .unwrap();
-        let generation = store.generation();
-        store
-            .private_transport_pin(Some(b"original-private-policy"))
-            .unwrap();
-        assert_eq!(store.generation(), generation);
-        drop(store);
-        let mut store = reopen(&root);
-        assert!(store.private_transport_pin(None).is_err());
-        assert!(
-            store
-                .private_transport_pin(Some(b"replacement-policy"))
-                .is_err()
-        );
-        store
-            .private_transport_pin(Some(b"original-private-policy"))
-            .unwrap();
-        assert_eq!(store.generation(), generation);
-    }
-    #[test]
-    fn receiver_command_assignment_is_atomic_idempotent_and_reserved_from_intents() {
-        let root = fixture();
-        let mut store = create(&root, 4, 2);
-        let command = [61; 32];
-        let initial_generation = store.generation();
-        let initial = store.metadata().unwrap().next_receiver;
-        assert!(store.receiver_assignment(&command).unwrap().is_none());
-        assert_eq!(store.generation(), initial_generation);
-        assert_eq!(store.receiver_for_command(command).unwrap(), initial);
-        let selected = store.generation();
-        let advanced = store.metadata().unwrap().next_receiver;
-        assert_eq!(store.receiver_for_command(command).unwrap(), initial);
-        assert_eq!(store.generation(), selected);
-        assert_eq!(store.metadata().unwrap().next_receiver, advanced);
-        let mut note = note();
-        note.position = Some(0);
-        let nf = note.nullifier;
-        store.retain_note_data(note).unwrap();
-        let intent = |id| IntentData {
-            id,
-            original: None,
-            snapshot: CursorData {
-                height: 1,
-                state_hash: [1; 32],
-            },
-            anchor: [2; 32],
-            inputs: vec![nf],
-            receiver: vec![3; 43],
-            amount: 1,
-            change: 0,
-            change_index: None,
-            sequence: 0,
-            witnesses: vec![WitnessData {
-                position: 0,
-                siblings: vec![[4; 32]; 32],
-            }],
-            selection_hash: [5; 32],
-        };
-        assert!(store.reserve_intent(intent(command)).is_err());
-        store.reserve_intent(intent([62; 32])).unwrap();
-        assert!(store.receiver_for_command([62; 32]).is_err());
-        let mut batch = store.batch();
-        batch.metadata.next_receiver = [255; 11];
-        store.commit(batch).unwrap();
-        let before = store.generation();
-        assert!(store.receiver_for_command([63; 32]).is_err());
-        assert_eq!(store.generation(), before);
-        assert!(store.receiver_assignment(&[63; 32]).unwrap().is_none());
-        drop(store);
-        let mut store = reopen(&root);
-        assert_eq!(store.receiver_assignment(&command).unwrap(), Some(initial));
-        let before = store.generation();
-        assert_eq!(store.receiver_for_command(command).unwrap(), initial);
-        assert_eq!(store.generation(), before);
-    }
-    #[test]
-    fn current_original_page_excludes_children_and_retired_history_with_logical_continuation() {
-        let root = fixture();
-        let mut store = create(&root, 8, 2);
-        let (parent, raw, scope) = structural(980, false);
-        store
-            .retain_operation_data(parent, &raw, &scope, scope, None)
-            .unwrap();
-        let (child, raw, mut child_scope) = structural(981, true);
-        child_scope[0] = scope[1];
-        store
-            .retain_operation_data(child, &raw, &[scope[1]], child_scope, Some(parent))
-            .unwrap();
-        let (other, _) = insert(&mut store, 982);
-        let (archived, raw, scope2) = structural(983, false);
-        store
-            .retain_operation(archived, &raw, &[scope2[0]], scope2, None, false, None)
-            .unwrap();
-        let (first, next) = store.recovery_original_ids(None, 1).unwrap();
-        assert_eq!(first.len(), 1);
-        let last = next.unwrap();
-        let (second, next) = store.recovery_original_ids(Some(last), 1).unwrap();
-        assert_eq!(second.len(), 1);
-        assert!(next.is_none());
-        let mut originals = first;
-        originals.extend(second);
-        originals.sort();
-        let mut expected = vec![parent, other];
-        expected.sort();
-        assert_eq!(originals, expected);
-        store
-            .retire_included(child, Some(parent), &scope, None)
-            .unwrap();
-        assert_eq!(
-            store.recovery_original_ids(None, 32).unwrap().0,
-            vec![other]
-        );
-        assert!(store.operation(&parent).unwrap().is_some());
-        assert!(store.operation(&child).unwrap().is_some());
-        assert!(store.operation(&archived).unwrap().is_some());
-        let before = store.work();
-        assert_eq!(
-            store
-                .retained_scope_operation(&child_scope[1])
-                .unwrap()
-                .unwrap()
-                .tx,
-            child
-        );
-        assert_eq!(
-            store
-                .retained_scope_operation(&scope[0])
-                .unwrap()
-                .unwrap()
-                .tx,
-            parent
-        );
-        assert!(
-            store
-                .retained_scope_operation(&[255; 32])
-                .unwrap()
-                .is_none()
-        );
-        let work = store.work();
-        assert!(work.index_pages_decoded - before.index_pages_decoded <= 64);
-        assert_eq!(work.encryption_calls - before.encryption_calls, 0);
-        drop(store);
-        let mut store = reopen(&root);
-        assert_eq!(
-            store.recovery_original_ids(None, 32).unwrap().0,
-            vec![other]
-        );
-    }
-    #[test]
-    fn outbox_data_guard_preserves_final_bytes_but_refuses_conflict_and_reserved_child() {
-        let root = fixture();
-        let mut store = create(&root, 2, 2);
-        let data = note();
-        store.retain_note_data(data.clone()).unwrap();
-        let (parent, raw, mut scope) = structural(999, false);
-        scope[0] = data.nullifier;
-        store
-            .retain_operation_data(parent, &raw, &[data.nullifier], scope, None)
-            .unwrap();
-        assert!(store.outbox_retry_data(&parent).is_ok());
-        let mut batch = store.batch();
-        let event = batch
-            .event(EventData::State {
-                tx: parent,
-                state: CurrentState::Final,
-            })
-            .unwrap();
-        batch
-            .current(
-                state_key(&parent).unwrap(),
-                &StateData {
-                    state: CurrentState::Final,
-                    latest_event: event,
-                },
-            )
-            .unwrap();
-        store.commit(batch).unwrap();
-        assert!(store.outbox_retry_data(&parent).is_ok());
-        // Simulate already-authenticated scan DATA for a dummy-only conflict.
-        // The owned positive input/lock remains; terminal state still refuses
-        // retry. This structural fixture does not claim native proof acceptance.
-        let mut batch = store.batch();
-        let event = batch
-            .event(EventData::State {
-                tx: parent,
-                state: CurrentState::Conflicted,
-            })
-            .unwrap();
-        batch
-            .current(
-                state_key(&parent).unwrap(),
-                &StateData {
-                    state: CurrentState::Conflicted,
-                    latest_event: event,
-                },
-            )
-            .unwrap();
-        store.commit(batch).unwrap();
-        assert!(matches!(
-            store.outbox_retry_data(&parent),
-            Err(WalletError::TerminalOperation)
-        ));
-        assert!(store.lock_data(&data.nullifier).unwrap().is_some());
-        let mut batch = store.batch();
-        let event = batch
-            .event(EventData::State {
-                tx: parent,
-                state: CurrentState::Final,
-            })
-            .unwrap();
-        batch
-            .current(
-                state_key(&parent).unwrap(),
-                &StateData {
-                    state: CurrentState::Final,
-                    latest_event: event,
-                },
-            )
-            .unwrap();
-        store.commit(batch).unwrap();
-        let intent = IntentData {
-            id: [239; 32],
-            original: Some(parent),
-            snapshot: CursorData {
-                height: 0,
-                state_hash: [240; 32],
-            },
-            anchor: [241; 32],
-            inputs: vec![data.nullifier],
-            receiver: vec![7; 43],
-            amount: 1,
-            change: 0,
-            change_index: None,
-            sequence: 0,
-            witnesses: vec![WitnessData {
-                position: 0,
-                siblings: vec![[0; 32]; 32],
-            }],
-            selection_hash: [242; 32],
-        };
-        store.reserve_intent(intent).unwrap();
-        assert!(!store.recovery_child_exists(&parent).unwrap());
-        assert!(store.live_child(&parent).unwrap().is_none());
-        assert!(matches!(
-            store.outbox_retry_data(&parent),
-            Err(WalletError::RecoveryGuarded)
-        ));
-        let retained_blob = store.operation(&parent).unwrap().unwrap().bytes;
-        assert!(store.blob_equals(&retained_blob, &raw).unwrap());
-        drop(store);
-        let mut store = reopen(&root);
-        assert!(matches!(
-            store.outbox_retry_data(&parent),
-            Err(WalletError::RecoveryGuarded)
-        ));
-        assert!(store.operation(&parent).unwrap().is_some());
-    }
-    #[test]
-    fn retained_scope_reverse_substitution_fails_closed_without_erasing_operation() {
-        let root = fixture();
-        let mut store = create(&root, 2, 1);
-        let (tx, scope) = insert(&mut store, 997);
-        let mut reverse = key(b"p/candidate/", &scope[0]);
-        reverse.extend(tx);
-        // Private test-only authenticated storage fault: valid encryption and
-        // schema, but the reference names an unrelated immutable identity.
-        let mut transaction = store.engine.transaction().unwrap();
-        transaction
-            .put_retained(&reverse, &encode(&[254u8; 32]).unwrap())
-            .unwrap();
-        transaction.commit().unwrap();
-        assert!(matches!(
-            store.retained_scope_operation(&scope[0]),
-            Err(WalletError::Artifact)
-        ));
-        assert!(store.operation(&tx).unwrap().is_some());
-        assert!(matches!(store.audit(), Err(WalletError::Artifact)));
-        drop(store);
-        let mut store = reopen(&root);
-        assert!(matches!(
-            store.retained_scope_operation(&scope[0]),
-            Err(WalletError::Artifact)
-        ));
-        assert!(store.operation(&tx).unwrap().is_some());
-    }
-    #[test]
-    fn cached_receipt_bound_precedes_chunk_reads_and_preserves_both_framings() {
-        use cec_core::{
-            certificate::{Certificate, Receipt, Roster, Vote},
-            wire::{Context, Phase},
-        };
-        use ed25519_dalek::{Signer, SigningKey};
-        let signing: Vec<_> = (1..=4)
-            .map(|byte| SigningKey::from_bytes(&[byte; 32]))
-            .collect();
-        let keys: Vec<_> = signing
-            .iter()
-            .map(|key| key.verifying_key().to_bytes())
-            .collect();
-        let roster = Roster::from_keys(&keys).unwrap();
-        let context = Context {
-            network: [1; 32],
-            config: [3; 32],
-            profile: [2; 32],
-        };
-        let root = fixture();
-        let mut store = create(&root, 4, 2);
-        let limit = receipt_parser_max(&roster).unwrap();
-        let oversized = vec![0x91; limit + 1];
-        let blob = store
-            .stage_blob(
-                &mut std::io::Cursor::new(&oversized),
-                oversized.len() as u64,
-            )
-            .unwrap();
-        let before = store.work();
-        assert!(matches!(
-            store.read_receipt_blob(&blob, &roster),
-            Err(WalletError::Receipt)
-        ));
-        let after = store.work();
-        assert_eq!(after.objects_read, before.objects_read);
-        assert_eq!(after.plaintext_decrypted, before.plaintext_decrypted);
-        let mut retained = Zeroizing::new(Vec::new());
-        store.stream_blob(&blob, &mut *retained).unwrap();
-        assert_eq!(retained.as_slice(), oversized);
-        for recovery in [false, true] {
-            // Real Ed25519 certificate framing; the payment body remains a
-            // structural fixture and this test claims no monetary acceptance.
-            let (tx, payment, _) = structural(970 + u64::from(recovery), recovery);
-            let certificate = |phase| {
-                let votes: Vec<_> = signing
-                    .iter()
-                    .enumerate()
-                    .map(|(signer, key)| Vote {
-                        phase,
-                        tx,
-                        signer: signer as u32,
-                        signature: key.sign(&context.statement(phase, tx)).to_bytes(),
-                    })
-                    .collect();
-                Certificate::collect(&context, &roster, phase, tx, &votes).unwrap()
-            };
-            let raw = if recovery {
-                Receipt::encode_recovery(&payment, &certificate(Phase::Recover)).unwrap()
-            } else {
-                Receipt::encode(
-                    &payment,
-                    &certificate(Phase::Reserve),
-                    &certificate(Phase::Publish),
-                )
-                .unwrap()
-            };
-            assert_eq!(raw.len(), limit);
-            let blob = store
-                .stage_blob(&mut std::io::Cursor::new(&raw), raw.len() as u64)
-                .unwrap();
-            let loaded = store.read_receipt_blob(&blob, &roster).unwrap();
-            assert_eq!(loaded.as_slice(), raw);
-            let decoded =
-                Receipt::decode(&loaded, &context, &roster, cec_crypto::PAYMENT_BYTES).unwrap();
-            assert_eq!(decoded.is_recovery(), recovery);
-        }
-    }
-    #[test]
-    fn included_child_retires_competitor_spent_parent_input_and_own_survivor() {
-        let root = fixture();
-        let mut store = create(&root, 4, 2);
-        let (parent, raw, scope) = structural(700, false);
-        store
-            .retain_operation_data(parent, &raw, &scope, scope, None)
-            .unwrap();
-        let (child, raw, mut childscope) = structural(701, true);
-        childscope[0] = scope[1];
-        store
-            .retain_operation_data(child, &raw, &[scope[1]], childscope, Some(parent))
-            .unwrap();
-        assert!(
-            store
-                .lock_data(&scope[0])
-                .unwrap()
-                .unwrap()
-                .current_child
-                .is_none()
-        );
-        assert_eq!(
-            store.lock_data(&scope[1]).unwrap().unwrap().current_child,
-            Some(child)
-        );
-        // Surviving parent locks and an uncheckpointed child never imply a
-        // terminal association, even when current recovery work is present.
-        assert!(store.recovered_child(&parent).unwrap().is_none());
-        assert!(store.lock_data(&scope[0]).unwrap().is_some());
-        assert!(store.lock_data(&scope[1]).unwrap().is_some());
-        // Native ownership is exercised later by the genuine WalletV2 fixture;
-        // this focused durable-store regression supplies its checked parent set.
-        assert!(
-            store
-                .retire_included(child, Some(parent), &scope, None)
-                .unwrap()
-        );
-        assert!(store.lock_data(&scope[0]).unwrap().is_none());
-        assert!(store.lock_data(&scope[1]).unwrap().is_none());
-        assert_eq!(store.metadata().unwrap().active_ordinary, 0);
-        assert_eq!(store.metadata().unwrap().active_recovery, 0);
-        assert!(store.state_data(&parent).unwrap().unwrap().state == CurrentState::Recovered);
-        assert!(store.operation(&parent).unwrap().is_some());
-        assert!(store.operation(&child).unwrap().is_some());
-        drop(store);
-        let mut store = reopen(&root);
-        assert!(store.live_child(&parent).unwrap().is_none());
-        assert_eq!(store.recovered_child(&parent).unwrap().unwrap().tx, child);
-        assert!(matches!(
-            store.outbox_retry_data(&parent),
-            Err(WalletError::TerminalOperation)
-        ));
-        assert!(store.recovery_child_exists(&parent).unwrap());
-        store.audit().unwrap();
-    }
-    #[test]
-    fn late_original_retains_child_history_and_releases_derived_capacity() {
-        let root = fixture();
-        let mut store = create(&root, 4, 2);
-        let (parent, raw, scope) = structural(800, false);
-        store
-            .retain_operation_data(parent, &raw, &scope, scope, None)
-            .unwrap();
-        let (child, raw, mut childscope) = structural(801, true);
-        childscope[0] = scope[1];
-        store
-            .retain_operation_data(child, &raw, &[scope[1]], childscope, Some(parent))
-            .unwrap();
-        let evidence = ChildInvalidationData {
-            child,
-            nullifier: scope[1],
-            spending_tx: parent,
-            height: 9,
-            state_hash: [9; 32],
-        };
-        assert!(store.retire_included(parent, None, &scope, None).is_err());
-        assert!(
-            store
-                .retire_included(parent, None, &scope, Some(&evidence))
-                .unwrap()
-        );
-        assert_eq!(store.metadata().unwrap().active_ordinary, 0);
-        assert_eq!(store.metadata().unwrap().active_recovery, 0);
-        assert!(store.active(None, 32).unwrap().rows.is_empty());
-        assert!(store.live_child(&parent).unwrap().is_none());
-        assert!(store.operation(&child).unwrap().is_some());
-        assert!(store.state_data(&child).unwrap().unwrap().state == CurrentState::Conflicted);
-        assert!(
-            store
-                .engine
-                .read(current_key(b"invalidation/", &child).unwrap().as_bytes())
-                .unwrap()
-                .is_some()
-        );
-        drop(store);
-        let mut store = reopen(&root);
-        assert!(store.live_child(&parent).unwrap().is_none());
-        assert!(store.operation(&child).unwrap().is_some());
-        store.audit().unwrap();
-    }
-    #[test]
-    fn domain_exact_history_counters_and_reopen() {
-        let root = fixture();
-        let mut store = create(&root, 8, 2);
-        let (tx, scope) = insert(&mut store, 1);
-        let (_, raw, _) = structural(1, false);
-        let before = store.metadata().unwrap().event_count;
-        assert!(
-            !store
-                .retain_operation_data(tx, &raw, &[scope[0]], scope, None)
-                .unwrap()
-        );
-        assert_eq!(store.metadata().unwrap().event_count, before);
-        assert!(
-            store
-                .retain_operation_data(tx, &raw, &[scope[1]], scope, None)
-                .is_err()
-        );
-        assert!(
-            store
-                .retain_receipt_data(tx, b"structural receipt canary", scope)
-                .unwrap()
-        );
-        assert!(
-            !store
-                .retain_receipt_data(tx, b"structural receipt canary", scope)
-                .unwrap()
-        );
-        assert!(
-            store
-                .retain_receipt_data(tx, b"changed receipt", scope)
-                .is_err()
-        );
-        assert_eq!(store.consume_counter(false).unwrap(), [0; 11]);
-        let mut one = [0; 11];
-        one[0] = 1;
-        assert_eq!(store.consume_counter(false).unwrap(), one);
-        assert_eq!(store.consume_counter(true).unwrap(), [0; 11]);
-        store
-            .record_current_state_data(tx, CurrentState::Final)
-            .unwrap();
-        assert!(
-            store
-                .record_current_state_data(tx, CurrentState::Checkpointed)
-                .is_err()
-        );
-        assert!(store.lock_data(&scope[0]).unwrap().is_some());
-        assert_eq!(store.metadata().unwrap().active_ordinary, 1);
-        store.audit().unwrap();
-        drop(store);
-        let mut store = reopen(&root);
-        assert_eq!(store.metadata().unwrap().operation_count, 1);
-        assert_eq!(store.metadata().unwrap().receipt_count, 1);
-        assert_eq!(store.metadata().unwrap().next_change, one);
-        assert!(store.state_data(&tx).unwrap().unwrap().state == CurrentState::Final);
-        let mut two = one;
-        two[0] = 2;
-        assert_eq!(store.consume_counter(false).unwrap(), two);
-        assert!(store.lock_data(&scope[0]).unwrap().is_some());
-        let page = store.history(HistoryKind::Events, None, 2).unwrap();
-        let cursor = page.next.unwrap();
-        assert!(
-            store
-                .history(HistoryKind::Operations, Some(&cursor), 2)
-                .is_err()
-        );
-        insert(&mut store, 2);
-        assert!(
-            store
-                .history(HistoryKind::Events, Some(&cursor), 2)
-                .is_err()
-        );
-    }
-    #[test]
-    fn domain_active_limit_preserves_receipt_and_recovery_completion_room() {
-        let root = fixture();
-        let mut store = create(&root, 2, 1);
-        let (original, scope) = insert(&mut store, 10);
-        insert(&mut store, 11);
-        let (tx, raw, third) = structural(12, false);
-        assert!(matches!(
-            store.retain_operation_data(tx, &raw, &[third[0]], third, None),
-            Err(WalletError::Limit)
-        ));
-        assert!(
-            store
-                .retain_receipt_data(original, b"completion at ordinary admission limit", scope)
-                .unwrap()
-        );
-        let (child, raw, _) = structural(20, true);
-        assert!(
-            store
-                .retain_operation_data(child, &raw, &[scope[0]], scope, Some(original))
-                .unwrap()
-        );
-        let (second, raw, _) = structural(21, true);
-        assert!(
-            store
-                .retain_operation_data(second, &raw, &[scope[0]], scope, Some(original))
-                .is_err()
-        );
-        let lock = store.lock_data(&scope[0]).unwrap().unwrap();
-        assert_eq!(lock.original, original);
-        assert_eq!(lock.current_child, Some(child));
-        assert!(
-            store
-                .retain_receipt_data(child, b"recovery completion reserve", scope)
-                .unwrap()
-        );
-        let metadata = store.metadata().unwrap();
-        assert_eq!(metadata.active_ordinary, 2);
-        assert_eq!(metadata.active_recovery, 1);
-        assert_eq!(metadata.operation_count, 3);
-        assert_eq!(metadata.receipt_count, 2);
-        store.audit().unwrap();
-    }
-    #[test]
-    fn domain_note_identity_guards_and_counter_overflow_do_not_rewind() {
-        let root = fixture();
-        let mut store = create(&root, 2, 1);
-        assert!(store.retain_note_data(note()).unwrap());
-        let count = store.metadata().unwrap().event_count;
-        assert!(!store.retain_note_data(note()).unwrap());
-        assert_eq!(store.metadata().unwrap().event_count, count);
-        let mut alias = note();
-        alias.origin = [20; 32];
-        assert!(store.retain_note_data(alias).is_err());
-        let mut changed = note();
-        changed.value = 9;
-        assert!(store.retain_note_data(changed).is_err());
-        let mut positioned = note();
-        positioned.position = Some(42);
-        assert!(!store.retain_note_data(positioned.clone()).unwrap());
-        positioned.position = Some(43);
-        assert!(store.retain_note_data(positioned).is_err());
-        assert!(store.retain_note_data(note()).is_err());
-        let mut batch = store.batch();
-        batch.metadata.next_receiver = [255; 11];
-        store.commit(batch).unwrap();
-        let generation = store.engine.generation();
-        let events = store.metadata().unwrap().event_count;
-        assert!(matches!(
-            store.consume_counter(false),
-            Err(WalletError::Arithmetic)
-        ));
-        assert_eq!(store.engine.generation(), generation);
-        assert_eq!(store.metadata().unwrap().event_count, events);
-        assert_eq!(store.metadata().unwrap().next_receiver, [255; 11]);
-        let (tx, scope) = insert(&mut store, 32);
-        store
-            .retain_receipt_data(tx, b"contradiction evidence", scope)
-            .unwrap();
-        store.record_contradiction_data(tx).unwrap();
-        store.record_contradiction_data(tx).unwrap();
-        assert!(store.consume_counter(true).is_err());
-        let (next, raw, scope) = structural(33, false);
-        assert!(
-            store
-                .retain_operation_data(next, &raw, &[scope[0]], scope, None)
-                .is_err()
-        );
-        assert!(
-            store
-                .retain_receipt_data(next, b"preserved after guard", scope)
-                .unwrap()
-        );
-        drop(store);
-        let mut store = reopen(&root);
-        assert!(store.metadata().unwrap().contradiction_guard);
-        assert_eq!(store.metadata().unwrap().contradiction, Some(tx));
-        store.audit().unwrap();
-    }
-    #[test]
-    fn domain_bounded_blob_stream_complete_descriptor_and_fail_closed_omission() {
-        let root = fixture();
-        let mut store = create(&root, 2, 1);
-        let bytes = vec![37; CHUNK * 2 + 7];
-        let blob = store
-            .stage_blob(&mut std::io::Cursor::new(&bytes), bytes.len() as u64)
-            .unwrap();
-        assert_eq!(blob.chunks, 3);
-        let mut output = Zeroizing::new(Vec::new());
-        store.stream_blob(&blob, &mut *output).unwrap();
-        assert_eq!(output.as_slice(), bytes.as_slice());
-        let mut mismatch = blob.clone();
-        mismatch.length -= 1;
-        assert!(store.stream_blob(&mismatch, &mut std::io::sink()).is_err());
-        let mut digest = blob.clone();
-        digest.digest[0] ^= 1;
-        assert!(store.stream_blob(&digest, &mut std::io::sink()).is_err());
-        assert!(
-            store
-                .stage_blob(&mut std::io::Cursor::new([1; 4]), 5)
-                .is_err()
-        );
-        assert!(
-            store
-                .stage_blob(&mut std::io::Cursor::new([1; 4]), 3)
-                .is_err()
-        );
-        // Inject an authenticated-but-short chunk through the private test backend.
-        // Domain's completeness check must fail even when encryption verifies.
-        let mut tx = store.engine.transaction().unwrap();
-        tx.put_retained(&chunk_key(&blob.id, 1), b"short").unwrap();
-        tx.commit().unwrap();
-        assert!(store.stream_blob(&blob, &mut std::io::sink()).is_err());
-        drop(store);
-        let mut store = reopen(&root);
-        assert!(store.stream_blob(&blob, &mut std::io::sink()).is_err());
-    }
-    fn encrypted_record_path(root: &Path, target: &[u8]) -> PathBuf {
-        let identity_raw = Zeroizing::new(fs::read(root.join("keyring/identity.txt")).unwrap());
-        let identity: age::x25519::Identity =
-            std::str::from_utf8(&identity_raw).unwrap().parse().unwrap();
-        for entry in fs::read_dir(root.join("wallet/objects")).unwrap() {
-            let path = entry.unwrap().path();
-            let cipher = fs::read(&path).unwrap();
-            let decryptor = age::Decryptor::new(cipher.as_slice()).unwrap();
-            let mut reader = decryptor
-                .decrypt(std::iter::once(&identity as &dyn age::Identity))
-                .unwrap();
-            let mut raw = Zeroizing::new(Vec::new());
-            reader.read_to_end(&mut raw).unwrap();
-            let envelope: serde_json::Value = serde_json::from_slice(&raw).unwrap();
-            if envelope["object"]["kind"] == "Record"
-                && envelope["object"]["body"]["key"] == serde_json::json!(target)
-            {
-                return path;
-            }
-        }
-        panic!("STRUCTURAL_FIXTURE_RECORD_NOT_FOUND")
-    }
-    #[test]
-    fn domain_disk_ciphertext_corruption_and_private_canaries() {
-        let root = fixture();
-        let mut store = create(&root, 2, 1);
-        let (tx, scope) = insert(&mut store, 51);
-        let receipt = b"private receipt and indexed association canary";
-        store.retain_receipt_data(tx, receipt, scope).unwrap();
-        let blob = store.receipt(&tx).unwrap().unwrap().bytes;
-        let mut positive = Zeroizing::new(Vec::new());
-        store.stream_blob(&blob, &mut *positive).unwrap();
-        assert_eq!(positive.as_slice(), receipt);
-        let mut files = vec![root.join("wallet"), root.join("keyring")];
-        while let Some(path) = files.pop() {
-            if path.is_dir() {
-                for entry in fs::read_dir(path).unwrap() {
-                    files.push(entry.unwrap().path());
-                }
-            } else {
-                let raw = fs::read(path).unwrap();
-                for canary in [
-                    b"domain-private-seed-canary-32byt".as_slice(),
-                    receipt.as_slice(),
-                    OP_SEQUENCE,
-                ] {
-                    assert!(!raw.windows(canary.len()).any(|window| window == canary));
-                }
-            }
-        }
-        let path = encrypted_record_path(&root, &chunk_key(&blob.id, 0));
-        let mut cipher = fs::read(&path).unwrap();
-        let end = cipher.len() - 1;
-        cipher[end] ^= 1;
-        fs::write(path, cipher).unwrap();
-        assert!(store.stream_blob(&blob, &mut std::io::sink()).is_err());
-    }
-    #[test]
-    fn domain_retained_identity_batch_refuses_history_edit() {
-        let root = fixture();
-        let mut store = create(&root, 2, 1);
-        let (tx, _) = insert(&mut store, 71);
-        let before = store.engine.generation();
-        let mut op = store.operation(&tx).unwrap().unwrap();
-        op.original = Some([99; 32]);
-        let mut batch = store.batch();
-        batch.retained(key(b"p/op/", &tx), &op).unwrap();
-        assert!(store.commit(batch).is_err());
-        assert_eq!(store.engine.generation(), before);
-        assert!(store.operation(&tx).unwrap().unwrap().original.is_none());
-    }
-    #[test]
-    fn domain_proof_reservation_precedes_worker_and_preserves_exact_intent_locks() {
-        let root = fixture();
-        let mut store = create(&root, 1, 1);
-        let mut data = note();
-        data.value = 20;
-        store.retain_note_data(data.clone()).unwrap();
-        let command = [91; 32];
-        let intent = IntentData {
-            id: command,
-            original: None,
-            snapshot: CursorData {
-                height: 0,
-                state_hash: [92; 32],
-            },
-            anchor: [93; 32],
-            inputs: vec![data.nullifier],
-            receiver: vec![94; 43],
-            amount: 5,
-            change: 8,
-            change_index: None,
-            sequence: 0,
-            witnesses: vec![WitnessData {
-                position: 0,
-                siblings: vec![[0; 32]; 32],
-            }],
-            selection_hash: [95; 32],
-        };
-        let durable = store.reserve_intent(intent.clone()).unwrap();
-        assert_eq!(durable.change_index, Some([0; 11]));
-        let mut next = [0; 11];
-        next[0] = 1;
-        assert_eq!(store.metadata().unwrap().next_change, next);
-        assert_eq!(store.metadata().unwrap().active_ordinary, 1);
-        assert_eq!(
-            store.lock_data(&data.nullifier).unwrap().unwrap().original,
-            command
-        );
-        assert!(store.candidate_ids(None, 2).unwrap().0.is_empty());
-        assert!(store.reserve_intent(intent).is_err());
-        drop(store);
-        let mut store = reopen(&root);
-        assert!(matches!(
-            store.intent_state(&command).unwrap(),
-            Some(IntentState::Prepared)
-        ));
-        assert_eq!(
-            store.intent_data(&command).unwrap().witnesses[0]
-                .siblings
-                .len(),
-            32
-        );
-        assert_eq!(store.metadata().unwrap().next_change, next);
-        // Structural storage only: this test does not construct ProofResult or
-        // financial authority. Actual WalletV2 requires genuine native checks.
-        let (tx, raw, _) = structural(81, false);
-        let scope = [data.nullifier, [96; 32]];
-        // This scoped hook must survive both stage_blob selections and fail
-        // only the final operation metadata batch. Generic fail_once here
-        // would instead interrupt the first chunk, before any blob descriptor.
-        store.fail_next_operation_selection(
-            command,
-            indexed_store::Failpoint::ManifestDurable,
-            None,
-        );
-        assert!(store.finish_intent(command, tx, &raw, scope).is_err());
-        drop(store);
-        let mut store = reopen(&root);
-        let blobs = store
-            .engine
-            .prefix(b"p/blob/", None, 2, indexed_store::MAX_PAGE_BYTES)
-            .unwrap();
-        assert_eq!(blobs.rows.len(), 1);
-        let blob: BlobRef = decode(&blobs.rows[0].1).unwrap();
-        assert!(store.blob_equals(&blob, &raw).unwrap());
-        assert!(store.operation(&tx).unwrap().is_none());
-        assert!(matches!(
-            store.intent_state(&command).unwrap(),
-            Some(IntentState::Prepared)
-        ));
-        assert_eq!(store.metadata().unwrap().operation_count, 0);
-        assert_eq!(store.metadata().unwrap().next_change, next);
-        assert_eq!(
-            store.lock_data(&data.nullifier).unwrap().unwrap().original,
-            command
-        );
-        assert!(store.finish_intent(command, tx, &raw, scope).unwrap());
-        assert!(!store.finish_intent(command, tx, &raw, scope).unwrap());
-        assert!(
-            matches!(store.intent_state(&command).unwrap(),Some(IntentState::Proved { tx:actual }) if actual==tx)
-        );
-        assert_eq!(
-            store.lock_data(&data.nullifier).unwrap().unwrap().original,
-            tx
-        );
-        assert_eq!(store.metadata().unwrap().active_ordinary, 1);
-        assert_eq!(store.metadata().unwrap().operation_count, 1);
-        assert_eq!(store.metadata().unwrap().next_change, next);
-        store.audit().unwrap();
-        assert!(store.check_joint_selection([95; 32]).is_err());
-    }
-    /// Secret-safe logical engine work; unavailable physical/global metrics are
-    /// explicit nulls. `syncs` is the existing combined logical counter, not a
-    /// fabricated count of attempted syscalls or power-loss guarantees.
-    fn volume_work_report(
-        population: u64,
-        stage: &str,
-        before: Work,
-        after: Work,
-        elapsed: std::time::Duration,
-        rows: Option<usize>,
-        next: Option<bool>,
-        live: (u16, u16),
-    ) {
-        let mut counters = serde_json::Map::new();
-        macro_rules! deltas {
-            ($($field:ident),* $(,)?) => {$(
-                counters.insert(stringify!($field).into(), serde_json::json!(
-                    after.$field.checked_sub(before.$field).unwrap()));
-            )*};
-        }
-        deltas!(
-            objects_read,
-            objects_written,
-            ciphertext_read,
-            ciphertext_written,
-            syncs,
-            index_pages_decoded,
-            records_decoded,
-            manifests_decoded,
-            plaintext_decrypted,
-            plaintext_encrypted,
-            encryption_calls,
-            head_reads,
-            head_bytes_read,
-            job_files_read,
-            job_read_bytes,
-            job_files_written,
-            job_written_bytes,
-            job_file_sync_attempts,
-            job_directory_sync_attempts
-        );
-        eprintln!(
-            "{}",
-            serde_json::json!({
-                "schema":"cec-llwr-structural-domain-volume-work-v1",
-                "population":"synthetic_structural_no_monetary_authority",
-                "archived_operations":population,"archived_receipts":population,
-                "ordinary_active_limit":4,"recovery_reserve_limit":2,
-                "bounded_history_probe_limit":2,"enumeration_page_limit":32,"receipt_payload_bytes":34*1024,
-                "stage":stage,"monotonic_elapsed_ns":elapsed.as_nanos().to_string(),
-                "returned_rows":rows,"has_next_cursor":next,"logical_work_delta":counters,
-            "actual_active_ordinary":live.0,"actual_active_recovery":live.1,
-                "unavailable":{"decryption_calls":null,"object_sync_attempts":null,
-                    "head_sync_attempts":null,"physical_read_bytes":null,
-                    "physical_write_bytes":null,"peak_memory_bytes":null},
-                "historical_allocated_disk_bytes":null
-            })
-        );
-    }
-    fn volume_reopen(root: &Path, population: u64, stage: &str) -> WalletStore {
-        let started = std::time::Instant::now();
-        let store = reopen(root);
-        // A newly opened engine has its own zero baseline. Never subtract
-        // counters from the discarded writer instance.
-        volume_work_report(
-            population,
-            stage,
-            Work::default(),
-            store.work(),
-            started.elapsed(),
-            None,
-            None,
-            (
-                store.metadata.active_ordinary,
-                store.metadata.active_recovery,
-            ),
-        );
-        assert_eq!(store.metadata.admission.ordinary_active, 4);
-        assert_eq!(store.metadata.admission.recovery_reserve, 2);
-        store
-    }
-    fn volume_probe_queries(store: &mut WalletStore, population: u64) {
-        let (tx, _, _) = structural(0, false);
-        let before = store.work();
-        let started = std::time::Instant::now();
-        let operation = store.operation(&tx).unwrap().unwrap();
-        let after = store.work();
-        volume_work_report(
-            population,
-            "archived_operation_point",
-            before,
-            after,
-            started.elapsed(),
-            Some(1),
-            None,
-            (
-                store.metadata.active_ordinary,
-                store.metadata.active_recovery,
-            ),
-        );
-        assert_eq!(after.records_decoded - before.records_decoded, 1);
-        assert!(after.index_pages_decoded - before.index_pages_decoded <= 32);
-        assert_eq!(after.encryption_calls - before.encryption_calls, 0);
-        let before = store.work();
-        let started = std::time::Instant::now();
-        let receipt = store.receipt(&tx).unwrap().unwrap();
-        let after = store.work();
-        volume_work_report(
-            population,
-            "archived_receipt_point",
-            before,
-            after,
-            started.elapsed(),
-            Some(1),
-            None,
-            (
-                store.metadata.active_ordinary,
-                store.metadata.active_recovery,
-            ),
-        );
-        assert_eq!(receipt.bytes.length, 34 * 1024);
-        assert_eq!(after.records_decoded - before.records_decoded, 1);
-        assert!(after.index_pages_decoded - before.index_pages_decoded <= 32);
-        assert_eq!(after.encryption_calls - before.encryption_calls, 0);
-        assert!(operation.tx == receipt.tx);
-        let before = store.work();
-        let started = std::time::Instant::now();
-        let page = store.history(HistoryKind::Operations, None, 2).unwrap();
-        let after = store.work();
-        volume_work_report(
-            population,
-            "archived_history_page",
-            before,
-            after,
-            started.elapsed(),
-            Some(page.items.len()),
-            Some(page.next.is_some()),
-            (
-                store.metadata.active_ordinary,
-                store.metadata.active_recovery,
-            ),
-        );
-        assert_eq!(page.items.len(), 2);
-        assert!(page.next.is_some());
-        // Preserve the original bounded-page assertions at BOTH populations.
-        assert!(after.index_pages_decoded - before.index_pages_decoded <= 32);
-        assert_eq!(after.records_decoded - before.records_decoded, 4);
-        assert_eq!(after.encryption_calls - before.encryption_calls, 0);
-    }
-    fn volume_capacity_probe(store: &mut WalletStore, population: u64, payload: &[u8]) {
-        // Exactly the same live population at small and large history sizes.
-        let mut parents = vec![structural(2052, false)];
-        for index in 2053..=2055 {
-            let (tx, scope) = insert(store, index);
-            parents.push((tx, Vec::new(), scope));
-        }
-        assert_eq!(store.metadata().unwrap().active_ordinary, 4);
-        let selected = store.generation();
-        let completion = store.metadata().unwrap().completion.clone();
-        let (refused, raw, scope) = structural(2056, false);
-        let before = store.work();
-        let started = std::time::Instant::now();
-        assert!(matches!(
-            store.retain_operation_data(refused, &raw, &[scope[0]], scope, None),
-            Err(WalletError::Limit)
-        ));
-        volume_work_report(
-            population,
-            "full_ordinary_backpressure",
-            before,
-            store.work(),
-            started.elapsed(),
-            Some(0),
-            None,
-            (
-                store.metadata.active_ordinary,
-                store.metadata.active_recovery,
-            ),
-        );
-        assert_eq!(store.generation(), selected);
-        assert!(store.operation(&refused).unwrap().is_none());
-        assert_eq!(
-            store
-                .metadata()
-                .unwrap()
-                .completion
-                .object_assigned_highwater,
-            completion.object_assigned_highwater
-        );
-        for (parent, _, scope) in &parents {
-            assert!(store.lock_data(&scope[0]).unwrap().unwrap().original == *parent);
-        }
-        // Structural child DTOs exercise actual backed credits/current locks;
-        // they are NOT verified recovery payments or native eligibility.
-        let before = store.work();
-        let started = std::time::Instant::now();
-        for (index, (parent, _, scope)) in parents.iter().take(2).enumerate() {
-            let (child, raw, mut child_scope) = structural(5000 + index as u64, true);
-            child_scope[0] = scope[0];
-            assert!(
-                store
-                    .retain_operation_data(child, &raw, &[scope[0]], child_scope, Some(*parent))
-                    .unwrap()
-            );
-        }
-        assert_eq!(store.metadata().unwrap().active_recovery, 2);
-        volume_work_report(
-            population,
-            "backed_recovery_at_full_ordinary",
-            before,
-            store.work(),
-            started.elapsed(),
-            Some(2),
-            None,
-            (
-                store.metadata.active_ordinary,
-                store.metadata.active_recovery,
-            ),
-        );
-        let selected = store.generation();
-        let (parent, _, scope) = &parents[2];
-        let (child, raw, mut child_scope) = structural(5002, true);
-        child_scope[0] = scope[0];
-        assert!(matches!(
-            store.retain_operation_data(child, &raw, &[scope[0]], child_scope, Some(*parent)),
-            Err(WalletError::Limit)
-        ));
-        assert_eq!(store.generation(), selected);
-        assert!(store.operation(&child).unwrap().is_none());
-        let completion = store.metadata().unwrap().completion.clone();
-        let before = store.work();
-        let started = std::time::Instant::now();
-        assert!(
-            store
-                .retain_receipt_data(parents[0].0, payload, parents[0].2)
-                .unwrap()
-        );
-        volume_work_report(
-            population,
-            "completion_while_admission_full",
-            before,
-            store.work(),
-            started.elapsed(),
-            Some(1),
-            None,
-            (
-                store.metadata.active_ordinary,
-                store.metadata.active_recovery,
-            ),
-        );
-        let after = &store.metadata().unwrap().completion;
-        assert_eq!(after.ordinary_open, 4);
-        assert_eq!(after.recovery_open, 2);
-        assert_eq!(
-            after.object_assigned_highwater,
-            completion.object_assigned_highwater
-        );
-        assert!(after.object_consumed_highwater > completion.object_consumed_highwater);
-        assert_eq!(
-            after.future_object_assigned_highwater,
-            completion.future_object_assigned_highwater
-        );
-        assert_eq!(
-            after.future_object_drawn_highwater,
-            completion.future_object_drawn_highwater
-        );
-        let receipt = store.receipt(&parents[0].0).unwrap().unwrap();
-        assert!(store.blob_equals(&receipt.bytes, payload).unwrap());
-    }
-    fn volume_case(population: u64) {
-        let root = fixture();
-        let mut store = create(&root, 4, 2);
-        let payload = vec![47; 34 * 1024];
-        for index in 0..population {
-            let (tx, raw, scope) = structural(index, false);
-            // Only this private fixture bypasses live admission for historical DTOs.
-            assert!(
-                store
-                    .retain_operation(tx, &raw, &[scope[0]], scope, None, false, None)
-                    .unwrap()
-            );
-            assert!(store.retain_receipt_data(tx, &payload, scope).unwrap());
-        }
-        if population == 2051 {
-            assert!(2051 * payload.len() > 65 * 1024 * 1024);
-        }
-        drop(store);
-        let mut store = volume_reopen(&root, population, "archived_reopen_fresh_reader");
-        assert_eq!(store.metadata().unwrap().operation_count, population);
-        assert_eq!(store.metadata().unwrap().receipt_count, population);
-        assert_eq!(store.metadata().unwrap().active_ordinary, 0);
-        volume_probe_queries(&mut store, population);
-        let before = store.work();
-        let started = std::time::Instant::now();
-        let mut cursor = None;
-        let mut count = 0;
-        loop {
-            let page = store
-                .history(HistoryKind::Receipts, cursor.as_ref(), 32)
-                .unwrap();
-            count += page.items.len();
-            cursor = page.next;
-            if cursor.is_none() {
-                break;
-            }
-        }
-        assert_eq!(count, population as usize);
-        // Deliberate global enumeration is reported separately from warm queries.
-        volume_work_report(
-            population,
-            "full_receipt_enumeration",
-            before,
-            store.work(),
-            started.elapsed(),
-            Some(count),
-            Some(false),
-            (
-                store.metadata.active_ordinary,
-                store.metadata.active_recovery,
-            ),
-        );
-        let before = store.work();
-        let started = std::time::Instant::now();
-        let (new_tx, new_scope) = insert(&mut store, 2052);
-        volume_work_report(
-            population,
-            "new_operation_selected_persistence",
-            before,
-            store.work(),
-            started.elapsed(),
-            Some(1),
-            None,
-            (
-                store.metadata.active_ordinary,
-                store.metadata.active_recovery,
-            ),
-        );
-        assert_eq!(store.metadata().unwrap().operation_count, population + 1);
-        assert_eq!(store.metadata().unwrap().active_ordinary, 1);
-        drop(store);
-        let mut store = volume_reopen(&root, population, "new_operation_reopen_fresh_reader");
-        let operation = store.operation(&new_tx).unwrap().unwrap();
-        assert!(operation.owned_real_inputs == vec![new_scope[0]]);
-        assert!(
-            store
-                .blob_equals(&operation.bytes, &structural(2052, false).1)
-                .unwrap()
-        );
-        let before = store.work();
-        let started = std::time::Instant::now();
-        let (ids, next) = store.recovery_original_ids(None, 2).unwrap();
-        let after = store.work();
-        volume_work_report(
-            population,
-            "current_recovery_original_page",
-            before,
-            after,
-            started.elapsed(),
-            Some(ids.len()),
-            Some(next.is_some()),
-            (
-                store.metadata.active_ordinary,
-                store.metadata.active_recovery,
-            ),
-        );
-        assert!(ids == vec![new_tx]);
-        assert!(next.is_none());
-        assert!(after.index_pages_decoded - before.index_pages_decoded <= 32);
-        assert_eq!(after.encryption_calls - before.encryption_calls, 0);
-        volume_capacity_probe(&mut store, population, &payload);
-        let before = store.work();
-        let started = std::time::Instant::now();
-        store.audit().unwrap();
-        volume_work_report(
-            population,
-            "full_selected_index_and_retained_domain_audit",
-            before,
-            store.work(),
-            started.elapsed(),
-            None,
-            None,
-            (
-                store.metadata.active_ordinary,
-                store.metadata.active_recovery,
-            ),
-        );
-    }
-    #[test]
-    fn domain_structural_volume_work_small_matched_queries_and_capacity() {
-        volume_case(8);
-    }
-    #[test]
-    #[ignore = "coordinated structural storage volume; no native monetary acceptance"]
-    fn domain_structural_history_over_2050_operations_receipts_and_65mib() {
-        volume_case(8);
-        volume_case(2051);
-    }
 }
 
 fn note_value_key(value: u64, nf: &Id) -> Result<CurrentIndexKey> {
@@ -8069,10 +5347,6 @@ pub(crate) fn audit_publication_metadata_retention(current: &[u8], previous: &[u
         (
             previous.completion.head_consumed_highwater,
             current.completion.head_consumed_highwater,
-        ),
-        (
-            previous.completion.legacy_obligation_highwater,
-            current.completion.legacy_obligation_highwater,
         ),
         (
             previous.completion.emergency_object_highwater,
@@ -8216,10 +5490,6 @@ pub(crate) fn audit_export_engine(engine: &mut IndexedStore) -> Result<()> {
             return Err(WalletError::Artifact);
         }
     }
-    if let Some(raw) = engine.read(b"p/legacy-exact-source")? {
-        let (_, _, blob): (Id, Id, BlobRef) = decode(&raw)?;
-        audit_blob_engine(engine, &blob)?;
-    }
     Ok(())
 }
 fn audit_blob_engine(engine: &mut IndexedStore, blob: &BlobRef) -> Result<()> {
@@ -8267,11 +5537,7 @@ pub(crate) fn receipt_parser_max(roster: &cec_core::certificate::Roster) -> Resu
 #[path = "wallet_store_codec_tests.rs"]
 mod codec_tests;
 
-#[cfg(test)]
-#[path = "populated_migration_tests.rs"]
-mod populated_migration_tests;
-
-// Format selection is explicit; legacy decoders never reinterpret S14 bytes.
+// Current format selection is explicit and rejects unsupported descriptors.
 fn selected_payment_length(profile: &Id) -> usize {
     #[cfg(feature = "pndr-send-candidate")]
     if *profile == cec_crypto::pndr_public::descriptor_id() {

@@ -2,7 +2,7 @@
 //! native submission/finality or public reconstruction of missing private state.
 //! Tests are ignored and require an explicit pinned owner600 component plan.
 use crate::{
-    PaymentRequest, Wallet,
+    PaymentRequest,
     cli::Config,
     indexed_store::{Failpoint, IndexedStore},
     wallet_store::WalletStore,
@@ -39,7 +39,6 @@ use std::{
 };
 
 use crate::{
-    migration_v2::LockedLegacySource,
     runtime_actor::{Backend, Pool, WorkJob, WorkerResult},
     runtime_backend::{NativeNetworkJob, RuntimeBackend, RuntimeBackendConfig},
     runtime_ipc::{
@@ -898,35 +897,103 @@ fn blob(s: &Snapshot, reference: &serde_json::Value) -> Zeroizing<Vec<u8>> {
     );
     bytes
 }
-/// Independent full-reference trial decryption, using the legacy full-Ledger
-/// path and the initial original viewing key, never the indexed note reader.
-fn expected_notes(full: &VerifiedReplay, fvk: &FullViewingKey) -> BTreeMap<Id, crate::OwnedNote> {
-    let mut notes = BTreeMap::new();
-    let l = full.ledger();
-    for (index, entry) in l.genesis_entries().iter().enumerate() {
-        for scope in [Scope::External, Scope::Internal] {
-            checked(
-                crate::collect_notes(
-                    &mut notes,
-                    fvk,
-                    *entry.entry_id(),
-                    entry.commitments(),
-                    entry.trial_decrypt(&fvk.to_ivk(scope)),
-                    Some(index as u64 * 2),
-                ),
-                "COMPONENT_FULL_REFERENCE_GENESIS_NOTES",
+/// Independent V3 full-history trial decryption. This oracle never reads the
+/// indexed wallet note projection that it checks.
+struct OracleNote {
+    origin: Id,
+    action: usize,
+    commitment: Id,
+    nullifier: Id,
+    note: cec_crypto::Note,
+    position: Option<u64>,
+}
+fn collect_reference_notes(
+    notes: &mut BTreeMap<Id, OracleNote>,
+    fvk: &FullViewingKey,
+    origin: Id,
+    commitments: &[Id; 2],
+    decrypted: Vec<cec_crypto::ReceivedNote>,
+    first: Option<u64>,
+) {
+    for received in decrypted {
+        let commitment = ExtractedNoteCommitment::from(received.note.commitment()).to_bytes();
+        need(
+            received.action_index < 2
+                && commitments[received.action_index] == commitment
+                && received.note.recipient() == received.address
+                && fvk.scope_for_address(&received.address).is_some()
+                && received.note.version() == orchard::note::NoteVersion::V3,
+            "COMPONENT_REFERENCE_CURRENT_NOTE_BINDING",
+        );
+        let nullifier = received.note.nullifier(fvk).to_bytes();
+        let position = first.map(|n| {
+            n.checked_add(received.action_index as u64)
+                .expect("COMPONENT_REFERENCE_POSITION")
+        });
+        if let Some(prior) = notes.get(&nullifier) {
+            need(
+                prior.origin == origin
+                    && prior.action == received.action_index
+                    && prior.commitment == commitment
+                    && prior.position == position,
+                "COMPONENT_REFERENCE_DUPLICATE_NOTE_BINDING",
+            );
+        } else {
+            notes.insert(
+                nullifier,
+                OracleNote {
+                    origin,
+                    action: received.action_index,
+                    commitment,
+                    nullifier,
+                    note: received.note,
+                    position,
+                },
             );
         }
     }
-    for payment in l.committed_payments() {
-        checked(
-            crate::collect_payment(
+}
+fn collect_reference_payment(
+    notes: &mut BTreeMap<Id, OracleNote>,
+    fvk: &FullViewingKey,
+    payment: &cec_crypto::VerifiedPayment,
+    first: Option<u64>,
+) {
+    for scope in [Scope::External, Scope::Internal] {
+        collect_reference_notes(
+            notes,
+            fvk,
+            *payment.tx_id(),
+            payment.commitments(),
+            payment.trial_decrypt(&fvk.to_ivk(scope)),
+            first,
+        );
+    }
+}
+fn expected_notes(full: &VerifiedReplay, fvk: &FullViewingKey) -> BTreeMap<Id, OracleNote> {
+    let mut notes = BTreeMap::new();
+    let ledger = full.ledger();
+    for (index, entry) in ledger.genesis_entries().iter().enumerate() {
+        for scope in [Scope::External, Scope::Internal] {
+            collect_reference_notes(
                 &mut notes,
                 fvk,
-                payment.payment().legacy().expect("LEGACY_FIXTURE_REQUIRED"),
-                Some(payment.first_position()),
+                *entry.entry_id(),
+                entry.commitments(),
+                entry.trial_decrypt(&fvk.to_ivk(scope)),
+                Some(index as u64 * 2),
+            );
+        }
+    }
+    for payment in ledger.committed_payments() {
+        collect_reference_payment(
+            &mut notes,
+            fvk,
+            checked(
+                payment.payment().legacy().ok_or(()),
+                "COMPONENT_CURRENT_BASE_FIXTURE_REQUIRED",
             ),
-            "COMPONENT_FULL_REFERENCE_PAYMENT_NOTES",
+            Some(payment.first_position()),
         );
     }
     notes
@@ -1523,7 +1590,7 @@ fn exhaustive_private_domains(
             "COMPONENT_REFERENCE_DOMAIN_COMPLETENESS_AND_ABSENCE",
         );
     }
-    let allowed: [&[u8]; 36] = [
+    let allowed: [&[u8]; 34] = [
         b"p/blob/",
         b"p/chunk/",
         b"p/candidate/",
@@ -1533,8 +1600,6 @@ fn exhaustive_private_domains(
         b"p/event/",
         b"p/intent/",
         b"p/intent-seq/",
-        b"p/legacy-converted",
-        b"p/legacy-exact-source",
         b"p/lineage/",
         b"p/note/",
         b"p/note-nullifier/",
@@ -1628,9 +1693,9 @@ fn exhaustive_private_domains(
         ("Operation".to_string(), op_count as u64),
         ("IntentProved".to_string(), op_count as u64),
     ]);
-    if phase > 0 {
-        expected.insert("Counter".into(), 1);
-    }
+    // Direct construction precedes the explicit original receive allocation;
+    // that genuine external counter event remains in current private history.
+    expected.insert("Counter".into(), 1 + u64::from(phase > 0));
     need(
         event_kinds == expected,
         "COMPONENT_REFERENCE_COMPLETE_EVENT_SEMANTICS",
@@ -1651,7 +1716,6 @@ fn exhaustive_private_domains(
             "objects",
             "heads",
             "recovery",
-            "legacy",
             "recovery_root",
             "draw_sequence",
         ] {
@@ -1661,9 +1725,7 @@ fn exhaustive_private_domains(
             );
         }
         need(
-            assigned["done"] == 0
-                && assigned["legacy"] == false
-                && assigned["recovery"] == (id == command),
+            assigned["done"] == 0 && assigned["recovery"] == (id == command),
             "COMPONENT_REFERENCE_COMPLETION_AUTHORIZATION",
         );
         let done = checked(
@@ -1704,8 +1766,7 @@ fn exhaustive_private_domains(
             && m["object_remaining"] == remaining_objects
             && m["head_remaining"] == remaining_heads
             && m["object_consumed_highwater"] == assigned_objects - remaining_objects
-            && m["head_consumed_highwater"] == assigned_heads - remaining_heads
-            && m["legacy_obligation_highwater"] == 0,
+            && m["head_consumed_highwater"] == assigned_heads - remaining_heads,
         "COMPONENT_REFERENCE_COMPLETE_FINANCIAL_CREDIT_ACCOUNTING",
     );
     let budget = row(s, b"p/index/recovery-budget/", &ORIGINAL_REQUEST);
@@ -1741,55 +1802,17 @@ fn exhaustive_private_domains(
     }
 }
 
-fn migrate_batch_one(p: &Plan, g: &ApplicationGenesis) {
-    let root = p.sender_wallet().join("indexed-objects-v2");
-    new_dir(&root);
-    new_dir(&root.join("objects"));
-    let mut locked = checked(
-        LockedLegacySource::open(&p.sender_wallet(), &p.sender_keyring()),
-        "COMPONENT_LEGACY_SOLE_WRITER",
+fn initialize_batch_one(p: &Plan, g: &ApplicationGenesis) {
+    let environment = checked(
+        crate::runtime_daemon::RuntimeEnvironment::load_until(&p.sender_config.path, deadline()),
+        "COMPONENT_CURRENT_ENVIRONMENT",
     );
-    let wallet = checked(locked.prepare_wallet_identity(), "COMPONENT_LEGACY_ID");
-    let source = checked(locked.release(), "COMPONENT_LEGACY_RELEASE");
-    let head = checked(
-        OpenedJointHead::open_for_migration(
-            &p.sender_keyring(),
-            &root.join("objects"),
-            p.context(g),
-            wallet,
-            source.expected_anchor_sha(),
-        ),
-        "COMPONENT_MIGRATION_HEAD",
+    checked(
+        environment.initialize_fresh(&p.sender_config.path, 1),
+        "COMPONENT_DIRECT_CURRENT_INITIALIZATION",
     );
-    let completed = checked(
-        incremental::bootstrap_with_cancel(
-            g,
-            &head,
-            &p.public_directory,
-            &p.native_observer.path,
-            &p.engine_genesis.path,
-            &p.history_cache,
-            1,
-            Arc::new(AtomicBool::new(false)),
-            deadline(),
-        ),
-        "COMPONENT_GENUINE_INITIAL_PREFIX",
-    );
-    let engine = checked(
-        IndexedStore::stage_joint_migration(&root, head, source.original_ciphertext()),
-        "COMPONENT_MIGRATION_ENGINE",
-    );
-    let (mut wallet, mut view) = checked(
-        WalletV2::migrate(
-            source,
-            engine,
-            &g.crypto(),
-            g,
-            completed,
-            &p.public_directory,
-        ),
-        "COMPONENT_GENUINE_MIGRATION",
-    );
+    let (mut wallet, mut view) = p.wallet(g);
+    need(view.height() == 1, "COMPONENT_CURRENT_INITIAL_PREFIX");
     for target in 2..=p.height {
         let start = checked(
             incremental::begin_suffix(
@@ -1828,6 +1851,33 @@ fn migrate_batch_one(p: &Plan, g: &ApplicationGenesis) {
         need(view.height() == target, "COMPONENT_ONE_HEIGHT_PROGRESS");
     }
 }
+fn pristine_current(
+    p: &Plan,
+    g: &ApplicationGenesis,
+) -> (
+    FullViewingKey,
+    cec_crypto::SpendingKey,
+    String,
+    Zeroizing<[u8; 32]>,
+) {
+    let (mut wallet, view) = p.wallet(g);
+    let metadata = checked(wallet.store.metadata(), "COMPONENT_CURRENT_METADATA");
+    need(
+        metadata.operation_count == 0
+            && metadata.receipt_count == 0
+            && !metadata.seed_only_guard
+            && !metadata.contradiction_guard
+            && metadata.next_change == [0; 11]
+            && metadata.next_receiver == increment([0; 11]),
+        "COMPONENT_PRISTINE_CURRENT_COUNTERS",
+    );
+    drop(view);
+    let seed = checked(wallet.store.seed_copy(), "COMPONENT_CURRENT_RETAINED_SEED");
+    let key = checked(wallet.spending_key(), "COMPONENT_CURRENT_SPENDING_KEY");
+    let fvk = FullViewingKey::from(&key);
+    let address = checked(wallet.receiver(), "COMPONENT_CURRENT_RECEIVER");
+    (fvk, key, address, seed)
+}
 fn execute(backend: &mut RuntimeBackend, command: TypedRuntimeCommand) {
     let response = checked(
         backend.execute(RuntimeRequest {
@@ -1853,21 +1903,8 @@ fn persisted_ordinary_setup(amount: u64, change: u64, expected_counter: u8) {
     );
     new_dir(&p.evidence_directory);
     let g = Arc::new(p.genesis());
-    let address = {
-        let mut wallet = checked(
-            Wallet::open(&p.sender_wallet(), &p.sender_keyring()),
-            "SETUP_COMPONENT_PRISTINE_OWNER",
-        );
-        need(
-            wallet.disk.operations.is_empty()
-                && wallet.disk.receipts.is_empty()
-                && wallet.disk.next_change == [0; 11]
-                && wallet.disk.next_receiver == increment([0; 11]),
-            "SETUP_COMPONENT_PRISTINE_COUNTERS",
-        );
-        checked(wallet.receiver(), "SETUP_COMPONENT_EXPLICIT_RECEIVE")
-    };
-    migrate_batch_one(&p, &g);
+    initialize_batch_one(&p, &g);
+    let (_, _, address, _) = pristine_current(&p, &g);
     compare(&p, &g);
     let local = [0x41; 16];
     let mut expanded = Sha256::new();
@@ -2100,7 +2137,7 @@ fn genuine_persisted_positive_change_setup_counter_one_and_incorrect_counter_ref
 }
 
 // Uses the same fresh, pinned producer contract as the direct-store checks,
-// but admits Legacy state and performs all command delivery through real IPC.
+// with directly initialized current state and command delivery through real IPC.
 // An unavailable loopback endpoint is deliberate: the selected signed prefix,
 // not an HTTP hint, authorizes preparation. Background failures remain measured.
 fn genuine_funded_runtime_prepare(change: u64, expected_counter: u8) {
@@ -2124,20 +2161,11 @@ fn genuine_funded_runtime_prepare(change: u64, expected_counter: u8) {
                 .is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused),
         "FUNDED_RUNTIME_UNAVAILABLE_LOOPBACK_REQUIRED",
     );
-    let address = {
-        let mut wallet = checked(
-            Wallet::open(&p.sender_wallet(), &p.sender_keyring()),
-            "FUNDED_RUNTIME_PRISTINE_OWNER",
-        );
-        need(
-            wallet.disk.operations.is_empty()
-                && wallet.disk.receipts.is_empty()
-                && wallet.disk.next_change == [0; 11]
-                && wallet.disk.next_receiver == increment([0; 11]),
-            "FUNDED_RUNTIME_PRISTINE_COUNTERS",
-        );
-        checked(wallet.receiver(), "FUNDED_RUNTIME_EXPLICIT_RECEIVE")
-    };
+    let initialization = Instant::now();
+    let g = p.genesis();
+    initialize_batch_one(&p, &g);
+    let (_, _, address, _) = pristine_current(&p, &g);
+    let fresh_initialization_seconds = initialization.elapsed().as_secs_f64();
     let client_directory = p.evidence_directory.join("client");
     new_dir(&client_directory);
     let socket_root = PathBuf::from(checked(
@@ -2173,13 +2201,10 @@ fn genuine_funded_runtime_prepare(change: u64, expected_counter: u8) {
         environment.start_until(
             &p.sender_config.path,
             &socket,
-            RuntimeOpenOptions {
-                migrate_legacy: true,
-                offline_height: Some(p.height),
-            },
+            RuntimeOpenOptions::default(),
             end,
         ),
-        "FUNDED_RUNTIME_LEGACY_ADMISSION",
+        "FUNDED_RUNTIME_CURRENT_ADMISSION",
     );
     let admission_seconds = started.elapsed().as_secs_f64();
     let started = Instant::now();
@@ -2358,7 +2383,7 @@ fn genuine_funded_runtime_prepare(change: u64, expected_counter: u8) {
                 "schema":"cec-llwr-funded-runtime-component-v1","status":"PASS",
                 "payment_atomic":100,"fee_atomic":1,"funding_atomic":101+change,"change_atomic":change,
                 "external_counter":2,"internal_counter":expected_counter,
-                "environment_seconds":environment_seconds,"legacy_admission_seconds":admission_seconds,
+                "environment_seconds":environment_seconds,"current_admission_seconds":admission_seconds,"fresh_initialization_seconds":fresh_initialization_seconds,
                 "prepare_to_durable_held_seconds":prepare_seconds,"warm_query_seconds":query_seconds,
                 "exact_retry_delivery_seconds":retry_seconds,"clean_stop_seconds":stop_seconds,
                 "joint_reopen_seconds":reopen_seconds,"reopen_query_seconds":reopen_query_seconds,
@@ -2948,27 +2973,8 @@ fn authenticated_offline_child_crashes_and_replay() {
     let p = Plan::load();
     new_dir(&p.evidence_directory);
     let g = Arc::new(p.genesis());
-    let (legacy, fvk, address) = {
-        let mut wallet = checked(
-            Wallet::open(&p.sender_wallet(), &p.sender_keyring()),
-            "COMPONENT_ORIGINAL_LEGACY_OWNER",
-        );
-        need(
-            wallet.disk.operations.is_empty()
-                && wallet.disk.receipts.is_empty()
-                && !wallet.disk.seed_only_guard
-                && !wallet.disk.contradiction_guard,
-            "COMPONENT_PRISTINE_PRIVATE_HISTORY",
-        );
-        let fvk = checked(wallet.viewing_key(), "COMPONENT_ORIGINAL_VIEWING_KEY");
-        let address = checked(wallet.receiver(), "COMPONENT_ORIGINAL_RECEIVER");
-        (wallet, fvk, address)
-    };
-    // Complete original encrypted state remains in place. Only newly authorized
-    // fixture address generation precedes genuine migration; no writable clone.
-    let initial_seed = legacy.disk.seed;
-    drop(legacy);
-    migrate_batch_one(&p, &g);
+    initialize_batch_one(&p, &g);
+    let (fvk, _, address, initial_seed) = pristine_current(&p, &g);
     compare(&p, &g);
     let full = checked(
         VerifiedReplay::replay(
@@ -3059,7 +3065,7 @@ fn authenticated_offline_child_crashes_and_replay() {
     }
     let baseline = snapshot(&p, &g, "original-queued-child");
     need(
-        baseline.metadata["seed"] == json!(initial_seed),
+        baseline.metadata["seed"] == json!(*initial_seed),
         "COMPONENT_PRIVATE_SEED_PRESERVED",
     );
     validate_private(

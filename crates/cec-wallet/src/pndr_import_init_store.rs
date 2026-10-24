@@ -3,18 +3,16 @@
 use super::*;
 
 impl WalletStore {
-    pub(crate) fn stage_pndr_fresh(
+    pub(crate) fn stage_fresh(
         mut engine: IndexedStore,
         seed: [u8; 32],
         genesis: &cec_abci::genesis::ApplicationGenesis,
+        next_receiver: [u8; 11],
     ) -> Result<Self> {
         let ledger = genesis.ledger();
         let context = ledger.context();
         let expected = engine.joint_head()?.expected_context().clone();
-        if !ledger.descriptor().is_pndr_public_candidate()
-            || ledger.height() != 0
-            || ledger.descriptor().recovery_enabled()
-            || ledger.descriptor().swaps_enabled()
+        if ledger.height() != 0
             || !engine.coherent_update_pending()
             || !engine.metadata()?.is_empty()
             || expected.network != context.network
@@ -34,8 +32,8 @@ impl WalletStore {
                 genesis: ledger.genesis_hash(),
                 fee: ledger.descriptor().fee(),
             }),
-            recovery_v2: false,
-            next_receiver: [0; 11],
+            recovery_v2: ledger.descriptor().recovery_v2_enabled(),
+            next_receiver,
             next_change: [0; 11],
             // This factory accepts exclusively new local directories. It is
             // not a seed-restore or an incomplete-history recovery route.

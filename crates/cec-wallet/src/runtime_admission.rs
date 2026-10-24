@@ -21,8 +21,6 @@ pub enum Stage {
     HistoryDownload,
     NativeVerification,
     PublicGenesisImport,
-    Migration,
-    MigrationValidation,
     PrivateStage,
     GenesisNoteDiscovery,
     HistoryNoteDiscovery,
@@ -39,7 +37,6 @@ pub enum Stage {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Branch {
-    Legacy,
     Joint,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]

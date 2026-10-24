@@ -563,4 +563,69 @@ class ReleaseCapacityTests(unittest.TestCase):
         self.controller_fixture(True)
 
 
+class AgeJournalContracts(unittest.TestCase):
+    def _age_journal_fixture(self, directory):
+        directory.chmod(0o700)
+        age=dict(status='PASS_NATIVE_ANCESTRY_AGE_ONLY',anchor_population=1000,authenticated_height=518,
+                 all_held_barrier_ns=11,age_phase_started_ns=12,age_receipt_returned_ns=15,
+                 anchors=[dict(index=i,public_evidence='x'*4096) for i in range(1,1001)])
+        trace=dict(release_capacity_observation=dict(public_age=age))
+        sidecar=directory/'m4-public-age-driver-receipt.json';C.atomic(sidecar,age)
+        detail=dict(schema='cec-llwr-m4-age-journal-reference-v1',
+                    full_driver_receipt=dict(path=str(sidecar),sha256=C.digest(sidecar)),
+                    full_driver_receipt_bytes=sidecar.stat().st_size,full_receipt_preserved_in_trace=True)
+        for key in ('status','anchor_population','authenticated_height','all_held_barrier_ns','age_phase_started_ns',
+                    'preparation_clock_epoch','new_driver_age_call_started_ns','new_driver_live_held_barrier_ns',
+                    'new_driver_original_recheck_completed_ns','new_driver_held_count','new_driver_previously_released_count',
+                    'final_tip_observation_driver_bounds_ns','age_receipt_returned_ns'):
+            if key in age:detail[key]=age[key]
+        event=dict(schema='cec-llwr-runtime-event-v1',stage='m4_public_age_verified',detail=detail)
+        events=directory/'events.jsonl'
+        def publish(rows=None):
+            events.write_text(''.join(json.dumps(row)+'\n' for row in ([event] if rows is None else rows)))
+            events.chmod(0o600)
+        publish()
+        return trace,event,events,sidecar,publish
+
+
+    def test_compact_age_journal_authenticates_full1000_receipt(self):
+        with tempfile.TemporaryDirectory(prefix='current-age-journal-') as directory:
+            trace,event,events,sidecar,publish=self._age_journal_fixture(Path(directory))
+            self.assertGreater(sidecar.stat().st_size,256*1024)
+            self.assertLess(events.stat().st_size,256*1024)
+            got=C.event_population(events,trace=trace)
+            self.assertTrue(all(count==0 for count in got.values()))
+            self.assertEqual(C.read(sidecar,64*1024**2),trace['release_capacity_observation']['public_age'])
+            # Other event counters retain their existing semantics.
+            publish([event,dict(schema='cec-llwr-runtime-event-v1',stage='actual_dispatch_observed')])
+            self.assertEqual(C.event_population(events,trace=trace)['actual_dispatch_observed'],1)
+
+
+    def test_compact_age_journal_rejects_receipt_and_trace_changes(self):
+        for change in ('altered','missing','wrong_path','symlink','public_mode','size','oversize','trace','trace_type','compact','compact_type','duplicate_json','duplicate','missing_frame'):
+            with self.subTest(change=change),tempfile.TemporaryDirectory(prefix='current-age-negative-') as directory:
+                trace,event,events,sidecar,publish=self._age_journal_fixture(Path(directory))
+                if change=='altered':
+                    raw=sidecar.read_bytes();sidecar.write_bytes(raw.replace(b'xxxx',b'yyyy',1))
+                elif change=='missing':sidecar.unlink()
+                elif change=='wrong_path':event['detail']['full_driver_receipt']['path']=str(Path(directory)/'elsewhere.json')
+                elif change=='symlink':
+                    moved=sidecar.with_name('different-receipt.json');sidecar.rename(moved);sidecar.symlink_to(moved)
+                elif change=='public_mode':sidecar.chmod(0o644)
+                elif change=='size':event['detail']['full_driver_receipt_bytes']+=1
+                elif change=='oversize':event['detail']['full_driver_receipt_bytes']=64*1024**2+1
+                elif change=='trace':trace['release_capacity_observation']['public_age']['authenticated_height']+=1
+                elif change=='trace_type':trace['release_capacity_observation']['public_age']['authenticated_height']=518.0
+                elif change=='compact':event['detail']['age_phase_started_ns']=13
+                elif change=='compact_type':event['detail']['age_phase_started_ns']=12.0
+                elif change=='duplicate_json':
+                    raw=sidecar.read_bytes();raw=raw.replace(b'{',b'{"duplicate":1,"duplicate":2,',1);sidecar.write_bytes(raw)
+                    event['detail']['full_driver_receipt_bytes']=len(raw);event['detail']['full_driver_receipt']['sha256']=C.digest(sidecar)
+                if change=='duplicate':publish([event,event])
+                elif change=='missing_frame':publish([])
+                else:publish()
+                with self.assertRaises(C.Refused):C.event_population(events,trace=trace)
+
+
+
 if __name__ == "__main__": unittest.main()

@@ -71,6 +71,7 @@ pub(super) struct Pending {
 pub(super) struct Snapshot {
     pub replay: Arc<VerifiedReplay>,
     pub verified_ns: u64,
+    pub source_cache: PathBuf,
 }
 impl Snapshot {
     pub fn height(&self) -> u64 {
@@ -551,9 +552,9 @@ fn run_real_command(
         let deadline = origin
             .checked_add(Duration::from_nanos(window.deadline(index)?))
             .ok_or(Failure("CLOCK_BOUND"))?;
-        cli::run_with_timings_history_retry(&command, &mut timing, deadline)
+        current_wallet_command::run_with_timings_history_retry(&command, &mut timing, deadline)
     } else {
-        cli::run_with_timings(&command, &mut timing)
+        current_wallet_command::run_with_timings(&command, &mut timing)
     };
     Ok(RealCommand {
         tx: timing.tx_id().copied(),
@@ -974,7 +975,7 @@ pub(super) fn produce_history(
             run.stable_inputs(0)?;
             let started_ns = ns(origin);
             let mut timings = CommandTimings::new(origin);
-            let scanned = cli::run_with_timings(
+            let scanned = current_wallet_command::run_with_timings(
                 &args("scan", &action.recipient_config, None, None)?,
                 &mut timings,
             );
@@ -1026,6 +1027,7 @@ pub(super) fn produce_history(
                 let snapshot = Snapshot {
                     replay: Arc::from(replay),
                     verified_ns: ns(origin),
+                    source_cache: config.history_cache.clone(),
                 };
                 journal.emit(Event::Phase {
                     index: None,
@@ -1349,7 +1351,7 @@ fn observe_turn(
     {
         let started_ns = ns(origin);
         checked(
-            wallet.scan(&crypto, &snapshot.replay),
+            wallet.scan_from_cache(&crypto, &snapshot.replay, &snapshot.source_cache),
             "RECIPIENT_SIGNED_SCAN_REJECTED",
         )?;
         *applied_height = Some(snapshot.height());
@@ -1474,7 +1476,7 @@ pub(super) fn consume(
                 run.stable_inputs(index)?;
                 let config = &run.configs[&run.plan.actions[index].recipient_config];
                 let wallet = checked(
-                    Wallet::open(&config.wallet_dir, &config.keyring_dir),
+                    Wallet::open(&config.configuration_path),
                     "RECIPIENT_WALLET_OPEN",
                 )?;
                 active.insert(
@@ -1657,11 +1659,17 @@ impl V3Consumer {
             run.stable_inputs(representative_index)?;
             let config = &run.configs[&path];
             let mut wallet = checked(
-                Wallet::open(&config.wallet_dir, &config.keyring_dir),
+                Wallet::open(&config.configuration_path),
                 "RECIPIENT_WALLET_OPEN",
             )?;
             recipient_scan_result(
-                || wallet.scan(&run.genesis.crypto(), &snapshot.replay),
+                || {
+                    wallet.scan_from_cache(
+                        &run.genesis.crypto(),
+                        &snapshot.replay,
+                        &snapshot.source_cache,
+                    )
+                },
                 journal,
                 RecipientScanStage::InitialOwner,
             )?;
@@ -1758,7 +1766,13 @@ impl V3Consumer {
                 "RECIPIENT_OWNER_SNAPSHOT_ORDER",
             )?;
             recipient_scan_result(
-                || owner.wallet.scan(&run.genesis.crypto(), &snapshot.replay),
+                || {
+                    owner.wallet.scan_from_cache(
+                        &run.genesis.crypto(),
+                        &snapshot.replay,
+                        &snapshot.source_cache,
+                    )
+                },
                 journal,
                 RecipientScanStage::SharedSnapshot,
             )?;

@@ -9,7 +9,7 @@ use cec_core::{Id, certificate::Certificate, cj};
 use cec_crypto::{NativeCrypto, PaymentOutput, ProfileArtifacts};
 use cec_ledger::{Ledger, NetworkDescriptor, generate_genesis};
 use cec_store::{DurableWriter, ProvisionedIdentity, WriterConfig};
-use cec_wallet::{Wallet, address::decode_address};
+use cec_wallet::{address::decode_address, wallet_setup::WalletSetup};
 use libp2p_identity::Keypair;
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
@@ -231,11 +231,8 @@ impl Plan {
         match (&self.swap_contract, &self.swap_fee_policy_id_hex) {
             (None, None) => {}
             (Some(contract), Some(policy))
-                if matches!(
-                    contract.as_str(),
-                    cec_ledger::descriptor::SWAP_CONTRACT
-                        | cec_ledger::descriptor::LEGACY_SWAP_CONTRACT
-                ) && self.mode == "cec"
+                if contract == cec_ledger::descriptor::SWAP_CONTRACT
+                    && self.mode == "cec"
                     && self.recovery_contract.as_deref()
                         == Some(cec_ledger::RECOVERY_V2_CONTRACT)
                     && id(policy).is_ok()
@@ -410,37 +407,22 @@ fn timing_phase(start_ns: u64, end_ns: u64) -> Result<Value> {
     Ok(json!({"start_ns":start_ns,"end_ns":end_ns,"elapsed_ns":elapsed_ns}))
 }
 
-// Construction holds one age-wallet lock at a time. The on-disk wallet/keyring
-// remains the original state; releasing a handle does not reset its history.
+// Reserve the complete setup receiver range before exposing allocation addresses.
+// This purpose-tagged enrollment contains no historical wallet journal or locks.
 fn with_created_wallet<T>(
     run: &Path,
     plan: &WalletPlan,
     network: &NetworkDescriptor,
-    work: impl FnOnce(&mut Wallet) -> Result<T>,
+    work: impl FnOnce(&WalletSetup) -> Result<T>,
 ) -> Result<T> {
-    let mut wallet = Wallet::create(
+    let wallet = WalletSetup::create_with_receivers(
         &run.join("wallets").join(&plan.name),
         &run.join("keyrings").join(&plan.name),
         network.network_id(),
-        // This setup-only encrypted seed container uses the unchanged base
-        // wallet format. Candidate funding is imported by its explicit adapter.
         network.base_profile_id(),
+        u16::try_from(plan.allocations_atomic.len().max(1))?,
     )?;
-    work(&mut wallet)
-}
-fn with_initialized_wallet<T>(
-    run: &Path,
-    plan: &WalletPlan,
-    crypto: &NativeCrypto,
-    ledger: &Ledger,
-    work: impl FnOnce(&mut Wallet) -> Result<T>,
-) -> Result<T> {
-    let mut wallet = Wallet::open(
-        &run.join("wallets").join(&plan.name),
-        &run.join("keyrings").join(&plan.name),
-    )?;
-    wallet.initialize_genesis(crypto, ledger, ledger.genesis_hash())?;
-    work(&mut wallet)
+    work(&wallet)
 }
 
 /// Every key is fresh; operational wallet seeds are written only by age storage.
@@ -594,8 +576,8 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
     let wallet_creation_start_ns = timestamp()?;
     for wallet_plan in &plan.wallets {
         with_created_wallet(run, wallet_plan, &network, |wallet| {
-            for encoded in &wallet_plan.allocations_atomic {
-                let address = wallet.receiver()?;
+            for (index, encoded) in wallet_plan.allocations_atomic.iter().enumerate() {
+                let address = wallet.receiver_at(u16::try_from(index)?)?;
                 let receiver = decode_address(&address, &network.network_id())?;
                 let raw = hex::encode(receiver.to_raw_address_bytes());
                 if !receiver_set.insert(raw.clone()) {
@@ -638,13 +620,6 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
         )?
     };
     let genesis_funding_end_ns = timestamp()?;
-    let genesis_scan_start_ns = timestamp()?;
-    if plan.pndr_local_authorization.is_none() {
-        for wallet_plan in &plan.wallets {
-            with_initialized_wallet(run, wallet_plan, &crypto, &ledger, |_| Ok(()))?;
-        }
-    }
-    let genesis_scan_end_ns = timestamp()?;
     let profile = ProfileArtifacts::embedded();
     private_directory(&run.join("profile"))?;
     for (name, bytes) in [
@@ -723,12 +698,14 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
             "genesis_allocation_count":allocations.len(),
             "wallet_count":plan.wallets.len(),
             "max_wallets":MAX_WALLETS,"max_allocations":MAX_ALLOCATIONS}});
+    public["wallet_initialization"] =
+        json!("current purpose-tagged seed setup; explicit verified initialization required");
     if plan.pndr_local_authorization == Some(true) {
         public["pndr_local_authorization"] = json!(true);
         public["base_profile_id_hex"] = json!(hex::encode(cec_crypto::reference_profile_id()));
         public["payment_profile_id_hex"] = json!(hex::encode(network.profile_id()));
         public["wallet_initialization"] =
-            json!("fresh-encrypted-seeds-only; explicit PNDR wallet adapter required");
+            json!("current purpose-tagged seed setup; explicit PNDR owner initialization required");
     }
     json_new(&run.join("generated-public.json"), &public)?;
     if let Some(path) = timings_path {
@@ -743,7 +720,9 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
                 "allocation_count":allocations.len(),
                 "wallet_creation":timing_phase(wallet_creation_start_ns, wallet_creation_end_ns)?,
                 "genesis_funding":timing_phase(genesis_funding_start_ns, genesis_funding_end_ns)?,
-                "genesis_scan":timing_phase(genesis_scan_start_ns, genesis_scan_end_ns)?
+                "genesis_scan":null,
+                "genesis_scan_pending":true,
+                "genesis_scan_scope":"direct current initialization after native genesis assembly"
             }),
         )?;
     }
@@ -1193,8 +1172,8 @@ mod tests {
             p.swap_contract.as_deref(),
             Some(cec_ledger::descriptor::SWAP_CONTRACT)
         );
-        p.swap_contract = Some(cec_ledger::descriptor::LEGACY_SWAP_CONTRACT.into());
-        p.validate().unwrap();
+        p.swap_contract = Some("cec-frozen-native-swaps-v1".into());
+        assert!(p.validate().is_err());
         p.swap_contract = Some("unknown-swap-contract".into());
         assert!(p.validate().is_err());
         p.swap_contract = Some(cec_ledger::descriptor::SWAP_CONTRACT.into());

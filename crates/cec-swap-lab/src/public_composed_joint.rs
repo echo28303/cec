@@ -1,5 +1,5 @@
 //! Original Joint actors for the injected local public qualification. Configs,
-//! migration and selected private heads are settled before original admission;
+//! current initialization and selected heads settle before original admission;
 //! every later prefix is downloaded and replayed by those same actors.
 #![cfg(all(test, feature = "local-fault-tests"))]
 use super::{
@@ -149,8 +149,8 @@ impl std::fmt::Display for JointFinancialRefusal {
 }
 impl std::error::Error for JointFinancialRefusal {}
 impl JointRoles {
-    /// Caller has released BOTH legacy wallets after producing the genuine
-    /// branches. This function never creates, resets or replaces role history.
+    /// Caller has released setup writers after producing genuine branches.
+    /// This function never creates, resets or replaces role history.
     pub(super) fn start(chain: &NativeHandle, raw_seconds: u64) -> Result<Self> {
         let service = OwnedNativeHttp::start(chain)?;
         let clock = QualificationNativeClock::new(raw_seconds, service.address())?;
@@ -181,10 +181,7 @@ impl JointRoles {
             let runtime = RuntimeEnvironment::load(&paths.config)?.start(
                 &paths.config,
                 &socket,
-                RuntimeOpenOptions {
-                    migrate_legacy: true,
-                    offline_height: Some(height),
-                },
+                RuntimeOpenOptions::default(),
             )?;
             owner.originals.push(OriginalJoint {
                 role: if index == 0 {
@@ -519,10 +516,7 @@ impl JointRoles {
             original.runtime = Some(RuntimeEnvironment::load(&original.paths.config)?.start(
                 &original.paths.config,
                 &original.socket,
-                RuntimeOpenOptions {
-                    migrate_legacy: false,
-                    offline_height: None,
-                },
+                RuntimeOpenOptions::default(),
             )?);
             let pause = runtime_ipc::call(&original.socket, TypedRuntimeCommand::Pause)?;
             if !matches!(

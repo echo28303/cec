@@ -88,7 +88,9 @@ class ProfileGate(unittest.TestCase):
             (path / "profile" / name).write_bytes(source.read_bytes())
         (path / "bin/cec-lab").write_bytes(self.generator.read_bytes())
         (path / "bin/cec-lab-driver.py").write_bytes(Path(lab.__file__).read_bytes())
-        self.put(path / "generated-public.json", {"profile_id_hex": self.identity["profile_id_hex"],
+        self.put(path / "generated-public.json", {"schema": "cec-lab-generated-v0", "mode": "cec",
+                                                  "network_id_hex": "88" * 32,
+                                                  "profile_id_hex": self.identity["profile_id_hex"],
                                                   "config_hash_hex": "66" * 32})
         self.put(path / "network-descriptor.json", {"profile_id_hex": self.identity["profile_id_hex"]})
         self.put(path / "app-state.json", {"crypto_profile_descriptor_hex":
@@ -96,7 +98,10 @@ class ProfileGate(unittest.TestCase):
         sentinel = {"schema": "cec-lab-run-v0", "canonical_path": str(path), "run_id": "77" * 16}
         self.put(path / "RUN-SENTINEL.json", sentinel)
         (path / "operation.lock").write_bytes(b"")
+        for name in ["cpu-envelope.json", "resource-policy.json"]:
+            self.put(path / name, {"scope": "public synthetic profile-gate metadata"})
         manifest = {"schema": "cec-lab-manifest-v0", "run_id": sentinel["run_id"],
+            "mode": "cec", "network_id_hex": "88" * 32, "native_signing_guard_version": 1,
             "sentinel_sha256": lab.digest(path / "RUN-SENTINEL.json"),
             "profile_id_hex": self.identity["profile_id_hex"], "config_hash_hex": "66" * 32,
             "driver_sha256": self.identity["driver_sha256"], "validators": [{"operator_id": "v000"}],
@@ -108,7 +113,12 @@ class ProfileGate(unittest.TestCase):
         (path / "manifest.sha256").write_text(lab.digest(path / "manifest.json") + "\n")
         self.put(path / "processes.json", {"run_id": sentinel["run_id"],
             "manifest_sha256": lab.digest(path / "manifest.json"), "processes": []})
-        return lab.Run(path)
+        # Profile parser component fixture: deliberately no native guard keys.
+        run = lab.Run.__new__(lab.Run)
+        run.path, run.manifest = path, manifest
+        run.manifest_hash = lab.digest(path / "manifest.json")
+        run._context, run._runtime_binaries, run.runtime_selection = None, {}, None
+        return run
 
     def s23_selection_fixture(self):
         scope = self.root / '.local/CEC-PNDR/S23/attempt-01/rescue-01'
@@ -287,6 +297,55 @@ class ProfileGate(unittest.TestCase):
         command.assert_called_once()
         self.assertEqual(snapshot(self.root), before)
 
+    def test_pending_scan_timing_completes_once_with_actual_initializer_clock_bounds(self):
+        path = self.root / "generation-timings.json"
+        original = {"schema": "cec-lab-generation-timings-v1", "clock": "CLOCK_MONOTONIC",
+            "wallet_creation": {"start_ns": 10, "end_ns": 12, "elapsed_ns": 2},
+            "genesis_funding": {"start_ns": 12, "end_ns": 25, "elapsed_ns": 13},
+            "genesis_scan": None, "genesis_scan_pending": True}
+        self.put(path, original)
+        with patch.dict(lab.os.environ, {"CEC_BENCH_TIMINGS_DIR": str(self.root)}):
+            before = snapshot(self.root)
+            with self.assertRaisesRegex(lab.LabError, "INITIALIZATION_TIMINGS_PENDING"):
+                lab.finish_wallet_initialization_timings(31, 30)
+            self.assertEqual(snapshot(self.root), before)
+            lab.finish_wallet_initialization_timings(30, 45)
+            value = lab.read_json(path)
+            self.assertEqual(value["genesis_scan"], {"start_ns": 30, "end_ns": 45, "elapsed_ns": 15})
+            self.assertIs(value["genesis_scan_pending"], False)
+            self.assertEqual(value["genesis_funding"], original["genesis_funding"])
+            before = snapshot(self.root)
+            with self.assertRaisesRegex(lab.LabError, "INITIALIZATION_TIMINGS_PENDING"):
+                lab.finish_wallet_initialization_timings(46, 47)
+            self.assertEqual(snapshot(self.root), before)
+
+    def test_read_only_plan_query_binds_generator_and_refuses_foreign_plan_before_mutation(self):
+        source = self.root / "foreign-plan.json"
+        raw = lab.encoded({"schema": "retired-or-foreign-plan", "local": {}})
+        source.write_bytes(raw)
+        before = snapshot(self.root)
+        with patch.object(lab.subprocess, "run", return_value=self.result(returncode=1)) as query:
+            with self.assertRaisesRegex(lab.LabError, "LOCAL_PLAN_VALIDATION_FAILED"):
+                lab.validated_local_plan(self.generator, lab.digest(self.generator), source, raw)
+        query.assert_called_once()
+        self.assertEqual(snapshot(self.root), before)
+        with patch.object(lab.subprocess, "run") as query:
+            with self.assertRaisesRegex(lab.LabError, "RUN_BINARY_CHANGED"):
+                lab.validated_local_plan(self.generator, "00" * 32, source, raw)
+        query.assert_not_called()
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_plan_source_change_is_rejected_before_run_creation(self):
+        source = self.root / "plan.json"
+        raw = lab.encoded({"schema": "cec-lab-plan-v0"})
+        source.write_bytes(raw)
+        def respond(*_args, **_kwargs):
+            source.write_bytes(raw + b" ")
+            return self.result({"status": "VALIDATED_LOCAL_PLAN", "plan": {"local": {}}})
+        with patch.object(lab.subprocess, "run", side_effect=respond):
+            with self.assertRaisesRegex(lab.LabError, "LOCAL_PLAN_INPUT_CHANGED"):
+                lab.validated_local_plan(self.generator, lab.digest(self.generator), source, raw)
+
     def test_old_and_unqualified_root_profiles_refuse_before_query(self):
         for name, status in [("CEC-ORCHARD-FIXED-V2", "VERIFIED_LOCAL"),
                              (lab.ACTIVE_PROFILE_NAME, "UNVERIFIED"),
@@ -437,7 +496,8 @@ class ProfileGate(unittest.TestCase):
         scripts.mkdir(mode=0o700)
         driver = scripts / "cec-lab"
         driver.write_bytes((REPOSITORY / "scripts/cec-lab").read_bytes())
-        (scripts / "cec_artifacts.py").write_bytes((REPOSITORY / "scripts/cec_artifacts.py").read_bytes())
+        for name in ["cec_artifacts.py", "cec_resource_policy.py"]:
+            (scripts / name).write_bytes((REPOSITORY / "scripts" / name).read_bytes())
         # The real guard validator reads the exact retained public engine lock
         # and existing reviewed candidate/binary; no trust function is mocked.
         (self.root / "artifacts/abci-engine-lock.json").write_bytes(
@@ -463,6 +523,25 @@ class ProfileGate(unittest.TestCase):
                 lab.initialize(args)
         query.assert_not_called(); child.assert_not_called()
         self.assertFalse(destination.exists()); self.assertEqual(snapshot(self.root), before)
+
+    def test_fresh_init_foreign_plan_refuses_before_destination_or_resource_mutation(self):
+        driver, store = self.maintained_init_fixture()
+        source = self.root / "foreign-plan.json"
+        self.put(source, {"schema": "retired-or-foreign-plan", "local": {}})
+        destination = self.root / ".local/must-not-create"
+        args = SimpleNamespace(engine_guard_candidate=None, generator=self.generator, artifact_store=store,
+            input=source, run_dir=destination)
+        before = snapshot(self.root)
+        with patch.object(lab, "__file__", str(driver)), patch.object(sys, "dont_write_bytecode", True), \
+             patch.object(lab.uuid, "uuid4", side_effect=AssertionError("no run entropy")), \
+             patch.object(lab, "apply_cpu_envelope", side_effect=AssertionError("no affinity mutation")), \
+             patch.object(lab, "new_directory", side_effect=AssertionError("no run creation")), \
+             patch.object(lab.subprocess, "run", side_effect=[self.result(), self.result(returncode=1)]) as query:
+            with self.assertRaisesRegex(lab.LabError, "LOCAL_PLAN_VALIDATION_FAILED"):
+                lab.initialize(args)
+        self.assertEqual(query.call_count, 2)
+        self.assertFalse(destination.exists())
+        self.assertEqual(snapshot(self.root), before)
 
     def test_fresh_init_refuses_unusable_selected_generator_before_entropy(self):
         driver, store = self.maintained_init_fixture()
@@ -521,7 +600,7 @@ class ProfileGate(unittest.TestCase):
         self.assertEqual(json.loads(error.getvalue())["error"], "RUN_ACTIVE_PROFILE_ARTIFACT_MISMATCH")
         dispatch.assert_not_called()
 
-    def test_historical_constructor_status_and_stop_do_not_consult_active_profile(self):
+    def test_retired_unguarded_run_refuses_before_mutation_or_executable_query(self):
         run = self.make_run()
         self.make_profile(run.path / "profile", run.path / "profile/Cargo.lock", "CEC-ORCHARD-FIXED-V2")
         for name in lab.PROFILE_FILES:
@@ -533,9 +612,8 @@ class ProfileGate(unittest.TestCase):
         before = snapshot(run.path / "profile")
         with patch.object(lab, "reference_profile_identity", side_effect=AssertionError("historical inspection has no active gate")), \
              patch.object(lab.subprocess, "run") as query, patch.object(lab.subprocess, "Popen") as child:
-            historical = lab.Run(run.path)
-            self.assertFalse(historical.status()["ready"])
-            self.assertEqual(historical.stop()["status"], "STOPPED")
+            with self.assertRaisesRegex(lab.LabError, "RUN_ACTIVE_PROFILE_ARTIFACT_MISMATCH"):
+                lab.Run(run.path)
         query.assert_not_called(); child.assert_not_called()
         self.assertEqual(snapshot(run.path / "profile"), before)
 

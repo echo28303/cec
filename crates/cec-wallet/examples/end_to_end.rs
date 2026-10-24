@@ -1,4 +1,4 @@
-//! Closed-loop observations of the unchanged production wallet command path.
+//! Closed-loop observations of the current indexed-wallet development composition.
 //! Input is private; output has only fixed labels, public identities and clocks.
 //! A separately supervised CEC lab owns node lifecycle and process resource limits.
 use cec_abci::{genesis::ApplicationGenesis, observer::VerifiedReplay};
@@ -10,7 +10,9 @@ use cec_core::{
 };
 use cec_crypto::ProfileArtifacts;
 use cec_ledger::{Ledger, Mode};
-use cec_wallet::{CommandTimings, PaymentRequest, Wallet, cli};
+use cec_wallet::{
+    CommandTimings, CurrentWallet as Wallet, PaymentRequest, cli, current_wallet_command,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -333,6 +335,8 @@ impl Plan {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
+    #[serde(skip)]
+    configuration_path: PathBuf,
     schema: String,
     wallet_dir: PathBuf,
     keyring_dir: PathBuf,
@@ -346,6 +350,12 @@ struct Config {
     verification_key: PathBuf,
     cargo_lock: PathBuf,
     history_cache: PathBuf,
+    #[serde(default)]
+    public_pages_v2: Option<PathBuf>,
+    #[serde(default)]
+    private_network: Option<Value>,
+    #[serde(default)]
+    swap_clock_uncertainty_seconds: Option<u64>,
     #[serde(default = "default_threads")]
     proof_threads: usize,
 }
@@ -499,12 +509,14 @@ impl Run {
                     continue;
                 }
                 pinned_file(&plan.run_directory, &manifest, path)?;
-                let config: Config = checked(
+                let mut config: Config = checked(
                     serde_json::from_slice(&read(path, MAX_CONFIG, true)?),
                     "WALLET_CONFIG_ENCODING",
                 )?;
+                config.configuration_path = path.clone();
                 require(
-                    config.schema == "cec-wallet-cli-v1"
+                    config.private_network.is_none()
+                        && config.schema == "cec-wallet-cli-v1"
                         && config.api_address.ip().is_loopback()
                         && config.api_address.port() != 0
                         && (1..=4).contains(&config.proof_threads),
@@ -962,16 +974,16 @@ fn provenance() -> Result<Value> {
             include_bytes!("../src/lib.rs").as_slice(),
         ),
         (
-            "cec-wallet/src/cli.rs",
-            include_bytes!("../src/cli.rs").as_slice(),
+            "cec-wallet/src/current_wallet_command.rs",
+            include_bytes!("../src/current_wallet_command.rs").as_slice(),
         ),
         (
             "cec-wallet/src/timings.rs",
             include_bytes!("../src/timings.rs").as_slice(),
         ),
         (
-            "cec-wallet/src/secret_store.rs",
-            include_bytes!("../src/secret_store.rs").as_slice(),
+            "cec-wallet/src/current_wallet.rs",
+            include_bytes!("../src/current_wallet.rs").as_slice(),
         ),
         (
             "cec-crypto/src/lib.rs",
@@ -1071,7 +1083,7 @@ fn command(
             initial_submission: false,
         },
         || run.stable_inputs(index),
-        cli::run_with_timings,
+        current_wallet_command::run_with_timings,
     )
 }
 
@@ -1259,10 +1271,7 @@ fn inspect_target(
         None
     };
     let inclusion_at = ns(origin);
-    let mut wallet = checked(
-        Wallet::open(&config.wallet_dir, &config.keyring_dir),
-        "WALLET_OPEN",
-    )?;
+    let mut wallet = checked(Wallet::open(&config.configuration_path), "WALLET_OPEN")?;
     verified.scan(&mut wallet, genesis)?;
     let spendable = checked(
         wallet.received_spendability(tx, requested),
@@ -1271,13 +1280,16 @@ fn inspect_target(
     Ok((inclusion, spendable, inclusion_at, ns(origin)))
 }
 fn original_payment(config: &Config, tx: &Id) -> Result<Vec<u8>> {
-    let wallet = checked(
-        Wallet::open(&config.wallet_dir, &config.keyring_dir),
-        "WALLET_OPEN",
+    let mut wallet = checked(Wallet::open(&config.configuration_path), "WALLET_OPEN")?;
+    let bytes = checked(
+        wallet.retained_payment_bytes(tx),
+        "EXACT_RETAINED_BYTES_UNAVAILABLE",
     )?;
-    let submission = checked(wallet.retry(tx), "EXACT_JOURNAL_BYTES_UNAVAILABLE")?;
-    require(submission.tx_id() == tx, "JOURNAL_TX_MISMATCH")?;
-    Ok(submission.bytes().to_vec())
+    require(
+        cec_crypto::transaction_id(&bytes) == *tx,
+        "RETAINED_TX_MISMATCH",
+    )?;
+    Ok(bytes)
 }
 fn retryable(error: &cli::CliError) -> bool {
     matches!(
@@ -1464,7 +1476,7 @@ fn setup(run: &Run, trace: &mut Trace, writer: &Writer, origin: Instant) -> Resu
             continue;
         }
         let mut timings = CommandTimings::new(origin);
-        let result = cli::run_with_timings(
+        let result = current_wallet_command::run_with_timings(
             &args("status", &action.sender_config, None, None)?,
             &mut timings,
         );
@@ -1542,10 +1554,7 @@ fn dependency_ready(
     )?;
     require(spendable, "DEPENDENT_TARGET_NOT_SPENDABLE")?;
     let (verified, _lock) = history(config, &run.genesis, at_height)?;
-    let mut wallet = checked(
-        Wallet::open(&config.wallet_dir, &config.keyring_dir),
-        "WALLET_OPEN",
-    )?;
+    let mut wallet = checked(Wallet::open(&config.configuration_path), "WALLET_OPEN")?;
     verified.scan(&mut wallet, &run.genesis)?;
     let balances = checked(wallet.balances(), "WALLET_BALANCE_CHECK")?;
     // Exact target validation above establishes which notes are eligible. This
@@ -1555,7 +1564,7 @@ fn dependency_ready(
             && balances.final_not_yet_spendable == 0
             && balances.pending == 0
             && balances.guarded == 0
-            && wallet.pending_ids().next().is_none(),
+            && checked(wallet.pending_ids(), "CURRENT_PENDING_IDS")?.is_empty(),
         "DEPENDENT_OTHER_FUNDS_OR_HISTORY",
     )?;
     Ok(Some(tx))
@@ -1739,10 +1748,7 @@ fn perform(
             &run.genesis,
             height(&checked(scan, "DEPENDENT_SCAN_FAILED")?)?,
         )?;
-        let mut wallet = checked(
-            Wallet::open(&source.wallet_dir, &source.keyring_dir),
-            "WALLET_OPEN",
-        )?;
+        let mut wallet = checked(Wallet::open(&source.configuration_path), "WALLET_OPEN")?;
         verified.scan(&mut wallet, &run.genesis)?;
         require(
             checked(
@@ -2176,7 +2182,7 @@ fn drain_check_inner(
     check: &mut Value,
 ) -> Result<()> {
     // This phase has no send/retry/dependency execution path. The existing
-    // Wallet::retry call below only reads retained exact journal bytes.
+    // Retained outbox DATA readback below grants no retry or submission authority.
     run.stable_inputs(index)?;
     require(drain_submitted(original), "DRAIN_NOT_SUBMITTED")?;
     let action = &run.plan.actions[index];
@@ -2227,7 +2233,7 @@ fn drain_check_inner(
     // it never submits a payment. BFT finality is recorded only from inclusion.
     if mode == Mode::Cec && certificates_observed.at("pc_strictly_verified").is_some() {
         let mut timings = CommandTimings::new(origin);
-        let received = cli::run_with_timings(
+        let received = current_wallet_command::run_with_timings(
             &args(
                 "receive",
                 &action.recipient_config,
@@ -2247,7 +2253,7 @@ fn drain_check_inner(
         }
     }
     let mut timings = CommandTimings::new(origin);
-    let scan = cli::run_with_timings(
+    let scan = current_wallet_command::run_with_timings(
         &args("scan", &action.recipient_config, None, None)?,
         &mut timings,
     );

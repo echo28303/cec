@@ -12,7 +12,7 @@ use cec_wallet::{
     },
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     ffi::CString,
@@ -34,11 +34,7 @@ fn checked<T, E>(result: std::result::Result<T, E>, code: &'static str) -> Resul
     result.map_err(|_| Failure(code))
 }
 fn need(value: bool, code: &'static str) -> Result<()> {
-    if value {
-        Ok(())
-    } else {
-        Err(Failure(code))
-    }
+    if value { Ok(()) } else { Err(Failure(code)) }
 }
 fn id(value: &str, digits: usize) -> bool {
     value.len() == digits
@@ -721,10 +717,7 @@ fn service(path: &Path, epoch: u16) -> Result<()> {
         environment.start_until(
             &plan.sender_config,
             &sd.join("sock"),
-            RuntimeOpenOptions {
-                migrate_legacy: epoch == 0,
-                offline_height: None,
-            },
+            RuntimeOpenOptions::default(),
             deadline,
         ),
         "ACTUAL_SENDER_START",
@@ -733,10 +726,7 @@ fn service(path: &Path, epoch: u16) -> Result<()> {
         environment.start_until(
             &plan.recipient_config,
             &rd.join("sock"),
-            RuntimeOpenOptions {
-                migrate_legacy: epoch == 0,
-                offline_height: None,
-            },
+            RuntimeOpenOptions::default(),
             deadline,
         ),
         "ACTUAL_RECIPIENT_START",
@@ -852,10 +842,7 @@ fn service(path: &Path, epoch: u16) -> Result<()> {
             environment.start_until(
                 &plan.sender_config,
                 &sd.join("sock"),
-                RuntimeOpenOptions {
-                    migrate_legacy: false,
-                    offline_height: None,
-                },
+                RuntimeOpenOptions::default(),
                 deadline,
             ),
             "SETUP_SENDER_RESTART",
@@ -864,10 +851,7 @@ fn service(path: &Path, epoch: u16) -> Result<()> {
             environment.start_until(
                 &plan.recipient_config,
                 &rd.join("sock"),
-                RuntimeOpenOptions {
-                    migrate_legacy: false,
-                    offline_height: None,
-                },
+                RuntimeOpenOptions::default(),
                 deadline,
             ),
             "SETUP_RECIPIENT_RESTART",

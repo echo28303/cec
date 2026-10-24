@@ -277,7 +277,7 @@ fn initial(run: &Run, workflow: Workflow, origin: Instant) -> Result<()> {
         within_budget(origin)?;
         let config = &run.configs[path];
         let mut wallet = checked(
-            Wallet::open(&config.wallet_dir, &config.keyring_dir),
+            Wallet::open(&config.configuration_path),
             "NOTE_SHAPE_WALLET_OPEN",
         )?;
         checked(
@@ -349,7 +349,7 @@ fn postcheck(
     within_budget(origin)?;
     let mut timings = CommandTimings::new(origin);
     let scanned = checked(
-        cli::run_with_timings(
+        current_wallet_command::run_with_timings(
             &args("scan", &last.recipient_config, None, None)?,
             &mut timings,
         ),
@@ -367,11 +367,11 @@ fn postcheck(
         let sender_config = &run.configs[&roles[step.sender]];
         let recipient_config = &run.configs[&roles[step.recipient]];
         let mut sender = checked(
-            Wallet::open(&sender_config.wallet_dir, &sender_config.keyring_dir),
+            Wallet::open(&sender_config.configuration_path),
             "NOTE_SHAPE_WALLET_OPEN",
         )?;
         let mut recipient = checked(
-            Wallet::open(&recipient_config.wallet_dir, &recipient_config.keyring_dir),
+            Wallet::open(&recipient_config.configuration_path),
             "NOTE_SHAPE_WALLET_OPEN",
         )?;
         verified.scan(&mut sender, &run.genesis)?;
@@ -391,7 +391,7 @@ fn postcheck(
         let facts = checked(
             sender.assert_committed_note_shape(
                 &run.genesis.crypto(),
-                &recipient,
+                &mut recipient,
                 &transactions[index],
                 &run.requests[index],
                 &inputs,
@@ -411,7 +411,7 @@ fn postcheck(
         within_budget(origin)?;
         let config = &run.configs[path];
         let mut wallet = checked(
-            Wallet::open(&config.wallet_dir, &config.keyring_dir),
+            Wallet::open(&config.configuration_path),
             "NOTE_SHAPE_WALLET_OPEN",
         )?;
         verified.scan(&mut wallet, &run.genesis)?;

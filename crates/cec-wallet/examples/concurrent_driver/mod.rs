@@ -669,7 +669,7 @@ fn recipient_empty_check(
 ) -> Result<u64> {
     let action = run.plan.actions.get(index).ok_or(Failure("ACTION_INDEX"))?;
     let mut timings = CommandTimings::new(origin);
-    let outcome = cli::run_with_timings(
+    let outcome = current_wallet_command::run_with_timings(
         &args("status", &action.recipient_config, None, None)?,
         &mut timings,
     );
@@ -752,6 +752,7 @@ fn after_warmup_snapshot(
     Ok(Snapshot {
         replay: Arc::from(replay),
         verified_ns: ns(origin),
+        source_cache: config.history_cache.clone(),
     })
 }
 
@@ -862,6 +863,7 @@ fn initial_setup(
     let snapshot = Snapshot {
         replay: Arc::from(replay),
         verified_ns: ns(origin),
+        source_cache: config.history_cache.clone(),
     };
     drop(lock);
     let snapshot = after_warmup_snapshot(run, &mut trace, &setup_writer, origin, plan, snapshot)?;
@@ -882,7 +884,7 @@ fn initial_setup(
             // Preparation fetches only signed checkpoint history. Bound BUSY
             // backoff to the existing preparation deadline; never retry a
             // wallet operation or discard its durable pending state.
-            let outcome = cli::run_with_timings_history_retry(
+            let outcome = current_wallet_command::run_with_timings_history_retry(
                 &args("scan", &action.sender_config, None, None)?,
                 &mut timings,
                 origin
@@ -898,12 +900,12 @@ fn initial_setup(
                 &run.genesis,
                 height(&checked(outcome, "PREGEN_SCAN")?)?,
             )?;
-            let mut wallet = checked(
-                Wallet::open(&config.wallet_dir, &config.keyring_dir),
-                "PREGEN_WALLET",
-            )?;
+            let mut wallet = checked(Wallet::open(&config.configuration_path), "PREGEN_WALLET")?;
             verified.scan(&mut wallet, &run.genesis)?;
-            require(wallet.pending_ids().next().is_none(), "PREGEN_PENDING")?;
+            require(
+                checked(wallet.pending_ids(), "CURRENT_PENDING_READ")?.is_empty(),
+                "PREGEN_PENDING",
+            )?;
             let mut timings = cec_wallet::WalletTimings::new(origin);
             let submission = checked(
                 wallet.prepare_payment_with_timings(
@@ -1002,12 +1004,20 @@ fn prepare_nsr(
                         require(ns(origin) < deadline, "PREGEN_DEADLINE")?;
                         run.stable_inputs(index)?;
                         let config = &run.configs[&run.plan.actions[index].sender_config];
-                        let mut wallet = checked(
-                            Wallet::open(&config.wallet_dir, &config.keyring_dir),
-                            "PREGEN_WALLET",
+                        let mut wallet =
+                            checked(Wallet::open(&config.configuration_path), "PREGEN_WALLET")?;
+                        checked(
+                            wallet.scan_from_cache(
+                                crypto,
+                                &snapshot.replay,
+                                &snapshot.source_cache,
+                            ),
+                            "PREGEN_SIGNED_SCAN",
                         )?;
-                        checked(wallet.scan(crypto, &snapshot.replay), "PREGEN_SIGNED_SCAN")?;
-                        require(wallet.pending_ids().next().is_none(), "PREGEN_PENDING")?;
+                        require(
+                            checked(wallet.pending_ids(), "CURRENT_PENDING_READ")?.is_empty(),
+                            "PREGEN_PENDING",
+                        )?;
                         let mut timings = cec_wallet::WalletTimings::new(origin);
                         let submission = checked(
                             wallet.prepare_payment_with_timings_in_proof_pool(

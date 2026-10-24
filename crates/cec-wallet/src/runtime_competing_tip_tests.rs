@@ -10,12 +10,11 @@
 //! supplying this recipient is required to test a NONEMPTY retained intent.
 //! Empty-CEC Go competing fixtures do not satisfy that requirement.
 use crate::{
+    PaymentRequest,
     cli::Config,
-    indexed_store::IndexedStore,
-    migration_v2::LockedLegacySource,
+    wallet_setup::WalletSetup,
     wallet_store::WalletStore,
     wallet_v2::{CommandStatus, ReservedSend, WalletV2},
-    PaymentRequest,
 };
 use cec_abci::{
     genesis::ApplicationGenesis,
@@ -31,7 +30,7 @@ use std::{
     io::{Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Component, Path, PathBuf},
-    sync::{atomic::AtomicBool, Arc},
+    sync::{Arc, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
@@ -239,7 +238,7 @@ struct Plan {
     common_height: u64,
     selected_height: u64,
     target_height: u64,
-    original_head_sha256: String,
+    setup_ciphertext_sha256: String,
 }
 impl Plan {
     fn load() -> Self {
@@ -252,7 +251,7 @@ impl Plan {
             "COMPETING_PLAN_CODEC",
         );
         need(
-            plan.schema == "cec-llwr-competing-tip-plan-v1"
+            plan.schema == "cec-current-competing-tip-plan-v1"
                 && plan.common_height == 1
                 && plan.selected_height == 2
                 && plan.target_height == 3,
@@ -309,11 +308,15 @@ impl Plan {
                 && config.expected_engine_sha256 == plan.engine_genesis.sha256,
             "COMPETING_CONFIG_BINDING",
         );
-        let anchor = plan.selected_bytes();
+        let setup = read600(&plan.recipient_wallet.join("enrollment.age"), 1024 * 1024);
         need(
-            anchor.starts_with(b"CEC-WALLET-HEAD-v1\n")
-                && <Id>::from(Sha256::digest(&anchor)) == parse_hash(&plan.original_head_sha256),
-            "COMPETING_FRESH_V1_HEAD_REQUIRED",
+            setup.starts_with(b"age-encryption.org/v1\n")
+                && <Id>::from(Sha256::digest(&setup)) == parse_hash(&plan.setup_ciphertext_sha256),
+            "COMPETING_FRESH_CURRENT_SETUP_REQUIRED",
+        );
+        checked(
+            WalletSetup::read_data(&plan.recipient_wallet, &plan.recipient_keyring),
+            "COMPETING_CURRENT_SETUP_CONTEXT",
         );
         plan
     }
@@ -549,61 +552,31 @@ fn genuine_competing_tip_preserves_selected_private_state() {
     }
     let pages = plan.evidence_directory.join("selected-public-a");
     new_directory(&pages);
-    let mut locked = checked(
-        LockedLegacySource::open(&plan.recipient_wallet, &plan.recipient_keyring),
-        "COMPETING_ORIGINAL_LEGACY_REQUIRED",
+    let setup = checked(
+        WalletSetup::read_data(&plan.recipient_wallet, &plan.recipient_keyring),
+        "COMPETING_CURRENT_SETUP_REQUIRED",
     );
-    checked(
-        locked.prepare_wallet_identity(),
-        "COMPETING_RETAINED_RANDOM_IDENTITY",
-    );
-    let source = checked(locked.release(), "COMPETING_SAME_LEASE_HANDOFF");
     need(
-        source.disk_data().operations.is_empty()
-            && !source.disk_data().seed_only_guard
-            && !source.disk_data().contradiction_guard,
-        "COMPETING_FRESH_FULL_PRIVATE_SOURCE_REQUIRED",
-    );
-    new_directory(&plan.root());
-    new_directory(&plan.root().join("objects"));
-    let head = checked(
-        OpenedJointHead::open_for_migration(
-            &plan.recipient_keyring,
-            &plan.root().join("objects"),
-            plan.context(&genesis),
-            source.wallet_identity(),
-            source.expected_anchor_sha(),
-        ),
-        "COMPETING_OLD_ANCHOR_CAS_REQUIRED",
-    );
-    let completed = checked(
-        incremental::bootstrap_with_cancel(
-            &genesis,
-            &head,
-            &pages,
-            &plan.native_observer.path,
-            &plan.engine_genesis.path,
-            &plan.branch_a.directory,
-            plan.common_height,
-            cancelled(),
-            deadline(),
-        ),
-        "COMPETING_GENUINE_COMMON_BOOTSTRAP",
-    );
-    let engine = checked(
-        IndexedStore::stage_joint_migration(&plan.root(), head, source.original_ciphertext()),
-        "COMPETING_ACTUAL_MIGRATION_STAGE",
+        setup.network == genesis.ledger().context().network
+            && setup.profile == genesis.ledger().context().profile,
+        "COMPETING_CURRENT_SETUP_CONTEXT",
     );
     let (mut wallet, mut view) = checked(
-        WalletV2::migrate(
-            source,
-            engine,
-            &genesis.crypto(),
+        crate::pndr_import_history::create_native(
+            &plan.recipient_wallet,
+            &plan.recipient_keyring,
+            Zeroizing::new(setup.seed),
             &genesis,
-            completed,
-            &pages,
+            &crate::pndr_import_history::HistoryPaths {
+                helper: &plan.native_observer.path,
+                engine_genesis: &plan.engine_genesis.path,
+                blocks: &plan.branch_a.directory,
+                pages: &pages,
+            },
+            plan.common_height,
+            setup.next_receiver,
         ),
-        "COMPETING_ACTUAL_WALLET_MIGRATION",
+        "COMPETING_DIRECT_CURRENT_JOINT",
     );
     let address = checked(
         wallet.receive_for_command(RECEIVER),

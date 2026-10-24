@@ -3,17 +3,15 @@
 #[allow(dead_code)]
 #[path = "../src/lib.rs"]
 mod subject;
+// Keep crate-qualified current dependencies in this private-seam test crate.
 use sha2::{Digest, Sha256};
 use std::io::Cursor;
 use subject::authority_vault::{
     self as v,
-    recovery_contents::{
-        self as c,
-        financial_journal::{self as p2, joint},
-        packed_transport as p,
-    },
+    recovery_contents::{self as c, financial_journal::joint, packed_transport as p},
     *,
 };
+use subject::{authority_vault, contacts, nd1};
 
 fn enrollment() -> Enrollment {
     Enrollment {
@@ -329,42 +327,25 @@ fn owner_container_incomplete_and_over_cap_refused() {
     assert!(p::PackedContent::pack(&f.stream, b"plaintext owner material").is_err());
 }
 #[test]
-fn old_version_joint_cross_decode_refused() {
+fn retired_native_formats_refused_before_output() {
     let f = Fixture::new(1);
-    assert!(p2::Capsule::decode(&f.native.encode().unwrap()).is_err());
-    let mut old = b"PNDRS12N\x01".to_vec();
-    old.push(1);
-    blob(&mut old, b"cec-wallet-store-v2-prototype-1");
-    f.e.encode(&mut old);
-    old.extend(10u64.to_be_bytes());
-    old.extend(7u64.to_be_bytes());
-    old.extend([6; 32]);
-    blob(&mut old, b"head");
-    blob(&mut old, b"identity");
-    let mut stream = Vec::new();
-    let (root, _) = p2::seal_archive(
-        &f.backend.sealing_grant().unwrap(),
-        &old,
-        &mut Cursor::new([1; 5]),
-        &mut stream,
-    )
-    .unwrap();
-    assert!(joint::Capsule::decode(&root.encode().unwrap()).is_err());
-    let content = p::PackedContent::pack(&stream, &f.owner).unwrap();
-    let rows = f.associations(); // lengths differ, so exact association mismatch also refuses.
-    assert!(
-        p::ContentAssociations::from_association_bytes([[0x21; 32], [0x22; 32]], rows, &content)
-            .is_err()
-    );
+    let mut old_root = f.native.encode().unwrap();
+    old_root[..9].copy_from_slice(b"PNDRS12R\x01");
+    assert!(joint::Capsule::decode(&old_root).is_err());
+    let mut old_stream = f.stream.clone();
+    old_stream[..9].copy_from_slice(b"PNDRS12J\x01");
+    assert!(p::PackedContent::pack(&old_stream, &f.owner).is_err());
+    let mut output = Vec::new();
     assert!(
         joint::seal_archive(
             &f.backend.sealing_grant().unwrap(),
-            &old,
+            b"PNDRS12N\x01",
             &mut Cursor::new([1; 5]),
-            &mut Vec::new()
+            &mut output,
         )
         .is_err()
     );
+    assert!(output.is_empty());
 }
 #[test]
 fn owner_pin_route_and_whole_hash_binding_refused() {

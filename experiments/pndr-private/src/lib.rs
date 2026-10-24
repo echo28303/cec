@@ -1,4 +1,4 @@
-//! Inactive S06 private-package component. No transport, wallet credit or sender identity.
+//! Current retained delivery-key HPKE and owner recovery support.
 //! HPKE operation selection follows S05 as requalified under S06b's combined lock.
 pub mod authority_vault;
 pub mod contacts;
@@ -6,46 +6,27 @@ pub mod nd1;
 pub mod payment_requests;
 pub mod s13_enrollment;
 pub mod s23_enrollment;
-use cec_crypto::{FullViewingKey, pndr_private as native};
+use cec_crypto::PaymentContext;
 use hpke::{
     Deserializable, Kem, OpModeR, OpModeS, Serializable, aead::ChaCha20Poly1305, kdf::HkdfSha256,
     kem::XWing,
 };
 use std::{sync::Mutex, time::Instant};
 use x_wing::{Decapsulator, KeyExport};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
-pub const PACKAGE_LEN: usize = 717;
-pub const PAIR_LEN: usize = 1435;
-pub const REFERENCE_LEN: usize = 80;
+pub use cec_crypto::pndr_nd1::{PACKAGE_LEN, REFERENCE_LEN};
 pub const INFO_LEN: usize = 156;
 pub const HEADER_LEN: usize = 1142;
 pub const NOTE_FRAME_LEN: usize = 1875;
 pub const REFERENCE_FRAME_LEN: usize = 1238;
 pub const FRAME_CAP: usize = 16384;
-const PACKAGE_TAG: &[u8; 15] = b"CEC-PNDR-S06-P\x01";
-const REFERENCE_TAG: &[u8; 15] = b"CEC-PNDR-S03-R\x01";
 const FRAME_PREFIX: &[u8; 16] = b"PNDRS06E\x01\x00\x64\x7a\x00\x01\x00\x03";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reject {
-    Length,
-    PackageTag,
     Role,
     Generation,
-    Slot,
-    NoteVersion,
-    NativeEncoding,
-    Count,
-    DuplicateSlot,
-    DuplicateRole,
-    Order,
-    Effects,
-    Owner,
-    Rho,
-    Commitment,
-    Context,
-    FinalReference,
     FrameHeader,
     FrameLength,
     PurposeLength,
@@ -58,250 +39,6 @@ pub enum Reject {
     Authentication,
 }
 pub type Result<T> = std::result::Result<T, Reject>;
-fn native_error(e: native::ImportReject) -> Reject {
-    match e {
-        native::ImportReject::Encoding => Reject::NativeEncoding,
-        native::ImportReject::NoteVersion => Reject::NoteVersion,
-        native::ImportReject::Owner => Reject::Owner,
-        native::ImportReject::Rho => Reject::Rho,
-        native::ImportReject::Commitment => Reject::Commitment,
-    }
-}
-
-#[derive(Clone)]
-pub struct Package {
-    pub role: u8,
-    pub eid: [u8; 32],
-    pub slot: u8,
-    pub generation: u64,
-    pub opening: native::Opening,
-}
-impl Drop for Package {
-    fn drop(&mut self) {
-        self.role.zeroize();
-        self.eid.zeroize();
-        self.slot.zeroize();
-        self.generation.zeroize();
-    }
-}
-impl Package {
-    pub fn from_capture(c: &native::CapturedOutput, effects: &native::public::Effects) -> Self {
-        Self {
-            role: c.role,
-            eid: effects.id(),
-            slot: c.slot,
-            generation: c.generation,
-            opening: c.opening.clone(),
-        }
-    }
-    pub fn encode(&self) -> Zeroizing<Vec<u8>> {
-        let mut out = Zeroizing::new(Vec::with_capacity(PACKAGE_LEN));
-        out.extend_from_slice(PACKAGE_TAG);
-        out.push(self.role);
-        out.extend_from_slice(&self.eid);
-        out.push(self.slot);
-        out.push(self.opening.version);
-        out.extend_from_slice(&self.generation.to_le_bytes());
-        out.extend_from_slice(&self.opening.cmx);
-        out.extend_from_slice(&self.opening.address);
-        out.extend_from_slice(&self.opening.value.to_le_bytes());
-        out.extend_from_slice(&self.opening.rho);
-        out.extend_from_slice(&self.opening.rseed);
-        out.extend_from_slice(&self.opening.memo);
-        out
-    }
-    pub fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() != PACKAGE_LEN {
-            return Err(Reject::Length);
-        }
-        let mut r = Reader { bytes, pos: 0 };
-        if &r.read::<15>()? != PACKAGE_TAG {
-            return Err(Reject::PackageTag);
-        }
-        let role = r.read::<1>()?[0];
-        if !(1..=2).contains(&role) {
-            return Err(Reject::Role);
-        }
-        let eid = r.read()?;
-        let slot = r.read::<1>()?[0];
-        if slot > 1 {
-            return Err(Reject::Slot);
-        }
-        let version = r.read::<1>()?[0];
-        if version != 3 {
-            return Err(Reject::NoteVersion);
-        }
-        let generation = u64::from_le_bytes(r.read()?);
-        if generation == 0 {
-            return Err(Reject::Generation);
-        }
-        let opening = native::Opening {
-            version,
-            cmx: r.read()?,
-            address: r.read()?,
-            value: u64::from_le_bytes(r.read()?),
-            rho: r.read()?,
-            rseed: r.read()?,
-            memo: r.read()?,
-        };
-        native::canonical_opening(&opening).map_err(native_error)?;
-        if r.pos != bytes.len() {
-            return Err(Reject::Length);
-        }
-        Ok(Self {
-            role,
-            eid,
-            slot,
-            generation,
-            opening,
-        })
-    }
-}
-struct Reader<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-impl Reader<'_> {
-    fn read<const N: usize>(&mut self) -> Result<[u8; N]> {
-        let end = self.pos.checked_add(N).ok_or(Reject::Length)?;
-        let value = self.bytes.get(self.pos..end).ok_or(Reject::Length)?;
-        self.pos = end;
-        value.try_into().map_err(|_| Reject::Length)
-    }
-}
-fn check_set(packages: &[Package]) -> Result<()> {
-    if packages.is_empty() || packages.len() > 2 {
-        return Err(Reject::Count);
-    }
-    for p in packages {
-        Package::decode(&p.encode())?;
-    }
-    if packages.len() == 2 {
-        if packages[0].slot == packages[1].slot {
-            return Err(Reject::DuplicateSlot);
-        }
-        if packages[0].role == packages[1].role {
-            return Err(Reject::DuplicateRole);
-        }
-        if packages[0].slot > packages[1].slot {
-            return Err(Reject::Order);
-        }
-    }
-    Ok(())
-}
-pub fn encode_set(packages: &[Package]) -> Result<Zeroizing<Vec<u8>>> {
-    check_set(packages)?;
-    let len = packages
-        .len()
-        .checked_mul(PACKAGE_LEN)
-        .and_then(|n| n.checked_add(1))
-        .ok_or(Reject::Length)?;
-    let mut out = Zeroizing::new(Vec::with_capacity(len));
-    out.push(packages.len() as u8);
-    for p in packages {
-        out.extend_from_slice(&p.encode());
-    }
-    Ok(out)
-}
-pub fn decode_set(bytes: &[u8]) -> Result<Vec<Package>> {
-    let count = usize::from(*bytes.first().ok_or(Reject::Length)?);
-    let len = count
-        .checked_mul(PACKAGE_LEN)
-        .and_then(|n| n.checked_add(1))
-        .ok_or(Reject::Length)?;
-    if !(1..=2).contains(&count) {
-        return Err(Reject::Count);
-    }
-    if bytes.len() != len {
-        return Err(Reject::Length);
-    }
-    // Count and exact byte bounds precede allocation.
-    let mut packages = Vec::with_capacity(count);
-    for chunk in bytes[1..].chunks_exact(PACKAGE_LEN) {
-        packages.push(Package::decode(chunk)?);
-    }
-    check_set(&packages)?;
-    Ok(packages)
-}
-
-pub struct Expected {
-    pub owner: native::OwnerExpectation,
-    pub role: u8,
-    pub slot: u8,
-    pub generation: u64,
-}
-pub fn import_package(
-    p: &Package,
-    verified: &native::public::Verified,
-    expected: &Expected,
-    owner: &FullViewingKey,
-) -> Result<PrivateValidation> {
-    if p.eid != verified.effects().id() {
-        return Err(Reject::Effects);
-    }
-    if p.slot != expected.slot || p.slot > 1 {
-        return Err(Reject::Slot);
-    }
-    if p.role != expected.role || !(1..=2).contains(&p.role) {
-        return Err(Reject::Role);
-    }
-    if p.generation == 0 || p.generation != expected.generation {
-        return Err(Reject::Generation);
-    }
-    let material = native::reconstruct(
-        &p.opening,
-        &verified.effects().actions[usize::from(p.slot)],
-        &expected.owner,
-        owner,
-    )
-    .map_err(native_error)?;
-    Ok(PrivateValidation { material })
-}
-/// Deliberately carries neither contact identity nor accepted history/credit.
-pub struct PrivateValidation {
-    pub material: native::Reconstructed,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SenderAuthentication {
-    UnauthenticatedBase,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FinancialStatus {
-    PrivateMaterialOnly,
-}
-impl PrivateValidation {
-    pub fn sender_authentication(&self) -> SenderAuthentication {
-        SenderAuthentication::UnauthenticatedBase
-    }
-    pub fn financial_status(&self) -> FinancialStatus {
-        FinancialStatus::PrivateMaterialOnly
-    }
-}
-pub fn later_reference(
-    verified: &native::public::Verified,
-    slot: u8,
-) -> Result<Zeroizing<Vec<u8>>> {
-    if slot > 1 {
-        return Err(Reject::Slot);
-    }
-    let mut out = Zeroizing::new(REFERENCE_TAG.to_vec());
-    out.extend_from_slice(&verified.tid());
-    out.extend_from_slice(&verified.effects().id());
-    out.push(slot);
-    Ok(out)
-}
-pub fn validate_reference(
-    bytes: &[u8],
-    verified: &native::public::Verified,
-    slot: u8,
-) -> Result<()> {
-    let expected = later_reference(verified, slot)?;
-    if bytes != expected.as_slice() {
-        return Err(Reject::FinalReference);
-    }
-    Ok(())
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Purpose {
@@ -330,7 +67,8 @@ pub struct Context {
 }
 impl Context {
     pub fn new(
-        policy: &native::public::Policy,
+        context: &PaymentContext,
+        genesis: [u8; 32],
         purpose: Purpose,
         role: u8,
         generation: u64,
@@ -342,10 +80,10 @@ impl Context {
             return Err(Reject::Generation);
         }
         Ok(Self {
-            network: policy.context.network_id,
-            config: policy.context.config_hash,
-            profile: policy.context.profile_id,
-            genesis: policy.genesis,
+            network: context.network_id,
+            config: context.config_hash,
+            profile: context.profile_id,
+            genesis,
             purpose,
             role,
             generation,
@@ -360,16 +98,6 @@ impl Context {
         info.push(self.role);
         info.extend_from_slice(&self.generation.to_le_bytes());
         info
-    }
-    fn matches(&self, v: &native::public::Verified, expected: &Expected) -> bool {
-        let e = v.effects();
-        self.purpose == Purpose::Note
-            && self.role == expected.role
-            && self.generation == expected.generation
-            && self.network == e.header[2..34]
-            && self.config == e.header[34..66]
-            && self.profile == e.header[66..98]
-            && self.genesis == e.genesis
     }
 }
 
@@ -538,18 +266,41 @@ pub fn open(key: &DeliveryKey, bytes: &[u8], context: &Context) -> Result<Zeroiz
         Err(_) => Err(Reject::Open),
     }
 }
-pub fn receive_note(
-    key: &DeliveryKey,
-    bytes: &[u8],
-    context: &Context,
-    verified: &native::public::Verified,
-    expected: &Expected,
-    owner: &FullViewingKey,
-) -> Result<PrivateValidation> {
-    let plaintext = open(key, bytes, context)?;
-    let package = Package::decode(&plaintext)?;
-    if !context.matches(verified, expected) {
-        return Err(Reject::Context);
+
+#[cfg(test)]
+mod retained_context_tests {
+    use super::*;
+    #[test]
+    fn retained_delivery_context_keeps_exact_info_and_hpke_bindings() {
+        let payment = PaymentContext {
+            network_id: [1; 32],
+            config_hash: [2; 32],
+            profile_id: [3; 32],
+            fee: 0,
+        };
+        let context = Context::new(&payment, [4; 32], Purpose::Note, 1, 2).unwrap();
+        let mut expected = b"CEC-PNDR-S06-INFO\x01".to_vec();
+        for field in [[1; 32], [2; 32], [3; 32], [4; 32]] {
+            expected.extend(field);
+        }
+        expected.extend([1, 1]);
+        expected.extend(2_u64.to_le_bytes());
+        assert_eq!(context.info().as_slice(), expected);
+        assert_eq!(expected.len(), INFO_LEN);
+        let key = DeliveryKey::generate().unwrap();
+        let plaintext = [0x53; PACKAGE_LEN];
+        let frame = seal(key.public_key(), &plaintext, &context).unwrap();
+        assert_eq!(frame.len(), NOTE_FRAME_LEN);
+        assert_eq!(open(&key, &frame, &context).unwrap().as_slice(), plaintext);
+        assert!(
+            open(
+                &key,
+                &frame,
+                &Context::new(&payment, [4; 32], Purpose::Note, 1, 3).unwrap()
+            )
+            .is_err()
+        );
+        assert!(Context::new(&payment, [4; 32], Purpose::Note, 0, 2).is_err());
+        assert!(Context::new(&payment, [4; 32], Purpose::Note, 1, 0).is_err());
     }
-    import_package(&package, verified, expected, owner)
 }

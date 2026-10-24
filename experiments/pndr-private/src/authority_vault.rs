@@ -171,15 +171,13 @@ impl Enrollment {
     }
     pub(crate) fn delivery_context(&self, generation: u64) -> Result<super::Context> {
         super::Context::new(
-            &cec_crypto::pndr_private::public::Policy {
-                context: cec_crypto::PaymentContext {
-                    network_id: self.network,
-                    config_hash: self.config,
-                    profile_id: self.profile,
-                    fee: 0,
-                },
-                genesis: self.genesis,
+            &cec_crypto::PaymentContext {
+                network_id: self.network,
+                config_hash: self.config,
+                profile_id: self.profile,
+                fee: 0,
             },
+            self.genesis,
             super::Purpose::Note,
             1,
             generation,

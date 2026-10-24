@@ -28,7 +28,7 @@ use orchard::{
     tree::MerkleHashOrchard,
     value::{NoteValue, ValueCommitment},
 };
-use rand_core::{OsRng, RngCore as _};
+use rand_core::OsRng;
 use rand_core_10::{CryptoRng, Rng, UnwrapErr};
 use sha2::{Digest, Sha256};
 use std::{sync::Arc, time::Instant};
@@ -1247,6 +1247,3 @@ pub use tree::{CommitmentTree, TreeWorkSnapshot};
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod pndr_split_tests;

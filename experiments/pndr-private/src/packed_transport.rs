@@ -131,8 +131,7 @@ impl PackedContent {
             pieces: self.meta.pieces as u64,
         })
     }
-    /// P2 v1 and distinct joint v2 streams retain their original framing verbatim.
-    /// Joint root creation below accepts only v2; this utility changes no P2 codec.
+    /// Joint v2 streams retain their original framing verbatim.
     pub fn pack(stream: &[u8], owner_ciphertext: &[u8]) -> Result<Self> {
         need(
             !owner_ciphertext.is_empty() && owner_ciphertext.len() <= OWNER_CAP,
@@ -143,10 +142,7 @@ impl PackedContent {
         PortableArchive::decode(owner_ciphertext)?;
         let mut r = Reader::new(stream);
         let tag = r.array::<9>()?;
-        need(
-            tag == *b"PNDRS12J\x01" || tag == *b"PNDRS12J\x02",
-            Error::Encoding,
-        )?;
+        need(tag == *b"PNDRS12J\x02", Error::Encoding)?;
         let mut frames = Vec::new();
         loop {
             let n = u32_at(&mut r)?;
@@ -568,10 +564,7 @@ fn unpack(objects: &[Vec<u8>]) -> Result<(Vec<u8>, Vec<u8>, Vec<Record>, Metadat
         let owner_hash = r.array()?;
         let stream_hash = r.array()?;
         let tag = r.array::<9>()?;
-        need(
-            tag == *b"PNDRS12J\x01" || tag == *b"PNDRS12J\x02",
-            Error::Encoding,
-        )?;
+        need(tag == *b"PNDRS12J\x02", Error::Encoding)?;
         need(u32_at(&mut r)? == 0, Error::Encoding)?;
         zeros(&mut r, 23)?;
         need(

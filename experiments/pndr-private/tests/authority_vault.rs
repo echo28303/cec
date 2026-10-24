@@ -3,6 +3,7 @@
 #[allow(dead_code)]
 #[path = "../src/lib.rs"]
 mod subject;
+// Keep crate-qualified current dependencies in this private-seam test crate.
 use cec_crypto::{FullViewingKey, SpendingKey};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
@@ -16,6 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 use subject::authority_vault::*;
+use subject::{authority_vault, contacts, nd1};
 use zeroize::{Zeroize, Zeroizing};
 
 const CASES: [&str; 32] = [

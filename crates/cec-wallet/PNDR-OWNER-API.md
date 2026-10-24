@@ -104,7 +104,8 @@ payment for the same verifier, exact bytes, context and genesis. Canonical
 profile parsing and current anchor membership still run on every call. This
 caches no finality or eligibility verdict: recipient availability still checks
 the actual imported note, native position, ownership, current witness, spending,
-seals, locks and selected head each time; Legacy delivery keeps its existing path.
+seals, locks and selected head each time. Supported retained envelope versions
+remain exact-byte delivery data; they do not enable old wallet decoding.
 
 After reopening, an explicit identical Confirm can request a guarded continuation
 of a fully signed, unapplied operation from its authenticated bootstrap or

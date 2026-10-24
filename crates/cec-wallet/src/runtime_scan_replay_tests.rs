@@ -4,7 +4,7 @@
 use super::*;
 use crate::runtime_actor::{ActorReport, RuntimeActor};
 use crate::runtime_ipc::ActorMessage;
-use std::sync::{mpsc, Condvar};
+use std::sync::{Condvar, mpsc};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -130,8 +130,8 @@ impl ScanPlan {
             ),
             "SCAN_PUBLIC_GENESIS",
         ));
-        let mut legacy = must(
-            Wallet::create(
+        let setup = must(
+            crate::wallet_setup::WalletSetup::create(
                 &wallet,
                 &keyring,
                 genesis.ledger().context().network,
@@ -139,16 +139,8 @@ impl ScanPlan {
             ),
             "SCAN_FRESH_UNFUNDED_WALLET",
         );
-        let address = must(legacy.receiver(), "SCAN_FRESH_RECEIVER");
-        must(
-            legacy.initialize_genesis(
-                &genesis.crypto(),
-                genesis.ledger(),
-                genesis.ledger().genesis_hash(),
-            ),
-            "SCAN_FRESH_GENESIS_SCAN",
-        );
-        drop(legacy);
+        let address = must(setup.receiver(), "SCAN_FRESH_RECEIVER");
+        drop(setup);
         Fixture {
             config,
             genesis,
@@ -875,8 +867,8 @@ fn genuine_warm_public_sync_decomposes_exact_signed_prefix() {
             && prime_fixture.address != warm_fixture.address,
         "WARM_FRESH_DISTINCT_PRIVATE_STATES",
     );
-    // Only public genesis/crypto is shared. Both distinct wallets are migrated
-    // to the identical source before either scan can advance its public head.
+    // Only public genesis/crypto is shared. Both distinct wallets initialize
+    // directly at the identical source before either scan advances its public head.
     warm_fixture.genesis = prime_fixture.genesis.clone();
     let mut warm_prepared = warm_fixture.migrate_at_height(plan.measured_source_height);
     let (prime, prime_backend) = run_sync_cost_retained(

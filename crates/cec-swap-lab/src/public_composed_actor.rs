@@ -425,10 +425,20 @@ fn genuine_actor_eth_scope_excludes_sync_and_releases_original_ownership() -> Re
         chain.borrow_mut().publish(),
         "ACTOR_FIXTURE_FRESH_UNFUNDED_PUBLICATION",
     )?;
+    // Select the newly authenticated public prefix through the current wallet
+    // before warm actor admission; startup never overrides a protected root.
+    for (wallet, role) in wallets
+        .iter_mut()
+        .zip([Role::CecContributor, Role::ExternalContributor])
+    {
+        stage(
+            chain.borrow().synchronize(wallet, role),
+            "ACTOR_FIXTURE_CURRENT_PREFIX_SELECTION",
+        )?;
+    }
     let paths = chain.borrow().role(Role::ExternalContributor).clone();
-    // Joint migration is startup work, completed before this role declares its
-    // original budget baseline. The same selected private head is subsequently
-    // advanced by genuine runtime Sync, never by a legacy wallet consumer.
+    // Current initialization settles before this role declares its original
+    // budget. The same selected head advances through genuine runtime Sync.
     drop(wallets);
     let history = OwnedSignedHistory::start(paths.history.clone(), admission_height)?;
     let mut configuration: serde_json::Value = serde_json::from_slice(&fs::read(&paths.config)?)?;
@@ -442,15 +452,8 @@ fn genuine_actor_eth_scope_excludes_sync_and_releases_original_ownership() -> Re
     let ipc_directory = OwnedIpcDirectory::fresh()?;
     let socket = ipc_directory.0.join("actor.sock");
     let mut runtime = OwnedRuntime(Some(stage(
-        environment.start(
-            &paths.config,
-            &socket,
-            RuntimeOpenOptions {
-                migrate_legacy: true,
-                offline_height: Some(admission_height),
-            },
-        ),
-        "ACTOR_ORIGINAL_UNFUNDED_JOINT_MIGRATION",
+        environment.start(&paths.config, &socket, RuntimeOpenOptions::default()),
+        "ACTOR_ORIGINAL_UNFUNDED_JOINT_STARTUP",
     )?));
     runtime_ipc::call(&socket, TypedRuntimeCommand::Pause)?;
     let startup = runtime_ipc::call(&socket, TypedRuntimeCommand::Status)?;
@@ -941,7 +944,7 @@ fn genuine_actor_eth_scope_excludes_sync_and_releases_original_ownership() -> Re
         }))?,
     )?;
     // Restore the original authenticated adapter journal and certificates;
-    // only the native frontend changes after the original wallet migration.
+    // only the native frontend changes after the original current-wallet initialization.
     let (persistence, retained) = stage(
         PublicAdapterPersistence::open(
             &paths.root.join("actor-public-eth"),
@@ -1157,7 +1160,7 @@ fn genuine_actor_eth_scope_excludes_sync_and_releases_original_ownership() -> Re
     fs::write(
         root.join("actor-scope-measurement.json"),
         serde_json::to_vec(
-            &serde_json::json!({"result":"PASS_LOCAL_ACTOR_COMPONENT","role_authority_inventory":super::public_composed::role_authority_evidence(&budget)?,"first_financial_observation_declared_seconds":FIRST_FINANCIAL_OBSERVATION_SECONDS,"first_financial_observation_actual_seconds":first_financial_elapsed,"joint_migration_before_admission":true,"signed_history_http_requests":history.requests.load(Ordering::Relaxed),"native_clock_maturation_wait_ms":maturation_waited_ms,"genuine_ipc":true,"canceled_late_census":true,"sync_excluded":true,"scope_lease_restart":true,"original_cache_refusal_before_signing":true,"expired_permit_refusal_before_signing":true,"eth_raw_submissions":1,"scope":"genuine wallet actor ownership/signing at declared60s cadence with owned loopback EVM; synthetic Sepolia identity/finality; no30s monitor/full-history claim; public execution disabled"}),
+            &serde_json::json!({"result":"PASS_LOCAL_ACTOR_COMPONENT","role_authority_inventory":super::public_composed::role_authority_evidence(&budget)?,"first_financial_observation_declared_seconds":FIRST_FINANCIAL_OBSERVATION_SECONDS,"first_financial_observation_actual_seconds":first_financial_elapsed,"joint_initialization_before_admission":true,"signed_history_http_requests":history.requests.load(Ordering::Relaxed),"native_clock_maturation_wait_ms":maturation_waited_ms,"genuine_ipc":true,"canceled_late_census":true,"sync_excluded":true,"scope_lease_restart":true,"original_cache_refusal_before_signing":true,"expired_permit_refusal_before_signing":true,"eth_raw_submissions":1,"scope":"genuine wallet actor ownership/signing at declared60s cadence with owned loopback EVM; synthetic Sepolia identity/finality; no30s monitor/full-history claim; public execution disabled"}),
         )?,
     )?;
     Ok(())

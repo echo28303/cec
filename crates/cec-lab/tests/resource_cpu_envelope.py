@@ -193,12 +193,13 @@ class CpuEnvelope(unittest.TestCase):
         lab = load_script('cec-lab')
         input_path = Path(self.temp.name) / 'input.json'
         input_path.write_text(json.dumps(dict(local=dict(initializer_proof_threads=8))))
-        args = mock.Mock(input=input_path,generator='/public/generator',artifact_build=None,
+        args = mock.Mock(input=input_path,generator='/public/generator',artifact_build=None,private_api_unix_root=None,
                          artifact_store=Path(self.temp.name)/'store',resource_config=None,
                          run_dir=ROOT/'.local/envelope-inert-test')
         with mock.patch.object(lab,'reference_guard_candidate',return_value=(None,{})), \
-             mock.patch.object(lab,'reference_profile_identity',return_value=({},[],b'')), \
+             mock.patch.object(lab,'reference_profile_identity',return_value=({},dict(binary_sha256='00'*32),b'')), \
              mock.patch.object(policy,'load_policy',return_value=self.snapshot), \
+             mock.patch.object(lab,'validated_local_plan',return_value=(dict(local=dict(initializer_proof_threads=8)),{})), \
              mock.patch.object(lab,'apply_cpu_envelope',side_effect=lab.LabError('RESOURCE_ENVELOPE_APPLY_UNAVAILABLE')), \
              mock.patch.object(lab,'new_directory') as create, mock.patch.object(lab,'command') as command:
             with self.assertRaisesRegex(lab.LabError,'APPLY_UNAVAILABLE'):
@@ -258,11 +259,12 @@ class CpuEnvelope(unittest.TestCase):
         lab = load_script('cec-lab')
         changed = copy.deepcopy(self.snapshot)
         changed['config_sha256'] = 'f'*64
-        args = mock.Mock(generator='/public/generator',artifact_build=None,
+        args = mock.Mock(generator='/public/generator',artifact_build=None,input=self.path,
                          artifact_store=Path(self.temp.name)/'store',resource_config=None,
                          expected_resource_policy=self.snapshot)
         with mock.patch.object(lab,'reference_guard_candidate',return_value=(None,{})), \
-             mock.patch.object(lab,'reference_profile_identity',return_value=({},[],b'')), \
+             mock.patch.object(lab,'reference_profile_identity',return_value=({},dict(binary_sha256='00'*32),b'')), \
+             mock.patch.object(lab,'validated_local_plan',return_value=(dict(local=dict(initializer_proof_threads=8)),{})), \
              mock.patch.object(policy,'load_policy',return_value=changed), \
              mock.patch.object(lab,'new_directory') as create, mock.patch.object(lab,'command') as command:
             with self.assertRaisesRegex(lab.LabError,'CONFIG_CHANGED_DURING_LAUNCH'):
@@ -270,11 +272,12 @@ class CpuEnvelope(unittest.TestCase):
         create.assert_not_called()
         command.assert_not_called()
 
-    def test_frozen_workload_guard_preserves_legacy_and_checks_existing_children(self):
+    def test_workload_guard_refuses_missing_envelope_and_checks_existing_children(self):
         lab = load_script('cec-lab')
-        legacy = mock.Mock(manifest=dict(immutable_files_sha256={}))
+        unsupported = mock.Mock(manifest=dict(immutable_files_sha256={}))
         with mock.patch.object(lab,'read_json') as read:
-            lab.Run.enforce_workload_envelope(legacy)
+            with self.assertRaisesRegex(lab.LabError,'RESOURCE_ENVELOPE_REQUIRED'):
+                lab.Run.enforce_workload_envelope(unsupported)
         read.assert_not_called()
         run = mock.Mock(manifest=dict(immutable_files_sha256={'cpu-envelope.json':'a','resource-policy.json':'b'}),
                         path=Path(self.temp.name))

@@ -22,10 +22,13 @@ target/release/cec-lab report --run-dir .local/runs/example
 target/release/cec-lab stop --run-dir .local/runs/example
 ```
 
-`scripts/cec-lab` provides the same commands. A generated run keeps frozen copies
-of the native engine, observer, node, wallet, generator and Python drivers under
-`bin/`. For later use after workspace upgrades, invoke the run's own
-`RUN/bin/cec-lab` and `RUN/bin/cec-wallet`; they preserve its exact build/profile.
+`scripts/cec-lab` provides the same commands. The compiled launcher authenticates
+and holds the maintained driver for every command; it never dispatches a sibling
+historical driver. A generated run pins immutable native engine, observer, node,
+wallet, generator and Python driver artifacts under `bin/`. Current operation
+requires the run's exact active profile, network identity, reviewed native guard
+and resource envelope. Retired experiments remain historical evidence; this
+checkout does not promise their executable compatibility.
 Runtime paths are absolute. Each new run gets fresh separate CEC voting, native
 CometBFT voting/P2P, libp2p transport and wallet keys. A new run directory must be
 new or empty, owner-only, and inside this repository's ignored `.local` tree.
@@ -41,8 +44,8 @@ and every other validator's native P2P node ID and actual loopback RPC address.
 A one-validator run has an empty source list. The driver derives this map from
 the same complete roster used for native provisioning and configuration, rejects
 duplicates, and rechecks the hashed map before a signing launch. This is a fixed
-source configuration, not peer discovery. Current driver upgrades do not migrate
-historical runs: operate those with their retained frozen drivers and binaries.
+source configuration, not peer discovery. Current driver upgrades neither
+migrate historical runs nor reconstruct private signing state.
 
 The separate native synchronization experiment can generate a fresh four-validator
 run with `init --native-peer-proxies`. This is a finite lab option; it does not
@@ -74,8 +77,16 @@ consensus limits and local timers/resources. It is not the specification's
 original resolved schema as `resolved-network-input.json`, using fresh generated
 keys and native receivers. The unmodified copied schema and its original SHA-256
 are retained under `schemas/`. Both the plan and resolved receiver/allocation
-links remain private and are excluded from reports. Local timers, worker budgets
-and endpoint choices never enter the signed CEC descriptor.
+links remain private and are excluded from reports. The generator's read-only
+`__plan INPUT` query validates and normalizes the plan before run creation,
+resource-affinity changes or key provisioning; the retired output-path argument
+is refused. Local timers and worker budgets remain operational settings.
+
+Four- and nine-validator development configurations use this same checked plan
+schema and derive exact rosters, quorum, genesis and endpoint bindings through
+the common initializer. The explicit PNDR local authorization currently admits
+four validators only; S28 must rebind its nine-validator source/artifacts and
+satisfy its authority gates before execution. Cleanup grants no S28 execution.
 
 The sample selects four validators, fee one atomic unit, two 100-unit genesis
 notes each for Alice and Bob, and an initially unfunded recipient. Its fifteen-second
@@ -86,12 +97,12 @@ two wallet proof threads, one proof/verification/collector worker and one Go
 worker per validator, with bounded queues. Change `validator_count` to one or
 `mode` to `bft-control` in a new plan for the corresponding independent network.
 These are experiment choices, not protocol constants. The generator has declared
-operational caps of 16 validators, 200 wallets, 256 allocated outputs, 16 MiB
-checkpoint data, 4096 replay heights and 256 MiB public history per observer.
+operational caps of 16 validators, 2048 wallets, 2048 allocated outputs, 16 MiB
+checkpoint data, 4096 replay heights and 1 GiB public history per observer.
 All native/protocol size, amount, quorum, key, certificate and capacity rules
 are independently enforced by the common libraries. A plan must also fit the
 declared aggregate worker budget; not every combination of upper bounds fits.
-The 200-wallet bound supports 100 funded sender wallets and 100 initially
+The wallet bound supports 1000 funded sender wallets and 1000 initially
 unfunded receiver wallets in one fresh development network. Names such as `S001`
 and `R001` are accepted, must be unique, and do not share seeds or storage.
 
@@ -100,9 +111,13 @@ canonical absolute private directory (mode `0700`) before initialization. The
 generator creates a new mode-`0600` `generation-timings.json` there after successful
 generation; it refuses an existing file. This private file contains aggregate
 wallet/output counts and `CLOCK_MONOTONIC` nanosecond start/end/duration values
-for wallet creation (including funded receiver issuance), genesis funding
-(native proof construction and normal ledger validation), and genesis scan
-(verified initialization of every wallet). It contains no wallet names, receiver
+for purpose-tagged seed setup (including reserved distinct allocation receivers),
+genesis funding (native proof construction and normal ledger validation), and
+direct current wallet initialization. The generator records the last phase as
+pending until the orchestrator assembles the native genesis and completes every
+`runtime-initialize --offline-height 0` call; it then records their measured
+monotonic interval. Explicit PNDR owner initialization is deferred and is never
+reported as a completed scan by this generator. It contains no wallet names, receiver
 mapping, keys or note data. These phase timings exclude build, profile checking,
 validator provisioning, later file/config setup and network startup, and they
 are development measurements rather than acceptance-campaign results.
@@ -111,8 +126,10 @@ Wallet seeds, notes and operation journals are persisted by the established age
 wallet implementation, with separate owner-only plaintext wrapping identities
 under `keyrings/`. No plaintext spending-key fixture format is used. The separate
 keyrings do not protect against a compromised host, copying both locations, or
-memory/swap access. Receiver issuance and the verified genesis scan are persisted
-before initialization succeeds. `wallet-configs/NAME.json` is directly usable
+memory/swap access. The complete receiver range is reserved before allocation addresses are exposed.
+For ordinary development configurations, direct Joint creation and its verified
+genesis scan finish before initialization succeeds. PNDR owner setup explicitly
+finalizes its current seed enrollment through the owner initialization path. `wallet-configs/NAME.json` is directly usable
 with the wallet CLI, including an initially unfunded receiver wallet.
 
 ```text

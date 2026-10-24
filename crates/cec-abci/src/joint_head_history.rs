@@ -85,7 +85,7 @@ impl OpenedHistoryRecovery {
             };
         let old = match &inner.selected {
             Selected::Joint(old, _) => old,
-            _ => return Err(Error::MigrationRequired),
+            _ => return Err(Error::InitializationRequired),
         };
         if head.private_kind != 2
             || head.previous_head != inner.selected_hash
@@ -160,7 +160,7 @@ impl OpenedHistoryRecovery {
         self.scope.check()?;
         let (head, record) = match &self.inner.selected {
             Selected::Joint(h, r) => (h, r),
-            _ => return Err(Error::MigrationRequired),
+            _ => return Err(Error::InitializationRequired),
         };
         let mut metadata = Vec::new();
         for (id, limit) in [

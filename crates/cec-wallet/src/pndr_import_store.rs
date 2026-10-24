@@ -470,37 +470,22 @@ pub(super) fn fixture_frame(
     bytes[18..22].copy_from_slice(&ciphertext.to_be_bytes());
     bytes
 }
-#[cfg(test)]
+#[cfg(all(test, feature = "pndr-send-candidate"))]
 mod retention_policy_tests {
     use super::*;
     use cec_crypto::pndr_nd1::{EnvelopePolicy, Purpose};
-    use std::{fs, os::unix::fs::DirBuilderExt};
     #[test]
+    #[ignore = "S27b fresh scratch and existing genuine offline signed fixture required"]
     fn actual_retention_accepts_matched_legacy_and_padded_pairs_and_reopens() {
-        for policy in [EnvelopePolicy::Legacy, EnvelopePolicy::PaddedV2] {
-            let mut nonce = [0; 16];
-            OsRng.try_fill_bytes(&mut nonce).unwrap();
-            let root =
-                std::env::temp_dir().join(format!("cec-nd1-retention-{}", hex::encode(nonce)));
-            fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
-            let mut store = WalletStore::create(
-                &root.join("wallet"),
-                &root.join("keyring"),
-                [9; 32],
-                [1; 32],
-                [2; 32],
-                Some(BindingData {
-                    config: [3; 32],
-                    genesis: [4; 32],
-                    fee: 7,
-                }),
-                true,
-                Admission {
-                    ordinary_active: 4,
-                    recovery_reserve: 2,
-                },
-            )
-            .unwrap();
+        let fixture = crate::pndr_current_state_tests::load().expect("RETENTION_CURRENT_FIXTURE");
+        for (name, policy) in [
+            ("original-policy", EnvelopePolicy::Legacy),
+            ("padded-policy", EnvelopePolicy::PaddedV2),
+        ] {
+            let receiver = fixture.fresh(name, 2, 3).expect("RETENTION_CURRENT_JOINT");
+            let root = receiver.root;
+            let mut store = receiver.wallet.store;
+            drop(receiver.view);
             let frame = fixture_frame(policy, Purpose::Note, 1);
             let reference = fixture_frame(policy, Purpose::LaterReference, 2);
             let sequence = store
@@ -561,13 +546,15 @@ mod retention_policy_tests {
             assert_eq!(store.generation(), generation);
             assert_eq!(store.pndr_progress().unwrap().delivered, 1);
             drop(store);
-            let mut reopened = WalletStore::open(
+            let (wallet, view) = crate::pndr_import_history::reopen(
                 &root.join("wallet"),
                 &root.join("keyring"),
-                [1; 32],
-                [2; 32],
+                &fixture.genesis,
+                &root.join("public-pages"),
             )
-            .unwrap();
+            .expect("RETENTION_CURRENT_REOPEN");
+            let mut reopened = wallet.store;
+            drop(view);
             let retained = reopened.pndr_delivery(sequence).unwrap();
             assert_eq!(retained.frame, frame);
             assert_eq!(retained.reference.as_deref(), Some(reference.as_slice()));
@@ -577,7 +564,6 @@ mod retention_policy_tests {
                     == ImportDisposition::Pending
             );
             drop(reopened);
-            fs::remove_dir_all(root).unwrap();
         }
     }
 }

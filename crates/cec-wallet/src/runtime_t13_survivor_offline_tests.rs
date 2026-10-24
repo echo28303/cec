@@ -3,7 +3,7 @@ use super::*;
 use crate::wallet_store::CurrentState;
 use cec_core::{
     certificate::{Certificate, Receipt, Vote},
-    wire::{put_bytes, Phase},
+    wire::{Phase, put_bytes},
 };
 use cec_crypto::{Anchor, NativeCrypto, PaymentOutput, SpendInput, SpendingKey};
 use cec_ledger::Ledger;
@@ -879,19 +879,8 @@ fn authenticated_offline_invalidated_child_survivor_dummy() {
     new_dir(&p.evidence_directory);
     let g = p.genesis();
     let keys = fixture_keys(&p);
-    let (fvk, sk, address) = {
-        let mut w = checked(
-            Wallet::open(&p.sender_wallet(), &p.sender_keyring()),
-            "T13_ORIGINAL_LEGACY_OWNER",
-        );
-        let fvk = checked(w.viewing_key(), "T13_ORIGINAL_VIEWING_KEY");
-        let sk = checked(
-            SpendingKey::from_zip32_seed(&w.disk.seed, 1, zip32::AccountId::ZERO),
-            "T13_ORIGINAL_SPENDING_KEY",
-        );
-        let a = checked(w.receiver(), "T13_ORIGINAL_RECEIVER");
-        (fvk, sk, a)
-    };
+    initialize_batch_one(&p, &g);
+    let (fvk, sk, address, _) = pristine_current(&p, &g);
     let sink = checked(
         String::from_utf8(read600(
             &p.fixture_directory.join("t13-sink-address.private"),
@@ -903,7 +892,6 @@ fn authenticated_offline_invalidated_child_survivor_dummy() {
         &p.evidence_directory.join("t13-self-address.private"),
         address.as_bytes(),
     );
-    migrate_batch_one(&p, &g);
     let _ = snapshot(&p, &g, "private-initial-authority");
     let initial = full(&p, &g, 3);
     let notes = expected_notes(&initial, &fvk);
@@ -1259,7 +1247,6 @@ fn validate_accounting(
         need(
             birth["id"] == json!(id)
                 && birth["done"] == 0
-                && birth["legacy"] == false
                 && birth["recovery"] == json!(parent.is_some())
                 && birth["recovery_root"] == json!(parent.map(|p| owner[&p])),
             "T13_FULL_CREDIT_AUTHORIZATION",
@@ -1315,14 +1302,10 @@ fn validate_accounting(
             "T13_FULL_COMPLETION_CONSERVATION",
         );
     }
-    for field in [
-        "legacy_obligation_highwater",
-        "emergency_object_highwater",
-        "emergency_head_highwater",
-    ] {
+    for field in ["emergency_object_highwater", "emergency_head_highwater"] {
         need(
             m[field] == initial.metadata["completion"][field],
-            "T13_FULL_EMERGENCY_LEGACY_ACCOUNTING",
+            "T13_FULL_EMERGENCY_ACCOUNTING",
         );
     }
     need(
@@ -1358,8 +1341,7 @@ fn validate_accounting(
             budget["root"] == json!(id)
                 && budget["assigned"] == json!(assigned)
                 && budget["drawn"] == json!(descendants.len())
-                && budget["closed"] == json!(closed)
-                && budget["legacy"] == false,
+                && budget["closed"] == json!(closed),
             "T13_FULL_BACKED_CANDIDATE_HIGHWATER",
         );
         for (k, field) in ["unit_objects", "unit_heads"].iter().enumerate() {
@@ -1399,7 +1381,6 @@ fn validate_accounting(
                 row["root"] == json!(id)
                     && row["total"] == total
                     && row["added"] == total - prev
-                    && row["legacy"] == false
                     && row["objects"]
                         == budget["unit_objects"].as_u64().unwrap() * u64::from(total - prev)
                     && row["heads"]
@@ -1801,11 +1782,12 @@ fn validate_intents(
             need(
                 witness["position"] == path.position()
                     && witness["siblings"]
-                        == json!(path
-                            .auth_path()
-                            .iter()
-                            .map(|n| n.to_bytes())
-                            .collect::<Vec<_>>()),
+                        == json!(
+                            path.auth_path()
+                                .iter()
+                                .map(|n| n.to_bytes())
+                                .collect::<Vec<_>>()
+                        ),
                 "T13_FULL_RETAINED_WITNESS_BYTES",
             );
         }
@@ -1917,7 +1899,7 @@ fn validate_census(
             "T13_COMPLETE_FAMILY_CENSUS",
         );
     }
-    let allowed: [&[u8]; 50] = [
+    let allowed: [&[u8]; 48] = [
         b"p/blob/",
         b"p/chunk/",
         b"p/candidate/",
@@ -1928,8 +1910,6 @@ fn validate_census(
         b"p/event/",
         b"p/intent/",
         b"p/intent-seq/",
-        b"p/legacy-converted",
-        b"p/legacy-exact-source",
         b"p/lineage/",
         b"p/note/",
         b"p/note-nullifier/",
@@ -1973,7 +1953,19 @@ fn validate_census(
         s.rows
             .keys()
             .all(|k| allowed.iter().any(|p| k.starts_with(p)))
-            && s.metadata.as_object().unwrap().len() == 23,
+            && s.metadata.as_object().unwrap().len() == 31
+            && [
+                "swap_scan_count",
+                "swap_credit_objects",
+                "swap_credit_heads",
+                "swap_count",
+                "native_control_count",
+                "native_control_objects",
+                "native_control_heads",
+            ]
+            .iter()
+            .all(|field| s.metadata[*field] == 0)
+            && s.metadata["native_control_counts"] == json!([0, 0, 0, 0]),
         "T13_NO_UNHANDLED_PRIVATE_RECORD",
     );
     let mut value_rows = 0;
@@ -2083,11 +2075,13 @@ fn validate_blob_closure(
     initial: &Snapshot,
     authorized: &[(Id, Option<Id>, Vec<Id>, Zeroizing<Vec<u8>>)],
 ) {
-    let mut references = vec![initial
-        .rows
-        .get(b"p/legacy-exact-source".as_slice())
-        .unwrap()[2]
-        .clone()];
+    // Direct current initialization retains no converted source-wallet blob.
+    // Every retained blob must be reachable from current financial history.
+    need(
+        rows(initial, b"p/blob/").count() == 0 && rows(initial, b"p/chunk/").count() == 0,
+        "T13_CURRENT_INITIAL_BLOB_ABSENCE",
+    );
+    let mut references = Vec::new();
     for (tx, _, _, _) in authorized {
         references.push(row(s, b"p/op/", tx)["bytes"].clone());
     }
@@ -2127,7 +2121,10 @@ fn validate_events(
     authorized: &[(Id, Option<Id>, Vec<Id>, Zeroizing<Vec<u8>>)],
     expected_note_ids: &[Id],
 ) {
-    let mut expected = Vec::new();
+    let mut external_used = [0u8; 11];
+    external_used[0] = 1;
+    let mut expected =
+        vec![json!({"kind":"Counter","data":{"internal":false,"used":external_used}})];
     let mut counter: [u8; 11] =
         serde_json::from_value(initial.metadata["next_change"].clone()).unwrap();
     for nf in expected_note_ids {

@@ -4,13 +4,13 @@
 //! wallet/keyring throughout; no snapshot import, copied wallet or head reset.
 //! This does not qualify M6 automatic recovery or T06 after-submit/before-reply.
 use crate::{
+    PaymentRequest,
     cli::Config,
     indexed_store::{Failpoint, IndexedStore},
     runtime_client::RuntimeClient,
     runtime_daemon::{RuntimeEnvironment, RuntimeOpenOptions},
     wallet_store::{Metadata, WalletStore},
     wallet_v2::{CommandStatus, ReservedSend, WalletV2},
-    PaymentRequest, Wallet,
 };
 use cec_abci::{
     genesis::ApplicationGenesis,
@@ -36,7 +36,7 @@ use std::{
     },
     path::{Component, Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{atomic::AtomicBool, Arc},
+    sync::{Arc, atomic::AtomicBool},
     thread,
     time::{Duration, Instant},
 };
@@ -358,8 +358,16 @@ impl Plan {
         read600(&self.sender_keyring().join("current-head"), 4096)
     }
     fn store(&self, g: &ApplicationGenesis) -> WalletStore {
+        self.store_role(g, &self.sender_wallet(), &self.sender_keyring())
+    }
+    fn store_role(
+        &self,
+        g: &ApplicationGenesis,
+        wallet_dir: &Path,
+        keyring_dir: &Path,
+    ) -> WalletStore {
         let wallet = checked(
-            read600(&self.sender_keyring().join("llwr-wallet-id"), 32).try_into(),
+            read600(&keyring_dir.join("llwr-wallet-id"), 32).try_into(),
             "CHILD_WALLET_ID",
         );
         let context = Context {
@@ -368,14 +376,9 @@ impl Plan {
             profile: g.ledger().context().profile,
             genesis: g.ledger().genesis_hash(),
         };
-        let root = self.sender_wallet().join("indexed-objects-v2");
+        let root = wallet_dir.join("indexed-objects-v2");
         let head = checked(
-            OpenedJointHead::open(
-                &self.sender_keyring(),
-                &root.join("objects"),
-                context,
-                wallet,
-            ),
+            OpenedJointHead::open(keyring_dir, &root.join("objects"), context, wallet),
             "CHILD_REAL_SOLE_WRITER_REQUIRED",
         );
         checked(
@@ -710,32 +713,36 @@ fn retained_b1_n4_child_store_six_sigkill_boundaries() {
         "CHILD_ORIGINAL_HEAD_BINDING_NO_RESET",
     );
     new_dir(&p.evidence_directory);
-    // Both actual legacy opens acquire their real sole-writer locks. No
-    // advisory caller assertion substitutes for this ownership boundary.
-    let mut recipient = checked(
-        Wallet::open(&p.recipient_wallet(), &p.recipient_keyring()),
-        "CHILD_RECIPIENT_SOLE_WRITER",
-    );
+    let g = p.genesis();
+    // Each current Joint store acquires its real protected sole-writer lease.
+    // No caller assertion substitutes for this ownership boundary.
+    let mut recipient =
+        WalletV2::from_store(p.store_role(&g, &p.recipient_wallet(), &p.recipient_keyring()));
+    let recipient_metadata = checked(recipient.store.metadata(), "CHILD_RECIPIENT_METADATA");
     need(
-        !recipient.disk.seed_only_guard && recipient.disk.operations.is_empty(),
+        !recipient_metadata.seed_only_guard && recipient_metadata.operation_count == 0,
         "CHILD_UNTOUCHED_RECIPIENT_REQUIRED",
     );
     let address = checked(recipient.receiver(), "CHILD_ORIGINAL_RECIPIENT_ADDRESS");
     drop(recipient);
-    let sender = checked(
-        Wallet::open(&p.sender_wallet(), &p.sender_keyring()),
-        "CHILD_SENDER_SOLE_WRITER",
-    );
+    let mut sender = p.store(&g);
+    let sender_metadata = checked(sender.metadata(), "CHILD_SENDER_METADATA");
     need(
-        !sender.disk.seed_only_guard && sender.disk.operations.is_empty(),
+        !sender_metadata.seed_only_guard && sender_metadata.operation_count == 0,
         "CHILD_UNTOUCHED_SENDER_REQUIRED",
     );
     drop(sender);
-    let g = p.genesis();
     need(
         g.ledger().descriptor().recovery_v2_enabled() && g.ledger().payment_context().fee == 1,
         "CHILD_V2_NETWORK_REQUIRED",
     );
+    {
+        let (_, view) = p.wallet(&g);
+        need(
+            view.height() == p.height,
+            "CHILD_CURRENT_SELECTED_HEIGHT_REQUIRED",
+        );
+    }
     let environment = checked(
         RuntimeEnvironment::load_until(&p.sender_config.path, deadline()),
         "CHILD_RUNTIME_ENVIRONMENT",
@@ -755,13 +762,10 @@ fn retained_b1_n4_child_store_six_sigkill_boundaries() {
         environment.start_until(
             &p.sender_config.path,
             &socket,
-            RuntimeOpenOptions {
-                migrate_legacy: true,
-                offline_height: Some(p.height),
-            },
+            RuntimeOpenOptions::default(),
             deadline(),
         ),
-        "CHILD_ACTUAL_RUNTIME_MIGRATION",
+        "CHILD_ACTUAL_CURRENT_RUNTIME_REOPEN",
     );
     let client = checked(
         RuntimeClient::open(&socket, &client_dir),
@@ -773,7 +777,7 @@ fn retained_b1_n4_child_store_six_sigkill_boundaries() {
             && status.private_scan_height == p.height
             && !status.seed_only_guard
             && !status.contradiction_guard,
-        "CHILD_MIGRATION_FLOOR",
+        "CHILD_CURRENT_FLOOR",
     );
     checked(daemon.shutdown(), "CHILD_ACTOR_STOP");
     drop(client);

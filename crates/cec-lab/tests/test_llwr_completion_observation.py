@@ -174,7 +174,7 @@ class GenuineMetadataBoundaries(unittest.TestCase):
     """Actual configuration/runner guards; injected Store selects synthetic roles only."""
     def fixture(self,base):
         run=base/'run';run.mkdir();out=run/'evidence/healthy';out.mkdir(parents=True)
-        scenario=value();scenario.update(run_directory=str(run),output_directory=str(out),attempt_id='PUBLIC-OBSERVATION',runtime_build='d'*64,
+        scenario=value();scenario.update(schema=C.SCHEMA,run_directory=str(run),output_directory=str(out),attempt_id='PUBLIC-OBSERVATION',runtime_build='d'*64,
             source_sha256={'scripts/cec-llwr-benchmark-candidate.py':C.digest(ROOT/'scripts/cec-llwr-benchmark-candidate.py')})
         scenario_pin=put(base/'scenario.json',scenario)
         roles={}
@@ -225,6 +225,16 @@ class GenuineMetadataBoundaries(unittest.TestCase):
                 altered=copy.deepcopy(plan);altered.update(schema=R.SCHEMA);altered.pop('timing_policy')
                 path.unlink();put(path,altered)
                 with self.assertRaisesRegex(R.Refused,'DEADLINE_SCHEMA'):R.validate(path,S)
+                # A retired experiment header cannot select another controller
+                # branch even with freshly rebound fixture DATA pins.
+                current_scenario = C.read(config['scenario']['path'])
+                old = dict(current_scenario, schema='cec-llwr-retained-m4-controller-plan-v1')
+                p = Path(config['scenario']['path']); p.unlink(); config['scenario'] = put(p, old)
+                config_path.unlink(); put(config_path, config)
+                with self.assertRaisesRegex(F.Refused, 'NATIVE_CURRENT_SCENARIO_REQUIRED'):
+                    F.configuration(config_path, S)
+                p.unlink(); config['scenario'] = put(p, current_scenario)
+                config_path.unlink(); put(config_path, config)
                 # Re-pin wrong scenario data: this must fail canonical binding,
                 # not a stale outer digest or patched successful configuration.
                 scenario=C.read(config['scenario']['path']);scenario['completion_observation_durations']['controller_seconds']-=1

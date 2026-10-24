@@ -92,66 +92,80 @@ mod tests {
     #[test]
     fn observer_uses_exact_binary_role_not_immutable_map() {
         let run = Path::new("/run/fixture");
-        assert!(verify(
-            &fixture(),
-            run,
-            "native_observer",
-            &run.join("bin/cec-engine-observer"),
-            &"ab".repeat(32)
-        )
-        .is_ok());
-        assert!(verify(
-            &fixture(),
-            run,
-            "native_observer",
-            &run.join("bin/other"),
-            &"ab".repeat(32)
-        )
-        .is_err());
-        assert!(verify(
-            &fixture(),
-            run,
-            "native_observer",
-            &run.join("bin/cec-engine-observer"),
-            &"cd".repeat(32)
-        )
-        .is_err());
+        assert!(
+            verify(
+                &fixture(),
+                run,
+                "native_observer",
+                &run.join("bin/cec-engine-observer"),
+                &"ab".repeat(32)
+            )
+            .is_ok()
+        );
+        assert!(
+            verify(
+                &fixture(),
+                run,
+                "native_observer",
+                &run.join("bin/other"),
+                &"ab".repeat(32)
+            )
+            .is_err()
+        );
+        assert!(
+            verify(
+                &fixture(),
+                run,
+                "native_observer",
+                &run.join("bin/cec-engine-observer"),
+                &"cd".repeat(32)
+            )
+            .is_err()
+        );
     }
     #[test]
     fn immutable_inputs_keep_actual_pins_and_unknown_roles_refuse() {
         let run = Path::new("/run/fixture");
-        assert!(verify(
-            &fixture(),
-            run,
-            "engine_genesis_file",
-            &run.join("genesis.json"),
-            &"cd".repeat(32)
-        )
-        .is_ok());
-        assert!(verify(
-            &fixture(),
-            run,
-            "engine_genesis_file",
-            &run.join("genesis.json"),
-            &"ab".repeat(32)
-        )
-        .is_err());
-        assert!(verify(
-            &fixture(),
-            run,
-            "crypto_profile",
-            &run.join("missing"),
-            &"cd".repeat(32)
-        )
-        .is_err());
-        assert!(verify(
-            &fixture(),
-            run,
-            "source",
-            &run.join("genesis.json"),
-            &"cd".repeat(32)
-        )
-        .is_err());
+        assert!(
+            verify(
+                &fixture(),
+                run,
+                "engine_genesis_file",
+                &run.join("genesis.json"),
+                &"cd".repeat(32)
+            )
+            .is_ok()
+        );
+        assert!(
+            verify(
+                &fixture(),
+                run,
+                "engine_genesis_file",
+                &run.join("genesis.json"),
+                &"ab".repeat(32)
+            )
+            .is_err()
+        );
+        assert!(
+            verify(
+                &fixture(),
+                run,
+                "crypto_profile",
+                &run.join("missing"),
+                &"cd".repeat(32)
+            )
+            .is_err()
+        );
+        assert!(
+            verify(
+                &fixture(),
+                run,
+                "source",
+                &run.join("genesis.json"),
+                &"cd".repeat(32)
+            )
+            .is_err()
+        );
     }
     #[test]
     fn observer_cannot_fall_back_to_source_or_immutable_pin() {
@@ -179,13 +193,15 @@ mod tests {
             assert!(verify(&manifest, run, "native_observer", &path, &"ab".repeat(32)).is_err());
         }
         assert!(verify(&fixture(), run, "native_observer", &path, &"AB".repeat(32)).is_err());
-        assert!(verify(
-            &fixture(),
-            run,
-            "native_observer",
-            Path::new("/run/other/bin/cec-engine-observer"),
-            &"ab".repeat(32)
-        )
-        .is_err());
+        assert!(
+            verify(
+                &fixture(),
+                run,
+                "native_observer",
+                Path::new("/run/other/bin/cec-engine-observer"),
+                &"ab".repeat(32)
+            )
+            .is_err()
+        );
     }
 }

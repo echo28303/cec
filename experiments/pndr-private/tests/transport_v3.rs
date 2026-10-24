@@ -6,6 +6,7 @@ mod dispatch;
 #[allow(dead_code)]
 #[path = "../src/lib.rs"]
 mod subject;
+// Keep crate-qualified current dependencies in this private-seam test crate.
 use sha2::{Digest, Sha256};
 use std::{io::Cursor, os::unix::fs::DirBuilderExt};
 use subject::authority_vault::{
@@ -17,6 +18,18 @@ use subject::authority_vault::{
     },
     *,
 };
+use subject::{authority_vault, contacts, nd1};
+fn disposable_dir(label: &str) -> std::path::PathBuf {
+    let mut nonce = [0u8; 16];
+    getrandom::fill(&mut nonce).unwrap();
+    let nonce: String = nonce.iter().map(|byte| format!("{byte:02x}")).collect();
+    let dir = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("cec-pndr-{label}-{nonce}"));
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    dir
+}
 fn enrollment() -> Enrollment {
     Enrollment {
         network: [1; 32],
@@ -172,11 +185,7 @@ fn static_1082963_and_1200000_and_1_2_mib_complete_exact_roundtrip() {
             p::PackedContent::pack(&s, &o).unwrap().objects(),
             f.packed.objects()
         );
-        let dir = std::path::PathBuf::from(
-            "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S12h/attempt-01",
-        )
-        .join(format!("j3-static-{}-{bytes}", std::process::id()));
-        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let dir = disposable_dir("j3-static");
         let output = dir.join("archive");
         let opened =
             j::authenticate_to(&f.b, &f.e, &f.capsule, &mut Cursor::new(s), &output).unwrap();
@@ -184,6 +193,7 @@ fn static_1082963_and_1200000_and_1_2_mib_complete_exact_roundtrip() {
             .check_descriptor_binding(&descriptor(&f.e, &f.raw))
             .unwrap();
         assert!(std::fs::read(output).unwrap() == f.raw);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 #[test]
@@ -286,11 +296,7 @@ fn reconstructed_reordered_frames_still_require_original_joint_crypto_order() {
     swapped[9..second].copy_from_slice(&f.stream[second..second + first]);
     swapped[second..second + first].copy_from_slice(&f.stream[9..second]);
     assert!(p::PackedContent::pack(&swapped, &f.owner).is_ok());
-    let dir = std::path::PathBuf::from(
-        "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S12h/attempt-01",
-    )
-    .join(format!("j3-order-{}", std::process::id()));
-    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let dir = disposable_dir("j3-order");
     assert!(
         j::authenticate_to(
             &f.b,
@@ -318,6 +324,7 @@ fn reconstructed_reordered_frames_still_require_original_joint_crypto_order() {
     assert!(p::open_root(&f.b, &f.e, &corrupt, [[0x21; 32], [0x22; 32]]).is_err());
     assert!(p::open_root(&f.b, &f.e, &root[..last], [[0x21; 32], [0x22; 32]]).is_err());
     assert!(p::open_root(&f.b, &f.e, &root, [[0x21; 32], [0x22; 32]]).is_ok());
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 #[test]
 fn two_versions_fixed_grant_member_caps_are_not_widened() {

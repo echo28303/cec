@@ -1,7 +1,8 @@
 //! Private S12h X owner process; no C/Y dependency or financial authority.
 //! Invocation: s12h-owner PRIVATE_PLAN. Plan starts PNDRS12X\x01, role:u8,
 //! enrollment-path:blob, then role fields below. All blobs use u32BE lengths;
-//! paths are UTF8<=1000 bytes, under the single private S12h attempt directory.
+//! paths are UTF8<=1000 bytes, under the explicit owner-private root selected
+//! by PNDR_S12H_PRIVATE_DIR. No historical experiment directory is selected implicitly.
 //! 1 ENROLL: W01-input, native-seed, native-descriptor, recovery-backend-out,
 //!   local-backend-out, original-kit-out, owner-state-out (seven path blobs).
 //! 2 SNAPSHOT: recovery-backend,local-backend,prior-state,native-descriptor,
@@ -59,8 +60,6 @@ use zeroize::Zeroizing;
 mod transport;
 use transport as j;
 use transport as p;
-const W: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S12h/attempt-01";
-const S13_W: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S13/attempt-01";
 const DRAFT_CAP: usize = 2 * 1024 * 1024;
 fn need(b: bool, e: Error) -> Result<()> {
     if b { Ok(()) } else { Err(e) }
@@ -121,15 +120,12 @@ impl<'a> R<'a> {
     }
 }
 fn root_path(supplied: Option<&std::ffi::OsStr>) -> Result<PathBuf> {
-    let Some(supplied) = supplied else {
-        return Ok(PathBuf::from(W));
-    };
+    let supplied = supplied.ok_or(Error::Storage)?;
     let root = PathBuf::from(supplied);
     let raw = supplied.as_encoded_bytes();
     need(
         root.is_absolute()
-            && root.starts_with(S13_W)
-            && root != Path::new(S13_W)
+            && root != Path::new("/")
             && raw.len() <= 1000
             && raw.first() == Some(&b'/')
             && raw[1..].split(|byte| *byte == b'/').all(|part| {
@@ -142,20 +138,17 @@ fn root_path(supplied: Option<&std::ffi::OsStr>) -> Result<PathBuf> {
 fn selected_root() -> Result<PathBuf> {
     let supplied = std::env::var_os("PNDR_S12H_PRIVATE_DIR");
     let root = root_path(supplied.as_deref())?;
-    if supplied.is_some() {
-        for ancestor in root.ancestors() {
-            let metadata = fs::symlink_metadata(ancestor).map_err(|_| Error::Storage)?;
+    for ancestor in root.ancestors() {
+        let metadata = fs::symlink_metadata(ancestor).map_err(|_| Error::Storage)?;
+        need(
+            metadata.is_dir() && !metadata.file_type().is_symlink(),
+            Error::Storage,
+        )?;
+        if ancestor == root {
             need(
-                metadata.is_dir() && !metadata.file_type().is_symlink(),
+                metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o7777 == 0o700,
                 Error::Storage,
             )?;
-            if ancestor.starts_with(S13_W) {
-                need(
-                    metadata.uid() == unsafe { libc::geteuid() }
-                        && metadata.mode() & 0o7777 == 0o700,
-                    Error::Storage,
-                )?;
-            }
         }
     }
     Ok(root)
@@ -1490,24 +1483,15 @@ fn main() {
 mod root_tests {
     use super::*;
     #[test]
-    fn opt_in_root_is_s13_only_and_default_remains_legacy() {
-        assert_eq!(root_path(None).unwrap(), PathBuf::from(W));
-        let fresh = format!("{S13_W}/regression-owner");
+    fn explicit_root_is_required_and_strictly_normalized() {
+        assert!(matches!(root_path(None), Err(Error::Storage)));
+        let fresh = "/tmp/cec-current-owner-test";
         assert_eq!(
-            root_path(Some(std::ffi::OsStr::new(&fresh))).unwrap(),
-            PathBuf::from(&fresh)
+            root_path(Some(std::ffi::OsStr::new(fresh))).unwrap(),
+            PathBuf::from(fresh)
         );
         for invalid in [
-            "",
-            "/tmp/private",
-            W,
-            S13_W,
-            &format!("{S13_W}0/wrong"),
-            &format!("{S13_W}/../wrong"),
-            &format!("{S13_W}/./wrong"),
-            &format!("{S13_W}//wrong"),
-            &format!("{S13_W}/wrong/"),
-            &format!("{S13_W}/wrong\0"),
+            "", "relative", "/", "/a/../b", "/a/./b", "/a//b", "/a/", "/a\0b",
         ] {
             assert!(matches!(
                 root_path(Some(std::ffi::OsStr::new(invalid))),

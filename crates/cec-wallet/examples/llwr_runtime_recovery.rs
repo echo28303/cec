@@ -14,7 +14,7 @@ use cec_wallet::{
     },
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
@@ -40,11 +40,7 @@ fn checked<T, E>(result: std::result::Result<T, E>, code: &'static str) -> Resul
     result.map_err(|_| Failure(code))
 }
 fn need(value: bool, code: &'static str) -> Result<()> {
-    if value {
-        Ok(())
-    } else {
-        Err(Failure(code))
-    }
+    if value { Ok(()) } else { Err(Failure(code)) }
 }
 fn id(value: &str, digits: usize) -> bool {
     value.len() == digits
@@ -547,6 +543,8 @@ fn lineage_error_class(error: cec_wallet::runtime_client::ClientError) -> Option
         ClientError::UnknownQueryOriginal => Some("LINEAGE_HISTORY_UNKNOWN_QUERY_ORIGINAL"),
         ClientError::RuntimeRefused => Some("LINEAGE_HISTORY_RUNTIME_REFUSED"),
         ClientError::NotPrepared => Some("LINEAGE_HISTORY_NOT_PREPARED"),
+        ClientError::PublicLimit => Some("LINEAGE_HISTORY_PUBLIC_STORAGE_LIMIT"),
+        ClientError::PublicBudget => Some("LINEAGE_HISTORY_PUBLIC_STORAGE_AUTHORITY"),
     }
 }
 fn child(client: &RuntimeClient, original: &str) -> Result<Option<String>> {
@@ -691,10 +689,7 @@ fn service(plan_path: &Path, epoch: u16) -> Result<()> {
         RuntimeEnvironment::load_until(&configuration.sender, deadline),
         "REAL_GENESIS_BOOTSTRAP_FAILED",
     )?;
-    let options = RuntimeOpenOptions {
-        migrate_legacy: epoch == 0,
-        offline_height: None,
-    };
+    let options = RuntimeOpenOptions::default();
     let sender_handle = checked(
         environment.start_until(
             &configuration.sender,

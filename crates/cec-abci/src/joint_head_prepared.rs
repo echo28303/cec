@@ -38,10 +38,7 @@ mod tests {
         )
         .unwrap();
         durable_new(&keyring.join("writer.lock"), b"", 0o600).unwrap();
-        let mut selected = LEGACY.to_vec();
-        selected.extend([1; 32]);
-        durable_new(&keyring.join("current-head"), &selected, 0o600).unwrap();
-        let head = OpenedJointHead::open(
+        let head = OpenedJointHead::create_fresh(
             &keyring,
             &objects,
             Context {
@@ -348,7 +345,7 @@ impl OpenedJointHead {
             };
         let (old, record) = match &self.selected {
             Selected::Joint(head, record) => (head, record.clone()),
-            _ => return Err(Error::MigrationRequired),
+            _ => return Err(Error::InitializationRequired),
         };
         if head.public_record != old.public_record
             || head.private_kind != 2

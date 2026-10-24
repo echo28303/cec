@@ -1,6 +1,6 @@
 //! Inactive contact planning. No financial release, directory transport or active writer.
 use super::{Context, Purpose, authority_vault as vault};
-use cec_crypto::{Address, PaymentContext, pndr_contacts as sig, pndr_private::public::Policy};
+use cec_crypto::{Address, PaymentContext, pndr_contacts as sig};
 use hpke::{Deserializable, Kem, Serializable, kem::XWing};
 use sha2::{Digest, Sha256};
 pub use sig::{ContactIssuer, ContactPublicKey};
@@ -70,15 +70,13 @@ impl TrustedContext {
     }
     fn delivery_context(&self, generation: u64) -> Result<Context> {
         Context::new(
-            &Policy {
-                context: PaymentContext {
-                    network_id: self.network,
-                    config_hash: self.config,
-                    profile_id: self.profile,
-                    fee: 0,
-                },
-                genesis: self.genesis,
+            &PaymentContext {
+                network_id: self.network,
+                config_hash: self.config,
+                profile_id: self.profile,
+                fee: 0,
             },
+            self.genesis,
             Purpose::Note,
             1,
             generation,

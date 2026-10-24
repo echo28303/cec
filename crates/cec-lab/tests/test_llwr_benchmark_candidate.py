@@ -43,6 +43,23 @@ def future_fixture(requested=32, available=32):
 
 
 class CandidateTests(unittest.TestCase):
+    def test_retired_experiment_plan_refuses_before_source_or_artifact_access(self):
+        current = dict(schema=c.SCHEMA, arm="B1", phase="G5", goal="CEC-LLWR-v1.0",
+                       status="NOT_RUN", attempt_id="B1-N9-11")
+        for extra in ({"execution_phase": "retained_m4"}, {"retained_input": {}},
+                      {"attempt_kind": "retained_continuation"},
+                      {"schema": "cec-llwr-retained-m4-plan-v1"}):
+            with self.subTest(extra=extra), patch.object(c, "private"), \
+                    patch.object(c, "read", return_value=dict(current, **extra)), \
+                    patch.object(c, "shape") as shape, \
+                    patch.object(c, "source_binding") as source, \
+                    patch.object(c, "load") as load:
+                with self.assertRaises(c.Refused):
+                    c.preflight(SimpleNamespace(plan=Path("/synthetic/plan")))
+                shape.assert_not_called()
+                source.assert_not_called()
+                load.assert_not_called()
+
     def test_future_m4_budget_is_cpu_aware_and_preserves_legacy_four_workers(self):
         for available, requested, workers, subset in ((32,32,10,20),(16,16,4,8),(8,8,2,8),(32,14,4,8),(5,5,1,8)):
             resources = c.m4_resources(requested, available)

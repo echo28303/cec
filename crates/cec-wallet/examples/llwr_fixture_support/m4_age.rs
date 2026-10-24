@@ -495,19 +495,8 @@ fn qualify_observed(
     genesis_hash: &str,
     observing: bool,
 ) -> Result<(u64, u64, Value)> {
-    qualify_population(anchors, rows, genesis_hash, observing, 1000)
-}
-fn qualify_population(
-    anchors: &[ClosedAnchor],
-    rows: &[Row],
-    genesis_hash: &str,
-    observing: bool,
-    expected_population: usize,
-) -> Result<(u64, u64, Value)> {
     need(
-        matches!(expected_population, 99 | 100 | 1000)
-            && anchors.len() == expected_population
-            && !rows.is_empty(),
+        anchors.len() == 1000 && !rows.is_empty(),
         "M4_AGE_ANCHOR_POPULATION",
     )?;
     let head = rows.len() as u64;
@@ -518,12 +507,7 @@ fn qualify_population(
     let mut evidence = Vec::new();
     for a in anchors {
         need(
-            (if expected_population == 99 {
-                2..=100
-            } else {
-                1..=expected_population
-            })
-            .contains(&a.index)
+            (1..=1000).contains(&a.index)
                 && indices.insert(a.index)
                 && slots.insert(a.slot_index)
                 && configs.insert(&a.config_path)
@@ -646,29 +630,7 @@ fn observer(
 /// deadline is the caller's original <=120s absolute end, including cleanup/publication.
 /// Caller owns exact final pre-stop reports and successful stops; no report is reopened.
 pub fn verify(input: &Inputs, anchors: &[ClosedAnchor], deadline: Instant) -> Result<Value> {
-    verify_population(input, anchors, deadline, 1000)
-}
-// Retained A/B selects original indices1..100; C selects exact remaining2..100. Fresh verify() still
-// requires all1000 and cannot be silently weakened by inferred input length.
-pub fn verify_selected(
-    input: &Inputs,
-    anchors: &[ClosedAnchor],
-    deadline: Instant,
-    expected_population: usize,
-) -> Result<Value> {
-    need(
-        matches!(expected_population, 99 | 100)
-            && input.timing_policy.as_deref() == Some("completion-observation-v1"),
-        "M4_AGE_SELECTED_STAGE",
-    )?;
-    verify_population(input, anchors, deadline, expected_population)
-}
-fn verify_population(
-    input: &Inputs,
-    anchors: &[ClosedAnchor],
-    deadline: Instant,
-    expected_population: usize,
-) -> Result<Value> {
+    need(anchors.len() == 1000, "M4_AGE_ANCHOR_POPULATION")?;
     need(
         input.timing_policy.is_none()
             || input.timing_policy.as_deref() == Some("completion-observation-v1"),
@@ -760,10 +722,6 @@ fn verify_population(
     ] {
         pins.insert(p.to_string_lossy().into_owned(), h.clone());
     }
-    need(
-        anchors.len() == expected_population,
-        "M4_AGE_ANCHOR_POPULATION",
-    )?;
     need(
         input.all_held_barrier_ns > 0
             && input.all_held_barrier_ns <= input.age_phase_started_ns
@@ -859,13 +817,7 @@ fn verify_population(
     let reader = File::open(&stdout).map_err(|_| "M4_AGE_NATIVE_OUTPUT")?;
     let rows = parse_stream(reader, input, &roster, head, &export, &mut pins, work)?;
     let (max_suffix, max_entries, selected) = if input.timing_policy.is_some() {
-        qualify_population(
-            anchors,
-            &rows,
-            &input.application_genesis_hash_hex,
-            true,
-            expected_population,
-        )?
+        qualify_observed(anchors, &rows, &input.application_genesis_hash_hex, true)?
     } else {
         qualify(anchors, &rows, &input.application_genesis_hash_hex)?
     };
@@ -919,7 +871,7 @@ fn verify_population(
     let final_observation_started_ns = origin.elapsed().as_nanos().to_string();
     current_tip_bracket(input.api_address, head, &before_hash, work)?;
     let final_observation_completed_ns = origin.elapsed().as_nanos().to_string();
-    let evidence = json!({"schema":"cec-llwr-m4-age-only-public-evidence-v1","status":"PASS_NATIVE_ANCESTRY_AGE_ONLY","timing_policy":input.timing_policy,"target_status":if max_suffix<=655 && max_entries<=4 {"PASS"}else{"FAIL"},"target_max_suffix_checkpoints":655,"target_max_all_raw_suffix_entries":4,"hard_max_authenticated_height":MAX_HEIGHT,"run_id":input.run_id,"manifest_sha256":input.manifest_sha256,"authenticated_height":head,"authenticated_block_hash_hex":rows.last().ok_or("M4_AGE_HEAD_MISSING")?.hash,"anchor_population":expected_population,"all_held_barrier_ns":input.all_held_barrier_ns,"age_phase_started_ns":input.age_phase_started_ns,"max_suffix_checkpoints":max_suffix,"max_all_raw_suffix_entries":max_entries,"current_tip_bracket_equal":true,"final_tip_observation":{"scope":"POST_INPUT_AND_EXPORT_PIN_REVALIDATION_UNSIGNED_SEMANTIC_HEAD_MATCHES_AUTHENTICATED_FULL_HEAD","started_elapsed_ns":final_observation_started_ns,"completed_elapsed_ns":final_observation_completed_ns,"head_may_advance_after_return":true},"input_pins":pins,"public_export_bytes":total,"anchors":selected,"helper_mode":"FULL_FROM_GENESIS_NATIVE_V0","helper_exit_code":0,"helper_reaped":true,"before_after_equal":true,"application_validation":"NOT_PERFORMED_NATIVE_AGE_ONLY","elapsed_ns":origin.elapsed().as_nanos().to_string()});
+    let evidence = json!({"schema":"cec-llwr-m4-age-only-public-evidence-v1","status":"PASS_NATIVE_ANCESTRY_AGE_ONLY","timing_policy":input.timing_policy,"target_status":if max_suffix<=655 && max_entries<=4 {"PASS"}else{"FAIL"},"target_max_suffix_checkpoints":655,"target_max_all_raw_suffix_entries":4,"hard_max_authenticated_height":MAX_HEIGHT,"run_id":input.run_id,"manifest_sha256":input.manifest_sha256,"authenticated_height":head,"authenticated_block_hash_hex":rows.last().ok_or("M4_AGE_HEAD_MISSING")?.hash,"anchor_population":1000,"all_held_barrier_ns":input.all_held_barrier_ns,"age_phase_started_ns":input.age_phase_started_ns,"max_suffix_checkpoints":max_suffix,"max_all_raw_suffix_entries":max_entries,"current_tip_bracket_equal":true,"final_tip_observation":{"scope":"POST_INPUT_AND_EXPORT_PIN_REVALIDATION_UNSIGNED_SEMANTIC_HEAD_MATCHES_AUTHENTICATED_FULL_HEAD","started_elapsed_ns":final_observation_started_ns,"completed_elapsed_ns":final_observation_completed_ns,"head_may_advance_after_return":true},"input_pins":pins,"public_export_bytes":total,"anchors":selected,"helper_mode":"FULL_FROM_GENESIS_NATIVE_V0","helper_exit_code":0,"helper_reaped":true,"before_after_equal":true,"application_validation":"NOT_PERFORMED_NATIVE_AGE_ONLY","elapsed_ns":origin.elapsed().as_nanos().to_string()});
     publish(
         &input.output_directory.join("age-evidence.json"),
         &serde_json::to_vec_pretty(&evidence).map_err(|_| "M4_AGE_EVIDENCE_JSON")?,
@@ -1120,60 +1072,17 @@ mod tests {
             })
             .collect()
     }
+
     #[test]
-    fn remaining99_authenticates_original_indices2_to100_and_excludes_completed1() {
+    fn smaller_retired_populations_never_qualify_the_current1000_scope() {
         let rows = history();
-        let selected = anchors(212, &rows[211].hash)
-            .into_iter()
-            .skip(1)
-            .take(99)
-            .collect::<Vec<_>>();
-        assert!(qualify_population(&selected, &rows, &"20".repeat(32), true, 99).is_ok());
-        let mut foreign = selected.clone();
-        foreign[0].index = 1;
-        assert_eq!(
-            qualify_population(&foreign, &rows, &"20".repeat(32), true, 99).unwrap_err(),
-            "M4_AGE_ANCHOR_IDENTITY"
-        );
-        assert_eq!(
-            qualify_population(&selected, &rows, &"20".repeat(32), true, 100).unwrap_err(),
-            "M4_AGE_ANCHOR_POPULATION"
-        );
-        assert_eq!(
-            qualify_observed(&selected, &rows, &"20".repeat(32), true).unwrap_err(),
-            "M4_AGE_ANCHOR_POPULATION"
-        );
-    }
-    #[test]
-    fn selected100_authenticates_exact_anchors_without_weakening_fresh1000() {
-        let rows = history();
-        let selected = anchors(212, &rows[211].hash)
-            .into_iter()
-            .take(100)
-            .collect::<Vec<_>>();
-        assert!(qualify_population(&selected, &rows, &"20".repeat(32), true, 100).is_ok());
-        assert_eq!(
-            qualify_observed(&selected, &rows, &"20".repeat(32), true).unwrap_err(),
-            "M4_AGE_ANCHOR_POPULATION"
-        );
-        let mut duplicate = selected.clone();
-        duplicate[99].index = 1;
-        assert_eq!(
-            qualify_population(&duplicate, &rows, &"20".repeat(32), true, 100).unwrap_err(),
-            "M4_AGE_ANCHOR_IDENTITY"
-        );
-        let mut changed = selected.clone();
-        changed[3].block_hash_hex = "ff".repeat(32);
-        assert_eq!(
-            qualify_population(&changed, &rows, &"20".repeat(32), true, 100).unwrap_err(),
-            "M4_AGE_ANCHOR_HASH"
-        );
-        let mut foreign = selected;
-        foreign[5].genesis_hash_hex = "ff".repeat(32);
-        assert_eq!(
-            qualify_population(&foreign, &rows, &"20".repeat(32), true, 100).unwrap_err(),
-            "M4_AGE_ANCHOR_IDENTITY"
-        );
+        let all = anchors(212, &rows[211].hash);
+        for count in [0, 99, 100, 999] {
+            assert_eq!(
+                qualify_observed(&all[..count], &rows, &"20".repeat(32), true).unwrap_err(),
+                "M4_AGE_ANCHOR_POPULATION"
+            );
+        }
     }
     #[test]
     fn all1000_exact_655_checkpoints_and_four_raw_entries_pass_shape() {
@@ -1449,8 +1358,6 @@ mod tests {
         height: u64,
         tamper_commit: bool,
         #[serde(default)]
-        selected_population: Option<usize>,
-        #[serde(default)]
         expected_refusal: Option<String>,
     }
     struct PublicFixtureServer {
@@ -1650,11 +1557,7 @@ mod tests {
         );
         let mut input = plan.inputs.clone();
         input.api_address = server.address;
-        let result = match plan.selected_population {
-            None => verify(&input, &plan.anchors, deadline),
-            Some(100) => verify_selected(&input, &plan.anchors, deadline, 100),
-            Some(_) => panic!("M4_AGE_FIXTURE_SELECTED_POPULATION"),
-        };
+        let result = verify(&input, &plan.anchors, deadline);
         drop(server);
         if let Some(expected) = &plan.expected_refusal {
             assert!(
@@ -1668,10 +1571,7 @@ mod tests {
             assert_eq!(result.unwrap_err(), "M4_AGE_NATIVE_INVALID_OR_EXIT");
         } else {
             let evidence = result.unwrap();
-            assert_eq!(
-                evidence["anchor_population"],
-                plan.selected_population.unwrap_or(1000)
-            );
+            assert_eq!(evidence["anchor_population"], 1000);
             assert_eq!(evidence["authenticated_height"], plan.height);
             assert_eq!(
                 evidence["target_status"],

@@ -949,7 +949,7 @@ fn prepare(
         run.stable_inputs(index)?;
         let action = &run.plan.actions[index];
         let config = &run.configs[&action.sender_config];
-        let outcome = cli::run_with_timings_history_retry(
+        let outcome = current_wallet_command::run_with_timings_history_retry(
             &args("scan", &action.sender_config, None, None)?,
             &mut scan,
             history_deadline,
@@ -960,13 +960,10 @@ fn prepare(
             height(&checked(outcome, "W08_SIGNED_SCAN")?)?,
         )?;
         require(monotonic_ns()? < deadline, "W08_PREPARATION_DEADLINE")?;
-        let mut wallet = checked(
-            Wallet::open(&config.wallet_dir, &config.keyring_dir),
-            "W08_WALLET_OPEN",
-        )?;
+        let mut wallet = checked(Wallet::open(&config.configuration_path), "W08_WALLET_OPEN")?;
         verified.scan(&mut wallet, &run.genesis)?;
         require(
-            wallet.pending_ids().next().is_none(),
+            checked(wallet.pending_ids(), "CURRENT_PENDING_READ")?.is_empty(),
             "W08_PREEXISTING_PENDING",
         )?;
         require(monotonic_ns()? < deadline, "W08_PREPARATION_DEADLINE")?;
@@ -1156,7 +1153,7 @@ pub(super) fn warmup(
             0,
             warmup_invocation(&values, attempt),
             || run.stable_inputs(0),
-            cli::run_with_timings,
+            current_wallet_command::run_with_timings,
         )?;
         if trace.actions[0].at("admission_reported").is_some() {
             break;

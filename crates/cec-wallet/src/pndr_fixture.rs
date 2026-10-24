@@ -150,7 +150,8 @@ struct Plan {
 #[derive(Deserialize)]
 #[serde(tag = "role", rename_all = "snake_case", deny_unknown_fields)]
 enum Role {
-    MigrateEnroll {
+    EnrollCurrent {
+        height: u64,
         socket: PathBuf,
         original_out: PathBuf,
         owner_seed_out: PathBuf,
@@ -217,11 +218,13 @@ fn validate_plan(plan: &Plan) -> Result<()> {
         )
     };
     match &plan.action {
-        Role::MigrateEnroll {
+        Role::EnrollCurrent {
+            height,
             socket,
             original_out,
             owner_seed_out,
         } => {
+            need(*height <= i64::MAX as u64, WalletError::Limit)?;
             need(
                 socket.as_os_str().as_bytes().len() <= 100,
                 WalletError::Limit,
@@ -948,7 +951,8 @@ fn worker() -> Result<()> {
         .ok_or(WalletError::Limit)?;
     let (c, g) = environment(&plan, deadline)?;
     match plan.action {
-        Role::MigrateEnroll {
+        Role::EnrollCurrent {
+            height,
             socket,
             original_out,
             owner_seed_out,
@@ -962,14 +966,14 @@ fn worker() -> Result<()> {
             )?;
             let environment = RuntimeEnvironment::load_until(&plan.configuration, deadline)
                 .map_err(|_| WalletError::Network)?;
+            environment
+                .initialize_fresh(&plan.configuration, height)
+                .map_err(|_| WalletError::History)?;
             let handle = environment
                 .start_until(
                     &plan.configuration,
                     &socket,
-                    RuntimeOpenOptions {
-                        migrate_legacy: true,
-                        offline_height: None,
-                    },
+                    RuntimeOpenOptions::default(),
                     deadline,
                 )
                 .map_err(|_| WalletError::History)?;

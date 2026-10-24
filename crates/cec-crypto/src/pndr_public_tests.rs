@@ -521,18 +521,17 @@ fn reconstructed(output: &OutputIdentity, action: &Action, wrong: bool) -> Check
     if wrong {
         opening.value = opening.value.checked_add(1).ok_or("OPENING_VALUE")?;
     }
-    let native_action = crate::pndr_private::public::Action {
-        cv: action.cv,
-        nf: action.nf,
-        rk: action.rk,
-        cmx: action.cmx,
-    };
     let expectation = crate::pndr_private::OwnerExpectation {
         address: output.owner.address_at(0_u32, output.scope),
         scope: output.scope,
     };
-    let result =
-        crate::pndr_private::reconstruct(&opening, &native_action, &expectation, &output.owner);
+    let result = crate::pndr_private::reconstruct(
+        &opening,
+        action.nf,
+        action.cmx,
+        &expectation,
+        &output.owner,
+    );
     if wrong {
         require(
             result.err() == Some(crate::pndr_private::ImportReject::Commitment),

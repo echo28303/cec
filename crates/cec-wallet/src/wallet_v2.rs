@@ -1,6 +1,6 @@
 //! Bounded native wallet actor. The only public-history read
 //! authority accepted here is the observer's protected VerifiedIncremental.
-//! The backend activation/migration adapter is separately owned by integration.
+//! The current factory binds independently verified genesis and protected state.
 use crate::{
     PaymentRequest, Result, Submission, WalletError, address,
     indexed_store::Cursor,
@@ -210,239 +210,22 @@ impl RuntimeReplayScan {
     }
 }
 impl WalletV2 {
-    /// Backend must already be opened/migrated through the original joint lease.
-    /// This constructor grants no public history or note eligibility authority.
-    pub(crate) fn migrate(
-        source: crate::migration_v2::LegacySource,
-        engine: crate::indexed_store::IndexedStore,
-        crypto: &NativeCrypto,
-        genesis: &cec_abci::genesis::ApplicationGenesis,
-        completed: cec_abci::incremental::CompletedReplay,
-        pages: &std::path::Path,
-    ) -> Result<(Self, VerifiedIncremental)> {
-        Self::migrate_observed(source, engine, crypto, genesis, completed, pages, None)
-    }
-    pub(crate) fn migrate_observed(
-        source: crate::migration_v2::LegacySource,
-        engine: crate::indexed_store::IndexedStore,
-        crypto: &NativeCrypto,
+    /// Direct current initialization consumes genuine verified public history.
+    /// Private state starts empty; no historical wallet decoder participates.
+    pub(crate) fn initialize_current(
+        store: WalletStore,
         genesis: &cec_abci::genesis::ApplicationGenesis,
         mut completed: cec_abci::incremental::CompletedReplay,
         pages: &std::path::Path,
-        trace: Option<&crate::runtime_daemon::admission::Trace>,
     ) -> Result<(Self, VerifiedIncremental)> {
-        use crate::runtime_daemon::admission::{Stage, measure_wallet};
-        let disk = source.disk_data();
-        let (scopes, context) = measure_wallet(trace, Stage::MigrationValidation, || {
-            if completed.source_selection_hash() != source.expected_anchor_sha() {
-                return Err(WalletError::JournalRollback);
-            }
-            let context = completed_context(&completed);
-            if disk.network != context.network_id
-                || disk.profile != context.profile_id
-                || genesis.ledger().genesis_hash() != completed.genesis_hash()
-                || genesis.ledger().context() != completed.context()
-            {
-                return Err(WalletError::Network);
-            }
-            if let Some(floor) = &disk.observed {
-                if floor.height > completed.height()
-                    || completed.state_hash_at(floor.height).map_err(history)? != floor.state_hash
-                {
-                    return Err(WalletError::History);
-                }
-            }
-            let mut scopes = Vec::with_capacity(disk.operations.len() + disk.receipts.len() + 1);
-            for escrow in &disk.escrows {
-                let hints = cec_crypto::swap::unverified_swap_anchor_hints(
-                    &escrow.bytes,
-                    &context,
-                    &completed.genesis_hash(),
-                )
-                .map_err(|_| WalletError::Artifact)?;
-                struct Roots(Vec<Id>);
-                impl RootMembership for Roots {
-                    fn contains_root(&self, id: &Id) -> bool {
-                        self.0.contains(id)
-                    }
-                }
-                let mut roots = Vec::with_capacity(2);
-                for root in hints {
-                    if completed.accepted_root(&root).map_err(history)? {
-                        roots.push(root);
-                    }
-                }
-                let lock = crypto
-                    .verify_swap_lock(
-                        &escrow.bytes,
-                        &context,
-                        &completed.genesis_hash(),
-                        &Roots(roots),
-                    )
-                    .map_err(|_| WalletError::Crypto)?;
-                if lock.lock_id() != &escrow.lock_id
-                    || escrow.inputs[0] == escrow.inputs[1]
-                    || escrow
-                        .inputs
-                        .iter()
-                        .any(|nf| !lock.nullifiers().contains(nf))
-                {
-                    return Err(WalletError::Artifact);
-                }
-            }
-            for operation in &disk.operations {
-                let payment =
-                    verify_completed_payment(crypto, &mut completed, &context, &operation.bytes)?;
-                if *payment.tx_id() != operation.tx
-                    || (payment.kind() == PaymentKind::Recovery) != operation.recovery_of.is_some()
-                    || operation
-                        .inputs
-                        .iter()
-                        .any(|nf| !payment.nullifiers().contains(nf))
-                {
-                    return Err(WalletError::Artifact);
-                }
-                if let Some(invalidation) = &operation.invalidated {
-                    if !payment.nullifiers().contains(&invalidation.nullifier)
-                        || invalidation.spending_tx == operation.tx
-                        || invalidation.height > completed.height()
-                        || completed.spend(&invalidation.nullifier).map_err(history)?
-                            != Some(invalidation.spending_tx)
-                        || completed
-                            .applied(&invalidation.spending_tx)
-                            .map_err(history)?
-                            .is_none_or(|(h, _)| h != invalidation.height)
-                        || completed
-                            .state_hash_at(invalidation.height)
-                            .map_err(history)?
-                            != invalidation.state_hash
-                    {
-                        return Err(WalletError::History);
-                    }
-                }
-                if operation.state == crate::OperationState::Checkpointed
-                    && completed.applied(&operation.tx).map_err(history)?.is_none()
-                {
-                    return Err(WalletError::History);
-                }
-                scopes.push((operation.tx, *payment.nullifiers()));
-            }
-            if (!disk.receipts.is_empty() || disk.contradiction_evidence.is_some())
-                && completed.network_descriptor().mode() != cec_ledger::Mode::Cec
-            {
-                return Err(WalletError::Receipt);
-            }
-            for cached in disk
-                .receipts
-                .iter()
-                .chain(disk.contradiction_evidence.iter())
-            {
-                let receipt = cec_core::certificate::Receipt::decode(
-                    &cached.bytes,
-                    &completed.context(),
-                    completed.network_descriptor().roster(),
-                    cec_crypto::PAYMENT_BYTES,
-                )
-                .map_err(|_| WalletError::Receipt)?;
-                let recovery = receipt.is_recovery();
-                let payment =
-                    verify_completed_payment(crypto, &mut completed, &context, receipt.payment)?;
-                if *payment.tx_id() != cached.tx
-                    || (payment.kind() == PaymentKind::Recovery) != recovery
-                    || (recovery && !completed.network_descriptor().recovery_enabled())
-                {
-                    return Err(WalletError::Receipt);
-                }
-                if scopes
-                    .iter()
-                    .any(|(tx, scope)| *tx == cached.tx && *scope != *payment.nullifiers())
-                {
-                    return Err(WalletError::Artifact);
-                }
-                if !scopes.iter().any(|(tx, _)| *tx == cached.tx) {
-                    scopes.push((cached.tx, *payment.nullifiers()));
-                }
-            }
-            Ok((scopes, context))
-        })?;
-        let (mut wallet, fvk, resumed_scan_count) =
-            measure_wallet(trace, Stage::PrivateStage, || {
-                let admission = crate::wallet_store::Admission {
-                    ordinary_active: 4096,
-                    recovery_reserve: 1024,
-                };
-                let binding = crate::wallet_store::BindingData {
-                    config: completed.context().config,
-                    genesis: completed.genesis_hash(),
-                    fee: context.fee,
-                };
-                let store = WalletStore::stage_legacy(
-                    engine,
-                    &source,
-                    binding,
-                    completed.network_descriptor().recovery_v2_enabled(),
-                    admission,
-                    &scopes,
-                    crate::wallet_store::receipt_parser_max(
-                        completed.network_descriptor().roster(),
-                    )? as u64,
-                )?;
-                let mut wallet = Self::from_store(store);
-                let fvk = crate::retained_viewing_key(&wallet.spending_key()?);
-                for cached in disk
-                    .receipts
-                    .iter()
-                    .chain(disk.contradiction_evidence.iter())
-                {
-                    let receipt = cec_core::certificate::Receipt::decode(
-                        &cached.bytes,
-                        &completed.context(),
-                        completed.network_descriptor().roster(),
-                        cec_crypto::PAYMENT_BYTES,
-                    )
-                    .map_err(|_| WalletError::Receipt)?;
-                    let payment = verify_completed_payment(
-                        crypto,
-                        &mut completed,
-                        &context,
-                        receipt.payment,
-                    )?;
-                    if completed.applied(&cached.tx).map_err(history)?.is_none() {
-                        for note in payment_notes(&payment, &fvk, None)? {
-                            wallet.store.retain_note_data(note)?;
-                        }
-                    }
-                    let mut contradiction = false;
-                    for nf in payment.nullifiers() {
-                        if completed
-                            .spend(nf)
-                            .map_err(history)?
-                            .is_some_and(|owner| owner != cached.tx)
-                        {
-                            contradiction = true;
-                        }
-                    }
-                    if contradiction {
-                        wallet.store.record_contradiction_data(cached.tx)?;
-                    }
-                }
-                let resumed_scan_count = wallet.store.metadata()?.public_scan_count;
-                if resumed_scan_count > completed.payment_count() {
-                    return Err(WalletError::History);
-                }
-                let fvk = wallet.scan_viewing_key()?;
-                wallet.store.begin_legacy_scan()?;
-                Ok((wallet, fvk, resumed_scan_count))
-            })?;
-        measure_wallet(trace, Stage::GenesisNoteDiscovery, || {
-            wallet.stage_verified_genesis_notes(
-                genesis,
-                &mut completed,
-                &fvk,
-                resumed_scan_count,
-            )?;
-            Ok(())
-        })?;
+        let mut wallet = Self::from_store(store);
+        let resumed_count = wallet.store.metadata()?.public_scan_count;
+        if resumed_count > completed.payment_count() {
+            return Err(WalletError::History);
+        }
+        let fvk = wallet.scan_viewing_key()?;
+        wallet.store.begin_initial_scan()?;
+        wallet.stage_verified_genesis_notes(genesis, &mut completed, &fvk, resumed_count)?;
         let scan_owner = wallet
             .store
             .joint_head()?
@@ -452,66 +235,18 @@ impl WalletV2 {
             fvk,
             scan_owner,
             completed: Some(completed),
-            next: resumed_scan_count,
+            next: resumed_count,
             swap_next: wallet.store.metadata()?.swap_scan_count,
             swap_seal_transition: false,
             swap_fund_transition: false,
             pending: None,
         };
-        measure_wallet(trace, Stage::HistoryNoteDiscovery, || {
-            while !wallet.scan_runtime_chunk(crypto, &mut scan, 32)? {}
-            Ok(())
-        })?;
-        let completed = scan.completed.as_mut().ok_or(WalletError::Artifact)?;
-        for operation in &disk.operations {
-            let record = wallet
-                .store
-                .scan_operation(&operation.tx)?
-                .ok_or(WalletError::Artifact)?;
-            for nf in &operation.inputs {
-                let data = wallet.store.scan_note(nf)?.ok_or(WalletError::Note)?;
-                let note = reconstruct(&data, &scan.fvk)?;
-                if note.nullifier(&scan.fvk).to_bytes() != *nf
-                    || completed
-                        .commitment(data.position.ok_or(WalletError::Note)?)
-                        .map_err(history)?
-                        != data.commitment
-                {
-                    return Err(WalletError::Note);
-                }
-            }
-            for nf in &record.candidate_scope {
-                if let Some(data) = wallet.store.scan_note(nf)? {
-                    if reconstruct(&data, &scan.fvk)?.value().inner() > 0
-                        && !operation.inputs.contains(nf)
-                    {
-                        return Err(WalletError::Note);
-                    }
-                }
-            }
-        }
-        for escrow in &disk.escrows {
-            for nf in &escrow.inputs {
-                let data = wallet.store.scan_note(nf)?.ok_or(WalletError::Note)?;
-                let note = reconstruct(&data, &scan.fvk)?;
-                if note.value().inner() == 0
-                    || note.nullifier(&scan.fvk).to_bytes() != *nf
-                    || completed
-                        .commitment(data.position.ok_or(WalletError::Note)?)
-                        .map_err(history)?
-                        != data.commitment
-                {
-                    return Err(WalletError::Note);
-                }
-            }
-        }
-        let view = measure_wallet(trace, Stage::Persistence, || {
-            wallet.store.audit_migration_stage()?;
-            wallet.commit_runtime_replay(scan, genesis, pages)
-        })?;
+        let crypto = genesis.crypto();
+        while !wallet.scan_runtime_chunk(&crypto, &mut scan, 32)? {}
+        let view = wallet.commit_runtime_replay(scan, genesis, pages)?;
         Ok((wallet, view))
     }
-    /// Reuse authenticated genesis note discovery for migration and the bounded
+    /// Reuse authenticated genesis note discovery for fresh initialization and the bounded
     /// local-network lab initializer. Every position is checked against replay.
     pub(crate) fn stage_verified_genesis_notes(
         &mut self,
@@ -555,6 +290,83 @@ impl WalletV2 {
                 .stage_scan_chunk(&notes, &spent, resumed_scan_count)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn prepare_current(
+        &mut self,
+        crypto: &NativeCrypto,
+        view: &mut VerifiedIncremental,
+        request: &PaymentRequest,
+        mut timings: Option<&mut crate::WalletTimings>,
+        pool: Option<&rayon::ThreadPool>,
+    ) -> Result<Submission> {
+        use crate::{WalletStage, timings::wallet_mark};
+        use rand_core::RngCore;
+        if let Some(timing) = timings.as_deref_mut() {
+            timing.begin();
+        }
+        let mut command = [0u8; 32];
+        rand_core::OsRng
+            .try_fill_bytes(&mut command)
+            .map_err(|_| WalletError::Entropy)?;
+        let selected = loop {
+            match self.select_payment(view, command, request) {
+                Err(WalletError::NotSynchronized) if self.selection_pending(&command) => continue,
+                other => break other?,
+            }
+        };
+        let input_count = selected.request.inputs.len();
+        wallet_mark(&mut timings, WalletStage::InputsAndWitnessesReady);
+        let ReservedSend::Proof(proof) = self.reserve_selected(selected)? else {
+            return Err(WalletError::Artifact);
+        };
+        self.refresh_view(view)?;
+        let output_count = proof.outputs.len();
+        let has_change = proof.request.change > 0;
+        let bytes = crate::run_proof_builder(pool, || {
+            if let Some(timing) = timings.as_deref_mut() {
+                crypto.build_payment_with_timings(
+                    &proof.context,
+                    &proof.inputs,
+                    &proof.outputs,
+                    proof.anchor,
+                    &mut timing.native,
+                )
+            } else {
+                crypto.build_payment(&proof.context, &proof.inputs, &proof.outputs, proof.anchor)
+            }
+        })
+        .map_err(|_| WalletError::Crypto)?;
+        wallet_mark(&mut timings, WalletStage::NativeBuildReturned);
+        let result = ProofResult {
+            intent: command,
+            snapshot: proof.request.snapshot,
+            context: proof.context,
+            anchor: proof.request.anchor,
+            inputs: proof.request.inputs,
+            bytes: Zeroizing::new(bytes),
+        };
+        wallet_mark(&mut timings, WalletStage::LocalVerificationStarted);
+        let checked = self.check_proof(crypto, view, result)?;
+        wallet_mark(&mut timings, WalletStage::LocalVerificationComplete);
+        wallet_mark(&mut timings, WalletStage::JournalSyncStarted);
+        let submitted = self.publish_checked(checked)?;
+        wallet_mark(&mut timings, WalletStage::JournalSyncComplete);
+        self.refresh_view(view)?;
+        if let Some(timing) = timings.as_deref_mut() {
+            timing.set_tx(*submitted.tx_id());
+        }
+        wallet_mark(&mut timings, WalletStage::PendingInputsInstalled);
+        wallet_mark(&mut timings, WalletStage::PrepareComplete);
+        crate::bench_events::prepared(
+            submitted.tx_id(),
+            submitted.bytes().len(),
+            input_count,
+            output_count,
+            has_change,
+        );
+        crate::bench_events::flush().map_err(|_| WalletError::Io)?;
+        Ok(submitted)
     }
 
     pub(crate) fn from_store(store: WalletStore) -> Self {
@@ -3104,7 +2916,7 @@ impl WalletV2 {
         });
         Ok(fvk)
     }
-    fn spending_key(&mut self) -> Result<SpendingKey> {
+    pub(crate) fn spending_key(&mut self) -> Result<SpendingKey> {
         #[cfg(not(test))]
         {
             SpendingKey::from_zip32_seed(
@@ -3138,7 +2950,10 @@ impl WalletV2 {
         }
         Ok(context)
     }
-    fn check_observer(&mut self, view: &mut VerifiedIncremental) -> Result<PaymentContext> {
+    pub(crate) fn check_observer(
+        &mut self,
+        view: &mut VerifiedIncremental,
+    ) -> Result<PaymentContext> {
         self.store.check_joint_selection(view.selection_hash())?;
         let metadata = self.store.metadata()?;
         crate::require_active_profile(&metadata.profile)?;
@@ -3340,7 +3155,7 @@ fn check_received_pndr_binding(
     Ok(())
 }
 
-fn verify_payment(
+pub(crate) fn verify_payment(
     crypto: &NativeCrypto,
     view: &mut VerifiedIncremental,
     context: &PaymentContext,
@@ -3431,7 +3246,7 @@ fn received_data(
             .transpose()?,
     })
 }
-fn payment_notes(
+pub(crate) fn payment_notes(
     payment: &VerifiedPayment,
     fvk: &FullViewingKey,
     first: Option<u64>,

@@ -1,7 +1,6 @@
-//! UNWIRED genuine retained-n4 changed-WalletV2 qualification.
+//! Genuine retained-n4 current WalletV2 qualification.
 //!
-//! Integrate ONLY as a cfg(test) CHILD of wallet_v2, for example
-//! #[cfg(test)] #[path = "runtime_v2_disposition_tests.rs"] mod dispositions;
+//! This cfg(test) child of wallet_v2 retains the original owner lease.
 //! Child visibility is needed for the narrowly isolated contender builder. It
 //! builds public counterexample proofs from a genuine selected owner witness
 //! under ONE original writer lease. It never copies a seed, wallet, keyring,
@@ -21,8 +20,8 @@
 //! its finite outer owned-process watchdog in addition to the phase deadline.
 use super::*;
 use crate::{
-    Wallet,
     cli::Config,
+    current_wallet::CurrentWallet as Wallet,
     runtime_client::RuntimeClient,
     runtime_daemon::{RuntimeEnvironment, RuntimeOpenOptions},
     runtime_history::{self, HistoryConfig},
@@ -329,7 +328,8 @@ impl Plan {
             "crates/cec-wallet/src/wallet_v2.rs",
             "crates/cec-wallet/src/wallet_store.rs",
             "crates/cec-wallet/src/indexed_store.rs",
-            "crates/cec-wallet/src/migration_v2.rs",
+            "crates/cec-wallet/src/current_wallet.rs",
+            "crates/cec-wallet/src/pndr_import_history.rs",
             "crates/cec-wallet/src/runtime_daemon.rs",
             "crates/cec-wallet/src/runtime_actor.rs",
             "crates/cec-wallet/src/runtime_backend.rs",
@@ -586,6 +586,15 @@ fn api(c: &Config, request: &Request, deadline: Instant) -> Value {
     control(deadline);
     checked(r.into_result(), "V2_NATIVE_REPORTED_REFUSAL")
 }
+fn require_retained_current_heads(p: &Plan) {
+    for keyring in [p.sender_keyring(), p.recipient_keyring()] {
+        need(
+            read(&keyring.join("current-head"), 4096, true)
+                .starts_with(b"CEC-WALLET-JOINT-HEAD-v2\n"),
+            "V2_RETAINED_CURRENT_HEAD_REQUIRED_NO_CONVERSION",
+        );
+    }
+}
 fn head(p: &Plan) -> Id {
     Sha256::digest(read(&p.sender_keyring().join("current-head"), 4096, true)).into()
 }
@@ -777,6 +786,34 @@ fn scan(p: &Plan, g: &ApplicationGenesis, deadline: Instant) -> u64 {
     download.target_height
 }
 
+/// Advance an existing protected current wallet using its exact signed cache.
+/// No setup, initializer, copied private state, or admission fallback is allowed.
+fn advance_retained_current(
+    configuration: &Path,
+    g: &ApplicationGenesis,
+    height: u64,
+    deadline: Instant,
+) {
+    let config = checked(Config::read(configuration), "V2_CURRENT_CONFIG");
+    let history = checked(
+        VerifiedReplay::replay(
+            g,
+            &config.native_observer,
+            &config.engine_genesis_file,
+            &config.history_cache,
+            height,
+        ),
+        "V2_CURRENT_NATIVE_SIGNED_PREFIX",
+    );
+    control(deadline);
+    let mut wallet = checked(Wallet::open(configuration), "V2_CURRENT_PROTECTED_OWNER");
+    checked(
+        wallet.scan(&g.crypto(), &history),
+        "V2_CURRENT_SUFFIX_ACTIVATION",
+    );
+    control(deadline);
+}
+
 fn compare(p: &Plan, g: &ApplicationGenesis, height: u64, deadline: Instant) -> VerifiedReplay {
     let c = p.config(false);
     let full = checked(
@@ -953,23 +990,34 @@ fn retained_withheld_disjoint_native_winners_retire_all_real_episode_without_ref
             ))) == id(&p.original_recipient_head_sha256),
         "V2_ORIGINAL_HEAD_NO_RESET",
     );
+    require_retained_current_heads(&p);
     new_dir(&p.evidence_directory);
     let mut recipient = checked(
-        Wallet::open(&p.recipient_wallet(), &p.recipient_keyring()),
+        Wallet::open(&p.recipient_config.path),
         "V2_ORIGINAL_RECIPIENT_LEASE",
     );
     need(
-        !recipient.disk.seed_only_guard && recipient.disk.operations.is_empty(),
+        {
+            let metadata = checked(recipient.wallet.store.metadata(), "V2_RECIPIENT_METADATA");
+            !metadata.seed_only_guard && metadata.operation_count == 0
+        },
         "V2_UNTOUCHED_RECIPIENT",
     );
     let address = checked(recipient.receiver(), "V2_REAL_RECIPIENT_RECEIVER");
     drop(recipient);
-    let sender = checked(
-        Wallet::open(&p.sender_wallet(), &p.sender_keyring()),
+    let mut sender = checked(
+        Wallet::open(&p.sender_config.path),
         "V2_ORIGINAL_SENDER_LEASE",
     );
     need(
-        !sender.disk.seed_only_guard && sender.disk.operations.is_empty(),
+        sender.view.height() == p.initial_height,
+        "V2_RETAINED_CURRENT_PREFIX_REQUIRED",
+    );
+    need(
+        {
+            let metadata = checked(sender.wallet.store.metadata(), "V2_SENDER_METADATA");
+            !metadata.seed_only_guard && metadata.operation_count == 0
+        },
         "V2_UNTOUCHED_SENDER",
     );
     drop(sender);
@@ -1001,13 +1049,10 @@ fn retained_withheld_disjoint_native_winners_retire_all_real_episode_without_ref
         environment.start_until(
             &p.sender_config.path,
             &socket,
-            RuntimeOpenOptions {
-                migrate_legacy: true,
-                offline_height: Some(p.initial_height),
-            },
+            RuntimeOpenOptions::default(),
             deadline,
         ),
-        "V2_ACTUAL_OWNER_MIGRATION",
+        "V2_ACTUAL_CURRENT_OWNER_ADMISSION",
     );
     let client = checked(
         RuntimeClient::open(&socket, &clients),
@@ -1262,7 +1307,7 @@ fn retained_withheld_disjoint_native_winners_retire_all_real_episode_without_ref
     drop(v);
     drop(w);
     // Reopen the SAME original head and test cleanup idempotency, no refresh
-    // to a different checkpoint and no migration reset.
+    // to a different checkpoint and no initialization reset.
     let selected_head = head(&p);
     let (mut w, mut v) = p.wallet(&g);
     need(
@@ -1807,6 +1852,7 @@ fn retained_withheld_disjoint_native_winners_retire_all_real_episode_without_ref
         "V2_RECIPIENT_ACTUAL_SIGNED_CACHE",
     );
     drop(_recipient_download);
+    advance_retained_current(&p.recipient_config.path, &g, terminal, deadline);
     let recipient_environment = checked(
         RuntimeEnvironment::load_until(&p.recipient_config.path, deadline),
         "V2_RECIPIENT_NATIVE_ENVIRONMENT",
@@ -1818,13 +1864,10 @@ fn retained_withheld_disjoint_native_winners_retire_all_real_episode_without_ref
         recipient_environment.start_until(
             &p.recipient_config.path,
             &recipient_socket,
-            RuntimeOpenOptions {
-                migrate_legacy: true,
-                offline_height: Some(terminal),
-            },
+            RuntimeOpenOptions::default(),
             deadline,
         ),
-        "V2_RECIPIENT_COHERENT_MIGRATION",
+        "V2_RECIPIENT_COHERENT_CURRENT_ADMISSION",
     );
     let recipient_client = checked(
         RuntimeClient::open(&recipient_socket, &recipient_clients),

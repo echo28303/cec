@@ -1136,15 +1136,10 @@ pub(super) fn terminal_reconciliation(
     drop(seed);
     let address = fvk.address_at(0u32, Scope::External);
     let action = &candidate.effects.actions[slot];
-    let opening_action = pndr_private::public::Action {
-        cv: action.cv,
-        nf: action.nf,
-        rk: action.rk,
-        cmx: action.cmx,
-    };
     let reconstructed = pndr_private::reconstruct(
         &package.opening,
-        &opening_action,
+        action.nf,
+        action.cmx,
         &pndr_private::OwnerExpectation {
             address,
             scope: Scope::External,

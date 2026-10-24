@@ -1,5 +1,5 @@
 //! Genuine signed v3 native component fixtures. Fresh validators are RAM-only;
-//! the original private wallet is retained across migration, scan and restart.
+//! the original direct Joint wallet is retained across scan and restart.
 //! No validator/node/API network is launched and no mock proof grants authority.
 use super::*;
 use crate::runtime_ipc::{NativeBranch, NativeSwapContext, SwapNativeCommand, SwapNativeResponse};
@@ -16,10 +16,6 @@ use cec_swap_core::{
     terms::{Agreement, DeadlinePolicy, ExternalNetwork, FeePolicy, Role, SignedAgreement},
 };
 use ed25519_dalek::{Signer, SigningKey};
-
-#[cfg(feature = "pndr-local-network-candidate")]
-#[path = "pndr_s27_compatibility_tests.rs"]
-mod s27;
 
 fn timestamp(seconds: u64, nanos: u32, height: u64) -> BlockContext {
     BlockContext {
@@ -642,6 +638,72 @@ fn provenance(
         "SWAP_EXPECTED_PAYOUT_CONSUMPTION",
     );
 }
+fn prepare_signed_current(
+    backend: &mut RuntimeBackend,
+    intent: Id,
+    quote: &SignedAgreement,
+    salt: &Secret,
+) -> Vec<u8> {
+    must(quote.verify(), "SWAP_CURRENT_QUOTE");
+    let a = &quote.terms;
+    let terms = cec_crypto::swap::SwapPublicTerms {
+        context: cec_crypto::PaymentContext {
+            network_id: a.cec_network,
+            config_hash: a.cec_configuration,
+            profile_id: a.native_profile,
+            fee: a.fees.cec_native_fee,
+        },
+        genesis_hash: a.cec_genesis,
+        capability_version: cec_crypto::swap::SWAP_CAPABILITY_VERSION,
+        nonce: a.nonce,
+        secret_hash: a.hashlock,
+        expiry_unix_seconds: a.cec_expiry,
+        activation_cutoff_unix_seconds: a.cec_activation_cutoff,
+        minimum_remaining_seconds: a.cec_minimum_remaining,
+        fee_policy_id: a.cec_fee_policy,
+        private_terms_commitment: must(a.private_commitment(salt), "SWAP_CURRENT_COMMITMENT"),
+    };
+    let request = |raw: &[u8]| {
+        let address = Option::from(cec_crypto::Address::from_raw_address_bytes(&must(
+            raw.try_into(),
+            "SWAP_CURRENT_ADDRESS_LENGTH",
+        )))
+        .expect("SWAP_CURRENT_ADDRESS");
+        PaymentRequest {
+            network: a.cec_network,
+            receiver: address,
+            amount: a.cec_min_receive,
+        }
+    };
+    let proof = must(
+        backend.wallet.reserve_swap_proof(
+            &mut backend.view,
+            intent,
+            &terms,
+            &request(&a.cec_claim_destination),
+            &request(&a.cec_refund_destination),
+        ),
+        "SWAP_CURRENT_RESERVATION",
+    );
+    let result = must(proof.prove(&backend.crypto), "SWAP_CURRENT_GENUINE_PROOF");
+    let checked = must(
+        backend
+            .wallet
+            .check_swap_proof(&backend.crypto, &mut backend.view, result),
+        "SWAP_CURRENT_CHECKED_PROOF",
+    );
+    must(
+        backend.wallet.publish_swap_proof(checked),
+        "SWAP_CURRENT_PUBLISH",
+    );
+    must(
+        backend.wallet.refresh_view(&mut backend.view),
+        "SWAP_CURRENT_REFRESH",
+    );
+    must(backend.wallet.swap_outbox(intent), "SWAP_CURRENT_OUTBOX")
+        .expect("SWAP_CURRENT_OUTBOX_PRESENT")
+        .bytes
+}
 fn lifecycle(
     plan: &Plan,
     root: &Path,
@@ -668,33 +730,8 @@ fn lifecycle(
     };
     let native_intent = [21; 32];
     let exact = {
-        let mut legacy = must(
-            Wallet::open(&f.config.wallet_dir, &f.config.keyring_dir),
-            "SWAP_ORIGINAL_LEGACY_OPEN",
-        );
-        must(
-            legacy.initialize_genesis(
-                &f.genesis.crypto(),
-                f.genesis.ledger(),
-                f.genesis.ledger().genesis_hash(),
-            ),
-            "SWAP_REOPEN_GENUINE_GENESIS_ELIGIBILITY",
-        );
-        let result = must(
-            legacy.prepare_signed_escrow(
-                &f.genesis.crypto(),
-                native_intent,
-                &quote,
-                &salt,
-                quote.terms.cec_activation_cutoff,
-                quote.terms.cec_minimum_remaining,
-            ),
-            "SWAP_LEGACY_GENUINE_PREPARE",
-        );
-        match result {
-            crate::swap::EscrowPreparation::Ready(out) => out.bytes().to_vec(),
-            _ => panic!("SWAP_LEGACY_TWO_REAL_INPUTS"),
-        }
+        let mut backend = f.migrate();
+        prepare_signed_current(&mut backend, native_intent, &quote, &salt)
     };
     let seal = Control::Seal {
         lock: exact.clone(),
@@ -731,63 +768,43 @@ fn lifecycle(
         );
     }
     schedule.publish(&mut f, plan, "prefix-initial");
+    let mut backend = f.reopen();
+    scan_to(&f, &mut backend, if migrate_active { 3 } else { 2 });
     if migrate_active {
-        let replay = must(
-            cec_abci::observer::VerifiedReplay::replay(
-                &f.genesis,
-                &f.config.native_observer,
-                &f.config.engine_genesis_file,
-                &f.config.history_cache,
-                3,
-            ),
-            "SWAP_ACTIVE_LEGACY_SIGNED_REPLAY",
-        );
         check(
-            replay
-                .ledger()
-                .swap_record(&seal_id)
-                .is_some_and(|r| r.status == cec_ledger::SwapStatus::Active),
-            "SWAP_LEGACY_ACTUAL_ACTIVE",
+            must(
+                backend.view.swap_record(&seal_id),
+                "SWAP_CURRENT_ACTIVE_RECORD",
+            )
+            .is_some_and(|r| r.status == cec_ledger::SwapStatus::Active),
+            "SWAP_CURRENT_ACTUAL_ACTIVE",
         );
-        let mut legacy = must(
-            Wallet::open(&f.config.wallet_dir, &f.config.keyring_dir),
-            "SWAP_ACTIVE_LEGACY_OPEN",
-        );
-        must(
-            legacy.scan(&f.genesis.crypto(), &replay),
-            "SWAP_ACTIVE_LEGACY_SCAN",
-        );
-        check(
-            legacy.disk.escrows.len() == 1
-                && legacy.disk.escrows[0].bytes == exact
-                && legacy.disk.escrows[0].intent == native_intent,
-            "SWAP_ACTIVE_LEGACY_EXACT_DURABILITY",
-        );
+        drop(backend);
+        backend = f.reopen();
     }
-    let mut backend = f.migrate_at_height(if migrate_active { 3 } else { 2 });
     backend.swap_clock_uncertainty = Some(1);
     let saved = must(
         backend.wallet.swap_outbox(native_intent),
-        "SWAP_MIGRATED_OUTBOX",
+        "SWAP_CURRENT_OUTBOX",
     )
-    .expect("SWAP_MIGRATED_PRESENT");
+    .expect("SWAP_CURRENT_PRESENT");
     check(
         saved.bytes == exact && saved.inputs[0] != saved.inputs[1],
-        "SWAP_MIGRATED_EXACT_SUITE_BYTES",
+        "SWAP_CURRENT_EXACT_SUITE_BYTES",
     );
     for nf in saved.inputs {
         check(
             must(
                 backend.wallet.store.lock_data(&nf),
-                "SWAP_MIGRATED_ORIGINAL_LOCK",
+                "SWAP_CURRENT_ORIGINAL_LOCK",
             )
             .is_some_and(|l| l.original == native_intent && l.current_child.is_none()),
-            "SWAP_MIGRATED_LOCKS_PERMANENT",
+            "SWAP_CURRENT_LOCKS_PERMANENT",
         );
         if migrate_active {
             check(
-                must(backend.view.spend(&nf), "SWAP_MIGRATED_INPUT_SPEND") == Some(saved.lock_id),
-                "SWAP_MIGRATED_BURNED_INPUT_RECONCILIATION",
+                must(backend.view.spend(&nf), "SWAP_CURRENT_INPUT_SPEND") == Some(saved.lock_id),
+                "SWAP_CURRENT_BURNED_INPUT_RECONCILIATION",
             );
         }
     }
@@ -944,8 +961,8 @@ fn lifecycle(
     provenance(&mut backend, &ctx, branch_dto, tx, true);
 }
 #[test]
-#[ignore = "genuine signed native checkpoints, escrow proofs, active migration and ordinary re-spend; immutable plan required"]
-fn genuine_actor_signed_release_respend_migration_and_authorization_renewal() {
+#[ignore = "genuine signed native checkpoints, escrow proofs, active current reopen and ordinary re-spend; immutable plan required"]
+fn genuine_actor_signed_release_respend_current_reopen_and_authorization_renewal() {
     let plan = Plan::load();
     plan.verify();
     lifecycle(
@@ -958,7 +975,7 @@ fn genuine_actor_signed_release_respend_migration_and_authorization_renewal() {
     );
     lifecycle(
         &plan,
-        &plan.fixture_root.join("active-migration-claim"),
+        &plan.fixture_root.join("active-current-reopen-claim"),
         SwapBranch::Claim,
         true,
         false,
@@ -966,7 +983,7 @@ fn genuine_actor_signed_release_respend_migration_and_authorization_renewal() {
     );
     lifecycle(
         &plan,
-        &plan.fixture_root.join("active-migration-refund"),
+        &plan.fixture_root.join("active-current-reopen-refund"),
         SwapBranch::Refund,
         true,
         false,

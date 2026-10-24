@@ -17,7 +17,7 @@ pub(super) fn add_receipt_notes(
     g: &ApplicationGenesis,
     fvk: &FullViewingKey,
     l: &Ledger,
-    expected: &mut BTreeMap<Id, crate::OwnedNote>,
+    expected: &mut BTreeMap<Id, OracleNote>,
 ) {
     if !known(p) {
         return;
@@ -38,10 +38,7 @@ pub(super) fn add_receipt_notes(
         .verify_payment(receipt.payment, &l.payment_context(), l.accepted_roots())
         .unwrap();
     if !l.applied().contains_key(payment.tx_id()) {
-        checked(
-            crate::collect_payment(expected, fvk, &payment, None),
-            "T13_INDEPENDENT_UNCHECKPOINTED_RECEIPT_NOTES",
-        );
+        collect_reference_payment(expected, fvk, &payment, None);
     }
 }
 pub(super) fn retained_note(p: &Plan, data: &serde_json::Value, parent: &Id) -> serde_json::Value {
@@ -236,17 +233,8 @@ pub(super) fn ordinary_case(assembly_late: bool, other_driver: bool) {
         },
     );
     let g = p.genesis();
-    let (fvk, sk, address) = {
-        let mut w = checked(
-            Wallet::open(&p.sender_wallet(), &p.sender_keyring()),
-            "T13_ORDINARY_ORIGINAL_OWNER",
-        );
-        (
-            w.viewing_key().unwrap(),
-            SpendingKey::from_zip32_seed(&w.disk.seed, 1, zip32::AccountId::ZERO).unwrap(),
-            w.receiver().unwrap(),
-        )
-    };
+    initialize_batch_one(&p, &g);
+    let (fvk, sk, address, _) = pristine_current(&p, &g);
     write600(
         &p.evidence_directory.join("t13-self-address.private"),
         address.as_bytes(),
@@ -256,7 +244,6 @@ pub(super) fn ordinary_case(assembly_late: bool, other_driver: bool) {
         1024,
     ))
     .unwrap();
-    migrate_batch_one(&p, &g);
     let _ = snapshot(&p, &g, "private-initial-authority");
     let other = other_driver.then(|| super::other_driver::prepare(&p, &g, &fvk, &sk, &sink));
     let (parent, bytes) = publish(&p, &g, [0xc1; 32], None, &sink, 98);

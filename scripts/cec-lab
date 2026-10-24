@@ -35,10 +35,7 @@ ROOT = Path(os.environ.get("CEC_LAB_REPOSITORY", str(Path(__file__).resolve().pa
 
 
 def support_directory() -> Path:
-    # Maintained worktrees resolve the main sibling explicitly. Frozen drivers
-    # retain their original root convention and require no mutable helper/Git.
-    if Path(__file__).resolve() != ROOT / "scripts/cec-lab":
-        return ROOT.parent / "cec-support"
+    # Worktrees resolve the main sibling through their shared repository.
     common = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
                             cwd=ROOT, check=True, capture_output=True, text=True, timeout=15)
     directory = Path(common.stdout.strip()).resolve(strict=True)
@@ -317,6 +314,38 @@ def reference_profile_identity(generator: Path, expected_binary_sha256: str | No
     return value, record, result.stdout
 
 
+def validated_local_plan(generator: Path, expected_binary_sha256: str, source: Path,
+                         source_bytes: bytes) -> tuple[dict, dict]:
+    """Validate current plan bytes without creating a run or provisioning keys."""
+    descriptor = os.open(generator, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as executable:
+        before = os.fstat(executable.fileno())
+        require(stat.S_ISREG(before.st_mode) and 0 < before.st_size <= 1024 * 1024 * 1024,
+                "PLAN_BINARY_BOUND")
+        require(hashlib.file_digest(executable, "sha256").hexdigest() == expected_binary_sha256,
+                "RUN_BINARY_CHANGED")
+        argv = [str(generator), "__plan", str(source)]
+        started = time.monotonic()
+        result = subprocess.run(argv, executable=f"/proc/self/fd/{executable.fileno()}",
+            pass_fds=(executable.fileno(),), cwd=ROOT, stdin=subprocess.DEVNULL,
+            capture_output=True, timeout=30, check=False,
+            env={**os.environ, "RAYON_NUM_THREADS": "1", "GOMAXPROCS": "1"})
+        after = os.fstat(executable.fileno())
+        require((before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
+                == (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns), "PLAN_BINARY_CHANGED")
+    require(source.stat().st_size <= MAX_LOCAL_PLAN and source.read_bytes() == source_bytes,
+            "LOCAL_PLAN_INPUT_CHANGED")
+    require(result.returncode == 0 and not result.stderr and 0 < len(result.stdout) <= MAX_LOCAL_PLAN,
+            "LOCAL_PLAN_VALIDATION_FAILED")
+    value = json.loads(result.stdout, object_pairs_hook=pairs)
+    require(type(value) is dict and set(value) == {"status", "plan"}
+            and value["status"] == "VALIDATED_LOCAL_PLAN" and type(value["plan"]) is dict,
+            "LOCAL_PLAN_VALIDATION_RESULT")
+    return value["plan"], {"argv": argv, "timeout_seconds": 30,
+        "duration_seconds": time.monotonic() - started, "exit_code": 0,
+        "binary_sha256": expected_binary_sha256, "stdout_sha256": hashlib.sha256(result.stdout).hexdigest()}
+
+
 def node_bench_event_path(run_directory: Path, operator: str, kind: str) -> Path | None:
     """Opt-in existing private node event stream; unique per process generation."""
     selected = os.environ.get("CEC_NSR_NODE_EVENTS_DIRECTORY")
@@ -523,12 +552,12 @@ def guard_arguments(command_name: str, home: Path, guard: Path, run_id: str,
             "--cec-config-hash", config_hash, "--genesis-sha256", genesis_hash]
 
 
-def immutable_file_mode(relative: str, guarded: bool, validators: list[dict]) -> int:
+def immutable_file_mode(relative: str, validators: list[dict]) -> int:
     # The reviewed native guard requires exactly 0600 on existing secret keys.
     # Their bytes remain pinned in the manifest, just as all other inputs do.
     native_keys = {f"validators/{node['operator_id']}/comet-home/config/{name}"
                    for node in validators for name in ["priv_validator_key.json", "node_key.json"]}
-    return 0o600 if guarded and relative in native_keys else 0o400
+    return 0o600 if relative in native_keys else 0o400
 
 
 def command(argv: list[str], log: Path, timeout: int, workers: int = 2) -> dict:
@@ -952,32 +981,28 @@ class Run:
                 "MANIFEST_IDENTITY_MISMATCH")
         for relative, expected in self.manifest["immutable_files_sha256"].items():
             require(digest(immutable_file(self.path, relative)) == expected, "IMMUTABLE_ARTIFACT_CHANGED")
-        # Historical manifests remain readable/stoppable without acquiring a
-        # new field. A present identity must agree with the pinned generator.
-        if "network_id_hex" in self.manifest:
-            self.require_network_identity()
+        self.require_network_identity()
+        require(self.manifest.get("native_signing_guard_version") == 1,
+                "NATIVE_SIGNING_GUARD_REQUIRED")
+        require({"cpu-envelope.json", "resource-policy.json"}
+                <= self.manifest["immutable_files_sha256"].keys(), "RESOURCE_ENVELOPE_REQUIRED")
+        self.require_profile_artifacts()
         for entry in self.manifest["binaries"].values():
             require(digest(immutable_file(self.path, entry["file"])) == entry["sha256"], "RUN_BINARY_CHANGED")
         guard = self.manifest.get("guarded_engine")
-        if guard is not None:
-            require(matches_guarded_engine_provenance(guard), "RUN_ENGINE_GUARD_PROVENANCE")
-            require(matches_guarded_engine_provenance(read_json(immutable_file(self.path, "guarded-engine-provenance.json"))),
-                    "RUN_ENGINE_GUARD_PROVENANCE")
-            reviewed_guard_candidate(immutable_file(self.path, guard["candidate_lock_file"]),
-                                     Path(self.binary("engine_guard")),
-                                     immutable_file(self.path, guard["original_engine_lock_file"]))
-            require(self.manifest["binaries"]["engine"]["sha256"] == GUARD_ORIGINAL_BINARY_SHA256,
-                    "RUN_ENGINE_GUARD_ORIGINAL_BINARY")
-            for operator in self.manifest["validators"]:
-                require(operator.get("native_guard_directory") == f"validators/{operator['operator_id']}/native-guard",
-                        "RUN_ENGINE_GUARD_DIRECTORY")
-                private(self.path / operator["native_guard_directory"], True)
-            self.validate_anchor_sync()
-        else:
-            require("engine_guard" not in self.manifest["binaries"]
-                    and not (self.path / "guarded-engine-provenance.json").exists()
-                    and all("native_guard_directory" not in item for item in self.manifest["validators"]),
-                    "RUN_ENGINE_GUARD_DOWNGRADE")
+        require(matches_guarded_engine_provenance(guard), "RUN_ENGINE_GUARD_PROVENANCE")
+        require(matches_guarded_engine_provenance(read_json(immutable_file(self.path, "guarded-engine-provenance.json"))),
+                "RUN_ENGINE_GUARD_PROVENANCE")
+        reviewed_guard_candidate(immutable_file(self.path, guard["candidate_lock_file"]),
+                                 Path(self.binary("engine_guard")),
+                                 immutable_file(self.path, guard["original_engine_lock_file"]))
+        require(self.manifest["binaries"]["engine"]["sha256"] == GUARD_ORIGINAL_BINARY_SHA256,
+                "RUN_ENGINE_GUARD_ORIGINAL_BINARY")
+        for operator in self.manifest["validators"]:
+            require(operator.get("native_guard_directory") == f"validators/{operator['operator_id']}/native-guard",
+                    "RUN_ENGINE_GUARD_DIRECTORY")
+            private(self.path / operator["native_guard_directory"], True)
+        self.validate_anchor_sync()
         if runtime_selection is not None or runtime_selection_sha256 is not None:
             self._select_s23_executables(runtime_selection, runtime_selection_sha256)
         if context is not None:
@@ -1246,15 +1271,19 @@ class Run:
         self.require_native_peer_proxy_listeners()
         self.require_active_profile()
 
-    def require_active_profile(self) -> None:
-        # Kept out of __init__/status/stop/report and historical read helpers.
-        # Refuse an old run from its public artifacts before querying its binary.
+    def require_profile_artifacts(self) -> dict:
+        # Reject unsupported public profile bytes before executing a run binary
+        # or entering any state-changing lifecycle operation.
         expected = profile_artifact_hashes(ROOT / "artifacts", ROOT / "Cargo.lock")
         for name in PROFILE_FILES:
             relative = "profile/" + name
             actual = hashlib.sha256(profile_file(immutable_file(self.path, relative))).hexdigest()
             require(self.manifest["immutable_files_sha256"].get(relative) == actual
                     and actual == expected[name], "RUN_ACTIVE_PROFILE_ARTIFACT_MISMATCH")
+        return expected
+
+    def require_active_profile(self) -> None:
+        expected = self.require_profile_artifacts()
         generator = Path(self.binary("generator"))
         expected_binary = self.binary_sha256("generator")
         context = getattr(self, "_context", None)
@@ -1465,15 +1494,14 @@ class Run:
         observed = {"height": int(height), "round": round_number, "step": step,
                 "state_sha256": digest(state_path), "key_sha256": digest(key_path),
                 "validation": "pinned key identity and strict native state structure; no independent signature check"}
-        if self.manifest.get("guarded_engine") is not None:
-            directory = self.path / operator["native_guard_directory"]
-            private(directory, True)
-            private(directory / "owner.lock")
-            journal = directory / "journal.bin"
-            private(journal)
-            require(0 < journal.stat().st_size <= MAX_GUARD_JOURNAL, "NATIVE_GUARD_JOURNAL_BOUND")
-            observed["private_journal"] = {"sha256": digest(journal), "bytes": journal.stat().st_size}
-            observed["journal_validation"] = "retained hash and length observation; native guard verifies private records before signing"
+        directory = self.path / operator["native_guard_directory"]
+        private(directory, True)
+        private(directory / "owner.lock")
+        journal = directory / "journal.bin"
+        private(journal)
+        require(0 < journal.stat().st_size <= MAX_GUARD_JOURNAL, "NATIVE_GUARD_JOURNAL_BOUND")
+        observed["private_journal"] = {"sha256": digest(journal), "bytes": journal.stat().st_size}
+        observed["journal_validation"] = "retained hash and length observation; native guard verifies private records before signing"
         return observed
 
     def guard_path(self, operator: dict) -> Path:
@@ -1499,16 +1527,15 @@ class Run:
                     "NATIVE_SIGNING_STATE_REGRESSION")
         else:
             require(state["state_sha256"] == guard["state"]["state_sha256"], "NATIVE_STOPPED_STATE_CHANGED")
-        if self.manifest.get("guarded_engine") is not None:
-            previous_journal = guard["state"].get("private_journal")
-            require(isinstance(previous_journal, dict), "NATIVE_GUARD_JOURNAL_OBSERVATION_MISSING")
-            current_journal = state["private_journal"]
-            if guard["engine_may_have_signed"]:
-                require(current_journal["bytes"] >= previous_journal["bytes"]
-                        and (current_journal["bytes"] != previous_journal["bytes"]
-                             or current_journal["sha256"] == previous_journal["sha256"]), "NATIVE_GUARD_JOURNAL_REGRESSION")
-            else:
-                require(current_journal == previous_journal, "NATIVE_STOPPED_JOURNAL_CHANGED")
+        previous_journal = guard["state"].get("private_journal")
+        require(isinstance(previous_journal, dict), "NATIVE_GUARD_JOURNAL_OBSERVATION_MISSING")
+        current_journal = state["private_journal"]
+        if guard["engine_may_have_signed"]:
+            require(current_journal["bytes"] >= previous_journal["bytes"]
+                    and (current_journal["bytes"] != previous_journal["bytes"]
+                         or current_journal["sha256"] == previous_journal["sha256"]), "NATIVE_GUARD_JOURNAL_REGRESSION")
+        else:
+            require(current_journal == previous_journal, "NATIVE_STOPPED_JOURNAL_CHANGED")
         return state
 
     def guard_stopped(self, record: dict) -> None:
@@ -1664,8 +1691,8 @@ class Run:
                 "config_hash_hex": self.manifest["config_hash_hex"], "ready": ready, "nodes": nodes}
 
     def enforce_workload_envelope(self):
-        if "cpu-envelope.json" not in self.manifest["immutable_files_sha256"]:
-            return  # Retained legacy resource contract.
+        require({"cpu-envelope.json", "resource-policy.json"}
+                <= self.manifest["immutable_files_sha256"].keys(), "RESOURCE_ENVELOPE_REQUIRED")
         envelope = read_json(self.path / "cpu-envelope.json")
         policy = read_json(self.path / "resource-policy.json")
         selected = set(envelope["selected_cpus"])
@@ -1693,20 +1720,20 @@ class Run:
                 envelope_process_tasks(Path("/proc") / str(row["pid"]), selected, start_ticks=row["start_ticks"])
 
     def start(self) -> dict:
-        if "cpu-envelope.json" in self.manifest["immutable_files_sha256"]:
-            apply_cpu_envelope(read_json(self.path / "cpu-envelope.json"),
-                               read_json(self.path / "resource-policy.json"))
         require(getattr(self, "_context", None) is None, "RUN_CONTEXT_EXTERNAL_LIFECYCLE")
         with self.lock():
             self.require_reference_signing()
+            require({"cpu-envelope.json", "resource-policy.json"}
+                    <= self.manifest["immutable_files_sha256"].keys(), "RESOURCE_ENVELOPE_REQUIRED")
+            apply_cpu_envelope(read_json(self.path / "cpu-envelope.json"),
+                               read_json(self.path / "resource-policy.json"))
             processes, created = self.processes(), []
             initial_ids = {r["pid"] for r in processes if self.check_process(r)}
-            if "cpu-envelope.json" in self.manifest["immutable_files_sha256"]:
-                allowed = set(read_json(self.path / "cpu-envelope.json")["selected_cpus"])
-                for record in processes:
-                    if record["pid"] in initial_ids:
-                        envelope_process_tasks(Path("/proc") / str(record["pid"]), allowed,
-                                               start_ticks=record["start_ticks"])
+            allowed = set(read_json(self.path / "cpu-envelope.json")["selected_cpus"])
+            for record in processes:
+                if record["pid"] in initial_ids:
+                    envelope_process_tasks(Path("/proc") / str(record["pid"]), allowed,
+                                           start_ticks=record["start_ticks"])
             try:
                 for operator in self.manifest["validators"]:
                     existing = self.latest(processes, operator["operator_id"], "engine")
@@ -1760,14 +1787,13 @@ class Run:
             for record in sorted(records, key=lambda r: r["kind"] != "engine"):
                 self.terminate(record)
                 self.save_processes(records)
-            if self.manifest.get("native_signing_guard_version") == 1:
-                for operator in self.manifest["validators"]:
-                    record = self.latest(records, operator["operator_id"], "engine")
-                    if record is not None:
-                        self.guard_stopped(record)
-                    else:
-                        self.native_preflight(operator)
-                self.save_processes(records)
+            for operator in self.manifest["validators"]:
+                record = self.latest(records, operator["operator_id"], "engine")
+                if record is not None:
+                    self.guard_stopped(record)
+                else:
+                    self.native_preflight(operator)
+            self.save_processes(records)
             return {"status": "STOPPED", "run_id": self.manifest["run_id"],
                     "process_records": len(records), "history_preserved": True}
 
@@ -1825,6 +1851,31 @@ def initializer_proof_threads(plan: dict) -> int:
     threads = plan["local"].get("initializer_proof_threads", 8)
     require(type(threads) is int and 1 <= threads <= 32, "INITIALIZER_PROOF_THREADS_BOUND")
     return threads
+
+
+def finish_wallet_initialization_timings(start_ns: int, end_ns: int) -> None:
+    selected = os.environ.get("CEC_BENCH_TIMINGS_DIR")
+    if selected is None:
+        return
+    directory = Path(selected)
+    require(directory.is_absolute() and directory.resolve(strict=True) == directory,
+            "INITIALIZATION_TIMINGS_DIRECTORY")
+    private(directory, True)
+    path = directory / "generation-timings.json"
+    private(path)
+    value = read_json(path)
+    require(value.get("schema") == "cec-lab-generation-timings-v1"
+            and value.get("clock") == "CLOCK_MONOTONIC"
+            and value.get("genesis_scan_pending") is True
+            and value.get("genesis_scan") is None
+            and type(start_ns) is int and type(end_ns) is int and 0 < start_ns <= end_ns,
+            "INITIALIZATION_TIMINGS_PENDING")
+    value["genesis_scan"] = {"start_ns": start_ns, "end_ns": end_ns, "elapsed_ns": end_ns - start_ns}
+    value["genesis_scan_pending"] = False
+    value["genesis_scan_scope"] = "all direct current wallet initializations; verified native genesis; before network startup"
+    # Complete only this invocation's pending private measurement. Runs with a
+    # completed timing record are rejected by the generator before fresh keys.
+    atomic_json(path, value)
 
 
 def generation_command(generator: str, request: Path, log: Path, plan: dict) -> dict:
@@ -1946,9 +1997,10 @@ def initialize(args) -> dict:
     require(spec is not None and spec.loader is not None, "ARTIFACT_HELPER_MISSING")
     artifacts = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(artifacts)
-    store = artifacts.Store(getattr(args, "artifact_store", None))
+    store = None
     selected_id, selected_build = None, None
     if getattr(args, "artifact_build", None):
+        store = artifacts.Store(getattr(args, "artifact_store", None), create=False)
         selected_id, selected_build = store.select(args.artifact_build)
         required = {"engine", "helper", "node", "wallet", "generator", "engine_guard", "driver", "scenario", "artifact_helper"}
         require(set(selected_build["roles"]) == required, "ARTIFACT_BUILD_ROLES")
@@ -1962,6 +2014,11 @@ def initialize(args) -> dict:
     # Resolve trust before creating a run or touching any identity. An unavailable
     # reviewed candidate is a failure, never permission to generate unguarded keys.
     reference, profile_command, profile_output = reference_profile_identity(Path(args.generator))
+    source = Path(args.input).resolve(strict=True)
+    require(source.is_file() and source.stat().st_size <= MAX_LOCAL_PLAN, "LOCAL_PLAN_INPUT_LIMIT")
+    input_bytes = source.read_bytes()
+    plan, plan_command = validated_local_plan(Path(args.generator), profile_command["binary_sha256"],
+                                              source, input_bytes)
     resource_policy = load_policy(getattr(args, "resource_config", None))
     expected_policy = vars(args).get("expected_resource_policy")
     if expected_policy is not None:
@@ -1972,12 +2029,9 @@ def initialize(args) -> dict:
             "RESOURCE_CONFIG_CHANGED_DURING_LAUNCH")
 
     resource_envelope = cpu_envelope(resource_policy)
-    source = Path(args.input).resolve(strict=True)
-    require(source.is_file() and source.stat().st_size <= MAX_LOCAL_PLAN, "LOCAL_PLAN_INPUT_LIMIT")
-    input_plan = read_json(source)
-    require(type(input_plan) is dict and type(input_plan.get("local")) is dict,
-            "LOCAL_PLAN_RESOURCE_SHAPE")
-    select_threads(resource_policy, "initializer_proof_threads", initializer_proof_threads(input_plan))
+    select_threads(resource_policy, "initializer_proof_threads", initializer_proof_threads(plan))
+    if store is None:
+        store = artifacts.Store(getattr(args, "artifact_store", None))
     destination = Path(args.run_dir).absolute()
     require(destination.resolve().is_relative_to((ROOT / ".local").resolve()), "RUN_OUTSIDE_IGNORED_LOCAL_TREE")
     private_api_root = getattr(args, "private_api_unix_root", None)
@@ -2002,10 +2056,14 @@ def initialize(args) -> dict:
     write_new(run / "RUN-SENTINEL.json", encoded(sentinel))
     for directory in ["bin", "validators", "logs", "metrics", "evidence", "native-signing-guards"]:
         new_directory(run / directory)
-    commands = [profile_command]
+    commands = [profile_command, plan_command]
     try:
         write_new(run / "logs/profile-identity.log", profile_output)
-        write_new(run / "input-plan.json", source.read_bytes())
+        write_new(run / "input-plan.json", input_bytes)
+        write_new(run / "normalized-plan.json", encoded(plan))
+        # The private normalized plan stays out of routine logs and exports.
+        write_new(run / "logs/plan-validation.log", encoded({"status": "VALIDATED_LOCAL_PLAN"}))
+        plan_command["log_sha256"] = digest(run / "logs/plan-validation.log")
         sources = {"engine": (Path(args.engine), "cometbft"), "helper": (Path(args.helper), "cec-engine-observer"),
                    "node": (Path(args.node), "cec-node"), "wallet": (Path(args.wallet), "cec-wallet"),
                    "generator": (Path(args.generator), "cec-lab")}
@@ -2052,13 +2110,10 @@ def initialize(args) -> dict:
                                  run / "original-engine-lock.json")
         require(binaries["engine"]["sha256"] == GUARD_ORIGINAL_BINARY_SHA256, "ENGINE_GUARD_ORIGINAL_BINARY")
         generator, engine = str(run / binaries["generator"]["file"]), str(run / binaries["engine"]["file"])
-        commands.append(command([generator, "__plan", str(run / "input-plan.json"), str(run / "normalized-plan.json")],
-                                run / "logs/plan-validation.log", 30))
-        plan = read_json(run / "normalized-plan.json")
         pndr_local = plan.get("pndr_local_authorization") is True
         require(not pndr_local or not getattr(args, "native_peer_proxies", False),
                 "PNDR_LOCAL_DIRECT_NATIVE_ROUTES_REQUIRED")
-        # The plan pins its width, including the legacy schema's default8.
+        # The normalized current plan pins its explicit initializer pool width.
         # Policy is an admission ceiling; retained plans are never rewritten.
         select_threads(resource_policy, "initializer_proof_threads", initializer_proof_threads(plan))
         write_new(run / "resource-policy.json", encoded(resource_policy))
@@ -2249,6 +2304,13 @@ def initialize(args) -> dict:
             if plan.get("swap_contract"):
                 config["swap_clock_uncertainty_seconds"] = 1
             write_new(run / "wallet-configs" / (name + ".json"), encoded(config))
+        if not pndr_local:
+            initialization_start_ns = time.monotonic_ns()
+            for name in generated["wallet_names"]:
+                commands.append(command([str(run / binaries["wallet"]["file"]), "runtime-initialize",
+                    "--config", str(run / "wallet-configs" / (name + ".json")), "--offline-height", "0"],
+                    run / "logs" / (name + "-current-initialization.log"), 300, plan["local"]["proof_workers"]))
+            finish_wallet_initialization_timings(initialization_start_ns, time.monotonic_ns())
         public_files = ["RUN-SENTINEL.json", "network-descriptor.json", "genesis-public.json", "genesis-bundles.bin", "generated-public.json",
                         "key-possession.json", "app-state.json", "engine-genesis.json", "network-input.schema.json", "capacity-report.json",
                         "resource-policy.json", "cpu-envelope.json"]
@@ -2294,7 +2356,7 @@ def initialize(args) -> dict:
             verified_run.save_native_guard(operator, verified_run.native_state(operator), False, "fresh_native_identity")
         command([generator, "__validate", str(run)], run / "logs/final-genesis-validation.log", 120, plan["local"]["proof_workers"])
         for name in immutable + ["manifest.json", "manifest.sha256"]:
-            (run / name).chmod(immutable_file_mode(name, True, nodes))
+            (run / name).chmod(immutable_file_mode(name, nodes))
         result = {"status": "INITIALIZED", "run_directory": str(run), "run_id": run_id,
                 "config_hash_hex": generated["config_hash_hex"], "mode": plan["mode"], "validators": len(nodes),
                 "wallet_configs": [str(run / "wallet-configs" / (name + ".json")) for name in generated["wallet_names"]]}
@@ -2320,9 +2382,8 @@ def doctor(run: Run | None, args) -> dict:
                                 env={**os.environ, "RAYON_NUM_THREADS": "2", "GOMAXPROCS": "1"})
         require(result.returncode == 0, "READ_ONLY_RUN_VALIDATION_FAILED")
         value["run_validation"] = json.loads(result.stdout)
-        if run.manifest.get("guarded_engine") is not None:
-            value["guarded_engine"] = run.manifest["guarded_engine"]
-            value["guard_validation"] = "frozen reviewed binary and provenance pins; no signing or private journal replay"
+        value["guarded_engine"] = run.manifest["guarded_engine"]
+        value["guard_validation"] = "frozen reviewed binary and provenance pins; no signing or private journal replay"
     else:
         require(digest(Path(args.engine)) == read_json(ROOT / "artifacts/abci-engine-lock.json")["engine"]["binary_sha256"], "ENGINE_PIN_MISMATCH")
         require(digest(Path(args.helper)) == read_json(ROOT / "artifacts/abci-observer-lock.json")["binary_sha256"], "OBSERVER_PIN_MISMATCH")
@@ -2353,8 +2414,7 @@ def report(run: Run, output: Path | None) -> dict:
         # contents, request/status files, DBs and identity guards never traverse.
         public_manifest = {key: run.manifest[key] for key in ["schema", "run_id", "engine_genesis_sha256", "config_hash_hex",
             "profile_id_hex", "mode", "binaries", "validators", "resources", "code_commit", "dirty_tree", "wallet_protection", "schema_source_sha256", "driver_sha256"]}
-        if run.manifest.get("guarded_engine") is not None:
-            public_manifest["guarded_engine"] = run.manifest["guarded_engine"]
+        public_manifest["guarded_engine"] = run.manifest["guarded_engine"]
         write_new(output / "manifest-public.json", encoded(public_manifest))
         status = run.status()
         write_new(output / "status.json", encoded(status))

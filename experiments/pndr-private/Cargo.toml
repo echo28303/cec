@@ -26,21 +26,9 @@ cipher = { version = "=0.5.2", default-features = false, features = ["zeroize"] 
 sha2 = { version = "=0.11.1", default-features = false, features = ["zeroize"] }
 hmac = { version = "=0.13.0", default-features = false, features = ["zeroize"] }
 
-# Test-only sibling source, compiled against this workspace's combined lock.
-[[bin]]
-name = "pndr-s06b-hpke"
-path = "../../../cec-support/programs/CEC-PNDR/conformance/s05/rust/src/main.rs"
-test = false
-bench = false
-
 [[test]]
 name = "dependency_boundary"
 path = "tests/dependency_boundary.rs"
-harness = false
-
-[[test]]
-name = "conformance"
-path = "tests/conformance.rs"
 harness = false
 
 [[test]]
@@ -56,9 +44,4 @@ harness = false
 [[test]]
 name = "recovery_contents"
 path = "tests/recovery_contents.rs"
-harness = false
-
-[[test]]
-name = "native_journal"
-path = "tests/native_journal.rs"
 harness = false

@@ -18,9 +18,39 @@ spec.loader.exec_module(driver)
 class Controls(unittest.TestCase):
     def arguments(self, path, **changes):
         args = dict(repository=ROOT, run=path, timeout_seconds=5400, cec_delay=1800,
-                    validator_count=9, pair='btc', user_role='external', scenario='success', attempt='component01')
+                    validator_count=9, pair='btc', user_role='external', scenario='success', attempt='component01', external_delay=900)
         args.update(changes)
         return SimpleNamespace(**args)
+
+    def test_current_actor_startup_precedes_party_initialization_and_quote(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path=Path(temporary)/'new';run=driver.Driver(self.arguments(path));path.mkdir()
+            run.configs={'A':{'role':'CecContributor'},'B':{'role':'ExternalContributor'}}
+            events=[]
+            run.start_rooted_wallets=lambda:events.append('actors-ready')
+            def actor(who,action,**fields):
+                events.append((who,action))
+                self.assertEqual(events[0],'actors-ready')
+                if action=='init':
+                    directory=path/f'actor-{who}';directory.mkdir()
+                    driver.save(directory/'public.json',{'role':who})
+                elif action=='offer':raise driver.Failure('CONTROL_STOP_BEFORE_QUOTE')
+                else:self.fail('Unexpected operation before quote')
+            run.actor=actor
+            with self.assertRaisesRegex(driver.Failure,'CONTROL_STOP_BEFORE_QUOTE'):
+                run.lifecycle()
+            self.assertEqual(events,['actors-ready',('B','init'),('A','init'),('A','offer')])
+            self.assertFalse((path/'swap-lock.bin').exists())
+
+    def test_current_actor_startup_failure_prevents_party_mutation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path=Path(temporary)/'new';run=driver.Driver(self.arguments(path));path.mkdir()
+            run.start_rooted_wallets=mock.Mock(side_effect=driver.Failure('CURRENT_STARTUP_REFUSED'))
+            run.actor=mock.Mock()
+            with self.assertRaisesRegex(driver.Failure,'CURRENT_STARTUP_REFUSED'):
+                run.lifecycle()
+            run.actor.assert_not_called()
+            self.assertEqual(list(path.iterdir()),[])
 
     def test_fresh_identity_path_is_never_overwritten_or_symlinked(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -193,7 +223,7 @@ print(json.dumps({'intent':request['intent'],'state':'CONTROL_REOPENED'}))
     def test_portable_restore_selects_fresh_config_only_after_reconciliation(self):
         with tempfile.TemporaryDirectory() as temporary:
             base=Path(temporary);path=base/'new'
-            run=driver.Driver(self.arguments(path));path.mkdir()
+            run=driver.Driver(self.arguments(path,actor_socket_root=base/'sockets'));path.mkdir();(base/'sockets').mkdir()
             run.root=base/'repository';store=run.root/'.local/artifact-store/objects/sha256';store.mkdir(parents=True)
             data=b'public immutable observer control'
             digest=driver.hashlib.sha256(data).hexdigest();observer=store/digest;observer.write_bytes(data)
@@ -209,8 +239,12 @@ print(json.dumps({'intent':request['intent'],'state':'CONTROL_REOPENED'}))
             def imported(label,argv,request):
                 self.assertTrue(all(not source.exists() for source in sources))
                 calls.append((label,argv,request))
-                return {'state':'PORTABLE_IMPORT_RECONCILED'}
+                return {'state':'PORTABLE_ROOTED_ROLE_BUNDLE_IMPORTED_RESTART_RECONCILIATION_REQUIRED','native_format':'joint'}
             run.command=imported
+            run.stop_rooted_daemon=lambda who: calls.append(('stop',who)) or {'exit':0}
+            run.repair_rooted_cache=lambda who,result: calls.append(('repair',who)) or {}
+            run.start_rooted_daemon=lambda who: calls.append(('start',who)) or {}
+            run.rooted_readiness=lambda who: calls.append(('ready',who)) or {}
             run.portable_restore('A')
             self.assertEqual(run.configs['A']['run'],str(base/'new-restored-A'))
             self.assertEqual(run.wallet_config('A'),base/'new-restored-A/swap-wallet-A.json')
@@ -379,16 +413,18 @@ print(json.dumps({'intent':request['intent'],'state':'CONTROL_REOPENED'}))
 
     def test_recipient_wait_requires_exact_transaction_checkpoint_before_history_linkage(self):
         with tempfile.TemporaryDirectory() as temporary:
-            run=driver.Driver(self.arguments(Path(temporary)/'new',native_wallet_path='rooted'))
+            run=driver.Driver(self.arguments(Path(temporary)/'new'))
             transaction='ab'*32;request=run.run/'original-request.json';calls=[]
-            replies=[{'state':'FINAL_NOT_YET_SPENDABLE','checkpoint_height_verified':81},
-                     {'state':'CHECKPOINTED','checkpoint_height_verified':82}]
-            def command(label,argv):
-                calls.append((label,argv));run.commands.append({'label':label})
-                self.assertEqual(argv[-2:],['--tx-id',transaction])
-                self.assertIn('receive',argv);self.assertNotIn('send',argv)
-                return {**replies.pop(0),'tx_id_hex':transaction,'receipt_independently_verified':True}
-            run.command=command
+            replies=[{'included':True,'verified_height':81,'private_scan_height':81,
+                      'owned_output_count':1,'witness_verified_output_count':0},
+                     {'included':True,'verified_height':82,'private_scan_height':82,
+                      'owned_output_count':1,'witness_verified_output_count':1}]
+            def actor(who,action,**fields):
+                calls.append((who,action,fields))
+                self.assertEqual((who,action),('recipient','actor-received-spendability'))
+                self.assertEqual(fields,{'transaction':transaction})
+                return {'status':'observed','error_code':None,'received_spendability':replies.pop(0)}
+            run.actor=actor
             def wait(label,predicate):
                 self.assertIsNone(predicate())
                 self.assertNotIn('recipient_inclusion',run.result)
@@ -398,22 +434,54 @@ print(json.dumps({'intent':request['intent'],'state':'CONTROL_REOPENED'}))
             self.assertEqual(received['checkpoint_height_verified'],82)
             self.assertEqual(run.result['recipient_inclusion']['checkpoint_height'],82)
             self.assertFalse(run.result['recipient_inclusion']['receipt_alone_accepted'])
-            self.assertEqual(len(calls),2);self.assertNotEqual(calls[0][0],calls[1][0])
+            self.assertEqual(len(calls),2)
             run.wait=lambda label,predicate:predicate()
-            run.command=lambda label,argv:{'state':'CHECKPOINTED','checkpoint_height_verified':82,
-                'tx_id_hex':'cd'*32,'receipt_independently_verified':True}
-            with self.assertRaisesRegex(driver.Failure,'INCLUSION_EVIDENCE'):
-                run.wait_recipient_inclusion(transaction,request)
+            for malformed in [
+                {'included':True,'verified_height':82,'private_scan_height':81,
+                 'owned_output_count':1,'witness_verified_output_count':1},
+                {'included':True,'verified_height':82,'private_scan_height':82,
+                 'owned_output_count':1,'witness_verified_output_count':2},
+            ]:
+                run.actor=lambda *args,**kwargs:{'status':'observed','error_code':None,
+                    'received_spendability':malformed}
+                with self.assertRaisesRegex(driver.Failure,'INCLUSION_EVIDENCE'):
+                    run.wait_recipient_inclusion(transaction,request)
+
+    def test_expected_recipient_requires_joined_original_owner_and_exact_request(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            run=driver.Driver(self.arguments(Path(temporary)/'new'))
+            transaction='ab'*32;request=run.run/'original-request.json'
+            run.result['recipient_inclusion']={'transaction':transaction}
+            events=[]
+            run.stop_rooted_daemon=lambda who:events.append(('joined',who)) or {'exit':0,'group_absent':True}
+            def actor(who,action,**fields):
+                self.assertEqual(events,[('joined','recipient')])
+                self.assertEqual((who,action),('recipient','verify-received'))
+                self.assertEqual(fields,{'request':str(request),'transaction':transaction})
+                return {'state':'EXPECTED_PAYMENT_SPENDABLE','tx_id_hex':transaction,'request_matches_verified':True}
+            run.actor=actor
+            run.verify_expected_recipient(transaction,request)
+            self.assertTrue(run.result['recipient_inclusion']['expected_payment']['request_matches_verified'])
+            events.clear()
+            run.actor=lambda *args,**kwargs:{'state':'EXPECTED_PAYMENT_SPENDABLE',
+                'tx_id_hex':'cd'*32,'request_matches_verified':True}
+            with self.assertRaisesRegex(driver.Failure,'EXPECTED_PAYMENT'):
+                run.verify_expected_recipient(transaction,request)
+            run.actor=mock.Mock();run.stop_rooted_daemon=mock.Mock(side_effect=driver.Failure('ORIGINAL_OWNER_LIVE'))
+            with self.assertRaisesRegex(driver.Failure,'ORIGINAL_OWNER_LIVE'):
+                run.verify_expected_recipient(transaction,request)
+            run.actor.assert_not_called()
 
     def test_recipient_inclusion_post_io_deadline_never_accepts_timeout_success(self):
         with tempfile.TemporaryDirectory() as temporary:
             run=driver.Driver(self.arguments(Path(temporary)/'new'));clock=[1000.0]
             run.remaining=lambda:300
-            def command(label,argv):
+            def actor(*args,**kwargs):
                 clock[0]+=301
-                return {'state':'CHECKPOINTED','checkpoint_height_verified':82,
-                    'tx_id_hex':'ab'*32,'receipt_independently_verified':True}
-            run.command=command;run.wait=lambda label,predicate:predicate()
+                return {'status':'observed','error_code':None,'received_spendability':{
+                    'included':True,'verified_height':82,'private_scan_height':82,
+                    'owned_output_count':1,'witness_verified_output_count':1}}
+            run.actor=actor;run.wait=lambda label,predicate:predicate()
             with mock.patch.object(driver.time,'monotonic',side_effect=lambda:clock[0]):
                 with self.assertRaisesRegex(driver.Failure,'INCLUSION_DEADLINE'):
                     run.wait_recipient_inclusion('ab'*32,run.run/'original-request.json')
@@ -852,7 +920,7 @@ while True:time.sleep(1)
                     driver.os.close(entry['pidfd'])
                 driver.os.killpg(child.pid,driver.signal.SIGKILL);child.wait()
 
-    def test_halt_guard_labels_default_rpc_and_signed_replay_and_resumes_on_failure(self):
+    def test_halt_guard_labels_current_actor_and_signed_replay_and_resumes_on_failure(self):
         for error in (b'SWAP_STALE_OBSERVATION\n',b'SWAP_ADAPTER_FAILURE\n',b'SWAP_HALT_PREFIX_AUTHENTICATION\n'):
             with self.subTest(error=error), tempfile.TemporaryDirectory() as temporary:
                 path=Path(temporary)/'new'
@@ -896,7 +964,7 @@ while True:time.sleep(1)
                                 'verified':{'state_hash_hex':bytes([1]*32).hex()}}
                     self.assertTrue(options['marker_forbidden'])
                     self.assertEqual(options['marker_point'],'risk-write-before')
-                    value=b'SWAP_CEC_NATIVE_OPEN_SYNC_UNAVAILABLE\n' if request['action']=='claim' else error
+                    value=b'SWAP_STALE_OBSERVATION\n' if request['action']=='claim' else error
                     driver.save_bytes(path/'logs'/f'swap-{label}.log',value)
                 run.command=command
                 with mock.patch.object(driver.time,'time',side_effect=lambda:clock[0]), \
@@ -906,7 +974,7 @@ while True:time.sleep(1)
                         run.halt_probe()
                         evidence=run.result['halt_probe']
                         self.assertTrue(evidence['guard_refusal_qualified'])
-                        self.assertEqual(evidence['default_http_observation']['qualification_scope'],'RPC_UNAVAILABLE_ONLY')
+                        self.assertEqual(evidence['current_actor_observation']['qualification_scope'],'CURRENT_ACTOR_SIGNED_PREFIX_FRESHNESS_REFUSAL')
                         self.assertFalse(evidence['external_secret_prepare_or_submit_reached'])
                         self.assertEqual(evidence['native_cursor_unchanged'],cursor)
                         self.assertEqual(evidence['initial_signed_freshness']['A']['native_age_seconds'],27)
@@ -916,7 +984,7 @@ while True:time.sleep(1)
                         with self.assertRaisesRegex(driver.Failure,'STALE_REFUSAL_CLASS'):run.halt_probe()
                 self.assertEqual(events[-1],'resume')
                 if error!=b'SWAP_HALT_PREFIX_AUTHENTICATION\n':
-                    self.assertLess(events.index('halt-default-http-first-claim'),events.index('halt-stale-first-claim'))
+                    self.assertLess(events.index('halt-current-actor-first-claim'),events.index('halt-stale-first-claim'))
 
     def test_halt_freshness_accepts_real_checkpoint_lag_and_refuses_signed_staleness(self):
         policy={'max_observation_age':120,'cec_clock_lag_max':90,

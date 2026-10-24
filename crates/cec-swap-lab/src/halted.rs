@@ -1,10 +1,8 @@
-//! Qualification-only native view: genuine frozen signed replay, live veto clock.
-//! Comet RPC is unavailable while its recorded process is stopped. No native
-//! monetary write is permitted through this transport.
+//! Qualification probe over the original actor's frozen, authenticated prefix.
+//! The actor retains its native wallet lease and live safety clock throughout.
 use super::*;
 use cec_abci::observer::VerifiedReplay;
-use cec_core::swap::Control;
-use cec_wallet::swap_native::NativeTransport;
+use cec_wallet::swap_actor_client::ActorCecWallet;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -14,43 +12,9 @@ struct Input {
     network_run: PathBuf,
 }
 
-struct FrozenTransport {
-    replay: VerifiedReplay,
-    clock: HttpNativeTransport,
-}
-impl NativeTransport for FrozenTransport {
-    fn safety_time(&mut self) -> cec_swap_core::Result<u64> {
-        self.clock.safety_time()
-    }
-    fn refresh(&mut self, wallet: &mut Wallet, crypto: &NativeCrypto) -> cec_swap_core::Result<()> {
-        wallet
-            .scan(crypto, &self.replay)
-            .map_err(|_| cec_swap_core::Error::Observation)
-    }
-    fn fund(
-        &mut self,
-        _wallet: &mut Wallet,
-        _crypto: &NativeCrypto,
-        _agreement: &Agreement,
-        _permit: &FundingPermit,
-        _lock: &[u8],
-        _payload_digest: Hash,
-    ) -> cec_swap_core::Result<Receipt> {
-        Err(cec_swap_core::Error::Adapter)
-    }
-    fn release(
-        &mut self,
-        _control: &Control,
-        _payload_digest: Hash,
-        _permit: Option<&ExposurePermit<'_>>,
-    ) -> cec_swap_core::Result<Receipt> {
-        Err(cec_swap_core::Error::Adapter)
-    }
-}
-
 pub(super) fn run(c: &ActorConfig, s: &ActorState, op: &Operation) -> Result<Value> {
     check(
-        c.actor_socket.is_none()
+        c.actor_socket.is_some()
             && c.role == Role::CecContributor
             && std::env::var("CEC_SWAP_LOCAL_FAULT_POINT").as_deref() == Ok("risk-write-before"),
         "SWAP_LAB_HALT_PROBE_ROLE",
@@ -73,36 +37,31 @@ pub(super) fn run(c: &ActorConfig, s: &ActorState, op: &Operation) -> Result<Val
         &input.blocks,
         input.height,
     )?;
-    let mut wallet = Wallet::open(
-        &c.run.join("wallets").join(c.name()),
-        &c.run.join("keyrings").join(c.name()),
-    )?;
     let crypto = NativeCrypto::checked_new()?;
-    wallet.scan(&crypto, &replay)?;
     let raw = fs::read(c.run.join("swap-lock.bin"))?;
     let lock = crypto.verify_swap_lock(
         &raw,
-        &wallet.synchronized_ledger()?.payment_context(),
+        &replay.ledger().payment_context(),
         &q.terms.cec_genesis,
-        wallet.synchronized_ledger()?.accepted_roots(),
+        replay.ledger().accepted_roots(),
     )?;
     let branches = BranchArtifacts {
         claim: lock.branch_bytes(SwapBranch::Claim).to_vec(),
         refund: lock.branch_bytes(SwapBranch::Refund).to_vec(),
         lock: raw.clone(),
     };
-    let transport = FrozenTransport {
-        replay,
-        clock: HttpNativeTransport::open(&c.wallet_config())?,
-    };
-    let native = NativeCecWallet::new(
-        &mut wallet,
-        &crypto,
-        transport,
+    let mut native = ActorCecWallet::new(
+        c.actor_socket()?.to_path_buf(),
+        q.clone(),
         raw,
         s.salt.clone().ok_or("SWAP_LAB_SALT")?,
         c.role,
-    );
+    )?;
+    let (_, cursor, _, _) = native.observe_native(&q.terms)?;
+    check(
+        cursor.height == replay.ledger().height() && cursor.block_hash == replay.native_tip(),
+        "SWAP_LAB_HALT_PROBE_ACTOR_PREFIX",
+    )?;
     let claim = Operation {
         action: "claim".into(),
         request: None,

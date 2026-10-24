@@ -233,7 +233,6 @@ class Driver:
         self.fee_probe_base_balance = None
         self.commands = []
         self.actor_paths={}
-        self.native_wallet_path=getattr(args,'native_wallet_path','legacy')
         self.native_heights={}
         self.fault_injected = False
         singles=getattr(args,'fault_case',None) or []
@@ -264,7 +263,7 @@ class Driver:
         if args.pair=='eth':
             self.result['eth_assurance']='SYNTHETIC_LOCAL_ONLY'
             self.result['eth_signer_scope']='FRESH_ENCRYPTED_SOFTWARE_EOA_LOCAL_ONLY'
-        self.result['native_wallet_path']=self.native_wallet_path
+        self.result['native_wallet_path']='current_actor'
         self.result['risk_schedule']=getattr(args,'risk_schedule',None)
         self.result['head_probe']=getattr(args,'head_probe',None)
         self.result['capability_probe']=getattr(args,'capability_probe',False)
@@ -399,7 +398,8 @@ class Driver:
         return self.actor_paths.get(who,self.run/f'swap-{who}.json')
 
     def wallet_config(self,who):
-        return Path(self.configs[who]['run'])/f'swap-wallet-{who}.json'
+        return Path(self.configs[who].get('wallet_configuration',
+                    str(Path(self.configs[who]['run'])/f'swap-wallet-{who}.json')))
 
     def start_rooted_wallets(self):
         root=Path(self.args.actor_socket_root).absolute()
@@ -412,21 +412,32 @@ class Driver:
             config={**self.configs[who],'actor_socket':str(socket_path)}
             path=self.run/f'swap-rooted-{who}.json';save(path,config)
             self.configs[who]=config;self.actor_paths[who]=path
-            self.start_rooted_daemon(who,migrate=True)
+            self.start_rooted_daemon(who)
         for who in ('A','B'):
             self.result['rooted_daemons'][who]['initial_readiness']=self.rooted_readiness(who)
 
-    def start_rooted_daemon(self,who,migrate=False):
+    def start_recipient_wallet(self):
+        socket_path=Path(self.args.actor_socket_root)/'recipient.sock'
+        require(len(os.fsencode(socket_path))<=100,'SWAP_ACTOR_SOCKET_PATH_LIMIT')
+        self.configs['recipient']={**self.configs['B'],
+            'directory':str(self.run/'recipient-observer'),
+            'wallet_configuration':str(self.run/'wallet-configs/recipient.json'),
+            'actor_socket':str(socket_path)}
+        path=self.run/'swap-recipient-observer.json';save(path,self.configs['recipient'])
+        self.actor_paths['recipient']=path
+        self.start_rooted_daemon('recipient')
+        self.result['rooted_daemons']['recipient']['initial_readiness']=self.rooted_readiness('recipient')
+
+    def start_rooted_daemon(self,who):
         require(who not in self.wallet_daemons,'SWAP_ROOTED_DAEMON_ALREADY_OWNED')
         socket_path=Path(self.configs[who]['actor_socket'])
         require(not socket_path.exists() and not socket_path.is_symlink(),'SWAP_ROOTED_SOCKET_EXISTS')
         argv=[self.run/'bin/cec-wallet','runtime-start','--config',self.wallet_config(who),
               '--socket',socket_path]
-        if migrate:argv+=['--migrate-legacy','true']
         self.command(f'{who}-rooted-daemon-{len(self.commands)}',argv,background=True)
         child=self.children[-1];self.wallet_daemons[who]=child
         metadata={'pid':child.pid,'process_group':child.pid,'socket':str(socket_path),
-                  'config':str(self.wallet_config(who)),'migration_requested':migrate,
+                  'config':str(self.wallet_config(who)),'current_joint_reused':True,
                   'original_wallet_state_retained':True}
         self.result.setdefault('rooted_daemons',{})[who]=metadata
         return metadata
@@ -539,20 +550,26 @@ class Driver:
         observations=[]
         def included():
             require(time.monotonic()<deadline,'SWAP_RECIPIENT_INCLUSION_DEADLINE')
-            label='recipient-receive' if not observations else f'recipient-receive-{len(self.commands)}'
-            received=self.command(label,[self.run/'bin/cec-wallet','receive','--config',
-                self.run/'wallet-configs/recipient.json','--request',request,'--tx-id',transaction])
+            response=self.actor('recipient','actor-received-spendability',transaction=transaction)
             require(time.monotonic()<deadline,'SWAP_RECIPIENT_INCLUSION_DEADLINE')
-            require(received['tx_id_hex']==transaction and received.get('receipt_independently_verified') is True
-                    and type(received['checkpoint_height_verified']) is int
-                    and received['checkpoint_height_verified']>0
-                    and received['state'] in ('FINAL_NOT_YET_SPENDABLE','CHECKPOINTED'),
+            require(response.get('status') in ('observed','deferred') and response.get('error_code') is None,
                     'SWAP_RECIPIENT_INCLUSION_EVIDENCE')
-            observations.append({'state':received['state'],'checkpoint_height_verified':received['checkpoint_height_verified'],
-                                 'receipt_independently_verified':True,'command_label':label})
-            if received['state']=='CHECKPOINTED':
-                require(received.get('received_spendable',True) is True,'SWAP_RECIPIENT_NOT_SPENDABLE')
-                return received
+            value=response.get('received_spendability')
+            if value is None:
+                require(response['status']=='deferred','SWAP_RECIPIENT_INCLUSION_EVIDENCE')
+                return None
+            height=value.get('verified_height');scan=value.get('private_scan_height')
+            owned=value.get('owned_output_count');witness=value.get('witness_verified_output_count')
+            require(type(height) is int and height>0 and scan==height
+                    and type(owned) is int and type(witness) is int and 0<=witness<=owned<=2
+                    and type(value.get('included')) is bool,'SWAP_RECIPIENT_INCLUSION_EVIDENCE')
+            spendable=value['included'] and owned>0 and witness==owned
+            state='CHECKPOINTED' if spendable else 'FINAL_NOT_YET_SPENDABLE' if value['included'] else 'NOT_INCLUDED'
+            observations.append({'state':state,'checkpoint_height_verified':height,
+                                 'owned_outputs':owned,'witness_verified_outputs':witness})
+            if spendable:
+                return {'state':state,'tx_id_hex':transaction,'checkpoint_height_verified':height,
+                        'received_spendable':True,'history_independently_verified':True}
         received=self.wait('recipient independently verifies exact ordinary transaction inclusion',included)
         self.result['recipient_inclusion']={'transaction':transaction,'observations':observations,
             'checkpoint_height':received['checkpoint_height_verified'],'exact_transaction_checkpointed':True,
@@ -560,8 +577,17 @@ class Driver:
             'wait_bound_scope':'SUCCESS_ACCEPTANCE_DEADLINE_SYNCHRONOUS_IO_MAY_OVERRUN'}
         return received
 
+    def verify_expected_recipient(self,transaction,request):
+        stopped=self.stop_rooted_daemon('recipient')
+        verified=self.actor('recipient','verify-received',request=str(request),transaction=transaction)
+        require(verified.get('state')=='EXPECTED_PAYMENT_SPENDABLE'
+                and verified.get('tx_id_hex')==transaction
+                and verified.get('request_matches_verified') is True,
+                'SWAP_RECIPIENT_EXPECTED_PAYMENT')
+        self.result['recipient_inclusion'].update(original_actor_joined=stopped,expected_payment=verified)
+        return verified
+
     def native_accounting(self,who):
-        if self.native_wallet_path=='legacy':return self.actor(who,'accounting')
         required=self.native_heights.get(who,1)
         self.wait('all nodes reach rooted accounting checkpoint',lambda:self.nodes_at_height(required))
         verified=self.command(f'rooted-accounting-verify-{len(self.commands)}',
@@ -589,14 +615,13 @@ class Driver:
         if not previously_exported:
             save(export_request,{'directory':str(archive),'recovery_keyring':str(recovery_keys),
                                  'operation_files':list(map(str,operations))})
-        stopped=self.stop_rooted_daemon(who) if self.native_wallet_path=='rooted' else None
+        stopped=self.stop_rooted_daemon(who)
         exported=previously_exported or self.actor(who,'export-bundle',request=str(export_request))
         restored={**self.configs[who],'run':str(destination),'directory':str(destination/f'actor-{who}')}
-        if self.native_wallet_path=='rooted':
-            socket=Path(self.args.actor_socket_root)/f'restored-{who}.sock'
-            require(len(os.fsencode(socket))<=100 and not socket.exists() and not socket.is_symlink(),
-                    'SWAP_RESTORE_FRESH_SOCKET')
-            restored['actor_socket']=str(socket)
+        socket=Path(self.args.actor_socket_root)/f'restored-{who}.sock'
+        require(len(os.fsencode(socket))<=100 and not socket.exists() and not socket.is_symlink(),
+                'SWAP_RESTORE_FRESH_SOCKET')
+        restored['actor_socket']=str(socket)
         config_path=self.run/f'swap-restored-{who}.json';save(config_path,restored)
         original_wallet=json.loads(self.wallet_config(who).read_text())
         observer_hash=hashlib.sha256(Path(original_wallet['native_observer']).read_bytes()).hexdigest()
@@ -629,14 +654,12 @@ class Driver:
         self.actor_paths[who]=config_path
         self.configs[who]=restored
         repair=None;restarted=None;resumed=None
-        if self.native_wallet_path=='rooted':
-            require(imported['state']=='PORTABLE_ROOTED_ROLE_BUNDLE_IMPORTED_RESTART_RECONCILIATION_REQUIRED'
-                    and imported['native_format']=='joint','SWAP_PORTABLE_ROOTED_RESTART_STATE')
-            repair=self.repair_rooted_cache(who,imported)
-            restarted=self.start_rooted_daemon(who)
-            restarted['initial_readiness']=self.rooted_readiness(who)
-            resumed=self.actor(who,'resume')
-        else:require(imported['state']=='PORTABLE_IMPORT_RECONCILED','SWAP_PORTABLE_RECONCILIATION')
+        require(imported['state']=='PORTABLE_ROOTED_ROLE_BUNDLE_IMPORTED_RESTART_RECONCILIATION_REQUIRED'
+                and imported['native_format']=='joint','SWAP_PORTABLE_ROOTED_RESTART_STATE')
+        repair=self.repair_rooted_cache(who,imported)
+        restarted=self.start_rooted_daemon(who)
+        restarted['initial_readiness']=self.rooted_readiness(who)
+        resumed=self.actor(who,'resume')
         self.result.setdefault('portable_restores',{})[who]={'export':exported,'import':imported,
             'original_daemon_stopped':stopped,'public_cache_repair':repair,
             'fresh_daemon':restarted,'resumed':resumed,
@@ -1112,7 +1135,7 @@ class Driver:
             'initial_signed_freshness':initial_freshness,
             'coherence_wait_limit_seconds':policy['cec_clock_lag_max'],
             'coherence_wait_bound_scope':'SUCCESS_ACCEPTANCE_DEADLINE_SYNCHRONOUS_IO_MAY_OVERRUN',
-            'default_http_refresh_qualification':False}
+            'current_actor_freshness_qualification':False}
         try:
             # Recheck immediately before acquiring/stopping the exact processes;
             # authenticated 15-second checkpoints normally trail wall time.
@@ -1149,20 +1172,20 @@ class Driver:
                     and self.state(saved_before,'cec','Funded') and self.state(saved_before,'external','Funded')
                     and saved_before['cec_cursor']==before['cec_cursor'],
                     'SWAP_HALT_SAVED_FUNDED_MONITOR_LOST')
-            rpc_label='halt-default-http-first-claim'
-            rpc_marker='halt-default-http-forbidden-write'
+            rpc_label='halt-current-actor-first-claim'
+            rpc_marker='halt-current-actor-forbidden-write'
             self.command(rpc_label,[self.run/'bin/cec-swap-lab',self.actor_config('A')],
                 {'action':'claim','request':None,'output':None,
-                 'intent':self.intent('halt-default-http-first-claim'),'transaction':None,'fault':None},
+                 'intent':self.intent('halt-current-actor-first-claim'),'transaction':None,'fault':None},
                 expected_exit=1,marker_point='risk-write-before',marker_case=0,
                 marker_cut=rpc_marker,marker_forbidden=True)
             rpc_error=(self.run/'logs'/f'swap-{rpc_label}.log').read_bytes()
-            require(rpc_error==b'SWAP_CEC_NATIVE_OPEN_SYNC_UNAVAILABLE\n'
+            require(rpc_error==b'SWAP_STALE_OBSERVATION\n'
                     and not (self.run/f'swap-crash-{rpc_marker}.json').exists(),
-                    'SWAP_HALT_DEFAULT_HTTP_REFUSAL_CLASS')
-            self.result['halt_probe']['default_http_observation']={
-                'error':'SWAP_CEC_NATIVE_OPEN_SYNC_UNAVAILABLE',
-                'qualification_scope':'RPC_UNAVAILABLE_ONLY',
+                    'SWAP_HALT_CURRENT_ACTOR_REFUSAL_CLASS')
+            self.result['halt_probe']['current_actor_observation']={
+                'error':'SWAP_STALE_OBSERVATION',
+                'qualification_scope':'CURRENT_ACTOR_SIGNED_PREFIX_FRESHNESS_REFUSAL',
                 'external_secret_prepare_or_submit_reached':False,
                 'forbidden_write_marker_absent':True}
             marker='halt-forbidden-write'
@@ -1572,7 +1595,11 @@ class Driver:
         status=self.observe('A')
         require(status['disclosure']=='Private' and self.state(status,'cec','Funded')
                 and self.state(status,'external','Funded'),'SWAP_RISK_PREFLIGHT_PRIVATE_FUNDED')
+        stopped=self.stop_rooted_daemon('A')
         exported=self.actor('A','export-bundle',request=str(request))
+        restarted=self.start_rooted_daemon('A')
+        restarted['initial_readiness']=self.rooted_readiness('A')
+        self.result['risk_archive_native_owner']={'stopped':stopped,'restarted':restarted}
         self.result['risk_pre_exposure_archive']={'status':status,'export':exported,
                                                 'original_operation':str(operation)}
         return exported
@@ -1802,6 +1829,7 @@ class Driver:
         return 'A'
 
     def lifecycle(self):
+        self.start_rooted_wallets()
         self.step('independent party initialization and quote signatures')
         user='A' if self.args.user_role=='cec' else 'B'
         counterparty='B' if user=='A' else 'A'
@@ -1814,7 +1842,6 @@ class Driver:
         offer=self.run/'swap-offer-request.json';invite=self.run/'swap-invitation.json';signed=self.run/'swap-signed.json'
         save(offer,{'peer':str(self.run/'actor-B/public.json'),'output':str(invite),'external_delay':self.args.external_delay,'cec_delay':self.args.cec_delay})
         self.actor('A','offer',request=str(offer));self.actor('B','sign',request=str(invite),output=str(signed));self.actor('A','import',request=str(signed))
-        if self.native_wallet_path=='rooted':self.start_rooted_wallets()
         self.step('genuine frozen native branches and durable acceptance')
         lock=self.actor('A','prepare',intent=self.intent('prepare'),output=str(self.run/'swap-lock.bin'))
         require(lock['bytes']==18591,'SWAP_BRANCH_BYTES')
@@ -1908,29 +1935,26 @@ class Driver:
         released=self.native_accounting(spender)
         require(released['fees']=='1','SWAP_RELEASE_FEE_ONCE')
         self.step('genuine ordinary re-spend of released CEC')
-        recipient=self.command('recipient-address',[self.run/'bin/cec-wallet','address','--config',self.run/'wallet-configs/recipient.json'])
-        address=recipient.get('address',recipient.get('receiver'))
+        self.start_recipient_wallet()
+        recipient=self.actor('recipient','actor-receive')
+        address=recipient.get('receive_address')
         require(isinstance(address,str),'SWAP_RECIPIENT_ADDRESS')
         request=self.run/'swap-respend-request.json';save(request,{'address':address,'amount':40})
-        if self.native_wallet_path=='rooted':
-            sent=self.actor(spender,'actor-send',request=str(request),intent=self.intent('ordinary-respend'))
-        else:
-            sent=self.command('respend',[self.run/'bin/cec-wallet','send','--config',self.wallet_config(spender),'--request',request])
+        sent=self.actor(spender,'actor-send',request=str(request),intent=self.intent('ordinary-respend'))
         self.result['respend_tx_id']=sent['tx_id_hex'];self.result['lock_id']=lock['lock_id']
         received=self.wait_recipient_inclusion(sent['tx_id_hex'],request)
-        linkage_request=request
-        if self.native_wallet_path=='rooted':
-            required=received['checkpoint_height_verified']
-            self.wait('all nodes reach independently verified recipient checkpoint',lambda:self.nodes_at_height(required))
-            signed=self.command('rooted-respend-signed-history',
-                ['python3','-B',self.root/'scripts/cec-lab','verify','--run',self.run])
-            require(signed['status']=='PASS' and signed['height']>=required,'SWAP_ROOTED_RESPEND_HISTORY')
-            manifest=json.loads((self.run/'manifest.json').read_text())
-            linkage_request=self.run/'swap-rooted-respend-history.json'
-            save(linkage_request,{'blocks':str(self.run/signed['evidence']/manifest['validators'][0]['operator_id']),
-                                  'height':signed['height'],'network_run':str(self.run),
-                                  'ordinary_transaction':sent['tx_id_hex']})
-            self.result['rooted_respend_signed_history']=signed
+        self.verify_expected_recipient(sent['tx_id_hex'],request)
+        required=received['checkpoint_height_verified']
+        self.wait('all nodes reach independently verified recipient checkpoint',lambda:self.nodes_at_height(required))
+        signed=self.command('rooted-respend-signed-history',
+            ['python3','-B',self.root/'scripts/cec-lab','verify','--run',self.run])
+        require(signed['status']=='PASS' and signed['height']>=required,'SWAP_ROOTED_RESPEND_HISTORY')
+        manifest=json.loads((self.run/'manifest.json').read_text())
+        linkage_request=self.run/'swap-rooted-respend-history.json'
+        save(linkage_request,{'blocks':str(self.run/signed['evidence']/manifest['validators'][0]['operator_id']),
+                              'height':signed['height'],'network_run':str(self.run),
+                              'ordinary_transaction':sent['tx_id_hex']})
+        self.result['rooted_respend_signed_history']=signed
         linkage=self.command('respend-linkage',[self.run/'bin/cec-swap-lab',self.actor_config(spender)],{'action':'respend-check','request':str(linkage_request),'transaction':sent['tx_id_hex'],'output':None,'intent':None})
         self.native_heights[spender]=max(self.native_heights.get(spender,0),linkage['checkpoint_height'])
         respent=self.native_accounting(spender)
@@ -2024,7 +2048,6 @@ def main():
     parser.add_argument('--portable-restore',choices=['A','B','both'],help='Export funded role state and settle from a fresh imported installation')
     parser.add_argument('--offline-party',choices=['B'],help='Keep the counterparty stopped through canonical disclosure before original-state resume')
     parser.add_argument('--offline-seconds',type=int,default=30)
-    parser.add_argument('--native-wallet-path',choices=['legacy','rooted'],default='legacy')
     parser.add_argument('--risk-schedule',choices=['unseen-leak','past-cutoff','funding-reorg'],
         help='Original durable exposure then past-cutoff refusal, stale clean-install refusal and both genuine refunds')
     parser.add_argument('--head-probe',choices=['halt'],
@@ -2033,7 +2056,7 @@ def main():
         help='Withhold registered capabilities and actual external fee reserve before same-intent genuine funding')
     parser.add_argument('--btc-empty-refund-wallet',action='store_true',
         help='Drain B ordinary BTC coins to a retained B wallet, then refund the original HTLC with zero free-wallet reserve')
-    parser.add_argument('--actor-socket-root',type=Path,help='Fresh absolute short owner-only directory for rooted daemon sockets')
+    parser.add_argument('--actor-socket-root',type=Path,required=True,help='Fresh absolute short owner-only directory for rooted daemon sockets')
     args=parser.parse_args();os.umask(0o077)
     require(bool(args.fault_action)==bool(args.fault_point),'SWAP_FAULT_SELECTORS_INCOMPLETE')
     cases=(args.fault_case or [])+[case for group in args.fault_cases or [] for case in group]
@@ -2042,10 +2065,9 @@ def main():
     require(args.pair!='eth' or not(args.risk_schedule or args.capability_probe),
             'SWAP_ETH_UNQUALIFIED_SCHEDULE')
     require(not args.offline_party or args.scenario=='success' and 15<=args.offline_seconds<=300,'SWAP_OFFLINE_SCENARIO')
-    require(not args.risk_schedule or args.native_wallet_path=='legacy'
-            and args.scenario==('success' if args.risk_schedule=='funding-reorg' and args.pair=='btc' else 'refund')
+    require(not args.risk_schedule or args.scenario==('success' if args.risk_schedule=='funding-reorg' and args.pair=='btc' else 'refund')
             and not(args.portable_restore or args.offline_party or cases or args.fault_action),'SWAP_RISK_SCHEDULE_CONFLICT')
-    require(not args.head_probe or args.native_wallet_path=='legacy' and args.scenario=='success'
+    require(not args.head_probe or args.scenario=='success'
             and not(args.risk_schedule or args.offline_party or cases or args.fault_action),
             'SWAP_HEAD_PROBE_SCHEDULE_CONFLICT')
     require(not args.capability_probe or args.scenario in ('success','refund')
@@ -2054,10 +2076,10 @@ def main():
     require(not args.btc_empty_refund_wallet or args.pair=='btc' and args.scenario=='refund'
             and not(args.risk_schedule or args.head_probe or args.portable_restore or args.offline_party
                     or cases or args.fault_action),'SWAP_EMPTY_REFUND_WALLET_SCHEDULE_CONFLICT')
-    require((args.native_wallet_path=='rooted')==bool(args.actor_socket_root),'SWAP_ROOTED_SOCKET_SELECTOR')
-    if args.native_wallet_path=='rooted':
-        require(args.actor_socket_root.is_absolute(),'SWAP_ROOTED_SOCKET_ABSOLUTE')
-        require(not(args.offline_party or cases or args.fault_action),'SWAP_ROOTED_SCHEDULE_NOT_QUALIFIED')
+    require(args.actor_socket_root.is_absolute(),'SWAP_ROOTED_SOCKET_ABSOLUTE')
+    # These native fault/offline schedules have no current actor qualification.
+    # Preserve the existing refusal until their actual boundaries are qualified.
+    require(not(args.offline_party or cases or args.fault_action),'SWAP_CURRENT_ACTOR_SCHEDULE_NOT_QUALIFIED')
     if cases:
         require(not(args.scenario=='success' and any(case in (17,18) for case in cases)),'SWAP_FAULT_SCENARIO')
         require(not(args.scenario!='success' and any(case in (11,12,13,14,15,16) for case in cases)),'SWAP_FAULT_SCENARIO')

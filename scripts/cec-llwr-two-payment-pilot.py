@@ -4,6 +4,8 @@
 The genuine Rust actor owns wallet authority. This adapter coordinates the
 maintained launcher, signed captures, bounded census and unconditional cleanup.
 Private requests/linkage/observations never enter its finite stdout projection.
+Original run images must match the current candidate and source closure. Old
+runtime metadata may be inspected as DATA; it cannot select an executable.
 """
 from __future__ import annotations
 import argparse
@@ -278,6 +280,35 @@ def composed_applicability(receipt,c,scenario,current,captures):
         need(sequences[0]==sequences[1][:len(sequences[0])]
             and sequences[2]==sequences[1][:len(sequences[2])],"PILOT_RETAINED_LINEAGE_PREFIX")
 
+def require_current_runtime(runtime, candidate):
+    """Old bundle metadata is DATA, never authority to execute an old oracle."""
+    need(candidate.get("provenance", {}).get("source_manifest") == sources(),
+         "PILOT_CANDIDATE_PROVENANCE")
+    required = {name: sha for name, sha in C.compiled_inventory().items()
+                if name not in (C.DRIVER, C.DESCRIPTOR)}
+    C.provenance(runtime, required)
+    for role in ("generator", "helper"):
+        expected = candidate.get("roles", {}).get(role, {})
+        actual = runtime.get("roles", {}).get(role, {})
+        need(expected.get("sha256") == actual.get("sha256")
+             and expected.get("bytes") == actual.get("bytes")
+             and type(expected.get("bytes")) is int and expected["bytes"] > 0,
+             "PILOT_CURRENT_RUNTIME_ROLE")
+
+
+def require_current_replay(value, run, candidate=None):
+    store = C.load("scripts/cec_artifacts.py", "llwr_pilot_current_replay").Store(ROOT / ".local/artifact-store")
+    runtime = store.select(value["runtime_build"])[1]
+    if candidate is None:
+        candidate = store.select(value["candidate_build"])[1]
+    require_current_runtime(runtime, candidate)
+    images = C.replay_images(run.path, run.manifest, candidate)
+    for role in ("generator", "helper"):
+        need(Path(run.binary(role)) == run.path / run.manifest["binaries"][role]["file"],
+             "PILOT_ORIGINAL_CURRENT_DISPATCH_REQUIRED")
+    return images
+
+
 def replay_applicability(c,S,runtime,runtime_sources,scenario,manifest,source_map):
     """Pilot-only current oracle contract; no historical recipe is widened."""
     historical=read(checked_pin(c["historical_runtime"]))
@@ -301,6 +332,8 @@ def replay_applicability(c,S,runtime,runtime_sources,scenario,manifest,source_ma
     current=candidate["provenance"].get("source_manifest")
     need(current==sources() and all(source_map.get(str(ROOT/name))==h for name,h in current.items()),
          "PILOT_REPLAY_CURRENT_SOURCE_CLOSURE")
+    require_current_runtime(runtime, candidate)
+    C.replay_images(Path(c["run_directory"]), manifest, candidate)
     expected_roles={role:candidate["roles"][role] for role in ("generator","helper")}
     need(receipt["current_roles"]==expected_roles
         and candidate["roles"]["helper"]==runtime["roles"]["helper"],"PILOT_REPLAY_RETAINED_HELPER")
@@ -360,9 +393,8 @@ def preflight(args, *, charged=False, inner=False):
     nsr.check_timers(run,C.b.RESOURCES)
     artifacts=C.load("scripts/cec_artifacts.py", "llwr_pilot_artifacts")
     store=artifacts.Store(ROOT/".local/artifact-store")
-    _,historical=store.select(value["runtime_build"])
     _,candidate=store.select(value["candidate_build"])
-    C.replay_images(run.path,run.manifest,historical)
+    require_current_replay(value, run, candidate)
     pin=candidate["roles"][ROLE]
     store.verify(pin["sha256"],pin["bytes"])
     need(candidate["provenance"].get("source_manifest")==sources(), "PILOT_CANDIDATE_PROVENANCE")
@@ -662,8 +694,9 @@ def verify_wallet_cursors(c,S,run,verified,output,deadline):
 
 def live_finalize(value,run,result,S,deadline,authentication=None):
     output=Path(value["output_directory"])
-    result["live_finalization_started_monotonic_ns"]=time.monotonic_ns()
     try:
+        require_current_replay(value, run)
+        result["live_finalization_started_monotonic_ns"]=time.monotonic_ns()
         need(time.monotonic()<deadline, "PILOT_LIVE_FINALIZATION_RESERVE_EXHAUSTED")
         signal.setitimer(signal.ITIMER_REAL,deadline-time.monotonic())
         if authentication is not None:authentication.set_phase_deadline(deadline)
@@ -730,6 +763,7 @@ def inner(args):
 
 def controller_phases(value,run,store,candidate,S,phases=None):
     """Shared production sequence; explicit short component budgets use this logic."""
+    require_current_replay(value, run, candidate)
     phases=PHASES if phases is None else phases
     output=Path(value["output_directory"])
     result=read(output/"result.json")
@@ -751,6 +785,7 @@ def controller_phases(value,run,store,candidate,S,phases=None):
         owner=S.Owner()
         run.start();result["native_started"]=True
         result["startup_complete_monotonic_ns"]=time.monotonic_ns()
+        require_current_replay(value, run, candidate)
         before=run.verify();atomic(output/"before-signed.json",before);result["before_signed_replay"]=before
         identity_logs=output/"prefix-authentication";identity_logs.mkdir(mode=0o700)
         image=candidate["roles"]["generator"]

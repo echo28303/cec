@@ -46,7 +46,7 @@ class RawEvidenceBound(unittest.TestCase):
     def test_all_future_defaults_hash_observed_21203_actual_files(self):
         self.assertEqual(C.shape()["evidence_budgets"]["raw_files"], 65536)
         self.assertEqual(len(C.k.raw_evidence_hashes(self.output)), 21203)
-        with self.assertRaisesRegex(C.k.b.Refused, "RAW_EVIDENCE_BOUND"):
+        with self.assertRaisesRegex(C.k.Refused, "RAW_EVIDENCE_BOUND"):
             C.k.raw_evidence_hashes(self.output, maximum_files=20000)
 
     def test_explicit_healthy_bound_is_finite_and_lower_override_refuses(self):
@@ -62,15 +62,15 @@ class RawEvidenceBound(unittest.TestCase):
                     first = path
                 else:
                     os.link(first, path)
-            with self.assertRaisesRegex(C.k.b.Refused, "RAW_EVIDENCE_BOUND"):
+            with self.assertRaisesRegex(C.k.Refused, "RAW_EVIDENCE_BOUND"):
                 C.k.raw_evidence_hashes(output, maximum_files=65536)
-        with self.assertRaisesRegex(C.k.b.Refused, "RAW_EVIDENCE_BOUND"):
+        with self.assertRaisesRegex(C.k.Refused, "RAW_EVIDENCE_BOUND"):
             C.k.raw_evidence_hashes(self.output, maximum_files=21202)
 
     def test_invalid_limit_never_becomes_unbounded(self):
         for limit in (True, 0, -1, 65537, None):
             with self.subTest(limit=limit):
-                with self.assertRaisesRegex(C.k.b.Refused, "RAW_EVIDENCE_FILE_LIMIT"):
+                with self.assertRaisesRegex(C.k.Refused, "RAW_EVIDENCE_FILE_LIMIT"):
                     C.k.raw_evidence_hashes(self.output, maximum_files=limit)
 
     def test_symlink_nonregular_and_four_gib_byte_guards_remain(self):
@@ -80,25 +80,28 @@ class RawEvidenceBound(unittest.TestCase):
             target.mkdir()
             alias = output / "alias"
             alias.symlink_to(target, target_is_directory=True)
-            with self.assertRaisesRegex(C.k.b.Refused, "EVIDENCE_SYMLINK_REFUSED"):
+            with self.assertRaisesRegex(C.k.Refused, "EVIDENCE_SYMLINK_REFUSED"):
                 C.k.raw_evidence_hashes(output, maximum_files=65536)
             alias.unlink()
             (output / "link").symlink_to(target / "missing")
-            with self.assertRaisesRegex(C.k.b.Refused, "RAW_EVIDENCE_BOUND"):
+            with self.assertRaisesRegex(C.k.Refused, "RAW_EVIDENCE_BOUND"):
                 C.k.raw_evidence_hashes(output, maximum_files=65536)
             (output / "link").unlink()
             os.mkfifo(output / "fifo")
-            with self.assertRaisesRegex(C.k.b.Refused, "RAW_EVIDENCE_BOUND"):
+            with self.assertRaisesRegex(C.k.Refused, "RAW_EVIDENCE_BOUND"):
                 C.k.raw_evidence_hashes(output, maximum_files=65536)
             (output / "fifo").unlink()
             with (output / "sparse-public-bound").open("wb") as stream:
                 stream.truncate(4 * 1024**3 + 1)
-            with self.assertRaisesRegex(C.k.b.Refused, "RAW_EVIDENCE_BOUND"):
+            with self.assertRaisesRegex(C.k.Refused, "RAW_EVIDENCE_BOUND"):
                 C.k.raw_evidence_hashes(output, maximum_files=65536)
 
     def test_new_helper_pin_binds_prospective_source_inventory(self):
-        relative = "scripts/cec-llwr-baseline-continuation.py"
-        self.assertEqual(C.FROZEN[relative], C.digest(ROOT / relative))
+        relative = "scripts/cec_llwr_support.py"
+        self.assertIn(relative, C.HELPERS)
+        binding = C.source_binding()
+        self.assertEqual(binding["helper_sha256"][relative], C.digest(ROOT / relative))
+        self.assertNotIn("frozen_helpers_sha256", binding)
 
 
 class ControllerEvidencePublication(unittest.TestCase):
@@ -169,7 +172,7 @@ class ControllerEvidencePublication(unittest.TestCase):
             self.assertEqual(aggregate["status"], "FAIL")
             self.assertEqual(final["census_status"], "NOT_COMPLETED")
 
-    def test_legacy_controller_publishes_actual_index_and_failed_aggregate(self):
+    def test_strict_current_controller_publishes_actual_index_and_failed_aggregate(self):
         self.publish_failed_mock_episode(False)
 
     def test_healthy_controller_publishes_actual_index_and_failed_aggregate(self):

@@ -219,26 +219,32 @@ fn fixture_output(raw: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cec_crypto::{SpendingKey, pndr_private as native};
+    use cec_crypto::{FullViewingKey, Scope, SpendingKey, pndr_private as native};
 
     fn package() -> Package {
         let key =
             Option::<SpendingKey>::from(SpendingKey::from_bytes([7; 32])).expect("ND1_TEST_KEY");
-        let (input, _) = native::component_input(&key).expect("ND1_TEST_INPUT");
+        let address = FullViewingKey::from(&key).address_at(0_u32, Scope::External);
+        let opening = (0..=255)
+            .find_map(|n| {
+                let opening = native::Opening {
+                    version: 3,
+                    cmx: [0; 32],
+                    address: address.to_raw_address_bytes(),
+                    value: 1000,
+                    rho: [0; 32],
+                    rseed: [n; 32],
+                    memo: [0; 512],
+                };
+                native::canonical_opening(&opening).ok().map(|_| opening)
+            })
+            .expect("ND1_CANONICAL_OPENING");
         Package {
             role: 1,
             eid: [2; 32],
             slot: 0,
             generation: 1,
-            opening: native::Opening {
-                version: 3,
-                cmx: [0; 32],
-                address: input.note.recipient().to_raw_address_bytes(),
-                value: input.note.value().inner(),
-                rho: input.note.rho().to_bytes(),
-                rseed: *input.note.rseed().as_bytes(),
-                memo: [0; 512],
-            },
+            opening,
         }
     }
     fn context(purpose: Purpose, role: u8, generation: u64) -> Context {

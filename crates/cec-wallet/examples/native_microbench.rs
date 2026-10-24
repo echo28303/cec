@@ -13,7 +13,7 @@ use cec_crypto::{
     VERSION, reference_profile_id, transaction_id, wallet_digest,
 };
 use cec_ledger::{Ledger, NetworkDescriptor, generate_genesis};
-use cec_wallet::{PaymentRequest, Wallet, address::decode_address};
+use cec_wallet::PaymentRequest;
 use ed25519_dalek::{Signer, SigningKey};
 use libp2p_identity::Keypair;
 use orchard::{
@@ -114,11 +114,13 @@ fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
 #[derive(Serialize)]
 struct FixtureSecrets {
     source_seeds: Vec<[u8; 32]>,
+    recipient_seeds: Vec<[u8; 32]>,
     validator_seeds: Vec<[u8; 32]>,
 }
 impl Drop for FixtureSecrets {
     fn drop(&mut self) {
         self.source_seeds.zeroize();
+        self.recipient_seeds.zeroize();
         self.validator_seeds.zeroize();
     }
 }
@@ -135,6 +137,7 @@ impl FixtureSecrets {
         };
         Self {
             source_seeds: seeds(TOTAL),
+            recipient_seeds: seeds(TOTAL),
             validator_seeds: seeds(4),
         }
     }
@@ -161,9 +164,10 @@ impl FixtureSecrets {
         self.source_seeds
             .iter()
             .chain(&self.validator_seeds)
+            .chain(&self.recipient_seeds)
             .all(|seed| {
                 // These fresh canaries cover this driver's source and certificate seeds.
-                // Recipient secrets are encapsulated by the production encrypted Wallet.
+                // Recipient seeds are included in this same encrypted fixture.
                 let encoded = Zeroizing::new(hex::encode(seed));
                 !bytes.windows(seed.len()).any(|w| w == seed)
                     && !bytes
@@ -330,7 +334,7 @@ impl Measurement<'_> {
         &self,
         index: usize,
         input: &SpendInput,
-        wallet: &mut Wallet,
+        viewing: &FullViewingKey,
         request: &PaymentRequest,
         public: &mut PublicArtifacts<'_>,
     ) -> Result<Sample> {
@@ -467,22 +471,26 @@ impl Measurement<'_> {
         ns.insert("production_full_receipt_validation", nanos(start)?);
         require(validated.bytes() == bytes, "receipt exact payment bytes")?;
 
+        // Receipt validation above uses the current common ledger verifier.
+        // This isolated component then measures actual recipient decryption and
+        // exact ownership/amount checks without recreating a retired disk wallet.
         let start = Instant::now();
-        let received = stage(
-            wallet.receive_final(self.crypto, &receipt, Some(request)),
-            "production recipient verification and durable encrypted persistence",
-        )?;
-        ns.insert(
-            "recipient_verify_decrypt_request_and_encrypted_sync",
-            nanos(start)?,
-        );
-        require(received == tx, "recipient transaction identity")?;
-        let balances = stage(wallet.balances(), "recipient balance classification")?;
+        let native = validated
+            .legacy()
+            .ok_or(Failure("explicit base-lane receipt required"))?;
+        let mut received = native.trial_decrypt(&viewing.to_ivk(Scope::External));
+        received.retain(|note| note.note.recipient() == *request.receiver());
+        let amount = received.iter().try_fold(0u128, |total, note| {
+            total
+                .checked_add(u128::from(note.note.value().inner()))
+                .ok_or(Failure("recipient value overflow"))
+        })?;
         require(
-            balances.final_not_yet_spendable == u128::from(request.amount())
-                && balances.spendable == 0,
-            "recipient is final but uncheckpointed",
+            amount == u128::from(request.amount()),
+            "recipient exact amount",
         )?;
+        require(!received.is_empty(), "recipient ownership")?;
+        ns.insert("recipient_decrypt_ownership_amount", nanos(start)?);
 
         // Each clone starts at the same actual genesis, not at an invented anchor.
         // The reference tree rebuilds roots/paths from full history; append alone
@@ -786,16 +794,16 @@ fn run() -> Result<()> {
             note,
             path,
         });
-        let mut wallet = stage(
-            Wallet::create(
-                &private.join(format!("receiver-{i}")),
-                &private.join(format!("receiver-{i}-keyring")),
-                descriptor.network_id(),
-                descriptor.profile_id(),
-            ),
-            "fresh encrypted recipient wallet",
+        let recipient = stage(
+            SpendingKey::from_zip32_seed(&secrets.recipient_seeds[i], 1, zip32::AccountId::ZERO),
+            "recipient ZIP32 derivation",
         )?;
-        let address = stage(wallet.receiver(), "fresh recipient address")?;
+        let viewing = FullViewingKey::from(&recipient);
+        let address = cec_wallet::address::encode_address(
+            &descriptor.network_id(),
+            &viewing.address_at(0u32, Scope::External),
+        )
+        .map_err(|_| Failure("recipient address"))?;
         let request = stage(
             PaymentRequest::from_address(
                 &address,
@@ -804,26 +812,10 @@ fn run() -> Result<()> {
             ),
             "recipient payment request",
         )?;
-        require(
-            *request.receiver()
-                == stage(
-                    decode_address(&address, &descriptor.network_id()),
-                    "receiver address decode",
-                )?,
-            "receiver address correspondence",
-        )?;
-        stage(
-            wallet.initialize_genesis(&crypto, &ledger, ledger.genesis_hash()),
-            "recipient trusted genesis",
-        )?;
-        stage(
-            wallet.export_seed(&private.join(format!("receiver-{i}-seed.age"))),
-            "encrypted recipient seed archive",
-        )?;
-        receivers.push((wallet, request));
+        receivers.push((viewing, request));
     }
     setup.insert(
-        "source_decryption_witnesses_and_encrypted_recipients",
+        "source_decryption_witnesses_and_recipient_keys",
         nanos(start)?,
     );
 
@@ -837,12 +829,12 @@ fn run() -> Result<()> {
     };
     let mut measured_start = None;
     let mut measured_usage_start = None;
-    for (index, (input, (wallet, request))) in inputs.iter().zip(&mut receivers).enumerate() {
+    for (index, (input, (viewing, request))) in inputs.iter().zip(&mut receivers).enumerate() {
         if index == WARMUP {
             measured_start = Some(Instant::now());
             measured_usage_start = Some(usage()?);
         }
-        let sample = measurement.sample(index, input, wallet, request, &mut public)?;
+        let sample = measurement.sample(index, input, viewing, request, &mut public)?;
         public.write(
             &format!("sample-{index}.json"),
             &stage(serde_json::to_vec_pretty(&sample), "sample JSON")?,
@@ -870,11 +862,11 @@ fn run() -> Result<()> {
         "Locally generated honest n=4/q=3 certificate signatures have no live validator reservation history, transport, durable vote writer, or consensus timing.",
         "Proof generation uses the exact fixed V2 public native API. Example serialization is independently accepted by production complete payment and receipt verification.",
         "Authorization includes the production-compatible preview-signature workaround, encoding, and digest; it is not pure signature timing.",
-        "The recipient metric includes complete receipt/native verification, decryption, amount/ownership/commitment checks, and age-encrypted synchronous persistence.",
+        "Receipt/native verification is measured separately through the common ledger; the recipient metric measures genuine decryption and exact ownership/amount checks. It measures no wallet persistence or spendability.",
         "Tree operations use the actual small genesis history, append two commitments, and reconstruct a depth-32 root/path; no large-history scalability claim.",
         "No database durable-batch metric, wire traffic, compaction, disk-write volume, retained database size, network checkpoint, or recipient re-spend readiness is measured here.",
         "CPU covers the five-sample interval including fixture certificate generation and public evidence IO; peak RSS is process lifetime including setup and duplicate native key construction.",
-        "Private fresh seeds and wallet journals remain under ignored owner-only .local, encrypted with age; separate owner-only plaintext wrapping identities on the same host do not protect against host compromise or copying both locations.",
+        "Private fresh source, recipient and fixture-signing seeds remain under ignored owner-only .local, encrypted with age; separate owner-only plaintext wrapping identities on the same host do not protect against host compromise or copying both locations.",
         "Proof randomness comes from OS entropy. Fresh source/signing seeds and produced public proof bytes are retained; fresh reruns are not byte-deterministic.",
     ];
     let details = json!({
@@ -902,7 +894,7 @@ fn run() -> Result<()> {
             "receiver_verified": MEASURED, "checkpointed": null, "respendable": null,
             "rejected": null, "stalled": null, "timed_out": null},
         "latencies": {"proof": summary(&samples, "proof_generation"), "reservation": unmeasured,
-            "publication": unmeasured, "receiver_verification": summary(&samples, "recipient_verify_decrypt_request_and_encrypted_sync"),
+            "publication": unmeasured, "receiver_verification": summary(&samples, "recipient_decrypt_ownership_amount"),
             "checkpoint_lag": unmeasured, "dependent_respend": unmeasured},
         "resources": {"cpu_seconds": cpu_seconds, "peak_rss_bytes": usage_end.process_peak_rss_bytes,
             "wire_bytes": null, "logical_retained_bytes": null, "physical_storage_bytes": null},

@@ -6,14 +6,14 @@ use cec_abci::genesis::EngineAppState;
 use cec_core::{
     certificate::{Certificate, Receipt, Vote},
     cj,
-    wire::{put_bytes, Phase},
+    wire::{Phase, put_bytes},
 };
 use cec_crypto::{
-    generate_spending_key, FullViewingKey, NativeCrypto, PaymentOutput, ProfileArtifacts, Scope,
-    SpendInput,
+    FullViewingKey, NativeCrypto, PaymentOutput, ProfileArtifacts, Scope, SpendInput,
+    generate_spending_key,
 };
-use cec_ledger::{generate_genesis, Ledger, NetworkDescriptor};
-use cec_wallet::Wallet;
+use cec_ledger::{Ledger, NetworkDescriptor, generate_genesis};
+use cec_wallet::wallet_setup::WalletSetup;
 use ed25519_dalek::{Signer, SigningKey};
 use libp2p_identity::Keypair;
 use rand_core::{OsRng, RngCore};
@@ -44,11 +44,7 @@ struct NativeRoster {
 }
 
 fn require(ok: bool, code: &'static str) -> Result<()> {
-    if ok {
-        Ok(())
-    } else {
-        Err(code)
-    }
+    if ok { Ok(()) } else { Err(code) }
 }
 
 fn private(path: &Path, directory: bool) -> Result<()> {
@@ -142,10 +138,10 @@ fn random_seed() -> Result<Zeroizing<[u8; 32]>> {
     Ok(seed)
 }
 
-/// The recipient is a real independently retained original wallet. Only the
+/// The recipient is a real independently retained current key enrollment. Only the
 /// builder's independent key spends the fixture genesis. The recipient's
 /// private history therefore has no missing outgoing authorization to guess
-/// from chain data; later integration uses its actual migration/sync path.
+/// from chain data; later integration directly initializes its current Joint/sync path.
 fn fixture_recipient(
     out: &Path,
     network: cec_core::Id,
@@ -153,7 +149,7 @@ fn fixture_recipient(
 ) -> Result<cec_crypto::Address> {
     let wallet_path = out.join("recipient-wallet");
     let keyring_path = out.join("recipient-keyring");
-    let mut wallet = Wallet::create(&wallet_path, &keyring_path, network, profile)
+    let mut wallet = WalletSetup::create(&wallet_path, &keyring_path, network, profile)
         .map_err(|_| "FIXTURE_RECIPIENT_CREATE")?;
     let address = wallet.receiver().map_err(|_| "FIXTURE_RECIPIENT_ADDRESS")?;
     cec_wallet::address::decode_address(&address, &network).map_err(|_| "FIXTURE_RECIPIENT_ADDRESS")
@@ -298,7 +294,10 @@ fn run() -> Result<()> {
             .map_err(|_| "FIXTURE_TRANSITION")?;
         if !entries.is_empty() {
             require(prepared.payments().len() == 1, "FIXTURE_EFFECT")?;
-            let mut notes = prepared.payments()[0].trial_decrypt(&viewing.to_ivk(Scope::External));
+            let mut notes = prepared.payments()[0]
+                .legacy()
+                .ok_or("FIXTURE_BASE_LANE")?
+                .trial_decrypt(&viewing.to_ivk(Scope::External));
             require(notes.len() == 1, "FIXTURE_OWNERSHIP")?;
             received = notes.remove(0);
             position = prepared

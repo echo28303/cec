@@ -2,7 +2,9 @@
 //! Expectations carry private amounts; only fixed counts/check facts serialize.
 //! Durable real-input locks and native-decrypted notes supply the shape. The
 //! public two-action encoding alone is never used to guess real-note counts.
-use super::*;
+use crate::{CurrentWallet, Id, PaymentRequest, Result, WalletError};
+use cec_crypto::NativeCrypto;
+use serde::Serialize;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum InputOrigin {
@@ -60,77 +62,74 @@ fn match_inputs(actual: &[ExpectedInput], expected: &[ExpectedInput]) -> Result<
 }
 
 fn checkpoint_output(
-    wallet: &Wallet,
-    ledger: &Ledger,
-    reconstructed: &OwnedNote,
+    wallet: &mut CurrentWallet,
+    reconstructed: &crate::wallet_store::NoteData,
     tx: &Id,
     first_position: u64,
 ) -> Result<()> {
     let installed = wallet
-        .notes
-        .get(&reconstructed.nullifier)
+        .wallet
+        .store
+        .note_data(&reconstructed.nullifier)?
         .ok_or(WalletError::Note)?;
     let position = first_position
-        .checked_add(reconstructed.action as u64)
+        .checked_add(u64::from(reconstructed.action))
         .ok_or(WalletError::Arithmetic)?;
-    let index = usize::try_from(position).map_err(|_| WalletError::Note)?;
-    let commitment = ExtractedNoteCommitment::from(reconstructed.note.commitment());
-    let expected_state = if ledger.spends().contains_key(&installed.nullifier) {
-        NoteState::Spent
-    } else {
-        NoteState::Spendable
-    };
+    let fvk = crate::retained_viewing_key(&wallet.wallet.spending_key()?);
+    let note = crate::wallet_v2::reconstruct(reconstructed, &fvk)?;
+    let installed_note = crate::wallet_v2::reconstruct(&installed, &fvk)?;
+    let commitment = orchard::note::ExtractedNoteCommitment::from(note.commitment());
     if installed.origin != *tx
         || installed.action != reconstructed.action
         || installed.commitment != reconstructed.commitment
-        || installed.note != reconstructed.note
+        || installed_note != note
         || installed.position != Some(position)
-        || installed.state != expected_state
-        || ledger.commitments().get(index) != Some(&installed.commitment)
-        || ledger
-            .tree()
+        || wallet
+            .view
+            .commitment(position)
+            .map_err(|_| WalletError::History)?
+            != installed.commitment
+        || wallet
+            .view
             .witness(position)
-            .map_err(|_| WalletError::Note)?
+            .map_err(|_| WalletError::History)?
             .root(commitment)
-            != ledger.tree().root()
+            .to_bytes()
+            != wallet.view.root()
     {
         return Err(WalletError::Note);
     }
     Ok(())
 }
 
-impl Wallet {
-    /// Assert the complete initial positive-note inventory at trusted genesis.
-    /// The example must first call the unchanged initialize_genesis operation.
-    /// Values, commitments, positions, keys and witnesses stay inside the wallet.
-    pub fn assert_pristine_note_values(&self, expected: &[u64]) -> Result<()> {
-        self.healthy()?;
-        self.store.check_current()?;
-        let ledger = self.ledger.as_ref().ok_or(WalletError::NotSynchronized)?;
-        if ledger.height() != 0
-            || !self.disk.operations.is_empty()
-            || !self.disk.receipts.is_empty()
-            || self.disk.seed_only_guard
+impl CurrentWallet {
+    pub fn assert_pristine_note_values(&mut self, expected: &[u64]) -> Result<()> {
+        self.wallet.check_observer(&mut self.view)?;
+        let metadata = self.wallet.store.metadata()?;
+        if self.view.height() != 0
+            || metadata.operation_count != 0
+            || metadata.receipt_count != 0
+            || metadata.intent_count != 0
+            || metadata.seed_only_guard
             || expected.len() > 3
             || expected.contains(&0)
         {
             return Err(WalletError::History);
         }
         let mut actual = Vec::new();
-        for note in self
-            .notes
-            .values()
-            .filter(|note| note.note.value().inner() > 0)
-        {
-            if note.state != NoteState::Spendable
-                || !ledger
+        for note in self.current_notes()?.iter().filter(|note| note.value > 0) {
+            if note.position.is_none()
+                || self.wallet.store.lock_data(&note.nullifier)?.is_some()
+                || !self
+                    .genesis
+                    .ledger()
                     .genesis_entries()
                     .iter()
-                    .any(|g| g.entry_id() == &note.origin)
+                    .any(|g| *g.entry_id() == note.origin)
             {
                 return Err(WalletError::Note);
             }
-            actual.push(note.note.value().inner());
+            actual.push(note.value);
         }
         let mut expected = expected.to_vec();
         actual.sort_unstable();
@@ -138,207 +137,233 @@ impl Wallet {
         if actual != expected {
             return Err(WalletError::Note);
         }
-        Ok(())
+        self.wallet
+            .store
+            .check_joint_selection(self.view.selection_hash())
     }
 
-    /// Assert one actual checkpointed outgoing payment and its exact received
-    /// and change notes. Both wallets must have scanned the same VerifiedReplay.
-    /// This does not prepare, submit, receive, unlock, rewrite, or reserve anything.
+    /// Inspect exact current journal inputs and independently verified checkpoint
+    /// placement. Reads retain the selected writer lease and grant no new locks.
     pub fn assert_committed_note_shape(
-        &self,
+        &mut self,
         crypto: &NativeCrypto,
-        recipient: &Wallet,
+        recipient: &mut CurrentWallet,
         tx: &Id,
         request: &PaymentRequest,
         expected_inputs: &[ExpectedInput],
         expected_change: u64,
     ) -> Result<ShapeFacts> {
-        self.healthy()?;
-        recipient.healthy()?;
-        self.store.check_current()?;
-        recipient.store.check_current()?;
-        let ledger = self.ledger.as_ref().ok_or(WalletError::NotSynchronized)?;
-        let other = recipient
-            .ledger
-            .as_ref()
-            .ok_or(WalletError::NotSynchronized)?;
-        if ledger.height() == 0
-            || ledger.height() != other.height()
-            || ledger.state_hash() != other.state_hash()
-            || self.disk.network != recipient.disk.network
-            || self.disk.profile != recipient.disk.profile
-            || request.network != self.disk.network
-            || self.disk.seed == recipient.disk.seed
+        let context = self.wallet.check_observer(&mut self.view)?;
+        recipient.wallet.check_observer(&mut recipient.view)?;
+        if self.view.height() == 0
+            || self.view.height() != recipient.view.height()
+            || self.view.state_hash() != recipient.view.state_hash()
+            || self.view.context() != recipient.view.context()
+            || request.network != self.view.context().network
+            || self.wallet.store.seed_copy()?.as_slice()
+                == recipient.wallet.store.seed_copy()?.as_slice()
         {
             return Err(WalletError::History);
         }
-        let (own_height, _) = ledger.applied().get(tx).ok_or(WalletError::History)?;
+        let (own_height, own_index) = self
+            .view
+            .applied(tx)
+            .map_err(|_| WalletError::History)?
+            .ok_or(WalletError::History)?;
         let operation = self
-            .disk
-            .operations
-            .iter()
-            .find(|operation| &operation.tx == tx)
+            .wallet
+            .store
+            .operation(tx)?
             .ok_or(WalletError::UnknownOperation)?;
-        if operation.state != OperationState::Checkpointed
-            || operation.inputs.is_empty()
-            || operation.inputs.len() > 2
-            || operation.inputs.iter().collect::<BTreeSet<_>>().len() != operation.inputs.len()
+        if self
+            .wallet
+            .store
+            .state_data(tx)?
+            .is_none_or(|s| s.state != crate::wallet_store::CurrentState::Checkpointed)
+            || operation.owned_real_inputs.is_empty()
+            || operation.owned_real_inputs.len() > 2
+            || operation
+                .owned_real_inputs
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                != operation.owned_real_inputs.len()
         {
             return Err(WalletError::Artifact);
         }
-        let payment = crypto
-            .verify_payment(
-                &operation.bytes,
-                &ledger.payment_context(),
-                ledger.accepted_roots(),
-            )
-            .map_err(|_| WalletError::Artifact)?;
-        let committed = ledger
-            .committed_payments()
-            .iter()
-            .find(|entry| entry.payment().tx_id() == tx)
+        let mut bytes = zeroize::Zeroizing::new(Vec::new());
+        self.wallet
+            .store
+            .stream_blob(&operation.bytes, &mut *bytes)?;
+        let payment = crate::wallet_v2::verify_payment(crypto, &mut self.view, &context, &bytes)?;
+        let position = self
+            .wallet
+            .store
+            .payment_position(tx)?
             .ok_or(WalletError::History)?;
-        if payment.tx_id() != tx || committed.payment().bytes() != operation.bytes {
+        let committed = self
+            .view
+            .payment(position.global_index)
+            .map_err(|_| WalletError::History)?;
+        if payment.tx_id() != tx
+            || committed.tx != *tx
+            || committed.payment != bytes.as_slice()
+            || committed.height != own_height
+            || committed.index != own_index
+            || position.first_position != committed.first_position
+        {
             return Err(WalletError::Artifact);
         }
-        let fvk = self.viewing_key()?;
+        let fvk = crate::retained_viewing_key(&self.wallet.spending_key()?);
         let mut actual_inputs = Vec::new();
-        for nullifier in &operation.inputs {
-            let note = self.notes.get(nullifier).ok_or(WalletError::Note)?;
-            let position = note.position.ok_or(WalletError::Note)?;
-            let commitment = ExtractedNoteCommitment::from(note.note.commitment());
-            let index = usize::try_from(position).map_err(|_| WalletError::Note)?;
-            if note.note.value().inner() == 0
-                || note.state != NoteState::Spent
-                || note.nullifier != *nullifier
-                || note.note.nullifier(&fvk).to_bytes() != *nullifier
-                || !payment.nullifiers().contains(nullifier)
-                || commitment.to_bytes() != note.commitment
-                || ledger.commitments().get(index) != Some(&note.commitment)
-                || ledger.spends().get(nullifier) != Some(tx)
-                || ledger
-                    .tree()
+        for nf in &operation.owned_real_inputs {
+            let data = self.wallet.store.note_data(nf)?.ok_or(WalletError::Note)?;
+            let note = crate::wallet_v2::reconstruct(&data, &fvk)?;
+            let position = data.position.ok_or(WalletError::Note)?;
+            if data.value == 0
+                || !payment.nullifiers().contains(nf)
+                || self.view.spend(nf).map_err(|_| WalletError::History)? != Some(*tx)
+                || self
+                    .view
+                    .commitment(position)
+                    .map_err(|_| WalletError::History)?
+                    != data.commitment
+                || self
+                    .view
                     .witness(position)
-                    .map_err(|_| WalletError::Note)?
-                    .root(commitment)
-                    != ledger.tree().root()
+                    .map_err(|_| WalletError::History)?
+                    .root(orchard::note::ExtractedNoteCommitment::from(
+                        note.commitment(),
+                    ))
+                    .to_bytes()
+                    != self.view.root()
             {
                 return Err(WalletError::Note);
             }
-            let origin = if ledger
+            let origin = if self
+                .genesis
+                .ledger()
                 .genesis_entries()
                 .iter()
-                .any(|g| g.entry_id() == &note.origin)
+                .any(|g| *g.entry_id() == data.origin)
             {
                 InputOrigin::Genesis
             } else {
-                let (prior_height, _) = ledger
-                    .applied()
-                    .get(&note.origin)
+                let (prior_height, _) = self
+                    .view
+                    .applied(&data.origin)
+                    .map_err(|_| WalletError::History)?
                     .ok_or(WalletError::History)?;
                 if prior_height >= own_height {
                     return Err(WalletError::History);
                 }
-                match fvk.scope_for_address(&note.note.recipient()) {
-                    Some(Scope::External) => InputOrigin::Recipient(note.origin),
-                    Some(Scope::Internal) => InputOrigin::Change(note.origin),
-                    None => return Err(WalletError::Note),
+                if data.internal {
+                    InputOrigin::Change(data.origin)
+                } else {
+                    InputOrigin::Recipient(data.origin)
                 }
             };
             actual_inputs.push(ExpectedInput {
-                value: note.note.value().inner(),
+                value: data.value,
                 origin,
             });
         }
         match_inputs(&actual_inputs, expected_inputs)?;
-        let input_value = actual_inputs.iter().try_fold(0_u128, |sum, input| {
-            sum.checked_add(u128::from(input.value))
-                .ok_or(WalletError::Arithmetic)
-        })?;
+        let input_value: u128 = actual_inputs.iter().map(|n| u128::from(n.value)).sum();
         if input_value
             != u128::from(request.amount) + u128::from(expected_change) + u128::from(payment.fee())
-            || payment.fee() != ledger.payment_context().fee
+            || payment.fee() != context.fee
         {
             return Err(WalletError::Request);
         }
-
-        // Reconstruct both parties' native notes and verify commitments before
-        // counting positive outputs. Padding counts are the unused slots after
-        // the verified private journal and positive-note reconstruction above.
-        let recipient_fvk = recipient.viewing_key()?;
-        let mut received = BTreeMap::new();
-        let mut sender_outputs = BTreeMap::new();
-        collect_payment(&mut received, &recipient_fvk, &payment, None)?;
-        collect_payment(&mut sender_outputs, &fvk, &payment, None)?;
-        let received: Vec<_> = received
-            .values()
-            .filter(|note| note.note.value().inner() > 0)
-            .collect();
-        let change: Vec<_> = sender_outputs
-            .values()
-            .filter(|note| note.note.value().inner() > 0)
-            .collect();
+        let recipient_fvk = crate::retained_viewing_key(&recipient.wallet.spending_key()?);
+        let received: Vec<_> = crate::wallet_v2::payment_notes(
+            &payment,
+            &recipient_fvk,
+            Some(committed.first_position),
+        )?
+        .into_iter()
+        .filter(|n| n.value > 0)
+        .collect();
+        let change: Vec<_> =
+            crate::wallet_v2::payment_notes(&payment, &fvk, Some(committed.first_position))?
+                .into_iter()
+                .filter(|n| n.value > 0)
+                .collect();
         if received.len() != 1
-            || received[0].note.recipient() != request.receiver
-            || received[0].note.value().inner() != request.amount
+            || received[0].recipient.as_slice() != request.receiver.to_raw_address_bytes()
+            || received[0].value != request.amount
             || change.len() != usize::from(expected_change > 0)
-            || change.iter().any(|note| {
-                note.note.value().inner() != expected_change
-                    || !matches!(
-                        fvk.scope_for_address(&note.note.recipient()),
-                        Some(Scope::Internal)
-                    )
-            })
+            || change
+                .iter()
+                .any(|n| n.value != expected_change || !n.internal)
             || received
                 .iter()
                 .chain(&change)
-                .map(|note| note.action)
-                .collect::<BTreeSet<_>>()
+                .map(|n| n.action)
+                .collect::<std::collections::BTreeSet<_>>()
                 .len()
                 != received.len() + change.len()
         {
             return Err(WalletError::Note);
         }
         for note in &received {
-            checkpoint_output(recipient, ledger, note, tx, committed.first_position())?;
+            checkpoint_output(recipient, note, tx, committed.first_position)?;
         }
         for note in &change {
-            checkpoint_output(self, ledger, note, tx, committed.first_position())?;
+            checkpoint_output(self, note, tx, committed.first_position)?;
         }
         recipient.receive_checkpointed(tx, request)?;
-        let cec_receipt = if ledger.descriptor().mode() == Mode::Cec {
+        let cec_receipt = if self.view.network_descriptor().mode() == cec_ledger::Mode::Cec {
             let cached = recipient
-                .disk
-                .receipts
-                .iter()
-                .find(|receipt| &receipt.tx == tx)
+                .wallet
+                .store
+                .receipt(tx)?
                 .ok_or(WalletError::Receipt)?;
-            if verify_receipt(crypto, ledger, &cached.bytes)?.bytes() != operation.bytes {
+            let raw = recipient
+                .wallet
+                .store
+                .read_receipt_blob(&cached.bytes, self.view.network_descriptor().roster())?;
+            let receipt = cec_core::certificate::Receipt::decode(
+                &raw,
+                &self.view.context(),
+                self.view.network_descriptor().roster(),
+                cec_crypto::PAYMENT_BYTES,
+            )
+            .map_err(|_| WalletError::Receipt)?;
+            let checked = crate::wallet_v2::verify_payment(
+                crypto,
+                &mut self.view,
+                &context,
+                receipt.payment,
+            )?;
+            if checked.bytes() != bytes.as_slice() {
                 return Err(WalletError::Receipt);
             }
             Some(true)
         } else {
             None
         };
-        let input_padding = payment
-            .nullifiers()
-            .len()
-            .checked_sub(actual_inputs.len())
-            .ok_or(WalletError::Note)?;
-        let output_padding = payment
-            .commitments()
-            .len()
-            .checked_sub(received.len() + change.len())
-            .ok_or(WalletError::Note)?;
+        self.wallet
+            .store
+            .check_joint_selection(self.view.selection_hash())?;
+        recipient
+            .wallet
+            .store
+            .check_joint_selection(recipient.view.selection_hash())?;
         Ok(ShapeFacts {
             real_input_notes: actual_inputs.len(),
             recipient_output_notes: received.len(),
             change_output_notes: change.len(),
-            native_input_padding_slots: input_padding,
-            native_output_padding_slots: output_padding,
+            native_input_padding_slots: 2usize
+                .checked_sub(actual_inputs.len())
+                .ok_or(WalletError::Note)?,
+            native_output_padding_slots: 2usize
+                .checked_sub(received.len() + change.len())
+                .ok_or(WalletError::Note)?,
             prior_checkpoint_input_notes: actual_inputs
                 .iter()
-                .filter(|input| input.origin != InputOrigin::Genesis)
+                .filter(|n| n.origin != InputOrigin::Genesis)
                 .count(),
             exact_durable_payment_verified: true,
             native_payment_verified: true,

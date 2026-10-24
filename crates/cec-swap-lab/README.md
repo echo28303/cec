@@ -18,31 +18,25 @@ use actual 15-second checkpoints; n9 computes q7. Base evidence is synthetic
 local bytecode evidence. It does not establish public Base finality or Circle
 USDC provenance.
 
-`--native-wallet-path rooted --actor-socket-root /tmp/cec-swap-UNIQUE` selects
-independent wallet daemons for both parties. The socket directory must be fresh,
-absolute and short enough for Unix sockets. The driver migrates each original
-wallet after quote signing, waits for a coherent protected scan, and uses typed
-prepare/send and exact released-note provenance queries. Accounting replays
-signed node history while the daemon owns the wallet lease. Rooted portable
-restore stops the original daemon through typed IPC, exports its complete Joint
-archive, imports at a fresh socket, obtains signed history from the same native
-network and repairs the exact protected cache before restarting and reconciling.
-Rooted offline and crash queues currently refuse. The default path is `legacy`.
+The driver requires `--actor-socket-root /tmp/cec-swap-UNIQUE`, a fresh absolute
+owner-only directory short enough for Unix sockets. Both parties use independent
+current wallet daemons, selected through their configured `actor_socket`. Initialize the current Joint wallet directly and wait
+for a coherent protected scan before creating the party journal or negotiating
+the quote. The actor retains the only wallet writer lease; typed prepare/send and
+exact released-note provenance queries cross that boundary. Accounting replays
+signed node history while the actor owns the wallet.
 
-For the legacy path, `--portable-restore A|B|both` exports already funded roles
-and resumes from fresh imported installations with a separate recovery keyring.
-B is restored before disclosure. A is restored after its original external
-claim is independently confirmed, then retries that same settled intent and
-receipt. Original actor, native wallet and native keyring directories are
-renamed to retained private siblings before import; their original paths are
-unavailable. Uncertainty cannot bypass the signed first-disclosure cutoff or
-authorize new funding. Before that cutoff an assured existing operation may
-settle with the private exposure permit; verified public evidence is required
-for the separate public-secret recovery path.
-`--offline-party B --offline-seconds 30` requires the original counterparty's
-helper processes absent and protected state unchanged through public disclosure.
-These optional native schedules are available for fresh authorized attempts;
-component checks alone do not qualify them.
+Portable restore stops the original daemon through typed IPC, exports its
+complete Joint archive, imports at a fresh socket, obtains signed history from
+the same native network, and repairs the exact protected cache before restarting
+and reconciling. Original private state and signing history remain retained.
+There is no serialized-wallet import, conversion, or alternate direct adapter.
+Public execution remains disabled.
+
+Historical S6 and Direct qualification reports apply only to their recorded
+revisions. The current `original_joint_*` qualification selectors retain the
+maintained actor composition, independent recovery, exact retry and loan checks;
+cleanup does not qualify those expensive scenarios at the new source revision.
 
 Operations have `action` and optional `request`, `output`, `intent` (32-byte JSON
 array), `transaction`, and `fault`. Input files and actor configuration must be
@@ -70,8 +64,10 @@ regular owner-only files. No private scalar appears in argv or stdout.
 | `respend-check` | Exact received-note/nullifier provenance of genuine ordinary re-spend |
 | `export-recovery` | Exports encrypted engine state to a new file |
 | `import-recovery` | Imports engine archive into fresh configured engine paths, then resumes |
-| `export-bundle`, `import-bundle` | Complete role/native/adapter/engine portable archive with separate recovery keyring; legacy import reconciles, Joint import requires cache repair, restart and reconciliation |
-| `actor-status`, `actor-send`, `actor-stop` | Rooted daemon scheduling status, typed durable ordinary send and joined owner stop |
+| `export-bundle`, `import-bundle` | Complete role/native/adapter/engine portable archive with separate recovery keyring; import requires authenticated cache repair, restart and reconciliation |
+| `actor-status`, `actor-send`, `actor-stop` | Current daemon status, typed durable ordinary send and joined owner stop |
+| `actor-receive`, `actor-received-spendability` | Current actor receive address and exact-transaction owned-note/witness observation; available before a swap quote |
+| `verify-received` | After joining the recipient actor, verifies the original expected amount/address, transaction inclusion and witnesses through the same current protected wallet |
 
 Engine import request is `{"archive":"/absolute/archive","source_keyring":
 "/absolute/original-engine-keyring"}`. Configuration may set `engine_directory`
@@ -97,50 +93,13 @@ native context, payout destinations and A's preimage ownership remain checked.
 
 Fault selectors `before-prepare`, `after-prepare`, `before-submit`,
 `after-submit` abruptly exit 98 around the real adapter call, including the
-mandatory funding guard. The driver can inject one fault at a chosen effect with
-`--fault-action fund-cec|fund-external|claim-external|claim-cec|refund-external|refund-cec`
-and `--fault-point`. It retains the expected crash, reopens the same state, and
-retries the identical intent. A selector that is never reached fails the case.
-These hooks do not expose all internal engine/native commit boundaries.
+mandatory funding guard. The helper retains exact-intent crash hooks around those shared adapter calls.
+The current launcher preserves its refusal of unqualified native crash and
+offline schedules; those controls do not authorize execution on a retired wallet
+path. These hooks do not expose all internal engine/native commit boundaries.
 
-Compatible faults can be queued with repeatable `--fault-case` or
-`--fault-cases 1-16,19,20`; every requested cut must be hit and resumed on the
-original state before completion. Expanded Fund-resolution, BTC disclosure
-broadcast and full completion cuts preserve the original IDs. Native results
-remain pending until every requested physical cut is hit, resumed and followed
-by actual settlement, ordinary re-spend and final signed-history accounting.
-
-`--scenario refund --risk-schedule unseen-leak|past-cutoff` selects a separate
-legacy schedule for either pair. It exports a Private, funded pre-exposure
-archive and retains the original irreversible exposure history. The BTC unseen
-case broadcasts the actual claim, then restarts the same Core datadir with
-unpersisted mempool and wallet rebroadcast disabled; the funding outpoint and
-tip must remain unchanged, and neither party observes the claim before eviction.
-The Base unseen case kills the actor after the real signer returns a verified,
-durably retained type-2 signed effect, before the engine publishes its outbox.
-Only a secret-safe payload digest, type, size and stage are retained as evidence.
-
-The past-cutoff case kills after the durable exposure commit before external
-preparation. Both schedules wait for authenticated CEC time to pass the signed
-first-disclosure cutoff, require a guarded refusal, import the older archive
-into a fresh installation and require RestoreUncertain plus another refusal.
-A completed BTC receipt may be returned without another write, so its original
-negative probe uses a new intent; the stale archive retries its original missing
-operation. An unexpected external preparation or submission boundary triggers
-SIGKILL and fails the case before that call. Genuine external/native refunds,
-ordinary re-spend and final signed accounting are still required. These risk
-cuts have their own evidence and do not alter the original forty-case fault
-denominator. Safe local timing can use external/CEC delays 600/1200 seconds;
-CEC checkpoints remain 15 seconds throughout. Native qualification is pending.
-
-`--risk-schedule funding-reorg` requires `--scenario success` for BTC and
-`--scenario refund` for Base. BTC invalidates the actual funding block, requires
-loss of assurance and a guarded claim refusal, then reconsiders that exact
-original block/outpoint before the ordinary full exchange. Base snapshots before
-funding and reverts only after proved funding. It requires Reorged, no claim
-write, original token holdings/reserves restored and the old receipt absent;
-the CEC liability then refunds and re-spends at its genuine deadline. The Base
-external outcome remains canonically removed funding, with zero restored gas
-charge; it is not labelled a completed external refund or completed exchange.
-Each fresh named schedule has one initial attempt and at most three diagnosed
-corrections under the S0 budget. Neither reorg schedule resets wallet history.
+Native qualification must exercise the selected current actor scenario and
+its actual fault boundaries. A source/unit result does not establish a fresh
+financial integration result. Historical direct-wallet offline, risk and crash
+campaigns are retained as records at their original revisions; current entry
+points do not reopen them or execute their retired wallet format.

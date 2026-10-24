@@ -1,18 +1,12 @@
 //! Genuine production-backend fairness qualification; no authority API.
 //! The ignored test uses a reviewed fresh genesis-only Go wrapper DATA builder.
 //! No serialized Config/Ledger roots
-//! confer authority; production bootstrap and protected migration do. No HTTP.
+//! confer authority; production bootstrap and direct Joint initialization do. No HTTP.
 use super::*;
 #[path = "runtime_correctness_tests.rs"]
 pub(super) mod correctness_tests;
-use crate::{
-    Wallet, cli::Config, indexed_store::IndexedStore, migration_v2::LockedLegacySource,
-    wallet_store::WalletStore,
-};
-use cec_abci::{
-    incremental,
-    joint_head::{Context, OpenedJointHead},
-};
+use crate::{cli::Config, wallet_setup::WalletSetup, wallet_store::WalletStore};
+use cec_abci::joint_head::{Context, OpenedJointHead};
 use std::{
     fs,
     os::unix::fs::{DirBuilderExt, MetadataExt},
@@ -122,11 +116,11 @@ impl Fixture {
         let profile = descriptor.profile_id();
         let wallet = root.join("wallet");
         let keyring = root.join("keyring");
-        let mut legacy = must(
-            Wallet::create(&wallet, &keyring, network, profile),
+        let setup = must(
+            WalletSetup::create(&wallet, &keyring, network, profile),
             "T12_CREATE",
         );
-        let address = must(legacy.receiver(), "T12_RECEIVE");
+        let address = must(setup.receiver(), "T12_RECEIVE");
         let receiver = must(
             crate::address::decode_address(&address, &network),
             "T12_RECEIVER_DATA",
@@ -254,15 +248,7 @@ impl Fixture {
                 && genesis.ledger().state_hash() == ledger.state_hash(),
             "T12_GENESIS_BINDING",
         );
-        must(
-            legacy.initialize_genesis(
-                &genesis.crypto(),
-                genesis.ledger(),
-                genesis.ledger().genesis_hash(),
-            ),
-            "T12_GENUINE_OWNED_GENESIS_SCAN",
-        );
-        drop(legacy);
+        drop(setup);
         Self {
             config,
             genesis,
@@ -327,50 +313,26 @@ impl Fixture {
                 "T12_PRIVATE_DIRECTORY",
             );
         }
-        let mut locked = must(
-            LockedLegacySource::open(&self.config.wallet_dir, &self.config.keyring_dir),
-            "T12_LEGACY_LEASE",
-        );
-        let id = must(locked.prepare_wallet_identity(), "T12_IDENTITY");
-        let source = must(locked.release(), "T12_LEASE_HANDOFF");
-        let head = must(
-            OpenedJointHead::open_for_migration(
-                &self.config.keyring_dir,
-                &object_files,
-                self.context(),
-                id,
-                source.expected_anchor_sha(),
-            ),
-            "T12_PROTECTED_MIGRATION",
-        );
-        let completed = must(
-            incremental::bootstrap_with_cancel(
-                &self.genesis,
-                &head,
-                &self.pages(),
-                &self.config.native_observer,
-                &self.config.engine_genesis_file,
-                &self.config.history_cache,
-                height,
-                Arc::new(AtomicBool::new(false)),
-                Instant::now() + Duration::from_secs(300),
-            ),
-            "T12_GENUINE_COMPLETION",
-        );
-        let engine = must(
-            IndexedStore::stage_joint_migration(&objects, head, source.original_ciphertext()),
-            "T12_STAGE",
+        let setup = must(
+            WalletSetup::read_data(&self.config.wallet_dir, &self.config.keyring_dir),
+            "T12_CURRENT_SETUP",
         );
         let (wallet, view) = must(
-            WalletV2::migrate(
-                source,
-                engine,
-                &self.genesis.crypto(),
+            crate::pndr_import_history::create_native(
+                &self.config.wallet_dir,
+                &self.config.keyring_dir,
+                Zeroizing::new(setup.seed),
                 &self.genesis,
-                completed,
-                &self.pages(),
+                &crate::pndr_import_history::HistoryPaths {
+                    helper: &self.config.native_observer,
+                    engine_genesis: &self.config.engine_genesis_file,
+                    blocks: &self.config.history_cache,
+                    pages: &self.pages(),
+                },
+                height,
+                setup.next_receiver,
             ),
-            "T12_MIGRATE",
+            "T12_DIRECT_CURRENT_INITIALIZATION",
         );
         must(
             RuntimeBackend::new(wallet, view, self.backend_config(), self.genesis.crypto()),
@@ -992,7 +954,7 @@ fn genuine_production_backend_discovery_queue_and_reopen_fairness() {
     plan.verify();
 }
 #[test]
-#[ignore = "fresh genuine v3 genesis, native proofs, protected migration and real Unix actor; exact immutable plan required"]
+#[ignore = "fresh genuine v3 genesis, native proofs, protected current initialization and real Unix actor; exact immutable plan required"]
 fn genuine_swap_actor_proves_exact_lock_and_restarts_original_wallet() {
     let plan = Plan::load();
     plan.verify();

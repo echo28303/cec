@@ -16,7 +16,7 @@ use cec_wallet::{
 };
 use child_setup_contract::{counter_digest, original_setup_predicates};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     ffi::CString,
@@ -38,11 +38,7 @@ fn checked<T, E>(result: std::result::Result<T, E>, code: &'static str) -> Resul
     result.map_err(|_| Failure(code))
 }
 fn need(value: bool, code: &'static str) -> Result<()> {
-    if value {
-        Ok(())
-    } else {
-        Err(Failure(code))
-    }
+    if value { Ok(()) } else { Err(Failure(code)) }
 }
 fn id(value: &str, digits: usize) -> bool {
     value.len() == digits
@@ -484,8 +480,11 @@ fn retained_setup_inputs(plan: &Plan) -> Result<Option<CheckedRetainedSetup>> {
         serde_json::from_slice(&pinned_private(&setup.prior_terminal_review, MAX_FILE)?),
         "PRIOR_REVIEW_ENCODING",
     )?;
-    need(review["status"] == "CONFIRMED_TERMINAL_FAIL_SOURCE_FIXTURE_COUNTER_GUARD_NATIVE_REPLY_LOSS_NOT_QUALIFIED",
-        "PRIOR_COUNTER_FAILURE_REVIEW_REQUIRED")?;
+    need(
+        review["status"]
+            == "CONFIRMED_TERMINAL_FAIL_SOURCE_FIXTURE_COUNTER_GUARD_NATIVE_REPLY_LOSS_NOT_QUALIFIED",
+        "PRIOR_COUNTER_FAILURE_REVIEW_REQUIRED",
+    )?;
     existing_context(&setup.sender_client, &prior.ipc_directory.join("s"))?;
     existing_context(&setup.recipient_client, &prior.ipc_directory.join("r"))?;
     let prep = existing_request(
@@ -1300,10 +1299,7 @@ fn service(path: &Path, epoch: u16) -> Result<()> {
         environment.start_until(
             &plan.sender_config,
             &sd.join("sock"),
-            RuntimeOpenOptions {
-                migrate_legacy: epoch == 0 && retained.is_none(),
-                offline_height: None,
-            },
+            RuntimeOpenOptions::default(),
             end,
         ),
         "ACTUAL_SENDER_START",
@@ -1312,10 +1308,7 @@ fn service(path: &Path, epoch: u16) -> Result<()> {
         environment.start_until(
             &plan.recipient_config,
             &rd.join("sock"),
-            RuntimeOpenOptions {
-                migrate_legacy: epoch == 0 && retained.is_none(),
-                offline_height: None,
-            },
+            RuntimeOpenOptions::default(),
             end,
         ),
         "ACTUAL_RECIPIENT_START",
@@ -1534,10 +1527,7 @@ fn service(path: &Path, epoch: u16) -> Result<()> {
             environment.start_until(
                 &plan.sender_config,
                 &sd.join("sock"),
-                RuntimeOpenOptions {
-                    migrate_legacy: false,
-                    offline_height: None,
-                },
+                RuntimeOpenOptions::default(),
                 end,
             ),
             "SETUP_SENDER_RESTART",
@@ -1546,10 +1536,7 @@ fn service(path: &Path, epoch: u16) -> Result<()> {
             environment.start_until(
                 &plan.recipient_config,
                 &rd.join("sock"),
-                RuntimeOpenOptions {
-                    migrate_legacy: false,
-                    offline_height: None,
-                },
+                RuntimeOpenOptions::default(),
                 end,
             ),
             "SETUP_RECIPIENT_RESTART",
@@ -2215,25 +2202,29 @@ mod retained_setup_contract_tests {
         assert!(pinned_private(&pin, 1).is_err());
         let link = root.join("symlink");
         std::os::unix::fs::symlink(&pin.path, &link).unwrap();
-        assert!(pinned_private(
-            &Pin {
-                path: link,
-                sha256: pin.sha256.clone()
-            },
-            4096
-        )
-        .is_err());
+        assert!(
+            pinned_private(
+                &Pin {
+                    path: link,
+                    sha256: pin.sha256.clone()
+                },
+                4096
+            )
+            .is_err()
+        );
         let path = root.join("fifo");
         let encoded = CString::new(path.as_os_str().as_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(encoded.as_ptr(), 0o600) }, 0);
-        assert!(pinned_private(
-            &Pin {
-                path,
-                sha256: pin.sha256
-            },
-            4096
-        )
-        .is_err());
+        assert!(
+            pinned_private(
+                &Pin {
+                    path,
+                    sha256: pin.sha256
+                },
+                4096
+            )
+            .is_err()
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }

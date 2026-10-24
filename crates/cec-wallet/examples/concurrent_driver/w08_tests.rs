@@ -460,7 +460,7 @@ fn w08_initial_prepared_retry_persists_attempt_before_cli_dispatch() {
             );
             dispatched.set(true);
             // Execute the real CLI parser without configurations, secrets or HTTP.
-            cli::run_with_timings(args, timings)
+            current_wallet_command::run_with_timings(args, timings)
         },
     ));
     assert!(dispatched.get());
@@ -550,7 +550,7 @@ fn w08_dispatch_preserves_ordinary_commands_and_later_retry_markers() {
             || Ok(()),
             |args, timings| {
                 assert_eq!(saved_trace(&writer)["actions"][0]["attempted"], expected);
-                cli::run_with_timings(args, timings)
+                current_wallet_command::run_with_timings(args, timings)
             },
         ));
         assert!(matches!(result, Err(cli::CliError::Command)));

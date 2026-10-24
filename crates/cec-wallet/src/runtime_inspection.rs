@@ -41,7 +41,7 @@ pub struct InventoryInspection {
 
 impl RuntimeEnvironment {
     /// Requires an intact Joint selection and sole owning lease after shutdown.
-    /// No migration, download, scan, reservation or private selection occurs.
+    /// No download, scan, reservation or private selection occurs.
     /// A finite 32-note bound deliberately excludes bulk benchmark inventories.
     pub fn inspect_inventory(
         &self,
@@ -53,9 +53,7 @@ impl RuntimeEnvironment {
         owner_directory(&config.wallet_dir)?;
         owner_directory(&config.keyring_dir)?;
         check_cache_separation(&config)?;
-        if selected_format(&config.keyring_dir)? != SelectedFormat::Joint {
-            return Err(RuntimeError::PrivateState);
-        }
+        require_joint_format(&config.keyring_dir)?;
         let id = wallet_identity(&config.keyring_dir)?;
         let objects = config.wallet_dir.join("indexed-objects-v2");
         let public = public_pages(&config);

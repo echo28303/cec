@@ -16,13 +16,11 @@ use cec_core::{
 use cec_crypto::{NativeCrypto, PaymentOutput, ProfileArtifacts};
 use cec_swap_core::{
     Secret,
-    adapter::{Action, ExposurePermit, FundingPermit, Receipt},
     terms::{Agreement, Role, SignedAgreement},
 };
 use cec_wallet::{
-    PaymentRequest, Submission, Wallet,
-    swap::EscrowPreparation,
-    swap_native::{NativePublicStoragePaths, NativeTransport},
+    CurrentWallet, EscrowPreparation, PaymentRequest, runtime_daemon::RuntimeEnvironment,
+    swap_native::NativePublicStoragePaths, wallet_setup::WalletSetup,
 };
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{Value, json};
@@ -558,7 +556,7 @@ impl FreshNative {
         builder: &Path,
         root: &Path,
         start_seconds: u64,
-    ) -> Result<(NativeHandle, [Wallet; 2])> {
+    ) -> Result<(NativeHandle, [CurrentWallet; 2])> {
         Self::fresh_with_background_start(template, builder, root, start_seconds, 2)
     }
     /// Explicit prospective sparse profile. The same sixteen genuine ordinary
@@ -570,7 +568,7 @@ impl FreshNative {
         builder: &Path,
         root: &Path,
         start_seconds: u64,
-    ) -> Result<(NativeHandle, [Wallet; 2])> {
+    ) -> Result<(NativeHandle, [CurrentWallet; 2])> {
         Self::fresh_with_background_start(template, builder, root, start_seconds, 122)
     }
     fn fresh_with_background_start(
@@ -579,7 +577,7 @@ impl FreshNative {
         root: &Path,
         start_seconds: u64,
         first_background_height: u64,
-    ) -> Result<(NativeHandle, [Wallet; 2])> {
+    ) -> Result<(NativeHandle, [CurrentWallet; 2])> {
         // Reserve the existing final checkpoint for the recipient's genuine
         // ordinary re-spend. Neither profile extends any native height bound.
         let last_background_height = first_background_height
@@ -722,13 +720,13 @@ impl FreshNative {
             let pages = role.join("public-pages");
             private_dir(&history)?;
             private_dir(&pages)?;
-            let mut wallet = Wallet::create(
+            let setup = WalletSetup::create(
                 &wallet_dir,
                 &keyring,
                 network.network_id(),
                 network.profile_id(),
             )?;
-            let address = wallet.receiver()?;
+            let address = setup.receiver()?;
             paths.push(NativeRolePaths {
                 root: role.clone(),
                 wallet: wallet_dir,
@@ -739,20 +737,19 @@ impl FreshNative {
                 genesis: role.join("engine-genesis.json"),
                 address,
             });
-            wallets.push(wallet);
         }
         if paths[0].address == paths[1].address {
             return Err("COMPOSED_NATIVE_DISTINCT_RECIPIENTS".into());
         }
         let recipient =
             cec_wallet::address::decode_address(&paths[0].address, &network.network_id())?;
-        let mut ordinary_wallet = Wallet::create(
+        let ordinary_setup = WalletSetup::create(
             &root.join("workload-wallet"),
             &root.join("workload-keyring"),
             network.network_id(),
             network.profile_id(),
         )?;
-        let ordinary_address = ordinary_wallet.receiver()?;
+        let ordinary_address = ordinary_setup.receiver()?;
         let ordinary_recipient =
             cec_wallet::address::decode_address(&ordinary_address, &network.network_id())?;
         let mut genesis_outputs = vec![
@@ -843,29 +840,6 @@ impl FreshNative {
                 cargo_lock: Some(&cargo),
             },
         )?;
-        for wallet in &mut wallets {
-            wallet.initialize_genesis(
-                &crypto,
-                genesis.ledger(),
-                genesis.ledger().genesis_hash(),
-            )?;
-        }
-        ordinary_wallet.initialize_genesis(
-            &crypto,
-            genesis.ledger(),
-            genesis.ledger().genesis_hash(),
-        )?;
-        let mut payment_schedule = BTreeMap::new();
-        for index in 0..ORDINARY_PAYMENTS {
-            let submission = ordinary_wallet.prepare_payment(
-                &crypto,
-                &PaymentRequest::from_address(&ordinary_address, &network.network_id(), 100)?,
-            )?;
-            payment_schedule.insert(
-                first_background_height + index as u64 * 720,
-                submission.bytes().to_vec(),
-            );
-        }
         for paths in &paths {
             {
                 let _measurement =
@@ -889,9 +863,49 @@ impl FreshNative {
             let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
             role_config["api_address"] = json!(listener.local_addr()?.to_string());
             private_save(&paths.config, &serde_json::to_vec(&role_config)?)?;
+            RuntimeEnvironment::load(&paths.config)?.initialize_fresh(&paths.config, 0)?;
+            wallets.push(CurrentWallet::open(&paths.config)?);
+        }
+        // The workload producer uses the same current Joint constructor and
+        // durable proof machinery as original A/B. Its private state remains
+        // separately owned and outside both role retention budgets.
+        let ordinary_history = root.join("workload-history");
+        let ordinary_pages = root.join("workload-public-pages");
+        private_dir(&ordinary_history)?;
+        private_dir(&ordinary_pages)?;
+        let ordinary_config = root.join("workload-wallet.json");
+        let mut ordinary_configuration = config.clone();
+        ordinary_configuration["wallet_dir"] = json!(root.join("workload-wallet"));
+        ordinary_configuration["keyring_dir"] = json!(root.join("workload-keyring"));
+        ordinary_configuration["history_cache"] = json!(ordinary_history);
+        ordinary_configuration["public_pages_v2"] = json!(ordinary_pages);
+        ordinary_configuration["engine_genesis_file"] = json!(genesis_path);
+        ordinary_configuration["expected_engine_sha256"] = json!(sha(&genesis_path)?);
+        ordinary_configuration["expected_config_hash"] =
+            json!(hex::encode(ledger.context().config));
+        ordinary_configuration["proof_threads"] = json!(2);
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        ordinary_configuration["api_address"] = json!(listener.local_addr()?.to_string());
+        private_save(
+            &ordinary_config,
+            &serde_json::to_vec(&ordinary_configuration)?,
+        )?;
+        RuntimeEnvironment::load(&ordinary_config)?.initialize_fresh(&ordinary_config, 0)?;
+        let mut ordinary_wallet = CurrentWallet::open(&ordinary_config)?;
+        let mut payment_schedule = BTreeMap::new();
+        for index in 0..ORDINARY_PAYMENTS {
+            let submission = ordinary_wallet.prepare_payment(
+                &crypto,
+                &PaymentRequest::from_address(&ordinary_address, &network.network_id(), 100)?,
+            )?;
+            payment_schedule.insert(
+                first_background_height + index as u64 * 720,
+                submission.bytes().to_vec(),
+            );
         }
         let roles: [NativeRolePaths; 2] = paths.try_into().map_err(|_| "COMPOSED_ROLE_COUNT")?;
-        let wallets: [Wallet; 2] = wallets.try_into().map_err(|_| "COMPOSED_WALLET_COUNT")?;
+        let wallets: [CurrentWallet; 2] =
+            wallets.try_into().map_err(|_| "COMPOSED_WALLET_COUNT")?;
         let crypto = genesis.crypto();
         Ok((
             NativeHandle(Arc::new(Mutex::new(Self {
@@ -984,7 +998,7 @@ impl FreshNative {
     }
     pub fn prepare_lock(
         &self,
-        wallet: &mut Wallet,
+        wallet: &mut CurrentWallet,
         quote: &SignedAgreement,
         salt: &Secret,
     ) -> Result<Vec<u8>> {
@@ -1404,7 +1418,7 @@ impl FreshNative {
             Instant::now() + Duration::from_secs(1800),
         )?)
     }
-    pub fn synchronize(&self, wallet: &mut Wallet, role: Role) -> Result<()> {
+    pub fn synchronize(&self, wallet: &mut CurrentWallet, role: Role) -> Result<()> {
         if self.http_producer_only {
             return Err("COMPOSED_NATIVE_HTTP_DIRECT_WALLET_REFUSED".into());
         }
@@ -1446,202 +1460,5 @@ impl FreshNative {
         wallet.scan(&self.crypto, &replay)?;
         *cache = Some(replay);
         Ok(())
-    }
-    /// Produce a genuine ordinary payment by the recipient after native release;
-    /// B has no genesis funds, so its payment can only consume the claim payout.
-    pub fn spend_recipient(
-        &mut self,
-        wallet: &mut Wallet,
-        role: Role,
-        amount: u64,
-    ) -> Result<[u8; 32]> {
-        let submission = self.prepare_recipient_payment(wallet, role, amount)?;
-        self.commit_recipient_payment(wallet, role, &submission)
-    }
-    /// Reserve exact genuine recipient payment bytes without advancing history.
-    /// The caller may inspect the actual pending private state before committing.
-    pub fn prepare_recipient_payment(
-        &self,
-        wallet: &mut Wallet,
-        role: Role,
-        amount: u64,
-    ) -> Result<Submission> {
-        self.synchronize(wallet, role)?;
-        Ok(wallet.prepare_payment(
-            &self.crypto,
-            &PaymentRequest::from_address(
-                &self.role(role).address,
-                &self.ledger.context().network,
-                amount,
-            )?,
-        )?)
-    }
-    /// Commit the original opaque wallet submission; no preparation or retry.
-    pub fn commit_recipient_payment(
-        &mut self,
-        wallet: &mut Wallet,
-        role: Role,
-        submission: &Submission,
-    ) -> Result<[u8; 32]> {
-        if self.http_producer_only {
-            return Err("COMPOSED_NATIVE_HTTP_DIRECT_WALLET_REFUSED".into());
-        }
-        let tx = *submission.tx_id();
-        if !wallet.pending_ids().any(|pending| pending == tx) {
-            return Err("COMPOSED_NATIVE_RECIPIENT_PAYMENT_NOT_PENDING".into());
-        }
-        let entry = self.ordinary_entry(submission.bytes())?;
-        self.append(vec![entry])?;
-        self.publish()?;
-        self.synchronize(wallet, role)?;
-        if !self.ledger.applied().contains_key(&tx) {
-            return Err("COMPOSED_NATIVE_RECIPIENT_SPEND_NOT_APPLIED".into());
-        }
-        Ok(tx)
-    }
-    pub fn transport(handle: &NativeHandle, role: Role) -> SignedNativeTransport {
-        SignedNativeTransport {
-            chain: handle.clone(),
-            role,
-        }
-    }
-}
-
-/// This test transport replaces only HTTP scheduling and the safety-time source.
-/// Genuine ledger validation, signed native history, wallet ownership, body
-/// census and the engine's opaque authorization loans remain enforced.
-pub struct SignedNativeTransport {
-    pub chain: NativeHandle,
-    pub role: Role,
-}
-impl SignedNativeTransport {
-    fn core<T>(result: Result<T>) -> cec_swap_core::Result<T> {
-        result.map_err(|_| cec_swap_core::Error::Adapter)
-    }
-    fn body_census(
-        &self,
-        wallet: &Wallet,
-        loan: &cec_swap_core::public_policy::NativePublicStoragePermit,
-    ) -> cec_swap_core::Result<()> {
-        cec_wallet::swap_native::qualification_refresh_native_body_census(
-            wallet,
-            &self.chain.borrow().role(self.role).storage(),
-            loan,
-        )
-    }
-}
-impl NativeTransport for SignedNativeTransport {
-    fn public_native_storage_paths(&self) -> cec_swap_core::Result<NativePublicStoragePaths> {
-        Ok(self.chain.borrow().role(self.role).storage())
-    }
-    fn safety_time(&mut self) -> cec_swap_core::Result<u64> {
-        Ok(self.chain.borrow().safety_seconds)
-    }
-    fn refresh(
-        &mut self,
-        wallet: &mut Wallet,
-        _crypto: &NativeCrypto,
-    ) -> cec_swap_core::Result<()> {
-        Self::core(self.chain.borrow().synchronize(wallet, self.role))
-    }
-    fn refresh_until(
-        &mut self,
-        wallet: &mut Wallet,
-        crypto: &NativeCrypto,
-        deadline: Instant,
-    ) -> cec_swap_core::Result<()> {
-        if Instant::now() >= deadline {
-            return Err(cec_swap_core::Error::Deadline);
-        }
-        self.refresh(wallet, crypto)?;
-        if Instant::now() >= deadline {
-            return Err(cec_swap_core::Error::Deadline);
-        }
-        Ok(())
-    }
-    fn fund(
-        &mut self,
-        wallet: &mut Wallet,
-        crypto: &NativeCrypto,
-        agreement: &Agreement,
-        permit: &FundingPermit,
-        bytes: &[u8],
-        payload_digest: [u8; 32],
-    ) -> cec_swap_core::Result<Receipt> {
-        if permit.action() != Action::FundCec || permit.agreement_digest() != agreement.digest()? {
-            return Err(cec_swap_core::Error::Terms);
-        }
-        self.refresh(wallet, crypto)?;
-        permit.check_funding_time()?;
-        cec_wallet::swap_native::validate_native_funding_time(
-            agreement,
-            wallet
-                .synchronized_ledger()
-                .map_err(|_| cec_swap_core::Error::Observation)?
-                .block_context(),
-            self.safety_time()?,
-        )?;
-        if let Some(loan) = permit.public_native_storage() {
-            self.body_census(wallet, loan)?;
-        }
-        let id = Self::core(self.chain.borrow_mut().seal(bytes))?;
-        Self::core(self.chain.borrow_mut().publish())?;
-        self.refresh(wallet, crypto)?;
-        // Seal inclusion changes the actual retained prefix. Recheck the same
-        // opaque permit and original storage basis before the FundSwap effect.
-        permit.check_funding_time()?;
-        cec_wallet::swap_native::validate_native_funding_time(
-            agreement,
-            wallet
-                .synchronized_ledger()
-                .map_err(|_| cec_swap_core::Error::Observation)?
-                .block_context(),
-            self.safety_time()?,
-        )?;
-        if let Some(loan) = permit.public_native_storage() {
-            self.body_census(wallet, loan)?;
-        }
-        Self::core(self.chain.borrow_mut().finish_funding(id))?;
-        Self::core(self.chain.borrow_mut().publish())?;
-        self.refresh(wallet, crypto)?;
-        wallet
-            .finalized_escrow(crypto, id)
-            .map_err(|_| cec_swap_core::Error::Observation)?;
-        Ok(Receipt {
-            locator: id.to_vec(),
-            payload_digest,
-        })
-    }
-    fn release(
-        &mut self,
-        _control: &Control,
-        _payload_digest: [u8; 32],
-        _permit: Option<&ExposurePermit<'_>>,
-    ) -> cec_swap_core::Result<Receipt> {
-        Err(cec_swap_core::Error::ProductionDisabled)
-    }
-    fn release_with_storage_guard(
-        &mut self,
-        wallet: &Wallet,
-        control: &Control,
-        payload_digest: [u8; 32],
-        permit: Option<&ExposurePermit<'_>>,
-    ) -> cec_swap_core::Result<Receipt> {
-        if self.chain.borrow().http_producer_only {
-            return Err(cec_swap_core::Error::ProductionDisabled);
-        }
-        if matches!(control, Control::Claim { .. }) {
-            let permit = permit.ok_or(cec_swap_core::Error::State)?;
-            permit.check_disclosure_time()?;
-            if let Some(loan) = permit.public_native_storage() {
-                self.body_census(wallet, loan)?;
-            }
-        }
-        let id = Self::core(self.chain.borrow_mut().release(control))?;
-        Self::core(self.chain.borrow_mut().publish())?;
-        Ok(Receipt {
-            locator: id.to_vec(),
-            payload_digest,
-        })
     }
 }

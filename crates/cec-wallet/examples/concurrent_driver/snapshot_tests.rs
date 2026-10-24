@@ -420,6 +420,7 @@ fn create_snapshot(config: &Config, genesis: &ApplicationGenesis, height: u64) -
     Snapshot {
         replay: Arc::from(replay),
         verified_ns: 0,
+        source_cache: config.history_cache.clone(),
     }
 }
 
@@ -657,8 +658,8 @@ fn w07_after_warmup_checks_replace_stale_snapshot_and_allow_monotonic_replay() {
     for index in 0..=6 {
         let wallet_dir = owner_dir.join(format!("wallet-{index:02}"));
         let keyring_dir = owner_dir.join(format!("keyring-{index:02}"));
-        let mut wallet = fixed(
-            Wallet::create(
+        let wallet = fixed(
+            cec_wallet::wallet_setup::WalletSetup::create(
                 &wallet_dir,
                 &keyring_dir,
                 genesis.ledger().context().network,
@@ -690,9 +691,18 @@ fn w07_after_warmup_checks_replace_stale_snapshot_and_allow_monotonic_replay() {
         });
         let encoded = fixed(serde_json::to_vec(&value), "W07_SNAPSHOT_CONFIG_ENCODING");
         private_write(&config_path, &encoded);
-        let config: Config = fixed(
+        let mut config: Config = fixed(
             serde_json::from_slice(&encoded),
             "W07_SNAPSHOT_CONFIG_ENCODING",
+        );
+        config.configuration_path = config_path.clone();
+        let environment = fixed(
+            cec_wallet::runtime_daemon::RuntimeEnvironment::load(&config_path),
+            "W07_SNAPSHOT_CURRENT_ENVIRONMENT",
+        );
+        fixed(
+            environment.initialize_fresh(&config_path, 0),
+            "W07_SNAPSHOT_DIRECT_CURRENT_INITIALIZE",
         );
         let relative = fixed(
             config_path.strip_prefix(&run_dir),
@@ -849,6 +859,7 @@ fn w07_after_warmup_checks_replace_stale_snapshot_and_allow_monotonic_replay() {
     let stale = Snapshot {
         replay: Arc::clone(&initial.replay),
         verified_ns: initial.verified_ns,
+        source_cache: initial.source_cache.clone(),
     };
     let refreshed = fixed(
         after_warmup_snapshot(
@@ -938,23 +949,45 @@ fn w07_after_warmup_checks_replace_stale_snapshot_and_allow_monotonic_replay() {
     for index in 1..=6 {
         let config = &run.configs[&config_paths[index]];
         let mut wallet = fixed(
-            Wallet::open(&config.wallet_dir, &config.keyring_dir),
+            Wallet::open(&config.configuration_path),
             "W07_SNAPSHOT_REOPEN",
         );
         // Keep ciphertext/head fingerprints in process only. A rejected scan
         // must leave durable state unchanged, even before a later valid scan.
         let durable_state = || {
-            [
-                config.wallet_dir.join("wallet.age"),
+            let mut pending = vec![config.wallet_dir.join("indexed-objects-v2")];
+            let mut files = BTreeMap::new();
+            files.insert(
                 config.keyring_dir.join("current-head"),
-            ]
-            .map(|path| Sha256::digest(read_public(&path, 4 * 1024 * 1024)))
+                sha256(&read_public(&config.keyring_dir.join("current-head"), 4096)),
+            );
+            while let Some(directory) = pending.pop() {
+                for entry in fixed(fs::read_dir(&directory), "W07_CURRENT_STORE_CENSUS") {
+                    let path = fixed(entry, "W07_CURRENT_STORE_CENSUS").path();
+                    let metadata = fixed(fs::symlink_metadata(&path), "W07_CURRENT_STORE_CENSUS");
+                    assert!(
+                        !metadata.file_type().is_symlink(),
+                        "W07_CURRENT_STORE_CENSUS"
+                    );
+                    if metadata.is_dir() {
+                        pending.push(path);
+                    } else {
+                        assert!(metadata.is_file(), "W07_CURRENT_STORE_CENSUS");
+                        files.insert(path.clone(), sha256(&read_public(&path, 4 * 1024 * 1024)));
+                    }
+                }
+            }
+            files
         };
         let before = durable_state();
         for older in [&stale, &refreshed] {
             assert!(
                 matches!(
-                    wallet.scan(&run.genesis.crypto(), &older.replay),
+                    wallet.scan_from_cache(
+                        &run.genesis.crypto(),
+                        &older.replay,
+                        &older.source_cache
+                    ),
                     Err(cec_wallet::WalletError::History)
                 ),
                 "W07_PERSISTED_HISTORY_REWIND_REJECTED"
@@ -962,7 +995,7 @@ fn w07_after_warmup_checks_replace_stale_snapshot_and_allow_monotonic_replay() {
             assert!(durable_state() == before, "W07_REWIND_MUST_NOT_WRITE_STATE");
         }
         fixed(
-            wallet.scan(&run.genesis.crypto(), &later.replay),
+            wallet.scan_from_cache(&run.genesis.crypto(), &later.replay, &later.source_cache),
             "W07_SNAPSHOT_REOPEN_MONOTONIC_REPLAY",
         );
     }

@@ -1,10 +1,9 @@
 //! Maintained process/in-process admission for the same sole-writer Rust actor.
-//! Migration is explicit. An intact v2 restart restores its protected rooted
+//! An intact Joint restart restores its protected rooted
 //! public view without fetching or replaying all historical blocks.
 use crate::{
     cli::{CacheLock, Config},
     indexed_store::{FrozenExport, IndexedStore, PreparedNativeExport},
-    migration_v2::LockedLegacySource,
     runtime_actor::{ActorReport, RuntimeActor},
     runtime_backend::{BackendReport, ObservationScope, RuntimeBackend, RuntimeBackendConfig},
     runtime_history::{self, HistoryConfig},
@@ -45,7 +44,6 @@ pub use crate::indexed_store::{
 };
 
 type Id = [u8; 32];
-const LEGACY: &[u8] = b"CEC-WALLET-HEAD-v1\n";
 const JOINT: &[u8] = b"CEC-WALLET-JOINT-HEAD-v2\n";
 const START_TIMEOUT: Duration = Duration::from_secs(1800);
 
@@ -55,8 +53,6 @@ pub enum RuntimeError {
     Configuration,
     #[error("INVALID_RUNTIME_BOOTSTRAP")]
     Bootstrap,
-    #[error("RUNTIME_MIGRATION_REQUIRED")]
-    MigrationRequired,
     #[error("RUNTIME_WALLET_BUSY")]
     Busy,
     #[error("INVALID_RUNTIME_PRIVATE_STATE")]
@@ -156,11 +152,7 @@ type Result<T> = std::result::Result<T, RuntimeError>;
 
 /// Local admission options do not grant automatic fee-paying recovery policy.
 #[derive(Clone, Copy, Default)]
-pub struct RuntimeOpenOptions {
-    pub migrate_legacy: bool,
-    /// Offline migration must still verify every signed height to this target.
-    pub offline_height: Option<u64>,
-}
+pub struct RuntimeOpenOptions;
 
 #[derive(Clone, PartialEq, Eq)]
 struct TrustedInputs {
@@ -385,7 +377,7 @@ impl RuntimeEnvironment {
         &self,
         configuration: &Path,
         socket: &Path,
-        options: RuntimeOpenOptions,
+        _options: RuntimeOpenOptions,
         deadline: Instant,
         trace: Option<&Trace>,
     ) -> Result<RuntimeHandle> {
@@ -397,11 +389,7 @@ impl RuntimeEnvironment {
         let private_network = config
             .checked_private_network(&self.genesis)
             .map_err(|_| RuntimeError::Configuration)?;
-        if !socket.is_absolute()
-            || options
-                .offline_height
-                .is_some_and(|height| height > i64::MAX as u64)
-        {
+        if !socket.is_absolute() {
             return Err(RuntimeError::Configuration);
         }
         owner_directory(socket.parent().ok_or(RuntimeError::Configuration)?)?;
@@ -410,32 +398,9 @@ impl RuntimeEnvironment {
         let objects = config.wallet_dir.join("indexed-objects-v2");
         let object_files = objects.join("objects");
         let public_pages = public_pages(&config);
-        let selected = selected_format(&config.keyring_dir)?;
-        if private_network.is_some() && selected != SelectedFormat::Joint {
-            return Err(RuntimeError::MigrationRequired);
-        }
-        #[cfg(feature = "pndr-recovery-candidate")]
-        if self.pndr_authority.is_some() && selected != SelectedFormat::Joint {
-            return Err(RuntimeError::MigrationRequired);
-        }
-        if (self.observation_scope.is_some() || self.delivery_scope.is_some())
-            && selected != SelectedFormat::Joint
-        {
-            return Err(RuntimeError::MigrationRequired);
-        }
+        require_joint_format(&config.keyring_dir)?;
         if let Some(trace) = trace {
-            trace.branch(match selected {
-                SelectedFormat::Legacy => Branch::Legacy,
-                SelectedFormat::Joint => Branch::Joint,
-            });
-        }
-        if selected == SelectedFormat::Legacy && !options.migrate_legacy {
-            return Err(RuntimeError::MigrationRequired);
-        }
-        if selected == SelectedFormat::Joint && options.offline_height.is_some() {
-            // An intact warm admission restores its actual selected public root;
-            // callers may not substitute an arbitrary historical target.
-            return Err(RuntimeError::Configuration);
+            trace.branch(Branch::Joint);
         }
         let prepare_directories = || -> Result<()> {
             ensure_private_directory(&objects)?;
@@ -446,156 +411,26 @@ impl RuntimeEnvironment {
             check_public_separation(&config, &objects, &public_pages)
         };
         let context = self.context();
-        let (wallet, view) = match selected {
-            SelectedFormat::Joint => {
-                let mut store = admission::measure(trace, Stage::ProtectedOpen, || {
-                    let id = wallet_identity(&config.keyring_dir)?;
-                    let head = self
-                        .open_native_head(&config.keyring_dir, &object_files, context, id)
-                        .map_err(head_error)?;
-                    prepare_directories()?;
-                    WalletStore::open_joint(&objects, head).map_err(wallet_error)
-                })?;
-                config
-                    .admit_transport(&mut store, &self.genesis)
-                    .map_err(|_| RuntimeError::Configuration)?;
-                let view = admission::measure(trace, Stage::IndexedRootRestore, || {
-                    VerifiedIncremental::restore(
-                        &self.genesis,
-                        store.joint_head().map_err(wallet_error)?,
-                        &public_pages,
-                    )
-                    .map_err(|_| RuntimeError::PublicCacheRepairRequired)
-                })?;
-                (WalletV2::from_store(store), view)
-            }
-            SelectedFormat::Legacy => {
-                let (source, head) = admission::measure(trace, Stage::ProtectedOpen, || {
-                    let mut locked = LockedLegacySource::open_for_context(
-                        &config.wallet_dir,
-                        &config.keyring_dir,
-                        &self.genesis,
-                    )
-                    .map_err(wallet_error)?;
-                    prepare_directories()?;
-                    let id = locked.prepare_wallet_identity().map_err(wallet_error)?;
-                    let source = locked.release().map_err(wallet_error)?;
-                    let head = OpenedJointHead::open_for_migration(
-                        &config.keyring_dir,
-                        &object_files,
-                        context,
-                        id,
-                        source.expected_anchor_sha(),
-                    )
-                    .map_err(head_error)?;
-                    Ok((source, head))
-                })?;
-                let floor = source
-                    .disk_data()
-                    .observed
-                    .as_ref()
-                    .map_or(0, |floor| floor.height);
-                let cancel = Arc::new(AtomicBool::new(false));
-                let history_config = HistoryConfig {
-                    address: config.api_address,
-                    private_network: None,
-                    cache: config.history_cache.clone(),
-                    request_timeout: Duration::from_secs(30),
-                };
-                // This is the explicit cold migration oracle. The final
-                // download result retains its cache lease through verification.
-                let (target, downloaded, offline_cache) =
-                    admission::measure(trace, Stage::HistoryDownload, || {
-                        if let Some(target) = options.offline_height {
-                            let lease =
-                                CacheLock::open(&config).map_err(|_| RuntimeError::History)?;
-                            Ok((target, None, Some(lease)))
-                        } else {
-                            let mut after = 0;
-                            let mut captured_target = None;
-                            loop {
-                                check_deadline(deadline)?;
-                                let result = runtime_history::download_suffix(
-                                    &history_config,
-                                    after,
-                                    runtime_history::MAX_TURN,
-                                    cancel.clone(),
-                                    deadline,
-                                );
-                                if let Some(trace) = trace {
-                                    match &result {
-                                        Ok(value) => trace.history_download(None, value.work),
-                                        Err(failure) => trace
-                                            .history_download(Some(failure.error), failure.work),
-                                    }
-                                }
-                                let result = result.map_err(|_| RuntimeError::History)?;
-                                let wanted =
-                                    *captured_target.get_or_insert(result.observed_tip.max(floor));
-                                if result.target_height < after || result.observed_tip < floor {
-                                    return Err(RuntimeError::History);
-                                }
-                                after = result.target_height;
-                                if after >= wanted {
-                                    break Ok((wanted, Some(result), None));
-                                }
-                                drop(result);
-                            }
-                        }
-                    })?;
-                if target < floor {
-                    return Err(RuntimeError::History);
-                }
-                let completed = admission::measure(trace, Stage::NativeVerification, || {
-                    let mut imported = None;
-                    let result = incremental::bootstrap_with_cancel_observed(
-                        &self.genesis,
-                        &head,
-                        &public_pages,
-                        &config.native_observer,
-                        &config.engine_genesis_file,
-                        &config.history_cache,
-                        target,
-                        cancel,
-                        deadline,
-                        trace.map(|_| &mut imported),
-                    );
-                    if let (Some(trace), Some(imported)) = (trace, imported) {
-                        trace
-                            .begin_at(Stage::PublicGenesisImport, imported.started)
-                            .finish_at(
-                                imported.finished,
-                                (!imported.completed).then_some(RuntimeError::History),
-                            );
-                    }
-                    result.map_err(|_| RuntimeError::History)
-                })?;
-                drop(downloaded);
-                drop(offline_cache);
-                let engine = admission::measure(trace, Stage::Persistence, || {
-                    IndexedStore::stage_joint_migration(
-                        &objects,
-                        head,
-                        source.original_ciphertext(),
-                    )
-                    .map_err(wallet_error)
-                })?;
-                let result = admission::measure(trace, Stage::Migration, || {
-                    WalletV2::migrate_observed(
-                        source,
-                        engine,
-                        &self.genesis.crypto(),
-                        &self.genesis,
-                        completed,
-                        &public_pages,
-                        trace,
-                    )
-                    .map_err(wallet_error)
-                })?;
-                check_deadline(deadline)?;
-                result
-            }
-        };
+        let mut store = admission::measure(trace, Stage::ProtectedOpen, || {
+            let id = wallet_identity(&config.keyring_dir)?;
+            let head = self
+                .open_native_head(&config.keyring_dir, &object_files, context, id)
+                .map_err(head_error)?;
+            prepare_directories()?;
+            WalletStore::open_joint(&objects, head).map_err(wallet_error)
+        })?;
+        config
+            .admit_transport(&mut store, &self.genesis)
+            .map_err(|_| RuntimeError::Configuration)?;
+        let view = admission::measure(trace, Stage::IndexedRootRestore, || {
+            VerifiedIncremental::restore(
+                &self.genesis,
+                store.joint_head().map_err(wallet_error)?,
+                &public_pages,
+            )
+            .map_err(|_| RuntimeError::PublicCacheRepairRequired)
+        })?;
+        let wallet = WalletV2::from_store(store);
         check_deadline(deadline)?;
         let proof_pool = admission::measure(trace, Stage::ProofPool, || {
             Ok(if let Some(pool) = &self.shared_proof_pool {
@@ -669,6 +504,85 @@ impl RuntimeEnvironment {
         })
     }
 
+    /// Finalize a purpose-tagged fresh setup against independently verified
+    /// genesis and the exact locally retained signed-history prefix. No network
+    /// request, old wallet conversion, or implicit reopening occurs here.
+    pub fn initialize_fresh(
+        &self,
+        configuration: &Path,
+        end_height: u64,
+    ) -> Result<RuntimeMaintenanceReport> {
+        if end_height > i64::MAX as u64 {
+            return Err(RuntimeError::Configuration);
+        }
+        let config = self.configuration(configuration)?;
+        let (setup, _) = crate::pndr_import_history::preflight_native_initial(
+            &config.wallet_dir,
+            &config.keyring_dir,
+            &self.genesis,
+        )
+        .map_err(wallet_error)?;
+        let pages = public_pages(&config);
+        ensure_private_directory(&config.history_cache)?;
+        ensure_private_directory(&pages)?;
+        check_cache_separation(&config)?;
+        let (wallet, view) = crate::pndr_import_history::create_native(
+            &config.wallet_dir,
+            &config.keyring_dir,
+            zeroize::Zeroizing::new(setup.seed),
+            &self.genesis,
+            &crate::pndr_import_history::HistoryPaths {
+                helper: &config.native_observer,
+                engine_genesis: &config.engine_genesis_file,
+                blocks: &config.history_cache,
+                pages: &pages,
+            },
+            end_height,
+            setup.next_receiver,
+        )
+        .map_err(wallet_error)?;
+        Ok(RuntimeMaintenanceReport {
+            private_generation: wallet.store.generation(),
+            verified_height: view.height(),
+            public_cache: PublicCacheState::Verified,
+        })
+    }
+
+    /// Open the current protected store and its exact authenticated public view.
+    /// This performs no initialization fallback and no network request.
+    pub(crate) fn open_wallet(
+        &self,
+        configuration: &Path,
+    ) -> Result<(WalletV2, VerifiedIncremental)> {
+        let config = self.configuration(configuration)?;
+        require_joint_format(&config.keyring_dir)?;
+        let indexed = config.wallet_dir.join("indexed-objects-v2");
+        let pages = public_pages(&config);
+        let head = self
+            .open_native_head(
+                &config.keyring_dir,
+                &indexed.join("objects"),
+                self.context(),
+                wallet_identity(&config.keyring_dir)?,
+            )
+            .map_err(head_error)?;
+        let mut store = WalletStore::open_joint(&indexed, head).map_err(wallet_error)?;
+        config
+            .admit_transport(&mut store, &self.genesis)
+            .map_err(|_| RuntimeError::Configuration)?;
+        let view = VerifiedIncremental::restore(
+            &self.genesis,
+            store.joint_head().map_err(wallet_error)?,
+            &pages,
+        )
+        .map_err(|_| RuntimeError::PublicCacheRepairRequired)?;
+        Ok((WalletV2::from_store(store), view))
+    }
+
+    pub(crate) fn genesis_arc(&self) -> Arc<ApplicationGenesis> {
+        self.genesis.clone()
+    }
+
     /// Restore an exact private archive using the independently retained
     /// current keyring. The destination object directory must be fresh. This
     /// never recreates a key, rewinds the head or uses public history as a
@@ -717,8 +631,7 @@ impl RuntimeEnvironment {
         let config = self.configuration(configuration)?;
         owner_directory(&config.wallet_dir)?;
         owner_directory(&config.keyring_dir)?;
-        if !archive.is_absolute() || selected_format(&config.keyring_dir)? != SelectedFormat::Joint
-        {
+        if !archive.is_absolute() || require_joint_format(&config.keyring_dir).is_err() {
             return Err(RuntimeError::Configuration);
         }
         let id = wallet_identity(&config.keyring_dir)?;
@@ -787,7 +700,7 @@ impl RuntimeEnvironment {
         owner_directory(&config.wallet_dir)?;
         owner_directory(&config.keyring_dir)?;
         check_cache_separation(&config)?;
-        if selected_format(&config.keyring_dir)? != SelectedFormat::Joint {
+        if require_joint_format(&config.keyring_dir).is_err() {
             return Err(RuntimeError::PrivateState);
         }
         let id = wallet_identity(&config.keyring_dir)?;
@@ -1057,7 +970,7 @@ impl RuntimeEnvironment {
         owner_directory(&config.wallet_dir)?;
         owner_directory(&config.keyring_dir)?;
         check_cache_separation(&config)?;
-        if selected_format(&config.keyring_dir)? != SelectedFormat::Joint {
+        if require_joint_format(&config.keyring_dir).is_err() {
             return Err(RuntimeError::PrivateState);
         }
         let id = wallet_identity(&config.keyring_dir)?;
@@ -1185,9 +1098,7 @@ impl RuntimeEnvironment {
         let config = self.configuration(configuration)?;
         owner_directory(&config.wallet_dir)?;
         owner_directory(&config.keyring_dir)?;
-        if !destination.is_absolute()
-            || selected_format(&config.keyring_dir)? != SelectedFormat::Joint
-        {
+        if !destination.is_absolute() || require_joint_format(&config.keyring_dir).is_err() {
             return Err(RuntimeError::Configuration);
         }
         let root = config.wallet_dir.join("indexed-objects-v2");
@@ -1251,9 +1162,7 @@ impl RuntimeEnvironment {
         owner_directory(&config.wallet_dir)?;
         owner_directory(&config.keyring_dir)?;
         check_cache_separation(&config)?;
-        if !destination.is_absolute()
-            || selected_format(&config.keyring_dir)? != SelectedFormat::Joint
-        {
+        if !destination.is_absolute() || require_joint_format(&config.keyring_dir).is_err() {
             return Err(RuntimeError::Configuration);
         }
         // Cache repair cannot overwrite a wallet, keyring or history cache.
@@ -1689,11 +1598,6 @@ fn finish(report: ActorReport) -> Result<RuntimeReport> {
         queue_deferrals: stats.queue_deferrals,
     })
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SelectedFormat {
-    Legacy,
-    Joint,
-}
 fn owner_directory(path: &Path) -> Result<()> {
     let metadata = fs::symlink_metadata(path).map_err(|_| RuntimeError::PrivateState)?;
     if !metadata.is_dir()
@@ -1738,20 +1642,13 @@ fn owner_bytes(path: &Path, max: usize) -> Result<Vec<u8>> {
     }
     Ok(bytes)
 }
-fn selected_format(keyring: &Path) -> Result<SelectedFormat> {
+fn require_joint_format(keyring: &Path) -> Result<()> {
     let bytes = owner_bytes(&keyring.join("current-head"), 4096)?;
-    if bytes.starts_with(LEGACY) {
-        Ok(SelectedFormat::Legacy)
-    } else if bytes.starts_with(JOINT) {
-        Ok(SelectedFormat::Joint)
+    if bytes.starts_with(JOINT) {
+        Ok(())
     } else {
         Err(RuntimeError::PrivateState)
     }
-}
-/// Config-only direct requests are confined to an actual legacy store. Joint
-/// callers must first authenticate their encrypted transport pin under its lease.
-pub(crate) fn legacy_transport_allowed(keyring: &Path) -> bool {
-    matches!(selected_format(keyring), Ok(SelectedFormat::Legacy))
 }
 fn wallet_identity(keyring: &Path) -> Result<Id> {
     owner_bytes(&keyring.join("llwr-wallet-id"), 32)?
@@ -1887,7 +1784,7 @@ mod tests {
     fn private_counter_identity_never_accepts_oversize_or_missing_head() {
         let root = fixture_root();
         assert!(matches!(
-            selected_format(&root),
+            require_joint_format(&root),
             Err(RuntimeError::PrivateState)
         ));
         let path = root.join("llwr-wallet-id");
@@ -1905,7 +1802,7 @@ mod tests {
         ));
         assert_eq!(fs::metadata(&path).unwrap().len(), 33);
         assert!(matches!(
-            selected_format(&root),
+            require_joint_format(&root),
             Err(RuntimeError::PrivateState)
         ));
     }

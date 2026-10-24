@@ -344,7 +344,7 @@ pub(super) fn open_budgeted_runtime_client(
     )?;
     Ok(client)
 }
-/// The caller first drops its actual Wallet, engine, adapter, monitor, budget and
+/// The caller first drops its actual current wallet, engine, adapter, monitor, budget and
 /// role lease. The ordinary exporter reopens and authenticates original stores.
 pub(super) fn qualification_export_composed_role(
     config_path: &Path,
@@ -366,68 +366,15 @@ pub(super) fn qualification_export_composed_role(
         serde_json::to_value(&original_config)? == serde_json::to_value(c)?,
         "COMPOSED_RECOVERY_ORIGINAL_CONFIG",
     )?;
-    let deadline = Instant::now() + Duration::from_secs(1800);
     let source_native: Value = serde_json::from_slice(&fs::read(c.wallet_config())?)?;
-    let selected_joint = fs::read(configured(&source_native, "keyring_dir")?.join("current-head"))?
-        .starts_with(b"CEC-WALLET-JOINT-HEAD-v2\n");
-    let migration_started = Instant::now();
-    let environment = RuntimeEnvironment::load_until(&c.wallet_config(), deadline)?;
-    let migration_ipc = RecoveryIpcDirectory::create()?;
-    let migration = environment.start_until(
-        &c.wallet_config(),
-        &migration_ipc.socket("migration.sock"),
-        RuntimeOpenOptions {
-            migrate_legacy: true,
-            offline_height: (!selected_joint).then_some(target_height),
-        },
-        deadline,
-    )?;
-    let migration_shutdown = migration.shutdown()?;
-    let migration_elapsed_ms = migration_started.elapsed().as_millis();
     check(
-        fs::read(configured(&source_native, "keyring_dir")?.join("current-head"))?
-            .starts_with(b"CEC-WALLET-JOINT-HEAD-v2\n"),
+        c.actor_socket.is_some()
+            && fs::read(configured(&source_native, "keyring_dir")?.join("current-head"))?
+                .starts_with(b"CEC-WALLET-JOINT-HEAD-v2\n"),
         "COMPOSED_RECOVERY_NATIVE_FORMAT",
     )?;
-    // Migration changes the maintained native selection. Retain the registered
-    // original configuration unchanged; a separately accounted operating
-    // configuration explicitly selects Joint routing through a stopped socket.
-    let mut operating = c.clone();
-    operating.actor_socket = Some(migration_ipc.socket("migration.sock"));
-    let operating_config_path = c.run.join(format!(
-        "operating-actor-config-{}.json",
-        hex::encode(super::random()?)
-    ));
-    let operating_config_bytes = serde_json::to_vec(&operating)?;
-    {
-        let (actor, state) = super::state(c)?;
-        let quote = state.quote.as_ref().ok_or("COMPOSED_RECOVERY_QUOTE")?;
-        let public: PublicActor =
-            serde_json::from_slice(&fs::read(c.directory.join("public.json"))?)?;
-        let budget = open_budget(c, quote, &public)?;
-        super::public_composed::precharge_metadata_publication(
-            &budget,
-            &operating_config_path,
-            &operating_config_bytes,
-            WriteClass::EssentialRecovery,
-        )?;
-        save(&operating_config_path, &operating_config_bytes)?;
-        budget.register_file(
-            &operating_config_path,
-            Usage {
-                metadata_bytes: operating_config_bytes.len() as u64,
-                files: 1,
-                ..Default::default()
-            },
-            WriteClass::EssentialRecovery,
-        )?;
-        actor.check_current()?;
-        check(
-            fs::read(config_path)? == original_config_bytes,
-            "COMPOSED_RECOVERY_ORIGINAL_CONFIG_CHANGED",
-        )?;
-    }
-    let c = &operating;
+    // The original current daemon has stopped. The ordinary exporter acquires
+    // its writer lease and authenticates the exact protected selection itself.
     let archive = artifact_root.join("portable");
     let keyring = artifact_root.join("portable-keyring");
     let request = artifact_root.join("export-request.json");
@@ -438,10 +385,9 @@ pub(super) fn qualification_export_composed_role(
         )?,
     )?;
     let export_started = Instant::now();
-    let mut exported = recovery_bundle::export_public_bundle(&operating_config_path, c, &request)?;
+    let mut exported = recovery_bundle::export_public_bundle(config_path, c, &request)?;
     let export_elapsed_ms = export_started.elapsed().as_millis();
-    exported["qualification_timings"] =
-        json!({"migration_elapsed_ms":migration_elapsed_ms,"export_elapsed_ms":export_elapsed_ms});
+    exported["qualification_timings"] = json!({"export_elapsed_ms":export_elapsed_ms});
     save(
         &artifact_root.join("export-result.json"),
         &serde_json::to_vec(&exported)?,
@@ -455,12 +401,10 @@ pub(super) fn qualification_export_composed_role(
     // Obtain the trusted anchors directly under authoritative original leases;
     // never decrypt a backup to decide which private history is latest.
     let mut captured_native_report = exported["native_report"].clone();
-    captured_native_report["migration_shutdown"] = serde_json::to_value(migration_shutdown)?;
-    captured_native_report["operating_actor_config"] = json!(operating_config_path);
+    captured_native_report["operating_actor_config"] = json!(config_path);
     captured_native_report["operating_actor_socket"] = json!(c.actor_socket);
     captured_native_report["runtime_running_after_capture"] = json!(false);
-    captured_native_report["composed_timings"] =
-        json!({"migration_elapsed_ms":migration_elapsed_ms,"export_elapsed_ms":export_elapsed_ms});
+    captured_native_report["composed_timings"] = json!({"export_elapsed_ms":export_elapsed_ms});
     check(
         captured_native_report["verified_height"] == target_height,
         "COMPOSED_RECOVERY_NATIVE_HEIGHT",
@@ -854,10 +798,7 @@ pub(super) fn qualification_import_composed_role(
     let runtime = environment.start_until(
         &native_config,
         socket,
-        RuntimeOpenOptions {
-            migrate_legacy: false,
-            offline_height: None,
-        },
+        RuntimeOpenOptions::default(),
         deadline,
     )?;
     let restart_elapsed_ms = readiness_started.elapsed().as_millis();
@@ -1577,164 +1518,6 @@ fn public_recovery_retained_manifest_measurement() -> Result<()> {
         &serde_json::to_vec(
             &json!({"state":"PASS_RETAINED_MANIFEST_MEASUREMENT","roles":reports}),
         )?,
-    )?;
-    Ok(())
-}
-
-#[test]
-#[ignore = "explicit retained financial sources; new ordinary portable recovery without financial dispatch"]
-fn public_recovery_retained_fullheight_original_roles() -> Result<()> {
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct RoleRequest {
-        configuration: PathBuf,
-        operation_files: Vec<PathBuf>,
-        height: u64,
-        artifact_root: PathBuf,
-        preserved_source: PathBuf,
-        restored_root: PathBuf,
-    }
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Request {
-        original_financial_measurement: PathBuf,
-        original_financial_measurement_sha256: Hash,
-        roles: Vec<RoleRequest>,
-        report: PathBuf,
-    }
-    let request_path = PathBuf::from(std::env::var("CEC_PUBLIC_RECOVERY_RETAINED_REQUEST")?);
-    check(
-        request_path.is_absolute(),
-        "PUBLIC_RECOVERY_DIAGNOSTIC_REQUEST",
-    )?;
-    let request: Request = serde_json::from_slice(&fs::read(&request_path)?)?;
-    check(
-        request.roles.len() == 2
-            && request.report.is_absolute()
-            && !request.report.try_exists()?
-            && digest(&fs::read(&request.original_financial_measurement)?)
-                == request.original_financial_measurement_sha256,
-        "PUBLIC_RECOVERY_RETAINED_FINANCIAL_BINDING",
-    )?;
-    let started = Instant::now();
-    let mut captures = Vec::new();
-    let mut roles_seen = Vec::new();
-    for role in request.roles {
-        let c: ActorConfig = serde_json::from_slice(&fs::read(&role.configuration)?)?;
-        check(
-            !roles_seen.contains(&c.role)
-                && role.height == 11521
-                && role.artifact_root.is_absolute()
-                && role.preserved_source.is_absolute()
-                && role.restored_root.is_absolute()
-                && !role.artifact_root.try_exists()?
-                && !role.preserved_source.try_exists()?
-                && !role.restored_root.try_exists()?
-                && !request.report.starts_with(&c.run),
-            "PUBLIC_RECOVERY_RETAINED_FRESH_PATH",
-        )?;
-        roles_seen.push(c.role);
-        for file in &role.operation_files {
-            check(
-                file.starts_with(c.run.join("actor/requests")),
-                "PUBLIC_RECOVERY_RETAINED_OPERATION",
-            )?;
-            let operation: super::Operation = serde_json::from_slice(&fs::read(file)?)?;
-            check(
-                operation.intent.is_some()
-                    && operation.fault.is_none()
-                    && matches!(
-                        operation.action.as_str(),
-                        "accept"
-                            | "fund-cec"
-                            | "fund-external"
-                            | "claim"
-                            | "refund"
-                            | "withdraw"
-                            | "withdraw-to"
-                    ),
-                "PUBLIC_RECOVERY_RETAINED_OPERATION",
-            )?;
-        }
-        let capture = qualification_export_composed_role(
-            &role.configuration,
-            &c,
-            role.height,
-            &role.artifact_root,
-            &role.operation_files,
-        )?;
-        // This separate original-head record is captured from authoritative live
-        // stores by the helper, before the source becomes unavailable. The
-        // encrypted archive is never used to decide which history is latest.
-        save(
-            &role
-                .artifact_root
-                .join("independently-retained-latest-heads.json"),
-            &serde_json::to_vec(&capture.independent_latest_heads)?,
-        )?;
-        save(
-            &role.artifact_root.join("completed-original-capture.json"),
-            &serde_json::to_vec(&json!({"role":c.role,"native_report":capture.native_report,
-                "archive_counters":capture.counters,"budget_usage":capture.budget_usage,"role_authority_inventory":capture.role_authority_inventory,
-                "original_native_census":capture.native_census,
-                "independent_original_head_set_sha256":digest(&serde_json::to_vec(&capture.independent_latest_heads)?)}))?,
-        )?;
-        captures.push((role, capture));
-    }
-    let mut results = Vec::new();
-    for (role, capture) in captures {
-        let source = &capture.original_config.run;
-        check(
-            !role.preserved_source.starts_with(source)
-                && !source.starts_with(&role.preserved_source)
-                && !role.restored_root.starts_with(source),
-            "PUBLIC_RECOVERY_RETAINED_FRESH_PATH",
-        )?;
-        cec_swap_core::store::retention_measurement::join_registered_role(
-            source,
-            &role.preserved_source,
-        )?;
-        fs::rename(source, &role.preserved_source)?;
-        File::open(source.parent().ok_or("COMPOSED_RECOVERY_PARENT")?)?.sync_all()?;
-        File::open(
-            role.preserved_source
-                .parent()
-                .ok_or("COMPOSED_RECOVERY_PARENT")?,
-        )?
-        .sync_all()?;
-        let restored = qualification_import_composed_role(&capture, &role.restored_root)?;
-        check(
-            !source.try_exists()?
-                && restored.engine_head == capture.engine_head
-                && restored.engine_digest == capture.engine_digest
-                && restored.adapter_head == capture.adapter_head
-                && restored.adapter_digest == capture.adapter_digest,
-            "PUBLIC_RECOVERY_RETAINED_HISTORY_BINDING",
-        )?;
-        let result = json!({"role":capture.original_config.role,"height":role.height,
-            "original_source_paths_unavailable":true,"source_preserved":true,
-            "independent_original_head_set_sha256":digest(&serde_json::to_vec(&capture.independent_latest_heads)?),
-            "engine_retained_state_equal":true,"adapter_retained_signing_history_equal":true,
-            "original_native_report":capture.native_report,"restored_native_report":restored.native_report,
-            "runtime_readiness":restored.readiness,"archive_counters":capture.counters,
-            "budget_usage_after_export":capture.budget_usage,"budget_usage_after_restore":restored.budget_usage,"original_role_authority_inventory":capture.role_authority_inventory,"restored_role_authority_inventory":restored.role_authority_inventory,
-            "original_native_census":capture.native_census,"restored_native_census":restored.native_census,
-            "complete_restored_target_retention":restored.complete_target_retention});
-        save(
-            &role.artifact_root.join("completed-restored-role.json"),
-            &serde_json::to_vec(&result)?,
-        )?;
-        results.push(result);
-    }
-    save(
-        &request.report,
-        &serde_json::to_vec(&json!({
-            "state":"PASS_RETAINED_FULLHEIGHT_BOTH_ROLE_PORTABLE_RESTORATION",
-            "scope":"retained build23 genuine Direct financial sources; new ordinary encrypted export/import and protected Joint migration/cache repair/readiness; no financial transaction dispatched by this diagnostic",
-            "full_48_hour_horizon":"NOT_ESTABLISHED","joint_financial_route":"NOT_ESTABLISHED",
-            "original_financial_measurement_sha256":request.original_financial_measurement_sha256,
-            "elapsed_ms":started.elapsed().as_millis(),"roles":results
-        }))?,
     )?;
     Ok(())
 }

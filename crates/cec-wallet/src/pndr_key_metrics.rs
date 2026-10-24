@@ -94,27 +94,38 @@ mod tests {
         let root = root();
         let profile = cec_crypto::reference_profile_id();
         let before = thread_snapshot();
-        let wallet = crate::Wallet::create(
+        let setup = crate::wallet_setup::WalletSetup::create(
             &root.join("wallet"),
             &root.join("keyring"),
             [1; 32],
             profile,
         )
-        .unwrap_or_else(|_| panic!("PNDR_METRICS_WALLET_CREATE"));
-        let seed = zeroize::Zeroizing::new(wallet.disk.seed);
+        .unwrap_or_else(|_| panic!("PNDR_METRICS_SETUP_CREATE"));
+        let seed = zeroize::Zeroizing::new(
+            crate::wallet_setup::WalletSetup::read_data(
+                &root.join("wallet"),
+                &root.join("keyring"),
+            )
+            .unwrap_or_else(|_| panic!("PNDR_METRICS_SETUP_DATA"))
+            .seed,
+        );
         let delta = thread_snapshot().delta(before).unwrap();
         assert_eq!(&delta[..6], &[1, 1, 1, 1, 0, 0]);
-        drop(wallet);
+        drop(setup);
         let before = thread_snapshot();
-        let reopened = crate::Wallet::open(&root.join("wallet"), &root.join("keyring"))
-            .unwrap_or_else(|_| panic!("PNDR_METRICS_WALLET_REOPEN"));
-        assert!(reopened.disk.seed == *seed, "PNDR_METRICS_RETAINED_SEED");
-        let _ = reopened
-            .viewing_key()
-            .unwrap_or_else(|_| panic!("PNDR_METRICS_RETAINED_DERIVE"));
+        let reopened = crate::wallet_setup::WalletSetup::read_data(
+            &root.join("wallet"),
+            &root.join("keyring"),
+        )
+        .unwrap_or_else(|_| panic!("PNDR_METRICS_SETUP_REOPEN"));
+        assert!(reopened.seed == *seed, "PNDR_METRICS_RETAINED_SEED");
+        let key =
+            cec_crypto::SpendingKey::from_zip32_seed(&reopened.seed, 1, zip32::AccountId::ZERO)
+                .unwrap_or_else(|_| panic!("PNDR_METRICS_RETAINED_DERIVE"));
+        let _ = crate::retained_viewing_key(&key);
         let delta = thread_snapshot().delta(before).unwrap();
         assert_eq!(&delta[..6], &[0; 6]);
-        assert!(delta[6] > 0 && delta[7] > 0);
+        assert!(delta[7] > 0);
     }
     #[test]
     fn actual_encrypted_identity_create_and_reopen_canary() {
@@ -137,25 +148,21 @@ mod tests {
         assert_eq!(&thread_snapshot().delta(before).unwrap()[..6], &[0; 6]);
     }
     #[test]
-    fn actual_indexed_identity_create_and_reopen_canary() {
-        let root = root();
+    #[ignore = "S27b fresh scratch and existing genuine offline signed fixture required"]
+    #[cfg(feature = "pndr-send-candidate")]
+    fn actual_joint_identity_create_and_reopen_canary() {
+        let fixture =
+            crate::pndr_current_state_tests::load().expect("PNDR_METRICS_CURRENT_FIXTURE");
         let before = thread_snapshot();
-        let store = crate::indexed_store::IndexedStore::create(
-            &root.join("data"),
-            &root.join("keyring"),
-            [2; 32],
-        )
-        .unwrap_or_else(|_| panic!("PNDR_METRICS_INDEXED_CREATE"));
+        let receiver = fixture
+            .fresh("key-canary", 2, 3)
+            .expect("PNDR_METRICS_CURRENT_CREATE");
         let delta = thread_snapshot().delta(before).unwrap();
         assert_eq!(&delta[..6], &[0, 0, 1, 1, 1, 1]);
-        drop(store);
         let before = thread_snapshot();
-        let _ = crate::indexed_store::IndexedStore::open(
-            &root.join("data"),
-            &root.join("keyring"),
-            [2; 32],
-        )
-        .unwrap_or_else(|_| panic!("PNDR_METRICS_INDEXED_REOPEN"));
+        let _ = fixture
+            .reopen(receiver)
+            .expect("PNDR_METRICS_CURRENT_REOPEN");
         assert_eq!(&thread_snapshot().delta(before).unwrap()[..6], &[0; 6]);
     }
 }

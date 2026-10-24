@@ -1,5 +1,4 @@
-//! SOURCE-ONLY retained WalletV2 episodes. This cfg(test) child is wired only
-//! after root source review. The bridge controls original transport processes,
+//! Retained current WalletV2 episodes. The bridge controls original transport processes,
 //! never wallet authority. All monetary observations come from real Backend
 //! Sync completion/current protected views and independent full native replay.
 //! Fresh proof randomness stays within ONE original owner writer lease; no
@@ -348,6 +347,7 @@ impl Rig {
                 ))) == id(&p.original_recipient_head_sha256),
             "T13_RETAINED_HEAD_BEFORE_ACTION",
         );
+        require_retained_current_heads(&p);
         new_dir(&p.evidence_directory);
         let c = p.config(false);
         let g = Arc::new(checked(
@@ -402,7 +402,7 @@ impl Rig {
         );
         drop(old);
         let mut recipient = checked(
-            Wallet::open(&p.recipient_wallet(), &p.recipient_keyring()),
+            Wallet::open(&p.recipient_config.path),
             "T13_UNTOUCHED_RECIPIENT_LEASE",
         );
         let address = checked(recipient.receiver(), "T13_DURABLE_RECIPIENT_ADDRESS");
@@ -416,15 +416,11 @@ impl Rig {
             RuntimeEnvironment::load_until(&p.sender_config.path, deadline),
             "T13_REAL_ENVIRONMENT",
         );
-        let joint = p.sender_keyring().join("llwr-wallet-id").exists();
         let handle = checked(
             environment.start_until(
                 &p.sender_config.path,
                 &sockets.join("admit.sock"),
-                RuntimeOpenOptions {
-                    migrate_legacy: !joint,
-                    offline_height: (!joint).then_some(p.initial_height),
-                },
+                RuntimeOpenOptions::default(),
                 deadline,
             ),
             "T13_RETAINED_ADMISSION",
@@ -1848,6 +1844,7 @@ fn recipient_successor(r: &mut Rig, incoming: [Id; 2], amount: u64, local: [u8; 
         "T13_RECIPIENT_PREFIX_MISSING",
     );
     drop(download);
+    advance_retained_current(&r.p.recipient_config.path, &g, height, deadline);
     let env = checked(
         RuntimeEnvironment::load_until(&r.p.recipient_config.path, deadline),
         "T13_RECIPIENT_REAL_ENVIRONMENT",
@@ -1857,10 +1854,7 @@ fn recipient_successor(r: &mut Rig, incoming: [Id; 2], amount: u64, local: [u8; 
         env.start_until(
             &r.p.recipient_config.path,
             &socket,
-            RuntimeOpenOptions {
-                migrate_legacy: true,
-                offline_height: Some(height),
-            },
+            RuntimeOpenOptions::default(),
             deadline,
         ),
         "T13_RECIPIENT_COHERENT_ADMISSION",

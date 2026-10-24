@@ -13,12 +13,9 @@
 //! The fixture's flat closures are bounded structural test objects, not a claim
 //! about monetary validity or a production lifetime-sized closure representation.
 //!
-//! Migration opens the ESTABLISHED identity/current-head/writer.lock directly.
-//! It neither creates an identity nor accepts a caller-supplied lock/head token.
-//! Future wallet integration must lend this owner's identity file to age, instead
-//! of opening EncryptedStore and acquiring a second writer.lock. Existing v1
-//! state must first be decrypted/validated under this same lock before an adapter
-//! can submit RootedPrivateSelection. Old selected-head bytes remain immutable.
+//! Fresh setup opens the established identity and sole writer.lock, then binds
+//! its initial selection to the exact current context and wallet identity. No
+//! retired wallet selector or ciphertext can bootstrap public replay authority.
 
 use serde::{Deserialize, Serialize};
 #[path = "joint_head_history.rs"]
@@ -39,7 +36,7 @@ use std::{
 };
 
 type Hash = [u8; 32];
-const LEGACY: &[u8] = b"CEC-WALLET-HEAD-v1\n";
+const INITIAL: &[u8] = b"CEC-PNDR-JOINT-INITIAL-v1\n";
 const JOINT: &[u8] = b"CEC-WALLET-JOINT-HEAD-v2\n";
 const NOFOLLOW: i32 = 0x20000; // Linux O_NOFOLLOW; other platforms fail closed.
 const DIRECTORY: i32 = 0x10000;
@@ -61,7 +58,7 @@ pub enum Error {
     Foreign,
     Stale,
     Corrupt,
-    MigrationRequired,
+    InitializationRequired,
     Poisoned,
     Unsupported,
 }
@@ -248,9 +245,43 @@ struct Head {
     private_kind: u8,
     public_record: Hash,
 }
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InitialSelection {
+    purpose: String,
+    context: Context,
+    wallet: Hash,
+}
+fn initial_selection(context: &Context, wallet: Hash) -> Result<Vec<u8>> {
+    let mut bytes = INITIAL.to_vec();
+    bytes.extend(canonical(
+        &InitialSelection {
+            purpose: "cec-pndr-joint-fresh-initialization-v1".into(),
+            context: context.clone(),
+            wallet,
+        },
+        MAX_HEAD - INITIAL.len(),
+    )?);
+    Ok(bytes)
+}
+
+/// Strict initial-selection DATA validation for fail-closed preflight. This
+/// creates no writer lease or replay authority; the constructor repeats the
+/// same check under its actual exclusive lock before publishing any selection.
+pub fn validate_initial_selection_data(
+    bytes: &[u8],
+    context: &Context,
+    wallet: Hash,
+) -> Result<()> {
+    match decode_selection(bytes, context, wallet)? {
+        Selected::Initial => Ok(()),
+        Selected::Joint(_, _) => Err(Error::Stale),
+    }
+}
+
 #[derive(Clone)]
 enum Selected {
-    Legacy(Hash),
+    Initial,
     Joint(Head, ReplayRecord),
 }
 
@@ -268,7 +299,6 @@ pub struct RootedPrivateSelection {
     pub wallet: Hash,
     pub context: Context,
     pub rooted_manifest_commitment: Hash,
-    pub legacy_source_cipher_sha: Option<Hash>,
 }
 
 /// Strict source selection DATA used by the separate native archive verifier.
@@ -282,7 +312,7 @@ pub fn validate_rooted_private_data(
 ) -> Result<RootedPrivateSelection> {
     let head = match decode_selection(head_bytes, context, wallet)? {
         Selected::Joint(head, _) if head.private_kind == 2 => head,
-        _ => return Err(Error::MigrationRequired),
+        _ => return Err(Error::InitializationRequired),
     };
     if hash(private_bytes) != head.private_closure {
         return Err(Error::Corrupt);
@@ -469,7 +499,7 @@ impl ProtectedReadLease {
             PublicationMode::Enrolled(authority) => authority
                 .check_current(self.selected_sha)
                 .map_err(publication_error)?,
-            PublicationMode::Legacy
+            PublicationMode::Local
                 if crate::pndr_publication::marker_present(&self.keyring)
                     .map_err(publication_error)? =>
             {
@@ -519,7 +549,7 @@ pub struct OpenedJointHead {
 
 #[derive(Clone)]
 enum PublicationMode {
-    Legacy,
+    Local,
     Guarded,
     Recovering(Arc<crate::pndr_publication::Authority>),
     Enrolled(Arc<crate::pndr_publication::Authority>),
@@ -562,6 +592,25 @@ fn publication_error(error: crate::pndr_publication::Error) -> Error {
 }
 
 impl OpenedJointHead {
+    /// Create or resume only this exact purpose-tagged current initialization.
+    /// The wrapping identity and writer lock must already be established by the
+    /// secret adapter. No old wallet or caller-supplied public state is accepted.
+    pub fn create_fresh(
+        keyring: &Path,
+        objects: &Path,
+        context: Context,
+        wallet: Hash,
+    ) -> Result<Self> {
+        Self::open_mode_initial(
+            keyring,
+            objects,
+            context,
+            wallet,
+            PublicationMode::Local,
+            true,
+        )
+    }
+
     pub fn publication_budget(&self) -> Option<cec_ledger::page_store::PublicationBudget> {
         self.publication_budget.clone()
     }
@@ -571,9 +620,9 @@ impl OpenedJointHead {
 
     /// Opens an established owner-only keyring, retaining its sole writer lock.
     /// The object directory must already exist separately; no identity is made.
-    /// A v1 anchor may be opened for later migration, but exposes no replay tip.
+    /// An exact current initialization marker exposes no replay tip.
     pub fn open(keyring: &Path, objects: &Path, context: Context, wallet: Hash) -> Result<Self> {
-        Self::open_mode(keyring, objects, context, wallet, PublicationMode::Legacy)
+        Self::open_mode(keyring, objects, context, wallet, PublicationMode::Local)
     }
     /// Guarded data/history recovery cannot create a current writer. The marker
     /// survives process loss and ordinary opens refuse the same destination.
@@ -733,6 +782,16 @@ impl OpenedJointHead {
         wallet: Hash,
         publication: PublicationMode,
     ) -> Result<Self> {
+        Self::open_mode_initial(keyring, objects, context, wallet, publication, false)
+    }
+    fn open_mode_initial(
+        keyring: &Path,
+        objects: &Path,
+        context: Context,
+        wallet: Hash,
+        publication: PublicationMode,
+        create_initial: bool,
+    ) -> Result<Self> {
         if !cfg!(target_os = "linux") {
             return Err(Error::Unsupported);
         }
@@ -741,7 +800,7 @@ impl OpenedJointHead {
         let keyring = keyring.canonicalize().map_err(|_| Error::Io)?;
         let objects = objects.canonicalize().map_err(|_| Error::Io)?;
         match &publication {
-            PublicationMode::Legacy
+            PublicationMode::Local
                 if crate::pndr_publication::marker_present(&keyring)
                     .map_err(publication_error)? =>
             {
@@ -762,6 +821,56 @@ impl OpenedJointHead {
         }
         // Never read, print or recreate the age identity in this module.
         let work = WorkCounters::default();
+        let head_path = keyring.join("current-head");
+        if create_initial {
+            match fs::symlink_metadata(&head_path) {
+                Ok(_) => {
+                    let bytes =
+                        read_counted(&head_path, 0o600, MAX_HEAD, &work, ContentKind::Head)?;
+                    validate_initial_selection_data(&bytes, &context, wallet)?;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    // Missing selection beside protected history or staged wallet
+                    // objects is loss/rewind, never permission to start again.
+                    if fs::read_dir(&objects)
+                        .map_err(|_| Error::Io)?
+                        .next()
+                        .is_some()
+                    {
+                        return Err(Error::Stale);
+                    }
+                    for entry in fs::read_dir(&keyring).map_err(|_| Error::Io)? {
+                        let name = entry.map_err(|_| Error::Io)?.file_name();
+                        let name = name.to_str().ok_or(Error::Foreign)?;
+                        if !matches!(name, "writer.lock" | "identity.txt" | "llwr-wallet-id")
+                            && !name.starts_with(".initial-")
+                        {
+                            return Err(Error::Stale);
+                        }
+                    }
+                    let bytes = initial_selection(&context, wallet)?;
+                    let temporary = temporary(&keyring, "initial-head");
+                    durable_counted(
+                        &temporary,
+                        &bytes,
+                        0o600,
+                        &work,
+                        ContentKind::Head,
+                        None,
+                        0,
+                        0,
+                    )?;
+                    directory_file(&keyring)?
+                        .sync_all()
+                        .map_err(|_| Error::Io)?;
+                    fs::hard_link(&temporary, &head_path).map_err(|_| Error::Io)?;
+                    directory_file(&keyring)?
+                        .sync_all()
+                        .map_err(|_| Error::Io)?;
+                }
+                Err(_) => return Err(Error::Io),
+            }
+        }
         let bytes = read_counted(
             &keyring.join("current-head"),
             0o600,
@@ -824,7 +933,7 @@ impl OpenedJointHead {
         self.check_current()?;
         let (head, record) = match &self.selected {
             Selected::Joint(head, record) => (head, record),
-            _ => return Err(Error::MigrationRequired),
+            _ => return Err(Error::InitializationRequired),
         };
         let private_limit = if head.private_kind == 2 {
             MAX_HEAD
@@ -878,7 +987,7 @@ impl OpenedJointHead {
         let head = match decode_selection(&selected, &self.expected_context, self.expected_wallet)?
         {
             Selected::Joint(head, _) if head.private_kind == 2 => head,
-            _ => return Err(Error::MigrationRequired),
+            _ => return Err(Error::InitializationRequired),
         };
         let private_bytes = self.read_object(head.private_closure, MAX_HEAD)?;
         let private: RootedPrivateSelection = decode(&private_bytes, MAX_HEAD)?;
@@ -937,7 +1046,7 @@ impl OpenedJointHead {
     fn replay_data_unchecked(&self) -> Result<ProtectedReplayData> {
         let r = match &self.selected {
             Selected::Joint(_, r) => r,
-            _ => return Err(Error::MigrationRequired),
+            _ => return Err(Error::InitializationRequired),
         };
         Ok(ProtectedReplayData {
             context: r.context.clone(),
@@ -971,11 +1080,11 @@ impl OpenedJointHead {
 
     /// Mint a read lease from this actual validated protected selection. This
     /// releases Rust's owner borrow, allowing private index reads in the actor,
-    /// while retaining the sole real writer lock. A legacy anchor has no replay.
+    /// while retaining the sole real writer lock. An initial selection has no replay.
     pub fn protected_read_lease(&self) -> Result<ProtectedReadLease> {
         self.check_current()?;
         if !matches!(self.selected, Selected::Joint(_, _)) {
-            return Err(Error::MigrationRequired);
+            return Err(Error::InitializationRequired);
         }
         Ok(ProtectedReadLease {
             _lock: Arc::clone(&self._lock),
@@ -1008,34 +1117,15 @@ impl OpenedJointHead {
             Selected::Joint(head, _) if head.private_kind == 2 => {
                 self.read_rooted_private(head.private_closure)
             }
-            _ => Err(Error::MigrationRequired),
+            _ => Err(Error::InitializationRequired),
         }
     }
 
-    /// Exact independently protected anchor, usable for migration race rechecks.
+    /// Exact independently protected anchor, binding each initial or current transition.
     /// The returned digest alone cannot create a replay or lock capability.
     pub fn selection_hash(&self) -> Result<Hash> {
         self.check_current()?;
         Ok(self.selected_hash)
-    }
-
-    /// Releases the old store before acquiring this lease, then rechecks the
-    /// expected exact v1 anchor under the new sole lock. A concurrent valid write
-    /// refuses migration; the caller must reopen/revalidate, not trust copied data.
-    pub fn open_for_migration(
-        keyring: &Path,
-        objects: &Path,
-        context: Context,
-        wallet: Hash,
-        expected_v1_head_sha: Hash,
-    ) -> Result<Self> {
-        let opened = Self::open(keyring, objects, context, wallet)?;
-        if !matches!(opened.selected, Selected::Legacy(_))
-            || opened.selected_hash != expected_v1_head_sha
-        {
-            return Err(Error::Stale);
-        }
-        Ok(opened)
     }
 
     /// Stage immutable ciphertext DATA only. This does not change selection or
@@ -1080,14 +1170,14 @@ impl OpenedJointHead {
         self.check_current()?;
         match &self.selected {
             Selected::Joint(h, _) => Ok(h.generation),
-            _ => Err(Error::MigrationRequired),
+            _ => Err(Error::InitializationRequired),
         }
     }
     pub fn replay_height(&self) -> Result<u64> {
         self.check_current()?;
         match &self.selected {
             Selected::Joint(_, r) => Ok(r.height),
-            _ => Err(Error::MigrationRequired),
+            _ => Err(Error::InitializationRequired),
         }
     }
     /// Data reference for rooted-store restoration; does not create VerifiedReplay.
@@ -1095,7 +1185,7 @@ impl OpenedJointHead {
         self.check_current()?;
         match &self.selected {
             Selected::Joint(h, _) => Ok(h.public_record),
-            _ => Err(Error::MigrationRequired),
+            _ => Err(Error::InitializationRequired),
         }
     }
     pub fn private_manifest_hash(&self) -> Result<Hash> {
@@ -1105,7 +1195,7 @@ impl OpenedJointHead {
                 .read_rooted_private(h.private_closure)?
                 .manifest_cipher_sha),
             Selected::Joint(h, _) => Ok(self.read_closure(h.private_closure)?.manifest),
-            Selected::Legacy(_) => Err(Error::MigrationRequired),
+            Selected::Initial => Err(Error::InitializationRequired),
         }
     }
 
@@ -1125,9 +1215,6 @@ impl OpenedJointHead {
             || private.rooted_manifest_commitment == [0; 32]
         {
             return Err(Error::Limit);
-        }
-        if let Some(source) = private.legacy_source_cipher_sha {
-            self.read_object(source, MAX_OBJECT as usize)?;
         }
         let bytes = self.read_object(private.manifest_cipher_sha, MAX_OBJECT as usize)?;
         if bytes.len() as u64 != private.manifest_cipher_len {
@@ -1165,7 +1252,7 @@ impl OpenedJointHead {
         self.require_no_pending_private_publication()?;
         let (old, record) = match &self.selected {
             Selected::Joint(h, r) => (h.clone(), r.clone()),
-            _ => return Err(Error::MigrationRequired),
+            _ => return Err(Error::InitializationRequired),
         };
         let generation = old.generation.checked_add(1).ok_or(Error::Limit)?;
         if let Err(error) = self.validate_rooted_private(&private, generation) {
@@ -1196,7 +1283,7 @@ impl OpenedJointHead {
         self.check_current()?;
         match (source_public, &self.selected) {
             (Some(source), Selected::Joint(head, _)) if source == head.public_record => Ok(()),
-            (None, Selected::Legacy(_)) if source_selection == self.selected_hash => Ok(()),
+            (None, Selected::Initial) if source_selection == self.selected_hash => Ok(()),
             _ => Err(Error::Stale),
         }
     }
@@ -1223,7 +1310,7 @@ impl OpenedJointHead {
         // still selected; no public root/context or new block is reinterpreted.
         match (completed.source_public_record_hash(), &self.selected) {
             (Some(source), Selected::Joint(head, _)) if source == head.public_record => (),
-            (None, Selected::Legacy(_))
+            (None, Selected::Initial)
                 if completed.source_selection_hash() == self.selected_hash =>
             {
                 ()
@@ -1237,7 +1324,7 @@ impl OpenedJointHead {
             {
                 return Err(Error::Corrupt);
             }
-            Selected::Legacy(_) if completed.source_height() != 0 => return Err(Error::Corrupt),
+            Selected::Initial if completed.source_height() != 0 => return Err(Error::Corrupt),
             _ => (),
         }
         let context = completed.context();
@@ -1377,14 +1464,7 @@ impl OpenedJointHead {
                 }
                 h.generation.checked_add(1).ok_or(Error::Limit)?
             }
-            Selected::Legacy(anchor) => {
-                if private.legacy_source_cipher_sha != Some(*anchor) {
-                    return Err(Error::Corrupt);
-                }
-                // Retain exact original ciphertext, not only its public hash.
-                self.read_object(*anchor, MAX_OBJECT as usize)?;
-                0
-            }
+            Selected::Initial => 0,
         };
         if let Err(error) = self.validate_rooted_private(&private, generation) {
             if error == Error::Io {
@@ -1420,7 +1500,7 @@ impl OpenedJointHead {
         self.check_current()?;
         let (old, record) = match &self.selected {
             Selected::Joint(h, r) => (h.clone(), r.clone()),
-            _ => return Err(Error::MigrationRequired),
+            _ => return Err(Error::InitializationRequired),
         };
         self.check_private(&candidate)?;
         let generation = old.generation.checked_add(1).ok_or(Error::Limit)?;
@@ -1438,7 +1518,7 @@ impl OpenedJointHead {
 
     /// Selects private and public changes together, after BOTH closures are durable.
     /// The opaque candidates must target this exact selected head, not a decoded
-    /// generation number. Migration also binds the retained legacy ciphertext hash.
+    /// generation number. Fresh initialization has no prior public replay authority.
     #[cfg(test)]
     fn commit_fixture_replay(
         &mut self,
@@ -1474,12 +1554,7 @@ impl OpenedJointHead {
                 // sealed observer factory. A final header hash cannot stand in.
                 h.generation.checked_add(1).ok_or(Error::Limit)?
             }
-            Selected::Legacy(anchor) => {
-                if private.closure.manifest != *anchor {
-                    return Err(Error::Corrupt);
-                }
-                0
-            }
+            Selected::Initial => 0,
         };
         if hash(&canonical(&replay.closure, MAX_CLOSURE)?) != replay.record.closure {
             return Err(Error::Corrupt);
@@ -1547,7 +1622,7 @@ impl OpenedJointHead {
             PublicationMode::Enrolled(authority) => authority
                 .check_current(self.selected_hash)
                 .map_err(publication_error)?,
-            PublicationMode::Legacy
+            PublicationMode::Local
                 if crate::pndr_publication::marker_present(&self.keyring)
                     .map_err(publication_error)? =>
             {
@@ -2131,10 +2206,15 @@ impl OpenedJointHead {
 }
 
 fn decode_selection(bytes: &[u8], context: &Context, wallet: Hash) -> Result<Selected> {
-    if bytes.starts_with(LEGACY) && bytes.len() == LEGACY.len() + 32 {
-        return Ok(Selected::Legacy(
-            bytes[LEGACY.len()..].try_into().map_err(|_| Error::Codec)?,
-        ));
+    if bytes.starts_with(INITIAL) {
+        let initial: InitialSelection = decode(&bytes[INITIAL.len()..], MAX_HEAD - INITIAL.len())?;
+        if initial.purpose != "cec-pndr-joint-fresh-initialization-v1" {
+            return Err(Error::Codec);
+        }
+        if initial.context != *context || initial.wallet != wallet {
+            return Err(Error::Foreign);
+        }
+        return Ok(Selected::Initial);
     }
     if !bytes.starts_with(JOINT) {
         return Err(Error::Codec);
@@ -2387,7 +2467,7 @@ mod tests {
         objects: PathBuf,
         context: Context,
         wallet: Hash,
-        legacy: Vec<u8>,
+        ciphertext: Vec<u8>,
     }
     impl Fixture {
         fn new() -> Self {
@@ -2405,11 +2485,8 @@ mod tests {
             )
             .unwrap();
             durable_new(&keyring.join("writer.lock"), b"", 0o600).unwrap();
-            let legacy = b"fixture-only-prior-ciphertext".to_vec();
-            let mut anchor = LEGACY.to_vec();
-            anchor.extend(hash(&legacy));
-            durable_new(&keyring.join("current-head"), &anchor, 0o600).unwrap();
-            Self {
+            let ciphertext = b"fixture-only-current-ciphertext".to_vec();
+            let fixture = Self {
                 root,
                 keyring,
                 objects,
@@ -2420,8 +2497,18 @@ mod tests {
                     profile: [4; 32],
                 },
                 wallet: [5; 32],
-                legacy,
-            }
+                ciphertext,
+            };
+            drop(
+                OpenedJointHead::create_fresh(
+                    &fixture.keyring,
+                    &fixture.objects,
+                    fixture.context.clone(),
+                    fixture.wallet,
+                )
+                .unwrap(),
+            );
+            fixture
         }
         fn open(&self) -> Result<OpenedJointHead> {
             OpenedJointHead::open(
@@ -2433,7 +2520,7 @@ mod tests {
         }
         fn initialized(&self) -> OpenedJointHead {
             let mut opened = self.open().unwrap();
-            let private = private(&opened, self.legacy.clone());
+            let private = private(&opened, self.ciphertext.clone());
             let replay = replay(&opened, 3);
             opened.commit_fixture_replay(private, replay).unwrap();
             opened
@@ -2444,6 +2531,74 @@ mod tests {
             // Only disposable structural fixture directory created above.
             let _ = fs::remove_dir_all(&self.root);
         }
+    }
+    #[test]
+    fn fresh_selector_resume_is_exact_and_foreign_or_retired_refuse_without_mutation() {
+        let fixture = Fixture::new();
+        let before = fs::read(fixture.keyring.join("current-head")).unwrap();
+        let resumed = OpenedJointHead::create_fresh(
+            &fixture.keyring,
+            &fixture.objects,
+            fixture.context.clone(),
+            fixture.wallet,
+        )
+        .unwrap();
+        assert_eq!(resumed.selected_head_bytes().unwrap(), before);
+        drop(resumed);
+        let mut foreign = fixture.context.clone();
+        foreign.network[0] ^= 1;
+        assert!(matches!(
+            OpenedJointHead::create_fresh(
+                &fixture.keyring,
+                &fixture.objects,
+                foreign,
+                fixture.wallet
+            ),
+            Err(Error::Foreign)
+        ));
+        assert_eq!(
+            fs::read(fixture.keyring.join("current-head")).unwrap(),
+            before
+        );
+        assert_eq!(fs::read_dir(&fixture.objects).unwrap().count(), 0);
+        // Minimal invalid input fixture, not a retained retired storage stack.
+        let old = b"CEC-WALLET-HEAD-v1\nunsupported";
+        fs::write(fixture.keyring.join("current-head"), old).unwrap();
+        let keyring_entries = fs::read_dir(&fixture.keyring).unwrap().count();
+        assert!(matches!(
+            OpenedJointHead::create_fresh(
+                &fixture.keyring,
+                &fixture.objects,
+                fixture.context.clone(),
+                fixture.wallet
+            ),
+            Err(Error::Codec)
+        ));
+        assert!(matches!(fixture.open(), Err(Error::Codec)));
+        assert_eq!(fs::read(fixture.keyring.join("current-head")).unwrap(), old);
+        assert_eq!(
+            fs::read_dir(&fixture.keyring).unwrap().count(),
+            keyring_entries
+        );
+        assert_eq!(fs::read_dir(&fixture.objects).unwrap().count(), 0);
+    }
+    #[test]
+    fn missing_current_selection_cannot_reset_retained_wallet_history() {
+        let fixture = Fixture::new();
+        drop(fixture.initialized());
+        fs::remove_file(fixture.keyring.join("current-head")).unwrap();
+        let entries = fs::read_dir(&fixture.keyring).unwrap().count();
+        assert!(matches!(
+            OpenedJointHead::create_fresh(
+                &fixture.keyring,
+                &fixture.objects,
+                fixture.context.clone(),
+                fixture.wallet
+            ),
+            Err(Error::Stale)
+        ));
+        assert!(!fixture.keyring.join("current-head").exists());
+        assert_eq!(fs::read_dir(&fixture.keyring).unwrap().count(), entries);
     }
     #[test]
     fn native_prepublication_refusal_creates_no_joint_object_or_head_path() {
@@ -2473,9 +2628,11 @@ mod tests {
         let mut reopened = fixture.open().unwrap();
         reopened.set_publication_budget(std::sync::Arc::new(|_, _| Err(())));
         // Reuse still verifies the complete selected object's immutable bytes.
-        let id = hash(&fixture.legacy);
+        let id = hash(&fixture.ciphertext);
         assert_eq!(
-            reopened.stage_ciphertext_object(&fixture.legacy).unwrap(),
+            reopened
+                .stage_ciphertext_object(&fixture.ciphertext)
+                .unwrap(),
             id
         );
     }
@@ -2551,7 +2708,7 @@ mod tests {
         let identity = fs::read(fixture.keyring.join("identity.txt")).unwrap();
         let opened = fixture.open().unwrap();
         assert!(matches!(fixture.open(), Err(Error::Busy)));
-        assert_eq!(opened.replay_height(), Err(Error::MigrationRequired));
+        assert_eq!(opened.replay_height(), Err(Error::InitializationRequired));
         drop(opened);
         assert!(fixture.open().is_ok());
         assert_eq!(
@@ -2560,7 +2717,7 @@ mod tests {
         );
     }
     #[test]
-    fn migration_retains_exact_independent_old_anchor() {
+    fn fresh_joint_retains_exact_independent_initial_anchor() {
         let fixture = Fixture::new();
         let old = fs::read(fixture.keyring.join("current-head")).unwrap();
         let opened = fixture.initialized();
@@ -2580,7 +2737,10 @@ mod tests {
         drop(opened);
         let restored = fixture.open().unwrap();
         assert_eq!(restored.replay_height(), Ok(3));
-        assert_eq!(restored.private_manifest_hash(), Ok(hash(&fixture.legacy)));
+        assert_eq!(
+            restored.private_manifest_hash(),
+            Ok(hash(&fixture.ciphertext))
+        );
     }
     #[test]
     fn private_commit_retains_exact_public_reference_and_native_prefix() {
@@ -2764,18 +2924,6 @@ mod tests {
         assert!(fixture.open().is_err());
         assert!(!fixture.keyring.join("identity.txt").exists());
     }
-    #[test]
-    fn legacy_ciphertext_substitution_cannot_migrate() {
-        let fixture = Fixture::new();
-        let mut opened = fixture.open().unwrap();
-        let private = private(&opened, b"substituted-legacy".to_vec());
-        let replay = replay(&opened, 3);
-        assert_eq!(
-            opened.commit_fixture_replay(private, replay),
-            Err(Error::Corrupt)
-        );
-        assert_eq!(opened.replay_height(), Err(Error::MigrationRequired));
-    }
     fn rooted(
         opened: &mut OpenedJointHead,
         payload: &[u8],
@@ -2794,7 +2942,6 @@ mod tests {
             wallet: opened.expected_wallet,
             context: opened.expected_context.clone(),
             rooted_manifest_commitment: hash(payload),
-            legacy_source_cipher_sha: None,
         }
     }
     #[test]
@@ -2825,37 +2972,15 @@ mod tests {
         assert_eq!(opened.generation(), Ok(0));
     }
     #[test]
-    fn migration_reacquisition_requires_exact_old_anchor() {
-        let fixture = Fixture::new();
-        let original = hash(&fs::read(fixture.keyring.join("current-head")).unwrap());
-        assert!(matches!(
-            OpenedJointHead::open_for_migration(
-                &fixture.keyring,
-                &fixture.objects,
-                fixture.context.clone(),
-                fixture.wallet,
-                [99; 32]
-            ),
-            Err(Error::Stale)
-        ));
-        let reopened = OpenedJointHead::open_for_migration(
-            &fixture.keyring,
-            &fixture.objects,
-            fixture.context.clone(),
-            fixture.wallet,
-            original,
-        )
-        .unwrap();
-        assert_eq!(reopened.selection_hash(), Ok(original));
-        assert_eq!(reopened.wallet_identity(), Ok(fixture.wallet));
-    }
-    #[test]
-    fn rooted_stage_does_not_activate_legacy_without_verified_public_candidate() {
+    fn rooted_stage_cannot_activate_without_verified_public_candidate() {
         let fixture = Fixture::new();
         let mut opened = fixture.open().unwrap();
         let next = rooted(&mut opened, b"rooted-data", 0);
-        assert_eq!(opened.commit_private(next), Err(Error::MigrationRequired));
-        assert_eq!(opened.replay_height(), Err(Error::MigrationRequired));
+        assert_eq!(
+            opened.commit_private(next),
+            Err(Error::InitializationRequired)
+        );
+        assert_eq!(opened.replay_height(), Err(Error::InitializationRequired));
     }
     #[test]
     fn rooted_manifest_substitution_or_missing_data_refuses_reopen() {
@@ -2890,7 +3015,7 @@ mod tests {
         );
     }
     #[test]
-    fn legacy_public_source_has_no_private_only_rebase() {
+    fn initial_public_source_has_no_private_only_rebase() {
         let fixture = Fixture::new();
         let opened = fixture.open().unwrap();
         let source = opened.selection_hash().unwrap();
@@ -2931,12 +3056,12 @@ mod tests {
         assert_ne!(next.selection_hash(), lease.selection_hash());
     }
     #[test]
-    fn legacy_data_cannot_mint_protected_replay_read_lease() {
+    fn initial_data_cannot_mint_protected_replay_read_lease() {
         let fixture = Fixture::new();
         let opened = fixture.open().unwrap();
         assert!(matches!(
             opened.protected_read_lease(),
-            Err(Error::MigrationRequired)
+            Err(Error::InitializationRequired)
         ));
     }
     #[test]
@@ -3053,7 +3178,7 @@ mod tests {
         assert_eq!(reused.object_writes, after.object_writes);
         assert_eq!(reused.object_write_bytes, after.object_write_bytes);
         assert_eq!(reused.directory_syncs - after.directory_syncs, 1);
-        let private = private(&opened, fixture.legacy.clone());
+        let private = private(&opened, fixture.ciphertext.clone());
         let replay = replay(&opened, 3);
         opened.commit_fixture_replay(private, replay).unwrap();
         let selected = opened.work();

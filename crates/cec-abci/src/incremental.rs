@@ -914,8 +914,8 @@ pub fn replay_suffix(
     )
 }
 
-/// Explicit first migration bootstrap, allowed only while the actual retained
-/// head is legacy. All public authority begins at genuine verified CEC/native
+/// Explicit fresh bootstrap, allowed only while the exact current initial
+/// selection is retained. All public authority begins at genuine verified CEC/native
 /// genesis, then follows the same paged evaluator and native verification loop.
 pub fn bootstrap(
     genesis: &ApplicationGenesis,
@@ -983,8 +983,19 @@ pub fn bootstrap_with_cancel_observed(
     import_observation: Option<&mut Option<GenesisImportObservation>>,
 ) -> Result<CompletedReplay, ReplayError> {
     crate::native::check_control(&cancel, deadline)?;
+    let context = genesis.ledger().context();
+    if head.expected_context()
+        != &(joint_head::Context {
+            network: context.network,
+            config: context.config,
+            genesis: genesis.ledger().genesis_hash(),
+            profile: context.profile,
+        })
+    {
+        return Err(ReplayError::ProtectedState);
+    }
     match head.continuation() {
-        Err(joint_head::Error::MigrationRequired) => {}
+        Err(joint_head::Error::InitializationRequired) => {}
         _ => return Err(ReplayError::ProtectedState),
     }
     if end_height > i64::MAX as u64 {

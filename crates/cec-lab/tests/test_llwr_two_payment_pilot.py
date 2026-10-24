@@ -30,8 +30,8 @@ def load(relative, name):
 class OriginalPopulationGuards(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.benchmark = load("scripts/cec-llwr-benchmark.py", "pilot_old_benchmark")
-        cls.finalizer = load("scripts/cec-llwr-native-finalizer.py", "pilot_old_finalizer")
+        cls.benchmark = load("scripts/cec_llwr_support.py", "pilot_current_workload")
+        cls.finalizer = load("scripts/cec-llwr-native-finalizer.py", "pilot_current_finalizer")
 
     def test_original_m4_requires_exact_thousand_measured_actions(self):
         cell = next(c for c in self.benchmark.healthy_cells() if c["cell"] == "M4")
@@ -47,6 +47,7 @@ class OriginalPopulationGuards(unittest.TestCase):
             {"schema": "synthetic-public-data"},
         ]
         module.cells.return_value = []
+        module.shape.return_value = {"expected_full_effects": 1129}
         got = {"unique_effects": 2, "unknown_monetary_outcomes": 0}
         module.monetary_census.return_value = (got, None)
         config = {"recipe": "healthy_b1", "controller_output_directory": "/synthetic/output"}
@@ -70,6 +71,86 @@ class PilotComponentTests(unittest.TestCase):
         self.p1, self.p2, self.old, self.extra = (f"{i:064x}" for i in range(1, 5))
         self.before = {self.old: {"height": 1, "payment_sha256": "a" * 64}}
         self.after = {**self.before, self.p1: {"height": 2}, self.p2: {"height": 3}}
+
+    def current_replay_fixture(self):
+        T = self.pilot
+        source = self.root / "current-source.rs"
+        source.write_bytes(b"PUBLIC_SYNTHETIC_CURRENT_SOURCE")
+        source.chmod(0o600)
+        pins = {source.name: T.digest(source)}
+        binaries = self.root / "bin"
+        binaries.mkdir(mode=0o700)
+        roles, manifest_roles = {}, {}
+        for role in ("generator", "helper"):
+            image = binaries / role
+            image.write_bytes(("PUBLIC_NOT_EXECUTABLE_" + role).encode())
+            image.chmod(0o400)
+            roles[role] = {"sha256": T.digest(image), "bytes": image.stat().st_size}
+            manifest_roles[role] = {"file": "bin/" + role, "sha256": roles[role]["sha256"]}
+        run = Mock(path=self.root, manifest={"binaries": manifest_roles})
+        run.binary.side_effect = lambda role: str(self.root / manifest_roles[role]["file"])
+        runtime = {"roles": copy.deepcopy(roles), "provenance": {"source_manifest": dict(pins)}}
+        candidate = copy.deepcopy(runtime)
+        store = Mock()
+        store.select.return_value = (None, runtime)
+        return pins, run, runtime, candidate, store
+
+    def check_current_replay(self, fixture, *, controller=False):
+        T = self.pilot
+        pins, run, runtime, candidate, store = fixture
+        with patch.object(T, "sources", return_value=pins), \
+                patch.object(T.C, "compiled_inventory", return_value=pins), \
+                patch.object(T.C, "ROOT", self.root), \
+                patch.object(T.C, "load", return_value=SimpleNamespace(Store=Mock(return_value=store))):
+            value = {"runtime_build": "synthetic-current-runtime"}
+            if controller:
+                with patch.object(T, "read") as read, patch.object(T, "atomic") as write, \
+                        patch.object(T.signal, "setitimer") as timer:
+                    try:
+                        T.controller_phases(value, run, store, candidate, Mock())
+                    finally:
+                        read.assert_not_called()
+                        write.assert_not_called()
+                        timer.assert_not_called()
+                        run.start.assert_not_called()
+                        run.verify.assert_not_called()
+            else:
+                return T.require_current_replay(value, run, candidate)
+
+    def test_current_replay_accepts_original_current_images_without_substitution(self):
+        fixture = self.current_replay_fixture()
+        self.assertEqual(self.check_current_replay(fixture), fixture[2]["roles"])
+        fixture[1].start.assert_not_called()
+        fixture[1].verify.assert_not_called()
+
+    def test_old_runtime_role_refuses_before_controller_mutation_or_verification(self):
+        fixture = self.current_replay_fixture()
+        fixture[2]["roles"]["generator"]["sha256"] = "0" * 64
+        with self.assertRaisesRegex(self.pilot.Refused, "PILOT_CURRENT_RUNTIME_ROLE"):
+            self.check_current_replay(fixture, controller=True)
+
+    def test_old_runtime_source_claim_refuses_without_replay(self):
+        fixture = self.current_replay_fixture()
+        fixture[2]["provenance"]["source_manifest"]["current-source.rs"] = "0" * 64
+        with self.assertRaisesRegex(self.pilot.Refused, "COMPLETE_COMPILED_PROVENANCE_REQUIRED"):
+            self.check_current_replay(fixture, controller=True)
+
+    def test_original_manifest_or_dispatch_substitution_refuses(self):
+        for change in ("manifest", "dispatch"):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as directory:
+                previous = self.root
+                self.root = Path(directory)
+                self.root.chmod(0o700)
+                try:
+                    fixture = self.current_replay_fixture()
+                    if change == "manifest":
+                        fixture[1].manifest["binaries"]["generator"]["sha256"] = "0" * 64
+                    else:
+                        fixture[1].binary.side_effect = lambda _: "/synthetic/substituted-current-image"
+                    with self.assertRaises(self.pilot.Refused):
+                        self.check_current_replay(fixture, controller=True)
+                finally:
+                    self.root = previous
 
     def test_schema_refuses_missing_extra_and_wrong_schema_before_authority(self):
         T = self.pilot
@@ -250,7 +331,7 @@ class PilotComponentTests(unittest.TestCase):
     def test_live_finalization_retains_primary_failure_when_capture_fails(self):
         result = {"status": "FAIL", "failure_code": "SYNTHETIC_PRIMARY_FAILURE"}
         self.run.verify.side_effect = self.pilot.Refused("SYNTHETIC_CAPTURE_FAILURE")
-        with patch.object(self.pilot.signal, "setitimer"):
+        with patch.object(self.pilot.signal, "setitimer"), patch.object(self.pilot, "require_current_replay"):
             self.pilot.live_finalize({"output_directory": str(self.root)}, self.run, result, Mock(),
                                      self.pilot.time.monotonic() + 60)
         self.assertEqual(result["failure_code"], "SYNTHETIC_PRIMARY_FAILURE")
@@ -277,6 +358,7 @@ class PilotComponentTests(unittest.TestCase):
         libc = Mock()
         libc.prctl.return_value = 0
         with patch.object(T, "preflight", return_value=(value, self.run, Mock(), {})), \
+                patch.object(T, "require_current_replay"), \
                 patch.object(T.C.b, "require_isolated_namespace"), \
                 patch("subprocess.run", return_value=SimpleNamespace(returncode=0)) as launch, \
                 patch.object(T.ctypes, "CDLL", return_value=libc), patch.object(T.C, "load",return_value=supervisor), \
@@ -307,6 +389,7 @@ class PilotComponentTests(unittest.TestCase):
             "cleanup":{"remaining_owned":0,"census_complete":True},"resources_closed":True}
         libc=Mock();libc.prctl.return_value=0
         with patch.object(T,"preflight",return_value=(value,self.run,store,candidate)), \
+             patch.object(T,"require_current_replay"), \
              patch.object(T.C.b,"require_isolated_namespace"), \
              patch("subprocess.run",return_value=SimpleNamespace(returncode=0)), \
              patch.object(T.ctypes,"CDLL",return_value=libc), \
@@ -578,7 +661,7 @@ class PilotComponentTests(unittest.TestCase):
         store = Mock()
         candidate = {"roles": {T.ROLE: {"sha256": "0" * 64, "bytes": 1}},
                      "provenance": {"source_manifest": {}}}
-        store.select.side_effect = [(None, {}), (None, candidate)]
+        store.select.return_value = (None, candidate)
         modules = {"scripts/cec-lab": SimpleNamespace(Run=Mock(return_value=run)),
                    "scripts/cec-nsr.py": SimpleNamespace(check_timers=Mock()),
                    "scripts/cec_artifacts.py": SimpleNamespace(Store=Mock(return_value=store))}
@@ -597,7 +680,7 @@ class PilotComponentTests(unittest.TestCase):
                 patch.object(T, "sources", return_value={}), patch.object(T, "ledger_check"), \
                 patch.object(T, "digest", return_value="0" * 64), \
                 patch.object(T.C, "load", side_effect=lambda path, name: modules[path]), \
-                patch.object(T.C, "replay_images"), patch.object(T, "checked_pin", return_value=args.driver_plan):
+                patch.object(T, "require_current_replay"), patch.object(T, "checked_pin", return_value=args.driver_plan):
             with self.assertRaisesRegex(T.Refused, expected):
                 T.preflight(args)
         run.start.assert_not_called()
@@ -670,25 +753,25 @@ class PilotComponentTests(unittest.TestCase):
 
     def replay_applicability_fixture(self):
         images = Path(tempfile.mkdtemp(prefix="synthetic-replay-", dir=self.root))
+        (images / "bin").mkdir(mode=0o700)
         current_sources = {"crates/synthetic-unchanged.rs": "1" * 64,
                            "crates/synthetic-changed.rs": "3" * 64}
-        historical_sources = {"crates/synthetic-unchanged.rs": "1" * 64,
-                              "crates/synthetic-changed.rs": "2" * 64}
+        historical_sources = copy.deepcopy(current_sources)
         roles = {}
         immutable_roles = {}
         for role in ("generator", "helper"):
-            image = images / f"synthetic-{role}-image"
+            image = images / "bin" / role
             image.write_bytes(f"SYNTHETIC_DATA_NOT_EXECUTABLE_{role}".encode())
-            image.chmod(0o444)
+            image.chmod(0o400)
             digest = hashlib.sha256(image.read_bytes()).hexdigest()
             roles[role] = {"sha256": digest, "bytes": image.stat().st_size}
             immutable_roles[role] = {"path": str(image), "sha256": digest}
-        runtime = {"roles": {"generator": {"sha256": "6" * 64, "bytes": 10},
-                             "helper": copy.deepcopy(roles["helper"])}}
+        runtime = {"roles": copy.deepcopy(roles),
+                   "provenance": {"source_manifest": copy.deepcopy(historical_sources)}}
         candidate = {"roles": copy.deepcopy(roles), "provenance": {"source_manifest": copy.deepcopy(current_sources)}}
         controller = {"historical_runtime": {"path": str(self.root / "historical-runtime.json"), "sha256": "7" * 64},
                       "replay_applicability": {"path": str(self.root / "replay-receipt.json"), "sha256": "8" * 64},
-                      "immutable_roles": immutable_roles, "run_directory": str(self.root), "run_id": "synthetic-run"}
+                      "immutable_roles": immutable_roles, "run_directory": str(images), "run_id": "synthetic-run"}
         summary = {"height": 2, "native_tip": "9" * 64, "burned_atomic": "2", "tree_size": 6,
                    "spent_count": 6, "state_hash_hex": "e" * 64}
         scenario = {"runtime_build": "synthetic-old-bundle", "candidate_build": "synthetic-current-bundle",
@@ -697,8 +780,8 @@ class PilotComponentTests(unittest.TestCase):
                    "status": "PASS_PAIRED_CAPTURED_PREFIX", "runtime_build": scenario["runtime_build"],
                    "candidate_build": scenario["candidate_build"], "historical_runtime_sha256": "7" * 64,
                    "run_manifest_sha256": "f" * 64, "current_roles": copy.deepcopy(roles),
-                   "unchanged_source_sha256": {"crates/synthetic-unchanged.rs": "1" * 64},
-                   "changed_source_sha256": {"crates/synthetic-changed.rs": {"historical": "2" * 64, "current": "3" * 64}},
+                   "unchanged_source_sha256": copy.deepcopy(current_sources),
+                   "changed_source_sha256": {},
                    "paired_receipt": {"path": str(self.root / "paired-receipt.json"), "sha256": "a" * 64}}
         paired = {"schema": "cec-llwr-pilot-dual-replay-v1", "status": "PASS", "run_id": controller["run_id"],
                   "manifest_sha256": "f" * 64, "capture": copy.deepcopy(scenario["historical_capture"]),
@@ -711,7 +794,9 @@ class PilotComponentTests(unittest.TestCase):
         source_map = {str(ROOT / name): digest for name, digest in current_sources.items()}
         return {"controller": controller, "runtime": runtime, "historical_sources": historical_sources,
                 "scenario": scenario, "receipt": receipt, "paired": paired, "candidate": candidate,
-                "current_sources": current_sources, "source_map": source_map}
+                "current_sources": current_sources, "source_map": source_map,
+                "manifest": {"binaries": {role: {"sha256": row["sha256"], "file": "bin/" + role}
+                                            for role, row in roles.items()}}}
 
     def check_replay_applicability(self, fixture):
         T = self.pilot
@@ -725,23 +810,30 @@ class PilotComponentTests(unittest.TestCase):
                 patch.object(T, "read", side_effect=lambda path, *args: documents[str(path)]), \
                 patch.object(T, "digest", return_value="f" * 64), \
                 patch.object(T, "sources", return_value=fixture["current_sources"]), \
+                patch.object(T.C, "provenance"), \
                 patch.object(T.C, "load", return_value=SimpleNamespace(Store=Mock(return_value=store))):
             T.replay_applicability(c, Mock(), fixture["runtime"], fixture["historical_sources"],
-                                   fixture["scenario"], {}, fixture["source_map"])
+                                   fixture["scenario"], fixture["manifest"], fixture["source_map"])
         store.select.assert_called_once_with(fixture["scenario"]["candidate_build"])
 
     def test_pilot_replay_accepts_all_nine_full_paired_summaries_and_complete_claims(self):
         self.check_replay_applicability(self.replay_applicability_fixture())
 
+    def test_pilot_offline_replay_refuses_old_manifest_generator(self):
+        fixture = self.replay_applicability_fixture()
+        fixture["manifest"]["binaries"]["generator"]["sha256"] = "0" * 64
+        with self.assertRaisesRegex(self.pilot.Refused, "EXACT_REPLAY_ROLE_AND_LENGTH"):
+            self.check_replay_applicability(fixture)
+
     def test_pilot_replay_refuses_omitted_or_changed_historical_claim(self):
         for mutation in ("omission", "incorrect-current"):
             fixture = self.replay_applicability_fixture()
-            changed = fixture["receipt"]["changed_source_sha256"]
+            unchanged = fixture["receipt"]["unchanged_source_sha256"]
             if mutation == "omission":
-                changed.clear()
+                unchanged.clear()
             else:
-                changed["crates/synthetic-changed.rs"]["current"] = "4" * 64
-            error = "PILOT_REPLAY_HISTORICAL_PARTITION" if mutation == "omission" else "PILOT_REPLAY_CHANGED_CLAIM"
+                unchanged["crates/synthetic-changed.rs"] = "4" * 64
+            error = "PILOT_REPLAY_HISTORICAL_PARTITION" if mutation == "omission" else "PILOT_REPLAY_UNCHANGED_CLAIM"
             with self.subTest(mutation=mutation), self.assertRaisesRegex(self.pilot.Refused, error):
                 self.check_replay_applicability(fixture)
 
@@ -764,7 +856,7 @@ class PilotComponentTests(unittest.TestCase):
                 fixture["runtime"]["roles"]["helper"]["sha256"] = "0" * 64
             else:
                 fixture["controller"]["immutable_roles"]["helper"]["sha256"] = "0" * 64
-            error = "PILOT_REPLAY_RETAINED_HELPER" if mutation == "retained-helper" else "PILOT_REPLAY_CURRENT_ROLE"
+            error = "PILOT_CURRENT_RUNTIME_ROLE" if mutation == "retained-helper" else "PILOT_REPLAY_CURRENT_ROLE"
             with self.subTest(mutation=mutation), self.assertRaisesRegex(self.pilot.Refused, error):
                 self.check_replay_applicability(fixture)
 

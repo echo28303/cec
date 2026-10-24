@@ -363,18 +363,19 @@ impl Adapter {
                 }
             } else {
                 new_dir(&root)?;
-                // The lab's original encrypted seed container is opened only by enrollment.
-                let legacy = crate::Wallet::open(
+                // Only the purpose-tagged pre-genesis setup supplies the lab seed.
+                let setup = crate::wallet_setup::WalletSetup::read_data(
                     &self.lab.join("wallets").join(name),
                     &self.lab.join("keyrings").join(name),
                 )
                 .map_err(|_| "S18_LAB_SEED_OPEN")?;
                 need(
-                    legacy.disk.network == self.f.genesis.ledger().context().network,
+                    setup.network == self.f.genesis.ledger().context().network
+                        && setup.profile == self.f.genesis.ledger().context().profile,
                     "S18_LAB_NETWORK",
                 )?;
-                let seed = Zeroizing::new(legacy.disk.seed);
-                drop(legacy);
+                let seed = Zeroizing::new(setup.seed);
+                drop(setup);
                 let (wallet, view) = pndr_import_history::create_fresh_local_network(
                     &root.join("wallet"),
                     &root.join("keyring"),
@@ -536,7 +537,7 @@ impl Adapter {
                         <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| "S18_CONTACT_SEED")?,
                     )
                 } else {
-                    let legacy = crate::Wallet::open(
+                    let setup = crate::wallet_setup::WalletSetup::read_data(
                         &self
                             .lab
                             .join("wallets")
@@ -547,7 +548,12 @@ impl Adapter {
                             .join(["alice", "bob", "carol"][owner - 1]),
                     )
                     .map_err(|_| "S18_CONTACT_OWNER_OPEN")?;
-                    Zeroizing::new(legacy.disk.seed)
+                    need(
+                        setup.network == self.f.genesis.ledger().context().network
+                            && setup.profile == self.f.genesis.ledger().context().profile,
+                        "S18_CONTACT_SETUP_CONTEXT",
+                    )?;
+                    Zeroizing::new(setup.seed)
                 };
                 let refs = EnrollmentRefs {
                     recovery_key: read_private(&root.join("recovery.public"), 1216)?

@@ -1,17 +1,15 @@
 //! W01 eight X cases fed only by a fresh, real Y-produced original enrollment.
 //! Y signature/registration and exact FENCE/SELECT checks run in the Y bridge;
 //! these tests do not replace those checks with hand-authored credential bytes.
-#[allow(dead_code)]
-#[path = "../src/lib.rs"]
-mod subject;
 use cec_crypto::pndr_contacts::ContactPublicKey;
+use pndr_private as subject;
 use std::{
     fs::OpenOptions,
     io::{Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
 };
-use subject::authority_vault::{self as v, recovery_contents as c, *};
+use subject::authority_vault::{recovery_contents as c, *};
 use zeroize::Zeroizing;
 
 fn need(value: bool) -> Result<()> {
@@ -22,6 +20,43 @@ fn refused<T>(value: Result<T>, expected: Error) -> Result<()> {
         Err(e) if e == expected => Ok(()),
         _ => Err(Error::Encoding),
     }
+}
+// Parse only the bounded owner-supplied fixture carrier; the actual enrollment
+// and capsule validation below uses the public production crate.
+struct FixtureReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+impl<'a> FixtureReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        let end = self.pos.checked_add(n).ok_or(Error::Bounds)?;
+        let bytes = self.bytes.get(self.pos..end).ok_or(Error::Bounds)?;
+        self.pos = end;
+        Ok(bytes)
+    }
+    fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
+        self.take(N)?.try_into().map_err(|_| Error::Bounds)
+    }
+    fn byte(&mut self) -> Result<u8> {
+        Ok(self.array::<1>()?[0])
+    }
+    fn blob(&mut self, cap: usize) -> Result<&'a [u8]> {
+        let n = u32::from_be_bytes(self.array()?) as usize;
+        if n > cap {
+            return Err(Error::Bounds);
+        }
+        self.take(n)
+    }
+    fn end(&self) -> Result<()> {
+        need(self.pos == self.bytes.len())
+    }
+}
+fn fixture_blob(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    out.extend_from_slice(bytes);
 }
 struct Fixture {
     enrollment: Enrollment,
@@ -52,8 +87,14 @@ impl Fixture {
             .read_to_end(&mut bytes)
             .map_err(|_| Error::Storage)?;
         need(bytes.len() <= 16384)?;
-        let mut r = v::Reader::new(&bytes);
-        let enrollment = Enrollment::decode(&mut r)?;
+        let mut r = FixtureReader::new(&bytes);
+        let enrollment = Enrollment {
+            network: r.array()?,
+            config: r.array()?,
+            profile: r.array()?,
+            genesis: r.array()?,
+            vault: r.array()?,
+        };
         let contact = cec_crypto::pndr_contacts::ContactIssuer::generate()
             .map_err(|_| Error::Key)?
             .public_key();
@@ -89,7 +130,7 @@ impl Fixture {
         )
     }
     fn services(&self) -> Result<[[u8; 32]; 2]> {
-        let mut r = v::Reader::new(&self.journal);
+        let mut r = FixtureReader::new(&self.journal);
         need(r.byte()? == 2)?;
         let mut services = [[0; 32]; 2];
         for service in &mut services {
@@ -187,14 +228,14 @@ fn w01_g2_enrollment_service_bootstrap_binding() -> Result<()> {
     let other_kit =
         c::seal_protected_enrollment(&other_original, &f.recovery.sealing_grant()?)?.encode()?;
     let original_encoded = kit.encode()?;
-    let mut original_reader = v::Reader::new(&original_encoded);
+    let mut original_reader = FixtureReader::new(&original_encoded);
     original_reader.take(9)?;
     let original_boot = original_reader.blob(c::CAPSULE_CAP)?;
-    let mut other_reader = v::Reader::new(&other_kit);
+    let mut other_reader = FixtureReader::new(&other_kit);
     other_reader.take(9)?;
     other_reader.blob(c::CAPSULE_CAP)?;
     let mut spliced = b"PNDRS12K\x01".to_vec();
-    v::blob(&mut spliced, original_boot);
+    fixture_blob(&mut spliced, original_boot);
     spliced.extend_from_slice(&other_kit[other_reader.pos..]);
     refused(
         c::open_protected_enrollment(
@@ -248,7 +289,7 @@ fn w01_g3_journal_worker_isolation() -> Result<()> {
             let grant = recovered.journal_grant(&service, access)?;
             need(grant.access() == access)?;
             let wire = grant.export_original();
-            let mut r = v::Reader::new(&wire);
+            let mut r = FixtureReader::new(&wire);
             need(r.take(9)? == b"PNDRS12G\x01")?;
             let len = u16::from_be_bytes(r.array()?) as usize;
             r.take(len)?;

@@ -1,7 +1,7 @@
 //! Private, local development check using the maintained wallet verification path.
 //! Input: one owner-only JSON job. Output: fixed booleans, never note identities.
 use cec_abci::{cli::ProfileFiles, genesis::ApplicationGenesis, observer::VerifiedReplay};
-use cec_wallet::{PaymentRequest, Wallet};
+use cec_wallet::{CurrentWallet, PaymentRequest};
 use serde_json::Value;
 use std::{
     fs::{self, OpenOptions},
@@ -31,7 +31,8 @@ fn id(value: &str) -> Result<[u8; 32]> {
 fn check(path: &Path) -> Result<()> {
     let job = read(path)?;
     let run = Path::new(text(&job, "run_directory")?);
-    let config = read(Path::new(text(&job, "config")?))?;
+    let config_path = Path::new(text(&job, "config")?);
+    let config = read(config_path)?;
     let manifest = read(&run.join("manifest.json"))?;
     let profile = ProfileFiles::load(&run.join("profile")).map_err(|_| "PROFILE")?;
     let observer = run.join("bin/cec-engine-observer");
@@ -70,11 +71,7 @@ fn check(path: &Path) -> Result<()> {
     if !replay.ledger().applied().contains_key(&outgoing) {
         return Err("OUTGOING_NOT_CHECKPOINTED");
     }
-    let mut wallet = Wallet::open(
-        Path::new(text(&config, "wallet_dir")?),
-        Path::new(text(&config, "keyring_dir")?),
-    )
-    .map_err(|_| "WALLET_OPEN")?;
+    let mut wallet = CurrentWallet::open(config_path).map_err(|_| "WALLET_OPEN")?;
     wallet
         .scan(&genesis.crypto(), &replay)
         .map_err(|_| "WALLET_SCAN")?;

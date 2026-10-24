@@ -1,6 +1,6 @@
 //! Explicit L22 native workload slice: genuine fresh v3 genesis, sixteen
 //! independent ordinary payments, 11,520 new signed timed checkpoints, actual
-//! protected migration/native archive and public v3 transport restore. This
+//! current protected native archive and public v3 transport restore. This
 //! measures the declared sparse payment workload, never maximum CEC throughput.
 use super::public_recovery::{self, Domain, Input, Source};
 use super::*;
@@ -15,8 +15,9 @@ use cec_core::{
 };
 use cec_crypto::{PaymentOutput, ProfileArtifacts};
 use cec_wallet::{
-    PaymentRequest,
+    CurrentWallet, PaymentRequest,
     runtime_daemon::{RuntimeEnvironment, RuntimeOpenOptions},
+    wallet_setup::WalletSetup,
 };
 use ed25519_dalek::Signer;
 use std::{
@@ -197,8 +198,9 @@ fn l22_fresh_native_payment_history_public_v3_recovery() {
     let crypto = NativeCrypto::checked_new().unwrap();
     let wallet_path = root.join("wallet");
     let keys = root.join("keyring");
-    let mut wallet = Wallet::create(&wallet_path, &keys, d.network_id(), d.profile_id()).unwrap();
-    let address = wallet.receiver().unwrap();
+    let enrollment =
+        WalletSetup::create(&wallet_path, &keys, d.network_id(), d.profile_id()).unwrap();
+    let address = enrollment.receiver().unwrap();
     let receiver = cec_wallet::address::decode_address(&address, &d.network_id()).unwrap();
     let setup = Instant::now();
     let generated = cec_ledger::generate_genesis(
@@ -265,9 +267,25 @@ fn l22_fresh_native_payment_history_public_v3_recovery() {
         },
     )
     .unwrap();
-    wallet
-        .initialize_genesis(&crypto, genesis.ledger(), genesis.ledger().genesis_hash())
+    drop(enrollment);
+    let pages = root.join("public-pages");
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    config["wallet_dir"] = json!(wallet_path);
+    config["keyring_dir"] = json!(keys);
+    config["engine_genesis_file"] = json!(genesis_path);
+    config["expected_engine_sha256"] = json!(sha(&genesis_path));
+    config["expected_config_hash"] = json!(hex::encode(ledger.context().config));
+    config["history_cache"] = json!(root.join("initial-history"));
+    config["public_pages_v2"] = json!(pages);
+    config["api_address"] = json!(listener.local_addr().unwrap().to_string());
+    config["proof_threads"] = json!(2);
+    let initial_cfg = root.join("initial-config.json");
+    save(&initial_cfg, &serde_json::to_vec(&config).unwrap());
+    RuntimeEnvironment::load(&initial_cfg)
+        .unwrap()
+        .initialize_fresh(&initial_cfg, 0)
         .unwrap();
+    let mut wallet = CurrentWallet::open(&initial_cfg).unwrap();
     let mut payments = BTreeMap::new();
     for i in 0..16u64 {
         let submitted = wallet
@@ -382,9 +400,6 @@ fn l22_fresh_native_payment_history_public_v3_recovery() {
         })
         .sum::<u64>();
     assert!(native_bytes / 11520 <= 256 * 1024);
-    let pages = root.join("public-pages");
-    dir(&pages);
-    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
     config["wallet_dir"] = json!(wallet_path);
     config["keyring_dir"] = json!(keys);
     config["engine_genesis_file"] = json!(genesis_path);
@@ -404,14 +419,14 @@ fn l22_fresh_native_payment_history_public_v3_recovery() {
     dir(&socket_root);
     let env = RuntimeEnvironment::load(&cfg).unwrap();
     let protected_start = Instant::now();
+    let mut wallet = CurrentWallet::open(&cfg).unwrap();
+    wallet.scan(&crypto, &full).unwrap();
+    drop(wallet);
     let runtime = env
         .start_until(
             &cfg,
             &socket_root.join("runtime.sock"),
-            RuntimeOpenOptions {
-                migrate_legacy: true,
-                offline_height: Some(11520),
-            },
+            RuntimeOpenOptions::default(),
             Instant::now() + Duration::from_secs(1800),
         )
         .unwrap();
@@ -600,7 +615,7 @@ fn l22_fresh_native_payment_history_public_v3_recovery() {
         .unwrap();
     restarted.shutdown().unwrap();
     let restart_ms = restart_start.elapsed().as_millis();
-    let report = json!({"schema":"cec-public-l22-native-workload-v1","status":"PASS_NATIVE_WORKLOAD_RECOVERY_SLICE_ONLY","injected_horizon_seconds":172800,"existing_prefix_heights":0,"new_heights":11520,"total_heights":11520,"ordinary_payments":16,"native_block_commit_bytes":native_bytes,"measured_combined_average_bytes":native_bytes/11520,"actual_native_archive_bytes":fs::metadata(&archive).unwrap().len(),"actual_setup_execution_ms":setup_ms,"actual_full_native_common_replay_ms":full_replay_ms,"actual_protected_migration_ms":protected_ms,"actual_v3_export_ms":export_ms,"actual_v3_import_ms":import_ms,"actual_native_inner_restore_ms":restore_ms,"actual_native_cache_repair_ms":repair_ms,"actual_restored_runtime_restart_ms":restart_ms,"encrypted_bundle_counters":counters,"live_role_usage":budget.usage().unwrap(),"workload_limit":"Sparse ordinary payment workload only; maximum 256 KiB average and complete per-role ETH engine restore not qualified by this selector","observer_sha256":sha(&observer),"builder_sha256":sha(&builder),"genesis_sha256":sha(&genesis_path),"request_sha256":sha(&request)});
+    let report = json!({"schema":"cec-public-l22-native-workload-v1","status":"PASS_NATIVE_WORKLOAD_RECOVERY_SLICE_ONLY","injected_horizon_seconds":172800,"existing_prefix_heights":0,"new_heights":11520,"total_heights":11520,"ordinary_payments":16,"native_block_commit_bytes":native_bytes,"measured_combined_average_bytes":native_bytes/11520,"actual_native_archive_bytes":fs::metadata(&archive).unwrap().len(),"actual_setup_execution_ms":setup_ms,"actual_full_native_common_replay_ms":full_replay_ms,"actual_protected_current_scan_ms":protected_ms,"actual_v3_export_ms":export_ms,"actual_v3_import_ms":import_ms,"actual_native_inner_restore_ms":restore_ms,"actual_native_cache_repair_ms":repair_ms,"actual_restored_runtime_restart_ms":restart_ms,"encrypted_bundle_counters":counters,"live_role_usage":budget.usage().unwrap(),"workload_limit":"Sparse ordinary payment workload only; maximum 256 KiB average and complete per-role ETH engine restore not qualified by this selector","observer_sha256":sha(&observer),"builder_sha256":sha(&builder),"genesis_sha256":sha(&genesis_path),"request_sha256":sha(&request)});
     save(
         &root.join("measurement.json"),
         &serde_json::to_vec_pretty(&report).unwrap(),

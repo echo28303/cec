@@ -11,12 +11,15 @@ from pathlib import Path
 import signal
 import sys
 import time
+import subprocess
+import tempfile
+from types import SimpleNamespace
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 S_PATH = ROOT / "scripts/cec-llwr-owned-supervisor.py"
 RUNNER = ROOT / "scripts/cec-llwr-runner.py"
-EVIDENCE = ROOT / ".local/llwr-v1.0-20261005/runner-reliability-20261006-01"
+EVIDENCE = ROOT / ".local/llwr-runner-tests"
 PYTHON = Path(sys.executable).resolve()
 
 WORKLOAD = r'''
@@ -472,12 +475,35 @@ class ReplayApplicabilityContracts(unittest.TestCase):
         put(applicability,receipt,0o400)
         c = dict(runtime_build="3"*64,historical_runtime=pin(historical),replay_applicability=pin(applicability))
         if kind == "wallet_change":
-            A.replay_applicability(c,S,runtime,runtime["provenance"]["source_manifest"],"4"*64)
+            with self.assertRaisesRegex(A.Refused, "^NATIVE_REPLAY_ROLE_SOURCE_CHANGED$"):
+                A.replay_applicability(c,S,runtime,runtime["provenance"]["source_manifest"],"4"*64)
         else:
             codes = dict(consensus_change="NATIVE_REPLAY_ROLE_SOURCE_CHANGED",
                          missing_source="NATIVE_HISTORICAL_SOURCE_PARTITION",wrong_role="NATIVE_APPLICABILITY_ROLES")
             with self.assertRaisesRegex(A.Refused,"^"+codes[kind]+"$"):
                 A.replay_applicability(c,S,runtime,runtime["provenance"]["source_manifest"],"4"*64)
+
+    def test_exact_current_role_sources_accepted_and_replacement_refused(self):
+        base = EVIDENCE / ("current-source-contract-" + str(time.time_ns()))
+        base.mkdir(mode=0o700, parents=True)
+        A = load(ROOT / "scripts/cec-llwr-native-finalizer.py", "llwr_current_applicability_contract")
+        S = load(S_PATH, "llwr_current_applicability_supervisor")
+        sources = {name: sha(ROOT / name) for name in
+                   ("crates/cec-wallet/src/lib.rs", "scripts/cec-lab")}
+        roles = {name: dict(sha256="2"*64, bytes=1) for name in ("generator", "helper")}
+        runtime = dict(roles=roles, provenance=dict(source_manifest=sources))
+        runtime_path = base / "runtime.json"; put(runtime_path, runtime, 0o400)
+        receipt = dict(schema="cec-llwr-offline-replay-applicability-v1", status="ROLE_CLOSURE_MATCH",
+            runtime_build="3"*64, historical_runtime_sha256=sha(runtime_path), run_manifest_sha256="4"*64,
+            roles=roles, unchanged_source_sha256=dict(sources), changed_source_sha256={})
+        receipt_path = base / "receipt.json"; put(receipt_path, receipt, 0o400)
+        config = dict(runtime_build="3"*64, historical_runtime=pin(runtime_path), replay_applicability=pin(receipt_path))
+        A.replay_applicability(config, S, runtime, sources, "4"*64)
+        receipt["unchanged_source_sha256"]["scripts/cec-lab"] = "5"*64
+        receipt_path.unlink()
+        put(receipt_path, receipt, 0o400); config["replay_applicability"] = pin(receipt_path)
+        with self.assertRaisesRegex(A.Refused, "^NATIVE_HISTORICAL_SOURCE_BINDING$"):
+            A.replay_applicability(config, S, runtime, sources, "4"*64)
 
     def check_controls(self, kind):
         base = EVIDENCE / ("control-applicability-" + str(time.time_ns()))
@@ -503,14 +529,11 @@ class ReplayApplicabilityContracts(unittest.TestCase):
         c = dict(recipe="healthy_b1",runtime_build="3"*64,historical_runtime=pin(historical),replay_applicability=pin(applicability))
         if kind == "wrong_recipe": c["recipe"]="two_payment_pilot"
         if kind == "no_recipe": c.pop("recipe")
-        if kind == "valid":
+        code = "NATIVE_HISTORICAL_SOURCE_PARTITION" if kind=="missing_partition" else "NATIVE_REPLAY_ROLE_SOURCE_CHANGED"
+        with self.assertRaisesRegex((A.Refused,S.Refused),"^"+code+"$"):
             A.replay_applicability(c,S,runtime,runtime["provenance"]["source_manifest"],"4"*64)
-        else:
-            code = "NATIVE_HISTORICAL_SOURCE_PARTITION" if kind=="missing_partition" else "PIN_SHA" if kind=="current_hash" else "NATIVE_REPLAY_ROLE_SOURCE_CHANGED"
-            with self.assertRaisesRegex((A.Refused,S.Refused),"^"+code+"$"):
-                A.replay_applicability(c,S,runtime,runtime["provenance"]["source_manifest"],"4"*64)
 
-    def test_exact_healthy_accounting_controls_disclosed(self):self.check_controls("valid")
+    def test_changed_healthy_accounting_controls_refused(self):self.check_controls("valid")
     def test_accounting_controls_wrong_recipe_refused(self):self.check_controls("wrong_recipe")
     def test_accounting_controls_missing_recipe_refused(self):self.check_controls("no_recipe")
     def test_arbitrary_control_script_refused(self):self.check_controls("arbitrary_script")
@@ -522,10 +545,53 @@ class ReplayApplicabilityContracts(unittest.TestCase):
     def test_control_historical_hash_mutation_refused(self):self.check_controls("historical_hash")
     def test_control_current_hash_mutation_refused(self):self.check_controls("current_hash")
 
-    def test_disclosed_wallet_change_only(self):self.check("wallet_change")
+    def test_changed_wallet_source_refused(self):self.check("wallet_change")
     def test_consensus_change_refused(self):self.check("consensus_change")
     def test_missing_historical_source_refused(self):self.check("missing_source")
     def test_wrong_historical_role_refused(self):self.check("wrong_role")
+
+
+R = load(RUNNER, "llwr_current_deadline_runner")
+
+
+class RunnerDeadlineContracts(unittest.TestCase):
+    def test_retired_observation_modes_refuse_before_any_document_read(self):
+        for mode in ("M4_RELEASE_ONLY_V1", "M4_ACTION1_OBSERVATION_ONLY_V1",
+                     "M4_ACTION1_ORIGINAL_DELIVERY_V1", "M4_COMPLETED1_REMAINING99_V1"):
+            value = dict(schema=R.OBSERVATION_SCHEMA, timing_policy=R.TIMING_POLICY,
+                         attempt_kind="retained_continuation", retained_mode=mode)
+            with self.subTest(mode=mode), self.assertRaisesRegex(R.Refused, "WATCHDOG_OBSERVATION_SCOPE"):
+                R.observation_plan(value)
+
+    def test_nonfinite_or_expired_deadline_refuses_before_io(self):
+        for deadline in (float('nan'),float('inf'),float('-inf'),True,time.monotonic()-1):
+            with self.subTest(deadline=deadline),self.assertRaisesRegex(R.Refused,'ABSOLUTE_DEADLINE'):
+                R.execute(Path('/unused'),deadline)
+
+    def test_real_preflight_timer_is_clamped_to_parent_deadline(self):
+        code='''import importlib.util,pathlib,time,json,sys
+s=importlib.util.spec_from_file_location('runner',sys.argv[1]);r=importlib.util.module_from_spec(s);s.loader.exec_module(r)
+def slow(*a):time.sleep(5)
+r.document=slow
+start=time.monotonic();exit=r.execute(pathlib.Path('/unused'),start+.25)
+print(json.dumps(dict(exit=exit,elapsed=time.monotonic()-start)))
+'''
+        got=subprocess.run([sys.executable,'-B','-c',code,str(ROOT/'scripts/cec-llwr-runner.py')],capture_output=True,timeout=3,check=True)
+        result=json.loads(got.stdout);self.assertEqual(result['exit'],1);self.assertLess(result['elapsed'],1.0)
+
+    def test_real_runner_preserves_parent_absolute_cap(self):
+        fixture=SimpleNamespace(make_case=make_case)
+        with tempfile.TemporaryDirectory(prefix='current-runner-',dir=ROOT/'.local') as tmp:
+            plan,out=fixture.make_case(Path(tmp)/'normal','normal')
+            cap=time.monotonic()+4
+            got=subprocess.run([sys.executable,'-B',str(ROOT/'scripts/cec-llwr-runner.py'),'execute','--plan',str(plan),
+                '--absolute-deadline',str(cap)],capture_output=True,timeout=5)
+            self.assertEqual(got.returncode,0,got.stderr.decode())
+            receipt=json.loads((out/'receipt.json').read_bytes())
+            self.assertEqual(receipt['overall_deadline_monotonic'],cap)
+            self.assertEqual(receipt['owned_remaining'],0);self.assertTrue(receipt['census_complete'])
+            self.assertLess(time.monotonic(),cap)
+
 
 
 for _case in CASES:

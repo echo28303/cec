@@ -83,9 +83,7 @@ pub enum PackedContent {
 impl PackedContent {
     pub fn pack(stream: &[u8], owner: &[u8]) -> Result<Self> {
         match stream.get(..9) {
-            Some(b"PNDRS12J\x01" | b"PNDRS12J\x02") => {
-                Ok(Self::Legacy(p1::PackedContent::pack(stream, owner)?))
-            }
+            Some(b"PNDRS12J\x02") => Ok(Self::Legacy(p1::PackedContent::pack(stream, owner)?)),
             Some(b"PNDRS12J\x03") => Ok(Self::New(p2::PackedContent::pack(stream, owner)?)),
             _ => Err(Error::Encoding),
         }
