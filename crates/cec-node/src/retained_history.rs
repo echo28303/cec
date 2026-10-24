@@ -1,18 +1,13 @@
 //! Read-only, SHA-pinned historical public checkpoint DATA over the existing API.
 //!
-//! Manifest schema `cec-retained-checkpoint-history-v1` (all fields mandatory;
-//! unknown fields refuse):
-//! ```json
-//! {"schema":"cec-retained-checkpoint-history-v1","archived_height":1,
-//!  "checkpoints":[{"height":1,"block_sha256":"<64 lowercase hex>","block_bytes":123,
-//!                  "commit_sha256":"<64 lowercase hex>","commit_bytes":456}]}
-//! ```
-//! A prospective direct native-result corpus uses schema
-//! `cec-retained-checkpoint-history-v2` with the additional mandatory field
-//! `"checkpoint_format":"cometbft_result_v1"`. Its block files contain the exact
-//! CometBFT ResultBlock object (`block_id`, `block`); commit files contain the
-//! exact ResultCommit object (`signed_header`, `canonical`). No auto-detection,
-//! wrapping or reserialization occurs. V1 remains RPC-envelope-only.
+//! The sole manifest schema is `cec-retained-checkpoint-history-v3`, with
+//! mandatory `archived_height`, `checkpoint_format` (`cometbft_rpc_v1` or
+//! `cometbft_result_v1`), and dense `checkpoints`. Each row binds height, exact
+//! block/commit byte counts and SHA-256 hashes, plus mandatory replay metadata:
+//! state_hash_hex, root_hex, tree_size and engine_block_hash_hex under `replay`.
+//! Capture these fields from committed checkpoint records, never infer them from
+//! a native header. Both native file shapes remain current upstream contracts;
+//! neither is a CEC response representation. Old manifests refuse explicitly.
 //!
 //! Rows are exactly the dense interval 1..=archived_height (at most 4096).
 //! Exact public JSON bytes reside beside the manifest as `block-1.json` and
@@ -24,9 +19,17 @@
 //! never a globally latest claim. Envelope checks are not consensus, signature,
 //! inclusion, replay or wallet authentication; the unchanged native verifier
 //! downstream must establish those facts. This module has no outward transport.
-use cec_api::{Code, Request, Response, Result};
+use cec_api::{
+    Code, Request, Response, Result,
+    checkpoints::{
+        Checkpoint, HEADER_BYTES, MAX_BLOCK, MAX_COMMIT, Operation, Page, Replay, checked_page_len,
+    },
+    http::ServerResponse,
+};
 use serde::Deserialize;
-use serde_json::{Map, Value, json};
+#[cfg(test)]
+use serde_json::json;
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, Metadata, OpenOptions},
@@ -39,54 +42,41 @@ use std::{
 pub const MAX_HEIGHT: u64 = 4096;
 pub const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_CORPUS_BYTES: usize = 256 * 1024 * 1024;
-const MAX_PAGE_BYTES: usize = 64 * 1024 * 1024;
-const METADATA_BYTES: usize = 64 * 1024;
-const MAX_PAIR_BYTES: usize = 48 * 1024 * 1024 - METADATA_BYTES;
-const PAGE_DATA_BYTES: usize = MAX_PAGE_BYTES - METADATA_BYTES;
 const O_NOFOLLOW: i32 = 0x20000; // Linux; same local-file policy as http_bench.
 
 #[derive(Deserialize)]
 #[serde(tag = "schema", deny_unknown_fields)]
 enum Manifest {
-    #[serde(rename = "cec-retained-checkpoint-history-v1")]
-    RpcV1 {
-        archived_height: u64,
-        checkpoints: Vec<Entry>,
-    },
-    #[serde(rename = "cec-retained-checkpoint-history-v2")]
-    DirectV2 {
-        checkpoint_format: DirectFormat,
+    #[serde(rename = "cec-retained-checkpoint-history-v3")]
+    Current {
+        checkpoint_format: CheckpointFormat,
         archived_height: u64,
         checkpoints: Vec<Entry>,
     },
 }
 #[derive(Clone, Copy, Deserialize)]
-enum DirectFormat {
+enum CheckpointFormat {
+    #[serde(rename = "cometbft_rpc_v1")]
+    RpcV1,
     #[serde(rename = "cometbft_result_v1")]
     CometBftResultV1,
 }
-#[derive(Clone, Copy)]
-enum CheckpointFormat {
-    RpcV1,
-    CometBftResultV1,
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplayMetadata {
+    state_hash_hex: String,
+    root_hex: String,
+    tree_size: u64,
+    engine_block_hash_hex: String,
 }
-impl Manifest {
-    fn into_parts(self) -> (CheckpointFormat, u64, Vec<Entry>) {
-        match self {
-            Self::RpcV1 {
-                archived_height,
-                checkpoints,
-            } => (CheckpointFormat::RpcV1, archived_height, checkpoints),
-            Self::DirectV2 {
-                checkpoint_format: DirectFormat::CometBftResultV1,
-                archived_height,
-                checkpoints,
-            } => (
-                CheckpointFormat::CometBftResultV1,
-                archived_height,
-                checkpoints,
-            ),
-        }
+impl ReplayMetadata {
+    fn checked(self) -> Result<Replay> {
+        Ok(Replay {
+            state_hash: cec_api::id(&self.state_hash_hex)?,
+            root: cec_api::id(&self.root_hex)?,
+            tree_size: self.tree_size,
+            engine_block_hash: cec_api::id(&self.engine_block_hash_hex)?,
+        })
     }
 }
 #[derive(Deserialize)]
@@ -97,6 +87,7 @@ struct Entry {
     block_bytes: usize,
     commit_sha256: String,
     commit_bytes: usize,
+    replay: ReplayMetadata,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -118,10 +109,6 @@ struct DirectBlock {
 struct DirectCommit {
     signed_header: Value,
     canonical: Value,
-}
-struct Checkpoint {
-    value: Value,
-    bytes: usize,
 }
 /// Loaded, immutable archive. Construct only through the hash-bound loader.
 #[derive(Clone)]
@@ -287,12 +274,6 @@ fn checkpoint_shape(raw: &[u8], height: u64, block: bool, format: CheckpointForm
 fn digest(raw: &[u8]) -> [u8; 32] {
     Sha256::digest(raw).into()
 }
-fn page_bytes(current: usize, next: usize) -> Option<usize> {
-    current
-        .checked_add(next)?
-        .checked_add(1)
-        .filter(|n| *n <= PAGE_DATA_BYTES)
-}
 /// Load only the exact caller-pinned public archive; never opens wallet/provider data.
 pub fn corpus(manifest_path: &Path, manifest_sha256: &[u8; 32]) -> Result<Corpus> {
     let owner = uid()?;
@@ -301,7 +282,11 @@ pub fn corpus(manifest_path: &Path, manifest_sha256: &[u8; 32]) -> Result<Corpus
         return Err(Code::InvalidProof);
     }
     let manifest: Manifest = serde_json::from_slice(&raw).map_err(|_| Code::Malformed)?;
-    let (format, archived_height, entries) = manifest.into_parts();
+    let Manifest::Current {
+        checkpoint_format: format,
+        archived_height,
+        checkpoints: entries,
+    } = manifest;
     if !(1..=MAX_HEIGHT).contains(&archived_height) || entries.len() != archived_height as usize {
         return Err(Code::Malformed);
     }
@@ -317,20 +302,21 @@ pub fn corpus(manifest_path: &Path, manifest_sha256: &[u8; 32]) -> Result<Corpus
         if row.height != i as u64 + 1
             || row.block_bytes == 0
             || row.commit_bytes == 0
-            || pair > MAX_PAIR_BYTES
+            || row.block_bytes > MAX_BLOCK
+            || row.commit_bytes > MAX_COMMIT
             || total > MAX_CORPUS_BYTES
         {
             return Err(Code::Malformed);
         }
         let block = read_file(
             &root.join(format!("block-{}.json", row.height)),
-            MAX_PAIR_BYTES,
+            MAX_BLOCK,
             Some(row.block_bytes),
             owner,
         )?;
         let commit = read_file(
             &root.join(format!("commit-{}.json", row.height)),
-            MAX_PAIR_BYTES,
+            MAX_COMMIT,
             Some(row.commit_bytes),
             owner,
         )?;
@@ -341,12 +327,13 @@ pub fn corpus(manifest_path: &Path, manifest_sha256: &[u8; 32]) -> Result<Corpus
         }
         checkpoint_shape(&block, row.height, true, format)?;
         checkpoint_shape(&commit, row.height, false, format)?;
-        let value = json!({"height":row.height,"block_json_b64":cec_api::encode(&block),"commit_json_b64":cec_api::encode(&commit)});
-        let bytes = serde_json::to_vec(&value)
-            .map_err(|_| Code::Malformed)?
-            .len();
-        page_bytes(0, bytes).ok_or(Code::Busy)?;
-        checkpoints.push(Checkpoint { value, bytes });
+        checked_page_len(HEADER_BYTES, block.len(), commit.len())?;
+        checkpoints.push(Checkpoint {
+            height: row.height,
+            block: block.into(),
+            commit: commit.into(),
+            replay: row.replay.checked()?,
+        });
     }
     Ok(Corpus {
         checkpoints: checkpoints.into(),
@@ -356,52 +343,46 @@ impl Corpus {
     pub fn archived_height(&self) -> u64 {
         self.checkpoints.len() as u64
     }
-    /// Ordinary API response; hashes and envelope shape never mint authentication.
-    pub fn handle(&self, request: Request) -> Response {
-        let value = match request {
-            Request::GetCheckpoint { height } => {
-                if height == 0 {
-                    Err(Code::Malformed)
-                } else if height > self.archived_height() {
-                    Err(Code::NotFound)
-                } else {
-                    self.checkpoints
-                        .get((height - 1) as usize)
-                        .map(|r| r.value.clone())
-                        .ok_or(Code::NotFound)
-                }
-            }
-            Request::StreamCheckpoints { from_height, limit } => self.page(from_height, limit),
-            _ => Err(Code::InvalidAuthorization),
+    /// Hash-bound public DATA; downstream verification establishes authentication.
+    pub fn handle(&self, request: Request) -> ServerResponse {
+        let Some(operation) = Operation::from_request(&request) else {
+            return ServerResponse::Json(Response::error(Code::InvalidAuthorization));
         };
-        match value {
-            Ok(v) => Response::success(v),
-            Err(code) => Response::error(code),
-        }
+        let result = operation.validate().and_then(|()| match operation {
+            Operation::Get { height } => self
+                .checkpoints
+                .get((height - 1) as usize)
+                .cloned()
+                .ok_or(Code::NotFound)
+                .map(Page::get),
+            Operation::Stream { from_height, limit } => self.page(from_height, limit),
+        });
+        ServerResponse::Checkpoints { operation, result }
     }
-    fn page(&self, from: u64, limit: u16) -> Result<Value> {
-        if from == 0 || !(1..=16).contains(&limit) {
-            return Err(Code::Malformed);
-        }
-        let mut values = Vec::new();
-        let mut bytes = 0;
+    fn page(&self, from: u64, limit: u16) -> Result<Page> {
+        let mut checkpoints = Vec::new();
+        let mut bytes = HEADER_BYTES;
         let mut next = from;
         for _ in 0..limit {
             if next > self.archived_height() {
                 break;
             }
             let row = &self.checkpoints[(next - 1) as usize];
-            let Some(total) = page_bytes(bytes, row.bytes) else {
-                if values.is_empty() {
+            let Ok(total) = checked_page_len(bytes, row.block.len(), row.commit.len()) else {
+                if checkpoints.is_empty() {
                     return Err(Code::Busy);
                 }
                 break;
             };
             bytes = total;
-            values.push(row.value.clone());
+            checkpoints.push(row.clone());
             next = next.checked_add(1).ok_or(Code::Malformed)?;
         }
-        Ok(json!({"checkpoints":values,"next_height":next,"tip_height":self.archived_height()}))
+        Ok(Page {
+            checkpoints,
+            next_height: next,
+            tip_height: self.archived_height(),
+        })
     }
     /// Fixed eight-connection, 4096-byte request budget; shared HTTP parser/cleanup.
     pub async fn serve(self, socket: &Path) -> Result<cec_api::http::UnixServer> {
@@ -449,14 +430,14 @@ mod tests {
                 let commit = serde_json::to_vec(&json!({"jsonrpc":"2.0","id":1,"result":{"signed_header":{"header":{"height":height.to_string()},"commit":{"height":height.to_string()}},"canonical":true}})).unwrap();
                 Self::put(&root.join(format!("block-{height}.json")), &block);
                 Self::put(&root.join(format!("commit-{height}.json")), &commit);
-                entries.push(json!({"height":height,"block_sha256":hex::encode(digest(&block)),"block_bytes":block.len(),"commit_sha256":hex::encode(digest(&commit)),"commit_bytes":commit.len()}));
+                entries.push(json!({"height":height,"block_sha256":hex::encode(digest(&block)),"block_bytes":block.len(),"commit_sha256":hex::encode(digest(&commit)),"commit_bytes":commit.len(),"replay":{"state_hash_hex":"01".repeat(32),"root_hex":"02".repeat(32),"tree_size":height,"engine_block_hash_hex":"03".repeat(32)}}));
                 if height == 1 {
                     first = block;
                 }
             }
             Self {
                 root,
-                manifest: json!({"schema":"cec-retained-checkpoint-history-v1","archived_height":2,"checkpoints":entries}),
+                manifest: json!({"schema":"cec-retained-checkpoint-history-v3","checkpoint_format":"cometbft_rpc_v1","archived_height":2,"checkpoints":entries}),
                 block: first,
             }
         }
@@ -482,6 +463,13 @@ mod tests {
     impl Drop for Fixture {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.root).unwrap();
+        }
+    }
+
+    fn page(response: ServerResponse) -> Result<Page> {
+        match response {
+            ServerResponse::Checkpoints { result, .. } => result,
+            _ => panic!("checkpoint operation must return binary"),
         }
     }
 
@@ -527,11 +515,10 @@ mod tests {
     }
 
     #[test]
-    fn explicit_v2_native_results_preserve_raw_bytes_and_refuse_format_mismatch() {
+    fn native_file_shapes_preserve_raw_bytes_and_refuse_format_mismatch() {
         let mut f = Fixture::new();
-        // V1 positive control remains the original RPC-only manifest/bytes.
+        // Current RPC-file positive control.
         assert!(f.load().is_ok());
-        f.manifest["schema"] = "cec-retained-checkpoint-history-v2".into();
         f.manifest["checkpoint_format"] = "cometbft_result_v1".into();
         assert!(matches!(f.load(), Err(Code::Malformed))); // No implicit unwrapping.
         let mut raw_pairs = Vec::new();
@@ -553,20 +540,14 @@ mod tests {
         }
         let loaded = f.load().unwrap();
         for (index, (block, commit)) in raw_pairs.iter().enumerate() {
-            let checkpoint = loaded
-                .handle(Request::GetCheckpoint {
-                    height: index as u64 + 1,
-                })
-                .into_result()
-                .unwrap();
-            assert_eq!(
-                &cec_api::decode(checkpoint["block_json_b64"].as_str().unwrap(), 4096).unwrap(),
-                block
-            );
-            assert_eq!(
-                &cec_api::decode(checkpoint["commit_json_b64"].as_str().unwrap(), 4096).unwrap(),
-                commit
-            );
+            let checkpoint = page(loaded.handle(Request::GetCheckpoint {
+                height: index as u64 + 1,
+            }))
+            .unwrap()
+            .checkpoints
+            .remove(0);
+            assert_eq!(checkpoint.block.as_ref(), block);
+            assert_eq!(checkpoint.commit.as_ref(), commit);
         }
         f.manifest["checkpoint_format"] = "unknown".into();
         assert!(matches!(f.load(), Err(Code::Malformed)));
@@ -576,7 +557,7 @@ mod tests {
             .remove("checkpoint_format");
         assert!(matches!(f.load(), Err(Code::Malformed)));
         f.manifest["schema"] = "cec-retained-checkpoint-history-v1".into();
-        assert!(matches!(f.load(), Err(Code::Malformed))); // V1 still refuses direct results.
+        assert!(matches!(f.load(), Err(Code::Malformed))); // Unsupported manifest, never converted.
         assert!(
             checkpoint_shape(&raw_pairs[0].0, 2, true, CheckpointFormat::CometBftResultV1).is_err()
         );
@@ -601,51 +582,43 @@ mod tests {
     }
 
     #[test]
-    fn historical_handler_keeps_exact_raw_data_and_refuses_other_operations() {
-        let f = Fixture::new();
+    fn historical_handler_keeps_exact_raw_data_and_mandatory_replay() {
+        let mut f = Fixture::new();
         let loaded = f.load().unwrap();
-        let checkpoint = loaded
-            .handle(Request::GetCheckpoint { height: 1 })
-            .into_result()
-            .unwrap();
+        let checkpoint = page(loaded.handle(Request::GetCheckpoint { height: 1 }))
+            .unwrap()
+            .checkpoints
+            .remove(0);
+        assert_eq!(checkpoint.block.as_ref(), f.block);
+        assert_eq!(checkpoint.replay.state_hash, [1; 32]);
+        assert_eq!(checkpoint.replay.tree_size, 1);
+        let streamed = page(loaded.handle(Request::StreamCheckpoints {
+            from_height: 1,
+            limit: 16,
+        }))
+        .unwrap();
         assert_eq!(
-            cec_api::decode(checkpoint["block_json_b64"].as_str().unwrap(), 4096).unwrap(),
-            f.block
+            (
+                streamed.tip_height,
+                streamed.next_height,
+                streamed.checkpoints.len()
+            ),
+            (2, 3, 2)
         );
-        assert_eq!(checkpoint.as_object().unwrap().len(), 3); // No replay or expected-state input.
-        let page = loaded
-            .handle(Request::StreamCheckpoints {
-                from_height: 1,
-                limit: 16,
-            })
-            .into_result()
-            .unwrap();
-        assert_eq!(page["tip_height"], 2);
-        assert_eq!(page["next_height"], 3);
-        assert_eq!(page["checkpoints"].as_array().unwrap().len(), 2);
-        let end = loaded
-            .handle(Request::StreamCheckpoints {
-                from_height: 3,
-                limit: 1,
-            })
-            .into_result()
-            .unwrap();
-        assert!(end["checkpoints"].as_array().unwrap().is_empty());
-        assert_eq!(end["tip_height"], 2);
+        let end = page(loaded.handle(Request::StreamCheckpoints {
+            from_height: 3,
+            limit: 1,
+        }))
+        .unwrap();
+        assert!(end.checkpoints.is_empty());
+        assert_eq!(end.tip_height, 2);
         assert_eq!(
-            loaded
-                .handle(Request::GetCheckpoint { height: u64::MAX })
-                .into_result(),
+            page(loaded.handle(Request::GetCheckpoint { height: u64::MAX })),
             Err(Code::NotFound)
         );
-        for (from, limit) in [(0, 1), (1, 0), (1, 17)] {
+        for (from_height, limit) in [(0, 1), (1, 0), (1, 17)] {
             assert_eq!(
-                loaded
-                    .handle(Request::StreamCheckpoints {
-                        from_height: from,
-                        limit
-                    })
-                    .into_result(),
+                page(loaded.handle(Request::StreamCheckpoints { from_height, limit })),
                 Err(Code::Malformed)
             );
         }
@@ -656,23 +629,33 @@ mod tests {
                 payment_b64: "private-input-refused".into(),
             },
         ] {
-            assert_eq!(
-                loaded.handle(request).into_result(),
-                Err(Code::InvalidAuthorization)
-            );
+            let ServerResponse::Json(response) = loaded.handle(request) else {
+                panic!("noncheckpoint");
+            };
+            assert_eq!(response.into_result(), Err(Code::InvalidAuthorization));
         }
-        // No request reopens a file or follows a changed path after successful load.
         fs::remove_file(f.root.join("block-1.json")).unwrap();
         assert_eq!(
-            loaded
-                .handle(Request::GetCheckpoint { height: 1 })
-                .into_result()
-                .unwrap(),
+            page(loaded.handle(Request::GetCheckpoint { height: 1 }))
+                .unwrap()
+                .checkpoints[0],
             checkpoint
         );
-        assert_eq!(page_bytes(PAGE_DATA_BYTES - 2, 1), Some(PAGE_DATA_BYTES));
-        assert_eq!(page_bytes(PAGE_DATA_BYTES - 1, 1), None);
-        assert_eq!(page_bytes(usize::MAX, 1), None);
+        // Missing committed metadata or old schemas fail during manifest decoding,
+        // before the now-missing public file is opened.
+        f.manifest["checkpoints"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("replay");
+        assert!(matches!(f.load(), Err(Code::Malformed)));
+        for schema in [
+            "cec-retained-checkpoint-history-v1",
+            "cec-retained-checkpoint-history-v2",
+            "unknown",
+        ] {
+            f.manifest["schema"] = schema.into();
+            assert!(matches!(f.load(), Err(Code::Malformed)));
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -699,17 +682,23 @@ mod tests {
             .unwrap();
         assert!(raw.starts_with(b"HTTP/1.1 200 OK\r\n"));
         let at = raw.windows(4).position(|s| s == b"\r\n\r\n").unwrap() + 4;
-        let response: Response = serde_json::from_slice(&raw[at..]).unwrap();
-        let page = response.into_result().unwrap();
-        assert_eq!(page["tip_height"], 2);
-        assert_eq!(
-            cec_api::decode(
-                page["checkpoints"][0]["block_json_b64"].as_str().unwrap(),
-                4096
-            )
-            .unwrap(),
-            f.block
+        assert!(
+            std::str::from_utf8(&raw[..at])
+                .unwrap()
+                .to_lowercase()
+                .contains(cec_api::checkpoints::MEDIA_TYPE)
         );
+        let page = cec_api::checkpoints::decode(
+            raw[at..].to_vec().into(),
+            Operation::Stream {
+                from_height: 1,
+                limit: 2,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(page.tip_height, 2);
+        assert_eq!(page.checkpoints[0].block.as_ref(), f.block);
         server.shutdown().await;
         assert!(!socket.exists());
     }

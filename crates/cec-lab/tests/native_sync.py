@@ -24,7 +24,7 @@ import uuid
 ROOT = Path(os.environ.get('CEC_LAB_REPOSITORY', str(Path(__file__).resolve().parents[3]))).resolve()
 os.environ['CEC_LAB_REPOSITORY'] = str(ROOT)
 sys.dont_write_bytecode = True
-DRIVER = '87066a7e9c67f9752b9c95dc06107d6d8fd9a676fb811a2ffa8f144c981b19b6'
+DRIVER = 'c18f2b4b35230296005707da690566fc63a036779bb801cf578604b22909145b'
 COLD = '8f797eaeed98895c945c2214356028f3811a932a43355b0c7fd6f0c0e4f3ecbf'
 OWNERSHIP = 'fe154c72a155595d13bd7331ff58c5b95b442192cf74eb9f6ea37e95feeecd1c'
 COMMANDS = '23e013b192672be5b6e57eba1cd6c047dc0f40fbeb1761a7877368266c7b7b17'
@@ -283,11 +283,19 @@ class Experiment:
         require(self.call_bytes <= 128 * 1024 * 1024, 'HTTP_TOTAL_BYTE_BOUND')
         self.cold.write_new(self.directory / f'http-{self.calls:04}.raw', raw)
         self.budget.remaining()
+        if not native and self.run.lab.checkpoints.is_checkpoint(payload):
+            return self.run.lab.checkpoints.decode(raw,payload,response.headers),raw
         return json.loads(raw, object_pairs_hook=pairs), raw
 
     def api(self, operator, payload, expected_error=None):
         value, _ = self.http(operator['api_address'], payload,
                              16 * 1024 * 1024 if payload['operation'] == 'get_checkpoint' else 65536, native=False)
+        if self.run.lab.checkpoints.is_checkpoint(payload):
+            if expected_error is not None:
+                require(value.code == expected_error,'EXPECTED_API_REFUSAL')
+                return value
+            page=value.require_page()
+            return page.checkpoints[0] if payload['operation']=='get_checkpoint' else page
         require(isinstance(value, dict) and set(value) == {'ok', 'data', 'code'}, 'API_ENVELOPE')
         if expected_error is not None:
             require(value['ok'] is False and value['data'] is None and value['code'] == expected_error,
@@ -531,14 +539,13 @@ class Experiment:
         for current in range(1, height + 1):
             self.healthy_processes()
             last = self.api(operator, {'operation': 'get_checkpoint', 'height': current})
-            require(last.get('height') == current and isinstance(last.get('replay'), dict), 'COMMITTED_CHECKPOINT_CONTEXT')
-            for field, kind in [('block_json_b64', 'block'), ('commit_json_b64', 'commit')]:
-                raw = base64.b64decode(last[field], validate=True)
-                require(raw and len(raw) <= 16 * 1024 * 1024 and base64.b64encode(raw).decode() == last[field], 'SIGNED_HISTORY_ENCODING')
+            require(last.height == current,'COMMITTED_CHECKPOINT_CONTEXT')
+            for raw,kind in [(last.block,'block'),(last.commit,'commit')]:
+                require(raw and len(raw)<=16*1024*1024,'SIGNED_HISTORY_BYTES')
                 self.history_bytes += len(raw)
                 require(self.history_bytes <= 64 * 1024 * 1024, 'SIGNED_HISTORY_TOTAL_BOUND')
                 self.cold.write_new(directory / f'{kind}-{current}.json', raw)
-        return directory, last['replay']
+        return directory,last.replay
 
     def first_payment(self):
         operator = self.target if self.run.manifest['mode'] == 'cec' else self.healthy[0]
@@ -573,7 +580,9 @@ class Experiment:
         self.first_history, self.first_checkpoint = history, checkpoint
         self.first_checkpoint_height = height
         return {'included': included, 'retained_artifact_sha256': self.old_artifacts,
-                'hint_response_sha256': self.hints, 'checkpoint': checkpoint}
+                'hint_response_sha256': self.hints, 'checkpoint': {
+                    'state_hash_hex':checkpoint.state_hash.hex(),'root_hex':checkpoint.root.hex(),
+                    'tree_size':checkpoint.tree_size,'engine_block_hash_hex':checkpoint.engine_block_hash.hex()}}
 
     def prepare_respend(self):
         self.second = self.fixture('prepare', sender=self.seed['recipient'], recipient=self.seed['respend_recipient'],
@@ -582,7 +591,7 @@ class Experiment:
             history_height=self.first_checkpoint_height, received_tx_id_hex=self.first['tx_id_hex'],
             received_request_file=str(self.directory / 'first-request.json'))
         require(self.second['received_output_consumed'] is True and self.second['native_payment_verified'] is True
-                and self.second['anchor_hex'] == self.first_checkpoint['root_hex']
+                and self.second['anchor_hex'] == self.first_checkpoint.root.hex()
                 and self.second['anchor_hex'] != self.first['anchor_hex'], 'EXACT_RECEIVED_OUTPUT_AND_MISSING_ROOT')
         return self.second
 
@@ -652,7 +661,7 @@ class Experiment:
             health = self.health(self.target, may_be_unready=True)
             if health['ready'] and health['height'] >= self.first_checkpoint_height:
                 checkpoint = self.api(self.target, {'operation': 'get_checkpoint', 'height': self.first_checkpoint_height})
-                require(checkpoint['replay'] == self.first_checkpoint, 'ACTUAL_ABCI_COMMIT_ROOT_AND_HASH_CATCHUP')
+                require(checkpoint.replay == self.first_checkpoint, 'ACTUAL_ABCI_COMMIT_ROOT_AND_HASH_CATCHUP')
                 break
             require(time.monotonic() - start < 60, 'ORIGINAL_COORDINATOR_CYCLE_BOUND')
             time.sleep(0.25)
@@ -663,7 +672,7 @@ class Experiment:
         summary = {'ticket': joined, 'same_process': self.engine_identity, 'new_session_observed': True,
                    'block_sync_before_routes_restored': True, 'duration_seconds': time.monotonic() - start,
                    'native_transfer': transfer,
-                   'caught_up_checkpoint': checkpoint['replay']}
+                   'caught_up_checkpoint': {'state_hash_hex':checkpoint.replay.state_hash.hex(),'root_hex':checkpoint.replay.root.hex(),'tree_size':checkpoint.replay.tree_size,'engine_block_hash_hex':checkpoint.replay.engine_block_hash.hex()}}
         self.save('native-catchup-events.json', summary)
         require(self.retained_artifacts('after') == self.old_artifacts, 'OLD_CEC_ARTIFACTS_CHANGED_AFTER_SYNC')
         return summary
@@ -690,8 +699,10 @@ class Experiment:
         for operator in self.operators:
             history, expected = self.collect_history(operator, self.final_height, operator['operator_id'] + '-final')
             replay = self.fixture('replay', history_directory=str(history), history_height=self.final_height)
-            require(all(replay['ledger'][key] == expected[key] for key in ['state_hash_hex', 'root_hex', 'tree_size'])
-                    and replay['native_tip_hex'] == expected['engine_block_hash_hex'], 'SIGNED_REPLAY_NODE_HASH')
+            require(replay['ledger']['state_hash_hex'] == expected.state_hash.hex()
+                    and replay['ledger']['root_hex'] == expected.root.hex()
+                    and replay['ledger']['tree_size'] == expected.tree_size
+                    and replay['native_tip_hex'] == expected.engine_block_hash.hex(), 'SIGNED_REPLAY_NODE_HASH')
             results.append(replay)
         require(all(value == results[0] for value in results), 'N4_SIGNED_REPLAY_DISAGREEMENT')
         self.replay_result = results[0]

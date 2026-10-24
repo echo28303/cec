@@ -52,7 +52,7 @@ F01_INSPECTOR_QUALIFICATION_SHA256 = '04b98c8179dc9d96752518c824a6c5ce1da2e6eae8
 F01_CLIENT_QUALIFICATION_SHA256 = '7a82c353299a6e90764bbe9d5e6b21723d408da506fdfc5e23b4028fd53bb3ec'
 # Exact reviewed and tested source bytes; never learned from runtime input.
 ENTRY_DEPENDENCIES = {
-    'ironwood-native-namespace-smoke.py':'46a206e1c68a7dc1721c082e43d722da2b436eb1d87f55808248f289835a974e',
+    'ironwood-native-namespace-smoke.py':'718cd72424f6665c11909ad7282ec66a3e6e91293fd89912cbed0ee202770408',
     'cec-formed-withholding-client.py':'ed460f82ef4cae495567fb40e59febb2ffd6f2e46e39405fb08169ed14a531f6',
 }
 S = None
@@ -2448,6 +2448,8 @@ class NativeCoordinator:
         need(role in ROLES and type(self.client) is ReadOnlyClient, 'F01_COORDINATOR_CLIENT')
         self.phases.active.assert_held(self.run)
         raw = self.client.request(self.endpoints[role]['api'],body,deadline_ns=until)
+        if body.get('operation') == 'get_checkpoint':
+            return S.mod('lab').checkpoints.decode_frame(raw,body),raw
         value = S.parsed(raw,READONLY_RESPONSE_MAX)
         fields(value,'ok code data')
         need(type(value['ok']) is bool, 'F01_COORDINATOR_RESPONSE')
@@ -2455,6 +2457,8 @@ class NativeCoordinator:
 
     def data(self, role, body, until):
         value,raw = self.query(role,body,until)
+        if body.get('operation') == 'get_checkpoint':
+            return value.require_page().checkpoints[0],raw
         need(value['ok'] is True and value['code'] is None and type(value['data']) is dict,
              'F01_COORDINATOR_RESPONSE')
         return value['data'],raw
@@ -2617,13 +2621,12 @@ class NativeCoordinator:
         need(integer(height,1,4096), 'F01_COORDINATOR_CHECKPOINT')
         if height not in cache:
             value,_ = self.data(role,{'operation':'get_checkpoint','height':height},until)
-            need(type(value.get('height')) is int and value['height'] == height
-                 and type(value.get('replay')) is dict, 'F01_COORDINATOR_CHECKPOINT')
-            block = coordinator_b64(value.get('block_json_b64'),16*1024**2)
-            commit = coordinator_b64(value.get('commit_json_b64'),4*1024**2)
+            need(value.height == height,'F01_COORDINATOR_CHECKPOINT')
+            block,commit=value.block,value.commit
+            need(len(block)<=16*1024**2 and len(commit)<=4*1024**2,'F01_COORDINATOR_CHECKPOINT_BOUND')
             self.history_bytes += len(block)+len(commit)
             need(self.history_bytes <= 256*1024**2, 'F01_COORDINATOR_HISTORY_BOUND')
-            cache[height] = (block,commit,value['replay'])
+            cache[height] = (block,commit,value.replay)
         return cache[height]
 
     def capture_live_tail(self, until):
@@ -2662,7 +2665,9 @@ class NativeCoordinator:
                 former_new_file(S,dest/f'commit-{height}.json',commit)
                 need(S.now_ns() < until, 'F01_COORDINATOR_HISTORY_DEADLINE')
             rows[role] = replay
-        self.stages[scope] = {'heights':dict(heights),'replay':rows}
+        self.stages[scope] = {'heights':dict(heights),'replay':{role:{
+            'state_hash_hex':r.state_hash.hex(),'root_hex':r.root.hex(),'tree_size':r.tree_size,
+            'engine_block_hash_hex':r.engine_block_hash.hex()} for role,r in rows.items()}}
         return rows
 
     def receive(self, until):
@@ -2850,9 +2855,9 @@ class NativeCoordinator:
                 replay = self.history[row['operator']][value['signed_height']][2]
                 need(row['checkpoint_height'] == value['checkpoint_height']
                      and row['checkpoint_index'] == value['checkpoint_index']
-                     and row['state_hash_hex'] == replay['state_hash_hex']
-                     and row['native_tip_hex'] == replay['engine_block_hash_hex']
-                     and value['root_hex'] == replay['root_hex'] and value['tree_size'] == replay['tree_size'],
+                     and row['state_hash_hex'] == replay.state_hash.hex()
+                     and row['native_tip_hex'] == replay.engine_block_hash.hex()
+                     and value['root_hex'] == replay.root.hex() and value['tree_size'] == replay.tree_size,
                      'F01_COORDINATOR_INCLUSION_REPLAY')
         else:
             seed = self.fixture.seed
@@ -2997,10 +3002,10 @@ def coordinator_replay(value, inclusion, checkpoint, genesis):
          and value['height'] == inclusion['signed_height']
          and type(value['verified_blocks']) is int and value['verified_blocks'] == value['height']
          and value['engine_genesis_sha256'] == genesis
-         and value['root_hex'] == inclusion['root_hex'] == checkpoint['root_hex']
-         and type(value['tree_size']) is int and value['tree_size'] == inclusion['tree_size'] == checkpoint['tree_size'] == 4
-         and value['state_hash_hex'] == checkpoint['state_hash_hex']
-         and value['native_tip_hex'] == checkpoint['engine_block_hash_hex']
+         and value['root_hex'] == inclusion['root_hex'] == checkpoint.root.hex()
+         and type(value['tree_size']) is int and value['tree_size'] == inclusion['tree_size'] == checkpoint.tree_size == 4
+         and value['state_hash_hex'] == checkpoint.state_hash.hex()
+         and value['native_tip_hex'] == checkpoint.engine_block_hash.hex()
          and all(digest(value[k]) for k in ('root_hex','state_hash_hex','native_tip_hex','engine_genesis_sha256'))
          and integer(value['spent_count'],0,2**64-1)
          # cec_lab::replay emits ledger u128 totals as canonical decimal strings.

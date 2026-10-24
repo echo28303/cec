@@ -18,7 +18,7 @@
     "tools/engine-observer/main.go": "1dbc9cbf83c36451655637a55e76a6a03be8b45184157a232fb986cb467ece18",
     "tools/engine-observer/main_test.go": "c2421d12ab8d0a840e435965c35768e6c7bdbf88c9090042fbb7e2baba535878",
     "tools/engine-observer/llwr_suffix_test.go": "9b52bdd7ce10d2bcf0ba4ee4a9a68e296d28ef6f694d75c0c11804fa8fd3f063",
-    "tools/engine-observer/llwr_history_fixture_test.go": "5e6a78ba98cb6b4316408da3e0b23da55eb2c77d31a452bc6822bcf0893a9e1a",
+    "tools/engine-observer/llwr_history_fixture_test.go": "e88f2a1937afb42a98b95d728d45bb12c8b47651c0ea4f33b41cd96a7d220c56",
     "tools/engine-observer/llwr_competing_prefix_test.go": "93d87c36a1537f5a75a31482e58f9c5e7fcf08540c67d4ab004bea899b3d7e24",
     "tools/engine-observer/consensus_time_test.go": "00654eec1d61ad8eff2472daf3fa3bd649621e03d007652dbf03feed6e2f856d"
   },

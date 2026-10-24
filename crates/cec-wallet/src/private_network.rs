@@ -532,7 +532,7 @@ impl CheckedSelection {
         max_response: usize,
         timeout: Duration,
         deadline: Instant,
-    ) -> cec_api::Result<cec_api::checkpoints::DecodeOutcome> {
+    ) -> cec_api::Result<cec_api::checkpoints::Decoded> {
         let deadline = self.request_deadline(timeout, deadline)?;
         cec_api::http::post_checkpoints_blocking_private_until(
             &self.socks,
@@ -541,7 +541,6 @@ impl CheckedSelection {
             max_response,
             timeout,
             deadline,
-            false,
         )
     }
 }

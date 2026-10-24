@@ -1,6 +1,8 @@
 //! Focused wallet snapshot ordering regressions. The signed-history case is
 //! explicitly ignored because it needs a separately reviewed public fixture.
 use super::*;
+#[path = "../../test-support/checkpoint_records.rs"]
+mod checkpoint_records;
 use std::{
     fs::{self, OpenOptions},
     io::{Read, Write},
@@ -292,39 +294,54 @@ fn request_body(stream: &mut TcpStream) -> std::io::Result<Option<Vec<u8>>> {
 fn server_response(
     body: &[u8],
     network: &serde_json::Value,
-    checkpoints: &[CheckpointBytes],
+    checkpoints: &[cec_api::checkpoints::Checkpoint],
     tip: u64,
-) -> Vec<u8> {
+) -> (&'static str, Vec<u8>) {
     let request = serde_json::from_slice::<cec_api::Request>(body);
+    if let Ok(request) = &request {
+        if let Some(operation) = cec_api::checkpoints::Operation::from_request(request) {
+            let result = operation.validate().and_then(|()| {
+                let cec_api::checkpoints::Operation::Stream {
+                    from_height,
+                    limit: 1,
+                } = operation
+                else {
+                    return Err(cec_api::Code::Malformed);
+                };
+                let checkpoints = if from_height <= tip {
+                    vec![checkpoints[(from_height - 1) as usize].clone()]
+                } else {
+                    vec![]
+                };
+                Ok(cec_api::checkpoints::Page {
+                    next_height: from_height + u64::from(!checkpoints.is_empty()),
+                    checkpoints,
+                    tip_height: tip,
+                })
+            });
+            return (
+                cec_api::checkpoints::MEDIA_TYPE,
+                fixed(
+                    cec_api::checkpoints::encode(operation, result),
+                    "W07_SNAPSHOT_CHECKPOINT_RESPONSE",
+                ),
+            );
+        }
+    }
     let response = match request {
         Ok(cec_api::Request::GetNetwork) => cec_api::Response::success(network.clone()),
-        Ok(cec_api::Request::StreamCheckpoints { from_height, limit }) if limit == 1 => {
-            let checkpoints = if (1..=tip).contains(&from_height) {
-                let item = &checkpoints[(from_height - 1) as usize];
-                vec![json!({"height":from_height,
-                    "block_json_b64":cec_api::encode(&item.block),
-                    "commit_json_b64":cec_api::encode(&item.commit)})]
-            } else {
-                Vec::new()
-            };
-            let next_height = if checkpoints.is_empty() {
-                from_height
-            } else {
-                from_height + 1
-            };
-            cec_api::Response::success(json!({"checkpoints":checkpoints,
-                "next_height":next_height,
-                "tip_height":tip}))
-        }
         _ => cec_api::Response::error(cec_api::Code::Malformed),
     };
-    fixed(serde_json::to_vec(&response), "W07_SNAPSHOT_HTTP_RESPONSE")
+    (
+        "application/json",
+        fixed(serde_json::to_vec(&response), "W07_SNAPSHOT_HTTP_RESPONSE"),
+    )
 }
 
 impl TipServer {
     fn start(
         network: serde_json::Value,
-        checkpoints: Arc<Vec<CheckpointBytes>>,
+        checkpoints: Arc<Vec<cec_api::checkpoints::Checkpoint>>,
         initial_tip: u64,
     ) -> Self {
         let listener = fixed(TcpListener::bind("127.0.0.1:0"), "W07_SNAPSHOT_API_BIND");
@@ -339,14 +356,14 @@ impl TipServer {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         if let Ok(Some(body)) = request_body(&mut stream) {
-                            let response = server_response(
+                            let (media, response) = server_response(
                                 &body,
                                 &network,
                                 &checkpoints,
                                 server_tip.load(Ordering::Acquire),
                             );
                             let header = format!(
-                                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                                "HTTP/1.1 200 OK\r\ncontent-type: {media}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                                 response.len()
                             );
                             let _ = stream.write_all(header.as_bytes());
@@ -643,7 +660,22 @@ fn w07_after_warmup_checks_replace_stale_snapshot_and_allow_monotonic_replay() {
     private_dir(&config_dir);
     private_dir(&request_dir);
     private_dir(&owner_dir);
-    let checkpoints = Arc::new(checkpoints);
+    let current = fixed(
+        checkpoint_records::verified_records(
+            &genesis,
+            &fixture.native_observer,
+            &fixture.engine_genesis_file,
+            &fixture.history_dir,
+            checkpoints.len() as u64,
+            Instant::now() + Duration::from_secs(300),
+        ),
+        "W07_SNAPSHOT_CURRENT_METADATA",
+    );
+    for (old, new) in checkpoints.iter().zip(&current) {
+        assert_eq!(old.block, new.block.as_ref());
+        assert_eq!(old.commit, new.commit.as_ref());
+    }
+    let checkpoints = Arc::new(current);
     let network = network_data(&genesis, &profile);
     let origin = Instant::now();
     let mut servers = Vec::new();

@@ -45,8 +45,8 @@ BINARIES = {
     "helper": "3b3219ad0ceb314f2bb0823cfaf0000aebfae57c2621e084727bed252fb2cf79",
 }
 SOURCE_PINS = {
-    "crates/cec-lab/tests/native_sync.py": "6cd2436b0da057811f64249ebfefd2aed22e12bba52a41cf1225afbff10f8b46",
-    "crates/cec-lab/tests/native_sync_negative.py": "dfadccf24ac3861a0f1dabbf56467b3226aa8b252fdce93a4ff06899ba918ed8",
+    "crates/cec-lab/tests/native_sync.py": "16e94c4b35bc1a8b8d4a8cd64112bf07339e2d389b26f209710183c3f80ab513",
+    "crates/cec-lab/tests/native_sync_negative.py": "9361f6946665a5a4d78b63b14299b1dc4950125c91d0f9d55734a3d06e47537e",
     "crates/cec-lab/tests/native_sync_proxy.py": "3475bd0924f70a05639b7db988888594232b95e18e420633adc27b9ba6d4d319",
     "crates/cec-lab/tests/cold_backup.py": "8f797eaeed98895c945c2214356028f3811a932a43355b0c7fd6f0c0e4f3ecbf",
     "crates/cec-lab/tests/native_history_faults.py": "fe154c72a155595d13bd7331ff58c5b95b442192cf74eb9f6ea37e95feeecd1c",

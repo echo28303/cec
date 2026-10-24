@@ -414,7 +414,7 @@ impl Node {
             json!({"tx_id_hex":hex::encode(tx),"status":name,"receipt_b64":if receipt.is_empty(){None}else{Some(cec_api::encode(&receipt))},"checkpoint_height":checkpoint,"last_error":failure}),
         )
     }
-    async fn checkpoint(self: &Arc<Self>, height: u64) -> Result<engine::Checkpoint> {
+    async fn checkpoint(self: &Arc<Self>, height: u64) -> Result<cec_api::checkpoints::Checkpoint> {
         let record = self
             .read(move |node| {
                 let head = node.writer.committed_head().map_err(error::store)?;
@@ -432,10 +432,11 @@ impl Node {
                 Ok(record)
             })
             .await?;
-        self.engine
-            .checkpoint_sized(height)
+        Ok(self
+            .engine
+            .checkpoint_raw(height)
             .await?
-            .with_replay(&record)
+            .with_replay(&record))
     }
     async fn checkpoint_operation(
         self: &Arc<Self>,
@@ -443,7 +444,7 @@ impl Node {
     ) -> Result<cec_api::checkpoints::Page> {
         use cec_api::checkpoints::{Operation, Page};
         match operation {
-            Operation::Get { height } => Ok(Page::get(self.checkpoint(height).await?.into_raw())),
+            Operation::Get { height } => Ok(Page::get(self.checkpoint(height).await?)),
             Operation::Stream { from_height, limit } => {
                 if from_height == 0 || limit == 0 || limit > 16 {
                     return Err(Code::Malformed);
@@ -451,10 +452,8 @@ impl Node {
                 let tip = self
                     .read(|node| Ok(node.writer.committed_head().map_err(error::store)?.height))
                     .await?;
-                engine::checkpoint_page_raw(from_height, limit, tip, |height| {
-                    self.checkpoint(height)
-                })
-                .await
+                engine::checkpoint_page(from_height, limit, tip, |height| self.checkpoint(height))
+                    .await
             }
         }
     }
@@ -518,14 +517,7 @@ impl Node {
                     json!({"tx_id_hex":tx_id_hex,"kind":kind,"artifact_b64":cec_api::encode(&artifact)}),
                 )
             }
-            Request::GetCheckpoint { height } => {
-                let operation=cec_api::checkpoints::Operation::Get {height};
-                self.checkpoint_operation(operation).await?.into_json(operation)
-            }
-            Request::StreamCheckpoints { from_height, limit } => {
-                let operation=cec_api::checkpoints::Operation::Stream {from_height,limit};
-                self.checkpoint_operation(operation).await?.into_json(operation)
-            }
+            Request::GetCheckpoint { .. } | Request::StreamCheckpoints { .. } => Err(Code::Malformed),
             Request::GetHealth => self.read(|node| {
                 // One bounded writer read keeps the retained-payment census,
                 // checkpoint and durable sequence coherent. Its lock is
@@ -595,38 +587,29 @@ impl Node {
             }
         }
     }
-    pub async fn api_negotiated(
+    pub async fn api(
         self: Arc<Self>,
         request: Request,
         authorization: Option<String>,
-        representation: cec_api::checkpoints::Representation,
-    ) -> cec_api::http::NegotiatedResponse {
-        use cec_api::{
-            checkpoints::{Operation, Representation},
-            http::NegotiatedResponse,
-        };
-        if representation == Representation::Binary {
-            if let Some(operation) = Operation::from_request(&request) {
-                let result = match self.require_network_admission() {
-                    Ok(()) => self.checkpoint_operation(operation).await,
-                    Err(code) => Err(code),
-                };
-                if result.is_err() {
-                    self.metrics.rejected.fetch_add(1, Ordering::Relaxed);
-                }
-                return NegotiatedResponse::Checkpoints { operation, result };
+    ) -> cec_api::http::ServerResponse {
+        use cec_api::{checkpoints::Operation, http::ServerResponse};
+        if let Some(operation) = Operation::from_request(&request) {
+            let result = match self.require_network_admission() {
+                Ok(()) => self.checkpoint_operation(operation).await,
+                Err(code) => Err(code),
+            };
+            if result.is_err() {
+                self.metrics.rejected.fetch_add(1, Ordering::Relaxed);
             }
+            return ServerResponse::Checkpoints { operation, result };
         }
-        NegotiatedResponse::Json(self.api(request, authorization).await)
-    }
-    pub async fn api(self: Arc<Self>, request: Request, authorization: Option<String>) -> Response {
-        match self.operation(request, authorization).await {
-            Ok(v) => Response::success(v),
+        ServerResponse::Json(match self.operation(request, authorization).await {
+            Ok(value) => Response::success(value),
             Err(code) => {
                 self.metrics.rejected.fetch_add(1, Ordering::Relaxed);
                 Response::error(code)
             }
-        }
+        })
     }
 }
 
@@ -672,4 +655,12 @@ fn pndr_evaluation_descriptor_never_authorizes_node_consumers() {
     ] {
         assert!(serde_json::from_slice::<cec_api::Request>(raw).is_err());
     }
+}
+
+#[cfg(test)]
+fn assert_json_response(response: cec_api::http::ServerResponse) -> cec_api::Response {
+    let cec_api::http::ServerResponse::Json(response) = response else {
+        panic!("non-checkpoint operation returned checkpoint data");
+    };
+    response
 }

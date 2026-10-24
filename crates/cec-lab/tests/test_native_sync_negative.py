@@ -1,4 +1,5 @@
 """Finite synthetic negative-runner regressions; no native engine or signer."""
+import checkpoint_fixture as CF
 from contextlib import contextmanager
 import base64
 import hashlib
@@ -157,12 +158,19 @@ class ReadObservationTests(unittest.TestCase):
             response = Mock()
             response.__enter__ = Mock(return_value=response)
             response.__exit__ = Mock(return_value=False)
-            response.read.return_value = json.dumps(value).encode()
+            operation = json.loads(request.data)
+            if CF.cp.is_checkpoint(operation):
+                response.headers = [('Content-Type', CF.cp.MEDIA_TYPE)]
+                response.read.return_value = (value if type(value) is bytes else
+                    CF.frame(operation, [value]) if isinstance(value, CF.cp.Checkpoint) else
+                    CF.frame(operation, code=value['code']))
+            else:
+                response.read.return_value = json.dumps(value).encode()
             e.http_responses.append(response)
             return response
 
         e.run = SimpleNamespace(manifest={'mode': 'cec', 'config_hash_hex': '22' * 32, 'profile_id_hex': '33' * 32},
-            lab=SimpleNamespace(OPENER=SimpleNamespace(open=Mock(side_effect=open_response))))
+            lab=SimpleNamespace(checkpoints=CF.cp,OPENER=SimpleNamespace(open=Mock(side_effect=open_response))))
         return e, now, writes, requests
 
     @staticmethod
@@ -185,11 +193,8 @@ class ReadObservationTests(unittest.TestCase):
     @staticmethod
     def checkpoint_response(height=2):
         # These bytes test only bounded HTTP collection, not signed replay.
-        return {'ok': True, 'code': None, 'data': {
-            'height': height, 'block_json_b64': base64.b64encode(b'{"public":"synthetic block"}').decode(),
-            'commit_json_b64': base64.b64encode(b'{"public":"synthetic commit"}').decode(),
-            'replay': {'state_hash_hex': '55' * 32, 'root_hex': '66' * 32, 'tree_size': 4,
-                       'engine_block_hash_hex': '77' * 32}}}
+        return CF.checkpoint(height,b'{"public":"synthetic block"}',b'{"public":"synthetic commit"}',
+                             CF.replay('5','6',4,'7'))
 
     @contextmanager
     def clock(self, now):
@@ -349,9 +354,9 @@ class ReadObservationTests(unittest.TestCase):
 
     def catchup_fixture(self, *, bad_checkpoint=False, changed_artifact=False):
         checkpoint = self.checkpoint_response()
-        expected = dict(checkpoint['data']['replay'])
+        expected = checkpoint.replay
         if bad_checkpoint:
-            checkpoint['data']['replay']['root_hex'] = '99' * 32
+            checkpoint = checkpoint._replace(replay=checkpoint.replay._replace(root=bytes.fromhex('99'*32)))
         artifacts = [self.artifact_response(kind) for kind in runner.ARTIFACTS]
         if changed_artifact:
             artifacts[0] = self.artifact_response('payment', b'other public synthetic bytes')
@@ -384,7 +389,9 @@ class ReadObservationTests(unittest.TestCase):
                         self.assertNotIn('probe-ordinary-catchup.json', writes)
                     else:
                         value = e.catchup(cleanup=False)
-                        self.assertEqual(value['caught_up_checkpoint'], e.first_checkpoint)
+                        self.assertEqual(value['caught_up_checkpoint'], dict(state_hash_hex=e.first_checkpoint.state_hash.hex(),
+                            root_hex=e.first_checkpoint.root.hex(),tree_size=e.first_checkpoint.tree_size,
+                            engine_block_hash_hex=e.first_checkpoint.engine_block_hash.hex()))
                         self.assertIn('probe-ordinary-catchup.json', writes)
                         self.assertEqual(e.probe_retry['code'], 'UNKNOWN_ANCHOR')
                         self.assertLess(e.probe_retry['completion_after_trigger_seconds'], 60)
@@ -401,7 +408,7 @@ class ReadObservationTests(unittest.TestCase):
             with self.clock(now):
                 directory, last = e.collect_history(e.target, 2, 'component')
             self.assertEqual(directory, e.directory / 'history-component')
-            self.assertEqual(last, self.checkpoint_response(2)['data']['replay'])
+            self.assertEqual(last, self.checkpoint_response(2).replay)
         self.assertEqual(len(requests), 4)
         self.assertEqual([request['height'] for request, _ in requests], [1, 1, 2, 2])
         self.assertEqual(set(name for name in writes if not name.startswith('http-')),
@@ -411,10 +418,12 @@ class ReadObservationTests(unittest.TestCase):
         self.assertEqual(e.history_bytes, sum(len(writes[name]) for name in writes if not name.startswith('http-')))
 
     def test_checkpoint_collection_wrong_height_or_encoding_is_not_retried(self):
-        for field, value in [('height', 3), ('block_json_b64', '!invalid'), ('commit_json_b64', '')]:
-            with self.subTest(field=field):
-                response = self.checkpoint_response(1)
-                response['data'][field] = value
+        valid = CF.frame({'operation':'get_checkpoint'}, [self.checkpoint_response(1)])
+        invalid = (CF.frame({'operation':'get_checkpoint'}, [self.checkpoint_response(3)]),
+                   valid[:-1], valid+b'x',
+                   CF.frame({'operation':'get_checkpoint'}, [self.checkpoint_response(1)._replace(commit=b'')]))
+        for response in invalid:
+            with self.subTest(length=len(response)):
                 e, now, _writes, requests = self.fixture([self.BUSY, response])
                 e.healthy_processes = Mock()
                 with tempfile.TemporaryDirectory(prefix='cec-public-read-checkpoint-reject-') as name:
@@ -433,7 +442,7 @@ class ReadObservationTests(unittest.TestCase):
             with self.subTest(operation=operation):
                 e, now, _writes, requests = self.fixture([self.BUSY, reply])
                 with self.clock(now):
-                    self.assertEqual(e.api(e.target, {'operation': operation, **fields}), reply['data'])
+                    self.assertEqual(e.api(e.target, {'operation': operation, **fields}), reply if operation=='get_checkpoint' else reply['data'])
                 self.assertEqual(len(requests), 2)
                 for response in e.http_responses:
                     response.read.assert_called_once_with(limit + 1)

@@ -1,14 +1,13 @@
-//! Negotiated checkpoint DATA. Neither representation authenticates native files.
-use crate::{Code, Request, Response, Result};
+//! Current checkpoint DATA. Native files still require independent authentication.
+use crate::{Code, Request, Result};
 use bytes::Bytes;
-use serde::Deserialize;
-use serde_json::{Value, json};
 
 pub const MEDIA_TYPE: &str = "application/vnd.cec.checkpoints.v1+octet-stream";
-pub const ACCEPT: &str = "application/vnd.cec.checkpoints.v1+octet-stream, application/json;q=0.5";
 pub const MAX_BODY: usize = 64 * 1024 * 1024;
 pub const MAX_BLOCK: usize = 48 * 1024 * 1024;
 pub const MAX_COMMIT: usize = 4 * 1024 * 1024;
+pub const HEADER_BYTES: usize = 32;
+pub const RECORD_BYTES: usize = 120;
 const MAGIC: &[u8; 8] = b"CECCHK1\0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,28 +48,12 @@ pub struct Replay {
     pub tree_size: u64,
     pub engine_block_hash: [u8; 32],
 }
-impl Replay {
-    pub fn json(&self) -> Value {
-        json!({"state_hash_hex":hex::encode(self.state_hash),"root_hex":hex::encode(self.root),"tree_size":self.tree_size,"engine_block_hash_hex":hex::encode(self.engine_block_hash)})
-    }
-}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Checkpoint {
     pub height: u64,
     pub block: Bytes,
     pub commit: Bytes,
-    // Engine's public pre-replay JSON facade and legacy fixtures may omit this.
-    // Binary encoding always requires the serving node's replay metadata.
-    pub replay: Option<Replay>,
-}
-impl Checkpoint {
-    pub fn into_json(self) -> Value {
-        let mut value = json!({"height":self.height,"block_json_b64":crate::encode(&self.block),"commit_json_b64":crate::encode(&self.commit)});
-        if let Some(replay) = self.replay {
-            value["replay"] = replay.json();
-        }
-        value
-    }
+    pub replay: Replay,
 }
 #[derive(Debug, PartialEq, Eq)]
 pub struct Page {
@@ -86,21 +69,8 @@ impl Page {
             tip_height: 0,
         }
     }
-    pub fn into_json(self, operation: Operation) -> Result<Value> {
-        validate_page(&self, operation)?;
-        Ok(match operation {
-            Operation::Get { .. } => self
-                .checkpoints
-                .into_iter()
-                .next()
-                .ok_or(Code::Malformed)?
-                .into_json(),
-            Operation::Stream { .. } => {
-                json!({"checkpoints":self.checkpoints.into_iter().map(Checkpoint::into_json).collect::<Vec<_>>(),"next_height":self.next_height,"tip_height":self.tip_height})
-            }
-        })
-    }
 }
+
 fn validate_page(page: &Page, operation: Operation) -> Result<()> {
     operation.validate()?;
     match operation {
@@ -134,6 +104,19 @@ fn validate_page(page: &Page, operation: Operation) -> Result<()> {
     Ok(())
 }
 
+/// Exact current page admission, shared by serving and bounded serialization.
+pub fn checked_page_len(current: usize, block: usize, commit: usize) -> Result<usize> {
+    if block > MAX_BLOCK || commit > MAX_COMMIT {
+        return Err(Code::Busy);
+    }
+    current
+        .checked_add(RECORD_BYTES)
+        .and_then(|n| n.checked_add(block))
+        .and_then(|n| n.checked_add(commit))
+        .filter(|n| *n <= MAX_BODY)
+        .ok_or(Code::Busy)
+}
+
 pub fn encode(operation: Operation, response: Result<Page>) -> Result<Vec<u8>> {
     let (status, code, count, next, tip, size) = match &response {
         Err(code) => (1, *code as u16, 0, 0, 0, 32),
@@ -141,15 +124,7 @@ pub fn encode(operation: Operation, response: Result<Page>) -> Result<Vec<u8>> {
             validate_page(page, operation)?;
             let mut size = 32usize;
             for record in &page.checkpoints {
-                if record.replay.is_none() {
-                    return Err(Code::Malformed);
-                }
-                size = size
-                    .checked_add(120)
-                    .and_then(|n| n.checked_add(record.block.len()))
-                    .and_then(|n| n.checked_add(record.commit.len()))
-                    .filter(|n| *n <= MAX_BODY)
-                    .ok_or(Code::Busy)?;
+                size = checked_page_len(size, record.block.len(), record.commit.len())?;
             }
             (
                 0,
@@ -171,7 +146,7 @@ pub fn encode(operation: Operation, response: Result<Page>) -> Result<Vec<u8>> {
     out.extend_from_slice(&tip.to_be_bytes());
     if let Ok(page) = response {
         for record in page.checkpoints {
-            let replay = record.replay.ok_or(Code::Malformed)?;
+            let replay = record.replay;
             out.extend_from_slice(&record.height.to_be_bytes());
             out.extend_from_slice(
                 &u32::try_from(record.block.len())
@@ -255,12 +230,12 @@ pub fn decode(raw: Bytes, operation: Operation) -> Result<Result<Page>> {
             height: u64::from_be_bytes(prefix[..8].try_into().unwrap()),
             block: raw.slice(end..block_end),
             commit: raw.slice(block_end..commit_end),
-            replay: Some(Replay {
+            replay: Replay {
                 state_hash: prefix[16..48].try_into().unwrap(),
                 root: prefix[48..80].try_into().unwrap(),
                 tree_size: u64::from_be_bytes(prefix[80..88].try_into().unwrap()),
                 engine_block_hash: prefix[88..120].try_into().unwrap(),
-            }),
+            },
         });
         position = commit_end;
     }
@@ -276,140 +251,25 @@ pub fn decode(raw: Bytes, operation: Operation) -> Result<Result<Page>> {
     Ok(Ok(page))
 }
 
-#[derive(Deserialize)]
-struct LegacyReplay {
-    state_hash_hex: String,
-    root_hex: String,
-    tree_size: u64,
-    engine_block_hash_hex: String,
-}
-#[derive(Deserialize)]
-struct LegacyCheckpoint {
-    height: u64,
-    block_json_b64: String,
-    commit_json_b64: String,
-    replay: Option<LegacyReplay>,
-}
-#[derive(Deserialize)]
-struct LegacyPage {
-    checkpoints: Vec<LegacyCheckpoint>,
-    next_height: u64,
-    tip_height: u64,
-}
-fn from_legacy(record: LegacyCheckpoint) -> Result<Checkpoint> {
-    Ok(Checkpoint {
-        height: record.height,
-        block: crate::decode(&record.block_json_b64, MAX_BLOCK)?.into(),
-        commit: crate::decode(&record.commit_json_b64, MAX_COMMIT)?.into(),
-        replay: record
-            .replay
-            .map(|r| {
-                Ok(Replay {
-                    state_hash: crate::id(&r.state_hash_hex)?,
-                    root: crate::id(&r.root_hex)?,
-                    tree_size: r.tree_size,
-                    engine_block_hash: crate::id(&r.engine_block_hash_hex)?,
-                })
-            })
-            .transpose()?,
-    })
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Representation {
-    Json,
-    Binary,
-}
+/// Counts only fully decoded current responses, including application errors.
 #[derive(Debug)]
 pub struct Decoded {
     pub result: Result<Page>,
-    pub representation: Representation,
-    pub binary_body_bytes: usize,
-    pub legacy_data_json_bytes: usize,
+    pub body_bytes: usize,
 }
-#[derive(Debug)]
-pub struct DecodeFailure {
-    pub code: Code,
-    /// Preserve legacy data observations made before malformed page refusal.
-    pub legacy_data_json_bytes: usize,
+pub fn decode_response(raw: Bytes, operation: Operation) -> Result<Decoded> {
+    let body_bytes = raw.len();
+    let result = decode(raw, operation)?;
+    Ok(Decoded { result, body_bytes })
 }
-pub type DecodeOutcome = std::result::Result<Decoded, DecodeFailure>;
-/// Decode exactly one already bounded response according to validated headers.
-pub fn decode_response(
-    raw: Bytes,
-    representation: Representation,
-    operation: Operation,
-    require_binary: bool,
-) -> DecodeOutcome {
-    let mut legacy_data_json_bytes = 0;
-    let decoded = (|| -> Result<Decoded> {
-        if raw.len() > MAX_BODY || (require_binary && representation != Representation::Binary) {
-            return Err(Code::Malformed);
-        }
-        let result = match representation {
-            Representation::Binary => decode(raw.clone(), operation)?,
-            Representation::Json => {
-                let response: Response =
-                    serde_json::from_slice(&raw).map_err(|_| Code::Malformed)?;
-                match (response.ok, response.code, response.data) {
-                    (false, Some(code), None) => Err(code),
-                    (true, None, Some(data)) => {
-                        // Existing legacy metric: compact data JSON, never HTTP bytes.
-                        legacy_data_json_bytes = serde_json::to_vec(&data)
-                            .map_err(|_| Code::Malformed)?
-                            .len();
-                        let page = match operation {
-                            Operation::Get { .. } => Page::get(from_legacy(
-                                serde_json::from_value(data).map_err(|_| Code::Malformed)?,
-                            )?),
-                            Operation::Stream { .. } => {
-                                let legacy: LegacyPage =
-                                    serde_json::from_value(data).map_err(|_| Code::Malformed)?;
-                                if legacy.checkpoints.len() > 16 {
-                                    return Err(Code::Malformed);
-                                }
-                                Page {
-                                    checkpoints: legacy
-                                        .checkpoints
-                                        .into_iter()
-                                        .map(from_legacy)
-                                        .collect::<Result<_>>()?,
-                                    next_height: legacy.next_height,
-                                    tip_height: legacy.tip_height,
-                                }
-                            }
-                        };
-                        validate_page(&page, operation)?;
-                        Ok(page)
-                    }
-                    _ => return Err(Code::Malformed),
-                }
-            }
-        };
-        Ok(Decoded {
-            result,
-            representation,
-            binary_body_bytes: if representation == Representation::Binary {
-                raw.len()
-            } else {
-                0
-            },
-            legacy_data_json_bytes,
-        })
-    })();
-    decoded.map_err(|code| DecodeFailure {
-        code,
-        legacy_data_json_bytes,
-    })
-}
-
-pub(crate) fn response_representation(headers: &hyper::HeaderMap) -> Result<Representation> {
+pub(crate) fn validate_response_headers(headers: &hyper::HeaderMap) -> Result<()> {
     let mut values = headers.get_all(hyper::header::CONTENT_TYPE).iter();
     let content = values
         .next()
         .ok_or(Code::Malformed)?
         .to_str()
         .map_err(|_| Code::Malformed)?;
-    if values.next().is_some() {
+    if values.next().is_some() || !content.trim().eq_ignore_ascii_case(MEDIA_TYPE) {
         return Err(Code::Malformed);
     }
     for encoding in headers.get_all(hyper::header::CONTENT_ENCODING) {
@@ -422,90 +282,7 @@ pub(crate) fn response_representation(headers: &hyper::HeaderMap) -> Result<Repr
             return Err(Code::Malformed);
         }
     }
-    let mut parts = content.split(';');
-    let media = parts.next().unwrap().trim();
-    if media.eq_ignore_ascii_case(MEDIA_TYPE) {
-        if parts.next().is_some() {
-            return Err(Code::Malformed);
-        }
-        return Ok(Representation::Binary);
-    }
-    if !media.eq_ignore_ascii_case("application/json") {
-        return Err(Code::Malformed);
-    }
-    if let Some(parameter) = parts.next() {
-        let (name, value) = parameter.trim().split_once('=').ok_or(Code::Malformed)?;
-        if !name.trim().eq_ignore_ascii_case("charset")
-            || !value.trim().eq_ignore_ascii_case("utf-8")
-            || parts.next().is_some()
-        {
-            return Err(Code::Malformed);
-        }
-    }
-    Ok(Representation::Json)
-}
-fn quality(value: &str) -> Option<u16> {
-    let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
-    if fraction.len() > 3 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let tail = if fraction.is_empty() {
-        0
-    } else {
-        fraction.parse::<u16>().ok()? * 10u16.pow(3 - fraction.len() as u32)
-    };
-    match whole {
-        "0" => Some(tail),
-        "1" if tail == 0 => Some(1000),
-        _ => None,
-    }
-}
-/// Wildcards never opt in. Malformed/ambiguous binary preferences stay JSON.
-pub(crate) fn negotiate(headers: &hyper::HeaderMap) -> Representation {
-    let mut binary = None;
-    let mut json_quality = None;
-    for header in headers.get_all(hyper::header::ACCEPT) {
-        let Ok(value) = header.to_str() else {
-            return Representation::Json;
-        };
-        for item in value.split(',') {
-            let mut parts = item.trim().split(';');
-            let media = parts.next().unwrap().trim();
-            if !media.eq_ignore_ascii_case(MEDIA_TYPE)
-                && !media.eq_ignore_ascii_case("application/json")
-            {
-                continue;
-            }
-            let mut q = 1000;
-            let mut seen = false;
-            for parameter in parts {
-                let Some((name, value)) = parameter.trim().split_once('=') else {
-                    return Representation::Json;
-                };
-                if seen || !name.trim().eq_ignore_ascii_case("q") {
-                    return Representation::Json;
-                }
-                let Some(parsed) = quality(value.trim()) else {
-                    return Representation::Json;
-                };
-                q = parsed;
-                seen = true;
-            }
-            let slot = if media.eq_ignore_ascii_case(MEDIA_TYPE) {
-                &mut binary
-            } else {
-                &mut json_quality
-            };
-            if slot.replace(q).is_some() {
-                return Representation::Json;
-            }
-        }
-    }
-    if binary.is_some_and(|q| q > 0 && q >= json_quality.unwrap_or(0)) {
-        Representation::Binary
-    } else {
-        Representation::Json
-    }
+    Ok(())
 }
 
 #[cfg(test)]

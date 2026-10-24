@@ -3,77 +3,103 @@ fn page() -> checkpoints::Page {
         height: 7,
         block: Bytes::from_static(b" \n{\"result\":{}}\n"),
         commit: Bytes::from_static(b"{\"result\": {}} "),
-        replay: Some(checkpoints::Replay {
+        replay: checkpoints::Replay {
             state_hash: [1; 32],
             root: [2; 32],
             tree_size: 3,
             engine_block_hash: [4; 32],
-        }),
+        },
     })
 }
-fn handler(request: Request, representation: Representation) -> NegotiatedResponse {
-    let operation = Operation::from_request(&request).unwrap();
-    match representation {
-        Representation::Binary => NegotiatedResponse::Checkpoints {
-            operation,
-            result: Ok(page()),
-        },
-        Representation::Json => {
-            NegotiatedResponse::Json(Response::success(page().into_json(operation).unwrap()))
+fn handler(request: Request) -> ServerResponse {
+    match Operation::from_request(&request) {
+        Some(operation) => {
+            let result = operation.validate().and_then(|()| match operation {
+                Operation::Get { height: 7 } => Ok(page()),
+                _ => Err(Code::NotFound),
+            });
+            ServerResponse::Checkpoints { operation, result }
         }
+        None => ServerResponse::Json(Response::success(serde_json::json!({"current_json":true}))),
     }
 }
 #[tokio::test]
-async fn checkpoint_mixed_versions_share_one_tcp_response() {
-    let server = serve_negotiated(
+async fn checkpoint_operations_ignore_accept_and_always_return_binary() {
+    let server = serve(
         "127.0.0.1:0".parse().unwrap(),
         1024,
         2,
-        |request, _, representation| async move { handler(request, representation) },
+        |request, _| async move { handler(request) },
     )
     .await
     .unwrap();
-    let request = Request::GetCheckpoint { height: 7 };
-    let binary = post_checkpoints(
+    for accept in [
+        None,
+        Some("application/json"),
+        Some("*/*"),
+        Some("application/vnd.cec.checkpoints.v1+octet-stream;q=0"),
+        Some("invalid; q=broken"),
+    ] {
+        for (height, want) in [
+            (7, None),
+            (8, Some(Code::NotFound)),
+            (0, Some(Code::Malformed)),
+        ] {
+            let stream = TcpStream::connect(server.address).await.unwrap();
+            let (mut sender, connection) =
+                hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                    .await
+                    .unwrap();
+            let _connection = AbortConnection(tokio::spawn(connection));
+            let mut request = hyper::Request::post("/v0")
+                .header("host", "local")
+                .header("connection", "close");
+            if let Some(value) = accept {
+                request = request.header("accept", value);
+            }
+            let request = request
+                .body(Full::new(Bytes::from(
+                    serde_json::to_vec(&Request::GetCheckpoint { height }).unwrap(),
+                )))
+                .unwrap();
+            let response = sender.send_request(request).await.unwrap();
+            checkpoints::validate_response_headers(response.headers()).unwrap();
+            let body = Limited::new(response.into_body(), 1024)
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes();
+            let decoded = checkpoints::decode_response(body, Operation::Get { height }).unwrap();
+            match want {
+                Some(code) => {
+                    assert_eq!(decoded.result, Err(code));
+                    assert_eq!(decoded.body_bytes, 32);
+                }
+                None => assert_eq!(decoded.result.unwrap(), page()),
+            }
+        }
+    }
+    let current = post_checkpoints(
         server.address,
-        &request,
+        &Request::GetCheckpoint { height: 7 },
         1024,
         Duration::from_secs(2),
-        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(current.result.unwrap(), page());
+    let json = post(
+        server.address,
+        &Request::GetNetwork,
+        1024,
+        Duration::from_secs(2),
     )
     .await
     .unwrap()
+    .into_result()
     .unwrap();
-    assert_eq!(binary.representation, Representation::Binary);
-    assert_eq!(binary.result.unwrap(), page());
-    let legacy = post(server.address, &request, 1024, Duration::from_secs(2))
-        .await
-        .unwrap()
-        .into_result()
-        .unwrap();
-    assert_eq!(
-        legacy,
-        page().into_json(Operation::Get { height: 7 }).unwrap()
-    );
+    assert_eq!(json["current_json"], true);
     server.shutdown().await;
-    let old = serve("127.0.0.1:0".parse().unwrap(), 1024, 1, |_, _| async {
-        Response::success(page().into_json(Operation::Get { height: 7 }).unwrap())
-    })
-    .await
-    .unwrap();
-    let legacy = post_checkpoints(old.address, &request, 1024, Duration::from_secs(2), false)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(legacy.representation, Representation::Json);
-    assert_eq!(legacy.result.unwrap(), page());
-    assert!(
-        post_checkpoints(old.address, &request, 1024, Duration::from_secs(2), true)
-            .await
-            .unwrap()
-            .is_err()
-    );
-    old.shutdown().await;
 }
 #[tokio::test]
 async fn checkpoint_bad_media_frames_and_redirect_never_retry() {
@@ -113,7 +139,7 @@ async fn checkpoint_bad_media_frames_and_redirect_never_retry() {
                 assert!(n > 0 && raw.len() + n <= 4096);
                 raw.extend_from_slice(&next[..n]);
             }
-            assert!(String::from_utf8_lossy(&raw).contains(checkpoints::ACCEPT));
+            assert!(String::from_utf8_lossy(&raw).contains(checkpoints::MEDIA_TYPE));
             let header = format!(
                 "HTTP/1.1 {status}\r\n{headers}Connection: close\r\nContent-Length: {}\r\n\r\n",
                 body.len()
@@ -126,10 +152,9 @@ async fn checkpoint_bad_media_frames_and_redirect_never_retry() {
             &Request::GetCheckpoint { height: 7 },
             1024,
             Duration::from_secs(2),
-            false,
         );
         let (result, ()) = tokio::join!(request, peer);
-        assert!(!matches!(result, Ok(Ok(_))));
+        assert!(result.is_err());
         assert!(
             tokio::time::timeout(Duration::from_millis(20), listener.accept())
                 .await
@@ -138,14 +163,12 @@ async fn checkpoint_bad_media_frames_and_redirect_never_retry() {
     }
 }
 #[tokio::test]
-async fn checkpoint_actual_unix_listener_uses_same_negotiation_and_caps() {
+async fn checkpoint_actual_unix_listener_uses_current_format_and_caps() {
     let fixture = PrivateFixture::new();
     let path = fixture.root.join("api");
-    let server = serve_unix_negotiated(&path, 1024, 1, |request, _, representation| async move {
-        handler(request, representation)
-    })
-    .await
-    .unwrap();
+    let server = serve_unix(&path, 1024, 1, |request, _| async move { handler(request) })
+        .await
+        .unwrap();
     let stream = tokio::net::UnixStream::connect(&path).await.unwrap();
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
@@ -154,13 +177,13 @@ async fn checkpoint_actual_unix_listener_uses_same_negotiation_and_caps() {
     let body = serde_json::to_vec(&Request::GetCheckpoint { height: 7 }).unwrap();
     let request = hyper::Request::post("/v0")
         .header("host", "local")
-        .header("accept", checkpoints::ACCEPT)
+        .header("accept", checkpoints::MEDIA_TYPE)
         .body(Full::new(Bytes::from(body)))
         .unwrap();
     let response = sender.send_request(request).await.unwrap();
     assert_eq!(
-        checkpoints::response_representation(response.headers()),
-        Ok(Representation::Binary)
+        checkpoints::validate_response_headers(response.headers()),
+        Ok(())
     );
     let body = Limited::new(response.into_body(), 1024)
         .collect()
@@ -190,7 +213,6 @@ async fn checkpoint_private_same_route_media_and_original_deadline() {
                 1024,
                 Duration::from_secs(2),
                 Instant::now() + Duration::from_secs(5),
-                false,
             )
         });
         let mut stream = component_socks(&fixture.listener).await;
@@ -202,7 +224,7 @@ async fn checkpoint_private_same_route_media_and_original_deadline() {
             raw.extend_from_slice(&next[..n]);
         }
         assert!(raw.starts_with(b"POST /v0 HTTP/1.1\r\n"));
-        assert!(String::from_utf8_lossy(&raw).contains(checkpoints::ACCEPT));
+        assert!(String::from_utf8_lossy(&raw).contains(checkpoints::MEDIA_TYPE));
         let mut body = checkpoints::encode(Operation::Get { height: 7 }, Ok(page())).unwrap();
         if malformed {
             body[0] ^= 1;
@@ -215,7 +237,7 @@ async fn checkpoint_private_same_route_media_and_original_deadline() {
         stream.write_all(header.as_bytes()).await.unwrap();
         stream.write_all(&body).await.unwrap();
         drop(stream);
-        let result = client.await.unwrap().unwrap();
+        let result = client.await.unwrap();
         if malformed {
             assert!(result.is_err());
         } else {
@@ -236,7 +258,6 @@ async fn checkpoint_private_same_route_media_and_original_deadline() {
                 1024,
                 Duration::from_secs(2),
                 Instant::now(),
-                false,
             )
         })
         .await

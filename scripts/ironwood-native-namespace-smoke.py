@@ -34,7 +34,8 @@ import types
 REPO = Path('/media/echo/WD4TB1/privacy_coin/cec')
 SELF = Path(__file__).resolve()
 PINS = {
-    'cec-lab': '16e641c2d65a60dd2878b2840ed78592296fb8c3150c4631ad2d923650998c9b',
+    'cec_checkpoints.py': '3d58d33cc8c0ee276108649a6cb0948e4923b662303904f83fe4cd9b653b3d32',
+    'cec-lab': 'c18f2b4b35230296005707da690566fc63a036779bb801cf578604b22909145b',
     'cec_artifacts.py': 'b01c0eb41dd1c6c3d7a493efb6d9e006f8d9783930231dd62027b230c1a4596e',
     'cec-net-topology.py': '1b4cf72e020f7201b8d086f065336539df1fb3ea1c938f4d69af2022f07b92fb',
     'cec-net-routing.py': '4c430aed5a380acdcdc482ae1a8064b437bafe5eff816813bf9fc40a549418d1',
@@ -55,7 +56,7 @@ MAX_JSON = 64 * 1024**2
 MAX_HISTORY = 1024 * 1024**2
 MAX_BLOCK_JSON = 48 * 1024**2
 MAX_COMMIT_JSON = 4 * 1024**2
-MAX_CHECKPOINT_JSON = MAX_BLOCK_JSON - 64 * 1024
+MAX_CHECKPOINT_RESPONSE = 64 * 1024**2
 RESULT_LIMIT, LOG_LIMIT, TOTAL_LOG_LIMIT = 64 * 1024**2, 16 * 1024**2, 256 * 1024**2
 CHILD_LIMIT = 384
 WORK_SECONDS, STOP_SECONDS = 1000, 45
@@ -493,6 +494,8 @@ def qualified_build(value, manifest):
          and build.get('driver_sha256') == PINS['cec-lab'] and type(build.get('source_files')) is dict,
          'QUALIFIED_BUILD_SCHEMA')
     need(build['source_files'].get('scripts/cec-lab') == PINS['cec-lab'], 'BUILD_EMBEDDED_DRIVER')
+    need(build['source_files'].get('scripts/cec_checkpoints.py') == PINS['cec_checkpoints.py'],
+         'BUILD_CHECKPOINT_HELPER')
     for label in ('node', 'wallet', 'generator'):
         binary_name = {'node': 'cec-node', 'wallet': 'cec-wallet', 'generator': 'cec-lab'}[label]
         record = build['binary_files'][binary_name]
@@ -1780,6 +1783,21 @@ def _request_http(address, operation, until, maximum, raw_envelope):
                         offset = index + 4
                 if offset is not None and len(incoming) >= offset + length:
                     need(len(incoming) == offset + length, 'HTTP_TRAILING_BYTES')
+                    if operation['operation'] == 'get_checkpoint':
+                        helper = mod('lab').checkpoints
+                        headers = [line.split(':',1) for line in bytes(incoming[:offset-4]).decode('ascii').split('\r\n')[1:]]
+                        try:
+                            decoded = helper.decode(bytes(incoming[offset:]),operation,headers)
+                        except ValueError:
+                            raise Failure('API_CHECKPOINT_MALFORMED') from None
+                        need(time.monotonic() < until,'API_DEADLINE')
+                        if raw_envelope:
+                            need(decoded.code is None or decoded.code in ('BUSY','UNAVAILABLE','NOT_READY'),'API_REJECTED')
+                            return bytes(incoming[offset:])
+                        if decoded.code in ('BUSY','UNAVAILABLE','NOT_READY'):
+                            raise Failure('API_'+decoded.code)
+                        need(decoded.code is None,'API_REJECTED')
+                        return decoded.page.checkpoints[0]
                     result = parsed(bytes(incoming[offset:]), maximum)
                     need(time.monotonic() < until, 'API_DEADLINE')
                     need(type(result) is dict and set(result) == {'ok', 'code', 'data'}, 'API_ENVELOPE')
@@ -2061,22 +2079,13 @@ def fresh_node_heads(run, daemon_items, *, info_transport=None):
 
 
 def checkpoint_parts(checkpoint, height):
-    """Decode the coherent native JSON envelope before retaining any part."""
-    need(type(checkpoint) is dict and type(checkpoint.get('height')) is int
-         and checkpoint['height'] == height, 'CHECKPOINT_SEQUENCE')
-    parts, total = [], 0
-    for field, label, bound in (('block_json_b64', 'block', MAX_BLOCK_JSON),
-                                ('commit_json_b64', 'commit', MAX_COMMIT_JSON)):
-        value = checkpoint[field]
-        need(type(value) is str and len(value) <= 4 * ((bound + 2) // 3), 'CHECKPOINT_BASE64_BOUND')
-        try:
-            raw = base64.b64decode(value, validate=True)
-        except ValueError:
-            raise Failure('CHECKPOINT_BASE64') from None
-        need(base64.b64encode(raw).decode() == value and 0 < len(raw) <= bound, 'CHECKPOINT_BYTES')
-        total += len(raw)
-        need(total <= MAX_CHECKPOINT_JSON, 'CHECKPOINT_COMBINED_BOUND')
-        parts.append((label, raw, bound))
+    """Retain exact native files after the sole current frame was decoded."""
+    need(checkpoint.height == height, 'CHECKPOINT_SEQUENCE')
+    parts = []
+    for raw,label,bound in ((checkpoint.block,'block',MAX_BLOCK_JSON),
+                            (checkpoint.commit,'commit',MAX_COMMIT_JSON)):
+        need(type(raw) is bytes and 0 < len(raw) <= bound,'CHECKPOINT_BYTES')
+        parts.append((label,raw,bound))
     return parts
 
 
@@ -2087,11 +2096,11 @@ def replay_summary(summary, checkpoint, genesis):
          and type(summary['height']) is int and summary['height'] == 2
          and type(summary['verified_blocks']) is int and summary['verified_blocks'] == 2
          and summary['engine_genesis_sha256'] == genesis, 'SIGNED_H2_REPLAY_SCOPE')
-    need(type(checkpoint) is dict and checkpoint.get('height') == 2 and type(checkpoint.get('replay')) is dict,
-         'H2_CHECKPOINT')
-    for key in ('state_hash_hex', 'root_hex', 'tree_size'):
-        need(summary[key] == checkpoint['replay'].get(key), 'SIGNED_H2_NODE_DISAGREEMENT')
-    need(summary['native_tip_hex'] == checkpoint['replay'].get('engine_block_hash_hex'), 'SIGNED_H2_NATIVE_ID')
+    need(checkpoint.height == 2, 'H2_CHECKPOINT')
+    need(summary['state_hash_hex'] == checkpoint.replay.state_hash.hex()
+         and summary['root_hex'] == checkpoint.replay.root.hex()
+         and summary['tree_size'] == checkpoint.replay.tree_size,'SIGNED_H2_NODE_DISAGREEMENT')
+    need(summary['native_tip_hex'] == checkpoint.replay.engine_block_hash.hex(),'SIGNED_H2_NATIVE_ID')
     need(all(hexdigest(summary[key]) for key in ('state_hash_hex', 'root_hex', 'native_tip_hex'))
          and integer(summary['tree_size'], 0, 2**32), 'SIGNED_H2_ENCODING')
     return {key: summary[key] for key in ('status', 'height', 'verified_blocks', 'state_hash_hex',
@@ -2263,7 +2272,7 @@ def signed_h2(run, daemon_items, *, api_request=None):
                                  time.monotonic() + remaining(5))
             for label, raw, bound in checkpoint_parts(checkpoint, height):
                 byte_count += len(raw)
-                need(byte_count <= min(MAX_HISTORY, 2 * MAX_CHECKPOINT_JSON), 'H2_CAPTURE_BOUND')
+                need(byte_count <= min(MAX_HISTORY, 2 * MAX_CHECKPOINT_RESPONSE), 'H2_CAPTURE_BOUND')
                 new_file(directory / f'{label}-{height}.json', raw, maximum=bound)
         raw, _ = command('signed-h2-' + operator['operator_id'],
                          [run.binary('generator'), '__replay', str(run.path), str(directory), '2'],
@@ -2272,7 +2281,10 @@ def signed_h2(run, daemon_items, *, api_request=None):
         projections.append(replay_summary(summary, checkpoint, run.manifest['engine_genesis_sha256']))
         summaries.append(summary)
         new_file(directory / 'full-private-replay.json', raw)
-        new_file(directory / 'checkpoint-private.json', encoded(checkpoint))
+        new_file(directory / 'checkpoint-metadata-private.json', encoded({
+            'height':checkpoint.height,'state_hash_hex':checkpoint.replay.state_hash.hex(),
+            'root_hex':checkpoint.replay.root.hex(),'tree_size':checkpoint.replay.tree_size,
+            'engine_block_hash_hex':checkpoint.replay.engine_block_hash.hex()}))
         daemons_live(run, daemon_items)
     need(len(summaries) == 4 and all(value == summaries[0] for value in summaries), 'FOUR_SIGNED_H2_DISAGREEMENT')
     return projections

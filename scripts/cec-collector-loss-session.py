@@ -298,16 +298,17 @@ def session_type(P, L, W, R):
                                      'COLLECTOR_CHECKPOINT_HEIGHT_BOUND')
                                 checkpoint=control.request(operator['api_address'],
                                     {'operation':'get_checkpoint','height':value['height']},timeout=1,deadline_ns=until)
-                                need(type(checkpoint) is dict and checkpoint.get('height') == value['height']
-                                     and type(checkpoint.get('replay')) is dict
-                                     and S.hexdigest(checkpoint['replay'].get('root_hex')), 'COLLECTOR_CHECKPOINT_CANDIDATE')
+                                need(checkpoint.height == value['height']
+                                     and len(checkpoint.replay.root) == 32, 'COLLECTOR_CHECKPOINT_CANDIDATE')
                         except (OSError,S.Failure) as error:
                             if S.transient_api(error) is None:raise
                             rows.append({'round':index,'role':role,'observed_ns':S.now_ns(),'status':'TRANSIENT_API_FAILURE'});continue
                         S.remaining()
                         rows.append({'round':index,'role':role,'observed_ns':S.now_ns(),'status':'CANDIDATE' if good else 'NOT_READY'})
-                        if good and type(checkpoint['replay'].get('tree_size')) is int and checkpoint['replay']['tree_size'] == 4:
-                            observed[role]={'observed_ns':S.now_ns(),'health':value,'candidate_replay':checkpoint['replay'],
+                        if good and checkpoint.replay.tree_size == 4:
+                            observed[role]={'observed_ns':S.now_ns(),'health':value,'candidate_replay':{
+                                'state_hash_hex':checkpoint.replay.state_hash.hex(),'root_hex':checkpoint.replay.root.hex(),
+                                'tree_size':checkpoint.replay.tree_size,'engine_block_hash_hex':checkpoint.replay.engine_block_hash.hex()},
                                 'scope':'Candidate readiness only; genuine wallet and full signed replay required.'}
                         else:observed.pop(role,None)
                     if len(observed)==4 and len({row['candidate_replay'].get('root_hex') for row in observed.values()})==1:

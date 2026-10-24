@@ -401,16 +401,24 @@ def observe_checkpoints(lab, run, *, fault=None):
                         or body.get("height") not in (height-1,height): return value
                 key = "predecessor_checkpoint" if body["height"] == height-1 else "checkpoint"
                 if key in latest: return value
-            raw = json.dumps(value,separators=(",",":"),allow_nan=False).encode()
-            need(len(raw) <= 64*1024**2,"ECONOMIC_QUERY_BYTE_BOUND")
-            sizes[key] = len(raw); need(sum(sizes.values()) <= 512*1024**2,"ECONOMIC_QUERY_AGGREGATE_BOUND")
-            latest[key] = json.loads(raw)
+            size = lab.checkpoints.HEADER_BYTES + lab.checkpoints.RECORD_BYTES + len(value.block) + len(value.commit)
+            need(size <= 64*1024**2,"ECONOMIC_QUERY_BYTE_BOUND")
+            sizes[key] = size; need(sum(sizes.values()) <= 512*1024**2,"ECONOMIC_QUERY_AGGREGATE_BOUND")
+            latest[key] = value
         return value
     lab.request = request
     try:
         yield latest
     finally:
         lab.request = original
+
+
+def checkpoint_observation(value):
+    """Diagnostic bindings only; raw files stay in the authenticated history."""
+    return dict(height=value.height,state_hash_hex=value.replay.state_hash.hex(),
+        root_hex=value.replay.root.hex(),tree_size=value.replay.tree_size,
+        engine_block_hash_hex=value.replay.engine_block_hash.hex(),
+        block_sha256=hashlib.sha256(value.block).hexdigest(),commit_sha256=hashlib.sha256(value.commit).hexdigest())
 
 
 def retain_replay(nsr, cp, lab, run, directory, verified, queries, prefix_height=None):
@@ -429,10 +437,12 @@ def retain_replay(nsr, cp, lab, run, directory, verified, queries, prefix_height
     checkpoints = []
     for operator in run.manifest["validators"]:
         value = queries.get(operator["operator_id"])
-        need(type(value) is dict and value.get("height") == verified["height"]
-            and all(value.get("replay",{}).get(key) == state[key] for key in ("state_hash_hex","root_hex","tree_size"))
-            and value["replay"].get("engine_block_hash_hex") == state["native_tip_hex"],"ECONOMIC_QUERY_REPLAY_BINDING")
-        path = directory/(operator["operator_id"]+"-checkpoint.json"); nsr.write(path,value)
+        need(value is not None and value.height == verified["height"]
+            and value.replay.state_hash.hex() == state["state_hash_hex"]
+            and value.replay.root.hex() == state["root_hex"] and value.replay.tree_size == state["tree_size"]
+            and value.replay.engine_block_hash.hex() == state["native_tip_hex"],"ECONOMIC_QUERY_REPLAY_BINDING")
+        path = directory/(operator["operator_id"]+"-checkpoint-metadata.json")
+        nsr.write(path,checkpoint_observation(value))
         checkpoints.append(dict(operator_id=operator["operator_id"],file=evidence_ref(run,path)))
     return dict(replay=evidence_ref(run,replay_path),checkpoints=checkpoints),fingerprints
 
@@ -787,7 +797,7 @@ def worker(args, context=None):
                     capture = dict(phase=phase,start_processes=summary["start_processes"])
                     for name in ("predecessor_checkpoint","checkpoint"):
                         need(name in queries,"FAULT_ECONOMIC_QUERY_MISSING")
-                        path = directory/(name+".json"); nsr.write(path,queries[name]); capture[name] = evidence_ref(run,path)
+                        path = directory/(name+".json"); nsr.write(path,checkpoint_observation(queries[name])); capture[name] = evidence_ref(run,path)
                     entry_path = directory/"entry.json"; nsr.write(entry_path,entry)
                     capture.update(entry=evidence_ref(run,entry_path),event=evidence_ref(run,evidence/("fault-"+phase)/"event.jsonl"))
                     economic_capture["faults"].append(capture)

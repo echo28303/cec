@@ -25,14 +25,14 @@ import time
 import types
 
 SELF = Path(__file__).resolve()
-BASE_SHA = 'e5451ba32320daa1de511adfc6738a00679101e335862b5e1a1d5e8376872f40'
+BASE_SHA = '718cd72424f6665c11909ad7282ec66a3e6e91293fd89912cbed0ee202770408'
 PINS = {
     'cec-w07-barrier-peer.py': '9a1f0756e46fef90693ae243587bfe9ce5957d052f83fd22f17cae2afe088151',
     # Reviewed f7140e8 component; native freezes remain separately required.
     'cec-sequential-drain.py': '4e8376bb355ec72a83beadee1cc345e24b08f9e3b0a914a28bee23d4108e8321',
     'cec-bench-sequential.py': '0f8f37b336f05f26084872a05238ed385e1484791fc8f29e4c68c400dfe73134',
     'cec-benchmark-summary.py': '42c41187a686ff386f8ec8470247a7507310e29d478a55b73a2480b21eaada6f',
-    'cec-bench-concurrent.py': '4472e6a658b46ca66f8cc232e78094c20075c739ec674e80ef991971b0a66a9d',
+    'cec-bench-concurrent.py': '3b79f8bdcec239192f30692d5fb2e3ce0a32a96415fd146b987fd2d618416db8',
     'cec-benchmark-outage.py': '3e1faf1093d9f8172b0ba3cbc7bb8776c563630fa19dc08e8fa28e8c831fbbb6',
     'cec-bench-closed-loop.py': 'f5fdff4c0acba775b8b5bd7af0fb022416b262d72a33b2778bb55910d0074345',
     'cec-bench-storage.py': '9c12cc1383e869f03c11f91738d891df1a5c6d4a8ad5c61128c65f89f3dfc7d7',
@@ -1181,15 +1181,11 @@ class W07SignedHeads:
                     S.remaining()
                     checkpoint = run.public_request(operator['api_address'],
                         {'operation':'get_checkpoint','height':current}, timeout=2)
-                    require(checkpoint['height'] == current, 'W07_CHECKPOINT_SEQUENCE')
-                    for field, name, limit in (('block_json_b64', f'block-{current}.json', 16*1024**2),
-                                               ('commit_json_b64', f'commit-{current}.json', 4*1024**2)):
-                        text = checkpoint[field]
-                        require(type(text) is str and len(text) <= 2*limit, 'W07_CHECKPOINT_BOUND')
-                        raw = base64.b64decode(text, validate=True)
+                    require(checkpoint.height == current, 'W07_CHECKPOINT_SEQUENCE')
+                    for raw, name, limit in ((checkpoint.block, f'block-{current}.json', 16*1024**2),
+                                             (checkpoint.commit, f'commit-{current}.json', 4*1024**2)):
                         size += len(raw)
-                        require(0 < len(raw) <= limit and size <= 256*1024**2
-                                and base64.b64encode(raw).decode() == text, 'W07_CHECKPOINT_BOUND')
+                        require(0 < len(raw) <= limit and size <= 256*1024**2, 'W07_CHECKPOINT_BOUND')
                         S.new_file(directory/name, raw, maximum=limit)
                 raw, _ = S.command(f'w07-replay-{sequence:02d}-{role}',
                     [run.binary('generator'),'__replay',str(run.path),str(directory),str(height)],
@@ -1200,9 +1196,10 @@ class W07SignedHeads:
                         and replay['height'] == replay['verified_blocks'] == height
                         and replay['engine_genesis_sha256'] == run.manifest['engine_genesis_sha256'],
                         'W07_SIGNED_REPLAY_SCOPE')
-                require(all(replay[field] == checkpoint['replay'][field]
-                            for field in ('state_hash_hex','root_hex','tree_size'))
-                        and replay['native_tip_hex'] == checkpoint['replay']['engine_block_hash_hex']
+                require(replay['state_hash_hex'] == checkpoint.replay.state_hash.hex()
+                        and replay['root_hex'] == checkpoint.replay.root.hex()
+                        and replay['tree_size'] == checkpoint.replay.tree_size
+                        and replay['native_tip_hex'] == checkpoint.replay.engine_block_hash.hex()
                         and S.hexdigest(replay['state_hash_hex']), 'W07_SIGNED_REPLAY_JOIN')
                 S.new_file(directory/'verified-replay.json', raw)
                 heads[role] = {'height':height,'app_hash':replay['state_hash_hex']}

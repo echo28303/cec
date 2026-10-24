@@ -272,7 +272,7 @@ class Matrix:
             require(record is not None and self.run.check_process(record), "EXPECTED_OWNED_PROCESS_REQUIRED")
         return validator
 
-    def raw_request(self, index, name, body, *, token=None):
+    def _response_bytes(self, index, body, *, token=None):
         require(self.request_count < MAX_REQUESTS, "HTTP_REQUEST_COUNT_BOUND")
         validator = self.owned(index)
         host, port = validator["api_address"].rsplit(":", 1)
@@ -294,6 +294,30 @@ class Matrix:
         # No raw authenticated headers or responses enter evidence. An accidental
         # token echo fails locally before a content-derived artifact is exported.
         require(not any(secret in raw for secret in self.tokens), "METRICS_TOKEN_ECHO")
+        return raw, response.headers, start
+
+    def malformed_envelope_request(self, index, name, body):
+        # Request schema rejection occurs before operation dispatch. This
+        # dedicated negative probe has no checkpoint parser or fallback.
+        raw, _headers, start = self._response_bytes(index, body)
+        value = decode_json(raw)
+        self.checked(name, value == {"ok": False, "code": "MALFORMED", "data": None})
+        self.events.append({"name":name,"node_index":index,"request_bytes":len(body),
+            "response_bytes":len(raw),"response_sha256":sha(raw),"ok":False,
+            "code":"MALFORMED","duration_ns":time.monotonic_ns()-start})
+
+    def raw_request(self, index, name, body, *, token=None):
+        raw, headers, start = self._response_bytes(index, body, token=token)
+        try:
+            operation = json.loads(body)
+        except (ValueError, UnicodeDecodeError):
+            operation = None
+        if self.lab.checkpoints.is_checkpoint(operation):
+            value = self.lab.checkpoints.decode(raw, operation, headers)
+            self.events.append({'name': name, 'node_index': index, 'request_bytes': len(body),
+                'response_bytes': len(raw), 'response_sha256': sha(raw), 'ok': value.code is None,
+                'code': value.code, 'duration_ns': time.monotonic_ns() - start})
+            return value
         value = decode_json(raw)
         require(isinstance(value, dict) and set(value) == {"ok", "code", "data"}
                 and type(value["ok"]) is bool, "API_ENVELOPE_SHAPE")
@@ -309,6 +333,12 @@ class Matrix:
 
     def request(self, index, name, operation, *, expected_error=None, token=None, **parameters):
         value = self.raw_request(index, name, encoded({"operation": operation, **parameters}), token=token)
+        if operation in ("get_checkpoint", "stream_checkpoints"):
+            if expected_error is not None:
+                self.checked(name, value.code == expected_error)
+                return None
+            page = value.require_page()
+            return page.checkpoints[0] if operation == "get_checkpoint" else page
         if expected_error is None:
             self.checked(name, value["ok"])
             return value["data"]
@@ -407,21 +437,12 @@ class Matrix:
         return snapshot
 
     def checkpoint_shape(self, value, height):
-        require(set(value) == {"height", "block_json_b64", "commit_json_b64", "replay"}
-                and value["height"] == height, "CHECKPOINT_API_SHAPE")
-        block = canonical_b64(value["block_json_b64"], 16 * 1024 * 1024)
-        commit = canonical_b64(value["commit_json_b64"], 4 * 1024 * 1024)
-        require(len(block) + len(commit) <= 8 * 1024 * 1024, "CHECKPOINT_COMBINED_BOUND")
+        require(value.height == height, "CHECKPOINT_API_SHAPE")
+        block, commit = value.block, value.commit
+        require(len(block) <= 16 * 1024 * 1024 and len(commit) <= 4 * 1024 * 1024, "CHECKPOINT_FILE_BOUND")
         b, c = decode_json(block), decode_json(commit)
-        require(int(b["result"]["block"]["header"]["height"]) == height
-                and int(c["result"]["signed_header"]["header"]["height"]) == height,
-                "NATIVE_CHECKPOINT_HEIGHT")
-        replay = value["replay"]
-        require(set(replay) == {"state_hash_hex", "root_hex", "tree_size", "engine_block_hash_hex"}
-                and type(replay["tree_size"]) is int and replay["tree_size"] >= 0,
-                "REPLAY_METADATA_SHAPE")
-        for key in ["state_hash_hex", "root_hex", "engine_block_hash_hex"]:
-            id_text(replay[key])
+        require(int(b['result']['block']['header']['height']) == height
+             and int(c['result']['signed_header']['header']['height']) == height, "NATIVE_CHECKPOINT_HEIGHT")
         return block, commit
 
     def metrics_shape(self, metrics):
@@ -608,12 +629,11 @@ class Matrix:
             limit = min(16, target - next_height + 1)
             page = self.request(0, f"PAGE_{next_height}", "stream_checkpoints",
                                 from_height=next_height, limit=limit)
-            require(set(page) == {"checkpoints", "next_height", "tip_height"}
-                    and type(page["tip_height"]) is int and page["tip_height"] >= target
-                    and 0 < len(page["checkpoints"]) <= limit, "CHECKPOINT_PAGE_SHAPE")
-            for checkpoint in page["checkpoints"]:
+            require(type(page.tip_height) is int and page.tip_height >= target
+                    and 0 < len(page.checkpoints) <= limit, "CHECKPOINT_PAGE_SHAPE")
+            for checkpoint in page.checkpoints:
                 block, commit = self.checkpoint_shape(checkpoint, next_height)
-                last_metadata = checkpoint["replay"]
+                last_metadata = checkpoint.replay
                 size += len(block) + len(commit)
                 require(size <= MAX_HISTORY_BYTES, "API_HISTORY_BYTE_BOUND")
                 for label, raw in [("block", block), ("commit", commit)]:
@@ -647,15 +667,15 @@ class Matrix:
                                 "from": "seen_commit", "to": "canonical_commit",
                                 "signature_validation": "required by subsequent native full replay"})
                 next_height += 1
-            require(page["next_height"] == next_height, "CHECKPOINT_PAGE_ORDER")
+            require(page.next_height == next_height, "CHECKPOINT_PAGE_ORDER")
         result = self.child("api_download_signed_native_replay", [self.run.binary("generator"), "__replay",
                             str(self.run.path), str(directory), str(target)])
         for field in ["issued_atomic", "burned_atomic", "spent_count", "tree_size", "root_hex"]:
             require(result[field] == self.source_state[field], "COMMITTED_PAYMENT_EFFECTS_CHANGED")
         require(result["status"] == "VERIFIED_SIGNED_FULL_REPLAY" and result["height"] == target,
                 "API_HISTORY_NATIVE_VERIFICATION")
-        require(last_metadata == {"state_hash_hex": result["state_hash_hex"], "root_hex": result["root_hex"],
-                                  "tree_size": result["tree_size"], "engine_block_hash_hex": result["native_tip_hex"]},
+        require(last_metadata.state_hash.hex() == result["state_hash_hex"] and last_metadata.root.hex() == result["root_hex"]
+                and last_metadata.tree_size == result["tree_size"] and last_metadata.engine_block_hash.hex() == result["native_tip_hex"],
                 "API_METADATA_MATCHES_INDEPENDENT_REPLAY")
         self.result["final_replay"] = result
         self.checked("PAGED_HISTORY_NATIVE_VERIFIED_NO_NEW_PAYMENT_EFFECTS", True, heights=target)
@@ -768,8 +788,8 @@ class Matrix:
                 ("get_checkpoint", {"height": self.height}),
                 ("stream_checkpoints", {"from_height": 1, "limit": 1}),
                 ("get_health", {}), ("get_metrics", {})]:
-            self.request(0, "UNKNOWN_FIELD_" + operation, operation, **parameters, extra=True,
-                         expected_error="MALFORMED")
+            self.malformed_envelope_request(0, "UNKNOWN_FIELD_" + operation,
+                encoded({"operation":operation, **parameters, "extra":True}))
         self.request(0, "BAD_ARTIFACT_KIND", "get_artifact", tx_id_hex=ident, kind="unused_kind", expected_error="MALFORMED")
         self.request(0, "MALFORMED_ID", "get_payment_status", tx_id_hex="0" * 63, expected_error="MALFORMED")
         for start, limit in [(0, 1), (1, 0), (1, 17)]:

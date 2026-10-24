@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Finite workload correlation and preflight regressions, no network or secrets."""
+import checkpoint_fixture as CF
 import importlib.machinery
 import importlib.util
 import json
@@ -72,16 +73,19 @@ class Tests(unittest.TestCase):
 
     def test_public_history_busy_retry_preserves_verification_response(self):
         lab=h.load_driver();diagnostics=[]
-        responses=[io.BytesIO(json.dumps(v).encode()) for v in
-                   (dict(ok=False,code='BUSY'),dict(ok=True,code=None,data=dict(height=7)))]
+        body=dict(operation='get_checkpoint',height=7)
+        checkpoint=CF.checkpoint(7)
+        responses=[io.BytesIO(raw) for raw in (CF.frame(body,code='BUSY'),CF.frame(body,[checkpoint]))]
+        for response in responses:response.headers=[('Content-Type',CF.cp.MEDIA_TYPE)]
         with mock.patch.object(lab.OPENER,'open',side_effect=responses) as opener, mock.patch.object(h.time,'sleep') as sleep:
-            self.assertEqual(h.bounded_public_read(lab,'127.0.0.1:1234',dict(operation='get_checkpoint',height=7),diagnostics=diagnostics),dict(height=7))
+            self.assertEqual(h.bounded_public_read(lab,'127.0.0.1:1234',dict(operation='get_checkpoint',height=7),diagnostics=diagnostics),checkpoint)
         self.assertEqual(opener.call_count,2);sleep.assert_called_once_with(.2)
         self.assertEqual([r['code'] for r in diagnostics],['BUSY'])
 
     def test_public_history_retry_is_finite_and_never_retries_submissions(self):
         lab=h.load_driver()
-        responses=[io.BytesIO(b'{"ok":false,"code":"BUSY"}') for _ in range(8)]
+        responses=[io.BytesIO(CF.frame({'operation':'get_checkpoint'},code='BUSY')) for _ in range(8)]
+        for response in responses:response.headers=[('Content-Type',CF.cp.MEDIA_TYPE)]
         with mock.patch.object(lab.OPENER,'open',side_effect=responses) as opener, mock.patch.object(h.time,'sleep') as sleep:
             with self.assertRaises(lab.LabError):h.bounded_public_read(lab,'127.0.0.1:1234',dict(operation='get_checkpoint',height=7))
         self.assertEqual(opener.call_count,8);self.assertEqual(sleep.call_count,7)

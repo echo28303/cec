@@ -5,12 +5,12 @@ fn record(height: u64) -> Checkpoint {
         height,
         block: Bytes::from_static(b"\0\xffx"),
         commit: Bytes::from_static(b"\n "),
-        replay: Some(Replay {
+        replay: Replay {
             state_hash: [0x11; 32],
             root: [0x22; 32],
             tree_size: 0x0102030405060708,
             engine_block_hash: [0x33; 32],
-        }),
+        },
     }
 }
 fn golden() -> Vec<u8> {
@@ -159,88 +159,42 @@ fn stream_counts_order_cursors_and_empty_distinctions() {
     );
 }
 #[test]
-fn negotiation_media_validation_and_same_response_legacy() {
+fn sole_media_type_and_explicit_old_response_refusal() {
     let mut headers = hyper::HeaderMap::new();
-    for (accept, want) in [
-        (ACCEPT, Representation::Binary),
-        ("*/*", Representation::Json),
-        ("application/json", Representation::Json),
-        (
-            "application/vnd.cec.checkpoints.v1+octet-stream;q=0",
-            Representation::Json,
-        ),
-        (
-            "application/vnd.cec.checkpoints.v1+octet-stream;q=0.1, application/json;q=0.9",
-            Representation::Json,
-        ),
-        (
-            "application/vnd.cec.checkpoints.v1+octet-stream;q=1.001",
-            Representation::Json,
-        ),
-    ] {
-        headers.insert("accept", accept.parse().unwrap());
-        assert_eq!(negotiate(&headers), want);
-    }
-    assert!(response_representation(&headers).is_err());
-    for (value, want) in [
-        (MEDIA_TYPE, Representation::Binary),
-        ("application/json", Representation::Json),
-        ("Application/JSON; Charset=UTF-8", Representation::Json),
-    ] {
-        headers.insert("content-type", value.parse().unwrap());
-        assert_eq!(response_representation(&headers), Ok(want));
-    }
+    assert_eq!(validate_response_headers(&headers), Err(Code::Malformed));
     for value in [
+        "application/json",
+        "Application/JSON; Charset=UTF-8",
         "application/octet-stream",
-        "application/json; ignored=x",
-        "application/json; charset=utf-8; charset=utf-8",
-        "application/json, application/json",
+        "application/vnd.cec.checkpoints.v2+octet-stream",
         "application/vnd.cec.checkpoints.v1+octet-stream; charset=utf-8",
     ] {
         headers.insert("content-type", value.parse().unwrap());
-        assert!(response_representation(&headers).is_err());
+        assert_eq!(validate_response_headers(&headers), Err(Code::Malformed));
     }
-    headers.insert("content-type", "application/json".parse().unwrap());
-    headers.append("content-type", "application/json".parse().unwrap());
-    assert!(response_representation(&headers).is_err());
+    headers.insert("content-type", MEDIA_TYPE.parse().unwrap());
+    assert_eq!(validate_response_headers(&headers), Ok(()));
+    headers.append("content-type", MEDIA_TYPE.parse().unwrap());
+    assert_eq!(validate_response_headers(&headers), Err(Code::Malformed));
     headers.remove("content-type");
     headers.insert("content-type", MEDIA_TYPE.parse().unwrap());
     headers.insert("content-encoding", "gzip".parse().unwrap());
-    assert!(response_representation(&headers).is_err());
-    let op = Operation::Get { height: 7 };
-    let page = Page::get(record(7));
-    let json = page.into_json(op).unwrap();
-    let expected_len = serde_json::to_vec(&json).unwrap().len();
-    let bytes = Bytes::from(serde_json::to_vec(&Response::success(json)).unwrap());
-    let decoded = decode_response(bytes.clone(), Representation::Json, op, false).unwrap();
-    assert_eq!(decoded.result.unwrap(), Page::get(record(7)));
-    assert_eq!(decoded.legacy_data_json_bytes, expected_len);
-    assert_eq!(decoded.binary_body_bytes, 0);
-    assert!(decode_response(bytes.clone(), Representation::Json, op, true).is_err());
-    assert!(decode_response(bytes, Representation::Binary, op, false).is_err());
-    for code in [Code::Busy, Code::Malformed, Code::NotFound] {
-        let raw = serde_json::to_vec(&Response::error(code)).unwrap();
-        let result = decode_response(raw.into(), Representation::Json, op, false).unwrap();
-        assert_eq!(result.result, Err(code));
-        assert_eq!(result.legacy_data_json_bytes, 0);
-        let raw = encode(op, Err(code)).unwrap();
-        let result = decode_response(raw.into(), Representation::Binary, op, false).unwrap();
-        assert_eq!(result.result, Err(code));
-        assert_eq!(result.binary_body_bytes, 32);
-    }
+    assert_eq!(validate_response_headers(&headers), Err(Code::Malformed));
+    headers.insert("content-encoding", "identity".parse().unwrap());
+    assert_eq!(validate_response_headers(&headers), Ok(()));
     for raw in [
-        br#"{"ok":true,"code":"BUSY","data":null}"#.as_slice(),
-        br#"{"ok":false,"code":null,"data":null}"#,
-        b"not-json",
+        br#"{"ok":true,"code":null,"data":{"height":7,"block_json_b64":"","commit_json_b64":""}}"#
+            .as_slice(),
+        br#"{"ok":false,"code":"BUSY","data":null}"#,
     ] {
-        assert!(
-            decode_response(Bytes::copy_from_slice(raw), Representation::Json, op, false).is_err()
+        assert_eq!(
+            decode_response(Bytes::copy_from_slice(raw), Operation::Get { height: 7 }).unwrap_err(),
+            Code::Malformed
         );
     }
 }
-
 #[test]
-fn api_error_parity_and_malformed_legacy_size_observations() {
+fn current_error_frames_preserve_codes_for_invalid_operations() {
     for operation in [
         Operation::Get { height: 0 },
         Operation::Stream {
@@ -249,34 +203,30 @@ fn api_error_parity_and_malformed_legacy_size_observations() {
         },
     ] {
         for code in [Code::NotFound, Code::Malformed] {
-            assert_eq!(
-                decode(encode(operation, Err(code)).unwrap().into(), operation).unwrap(),
-                Err(code)
-            );
-            let json = serde_json::to_vec(&Response::error(code)).unwrap();
-            assert_eq!(
-                decode_response(json.into(), Representation::Json, operation, false)
-                    .unwrap()
-                    .result,
-                Err(code)
-            );
+            let decoded =
+                decode_response(encode(operation, Err(code)).unwrap().into(), operation).unwrap();
+            assert_eq!(decoded.result, Err(code));
+            assert_eq!(decoded.body_bytes, 32);
         }
     }
-    let data = json!({"checkpoints":false,"next_height":1,"tip_height":1});
-    let expected = serde_json::to_vec(&data).unwrap().len();
-    let body = serde_json::to_vec(&Response::success(data)).unwrap();
-    let error = decode_response(
-        body.into(),
-        Representation::Json,
-        Operation::Stream {
-            from_height: 1,
-            limit: 1,
-        },
-        false,
-    )
-    .unwrap_err();
-    assert_eq!(error.code, Code::Malformed);
-    assert_eq!(error.legacy_data_json_bytes, expected);
+}
+#[test]
+fn exact_size_arithmetic_has_no_outer_json_reserve() {
+    assert_eq!(
+        checked_page_len(32, MAX_BLOCK, MAX_COMMIT),
+        Ok(32 + 120 + MAX_BLOCK + MAX_COMMIT)
+    );
+    assert_eq!(checked_page_len(MAX_BODY - 120, 0, 0), Ok(MAX_BODY));
+    assert_eq!(checked_page_len(MAX_BODY - 119, 0, 0), Err(Code::Busy));
+    assert_eq!(checked_page_len(usize::MAX, 0, 0), Err(Code::Busy));
+    for (block, commit) in [
+        (MAX_BLOCK + 1, 0),
+        (0, MAX_COMMIT + 1),
+        (usize::MAX, 0),
+        (0, usize::MAX),
+    ] {
+        assert_eq!(checked_page_len(32, block, commit), Err(Code::Busy));
+    }
 }
 #[test]
 fn exact_raw_file_bounds_and_one_over_remain_independent() {
@@ -290,6 +240,12 @@ fn exact_raw_file_bounds_and_one_over_remain_independent() {
         let page = decode(bytes.into(), operation).unwrap().unwrap();
         assert_eq!(page.checkpoints[0].block.len(), block);
         assert_eq!(page.checkpoints[0].commit.len(), commit);
+    }
+    for (block, commit) in [(MAX_BLOCK + 1, 0), (0, MAX_COMMIT + 1)] {
+        let mut r = record(1);
+        r.block = vec![0; block].into();
+        r.commit = vec![0; commit].into();
+        assert_eq!(encode(operation, Ok(Page::get(r))), Err(Code::Busy));
     }
     for (offset, limit) in [(40, MAX_BLOCK), (44, MAX_COMMIT)] {
         let mut bytes = golden();

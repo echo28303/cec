@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Synthetic component-harness checks; never native/cryptographic qualification."""
+import checkpoint_fixture as CF
 import contextlib
 import copy
 import base64
@@ -173,7 +174,7 @@ class SyntheticWorker:
             owner.run_path.mkdir()
         self.nsr = types.SimpleNamespace(write=write,private_directory=private,Ledger=Ledger,Commands=Commands,
             check_timers=lambda run:{"checkpoint_interval_ms":15000})
-        self.lab = types.SimpleNamespace(command=lambda *args:None,initialize=initialize,Run=Run)
+        self.lab = types.SimpleNamespace(checkpoints=CF.cp,command=lambda *args:None,initialize=initialize,Run=Run)
         self.store = types.SimpleNamespace(root=root,materialize=lambda digest,path,size:Path(path).write_bytes(b"image"))
         self.cp = types.SimpleNamespace(load_corpus=lambda run,directory,measured:dict(entries=[{}]*5,signer_count=8))
         self.context = dict(nsr=self.nsr,cp=self.cp,lab=self.lab,plan=plan(),repository=root,run_path=self.run_path,
@@ -391,8 +392,7 @@ class NativeRoutingTests(unittest.TestCase):
             for height in (7,8): lab.request("v0",dict(operation="get_checkpoint",height=height))
         fixture.cp.fault_phase = fault_phase
         state = dict(root_hex="1"*64,state_hash_hex="2"*64,native_tip_hex="3"*64,tree_size=2,spent_count=1,issued_atomic="10",burned_atomic="0")
-        fixture.lab.request = lambda address,body,**kwargs:dict(height=body["height"],replay={
-            **{key:state[key] for key in ("root_hex","state_hash_hex","tree_size")},"engine_block_hash_hex":state["native_tip_hex"]})
+        fixture.lab.request = lambda address,body,**kwargs:CF.checkpoint(body["height"],metadata=CF.replay("2","1",2,"3"))
         def verify(lab,run,context):
             fixture.events.append("existing-nine-replay")
             for operator in run.manifest["validators"]: lab.request(operator["api_address"],dict(operation="get_checkpoint",height=8))
@@ -1011,8 +1011,8 @@ class IdentityAndEconomicCaptureTests(unittest.TestCase):
     def test_query_observer_preserves_original_calls_restores_and_bounds(self):
         with tempfile.TemporaryDirectory() as directory:
             run,_,_,_ = self.fixture(directory); calls = []
-            def request(address,body,**kwargs): calls.append(body); return dict(height=body["height"],replay={})
-            lab = types.SimpleNamespace(request=request)
+            def request(address,body,**kwargs): calls.append(body); return CF.checkpoint(body["height"])
+            lab = types.SimpleNamespace(request=request,checkpoints=CF.cp)
             with c.observe_checkpoints(lab,run,fault=dict(checkpoint_height=3)) as queries:
                 for height in (2,3,4): lab.request("v0",dict(operation="get_checkpoint",height=height))
                 lab.request("v1",dict(operation="get_checkpoint",height=3))
@@ -1028,7 +1028,7 @@ class IdentityAndEconomicCaptureTests(unittest.TestCase):
             run,_,_,_ = self.fixture(directory)
             state = dict(root_hex="1"*64,state_hash_hex="2"*64,native_tip_hex="3"*64,tree_size=1,spent_count=1,issued_atomic="10",burned_atomic="0")
             verified = dict(status="PASS",height=2,validators=9,verified=state)
-            queries = {v["operator_id"]:dict(height=2,replay={**state,"engine_block_hash_hex":state["native_tip_hex"]}) for v in run.manifest["validators"]}
+            queries = {v["operator_id"]:CF.checkpoint(2,metadata=CF.replay("2","1",1,"3")) for v in run.manifest["validators"]}
             nsr = types.SimpleNamespace(private_directory=lambda p,create:p.mkdir(mode=0o700),write=lambda p,v:p.write_text(json.dumps(v)))
             cp = types.SimpleNamespace(recheck_prefix=lambda *args:[b"x"*32]*9)
             refs,_ = c.retain_replay(nsr,cp,None,run,run.path/"retained",verified,queries)

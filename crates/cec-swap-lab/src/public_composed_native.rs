@@ -217,6 +217,8 @@ pub struct FreshNative {
     cec_seeds: Zeroizing<Vec<u8>>,
     native_seeds: Zeroizing<Vec<u8>>,
     rows: Vec<Value>,
+    replay_roots: Vec<([u8; 32], u64)>,
+    pub checkpoint_replays: Vec<cec_api::checkpoints::Replay>,
     payment_schedule: BTreeMap<u64, Vec<u8>>,
     published_height: u64,
     publication: u64,
@@ -290,17 +292,25 @@ impl OwnedNativeHttp {
                 }
                 // No guard crosses an await. Never wait indefinitely for a
                 // harness owner holding the chain while waiting on actor IPC.
-                let response = match chain.0.try_lock() {
-                    Ok(mut owner) => match owner.http_request(request) {
+                let response = if let Some(operation) =
+                    cec_api::checkpoints::Operation::from_request(&request)
+                {
+                    let result = match chain.0.try_lock() {
+                        Ok(owner) => owner.http_checkpoint_page(operation),
+                        Err(std::sync::TryLockError::WouldBlock) => Err(cec_api::Code::Busy),
+                        Err(std::sync::TryLockError::Poisoned(_)) => Err(cec_api::Code::SafetyHalt),
+                    };
+                    cec_api::http::ServerResponse::Checkpoints { operation, result }
+                } else {
+                    let result = match chain.0.try_lock() {
+                        Ok(mut owner) => owner.http_request(request),
+                        Err(std::sync::TryLockError::WouldBlock) => Err(cec_api::Code::Busy),
+                        Err(std::sync::TryLockError::Poisoned(_)) => Err(cec_api::Code::SafetyHalt),
+                    };
+                    cec_api::http::ServerResponse::Json(match result {
                         Ok(value) => cec_api::Response::success(value),
                         Err(code) => cec_api::Response::error(code),
-                    },
-                    Err(std::sync::TryLockError::WouldBlock) => {
-                        cec_api::Response::error(cec_api::Code::Busy)
-                    }
-                    Err(std::sync::TryLockError::Poisoned(_)) => {
-                        cec_api::Response::error(cec_api::Code::SafetyHalt)
-                    }
+                    })
                 };
                 async move { response }
             },
@@ -326,13 +336,13 @@ impl OwnedNativeHttp {
 }
 
 impl FreshNative {
-    fn http_checkpoint(&self, height: u64) -> cec_api::Result<Value> {
+    fn http_checkpoint(&self, height: u64) -> cec_api::Result<cec_api::checkpoints::Checkpoint> {
         use cec_api::Code;
         if height == 0 || height > self.visible_height || height > self.published_height {
             return Err(Code::NotFound);
         }
         let producer = self.current_publication.as_ref().ok_or(Code::NotReady)?;
-        let read = |prefix: &str, ceiling: u64| -> cec_api::Result<String> {
+        let read = |prefix: &str, ceiling: u64| -> cec_api::Result<Vec<u8>> {
             let path = producer.join(format!("{prefix}-{height}.json"));
             let metadata = fs::symlink_metadata(&path).map_err(|_| Code::Unavailable)?;
             if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > ceiling
@@ -343,12 +353,50 @@ impl FreshNative {
             if bytes.len() as u64 > ceiling {
                 return Err(Code::Unavailable);
             }
-            Ok(cec_api::encode(&bytes))
+            Ok(bytes)
         };
-        Ok(
-            json!({"height":height,"block_json_b64":read("block",48 << 20)?,
-            "commit_json_b64":read("commit",4 << 20)?}),
-        )
+        Ok(cec_api::checkpoints::Checkpoint {
+            height,
+            block: read("block", cec_api::checkpoints::MAX_BLOCK as u64)?.into(),
+            commit: read("commit", cec_api::checkpoints::MAX_COMMIT as u64)?.into(),
+            replay: self
+                .checkpoint_replays
+                .get((height - 1) as usize)
+                .cloned()
+                .ok_or(Code::NotReady)?,
+        })
+    }
+    fn http_checkpoint_page(
+        &self,
+        operation: cec_api::checkpoints::Operation,
+    ) -> cec_api::Result<cec_api::checkpoints::Page> {
+        use cec_api::{
+            Code,
+            checkpoints::{Operation, Page},
+        };
+        if !self.http_producer_only {
+            return Err(Code::SafetyHalt);
+        }
+        operation.validate()?;
+        match operation {
+            Operation::Get { height } => self.http_checkpoint(height).map(Page::get),
+            Operation::Stream { from_height, limit } => {
+                let tip = self.visible_height.min(self.published_height);
+                if limit != 1 || from_height > tip + 1 {
+                    return Err(Code::Malformed);
+                }
+                let checkpoints = if from_height <= tip {
+                    vec![self.http_checkpoint(from_height)?]
+                } else {
+                    vec![]
+                };
+                Ok(Page {
+                    next_height: from_height + u64::from(!checkpoints.is_empty()),
+                    tip_height: tip,
+                    checkpoints,
+                })
+            }
+        }
     }
     fn http_swap_status(&self, id: [u8; 32]) -> cec_api::Result<Value> {
         use cec_api::Code;
@@ -406,22 +454,9 @@ impl FreshNative {
             return Err(Code::SafetyHalt);
         }
         match request {
-            Request::StreamCheckpoints { from_height, limit } => {
-                // Maintained wallet history download requests one signed
-                // checkpoint at a time. Keep the response allocation bounded.
-                let tip = self.visible_height.min(self.published_height);
-                if limit != 1 || from_height == 0 || from_height > tip + 1 {
-                    return Err(Code::Malformed);
-                }
-                let checkpoints = if from_height <= tip {
-                    vec![self.http_checkpoint(from_height)?]
-                } else {
-                    vec![]
-                };
-                let next = from_height + u64::from(!checkpoints.is_empty());
-                Ok(json!({"checkpoints":checkpoints,"next_height":next,"tip_height":tip}))
+            Request::StreamCheckpoints { .. } | Request::GetCheckpoint { .. } => {
+                Err(Code::Malformed)
             }
-            Request::GetCheckpoint { height } => self.http_checkpoint(height),
             Request::GetNetwork => {
                 let context = self.ledger.context();
                 Ok(
@@ -928,6 +963,8 @@ impl FreshNative {
                 cec_seeds,
                 native_seeds,
                 rows: Vec::new(),
+                replay_roots: Vec::new(),
+                checkpoint_replays: Vec::new(),
                 payment_schedule,
                 published_height: 0,
                 publication: 0,
@@ -1112,6 +1149,8 @@ impl FreshNative {
         self.ledger
             .activate(&checkpoint)
             .map_err(|_| "COMPOSED_NATIVE_CHECKPOINT_ACTIVATE")?;
+        self.replay_roots
+            .push((self.ledger.root(), self.ledger.tree_size()));
         if ordinary {
             self.ordinary_count += 1;
         }
@@ -1331,6 +1370,31 @@ impl FreshNative {
         if replay.ledger().state_hash() != self.ledger.state_hash() {
             return Err("COMPOSED_NATIVE_REPLAY_ORACLE".into());
         }
+        let mut metadata = Vec::new();
+        for (index, evidence) in replay.blocks().iter().enumerate() {
+            if evidence.height != index as u64 + 1
+                || self
+                    .rows
+                    .get(index)
+                    .and_then(|row| row["post_app_hash_hex"].as_str())
+                    != Some(hex::encode(evidence.state_hash).as_str())
+            {
+                return Err("COMPOSED_NATIVE_REPLAY_HEIGHT_STATE".into());
+            }
+            let (root, tree_size) = *self
+                .replay_roots
+                .get(index)
+                .ok_or("COMPOSED_NATIVE_REPLAY_ROOT")?;
+            metadata.push(cec_api::checkpoints::Replay {
+                state_hash: evidence.state_hash,
+                root,
+                tree_size,
+                engine_block_hash: evidence.block_hash,
+            });
+        }
+        if !metadata.starts_with(&self.checkpoint_replays) {
+            return Err("COMPOSED_NATIVE_REPLAY_PREFIX".into());
+        }
         if self.http_producer_only {
             // The producer can sign a future suffix, but every prior committed
             // byte is immutable, including the prior terminal commit timestamp.
@@ -1356,6 +1420,7 @@ impl FreshNative {
             self.handoff(&output, self.visible_height, true)?;
         }
         self.current_publication = Some(output);
+        self.checkpoint_replays = metadata;
         self.published_height = height;
         Ok(())
     }

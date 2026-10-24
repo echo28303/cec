@@ -27,12 +27,12 @@ ROOT = Path(__file__).resolve().parents[3]
 PINS = {
     "crates/cec-lab/tests/ironwood_n02_native.py": "cf12e7df912c5fef1e240d280db4c220c3bced587988f7e15b81623cf3a8f00f",
     "scripts/cec-bench-closed-loop.py": "f5fdff4c0acba775b8b5bd7af0fb022416b262d72a33b2778bb55910d0074345",
-    "scripts/cec-bench-concurrent.py": "4472e6a658b46ca66f8cc232e78094c20075c739ec674e80ef991971b0a66a9d",
+    "scripts/cec-bench-concurrent.py": "3b79f8bdcec239192f30692d5fb2e3ce0a32a96415fd146b987fd2d618416db8",
     "scripts/cec-bench-sequential.py": "0f8f37b336f05f26084872a05238ed385e1484791fc8f29e4c68c400dfe73134",
     "scripts/cec-benchmark-summary.py": "42c41187a686ff386f8ec8470247a7507310e29d478a55b73a2480b21eaada6f",
     "scripts/cec-sequential-drain.py": "4e8376bb355ec72a83beadee1cc345e24b08f9e3b0a914a28bee23d4108e8321",
     "scripts/cec-net-exec.py": "bbea6dd38118bcbcccc48619ac1517449524bde9881fb44a498a82ffa0070620",
-    "scripts/ironwood-concurrent-namespace.py": "eb3dd455c7b1754865423879e9f4500b79d24f70c9c60545533609ec00924699",
+    "scripts/ironwood-concurrent-namespace.py": "dc976249a9aefa3e94e868659707a050d9e3ee8766b45e8847a79b4423548d33",
     "scripts/ironwood-native-namespace-smoke.py": "e5451ba32320daa1de511adfc6738a00679101e335862b5e1a1d5e8376872f40",
 }
 PREPARATION_SCHEMA = "cec-ironwood-n02-positive-preparation-v1"
@@ -659,7 +659,7 @@ class PositiveLifecycleAdapter:
              and network.get("profile_id_hex") == self.contract["profile_id_hex"]
              and network.get("mode") == "cec"
              and descriptor.get("fixed_fee_atomic") == str(proof["fee_atomic"])
-             and checkpoint.get("replay", {}).get("root_hex") == proof["accepted_root_hex"],
+             and checkpoint.replay.root.hex() == proof["accepted_root_hex"],
              "POSITIVE_INVALID_PROOF_LIVE_BINDING")
         self.proof_live_binding = {"height": health["height"],
             "accepted_root_hex": proof["accepted_root_hex"],

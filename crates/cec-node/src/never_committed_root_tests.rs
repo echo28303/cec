@@ -273,7 +273,9 @@ fn durable_view(
 
 async fn call(node: &Arc<Node>, request: Request) -> Check<Response> {
     checked(
-        tokio::time::timeout(Duration::from_secs(15), node.clone().api(request, None)).await,
+        tokio::time::timeout(Duration::from_secs(15), node.clone().api(request, None))
+            .await
+            .map(crate::assert_json_response),
         "HANDLER_DEADLINE",
     )
 }

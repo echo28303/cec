@@ -737,13 +737,12 @@ func llwrShortHistory(t *testing.T) (string, string, string) {
 // Test-only structural walker. Production Rust reads each final entry buffer
 // directly from its controlled process; no production whole-frame collector.
 type replayTestDecoder struct {
-	raw               *bytes.Buffer
-	entries           types.Txs
-	kind              byte
-	strict            bool
-	v1EquivalentBytes int
-	entryBytes        int
-	entryCount        int
+	raw        *bytes.Buffer
+	entries    types.Txs
+	kind       byte
+	strict     bool
+	entryBytes int
+	entryCount int
 }
 
 func newReplayTestDecoder(raw []byte) *replayTestDecoder {
@@ -817,28 +816,18 @@ func (d *replayTestDecoder) Decode(target interface{}) error {
 	if decoder.Decode(new(interface{})) != io.EOF {
 		return errors.New("TEST_METADATA_TRAILING")
 	}
-	// Faithful compact v1-equivalent size oracle only, never a runtime mode.
-	var old map[string]interface{}
-	if json.Unmarshal(metadata, &old) != nil {
+	// Frame kind and current metadata schema are one contract, independent of
+	// the caller's target type. Never translate or encode another schema.
+	var probe struct {
+		Schema string `json:"schema"`
+	}
+	if json.Unmarshal(metadata, &probe) != nil {
 		return errors.New("TEST_METADATA")
 	}
 	schemas := []string{"", "cec-native-observer-start-v2", "cec-native-observer-block-v2", "cec-native-observer-complete-v2"}
-	if old["schema"] != schemas[d.kind] {
+	if probe.Schema != schemas[d.kind] {
 		return errors.New("TEST_FRAME_SCHEMA_KIND")
 	}
-	old["schema"] = strings.TrimSuffix(schemas[d.kind], "v2") + "v1"
-	if d.kind == 2 {
-		entries := make([]string, len(d.entries))
-		for i, entry := range d.entries {
-			entries[i] = hex.EncodeToString(entry)
-		}
-		old["entries_hex"] = entries
-	}
-	encoded, err := json.Marshal(old)
-	if err != nil {
-		return err
-	}
-	d.v1EquivalentBytes += len(encoded) + 1
 	return nil
 }
 
@@ -948,7 +937,7 @@ func TestLLWRHistoryNativeShortFixture(t *testing.T) {
 	if decoder.Decode(&extra) != io.EOF {
 		t.Fatal("unexpected native observer trailing frame")
 	}
-	t.Logf("P3_2_BYTES v1_equivalent=%d v2=%d raw_entries=%d entry_count=%d signed_heights=2", decoder.v1EquivalentBytes, output.Len(), decoder.entryBytes, decoder.entryCount)
+	t.Logf("CURRENT_FRAME_BYTES bytes=%d raw_entries=%d entry_count=%d signed_heights=2", output.Len(), decoder.entryBytes, decoder.entryCount)
 
 }
 
@@ -1036,4 +1025,35 @@ func replayEntriesMatchSchedule(entries types.Txs, encoded []string) bool {
 		}
 	}
 	return true
+}
+
+func TestCurrentReplayWalkerSchemaKind(t *testing.T) {
+	schemas := []string{"", "cec-native-observer-start-v2", "cec-native-observer-block-v2", "cec-native-observer-complete-v2"}
+	for kind := byte(1); kind <= 3; kind++ {
+		for schemaKind := byte(1); schemaKind <= 3; schemaKind++ {
+			metadata := []byte(`{"schema":"` + schemas[schemaKind] + `"}`)
+			payload := metadata
+			if kind == 2 {
+				payload = make([]byte, 4)
+				binary.BigEndian.PutUint32(payload, uint32(len(metadata)))
+				payload = append(payload, metadata...)
+				payload = append(payload, 0, 0, 0, 0)
+			}
+			header := make([]byte, 16)
+			copy(header, []byte("CECOBS2\x00"))
+			header[8] = kind
+			binary.BigEndian.PutUint32(header[12:], uint32(len(payload)))
+			decoder := newReplayTestDecoder(append(header, payload...))
+			var target struct {
+				Schema string `json:"schema"`
+			}
+			err := decoder.Decode(&target)
+			if kind == schemaKind && err != nil {
+				t.Fatal("current schema refused")
+			}
+			if kind != schemaKind && (err == nil || err.Error() != "TEST_FRAME_SCHEMA_KIND") {
+				t.Fatal("wrong kind/current schema not refused")
+			}
+		}
+	}
 }

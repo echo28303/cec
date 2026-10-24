@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Component capacity boundaries; synthetic contracts are not native throughput."""
+import checkpoint_fixture as CF
 import copy
 import importlib.machinery
 import importlib.util
@@ -166,11 +167,11 @@ class CapacityTests(unittest.TestCase):
                 self.assertEqual(self.plan["local"]["proof_workers"], 2)
                 self.assertEqual(run.call_args.kwargs["timeout"], 120)
 
-    def test_combined_checkpoint_reader_fits_api_base64_envelope(self):
-        # Both independently bounded JSON parts share this admission limit.
-        # Two separate base64 paddings add at most eight bytes.
-        expanded = 4 * ((lab.MAX_CHECKPOINT_JSON + 2) // 3) + 8
-        self.assertLessEqual(expanded + 64 * 1024, lab.MAX_RESPONSE)
+    def test_current_checkpoint_reader_uses_exact_binary_bounds(self):
+        self.assertEqual(lab.MAX_RESPONSE, CF.cp.MAX_BODY)
+        self.assertEqual(CF.cp.HEADER_BYTES, 32)
+        self.assertEqual(CF.cp.RECORD_BYTES, 120)
+        self.assertLessEqual(32 + 120 + CF.cp.MAX_BLOCK + CF.cp.MAX_COMMIT, lab.MAX_RESPONSE)
 
     def test_declared_worker_budget_exact_and_one_over(self):
         self.plan["validator_count"] = 9

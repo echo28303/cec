@@ -1567,15 +1567,11 @@ def observe_loss_survivor_prefixes(lab, run, directory, *, helpers, reliability,
                                  {"height":str(height)}, timeout=remaining())
             checkpoint = lab.request(operator["api_address"],
                 dict(operation="get_checkpoint", height=height), timeout=remaining())
-            need(checkpoint.get("height") == height,
+            need(checkpoint.height == height,
                  "NSR_FAULT_LOSS_OBSERVATION_CHECKPOINT_HEIGHT")
             pair_raw = {}
-            for role, field, bound in (("block", "block_json_b64", 48*1024**2),
-                                       ("commit", "commit_json_b64", 4*1024**2)):
-                text = checkpoint.get(field)
-                need(type(text) is str and len(text) <= 2*bound,
-                     "NSR_FAULT_LOSS_OBSERVATION_CHECKPOINT_BYTES")
-                raw = base64.b64decode(text, validate=True)
+            for role, raw, bound in (("block", checkpoint.block, 48*1024**2),
+                                      ("commit", checkpoint.commit, 4*1024**2)):
                 total += len(raw)
                 need(len(raw) <= bound and total <= 1024**3,
                      "NSR_FAULT_LOSS_OBSERVATION_TOTAL_BYTES")
