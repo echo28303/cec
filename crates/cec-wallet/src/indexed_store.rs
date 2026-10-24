@@ -266,6 +266,20 @@ impl FrozenExport {
         )?;
         crate::wallet_store::pndr_recovery::retained_parent_projections_from_data(reader, command)
     }
+    #[cfg(all(feature = "pndr-recovery-candidate", feature = "pndr-send-candidate"))]
+    pub(crate) fn retained_escape_projection(
+        self,
+        context: &JointContext,
+        wallet: Hash,
+        operation: &crate::wallet_store::pndr_workflow_store::WorkflowOperation,
+    ) -> Result<(Hash, Zeroizing<Vec<u8>>)> {
+        let reader = crate::wallet_store::WalletStore::audit_publication_candidate(
+            self.reader,
+            context,
+            wallet,
+        )?;
+        crate::wallet_store::pndr_recovery::retained_escape_projection_from_data(reader, operation)
+    }
     pub(crate) fn check_archive_binding(&mut self, digest: Hash, length: u64) -> Result<()> {
         let bound = if self.reader.export_capacity() == PublicationCapacity::S28LocalV1 {
             S28Local::RAW_ARCHIVE_BYTES

@@ -173,9 +173,12 @@ fn s25_upload_only_allowed(
     }
     sender_capacity == w::Capacity::S18LabV1
         && recipient_capacity == w::Capacity::S18LabV1
-        && [l::PRIVATE_S25, l::PRIVATE_S26].iter().any(|root| {
+        && ([l::PRIVATE_S25, l::PRIVATE_S26].iter().any(|root| {
             sender_work == Path::new(root).join("p/send")
                 && recipient_work == Path::new(root).join("p/recv")
+        }) || {
+            let root = Path::new(l::PRIVATE_S18_NEXT).join("reentry-01/hop-0");
+            sender_work == root.join("send") && recipient_work == root.join("recv")
         })
 }
 
@@ -204,6 +207,32 @@ mod s25_upload_only_scope_tests {
             &s26_sender,
             &s26_recipient
         ));
+        let fixture = Path::new(l::PRIVATE_S18_NEXT).join("reentry-01/hop-0");
+        let fixture_sender = fixture.join("send");
+        let fixture_recipient = fixture.join("recv");
+        assert!(allowed(
+            w::Capacity::S18LabV1,
+            w::Capacity::S18LabV1,
+            &fixture_sender,
+            &fixture_recipient
+        ));
+        for (a, b) in [
+            (&fixture_sender, &recipient),
+            (&sender, &fixture_recipient),
+            (&fixture.join("foreign/send"), &fixture_recipient),
+            (
+                &fixture_sender,
+                &Path::new(l::PRIVATE_S18_NEXT).join("reentry-01/hop-1/recv"),
+            ),
+        ] {
+            assert!(!allowed(w::Capacity::S18LabV1, w::Capacity::S18LabV1, a, b));
+        }
+        for (a, b) in [
+            (w::Capacity::Legacy, w::Capacity::S18LabV1),
+            (w::Capacity::S18LabV1, w::Capacity::S28LocalV1),
+        ] {
+            assert!(!allowed(a, b, &fixture_sender, &fixture_recipient));
+        }
         for (a, b) in [
             (&sender, &s26_recipient),
             (&s26_sender, &recipient),
@@ -1164,6 +1193,56 @@ fn read_evidence(
         &mut EvidenceDiagnostic::new(false),
     )
 }
+fn evidence_member_batch_end(members: &[a::Association], first: usize, enabled: bool) -> usize {
+    let mut end = first + 1;
+    if enabled {
+        while end < members.len() && end - first < p::GET_BATCH_MAX_COUNT {
+            let batch = &members[first..=end];
+            if batch[..batch.len() - 1]
+                .iter()
+                .any(|member| member.object == batch[batch.len() - 1].object)
+                || p::get_batch_response_length(
+                    &batch.iter().map(|member| member.length).collect::<Vec<_>>(),
+                )
+                .is_err()
+            {
+                break;
+            }
+            end += 1;
+        }
+    }
+    end
+}
+
+#[test]
+fn s28_evidence_batch_selection_keeps_exact_order_and_original_bounds() {
+    let make = |index: u8, length: u32| a::Association {
+        object: [index; 32],
+        length,
+        digest: [9; 32],
+        grant: [10; 32],
+        generation: 1,
+        request: [index; 32],
+    };
+    let members = (0..17).map(|index| make(index, 65536)).collect::<Vec<_>>();
+    assert_eq!(evidence_member_batch_end(&members, 0, true), 8);
+    assert_eq!(evidence_member_batch_end(&members, 8, true), 16);
+    assert_eq!(evidence_member_batch_end(&members, 16, true), 17);
+    assert_eq!(evidence_member_batch_end(&members, 0, false), 1);
+    assert_eq!(
+        evidence_member_batch_end(&[make(1, 1), make(1, 1)], 0, true),
+        1
+    );
+    assert_eq!(
+        evidence_member_batch_end(&[make(1, p::MAX_OBJECT as u32), make(2, 1)], 0, true),
+        1
+    );
+    assert_eq!(
+        evidence_member_batch_end(&[make(1, 1), make(2, p::MAX_OBJECT as u32)], 0, true),
+        1
+    );
+}
+
 fn read_evidence_at(
     pair: &w::Pair,
     scopes: &[ReadEvidenceScope<'_>; 4],
@@ -1274,22 +1353,71 @@ fn read_evidence_at(
         } else {
             out.push(u.members.len() as u8);
         }
-        for member in &u.members {
+        let mut member_index = 0;
+        while member_index < u.members.len() {
+            // Select BEFORE dispatch; failed batches never fall back to a
+            // second request. Large singles retain the original GET path.
+            let end = evidence_member_batch_end(
+                &u.members,
+                member_index,
+                expanded && l::is_s28_path(endpoint),
+            );
+            let members = &u.members[member_index..end];
             diagnostic.stage = EvidenceStage::ObjectRead;
-            let query = l::random()?;
-            let raw = diagnostic.exchange(
-                EvidenceStage::ObjectRead,
-                endpoint,
-                &p::request(2, e.read(), query, member.object, &[])?,
-                p::MAX_RESPONSE + 4,
-            )?;
+            let verified = if members.len() > 1 {
+                let queries = (0..members.len())
+                    .map(|_| l::random())
+                    .collect::<Result<Vec<_>>>()?;
+                let requests = members
+                    .iter()
+                    .zip(&queries)
+                    .map(|(member, query)| p::request(2, e.read(), *query, member.object, &[]))
+                    .collect::<Result<Vec<_>>>()?;
+                let raw = diagnostic.exchange(
+                    EvidenceStage::ObjectRead,
+                    endpoint,
+                    &p::get_batch_request(&requests)?,
+                    p::GET_BATCH_MAX_RESPONSE,
+                )?;
+                diagnostic.stage = EvidenceStage::ObjectVerify;
+                p::verify_get_batch(
+                    &raw,
+                    &queries,
+                    e.namespace(),
+                    &members
+                        .iter()
+                        .map(|member| member.object)
+                        .collect::<Vec<_>>(),
+                    e.pin(),
+                    m,
+                )?
+            } else {
+                let member = &members[0];
+                let query = l::random()?;
+                let raw = diagnostic.exchange(
+                    EvidenceStage::ObjectRead,
+                    endpoint,
+                    &p::request(2, e.read(), query, member.object, &[])?,
+                    p::MAX_RESPONSE + 4,
+                )?;
+                vec![p::verify_get(
+                    &raw,
+                    &query,
+                    e.namespace(),
+                    &member.object,
+                    e.pin(),
+                    m,
+                )?]
+            };
             diagnostic.stage = EvidenceStage::ObjectVerify;
-            let (receipt, bytes) =
-                p::verify_get(&raw, &query, e.namespace(), &member.object, e.pin(), m)?;
-            l::need(a::Association::from_receipt(&receipt) == *member)?;
-            diagnostic.stage = EvidenceStage::ResponseEncode;
-            out.extend(encode_association(member));
-            l::blob(&mut out, &bytes)?;
+            l::need(verified.len() == members.len())?;
+            for (member, (receipt, bytes)) in members.iter().zip(verified) {
+                l::need(a::Association::from_receipt(&receipt) == *member)?;
+                diagnostic.stage = EvidenceStage::ResponseEncode;
+                out.extend(encode_association(member));
+                l::blob(&mut out, &bytes)?;
+            }
+            member_index = end;
         }
     }
     diagnostic.scope = 4;

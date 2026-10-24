@@ -336,9 +336,16 @@ fn provider(raw: &[u8]) -> Result<()> {
     }
     let flag = Arc::new(AtomicBool::new(false));
     let mut threads = Vec::new();
+    let s28_batches = l::is_s28_path(&root);
     for node in nodes {
         let flag = flag.clone();
-        threads.push(std::thread::spawn(move || node.serve(flag)));
+        threads.push(std::thread::spawn(move || {
+            if s28_batches {
+                node.serve_current_s28_batches(flag)
+            } else {
+                node.serve(flag)
+            }
+        }));
     }
     while !STOP.load(Ordering::SeqCst) && threads.iter().all(|t| !t.is_finished()) {
         std::thread::sleep(Duration::from_millis(20));
@@ -519,31 +526,81 @@ fn checked_stages(
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WorkflowStage {
+    Fresh,
+    Checkpointed,
+    SignedPendingProtected,
+}
+impl WorkflowStage {
+    fn mode(self) -> Option<u8> {
+        match self {
+            Self::Fresh => None,
+            Self::Checkpointed => Some(1),
+            Self::SignedPendingProtected => Some(2),
+        }
+    }
+    fn reuses_delivery(self) -> bool {
+        self != Self::Fresh
+    }
+}
+fn workflow_header(
+    request: &mut l::Cursor<'_>,
+    body: &[u8],
+    capacity: w::Capacity,
+) -> Result<WorkflowStage> {
+    let expanded = capacity == w::Capacity::S28LocalV1;
+    let stage = if body.starts_with(b"PNDRCURRENTCAP\x03") {
+        WorkflowStage::Checkpointed
+    } else if body.starts_with(b"PNDRCURRENTCAP\x04") {
+        WorkflowStage::SignedPendingProtected
+    } else {
+        WorkflowStage::Fresh
+    };
+    l::need(!stage.reuses_delivery() || expanded)?;
+    let tag: &[u8] = match stage {
+        WorkflowStage::Checkpointed => b"PNDRCURRENTCAP\x03",
+        WorkflowStage::SignedPendingProtected => b"PNDRCURRENTCAP\x04",
+        WorkflowStage::Fresh if expanded => b"PNDRCURRENTCAP\x02",
+        WorkflowStage::Fresh => CAPACITY,
+    };
+    l::need(
+        body.len()
+            == tag.len()
+                + if expanded { 32 } else { 0 }
+                + usize::from(stage.mode().is_some())
+                + 1
+                + 4
+                + 4
+                + 8
+                + 8
+                + if stage.reuses_delivery() { 6 * 32 } else { 0 },
+    )?;
+    request.tag(tag)?;
+    if expanded {
+        l::need(request.array::<32>()? == capacity.identity())?;
+    }
+    if let Some(mode) = stage.mode() {
+        l::need(request.byte()? == mode)?;
+    }
+    Ok(stage)
+}
+
 pub(super) fn workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
     l::need(j5(&driver.sender.work) && upload_only(&driver.sender.work, &driver.recipient.work))?;
     let mut request = l::Cursor::new(body);
     let expanded = driver.sender.pair.capacity == w::Capacity::S28LocalV1;
-    let completion = body.starts_with(b"PNDRCURRENTCAP\x03");
-    l::need(!completion || expanded)?;
-    request.tag(if completion {
-        b"PNDRCURRENTCAP\x03"
-    } else if expanded {
-        b"PNDRCURRENTCAP\x02"
-    } else {
-        CAPACITY
-    })?;
-    if expanded {
-        l::need(request.array::<32>()? == driver.sender.pair.capacity.identity())?;
-    }
-    if completion {
-        l::need(request.byte()? == 1)?;
-    }
+    let stage = workflow_header(&mut request, body, driver.sender.pair.capacity)?;
     let remaining = usize::from(request.byte()?);
+    l::need(
+        stage != WorkflowStage::SignedPendingProtected
+            || remaining == w::S28Local::MAX_SEND_PUBLICATIONS,
+    )?;
     let recipient_key = u32::from_be_bytes(request.array()?);
     let sender_key = u32::from_be_bytes(request.array()?);
     let until = u64::from_be_bytes(request.array()?);
     let reserve = u64::from_be_bytes(request.array()?);
-    let completed = if completion {
+    let completed = if stage.reuses_delivery() {
         let mut digests = [[0; 32]; 6];
         for digest in &mut digests {
             *digest = request.array()?;
@@ -597,14 +654,14 @@ pub(super) fn workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
         None
     };
     let mut response = if expanded {
-        let mut b = if completion {
-            b"PNDRCURRENTCAPR\x03".to_vec()
-        } else {
-            b"PNDRCURRENTCAPR\x02".to_vec()
+        let mut b = match stage {
+            WorkflowStage::Checkpointed => b"PNDRCURRENTCAPR\x03".to_vec(),
+            WorkflowStage::SignedPendingProtected => b"PNDRCURRENTCAPR\x04".to_vec(),
+            WorkflowStage::Fresh => b"PNDRCURRENTCAPR\x02".to_vec(),
         };
         b.extend(driver.sender.pair.capacity.identity());
-        if completion {
-            b.extend([1, 0, 0]);
+        if let Some(mode) = stage.mode() {
+            b.extend([mode, 0, 0]);
         }
         b.extend(selected_origin.ok_or(Error::Invalid)?.to_be_bytes());
         b
@@ -673,7 +730,7 @@ pub(super) fn workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
         if let Some(origin) = selected_origin {
             l::need(policy.origin()? == origin)?;
         }
-        let report = if completion {
+        let report = if stage.reuses_delivery() {
             preflight::project_completion(
                 &service.catalog,
                 &service.puts,
@@ -726,7 +783,7 @@ pub(super) fn workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
         if let Some(origin) = selected_origin {
             l::need(policy.origin()? == origin)?;
         }
-        let report = if completion {
+        let report = if stage.reuses_delivery() {
             preflight::project_completion(
                 &service.catalog,
                 std::slice::from_ref(&service.put),
@@ -1138,6 +1195,59 @@ fn run_at(raw: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retained_workflow_headers_refuse_cross_stage_profile_or_framing() {
+        let capacity = w::Capacity::S28LocalV1;
+        let build = |version: u8, mode: Option<u8>| {
+            let mut body = b"PNDRCURRENTCAP".to_vec();
+            body.push(version);
+            body.extend(capacity.identity());
+            if let Some(mode) = mode {
+                body.push(mode);
+            }
+            body.push(w::S28Local::MAX_SEND_PUBLICATIONS as u8);
+            body.extend(100u32.to_be_bytes());
+            body.extend(101u32.to_be_bytes());
+            body.extend(180u64.to_be_bytes());
+            body.extend(32768u64.to_be_bytes());
+            if mode.is_some() {
+                body.extend([7; 6 * 32]);
+            }
+            body
+        };
+        let parse =
+            |body: &[u8], capacity| workflow_header(&mut l::Cursor::new(body), body, capacity);
+        let fresh = build(2, None);
+        let checkpointed = build(3, Some(1));
+        let pending = build(4, Some(2));
+        assert_eq!(parse(&fresh, capacity).unwrap(), WorkflowStage::Fresh);
+        assert_eq!(
+            parse(&checkpointed, capacity).unwrap(),
+            WorkflowStage::Checkpointed
+        );
+        assert_eq!(
+            parse(&pending, capacity).unwrap(),
+            WorkflowStage::SignedPendingProtected
+        );
+        for body in [
+            build(3, Some(2)),
+            build(4, Some(1)),
+            build(2, Some(2)),
+            build(4, None),
+            build(5, Some(2)),
+        ] {
+            assert!(parse(&body, capacity).is_err());
+        }
+        assert!(parse(&pending, w::Capacity::S18LabV1).is_err());
+        assert!(parse(&checkpointed, w::Capacity::S18LabV1).is_err());
+        let mut changed = pending.clone();
+        changed[15] ^= 1;
+        assert!(parse(&changed, capacity).is_err());
+        assert!(parse(&pending[..pending.len() - 1], capacity).is_err());
+        let mut trailing = pending;
+        trailing.push(0);
+        assert!(parse(&trailing, capacity).is_err());
+    }
     #[test]
     fn current_graph_selects_only_its_exact_roles_and_codecs() {
         assert!(j5(&base().join("p/send")) && j5(&base().join("q/send")));

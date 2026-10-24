@@ -129,6 +129,21 @@ pub(crate) fn capture_sender(a: &Adapter, r: &mut Receiver, h: usize, command: [
     };
     sender_corpus(a, &mut r.wallet.store, h, command, policy).map(|_| ())
 }
+/// Same retained S28 successor only. Existing comparisons must remain exactly
+/// equal; a partial earlier capture is never replaced or relabelled.
+pub(crate) fn capture_retained_s28_sender(
+    a: &Adapter,
+    r: &mut Receiver,
+    command: [u8; 32],
+) -> Check {
+    let root = Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-04");
+    need(
+        a.f.cases == root.join("w") && a.providers == root,
+        "S28_RETAINED_CORPUS_SCOPE",
+    )?;
+    sender_corpus(a, &mut r.wallet.store, 1, command, CorpusPolicy::Retained).map(|_| ())
+}
+
 impl Adapter {
     /// Canonical diagnostic DATA from the existing signed rows; no corpus file
     /// or financial row is created by this read-only inspection.

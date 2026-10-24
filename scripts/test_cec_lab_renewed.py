@@ -12,9 +12,14 @@ import json
 import os
 from pathlib import Path
 import re
+import select
+import shutil
+import signal
 import stat
+import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 from unittest import mock
@@ -48,6 +53,448 @@ def subject_code():
 
 
 SUBJECT = subject_code()
+
+
+def lifecycle_subject_code():
+    tree = ast.parse(DRIVER.read_text(), filename=str(DRIVER))
+    body = [node for node in tree.body
+            if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in {"LabError", "require"}]
+    assert len(body) == 2
+    run = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Run")
+    methods = [node for node in run.body if isinstance(node, ast.FunctionDef)
+               and node.name in {"check_process", "terminate"}]
+    assert len(methods) == 2
+    body.append(ast.ClassDef(name="Run", bases=[], keywords=[], body=methods, decorator_list=[]))
+    return compile(ast.fix_missing_locations(ast.Module(body=body, type_ignores=[])), str(DRIVER), "exec")
+
+
+LIFECYCLE_SUBJECT = lifecycle_subject_code()
+
+
+def node_selection_subject_code():
+    tree = ast.parse(DRIVER.read_text(), filename=str(DRIVER))
+    names = {"LabError", "require", "digest", "pairs", "private", "s28_node_selection_json",
+             "validate_profile_identity", "reference_profile_identity", "profile_artifact_hashes",
+             "profile_file", "require_generated_profile", "read_json", "immutable_file"}
+    constants = {"MAX_LOCAL_PLAN", "MAX_PROFILE_FILE", "ACTIVE_PROFILE_NAME", "PROFILE_FILES"}
+    body = [node for node in tree.body
+            if ((isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in names)
+                or (isinstance(node, ast.Assign) and any(isinstance(target, ast.Name)
+                    and target.id in constants for target in node.targets)))]
+    assert {node.name for node in body if isinstance(node, (ast.FunctionDef, ast.ClassDef))} == names
+    run = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Run")
+    names = {"_select_s28_node", "_prepare_s28_node", "binary", "binary_sha256",
+             "require_profile_artifacts", "require_active_profile"}
+    methods = [node for node in run.body if isinstance(node, ast.FunctionDef) and node.name in names]
+    assert {node.name for node in methods} == names
+    body.append(ast.ClassDef(name="Run", bases=[], keywords=[], body=methods, decorator_list=[]))
+    return compile(ast.fix_missing_locations(ast.Module(body=body, type_ignores=[])), str(DRIVER), "exec")
+
+
+NODE_SELECTION_SUBJECT = node_selection_subject_code()
+
+
+class S28NodeSelectionTests(unittest.TestCase):
+    """Actual selector/materialization over disposable public-source fixtures."""
+    def write(self, path, value):
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path.write_bytes(value if isinstance(value, bytes) else json.dumps(value).encode())
+        path.chmod(0o600)
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="cec-lab-node-selection-")
+        self.addCleanup(temporary.cleanup)
+        base = Path(temporary.name)
+        self.root, self.support = base / "cec", base / "cec-support"
+        self.control = self.root / ".local/CEC-PNDR/S28/retained-finish-01"
+        self.run_path = self.root / ".local/CEC-PNDR/S28/run-04/lab"
+        (self.run_path / "bin").mkdir(mode=0o700, parents=True)
+        self.control.mkdir(mode=0o700, parents=True)
+        scope = {"__file__": str(self.root / "scripts/cec-lab"), "Path": Path,
+                 "ROOT": self.root, "SUPPORT": self.support, "os": os,
+                 "stat": stat, "re": re, "json": json, "hashlib": hashlib,
+                 "subprocess": subprocess, "time": time}
+        exec(NODE_SELECTION_SUBJECT, scope)
+        self.scope = scope
+        self.subject = types.SimpleNamespace(**scope)
+        self.run = self.subject.Run()
+        self.run.path = self.run_path
+        self.run.manifest_hash = "1" * 64
+        self.run.runtime_selection = None
+        self.run._runtime_binaries = {}
+        self.run._s28_node_selection = None
+        self.run.check_process = lambda row: False
+        self.run.manifest = {"binaries": {role: {"file": "bin/original-" + role,
+            "sha256": hashlib.sha256(role.encode()).hexdigest()}
+            for role in ("node", "engine", "engine_guard", "generator", "helper", "wallet", "driver")}}
+        self.original_manifest = copy.deepcopy(self.run.manifest)
+        for role in self.run.manifest["binaries"]:
+            self.write(self.run_path / self.run.manifest["binaries"][role]["file"], role.encode())
+        self.sources = {}
+        for name in ("C/scripts/cec-lab", "C/scripts/cec_artifacts.py", "C/crates/cec-node/src/runtime.rs",
+                     "C/crates/cec-api/src/http.rs", "S/programs/CEC-PNDR/conformance/s28/run.py"):
+            path = (self.root if name.startswith("C/") else self.support) / name[2:]
+            self.write(path, DRIVER.read_bytes() if name == "C/scripts/cec-lab" else name.encode())
+            self.sources[name] = self.subject.digest(path)
+        self.store_root = base / "objects"
+        self.store_root.mkdir(mode=0o700)
+        self.roles = {}
+        for role, raw in (("node", b"disposable inert node"), ("native_launcher", DRIVER.read_bytes())):
+            pin = hashlib.sha256(raw).hexdigest()
+            path = self.store_root / pin
+            self.write(path, raw)
+            path.chmod(0o400)
+            self.roles[role] = {"path": str(path), "sha256": pin, "bytes": len(raw)}
+        self.build_id = "2" * 64
+        self.build = {"roles": {role: {"sha256": row["sha256"], "bytes": row["bytes"]}
+                      for role, row in self.roles.items()},
+                      "provenance": {"source_expected": self.sources.copy(),
+                                     "features": ["pndr-local-network-candidate"]}}
+        self.materialized = []
+
+        def select(build_id):
+            self.assertEqual(build_id, self.build_id)
+            return build_id, self.build
+
+        def verify(pin, size):
+            path = self.store_root / pin
+            self.assertEqual(path.stat().st_size, size)
+            self.assertEqual(self.subject.digest(path), pin)
+            return path
+
+        def materialize(pin, path, size):
+            os.link(verify(pin, size), path)
+            self.materialized.append(path)
+            return path
+
+        scope["s28_node_artifact_store"] = lambda root: types.SimpleNamespace(
+            root=self.store_root, select=select, verify=verify, materialize=materialize)
+        self.path = self.control / "node-selection-01.json"
+        self.review_path = self.control / "node-selection-review-01.json"
+        self.review = {"status": "ACCEPT", "run": str(self.run_path),
+                       "original_manifest_sha256": self.run.manifest_hash, "build_id": self.build_id,
+                       "source_expected": self.sources.copy(),
+                       "selected_roles": {role: row["sha256"] for role, row in self.roles.items()}}
+        self.value = {"schema": "cec-pndr-s28-node-selection-v1", "run": str(self.run_path),
+                      "original_manifest_sha256": self.run.manifest_hash,
+                      "artifact_store": str(self.store_root), "build_id": self.build_id,
+                      "roles": copy.deepcopy(self.roles), "source_expected": self.sources.copy(),
+                      "review": {"path": str(self.review_path), "sha256": "0" * 64}}
+
+    def select(self):
+        self.write(self.review_path, self.review)
+        self.value["review"]["sha256"] = self.subject.digest(self.review_path)
+        self.write(self.path, self.value)
+        self.run._select_s28_node(self.path, self.subject.digest(self.path))
+
+    def profile_fixture(self):
+        """Real public artifact/generated-profile admission; only the query subprocess is replaced."""
+        profile = {"profile_name": self.scope["ACTIVE_PROFILE_NAME"]}
+        cargo = b"disposable Cargo lock"
+        key = b"disposable public verification key"
+        lock = {"profile_name": self.scope["ACTIVE_PROFILE_NAME"], "status": "VERIFIED_LOCAL",
+                "verification_key_fingerprint": {"value_hex": hashlib.sha256(key).hexdigest()},
+                "cargo_lock_sha256": hashlib.sha256(cargo).hexdigest()}
+        for name, value in (("crypto-profile.json", profile), ("crypto-lock.json", lock),
+                            ("verification-key.bin", key), ("Cargo.lock", cargo)):
+            self.write(self.root / ("Cargo.lock" if name == "Cargo.lock" else "artifacts/" + name), value)
+            self.write(self.run_path / "profile" / name, value)
+        profile_hex, payment_hex, config_hex = "4" * 64, "5" * 64, "6" * 64
+        expected = self.scope["profile_artifact_hashes"](self.root / "artifacts", self.root / "Cargo.lock")
+        original_driver = self.run.manifest["binaries"]["driver"]["sha256"]
+        identity = {"schema": "cec-lab-profile-identity-v1", "profile_name": self.scope["ACTIVE_PROFILE_NAME"],
+                    "profile_id_hex": profile_hex, "artifact_sha256": expected, "driver_sha256": original_driver}
+        self.write(self.run_path / "generated-public.json", {"pndr_local_authorization": True,
+            "base_profile_id_hex": profile_hex, "profile_id_hex": payment_hex,
+            "payment_profile_id_hex": payment_hex, "config_hash_hex": config_hex})
+        self.write(self.run_path / "network-descriptor.json", {
+            "schema_version": "cec-network-descriptor-pndr-public-v1", "base_profile_id_hex": profile_hex,
+            "profile_id_hex": payment_hex})
+        self.write(self.run_path / "normalized-plan.json", {"pndr_local_authorization": True})
+        self.write(self.run_path / "app-state.json", {"crypto_profile_descriptor_hex":
+            (self.run_path / "profile/crypto-profile.json").read_bytes().hex()})
+        self.write(self.run_path / "pndr-local-authorization.json", b"retained local authorization")
+        self.run.manifest.update(driver_sha256=original_driver, profile_id_hex=payment_hex,
+            config_hash_hex=config_hex, pndr_local_authorization="pndr-local-authorization.json",
+            immutable_files_sha256={**{"profile/" + name: pin for name, pin in expected.items()},
+                "pndr-local-authorization.json": self.subject.digest(self.run_path / "pndr-local-authorization.json")})
+        return identity, expected
+
+    def test_retained_profile_query_uses_original_driver_and_ordinary_default_stays_strict(self):
+        self.select()
+        identity, expected = self.profile_fixture()
+        result = subprocess.CompletedProcess([], 0, json.dumps(identity).encode(), b"")
+        # Exercises actual reference_profile_identity (including its global
+        # validator) and actual Run.require_active_profile, not just the pinner.
+        with mock.patch.object(subprocess, "run", return_value=result) as query:
+            self.run.require_active_profile()
+            self.assertEqual(query.call_args.args[0],
+                [self.run.binary("generator"), "__profile_identity"])
+            self.assertEqual(query.call_args.kwargs["timeout"], 30)
+            self.run._s28_node_selection = None
+            with self.assertRaisesRegex(self.subject.LabError, "REFERENCE_PROFILE_IDENTITY_MISMATCH"):
+                self.run.require_active_profile()
+        with self.assertRaisesRegex(self.subject.LabError, "REFERENCE_PROFILE_IDENTITY_MISMATCH"):
+            self.scope["validate_profile_identity"](identity, expected)
+        self.scope["validate_profile_identity"](identity, expected,
+            expected_driver_sha256=self.run.manifest["driver_sha256"])
+        # Ordinary admission still succeeds only against its executing driver.
+        current = self.roles["native_launcher"]["sha256"]
+        self.write(self.run_path / "bin/original-driver", DRIVER.read_bytes())
+        self.run.manifest["binaries"]["driver"]["sha256"] = current
+        self.run.manifest["driver_sha256"] = current
+        identity["driver_sha256"] = current
+        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                [], 0, json.dumps(identity).encode(), b"")):
+            self.run.require_active_profile()
+
+    def test_retained_profile_query_refuses_original_driver_profile_and_config_changes(self):
+        self.select()
+        identity, _ = self.profile_fixture()
+        original = self.run_path / "bin/original-driver"
+        self.write(original, b"changed retained driver")
+        with mock.patch.object(subprocess, "run") as query:
+            with self.assertRaisesRegex(self.subject.LabError, "S28_NODE_ORIGINAL_DRIVER_PIN"):
+                self.run.require_active_profile()
+            query.assert_not_called()
+        self.write(original, b"driver")
+        changed = {**identity, "driver_sha256": self.roles["native_launcher"]["sha256"]}
+        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                [], 0, json.dumps(changed).encode(), b"")):
+            with self.assertRaisesRegex(self.subject.LabError, "REFERENCE_PROFILE_IDENTITY_MISMATCH"):
+                self.run.require_active_profile()
+        self.run.manifest["config_hash_hex"] = "9" * 64
+        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                [], 0, json.dumps(identity).encode(), b"")):
+            with self.assertRaisesRegex(self.subject.LabError, "RUN_ACTIVE_PROFILE_IDENTITY_MISMATCH"):
+                self.run.require_active_profile()
+
+    def test_node_only_selection_materializes_once_and_preserves_original_roles(self):
+        self.select()
+        self.run._prepare_s28_node([])
+        target = self.run_path / "bin" / ("cec-node-retained-" + self.roles["node"]["sha256"])
+        self.assertEqual(self.run.binary("node"), str(target))
+        self.assertEqual(self.run.binary_sha256("node"), self.roles["node"]["sha256"])
+        self.run._prepare_s28_node([])
+        self.assertEqual(self.materialized, [target])
+        self.assertEqual(self.run.manifest, self.original_manifest)
+        self.assertEqual(self.run._runtime_binaries, {})
+        self.assertIsNone(self.run.runtime_selection)
+        for role in set(self.original_manifest["binaries"]) - {"node"}:
+            self.assertEqual(self.run.binary(role), str(self.run_path / "bin" / ("original-" + role)))
+            self.assertEqual(self.run.binary_sha256(role), self.original_manifest["binaries"][role]["sha256"])
+        self.assertEqual((self.run_path / "bin/original-node").read_bytes(), b"node")
+
+    def test_scope_review_role_object_and_source_mismatches_refuse(self):
+        controls = (
+            ("scope", lambda: setattr(self.run, "path", self.run_path.parent.parent / "run-03/lab")),
+            ("manifest", lambda: self.value.update(original_manifest_sha256="3" * 64)),
+            ("review", lambda: self.review.update(status="REJECT")),
+            ("role", lambda: self.value["roles"]["node"].update(path=self.roles["native_launcher"]["path"])),
+            ("source", lambda: self.write(self.root / "crates/cec-api/src/http.rs", b"changed")),
+            ("escape", lambda: self.value["source_expected"].update({"C/crates/cec-node/../../.local/value": "4" * 64})),
+            ("launcher", lambda: self.scope.update(__file__=str(self.root / "scripts/cec_artifacts.py"))),
+            ("build", lambda: self.build["provenance"].update(features=[])),
+        )
+        for label, mutate in controls:
+            with self.subTest(label=label):
+                self.setUp()
+                mutate()
+                with self.assertRaises(self.subject.LabError):
+                    self.select()
+                self.assertIsNone(self.run._s28_node_selection)
+                self.assertFalse(self.materialized)
+
+    def test_selection_pin_private_file_and_symlink_refuse(self):
+        self.select()
+        pin = self.subject.digest(self.path)
+        with self.assertRaisesRegex(self.subject.LabError, "S28_NODE_SELECTION_PIN"):
+            self.run._select_s28_node(self.path, "9" * 64)
+        self.path.chmod(0o644)
+        with self.assertRaisesRegex(self.subject.LabError, "S28_NODE_SELECTION_PRIVATE_FILE"):
+            self.run._select_s28_node(self.path, pin)
+        self.path.chmod(0o600)
+        actual = self.path.with_name("saved-selection.json")
+        self.path.rename(actual)
+        self.path.symlink_to(actual)
+        with self.assertRaisesRegex(self.subject.LabError, "S28_NODE_SELECTION_PATH"):
+            self.run._select_s28_node(self.path, pin)
+
+    def test_live_process_changed_source_or_materialized_object_blocks_launch(self):
+        self.select()
+        self.run.check_process = lambda row: True
+        with self.assertRaisesRegex(self.subject.LabError, "S28_NODE_SELECTION_REQUIRES_STOPPED_RUN"):
+            self.run._prepare_s28_node([{}])
+        self.assertFalse(self.materialized)
+        self.run.check_process = lambda row: False
+        self.run._prepare_s28_node([])
+        target = Path(self.run.binary("node"))
+        target.unlink()
+        self.write(target, b"different executable")
+        with self.assertRaisesRegex(self.subject.LabError, "S28_NODE_MATERIALIZED_PIN"):
+            self.run._prepare_s28_node([])
+        target.unlink()
+        self.write(self.root / "crates/cec-api/src/http.rs", b"late source change")
+        with self.assertRaisesRegex(self.subject.LabError, "S28_NODE_SOURCE_CHANGED"):
+            self.run._prepare_s28_node([])
+        self.assertFalse(target.exists())
+
+
+@unittest.skipUnless(hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"),
+                     "Linux pidfd support required")
+class LifecycleTerminationTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="cec-lab-terminate-")
+        self.addCleanup(temporary.cleanup)
+        self.run_path = Path(temporary.name)
+        binary = self.run_path / "bin" / "sleep"
+        binary.parent.mkdir(mode=0o700)
+        shutil.copy2("/bin/sleep", binary)
+        scope = {"__file__": str(DRIVER), "Path": Path, "os": os,
+                 "signal": signal, "select": select}
+        exec(LIFECYCLE_SUBJECT, scope)
+        self.subject = types.SimpleNamespace(**scope)
+        self.run = self.subject.Run()
+        self.run.path = self.run_path
+        self.child = subprocess.Popen([str(binary), "60"], stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(self.reap_child)
+        fields = Path(f"/proc/{self.child.pid}/stat").read_text().rsplit(")", 1)[1].split()
+        self.record = {"pid": self.child.pid, "start_ticks": fields[19],
+                       "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+                       "executable": str(binary), "argv": [str(binary), "60"], "terminal": None}
+
+    def reap_child(self):
+        if self.child.poll() is None:
+            self.child.kill()
+        self.child.wait(timeout=5)
+
+    def test_term_exit_uses_pidfd_without_post_signal_argv_checks(self):
+        checked = self.run.check_process
+        checks = 0
+
+        def transient_shutdown_argv(record):
+            nonlocal checks
+            checks += 1
+            if checks > 2:
+                raise self.subject.LabError("RECORDED_ARGUMENTS_CHANGED")
+            return checked(record)
+
+        with mock.patch.object(self.run, "check_process", side_effect=transient_shutdown_argv):
+            self.run.terminate(self.record)
+        self.assertEqual(checks, 2)
+        self.assertEqual(self.record["terminal"], "STOPPED_PIDFD_EXIT_OBSERVED")
+        self.assertEqual(self.record["termination_signal"], "SIGTERM")
+        self.assertEqual(self.child.wait(timeout=5), -signal.SIGTERM)
+
+    def test_live_identity_refusal_before_either_signal_boundary(self):
+        checked = self.run.check_process
+        for refuse_at in (1, 2):
+            checks = 0
+
+            def refuse_live_identity(record):
+                nonlocal checks
+                checks += 1
+                if checks == refuse_at:
+                    raise self.subject.LabError("RECORDED_ARGUMENTS_CHANGED")
+                return checked(record)
+
+            with self.subTest(refuse_at=refuse_at), \
+                    mock.patch.object(self.run, "check_process", side_effect=refuse_live_identity), \
+                    mock.patch.object(signal, "pidfd_send_signal") as send:
+                with self.assertRaisesRegex(self.subject.LabError, "RECORDED_ARGUMENTS_CHANGED"):
+                    self.run.terminate(self.record)
+                send.assert_not_called()
+                self.assertIsNone(self.record["terminal"])
+                self.assertIsNone(self.child.poll())
+
+    def test_kill_escalation_rechecks_live_identity_and_observes_pidfd_exit(self):
+        real_poll = select.poll
+        real_send = signal.pidfd_send_signal
+        waits = []
+        signals = []
+
+        class TermTimeoutPoll:
+            def __init__(self):
+                self.poller = real_poll()
+
+            def register(self, descriptor, events):
+                self.poller.register(descriptor, events)
+
+            def poll(self, timeout):
+                waits.append(timeout)
+                # Deterministically reach escalation without spending ten seconds.
+                return [] if timeout == 10_000 else self.poller.poll(timeout)
+
+        def send(descriptor, sig):
+            signals.append(sig)
+            if sig != signal.SIGTERM:
+                real_send(descriptor, sig)
+
+        with mock.patch.object(self.run, "check_process", wraps=self.run.check_process) as checked, \
+                mock.patch.object(select, "poll", TermTimeoutPoll), \
+                mock.patch.object(signal, "pidfd_send_signal", side_effect=send):
+            self.run.terminate(self.record)
+        self.assertEqual(checked.call_count, 3)
+        self.assertEqual(signals, [signal.SIGTERM, signal.SIGKILL])
+        self.assertEqual(waits, [10_000, 0, 5_000])
+        self.assertEqual(self.record["terminal"], "STOPPED_PIDFD_EXIT_OBSERVED")
+        self.assertEqual(self.record["termination_signal"], "SIGKILL_AFTER_10_SECONDS")
+        self.assertEqual(self.child.wait(timeout=5), -signal.SIGKILL)
+
+
+    def test_signal_lookup_exit_requires_readable_retained_pidfd(self):
+        real_send = signal.pidfd_send_signal
+
+        def exited_during_signal(descriptor, sig):
+            real_send(descriptor, sig)
+            self.child.wait(timeout=5)
+            raise ProcessLookupError("exit between identity check and signal")
+
+        with mock.patch.object(signal, "pidfd_send_signal", side_effect=exited_during_signal):
+            self.run.terminate(self.record)
+        self.assertEqual(self.record["terminal"], "STOPPED_PIDFD_EXIT_OBSERVED")
+        self.assertNotIn("termination_signal", self.record)
+
+    def test_signal_lookup_without_pidfd_exit_remains_unknown(self):
+        with mock.patch.object(signal, "pidfd_send_signal", side_effect=ProcessLookupError):
+            with self.assertRaises(ProcessLookupError):
+                self.run.terminate(self.record)
+        self.assertIsNone(self.record["terminal"])
+        self.assertIsNone(self.child.poll())
+
+    def test_unconfirmed_post_term_exit_does_not_mark_terminal_or_send_kill(self):
+        real_poll = select.poll
+        checked = self.run.check_process
+        checks = 0
+        waits = []
+
+        class UnconfirmedPoll:
+            def __init__(self):
+                self.poller = real_poll()
+
+            def register(self, descriptor, events):
+                self.poller.register(descriptor, events)
+
+            def poll(self, timeout):
+                waits.append(timeout)
+                return []
+
+        def no_longer_identifiable(record):
+            nonlocal checks
+            checks += 1
+            return checked(record) if checks <= 2 else False
+
+        with mock.patch.object(self.run, "check_process", side_effect=no_longer_identifiable), \
+                mock.patch.object(select, "poll", UnconfirmedPoll), \
+                mock.patch.object(signal, "pidfd_send_signal") as send:
+            with self.assertRaisesRegex(self.subject.LabError, "OWNED_PROCESS_EXIT_UNCONFIRMED"):
+                self.run.terminate(self.record)
+        self.assertEqual(waits, [10_000, 0, 5_000])
+        self.assertEqual(send.call_count, 1)
+        self.assertEqual(send.call_args.args[1], signal.SIGTERM)
+        self.assertIsNone(self.record["terminal"])
+        self.assertIsNone(self.child.poll())
 
 
 class RenewedAdmissionTests(unittest.TestCase):

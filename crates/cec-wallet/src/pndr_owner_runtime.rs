@@ -85,6 +85,9 @@ pub enum ReleaseSettings {
     },
 }
 
+/// Optional in-process scheduling only; no serialized financial authority.
+pub(crate) type NativeReadyHook = Arc<dyn Fn() -> cec_api::Result<()> + Send + Sync>;
+
 /// This is constructed only from a genesis with its checked local permit.
 /// It cannot reinterpret a selected Tor route or accept a caller's allow flag.
 #[cfg(feature = "pndr-local-network-candidate")]
@@ -95,6 +98,8 @@ pub(crate) struct CheckedLocalSelection {
     authorization: Id,
     address: std::net::SocketAddr,
     pin: Vec<u8>,
+    deadline: Option<Instant>,
+    native_ready: Option<NativeReadyHook>,
 }
 
 #[cfg(feature = "pndr-local-network-candidate")]
@@ -165,10 +170,22 @@ impl CheckedLocalSelection {
             authorization,
             address,
             pin: local_selection_pin(context, genesis_hash, engine, authorization, address),
+            deadline: None,
+            native_ready: None,
         })
     }
     pub(crate) fn durable_pin(&self) -> &[u8] {
         &self.pin
+    }
+    /// Original in-process parent only; never serialized or refreshed by IPC.
+    pub(crate) fn request_deadline(&self) -> Option<Instant> {
+        match (
+            self.deadline,
+            cec_abci::pndr_transport::current_request_deadline(),
+        ) {
+            (Some(explicit), Some(current)) => Some(explicit.min(current)),
+            (explicit, current) => explicit.or(current),
+        }
     }
     pub(crate) fn matches_genesis(&self, genesis: &ApplicationGenesis) -> bool {
         self.context == genesis.ledger().context()
@@ -196,7 +213,10 @@ impl CheckedLocalSelection {
         if !matches!(request, cec_api::Request::SubmitPayment { .. }) {
             return Err(cec_api::Code::Malformed);
         }
-        let deadline = cec_abci::pndr_transport::current_request_deadline();
+        if self.native_ready.is_some() && self.deadline.is_none() {
+            return Err(cec_api::Code::Unavailable);
+        }
+        let deadline = self.request_deadline();
         if deadline.is_some_and(|deadline| {
             deadline
                 .checked_duration_since(Instant::now())
@@ -204,12 +224,43 @@ impl CheckedLocalSelection {
         }) {
             return Err(cec_api::Code::Unavailable);
         }
-        cec_api::http::post_blocking_guarded(self.address, request, maximum, timeout, || {
+        let checked_guard = || {
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 return Err(cec_api::Code::Unavailable);
             }
             guard()
-        })
+        };
+        match (deadline, &self.native_ready) {
+            (Some(deadline), Some(ready)) => {
+                cec_api::http::post_blocking_guarded_local_until_ready(
+                    self.address,
+                    request,
+                    maximum,
+                    timeout,
+                    deadline,
+                    checked_guard,
+                    || ready(),
+                )
+            }
+            (Some(deadline), None) => cec_api::http::post_blocking_guarded_local_until(
+                self.address,
+                request,
+                maximum,
+                timeout,
+                deadline,
+                checked_guard,
+            ),
+            // Preserve the original finite behavior when no caller supplied an
+            // absolute parent. Never invent a fresh long-lived allowance.
+            (None, None) => cec_api::http::post_blocking_guarded(
+                self.address,
+                request,
+                maximum,
+                timeout,
+                checked_guard,
+            ),
+            (None, Some(_)) => Err(cec_api::Code::Unavailable),
+        }
     }
 }
 
@@ -497,6 +548,40 @@ impl OwnerRuntimeHandle {
     }
 
     pub fn start(config: OwnerRuntimeConfig) -> Result<Self> {
+        Self::start_inner(config, None, None)
+    }
+
+    pub(crate) fn start_until(config: OwnerRuntimeConfig, deadline: Instant) -> Result<Self> {
+        Self::start_inner(config, Some(deadline), None)
+    }
+
+    pub(crate) fn start_until_with_native_ready(
+        config: OwnerRuntimeConfig,
+        deadline: Instant,
+        ready: NativeReadyHook,
+    ) -> Result<Self> {
+        Self::start_inner(config, Some(deadline), Some(ready))
+    }
+
+    fn start_inner(
+        config: OwnerRuntimeConfig,
+        parent: Option<Instant>,
+        native_ready: Option<NativeReadyHook>,
+    ) -> Result<Self> {
+        if parent.is_some_and(|end| Instant::now() >= end) {
+            return Err(Error::Configuration);
+        }
+        if native_ready.is_some() {
+            if parent.is_none() {
+                return Err(Error::Configuration);
+            }
+            #[cfg(feature = "pndr-local-network-candidate")]
+            if !matches!(&config.release, ReleaseSettings::Local { .. }) {
+                return Err(Error::Configuration);
+            }
+            #[cfg(not(feature = "pndr-local-network-candidate"))]
+            return Err(Error::Configuration);
+        }
         if config.schema != SCHEMA
             || config.startup_timeout_seconds == 0
             || config.startup_timeout_seconds > 1800
@@ -538,7 +623,11 @@ impl OwnerRuntimeHandle {
             genesis: id(&config.expected.genesis_hex)?,
         };
         let genesis = {
-            let deadline = Instant::now() + Duration::from_secs(config.startup_timeout_seconds);
+            let startup = Instant::now() + Duration::from_secs(config.startup_timeout_seconds);
+            let deadline = parent.map_or(startup, |parent| parent.min(startup));
+            if Instant::now() >= deadline {
+                return Err(Error::Genesis);
+            }
             #[cfg(feature = "pndr-local-network-candidate")]
             if let ReleaseSettings::Local { authorization, .. } = &config.release {
                 let raw =
@@ -676,11 +765,13 @@ impl OwnerRuntimeHandle {
                 // Re-read the selected pin after service setup. The admitted
                 // in-memory permit must still match these exact canonical bytes.
                 authorization.private_bytes(cec_ledger::descriptor::MAX_DESCRIPTOR_BYTES)?;
-                let checked = CheckedLocalSelection::check(
+                let mut checked = CheckedLocalSelection::check(
                     &genesis,
                     id(&authorization.sha256_hex)?,
                     &api_address,
                 )?;
+                checked.deadline = parent;
+                checked.native_ready = native_ready;
                 ReleaseTarget::Local {
                     selection: Arc::new(checked),
                     maximum: maximum_response_bytes,
@@ -767,6 +858,9 @@ impl OwnerRuntimeHandle {
             },
         )
         .map_err(|_| Error::Wallet)?;
+        if parent.is_some_and(|end| Instant::now() >= end) {
+            return Err(Error::Configuration);
+        }
         let actor = RuntimeActor::start(&config.socket, backend).map_err(|_| Error::Actor)?;
         Ok(Self { actor: Some(actor) })
     }
@@ -843,6 +937,71 @@ mod archive_codec_settings_tests {
         #[cfg(not(feature = "pndr-local-network-candidate"))]
         assert!(serde_json::from_str::<ReleaseSettings>(raw).is_err());
         assert!(serde_json::from_str::<ReleaseSettings>(r#"{"mode":"private","api_address":"127.0.0.1:40000","maximum_response_bytes":65536,"timeout_ms":1000}"#).is_err());
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
+    fn local_selection_preserves_earliest_original_parent_and_refuses_expiry() {
+        let now = Instant::now();
+        // Deadline observation/refusal only; never used as a checked genesis,
+        // payment or release fixture.
+        let mut selected = CheckedLocalSelection {
+            context: cec_core::wire::Context {
+                network: [1; 32],
+                config: [2; 32],
+                profile: [3; 32],
+            },
+            genesis: [4; 32],
+            engine: [5; 32],
+            authorization: [6; 32],
+            address: "127.0.0.1:1".parse().unwrap(),
+            pin: Vec::new(),
+            deadline: Some(now + Duration::from_secs(5)),
+            native_ready: None,
+        };
+        assert_eq!(selected.request_deadline(), selected.deadline);
+        {
+            let _scope =
+                cec_abci::pndr_transport::request_deadline_scope(now + Duration::from_secs(10));
+            assert_eq!(selected.request_deadline(), selected.deadline);
+        }
+        {
+            let earlier = now + Duration::from_secs(2);
+            let _scope = cec_abci::pndr_transport::request_deadline_scope(earlier);
+            assert_eq!(selected.request_deadline(), Some(earlier));
+        }
+        assert_eq!(selected.request_deadline(), selected.deadline);
+        selected.deadline = Some(now);
+        let mut checked = false;
+        let refused = selected.post_guarded(
+            &cec_api::Request::SubmitPayment {
+                payment_b64: String::new(),
+            },
+            1024,
+            Duration::from_secs(1),
+            || {
+                checked = true;
+                Ok(())
+            },
+        );
+        assert_eq!(refused.unwrap_err(), cec_api::Code::Unavailable);
+        assert!(!checked);
+        selected.deadline = None;
+        selected.native_ready = Some(Arc::new(|| panic!("parentless readiness must never run")));
+        let _scope = cec_abci::pndr_transport::request_deadline_scope(now + Duration::from_secs(5));
+        let refused = selected.post_guarded(
+            &cec_api::Request::SubmitPayment {
+                payment_b64: String::new(),
+            },
+            1024,
+            Duration::from_secs(1),
+            || {
+                checked = true;
+                Ok(())
+            },
+        );
+        assert_eq!(refused.unwrap_err(), cec_api::Code::Unavailable);
+        assert!(!checked);
     }
 
     #[cfg(feature = "pndr-local-network-candidate")]

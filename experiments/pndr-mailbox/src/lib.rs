@@ -471,6 +471,14 @@ impl Node {
         Arc::get_mut(&mut self.store).unwrap().hook = Some(hook);
     }
     pub fn serve(self, stop: Arc<AtomicBool>) -> Result<()> {
+        self.serve_inner(stop, false)
+    }
+    /// Explicit current-local S28 caller only. Ordinary listeners retain the
+    /// original protocol surface and cannot accept the batch envelope.
+    pub fn serve_current_s28_batches(self, stop: Arc<AtomicBool>) -> Result<()> {
+        self.serve_inner(stop, true)
+    }
+    fn serve_inner(self, stop: Arc<AtomicBool>, allow_s28_batch: bool) -> Result<()> {
         let mut workers: Vec<JoinHandle<()>> = Vec::new();
         let mut failed = false;
         while !stop.load(Ordering::SeqCst) {
@@ -510,6 +518,7 @@ impl Node {
                         let _permit = WorkerPermit(metrics.clone());
                         let mut op = 0;
                         let mut query = [0; 32];
+                        let mut s28_batch = false;
                         let mut s10 = false;
                         let mut s11 = false;
                         let mut s12e = false;
@@ -528,12 +537,52 @@ impl Node {
                             }
                             let mut tag = [0; 9];
                             read_deadline(&mut stream, &mut tag, deadline, &metrics)?;
+                            s28_batch = &tag[..8] == b"PNDRS28Q";
                             s10 = &tag[..8] == b"PNDRS10Q";
                             s11 = &tag[..8] == b"PNDRS11Q";
                             s12e = &tag[..8] == b"PNDRJ12Q";
                             s12pub = &tag[..8] == b"PNDRPUBQ";
                             s13 = &tag[..8] == b"PNDRM13Q";
-                            if s13 {
+                            if s28_batch {
+                                if !allow_s28_batch {
+                                    return Err(Error::Denied);
+                                }
+                                store.authorize_get_batch_profile()?;
+                                let mut fixed = [0; protocol::GET_BATCH_FIXED];
+                                fixed[..9].copy_from_slice(&tag);
+                                read_deadline(&mut stream, &mut fixed[9..], deadline, &metrics)?;
+                                let count = protocol::parse_get_batch_header(declared, &fixed)?;
+                                let mut requests = Vec::with_capacity(count);
+                                for _ in 0..count {
+                                    let mut inner = [0; REQUEST_FIXED];
+                                    read_deadline(&mut stream, &mut inner, deadline, &metrics)?;
+                                    let h = Header::parse(
+                                        REQUEST_FIXED,
+                                        &inner,
+                                        &store.pin(),
+                                        &metrics,
+                                    )?;
+                                    if h.op != 2
+                                        || h.length != 0
+                                        || h.capability.grant().capacity
+                                            != protocol::Capacity::S28LocalV1
+                                    {
+                                        return Err(Error::Denied);
+                                    }
+                                    store.authorize_catalog_access(
+                                        h.capability.bytes(),
+                                        catalog::Access::Read,
+                                    )?;
+                                    requests.push(h);
+                                }
+                                authorized = true;
+                                #[cfg(test)]
+                                if let Some(hook) = &store.hook {
+                                    hook(Stage::BeforeWork)?;
+                                }
+                                let values = store.get_batch(&requests)?;
+                                Ok(protocol::get_batch_response(&requests, Ok(values))?.to_vec())
+                            } else if s13 {
                                 if declared < migration::HEADER || declared > migration::MAX_FRAME {
                                     return Err(Error::Invalid);
                                 }
@@ -752,6 +801,10 @@ impl Node {
                                     // Clients must retain uncertainty after dispatch;
                                     // this is not an authenticated not-sent assertion.
                                     protocol::response(0, &[0; 32], Err(Error::Denied))
+                                } else if s28_batch {
+                                    protocol::get_batch_response(&[], Err(e)).unwrap_or_else(|_| {
+                                        protocol::response(0, &[0; 32], Err(Error::Denied))
+                                    })
                                 } else if s13 {
                                     migration::response(op, &query, Err(e))
                                 } else if s12pub {

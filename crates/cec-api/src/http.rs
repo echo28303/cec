@@ -197,68 +197,294 @@ pub async fn post_guarded<F: FnMut() -> Result<()>>(
     request: &Request,
     max_response: usize,
     timeout: Duration,
-    mut guard: F,
+    guard: F,
 ) -> Result<Response> {
-    if !address.ip().is_loopback()
-        || address.port() == 0
-        || max_response == 0
-        || max_response > MAX_RESPONSE
-        || timeout.is_zero()
-        || timeout > Duration::from_secs(120)
-    {
-        return Err(Code::Malformed);
-    }
-    guard()?;
-    let body = serde_json::to_vec(request).map_err(|_| Code::Malformed)?;
-    if body.len() > MAX_RESPONSE {
-        return Err(Code::Malformed);
-    }
-    let task = async {
-        let stream = TcpStream::connect(address)
-            .await
-            .map_err(|_| Code::Unavailable)?;
-        let stream = GuardedIo {
-            stream,
-            guard: Box::new(guard),
-        };
-        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-            .await
-            .map_err(|_| Code::Unavailable)?;
-        let exchange = async {
-            let request = hyper::Request::post("/v0")
-                .header("host", address.to_string())
-                .header("content-type", "application/json")
-                .header("connection", "close")
-                .body(Full::new(Bytes::from(body)))
-                .map_err(|_| Code::Malformed)?;
-            let response = sender
-                .send_request(request)
-                .await
-                .map_err(|_| Code::Unavailable)?;
-            if !response.status().is_success() {
+    post_guarded_local_profile(
+        address,
+        request,
+        max_response,
+        timeout,
+        None,
+        guard,
+        None::<fn() -> Result<()>>,
+    )
+    .await
+}
+
+/// Explicit guarded local HTTP: one cumulative I/O allowance excluding only
+/// synchronous authorization, strictly inside the caller's original parent.
+/// No deadline or successful guard establishes delivery or financial finality.
+pub async fn post_guarded_local_until<F: FnMut() -> Result<()>>(
+    address: SocketAddr,
+    request: &Request,
+    max_response: usize,
+    timeout: Duration,
+    deadline: Instant,
+    guard: F,
+) -> Result<Response> {
+    post_guarded_local_profile(
+        address,
+        request,
+        max_response,
+        timeout,
+        Some(deadline),
+        guard,
+        None::<fn() -> Result<()>>,
+    )
+    .await
+}
+
+async fn post_guarded_local_profile<F: FnMut() -> Result<()>, R: Fn() -> Result<()>>(
+    address: SocketAddr,
+    request: &Request,
+    max_response: usize,
+    timeout: Duration,
+    deadline: Option<Instant>,
+    mut guard: F,
+    ready: Option<R>,
+) -> Result<Response> {
+    let diagnostic = LocalGuardedDiagnostic::new();
+    let budget = deadline.map(guarded_budget::Budget::new);
+    let result = async {
+        if !address.ip().is_loopback()
+            || address.port() == 0
+            || max_response == 0
+            || max_response > MAX_RESPONSE
+            || timeout.is_zero()
+            || timeout > Duration::from_secs(120)
+            || (ready.is_some() && deadline.is_none())
+        {
+            return Err(Code::Malformed);
+        }
+        if deadline.is_some_and(|end| end.saturating_duration_since(Instant::now()) < timeout) {
+            diagnostic.stage("PARENT_BUDGET");
+            return Err(Code::Unavailable);
+        }
+        diagnostic.guard(true, &mut guard)?;
+        diagnostic.stage("SERIALIZE");
+        let body = serde_json::to_vec(request).map_err(|_| Code::Malformed)?;
+        if body.len() > MAX_RESPONSE {
+            return Err(Code::Malformed);
+        }
+        if let Some(ready) = ready {
+            // Scheduling only, after initial authorization. Waiting earns no
+            // fresh parent or I/O time, and never substitutes for write guards.
+            diagnostic.stage("NATIVE_READY_HANDOFF");
+            if deadline.is_none_or(|end| end.saturating_duration_since(Instant::now()) < timeout) {
                 return Err(Code::Unavailable);
             }
-            let raw = Limited::new(response.into_body(), max_response)
-                .collect()
-                .await
-                .map_err(|_| Code::Malformed)?
-                .to_bytes();
-            serde_json::from_slice(&raw).map_err(|_| Code::Malformed)
-        };
-        // Drive both borrowed futures. If the connection ends first, the
-        // response future still consumes its buffered response or channel error.
-        let drive = async {
-            let _ = connection.await;
-            std::future::pending::<()>().await;
-        };
-        tokio::select! {
-            result = exchange => result,
-            _ = drive => unreachable!(),
+            let readiness = diagnostic.native_ready(ready);
+            if deadline.is_none_or(|end| end.saturating_duration_since(Instant::now()) < timeout) {
+                return Err(Code::Unavailable);
+            }
+            readiness?;
         }
-    };
-    tokio::time::timeout(timeout, task)
-        .await
-        .map_err(|_| Code::Unavailable)?
+        if let Some(budget) = &budget {
+            diagnostic.stage("PARENT_BUDGET");
+            // The whole unchanged I/O allowance must still fit after initial
+            // authorization. A callback cannot authorize truncating the reply.
+            budget.start(timeout)?;
+        }
+        let task = async {
+            diagnostic.stage("TCP_CONNECT");
+            let stream = TcpStream::connect(address)
+                .await
+                .map_err(|_| Code::Unavailable)?;
+            let stream = GuardedIo {
+                stream: guarded_budget::BudgetIo {
+                    stream,
+                    budget: budget.clone(),
+                },
+                guard: Box::new(|| {
+                    let mut check = || diagnostic.guard(false, &mut guard);
+                    match &budget {
+                        Some(budget) => budget.guard(&mut check),
+                        None => check(),
+                    }
+                }),
+            };
+            diagnostic.stage("HTTP_HANDSHAKE");
+            let (mut sender, connection) =
+                hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                    .await
+                    .map_err(|_| Code::Unavailable)?;
+            let exchange = async {
+                let request = hyper::Request::post("/v0")
+                    .header("host", address.to_string())
+                    .header("content-type", "application/json")
+                    .header("connection", "close")
+                    .body(Full::new(Bytes::from(body)))
+                    .map_err(|_| Code::Malformed)?;
+                diagnostic.stage("HTTP_SEND_RESPONSE");
+                let response = sender
+                    .send_request(request)
+                    .await
+                    .map_err(|_| Code::Unavailable)?;
+                diagnostic.http_status(response.status().as_u16());
+                if !response.status().is_success() {
+                    diagnostic.stage("HTTP_STATUS");
+                    return Err(Code::Unavailable);
+                }
+                diagnostic.stage("HTTP_BODY");
+                let raw = Limited::new(response.into_body(), max_response)
+                    .collect()
+                    .await
+                    .map_err(|_| Code::Malformed)?
+                    .to_bytes();
+                diagnostic.stage("DECODE");
+                let response = serde_json::from_slice(&raw).map_err(|_| Code::Malformed);
+                if let Some(budget) = &budget {
+                    budget.check()?;
+                }
+                response
+            };
+            // Drive both borrowed futures. If the connection ends first, the
+            // response future still consumes its buffered response or channel error.
+            let drive = async {
+                let _ = connection.await;
+                std::future::pending::<()>().await;
+            };
+            tokio::select! {
+                result = exchange => result,
+                _ = drive => unreachable!(),
+            }
+        };
+        match &budget {
+            Some(budget) => guarded_budget::run(budget, task).await,
+            None => tokio::time::timeout(timeout, task)
+                .await
+                .map_err(|_| Code::Unavailable)?,
+        }
+    }
+    .await;
+    if let Err(code) = result {
+        diagnostic.report(code);
+    }
+    result
+}
+
+// Fixed labels and scalar timings only: no request, destination, candidate,
+// arbitrary error text, or assertion that the remote handler did/did not run.
+struct LocalGuardedState {
+    stage: &'static str,
+    initial_guards: u64,
+    write_guards: u64,
+    guard_elapsed: Duration,
+    initial_guard_elapsed: Duration,
+    native_ready_count: u64,
+    native_ready_elapsed: Duration,
+    guard_code: Option<Code>,
+    http_status: Option<u16>,
+}
+struct LocalGuardedDiagnostic {
+    started: Instant,
+    state: std::sync::Mutex<LocalGuardedState>,
+}
+impl LocalGuardedDiagnostic {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            state: std::sync::Mutex::new(LocalGuardedState {
+                stage: "VALIDATION",
+                initial_guards: 0,
+                write_guards: 0,
+                guard_elapsed: Duration::ZERO,
+                initial_guard_elapsed: Duration::ZERO,
+                native_ready_count: 0,
+                native_ready_elapsed: Duration::ZERO,
+                guard_code: None,
+                http_status: None,
+            }),
+        }
+    }
+    fn stage(&self, stage: &'static str) {
+        if let Ok(mut state) = self.state.lock() {
+            if state.guard_code.is_none() {
+                state.stage = stage;
+            }
+        }
+    }
+    fn http_status(&self, status: u16) {
+        if let Ok(mut state) = self.state.lock() {
+            state.http_status = Some(status);
+        }
+    }
+    fn guard(&self, initial: bool, guard: &mut impl FnMut() -> Result<()>) -> Result<()> {
+        let previous = self.state.lock().ok().map(|mut state| {
+            let previous = state.stage;
+            if initial {
+                state.stage = "INITIAL_GUARD";
+                state.initial_guards = state.initial_guards.saturating_add(1);
+            } else {
+                state.stage = "WRITE_GUARD";
+                state.write_guards = state.write_guards.saturating_add(1);
+            }
+            previous
+        });
+        let started = Instant::now();
+        let result = guard();
+        if let Ok(mut state) = self.state.lock() {
+            let elapsed = started.elapsed();
+            state.guard_elapsed = state.guard_elapsed.saturating_add(elapsed);
+            if initial {
+                state.initial_guard_elapsed = state.initial_guard_elapsed.saturating_add(elapsed);
+            }
+            if let Err(code) = result {
+                state.guard_code.get_or_insert(code);
+            } else if state.guard_code.is_none() {
+                if let Some(previous) = previous {
+                    state.stage = previous;
+                }
+            }
+        }
+        result
+    }
+    fn native_ready(&self, ready: impl FnOnce() -> Result<()>) -> Result<()> {
+        let initial_guard_elapsed_ms = self.state.lock().ok().map_or_else(
+            || "UNKNOWN".to_owned(),
+            |state| state.initial_guard_elapsed.as_millis().to_string(),
+        );
+        eprintln!(
+            "API_LOCAL_GUARDED_HTTP stage=NATIVE_READY_HANDOFF begin initial_guard_elapsed_ms={initial_guard_elapsed_ms}"
+        );
+        let started = Instant::now();
+        let result = ready();
+        let elapsed = started.elapsed();
+        if let Ok(mut state) = self.state.lock() {
+            state.native_ready_count = state.native_ready_count.saturating_add(1);
+            state.native_ready_elapsed = state.native_ready_elapsed.saturating_add(elapsed);
+        }
+        eprintln!(
+            "API_LOCAL_GUARDED_HTTP stage=NATIVE_READY_HANDOFF returned elapsed_ms={}",
+            elapsed.as_millis()
+        );
+        result
+    }
+    fn report(&self, code: Code) {
+        if let Ok(state) = self.state.lock() {
+            let optional =
+                |value: Option<u16>| value.map_or_else(|| "UNKNOWN".to_owned(), |n| n.to_string());
+            eprintln!(
+                "API_LOCAL_GUARDED_HTTP stage={} api_code={} guard_code={} http_status={} initial_guard_count={} write_guard_count={} guard_elapsed_ms={} initial_guard_elapsed_ms={} native_ready_count={} native_ready_elapsed_ms={} elapsed_ms={} handler_entry=UNKNOWN remote_receipt=UNKNOWN",
+                state.stage,
+                code as u16,
+                optional(state.guard_code.map(|code| code as u16)),
+                optional(state.http_status),
+                state.initial_guards,
+                state.write_guards,
+                state.guard_elapsed.as_millis(),
+                state.initial_guard_elapsed.as_millis(),
+                state.native_ready_count,
+                state.native_ready_elapsed.as_millis(),
+                self.started.elapsed().as_millis()
+            );
+        } else {
+            eprintln!(
+                "API_LOCAL_GUARDED_HTTP stage=UNKNOWN api_code={} observation=UNAVAILABLE handler_entry=UNKNOWN remote_receipt=UNKNOWN",
+                code as u16
+            );
+        }
+    }
 }
 
 pub fn post_blocking_guarded<F: FnMut() -> Result<()>>(
@@ -273,6 +499,55 @@ pub fn post_blocking_guarded<F: FnMut() -> Result<()>>(
         .build()
         .map_err(|_| Code::Unavailable)?
         .block_on(post_guarded(address, request, max_response, timeout, guard))
+}
+
+pub fn post_blocking_guarded_local_until<F: FnMut() -> Result<()>>(
+    address: SocketAddr,
+    request: &Request,
+    max_response: usize,
+    timeout: Duration,
+    deadline: Instant,
+    guard: F,
+) -> Result<Response> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| Code::Unavailable)?
+        .block_on(post_guarded_local_until(
+            address,
+            request,
+            max_response,
+            timeout,
+            deadline,
+            guard,
+        ))
+}
+
+/// In-process local scheduling seam. The synchronous hook must itself wait
+/// only within `deadline`; no connection or detached callback precedes it.
+/// Successful readiness never caches or replaces actual-write authorization.
+pub fn post_blocking_guarded_local_until_ready<F: FnMut() -> Result<()>, R: Fn() -> Result<()>>(
+    address: SocketAddr,
+    request: &Request,
+    max_response: usize,
+    timeout: Duration,
+    deadline: Instant,
+    guard: F,
+    ready: R,
+) -> Result<Response> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| Code::Unavailable)?
+        .block_on(post_guarded_local_profile(
+            address,
+            request,
+            max_response,
+            timeout,
+            Some(deadline),
+            guard,
+            Some(ready),
+        ))
 }
 
 /// Explicit private-policy counterpart of `post_raw`. The route must authorize
@@ -1047,6 +1322,49 @@ where
     F: Fn(Request, Option<String>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Response> + Send + 'static,
 {
+    serve_profile(
+        address,
+        max_body,
+        max_connections,
+        handler,
+        ConnectionProfile::Default,
+    )
+    .await
+}
+
+/// Select only after the node's explicit local PNDR/genesis admission. A
+/// request header cannot select this profile. Ordinary TCP stays unchanged.
+pub async fn serve_guarded_local<F, Fut>(
+    address: SocketAddr,
+    max_body: usize,
+    max_connections: usize,
+    handler: F,
+) -> Result<Server>
+where
+    F: Fn(Request, Option<String>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Response> + Send + 'static,
+{
+    serve_profile(
+        address,
+        max_body,
+        max_connections,
+        handler,
+        ConnectionProfile::GuardedLocal,
+    )
+    .await
+}
+
+async fn serve_profile<F, Fut>(
+    address: SocketAddr,
+    max_body: usize,
+    max_connections: usize,
+    handler: F,
+    profile: ConnectionProfile,
+) -> Result<Server>
+where
+    F: Fn(Request, Option<String>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Response> + Send + 'static,
+{
     if !address.ip().is_loopback()
         || max_connections == 0
         || max_connections > 128
@@ -1077,7 +1395,7 @@ where
                     let handler=handler.clone();
                     tasks.spawn(async move {
                         let _permit=permit;
-                        serve_connection(stream, max_body, handler).await;
+                        serve_connection_profile(stream, max_body, handler, profile, Instant::now()).await;
                     });
                 }
             }
@@ -1866,6 +2184,325 @@ mod tests {
         .into_result()
         .unwrap();
         assert_eq!(result["guarded"], true);
+        assert!(checks.get() >= 2);
+        server.shutdown().await;
+    }
+
+    #[test]
+    fn guarded_tcp_request_completes_after_slow_successful_write_guard() {
+        use std::sync::atomic::AtomicUsize;
+        // Run the real TCP HTTP parser independently: blocking authorization
+        // must not also stall its header timer and hide the incompatibility.
+        // The ordinary profile still refuses delayed headers. Explicit guarded
+        // admission must accept them inside the unchanged absolute parent.
+        for (profile, slow, succeeds) in [
+            (ConnectionProfile::Default, false, true),
+            (ConnectionProfile::Default, true, false),
+            (ConnectionProfile::GuardedLocal, true, true),
+        ] {
+            let (address_tx, address_rx) = std::sync::mpsc::channel();
+            let (armed_tx, armed_rx) = std::sync::mpsc::channel();
+            let entered = Arc::new(AtomicUsize::new(0));
+            let handler_entered = entered.clone();
+            let server = std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                        address_tx.send(listener.local_addr().unwrap()).unwrap();
+                        let (stream, _) = listener.accept().await.unwrap();
+                        let handler = Arc::new(move |_, _| {
+                            handler_entered.fetch_add(1, Ordering::SeqCst);
+                            async { Response::success(serde_json::json!({"guarded":true})) }
+                        });
+                        let connection =
+                            serve_connection_profile(stream, 128, handler, profile, Instant::now());
+                        tokio::pin!(connection);
+                        std::future::poll_fn(|cx| {
+                            assert!(connection.as_mut().poll(cx).is_pending());
+                            Poll::Ready(())
+                        })
+                        .await;
+                        // First poll has armed the production HTTP header
+                        // timer before the client enters its slow guard.
+                        armed_tx.send(()).unwrap();
+                        connection.await;
+                    });
+            });
+            let address = address_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let checks = Cell::new(0);
+            let response = post_blocking_guarded_local_until(
+                address,
+                &Request::GetHealth,
+                1024,
+                // A six-second guard exceeds the cumulative two-second I/O
+                // allowance; only its own measured interval earns exclusion.
+                Duration::from_secs(2),
+                Instant::now() + Duration::from_secs(15),
+                || {
+                    checks.set(checks.get() + 1);
+                    if checks.get() == 2 {
+                        armed_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                        if slow {
+                            std::thread::sleep(Duration::from_secs(6));
+                        }
+                    }
+                    Ok(())
+                },
+            );
+            server.join().unwrap();
+            assert!(checks.get() >= 2);
+            if !succeeds {
+                assert!(matches!(response, Err(Code::Unavailable)));
+                assert_eq!(entered.load(Ordering::SeqCst), 0);
+                continue;
+            }
+            // Component transport evidence only, never payment/delivery proof.
+            let data = response
+                .expect("successful authorization must reach the TCP handler")
+                .into_result()
+                .unwrap();
+            assert_eq!(data["guarded"], true);
+            assert_eq!(entered.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn guarded_local_ready_waits_after_initial_guard_before_connect_and_write_guards() {
+        use std::sync::atomic::AtomicUsize;
+        let phase = Arc::new(AtomicUsize::new(0));
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(AtomicUsize::new(0));
+        let (address_tx, address_rx) = std::sync::mpsc::channel();
+        let server_phase = phase.clone();
+        let server_accepted = accepted.clone();
+        let server_entered = entered.clone();
+        let server = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    address_tx.send(listener.local_addr().unwrap()).unwrap();
+                    let (stream, _) = listener.accept().await.unwrap();
+                    assert_eq!(server_phase.load(Ordering::SeqCst), 2);
+                    server_accepted.fetch_add(1, Ordering::SeqCst);
+                    let handler = Arc::new(move |_, _| {
+                        server_entered.fetch_add(1, Ordering::SeqCst);
+                        async { Response::success(serde_json::json!({"ready":true})) }
+                    });
+                    serve_connection_profile(
+                        stream,
+                        128,
+                        handler,
+                        ConnectionProfile::GuardedLocal,
+                        Instant::now(),
+                    )
+                    .await;
+                });
+        });
+        let address = address_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let checks = Cell::new(0);
+        let readiness = Cell::new(0);
+        let result = post_blocking_guarded_local_until_ready(
+            address,
+            &Request::GetHealth,
+            1024,
+            Duration::from_millis(250),
+            Instant::now() + Duration::from_secs(3),
+            || {
+                checks.set(checks.get() + 1);
+                if checks.get() == 1 {
+                    assert_eq!(phase.swap(1, Ordering::SeqCst), 0);
+                } else {
+                    assert_eq!(phase.load(Ordering::SeqCst), 2);
+                }
+                Ok(())
+            },
+            || {
+                assert_eq!(phase.load(Ordering::SeqCst), 1);
+                assert_eq!(accepted.load(Ordering::SeqCst), 0);
+                readiness.set(readiness.get() + 1);
+                // Longer than the I/O allowance: waiting is debited from the
+                // original parent, before that I/O allowance begins.
+                std::thread::sleep(Duration::from_millis(300));
+                assert_eq!(accepted.load(Ordering::SeqCst), 0);
+                phase.store(2, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+        server.join().unwrap();
+        assert_eq!(result.unwrap().into_result().unwrap()["ready"], true);
+        assert_eq!(readiness.get(), 1);
+        assert!(checks.get() >= 2);
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+        assert_eq!(entered.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn guarded_local_ready_refusal_or_parent_budget_never_connects() {
+        // Failed initial authorization skips the hook. Failed readiness,
+        // expired parent, and insufficient unchanged reply allowance all
+        // refuse without a TCP connection or any application bytes.
+        for case in 0..4 {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let checks = Cell::new(0);
+            let readiness = Cell::new(0);
+            let result = post_blocking_guarded_local_until_ready(
+                listener.local_addr().unwrap(),
+                &Request::GetHealth,
+                1024,
+                Duration::from_millis(100),
+                Instant::now() + Duration::from_millis(250),
+                || {
+                    checks.set(checks.get() + 1);
+                    if case == 0 {
+                        Err(Code::NotReady)
+                    } else {
+                        Ok(())
+                    }
+                },
+                || {
+                    readiness.set(readiness.get() + 1);
+                    match case {
+                        1 => Err(Code::Unavailable),
+                        2 => {
+                            std::thread::sleep(Duration::from_millis(280));
+                            Ok(())
+                        }
+                        3 => {
+                            std::thread::sleep(Duration::from_millis(180));
+                            Ok(())
+                        }
+                        _ => panic!("refused initial authorization must skip readiness"),
+                    }
+                },
+            );
+            assert_eq!(checks.get(), 1);
+            assert_eq!(readiness.get(), u64::from(case != 0));
+            assert_eq!(
+                result.unwrap_err(),
+                if case == 0 {
+                    Code::NotReady
+                } else {
+                    Code::Unavailable
+                }
+            );
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
+    }
+
+    #[test]
+    fn guarded_local_until_refuses_parent_expiry_or_failed_guard_before_connect() {
+        for expires_in_guard in [false, true] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let checks = Cell::new(0);
+            let parent = Instant::now() + Duration::from_millis(150);
+            let response = post_blocking_guarded_local_until(
+                listener.local_addr().unwrap(),
+                &Request::GetHealth,
+                1024,
+                Duration::from_millis(50),
+                parent,
+                || {
+                    checks.set(checks.get() + 1);
+                    if expires_in_guard {
+                        std::thread::sleep(Duration::from_millis(180));
+                        Ok(())
+                    } else {
+                        Err(Code::NotReady)
+                    }
+                },
+            );
+            assert_eq!(checks.get(), 1);
+            assert_eq!(
+                response.unwrap_err(),
+                if expires_in_guard {
+                    Code::Unavailable
+                } else {
+                    Code::NotReady
+                }
+            );
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
+    }
+
+    #[test]
+    fn guarded_local_until_refuses_expired_or_rejected_write_without_application_bytes() {
+        use std::io::Read;
+        for expires_in_guard in [false, true] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut bytes = Vec::new();
+                stream.read_to_end(&mut bytes).unwrap();
+                bytes
+            });
+            let checks = Cell::new(0);
+            let response = post_blocking_guarded_local_until(
+                address,
+                &Request::GetHealth,
+                1024,
+                Duration::from_millis(50),
+                Instant::now() + Duration::from_millis(250),
+                || {
+                    checks.set(checks.get() + 1);
+                    if checks.get() == 2 {
+                        if expires_in_guard {
+                            std::thread::sleep(Duration::from_millis(300));
+                        } else {
+                            return Err(Code::NotReady);
+                        }
+                    }
+                    Ok(())
+                },
+            );
+            let bytes = server.join().unwrap();
+            assert_eq!(response.unwrap_err(), Code::Unavailable);
+            assert_eq!(checks.get(), 2);
+            assert!(bytes.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_guarded_local_tcp_listener_completes_live_request() {
+        let server = serve_guarded_local("127.0.0.1:0".parse().unwrap(), 128, 1, |_, _| async {
+            Response::success(serde_json::json!({"guarded":true}))
+        })
+        .await
+        .unwrap();
+        let checks = Cell::new(0);
+        let response = post_guarded_local_until(
+            server.address,
+            &Request::GetHealth,
+            1024,
+            Duration::from_secs(1),
+            Instant::now() + Duration::from_secs(5),
+            || {
+                checks.set(checks.get() + 1);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap()
+        .into_result()
+        .unwrap();
+        assert_eq!(response["guarded"], true);
         assert!(checks.get() >= 2);
         server.shutdown().await;
     }

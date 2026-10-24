@@ -360,15 +360,14 @@ where
     // authorization and pinned configuration have passed admission. Merely
     // setting an option in untrusted config cannot widen the server window.
     #[cfg(feature = "pndr-local-network-candidate")]
-    let guarded_private_http = config.private_api_unix.is_some()
-        && config.pndr_local_authorization.is_some()
+    let guarded_local_http = config.pndr_local_authorization.is_some()
         && genesis
             .ledger()
             .descriptor()
             .local_pndr_authorization()
             .is_some();
     #[cfg(not(feature = "pndr-local-network-candidate"))]
-    let guarded_private_http = false;
+    let guarded_local_http = false;
     // Reject incompatible readers before opening durable state or listeners.
     let engine_response_bytes = crate::engine::rpc_response_bytes(genesis.native_block_bytes())?;
     #[cfg(test)]
@@ -575,7 +574,7 @@ where
     // Select exactly one public API transport, preserving the aggregate request
     // allocation/concurrency bound across TCP development and private Unix mode.
     let (api, private_api) = if let Some(path) = &config.private_api_unix {
-        let private_api = if guarded_private_http {
+        let private_api = if guarded_local_http {
             cec_api::http::serve_unix_guarded_local(
                 path,
                 api_limits.max_body_bytes,
@@ -594,13 +593,23 @@ where
         };
         (None, Some(private_api))
     } else {
-        let api = cec_api::http::serve(
-            config.api_address,
-            api_limits.max_body_bytes,
-            api_limits.max_connections,
-            move |request, authorization| api_node.clone().api(request, authorization),
-        )
-        .await?;
+        let api = if guarded_local_http {
+            cec_api::http::serve_guarded_local(
+                config.api_address,
+                api_limits.max_body_bytes,
+                api_limits.max_connections,
+                move |request, authorization| api_node.clone().api(request, authorization),
+            )
+            .await?
+        } else {
+            cec_api::http::serve(
+                config.api_address,
+                api_limits.max_body_bytes,
+                api_limits.max_connections,
+                move |request, authorization| api_node.clone().api(request, authorization),
+            )
+            .await?
+        };
         (Some(api), None)
     };
     let recovery_relay = tokio::spawn(crate::recovery::drive(node.clone()));

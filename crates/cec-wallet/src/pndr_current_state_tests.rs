@@ -23,6 +23,21 @@ fn env_path(name: &str) -> Check<PathBuf> {
         .ok_or("S27B_ENVIRONMENT")
 }
 pub(crate) fn load() -> Check<Fixture> {
+    load_inner(false)
+}
+/// Only the interrupted one-candidate component fixture may reopen here.
+/// This grants no fresh initialization or replacement signing material.
+pub(crate) fn load_existing_s28_signed_reentry() -> Check<Fixture> {
+    let root =
+        Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S27b/s28-signed-reentry-01");
+    require(
+        env_path("CEC_PNDR_S17_FIXTURE_DIRECTORY")? == root.join("source")
+            && env_path("CEC_PNDR_S27B_CASE_DIRECTORY")? == root.join("cases-05"),
+        "S28_REENTRY_RETAINED_SCOPE",
+    )?;
+    load_inner(true)
+}
+fn load_inner(existing: bool) -> Check<Fixture> {
     let source = env_path("CEC_PNDR_S17_FIXTURE_DIRECTORY")?;
     let cases = env_path("CEC_PNDR_S27B_CASE_DIRECTORY")?;
     let allowed = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -44,7 +59,11 @@ pub(crate) fn load() -> Check<Fixture> {
     )?;
     private_dir(&source)?;
     private_dir(cases.parent().ok_or("S27B_SCOPE")?)?;
-    new_dir(&cases)?;
+    if existing {
+        private_dir(&cases)?;
+    } else {
+        new_dir(&cases)?;
+    }
     let helper = env_path("CEC_PNDR_S17_HISTORY_HELPER")?;
     let worker_path = env_path("CEC_PNDR_S17_ENVELOPE_WORKER")?;
     let worker_sha = hex::decode(

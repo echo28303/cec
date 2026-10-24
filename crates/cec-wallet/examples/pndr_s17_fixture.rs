@@ -28,7 +28,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{self, OpenOptions},
     io::Write,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -883,8 +883,21 @@ fn finalize_next(helper: &Path, out: &Path, released: &Path, hop: u8) -> Check {
                 "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/capacity-recovery-01/offline/source",
             )
         && out.canonicalize().is_ok_and(|canonical| canonical == out);
+    // One bounded current signed-reentry component fixture. Reuses the
+    // existing genuine base/genesis and this exact candidate; no initializer.
+    let retained_reentry_fixture = hop == 0
+        && out
+            == Path::new(
+                "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S27b/s28-signed-reentry-01/source",
+            )
+        && out.canonicalize().is_ok_and(|canonical| canonical == out)
+        && fs::symlink_metadata(out).is_ok_and(|metadata| {
+            metadata.is_dir()
+                && metadata.uid() == unsafe { libc::geteuid() }
+                && metadata.mode() & 0o7777 == 0o700
+        });
     need(
-        (s18 || s19 || s25 || s28)
+        (s18 || s19 || s25 || s28 || retained_reentry_fixture)
             && released == out.join(format!("offline-hop-{hop}-candidate.bin")),
         "OFFLINE_CAPACITY_SCOPE",
     )?;

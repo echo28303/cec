@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import select
 import shutil
 import signal
 import socket
@@ -260,7 +261,10 @@ def profile_artifact_hashes(directory: Path, cargo_lock: Path) -> dict:
     return hashes
 
 
-def validate_profile_identity(value: dict, expected: dict) -> None:
+def validate_profile_identity(value: dict, expected: dict, *, expected_driver_sha256: str | None = None) -> None:
+    driver_sha256 = digest(Path(__file__)) if expected_driver_sha256 is None else expected_driver_sha256
+    require(type(driver_sha256) is str and re.fullmatch(r"[0-9a-f]{64}", driver_sha256),
+            "REFERENCE_PROFILE_IDENTITY_MISMATCH")
     require(type(value) is dict and set(value) == {
         "schema", "profile_name", "profile_id_hex", "artifact_sha256", "driver_sha256"}
         and value.get("schema") == "cec-lab-profile-identity-v1"
@@ -269,10 +273,11 @@ def validate_profile_identity(value: dict, expected: dict) -> None:
         and re.fullmatch(r"[0-9a-f]{64}", value["profile_id_hex"]) is not None
         and type(value.get("artifact_sha256")) is dict
         and value["artifact_sha256"] == expected
-        and value.get("driver_sha256") == digest(Path(__file__)), "REFERENCE_PROFILE_IDENTITY_MISMATCH")
+        and value.get("driver_sha256") == driver_sha256, "REFERENCE_PROFILE_IDENTITY_MISMATCH")
 
 
-def reference_profile_identity(generator: Path, expected_binary_sha256: str | None = None) -> tuple[dict, dict, bytes]:
+def reference_profile_identity(generator: Path, expected_binary_sha256: str | None = None, *,
+                               expected_driver_sha256: str | None = None) -> tuple[dict, dict, bytes]:
     # This is a public, read-only compiled-artifact query, not a proof or key
     # generation command. Old/unqualified root artifacts refuse before a child.
     expected = profile_artifact_hashes(ROOT / "artifacts", ROOT / "Cargo.lock")
@@ -305,7 +310,7 @@ def reference_profile_identity(generator: Path, expected_binary_sha256: str | No
     require(result.returncode == 0 and not result.stderr and 0 < len(result.stdout) <= 4096,
             "PROFILE_IDENTITY_QUERY_FAILED")
     value = json.loads(result.stdout, object_pairs_hook=pairs)
-    validate_profile_identity(value, expected)
+    validate_profile_identity(value, expected, expected_driver_sha256=expected_driver_sha256)
     require(profile_artifact_hashes(ROOT / "artifacts", ROOT / "Cargo.lock") == expected,
             "REFERENCE_PROFILE_ARTIFACT_CHANGED")
     record = {"argv": argv, "timeout_seconds": 30, "duration_seconds": duration,
@@ -958,13 +963,40 @@ def s23_runtime_artifact_store(root):
     return artifacts.Store(Path(root), create=False)
 
 
+def s28_node_artifact_store(root):
+    spec = importlib.util.spec_from_file_location("cec_s28_node_artifacts", ROOT / "scripts/cec_artifacts.py")
+    artifacts = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(artifacts)
+    return artifacts.Store(Path(root), create=False)
+
+
+def s28_node_selection_json(path: Path, expected: str):
+    require(path.is_absolute() and path.resolve(strict=True) == path, "S28_NODE_SELECTION_PATH")
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as stream:
+        before = os.fstat(stream.fileno())
+        require(stat.S_ISREG(before.st_mode) and before.st_uid == os.getuid()
+                and before.st_mode & 0o077 == 0 and before.st_nlink == 1
+                and 0 < before.st_size <= 262144, "S28_NODE_SELECTION_PRIVATE_FILE")
+        raw = stream.read(before.st_size + 1)
+        after = os.fstat(stream.fileno())
+        require((before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+                == (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+                and len(raw) == before.st_size and hashlib.sha256(raw).hexdigest() == expected,
+                "S28_NODE_SELECTION_PIN")
+    return json.loads(raw, object_pairs_hook=pairs,
+                      parse_constant=lambda _: (_ for _ in ()).throw(LabError("JSON_NUMBER")))
+
+
 class Run:
     def __init__(self, path: Path, *, context: RunContext | None = None,
-                 runtime_selection: Path | None = None, runtime_selection_sha256: str | None = None):
+                 runtime_selection: Path | None = None, runtime_selection_sha256: str | None = None,
+                 s28_node_selection: Path | None = None, s28_node_selection_sha256: str | None = None):
         require(context is None or type(context) is RunContext, "RUN_CONTEXT_TYPE")
         self._context = context
         self._runtime_binaries = {}
         self.runtime_selection = None
+        self._s28_node_selection = None
         self.path = path.resolve(strict=True)
         require(self.path.is_relative_to((ROOT / ".local").resolve()), "RUN_OUTSIDE_IGNORED_LOCAL_TREE")
         private(self.path, True)
@@ -1005,8 +1037,115 @@ class Run:
         self.validate_anchor_sync()
         if runtime_selection is not None or runtime_selection_sha256 is not None:
             self._select_s23_executables(runtime_selection, runtime_selection_sha256)
+        if s28_node_selection is not None or s28_node_selection_sha256 is not None:
+            require(context is None and runtime_selection is None and runtime_selection_sha256 is None,
+                    "S28_NODE_SELECTION_EXCLUSIVE")
+            self._select_s28_node(s28_node_selection, s28_node_selection_sha256)
+            # Read-only status/sidecar admission must catch profile mismatches
+            # before an owner performs any expensive private precall work.
+            self.require_active_profile()
         if context is not None:
             context.bind(self)
+
+    def _select_s28_node(self, path, expected_sha256):
+        """Reviewed node-only continuation; original run inputs remain immutable."""
+        scope = ROOT / ".local/CEC-PNDR/S28"
+        control = scope / "retained-finish-01"
+        require(self.path == scope / "run-04/lab" and self.runtime_selection is None
+                and path is not None and type(expected_sha256) is str
+                and re.fullmatch(r"[0-9a-f]{64}", expected_sha256), "S28_NODE_SELECTION_SCOPE")
+        path = Path(path)
+        match = re.fullmatch(r"node-selection-(0[1-9]|[1-9][0-9])\.json", path.name)
+        require(path.parent == control and match is not None, "S28_NODE_SELECTION_PATH")
+        private(control, True)
+        value = s28_node_selection_json(path, expected_sha256)
+        require(type(value) is dict and set(value) == {"schema", "run", "original_manifest_sha256",
+                "artifact_store", "build_id", "roles", "source_expected", "review"}
+                and value["schema"] == "cec-pndr-s28-node-selection-v1"
+                and value["run"] == str(self.path)
+                and value["original_manifest_sha256"] == self.manifest_hash
+                and type(value["build_id"]) is str and re.fullmatch(r"[0-9a-f]{64}", value["build_id"])
+                and type(value["roles"]) is dict and set(value["roles"]) == {"node", "native_launcher"},
+                "S28_NODE_SELECTION_SCHEMA")
+        sources = value["source_expected"]
+        mandatory = {"C/scripts/cec-lab", "C/scripts/cec_artifacts.py",
+                     "C/crates/cec-node/src/runtime.rs", "C/crates/cec-api/src/http.rs",
+                     "S/programs/CEC-PNDR/conformance/s28/run.py"}
+        require(type(sources) is dict and mandatory <= sources.keys() and len(sources) <= 256,
+                "S28_NODE_SOURCE_SCHEMA")
+        for name, expected in sources.items():
+            require(type(name) is str and type(expected) is str
+                    and re.fullmatch(r"[0-9a-f]{64}", expected), "S28_NODE_SOURCE_SCHEMA")
+            allowed = (name in mandatory | {"C/Cargo.toml", "C/Cargo.lock", "C/scripts/test_cec_lab_renewed.py"}
+                       or name.startswith(("C/crates/cec-node/", "C/crates/cec-api/")))
+            relative = Path(name[2:])
+            require(allowed and not relative.is_absolute() and relative.parts
+                    and relative.as_posix() == name[2:]
+                    and (name in mandatory or relative.suffix in (".rs", ".toml", ".lock", ".py"))
+                    and all(part not in ("..", ".local", ".git") for part in relative.parts),
+                    "S28_NODE_SOURCE_PATH")
+            base = ROOT if name.startswith("C/") else SUPPORT
+            source = base / relative
+            require(source.resolve(strict=True) == source and source.is_file()
+                    and digest(source) == expected, "S28_NODE_SOURCE_CHANGED")
+        review = value["review"]
+        require(type(review) is dict and set(review) == {"path", "sha256"}
+                and review["path"] == str(control / f"node-selection-review-{match[1]}.json")
+                and type(review["sha256"]) is str and re.fullmatch(r"[0-9a-f]{64}", review["sha256"]),
+                "S28_NODE_REVIEW_PATH")
+        reviewed = s28_node_selection_json(Path(review["path"]), review["sha256"])
+        require(type(reviewed) is dict and reviewed.get("status") == "ACCEPT"
+                and reviewed.get("run") == value["run"]
+                and reviewed.get("original_manifest_sha256") == self.manifest_hash
+                and reviewed.get("build_id") == value["build_id"]
+                and reviewed.get("source_expected") == sources
+                and reviewed.get("selected_roles") == {role: row.get("sha256")
+                    for role, row in value["roles"].items() if type(row) is dict}, "S28_NODE_REVIEW_BINDING")
+        require(type(value["artifact_store"]) is str, "S28_NODE_STORE_PATH")
+        store = s28_node_artifact_store(value["artifact_store"])
+        require(str(store.root) == value["artifact_store"], "S28_NODE_STORE_PATH")
+        _, build = store.select(value["build_id"])
+        provenance = build.get("provenance")
+        require(type(provenance) is dict and provenance.get("source_expected") == sources
+                and type(provenance.get("features")) is list
+                and all(type(feature) is str for feature in provenance["features"])
+                and "pndr-local-network-candidate" in provenance["features"], "S28_NODE_BUILD_PROVENANCE")
+        for role, row in value["roles"].items():
+            require(type(row) is dict and set(row) == {"path", "sha256", "bytes"}
+                    and type(row["sha256"]) is str and re.fullmatch(r"[0-9a-f]{64}", row["sha256"])
+                    and type(row["bytes"]) is int and 0 < row["bytes"] <= 1024**3
+                    and build["roles"].get(role) == {"sha256": row["sha256"], "bytes": row["bytes"]},
+                    "S28_NODE_ROLE_PIN")
+            executable = store.verify(row["sha256"], row["bytes"])
+            require(str(executable) == row["path"], "S28_NODE_OBJECT_PATH")
+        launcher = value["roles"]["native_launcher"]
+        executing = Path(__file__).resolve(strict=True)
+        require(executing in (ROOT / "scripts/cec-lab", Path(launcher["path"]))
+                and executing.stat().st_size == launcher["bytes"] and digest(executing) == launcher["sha256"]
+                and sources["C/scripts/cec-lab"] == launcher["sha256"], "S28_NODE_EXECUTING_LAUNCHER")
+        # Re-read both immutable decisions after all dependent source/object reads.
+        s28_node_selection_json(path, expected_sha256)
+        s28_node_selection_json(Path(review["path"]), review["sha256"])
+        self._s28_node_selection = {"path": str(path), "sha256": expected_sha256, "value": value,
+            "node_path": str(self.path / "bin" / ("cec-node-retained-" + value["roles"]["node"]["sha256"]))}
+
+    def _prepare_s28_node(self, processes):
+        selected = getattr(self, "_s28_node_selection", None)
+        if selected is None:
+            return
+        require(not any(self.check_process(row) for row in processes), "S28_NODE_SELECTION_REQUIRES_STOPPED_RUN")
+        self._select_s28_node(selected["path"], selected["sha256"])
+        selected = self._s28_node_selection
+        row = selected["value"]["roles"]["node"]
+        target = Path(selected["node_path"])
+        store = s28_node_artifact_store(selected["value"]["artifact_store"])
+        private(target.parent, True)
+        if not os.path.lexists(target):
+            store.materialize(row["sha256"], target, row["bytes"])
+        require(target.resolve(strict=True) == target and target.is_file()
+                and target.stat().st_uid == os.getuid() and target.stat().st_mode & 0o222 == 0
+                and target.stat().st_size == row["bytes"] and digest(target) == row["sha256"],
+                "S28_NODE_MATERIALIZED_PIN")
 
     def _select_s23_executables(self, path, expected_sha256):
         """Explicit S23 same-state upgrade; never replace an original run input."""
@@ -1251,6 +1390,13 @@ class Run:
         return request(address, body, token=token, timeout=timeout)
 
     def binary(self, name: str) -> str:
+        selected = getattr(self, "_s28_node_selection", None)
+        if name == "node" and selected is not None:
+            row = selected["value"]["roles"]["node"]
+            path = Path(selected["node_path"])
+            require(path.resolve(strict=True) == path and path.stat().st_size == row["bytes"]
+                    and digest(path) == row["sha256"], "S28_NODE_MATERIALIZED_PIN")
+            return str(path)
         if name in getattr(self, "_runtime_binaries", {}):
             row = self._runtime_binaries[name]
             require(digest(Path(row["path"])) == row["sha256"], "S23_RUNTIME_BINARY_CHANGED")
@@ -1258,6 +1404,8 @@ class Run:
         return str(self.path / self.manifest["binaries"][name]["file"])
 
     def binary_sha256(self, name: str) -> str:
+        if name == "node" and getattr(self, "_s28_node_selection", None) is not None:
+            return self._s28_node_selection["value"]["roles"]["node"]["sha256"]
         return getattr(self, "_runtime_binaries", {}).get(name, self.manifest["binaries"][name])["sha256"]
 
     def require_reference_signing(self) -> None:
@@ -1287,9 +1435,26 @@ class Run:
         generator = Path(self.binary("generator"))
         expected_binary = self.binary_sha256("generator")
         context = getattr(self, "_context", None)
-        identity, _, _ = (reference_profile_identity(generator, expected_binary) if context is None
-            else context.call("profile_query", self, generator, expected_binary))
-        validate_profile_identity(identity, expected)
+        expected_driver = None
+        if getattr(self, "_s28_node_selection", None) is not None:
+            # Only this separately reviewed launcher may query the retained
+            # generator against its original, still-pinned driver identity.
+            expected_driver = self.manifest["binaries"]["driver"]["sha256"]
+            original_driver = self.path / self.manifest["binaries"]["driver"]["file"]
+            require(self.path == ROOT / ".local/CEC-PNDR/S28/run-04/lab"
+                    and self.runtime_selection is None and context is None
+                    and self.manifest.get("driver_sha256") == expected_driver
+                    and self.binary("driver") == str(original_driver)
+                    and digest(immutable_file(self.path, self.manifest["binaries"]["driver"]["file"]))
+                    == expected_driver, "S28_NODE_ORIGINAL_DRIVER_PIN")
+        if context is not None:
+            identity, _, _ = context.call("profile_query", self, generator, expected_binary)
+        elif expected_driver is None:
+            identity, _, _ = reference_profile_identity(generator, expected_binary)
+        else:
+            identity, _, _ = reference_profile_identity(generator, expected_binary,
+                                                        expected_driver_sha256=expected_driver)
+        validate_profile_identity(identity, expected, expected_driver_sha256=expected_driver)
         require(profile_artifact_hashes(ROOT / "artifacts", ROOT / "Cargo.lock") == expected,
                 "REFERENCE_PROFILE_ARTIFACT_CHANGED")
         generated = require_generated_profile(self.path, identity)
@@ -1628,6 +1793,11 @@ class Run:
                   "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
                   "executable": executable, "argv": argv, "log": "logs/" + name_log,
                   "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "terminal": None}
+        if kind == "node" and getattr(self, "_s28_node_selection", None) is not None:
+            selected = self._s28_node_selection
+            record["node_selection_sha256"] = selected["sha256"]
+            record["node_binary_sha256"] = selected["value"]["roles"]["node"]["sha256"]
+            record["native_launcher_sha256"] = selected["value"]["roles"]["native_launcher"]["sha256"]
         if bench_path is not None:
             record["bench_events"] = str(bench_path.relative_to(self.path))
         if kind == "engine":
@@ -1651,20 +1821,47 @@ class Run:
             if not self.check_process(record):
                 record["terminal"] = "NOT_RUNNING_EXIT_UNOBSERVED"
                 return
-            signal.pidfd_send_signal(descriptor, signal.SIGTERM)
-            deadline = time.monotonic() + 10
-            while self.check_process(record) and time.monotonic() < deadline:
-                time.sleep(0.05)
-            if self.check_process(record):
-                signal.pidfd_send_signal(descriptor, signal.SIGKILL)
-                record["termination_signal"] = "SIGKILL_AFTER_10_SECONDS"
-                deadline = time.monotonic() + 5
-                while self.check_process(record) and time.monotonic() < deadline:
-                    time.sleep(0.05)
-            else:
-                record["termination_signal"] = "SIGTERM"
-            require(not self.check_process(record), "OWNED_PROCESS_DID_NOT_STOP")
-            record["terminal"] = "STOPPED_EXIT_UNOBSERVED"
+            poller = select.poll()
+            poller.register(descriptor, select.POLLIN)
+
+            def exited(timeout_ms: int) -> bool:
+                events = poller.poll(timeout_ms)
+                require(not any(event & (select.POLLERR | select.POLLNVAL)
+                                for _, event in events), "OWNED_PIDFD_POLL_FAILED")
+                return any(event & select.POLLIN for _, event in events)
+
+            try:
+                signal.pidfd_send_signal(descriptor, signal.SIGTERM)
+            except ProcessLookupError:
+                if not exited(0):
+                    raise
+                record["terminal"] = "STOPPED_PIDFD_EXIT_OBSERVED"
+                return
+            record["termination_signal"] = "SIGTERM"
+            # Once signalled, /proc exe/argv can disappear before the task exits.
+            # The already identity-bound pidfd is the exit observation authority.
+            if not exited(10_000):
+                try:
+                    live = self.check_process(record)
+                except LabError:
+                    # An exit during the escalation check is success only when
+                    # that exact retained pidfd has become readable.
+                    if not exited(0):
+                        raise
+                    live = False
+                if not exited(0):
+                    if not live:
+                        require(exited(5_000), "OWNED_PROCESS_EXIT_UNCONFIRMED")
+                    else:
+                        try:
+                            signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+                        except ProcessLookupError:
+                            if not exited(0):
+                                raise
+                        else:
+                            record["termination_signal"] = "SIGKILL_AFTER_10_SECONDS"
+                            require(exited(5_000), "OWNED_PROCESS_DID_NOT_STOP")
+            record["terminal"] = "STOPPED_PIDFD_EXIT_OBSERVED"
         finally:
             os.close(descriptor)
 
@@ -1728,6 +1925,7 @@ class Run:
             apply_cpu_envelope(read_json(self.path / "cpu-envelope.json"),
                                read_json(self.path / "resource-policy.json"))
             processes, created = self.processes(), []
+            self._prepare_s28_node(processes)
             initial_ids = {r["pid"] for r in processes if self.check_process(r)}
             allowed = set(read_json(self.path / "cpu-envelope.json")["selected_cpus"])
             for record in processes:
@@ -2534,11 +2732,16 @@ def main() -> int:
     parser.add_argument("--generator", default=os.environ.get("CEC_LAB_GENERATOR", str(ROOT / "target/release/cec-lab")))
     parser.add_argument("--artifact-store", type=Path, help="explicit canonical private shared store")
     parser.add_argument("--artifact-build", help="exact build ID or selector resolved once for new init")
+    parser.add_argument("--s28-node-selection", type=Path,
+                        help="exact reviewed run04 node-only continuation; preserves original driver and manifest")
+    parser.add_argument("--s28-node-selection-sha256")
     parser.add_argument("--resource-config", type=Path,
                         help="fresh init policy selection; forward the declaration's explicit selection")
     args = parser.parse_args()
     os.umask(0o077)
     try:
+        require((args.s28_node_selection is None and args.s28_node_selection_sha256 is None)
+                or args.command in ("start", "status", "stop"), "S28_NODE_SELECTION_LIFECYCLE_ONLY")
         require(args.resource_config is None or args.command == "init", "RESOURCE_CONFIG_FRESH_INIT_ONLY")
         require(args.engine_guard_candidate is None or args.command == "init"
                 or (args.command == "doctor" and args.run_dir is None), "ENGINE_GUARD_SELECTION_REQUIRES_FRESH_INIT_OR_DOCTOR")
@@ -2549,7 +2752,8 @@ def main() -> int:
             require(args.input is not None and args.run_dir is not None, "INIT_INPUT_AND_RUN_REQUIRED")
             result = initialize(args)
         else:
-            run = Run(Path(args.run_dir)) if args.run_dir else None
+            run = Run(Path(args.run_dir), s28_node_selection=args.s28_node_selection,
+                      s28_node_selection_sha256=args.s28_node_selection_sha256) if args.run_dir else None
             if args.command == "doctor":
                 result = doctor(run, args)
             else:

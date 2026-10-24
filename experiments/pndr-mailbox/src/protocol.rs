@@ -809,3 +809,177 @@ mod capacity_tests {
         assert!(Capability::parse(&tampered, &signer.pin, &metrics).is_err());
     }
 }
+
+/// Explicit current-local S28 optimization. Every inner request/response keeps
+/// its original S09 authentication and query/object binding. No legacy opcode
+/// or capacity identity is reinterpreted.
+pub const GET_BATCH_MAX_COUNT: usize = 8;
+pub const GET_BATCH_FIXED: usize = 9 + 32 + 2;
+pub const GET_BATCH_MAX_RESPONSE: usize = MAX_RESPONSE + 4;
+const GET_BATCH_RESPONSE_FIXED: usize = 4 + 9 + 1 + 2;
+
+pub fn get_batch_response_length(lengths: &[u32]) -> Result<usize> {
+    if lengths.is_empty() || lengths.len() > GET_BATCH_MAX_COUNT {
+        return Err(Error::Invalid);
+    }
+    let mut total = GET_BATCH_RESPONSE_FIXED;
+    for &length in lengths {
+        if length == 0 || length as usize > MAX_OBJECT {
+            return Err(Error::Invalid);
+        }
+        total = total
+            .checked_add(4 + 4 + RESPONSE_FIXED + RECEIPT_LEN)
+            .and_then(|n| n.checked_add(length as usize))
+            .ok_or(Error::Invalid)?;
+        if total > GET_BATCH_MAX_RESPONSE {
+            return Err(Error::Invalid);
+        }
+    }
+    Ok(total)
+}
+pub fn get_batch_request(requests: &[Zeroizing<Vec<u8>>]) -> Result<Zeroizing<Vec<u8>>> {
+    if requests.is_empty() || requests.len() > GET_BATCH_MAX_COUNT {
+        return Err(Error::Invalid);
+    }
+    let length = GET_BATCH_FIXED
+        .checked_add(
+            requests
+                .len()
+                .checked_mul(REQUEST_FIXED)
+                .ok_or(Error::Invalid)?,
+        )
+        .ok_or(Error::Invalid)?;
+    if length > Capacity::S28LocalV1.max_body() {
+        return Err(Error::Invalid);
+    }
+    let mut objects = std::collections::BTreeSet::new();
+    for request in requests {
+        if request.len() != REQUEST_FIXED + 4
+            || u32::from_be_bytes(request[..4].try_into().map_err(|_| Error::Invalid)?) as usize
+                != REQUEST_FIXED
+            || &request[4..13] != b"PNDRS09Q\x01"
+            || request[13] != 2
+            || &request[14..23] != b"PNDRS09C\x03"
+            || request[304..308] != [0; 4]
+            || !objects.insert(request[272..304].to_vec())
+        {
+            return Err(Error::Invalid);
+        }
+    }
+    let mut out = Zeroizing::new(Vec::with_capacity(length + 4));
+    out.extend((length as u32).to_be_bytes());
+    out.extend(b"PNDRS28Q\x01");
+    out.extend(Capacity::S28LocalV1.identity());
+    out.extend((requests.len() as u16).to_be_bytes());
+    for request in requests {
+        out.extend_from_slice(&request[4..]);
+    }
+    Ok(out)
+}
+pub(crate) fn parse_get_batch_header(
+    declared: usize,
+    raw: &[u8; GET_BATCH_FIXED],
+) -> Result<usize> {
+    let count = u16::from_be_bytes(raw[41..43].try_into().map_err(|_| Error::Invalid)?) as usize;
+    if &raw[..9] != b"PNDRS28Q\x01"
+        || raw[9..41] != Capacity::S28LocalV1.identity()
+        || !(1..=GET_BATCH_MAX_COUNT).contains(&count)
+        || declared > Capacity::S28LocalV1.max_body()
+        || GET_BATCH_FIXED.checked_add(count.checked_mul(REQUEST_FIXED).ok_or(Error::Invalid)?)
+            != Some(declared)
+    {
+        return Err(Error::Invalid);
+    }
+    Ok(count)
+}
+pub(crate) fn get_batch_response(
+    requests: &[Header],
+    values: Result<Vec<(Receipt, Vec<u8>)>>,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let mut out = Zeroizing::new(vec![0; 4]);
+    out.extend(b"PNDRS28R\x01");
+    match values {
+        Err(error) => {
+            out.push(error as u8);
+            out.extend(0u16.to_be_bytes());
+        }
+        Ok(values) => {
+            if values.len() != requests.len() {
+                return Err(Error::IntegrityFailure);
+            }
+            let lengths: Vec<_> = values
+                .iter()
+                .map(|(_, bytes)| u32::try_from(bytes.len()).map_err(|_| Error::Invalid))
+                .collect::<Result<_>>()?;
+            get_batch_response_length(&lengths)?;
+            out.push(0);
+            out.extend((values.len() as u16).to_be_bytes());
+            for (request, value) in requests.iter().zip(values) {
+                let raw = response(2, &request.request, Ok(value));
+                out.extend((raw.len() as u32).to_be_bytes());
+                out.extend_from_slice(&raw);
+            }
+        }
+    }
+    if out.len() > GET_BATCH_MAX_RESPONSE {
+        return Err(Error::Invalid);
+    }
+    let length = u32::try_from(out.len() - 4).map_err(|_| Error::Invalid)?;
+    out[..4].copy_from_slice(&length.to_be_bytes());
+    Ok(out)
+}
+pub fn verify_get_batch(
+    raw: &[u8],
+    queries: &[Id],
+    namespace: &Id,
+    objects: &[Id],
+    pin: &Pin,
+    metrics: &Metrics,
+) -> Result<Vec<(Receipt, Vec<u8>)>> {
+    if queries.is_empty()
+        || queries.len() > GET_BATCH_MAX_COUNT
+        || queries.len() != objects.len()
+        || objects
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            != objects.len()
+        || raw.len() < GET_BATCH_RESPONSE_FIXED
+        || raw.len() > GET_BATCH_MAX_RESPONSE
+        || u32::from_be_bytes(raw[..4].try_into().map_err(|_| Error::Invalid)?) as usize
+            != raw.len() - 4
+        || &raw[4..13] != b"PNDRS28R\x01"
+    {
+        return Err(Error::Invalid);
+    }
+    let count = u16::from_be_bytes(raw[14..16].try_into().map_err(|_| Error::Invalid)?) as usize;
+    if raw[13] != 0 {
+        if count != 0 || raw.len() != GET_BATCH_RESPONSE_FIXED {
+            return Err(Error::Invalid);
+        }
+        return Err(Error::from_byte(raw[13]).ok_or(Error::Invalid)?);
+    }
+    if count != queries.len() {
+        return Err(Error::Invalid);
+    }
+    let mut out = Vec::with_capacity(count);
+    let mut at = GET_BATCH_RESPONSE_FIXED;
+    for (query, object) in queries.iter().zip(objects) {
+        let end = at.checked_add(4).ok_or(Error::Invalid)?;
+        let n = u32::from_be_bytes(
+            raw.get(at..end)
+                .ok_or(Error::Invalid)?
+                .try_into()
+                .map_err(|_| Error::Invalid)?,
+        ) as usize;
+        at = end;
+        let end = at.checked_add(n).ok_or(Error::Invalid)?;
+        let inner = raw.get(at..end).ok_or(Error::Invalid)?;
+        out.push(verify_get(inner, query, namespace, object, pin, metrics)?);
+        at = end;
+    }
+    if at != raw.len() {
+        return Err(Error::Invalid);
+    }
+    Ok(out)
+}

@@ -26,6 +26,13 @@ pub(crate) enum SubmissionTransport<'a> {
     Local(&'a crate::pndr_owner_runtime::CheckedLocalSelection),
 }
 impl SubmissionTransport<'_> {
+    fn request_deadline(&self) -> Option<std::time::Instant> {
+        match self {
+            Self::Private(_) => cec_abci::pndr_transport::current_request_deadline(),
+            #[cfg(feature = "pndr-local-network-candidate")]
+            Self::Local(selection) => selection.request_deadline(),
+        }
+    }
     fn durable_pin(&self) -> &[u8] {
         match self {
             Self::Private(selection) => selection.durable_pin(),
@@ -1027,6 +1034,14 @@ impl WalletV2 {
         max_response: usize,
         timeout: Duration,
     ) -> Result<cec_api::Response> {
+        // The actor's original parent crosses the thread boundary explicitly.
+        // Its scope also bounds preparation and every nested provider guard;
+        // no stage creates a new caller allowance.
+        let deadline = selection.request_deadline();
+        if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let _deadline_scope = deadline.map(cec_abci::pndr_transport::request_deadline_scope);
         if max_response == 0
             || max_response > 64 * 1024 * 1024
             || timeout.is_zero()
@@ -1043,25 +1058,35 @@ impl WalletV2 {
         // This idempotent check refuses an absent or changed retained pin. Its
         // prospective first-install rules forbid rerouting an existing intent.
         self.store
-            .private_transport_pin(Some(selection.durable_pin()))?;
+            .private_transport_pin(Some(selection.durable_pin()))
+            .inspect_err(|error| {
+                eprintln!("PNDR_SUBMIT stage=TRANSPORT_PIN class={error}");
+            })?;
         let mut authority =
             crate::pndr_send_protection::NativeEscapeAuthority { authority: native };
-        let released = self.pndr_prepare_release(
-            view,
-            &genesis.crypto(),
-            command,
-            protection,
-            archive,
-            native,
-            &mut authority,
-        )?;
+        eprintln!("PNDR_SUBMIT stage=PREPARE_RELEASE begin");
+        let released = self
+            .pndr_prepare_release(
+                view,
+                &genesis.crypto(),
+                command,
+                protection,
+                archive,
+                native,
+                &mut authority,
+            )
+            .inspect_err(|error| {
+                eprintln!("PNDR_SUBMIT stage=PREPARE_RELEASE class={error}");
+            })?;
+        eprintln!("PNDR_SUBMIT stage=PREPARE_RELEASE done");
         let request = cec_api::Request::SubmitPayment {
             payment_b64: cec_api::encode(&released.bytes),
         };
         let mut guard_failure = None;
+        eprintln!("PNDR_SUBMIT stage=GUARDED_HTTP begin");
         let response = {
             let mut guard = || -> cec_api::Result<()> {
-                self.pndr_recheck_release(view, &released, protection, native, &mut authority)
+                self.pndr_recheck_release(view, &released, protection, &mut authority)
                     .map_err(|error| {
                         guard_failure = Some(error);
                         cec_api::Code::RecoveryGuarded
@@ -1072,13 +1097,18 @@ impl WalletV2 {
             // write, including later writes after backpressure or reply loss.
             selection.post_guarded(&request, max_response, timeout, &mut guard)
         };
+        eprintln!("PNDR_SUBMIT stage=GUARDED_HTTP returned");
         if let Some(error) = guard_failure {
+            eprintln!("PNDR_SUBMIT stage=WRITE_AUTHORIZATION class={error}");
             return Err(error);
         }
         // A transport failure cannot prove non-delivery, even when this local
         // attempt failed during connect. The original conservative exposure,
         // locks, candidate, frames, fees and counters remain unchanged.
-        response.map_err(|_| WalletError::Io)
+        response.map_err(|code| {
+            eprintln!("PNDR_SUBMIT stage=GUARDED_HTTP api_code={}", code as u16);
+            WalletError::Io
+        })
     }
 
     fn pndr_recheck_release(
@@ -1086,7 +1116,6 @@ impl WalletV2 {
         view: &VerifiedIncremental,
         released: &CheckedRelease,
         protection: &crate::pndr_send_protection::CheckedProtection,
-        native: &cec_abci::pndr_publication::Authority,
         authority: &mut dyn crate::pndr_send_protection::EscapeAuthority,
     ) -> Result<()> {
         self.store.check_native_writable()?;
@@ -1096,17 +1125,12 @@ impl WalletV2 {
             return Err(WalletError::JournalRollback);
         }
         self.store.check_joint_selection(released.native_head)?;
-        let (publication, generation, session) = native
-            .escape_context(released.native_head)
-            .map_err(|_| WalletError::RecoveryGuarded)?;
-        if publication != released.escape.publication
-            || generation != released.escape.generation
-            || session != released.escape.session
-        {
+        if released.escape.native_head != released.native_head {
             return Err(WalletError::RecoveryGuarded);
         }
         // This is the same exact intent, not a new permission. The real shared
-        // provider checks current writer/head/epoch, funded closure and current
+        // authority checks the full current context/certificate and both fresh
+        // provider observations; the provider checks writer/head/epoch, funded closure and current
         // expiry before returning an existing record; its idempotent readback
         // does not debit another ESCAPE transaction. A status precheck alone is
         // deliberately not substituted for this genuine authority operation.

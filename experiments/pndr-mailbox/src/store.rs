@@ -909,6 +909,83 @@ impl Store {
             self.association(&object)
         })())
     }
+    /// Only the explicitly enabled current-local wire path calls this helper.
+    /// No checked state survives this fresh lock/audit or the returned response.
+    pub(crate) fn authorize_get_batch_profile(&self) -> Result<()> {
+        if self.config.capacity != Capacity::S28LocalV1 {
+            return Err(Error::Denied);
+        }
+        Ok(())
+    }
+    pub fn get_batch(
+        &self,
+        requests: &[super::protocol::Header],
+    ) -> Result<Vec<(Receipt, Vec<u8>)>> {
+        self.authorize_get_batch_profile()?;
+        if requests.is_empty() || requests.len() > super::protocol::GET_BATCH_MAX_COUNT {
+            return Err(Error::Invalid);
+        }
+        let mut objects = BTreeSet::new();
+        for request in requests {
+            if request.op != 2
+                || request.length != 0
+                || request.capability.grant().capacity != Capacity::S28LocalV1
+                || !objects.insert(request.object)
+            {
+                return Err(Error::Invalid);
+            }
+            self.authorize_catalog_access(request.capability.bytes(), catalog::Access::Read)?;
+        }
+        self.metrics.add(metric::GET, requests.len() as u64);
+        let _guard = self.write.lock().map_err(|_| Error::StorageUnavailable)?;
+        if self.poisoned.load(Ordering::SeqCst) {
+            return Err(Error::StorageUnavailable);
+        }
+        self.guarded((|| {
+            self.audit_inner()?;
+            // Bound the whole response from freshly audited signed indexes
+            // before retaining any requested object bytes in the result.
+            let mut lengths = Vec::with_capacity(requests.len());
+            for request in requests {
+                let object = &request.object;
+                self.metrics.add(metric::LOOKUP, 1);
+                let present = self
+                    .db
+                    .get_pinned(key(b'O', &[&self.config.namespace, object]))
+                    .map_err(|_| Error::StorageUnavailable)?;
+                match present {
+                    None => return Err(Error::MissingObject),
+                    Some(bytes) if bytes.len() > MAX_OBJECT => return Err(Error::IntegrityFailure),
+                    Some(_) => (),
+                }
+
+                if self.migration_delivery_retired(object)? {
+                    return Err(Error::Stale);
+                }
+                let raw = self.required(
+                    &key(b'I', &[&self.config.namespace, object]),
+                    super::protocol::RECEIPT_LEN,
+                )?;
+                let receipt = Receipt::verify(
+                    &raw,
+                    &self.signer.pin,
+                    &self.config.namespace,
+                    object,
+                    &self.metrics,
+                )
+                .map_err(|_| Error::IntegrityFailure)?;
+                lengths.push(receipt.fields().length);
+            }
+            super::protocol::get_batch_response_length(&lengths)?;
+            let mut out = Vec::with_capacity(requests.len());
+            for request in requests {
+                out.push(self.association(&request.object)?);
+            }
+            // One fresh WAL barrier covers the complete immutable read response.
+            self.barrier()?;
+            Ok(out)
+        })())
+    }
     pub fn audit(&self) -> Result<Counts> {
         let _guard = self.write.lock().map_err(|_| Error::StorageUnavailable)?;
         if self.poisoned.load(Ordering::SeqCst) {
@@ -1131,3 +1208,7 @@ pub fn corrupt_stopped(root: &Path, namespace: &Id, corruption: Corruption) -> R
     db.write_opt(batch, &durability())
         .map_err(|_| Error::PersistenceUncertain)
 }
+
+#[cfg(test)]
+#[path = "get_batch_tests.rs"]
+mod get_batch_tests;

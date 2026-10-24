@@ -273,7 +273,10 @@ func TestPNDRS18BuildCapacityTerminal(t *testing.T) {
 	s19 := err == nil && filepath.IsLocal(relative) && filepath.IsAbs(directory) &&
 		filepath.Clean(directory) == directory && filepath.Base(directory) == "source" && hop == "0"
 	s28 := directory == "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/capacity-recovery-01/offline/source" && (hop == "0" || hop == "1")
-	if !s18 && !s19 && !s28 {
+	// One approved retained-reentry component suffix, using this fixture's
+	// existing genuine signer history. No new genesis or network is created.
+	reentry := directory == "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S27b/s28-signed-reentry-01/source" && hop == "0" && llwrCanonical(directory, false) == nil
+	if !s18 && !s19 && !s28 && !reentry {
 		t.Fatal("PNDR_S18_CAPACITY_SCOPE")
 	}
 	height, prefix, prefixHeight, monetary := int64(6), "blocks", 3, []int{1, 4}

@@ -200,6 +200,40 @@ fn bootstrap_binding_matches(
 ) -> bool {
     binding.command_kind == 3 && binding.parent == [0; 32] && binding.head == head
 }
+
+pub(crate) fn history_binding_matches(
+    binding: &cec_core::pndr_publication::NativeBinding,
+    head: Id,
+    private_manifest: Id,
+    public_record: Id,
+) -> bool {
+    let mut command = b"CEC-PNDR-NATIVE-SELECT-v1\0".to_vec();
+    command.extend(binding.parent);
+    command.extend(binding.private_manifest);
+    command.extend(binding.public_record);
+    command.push(2);
+    binding.command_kind == 2
+        && binding.parent != [0; 32]
+        && binding.head == head
+        && binding.private_manifest == private_manifest
+        && binding.public_record == public_record
+        && binding.command == <Id>::from(Sha256::digest(command))
+}
+
+fn retained_stage_binding_matches(
+    binding: &cec_core::pndr_publication::NativeBinding,
+    head: Id,
+    private_manifest: Id,
+    public_record: Id,
+    initial_observed: bool,
+) -> bool {
+    history_binding_matches(binding, head, private_manifest, public_record)
+        || if initial_observed {
+            protected_binding_matches(binding, head)
+        } else {
+            bootstrap_binding_matches(binding, head)
+        }
+}
 impl ProtectionJob {
     pub(crate) fn run(self) -> Result<ProtectionResult> {
         let (snapshot, mut protected) = match self {
@@ -327,6 +361,61 @@ mod protection_snapshot_tests {
         changed.parent = [6; 32];
         assert!(!bootstrap_binding_matches(&changed, changed.head));
     }
+    #[test]
+    fn history_reentry_requires_canonical_selected_metadata() {
+        let mut binding = cec_core::pndr_publication::NativeBinding {
+            parent: [1; 32],
+            head: [2; 32],
+            private_manifest: [3; 32],
+            public_record: [4; 32],
+            command: [0; 32],
+            command_kind: 2,
+            archive_digest: [5; 32],
+            archive_length: 1,
+        };
+        let canonical = |binding: &cec_core::pndr_publication::NativeBinding| -> Id {
+            let mut command = b"CEC-PNDR-NATIVE-SELECT-v1\0".to_vec();
+            command.extend(binding.parent);
+            command.extend(binding.private_manifest);
+            command.extend(binding.public_record);
+            command.push(2);
+            Sha256::digest(command).into()
+        };
+        binding.command = canonical(&binding);
+        for initial in [false, true] {
+            assert!(retained_stage_binding_matches(
+                &binding, [2; 32], [3; 32], [4; 32], initial
+            ));
+        }
+        for field in 0..6 {
+            let mut changed = binding.clone();
+            match field {
+                0 => changed.command_kind = 1,
+                1 => changed.parent = [0; 32],
+                2 => changed.head = [6; 32],
+                3 => changed.private_manifest = [6; 32],
+                4 => changed.public_record = [6; 32],
+                _ => changed.command = [6; 32],
+            }
+            // A matching command for forged metadata still cannot substitute
+            // for the actual selected private manifest or public record.
+            if field == 3 || field == 4 {
+                changed.command = canonical(&changed);
+            }
+            assert!(!history_binding_matches(
+                &changed, [2; 32], [3; 32], [4; 32]
+            ));
+        }
+        assert!(!history_binding_matches(
+            &binding, [6; 32], [3; 32], [4; 32]
+        ));
+        assert!(!history_binding_matches(
+            &binding, [2; 32], [6; 32], [4; 32]
+        ));
+        assert!(!history_binding_matches(
+            &binding, [2; 32], [3; 32], [6; 32]
+        ));
+    }
 }
 
 /// Authenticated discovery DATA, still requiring native financial validation.
@@ -371,11 +460,79 @@ pub(crate) struct WorkflowCapacityPreflight {
     pub(crate) service_charge_upper: [u64; 4],
 }
 
-/// Captured only from this wallet's checkpointed outbox and verified head.
+/// Captured only from this wallet's exact retained outbox and verified head.
 struct RetainedCompletionBinding {
     transaction: Id,
     head: Id,
     digests: [Id; 6],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CapacityStage {
+    Fresh,
+    Checkpointed,
+    SignedPendingProtected,
+}
+impl CapacityStage {
+    fn mode(self) -> Option<u8> {
+        match self {
+            Self::Fresh => None,
+            Self::Checkpointed => Some(1),
+            Self::SignedPendingProtected => Some(2),
+        }
+    }
+}
+enum WorkflowAdmission {
+    Fresh,
+    Checkpointed(RetainedCompletionBinding),
+    SignedPendingProtected {
+        binding: RetainedCompletionBinding,
+        snapshot: ProtectionSnapshot,
+        locks: Id,
+    },
+}
+
+fn pending_signed_state_matches(
+    command: Id,
+    transaction: Id,
+    outbox_command: Id,
+    intent: Option<&IntentState>,
+    state: Option<&crate::wallet_store::StateData>,
+    proof_dispatched: bool,
+    applied: bool,
+) -> bool {
+    command == outbox_command
+        && proof_dispatched
+        && !applied
+        && matches!(intent,Some(IntentState::Proved {tx}) if *tx == transaction)
+        && state.is_some_and(|state| state.state == crate::wallet_store::CurrentState::Pending)
+}
+fn pending_input_matches(
+    transaction: Id,
+    lock: Option<&crate::wallet_store::LockData>,
+    spent: Option<Id>,
+    sealed: Option<Id>,
+) -> bool {
+    spent.is_none()
+        && sealed.is_none()
+        && lock.is_some_and(|lock| lock.original == transaction && lock.current_child.is_none())
+}
+impl WorkflowAdmission {
+    fn stage(&self) -> CapacityStage {
+        match self {
+            Self::Fresh => CapacityStage::Fresh,
+            Self::Checkpointed(_) => CapacityStage::Checkpointed,
+            Self::SignedPendingProtected { .. } => CapacityStage::SignedPendingProtected,
+        }
+    }
+    fn binding(&self) -> Option<&RetainedCompletionBinding> {
+        match self {
+            Self::Fresh => None,
+            Self::Checkpointed(binding) | Self::SignedPendingProtected { binding, .. } => {
+                Some(binding)
+            }
+        }
+    }
 }
 
 fn retained_completion_digests(
@@ -413,20 +570,20 @@ fn retained_completion_digests(
 fn capacity_request_prefix(
     capacity: Capacity,
     current_local: bool,
-    completion: bool,
+    stage: CapacityStage,
 ) -> Result<Vec<u8>> {
-    if completion && (capacity != Capacity::S28LocalV1 || !current_local) {
+    if stage != CapacityStage::Fresh && (capacity != Capacity::S28LocalV1 || !current_local) {
         return Err(WalletError::RecoveryGuarded);
     }
     Ok(if capacity == Capacity::S28LocalV1 {
-        let mut bytes = if completion {
-            b"PNDRCURRENTCAP\x03".to_vec()
-        } else {
-            b"PNDRCURRENTCAP\x02".to_vec()
+        let mut bytes = match stage {
+            CapacityStage::Checkpointed => b"PNDRCURRENTCAP\x03".to_vec(),
+            CapacityStage::SignedPendingProtected => b"PNDRCURRENTCAP\x04".to_vec(),
+            CapacityStage::Fresh => b"PNDRCURRENTCAP\x02".to_vec(),
         };
         bytes.extend(capacity.identity());
-        if completion {
-            bytes.push(1);
+        if let Some(mode) = stage.mode() {
+            bytes.push(mode);
         }
         bytes
     } else if current_local {
@@ -445,9 +602,13 @@ pub(crate) fn catalog_delivery_cursor(transaction: Id, note: &[u8], reference: &
     cursor
 }
 
-fn completion_response_header(response: &mut pndr_recovery::Decoder<'_>) -> Result<()> {
+fn retained_response_header(
+    response: &mut pndr_recovery::Decoder<'_>,
+    stage: CapacityStage,
+) -> Result<()> {
     // These counters describe NEW recipient work, never total retained usage.
-    if response.take(3)? != [1, 0, 0] {
+    let mode = stage.mode().ok_or(WalletError::Artifact)?;
+    if response.take(3)? != [mode, 0, 0] {
         return Err(WalletError::Artifact);
     }
     Ok(())
@@ -822,10 +983,29 @@ impl PndrOwnerServices {
         wallet: &mut WalletV2,
         view: &mut VerifiedIncremental,
     ) -> Result<Arc<Authority>> {
-        if self.current_local_capacity()?
+        let current_local = self.current_local_capacity()?;
+        // The one disposable retained component has an actual enrolled owner
+        // publication but no private-network transport pin. Its opener already
+        // holds that publication's writer; never bootstrap it a second time or
+        // fabricate a private transport identity.
+        let fixture_publication = cfg!(test)
+            && self.config.owner_root
+                == Path::new(
+                    "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S18/attempt-02/reentry-01",
+                )
+            && self.config.endpoint_root == self.config.owner_root.join("hop-0")
+            && self.config.archive_codec == ArchiveCodec::J3
+            && guarded(protection::enrollment_context(&self.enrollment()?))?
+                .0
+                .capacity
+                == Capacity::S18LabV1;
+        if (current_local || fixture_publication)
             && wallet.store.joint_head()?.requires_publication_archive()
         {
             wallet.store.check_native_writable()?;
+            if fixture_publication && !current_local {
+                wallet.store.check_joint_selection(view.selection_hash())?;
+            }
             let selected = wallet
                 .store
                 .joint_head()?
@@ -835,9 +1015,11 @@ impl PndrOwnerServices {
             authority
                 .verify_existing(selected)
                 .map_err(|_| WalletError::RecoveryGuarded)?;
-            wallet
-                .store
-                .activate_private_reopen(authority.clone(), view)?;
+            if current_local {
+                wallet
+                    .store
+                    .activate_private_reopen(authority.clone(), view)?;
+            }
             wallet.refresh_view(view)?;
             Ok(authority)
         } else {
@@ -858,7 +1040,12 @@ impl PndrOwnerServices {
         command: Id,
         remaining_native_publications: usize,
     ) -> Result<WorkflowCapacityPreflight> {
-        self.preflight_workflow(wallet, command, remaining_native_publications, None)
+        self.preflight_workflow(
+            wallet,
+            command,
+            remaining_native_publications,
+            WorkflowAdmission::Fresh,
+        )
     }
 
     /// Admit only the remaining recovery/completion work of an included outbox.
@@ -922,7 +1109,7 @@ impl PndrOwnerServices {
                 wallet,
                 command,
                 remaining_native_publications,
-                Some(binding),
+                WorkflowAdmission::Checkpointed(binding),
             )
             .inspect_err(|error| {
                 eprintln!("PNDR_COMPLETION_PREFLIGHT stage=CAPACITY_ADMISSION class={error}");
@@ -931,13 +1118,173 @@ impl PndrOwnerServices {
         Ok(result)
     }
 
+    /// Exact signed, still-unapplied continuation whose delivery triplets
+    /// already exist at both providers. This never substitutes for current
+    /// publication/exposure checks or the subsequent fresh protection job.
+    pub(crate) fn preflight_retained_pending_protected(
+        &self,
+        wallet: &mut WalletV2,
+        view: &mut VerifiedIncremental,
+        operation: &WorkflowOperation,
+    ) -> Result<WorkflowCapacityPreflight> {
+        if self.config.archive_codec != ArchiveCodec::S28LocalV1
+            || !self.current_local_capacity()?
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let command = operation.native_command;
+        wallet.store.check_joint_selection(view.selection_hash())?;
+        wallet.store.check_native_writable()?;
+        wallet.store.audit_pndr_send()?;
+        if wallet
+            .store
+            .pndr_workflow_operation(&operation.command)?
+            .as_ref()
+            != Some(operation)
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let outbox = wallet
+            .store
+            .pndr_outbox(&command)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let intent_state = wallet.store.intent_state(&command)?;
+        let state = wallet.store.state_data(&outbox.tx)?;
+        if !pending_signed_state_matches(
+            command,
+            outbox.tx,
+            outbox.command,
+            intent_state.as_ref(),
+            state.as_ref(),
+            wallet.pndr_owner_proof_dispatched(command)?,
+            view.applied(&outbox.tx)
+                .map_err(|_| WalletError::History)?
+                .is_some(),
+        ) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let request = wallet
+            .store
+            .pndr_send_request(&command)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let intent = wallet.store.intent_data(&command)?;
+        if request.command != command || intent.original.is_some() || intent.inputs.is_empty() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let input_fingerprint =
+            |wallet: &mut WalletV2, view: &mut VerifiedIncremental| -> Result<Id> {
+                let mut locks = Vec::with_capacity(intent.inputs.len());
+                for input in &intent.inputs {
+                    let lock = wallet.store.lock_data(input)?;
+                    if !pending_input_matches(
+                        outbox.tx,
+                        lock.as_ref(),
+                        view.spend(input).map_err(|_| WalletError::History)?,
+                        view.sealed_by(input).map_err(|_| WalletError::History)?,
+                    ) {
+                        return Err(WalletError::RecoveryGuarded);
+                    }
+                    locks.push((*input, lock.ok_or(WalletError::RecoveryGuarded)?));
+                }
+                Ok(
+                    Sha256::digest(serde_json::to_vec(&locks).map_err(|_| WalletError::Artifact)?)
+                        .into(),
+                )
+            };
+        let locks = input_fingerprint(wallet, view)?;
+        let frames = wallet
+            .store
+            .pndr_frames(&command)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let digests = retained_completion_digests(
+            request.recipient_recovery_locator,
+            request.sender_recovery_locator,
+            &frames,
+        )?;
+        let parsed =
+            cec_crypto::pndr_public::parse(&outbox.bytes).map_err(|_| WalletError::Crypto)?;
+        if !view
+            .accepted_root(&parsed.effects.anchor)
+            .map_err(|_| WalletError::History)?
+        {
+            return Err(WalletError::History);
+        }
+        let context = view.context();
+        let checked = self
+            .genesis
+            .crypto()
+            .verify_checked_payment(
+                &outbox.bytes,
+                &cec_crypto::PaymentContext {
+                    network_id: context.network,
+                    config_hash: context.config,
+                    profile_id: context.profile,
+                    fee: self.genesis.ledger().descriptor().fee(),
+                },
+                &view.genesis_hash(),
+                &[parsed.effects.anchor],
+                view.network_descriptor().payment_profile(),
+            )
+            .map_err(|_| WalletError::Crypto)?;
+        let native = wallet
+            .store
+            .operation(&outbox.tx)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        if checked.kind() != cec_crypto::PaymentKind::Ordinary
+            || *checked.tx_id() != outbox.tx
+            || parsed.effects.id() != outbox.eid
+            || *checked.nullifiers() != native.candidate_scope
+            || native.owned_real_inputs != intent.inputs
+            || native.original.is_some()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let snapshot = ProtectionSnapshot::capture(wallet, command)?;
+        let binding = RetainedCompletionBinding {
+            transaction: outbox.tx,
+            head: view.selection_hash(),
+            digests,
+        };
+        let result = self.preflight_workflow(
+            wallet,
+            command,
+            self.send_publication_bound(),
+            WorkflowAdmission::SignedPendingProtected {
+                binding,
+                snapshot,
+                locks,
+            },
+        )?;
+        snapshot.check(ProtectionSnapshot::capture(wallet, command)?)?;
+        wallet.store.check_joint_selection(view.selection_hash())?;
+        let intent_state = wallet.store.intent_state(&command)?;
+        let state = wallet.store.state_data(&outbox.tx)?;
+        if !pending_signed_state_matches(
+            command,
+            outbox.tx,
+            outbox.command,
+            intent_state.as_ref(),
+            state.as_ref(),
+            wallet.pndr_owner_proof_dispatched(command)?,
+            view.applied(&outbox.tx)
+                .map_err(|_| WalletError::History)?
+                .is_some(),
+        ) || input_fingerprint(wallet, view)? != locks
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(result)
+    }
+
     fn preflight_workflow(
         &self,
         wallet: &mut WalletV2,
         command: Id,
         remaining_native_publications: usize,
-        completion: Option<RetainedCompletionBinding>,
+        admission: WorkflowAdmission,
     ) -> Result<WorkflowCapacityPreflight> {
+        let stage = admission.stage();
+        let completion = admission.binding();
         let current_local = self.current_local_capacity()?;
         let enrollment = self.enrollment()?;
         let (pair, _, _) = guarded(protection::enrollment_context(&enrollment))?;
@@ -1051,8 +1398,7 @@ impl PndrOwnerServices {
         {
             return Err(WalletError::Limit);
         }
-        let mut request_body =
-            capacity_request_prefix(pair.capacity, current_local, completion.is_some())?;
+        let mut request_body = capacity_request_prefix(pair.capacity, current_local, stage)?;
         request_body.push(
             u8::try_from(if current_local {
                 remaining_native_publications
@@ -1086,7 +1432,11 @@ impl PndrOwnerServices {
             pair.capacity,
         )
         .map_err(|_| {
-            if completion.is_some() {
+            if stage == CapacityStage::SignedPendingProtected {
+                eprintln!(
+                    "PNDR_PENDING_PREFLIGHT stage=PROVIDER_CAP_V4 class=REFUSED_OR_TRANSPORT"
+                );
+            } else if completion.is_some() {
                 eprintln!(
                     "PNDR_COMPLETION_PREFLIGHT stage=PROVIDER_CAP_V3 class=REFUSED_OR_TRANSPORT"
                 );
@@ -1095,7 +1445,9 @@ impl PndrOwnerServices {
         })?;
         let response_binding: Id = Sha256::digest(&response).into();
         let mut response = pndr_recovery::Decoder::new(&response);
-        let tag: &[u8] = if completion.is_some() {
+        let tag: &[u8] = if stage == CapacityStage::SignedPendingProtected {
+            b"PNDRCURRENTCAPR\x04"
+        } else if stage == CapacityStage::Checkpointed {
             b"PNDRCURRENTCAPR\x03"
         } else if expanded {
             b"PNDRCURRENTCAPR\x02"
@@ -1113,7 +1465,7 @@ impl PndrOwnerServices {
                 return Err(WalletError::Artifact);
             }
             if completion.is_some() {
-                completion_response_header(&mut response)?;
+                retained_response_header(&mut response, stage)?;
             }
             let origin = response.u64()?;
             if origin
@@ -1219,11 +1571,25 @@ impl PndrOwnerServices {
                 if reserve.selected_head != binding.head {
                     return Err(WalletError::RecoveryGuarded);
                 }
-                hash.update(b"CEC-S28-RETAINED-COMPLETION-ADMISSION-v1\0");
+                hash.update(if stage == CapacityStage::SignedPendingProtected {
+                    &b"CEC-S28-SIGNED-PENDING-PROTECTED-ADMISSION-v1\0"[..]
+                } else {
+                    &b"CEC-S28-RETAINED-COMPLETION-ADMISSION-v1\0"[..]
+                });
                 hash.update(command);
                 hash.update(binding.transaction);
                 hash.update(binding.head);
                 hash.update(request_binding);
+                if let WorkflowAdmission::SignedPendingProtected {
+                    snapshot, locks, ..
+                } = &admission
+                {
+                    hash.update(snapshot.candidate);
+                    hash.update(snapshot.local_state);
+                    hash.update(snapshot.selection);
+                    hash.update(snapshot.generation.to_be_bytes());
+                    hash.update(locks);
+                }
             } else {
                 hash.update(b"CEC-S28-HEAD-FUNDING-WORKLOAD-ADMISSION-v1\0");
             }
@@ -1325,11 +1691,274 @@ impl PndrOwnerServices {
         Ok(authority)
     }
 
-    /// Continue only this workflow's authenticated bootstrap or already
-    /// provenance-protected private-publication stage. Protected reentry is
-    /// explicit same-operation re-delivery, never evidence of no prior escape.
-    /// Both paths independently refresh current protection and pass the ordinary
-    /// native escape/write gates before releasing the exact retained bytes.
+    // Reused by the retained guard and the bounded genuine-history binding
+    // observer. A verified certificate here is not protection or release.
+    fn checked_retained_publication(
+        &self,
+        selected: Id,
+    ) -> Result<(Arc<Authority>, cec_core::pndr_publication::Statement)> {
+        let authority = self.connect()?;
+        if authority.generation() != 1 || authority.successor_anchor().is_some() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let enrollment = self.enrollment()?;
+        let (pair, _, _) = guarded(protection::enrollment_context(&enrollment))?;
+        let transport = UnixTransport::new_for_capacity_with_archive_codec(
+            &self.config.endpoint_root.join("c.sock"),
+            pair.capacity,
+            self.config.archive_codec,
+        )
+        .map_err(|_| WalletError::RecoveryGuarded)?;
+        let raw = transport
+            .current_publication()
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        let statement = cec_core::pndr_publication::Statement::parse_for_capacity(
+            &raw.statement,
+            pair.capacity,
+        )
+        .map_err(|_| WalletError::RecoveryGuarded)?;
+        let committed = cec_core::pndr_publication::Committed::verify(
+            &pair,
+            statement,
+            raw.records.each_ref().map(|record| record.as_slice()),
+        )
+        .map_err(|_| WalletError::RecoveryGuarded)?;
+        let statement = committed.statement();
+        if statement.kind != cec_core::pndr_publication::PUBLISH
+            || statement.generation != authority.generation()
+            || statement.session != authority.session()
+            || authority
+                .escape_context(selected)
+                .map_err(|_| WalletError::RecoveryGuarded)?
+                .0
+                != statement.identity().map_err(|_| WalletError::Artifact)?
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok((authority, statement.clone()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn history_ancestor_binding_for_test(
+        &self,
+        wallet: &mut WalletV2,
+        view: &VerifiedIncremental,
+    ) -> Result<cec_core::pndr_publication::NativeBinding> {
+        if self.config.owner_root
+            != Path::new(
+                "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S18/attempt-02/reentry-01",
+            )
+            || self.config.endpoint_root != self.config.owner_root.join("hop-0")
+            || self.config.archive_codec != ArchiveCodec::J3
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        wallet.store.check_joint_selection(view.selection_hash())?;
+        wallet.store.check_native_writable()?;
+        let (_, current) = self.checked_retained_publication(view.selection_hash())?;
+        let enrollment = self.enrollment()?;
+        let (pair, _, _) = guarded(protection::enrollment_context(&enrollment))?;
+        if pair.capacity != Capacity::S18LabV1 {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let raw = read(
+            &self.config.endpoint_root.join("send/native-3/committed"),
+            pair.capacity.max_body(),
+        )?;
+        let mut decoder = pndr_recovery::Decoder::new(&raw);
+        let statement = cec_core::pndr_publication::Statement::parse_for_capacity(
+            decoder.blob(pair.capacity.max_statement())?,
+            pair.capacity,
+        )
+        .map_err(|_| WalletError::RecoveryGuarded)?;
+        if decoder.take(1)? != [5] {
+            return Err(WalletError::Artifact);
+        }
+        let mut records = Vec::with_capacity(5);
+        for _ in 0..5 {
+            records.push(decoder.blob(pair.capacity.max_body())?.to_vec());
+        }
+        decoder.end()?;
+        let records: [Vec<u8>; 5] = records.try_into().map_err(|_| WalletError::Artifact)?;
+        let historical = cec_core::pndr_publication::Committed::verify(
+            &pair,
+            statement,
+            records.each_ref().map(Vec::as_slice),
+        )
+        .map_err(|_| WalletError::RecoveryGuarded)?;
+        let historical = historical.statement();
+        let head = wallet.store.joint_head()?;
+        let selected = head.selection_hash().map_err(|_| WalletError::History)?;
+        if !protected_binding_matches(&current.native, selected)
+            || current.native.private_manifest
+                != head
+                    .private_manifest_hash()
+                    .map_err(|_| WalletError::History)?
+            || current.native.public_record
+                != head
+                    .public_record_hash()
+                    .map_err(|_| WalletError::History)?
+            || historical.kind != cec_core::pndr_publication::PUBLISH
+            || historical.generation != current.generation
+            || historical.session != current.session
+            || current.native.parent != historical.native.head
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let (_, current_private, _) = head
+            .retained_private_backup(selected)
+            .map_err(|_| WalletError::History)?;
+        if current_private.source_selection_sha != historical.native.head {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        // Historical selection is DATA only under this current writer lease.
+        // The maintained reader validates head hash/context/wallet/generation,
+        // source selection and every returned public metadata object first.
+        let (historical_head, private, metadata) = head
+            .retained_private_backup(historical.native.head)
+            .map_err(|_| WalletError::History)?;
+        let validated = historical_head
+            .strip_prefix(b"CEC-WALLET-JOINT-HEAD-v2\n")
+            .ok_or(WalletError::Artifact)?;
+        let fields: serde_json::Value =
+            serde_json::from_slice(validated).map_err(|_| WalletError::Artifact)?;
+        let public_record: Id = serde_json::from_value(fields["public_record"].clone())
+            .map_err(|_| WalletError::Artifact)?;
+        if !metadata
+            .iter()
+            .any(|(id, bytes)| *id == public_record && <Id>::from(Sha256::digest(bytes)) == *id)
+            || private.generation.checked_add(1) != Some(current_private.generation)
+            || historical.native.parent != private.source_selection_sha
+            || !history_binding_matches(
+                &historical.native,
+                historical.native.head,
+                private.manifest_cipher_sha,
+                public_record,
+            )
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        wallet.store.check_joint_selection(selected)?;
+        Ok(historical.native.clone())
+    }
+
+    /// An authenticated old ESCAPE is historical exposure DATA. Match its
+    /// state against an actual retained ancestor without making that ancestor
+    /// writable or treating its old decision as current release authority.
+    pub(crate) fn retained_escape_ancestor_projection(
+        &self,
+        wallet: &mut WalletV2,
+        operation: &WorkflowOperation,
+        native: &Authority,
+        intent: &cec_core::pndr_send_protection::EscapeIntent,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        let command = operation.native_command;
+        let snapshot = ProtectionSnapshot::capture(wallet, command)?;
+        let outbox = wallet
+            .store
+            .pndr_outbox(&command)?
+            .ok_or(WalletError::Artifact)?;
+        if native.generation() != 1
+            || native.successor_anchor().is_some()
+            || intent.command != command
+            || intent.candidate != <Id>::from(Sha256::digest(&outbox.bytes))
+            || intent.pair
+                != native
+                    .pair_identity()
+                    .map_err(|_| WalletError::RecoveryGuarded)?
+            || intent.generation != native.generation()
+            || intent.session != native.session()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        wallet.store.check_native_writable()?;
+        let selected = snapshot.selection;
+        let head = wallet.store.joint_head()?;
+        let context = head.expected_context().clone();
+        let identity = head.wallet_identity().map_err(|_| WalletError::History)?;
+        let mut ancestor = selected;
+        let mut generation = wallet.store.generation();
+        let mut seen = BTreeMap::new();
+        while ancestor != intent.native_head {
+            if seen.len() >= S28Local::MAX_PRIVATE_GENERATIONS
+                || generation <= 1
+                || seen.insert(ancestor, generation).is_some()
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            let (_, private, _) = wallet
+                .store
+                .joint_head()?
+                .retained_private_backup(ancestor)
+                .map_err(|_| WalletError::History)?;
+            if private.generation != generation || private.source_selection_sha == ancestor {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            ancestor = private.source_selection_sha;
+            generation -= 1;
+        }
+        let frozen = wallet.store.resume_export(ancestor, generation)?;
+        let (state, pending) = frozen.retained_escape_projection(&context, identity, operation)?;
+        if state != intent.local_state {
+            return Err(WalletError::Artifact);
+        }
+        snapshot.check(ProtectionSnapshot::capture(wallet, command)?)?;
+        wallet.store.check_joint_selection(selected)?;
+        Ok(pending)
+    }
+
+    /// Classify only this same immutable pending payment. Positive exposure is
+    /// preserved; every outward attempt still obtains fresh current protection
+    /// and a current shared ESCAPE decision through the ordinary release path.
+    pub(crate) fn retained_exposure(
+        &self,
+        wallet: &mut WalletV2,
+        operation: &WorkflowOperation,
+        native: &Authority,
+    ) -> Result<ExposureObservation> {
+        let command = operation.native_command;
+        let snapshot = ProtectionSnapshot::capture(wallet, command)?;
+        let outbox = wallet
+            .store
+            .pndr_outbox(&command)?
+            .ok_or(WalletError::Artifact)?;
+        let candidate = Sha256::digest(&outbox.bytes).into();
+        let decisions = native
+            .lookup_escapes(command, candidate)
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        if decisions.len() > 16 {
+            return Err(WalletError::Limit);
+        }
+        if decisions.is_empty() {
+            snapshot.check(ProtectionSnapshot::capture(wallet, command)?)?;
+            return Ok(ExposureObservation::Unknown);
+        }
+        if !wallet.store.pndr_workflow_initial_protection(&command)? {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let current = pndr_recovery::retained_pending_projection(&mut wallet.store, command)?;
+        for decision in &decisions {
+            let old = self.retained_escape_ancestor_projection(
+                wallet,
+                operation,
+                native,
+                decision.intent(),
+            )?;
+            if old.as_slice() != current.as_slice() {
+                return Err(WalletError::Artifact);
+            }
+        }
+        snapshot.check(ProtectionSnapshot::capture(wallet, command)?)?;
+        Ok(ExposureObservation::AuthenticatedPossible {
+            decisions: decisions.len(),
+        })
+    }
+
+    /// Continue this exact signed operation under its authenticated bootstrap,
+    /// protected private stage, or canonical current history selection. History
+    /// selection never establishes initial protection. Every path still checks
+    /// possible exposure, refreshes actual protection and passes ordinary native
+    /// escape/write gates before releasing the exact retained bytes.
     pub(crate) fn prepare_retained_protection(
         &self,
         wallet: &mut WalletV2,
@@ -1405,59 +2034,38 @@ impl PndrOwnerServices {
         wallet.store.check_joint_selection(view.selection_hash())?;
         #[cfg(test)]
         eprintln!("PNDR_RETAINED_PREPARE current-publication");
-        let authority = self.connect()?;
-        if authority.generation() != 1 || authority.successor_anchor().is_some() {
+        let (authority, statement) = self.checked_retained_publication(snapshot.selection)?;
+        let head = wallet.store.joint_head()?;
+        if !retained_stage_binding_matches(
+            &statement.native,
+            snapshot.selection,
+            head.private_manifest_hash()
+                .map_err(|_| WalletError::History)?,
+            head.public_record_hash()
+                .map_err(|_| WalletError::History)?,
+            initial_observed,
+        ) {
             return Err(WalletError::RecoveryGuarded);
         }
-        let enrollment = self.enrollment()?;
-        let (pair, _, _) = guarded(protection::enrollment_context(&enrollment))?;
-        let transport = UnixTransport::new_for_capacity_with_archive_codec(
-            &self.config.endpoint_root.join("c.sock"),
-            pair.capacity,
-            self.config.archive_codec,
-        )
-        .map_err(|_| WalletError::RecoveryGuarded)?;
-        let raw = transport
-            .current_publication()
-            .map_err(|_| WalletError::RecoveryGuarded)?;
-        let statement = cec_core::pndr_publication::Statement::parse_for_capacity(
-            &raw.statement,
-            pair.capacity,
-        )
-        .map_err(|_| WalletError::RecoveryGuarded)?;
-        let committed = cec_core::pndr_publication::Committed::verify(
-            &pair,
-            statement,
-            raw.records.each_ref().map(|record| record.as_slice()),
-        )
-        .map_err(|_| WalletError::RecoveryGuarded)?;
-        let statement = committed.statement();
-        if statement.kind != cec_core::pndr_publication::PUBLISH
-            || !(if initial_observed {
-                protected_binding_matches(&statement.native, snapshot.selection)
-            } else {
-                bootstrap_binding_matches(&statement.native, snapshot.selection)
-            })
-            || statement.generation != authority.generation()
-            || statement.session != authority.session()
-            || authority
-                .escape_context(snapshot.selection)
-                .map_err(|_| WalletError::RecoveryGuarded)?
-                .0
-                != statement.identity().map_err(|_| WalletError::Artifact)?
-        {
-            return Err(WalletError::RecoveryGuarded);
+        #[cfg(test)]
+        eprintln!(
+            "PNDR_RETAINED_PREPARE verified-binding-kind={}",
+            statement.native.command_kind
+        );
+        // Lookup supplies no negative certificate and no release permit. A
+        // positive decision must bind actual ancestor DATA and the unchanged
+        // pending operation; it remains possible exposure, never replacement
+        // eligibility. Fresh current protection/ESCAPE is mandatory below.
+        let exposure = self.retained_exposure(wallet, operation, &authority)?;
+        #[cfg(test)]
+        match exposure {
+            ExposureObservation::Unknown => eprintln!("PNDR_RETAINED_PREPARE exposure=UNKNOWN"),
+            ExposureObservation::AuthenticatedPossible { decisions } => eprintln!(
+                "PNDR_RETAINED_PREPARE exposure=AUTHENTICATED_POSSIBLE_EXACT_ANCESTOR decisions={decisions}"
+            ),
         }
-        // A positive record proves possible exposure and forbids this narrow
-        // continuation. Unknown supplies NO negative certificate or permit.
-        // Reentry is for the exact same signed operation; fresh protection and
-        // the ordinary native escape authority must still authorize release.
-        match wallet.store.pndr_recovered_exposure(&command, &authority)? {
-            ExposureObservation::AuthenticatedPossible { .. } => {
-                return Err(WalletError::RecoveryGuarded);
-            }
-            ExposureObservation::Unknown => (),
-        }
+        #[cfg(not(test))]
+        let _ = exposure;
         #[cfg(test)]
         eprintln!("PNDR_RETAINED_PREPARE archive-protection");
         snapshot.check(ProtectionSnapshot::capture(wallet, command)?)?;
@@ -2365,18 +2973,67 @@ mod current_local_capacity_tests {
     #[test]
     fn retained_completion_wire_and_usage_refuse_new_delivery_or_wrong_mode() {
         let capacity = Capacity::S28LocalV1;
-        let fresh = capacity_request_prefix(capacity, true, false).unwrap();
-        let completion = capacity_request_prefix(capacity, true, true).unwrap();
+        let fresh = capacity_request_prefix(capacity, true, CapacityStage::Fresh).unwrap();
+        let completion =
+            capacity_request_prefix(capacity, true, CapacityStage::Checkpointed).unwrap();
         assert_eq!(&fresh[..15], b"PNDRCURRENTCAP\x02");
         assert_eq!(&completion[..15], b"PNDRCURRENTCAP\x03");
         assert_eq!(&completion[15..47], &capacity.identity());
         assert_eq!(completion[47..], [1]);
-        assert!(capacity_request_prefix(Capacity::S18LabV1, true, true).is_err());
-        assert!(capacity_request_prefix(capacity, false, true).is_err());
-        assert!(completion_response_header(&mut pndr_recovery::Decoder::new(&[1, 0, 0])).is_ok());
+        let pending =
+            capacity_request_prefix(capacity, true, CapacityStage::SignedPendingProtected).unwrap();
+        assert_eq!(&pending[..15], b"PNDRCURRENTCAP\x04");
+        assert_eq!(&pending[15..47], &capacity.identity());
+        assert_eq!(pending[47..], [2]);
+        assert!(
+            capacity_request_prefix(
+                Capacity::S18LabV1,
+                true,
+                CapacityStage::SignedPendingProtected
+            )
+            .is_err()
+        );
+        assert!(
+            capacity_request_prefix(capacity, false, CapacityStage::SignedPendingProtected)
+                .is_err()
+        );
+        assert!(
+            retained_response_header(
+                &mut pndr_recovery::Decoder::new(&[2, 0, 0]),
+                CapacityStage::SignedPendingProtected
+            )
+            .is_ok()
+        );
+        for (stage, response) in [
+            (CapacityStage::Checkpointed, [2, 0, 0]),
+            (CapacityStage::SignedPendingProtected, [1, 0, 0]),
+            (CapacityStage::SignedPendingProtected, [2, 1, 0]),
+            (CapacityStage::SignedPendingProtected, [2, 0, 1]),
+            (CapacityStage::Fresh, [2, 0, 0]),
+        ] {
+            assert!(
+                retained_response_header(&mut pndr_recovery::Decoder::new(&response), stage)
+                    .is_err()
+            );
+        }
+        assert!(
+            capacity_request_prefix(Capacity::S18LabV1, true, CapacityStage::Checkpointed).is_err()
+        );
+        assert!(capacity_request_prefix(capacity, false, CapacityStage::Checkpointed).is_err());
+        assert!(
+            retained_response_header(
+                &mut pndr_recovery::Decoder::new(&[1, 0, 0]),
+                CapacityStage::Checkpointed
+            )
+            .is_ok()
+        );
         for response in [&[0, 0, 0][..], &[1, 1, 0], &[1, 0, 1], &[1, 0]] {
             assert!(
-                completion_response_header(&mut pndr_recovery::Decoder::new(response)).is_err()
+                retained_response_header(
+                    &mut pndr_recovery::Decoder::new(response),
+                    CapacityStage::Checkpointed
+                )
+                .is_err()
             );
         }
         assert!(completion_recipient_usage(3, 2, 4200, 4200));
@@ -2390,6 +3047,99 @@ mod current_local_capacity_tests {
         ] {
             assert!(!completion_recipient_usage(objects, sets, bytes, 4200));
         }
+    }
+
+    #[test]
+    fn pending_admission_refuses_inclusion_changed_candidate_or_input_lock() {
+        use crate::wallet_store::{CurrentState, LockData, StateData};
+        let command = [1; 32];
+        let transaction = [2; 32];
+        let proved = IntentState::Proved { tx: transaction };
+        let pending = StateData {
+            state: CurrentState::Pending,
+            latest_event: 7,
+        };
+        let valid = |intent, state, dispatched, applied| {
+            pending_signed_state_matches(
+                command,
+                transaction,
+                command,
+                intent,
+                state,
+                dispatched,
+                applied,
+            )
+        };
+        assert!(valid(Some(&proved), Some(&pending), true, false));
+        assert!(!valid(Some(&proved), Some(&pending), true, true));
+        assert!(!valid(Some(&proved), Some(&pending), false, false));
+        assert!(!valid(
+            Some(&IntentState::Prepared),
+            Some(&pending),
+            true,
+            false
+        ));
+        assert!(!valid(
+            Some(&IntentState::Proved { tx: [3; 32] }),
+            Some(&pending),
+            true,
+            false
+        ));
+        assert!(!valid(None, Some(&pending), true, false));
+        assert!(!valid(Some(&proved), None, true, false));
+        assert!(!pending_signed_state_matches(
+            command,
+            transaction,
+            [3; 32],
+            Some(&proved),
+            Some(&pending),
+            true,
+            false
+        ));
+        for state in [
+            CurrentState::Checkpointed,
+            CurrentState::Final,
+            CurrentState::Conflicted,
+            CurrentState::Guarded,
+            CurrentState::Recovered,
+        ] {
+            let rejected = StateData {
+                state,
+                latest_event: 8,
+            };
+            assert!(!pending_signed_state_matches(
+                command,
+                transaction,
+                command,
+                Some(&proved),
+                Some(&rejected),
+                true,
+                false
+            ));
+        }
+        let mut lock = LockData {
+            original: transaction,
+            current_child: None,
+        };
+        assert!(pending_input_matches(transaction, Some(&lock), None, None));
+        assert!(!pending_input_matches(transaction, None, None, None));
+        assert!(!pending_input_matches(
+            transaction,
+            Some(&lock),
+            Some(transaction),
+            None
+        ));
+        assert!(!pending_input_matches(
+            transaction,
+            Some(&lock),
+            None,
+            Some(transaction)
+        ));
+        lock.original = [3; 32];
+        assert!(!pending_input_matches(transaction, Some(&lock), None, None));
+        lock.original = transaction;
+        lock.current_child = Some([4; 32]);
+        assert!(!pending_input_matches(transaction, Some(&lock), None, None));
     }
 
     #[test]

@@ -47,6 +47,144 @@ fn save(path: &Path, value: &impl serde::Serialize) -> Check {
     let raw = Zeroizing::new(check(serde_json::to_vec(value), "S28_PRIVATE_ENCODING")?);
     write_private_new(path, &raw)
 }
+fn publish_handoff(path: &Path, value: &impl serde::Serialize) -> Check {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let parent = path.parent().ok_or("S28_HANDOFF_PARENT")?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("S28_HANDOFF_NAME")?;
+    let pending = parent.join(format!("{name}.pending"));
+    save(&pending, value)?;
+    let from = check(
+        CString::new(pending.as_os_str().as_bytes()),
+        "S28_HANDOFF_PATH",
+    )?;
+    let to = check(
+        CString::new(path.as_os_str().as_bytes()),
+        "S28_HANDOFF_PATH",
+    )?;
+    need(
+        unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                from.as_ptr(),
+                libc::AT_FDCWD,
+                to.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        } == 0,
+        "S28_HANDOFF_ATOMIC_PUBLICATION",
+    )?;
+    check(
+        std::fs::File::open(parent).and_then(|file| file.sync_all()),
+        "S28_HANDOFF_DIRECTORY_SYNC",
+    )
+}
+
+/// Fresh checks only; this never records initial protection, provenance or
+/// escape. The normal retained backend repeats these release guards.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RetainedAdmissionStage {
+    FreshFullWorkflow,
+    SignedPendingAlreadyProtected,
+}
+impl RetainedAdmissionStage {
+    fn label(self) -> &'static str {
+        match self {
+            Self::FreshFullWorkflow => "FRESH_FULL_WORKFLOW",
+            Self::SignedPendingAlreadyProtected => "SIGNED_PENDING_ALREADY_PROTECTED",
+        }
+    }
+}
+fn retained_admission_stage(value: Option<&str>) -> Check<RetainedAdmissionStage> {
+    match value {
+        None | Some("FRESH_FULL_WORKFLOW") => Ok(RetainedAdmissionStage::FreshFullWorkflow),
+        Some("SIGNED_PENDING_ALREADY_PROTECTED") => {
+            Ok(RetainedAdmissionStage::SignedPendingAlreadyProtected)
+        }
+        _ => Err("S28_RETAINED_ADMISSION_STAGE"),
+    }
+}
+fn retained_admission_from_environment() -> Check<RetainedAdmissionStage> {
+    match std::env::var("CEC_PNDR_S28_RETAINED_ADMISSION_STAGE") {
+        Ok(value) => retained_admission_stage(Some(&value)),
+        Err(std::env::VarError::NotPresent) => retained_admission_stage(None),
+        Err(_) => Err("S28_RETAINED_ADMISSION_STAGE"),
+    }
+}
+fn retained_preconfirm_protection(
+    services: &PndrOwnerServices,
+    wallet: &mut WalletV2,
+    view: &mut VerifiedIncremental,
+    operation: &crate::wallet_store::pndr_workflow_store::WorkflowOperation,
+    before_run: impl FnOnce(&crate::pndr_owner_services::WorkflowCapacityPreflight, bool) -> Check,
+) -> Check<crate::pndr_owner_services::WorkflowCapacityPreflight> {
+    let admission = check(
+        (match retained_admission_from_environment()? {
+            RetainedAdmissionStage::FreshFullWorkflow => services.preflight_full_workflow(
+                wallet,
+                operation.native_command,
+                services.send_publication_bound(),
+            ),
+            RetainedAdmissionStage::SignedPendingAlreadyProtected => {
+                services.preflight_retained_pending_protected(wallet, view, operation)
+            }
+        })
+        .inspect_err(|error| {
+            // WalletError is a closed unit enum. Never log request/capability
+            // bytes or arbitrary transport diagnostics here.
+            eprintln!("S28_SIGNED_PRECALL stage=FUNDING_CAPACITY class={error}");
+        }),
+        "S28_SIGNED_PRECALL_FUNDING_CAPACITY",
+    )?;
+    need(
+        admission.service_credit_authorization_verified
+            && admission
+                .service_prepaid
+                .iter()
+                .zip(admission.service_charge_upper)
+                .all(|(prepaid, charge)| *prepaid > 0 && charge <= *prepaid),
+        "S28_SIGNED_PRECALL_FUNDING_BINDING",
+    )?;
+    retained_current_protection(services, wallet, view, operation, |initial| {
+        before_run(&admission, initial)
+    })?;
+    Ok(admission)
+}
+
+/// Current writer/publication, exact retained candidate exposure/lock state,
+/// actual funded upload and fresh provider challenge. This is NOT a prospective
+/// whole-workflow capacity admission. The normal retained backend repeats all
+/// release guards after this detached result is checked against its snapshot.
+fn retained_current_protection(
+    services: &PndrOwnerServices,
+    wallet: &mut WalletV2,
+    view: &mut VerifiedIncremental,
+    operation: &crate::wallet_store::pndr_workflow_store::WorkflowOperation,
+    before_run: impl FnOnce(bool) -> Check,
+) -> Check {
+    let _authority = check(
+        services.operation_authority(wallet, view),
+        "S28_SIGNED_PRECALL_CURRENT_AUTHORITY",
+    )?;
+    let selected = view.selection_hash();
+    let (_, protection, initial) = check(
+        services.prepare_retained_protection(wallet, view, operation),
+        "S28_SIGNED_PRECALL_RETAINED_STAGE",
+    )?;
+    before_run(initial)?;
+    let protected = check(protection.run(), "S28_SIGNED_PRECALL_CURRENT_PROTECTION")?;
+    check(
+        services.check_protection_result(wallet, &protected),
+        "S28_SIGNED_PRECALL_PROTECTION_BINDING",
+    )?;
+    check(
+        wallet.store.check_joint_selection(selected),
+        "S28_SIGNED_PRECALL_SELECTION_UNCHANGED",
+    )?;
+    Ok(())
+}
 fn pin(path: &Path, maximum: usize) -> Check<PinnedFile> {
     Ok(PinnedFile {
         path: path.to_owned(),
@@ -55,6 +193,140 @@ fn pin(path: &Path, maximum: usize) -> Check<PinnedFile> {
 }
 fn hash(value: &str) -> Check<[u8; 32]> {
     check(check(hex::decode(value), "S28_HEX")?.try_into(), "S28_HEX")
+}
+fn native_handoff_binding(signal: &Value, ready_sha256: &str, material: &Value) -> Check {
+    need(
+        signal["schema"] == "cec-pndr-s28-native-handoff-v1"
+            && signal["ready_sha256"] == ready_sha256
+            && signal["transaction"] == material["transaction"]
+            && signal["native_bytes_sha256"] == material["native_bytes_sha256"]
+            && signal["release_authority"] == "NONE",
+        "S28_SIGNED_NATIVE_HANDOFF_BINDING",
+    )
+}
+fn native_handoff_mode(signal: &Value, ready_sha256: &str, material: &Value) -> Check<bool> {
+    native_handoff_binding(signal, ready_sha256, material)?;
+    match signal["mode"].as_str() {
+        Some("READY") => Ok(true),
+        Some("OBSERVE_INCLUSION") => Ok(false),
+        _ => Err("S28_SIGNED_NATIVE_HANDOFF_MODE"),
+    }
+}
+
+fn native_ready_gate_enabled() -> Check<bool> {
+    match std::env::var("CEC_PNDR_S28_NATIVE_READY_GATE") {
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        Ok(value) if value == "1" => Ok(true),
+        _ => Err("S28_NATIVE_READY_GATE_ENVIRONMENT"),
+    }
+}
+
+fn private_preparation_handoff(
+    signal: &Value,
+    ready_sha256: &str,
+    material: &Value,
+    deferred_native_start: bool,
+) -> Check<bool> {
+    if signal["mode"] == "PREPARE_OFFLINE" {
+        need(
+            deferred_native_start,
+            "S28_PRIVATE_PREPARATION_REQUIRES_TCP_GATE",
+        )?;
+        native_handoff_binding(signal, ready_sha256, material)?;
+        need(
+            signal["stopped_capture_sha256"]
+                .as_str()
+                .is_some_and(|v| hash(v).is_ok()),
+            "S28_PRIVATE_PREPARATION_REQUIRES_STOPPED_OBSERVATION",
+        )?;
+        return Ok(true);
+    }
+    let proceed = native_handoff_mode(signal, ready_sha256, material)?;
+    need(
+        !deferred_native_start || !proceed,
+        "S28_DEFERRED_START_REQUIRES_PRIVATE_PREPARATION",
+    )?;
+    Ok(proceed)
+}
+
+/// A lifecycle wait after the real initial release guard, before any TCP
+/// connection. The signal never replaces current financial or write guards.
+fn native_transport_ready_hook(
+    root: PathBuf,
+    label: String,
+    deadline: Instant,
+) -> Check<crate::pndr_owner_runtime::NativeReadyHook> {
+    need(
+        root == Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-04"),
+        "S28_NATIVE_READY_GATE_ROOT",
+    )?;
+    let precall_path = root.join(format!("{label}-precall-ready.json"));
+    let precall_bytes = read_private(&precall_path, 65536)?;
+    let precall: Value = check(
+        serde_json::from_slice(&precall_bytes),
+        "S28_NATIVE_READY_PRECALL",
+    )?;
+    let precall_sha256 = hex::encode(Sha256::digest(precall_bytes.as_slice()));
+    need(
+        precall["label"] == label && precall["confirm_calls"] == 0,
+        "S28_NATIVE_READY_PRECALL_BINDING",
+    )?;
+    Ok(Arc::new(move || {
+        let result = (|| -> Check {
+            need(Instant::now() < deadline, "S28_NATIVE_READY_PARENT_EXPIRED")?;
+            need(
+                hex::encode(Sha256::digest(
+                    read_private(&precall_path, 65536)?.as_slice(),
+                )) == precall_sha256,
+                "S28_NATIVE_READY_PRECALL_CHANGED",
+            )?;
+            let ready_path = root.join(format!("{label}-transport-ready.json"));
+            publish_handoff(
+                &ready_path,
+                &json!({
+                "schema":"cec-pndr-s28-transport-ready-v1", "label":label,
+                "precall_ready_sha256":precall_sha256,
+                "transaction":precall["transaction"],"native_bytes_sha256":precall["native_bytes_sha256"],
+                "phase":"AFTER_INITIAL_RELEASE_GUARD_BEFORE_TCP_CONNECT",
+                "initial_release_guard_completed":true,"tcp_connect_started":false,
+                "release_authority":"NONE"}),
+            )?;
+            let ready_sha256 =
+                hex::encode(Sha256::digest(read_private(&ready_path, 65536)?.as_slice()));
+            let signal_path = root.join(format!("{label}-transport-handoff.json"));
+            loop {
+                need(Instant::now() < deadline, "S28_NATIVE_READY_PARENT_EXPIRED")?;
+                match std::fs::symlink_metadata(&signal_path) {
+                    Ok(_) => {
+                        let signal: Value = check(
+                            serde_json::from_slice(&read_private(&signal_path, 65536)?),
+                            "S28_NATIVE_READY_SIGNAL",
+                        )?;
+                        if native_handoff_mode(&signal, &ready_sha256, &precall)? {
+                            return Ok(());
+                        }
+                        save(
+                            &root.join(format!("{label}-no-tcp.json")),
+                            &json!({
+                            "schema":"cec-pndr-s28-native-observe-before-tcp-v1",
+                            "transaction":precall["transaction"],"native_bytes_sha256":precall["native_bytes_sha256"],
+                            "mode":"OBSERVE_INCLUSION","tcp_connect_started":false,
+                            "confirm_calls":1,"release_authority":"NONE"}),
+                        )?;
+                        return Err("S28_NATIVE_READY_OBSERVED_INCLUSION_NO_TCP");
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        std::thread::sleep(Duration::from_millis(25))
+                    }
+                    Err(_) => return Err("S28_NATIVE_READY_SIGNAL_FILE"),
+                }
+            }
+        })();
+        result.map_err(|stage| {
+            eprintln!("S28_NATIVE_READY_GATE stage={stage}");
+            cec_api::Code::Unavailable
+        })
+    }))
 }
 // PNDR's per-delivery importer proves the exact owned output against the
 // selected verified view. It does not advance the Legacy full-private-scan
@@ -122,6 +394,39 @@ fn confirmation_observation(
         ),
         ResponseStatus::Refused | ResponseStatus::Stopped => Err("S28_CONFIRM_REPLY"),
     }
+}
+
+/// Query uncertainty does not hide an already authenticated retained locator.
+/// This validates scheduling only; RPC status still cannot prove inclusion.
+fn signed_query_observation(
+    response: &crate::runtime_ipc::RuntimeResponse,
+    command: &str,
+    expected_transaction: &str,
+) -> Check {
+    confirmation_observation(response, command)?;
+    need(
+        response.status != ResponseStatus::Accepted
+            && response
+                .transaction_id_hex
+                .as_deref()
+                .is_none_or(|tx| tx == expected_transaction),
+        "S28_SIGNED_QUERY_CONTRADICTION",
+    )?;
+    if response.status == ResponseStatus::Observed {
+        let Some(Response::Operation { operation }) = &response.contact_payment else {
+            return Err("S28_SIGNED_QUERY_CONTRADICTION");
+        };
+        need(
+            operation.transaction_id_hex.as_deref() == Some(expected_transaction),
+            "S28_SIGNED_QUERY_TRANSACTION_CHANGED",
+        )?;
+        need(
+            operation.freshness != api::Freshness::Guarded
+                && operation.protection != api::ProtectionState::NeedsAttention,
+            "S28_SIGNED_RESUME_PROTECTION_REFUSED",
+        )?;
+    }
+    Ok(())
 }
 
 fn poll_response(response: &crate::runtime_ipc::RuntimeResponse) -> Check<bool> {
@@ -273,6 +578,45 @@ fn continuation_index(value: Option<&str>) -> Check<u32> {
     Ok(index)
 }
 
+fn exact_retained_confirmation(
+    client: &RuntimeClient,
+    command: &str,
+    quote: &api::Quote,
+) -> Check<(
+    crate::runtime_client::RetainedCommand,
+    crate::runtime_ipc::TypedRuntimeCommand,
+)> {
+    let loaded = check(client.load(command), "S28_SIGNED_RESUME_CLIENT_LOAD")?;
+    let retained = check(
+        client.retain_contact_confirmation(command.into(), quote.clone()),
+        "S28_SIGNED_RESUME_IDENTICAL_CONFIRM",
+    )?;
+    need(
+        loaded.local_request_id() == retained.local_request_id()
+            && loaded.request_sha256_hex() == retained.request_sha256_hex()
+            && retained.command_id() == Some(command),
+        "S28_SIGNED_RESUME_CLIENT_BINDING",
+    )?;
+    let request = crate::runtime_ipc::TypedRuntimeCommand::ContactPayment {
+        operation: Command::Confirm {
+            command_id: command.into(),
+            quote: quote.clone(),
+        },
+    };
+    let bytes = check(
+        serde_json::to_vec(&crate::runtime_ipc::RuntimeRequest {
+            schema: crate::runtime_ipc::SCHEMA.into(),
+            command: request.clone(),
+        }),
+        "S28_SIGNED_RESUME_REQUEST_ENCODING",
+    )?;
+    need(
+        hex::encode(Sha256::digest(&bytes)) == retained.request_sha256_hex(),
+        "S28_SIGNED_RESUME_REQUEST_BYTES_CHANGED",
+    )?;
+    Ok((retained, request))
+}
+
 fn caller_observation_seconds(value: Option<&str>) -> Check<Option<u64>> {
     let Some(value) = value else {
         return Ok(None);
@@ -354,10 +698,28 @@ fn signed_frame_identities(
 
 /// Compare immutable pending DATA under the existing current lease. Historical
 /// selection reads remain DATA: they cannot restore a writer or native view.
+fn require_unapplied_signed_candidate(
+    view: &mut VerifiedIncremental,
+    transaction: [u8; 32],
+) -> Check {
+    need(
+        check(view.applied(&transaction), "S28_SIGNED_NATIVE_VIEW")?.is_none(),
+        "S28_SIGNED_ALREADY_INCLUDED_COMPLETION_ONLY",
+    )
+}
+
 fn signed_selection_transition(
     store: &mut WalletStore,
     command: [u8; 32],
     baseline: &Value,
+) -> Check<Value> {
+    signed_selection_transition_with_locks(store, command, baseline, true)
+}
+fn signed_selection_transition_with_locks(
+    store: &mut WalletStore,
+    command: [u8; 32],
+    baseline: &Value,
+    retain_locks: bool,
 ) -> Check<Value> {
     let old_head = hash(
         baseline["selected_head"]
@@ -422,21 +784,42 @@ fn signed_selection_transition(
         serde_json::from_slice(&original),
         "S28_SIGNED_BASELINE_PROJECTION",
     )?;
-    let original_pending = json!([
-        original[1],
-        original[2],
-        original[3],
-        original[4],
-        original[5]
-    ]);
-    let current_pending = check(
-        pndr_recovery::retained_pending_projection(store, command),
-        "S28_SIGNED_CURRENT_PROJECTION",
-    )?;
-    let current_pending: Value = check(
-        serde_json::from_slice(&current_pending),
-        "S28_SIGNED_CURRENT_PROJECTION",
-    )?;
+    let original_pending = if retain_locks {
+        json!([
+            original[1],
+            original[2],
+            original[3],
+            original[4],
+            original[5]
+        ])
+    } else {
+        json!([original[1], original[2], original[3], original[4]])
+    };
+    let current_pending: Value = if retain_locks {
+        let bytes = check(
+            pndr_recovery::retained_pending_projection(store, command),
+            "S28_SIGNED_CURRENT_PROJECTION",
+        )?;
+        check(
+            serde_json::from_slice(&bytes),
+            "S28_SIGNED_CURRENT_PROJECTION",
+        )?
+    } else {
+        // Called only after actual native inclusion verification. Retirement
+        // may remove locks, while request/intent/outbox/frame DATA stays exact.
+        json!([
+            check(
+                store.pndr_send_request(&command),
+                "S28_SIGNED_CURRENT_REQUEST"
+            )?
+            .ok_or("S28_SIGNED_CURRENT_REQUEST")?,
+            check(store.intent_data(&command), "S28_SIGNED_CURRENT_INTENT")?,
+            check(store.pndr_outbox(&command), "S28_SIGNED_CURRENT_OUTBOX")?
+                .ok_or("S28_SIGNED_CURRENT_OUTBOX")?,
+            check(store.pndr_frames(&command), "S28_SIGNED_CURRENT_FRAMES")?
+                .ok_or("S28_SIGNED_CURRENT_FRAMES")?
+        ])
+    };
     need(
         original_pending == current_pending,
         "S28_SIGNED_IMMUTABLE_MATERIAL_CHANGED",
@@ -473,7 +856,7 @@ fn signed_selection_transition(
         "authenticated_transitions":transitions,"selected_ancestry_verified":true,
         "immutable_pending_projection_sha256":hex::encode(Sha256::digest(check(serde_json::to_vec(&original_pending), "S28_SIGNED_PROJECTION_DIGEST")?)),
         "original_frame_identities":original_frames,"current_frame_identities":current_frames,
-        "immutable_material_unchanged":true,"release_authority":"NONE"}),
+        "immutable_material_unchanged":true,"lock_projection_preserved":retain_locks,"release_authority":"NONE"}),
     )
 }
 
@@ -525,6 +908,7 @@ fn signed_resume_parent_gate(
         && record["candidate_classification_sha256"].as_str() == Some(classification_sha256)
         && record["all_nine_signed_prefixes_verified"] == true
         && record["included_in_verified_common_prefix"] == false
+        && record["bob_seen_in_any_consumed_block"] == false
         && record["release_authority"] == "NONE"
         && record["later_native_outcome"] == "UNKNOWN_OUTSIDE_VERIFIED_PREFIX"
 }
@@ -925,11 +1309,24 @@ impl Run {
         action: impl FnOnce(&RuntimeClient, &OwnerRuntimeHandle) -> Check<T>,
     ) -> Check<T> {
         save(&self.root.join(format!("{label}-config.json")), &config)?;
+        let config = check(
+            serde_json::from_value::<OwnerRuntimeConfig>(config),
+            "S28_ACTOR_CONFIG",
+        )?;
+        let started = if label.starts_with("bob-resume-signed-") {
+            let deadline = self.observation_deadline(300)?;
+            if native_ready_gate_enabled()? {
+                let hook =
+                    native_transport_ready_hook(self.root.clone(), label.to_owned(), deadline)?;
+                OwnerRuntimeHandle::start_until_with_native_ready(config, deadline, hook)
+            } else {
+                OwnerRuntimeHandle::start_until(config, deadline)
+            }
+        } else {
+            OwnerRuntimeHandle::start(config)
+        };
         let actor = check(
-            OwnerRuntimeHandle::start(check(
-                serde_json::from_value::<OwnerRuntimeConfig>(config),
-                "S28_ACTOR_CONFIG",
-            )?),
+            started.inspect_err(|error| eprintln!("S28_ACTOR_START class={error}")),
             "S28_ACTOR_START",
         )?;
         let clients = self.root.join(format!("c{n}"));
@@ -1085,7 +1482,7 @@ impl Run {
                 &retained,
                 &command,
                 self.observation_deadline(300)?,
-                false,
+                None,
             )
         })?;
         self.capture_checkpointed_sender(n, &config, None)
@@ -1100,7 +1497,7 @@ impl Run {
         retained: &crate::runtime_client::RetainedCommand,
         command: &str,
         end: Instant,
-        refuse_guarded: bool,
+        known_transaction: Option<&str>,
     ) -> Check {
         let mut query_diagnostics = ObservationDiagnostics::default();
         let result = (|| -> Check {
@@ -1110,55 +1507,63 @@ impl Run {
                 let call_start = Instant::now();
                 let query = client.query_original(retained);
                 query_diagnostics.record("SEND_QUERY", &query, call_start.elapsed());
-                match query {
+                let transaction = match query {
                     Ok(response) => {
-                        confirmation_observation(&response, command)?;
-                        need(
-                            response.status != ResponseStatus::Accepted,
-                            "S28_SEND_QUERY_CONTRADICTION",
-                        )?;
-                        if response.status == ResponseStatus::Observed {
-                            let Some(Response::Operation { operation }) = response.contact_payment
-                            else {
-                                return Err("S28_SEND_QUERY_CONTRADICTION");
-                            };
-                            if let Some(tx) = operation.transaction_id_hex {
-                                if refuse_guarded {
-                                    need(
-                                        operation.freshness != api::Freshness::Guarded
-                                            && operation.protection
-                                                != api::ProtectionState::NeedsAttention,
-                                        "S28_SIGNED_RESUME_PROTECTION_REFUSED",
-                                    )?;
-                                }
-                                let address: std::net::SocketAddr =
-                                    config["release"]["api_address"]
-                                        .as_str()
-                                        .ok_or("S28_LOCAL_ADDRESS")?
-                                        .parse()
-                                        .map_err(|_| "S28_LOCAL_ADDRESS")?;
-                                if let Ok(response) = cec_api::http::post_blocking(
-                                    address,
-                                    &cec_api::Request::GetPaymentStatus {
-                                        tx_id_hex: tx.clone(),
-                                    },
-                                    65536,
-                                    Duration::from_secs(3),
-                                ) {
-                                    if let Ok(data) = response.into_result() {
-                                        if data["status"] == "CHECKPOINTED" {
-                                            save(
-                                                &self.root.join(format!("submitted-{n}.json")),
-                                                &json!({"command":command,"transaction":tx,"status":data}),
-                                            )?;
-                                            return Ok(());
-                                        }
-                                    }
-                                }
+                        if let Some(expected) = known_transaction {
+                            signed_query_observation(&response, command, expected)?;
+                            Some(expected.to_owned())
+                        } else {
+                            // The ordinary fresh-send path still learns its
+                            // locator only from a valid observed operation.
+                            confirmation_observation(&response, command)?;
+                            need(
+                                response.status != ResponseStatus::Accepted,
+                                "S28_SEND_QUERY_CONTRADICTION",
+                            )?;
+                            if response.status == ResponseStatus::Observed {
+                                let Some(Response::Operation { operation }) =
+                                    response.contact_payment
+                                else {
+                                    return Err("S28_SEND_QUERY_CONTRADICTION");
+                                };
+                                operation.transaction_id_hex
+                            } else {
+                                None
                             }
                         }
                     }
-                    Err(error) => transient_observation_error(error)?,
+                    Err(error) => {
+                        transient_observation_error(error)?;
+                        known_transaction.map(str::to_owned)
+                    }
+                };
+                if let Some(tx) = transaction {
+                    let address: std::net::SocketAddr = config["release"]["api_address"]
+                        .as_str()
+                        .ok_or("S28_LOCAL_ADDRESS")?
+                        .parse()
+                        .map_err(|_| "S28_LOCAL_ADDRESS")?;
+                    if let Ok(response) = cec_api::http::post_blocking(
+                        address,
+                        &cec_api::Request::GetPaymentStatus {
+                            tx_id_hex: tx.clone(),
+                        },
+                        65536,
+                        Duration::from_secs(3),
+                    ) {
+                        if let Ok(data) = response.into_result() {
+                            if data["status"] == "CHECKPOINTED" {
+                                // A locator/status capture only. Subsequent
+                                // native verification and all-nine replay are
+                                // mandatory financial acceptance boundaries.
+                                save(
+                                    &self.root.join(format!("submitted-{n}.json")),
+                                    &json!({"command":command,"transaction":tx,"status":data}),
+                                )?;
+                                return Ok(());
+                            }
+                        }
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(250));
             }
@@ -1205,7 +1610,14 @@ impl Run {
                 "S28_SIGNED_RESUME_FINAL_FRAME_BYTES_CHANGED",
             )?;
         }
-        public_inspection::capture_sender(&self.a, &mut r, n - 1, command)?;
+        if n == 2
+            && self.root
+                == Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-04")
+        {
+            public_inspection::capture_retained_s28_sender(&self.a, &mut r, command)?;
+        } else {
+            public_inspection::capture_sender(&self.a, &mut r, n - 1, command)?;
+        }
         let intent = check(r.wallet.store.intent_data(&command), "S28_INTENT")?;
         if n == 2 {
             let prior: Value = check(
@@ -1242,12 +1654,13 @@ impl Run {
         Check,
         Option<crate::wallet_store::pndr_workflow_store::WorkflowOperation>,
     ) {
-        self.inspect_bob_signed_against(None)
+        self.inspect_bob_signed_against(None, 0)
     }
 
     fn inspect_bob_signed_against(
         &self,
         baseline: Option<&Value>,
+        target: u64,
     ) -> (
         Value,
         Check,
@@ -1262,8 +1675,47 @@ impl Run {
             "signed_candidate_material_complete":false, "release_authority":"NONE", "all_native_effects_reconciled":false,
         });
         let result = (|| -> Check {
-            let config = self.config(2, 0, true, true)?;
+            let config = self.config(2, target, true, true)?;
             let mut owner = self.published(2, &config)?;
+            if baseline.is_some() {
+                let before_head = owner.view.selection_hash();
+                let before_height = owner.view.height();
+                let index_value = std::env::var("CEC_PNDR_S28_CONTINUATION_INDEX")
+                    .map(Some)
+                    .or_else(|error| match error {
+                        std::env::VarError::NotPresent => Ok(None),
+                        _ => Err("S28_CONTINUATION_INDEX"),
+                    })?;
+                let label = format!(
+                    "bob-resume-signed-{:02}",
+                    continuation_index(index_value.as_deref())?
+                );
+                save(
+                    &self
+                        .root
+                        .join(format!("{label}-precall-history-intent.json")),
+                    &json!({
+                    "schema":"cec-pndr-s28-precall-history-intent-v1", "previous_head":hex::encode(before_head),
+                    "previous_verified_height":before_height,"requested_target":target,
+                    "action":"ORDINARY_AUTHENTICATED_HISTORY_ADVANCE_ONLY","release_authority":"NONE"}),
+                )?;
+                check(
+                    self.services(&config)?.advance_history(
+                        &mut owner.wallet,
+                        &mut owner.view,
+                        target,
+                        Instant::now() + Duration::from_secs(120),
+                    ),
+                    "S28_SIGNED_PRECALL_NATIVE_HISTORY",
+                )?;
+                need(
+                    owner.view.height() == target,
+                    "S28_SIGNED_PRECALL_NATIVE_TARGET",
+                )?;
+                report["authenticated_history_advance"] = json!({"previous_head":hex::encode(before_head),
+                    "previous_verified_height":before_height,"current_head":hex::encode(owner.view.selection_hash()),
+                    "current_verified_height":owner.view.height(),"parent_flag_used_as_replay_authority":false});
+            }
             report["published_opened"] = json!(true);
             report["selected_head"] = json!(hex::encode(owner.view.selection_hash()));
             report["private_generation"] = json!(owner.wallet.store.generation());
@@ -1553,11 +2005,62 @@ impl Run {
             need(lock_ok, "S28_BOB_RECONCILE_LOCK_DISPOSITION")?;
             need(complete_frames, "S28_BOB_RECONCILE_PARTIAL_DELIVERY_FRAMES")?;
             if let Some(baseline) = baseline {
-                report["selection_transition"] = signed_selection_transition(
+                require_unapplied_signed_candidate(&mut owner.view, outbox.tx)?;
+                let transition = signed_selection_transition(
                     &mut owner.wallet.store,
                     operation.native_command,
                     baseline,
                 )?;
+                let mut exact = report.clone();
+                exact["status"] = json!("PASS");
+                exact["signed_candidate_material_complete"] = json!(true);
+                exact["selection_transition"] = transition.clone();
+                need(
+                    signed_resume_material_matches(baseline, &exact),
+                    "S28_SIGNED_PRECALL_MATERIAL_CHANGED",
+                )?;
+                report["selection_transition"] = transition;
+                let services = self.services(&config)?;
+                let admission_stage = retained_admission_from_environment()?;
+                let index_value = std::env::var("CEC_PNDR_S28_CONTINUATION_INDEX")
+                    .map(Some)
+                    .or_else(|error| match error {
+                        std::env::VarError::NotPresent => Ok(None),
+                        _ => Err("S28_CONTINUATION_INDEX"),
+                    })?;
+                let label = format!(
+                    "bob-resume-signed-{:02}",
+                    continuation_index(index_value.as_deref())?
+                );
+                let admission = retained_preconfirm_protection(
+                    &services,
+                    &mut owner.wallet,
+                    &mut owner.view,
+                    operation,
+                    |admission, initial| {
+                        need(
+                            admission.admitted_head == Some(selected)
+                                && admission.admission_commitment.is_some(),
+                            "S28_SIGNED_PRECALL_FUNDING_BINDING",
+                        )?;
+                        save(
+                            &self
+                                .root
+                                .join(format!("{label}-precall-protection-intent.json")),
+                            &json!({
+                            "schema":"cec-pndr-s28-precall-protection-intent-v1", "selected_head":hex::encode(selected),
+                            "native_command":hex::encode(operation.native_command),"transaction":hex::encode(outbox.tx),
+                            "funding_workload_commitment":admission.admission_commitment.map(hex::encode),
+                            "retained_admission_stage":admission_stage.label(),
+                            "initial_protection_previously_recorded":initial,"financial_confirm_release_authority":"NONE",
+                            "action":"EXACT_RETAINED_OBJECT_PROTECTION_AND_FRESH_CHALLENGE_ONLY"}),
+                        )
+                    },
+                )?;
+                report["precall_current_authority_protection_verified"] = json!(true);
+                report["precall_admission_stage"] = json!(admission_stage.label());
+                report["precall_funding_workload_commitment"] =
+                    json!(admission.admission_commitment.map(hex::encode));
             }
             retained_operation = Some(operation.clone());
             report["status"] = json!("PASS");
@@ -1603,10 +2106,17 @@ impl Run {
             serde_json::from_slice(&classification_bytes),
             "S28_SIGNED_RESUME_CLASSIFICATION",
         )?;
-        let effects_bytes = read_private(
-            &self.root.join("bob-native-effect-reconciliation.json"),
-            65536,
-        )?;
+        let prospective_effects = self
+            .root
+            .join("bob-native-effect-reconciliation-current.json");
+        let effects_path = match std::fs::symlink_metadata(&prospective_effects) {
+            Ok(_) => prospective_effects,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.root.join("bob-native-effect-reconciliation.json")
+            }
+            Err(_) => return Err("S28_SIGNED_RESUME_PARENT_GATE_METADATA"),
+        };
+        let effects_bytes = read_private(&effects_path, 65536)?;
         let effects_sha256 = hex::encode(Sha256::digest(&*effects_bytes));
         let effects: Value = check(
             serde_json::from_slice(&effects_bytes),
@@ -1618,7 +2128,8 @@ impl Run {
             signed_resume_parent_gate(&effects, &original, &classification_sha256),
             "S28_SIGNED_RESUME_PARENT_GATE",
         )?;
-        let (current, inspected, operation) = self.inspect_bob_signed_against(Some(&original));
+        let (current, inspected, operation) =
+            self.inspect_bob_signed_against(Some(&original), target);
         save(&self.root.join(format!("{label}-material.json")), &current)?;
         inspected?;
         need(
@@ -1641,35 +2152,89 @@ impl Run {
                 && current["original_client_receipt_sha256"] == original_receipt,
             "S28_SIGNED_RESUME_ORIGINAL_CLIENT_DATA",
         )?;
+        let deferred_native_start = native_ready_gate_enabled()?;
+        match std::env::var("CEC_PNDR_S28_NATIVE_HANDOFF") {
+            Err(std::env::VarError::NotPresent) if !deferred_native_start => (),
+            Ok(value) if value == "1" => {
+                // Check reconnect identity before advertising readiness. The
+                // signal schedules work only; the backend rechecks authority.
+                let client = check(
+                    RuntimeClient::open(&self.root.join("o2.sock"), &self.root.join("c2")),
+                    "S28_SIGNED_HANDOFF_CLIENT",
+                )?;
+                let _ = exact_retained_confirmation(&client, &command, &operation.quote)?;
+                need(
+                    hex::encode(Sha256::digest(
+                        read_private(&request_path, 128 * 1024)?.as_slice(),
+                    )) == original_request
+                        && hex::encode(Sha256::digest(
+                            read_private(&receipt_path, 128 * 1024)?.as_slice(),
+                        )) == original_receipt,
+                    "S28_SIGNED_HANDOFF_CLIENT_CHANGED",
+                )?;
+                let ready_path = self.root.join(format!("{label}-precall-ready.json"));
+                let ready = json!({"schema":"cec-pndr-s28-precall-ready-v1", "label":label,
+                    "retained_admission_stage":current["precall_admission_stage"],
+                    "transaction":current["transaction"],"native_bytes_sha256":current["native_bytes_sha256"],
+                    "material_sha256":hex::encode(Sha256::digest(read_private(&self.root.join(format!("{label}-material.json")),65536)?.as_slice())),
+                    "original_client_request_sha256":original_request,"original_client_receipt_sha256":original_receipt,
+                    "verified_target":target,"confirm_calls":0,"release_authority":"NONE"});
+                publish_handoff(&ready_path, &ready)?;
+                let ready_sha256 =
+                    hex::encode(Sha256::digest(read_private(&ready_path, 65536)?.as_slice()));
+                let signal_path = self.root.join(format!("{label}-native-handoff.json"));
+                let end = self.observation_deadline(300)?;
+                let proceed = loop {
+                    need(Instant::now() < end, "S28_SIGNED_NATIVE_HANDOFF_DEADLINE")?;
+                    match std::fs::symlink_metadata(&signal_path) {
+                        Ok(_) => {
+                            let signal: Value = check(
+                                serde_json::from_slice(&read_private(&signal_path, 65536)?),
+                                "S28_SIGNED_NATIVE_HANDOFF_ENCODING",
+                            )?;
+                            break private_preparation_handoff(
+                                &signal,
+                                &ready_sha256,
+                                &current,
+                                deferred_native_start,
+                            )?;
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            std::thread::sleep(Duration::from_millis(25))
+                        }
+                        Err(_) => return Err("S28_SIGNED_NATIVE_HANDOFF_FILE"),
+                    }
+                };
+                if !proceed {
+                    return save(
+                        &self.root.join(format!("{label}-no-confirm.json")),
+                        &json!({
+                        "schema":"cec-pndr-s28-native-handoff-observe-v1","transaction":current["transaction"],
+                        "native_bytes_sha256":current["native_bytes_sha256"],"confirm_calls":0,
+                        "financial_actor_started":false,"next":"AUTHENTICATED_INCLUSION_RECONCILIATION",
+                        "release_authority":"NONE"}),
+                    );
+                }
+            }
+            _ => return Err("S28_SIGNED_NATIVE_HANDOFF_ENVIRONMENT"),
+        }
         let action = self.actor(2, config.clone(), &label, |client, actor| {
             // load must succeed BEFORE retain: missing client reconnect DATA
             // must never silently become a newly created retained request.
-            let loaded = check(client.load(&command), "S28_SIGNED_RESUME_CLIENT_LOAD")?;
-            let retained = check(client.retain_contact_confirmation(command.clone(), operation.quote.clone()),
-                "S28_SIGNED_RESUME_IDENTICAL_CONFIRM")?;
-            need(loaded.local_request_id() == retained.local_request_id()
-                && loaded.request_sha256_hex() == retained.request_sha256_hex()
-                && retained.command_id() == Some(command.as_str())
-                && check(client.request_file(&retained), "S28_SIGNED_RESUME_REQUEST_PATH")? == request_path
+            let (retained, exact_confirm) = exact_retained_confirmation(client, &command, &operation.quote)?;
+            need(check(client.request_file(&retained), "S28_SIGNED_RESUME_REQUEST_PATH")? == request_path
                 && check(client.receipt_file(&retained), "S28_SIGNED_RESUME_RECEIPT_PATH")? == receipt_path,
                 "S28_SIGNED_RESUME_CLIENT_BINDING")?;
             need(hex::encode(Sha256::digest(read_private(&request_path, 128 * 1024)?.as_slice())) == original_request
                 && hex::encode(Sha256::digest(read_private(&receipt_path, 128 * 1024)?.as_slice())) == original_receipt,
                 "S28_SIGNED_RESUME_CLIENT_DATA_CHANGED")?;
-            let exact_confirm = crate::runtime_ipc::TypedRuntimeCommand::ContactPayment {
-                operation: Command::Confirm { command_id: command.clone(), quote: operation.quote.clone() },
-            };
-            let request_bytes = check(serde_json::to_vec(&crate::runtime_ipc::RuntimeRequest {
-                schema: crate::runtime_ipc::SCHEMA.into(), command: exact_confirm.clone(),
-            }), "S28_SIGNED_RESUME_REQUEST_ENCODING")?;
-            need(hex::encode(Sha256::digest(&request_bytes)) == retained.request_sha256_hex(),
-                "S28_SIGNED_RESUME_REQUEST_BYTES_CHANGED")?;
             let observation_end = self.observation_deadline(300)?;
             // Append-only operator intent precedes the ONE explicitly reviewed
             // same-Confirm call. The ordinary deliver_once receipt is untouched.
             save(&self.root.join(format!("{label}-intent.json")), &json!({
                 "schema":"cec-pndr-s28-signed-operator-resume-intent-v1",
                 "scope":"ONE_EXACT_RETAINED_CONFIRM_NO_PROOF_OR_SEAL",
+                "retained_admission_stage":current["precall_admission_stage"],
                 "command":command, "native_command":hex::encode(operation.native_command),
                 "transaction":current["transaction"], "native_bytes_sha256":current["native_bytes_sha256"],
                 "classification_sha256":classification_sha256, "parent_effects_sha256":effects_sha256,
@@ -1700,7 +2265,7 @@ impl Run {
             }))?;
             confirmation_observation(&reply, &command)?;
             self.wait_for_checkpoint(2, &config, client, actor, &retained, &command,
-                observation_end, true)
+                observation_end, Some(current["transaction"].as_str().ok_or("S28_SIGNED_RESUME_EXACT_TRANSACTION")?))
         });
         // Preserve the original DATA even when the actual resumed action fails.
         need(
@@ -1712,6 +2277,10 @@ impl Run {
                 )) == original_receipt,
             "S28_SIGNED_RESUME_ORIGINAL_RECEIPT_CHANGED",
         )?;
+        // Startup can fail before an actor report exists. Preserve the actual
+        // failure after checking original client DATA, instead of masking it
+        // with a read of an output the actor never produced.
+        action?;
         let actor: Value = check(
             serde_json::from_slice(&read_private(
                 &self.root.join(format!("{label}-actor.json")),
@@ -1725,7 +2294,6 @@ impl Run {
                 && actor["worker_failures"].as_u64() == Some(0),
             "S28_SIGNED_RESUME_ZERO_PROOF_AND_HEALTH",
         )?;
-        action?;
         self.capture_checkpointed_sender(2, &config, Some(&current))
     }
 
@@ -1982,6 +2550,23 @@ impl Run {
             ),
             "S28_INCLUDED_NATIVE_INCLUSION",
         )?);
+        let baseline: Value = check(
+            serde_json::from_slice(&read_private(
+                &self.root.join("bob-reconcile-signed-01.json"),
+                65536,
+            )?),
+            "S28_INCLUDED_ORIGINAL_DIAGNOSTIC",
+        )?;
+        let transition = signed_selection_transition_with_locks(
+            &mut owner.wallet.store,
+            command,
+            &baseline,
+            false,
+        )?;
+        save(
+            &self.root.join("bob-included-selection-binding.json"),
+            &transition,
+        )?;
         let frames = check(
             owner.wallet.store.pndr_frames(&command),
             "S28_INCLUDED_FRAMES",
@@ -2118,6 +2703,9 @@ impl Run {
             need(
                 outbox.command == operation.native_command
                     && outbox.tx == expected_id
+                    && (n != 2
+                        || parent["native_bytes_sha256"]
+                            == hex::encode(Sha256::digest(&outbox.bytes)))
                     && check(
                         r.wallet.store.state_data(&expected_id),
                         "S28_TERMINAL_CHECKPOINTED",
@@ -2266,12 +2854,16 @@ impl Run {
                         == Some(txs[n - 1]),
                     "S28_FINAL_REAL_INPUT_EFFECT",
                 )?;
+                let outbox = check(
+                    r.wallet.store.pndr_outbox(&op.native_command),
+                    "S28_FINAL_OUTBOX",
+                )?
+                .ok_or("S28_FINAL_OUTBOX")?;
                 need(
-                    check(
-                        r.wallet.store.pndr_outbox(&op.native_command),
-                        "S28_FINAL_OUTBOX",
-                    )?
-                    .is_some_and(|o| o.tx == txs[n - 1]),
+                    outbox.tx == txs[n - 1]
+                        && (n != 2
+                            || second["native_bytes_sha256"]
+                                == hex::encode(Sha256::digest(&outbox.bytes))),
                     "S28_FINAL_EXACT_OUTBOX",
                 )?;
                 need(
@@ -2288,10 +2880,27 @@ impl Run {
                 && total.checked_add(fee * 2) == Some(self.amount(0)?),
             "S28_CONSERVATION",
         )?;
-        save(
-            &self.root.join("private-accounting.json"),
-            &json!({"height":target,"rows":rows,"issued":self.amount(0)?,"fees":fee*2,"available":total,"ordinary_effects":2,"real_inputs":2,"received_note_linkage":true,"terminal_change_eligible":true}),
-        )
+        // Only the assertions above establish current accounting. A retained
+        // report is accepted afterward solely when it describes that exact
+        // revalidated result; its bytes are never replaced.
+        let path = self.root.join("private-accounting.json");
+        let current = json!({"height":target,"rows":rows,"issued":self.amount(0)?,"fees":fee*2,"available":total,"ordinary_effects":2,"real_inputs":2,"received_note_linkage":true,"terminal_change_eligible":true});
+        match std::fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => save(&path, &current),
+            Ok(metadata) => {
+                use std::os::unix::fs::MetadataExt;
+                need(
+                    metadata.is_file() && metadata.nlink() == 1,
+                    "S28_FINAL_RETAINED_REPORT_METADATA",
+                )?;
+                let retained: Value = check(
+                    serde_json::from_slice(&read_private(&path, 65536)?),
+                    "S28_FINAL_RETAINED_REPORT_ENCODING",
+                )?;
+                need(retained == current, "S28_FINAL_RETAINED_REPORT_CHANGED")
+            }
+            Err(_) => Err("S28_FINAL_RETAINED_REPORT_METADATA"),
+        }
     }
     fn retained_audit(&self) -> Check {
         let mut r = self.a.open(1)?;
@@ -2409,12 +3018,12 @@ impl Run {
             "public-artifacts.json"
         };
         let manifest: Value = check(
-            serde_json::from_slice(&read_private(&self.root.join(selection), 65536)?),
+            serde_json::from_slice(&read_private(&self.root.join(selection), 128 * 1024)?),
             "S28_PUBLIC_SET",
         )?;
         let entries = manifest["artifacts"].as_array().ok_or("S28_PUBLIC_SET")?;
         need(
-            !entries.is_empty() && entries.len() <= 256,
+            !entries.is_empty() && entries.len() <= 640,
             "S28_PUBLIC_SET_BOUND",
         )?;
         let mut controls = Vec::new();
@@ -2640,6 +3249,61 @@ fn uncertain_confirmation_allows_only_same_command_observation() {
     });
     assert!(confirmation_observation(&response, &command).is_err());
     response.contact_payment = None;
+    let exact_tx = "44".repeat(32);
+    response.status = ResponseStatus::Unknown;
+    assert!(signed_query_observation(&response, &command, &exact_tx).is_ok());
+    response.status = ResponseStatus::Deferred;
+    response.error_code = Some(ResponseCode::TransportBusy);
+    assert!(signed_query_observation(&response, &command, &exact_tx).is_ok());
+    response.transaction_id_hex = Some("55".repeat(32));
+    assert!(signed_query_observation(&response, &command, &exact_tx).is_err());
+    response.transaction_id_hex = None;
+    response.status = ResponseStatus::Observed;
+    response.error_code = None;
+    let item = api::ActivityItem {
+        activity_id: format!("outgoing:{command}"),
+        direction: api::ActivityDirection::Outgoing,
+        command_id: Some(command.clone()),
+        sender_identity: api::SenderIdentity::Unverified,
+        transaction_id_hex: Some(exact_tx.clone()),
+        root_hex: "33".repeat(32),
+        amount: 5,
+        request_id: None,
+        financial: api::FinancialState::OutcomeUncertain,
+        delivery: api::DeliveryState::Protected,
+        protection: api::ProtectionState::Protected,
+        initial_protection: api::InitialProtection::Established,
+        display: api::DisplayState::CheckingPayment,
+        freshness: api::Freshness::Cached,
+        verified_height: 4,
+    };
+    response.contact_payment = Some(Response::Operation {
+        operation: item.clone(),
+    });
+    assert!(signed_query_observation(&response, &command, &exact_tx).is_ok());
+    for changed in ["55".repeat(32), String::new()] {
+        let mut invalid = item.clone();
+        invalid.transaction_id_hex = if changed.is_empty() {
+            None
+        } else {
+            Some(changed)
+        };
+        response.contact_payment = Some(Response::Operation { operation: invalid });
+        assert!(signed_query_observation(&response, &command, &exact_tx).is_err());
+    }
+    for (freshness, protection) in [
+        (api::Freshness::Guarded, api::ProtectionState::Protected),
+        (api::Freshness::Cached, api::ProtectionState::NeedsAttention),
+    ] {
+        let mut guarded = item.clone();
+        guarded.freshness = freshness;
+        guarded.protection = protection;
+        response.contact_payment = Some(Response::Operation { operation: guarded });
+        assert!(signed_query_observation(&response, &command, &exact_tx).is_err());
+    }
+    response.contact_payment = Some(Response::Operation { operation: item });
+    assert!(signed_query_observation(&response, &"22".repeat(16), &exact_tx).is_err());
+    response.contact_payment = None;
     for status in [ResponseStatus::Refused, ResponseStatus::Stopped] {
         response.status = status;
         assert!(confirmation_observation(&response, &command).is_err());
@@ -2674,7 +3338,53 @@ fn caller_observation_budget_debits_load_elapsed_and_refuses_expansion() {
 }
 
 #[test]
+fn handoff_publication_preserves_complete_private_no_replace_bytes() {
+    use std::os::unix::fs::MetadataExt;
+    let mut nonce = [0u8; 16];
+    OsRng.fill_bytes(&mut nonce);
+    let directory = std::env::temp_dir().join(format!("cec-s28-handoff-{}", hex::encode(nonce)));
+    new_dir(&directory).unwrap();
+    let path = directory.join("handoff.json");
+    let value = json!({"status":"COMPLETE","binding":"original"});
+    publish_handoff(&path, &value).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&read_private(&path, 65536).unwrap()).unwrap(),
+        value
+    );
+    let metadata = path.metadata().unwrap();
+    assert_eq!(metadata.mode() & 0o7777, 0o600);
+    assert_eq!(metadata.nlink(), 1);
+    assert!(publish_handoff(&path, &json!({"binding":"replacement"})).is_err());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&read_private(&path, 65536).unwrap()).unwrap(),
+        value
+    );
+    assert!(directory.join("handoff.json.pending").is_file());
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+#[test]
 fn signed_resume_binds_material_and_preserves_unknown_native_outcome() {
+    assert_eq!(
+        retained_admission_stage(None),
+        Ok(RetainedAdmissionStage::FreshFullWorkflow)
+    );
+    assert_eq!(
+        retained_admission_stage(Some("FRESH_FULL_WORKFLOW")),
+        Ok(RetainedAdmissionStage::FreshFullWorkflow)
+    );
+    assert_eq!(
+        retained_admission_stage(Some("SIGNED_PENDING_ALREADY_PROTECTED")),
+        Ok(RetainedAdmissionStage::SignedPendingAlreadyProtected)
+    );
+    for invalid in [
+        "",
+        "CHECKPOINTED",
+        "SIGNED_PENDING_ALREADY_PROTECTED ",
+        "signed_pending_already_protected",
+    ] {
+        assert!(retained_admission_stage(Some(invalid)).is_err());
+    }
     // Structural prerequisite regression only, never a financial-verifier token.
     let candidate = json!({
         "schema":"cec-pndr-s28-signed-reconciliation-v1", "status":"PASS",
@@ -2695,6 +3405,35 @@ fn signed_resume_binds_material_and_preserves_unknown_native_outcome() {
         "original_head":"head","original_generation":32,"current_head":"successor","current_generation":33,
         "original_frame_identities":current["frame_identities"],"current_frame_identities":current["frame_identities"]});
     assert!(signed_resume_material_matches(&candidate, &current));
+    let mut handoff = json!({"schema":"cec-pndr-s28-native-handoff-v1","ready_sha256":"ready",
+        "transaction":candidate["transaction"],"native_bytes_sha256":candidate["native_bytes_sha256"],
+        "mode":"READY","release_authority":"NONE"});
+    assert_eq!(native_handoff_mode(&handoff, "ready", &candidate), Ok(true));
+    handoff["mode"] = json!("OBSERVE_INCLUSION");
+    assert_eq!(
+        native_handoff_mode(&handoff, "ready", &candidate),
+        Ok(false)
+    );
+    assert!(native_handoff_mode(&handoff, "other", &candidate).is_err());
+    let mut preparation = handoff.clone();
+    preparation["mode"] = json!("PREPARE_OFFLINE");
+    preparation["stopped_capture_sha256"] = json!("11".repeat(32));
+    assert_eq!(
+        private_preparation_handoff(&preparation, "ready", &candidate, true),
+        Ok(true)
+    );
+    assert!(private_preparation_handoff(&preparation, "ready", &candidate, false).is_err());
+    preparation["stopped_capture_sha256"] = Value::Null;
+    assert!(private_preparation_handoff(&preparation, "ready", &candidate, true).is_err());
+    preparation["mode"] = json!("READY");
+    assert!(private_preparation_handoff(&preparation, "ready", &candidate, true).is_err());
+    assert_eq!(
+        private_preparation_handoff(&handoff, "ready", &candidate, true),
+        Ok(false)
+    );
+    handoff["transaction"] = json!("changed");
+    assert!(native_handoff_mode(&handoff, "ready", &candidate).is_err());
+
     for key in [
         "native_bytes_sha256",
         "workflow_command",
@@ -2722,6 +3461,7 @@ fn signed_resume_binds_material_and_preserves_unknown_native_outcome() {
         "schema":"cec-pndr-s28-native-effect-reconciliation-v1", "transaction":"tx",
         "native_bytes_sha256":"native", "candidate_classification_sha256":"classification",
         "all_nine_signed_prefixes_verified":true, "included_in_verified_common_prefix":false,
+        "bob_seen_in_any_consumed_block":false,
         "release_authority":"NONE", "later_native_outcome":"UNKNOWN_OUTSIDE_VERIFIED_PREFIX",
     });
     assert!(signed_resume_parent_gate(
@@ -2730,6 +3470,13 @@ fn signed_resume_binds_material_and_preserves_unknown_native_outcome() {
         "classification"
     ));
     assert!(!signed_resume_parent_gate(&parent, &candidate, "different"));
+    parent["bob_seen_in_any_consumed_block"] = json!(true);
+    assert!(!signed_resume_parent_gate(
+        &parent,
+        &candidate,
+        "classification"
+    ));
+    parent["bob_seen_in_any_consumed_block"] = json!(false);
     parent["included_in_verified_common_prefix"] = json!(true);
     assert!(!signed_resume_parent_gate(
         &parent,
@@ -2750,6 +3497,1994 @@ fn signed_resume_binds_material_and_preserves_unknown_native_outcome() {
         &candidate,
         "classification"
     ));
+}
+
+fn reentry_fixture_role(name: &str) -> Check<crate::pndr_owner_services::WorkerPin> {
+    let path = std::env::var_os(name)
+        .map(PathBuf::from)
+        .ok_or("S28_REENTRY_FIXTURE_ROLE")?;
+    let sha256 =
+        hash(&std::env::var(format!("{name}_SHA256")).map_err(|_| "S28_REENTRY_FIXTURE_ROLE")?)?;
+    Ok(crate::pndr_owner_services::WorkerPin { path, sha256 })
+}
+
+/// Test-local supervisor for the one approved S18 namespace. It does not
+/// initialize a native ledger or launch validators.
+struct SignedReentryFixtureProvider {
+    _executable: std::fs::File,
+    child: std::process::Child,
+}
+impl SignedReentryFixtureProvider {
+    fn start(
+        plan: &Path,
+        root: &Path,
+        capture: &Path,
+        pin: &crate::pndr_owner_services::WorkerPin,
+    ) -> Check<Self> {
+        use std::{
+            io::{Read, Write},
+            os::{
+                fd::AsRawFd,
+                unix::{
+                    fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
+                    process::CommandExt,
+                },
+            },
+            process::{Command, Stdio},
+        };
+        let mut executable = check(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&pin.path),
+            "S28_REENTRY_PROVIDER_PIN",
+        )?;
+        let metadata = check(executable.metadata(), "S28_REENTRY_PROVIDER_PIN")?;
+        need(
+            metadata.is_file()
+                && metadata.uid() == unsafe { libc::geteuid() }
+                && metadata.mode() & 0o222 == 0
+                && metadata.mode() & 0o111 != 0
+                && metadata.len() > 0
+                && metadata.len() <= 2 * 1024 * 1024 * 1024,
+            "S28_REENTRY_PROVIDER_PIN",
+        )?;
+        let mut digest = Sha256::new();
+        let mut buffer = [0; 65536];
+        loop {
+            let n = check(executable.read(&mut buffer), "S28_REENTRY_PROVIDER_PIN")?;
+            if n == 0 {
+                break;
+            }
+            digest.update(&buffer[..n]);
+        }
+        need(
+            <[u8; 32]>::from(digest.finalize()) == pin.sha256,
+            "S28_REENTRY_PROVIDER_PIN",
+        )?;
+        new_dir(capture)?;
+        let log = |name: &str| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(capture.join(name))
+                .map_err(|_| "S28_REENTRY_PROVIDER_LOG")
+        };
+        let fd = executable.as_raw_fd();
+        let mut command = Command::new(format!("/proc/self/fd/{fd}"));
+        command
+            .arg(plan)
+            .env_clear()
+            .env("RAYON_NUM_THREADS", "1")
+            .env("GOMAXPROCS", "2")
+            .stdin(Stdio::null())
+            .stdout(log("stdout")?)
+            .stderr(log("stderr")?);
+        unsafe {
+            command.pre_exec(move || {
+                if libc::setsid() < 0
+                    || libc::close_range(3, u32::MAX, libc::CLOSE_RANGE_CLOEXEC as libc::c_int) != 0
+                    || libc::fcntl(fd, libc::F_SETFD, 0) < 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                libc::umask(0o077);
+                Ok(())
+            });
+        }
+        let child = check(command.spawn(), "S28_REENTRY_PROVIDER_START")?;
+        let mut owned = Self {
+            _executable: executable,
+            child,
+        };
+        let end = Instant::now() + Duration::from_secs(60);
+        let socket = root.join("hop-0/c.sock");
+        let mut last_wait = "";
+        loop {
+            need(
+                check(owned.child.try_wait(), "S28_REENTRY_PROVIDER_WAIT")?.is_none()
+                    && Instant::now() < end,
+                "S28_REENTRY_PROVIDER_READINESS",
+            )?;
+            let metadata = match std::fs::symlink_metadata(&socket) {
+                Ok(metadata) => {
+                    need(
+                        metadata.file_type().is_socket()
+                            && metadata.uid() == unsafe { libc::geteuid() }
+                            && metadata.mode() & 0o7777 == 0o600
+                            && metadata.nlink() == 1,
+                        "S28_REENTRY_PROVIDER_SOCKET_METADATA",
+                    )?;
+                    Some(metadata)
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(_) => return Err("S28_REENTRY_PROVIDER_SOCKET_METADATA"),
+            };
+            if metadata.is_some() {
+                if let Ok(mut stream) = cec_abci::pndr_transport::connect_owner_nonblocking(&socket)
+                {
+                    let mut peer = libc::ucred {
+                        pid: 0,
+                        uid: 0,
+                        gid: 0,
+                    };
+                    let mut size = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+                    let status = unsafe {
+                        libc::getsockopt(
+                            stream.as_raw_fd(),
+                            libc::SOL_SOCKET,
+                            libc::SO_PEERCRED,
+                            (&mut peer as *mut libc::ucred).cast(),
+                            &mut size,
+                        )
+                    };
+                    need(
+                        status == 0
+                            && size as usize == std::mem::size_of::<libc::ucred>()
+                            && peer.pid > 0
+                            && peer.pid as u32 == owned.child.id()
+                            && peer.uid == unsafe { libc::geteuid() },
+                        "S28_REENTRY_PROVIDER_LIVE_OWNER",
+                    )?;
+                    // A bare EOF is a malformed request to this coordinator.
+                    // Complete one existing read-only inventory exchange on
+                    // this SAME authenticated connection instead.
+                    let remaining = || {
+                        end.checked_duration_since(Instant::now())
+                            .filter(|duration| !duration.is_zero())
+                            .ok_or("S28_REENTRY_PROVIDER_READINESS")
+                    };
+                    check(
+                        stream.set_write_timeout(Some(remaining()?)),
+                        "S28_REENTRY_PROVIDER_PROBE_IO",
+                    )?;
+                    let mut request = b"PNDR-NATIVE-COORD-v1\n".to_vec();
+                    request.push(24);
+                    request.extend(0u64.to_be_bytes());
+                    check(stream.write_all(&request), "S28_REENTRY_PROVIDER_PROBE_IO")?;
+                    check(
+                        stream.shutdown(std::net::Shutdown::Write),
+                        "S28_REENTRY_PROVIDER_PROBE_IO",
+                    )?;
+                    check(
+                        stream.set_read_timeout(Some(remaining()?)),
+                        "S28_REENTRY_PROVIDER_PROBE_IO",
+                    )?;
+                    let mut magic = [0u8; b"PNDR-NATIVE-COORD-RESULT-v1\n".len()];
+                    let mut result = [0u8; 10];
+                    check(
+                        stream
+                            .read_exact(&mut magic)
+                            .and_then(|_| stream.read_exact(&mut result)),
+                        "S28_REENTRY_PROVIDER_PROBE_IO",
+                    )?;
+                    let capacity = cec_core::pndr_publication::Capacity::S18LabV1;
+                    let length = u64::from_be_bytes(
+                        result[1..9]
+                            .try_into()
+                            .map_err(|_| "S28_REENTRY_PROVIDER_PROBE_FRAME")?,
+                    );
+                    let maximum = 1 + capacity.max_members() * (5 + capacity.max_object());
+                    need(
+                        &magic == b"PNDR-NATIVE-COORD-RESULT-v1\n"
+                            && result[0] == 0
+                            && length >= 1
+                            && length <= maximum as u64
+                            && usize::from(result[9]) <= capacity.max_members(),
+                        "S28_REENTRY_PROVIDER_PROBE_FRAME",
+                    )?;
+                    let mut body_remaining = length - 1;
+                    let mut scratch = [0u8; 4096];
+                    for _ in 0..result[9] {
+                        need(body_remaining >= 5, "S28_REENTRY_PROVIDER_PROBE_FRAME")?;
+                        let mut header = [0u8; 5];
+                        check(
+                            stream.set_read_timeout(Some(remaining()?)),
+                            "S28_REENTRY_PROVIDER_PROBE_IO",
+                        )?;
+                        check(
+                            stream.read_exact(&mut header),
+                            "S28_REENTRY_PROVIDER_PROBE_IO",
+                        )?;
+                        body_remaining -= 5;
+                        let bytes = u32::from_be_bytes(
+                            header[1..]
+                                .try_into()
+                                .map_err(|_| "S28_REENTRY_PROVIDER_PROBE_FRAME")?,
+                        ) as usize;
+                        need(
+                            header[0] <= 2
+                                && bytes > 0
+                                && bytes <= capacity.max_object()
+                                && bytes as u64 <= body_remaining,
+                            "S28_REENTRY_PROVIDER_PROBE_FRAME",
+                        )?;
+                        body_remaining -= bytes as u64;
+                        let mut unread = bytes;
+                        while unread > 0 {
+                            let take = unread.min(scratch.len());
+                            check(
+                                stream.set_read_timeout(Some(remaining()?)),
+                                "S28_REENTRY_PROVIDER_PROBE_IO",
+                            )?;
+                            check(
+                                stream.read_exact(&mut scratch[..take]),
+                                "S28_REENTRY_PROVIDER_PROBE_IO",
+                            )?;
+                            unread -= take;
+                        }
+                    }
+                    need(body_remaining == 0, "S28_REENTRY_PROVIDER_PROBE_FRAME")?;
+                    check(
+                        stream.set_read_timeout(Some(remaining()?)),
+                        "S28_REENTRY_PROVIDER_PROBE_IO",
+                    )?;
+                    let mut extra = [0u8; 1];
+                    need(
+                        check(stream.read(&mut extra), "S28_REENTRY_PROVIDER_PROBE_IO")? == 0
+                            && check(owned.child.try_wait(), "S28_REENTRY_PROVIDER_WAIT")?
+                                .is_none(),
+                        "S28_REENTRY_PROVIDER_READINESS",
+                    )?;
+                    return Ok(owned);
+                }
+            }
+            let wait = if metadata.is_some() {
+                "WAIT_CONNECT"
+            } else {
+                "WAIT_SOCKET"
+            };
+            if wait != last_wait {
+                eprintln!("S28_REENTRY_PROVIDER_READINESS class={wait}");
+                last_wait = wait;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+}
+impl Drop for SignedReentryFixtureProvider {
+    fn drop(&mut self) {
+        unsafe {
+            libc::kill(-(self.child.id() as i32), libc::SIGTERM);
+        }
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(25)),
+                _ => {
+                    unsafe {
+                        libc::kill(-(self.child.id() as i32), libc::SIGKILL);
+                    }
+                    let _ = self.child.wait();
+                    break;
+                }
+            }
+        }
+    }
+}
+
+static REENTRY_PROOF_CONSTRUCTIONS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static REENTRY_SEAL_CONSTRUCTIONS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+/// Delegate genuine protection/release; refuse any accidental fresh monetary
+/// proof or frame-seal work BEFORE construction on this retained-only branch.
+struct CountedSignedReentry {
+    backend: crate::pndr_owner_backend::PndrOwnerBackend,
+    command: String,
+    quote: api::Quote,
+}
+impl crate::runtime_actor::Backend for CountedSignedReentry {
+    type ProofJob =
+        <crate::pndr_owner_backend::PndrOwnerBackend as crate::runtime_actor::Backend>::ProofJob;
+    type NetworkJob =
+        <crate::pndr_owner_backend::PndrOwnerBackend as crate::runtime_actor::Backend>::NetworkJob;
+    type ProofResult =
+        <crate::pndr_owner_backend::PndrOwnerBackend as crate::runtime_actor::Backend>::ProofResult;
+    type NetworkResult = <crate::pndr_owner_backend::PndrOwnerBackend as crate::runtime_actor::Backend>::NetworkResult;
+    fn execute(
+        &mut self,
+        request: crate::runtime_ipc::RuntimeRequest,
+    ) -> Result<crate::runtime_ipc::RuntimeResponse, crate::runtime_actor::ActorError> {
+        use crate::runtime_ipc::{ResponseCode, RuntimeResponse, TypedRuntimeCommand};
+        let exact = match &request.command {
+            TypedRuntimeCommand::ContactPayment {
+                operation: Command::Confirm { command_id, quote },
+            } => command_id == &self.command && quote == &self.quote,
+            TypedRuntimeCommand::ContactPayment {
+                operation: Command::Query { command_id },
+            } => command_id == &self.command,
+            _ => false,
+        };
+        if !exact {
+            return Ok(RuntimeResponse::refused(ResponseCode::InvalidFrame));
+        }
+        self.backend.execute(request)
+    }
+    fn retain_late_observations(&self) -> bool {
+        self.backend.retain_late_observations()
+    }
+    fn select_work(
+        &mut self,
+        pool: crate::runtime_actor::Pool,
+    ) -> Result<
+        Option<crate::runtime_actor::WorkJob<Self::ProofJob, Self::NetworkJob>>,
+        crate::runtime_actor::ActorError,
+    > {
+        self.backend.select_work(pool)
+    }
+    fn prove(_job: Self::ProofJob) -> Result<Self::ProofResult, crate::runtime_actor::WorkerError> {
+        REENTRY_PROOF_CONSTRUCTIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(crate::runtime_actor::WorkerError::Failed)
+    }
+    fn network(
+        job: Self::NetworkJob,
+    ) -> Result<Self::NetworkResult, crate::runtime_actor::WorkerError> {
+        if matches!(
+            &job,
+            crate::pndr_owner_backend::OwnerNetworkJob::Seal { .. }
+        ) {
+            REENTRY_SEAL_CONSTRUCTIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Err(crate::runtime_actor::WorkerError::Failed);
+        }
+        if !matches!(
+            &job,
+            crate::pndr_owner_backend::OwnerNetworkJob::Protection(_)
+        ) {
+            return Err(crate::runtime_actor::WorkerError::Failed);
+        }
+        crate::pndr_owner_backend::PndrOwnerBackend::network(job)
+    }
+    fn apply_result(
+        &mut self,
+        ticket: crate::runtime_actor::JobTicket,
+        result: crate::runtime_actor::WorkerResult<Self::ProofResult, Self::NetworkResult>,
+    ) -> Result<crate::runtime_actor::Apply, crate::runtime_actor::ActorError> {
+        self.backend.apply_result(ticket, result)
+    }
+    fn defer(
+        &mut self,
+        ticket: crate::runtime_actor::JobTicket,
+        reason: crate::runtime_actor::DeferReason,
+    ) -> Result<(), crate::runtime_actor::ActorError> {
+        self.backend.defer(ticket, reason)
+    }
+    fn cancel_all_durable(
+        &mut self,
+        reason: crate::runtime_actor::DeferReason,
+    ) -> Result<(), crate::runtime_actor::ActorError> {
+        self.backend.cancel_all_durable(reason)
+    }
+}
+
+#[test]
+#[ignore = "one published S18 fixture namespace and genuine finalize-next suffix; no validators or native initialization"]
+fn genuine_signed_reentry_keeps_candidate_and_refuses_included_or_changed_material() {
+    use crate::{
+        pndr_contact_runtime::ContactRuntime,
+        pndr_owner_backend::{PndrOwnerBackend, PndrOwnerBackendConfig, ReleaseTarget},
+        pndr_s17_fixture::EnrollmentRefs,
+        pndr_send_contact::PinnedContactWorker,
+        runtime_actor::{Backend, RuntimeActor},
+        wallet_v2::pndr_send::PndrBegin,
+    };
+    let result = (|| -> Check {
+        let f = crate::pndr_current_state_tests::load()?;
+        let scope = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.local/CEC-PNDR/S27b")
+            .canonicalize()
+            .map_err(|_| "S28_REENTRY_FIXTURE_SCOPE")?;
+        need(
+            f.source == scope.join("s28-signed-reentry-01/source") && f.cases.starts_with(&scope),
+            "S28_REENTRY_FIXTURE_SCOPE",
+        )?;
+        for name in [
+            "offline-hop-0-candidate.bin",
+            "offline-hop-0-manifest.json",
+            "offline-hop-0-blocks",
+        ] {
+            need(
+                matches!(std::fs::symlink_metadata(f.source.join(name)), Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound),
+                "S28_REENTRY_FRESH_SUFFIX_DESTINATION",
+            )?;
+        }
+        let mut owner = f.fresh_sender("signed-reentry-owner")?;
+        let provider_root = Path::new(
+            "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S18/attempt-02/reentry-01",
+        );
+        let provider_parent = provider_root.parent().ok_or("S28_REENTRY_PROVIDER_SCOPE")?;
+        private_dir(provider_parent)?;
+        need(
+            provider_parent.canonicalize().ok().as_deref() == Some(provider_parent),
+            "S28_REENTRY_PROVIDER_SCOPE",
+        )?;
+        new_dir(provider_root)?;
+        let archive_pin = reentry_fixture_role("CEC_PNDR_S17_ARCHIVE_WORKER")?;
+        let archive = check(
+            PinnedArchiveWorker::pin(&archive_pin.path, archive_pin.sha256),
+            "S28_REENTRY_ARCHIVE_PIN",
+        )?;
+        let mut peer = f.fresh("signed-reentry-recipient", 2, 3)?;
+        let mut third = f.fresh("unused-third-original", 0, 3)?;
+        // These two fixture-only delivery keys belong to SETUP. The bound
+        // base's imported input and its genuine history remain unchanged.
+        let mut sender_seed = Zeroizing::new([0u8; 32]);
+        let mut recipient_seed = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(sender_seed.as_mut());
+        OsRng.fill_bytes(recipient_seed.as_mut());
+        let sender_recovery = f.recovery_enrollment(
+            &mut owner,
+            2,
+            &archive,
+            sender_seed.as_slice(),
+            &provider_root.join("sender-recovery"),
+        )?;
+        let recipient_recovery = f.recovery_enrollment(
+            &mut peer,
+            1,
+            &archive,
+            recipient_seed.as_slice(),
+            &provider_root.join("recipient-recovery"),
+        )?;
+        for (purpose, generation) in [(Purpose::Note, 1), (Purpose::LaterReference, 1)] {
+            let c = f.genesis.ledger().context();
+            let context = check(
+                Context::new(
+                    c.network,
+                    c.config,
+                    c.profile,
+                    f.genesis.ledger().genesis_hash(),
+                    purpose,
+                    2,
+                    generation,
+                ),
+                "S28_REENTRY_KEY_CONTEXT",
+            )?;
+            check(
+                owner.wallet.pndr_enroll_delivery(
+                    &mut owner.view,
+                    &DeliveryGrant::new(
+                        sender_seed
+                            .as_slice()
+                            .try_into()
+                            .map_err(|_| "S28_REENTRY_DELIVERY_SEED")?,
+                        context,
+                    ),
+                ),
+                "S28_REENTRY_SENDER_KEY_ENROLL",
+            )?;
+        }
+        let originals = [
+            sender_recovery.original.0,
+            recipient_recovery.original.0,
+            check(
+                pndr_recovery::joint_enrollment(&mut third.wallet.store),
+                "S28_REENTRY_THIRD_ORIGINAL",
+            )?
+            .0,
+        ];
+        let original_paths = [
+            provider_root.join("owner-1-original"),
+            provider_root.join("owner-2-original"),
+            provider_root.join("owner-3-original"),
+        ];
+        for (path, bytes) in original_paths.iter().zip(originals) {
+            write_private_new(path, &bytes)?;
+        }
+        drop((peer, third));
+        let clock = provider_root.join("clock");
+        write_private_new(&clock, &100u64.to_be_bytes())?;
+        let mut plan = b"PNDRS18D\x02".to_vec();
+        plan.push(1);
+        for path in [
+            provider_root,
+            &original_paths[0],
+            &original_paths[1],
+            &original_paths[2],
+            &clock,
+            &sender_recovery.backend,
+            &recipient_recovery.backend,
+            &archive_pin.path,
+        ] {
+            let bytes = path.to_str().ok_or("S28_REENTRY_PROVIDER_PLAN")?.as_bytes();
+            need(bytes.len() <= 1000, "S28_REENTRY_PROVIDER_PLAN")?;
+            plan.extend((bytes.len() as u32).to_be_bytes());
+            plan.extend(bytes);
+        }
+        plan.extend(archive_pin.sha256);
+        let plan_path = provider_root.join("provider-plan");
+        write_private_new(&plan_path, &plan)?;
+        let provider_pin = reentry_fixture_role("CEC_PNDR_S17_PROVIDER_WORKER")?;
+        let provider = SignedReentryFixtureProvider::start(
+            &plan_path,
+            provider_root,
+            &f.cases.join("provider-capture"),
+            &provider_pin,
+        )?;
+        let endpoint_root = provider_root.join("hop-0");
+        let enrollment = read_private(&endpoint_root.join("enrollment"), 16384)?;
+        let (pair, recipient_refs, sender_refs) = check(
+            protection::enrollment_context(&enrollment),
+            "S28_REENTRY_PROVIDER_ENROLLMENT",
+        )?;
+        need(
+            pair.capacity == cec_core::pndr_publication::Capacity::S18LabV1,
+            "S28_REENTRY_PROVIDER_EXPLICIT_PROFILE",
+        )?;
+        let refs =
+            |recovery: &crate::pndr_s17_fixture::RecoveryEnrollment,
+             reference: protection::EnrolledContactReferences| EnrollmentRefs {
+                recovery_key: recovery.public_key,
+                directory: reference.directory,
+                arrangement: reference.arrangement,
+                policy: reference.policy,
+                locator: recovery.protected_key.digest(),
+            };
+        let recipient = f.original_policy(
+            2,
+            1,
+            recipient_recovery.protected_key.delivery_public(),
+            &refs(&recipient_recovery, recipient_refs),
+            &f.cases.join("recipient-policy"),
+            100,
+            900,
+        )?;
+        let sender = f.original_policy(
+            1,
+            2,
+            sender_recovery.protected_key.delivery_public(),
+            &refs(&sender_recovery, sender_refs),
+            &f.cases.join("sender-policy"),
+            100,
+            900,
+        )?;
+        let recipient_cipher = provider_root.join("recipient-key.cipher");
+        let sender_cipher = provider_root.join("sender-key.cipher");
+        write_private_new(
+            &recipient_cipher,
+            recipient_recovery.protected_key.ciphertext(),
+        )?;
+        write_private_new(&sender_cipher, sender_recovery.protected_key.ciphertext())?;
+        let contact_pin = reentry_fixture_role("CEC_PNDR_S17_CONTACT_WORKER")?;
+        let own_issuer = check(
+            ContactIssuer::generate(),
+            "S28_REENTRY_SETUP_CONTACT_ISSUER",
+        )?;
+        let runtime = ContactRuntime {
+            own_root: own_issuer.public_key().contact_exchange_bytes(),
+            change_root: sender.root(),
+            context: cec_crypto::pndr_contacts::RequestContext {
+                network: f.genesis.ledger().context().network,
+                config: f.genesis.ledger().context().config,
+                profile: f.genesis.ledger().context().profile,
+                genesis: f.genesis.ledger().genesis_hash(),
+            },
+            worker: check(
+                PinnedContactWorker::pin(&contact_pin.path, contact_pin.sha256),
+                "S28_REENTRY_CONTACT_PIN",
+            )?,
+        };
+        for policy in [&recipient, &sender] {
+            check(
+                runtime.verify_contact(
+                    &mut owner.wallet,
+                    &hex::encode(policy.root()),
+                    "fixture contact",
+                    &[cec_api::encode(policy.signed_bundle())],
+                    100,
+                ),
+                "S28_REENTRY_CONTACT",
+            )?;
+        }
+        check(
+            owner.wallet.refresh_view(&mut owner.view),
+            "S28_REENTRY_VIEW",
+        )?;
+        let quote = check(
+            runtime.quote(
+                &mut owner.wallet,
+                &owner.view,
+                &hex::encode(recipient.root()),
+                500,
+                "isolated signed reentry fixture",
+                None,
+                100,
+            ),
+            "S28_REENTRY_QUOTE",
+        )?;
+        let local_command = "42".repeat(16);
+        let (operation, fresh) = check(
+            runtime.confirm(&mut owner.wallet, &owner.view, &local_command, &quote, 100),
+            "S28_REENTRY_INITIAL_CONFIRM",
+        )?;
+        need(fresh, "S28_REENTRY_FRESH_SETUP_ONLY")?;
+        check(
+            owner.wallet.refresh_view(&mut owner.view),
+            "S28_REENTRY_VIEW",
+        )?;
+        let mut proof = match check(
+            runtime.begin_confirmed(&mut owner.wallet, &mut owner.view, &operation, 100),
+            "S28_REENTRY_SETUP_RESERVATION",
+        )? {
+            PndrBegin::Proof(proof) => proof,
+            PndrBegin::Retained => return Err("S28_REENTRY_FRESH_SETUP_ONLY"),
+        };
+        check(
+            owner.wallet.refresh_view(&mut owner.view),
+            "S28_REENTRY_VIEW",
+        )?;
+        check(
+            owner.wallet.pndr_prepare_current_proof(
+                &mut owner.view,
+                &mut proof,
+                100,
+                Instant::now() + Duration::from_secs(180),
+            ),
+            "S28_REENTRY_SETUP_PROOF_GUARD",
+        )?;
+        check(
+            owner
+                .wallet
+                .pndr_mark_owner_proof_dispatch(operation.command, operation.native_command),
+            "S28_REENTRY_SETUP_DISPATCH",
+        )?;
+        check(
+            owner.wallet.refresh_view(&mut owner.view),
+            "S28_REENTRY_VIEW",
+        )?;
+        // Exactly one genuine monetary proof/signature belongs to SETUP.
+        let signed = check(
+            owner
+                .wallet
+                .pndr_prove_current(&mut owner.view, &f.genesis.crypto(), proof, 100),
+            "S28_REENTRY_SETUP_PROOF",
+        )?;
+        check(
+            owner
+                .wallet
+                .pndr_commit_signed(&mut owner.view, &f.genesis.crypto(), signed),
+            "S28_REENTRY_SETUP_SIGNED_COMMIT",
+        )?;
+        check(
+            owner.wallet.refresh_view(&mut owner.view),
+            "S28_REENTRY_VIEW",
+        )?;
+        let seal_pin = reentry_fixture_role("CEC_PNDR_S17_SEAL_WORKER")?;
+        let sealer = Arc::new(check(
+            crate::pndr_seal::PinnedSealWorker::pin(&seal_pin.path, seal_pin.sha256),
+            "S28_REENTRY_SEAL_PIN",
+        )?);
+        check(
+            owner.wallet.pndr_seal_outbox_with_policy(
+                &mut owner.view,
+                operation.native_command,
+                &sealer,
+                Duration::from_secs(30),
+                100,
+                cec_crypto::pndr_nd1::EnvelopePolicy::PaddedV2,
+            ),
+            "S28_REENTRY_SETUP_FOUR_FRAMES",
+        )?;
+        let outbox = check(
+            owner.wallet.store.pndr_outbox(&operation.native_command),
+            "S28_REENTRY_OUTBOX",
+        )?
+        .ok_or("S28_REENTRY_OUTBOX")?;
+        let frames = check(
+            owner.wallet.store.pndr_frames(&operation.native_command),
+            "S28_REENTRY_FRAMES",
+        )?
+        .ok_or("S28_REENTRY_FRAMES")?;
+        let frame_ids = signed_frame_identities(&frames)?;
+        let baseline = json!({"selected_head":hex::encode(owner.view.selection_hash()), "private_generation":owner.wallet.store.generation(),
+            "transaction":hex::encode(outbox.tx),"native_bytes_sha256":hex::encode(Sha256::digest(&outbox.bytes))});
+        require_unapplied_signed_candidate(&mut owner.view, outbox.tx)?;
+        // A real authenticated contact-label selection may advance the head
+        // while every pending monetary/frame/lock byte remains unchanged.
+        check(
+            runtime.verify_contact(
+                &mut owner.wallet,
+                &hex::encode(recipient.root()),
+                "updated fixture label",
+                &[cec_api::encode(recipient.signed_bundle())],
+                100,
+            ),
+            "S28_REENTRY_AUTHENTICATED_TRANSITION",
+        )?;
+        check(
+            owner.wallet.refresh_view(&mut owner.view),
+            "S28_REENTRY_VIEW",
+        )?;
+        let transition = signed_selection_transition(
+            &mut owner.wallet.store,
+            operation.native_command,
+            &baseline,
+        )?;
+        need(
+            transition["authenticated_transitions"]
+                .as_u64()
+                .is_some_and(|n| n > 0),
+            "S28_REENTRY_REAL_TRANSITION",
+        )?;
+        let before = check(
+            pndr_recovery::retained_pending_projection(
+                &mut owner.wallet.store,
+                operation.native_command,
+            ),
+            "S28_REENTRY_PENDING_BEFORE",
+        )?;
+        let mut changed = frames[0].note.clone();
+        *changed.last_mut().ok_or("S28_REENTRY_FRAME")? ^= 1;
+        need(
+            owner
+                .wallet
+                .store
+                .pndr_retain_frame(operation.native_command, 0, Purpose::Note, &changed)
+                .is_err(),
+            "S28_REENTRY_CHANGED_FRAME_REFUSED",
+        )?;
+        let client_root = f.cases.join("client");
+        new_dir(&client_root)?;
+        let socket = f.cases.join("absent-owner.sock");
+        let client = check(
+            RuntimeClient::open(&socket, &client_root),
+            "S28_REENTRY_CLIENT",
+        )?;
+        let retained = check(
+            client.retain_contact_confirmation(local_command.clone(), quote.clone()),
+            "S28_REENTRY_RETAIN",
+        )?;
+        let first = check(
+            client.deliver_once(&retained),
+            "S28_REENTRY_SETUP_UNKNOWN_RECEIPT",
+        )?;
+        need(
+            first.status == ResponseStatus::Unknown,
+            "S28_REENTRY_SETUP_UNKNOWN_RECEIPT",
+        )?;
+        let receipt_path = check(client.receipt_file(&retained), "S28_REENTRY_RECEIPT")?;
+        let receipt_before = read_private(&receipt_path, 128 * 1024)?;
+        let mut changed_quote = quote.clone();
+        changed_quote.amount += 1;
+        need(
+            exact_retained_confirmation(&client, &local_command, &changed_quote).is_err(),
+            "S28_REENTRY_CHANGED_CONFIRM_REFUSED",
+        )?;
+        let (retained_again, exact) = exact_retained_confirmation(&client, &local_command, &quote)?;
+        need(
+            retained_again.request_sha256_hex() == retained.request_sha256_hex(),
+            "S28_REENTRY_REQUEST_IDENTICAL",
+        )?;
+        let original_path = original_paths[0].clone();
+        let helper_pin = reentry_fixture_role("CEC_PNDR_S17_HISTORY_HELPER")?;
+        need(helper_pin.path == f.helper, "S28_REENTRY_HELPER_PIN")?;
+        let service_engine = f.source.join("engine-genesis.json");
+        let service_genesis = check(
+            ApplicationGenesis::load_pndr_evaluation(
+                &f.helper,
+                &service_engine,
+                Sha256::digest(read_private(&service_engine, 32 * 1024 * 1024)?.as_slice()).into(),
+                f.genesis.ledger().context().config,
+                cec_crypto::ProfileArtifacts::embedded(),
+            ),
+            "S28_REENTRY_EXISTING_GENESIS",
+        )?;
+        let services = Arc::new(check(
+            PndrOwnerServices::new(
+                OwnerServiceConfig {
+                    archive_codec: cec_abci::pndr_transport::ArchiveCodec::J3,
+                    owner_root: provider_root.into(),
+                    original: original_path,
+                    recovery_backend: sender_recovery.backend.clone(),
+                    endpoint_root: endpoint_root.clone(),
+                    writer_context: endpoint_root.join("writer-context"),
+                    clock,
+                    recipient_key_cipher: recipient_cipher,
+                    sender_key_cipher: sender_cipher.clone(),
+                    discovery_original: endpoint_root.join("sender-original"),
+                    discovery_key_cipher: sender_cipher,
+                    archive_worker: reentry_fixture_role("CEC_PNDR_S17_ARCHIVE_WORKER")?,
+                    archive_verifier: reentry_fixture_role("CEC_PNDR_S17_ARCHIVE_VERIFIER")?,
+                    envelope_worker: reentry_fixture_role("CEC_PNDR_S17_ENVELOPE_WORKER")?,
+                    provider_worker: reentry_fixture_role("CEC_PNDR_S17_PROVIDER_WORKER")?,
+                    history_helper: helper_pin,
+                    engine_genesis: f.source.join("engine-genesis.json"),
+                    history_blocks: f.source.join("offline-hop-0-blocks"),
+                    public_pages: owner.root.join("public-pages"),
+                    required_until: 180,
+                    current_local_plan: None,
+                },
+                Arc::new(service_genesis),
+            ),
+            "S28_REENTRY_SERVICES_DATA_PINS",
+        )?);
+        retained_current_protection(
+            &services,
+            &mut owner.wallet,
+            &mut owner.view,
+            &operation,
+            |initial| {
+                need(!initial, "S28_REENTRY_EXPLICIT_S18_BOOTSTRAP_SCOPE")?;
+                save(
+                    &f.cases.join("precall-protection-intent.json"),
+                    &json!({"scope":"S18_COMPONENT_NORMAL_RETAINED_CURRENT_PROTECTION",
+                    "full_workflow_projection":"NOT_APPLICABLE",
+                    "s28_capacity_admission_qualified":false,
+                    "initial_protection_previously_recorded":initial,
+                    "financial_confirm_release_authority":"NONE"}),
+                )
+            },
+        )?;
+        let owner_root = owner.root.clone();
+        let release_path = f.cases.join("exact-retained-release.bin");
+        let backend = check(
+            PndrOwnerBackend::new(
+                owner.wallet,
+                owner.view,
+                runtime,
+                services.clone(),
+                PndrOwnerBackendConfig {
+                    crypto: f.genesis.crypto(),
+                    seal_worker: sealer,
+                    seal_timeout: Duration::from_secs(30),
+                    proof_timeout: Duration::from_secs(180),
+                    release: ReleaseTarget::Offline {
+                        path: release_path.clone(),
+                    },
+                    history_target: None,
+                    requests: None,
+                },
+            ),
+            "S28_REENTRY_BACKEND",
+        )?;
+        REENTRY_PROOF_CONSTRUCTIONS.store(0, std::sync::atomic::Ordering::SeqCst);
+        REENTRY_SEAL_CONSTRUCTIONS.store(0, std::sync::atomic::Ordering::SeqCst);
+        let actor = check(
+            RuntimeActor::start(
+                &socket,
+                CountedSignedReentry {
+                    backend,
+                    command: local_command.clone(),
+                    quote: quote.clone(),
+                },
+            ),
+            "S28_REENTRY_REAL_ACTOR",
+        )?;
+        save(
+            &f.cases.join("operator-resume-intent.json"),
+            &json!({"scope":"ONE_SAME_RETAINED_CONFIRM",
+            "request_sha256":retained.request_sha256_hex(),"new_proof_or_seal_authority":false}),
+        )?;
+        let reply = check(
+            crate::runtime_ipc::call(&socket, exact),
+            "S28_REENTRY_REAL_CONFIRM_IPC",
+        )?;
+        confirmation_observation(&reply, &local_command)?;
+        let release_end = Instant::now() + Duration::from_secs(300);
+        while !release_path.exists() {
+            need(
+                !actor.is_finished() && Instant::now() < release_end,
+                "S28_REENTRY_REAL_PROTECTED_RELEASE",
+            )?;
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let report = check(actor.shutdown(), "S28_REENTRY_REAL_ACTOR_STOP")?;
+        need(
+            report.result.is_ok()
+                && report.stats.proof_jobs_started == 0
+                && report.stats.worker_failures == 0
+                && report.stats.network_jobs_started > 0
+                && REENTRY_PROOF_CONSTRUCTIONS.load(std::sync::atomic::Ordering::SeqCst) == 0
+                && REENTRY_SEAL_CONSTRUCTIONS.load(std::sync::atomic::Ordering::SeqCst) == 0,
+            "S28_REENTRY_ZERO_ADDITIONAL_PROOF_SEAL",
+        )?;
+        need(
+            read_private(&release_path, 65536)?.as_slice() == outbox.bytes.as_slice(),
+            "S28_REENTRY_EXACT_RELEASE_BYTES",
+        )?;
+        let authority = check(services.connect(), "S28_REENTRY_PUBLISHED_AUTHORITY")?;
+        check(
+            authority.check_retained_epoch(&owner_root.join("keyring")),
+            "S28_REENTRY_PUBLISHED_EPOCH",
+        )?;
+        let identity = read_private(&owner_root.join("keyring/llwr-wallet-id"), 32)?
+            .as_slice()
+            .try_into()
+            .map_err(|_| "S28_REENTRY_WALLET_ID")?;
+        let c = f.genesis.ledger().context();
+        let indexed = owner_root.join("wallet/indexed-objects-v2");
+        let head = check(
+            OpenedJointHead::open_publication(
+                &owner_root.join("keyring"),
+                &indexed.join("objects"),
+                JointContext {
+                    network: c.network,
+                    config: c.config,
+                    profile: c.profile,
+                    genesis: f.genesis.ledger().genesis_hash(),
+                },
+                identity,
+                authority,
+            ),
+            "S28_REENTRY_PUBLISHED_REOPEN",
+        )?;
+        let store = check(
+            WalletStore::open_joint(&indexed, head),
+            "S28_REENTRY_PUBLISHED_STORE",
+        )?;
+        let view = check(
+            VerifiedIncremental::restore(
+                &f.genesis,
+                check(store.joint_head(), "S28_REENTRY_PUBLISHED_HEAD")?,
+                &owner_root.join("public-pages"),
+            ),
+            "S28_REENTRY_PUBLISHED_VIEW",
+        )?;
+        let mut owner = Receiver {
+            wallet: WalletV2::from_store(store),
+            view,
+            root: owner_root,
+        };
+        need(
+            check(
+                pndr_recovery::retained_pending_projection(
+                    &mut owner.wallet.store,
+                    operation.native_command,
+                ),
+                "S28_REENTRY_PENDING_AFTER",
+            )?
+            .as_slice()
+                == before.as_slice(),
+            "S28_REENTRY_PENDING_BYTES_UNCHANGED",
+        )?;
+        need(
+            read_private(&receipt_path, 128 * 1024)?.as_slice() == receipt_before.as_slice(),
+            "S28_REENTRY_RECEIPT_UNCHANGED",
+        )?;
+        need(
+            signed_frame_identities(
+                &check(
+                    owner.wallet.store.pndr_frames(&operation.native_command),
+                    "S28_REENTRY_FRAMES",
+                )?
+                .ok_or("S28_REENTRY_FRAMES")?,
+            )? == frame_ids,
+            "S28_REENTRY_FRAME_BYTES_UNCHANGED",
+        )?;
+        // Reuse the existing one-candidate terminal signer handoff. No validator
+        // or native financial network is started by this test.
+        write_private_new(&f.source.join("offline-hop-0-candidate.bin"), &outbox.bytes)?;
+        save(
+            &f.cases.join("signed-reentry-ready.json"),
+            &json!({"scope":"GENUINE_PUBLISHED_S18_RETAINED_PROTECTED_RELEASE",
+            "setup_native_proof_calls":1,"setup_frame_seal_calls":4,"reentry_proof_work_constructed":0,
+            "reentry_seal_work_constructed":0,"provider_release_qualification":"PASS_S18_FIXTURE_SCOPE",
+            "full_workflow_projection":"NOT_APPLICABLE","s28_capacity_admission_qualified":false,
+            "actual_funded_provider_protection_and_challenge_verified":true,
+            "new_financial_network_initializations":0,"awaiting_existing_finalize_next_hop":0}),
+        )?;
+        let end = Instant::now() + Duration::from_secs(600);
+        let manifest = f.source.join("offline-hop-0-manifest.json");
+        while !manifest.exists() {
+            need(Instant::now() < end, "S28_REENTRY_SUFFIX_DEADLINE")?;
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        check(
+            services.advance_history(
+                &mut owner.wallet,
+                &mut owner.view,
+                6,
+                Instant::now() + Duration::from_secs(120),
+            ),
+            "S28_REENTRY_GENUINE_INCLUDED_SUFFIX",
+        )?;
+        need(
+            check(owner.view.applied(&outbox.tx), "S28_REENTRY_INCLUDED_VIEW")?.is_some(),
+            "S28_REENTRY_INCLUDED_VIEW",
+        )?;
+        drop(check(
+            owner.wallet.pndr_inspect_inclusion(
+                &mut owner.view,
+                &f.genesis.crypto(),
+                operation.native_command,
+            ),
+            "S28_REENTRY_INCLUDED_NATIVE_VERIFY",
+        )?);
+        need(
+            require_unapplied_signed_candidate(&mut owner.view, outbox.tx).is_err(),
+            "S28_REENTRY_INCLUDED_REFUSED",
+        )?;
+        need(
+            signed_frame_identities(
+                &check(
+                    owner.wallet.store.pndr_frames(&operation.native_command),
+                    "S28_REENTRY_FRAMES",
+                )?
+                .ok_or("S28_REENTRY_FRAMES")?,
+            )? == frame_ids,
+            "S28_REENTRY_INCLUDED_FRAME_BYTES_UNCHANGED",
+        )?;
+        drop(owner);
+        drop(services);
+        drop(provider);
+        save(
+            &f.cases.join("signed-reentry-result.json"),
+            &json!({"status":"PASS","scope":"GENUINE_PUBLISHED_S18_REENTRY_AND_INCLUDED_REFUSAL",
+            "setup_native_proof_calls":1,"setup_frame_seal_calls":4,"reentry_proof_work_constructed":0,"reentry_seal_work_constructed":0,
+            "actual_included_native_verifier":true,"actual_changed_frame_and_confirmation_refused":true,
+            "authenticated_head_transition_preserved_candidate":true,"original_client_receipt_unchanged":true,
+            "provider_current_protection_qualification":"PASS_S18_FIXTURE_SCOPE",
+            "full_workflow_projection":"NOT_APPLICABLE","s28_capacity_admission_qualified":false,
+            "actual_funded_provider_protection_and_challenge_verified":true,"new_financial_network_initializations":0}),
+        )
+    })();
+    if let Err(stage) = result {
+        eprintln!("S28_SIGNED_REENTRY_FIXTURE FAIL {stage}");
+    }
+    assert!(result.is_ok(), "S28_SIGNED_REENTRY_FIXTURE_FAILED");
+}
+
+#[test]
+#[ignore = "exact retained CASE05 candidate, same fixture providers and genuine finalize-next suffix only; no new proof or seal"]
+fn retained_case05_signed_reentry_releases_exact_candidate_and_refuses_included_or_changed_material()
+ {
+    let result = case05_reentry_check(false);
+    if let Err(stage) = result {
+        eprintln!("S28_RETAINED_SIGNED_REENTRY_FIXTURE FAIL {stage}");
+    }
+    assert!(result.is_ok(), "S28_RETAINED_SIGNED_REENTRY_FIXTURE_FAILED");
+}
+
+#[test]
+#[ignore = "read-only actual included CASE05 kind2 ancestor of current kind1; no upload/Confirm/proof/seal/history advance"]
+fn retained_case05_history_ancestor_binding_and_included_refusal() {
+    let result = case05_reentry_check(true);
+    if let Err(stage) = result {
+        eprintln!("S28_HISTORY_BINDING_FIXTURE FAIL {stage}");
+    }
+    assert!(result.is_ok(), "S28_HISTORY_BINDING_FIXTURE_FAILED");
+}
+
+fn case05_reentry_check(binding_only: bool) -> Check {
+    use crate::{
+        pndr_contact_runtime::ContactRuntime,
+        pndr_owner_backend::{PndrOwnerBackend, PndrOwnerBackendConfig, ReleaseTarget},
+        pndr_send_contact::PinnedContactWorker,
+        runtime_actor::{Backend, RuntimeActor},
+        wallet_store::IntentState,
+    };
+    (|| -> Check {
+        let f = crate::pndr_current_state_tests::load_existing_s28_signed_reentry()?;
+        let index_value = std::env::var("CEC_PNDR_S28_CONTINUATION_INDEX")
+            .map(Some)
+            .or_else(|error| match error {
+                std::env::VarError::NotPresent => Ok(None),
+                _ => Err("S28_CONTINUATION_INDEX"),
+            })?;
+        let index = continuation_index(index_value.as_deref())?;
+        let check_prefix = if binding_only {
+            "history-binding"
+        } else {
+            "retained"
+        };
+        let provider_root = Path::new(
+            "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S18/attempt-02/reentry-01",
+        );
+        let socket = provider_root.join(format!("rt{index:02}.sock"));
+        let mut control = socket.as_os_str().to_os_string();
+        control.push(".control");
+        need(
+            socket.as_os_str().len() <= 100 && control.len() <= 100,
+            "S28_REENTRY_RETAINED_ACTOR_SOCKET_BOUND",
+        )?;
+        private_dir(provider_root)?;
+        if !binding_only {
+            for name in [
+                "offline-hop-0-candidate.bin",
+                "offline-hop-0-manifest.json",
+                "offline-hop-0-blocks",
+            ] {
+                need(
+                    matches!(std::fs::symlink_metadata(f.source.join(name)), Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound),
+                    "S28_REENTRY_RETAINED_NO_SUFFIX_REPLAY",
+                )?;
+            }
+            need(
+                matches!(std::fs::symlink_metadata(f.cases.join("exact-retained-release.bin")), Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound),
+                "S28_REENTRY_RETAINED_NO_RELEASE_REPLAY",
+            )?;
+        }
+        let owner_root = f.cases.join("signed-reentry-owner");
+        private_dir(&owner_root)?;
+        let retained_plan = provider_root.join("provider-plan");
+        let mut resume_plan = b"PNDRS18D\x02".to_vec();
+        resume_plan.push(4);
+        let rawpath = retained_plan
+            .to_str()
+            .ok_or("S28_REENTRY_RETAINED_PLAN")?
+            .as_bytes();
+        resume_plan.extend((rawpath.len() as u32).to_be_bytes());
+        resume_plan.extend(rawpath);
+        let resume_path =
+            provider_root.join(format!("{check_prefix}-provider-resume-plan-{index:02}"));
+        match std::fs::symlink_metadata(&resume_path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                write_private_new(&resume_path, &resume_plan)?
+            }
+            Ok(metadata) => {
+                use std::os::unix::fs::MetadataExt;
+                need(
+                    metadata.is_file()
+                        && metadata.nlink() == 1
+                        && read_private(&resume_path, 8192)?.as_slice() == resume_plan.as_slice(),
+                    "S28_REENTRY_RETAINED_PLAN_CHANGED",
+                )?;
+            }
+            Err(_) => return Err("S28_REENTRY_RETAINED_PLAN_METADATA"),
+        }
+        let provider_pin = reentry_fixture_role("CEC_PNDR_S17_PROVIDER_WORKER")?;
+        let provider = SignedReentryFixtureProvider::start(
+            &resume_path,
+            provider_root,
+            &f.cases
+                .join(format!("{check_prefix}-provider-capture-{index:02}")),
+            &provider_pin,
+        )?;
+        let endpoint_root = provider_root.join("hop-0");
+        let helper_pin = reentry_fixture_role("CEC_PNDR_S17_HISTORY_HELPER")?;
+        need(helper_pin.path == f.helper, "S28_REENTRY_HELPER_PIN")?;
+        let service_engine = f.source.join("engine-genesis.json");
+        let service_genesis = check(
+            ApplicationGenesis::load_pndr_evaluation(
+                &f.helper,
+                &service_engine,
+                Sha256::digest(read_private(&service_engine, 32 * 1024 * 1024)?.as_slice()).into(),
+                f.genesis.ledger().context().config,
+                cec_crypto::ProfileArtifacts::embedded(),
+            ),
+            "S28_REENTRY_EXISTING_GENESIS",
+        )?;
+        let services = Arc::new(check(
+            PndrOwnerServices::new(
+                OwnerServiceConfig {
+                    archive_codec: cec_abci::pndr_transport::ArchiveCodec::J3,
+                    owner_root: provider_root.into(),
+                    original: provider_root.join("owner-1-original"),
+                    recovery_backend: provider_root
+                        .join("sender-recovery/original-recovery-backend"),
+                    endpoint_root: endpoint_root.clone(),
+                    writer_context: endpoint_root.join("writer-context"),
+                    clock: provider_root.join("clock"),
+                    recipient_key_cipher: provider_root.join("recipient-key.cipher"),
+                    sender_key_cipher: provider_root.join("sender-key.cipher"),
+                    discovery_original: endpoint_root.join("sender-original"),
+                    discovery_key_cipher: provider_root.join("sender-key.cipher"),
+                    archive_worker: reentry_fixture_role("CEC_PNDR_S17_ARCHIVE_WORKER")?,
+                    archive_verifier: reentry_fixture_role("CEC_PNDR_S17_ARCHIVE_VERIFIER")?,
+                    envelope_worker: reentry_fixture_role("CEC_PNDR_S17_ENVELOPE_WORKER")?,
+                    provider_worker: reentry_fixture_role("CEC_PNDR_S17_PROVIDER_WORKER")?,
+                    history_helper: helper_pin,
+                    engine_genesis: f.source.join("engine-genesis.json"),
+                    history_blocks: f.source.join("offline-hop-0-blocks"),
+                    public_pages: owner_root.join("public-pages"),
+                    required_until: 180,
+                    current_local_plan: None,
+                },
+                Arc::new(service_genesis),
+            ),
+            "S28_REENTRY_SERVICES_DATA_PINS",
+        )?);
+
+        let authority = check(services.connect(), "S28_REENTRY_RETAINED_AUTHORITY")?;
+        let keyring = owner_root.join("keyring");
+        check(
+            authority.check_retained_epoch(&keyring),
+            "S28_REENTRY_RETAINED_EPOCH",
+        )?;
+        let identity = read_private(&keyring.join("llwr-wallet-id"), 32)?
+            .as_slice()
+            .try_into()
+            .map_err(|_| "S28_REENTRY_RETAINED_WALLET_ID")?;
+        let context = f.genesis.ledger().context();
+        let indexed = owner_root.join("wallet/indexed-objects-v2");
+        let head = check(
+            OpenedJointHead::open_initial_publication(
+                &keyring,
+                &indexed.join("objects"),
+                JointContext {
+                    network: context.network,
+                    config: context.config,
+                    profile: context.profile,
+                    genesis: f.genesis.ledger().genesis_hash(),
+                },
+                identity,
+                authority,
+            ),
+            "S28_REENTRY_RETAINED_PUBLISHED_REOPEN",
+        )?;
+        need(
+            head.requires_publication_archive(),
+            "S28_REENTRY_RETAINED_PUBLISHED_WRITER",
+        )?;
+        check(head.check_writable(), "S28_REENTRY_RETAINED_CURRENT_WRITER")?;
+        let store = check(
+            WalletStore::open_joint(&indexed, head),
+            "S28_REENTRY_RETAINED_PUBLISHED_STORE",
+        )?;
+        let view = check(
+            VerifiedIncremental::restore(
+                &f.genesis,
+                check(store.joint_head(), "S28_REENTRY_RETAINED_PUBLISHED_HEAD")?,
+                &owner_root.join("public-pages"),
+            ),
+            "S28_REENTRY_RETAINED_PUBLISHED_VIEW",
+        )?;
+        let mut owner = Receiver {
+            wallet: WalletV2::from_store(store),
+            view,
+            root: owner_root,
+        };
+        let operations = check(
+            owner
+                .wallet
+                .store
+                .pndr_workflow_operations(None, api::MAX_ACTIVITY),
+            "S28_REENTRY_RETAINED_WORKFLOW",
+        )?;
+        need(
+            operations.len() == 1,
+            "S28_REENTRY_RETAINED_UNIQUE_WORKFLOW",
+        )?;
+        let operation = operations[0].clone();
+        let quote = operation.quote.clone();
+        let local_command = hex::encode(operation.command);
+        need(
+            local_command == "42".repeat(16)
+                && quote.amount == 500
+                && quote.fee == f.genesis.ledger().descriptor().fee()
+                && quote.memo == "isolated signed reentry fixture"
+                && quote.request_id.is_none(),
+            "S28_REENTRY_RETAINED_EXACT_QUOTE",
+        )?;
+        if binding_only {
+            return case05_history_binding_check(&f, &services, &mut owner, &operation, index);
+        }
+        let sender_root: [u8; 32] =
+            read_private(&f.cases.join("sender-policy/independent-root.bin"), 32)?
+                .as_slice()
+                .try_into()
+                .map_err(|_| "S28_REENTRY_RETAINED_CHANGE_ROOT")?;
+        let recipient_root =
+            read_private(&f.cases.join("recipient-policy/independent-root.bin"), 32)?;
+        need(
+            quote.root_hex == hex::encode(recipient_root.as_slice()),
+            "S28_REENTRY_RETAINED_RECIPIENT",
+        )?;
+        let contact_pin = reentry_fixture_role("CEC_PNDR_S17_CONTACT_WORKER")?;
+        let context = f.genesis.ledger().context();
+        // The interrupted test did not persist its unused original own_root.
+        // This actual retained contact is explicitly a NEW transient routing
+        // context, not a reconstruction of the predecessor application root.
+        // The backend below accepts only the stored command and exact quote.
+        let runtime = ContactRuntime {
+            own_root: sender_root,
+            change_root: sender_root,
+            context: cec_crypto::pndr_contacts::RequestContext {
+                network: context.network,
+                config: context.config,
+                profile: context.profile,
+                genesis: f.genesis.ledger().genesis_hash(),
+            },
+            worker: check(
+                PinnedContactWorker::pin(&contact_pin.path, contact_pin.sha256),
+                "S28_REENTRY_CONTACT_PIN",
+            )?,
+        };
+        let outbox = check(
+            owner.wallet.store.pndr_outbox(&operation.native_command),
+            "S28_REENTRY_RETAINED_OUTBOX",
+        )?
+        .ok_or("S28_REENTRY_RETAINED_OUTBOX")?;
+        need(
+            outbox.command == operation.native_command
+                && check(
+                    owner
+                        .wallet
+                        .pndr_owner_proof_dispatched(operation.native_command),
+                    "S28_REENTRY_RETAINED_DISPATCH",
+                )?
+                && matches!(check(owner.wallet.store.intent_state(&operation.native_command),
+                "S28_REENTRY_RETAINED_INTENT")?, Some(IntentState::Proved { tx }) if tx == outbox.tx),
+            "S28_REENTRY_RETAINED_SIGNED_OPERATION",
+        )?;
+        require_unapplied_signed_candidate(&mut owner.view, outbox.tx)?;
+        check(
+            owner.wallet.store.audit_pndr_send(),
+            "S28_REENTRY_RETAINED_AUDIT",
+        )?;
+        let expected_nf = f.expected_nf(0, 0, 1)?;
+        let intent = check(
+            owner.wallet.store.intent_data(&operation.native_command),
+            "S28_REENTRY_RETAINED_INPUT",
+        )?;
+        let (_, locks) = check(
+            owner.wallet.store.inspection_notes_and_locks(),
+            "S28_REENTRY_RETAINED_LOCKS",
+        )?;
+        need(
+            intent.original.is_none()
+                && intent.inputs == vec![expected_nf]
+                && locks.len() == 1
+                && check(
+                    owner.wallet.store.lock_data(&expected_nf),
+                    "S28_REENTRY_RETAINED_LOCK",
+                )?
+                .is_some_and(|lock| lock.original == outbox.tx && lock.current_child.is_none())
+                && check(owner.view.spend(&expected_nf), "S28_REENTRY_RETAINED_SPEND")?.is_none()
+                && check(
+                    owner.view.sealed_by(&expected_nf),
+                    "S28_REENTRY_RETAINED_SEALED",
+                )?
+                .is_none(),
+            "S28_REENTRY_RETAINED_EXACT_LOCK_DISPOSITION",
+        )?;
+        let parsed = check(
+            cec_crypto::pndr_public::parse(&outbox.bytes),
+            "S28_REENTRY_RETAINED_NATIVE_PARSE",
+        )?;
+        need(
+            check(
+                owner.view.accepted_root(&parsed.effects.anchor),
+                "S28_REENTRY_RETAINED_ANCHOR",
+            )?,
+            "S28_REENTRY_RETAINED_ANCHOR",
+        )?;
+        let checked = f
+            .genesis
+            .crypto()
+            .verify_checked_payment(
+                &outbox.bytes,
+                &cec_crypto::PaymentContext {
+                    network_id: context.network,
+                    config_hash: context.config,
+                    profile_id: context.profile,
+                    fee: f.genesis.ledger().descriptor().fee(),
+                },
+                &owner.view.genesis_hash(),
+                &[parsed.effects.anchor],
+                owner.view.network_descriptor().payment_profile(),
+            )
+            .map_err(|_| "S28_REENTRY_RETAINED_NATIVE_VERIFY")?;
+        let native = check(
+            owner.wallet.store.operation(&outbox.tx),
+            "S28_REENTRY_RETAINED_NATIVE_BINDING",
+        )?
+        .ok_or("S28_REENTRY_RETAINED_NATIVE_BINDING")?;
+        need(
+            checked.kind() == cec_crypto::PaymentKind::Ordinary
+                && *checked.tx_id() == outbox.tx
+                && parsed.effects.id() == outbox.eid
+                && *checked.nullifiers() == native.candidate_scope
+                && native.owned_real_inputs == vec![expected_nf]
+                && native.original.is_none()
+                && checked.nullifiers().contains(&expected_nf),
+            "S28_REENTRY_RETAINED_NATIVE_BINDING",
+        )?;
+        let frames = check(
+            owner.wallet.store.pndr_frames(&operation.native_command),
+            "S28_REENTRY_RETAINED_FRAMES",
+        )?
+        .ok_or("S28_REENTRY_RETAINED_FRAMES")?;
+        let frame_ids = signed_frame_identities(&frames)?;
+        let before = check(
+            pndr_recovery::retained_pending_projection(
+                &mut owner.wallet.store,
+                operation.native_command,
+            ),
+            "S28_REENTRY_RETAINED_PROJECTION",
+        )?;
+        let baseline = json!({"selected_head":hex::encode(owner.view.selection_hash()),
+            "private_generation":owner.wallet.store.generation(),"transaction":hex::encode(outbox.tx),
+            "native_bytes_sha256":hex::encode(Sha256::digest(&outbox.bytes))});
+        let transition = signed_selection_transition(
+            &mut owner.wallet.store,
+            operation.native_command,
+            &baseline,
+        )?;
+        let mut changed = frames[0].note.clone();
+        *changed.last_mut().ok_or("S28_REENTRY_FRAME")? ^= 1;
+        need(
+            owner
+                .wallet
+                .store
+                .pndr_retain_frame(operation.native_command, 0, Purpose::Note, &changed)
+                .is_err(),
+            "S28_REENTRY_CHANGED_FRAME_REFUSED",
+        )?;
+        // Open the original client context only to verify its unchanged DATA.
+        // Its overlong absent socket is not the actual transient actor route.
+        let original_socket = f.cases.join("absent-owner.sock");
+        let client = check(
+            RuntimeClient::open(&original_socket, &f.cases.join("client")),
+            "S28_REENTRY_RETAINED_CLIENT",
+        )?;
+        let (retained, exact) = exact_retained_confirmation(&client, &local_command, &quote)?;
+        let request_path = check(
+            client.request_file(&retained),
+            "S28_REENTRY_RETAINED_REQUEST",
+        )?;
+        let receipt_path = check(
+            client.receipt_file(&retained),
+            "S28_REENTRY_RETAINED_RECEIPT",
+        )?;
+        let request_before = read_private(&request_path, 128 * 1024)?;
+        let receipt_before = read_private(&receipt_path, 128 * 1024)?;
+        let mut changed_quote = quote.clone();
+        changed_quote.amount += 1;
+        need(
+            exact_retained_confirmation(&client, &local_command, &changed_quote).is_err(),
+            "S28_REENTRY_CHANGED_CONFIRM_REFUSED",
+        )?;
+        save(
+            &f.cases
+                .join(format!("retained-postfailure-baseline-{index:02}.json")),
+            &json!({
+            "schema":"cec-pndr-s28-fixture-retained-postfailure-baseline-v1",
+            "observed_after_failed_preflight":true,"candidate":baseline,"frame_identities":frame_ids,
+            "selection_transition":transition,"request_sha256":hex::encode(Sha256::digest(request_before.as_slice())),
+            "receipt_sha256":hex::encode(Sha256::digest(receipt_before.as_slice())),
+            "original_application_runtime_root_restored":false,"transient_runtime_root":hex::encode(sender_root),
+            "routing_context_source":"ACTUAL_SAVED_SENDER_CONTACT_ROOT",
+            "original_client_socket_sha256":hex::encode(Sha256::digest(original_socket.to_str().ok_or("S28_REENTRY_SOCKET")?.as_bytes())),
+            "transient_actor_socket_sha256":hex::encode(Sha256::digest(socket.to_str().ok_or("S28_REENTRY_SOCKET")?.as_bytes())),
+            "this_selector_setup_proof_calls":0,"this_selector_setup_seal_calls":0,"release_authority":"NONE"}),
+        )?;
+        let seal_pin = reentry_fixture_role("CEC_PNDR_S17_SEAL_WORKER")?;
+        let sealer = Arc::new(check(
+            crate::pndr_seal::PinnedSealWorker::pin(&seal_pin.path, seal_pin.sha256),
+            "S28_REENTRY_SEAL_PIN",
+        )?);
+        retained_current_protection(
+            &services,
+            &mut owner.wallet,
+            &mut owner.view,
+            &operation,
+            |initial| {
+                need(!initial, "S28_REENTRY_EXPLICIT_S18_BOOTSTRAP_SCOPE")?;
+                save(
+                    &f.cases.join(format!(
+                        "retained-precall-protection-intent-{index:02}.json"
+                    )),
+                    &json!({"scope":"S18_COMPONENT_NORMAL_RETAINED_CURRENT_PROTECTION",
+                    "full_workflow_projection":"NOT_APPLICABLE",
+                    "s28_capacity_admission_qualified":false,
+                    "initial_protection_previously_recorded":initial,
+                    "financial_confirm_release_authority":"NONE"}),
+                )
+            },
+        )?;
+        let owner_root = owner.root.clone();
+        let release_path = f.cases.join("exact-retained-release.bin");
+        let backend = check(
+            PndrOwnerBackend::new(
+                owner.wallet,
+                owner.view,
+                runtime,
+                services.clone(),
+                PndrOwnerBackendConfig {
+                    crypto: f.genesis.crypto(),
+                    seal_worker: sealer,
+                    seal_timeout: Duration::from_secs(30),
+                    proof_timeout: Duration::from_secs(180),
+                    release: ReleaseTarget::Offline {
+                        path: release_path.clone(),
+                    },
+                    history_target: None,
+                    requests: None,
+                },
+            ),
+            "S28_REENTRY_BACKEND",
+        )?;
+        REENTRY_PROOF_CONSTRUCTIONS.store(0, std::sync::atomic::Ordering::SeqCst);
+        REENTRY_SEAL_CONSTRUCTIONS.store(0, std::sync::atomic::Ordering::SeqCst);
+        let mut guarded = CountedSignedReentry {
+            backend,
+            command: local_command.clone(),
+            quote: quote.clone(),
+        };
+        let denied = check(
+            guarded.execute(crate::runtime_ipc::RuntimeRequest {
+                schema: crate::runtime_ipc::SCHEMA.into(),
+                command: crate::runtime_ipc::TypedRuntimeCommand::ContactPayment {
+                    operation: Command::Confirm {
+                        command_id: local_command.clone(),
+                        quote: changed_quote,
+                    },
+                },
+            }),
+            "S28_REENTRY_WRAPPER_CHANGED_CONFIRM",
+        )?;
+        need(
+            denied.status == ResponseStatus::Refused,
+            "S28_REENTRY_WRAPPER_CHANGED_CONFIRM",
+        )?;
+        let actor = check(
+            RuntimeActor::start(&socket, guarded),
+            "S28_REENTRY_REAL_ACTOR",
+        )?;
+        save(
+            &f.cases
+                .join(format!("retained-operator-resume-intent-{index:02}.json")),
+            &json!({"scope":"ONE_SAME_RETAINED_CONFIRM",
+            "request_sha256":retained.request_sha256_hex(),"new_proof_or_seal_authority":false}),
+        )?;
+        let reply = check(
+            crate::runtime_ipc::call(&socket, exact),
+            "S28_REENTRY_REAL_CONFIRM_IPC",
+        )?;
+        confirmation_observation(&reply, &local_command)?;
+        let release_end = Instant::now() + Duration::from_secs(300);
+        while !release_path.exists() {
+            need(
+                !actor.is_finished() && Instant::now() < release_end,
+                "S28_REENTRY_REAL_PROTECTED_RELEASE",
+            )?;
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let report = check(actor.shutdown(), "S28_REENTRY_REAL_ACTOR_STOP")?;
+        need(
+            report.result.is_ok()
+                && report.stats.proof_jobs_started == 0
+                && report.stats.worker_failures == 0
+                && report.stats.network_jobs_started > 0
+                && REENTRY_PROOF_CONSTRUCTIONS.load(std::sync::atomic::Ordering::SeqCst) == 0
+                && REENTRY_SEAL_CONSTRUCTIONS.load(std::sync::atomic::Ordering::SeqCst) == 0,
+            "S28_REENTRY_ZERO_ADDITIONAL_PROOF_SEAL",
+        )?;
+        need(
+            read_private(&release_path, 65536)?.as_slice() == outbox.bytes.as_slice(),
+            "S28_REENTRY_EXACT_RELEASE_BYTES",
+        )?;
+        let authority = check(services.connect(), "S28_REENTRY_PUBLISHED_AUTHORITY")?;
+        check(
+            authority.check_retained_epoch(&owner_root.join("keyring")),
+            "S28_REENTRY_PUBLISHED_EPOCH",
+        )?;
+        let identity = read_private(&owner_root.join("keyring/llwr-wallet-id"), 32)?
+            .as_slice()
+            .try_into()
+            .map_err(|_| "S28_REENTRY_WALLET_ID")?;
+        let c = f.genesis.ledger().context();
+        let indexed = owner_root.join("wallet/indexed-objects-v2");
+        let head = check(
+            OpenedJointHead::open_publication(
+                &owner_root.join("keyring"),
+                &indexed.join("objects"),
+                JointContext {
+                    network: c.network,
+                    config: c.config,
+                    profile: c.profile,
+                    genesis: f.genesis.ledger().genesis_hash(),
+                },
+                identity,
+                authority,
+            ),
+            "S28_REENTRY_PUBLISHED_REOPEN",
+        )?;
+        let store = check(
+            WalletStore::open_joint(&indexed, head),
+            "S28_REENTRY_PUBLISHED_STORE",
+        )?;
+        let view = check(
+            VerifiedIncremental::restore(
+                &f.genesis,
+                check(store.joint_head(), "S28_REENTRY_PUBLISHED_HEAD")?,
+                &owner_root.join("public-pages"),
+            ),
+            "S28_REENTRY_PUBLISHED_VIEW",
+        )?;
+        let mut owner = Receiver {
+            wallet: WalletV2::from_store(store),
+            view,
+            root: owner_root,
+        };
+        let successor = signed_selection_transition(
+            &mut owner.wallet.store,
+            operation.native_command,
+            &baseline,
+        )?;
+        need(
+            successor["authenticated_transitions"]
+                .as_u64()
+                .is_some_and(|count| count > 0),
+            "S28_REENTRY_RETAINED_AUTHENTICATED_SUCCESSOR",
+        )?;
+        save(
+            &f.cases
+                .join(format!("retained-selection-transition-{index:02}.json")),
+            &successor,
+        )?;
+        need(
+            check(
+                pndr_recovery::retained_pending_projection(
+                    &mut owner.wallet.store,
+                    operation.native_command,
+                ),
+                "S28_REENTRY_PENDING_AFTER",
+            )?
+            .as_slice()
+                == before.as_slice(),
+            "S28_REENTRY_PENDING_BYTES_UNCHANGED",
+        )?;
+        need(
+            read_private(&receipt_path, 128 * 1024)?.as_slice() == receipt_before.as_slice()
+                && read_private(&request_path, 128 * 1024)?.as_slice() == request_before.as_slice(),
+            "S28_REENTRY_CLIENT_RECORDS_UNCHANGED",
+        )?;
+        need(
+            signed_frame_identities(
+                &check(
+                    owner.wallet.store.pndr_frames(&operation.native_command),
+                    "S28_REENTRY_FRAMES",
+                )?
+                .ok_or("S28_REENTRY_FRAMES")?,
+            )? == frame_ids,
+            "S28_REENTRY_FRAME_BYTES_UNCHANGED",
+        )?;
+        // Reuse the existing one-candidate terminal signer handoff. No validator
+        // or native financial network is started by this test.
+        write_private_new(&f.source.join("offline-hop-0-candidate.bin"), &outbox.bytes)?;
+        save(
+            &f.cases
+                .join(format!("signed-reentry-retained-ready-{index:02}.json")),
+            &json!({"scope":"RETAINED_CASE05_PUBLISHED_S18_PROTECTED_RELEASE",
+            "setup_native_proof_calls_predecessor":1,"setup_frame_seal_calls_predecessor":4,"this_selector_setup_proof_calls":0,"this_selector_setup_seal_calls":0,"original_application_runtime_root_restored":false,"transient_fixture_routing_context":true,"reentry_proof_work_constructed":0,
+            "reentry_seal_work_constructed":0,"provider_release_qualification":"PASS_S18_FIXTURE_SCOPE",
+            "full_workflow_projection":"NOT_APPLICABLE","s28_capacity_admission_qualified":false,
+            "actual_funded_provider_protection_and_challenge_verified":true,
+            "new_financial_network_initializations":0,"awaiting_existing_finalize_next_hop":0}),
+        )?;
+        let end = Instant::now() + Duration::from_secs(600);
+        let manifest = f.source.join("offline-hop-0-manifest.json");
+        while !manifest.exists() {
+            need(Instant::now() < end, "S28_REENTRY_SUFFIX_DEADLINE")?;
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        check(
+            services.advance_history(
+                &mut owner.wallet,
+                &mut owner.view,
+                6,
+                Instant::now() + Duration::from_secs(120),
+            ),
+            "S28_REENTRY_GENUINE_INCLUDED_SUFFIX",
+        )?;
+        need(
+            check(owner.view.applied(&outbox.tx), "S28_REENTRY_INCLUDED_VIEW")?.is_some(),
+            "S28_REENTRY_INCLUDED_VIEW",
+        )?;
+        drop(check(
+            owner.wallet.pndr_inspect_inclusion(
+                &mut owner.view,
+                &f.genesis.crypto(),
+                operation.native_command,
+            ),
+            "S28_REENTRY_INCLUDED_NATIVE_VERIFY",
+        )?);
+        need(
+            require_unapplied_signed_candidate(&mut owner.view, outbox.tx).is_err(),
+            "S28_REENTRY_INCLUDED_REFUSED",
+        )?;
+        need(
+            signed_frame_identities(
+                &check(
+                    owner.wallet.store.pndr_frames(&operation.native_command),
+                    "S28_REENTRY_FRAMES",
+                )?
+                .ok_or("S28_REENTRY_FRAMES")?,
+            )? == frame_ids,
+            "S28_REENTRY_INCLUDED_FRAME_BYTES_UNCHANGED",
+        )?;
+        need(
+            read_private(&receipt_path, 128 * 1024)?.as_slice() == receipt_before.as_slice()
+                && read_private(&request_path, 128 * 1024)?.as_slice() == request_before.as_slice(),
+            "S28_REENTRY_INCLUDED_CLIENT_RECORDS_UNCHANGED",
+        )?;
+        drop(owner);
+        drop(services);
+        drop(provider);
+        save(
+            &f.cases
+                .join(format!("signed-reentry-retained-result-{index:02}.json")),
+            &json!({"status":"PASS","scope":"RETAINED_CASE05_PUBLISHED_S18_REENTRY_AND_INCLUDED_REFUSAL",
+            "setup_native_proof_calls_predecessor":1,"setup_frame_seal_calls_predecessor":4,"this_selector_setup_proof_calls":0,"this_selector_setup_seal_calls":0,"original_application_runtime_root_restored":false,"transient_fixture_routing_context":true,"reentry_proof_work_constructed":0,"reentry_seal_work_constructed":0,
+            "actual_included_native_verifier":true,"actual_changed_frame_and_confirmation_refused":true,
+            "authenticated_head_transition_preserved_candidate":true,"original_client_receipt_unchanged":true,
+            "provider_current_protection_qualification":"PASS_S18_FIXTURE_SCOPE",
+            "full_workflow_projection":"NOT_APPLICABLE","s28_capacity_admission_qualified":false,
+            "actual_funded_provider_protection_and_challenge_verified":true,"new_financial_network_initializations":0}),
+        )
+    })()
+}
+
+fn case05_history_binding_check(
+    f: &Fixture,
+    services: &PndrOwnerServices,
+    owner: &mut Receiver,
+    operation: &crate::wallet_store::pndr_workflow_store::WorkflowOperation,
+    index: u32,
+) -> Check {
+    let command = operation.native_command;
+    let outbox = check(
+        owner.wallet.store.pndr_outbox(&command),
+        "S28_HISTORY_BINDING_OUTBOX",
+    )?
+    .ok_or("S28_HISTORY_BINDING_OUTBOX")?;
+    need(
+        outbox.command == command
+            && check(
+                owner.wallet.pndr_owner_proof_dispatched(command),
+                "S28_HISTORY_BINDING_DISPATCH",
+            )?
+            && matches!(check(owner.wallet.store.intent_state(&command),"S28_HISTORY_BINDING_INTENT")?,
+            Some(crate::wallet_store::IntentState::Proved { tx }) if tx == outbox.tx),
+        "S28_HISTORY_BINDING_OTHERWISE_VALID_SIGNED_OPERATION",
+    )?;
+    let frames = check(
+        owner.wallet.store.pndr_frames(&command),
+        "S28_HISTORY_BINDING_FRAMES",
+    )?
+    .ok_or("S28_HISTORY_BINDING_FRAMES")?;
+    let _ = signed_frame_identities(&frames)?;
+    need(
+        owner.view.height() == 6
+            && check(
+                owner.view.applied(&outbox.tx),
+                "S28_HISTORY_BINDING_INCLUDED",
+            )?
+            .is_some()
+            && check(
+                owner.wallet.store.state_data(&outbox.tx),
+                "S28_HISTORY_BINDING_CP",
+            )?
+            .is_some_and(|state| state.state == CurrentState::Checkpointed),
+        "S28_HISTORY_BINDING_ACTUAL_INCLUDED_CP",
+    )?;
+    need(
+        read_private(&f.source.join("offline-hop-0-candidate.bin"), 65536)?.as_slice()
+            == outbox.bytes.as_slice(),
+        "S28_HISTORY_BINDING_EXACT_OLD_CANDIDATE",
+    )?;
+    drop(check(
+        owner
+            .wallet
+            .pndr_inspect_inclusion(&mut owner.view, &f.genesis.crypto(), command),
+        "S28_HISTORY_BINDING_NATIVE_INCLUSION",
+    )?);
+    let local_command = hex::encode(operation.command);
+    let client = check(
+        RuntimeClient::open(&f.cases.join("absent-owner.sock"), &f.cases.join("client")),
+        "S28_HISTORY_BINDING_CLIENT",
+    )?;
+    let retained = check(
+        client.load(&local_command),
+        "S28_HISTORY_BINDING_SAVED_REQUEST",
+    )?;
+    let expected = crate::runtime_ipc::RuntimeRequest {
+        schema: crate::runtime_ipc::SCHEMA.into(),
+        command: crate::runtime_ipc::TypedRuntimeCommand::ContactPayment {
+            operation: Command::Confirm {
+                command_id: local_command,
+                quote: operation.quote.clone(),
+            },
+        },
+    };
+    need(
+        hex::encode(Sha256::digest(check(
+            serde_json::to_vec(&expected),
+            "S28_HISTORY_BINDING_ENCODING",
+        )?)) == retained.request_sha256_hex(),
+        "S28_HISTORY_BINDING_EXACT_SAVED_REQUEST",
+    )?;
+    let request_path = check(
+        client.request_file(&retained),
+        "S28_HISTORY_BINDING_REQUEST",
+    )?;
+    let receipt_path = check(
+        client.receipt_file(&retained),
+        "S28_HISTORY_BINDING_RECEIPT",
+    )?;
+    let request_before = read_private(&request_path, 128 * 1024)?;
+    let receipt_before = read_private(&receipt_path, 128 * 1024)?;
+    let snapshot = |wallet: &mut WalletV2| -> Check<Zeroizing<Vec<u8>>> {
+        let store = &mut wallet.store;
+        let (_, locks) = check(
+            store.inspection_notes_and_locks(),
+            "S28_HISTORY_BINDING_LOCKS",
+        )?;
+        let financial = check(
+            store.financial_metadata_bytes(),
+            "S28_HISTORY_BINDING_FINANCIAL",
+        )?;
+        Ok(Zeroizing::new(check(
+            serde_json::to_vec(&(
+                store.generation(),
+                check(
+                    store.pndr_workflow_operation(&operation.command),
+                    "S28_HISTORY_BINDING_WORKFLOW",
+                )?,
+                check(
+                    store.pndr_send_request(&command),
+                    "S28_HISTORY_BINDING_REQUEST",
+                )?,
+                check(store.intent_data(&command), "S28_HISTORY_BINDING_INTENT")?,
+                check(store.pndr_outbox(&command), "S28_HISTORY_BINDING_OUTBOX")?,
+                check(store.pndr_frames(&command), "S28_HISTORY_BINDING_FRAMES")?,
+                locks,
+                check(
+                    store.pndr_workflow_initial_protection(&command),
+                    "S28_HISTORY_BINDING_INITIAL",
+                )?,
+                financial.as_slice(),
+            )),
+            "S28_HISTORY_BINDING_SNAPSHOT",
+        )?))
+    };
+    let before = snapshot(&mut owner.wallet)?;
+    let exposure_authority = check(services.connect(), "S28_HISTORY_ESCAPE_AUTHORITY")?;
+    let decisions = check(
+        exposure_authority.lookup_escapes(command, Sha256::digest(&outbox.bytes).into()),
+        "S28_HISTORY_ESCAPE_LOOKUP",
+    )?;
+    need(
+        !decisions.is_empty() && decisions.len() <= 16,
+        "S28_HISTORY_ACTUAL_ESCAPE_REQUIRED",
+    )?;
+    for decision in &decisions {
+        let pending = check(
+            services.retained_escape_ancestor_projection(
+                &mut owner.wallet,
+                operation,
+                &exposure_authority,
+                decision.intent(),
+            ),
+            "S28_HISTORY_ESCAPE_AUTHENTIC_ANCESTOR",
+        )?;
+        need(!pending.is_empty(), "S28_HISTORY_ESCAPE_PENDING_DATA")?;
+    }
+    let intent = decisions[0].intent();
+    for field in 0..7 {
+        let mut changed = intent.clone();
+        match field {
+            0 => changed.pair[0] ^= 1,
+            1 => changed.command[0] ^= 1,
+            2 => changed.candidate[0] ^= 1,
+            3 => changed.local_state[0] ^= 1,
+            4 => changed.native_head[0] ^= 1,
+            5 => changed.generation += 1,
+            _ => changed.session[0] ^= 1,
+        }
+        need(
+            services
+                .retained_escape_ancestor_projection(
+                    &mut owner.wallet,
+                    operation,
+                    &exposure_authority,
+                    &changed,
+                )
+                .is_err(),
+            "S28_HISTORY_ESCAPE_CHANGED_BINDING_REFUSED",
+        )?;
+    }
+    let mut changed_operation = operation.clone();
+    changed_operation.quote.amount += 1;
+    need(
+        services
+            .retained_escape_ancestor_projection(
+                &mut owner.wallet,
+                &changed_operation,
+                &exposure_authority,
+                intent,
+            )
+            .is_err(),
+        "S28_HISTORY_ESCAPE_CHANGED_OPERATION_REFUSED",
+    )?;
+    let binding = check(
+        services.history_ancestor_binding_for_test(&mut owner.wallet, &owner.view),
+        "S28_HISTORY_BINDING_AUTHENTIC_ANCESTOR",
+    )?;
+    // The shared observer verified these against the authenticated retained
+    // native3 head/manifest/public metadata and its direct current4 lineage.
+    let selected = binding.head;
+    let private = binding.private_manifest;
+    let public = binding.public_record;
+    need(
+        crate::pndr_owner_services::history_binding_matches(&binding, selected, private, public),
+        "S28_HISTORY_BINDING_POSITIVE",
+    )?;
+    let canonical = |binding: &cec_core::pndr_publication::NativeBinding| -> [u8; 32] {
+        let mut bytes = b"CEC-PNDR-NATIVE-SELECT-v1\0".to_vec();
+        bytes.extend(binding.parent);
+        bytes.extend(binding.private_manifest);
+        bytes.extend(binding.public_record);
+        bytes.push(2);
+        Sha256::digest(bytes).into()
+    };
+    for field in 0..6 {
+        let mut changed = binding.clone();
+        match field {
+            0 => changed.command_kind = 1,
+            1 => changed.parent = [0; 32],
+            2 => changed.head[0] ^= 1,
+            3 => changed.private_manifest[0] ^= 1,
+            4 => changed.public_record[0] ^= 1,
+            _ => changed.command[0] ^= 1,
+        }
+        if field == 3 || field == 4 {
+            changed.command = canonical(&changed);
+        }
+        need(
+            !crate::pndr_owner_services::history_binding_matches(
+                &changed, selected, private, public,
+            ),
+            "S28_HISTORY_BINDING_CHANGED_FIELD_REFUSED",
+        )?;
+    }
+    need(
+        matches!(
+            services.prepare_retained_protection(&mut owner.wallet, &mut owner.view, operation),
+            Err(crate::WalletError::RecoveryGuarded)
+        ),
+        "S28_HISTORY_BINDING_INCLUDED_PREPARE_REFUSED",
+    )?;
+    need(
+        snapshot(&mut owner.wallet)?.as_slice() == before.as_slice()
+            && read_private(&request_path, 128 * 1024)?.as_slice() == request_before.as_slice()
+            && read_private(&receipt_path, 128 * 1024)?.as_slice() == receipt_before.as_slice(),
+        "S28_HISTORY_BINDING_UNCHANGED",
+    )?;
+    save(
+        &f.cases
+            .join(format!("history-binding-result-{index:02}.json")),
+        &json!({
+        "schema":"cec-pndr-s28-history-binding-component-v1","status":"PASS",
+        "actual_historical_signed_kind":binding.command_kind,"historical_native_serial":3,
+        "actual_current_signed_kind":1,"historical_binding_is_authenticated_current_ancestor":true,"verified_height":6,
+        "actual_historical_head_manifest_public_record_verified":true,"canonical_history_command_verified":true,
+        "changed_field_refusals":6,"actual_native_inclusion_verified":true,
+        "authenticated_historical_escape_decisions":decisions.len(),
+        "historical_escape_state_and_pending_ancestor_verified":true,
+        "changed_escape_binding_refusals":7,"changed_historical_workflow_refused":true,
+        "current_pending_exposure_composition_qualified":false,
+        "included_candidate_retained_prepare_refused":true,"financial_and_client_records_unchanged":true,
+        "uploads":0,"confirm_calls":0,"new_monetary_proof_or_signature_constructions":0,"frame_seals":0,
+        "new_publications":0,"full_unapplied_kind2_reentry_qualified":false,"release_authority":"NONE"}),
+    )
 }
 
 #[test]

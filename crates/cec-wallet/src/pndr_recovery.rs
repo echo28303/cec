@@ -1203,6 +1203,28 @@ pub(crate) fn retained_parent_projections_from_data(
     ))
 }
 
+/// Historical private DATA only. The authenticated snapshot supplies the local
+/// state hash from before a later genuine history update changed scan metadata;
+/// no historical wallet, view, writer or release authority leaves this helper.
+#[cfg(all(feature = "pndr-recovery-candidate", feature = "pndr-send-candidate"))]
+pub(crate) fn retained_escape_projection_from_data(
+    reader: IndexedStore,
+    operation: &pndr_workflow_store::WorkflowOperation,
+) -> Result<(Id, Zeroizing<Vec<u8>>)> {
+    let mut data = retained_projection_store(reader)?;
+    if data.pndr_workflow_operation(&operation.command)?.as_ref() != Some(operation)
+        || !data.pndr_workflow_initial_protection(&operation.native_command)?
+        || !data.pndr_workflow_proof_dispatched(&operation.native_command)?
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    data.audit_pndr_send()?;
+    Ok((
+        data.pndr_send_local_state(&operation.native_command)?,
+        retained_pending_projection(&mut data, operation.native_command)?,
+    ))
+}
+
 #[cfg(feature = "pndr-send-candidate")]
 pub(crate) fn retained_projection_store(mut reader: IndexedStore) -> Result<WalletStore> {
     // Only an existing immutable FrozenExport reader may reach this helper.
