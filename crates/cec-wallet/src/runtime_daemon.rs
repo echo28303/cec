@@ -437,12 +437,14 @@ impl RuntimeEnvironment {
             // callers may not substitute an arbitrary historical target.
             return Err(RuntimeError::Configuration);
         }
-        ensure_private_directory(&objects)?;
-        ensure_private_directory(&object_files)?;
-        ensure_private_directory(&public_pages)?;
-        ensure_private_directory(&config.history_cache)?;
-        check_cache_separation(&config)?;
-        check_public_separation(&config, &objects, &public_pages)?;
+        let prepare_directories = || -> Result<()> {
+            ensure_private_directory(&objects)?;
+            ensure_private_directory(&object_files)?;
+            ensure_private_directory(&public_pages)?;
+            ensure_private_directory(&config.history_cache)?;
+            check_cache_separation(&config)?;
+            check_public_separation(&config, &objects, &public_pages)
+        };
         let context = self.context();
         let (wallet, view) = match selected {
             SelectedFormat::Joint => {
@@ -451,6 +453,7 @@ impl RuntimeEnvironment {
                     let head = self
                         .open_native_head(&config.keyring_dir, &object_files, context, id)
                         .map_err(head_error)?;
+                    prepare_directories()?;
                     WalletStore::open_joint(&objects, head).map_err(wallet_error)
                 })?;
                 config
@@ -468,9 +471,13 @@ impl RuntimeEnvironment {
             }
             SelectedFormat::Legacy => {
                 let (source, head) = admission::measure(trace, Stage::ProtectedOpen, || {
-                    let mut locked =
-                        LockedLegacySource::open(&config.wallet_dir, &config.keyring_dir)
-                            .map_err(wallet_error)?;
+                    let mut locked = LockedLegacySource::open_for_context(
+                        &config.wallet_dir,
+                        &config.keyring_dir,
+                        &self.genesis,
+                    )
+                    .map_err(wallet_error)?;
+                    prepare_directories()?;
                     let id = locked.prepare_wallet_identity().map_err(wallet_error)?;
                     let source = locked.release().map_err(wallet_error)?;
                     let head = OpenedJointHead::open_for_migration(

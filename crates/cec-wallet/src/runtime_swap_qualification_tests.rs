@@ -17,6 +17,10 @@ use cec_swap_core::{
 };
 use ed25519_dalek::{Signer, SigningKey};
 
+#[cfg(feature = "pndr-local-network-candidate")]
+#[path = "pndr_s27_compatibility_tests.rs"]
+mod s27;
+
 fn timestamp(seconds: u64, nanos: u32, height: u64) -> BlockContext {
     BlockContext {
         height,

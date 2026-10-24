@@ -26,6 +26,15 @@ pub(crate) struct LegacySource {
     ciphertext: Zeroizing<Vec<u8>>,
 }
 impl LockedLegacySource {
+    pub(crate) fn open_for_context(
+        wallet: &Path,
+        keyring: &Path,
+        genesis: &cec_abci::genesis::ApplicationGenesis,
+    ) -> Result<Self> {
+        let source = Self::open(wallet, keyring)?;
+        source.check_context(genesis)?;
+        Ok(source)
+    }
     pub(crate) fn open(wallet: &Path, keyring: &Path) -> Result<Self> {
         let (owner, plaintext) = EncryptedStore::open(wallet, keyring)?;
         let disk: WalletDisk =
@@ -43,6 +52,27 @@ impl LockedLegacySource {
             anchor,
             ciphertext,
         })
+    }
+    /// Wallet-format migration keeps the original monetary context. Check the
+    /// decrypted retained state under its writer lease before creating an
+    /// identity, staging objects or requesting history. This is no admission
+    /// token: migration still independently verifies the original history.
+    fn check_context(&self, genesis: &cec_abci::genesis::ApplicationGenesis) -> Result<()> {
+        self.owner.check_current()?;
+        let ledger = genesis.ledger();
+        if ledger.descriptor().is_pndr_public_candidate()
+            || self.disk.network != ledger.context().network
+            || self.disk.profile != ledger.context().profile
+            || self.disk.binding.as_ref().is_some_and(|old| {
+                old.config != ledger.context().config
+                    || old.genesis != ledger.genesis_hash()
+                    || old.fee != ledger.descriptor().fee()
+                    || self.disk.recovery_v2 != ledger.descriptor().recovery_v2_enabled()
+            })
+        {
+            return Err(WalletError::Network);
+        }
+        Ok(())
     }
     pub(crate) fn prepare_wallet_identity(&mut self) -> Result<Id> {
         let identity = self.owner.migration_wallet_identity()?;

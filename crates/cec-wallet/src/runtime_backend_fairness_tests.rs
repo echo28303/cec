@@ -6,8 +6,8 @@ use super::*;
 #[path = "runtime_correctness_tests.rs"]
 pub(super) mod correctness_tests;
 use crate::{
-    cli::Config, indexed_store::IndexedStore, migration_v2::LockedLegacySource,
-    wallet_store::WalletStore, Wallet,
+    Wallet, cli::Config, indexed_store::IndexedStore, migration_v2::LockedLegacySource,
+    wallet_store::WalletStore,
 };
 use cec_abci::{
     incremental,
@@ -46,6 +46,9 @@ struct FixtureSigners {
     public: Vec<String>,
 }
 impl Fixture {
+    fn fresh_s27(root: &Path, plan: &Plan) -> Self {
+        Self::fresh_parameters_values_mode(root, plan, false, true, 4, 101, true)
+    }
     fn fresh(root: &Path, plan: &Plan) -> Self {
         Self::fresh_with_prefix(root, plan, false)
     }
@@ -81,11 +84,23 @@ impl Fixture {
         notes: usize,
         note_value: u64,
     ) -> Self {
+        Self::fresh_parameters_values_mode(root, plan, advancing, swaps, notes, note_value, false)
+    }
+    fn fresh_parameters_values_mode(
+        root: &Path,
+        plan: &Plan,
+        advancing: bool,
+        swaps: bool,
+        notes: usize,
+        note_value: u64,
+        durable_signers: bool,
+    ) -> Self {
         check(matches!(note_value, 50 | 101), "T12_GENESIS_VALUE_BOUND");
         check(matches!(notes, 2 | 4), "T12_GENESIS_NOTE_BOUND");
         check(root.is_absolute(), "T12_ABSOLUTE_ROOT");
         private_dir(root);
-        let (mut descriptor_bytes, native_public, native_seeds, cec_seeds) = fresh_descriptor();
+        let (mut descriptor_bytes, native_public, native_seeds, cec_seeds) =
+            fresh_descriptor_selected(durable_signers.then_some(root));
         if swaps {
             let mut value: serde_json::Value = must(
                 serde_json::from_slice(&descriptor_bytes),
@@ -2900,14 +2915,30 @@ impl Plan {
     }
 }
 fn fresh_descriptor() -> (Vec<u8>, Vec<String>, Zeroizing<Vec<u8>>, Zeroizing<Vec<u8>>) {
+    fresh_descriptor_selected(None)
+}
+fn fresh_descriptor_selected(
+    durable_root: Option<&Path>,
+) -> (Vec<u8>, Vec<String>, Zeroizing<Vec<u8>>, Zeroizing<Vec<u8>>) {
     use ed25519_dalek::SigningKey;
     let mut seed = Zeroizing::new([0u8; 32]);
     let mut native = Vec::with_capacity(4);
     let mut native_seeds = Zeroizing::new(Vec::with_capacity(128));
     let mut cec_seeds = Zeroizing::new(Vec::with_capacity(128));
     let mut members = Vec::with_capacity(4);
-    for _ in 0..4 {
-        must(OsRng.try_fill_bytes(&mut seed[..]), "T12_FRESH_ENTROPY");
+    for i in 0..4 {
+        if let Some(root) = durable_root {
+            let identity = must(
+                cec_store::ProvisionedIdentity::provision(&root.join(format!("cec-identity-{i}"))),
+                "S27_FRESH_SIGNER",
+            );
+            seed.copy_from_slice(&read_bounded(
+                &identity.directory().join("cec-signing-key.bin"),
+                32,
+            ));
+        } else {
+            must(OsRng.try_fill_bytes(&mut seed[..]), "T12_FRESH_ENTROPY");
+        }
         let cec = SigningKey::from_bytes(&seed).verifying_key();
         cec_seeds.extend_from_slice(&seed[..]);
         must(OsRng.try_fill_bytes(&mut seed[..]), "T12_FRESH_ENTROPY");
