@@ -487,11 +487,6 @@ impl Application for CecApplication {
     fn process_proposal(&self, request: RequestProcessProposal) -> ResponseProcessProposal {
         let _span = crate::callback_metrics::Span::new(3);
         let snapshot = self.snapshot();
-        let entries = request
-            .txs
-            .iter()
-            .map(|entry| entry.to_vec())
-            .collect::<Vec<_>>();
         let valid = match u64::try_from(request.height) {
             Ok(height) => {
                 let Ok(context) = block_context(&snapshot, height, request.time.as_ref()) else {
@@ -504,11 +499,16 @@ impl Application for CecApplication {
                         .lock()
                         .map_err(|_| "candidate cache lock poisoned"),
                 )
-                .get_with_context(&snapshot, context, &entries);
-                crate::callback_metrics::candidate(cached.is_some());
-                if cached.is_some() {
+                .contains_with_context(&snapshot, context, &request.txs);
+                crate::callback_metrics::candidate(cached);
+                if cached {
                     true
                 } else {
+                    let entries = request
+                        .txs
+                        .iter()
+                        .map(|entry| entry.to_vec())
+                        .collect::<Vec<_>>();
                     match snapshot.prepare_with_context(&self.crypto, context, &entries) {
                         Ok(prepared) => {
                             require(
@@ -549,15 +549,15 @@ impl Application for CecApplication {
                 .try_into()
                 .map_err(|_| "invalid native block hash"),
         );
-        let entries = request
-            .txs
-            .iter()
-            .map(|entry| entry.to_vec())
-            .collect::<Vec<_>>();
         // Durable replay/conflict semantics precede any in-memory reuse. The
         // parent may already have advanced after an exact repeated FinalizeBlock.
         let existing = require(self.writer.checkpoint_record(height));
         let record = if existing.is_some() {
+            let entries = request
+                .txs
+                .iter()
+                .map(|entry| entry.to_vec())
+                .collect::<Vec<_>>();
             require(
                 self.writer
                     .prepare_checkpoint_with_context(context, &entries, block_hash),
@@ -568,11 +568,16 @@ impl Application for CecApplication {
                     .lock()
                     .map_err(|_| "candidate cache lock poisoned"),
             )
-            .get_with_context(&snapshot, context, &entries);
+            .get_with_context(&snapshot, context, &request.txs);
             crate::callback_metrics::candidate(prepared.is_some());
             if let Some(prepared) = prepared {
                 require(self.writer.stage_checkpoint(prepared, block_hash))
             } else {
+                let entries = request
+                    .txs
+                    .iter()
+                    .map(|entry| entry.to_vec())
+                    .collect::<Vec<_>>();
                 require(
                     self.writer
                         .prepare_checkpoint_with_context(context, &entries, block_hash),
@@ -585,7 +590,11 @@ impl Application for CecApplication {
                 .map_err(|_| "ABCI lifecycle lock poisoned"),
         ) = Some((record.height, record.input_hash));
         ResponseFinalizeBlock {
-            tx_results: entries.iter().map(|_| ExecTxResult::default()).collect(),
+            tx_results: request
+                .txs
+                .iter()
+                .map(|_| ExecTxResult::default())
+                .collect(),
             app_hash: record.state_hash.to_vec().into(),
             ..Default::default()
         }
@@ -841,3 +850,6 @@ mod efficiency_02_tests;
 
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]
 mod efficiency_03_tests;
+
+#[cfg(test)]
+mod efficiency_phase1_tests;

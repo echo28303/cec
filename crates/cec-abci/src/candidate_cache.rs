@@ -54,7 +54,12 @@ fn key(context: Context, parent: Id, height: u64, entries: &[Vec<u8>]) -> Id {
         entries,
     )
 }
-fn key_with_context(context: Context, parent: Id, block: BlockContext, entries: &[Vec<u8>]) -> Id {
+fn key_with_context<T: AsRef<[u8]>>(
+    context: Context,
+    parent: Id,
+    block: BlockContext,
+    entries: &[T],
+) -> Id {
     let mut digest = Sha256::new();
     digest.update(b"CEC-P1-CANDIDATE-v1\0");
     digest.update(context.network);
@@ -69,6 +74,7 @@ fn key_with_context(context: Context, parent: Id, block: BlockContext, entries: 
     }
     digest.update((entries.len() as u64).to_le_bytes());
     for entry in entries {
+        let entry = entry.as_ref();
         digest.update((entry.len() as u64).to_le_bytes());
         digest.update(entry);
     }
@@ -106,12 +112,28 @@ impl CandidateCache {
     ) -> Option<PreparedCheckpoint> {
         self.get_with_context(ledger, BlockContext { height, time: None }, entries)
     }
-    pub(crate) fn get_with_context(
+    pub(crate) fn contains_with_context<T: AsRef<[u8]>>(
         &mut self,
         ledger: &Ledger,
         block: BlockContext,
-        entries: &[Vec<u8>],
+        entries: &[T],
+    ) -> bool {
+        self.lookup(ledger, block, entries).is_some()
+    }
+    pub(crate) fn get_with_context<T: AsRef<[u8]>>(
+        &mut self,
+        ledger: &Ledger,
+        block: BlockContext,
+        entries: &[T],
     ) -> Option<PreparedCheckpoint> {
+        self.lookup(ledger, block, entries).cloned()
+    }
+    fn lookup<T: AsRef<[u8]>>(
+        &mut self,
+        ledger: &Ledger,
+        block: BlockContext,
+        entries: &[T],
+    ) -> Option<&PreparedCheckpoint> {
         self.retain_parent(ledger);
         let lookup = key_with_context(ledger.context(), ledger.state_hash(), block, entries);
         let prepared = self
@@ -120,9 +142,15 @@ impl CandidateCache {
             .find(|candidate| {
                 candidate.key == lookup
                     && candidate.prepared.block_context() == block
-                    && candidate.prepared.entries() == entries
+                    && candidate.prepared.entries().len() == entries.len()
+                    && candidate
+                        .prepared
+                        .entries()
+                        .iter()
+                        .zip(entries)
+                        .all(|(stored, requested)| stored.as_slice() == requested.as_ref())
             })
-            .map(|candidate| candidate.prepared.clone());
+            .map(|candidate| &candidate.prepared);
         crate::callback_metrics::candidate_lookup(prepared.is_some());
         prepared
     }
@@ -278,6 +306,30 @@ mod tests {
         };
         let entries = vec![vec![1, 2], vec![3]];
         let a = key(context, [4; 32], 8, &entries);
+        let borrowed = entries
+            .iter()
+            .cloned()
+            .map(prost::bytes::Bytes::from)
+            .collect::<Vec<_>>();
+        let block = BlockContext {
+            height: 8,
+            time: None,
+        };
+        assert_eq!(a, key_with_context(context, [4; 32], block, &borrowed));
+        assert_ne!(a, key(context, [4; 32], 8, &[vec![1, 2], vec![4]]));
+        for changed in [
+            Context {
+                network: [9; 32],
+                ..context
+            },
+            Context {
+                config: [9; 32],
+                ..context
+            },
+        ] {
+            assert_ne!(a, key_with_context(changed, [4; 32], block, &borrowed));
+        }
+
         assert_ne!(a, key(context, [5; 32], 8, &entries));
         assert_ne!(a, key(context, [4; 32], 9, &entries));
         assert_ne!(a, key(context, [4; 32], 8, &[vec![1], vec![2, 3]]));

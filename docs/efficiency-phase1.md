@@ -25,6 +25,35 @@ multiplication-overflow coverage was added and unrelated formatting reverted.
 Changed code was rustfmt-formatted; pre-existing unrelated format differences
 were preserved. `git diff --check` passed. Network/benchmark campaigns NOT_RUN.
 
+## P1.2 — borrowed proposal lookup
+
+P1.2-C / P1.2-D / P1.2-E: PASS. The shared cache lookup accepts
+borrowed request Bytes, preserves the hash domain and framing, exact ordered
+comparison, context/time/parent checks, retention and accounting. ProcessProposal
+uses a match-only lookup; FinalizeBlock consults the durable record first and
+clones the shared preparation only to stage it. A cache hit removes the outer
+entry vector and one payload copy per transaction; Process also avoids the
+preparation clone. This does not claim removal of a previous deep Arc payload copy.
+
+Coverage composes the 3 existing cache/binding/charge tests, retained genuine
+Legacy/PNDR public fixtures for proposal hit/cold/reject, the stale-parent test,
+and one freshly generated genuine recovery Seal for real durable warm/cold
+Finalize/Commit, exact repeat and conflicting replay before/after Commit.
+Fresh writer identities and original histories remain in the private evidence
+directory; no network services or S28 state are used. Fixtures are hash-checked
+by the existing loader. This is component coverage, not a single network run.
+
+`p1.2-cache`, `p1.2-callbacks-fixed`, and `p1.2-stale` logs/JSON record
+3 + 2 + 1 passing tests, zero failures/ignored in the selected runs. ABCI
+used `pndr-local-network-candidate`, locked dependencies, test profile.
+The two callback tests were explicitly selected with `--ignored`.
+
+Independent read-only review found no material production or test issue.
+Initial new-test compilation failed on an ambiguous Bytes conversion; explicit
+Bytes construction fixed it. Failure retained as `p1.2-callbacks.{json,log}`.
+The frozen baseline emits existing unused/dead-code warnings; no unrelated
+repairs were made. Changed-file rustfmt and diff whitespace checks passed.
+
 ## Integration
 
 Retain this branch and evidence. After S28 finishes, start a separate integration
