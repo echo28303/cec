@@ -54,6 +54,36 @@ Bytes construction fixed it. Failure retained as `p1.2-callbacks.{json,log}`.
 The frozen baseline emits existing unused/dead-code warnings; no unrelated
 repairs were made. Changed-file rustfmt and diff whitespace checks passed.
 
+## P1.3 — checked journal lengths
+
+P1.3-C / P1.3-Q / P1.3-E: PASS. `CheckedRecords` owns the
+unchanged final list and its checked size; immutable access prevents stale
+length evidence. Calculation preserves count, family, key, value validation
+order and exact prefix widths/limits. Completion credits, live/init quota
+checks and boundary helpers reuse that size before filesystem-length queries.
+`Guard::prepare` still encodes, appends/decodes and hashes the actual records;
+database write, commit, fsync, replay, cloning and poisoning order are intact.
+
+The 3 codec oracle tests passed (including exact 64 MiB, mixed error order,
+full batch then invalid next family, count bound and all column families).
+Both existing recovery-journal tests and owner-only bounded-codec test passed.
+See `p1.3-codec-final`, `p1.3-growth`, `p1.3-owner-codec` command JSON/logs.
+`p1.3-durable` passed the extended actual ABCI durable test (1 test), covering
+initialization, live warm/cold persistence, actual completion-credit report
+intent/signed transitions, authenticated retry and original-state replay. It
+also revalidates the P1.2 durable boundary after the store change. Exact credit
+arithmetic equivalence is established by the codec oracle and reviewed call
+sites; this is not a separate numerical credit measurement.
+Store/ABCI checks use `pndr-local-network-candidate`, locked test profile, single
+thread. Test-only encoder calls remain as independent byte/error oracles.
+
+One size-only full encoding/allocation disappears from every State::apply;
+each corresponding quota projection also stops encoding and revalidating the
+same batch. This includes startup initialization validation/replay consumers.
+The required actual persistence encoding and byte-oracle encodings remain.
+Independent review found no material production or codec-test issue. No crash
+campaign, format migration, or encoded-batch sharing was performed.
+
 ## Integration
 
 Retain this branch and evidence. After S28 finishes, start a separate integration

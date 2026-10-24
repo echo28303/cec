@@ -272,12 +272,12 @@ fn efficiency_phase1_durable_finalize_precedes_cache() {
             ledger.tree().root(),
         )
         .unwrap();
-    let entry = cec_core::recovery_v2::Seal {
+    let seal = cec_core::recovery_v2::Seal {
         context: ledger.context(),
         payment,
-    }
-    .encode_entry()
-    .unwrap();
+    };
+    let seal_id = seal.id().unwrap();
+    let entry = seal.encode_entry().unwrap();
     write_new(&root, "descriptor.json", &raw);
     write_new(&root, "genesis-metadata.json", &artifacts.metadata);
     write_new(&root, "genesis-bundles.bin", &artifacts.bundles);
@@ -287,7 +287,9 @@ fn efficiency_phase1_durable_finalize_precedes_cache() {
         crypto,
     ));
     let mut responses = Vec::new();
+    let mut report_replay = None;
     for (index, (identity, config)) in identities.into_iter().zip(configs).enumerate() {
+        let journal = config.identity.join("cec-continuity.bin");
         let writer = Arc::new(
             DurableWriter::create(
                 config,
@@ -346,10 +348,74 @@ fn efficiency_phase1_durable_finalize_precedes_cache() {
             lookup_delta(&before, 0, 0);
             assert_eq!(writer.status().unwrap().durable_sequence, sequence);
             assert_eq!(app.commit().retain_height, 0);
+            if index == 1 {
+                // Exercise completion-credit accounting through actual durable
+                // ReportIntent and ReportSigned transitions on this clean key.
+                let sequence = writer.status().unwrap().durable_sequence;
+                let journal_before = fs::metadata(&journal).unwrap().len();
+                let report = writer.recovery_report(seal_id).unwrap();
+                assert!(report.candidates.is_empty());
+                writer
+                    .snapshot()
+                    .unwrap()
+                    .validate_recovery_report(
+                        &writer.crypto(),
+                        &seal_id,
+                        &report.report,
+                        &report.candidates,
+                    )
+                    .unwrap();
+                let encoded = report.report.encode().unwrap();
+                let signed_sequence = writer.status().unwrap().durable_sequence;
+                assert_eq!(signed_sequence, sequence.checked_add(2).unwrap());
+                let journal_signed = fs::metadata(&journal).unwrap().len();
+                assert!(journal_signed > journal_before);
+                let repeated = writer.recovery_report(seal_id).unwrap();
+                assert_eq!(repeated, report);
+                assert_eq!(repeated.report.encode().unwrap(), encoded);
+                assert_eq!(writer.status().unwrap().durable_sequence, signed_sequence);
+                assert_eq!(fs::metadata(&journal).unwrap().len(), journal_signed);
+                report_replay = Some((report, signed_sequence, journal_signed));
+            }
         }
         responses.push(response);
     }
     assert!(responses.iter().all(|response| *response == responses[0]));
+    // Reopen the same untouched state after its original writer and application
+    // close. Startup replay must reproduce the exact signed completion report.
+    let (report, sequence, journal_length) = report_replay.unwrap();
+    let replay_config = config(&root, 1);
+    let journal = replay_config.identity.join("cec-continuity.bin");
+    let reopened =
+        DurableWriter::open(replay_config, ledger.clone(), ProfileArtifacts::embedded()).unwrap();
+    assert_eq!(reopened.status().unwrap().durable_sequence, sequence);
+    assert_eq!(fs::metadata(&journal).unwrap().len(), journal_length);
+    let checkpoint = reopened.checkpoint_record(1).unwrap().unwrap();
+    assert!(checkpoint.committed);
+    assert_eq!(checkpoint.entries, vec![entry.clone()]);
+    assert_eq!(
+        checkpoint.state_hash.as_slice(),
+        responses[1].app_hash.as_ref()
+    );
+    let replayed = reopened.recovery_report(seal_id).unwrap();
+    assert_eq!(replayed, report);
+    assert_eq!(
+        replayed.report.encode().unwrap(),
+        report.report.encode().unwrap()
+    );
+    reopened
+        .snapshot()
+        .unwrap()
+        .validate_recovery_report(
+            &reopened.crypto(),
+            &seal_id,
+            &replayed.report,
+            &replayed.candidates,
+        )
+        .unwrap();
+    assert_eq!(reopened.status().unwrap().durable_sequence, sequence);
+    assert_eq!(fs::metadata(&journal).unwrap().len(), journal_length);
+    drop(reopened);
     // Each child reopens its own original history after the parent releases it.
     // A conflict halts that history permanently; no store is reset or retried.
     for case in ["before-commit", "after-commit"] {
@@ -373,6 +439,6 @@ fn efficiency_phase1_durable_finalize_precedes_cache() {
     }
     eprintln!(
         "EFFICIENCY_PHASE1_DURABLE {}",
-        json!({"root":root,"fresh_identities":3,"fresh_recovery_payments":1,"warm_and_cold_nonempty_finalize":"equivalent","durable_repeats_before_and_after_commit":"unchanged response and sequence; no cache lookup","conflicts_before_and_after_commit":"exit78 CHECKPOINT_REPLAY_MISMATCH precedes poisoned cache","network_services":false})
+        json!({"root":root,"fresh_identities":3,"fresh_recovery_payments":1,"warm_and_cold_nonempty_finalize":"equivalent","durable_repeats_before_and_after_commit":"unchanged response and sequence; no cache lookup","recovery_report":"two durable transitions; authenticated exact repeat and original-state replay without sequence/journal growth","conflicts_before_and_after_commit":"exit78 CHECKPOINT_REPLAY_MISMATCH precedes poisoned cache","network_services":false})
     );
 }

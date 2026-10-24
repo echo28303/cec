@@ -1237,7 +1237,7 @@ impl State {
         seq: u64,
         validated: Option<&Validated>,
         metrics: Option<&PerformanceMetrics>,
-    ) -> Result<(Vec<Record>, Option<Outcome>), StoreError> {
+    ) -> Result<(codec::CheckedRecords, Option<Outcome>), StoreError> {
         let replay_validation;
         let checked = if let Some(v) = validated {
             Some(v)
@@ -1708,7 +1708,7 @@ impl State {
         }
         records.push(Record::new("meta", codec::event_key(seq), event.encode()?));
         // Bound the complete atomic batch before touching the guard or database.
-        let encoded_len = codec::encode_records(&records)?.len() as u64;
+        let records = codec::CheckedRecords::new(records)?;
         if self.ledger.descriptor().recovery_v2_enabled() {
             let finishing = match event {
                 Event::ReportIntent(raw) | Event::ReportSigned(raw) => {
@@ -1742,7 +1742,12 @@ impl State {
                 self.recovery_credits.insert(
                     id,
                     credit
-                        .checked_sub(encoded_len.checked_add(190).ok_or(StoreError::Limit)?)
+                        .checked_sub(
+                            records
+                                .encoded_len()
+                                .checked_add(190)
+                                .ok_or(StoreError::Limit)?,
+                        )
                         .ok_or(StoreError::Busy)?,
                 );
             }
@@ -1841,7 +1846,7 @@ fn check_initialization(
         None,
         None,
     )?;
-    if first.records != expected {
+    if first.records.as_slice() != expected.records() {
         return Err(StoreError::Integrity);
     }
     Ok(())
@@ -2013,7 +2018,12 @@ impl Inner {
             let (reference_records, reference_outcome) =
                 reference.apply(crypto, &event, seq, validated, None)?;
             assert_eq!(outcome, reference_outcome);
-            assert_record_equivalence(&records, &reference_records, seq, self.guard.committed_hash);
+            assert_record_equivalence(
+                records.records(),
+                reference_records.records(),
+                seq,
+                self.guard.committed_hash,
+            );
             next.assert_derived_indexes();
             reference.assert_derived_indexes();
         }
@@ -2086,7 +2096,7 @@ impl Inner {
             self.hit(crate::tests::Point::BeforePrepare)?;
             let batch = {
                 let _span = metrics.span(Timing::GuardPrepare);
-                self.guard.prepare(&records)?
+                self.guard.prepare(records.records())?
             };
             #[cfg(test)]
             self.hit(crate::tests::Point::AfterPrepare)?;
@@ -2109,7 +2119,10 @@ impl Inner {
             self.failed = true;
             return Err(e);
         }
-        metrics.add(Counter::DurableRecordsEmitted, records.len() as u64);
+        metrics.add(
+            Counter::DurableRecordsEmitted,
+            records.records().len() as u64,
+        );
         self.state = next;
         if self.state.ledger.descriptor().recovery_enabled()
             && !matches!(event, Event::Halt { .. })
@@ -2372,7 +2385,12 @@ impl DurableWriter {
                 None,
                 None,
             )?;
-            assert_record_equivalence(&records, &reference_records, 1, guard.committed_hash);
+            assert_record_equivalence(
+                records.records(),
+                reference_records.records(),
+                1,
+                guard.committed_hash,
+            );
             initialized.assert_derived_indexes();
             reference.assert_derived_indexes();
         }
@@ -2398,7 +2416,7 @@ impl DurableWriter {
         }
         // Bind the key before creating a database. Recovery may finish only this
         // exact interrupted initialization; it cannot reset an already-used key.
-        let batch = guard.prepare(&records)?;
+        let batch = guard.prepare(records.records())?;
         let mut store = Store::create(&database)?;
         store.write_records(&batch.records, batch.seq, batch.hash)?;
         guard.commit()?;
@@ -2473,7 +2491,7 @@ impl DurableWriter {
         for batch in &guard.batches {
             let event = batch_event(batch)?;
             let (records, _) = state.apply(&crypto, &event, batch.seq, None, None)?;
-            if records != batch.records {
+            if records.records() != batch.records.as_slice() {
                 return Err(StoreError::Integrity);
             }
         }

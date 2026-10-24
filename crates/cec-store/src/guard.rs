@@ -70,10 +70,9 @@ impl Guard {
 
     /// Exact growth for one prepare frame plus its commit frame. Both frames
     /// include their length prefix and checksum; records are already bounded.
-    pub fn projected_len(&self, records: &[Record]) -> Result<u64, StoreError> {
-        let encoded = codec::encode_records(records)?.len() as u64;
+    pub fn projected_len(&self, records: &codec::CheckedRecords) -> Result<u64, StoreError> {
         self.len()?
-            .checked_add(encoded)
+            .checked_add(records.encoded_len())
             .and_then(|length| length.checked_add(190))
             .ok_or(StoreError::Limit)
     }
