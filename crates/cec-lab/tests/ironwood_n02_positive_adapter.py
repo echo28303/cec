@@ -27,7 +27,7 @@ ROOT = Path(__file__).resolve().parents[3]
 PINS = {
     "crates/cec-lab/tests/ironwood_n02_native.py": "cf12e7df912c5fef1e240d280db4c220c3bced587988f7e15b81623cf3a8f00f",
     "scripts/cec-bench-closed-loop.py": "f5fdff4c0acba775b8b5bd7af0fb022416b262d72a33b2778bb55910d0074345",
-    "scripts/cec-bench-concurrent.py": "3b79f8bdcec239192f30692d5fb2e3ce0a32a96415fd146b987fd2d618416db8",
+    "scripts/cec-bench-concurrent.py": "2d7632031c60ef4338201b2cb58c97f9c10dbe8dcf5af969b47491cb606fa3bd",
     "scripts/cec-bench-sequential.py": "0f8f37b336f05f26084872a05238ed385e1484791fc8f29e4c68c400dfe73134",
     "scripts/cec-benchmark-summary.py": "42c41187a686ff386f8ec8470247a7507310e29d478a55b73a2480b21eaada6f",
     "scripts/cec-sequential-drain.py": "4e8376bb355ec72a83beadee1cc345e24b08f9e3b0a914a28bee23d4108e8321",

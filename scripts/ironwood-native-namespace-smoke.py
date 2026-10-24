@@ -35,7 +35,7 @@ REPO = Path('/media/echo/WD4TB1/privacy_coin/cec')
 SELF = Path(__file__).resolve()
 PINS = {
     'cec_checkpoints.py': '3d58d33cc8c0ee276108649a6cb0948e4923b662303904f83fe4cd9b653b3d32',
-    'cec-lab': 'c18f2b4b35230296005707da690566fc63a036779bb801cf578604b22909145b',
+    'cec-lab': '1019ecf7c4d2d3ca000fc27cc3914bc0092d4890b77782a725e9bca591e68663',
     'cec_artifacts.py': 'b01c0eb41dd1c6c3d7a493efb6d9e006f8d9783930231dd62027b230c1a4596e',
     'cec-net-topology.py': '1b4cf72e020f7201b8d086f065336539df1fb3ea1c938f4d69af2022f07b92fb',
     'cec-net-routing.py': '4c430aed5a380acdcdc482ae1a8064b437bafe5eff816813bf9fc40a549418d1',

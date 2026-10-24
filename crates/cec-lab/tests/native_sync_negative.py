@@ -26,7 +26,7 @@ import uuid
 ROOT = Path(os.environ.get('CEC_LAB_REPOSITORY', str(Path(__file__).resolve().parents[3]))).resolve()
 os.environ['CEC_LAB_REPOSITORY'] = str(ROOT)
 sys.dont_write_bytecode = True
-POSITIVE = '16e94c4b35bc1a8b8d4a8cd64112bf07339e2d389b26f209710183c3f80ab513'
+POSITIVE = '8704b283f1877741c9a87af7385b61e288b9b063a95e7b00ca6209990effbfb8'
 PLAN = 'fd4ca0ddc93a42b5d2691f2cf63ae320914cf739d163aeb78c1a46a54bffe182'
 RAM_GUARD = '02e195c7c7c73809277ff6ebbda04a5ac59ef3b06a69301e4788292575f06228'
 _base_path = ROOT / 'crates/cec-lab/tests/native_sync.py'

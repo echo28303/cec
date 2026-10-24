@@ -54,6 +54,8 @@ format: CECCHK1, CECPAY02 and `cec-paged-ledger-v4`. Old JSON checkpoint clients
 and v1/v2/v3 paged stores are unsupported. Replacing executables does not upgrade
 old stores. See [current data formats and cutover](docs/current-data-formats.md)
 for the API/storage contract and preserved recovery guarantees.
+The [Phases 1–4 integration note](docs/efficiency-integration.md) records their
+integration with accepted S28 and the focused checks actually run.
 
 
 ## Roadmap toward testnet

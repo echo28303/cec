@@ -1460,7 +1460,14 @@ where
     F: Fn(Request, Option<String>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ServerResponse> + Send + 'static,
 {
-    serve_profile(address, max_body, max_connections, handler, ConnectionProfile::Default).await
+    serve_profile(
+        address,
+        max_body,
+        max_connections,
+        handler,
+        ConnectionProfile::Default,
+    )
+    .await
 }
 
 /// Select only after the node's explicit local PNDR/genesis admission.
@@ -1475,7 +1482,14 @@ where
     F: Fn(Request, Option<String>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ServerResponse> + Send + 'static,
 {
-    serve_profile(address, max_body, max_connections, handler, ConnectionProfile::GuardedLocal).await
+    serve_profile(
+        address,
+        max_body,
+        max_connections,
+        handler,
+        ConnectionProfile::GuardedLocal,
+    )
+    .await
 }
 
 async fn serve_profile<F, Fut>(
@@ -2342,7 +2356,11 @@ mod tests {
                         let (stream, _) = listener.accept().await.unwrap();
                         let handler = Arc::new(move |_, _| {
                             handler_entered.fetch_add(1, Ordering::SeqCst);
-                            async { ServerResponse::Json(Response::success(serde_json::json!({"guarded":true}))) }
+                            async {
+                                ServerResponse::Json(Response::success(
+                                    serde_json::json!({"guarded":true}),
+                                ))
+                            }
                         });
                         let connection =
                             serve_connection_profile(stream, 128, handler, profile, Instant::now());
@@ -2419,7 +2437,11 @@ mod tests {
                     server_accepted.fetch_add(1, Ordering::SeqCst);
                     let handler = Arc::new(move |_, _| {
                         server_entered.fetch_add(1, Ordering::SeqCst);
-                        async { ServerResponse::Json(Response::success(serde_json::json!({"ready":true}))) }
+                        async {
+                            ServerResponse::Json(Response::success(
+                                serde_json::json!({"ready":true}),
+                            ))
+                        }
                     });
                     serve_connection_profile(
                         stream,
@@ -2609,7 +2631,7 @@ mod tests {
     #[tokio::test]
     async fn explicit_guarded_local_tcp_listener_completes_live_request() {
         let server = serve_guarded_local("127.0.0.1:0".parse().unwrap(), 128, 1, |_, _| async {
-            Response::success(serde_json::json!({"guarded":true}))
+            ServerResponse::Json(Response::success(serde_json::json!({"guarded":true})))
         })
         .await
         .unwrap();

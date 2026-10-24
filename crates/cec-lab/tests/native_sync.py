@@ -24,7 +24,7 @@ import uuid
 ROOT = Path(os.environ.get('CEC_LAB_REPOSITORY', str(Path(__file__).resolve().parents[3]))).resolve()
 os.environ['CEC_LAB_REPOSITORY'] = str(ROOT)
 sys.dont_write_bytecode = True
-DRIVER = 'c18f2b4b35230296005707da690566fc63a036779bb801cf578604b22909145b'
+DRIVER = '1019ecf7c4d2d3ca000fc27cc3914bc0092d4890b77782a725e9bca591e68663'
 COLD = '8f797eaeed98895c945c2214356028f3811a932a43355b0c7fd6f0c0e4f3ecbf'
 OWNERSHIP = 'fe154c72a155595d13bd7331ff58c5b95b442192cf74eb9f6ea37e95feeecd1c'
 COMMANDS = '23e013b192672be5b6e57eba1cd6c047dc0f40fbeb1761a7877368266c7b7b17'

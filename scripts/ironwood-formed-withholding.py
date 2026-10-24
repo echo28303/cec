@@ -52,7 +52,7 @@ F01_INSPECTOR_QUALIFICATION_SHA256 = '04b98c8179dc9d96752518c824a6c5ce1da2e6eae8
 F01_CLIENT_QUALIFICATION_SHA256 = '7a82c353299a6e90764bbe9d5e6b21723d408da506fdfc5e23b4028fd53bb3ec'
 # Exact reviewed and tested source bytes; never learned from runtime input.
 ENTRY_DEPENDENCIES = {
-    'ironwood-native-namespace-smoke.py':'718cd72424f6665c11909ad7282ec66a3e6e91293fd89912cbed0ee202770408',
+    'ironwood-native-namespace-smoke.py':'87e0a1fe37599b483d873fe1f8c5a16888f4d477b61db7463e3f5abf0f60d2ea',
     'cec-formed-withholding-client.py':'ed460f82ef4cae495567fb40e59febb2ffd6f2e46e39405fb08169ed14a531f6',
 }
 S = None

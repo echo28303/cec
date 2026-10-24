@@ -16,7 +16,7 @@ import time
 from unittest.mock import patch
 
 ROOT = Path(__file__).absolute().parents[3]
-CONTROLLER_SHA = '4531a0e8d0280531ddc9a655714fa4027438f902793be8c898812a818acad51a'
+CONTROLLER_SHA = 'bbe83ecbe69cf7d3ed31cfbea936c88c2b8f3a15134bf145dc9f82bd43201c9f'
 sys.dont_write_bytecode = True
 
 

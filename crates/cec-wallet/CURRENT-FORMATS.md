@@ -53,13 +53,13 @@ loopback member endpoint. It uses the ordinary protected outbox and write-time
 release gates; explicit private/Tor selections retain their own fail-closed
 policy. This is local experimental admission, not public-network activation.
 
-The following S28 status records this branch's fixed C01 baseline; the later
-owner-reported S28 PASS commit is recorded in the [Phase 4 handoff](../../docs/efficiency-phase4.md).
-S28 reached nine genuine native participants but did not qualify its payment
-lifecycle. Its selected full-snapshot capacity was insufficient, and its finite
-signed funding horizon expired with both permitted initializations consumed.
-The signed candidate, frames, input lock and histories remain retained. Do not
-restart either context, create a replacement payment or extend its signed terms
-from this guide. See `cec-support/reports/CEC-PNDR/S28/SUMMARY.md` for the contained
-handoff and required owner decision. Public/mainnet admission remains disabled;
-S29 is not ready and `next.execution_authorized=false`.
+S28 completed its retained lifecycle at local native scope N in accepted source
+commit `cb3e39179cdfab6caa47d376031522a11286c932`. Its final scoped report is
+`cec-support/reports/CEC-PNDR/S28/retained-finish-01/attempt-06/SUMMARY.md`;
+earlier contained reports remain historical evidence. The retained run and
+private histories stay paired with their recorded compatible executables.
+
+The [efficiency integration](../../docs/efficiency-integration.md) preserves S28
+behavior while applying the current formats above. Its recovery checks use fresh
+v4 state; source integration does not convert the retained S28 run or authorize
+restarting it. Public/mainnet activation and S29 execution remain unauthorized.

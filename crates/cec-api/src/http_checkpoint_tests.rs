@@ -25,82 +25,97 @@ fn handler(request: Request) -> ServerResponse {
 }
 #[tokio::test]
 async fn checkpoint_operations_ignore_accept_and_always_return_binary() {
-    let server = serve(
-        "127.0.0.1:0".parse().unwrap(),
-        1024,
-        2,
-        |request, _| async move { handler(request) },
-    )
-    .await
-    .unwrap();
-    for accept in [
-        None,
-        Some("application/json"),
-        Some("*/*"),
-        Some("application/vnd.cec.checkpoints.v1+octet-stream;q=0"),
-        Some("invalid; q=broken"),
-    ] {
-        for (height, want) in [
-            (7, None),
-            (8, Some(Code::NotFound)),
-            (0, Some(Code::Malformed)),
+    // Both admitted listener profiles use the sole checkpoint response format.
+    for guarded_local in [false, true] {
+        let server = if guarded_local {
+            serve_guarded_local(
+                "127.0.0.1:0".parse().unwrap(),
+                1024,
+                2,
+                |request, _| async move { handler(request) },
+            )
+            .await
+        } else {
+            serve(
+                "127.0.0.1:0".parse().unwrap(),
+                1024,
+                2,
+                |request, _| async move { handler(request) },
+            )
+            .await
+        }
+        .unwrap();
+        for accept in [
+            None,
+            Some("application/json"),
+            Some("*/*"),
+            Some("application/vnd.cec.checkpoints.v1+octet-stream;q=0"),
+            Some("invalid; q=broken"),
         ] {
-            let stream = TcpStream::connect(server.address).await.unwrap();
-            let (mut sender, connection) =
-                hyper::client::conn::http1::handshake(TokioIo::new(stream))
-                    .await
-                    .unwrap();
-            let _connection = AbortConnection(tokio::spawn(connection));
-            let mut request = hyper::Request::post("/v0")
-                .header("host", "local")
-                .header("connection", "close");
-            if let Some(value) = accept {
-                request = request.header("accept", value);
-            }
-            let request = request
-                .body(Full::new(Bytes::from(
-                    serde_json::to_vec(&Request::GetCheckpoint { height }).unwrap(),
-                )))
-                .unwrap();
-            let response = sender.send_request(request).await.unwrap();
-            checkpoints::validate_response_headers(response.headers()).unwrap();
-            let body = Limited::new(response.into_body(), 1024)
-                .collect()
-                .await
-                .unwrap()
-                .to_bytes();
-            let decoded = checkpoints::decode_response(body, Operation::Get { height }).unwrap();
-            match want {
-                Some(code) => {
-                    assert_eq!(decoded.result, Err(code));
-                    assert_eq!(decoded.body_bytes, 32);
+            for (height, want) in [
+                (7, None),
+                (8, Some(Code::NotFound)),
+                (0, Some(Code::Malformed)),
+            ] {
+                let stream = TcpStream::connect(server.address).await.unwrap();
+                let (mut sender, connection) =
+                    hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                        .await
+                        .unwrap();
+                let _connection = AbortConnection(tokio::spawn(connection));
+                let mut request = hyper::Request::post("/v0")
+                    .header("host", "local")
+                    .header("connection", "close");
+                if let Some(value) = accept {
+                    request = request.header("accept", value);
                 }
-                None => assert_eq!(decoded.result.unwrap(), page()),
+                let request = request
+                    .body(Full::new(Bytes::from(
+                        serde_json::to_vec(&Request::GetCheckpoint { height }).unwrap(),
+                    )))
+                    .unwrap();
+                let response = sender.send_request(request).await.unwrap();
+                checkpoints::validate_response_headers(response.headers()).unwrap();
+                let body = Limited::new(response.into_body(), 1024)
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes();
+                let decoded =
+                    checkpoints::decode_response(body, Operation::Get { height }).unwrap();
+                match want {
+                    Some(code) => {
+                        assert_eq!(decoded.result, Err(code));
+                        assert_eq!(decoded.body_bytes, 32);
+                    }
+                    None => assert_eq!(decoded.result.unwrap(), page()),
+                }
             }
         }
+        let current = post_checkpoints(
+            server.address,
+            &Request::GetCheckpoint { height: 7 },
+            1024,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(current.result.unwrap(), page());
+        let json = post(
+            server.address,
+            &Request::GetNetwork,
+            1024,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap()
+        .into_result()
+        .unwrap();
+        assert_eq!(json["current_json"], true);
+        server.shutdown().await;
     }
-    let current = post_checkpoints(
-        server.address,
-        &Request::GetCheckpoint { height: 7 },
-        1024,
-        Duration::from_secs(2),
-    )
-    .await
-    .unwrap();
-    assert_eq!(current.result.unwrap(), page());
-    let json = post(
-        server.address,
-        &Request::GetNetwork,
-        1024,
-        Duration::from_secs(2),
-    )
-    .await
-    .unwrap()
-    .into_result()
-    .unwrap();
-    assert_eq!(json["current_json"], true);
-    server.shutdown().await;
 }
+
 #[tokio::test]
 async fn checkpoint_bad_media_frames_and_redirect_never_retry() {
     for (headers, body, status) in [
