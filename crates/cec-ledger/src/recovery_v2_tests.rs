@@ -261,6 +261,51 @@ fn genuine_seal_resolve_fold_replay_and_invalidated_survivor() {
     assert_eq!(finished.applied()[&resolve.selected[0]], (2, 0));
     assert_eq!(finished.applied()[&resolve.selected[1]], (2, 1));
     assert_eq!(finished.recovery_controls()[&resolve.id().unwrap()], (2, 0));
+    // Payment rows follow applied-payment order: one Resolve native entry emits
+    // two complete payment rows; the preceding Seal emits none.
+    let paged_dir = std::env::temp_dir().join(format!("cec-phase3-resolve-{}", std::process::id()));
+    std::fs::create_dir(&paged_dir).unwrap();
+    let mut paged = crate::paged_state::PagedLedger::import_genesis(&paged_dir, &initial).unwrap();
+    let seal_page = paged.prepare(&crypto, 1, &[seal_entry.clone()]).unwrap();
+    assert!(seal_page.payments().is_empty());
+    paged.activate(&seal_page).unwrap();
+    let resolve_page = paged.prepare(&crypto, 2, &[entry.clone()]).unwrap();
+    assert_eq!(resolve_page.payments().len(), 2);
+    assert_eq!(resolve_page.state_hash(), prepared.state_hash());
+    paged.activate(&resolve_page).unwrap();
+    for i in 0..2 {
+        let row = paged.payment(i).unwrap();
+        assert_eq!((row.height, row.index), (2, i as u32));
+        assert_eq!(row.tx, resolve.selected[i as usize]);
+        assert_eq!(row.payment, prepared.payments()[i as usize].bytes());
+        assert_eq!(row.first_position, initial.tree_size() + 2 * i);
+    }
+    let mut straddling: serde_json::Value =
+        serde_json::from_slice(&paged.descriptor().encode().unwrap()).unwrap();
+    straddling["payment_binary_from"] = json!(1);
+    let target =
+        crate::paged_state::PagedStateDescriptor::decode(&cj::encode(&straddling).unwrap())
+            .unwrap();
+    let straddle_dir = paged_dir.join("straddle");
+    std::fs::create_dir(&straddle_dir).unwrap();
+    let mut straddle = crate::paged_state::PagedLedger::import_genesis_reconstructing_target(
+        &straddle_dir,
+        &initial,
+        None,
+        None,
+        crate::page_store::ReadAccess::SharedReadOnly,
+        &target,
+    )
+    .unwrap();
+    assert_eq!(straddle.descriptor().payment_binary_from(), None);
+    let seal_page = straddle.prepare(&crypto, 1, &[seal_entry.clone()]).unwrap();
+    straddle.activate(&seal_page).unwrap();
+    assert!(straddle.prepare(&crypto, 2, &[entry.clone()]).is_err());
+    assert_eq!(straddle.height(), 1);
+    drop(straddle);
+    drop(paged);
+    std::fs::remove_dir_all(&paged_dir).unwrap();
+
     assert!(finished.prepare(&crypto, 3, &[entry.clone()]).is_err());
     let mut replay = initial.clone();
     apply(&mut replay, &crypto, vec![seal_entry.clone()]);

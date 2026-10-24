@@ -1,7 +1,7 @@
 //! Paged complete PUBLIC ledger state. Selected descriptors are DATA, not
 //! independently authenticated native history. Only the observer's protected
 //! joint head may supply this state to a wallet's verified replay capability.
-use crate::genesis_import_observation::{measure, GenesisImportObservation, Stage};
+use crate::genesis_import_observation::{GenesisImportObservation, Stage, measure};
 use crate::page_store::{self, Budget, Change, Coverage, Cursor, PageStore, Root};
 use crate::state_view::{
     self, Evaluation, Evaluator, MemoryView, SealData, StateSummary, StateView,
@@ -11,9 +11,9 @@ use crate::{
 };
 use cec_core::{cj, recovery_v2::Disposition};
 use cec_crypto::tree_pages::{
-    PagedCommitmentTree, TreePageDescriptor, TreePageWork, MAX_PAGED_APPEND,
+    MAX_PAGED_APPEND, PagedCommitmentTree, TreePageDescriptor, TreePageWork,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -245,39 +245,31 @@ pub struct UnresolvedSealPage {
 fn unresolved_nf_key(nf: &Id, seal: &Id) -> Vec<u8> {
     [nf.as_slice(), seal.as_slice()].concat()
 }
-fn payment_encode(height: u64, index: u32, first: u64, p: &VerifiedPayment) -> Result<Vec<u8>> {
-    encode(
-        &json!({"schema":"cec-public-payment-v1","height":height,"index":index,"first_position":first,"tx":hex::encode(p.tx_id()),"payment":hex::encode(p.bytes())}),
-    )
+mod payment_row;
+
+#[derive(Clone, Copy)]
+enum PaymentWritePolicy {
+    NormalLazy,
+    ReconstructTargetLayout(Option<u64>),
 }
-fn payment_decode(raw: &[u8], descriptor: &NetworkDescriptor) -> Result<PublicPaymentRow> {
-    let v = decode(raw, 1024 * 1024)?;
-    fields(
-        &v,
-        &[
-            "schema",
-            "height",
-            "index",
-            "first_position",
-            "tx",
-            "payment",
-        ],
-    )?;
-    if v["schema"] != "cec-public-payment-v1" {
-        return corrupt();
+impl PaymentWritePolicy {
+    fn successor(self, prior: Option<u64>, before: u64, after: u64) -> Result<Option<u64>> {
+        if after < before {
+            return corrupt();
+        }
+        match self {
+            Self::NormalLazy => Ok(Some(prior.unwrap_or(before))),
+            Self::ReconstructTargetLayout(None) if prior.is_none() => Ok(None),
+            Self::ReconstructTargetLayout(Some(cutoff)) => {
+                if prior.is_some_and(|value| value != cutoff) || (before < cutoff && cutoff < after)
+                {
+                    return corrupt();
+                }
+                Ok((after >= cutoff).then_some(cutoff))
+            }
+            _ => corrupt(),
+        }
     }
-    let expected_len = descriptor.payment_bytes();
-    let payment = bytes(&v["payment"], expected_len)?;
-    if payment.len() != expected_len {
-        return corrupt();
-    }
-    Ok(PublicPaymentRow {
-        height: number(&v["height"])?,
-        index: u32::try_from(number(&v["index"])?).map_err(|_| LedgerError::PublicStateCorrupt)?,
-        first_position: number(&v["first_position"])?,
-        tx: id(&v["tx"])?,
-        payment,
-    })
 }
 
 #[derive(Clone)]
@@ -292,8 +284,13 @@ pub struct PagedStateDescriptor {
     swap_digest: Option<Id>,
     block_context: crate::BlockContext,
     swap_release_count: u64,
+    payment_binary_from: Option<u64>,
 }
 impl PagedStateDescriptor {
+    /// DATA layout binding; not replay or selection authority.
+    pub fn payment_binary_from(&self) -> Option<u64> {
+        self.payment_binary_from
+    }
     pub fn block_context(&self) -> crate::BlockContext {
         self.block_context
     }
@@ -341,6 +338,13 @@ impl PagedStateDescriptor {
             value["block_context"] = serde_json::to_value(self.block_context)
                 .map_err(|_| LedgerError::PublicStateCorrupt)?;
         }
+        if let Some(cutoff) = self.payment_binary_from {
+            if cutoff > self.summary.applied_count || cutoff > cj::MAX_INTEGER {
+                return corrupt();
+            }
+            value["schema"] = json!("cec-paged-ledger-v3");
+            value["payment_binary_from"] = json!(cutoff);
+        }
         encode(&value)
     }
     pub fn decode(raw: &[u8]) -> Result<Self> {
@@ -368,7 +372,12 @@ impl PagedStateDescriptor {
             "tree",
             "indexes",
         ];
-        let swaps = v["schema"] == "cec-paged-ledger-v2";
+        let binary = v["schema"] == "cec-paged-ledger-v3";
+        if binary {
+            names.push("payment_binary_from");
+        }
+        let swaps =
+            v["schema"] == "cec-paged-ledger-v2" || (binary && v.get("swap_root").is_some());
         if swaps {
             names.extend([
                 "swap_root",
@@ -378,7 +387,7 @@ impl PagedStateDescriptor {
             ]);
         }
         fields(&v, &names)?;
-        if !swaps && v["schema"] != "cec-paged-ledger-v1" {
+        if !binary && !swaps && v["schema"] != "cec-paged-ledger-v1" {
             return corrupt();
         }
         fields(&v["context"], &["network", "config", "profile"])?;
@@ -418,6 +427,11 @@ impl PagedStateDescriptor {
             .try_into()
             .map_err(|_| LedgerError::PublicStateCorrupt)?;
         let result = Self {
+            payment_binary_from: if binary {
+                Some(number(&v["payment_binary_from"])?)
+            } else {
+                None
+            },
             context,
             genesis: id(&v["genesis"])?,
             summary,
@@ -461,7 +475,10 @@ impl PagedStateDescriptor {
     }
     fn check_shape(&self) -> Result<()> {
         let s = self.summary;
-        if s.tree_size != self.tree.len()
+        if self
+            .payment_binary_from
+            .is_some_and(|cutoff| cutoff > s.applied_count || cutoff > cj::MAX_INTEGER)
+            || s.tree_size != self.tree.len()
             || s.root != self.tree.root().map_err(tree_error)?.to_bytes()
             || s.burned > s.issued
             || s.height.checked_add(1) != Some(s.root_count)
@@ -551,6 +568,7 @@ pub struct PagedLedgerWork {
     pub touched_seals_loaded: u64,
 }
 pub struct PagedLedger {
+    payment_write_policy: PaymentWritePolicy,
     directory: PathBuf,
     descriptor: Arc<NetworkDescriptor>,
     head: PagedStateDescriptor,
@@ -565,6 +583,28 @@ pub struct PagedLedger {
     publication_budget: Option<page_store::PublicationBudget>,
 }
 impl PagedLedger {
+    /// Set the reconstruction write layout from the observer's protected target.
+    /// This only changes how future unselected DATA is encoded.
+    pub fn reconstruct_target_layout(&mut self, target: &PagedStateDescriptor) -> Result<()> {
+        target.check_shape()?;
+        if self.head.context != target.context
+            || self.head.genesis != target.genesis
+            || self.head.swap_root.is_some() != target.swap_root.is_some()
+            || self.height() > target.height()
+            || self.head.summary.applied_count > target.summary.applied_count
+        {
+            return corrupt();
+        }
+        match (self.head.payment_binary_from, target.payment_binary_from) {
+            (Some(parent), Some(target)) if parent == target => {}
+            (None, Some(target)) if target >= self.head.summary.applied_count => {}
+            (None, None) => {}
+            _ => return corrupt(),
+        }
+        self.payment_write_policy =
+            PaymentWritePolicy::ReconstructTargetLayout(target.payment_binary_from);
+        Ok(())
+    }
     pub fn set_publication_budget(&mut self, budget: Option<page_store::PublicationBudget>) {
         for store in &mut self.stores {
             store.set_publication_budget(budget.clone());
@@ -710,6 +750,7 @@ impl PagedLedger {
             None,
             None,
             page_store::ReadAccess::SharedReadOnly,
+            PaymentWritePolicy::NormalLazy,
         )
     }
     /// Explicit cold bootstrap/repair from an independently initialized genuine
@@ -748,9 +789,52 @@ impl PagedLedger {
     pub fn import_genesis_reusing_objects_observed_budgeted_with_access(
         directory: &Path,
         ledger: &Ledger,
+        observation: Option<&mut GenesisImportObservation>,
+        publication: Option<page_store::PublicationBudget>,
+        access: page_store::ReadAccess,
+    ) -> Result<Self> {
+        Self::import_genesis_with_policy(
+            directory,
+            ledger,
+            observation,
+            publication,
+            access,
+            PaymentWritePolicy::NormalLazy,
+        )
+    }
+    /// Recompute target-layout DATA from genuine genesis. The descriptor grants
+    /// no replay or selection authority; the observer must authenticate its source.
+    pub fn import_genesis_reconstructing_target(
+        directory: &Path,
+        ledger: &Ledger,
+        observation: Option<&mut GenesisImportObservation>,
+        publication: Option<page_store::PublicationBudget>,
+        access: page_store::ReadAccess,
+        target: &PagedStateDescriptor,
+    ) -> Result<Self> {
+        target.check_shape()?;
+        if target.context != ledger.context()
+            || target.genesis != ledger.genesis_hash()
+            || target.swap_root.is_some() != ledger.descriptor().swaps_enabled()
+        {
+            return corrupt();
+        }
+        Self::import_genesis_with_policy(
+            directory,
+            ledger,
+            observation,
+            publication,
+            access,
+            PaymentWritePolicy::ReconstructTargetLayout(target.payment_binary_from),
+        )
+    }
+    fn import_genesis_with_policy(
+        directory: &Path,
+        ledger: &Ledger,
         mut observation: Option<&mut GenesisImportObservation>,
         publication: Option<page_store::PublicationBudget>,
         access: page_store::ReadAccess,
+        payment_write_policy: PaymentWritePolicy,
     ) -> Result<Self> {
         if let Some(value) = observation.as_deref_mut() {
             value.begin();
@@ -762,6 +846,7 @@ impl PagedLedger {
             observation.as_deref_mut(),
             publication,
             access,
+            payment_write_policy,
         );
         if let Some(value) = observation {
             value.finish(&result);
@@ -775,6 +860,7 @@ impl PagedLedger {
         mut observation: Option<&mut GenesisImportObservation>,
         publication: Option<page_store::PublicationBudget>,
         access: page_store::ReadAccess,
+        payment_write_policy: PaymentWritePolicy,
     ) -> Result<Self> {
         if ledger.height() != 0 {
             return Err(LedgerError::Height);
@@ -896,6 +982,7 @@ impl PagedLedger {
                 None
             };
             let head = PagedStateDescriptor {
+                payment_binary_from: payment_write_policy.successor(None, 0, 0)?,
                 swap_root,
                 swap_release_count: 0,
                 swap_digest,
@@ -909,6 +996,7 @@ impl PagedLedger {
             };
             head.check_shape()?;
             Ok(Self {
+                payment_write_policy,
                 directory: directory.to_path_buf(),
                 descriptor: Arc::new(ledger.descriptor().clone()),
                 head,
@@ -1020,6 +1108,7 @@ impl PagedLedger {
         )
         .map_err(tree_error)?;
         let mut ledger = Self {
+            payment_write_policy: PaymentWritePolicy::NormalLazy,
             directory: directory.to_path_buf(),
             descriptor: Arc::new(descriptor),
             head: head.clone(),
@@ -1202,6 +1291,17 @@ impl PagedLedger {
         let effects = evaluation.effects;
         let mut next = self.head.clone();
         next.block_context = evaluation.block_context;
+        let next_payment_count = base
+            .applied_count
+            .checked_add(
+                u64::try_from(effects.payments.len()).map_err(|_| LedgerError::Arithmetic)?,
+            )
+            .ok_or(LedgerError::Arithmetic)?;
+        next.payment_binary_from = self.payment_write_policy.successor(
+            self.head.payment_binary_from,
+            base.applied_count,
+            next_payment_count,
+        )?;
         if self.descriptor.swaps_enabled() {
             next.swap_digest = Some(crate::swap::swap_digest(self, &effects)?);
             let mut changes = Vec::new();
@@ -1418,7 +1518,14 @@ impl PagedLedger {
             .map(|(i, p)| {
                 Ok(Change::Put(
                     key_u64(base.applied_count + i as u64),
-                    payment_encode(evaluation.height, i as u32, effects.payment_positions[i], p)?,
+                    payment_row::encode(
+                        evaluation.height,
+                        u32::try_from(i).map_err(|_| LedgerError::Arithmetic)?,
+                        effects.payment_positions[i],
+                        p,
+                        next.payment_binary_from
+                            .is_some_and(|cutoff| base.applied_count + i as u64 >= cutoff),
+                    )?,
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -1490,6 +1597,15 @@ impl PagedLedger {
             || self.height().checked_add(1) != Some(prepared.height())
         {
             return Err(LedgerError::Height);
+        }
+        if prepared.next.payment_binary_from
+            != self.payment_write_policy.successor(
+                self.head.payment_binary_from,
+                self.head.summary.applied_count,
+                prepared.next.summary.applied_count,
+            )?
+        {
+            return corrupt();
         }
         let previous_work = self.tree_work()?;
         let opened = PagedCommitmentTree::open_observed_with_access(
@@ -1603,7 +1719,13 @@ impl PagedLedger {
         let raw = self
             .lookup(PAYMENTS, &key_u64(index))?
             .ok_or(LedgerError::PublicStateCorrupt)?;
-        let row = payment_decode(&raw, &self.descriptor)?;
+        let row = payment_row::decode(
+            &raw,
+            &self.descriptor,
+            self.head
+                .payment_binary_from
+                .is_some_and(|cutoff| index >= cutoff),
+        )?;
         if self.descriptor.payment_id(&row.payment)? != row.tx {
             return corrupt();
         }
@@ -1930,6 +2052,7 @@ fn add_tree_work(mut total: TreePageWork, next: TreePageWork) -> Result<TreePage
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod payment_layout_tests;
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     struct Directory(PathBuf);
@@ -2037,10 +2160,12 @@ mod tests {
         .unwrap();
         assert_eq!(expected, rebuilt.descriptor().encode().unwrap());
         assert_eq!(rebuilt.tree_work().unwrap().pages_written, 0);
-        assert!(rebuilt
-            .index_work()
-            .iter()
-            .all(|work| work.object_writes == 0));
+        assert!(
+            rebuilt
+                .index_work()
+                .iter()
+                .all(|work| work.object_writes == 0)
+        );
         assert_eq!(trace.snapshot()["spans"].as_array().unwrap().len(), 13);
     }
     #[test]
@@ -2084,9 +2209,11 @@ mod tests {
         for (nf, tx) in memory.spends() {
             assert_eq!(old_view.spend(nf).unwrap(), Some(*tx));
         }
-        assert!(old_view
-            .root_at(memory.accepted_roots().len() as u64)
-            .is_err());
+        assert!(
+            old_view
+                .root_at(memory.accepted_roots().len() as u64)
+                .is_err()
+        );
         let before_retry = old_view.stores[ROOTS].work();
         let prepared = old_view
             .prepare(&crypto, 1, std::slice::from_ref(&entry))
@@ -2307,7 +2434,7 @@ mod tests {
     fn genuine_v2_seal_resolve_paged_memory_exact_hash_fee_scope_and_raw_proof_reopen() {
         use cec_core::recovery_v2::{Report, Seal};
         use cec_crypto::{
-            generate_spending_key, FullViewingKey, PaymentOutput, Scope, SpendInput, SpendingKey,
+            FullViewingKey, PaymentOutput, Scope, SpendInput, SpendingKey, generate_spending_key,
         };
         use ed25519_dalek::{Signer, SigningKey};
         use libp2p_identity::Keypair;
@@ -2504,11 +2631,13 @@ mod tests {
         paged.activate(&b).unwrap();
         assert!(paged.unresolved_seals(None, 16).unwrap().rows.is_empty());
         for nf in &scope {
-            assert!(paged
-                .unresolved_seals_for_nullifier(nf, None, 16)
-                .unwrap()
-                .rows
-                .is_empty());
+            assert!(
+                paged
+                    .unresolved_seals_for_nullifier(nf, None, 16)
+                    .unwrap()
+                    .rows
+                    .is_empty()
+            );
             assert_eq!(paged.sealed_by(nf).unwrap(), Some(seal_id));
         }
         // Old rooted DATA remains readable; deleting current refs deletes no

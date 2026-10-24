@@ -179,7 +179,140 @@ app hash, Orchard root and tree size. No storage or recovery rule changed.
 The initial formatting check found one changed match arm; final scoped formatting
 passes. All failed logs and public fixture outputs remain retained.
 
-## Remaining sequential unit
+## P3.3: binary payments and exact target reconstruction
 
-P3.3 is NOT_RUN. Final acceptance, exact historical reconstruction, replayable
-patches and integration handoff remain pending all 22 package criteria.
+New payment rows use CECPAY02 with the specified 60-byte little-endian header
+and the complete profile-sized payment. The ordered index key remains big-endian.
+Legacy rows decode and encode exactly. A small canonical metadata skeleton plus
+twice the payment length preserves the old 1 MiB row domain, including CJ integer
+limits, without building a large inner hex string or JSON value for binary rows.
+The outer page-store JSON/hex, namespaces, object limits and hashes remain.
+
+The descriptor gains the strict cec-paged-ledger-v3 shape and
+payment_binary_from. Fresh state uses zero. A normally opened legacy state
+records its selected applied_count at its next genuine checkpoint, including an
+empty checkpoint. It leaves older rows untouched and never moves the cutoff.
+The descriptor selects the row codec by global applied index; readers do not
+sniff or retry another codec. Existing complete-payment verification, transaction
+IDs, checkpoint positions and commitment positions remain required.
+
+A private layout policy carries exact selected-target DATA through common
+genesis import and full replay, cache repair, selected-head recovery, and
+historical prospective recovery. It keeps future cutoffs ephemeral and rejects
+straddling payment intervals. The historical path obtains the authenticated
+target through a scope-checked crate-private OpenedHistoryRecovery accessor.
+It rejects a binary parent reverting to legacy or changing cutoff. No descriptor
+grants replay authority. The existing root-generation exception, all other root,
+shape, schema, cutoff and evidence comparisons, and exact historical finish
+comparisons remain unchanged. Repair restores the original selected descriptor.
+
+The local-fault-tests feature alone exposes two narrow genuine replay helpers:
+one authors fresh historical legacy fixtures; the other proves that wrong layout
+is refused despite matching canonical state and native prefix. Neither accepts
+an operational cutoff or manufactures completion. The wallet test uses original
+keyrings, metadata and notes throughout. Feature defaults, Cargo.lock, crypto
+lock/profile, engine lock and Go modules remain unchanged. Only the existing
+wallet local-fault-tests feature forwards the ABCI local-fault-tests feature.
+
+| Evidence prefix | Selected result | Actual scope |
+| --- | --- | --- |
+| p3.3-ledger-layout-final | 13 PASS | Independent row goldens, exact limit/one-over, strict descriptor shapes, wrong-side/semantic row rejection, cross-policy activation, old-head reopen, genuine ordinary/recovery memory-paged differential, publication fault and owner-read-only behavior |
+| p3.3-control-multiple-payments | 1 PASS | Genuine seal emits zero payments; resolve emits two payments with complete bytes and distinct positions; cutoff straddle refuses |
+| p3.3-wallet-prefix-stable | 1 PASS, three scenarios | Legacy ordinary v1, legacy swap v2 and fresh binary v3; nine signed heights, six payments, six selected-head repairs and six full recoveries; wrong-layout refusal, exact selected metadata/notes, cursor, balances and source binding |
+| p3.3-pndr-paged-final | 1 PASS | Actual PNDR public profile, two genuine payments over two heights, exact memory/paged hashes, complete rows/positions/witnesses, reopen/storage audit and default admission refusal |
+| p3.3-final-native-paged | 1 PASS | Final native pair: genuine full/suffix memory/paged replay, removed old suffix files, exact state/prefix/records |
+| p3.3-final-checkpoint-pair | 1 PASS | Final pair: two consumers times two response formats, exact files and authenticated tamper refusal |
+| p3.2-go-role-preserved-p3.3 | 1 PASS | Go fixture retains strict swap-role refusal and adds the distinct ordinary-role entry point |
+| p3.3-format-check, p3.3-go-format | PASS | Scoped formatting; separate from test counts |
+
+The explicitly selected ignored cases ran. Unrelated filtered tests did not.
+The final PNDR fixture is the retained Efficiency02 public manifest
+0ff988d54b382a7c6904eb2689b6454b8b12c1706d3a3487390462910c43d71f;
+its six file hashes and current profile/crypto/dependency compatibility were
+verified before reuse. It exports no private material and starts no service.
+P3.3-PNDR-PUBLIC-INPUT.json records that applicability. Wallet qualification uses
+fresh owned state under wallet-qualification-03 and immutable test image
+e81b07a1e383c6fc1cb6fa57114ed800abec50d64709f2513155d26d6418d38f.
+All three wallet cases retain original keyrings; keyring copies are zero.
+No provider or network campaign is claimed.
+
+For the same complete 9,257-byte ordinary payment, measured inner rows are
+18,673 bytes legacy and 9,317 bytes binary. Actual page-store record objects are
+37,862 and 19,150 bytes respectively. These are row/object byte measurements,
+not whole-store, latency, TPS or RSS measurements. The legacy writer remains
+necessary for exact historical reconstruction.
+
+Retained P3.3 failures and corrections: the first golden literal contained one
+extra tx-ID byte; an initial layout assertion and candidate assertion compared
+an array with a reference. Corrected focused checks pass. The first wallet run
+used a swap-only signed fixture entry point on an ordinary network and refused
+before replay. A separate strict ordinary-role entry point fixed the fixture.
+The second wallet run's suffix repair correctly refused changed historical
+commit bytes: independently extending the fixture had changed prior terminal
+commit timestamps. The corrected sequence advances one nanosecond per height
+and asserts exact prior block/commit bytes at every extension. No recovery
+comparison was weakened. Failed wallet states and both failed images remain
+retained without reset. Candidate public pages initially landed under Cargo's
+crate working directory; those pages were retained under the ignored evidence
+root, and the maintained test now derives its workspace root explicitly.
+
+## Required blocker and final disposition
+
+P3.3-H is BLOCKED. The current real archive verifier calls
+indexed_store::pndr_native::reconstruct_joint and writes the original wrapping
+identity into a second owner-only scratch keyring. Both publication bootstrap
+and OpenedHistoryRecovery::open invoke that verifier. Executing this required
+archived prospective scenario would violate the goal's explicit instruction
+"No private-key duplication." It has not been executed, no stub substitutes for
+it, and ordinary selected-head recovery is not counted as historical recovery.
+P3.3-H-PREREQUISITE.json records the exact source path and hashes. An owner
+decision is pending: preserve this prohibition and blocker, authorize the
+existing bounded scratch copy only for fresh owned test state, or authorize a
+verifier change that avoids a second keyring. This is a task-constraint conflict,
+not an automatic approval-review rejection or a missing credential request.
+
+All other independent work is retained. P3-FINAL remains BLOCKED by the same
+required historical scenario. Independent per-unit and combined source review
+PASS with no unresolved material code finding; actual reviewer routing metadata
+remains UNKNOWN beyond requested gpt-6.1-sol/High. Source review does not supply
+the missing execution evidence. The exact-size boundary review gap was fixed
+and passed in the final 13-test storage run.
+
+| Criteria | Status |
+| --- | --- |
+| P3-ISO | PASS |
+| P3.1-F, P3.1-C, P3.1-A, P3.1-R, P3.1-I, P3.1-E | PASS |
+| P3.2-F, P3.2-P, P3.2-L, P3.2-V, P3.2-E | PASS |
+| P3.3-F, P3.3-D, P3.3-C, P3.3-R, P3.3-W, P3.3-E | PASS |
+| P3.3-H, P3-FINAL | BLOCKED |
+| P3-REVIEW, P3-HANDOFF | PASS for the reviewed blocked candidate |
+
+Thus 20/22 required criteria pass and 2/22 are blocked. Phase 3 is incomplete
+and not integration-ready. P3.1/P3.2 are completed units; the local P3.3 commit
+preserves implemented, reviewed work with its missing required gate explicit.
+HANDOFF.json, P3.3-RESULTS.json, P3.3-REVIEW.json, patches/ and SHA256SUMS in
+the retained evidence directory bind commits, files, all command results,
+failed attempts, artifact pins and a separate-index exact-tree replay.
+
+Earlier P3.1 transport/node and P3.2 frame/parser/time/quorum/lifecycle evidence
+remains applicable: those production paths and their pinned source inputs did
+not change in P3.3. Native/paged and downloaded checkpoint integration were
+renewed on the final pair. Later additions to the successful frozen wallet
+candidate were test-only assertions/modules, formatting and this report;
+production wallet, reconstruction and row behavior is the same. No predecessor
+failure has been converted into a passing run. Historical exporter/long-campaign
+skips remain explicitly unrun. The final helper is still the distinct immutable
+89f3cd466167a38caacb5a7fa78183136fd61c98b3a6a76197dddb27c1dfcf51
+object paired with observer lock
+de1c1d07144c2391e299653db3cd3ffcc31a739b9586ca25cd06d552888f8044.
+
+The next required action is the bounded P3.3-H constraint decision and genuine
+archived legacy/mixed prospective recovery. There is no permission to integrate
+this blocked candidate. After qualification and after S28 is accepted, a new
+integration workspace must start from S28's actual final main, replay Phase 1,
+Phase 2 and Phase 3 exactly once, preserve both behaviors, build the matching
+observer/Rust pair and rerun affected invalidated checks. Likely overlap areas
+include application/incremental replay, protected history, paged storage,
+wallet history/PNDR callers, HTTP/node checkpoints and observer fixtures/lock.
+The machine handoff records exact observed overlap paths. Main/support/S28 and
+prior phase workspaces remain separate; no push, PR, merge or activation occurs.

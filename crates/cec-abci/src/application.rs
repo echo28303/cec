@@ -853,3 +853,6 @@ mod efficiency_03_tests;
 
 #[cfg(test)]
 mod efficiency_phase1_tests;
+
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+mod efficiency_phase3_tests;

@@ -455,11 +455,15 @@ pub fn begin_history_recovery(
         .continuation()
         .map_err(|_| ReplayError::ProtectedState)?;
     let RestoredPublic {
-        ledger,
+        mut ledger,
         prefix,
         evidence,
         evidence_root,
     } = restore_public(genesis, &data, directory)?;
+    let target = recovery
+        .reconstruction_target()
+        .map_err(|_| ReplayError::ProtectedState)?;
+    ledger.reconstruct_target_layout(&target)?;
     lease.check().map_err(|_| ReplayError::ProtectedState)?;
     let basis = ReplayBasis {
         selection_hash: recovery.source_hash(),
@@ -965,6 +969,62 @@ pub fn bootstrap_with_cancel(
         None,
     )
 }
+
+/// Local compatibility fixture author only. Replays genuine native/common
+/// history from a fresh protected genesis under the historical legacy writer.
+/// No caller supplies a layout, cutoff, ledger, prefix or completion capability.
+#[cfg(feature = "local-fault-tests")]
+pub fn qualification_bootstrap_legacy(
+    genesis: &ApplicationGenesis,
+    head: &OpenedJointHead,
+    directory: &Path,
+    helper: &Path,
+    engine_genesis_file: &Path,
+    blocks_directory: &Path,
+    end_height: u64,
+) -> Result<CompletedReplay, ReplayError> {
+    let deadline = Instant::now() + crate::native::DEFAULT_NATIVE_WAIT;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let initial = bootstrap_with_cancel(
+        genesis,
+        head,
+        directory,
+        helper,
+        engine_genesis_file,
+        blocks_directory,
+        0,
+        cancel.clone(),
+        deadline,
+    )?;
+    let mut value: serde_json::Value = serde_json::from_slice(&initial.paged_descriptor)
+        .map_err(|_| ReplayError::ProtectedState)?;
+    value
+        .as_object_mut()
+        .ok_or(ReplayError::ProtectedState)?
+        .remove("payment_binary_from");
+    value["schema"] = if genesis.ledger().descriptor().swaps_enabled() {
+        "cec-paged-ledger-v2".into()
+    } else {
+        "cec-paged-ledger-v1".into()
+    };
+    let legacy = PagedStateDescriptor::decode(
+        &cec_core::cj::encode(&value).map_err(|_| ReplayError::ProtectedState)?,
+    )?;
+    full_from_genesis_with_target(
+        genesis,
+        directory,
+        helper,
+        engine_genesis_file,
+        blocks_directory,
+        end_height,
+        initial.basis,
+        cancel,
+        deadline,
+        None,
+        head.publication_budget(),
+        Some(&legacy),
+    )
+}
 /// Timing DATA only; this neither creates nor substitutes replay authority.
 pub struct GenesisImportObservation {
     pub started: Instant,
@@ -1045,6 +1105,36 @@ fn full_from_genesis(
     import_observation: Option<&mut Option<GenesisImportObservation>>,
     publication: Option<page_store::PublicationBudget>,
 ) -> Result<CompletedReplay, ReplayError> {
+    full_from_genesis_with_target(
+        genesis,
+        directory,
+        helper,
+        engine_genesis_file,
+        blocks_directory,
+        end_height,
+        basis,
+        cancel,
+        deadline,
+        import_observation,
+        publication,
+        None,
+    )
+}
+
+fn full_from_genesis_with_target(
+    genesis: &ApplicationGenesis,
+    directory: &Path,
+    helper: &Path,
+    engine_genesis_file: &Path,
+    blocks_directory: &Path,
+    end_height: u64,
+    basis: ReplayBasis,
+    cancel: Arc<AtomicBool>,
+    deadline: Instant,
+    import_observation: Option<&mut Option<GenesisImportObservation>>,
+    publication: Option<page_store::PublicationBudget>,
+    target: Option<&PagedStateDescriptor>,
+) -> Result<CompletedReplay, ReplayError> {
     crate::native::check_control(&cancel, deadline)?;
     if end_height > i64::MAX as u64 {
         return Err(ReplayError::Evidence);
@@ -1060,13 +1150,23 @@ fn full_from_genesis(
     let mut cost = import_observation
         .as_ref()
         .map(|_| cec_ledger::genesis_import_observation::GenesisImportObservation::new());
-    let imported = PagedLedger::import_genesis_reusing_objects_observed_budgeted_with_access(
-        directory,
-        genesis.ledger(),
-        cost.as_mut(),
-        publication.clone(),
-        page_read_access(genesis),
-    );
+    let imported = match target {
+        Some(target) => PagedLedger::import_genesis_reconstructing_target(
+            directory,
+            genesis.ledger(),
+            cost.as_mut(),
+            publication.clone(),
+            page_read_access(genesis),
+            target,
+        ),
+        None => PagedLedger::import_genesis_reusing_objects_observed_budgeted_with_access(
+            directory,
+            genesis.ledger(),
+            cost.as_mut(),
+            publication.clone(),
+            page_read_access(genesis),
+        ),
+    };
     if let (Some(observation), Some(started)) = (import_observation, import_started) {
         *observation = Some(GenesisImportObservation {
             started,
@@ -1497,6 +1597,98 @@ impl GuardedRecoveryReplay {
     }
 }
 
+fn retained_reconstruction_target(
+    retained: &joint_head::RetainedReplay,
+) -> Result<PagedStateDescriptor, ReplayError> {
+    if <Id>::from(Sha256::digest(&retained.paged_descriptor)) != retained.paged_descriptor_sha {
+        return Err(ReplayError::ProtectedState);
+    }
+    let target = PagedStateDescriptor::decode(&retained.paged_descriptor)?;
+    if target.height() != retained.height
+        || target.state_hash() != retained.app_hash
+        || target.encode()? != retained.paged_descriptor
+    {
+        return Err(ReplayError::ProtectedState);
+    }
+    Ok(target)
+}
+
+/// Negative compatibility qualification only: execute the same genuine history
+/// using one deliberately wrong representation, then require the unchanged
+/// retained-record comparison to reject it. No result can become a completion.
+#[cfg(feature = "local-fault-tests")]
+pub fn qualification_wrong_layout_refused(
+    genesis: &ApplicationGenesis,
+    head: &OpenedJointHead,
+    directory: &Path,
+    helper: &Path,
+    engine_genesis_file: &Path,
+    blocks_directory: &Path,
+) -> Result<(), ReplayError> {
+    let lease = head
+        .protected_read_lease()
+        .map_err(|_| ReplayError::ProtectedState)?;
+    let retained = head
+        .continuation()
+        .map_err(|_| ReplayError::ProtectedState)?;
+    check_context(genesis, &retained)?;
+    let target = retained_reconstruction_target(&retained)?;
+    let expected_prefix = NativePrefix::from_protected(head, genesis)?;
+    let mut wrong: serde_json::Value =
+        serde_json::from_slice(&target.encode()?).map_err(|_| ReplayError::ProtectedState)?;
+    if target.payment_binary_from() == Some(0) {
+        wrong
+            .as_object_mut()
+            .ok_or(ReplayError::ProtectedState)?
+            .remove("payment_binary_from");
+        wrong["schema"] = if target.swap_root().is_some() {
+            "cec-paged-ledger-v2".into()
+        } else {
+            "cec-paged-ledger-v1".into()
+        };
+    } else {
+        wrong["schema"] = "cec-paged-ledger-v3".into();
+        wrong["payment_binary_from"] = 0.into();
+    }
+    let wrong = PagedStateDescriptor::decode(
+        &cec_core::cj::encode(&wrong).map_err(|_| ReplayError::ProtectedState)?,
+    )?;
+    let basis = ReplayBasis {
+        selection_hash: lease.selection_hash(),
+        public_record_hash: Some(
+            head.public_record_hash()
+                .map_err(|_| ReplayError::ProtectedState)?,
+        ),
+        height: 0,
+        app_hash: genesis.ledger().state_hash(),
+        context: genesis.ledger().context(),
+        genesis_hash: genesis.ledger().genesis_hash(),
+    };
+    let completed = full_from_genesis_with_target(
+        genesis,
+        directory,
+        helper,
+        engine_genesis_file,
+        blocks_directory,
+        retained.height,
+        basis,
+        Arc::new(AtomicBool::new(false)),
+        Instant::now() + crate::native::DEFAULT_NATIVE_WAIT,
+        None,
+        None,
+        Some(&wrong),
+    )?;
+    if completed.app_hash() != retained.app_hash
+        || completed.prefix != expected_prefix
+        || check_repaired_record(&completed, &retained, &expected_prefix).is_ok()
+    {
+        return Err(ReplayError::Evidence);
+    }
+    lease
+        .check_current()
+        .map_err(|_| ReplayError::ProtectedState)
+}
+
 /// Verify recovered owner-authenticated joint DATA against independent genuine
 /// public history. No caller-provided projection or expected replay flag exists.
 pub fn recover_joint_with_cancel(
@@ -1540,7 +1732,9 @@ pub fn recover_joint_with_cancel(
         Ok((lease, retained, expected_prefix, basis))
     })()
     .map_err(|source| recovery_failure(JointRecoveryStage::Basis, source))?;
-    let completed = full_from_genesis(
+    let target = retained_reconstruction_target(&retained)
+        .map_err(|source| recovery_failure(JointRecoveryStage::Basis, source))?;
+    let completed = full_from_genesis_with_target(
         genesis,
         new_public_directory,
         helper,
@@ -1552,6 +1746,7 @@ pub fn recover_joint_with_cancel(
         deadline,
         None,
         head.publication_budget(),
+        Some(&target),
     )
     .map_err(|source| recovery_failure(JointRecoveryStage::FullReplay, source))?;
     let observed = |stage, source| {
@@ -1692,7 +1887,8 @@ fn repair_with_cancel_inner(
         context: genesis.ledger().context(),
         genesis_hash: genesis.ledger().genesis_hash(),
     };
-    let completed = full_from_genesis(
+    let target = retained_reconstruction_target(&retained)?;
+    let completed = full_from_genesis_with_target(
         genesis,
         new_public_directory,
         helper,
@@ -1704,6 +1900,7 @@ fn repair_with_cancel_inner(
         deadline,
         None,
         publication,
+        Some(&target),
     )?;
     let finish = (|| {
         crate::native::check_control(&cancel, deadline)?;
