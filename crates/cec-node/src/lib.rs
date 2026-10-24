@@ -414,7 +414,7 @@ impl Node {
             json!({"tx_id_hex":hex::encode(tx),"status":name,"receipt_b64":if receipt.is_empty(){None}else{Some(cec_api::encode(&receipt))},"checkpoint_height":checkpoint,"last_error":failure}),
         )
     }
-    async fn checkpoint(self: &Arc<Self>, height: u64) -> Result<Value> {
+    async fn checkpoint(self: &Arc<Self>, height: u64) -> Result<engine::Checkpoint> {
         let record = self
             .read(move |node| {
                 let head = node.writer.committed_head().map_err(error::store)?;
@@ -432,9 +432,10 @@ impl Node {
                 Ok(record)
             })
             .await?;
-        let mut value = self.engine.checkpoint(height).await?;
-        value["replay"] = json!({"state_hash_hex":hex::encode(record.state_hash),"root_hex":hex::encode(record.root),"tree_size":record.tree_size,"engine_block_hash_hex":hex::encode(record.engine_block_hash)});
-        Ok(value)
+        self.engine
+            .checkpoint_sized(height)
+            .await?
+            .with_replay(&record)
     }
     async fn operation(
         self: &Arc<Self>,
@@ -496,34 +497,13 @@ impl Node {
                     json!({"tx_id_hex":tx_id_hex,"kind":kind,"artifact_b64":cec_api::encode(&artifact)}),
                 )
             }
-            Request::GetCheckpoint { height } => self.checkpoint(height).await,
+            Request::GetCheckpoint { height } => self.checkpoint(height).await.map(engine::Checkpoint::into_value),
             Request::StreamCheckpoints { from_height, limit } => {
                 if from_height == 0 || limit == 0 || limit > 16 {
                     return Err(Code::Malformed);
                 }
                 let tip = self.read(|node| Ok(node.writer.committed_head().map_err(error::store)?.height)).await?;
-                let mut page = Vec::new();
-                let mut bytes = 0;
-                let mut next = from_height;
-                for _ in 0..limit {
-                    if next > tip {
-                        break;
-                    }
-                    let checkpoint = self.checkpoint(next).await?;
-                    let size = serde_json::to_vec(&checkpoint)
-                        .map_err(|_| Code::Malformed)?
-                        .len();
-                    let Some(total) = engine::checkpoint_page_bytes(bytes, size) else {
-                        if page.is_empty() {
-                            return Err(Code::Busy);
-                        }
-                        break;
-                    };
-                    bytes = total;
-                    page.push(checkpoint);
-                    next = next.checked_add(1).ok_or(Code::Malformed)?;
-                }
-                Ok(json!({"checkpoints":page,"next_height":next,"tip_height":tip}))
+                engine::checkpoint_page(from_height, limit, tip, |height| self.checkpoint(height)).await
             }
             Request::GetHealth => self.read(|node| {
                 // One bounded writer read keeps the retained-payment census,

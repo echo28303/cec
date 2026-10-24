@@ -20,7 +20,8 @@ empty/zero, and addition/multiplication overflow. See `p1.1-final.{json,log}`.
 Pinned base64 0.22.1 STANDARD uses PAD (`GeneralPurposeConfig::new`), canonical
 padding and no nonzero trailing bits. Remove one successful-decode re-encode,
 output String and comparison; encoded/decoded bounds and errors are unchanged.
-Independent read-only Sol/High reviewer found no material issue. Suggested
+Independent read-only review (requested routing: gpt-6.1-sol/High; actual
+unexposed model/effort metadata UNKNOWN) found no material issue. Suggested
 multiplication-overflow coverage was added and unrelated formatting reverted.
 Changed code was rustfmt-formatted; pre-existing unrelated format differences
 were preserved. `git diff --check` passed. Network/benchmark campaigns NOT_RUN.
@@ -83,6 +84,63 @@ same batch. This includes startup initialization validation/replay consumers.
 The required actual persistence encoding and byte-oracle encodings remain.
 Independent review found no material production or codec-test issue. No crash
 campaign, format migration, or encoded-batch sharing was performed.
+
+## P1.4 — exact checkpoint response sizing
+
+P1.4-C / P1.4-P / P1.4-E: PASS. `p1.4-engine-final` records 8 passing
+`engine::` tests on `cec-node` with `pndr-local-network-candidate`; `p1.4-http`
+records 1 passing `cec-api` default-feature exact HTTP-ceiling test. Both use
+locked dependencies and test profile. The HTTP check owns an ephemeral loopback
+listener and shuts it down. No native network campaign was run.
+
+A private checkpoint object carries compact size from a tiny schema skeleton
+plus base64 lengths, then adds exactly the serialized replay-property cost.
+Stream paging consumes the post-replay size; GetCheckpoint returns the same
+public Value. Pre-replay refusal, raw/parsed error order, +1 page accounting,
+partial pages, unconsumed next height, fetch errors after accepted entries,
+height overflow, and final bounded response serialization remain intact.
+Tests compare actual wire bytes and lengths across residues/digit boundaries,
+a 16 MiB nested payload, exact/one-over aggregate pages and the HTTP ceiling.
+Synthetic envelope/page cases are serializer coverage, not payment evidence.
+
+GetCheckpoint removes one whole-payload size-only serialization; streaming
+removes both the pre-replay and post-replay size-only serializations. Base64
+encoding, RPC JSON parsing and the final bounded HTTP serialization remain.
+Review identified and resolved one compatibility issue: public
+`Engine::checkpoint -> Result<Value>` is retained as a facade over the private
+sized method. No public field, dependency or feature default changed.
+
+## Final acceptance and handoff
+
+P1-ISO / P1-FINAL: PASS. All required step criteria passed through the focused
+checks above; this is composed component evidence, not one campaign. P1.3
+reran the affected P1.2 durable integration. Later node-only changes leave the
+other API/cache/store behavior, source and dependencies applicable. Independent
+integrated review found no unresolved material findings. The initial new-test
+compile failure is retained; no unresolved FAIL/BLOCKED criterion remains.
+
+Cargo.lock SHA-256:
+`abd95fad24f0afb005b32a1b9608175fa4d46b2b633f45c32dd1c9926a38a59a`.
+Toolchain: rustc 1.98.1 (48a229cea 2026-09-01). No dependency, crypto profile,
+consensus limit or executable pin changed. Relevant formatting and whitespace
+checks passed; inherited unrelated formatting and unused/dead-code warnings
+were preserved. Broad workspace/all-features, crash/fuzz/native campaigns,
+matched timing/throughput measurements and S28 integration: NOT_RUN.
+
+The retained `.local/efficiency-phase1/HANDOFF.json` binds the final source,
+ordered four commits, source files, evidence applicability, review and process
+status. `patches/` contains the four format-patch files and `SHA256SUMS`.
+The handoff records the exact-tree replay verification result; preserve the
+branch, evidence and fresh private test histories. This document is committed
+with P1.4; final commit IDs and artifact verification live in that handoff.
+
+At discovery S28 was active on main `fe8ba36fa33649ee3b432fa68632f0bb99bea819`
+and support `050d157c9e3478ac1cf46d6ba768b130b9700315`, both dirty. No observed
+committed or dirty source path directly overlapped this patch then; later S28
+work is not inferred from that snapshot. Review likely overlap boundaries in
+`cec-api/src/lib.rs`, `cec-abci/src/{application,candidate_cache}.rs`,
+`cec-store/src/{codec,guard,writer}.rs`, and `cec-node/src/{engine,lib}.rs`,
+along with callers/features/configuration when integrating.
 
 ## Integration
 

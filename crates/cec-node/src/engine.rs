@@ -47,6 +47,101 @@ pub(crate) fn checkpoint_page_bytes(current: usize, next: usize) -> Option<usize
         .filter(|bytes| *bytes <= MAX_CHECKPOINT_PAGE_BYTES - CHECKPOINT_METADATA_BYTES)
 }
 
+/// The public checkpoint object and its exact compact-JSON size. Fields stay
+/// private so payload mutation cannot invalidate the size used for paging.
+#[derive(Debug)]
+pub(crate) struct Checkpoint {
+    value: Value,
+    encoded_len: usize,
+}
+impl Checkpoint {
+    fn from_rpc(height: u64, block: &[u8], commit: &[u8]) -> Result<Self> {
+        check_block_commit_bytes(block.len(), commit.len())?;
+        for raw in [block, commit] {
+            let v: Value = serde_json::from_slice(raw).map_err(|_| Code::Malformed)?;
+            if !v["error"].is_null() || v["result"].is_null() {
+                return Err(Code::NotFound);
+            }
+        }
+        let block = cec_api::encode(block);
+        let commit = cec_api::encode(commit);
+        // STANDARD base64 contains no JSON escapes. Serialize only the small
+        // schema skeleton; the two actual encoded string lengths are exact.
+        let skeleton = json!({"height":height,"block_json_b64":"","commit_json_b64":""});
+        let encoded_len = serde_json::to_vec(&skeleton)
+            .map_err(|_| Code::Malformed)?
+            .len()
+            .checked_add(block.len())
+            .and_then(|n| n.checked_add(commit.len()))
+            .ok_or(Code::Malformed)?;
+        let value = json!({"height":height,"block_json_b64":block,"commit_json_b64":commit});
+        // This is deliberately the pre-replay gate, after RPC JSON validation.
+        checkpoint_page_bytes(0, encoded_len).ok_or(Code::Busy)?;
+        Ok(Self { value, encoded_len })
+    }
+
+    pub(crate) fn with_replay(mut self, record: &cec_store::CheckpointRecord) -> Result<Self> {
+        if self.value.get("replay").is_some() {
+            return Err(Code::Malformed);
+        }
+        let mut property = json!({"replay":{"state_hash_hex":hex::encode(record.state_hash),"root_hex":hex::encode(record.root),"tree_size":record.tree_size,"engine_block_hash_hex":hex::encode(record.engine_block_hash)}});
+        // Replace the tiny property's outer braces with the single comma that
+        // joins it to the existing nonempty checkpoint object.
+        let added = serde_json::to_vec(&property)
+            .map_err(|_| Code::Malformed)?
+            .len()
+            .checked_sub(2)
+            .and_then(|n| n.checked_add(1))
+            .ok_or(Code::Malformed)?;
+        self.encoded_len = self.encoded_len.checked_add(added).ok_or(Code::Malformed)?;
+        self.value["replay"] = property["replay"].take();
+        Ok(self)
+    }
+    pub(crate) fn encoded_len(&self) -> usize {
+        self.encoded_len
+    }
+    pub(crate) fn into_value(self) -> Value {
+        self.value
+    }
+}
+
+/// Assemble the existing bounded page with an injectable checkpoint fetch.
+/// Fetch errors propagate even after accepted entries; only aggregate overflow
+/// returns a partial page with its next checkpoint still unconsumed.
+pub(crate) async fn checkpoint_page<F, Fut>(
+    from_height: u64,
+    limit: u16,
+    tip: u64,
+    mut fetch: F,
+) -> Result<Value>
+where
+    F: FnMut(u64) -> Fut,
+    Fut: std::future::Future<Output = Result<Checkpoint>>,
+{
+    if from_height == 0 || limit == 0 || limit > 16 {
+        return Err(Code::Malformed);
+    }
+    let mut page = Vec::new();
+    let mut bytes = 0;
+    let mut next = from_height;
+    for _ in 0..limit {
+        if next > tip {
+            break;
+        }
+        let checkpoint = fetch(next).await?;
+        let Some(total) = checkpoint_page_bytes(bytes, checkpoint.encoded_len()) else {
+            if page.is_empty() {
+                return Err(Code::Busy);
+            }
+            break;
+        };
+        bytes = total;
+        page.push(checkpoint.into_value());
+        next = next.checked_add(1).ok_or(Code::Malformed)?;
+    }
+    Ok(json!({"checkpoints":page,"next_height":next,"tip_height":tip}))
+}
+
 #[derive(Clone)]
 pub struct Engine {
     pub address: SocketAddr,
@@ -104,6 +199,11 @@ impl Engine {
         ))
     }
     pub async fn checkpoint(&self, height: u64) -> Result<Value> {
+        self.checkpoint_sized(height)
+            .await
+            .map(Checkpoint::into_value)
+    }
+    pub(crate) async fn checkpoint_sized(&self, height: u64) -> Result<Checkpoint> {
         if height == 0 {
             return Err(Code::Malformed);
         }
@@ -113,19 +213,7 @@ impl Engine {
         let commit = self
             .raw("commit", json!({"height":height.to_string()}))
             .await?;
-        check_block_commit_bytes(block.len(), commit.len())?;
-        for raw in [&block, &commit] {
-            let v: Value = serde_json::from_slice(raw).map_err(|_| Code::Malformed)?;
-            if !v["error"].is_null() || v["result"].is_null() {
-                return Err(Code::NotFound);
-            }
-        }
-        let checkpoint = json!({"height":height,"block_json_b64":cec_api::encode(&block),"commit_json_b64":cec_api::encode(&commit)});
-        let size = serde_json::to_vec(&checkpoint)
-            .map_err(|_| Code::Malformed)?
-            .len();
-        checkpoint_page_bytes(0, size).ok_or(Code::Busy)?;
-        Ok(checkpoint)
+        Checkpoint::from_rpc(height, &block, &commit)
     }
 }
 
@@ -201,8 +289,29 @@ mod tests {
                 .unwrap();
         assert!(block.len() < rpc_response_bytes(32 * 1024 * 1024).unwrap());
         check_block_commit_bytes(block.len(), commit.len()).unwrap();
-        let checkpoint = json!({"height":1,"block_json_b64":cec_api::encode(&block),"commit_json_b64":cec_api::encode(&commit),"replay":{"state_hash_hex":"00".repeat(32),"root_hex":"00".repeat(32),"tree_size":1000,"engine_block_hash_hex":"00".repeat(32)}});
-        let serialized = serde_json::to_vec(&checkpoint).unwrap();
+        let checkpoint = Checkpoint::from_rpc(1, &block, &commit).unwrap();
+        assert_eq!(
+            checkpoint.encoded_len(),
+            serde_json::to_vec(&checkpoint.value).unwrap().len()
+        );
+        let checkpoint = checkpoint
+            .with_replay(&cec_store::CheckpointRecord {
+                height: 1,
+                time: None,
+                input_hash: [0; 32],
+                previous_hash: [0; 32],
+                state_hash: [0; 32],
+                root: [0; 32],
+                history: [0; 32],
+                tree_size: 1000,
+                engine_block_hash: [0; 32],
+                entries: vec![],
+                committed: true,
+            })
+            .unwrap();
+        let serialized = serde_json::to_vec(&checkpoint.value).unwrap();
+        assert_eq!(checkpoint.encoded_len(), serialized.len());
+        let checkpoint = checkpoint.into_value();
         assert!(serialized.len() > 28 * 1024 * 1024);
         checkpoint_page_bytes(0, serialized.len()).unwrap();
         let page = json!({"checkpoints":[checkpoint],"next_height":2,"tip_height":1});
@@ -250,3 +359,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod checkpoint_tests;
