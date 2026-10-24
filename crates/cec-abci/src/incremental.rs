@@ -593,6 +593,103 @@ pub fn begin_suffix(
     Ok(start)
 }
 
+/// Historical fixture author: preserve an actual authenticated legacy parent's
+/// layout while the normal native/common suffix evaluator creates the target.
+/// No caller-supplied descriptor, cutoff or completion capability is accepted.
+#[cfg(feature = "local-fault-tests")]
+pub fn qualification_legacy_suffix(
+    genesis: &ApplicationGenesis,
+    head: &OpenedJointHead,
+    directory: &Path,
+) -> Result<ReplayStart, ReplayError> {
+    let mut start = begin_suffix(genesis, head, directory)?;
+    let parent = start.ledger.descriptor();
+    if parent.payment_binary_from().is_some() {
+        return Err(ReplayError::ProtectedState);
+    }
+    start.ledger.reconstruct_target_layout(&parent)?;
+    Ok(start)
+}
+
+/// Fixed negative layouts for genuine historical qualification only. These
+/// deliberately wrong DATA choices still require native replay and cannot
+/// bypass historical finish or install any target.
+#[cfg(feature = "local-fault-tests")]
+#[derive(Clone, Copy)]
+pub enum QualificationHistoryLayout {
+    ParentDefault,
+    Legacy,
+    EarlierCutoff,
+    MovedCutoff,
+}
+
+#[cfg(feature = "local-fault-tests")]
+pub fn qualification_history_wrong_layout(
+    genesis: &ApplicationGenesis,
+    recovery: &joint_head::OpenedHistoryRecovery,
+    directory: &Path,
+    layout: QualificationHistoryLayout,
+) -> Result<ReplayStart, ReplayError> {
+    // Authenticate and check the actual target and scope before faulting only
+    // the unselected replay writer. The retained parent/intent stay unchanged.
+    let mut start = begin_history_recovery(genesis, recovery, directory)?;
+    if matches!(layout, QualificationHistoryLayout::ParentDefault) {
+        let parent = start.ledger.descriptor();
+        start.ledger = open_from_genesis(directory, genesis, &parent)?;
+        return Ok(start);
+    }
+    let target = recovery
+        .reconstruction_target()
+        .map_err(|_| ReplayError::ProtectedState)?;
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&target.encode()?).map_err(|_| ReplayError::ProtectedState)?;
+    match layout {
+        QualificationHistoryLayout::Legacy => {
+            value
+                .as_object_mut()
+                .ok_or(ReplayError::ProtectedState)?
+                .remove("payment_binary_from");
+            value["schema"] = if value.get("swap_root").is_some() {
+                "cec-paged-ledger-v2".into()
+            } else {
+                "cec-paged-ledger-v1".into()
+            };
+        }
+        QualificationHistoryLayout::EarlierCutoff => {
+            let cutoff = target
+                .payment_binary_from()
+                .ok_or(ReplayError::ProtectedState)?;
+            value["payment_binary_from"] = cutoff
+                .checked_sub(1)
+                .ok_or(ReplayError::ProtectedState)?
+                .into();
+        }
+        QualificationHistoryLayout::MovedCutoff => {
+            let cutoff = target
+                .payment_binary_from()
+                .ok_or(ReplayError::ProtectedState)?;
+            let count = value["applied_count"]
+                .as_u64()
+                .ok_or(ReplayError::ProtectedState)?;
+            if count <= cutoff {
+                return Err(ReplayError::ProtectedState);
+            }
+            value["payment_binary_from"] = count.into();
+        }
+        QualificationHistoryLayout::ParentDefault => unreachable!(),
+    }
+    let wrong = PagedStateDescriptor::decode(
+        &cec_core::cj::encode(&value).map_err(|_| ReplayError::ProtectedState)?,
+    )?;
+    start.ledger.reconstruct_target_layout(&wrong)?;
+    recovery
+        .read_lease()
+        .map_err(|_| ReplayError::ProtectedState)?
+        .check()
+        .map_err(|_| ReplayError::ProtectedState)?;
+    Ok(start)
+}
+
 /// An unselected completed replay. Only the observer can construct this seal;
 /// joint_head must bind its durable complete roots before selecting a candidate.
 /// It intentionally has no Clone, Deserialize, public trusted-root constructor,

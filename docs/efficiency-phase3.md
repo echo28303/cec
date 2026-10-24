@@ -206,11 +206,12 @@ grants replay authority. The existing root-generation exception, all other root,
 shape, schema, cutoff and evidence comparisons, and exact historical finish
 comparisons remain unchanged. Repair restores the original selected descriptor.
 
-The local-fault-tests feature alone exposes two narrow genuine replay helpers:
-one authors fresh historical legacy fixtures; the other proves that wrong layout
-is refused despite matching canonical state and native prefix. Neither accepts
-an operational cutoff or manufactures completion. The wallet test uses original
-keyrings, metadata and notes throughout. Feature defaults, Cargo.lock, crypto
+The local-fault-tests helpers author fresh legacy DATA and exercise genuine
+replay with deliberately wrong layout choices. The continuation adds fixed
+legacy-suffix and historical-negative choices; no helper accepts an operational
+cutoff, manufactures completion or selects an unverified target. Wallet-only
+initialization and negative-finish adapters are additionally cfg(test). Ordinary
+repair tests retain original keyrings, metadata and notes throughout. Feature defaults, Cargo.lock, crypto
 lock/profile, engine lock and Go modules remain unchanged. Only the existing
 wallet local-fault-tests feature forwards the ABCI local-fault-tests feature.
 
@@ -256,63 +257,112 @@ retained without reset. Candidate public pages initially landed under Cargo's
 crate working directory; those pages were retained under the ignored evidence
 root, and the maintained test now derives its workspace root explicitly.
 
-## Required blocker and final disposition
+## Historical continuation and final disposition
 
-P3.3-H is BLOCKED. The current real archive verifier calls
-indexed_store::pndr_native::reconstruct_joint and writes the original wrapping
-identity into a second owner-only scratch keyring. Both publication bootstrap
-and OpenedHistoryRecovery::open invoke that verifier. Executing this required
-archived prospective scenario would violate the goal's explicit instruction
-"No private-key duplication." It has not been executed, no stub substitutes for
-it, and ordinary selected-head recovery is not counted as historical recovery.
-P3.3-H-PREREQUISITE.json records the exact source path and hashes. An owner
-decision is pending: preserve this prohibition and blocker, authorize the
-existing bounded scratch copy only for fresh owned test state, or authorize a
-verifier change that avoids a second keyring. This is a task-constraint conflict,
-not an automatic approval-review rejection or a missing credential request.
+The original handoff at `d649cff54e5a1cd5d38026fa3f29f59c712deb60` recorded
+20/22 PASS and P3.3-H/P3-FINAL BLOCKED by the former private-key-duplication
+prohibition. `HANDOFF.json`, `P3.3-H-PREREQUISITE.json`, original results, patches
+and checksums remain unchanged. The retained continuation instruction explicitly
+authorizes the real pinned verifier's guarded scratch restoration for fresh
+owned Phase 3 fixtures. `C01-BASE.json` binds that authorization and predecessor.
+No active, S28, production or real-fund material is used.
 
-All other independent work is retained. P3-FINAL remains BLOCKED by the same
-required historical scenario. Independent per-unit and combined source review
-PASS with no unresolved material code finding; actual reviewer routing metadata
-remains UNKNOWN beyond requested gpt-6.1-sol/High. Source review does not supply
-the missing execution evidence. The exact-size boundary review gap was fixed
-and passed in the final 13-test storage run.
+P3.3-H now passes a separate genuine archived prospective recovery test. Three
+fresh actual PNDR public-profile scenarios use two payments at two signed heights
+each: legacy parent/legacy target, legacy parent/mixed target with cutoff one,
+and binary parent/binary target with cutoff zero. The same original protected
+wallet remains selected at height one while the actual provider publication
+commits height two and the injected fault occurs before local selection.
+Recovery replays genuine native history, stages through the maintained PNDR
+public-effects importer, and reproduces exact authenticated target head and all
+metadata bytes, canonical app hash, complete payment rows, positions and cursor.
+It reuses the original retained publication without appending a third certificate.
+
+Six negative cases cover normal parent policy incorrectly upgrading a legacy
+target, legacy layout for a mixed target, earlier and moved cutoffs, and prohibited
+binary-parent-to-legacy or moved-cutoff transitions. Three reject before replay
+on parent/target inconsistency; three perform genuine replay with matching
+canonical state/native prefix and fail the unchanged exact historical finish.
+Every negative preserves the selected parent and original target publication.
+Fresh external recipients ensure this public-effects history does not require
+new private receive records. The earlier self-payment scan/repair tests remain
+separate evidence. Providers are two fresh Ed25519-signed in-memory component
+fixtures; durable provider and network campaigns are NOT_RUN.
+
+| Continuation evidence | Actual result |
+| --- | --- |
+| p3.3-h-pndr-complete | 1 explicitly selected ignored test PASS; 3 scenarios, 6 genuine PNDR payments, 6 negative cases; 0 failures, 0 ignored selected, 516 filtered |
+| p3.3-h-pndr-helper-roles | 2 PASS: strict candidate descriptor/profile and receipt framing role checks |
+| p3.3-h-verifier-build, p3.3-h-pndr-wallet-bound, p3.3-h-pndr-wrapper-build-fixed | Locked native verifier, candidate libtest and fixture-author builds PASS |
+| p3.3-h-format and final scoped diff/Go format | PASS |
+| C01-QUARANTINE-INVENTORY / C01-QUARANTINE-RETIREMENT | Real copies audited and exact disposable scratch retired; original state retained |
+| C01-REVIEW | Independent Rust, Go, historical evidence and cleanup review PASS; no remaining material finding |
+
+The final historical libtest image is
+`2e5812c22944691362f1879305e6e5f9abc3881d819640180d529b8679582d94`;
+the distinct strict PNDR fixture-author image is
+`143f13a3f403fb62249e23611ad974fd4547f4b53175ab9f82e3b3ab2322ec22`.
+The real archive verifier is
+`082db5222d8458075867578758290b55bfbe72e64ada87fe5017ea09c87bd9ec`.
+All are independent immutable artifact-store objects with build/source manifests.
+The observer remains
+`89f3cd466167a38caacb5a7fa78183136fd61c98b3a6a76197dddb27c1dfcf51`,
+paired with lock
+`de1c1d07144c2391e299653db3cd3ffcc31a739b9586ca25cd06d552888f8044`.
+The verifier was built from d649cff production sources. Later additions are
+cfg(test), local-fault-tests-only, or Go test roles and are excluded from that
+verifier build. Cargo, cryptographic profile/lock, engine lock, module locks,
+production runtime and observer sources are unchanged. Prior applicable evidence
+is reused; no broad campaign was repeated.
+
+Retained continuation failures: the first fresh history test's provider used a
+domain-separated digest where the native binding requires raw SHA256. The second
+used an ordinary/recovery-v2 fixture with the PNDR-only history importer; the
+unchanged candidate gate correctly refused it. Fresh actual PNDR proofs, candidate
+genesis/native history and the maintained candidate initialization/advance path
+corrected the fixture. Both failed original wallet histories remain intact.
+Two earlier test compile errors and one Go build with the wrong module directory
+also remain recorded. The corrected build uses the existing reviewed module and
+caches with GOPROXY off. No validation/admission/recovery check was weakened.
+
+There were 26 real verifier invocations: 5 in retained failed fixture attempts
+and 21 in the passing test. All children exited successfully and were reaped.
+Each wrote one guarded scratch keyring and one identity-bearing descriptor
+stdout file: 26 plus 26 private identity copies, not zero. All matched their
+original fresh fixture identity. Exact retirement removed those 26 scratch trees
+and 26 stdout files after ownership, permission, inode/link, guard and owned
+process checks. Native restore's internal temporary hard links were fully
+accounted for within each disposable tree; no link reached original state.
+Original wallets, archives, private history, failed attempts, status/stderr and
+command logs remain. Four unrelated host processes deny fd inspection; that
+limitation is recorded, and no claim of a complete system-wide fd census is made.
+Whole-run lab cleanup requires a managed run manifest and does not apply to these
+scratch-only paths; the scoped retention check follows AGENTS.md section 7 and
+reuses maintained ownership checks without fabricating a manifest.
 
 | Criteria | Status |
 | --- | --- |
 | P3-ISO | PASS |
 | P3.1-F, P3.1-C, P3.1-A, P3.1-R, P3.1-I, P3.1-E | PASS |
 | P3.2-F, P3.2-P, P3.2-L, P3.2-V, P3.2-E | PASS |
-| P3.3-F, P3.3-D, P3.3-C, P3.3-R, P3.3-W, P3.3-E | PASS |
-| P3.3-H, P3-FINAL | BLOCKED |
-| P3-REVIEW, P3-HANDOFF | PASS for the reviewed blocked candidate |
+| P3.3-F, P3.3-D, P3.3-C, P3.3-R, P3.3-W, P3.3-H, P3.3-E | PASS |
+| P3-REVIEW, P3-FINAL, P3-HANDOFF | PASS |
 
-Thus 20/22 required criteria pass and 2/22 are blocked. Phase 3 is incomplete
-and not integration-ready. P3.1/P3.2 are completed units; the local P3.3 commit
-preserves implemented, reviewed work with its missing required gate explicit.
-HANDOFF.json, P3.3-RESULTS.json, P3.3-REVIEW.json, patches/ and SHA256SUMS in
-the retained evidence directory bind commits, files, all command results,
-failed attempts, artifact pins and a separate-index exact-tree replay.
+All 22 required criteria pass for this isolated candidate. The new versioned
+`HANDOFF-C01.json`, `P3.3-RESULTS-C01.json`, `PATCH-REPLAY-C01.json`,
+`patches-C01/` and `SHA256SUMS-C01` bind the appended commit, preserved three
+predecessors, exact final tree and separate-index patch replay from Phase 2.
+The prior blocked artifacts stay intact. Reviewer routing is preserved;
+actual unexposed model/effort/service metadata remains UNKNOWN. Qualification
+execution time is not a speedup measurement; prior measured byte reductions
+and structural work-removal claims remain the performance evidence.
 
-Earlier P3.1 transport/node and P3.2 frame/parser/time/quorum/lifecycle evidence
-remains applicable: those production paths and their pinned source inputs did
-not change in P3.3. Native/paged and downloaded checkpoint integration were
-renewed on the final pair. Later additions to the successful frozen wallet
-candidate were test-only assertions/modules, formatting and this report;
-production wallet, reconstruction and row behavior is the same. No predecessor
-failure has been converted into a passing run. Historical exporter/long-campaign
-skips remain explicitly unrun. The final helper is still the distinct immutable
-89f3cd466167a38caacb5a7fa78183136fd61c98b3a6a76197dddb27c1dfcf51
-object paired with observer lock
-de1c1d07144c2391e299653db3cd3ffcc31a739b9586ca25cd06d552888f8044.
-
-The next required action is the bounded P3.3-H constraint decision and genuine
-archived legacy/mixed prospective recovery. There is no permission to integrate
-this blocked candidate. After qualification and after S28 is accepted, a new
-integration workspace must start from S28's actual final main, replay Phase 1,
-Phase 2 and Phase 3 exactly once, preserve both behaviors, build the matching
-observer/Rust pair and rerun affected invalidated checks. Likely overlap areas
-include application/incremental replay, protected history, paged storage,
+The branch and evidence remain local and intact. Integration is a separate
+step after S28 is accepted: start a new integration workspace at its actual
+final main, replay completed Phase 1, Phase 2 and Phase 3 exactly once, preserve
+both behaviors, build the matching observer/Rust pair and rerun invalidated
+checks. A clean merge alone does not establish compatibility. Likely overlap
+areas include application/incremental replay, protected history, paged storage,
 wallet history/PNDR callers, HTTP/node checkpoints and observer fixtures/lock.
-The machine handoff records exact observed overlap paths. Main/support/S28 and
-prior phase workspaces remain separate; no push, PR, merge or activation occurs.
+The machine handoff records observed overlap paths. No push, PR, merge,
+activation or further efficiency phase is authorized here.

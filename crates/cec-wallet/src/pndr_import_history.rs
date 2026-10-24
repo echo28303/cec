@@ -202,6 +202,41 @@ pub(crate) fn create_fresh_local_network(
     )
 }
 
+/// Test-only adapter for genuine native completions with a legacy DATA layout.
+/// Uses the same candidate gate, genesis discovery and public effects staging as
+/// create_fresh_inner; no completion or selected-head check is substituted.
+#[cfg(all(
+    test,
+    feature = "local-fault-tests",
+    feature = "pndr-recovery-candidate"
+))]
+pub(crate) fn qualification_initialize_pndr(
+    mut store: WalletStore,
+    genesis: &ApplicationGenesis,
+    mut completed: CompletedReplay,
+    pages: &Path,
+) -> Result<WalletV2> {
+    let descriptor = genesis.ledger().descriptor();
+    if !descriptor.is_pndr_public_candidate()
+        || descriptor.recovery_enabled()
+        || descriptor.swaps_enabled()
+        || genesis.ledger().height() != 0
+    {
+        return Err(WalletError::Network);
+    }
+    store.begin_initial_scan()?;
+    let seed = store.seed_copy()?;
+    let sk = cec_crypto::SpendingKey::from_zip32_seed(seed.as_ref(), 1, zip32::AccountId::ZERO)
+        .map_err(|_| WalletError::Crypto)?;
+    let fvk = crate::retained_viewing_key(&sk);
+    let mut wallet = WalletV2::from_store(store);
+    wallet.stage_verified_genesis_notes(genesis, &mut completed, &fvk, 0)?;
+    stage_public_effects(&mut wallet.store, genesis, completed, pages)?;
+    VerifiedIncremental::restore(genesis, wallet.store.joint_head()?, pages)
+        .map_err(|_| WalletError::History)?;
+    Ok(wallet)
+}
+
 fn create_fresh_inner(
     wallet_dir: &Path,
     keyring_dir: &Path,
@@ -1039,6 +1074,90 @@ fn reopen_publication_with_history_inner(
         .map_err(|_| WalletError::History)?;
     history_recovery_deadline(deadline)?;
     Ok((WalletV2::from_store(store), view))
+}
+
+/// Negative fixture path only: actual authenticated recovery scope, genuine
+/// native/common replay and private overlay comparison precede unchanged finish.
+#[cfg(all(
+    test,
+    feature = "pndr-recovery-candidate",
+    feature = "local-fault-tests"
+))]
+pub(crate) fn qualification_history_layout_refused(
+    indexed: &Path,
+    keyring: &Path,
+    wallet: Id,
+    genesis: &ApplicationGenesis,
+    paths: &HistoryPaths<'_>,
+    authority: Arc<cec_abci::pndr_publication::Authority>,
+    layout: incremental::QualificationHistoryLayout,
+    reject_before_replay: bool,
+) -> Result<()> {
+    let deadline = Instant::now() + std::time::Duration::from_secs(120);
+    let _scope = cec_abci::pndr_transport::request_deadline_scope(deadline);
+    let c = genesis.ledger().context();
+    let context = Context {
+        network: c.network,
+        config: c.config,
+        profile: c.profile,
+        genesis: genesis.ledger().genesis_hash(),
+    };
+    let recovery = cec_abci::joint_head::OpenedHistoryRecovery::open(
+        keyring,
+        &indexed.join("objects"),
+        context.clone(),
+        wallet,
+        authority,
+    )
+    .map_err(|_| WalletError::JournalRollback)?;
+    let target = recovery
+        .target_snapshot()
+        .map_err(|_| WalletError::JournalRollback)?;
+    let parent = recovery
+        .parent_snapshot()
+        .map_err(|_| WalletError::JournalRollback)?;
+    let target_descriptor = target
+        .metadata_objects
+        .iter()
+        .find_map(|(_, bytes)| cec_ledger::paged_state::PagedStateDescriptor::decode(bytes).ok())
+        .ok_or(WalletError::Artifact)?;
+    let start =
+        incremental::qualification_history_wrong_layout(genesis, &recovery, paths.pages, layout);
+    if reject_before_replay {
+        return match start {
+            Err(cec_abci::observer::ReplayError::Ledger(
+                cec_ledger::LedgerError::PublicStateCorrupt,
+            )) => Ok(()),
+            _ => Err(WalletError::Artifact),
+        };
+    }
+    let completed = start
+        .map_err(|_| WalletError::History)?
+        .replay_with_cancel(
+            genesis,
+            paths.pages,
+            paths.helper,
+            paths.engine_genesis,
+            paths.blocks,
+            target.height,
+            Arc::new(AtomicBool::new(false)),
+            deadline,
+        )
+        .map_err(|_| WalletError::History)?;
+    if completed.source_selection_hash() != <Id>::from(Sha256::digest(&parent.selected_head))
+        || completed.height() != target.height
+        || completed.app_hash() != target_descriptor.state_hash()
+    {
+        return Err(WalletError::History);
+    }
+    let (overlay, target_reader) = IndexedStore::history_overlay_pair(&recovery)?;
+    let mut store = WalletStore::history_overlay_store(overlay)?;
+    let mut completed = stage_public_effect_rows(&mut store, genesis, completed)?;
+    store.finish_history_overlay(&mut completed, target_reader, &context, wallet)?;
+    match recovery.finish(completed) {
+        Err(cec_abci::joint_head::Error::Corrupt) => Ok(()),
+        _ => Err(WalletError::Artifact),
+    }
 }
 
 #[cfg(all(test, feature = "pndr-recovery-candidate"))]

@@ -1,7 +1,12 @@
-//! Owned genuine compatibility history. No service or duplicated keyring.
+//! Owned genuine compatibility history. Ordinary selected-head scenarios retain
+//! one keyring; the historical submodule uses explicitly authorized verifier copies.
 use super::*;
 use crate::{indexed_store::IndexedStore, runtime_daemon::RuntimeEnvironment};
 use cec_ledger::paged_state::PagedStateDescriptor;
+
+#[cfg(feature = "pndr-recovery-candidate")]
+#[path = "runtime_phase3_history_tests.rs"]
+mod history_tests;
 
 fn descriptor(backend: &RuntimeBackend) -> Vec<u8> {
     backend
