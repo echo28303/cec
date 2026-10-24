@@ -102,6 +102,7 @@ fn marker(path: &Path) -> Check {
 }
 fn recipient_services(base: &Path, q: &Path, bob: &Path) -> Check<ServiceSettings> {
     Ok(ServiceSettings {
+        current_local_plan: None,
         archive_codec: ArchiveCodecSettings::J6,
         endpoint_root: q.to_owned(),
         enrollment: pinned(&q.join("enrollment"), 16384)?,
@@ -1677,6 +1678,7 @@ fn diagnose_retained_protection_only() -> Check<RetainedPrepared> {
     let services = checked(
         PndrOwnerServices::new(
             OwnerServiceConfig {
+                current_local_plan: None,
                 archive_codec: ArchiveCodec::J5,
                 owner_root: base.to_path_buf(),
                 original: a.join("original"),

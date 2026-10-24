@@ -33,7 +33,7 @@ use std::{
 use zeroize::Zeroizing;
 
 #[path = "pndr_s18_public_inspection.rs"]
-mod public_inspection;
+pub(super) mod public_inspection;
 
 fn wallet_error(stage: &'static str, error: crate::WalletError) -> &'static str {
     // WalletError is a closed, payload-free enum with fixed Display labels.
@@ -285,6 +285,15 @@ impl Adapter {
         self.f.cases.join(format!("owner-{n}"))
     }
     pub(super) fn hop(&self, h: usize) -> PathBuf {
+        if [
+            "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-01",
+            "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-02",
+        ]
+        .iter()
+        .any(|root| self.providers == Path::new(root))
+        {
+            return self.providers.join(if h == 0 { "p" } else { "q" });
+        }
         if h == 0
             && self
                 .providers
@@ -371,7 +380,7 @@ impl Adapter {
                 .map_err(|_| "S18_LAB_SEED_OPEN")?;
                 need(
                     setup.network == self.f.genesis.ledger().context().network
-                        && setup.profile == self.f.genesis.ledger().context().profile,
+                        && setup.profile == self.f.genesis.ledger().descriptor().base_profile_id(),
                     "S18_LAB_NETWORK",
                 )?;
                 let seed = Zeroizing::new(setup.seed);
@@ -550,7 +559,8 @@ impl Adapter {
                     .map_err(|_| "S18_CONTACT_OWNER_OPEN")?;
                     need(
                         setup.network == self.f.genesis.ledger().context().network
-                            && setup.profile == self.f.genesis.ledger().context().profile,
+                            && setup.profile
+                                == self.f.genesis.ledger().descriptor().base_profile_id(),
                         "S18_CONTACT_SETUP_CONTEXT",
                     )?;
                     Zeroizing::new(setup.seed)

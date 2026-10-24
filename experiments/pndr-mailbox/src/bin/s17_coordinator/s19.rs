@@ -1,5 +1,8 @@
 //! S19 original-enrollment recovery. The kit contains scoped signed service
 //! permissions, never provider signing seeds or ordinary writer credentials.
+fn current_local_path(path: &std::path::Path) -> bool {
+    super::l::is_s26_path(path) || super::l::is_s28_path(path)
+}
 use super::*;
 
 pub(super) const TAG: &[u8] = b"PNDRS19D\x01";
@@ -320,7 +323,7 @@ pub(super) fn load_original_bytes(
     l::need(
         (l::is_s19_path(root) && l::is_s19_path(&backend))
             || (l::is_s23_path(root) && l::is_s23_path(&backend))
-            || (l::is_s26_path(root) && l::is_s26_path(&backend)),
+            || (current_local_path(root) && current_local_path(&backend)),
     )?;
     l::need(raw.len() <= 16 * 1024)?;
     pndr_mailbox::private_root(root)?;
@@ -347,7 +350,7 @@ pub(super) fn load_original_bytes(
     let recipient_pair = checked(w::Pair::parse_for_capacity(r.blob(4096)?, pair.capacity))?;
     l::need(
         pair.original[..128] == recipient_pair.original[..128]
-            && (pair.original != recipient_pair.original || l::is_s26_path(root)),
+            && (pair.original != recipient_pair.original || current_local_path(root)),
     )?;
     let m = Metrics::default();
     let mut services = Vec::new();
@@ -356,7 +359,7 @@ pub(super) fn load_original_bytes(
     for domain in 0..2 {
         domains[domain] = r.array()?;
         services.push(load_sender(&mut r, &pair, domain, &m).inspect_err(|error| {
-            if l::is_s26_path(root) {
+            if current_local_path(root) {
                 eprintln!(
                     "S26_ORIGINAL_KIT_FAIL role=sender domain={domain} class={}",
                     *error as u8
@@ -365,7 +368,7 @@ pub(super) fn load_original_bytes(
         })?);
         recipients.push(
             load_recipient(&mut r, &recipient_pair, domain, &m).inspect_err(|error| {
-                if l::is_s26_path(root) {
+                if current_local_path(root) {
                     eprintln!(
                         "S26_ORIGINAL_KIT_FAIL role=recipient domain={domain} class={}",
                         *error as u8
@@ -594,7 +597,7 @@ fn discover_at(d: &mut Driver, stage: &mut u8) -> Result<Vec<u8>> {
     l::need(
         l::is_s19_path(&d.sender.work)
             || l::is_s23_path(&d.sender.work)
-            || l::is_s26_path(&d.sender.work),
+            || current_local_path(&d.sender.work),
     )?;
     let catalogs = [d.sender.catalog(0)?, d.sender.catalog(1)?];
     *stage = 2;
@@ -624,7 +627,7 @@ fn discover_at(d: &mut Driver, stage: &mut u8) -> Result<Vec<u8>> {
     l::need(!controls.is_empty() && controls.len() <= 64)?;
     // S26 explicitly rebinds imported recovery factors after simulated device
     // loss. Cached owner plaintext must never stand in for opening that factor.
-    let factor_binding = if l::is_s26_path(&d.sender.work) {
+    let factor_binding = if current_local_path(&d.sender.work) {
         let mut binding = Zeroizing::new(Vec::new());
         path_blob(&mut binding, &d.sender.original)?;
         path_blob(&mut binding, &d.owner_backend)?;
@@ -704,7 +707,7 @@ fn discover_at(d: &mut Driver, stage: &mut u8) -> Result<Vec<u8>> {
         let transaction = d.sender.reconcile(&statement, true)?;
         *stage = 8;
         let committed = certificate(&d.sender.pair, &transaction)?;
-        if l::is_s26_path(&d.sender.work) {
+        if current_local_path(&d.sender.work) {
             authenticated_statements.push((
                 committed.records()[4].fields().revision,
                 committed.statement().clone(),
@@ -778,7 +781,7 @@ fn discover_at(d: &mut Driver, stage: &mut u8) -> Result<Vec<u8>> {
         uploads[domain * 2] =
             discovered_upload(&recipient, d.recipient.services[domain].catalog.pin(), now)?;
     }
-    let (copies, serial) = if l::is_s26_path(&d.sender.work) {
+    let (copies, serial) = if current_local_path(&d.sender.work) {
         s26::native_inventory(
             &d.sender.work,
             &d.sender.pair,
@@ -821,7 +824,7 @@ pub(super) fn takeover(d: &mut Driver) -> Result<Vec<u8>> {
     l::need(
         l::is_s19_path(&d.sender.work)
             || l::is_s23_path(&d.sender.work)
-            || l::is_s26_path(&d.sender.work),
+            || current_local_path(&d.sender.work),
     )?;
     let dir = d.sender.work.join("fence");
     l::need(

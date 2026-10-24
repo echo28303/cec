@@ -18,6 +18,43 @@ use sha2::{Digest, Sha256};
 use std::time::Duration;
 use zeroize::{Zeroize, Zeroizing};
 
+/// Both explicitly checked transports enter the same durable release and
+/// write-time authorization gates. A Tor selection never selects loopback.
+pub(crate) enum SubmissionTransport<'a> {
+    Private(&'a crate::private_network::CheckedSelection),
+    #[cfg(feature = "pndr-local-network-candidate")]
+    Local(&'a crate::pndr_owner_runtime::CheckedLocalSelection),
+}
+impl SubmissionTransport<'_> {
+    fn durable_pin(&self) -> &[u8] {
+        match self {
+            Self::Private(selection) => selection.durable_pin(),
+            #[cfg(feature = "pndr-local-network-candidate")]
+            Self::Local(selection) => selection.durable_pin(),
+        }
+    }
+    fn matches_genesis(&self, genesis: &cec_abci::genesis::ApplicationGenesis) -> bool {
+        match self {
+            Self::Private(selection) => selection.matches_genesis(genesis),
+            #[cfg(feature = "pndr-local-network-candidate")]
+            Self::Local(selection) => selection.matches_genesis(genesis),
+        }
+    }
+    fn post_guarded<F: FnMut() -> cec_api::Result<()>>(
+        &self,
+        request: &cec_api::Request,
+        maximum: usize,
+        timeout: Duration,
+        guard: F,
+    ) -> cec_api::Result<cec_api::Response> {
+        match self {
+            Self::Private(selection) => selection.post_guarded(request, maximum, timeout, guard),
+            #[cfg(feature = "pndr-local-network-candidate")]
+            Self::Local(selection) => selection.post_guarded(request, maximum, timeout, guard),
+        }
+    }
+}
+
 pub(crate) enum PndrBegin {
     Proof(PndrProofIntent),
     Retained,
@@ -965,6 +1002,31 @@ impl WalletV2 {
         max_response: usize,
         timeout: Duration,
     ) -> Result<cec_api::Response> {
+        self.pndr_submit_transport(
+            view,
+            genesis,
+            command,
+            protection,
+            archive,
+            native,
+            SubmissionTransport::Private(selection),
+            max_response,
+            timeout,
+        )
+    }
+
+    pub(crate) fn pndr_submit_transport(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        genesis: &cec_abci::genesis::ApplicationGenesis,
+        command: Id,
+        protection: &crate::pndr_send_protection::CheckedProtection,
+        archive: &crate::wallet_store::pndr_recovery::CheckedSenderArchive,
+        native: &cec_abci::pndr_publication::Authority,
+        selection: SubmissionTransport<'_>,
+        max_response: usize,
+        timeout: Duration,
+    ) -> Result<cec_api::Response> {
         if max_response == 0
             || max_response > 64 * 1024 * 1024
             || timeout.is_zero()
@@ -1005,8 +1067,8 @@ impl WalletV2 {
                         cec_api::Code::RecoveryGuarded
                     })
             };
-            // The connector never receives application bytes until SOCKS has
-            // succeeded. GuardedIo invokes this same gate again on every actual
+            // Checked transport never changes policy or endpoint on failure.
+            // Both HTTP implementations invoke this gate again on every actual
             // write, including later writes after backpressure or reply loss.
             selection.post_guarded(&request, max_response, timeout, &mut guard)
         };

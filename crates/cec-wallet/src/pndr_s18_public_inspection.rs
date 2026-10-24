@@ -121,7 +121,7 @@ fn sender_corpus_root(cases: &Path, providers: &Path, h: usize) -> PathBuf {
         cases.to_path_buf()
     }
 }
-pub(super) fn capture_sender(a: &Adapter, r: &mut Receiver, h: usize, command: [u8; 32]) -> Check {
+pub(crate) fn capture_sender(a: &Adapter, r: &mut Receiver, h: usize, command: [u8; 32]) -> Check {
     let policy = if retained_sender_scope(&a.f.cases, &a.providers, h) {
         CorpusPolicy::Retained
     } else {
@@ -315,7 +315,7 @@ fn base64(raw: &[u8]) -> Vec<u8> {
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|v| v == needle)
 }
-fn scan_bytes(raw: &[u8], values: &[Vec<u8>]) -> Check {
+pub(crate) fn scan_bytes(raw: &[u8], values: &[Vec<u8>]) -> Check {
     for value in values {
         for needle in [
             value.clone(),
@@ -332,7 +332,7 @@ fn scan_bytes(raw: &[u8], values: &[Vec<u8>]) -> Check {
     }
     Ok(())
 }
-fn scan_json(value: &serde_json::Value, values: &[Vec<u8>]) -> Check {
+pub(crate) fn scan_json(value: &serde_json::Value, values: &[Vec<u8>]) -> Check {
     match value {
         serde_json::Value::Object(map) => {
             for (key, value) in map {

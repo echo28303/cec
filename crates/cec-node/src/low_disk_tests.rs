@@ -21,7 +21,7 @@ use cec_store::{
     ArtifactKind, CheckpointRecord, CommittedHead, DurableWriter, PendingVote, VoteOutcome,
     WriterConfig, WriterResourceLimits, WriterStatus,
 };
-use cec_wallet::{PaymentRequest, Wallet};
+use cec_wallet::{CurrentWallet, PaymentRequest};
 use libp2p::{Multiaddr, identity, multiaddr::Protocol};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -462,11 +462,31 @@ async fn case(readiness_handoff: bool) -> TestResult {
         assert_eq!(metadata.mode() & 0o077, 0);
         assert_eq!(metadata.uid(), owner()?);
     }
-    let mut sender = Wallet::open(&run.join("wallets/alice"), &run.join("keyrings/alice"))?;
-    let mut recipient = Wallet::open(
-        &run.join("wallets/recipient"),
-        &run.join("keyrings/recipient"),
-    )?;
+    // Fresh lab generation directly initializes the current Joint wallets.
+    // Open their pinned current configurations; never create or convert an old
+    // financial wallet here. Preserve the exact wallet/keyring fixture binding.
+    let open_wallet = |name: &str| -> TestResult<CurrentWallet> {
+        let relative = format!("wallet-configs/{name}.json");
+        let path = immutable(&run, &manifest, &relative, 1024 * 1024)?;
+        let config = private_json(&path, 1024 * 1024)?;
+        assert_eq!(config["wallet_dir"], json!(run.join("wallets").join(name)));
+        assert_eq!(
+            config["keyring_dir"],
+            json!(run.join("keyrings").join(name))
+        );
+        assert_eq!(
+            config["engine_genesis_file"],
+            json!(run.join("engine-genesis.json"))
+        );
+        assert_eq!(
+            config["expected_engine_sha256"],
+            manifest["engine_genesis_sha256"]
+        );
+        assert_eq!(config["expected_config_hash"], manifest["config_hash_hex"]);
+        Ok(CurrentWallet::open(&path)?)
+    };
+    let mut sender = open_wallet("alice")?;
+    let mut recipient = open_wallet("recipient")?;
     sender.initialize_genesis(&crypto, genesis.ledger(), genesis.ledger().genesis_hash())?;
     recipient.initialize_genesis(&crypto, genesis.ledger(), genesis.ledger().genesis_hash())?;
     let request = PaymentRequest::from_address(

@@ -759,6 +759,7 @@ pub fn protect_wallet(
     let required_until = settings.required_until;
     let services = PndrOwnerServices::new(
         OwnerServiceConfig {
+            current_local_plan: settings.current_local_plan.clone(),
             archive_codec: settings.archive_codec.into(),
             owner_root: root.clone(),
             original: settings.original.path,

@@ -76,6 +76,141 @@ pub enum ReleaseSettings {
         maximum_response_bytes: usize,
         timeout_ms: u64,
     },
+    #[cfg(feature = "pndr-local-network-candidate")]
+    Local {
+        authorization: PinnedFile,
+        api_address: String,
+        maximum_response_bytes: usize,
+        timeout_ms: u64,
+    },
+}
+
+/// This is constructed only from a genesis with its checked local permit.
+/// It cannot reinterpret a selected Tor route or accept a caller's allow flag.
+#[cfg(feature = "pndr-local-network-candidate")]
+pub(crate) struct CheckedLocalSelection {
+    context: cec_core::wire::Context,
+    genesis: Id,
+    engine: Id,
+    authorization: Id,
+    address: std::net::SocketAddr,
+    pin: Vec<u8>,
+}
+
+#[cfg(feature = "pndr-local-network-candidate")]
+fn local_api_endpoint(
+    manifest: &serde_json::Value,
+    selected: &str,
+) -> Result<std::net::SocketAddr> {
+    let address: std::net::SocketAddr = selected.parse().map_err(|_| Error::Configuration)?;
+    let nodes = manifest["nodes"].as_array().ok_or(Error::Configuration)?;
+    if !address.ip().is_loopback()
+        || address.port() == 0
+        || address.to_string() != selected
+        || !matches!(nodes.len(), 4 | 9)
+        || nodes
+            .iter()
+            .filter(|node| node["api_address"].as_str() == Some(selected))
+            .count()
+            != 1
+    {
+        return Err(Error::Configuration);
+    }
+    Ok(address)
+}
+
+#[cfg(feature = "pndr-local-network-candidate")]
+fn local_selection_pin(
+    context: cec_core::wire::Context,
+    genesis: Id,
+    engine: Id,
+    authorization: Id,
+    address: std::net::SocketAddr,
+) -> Vec<u8> {
+    let mut pin = b"CEC-PNDR-LOCAL-LOOPBACK-v1\0".to_vec();
+    for binding in [
+        context.network,
+        context.config,
+        context.profile,
+        genesis,
+        engine,
+        authorization,
+    ] {
+        pin.extend_from_slice(&binding);
+    }
+    pin.extend_from_slice(address.to_string().as_bytes());
+    pin
+}
+
+#[cfg(feature = "pndr-local-network-candidate")]
+impl CheckedLocalSelection {
+    fn check(genesis: &ApplicationGenesis, authorization: Id, selected: &str) -> Result<Self> {
+        let permit = genesis
+            .ledger()
+            .descriptor()
+            .local_pndr_authorization()
+            .ok_or(Error::Configuration)?;
+        let raw = cec_core::cj::encode(permit.manifest()).map_err(|_| Error::Configuration)?;
+        if <Id>::from(Sha256::digest(&raw)) != authorization {
+            return Err(Error::ArtifactPin);
+        }
+        let address = local_api_endpoint(permit.manifest(), selected)?;
+        let context = genesis.ledger().context();
+        let genesis_hash = genesis.ledger().genesis_hash();
+        let engine = genesis.engine_sha256();
+        Ok(Self {
+            context,
+            genesis: genesis_hash,
+            engine,
+            authorization,
+            address,
+            pin: local_selection_pin(context, genesis_hash, engine, authorization, address),
+        })
+    }
+    pub(crate) fn durable_pin(&self) -> &[u8] {
+        &self.pin
+    }
+    pub(crate) fn matches_genesis(&self, genesis: &ApplicationGenesis) -> bool {
+        self.context == genesis.ledger().context()
+            && self.genesis == genesis.ledger().genesis_hash()
+            && self.engine == genesis.engine_sha256()
+            && genesis
+                .ledger()
+                .descriptor()
+                .local_pndr_authorization()
+                .is_some_and(|permit| {
+                    cec_core::cj::encode(permit.manifest()).is_ok_and(|raw| {
+                        <Id>::from(Sha256::digest(&raw)) == self.authorization
+                            && local_api_endpoint(permit.manifest(), &self.address.to_string())
+                                .is_ok()
+                    })
+                })
+    }
+    pub(crate) fn post_guarded<F: FnMut() -> cec_api::Result<()>>(
+        &self,
+        request: &cec_api::Request,
+        maximum: usize,
+        timeout: Duration,
+        mut guard: F,
+    ) -> cec_api::Result<cec_api::Response> {
+        if !matches!(request, cec_api::Request::SubmitPayment { .. }) {
+            return Err(cec_api::Code::Malformed);
+        }
+        let deadline = cec_abci::pndr_transport::current_request_deadline();
+        if deadline.is_some_and(|deadline| {
+            deadline
+                .checked_duration_since(Instant::now())
+                .is_none_or(|left| left < timeout)
+        }) {
+            return Err(cec_api::Code::Unavailable);
+        }
+        cec_api::http::post_blocking_guarded(self.address, request, maximum, timeout, || {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Err(cec_api::Code::Unavailable);
+            }
+            guard()
+        })
+    }
 }
 
 /// Archive envelope admission is an explicit local deployment selection.
@@ -104,6 +239,8 @@ impl From<ArchiveCodecSettings> for cec_abci::pndr_transport::ArchiveCodec {
 pub struct ServiceSettings {
     #[serde(default)]
     pub archive_codec: ArchiveCodecSettings,
+    #[serde(default)]
+    pub current_local_plan: Option<PinnedFile>,
     pub endpoint_root: PathBuf,
     pub enrollment: PinnedFile,
     pub writer_context: PinnedFile,
@@ -398,7 +535,34 @@ impl OwnerRuntimeHandle {
             profile: id(&config.expected.profile_hex)?,
             genesis: id(&config.expected.genesis_hex)?,
         };
-        let genesis = Arc::new(
+        let genesis = {
+            let deadline = Instant::now() + Duration::from_secs(config.startup_timeout_seconds);
+            #[cfg(feature = "pndr-local-network-candidate")]
+            if let ReleaseSettings::Local { authorization, .. } = &config.release {
+                let raw =
+                    authorization.private_bytes(cec_ledger::descriptor::MAX_DESCRIPTOR_BYTES)?;
+                ApplicationGenesis::load_pndr_local_candidate_with_cancel(
+                    &helper.path,
+                    &config.engine_genesis.path,
+                    engine_sha,
+                    expected_context.config,
+                    ProfileArtifacts::embedded(),
+                    &raw,
+                    Arc::new(AtomicBool::new(false)),
+                    deadline,
+                )
+            } else {
+                ApplicationGenesis::load_pndr_evaluation_with_cancel(
+                    &helper.path,
+                    &config.engine_genesis.path,
+                    engine_sha,
+                    expected_context.config,
+                    ProfileArtifacts::embedded(),
+                    Arc::new(AtomicBool::new(false)),
+                    deadline,
+                )
+            }
+            #[cfg(not(feature = "pndr-local-network-candidate"))]
             ApplicationGenesis::load_pndr_evaluation_with_cancel(
                 &helper.path,
                 &config.engine_genesis.path,
@@ -406,10 +570,11 @@ impl OwnerRuntimeHandle {
                 expected_context.config,
                 ProfileArtifacts::embedded(),
                 Arc::new(AtomicBool::new(false)),
-                Instant::now() + Duration::from_secs(config.startup_timeout_seconds),
+                deadline,
             )
-            .map_err(|_| Error::Genesis)?,
-        );
+        }
+        .map_err(|_| Error::Genesis)?;
+        let genesis = Arc::new(genesis);
         let context = genesis.ledger().context();
         if context.network != expected_context.network
             || context.config != expected_context.config
@@ -447,6 +612,7 @@ impl OwnerRuntimeHandle {
         let services = Arc::new(
             PndrOwnerServices::new(
                 OwnerServiceConfig {
+                    current_local_plan: service.current_local_plan,
                     archive_codec: service.archive_codec.into(),
                     owner_root: config.owner_root.clone(),
                     original: service.original.private_path(160)?,
@@ -493,6 +659,27 @@ impl OwnerRuntimeHandle {
                 }
                 .map_err(|_| Error::Configuration)?;
                 ReleaseTarget::Private {
+                    selection: Arc::new(checked),
+                    maximum: maximum_response_bytes,
+                    timeout: Duration::from_millis(timeout_ms),
+                }
+            }
+            #[cfg(feature = "pndr-local-network-candidate")]
+            ReleaseSettings::Local {
+                authorization,
+                api_address,
+                maximum_response_bytes,
+                timeout_ms,
+            } => {
+                // Re-read the selected pin after service setup. The admitted
+                // in-memory permit must still match these exact canonical bytes.
+                authorization.private_bytes(cec_ledger::descriptor::MAX_DESCRIPTOR_BYTES)?;
+                let checked = CheckedLocalSelection::check(
+                    &genesis,
+                    id(&authorization.sha256_hex)?,
+                    &api_address,
+                )?;
+                ReleaseTarget::Local {
                     selection: Arc::new(checked),
                     maximum: maximum_response_bytes,
                     timeout: Duration::from_millis(timeout_ms),
@@ -643,6 +830,88 @@ fn finish(report: ActorReport) -> OwnerRuntimeReport {
 #[cfg(test)]
 mod archive_codec_settings_tests {
     use super::*;
+    #[test]
+    fn local_release_selection_is_explicit_and_feature_gated() {
+        let raw = r#"{"mode":"local","authorization":{"path":"/public-test/authorization.json","sha256_hex":"1111111111111111111111111111111111111111111111111111111111111111"},"api_address":"127.0.0.1:40000","maximum_response_bytes":65536,"timeout_ms":1000}"#;
+        #[cfg(feature = "pndr-local-network-candidate")]
+        assert!(matches!(
+            serde_json::from_str::<ReleaseSettings>(raw).unwrap(),
+            ReleaseSettings::Local { .. }
+        ));
+        #[cfg(not(feature = "pndr-local-network-candidate"))]
+        assert!(serde_json::from_str::<ReleaseSettings>(raw).is_err());
+        assert!(serde_json::from_str::<ReleaseSettings>(r#"{"mode":"private","api_address":"127.0.0.1:40000","maximum_response_bytes":65536,"timeout_ms":1000}"#).is_err());
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
+    fn local_selection_requires_exact_member_endpoint_and_immutable_full_binding() {
+        for count in [4, 9] {
+            let mut manifest = serde_json::json!({"nodes":(0..count).map(|i|
+                serde_json::json!({"api_address":format!("127.0.0.1:{}",40000+i)}))
+                .collect::<Vec<_>>()});
+            let address = local_api_endpoint(&manifest, "127.0.0.1:40000").unwrap();
+            for wrong in [
+                "127.0.0.1:40099",
+                "localhost:40000",
+                "0.0.0.0:40000",
+                "192.0.2.1:40000",
+                "127.0.0.1:0",
+            ] {
+                assert!(local_api_endpoint(&manifest, wrong).is_err(), "{wrong}");
+            }
+            manifest["nodes"][1] = manifest["nodes"][0].clone();
+            assert!(local_api_endpoint(&manifest, "127.0.0.1:40000").is_err());
+            let context = cec_core::wire::Context {
+                network: [1; 32],
+                config: [2; 32],
+                profile: [3; 32],
+            };
+            let pin = local_selection_pin(context, [4; 32], [5; 32], [6; 32], address);
+            for changed in [
+                cec_core::wire::Context {
+                    network: [9; 32],
+                    ..context
+                },
+                cec_core::wire::Context {
+                    config: [9; 32],
+                    ..context
+                },
+                cec_core::wire::Context {
+                    profile: [9; 32],
+                    ..context
+                },
+            ] {
+                assert_ne!(
+                    pin,
+                    local_selection_pin(changed, [4; 32], [5; 32], [6; 32], address)
+                );
+            }
+            assert_ne!(
+                pin,
+                local_selection_pin(context, [9; 32], [5; 32], [6; 32], address)
+            );
+            assert_ne!(
+                pin,
+                local_selection_pin(context, [4; 32], [9; 32], [6; 32], address)
+            );
+            assert_ne!(
+                pin,
+                local_selection_pin(context, [4; 32], [5; 32], [9; 32], address)
+            );
+            assert_ne!(
+                pin,
+                local_selection_pin(
+                    context,
+                    [4; 32],
+                    [5; 32],
+                    [6; 32],
+                    "127.0.0.1:40001".parse().unwrap()
+                )
+            );
+        }
+    }
+
     #[test]
     fn terminal_report_preserves_closed_stage_and_wallet_class() {
         let report = finish(ActorReport {

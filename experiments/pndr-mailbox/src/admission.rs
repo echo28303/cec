@@ -300,6 +300,42 @@ impl Ticket {
             fields,
         })
     }
+    /// Authenticate a request whose service admission clock can advance after
+    /// the caller durably planned it. Every request/term field remains exact.
+    pub fn verify_request_timing(
+        raw: &[u8],
+        pin: &Pin,
+        planned: &TicketFields,
+        observed_now: u64,
+        m: &Metrics,
+    ) -> Result<Self> {
+        if observed_now >= planned.expires {
+            return Err(Error::Denied);
+        }
+        Self::verify_retained_request_timing(raw, pin, planned, observed_now, m)
+    }
+    /// Historical authentication of a completed materialization's ticket. This
+    /// gives no permission to materialize an expired stage or renew its term.
+    pub fn verify_retained_request_timing(
+        raw: &[u8],
+        pin: &Pin,
+        planned: &TicketFields,
+        observed_now: u64,
+        m: &Metrics,
+    ) -> Result<Self> {
+        planned.encode(pin)?;
+        let checked = Self::parse(raw, pin, m)?;
+        let actual = checked.fields();
+        if actual.admitted_at < planned.admitted_at || actual.admitted_at > observed_now {
+            return Err(Error::Denied);
+        }
+        let mut expected = planned.clone();
+        expected.admitted_at = actual.admitted_at;
+        if actual != &expected {
+            return Err(Error::Denied);
+        }
+        Ok(checked)
+    }
     pub fn verify(raw: &[u8], pin: &Pin, expected: &TicketFields, m: &Metrics) -> Result<Self> {
         let x = Self::parse(raw, pin, m)?;
         if &x.fields != expected {
@@ -457,6 +493,37 @@ impl Protected {
             raw: raw.to_vec(),
             fields,
         })
+    }
+    /// Current initial protection receipt, with service-authenticated actual
+    /// timestamps bounded by its original durable request and unchanged term.
+    pub fn verify_request_timing(
+        raw: &[u8],
+        pin: &Pin,
+        planned: &ProtectedFields,
+        observed_now: u64,
+        m: &Metrics,
+    ) -> Result<Self> {
+        planned.encode(pin)?;
+        let checked = Self::parse(raw, pin, m)?;
+        let actual = checked.fields();
+        if planned.step != 0
+            || planned.recorded_at != planned.admitted_at
+            || planned.charge != cost(planned.units, planned.admitted_at, planned.until)?
+            || actual.admitted_at < planned.admitted_at
+            || actual.recorded_at != actual.admitted_at
+            || actual.recorded_at > observed_now
+            || observed_now >= planned.until
+        {
+            return Err(Error::Denied);
+        }
+        let mut expected = planned.clone();
+        expected.admitted_at = actual.admitted_at;
+        expected.recorded_at = actual.recorded_at;
+        expected.charge = cost(expected.units, expected.admitted_at, expected.until)?;
+        if actual != &expected {
+            return Err(Error::Denied);
+        }
+        Ok(checked)
     }
     pub fn verify(raw: &[u8], pin: &Pin, expected: &ProtectedFields, m: &Metrics) -> Result<Self> {
         let x = Self::parse(raw, pin, m)?;
@@ -2694,5 +2761,194 @@ mod capacity_tests {
             p.validate(limits)
         })();
         assert!(downgraded.is_err());
+    }
+}
+
+#[cfg(test)]
+mod request_timing_tests {
+    use super::*;
+    #[test]
+    fn signed_actual_ticket_time_preserves_exact_request_and_original_expiry() {
+        let metrics = Arc::new(Metrics::default());
+        let signer = ServiceSigner::from_seed(&[31; 32], [32; 32], metrics.clone()).unwrap();
+        let planned = TicketFields {
+            namespace: [1; 32],
+            account: [2; 32],
+            policy: [3; 32],
+            stage: [4; 32],
+            request: [5; 32],
+            object: [6; 32],
+            digest: [7; 32],
+            generation: 1,
+            length: 2048,
+            admitted_at: 100,
+            expires: 140,
+        };
+        let mut actual = planned.clone();
+        actual.admitted_at = 102;
+        let signed = signer.ticket(actual.clone()).unwrap();
+        assert!(Ticket::verify(signed.bytes(), &signer.pin, &planned, &metrics).is_err());
+        assert!(
+            Ticket::verify_request_timing(signed.bytes(), &signer.pin, &planned, 103, &metrics)
+                .is_ok()
+        );
+        assert!(
+            Ticket::verify_request_timing(signed.bytes(), &signer.pin, &planned, 101, &metrics)
+                .is_err()
+        );
+        assert!(
+            Ticket::verify_request_timing(signed.bytes(), &signer.pin, &planned, 140, &metrics)
+                .is_err()
+        );
+        assert!(
+            Ticket::verify_retained_request_timing(
+                signed.bytes(),
+                &signer.pin,
+                &planned,
+                200,
+                &metrics
+            )
+            .is_ok()
+        );
+        let mut changed = actual.clone();
+        changed.expires = 141;
+        assert!(
+            Ticket::verify_request_timing(
+                signer.ticket(changed).unwrap().bytes(),
+                &signer.pin,
+                &planned,
+                103,
+                &metrics
+            )
+            .is_err()
+        );
+        let mut changed = actual.clone();
+        changed.object = [8; 32];
+        assert!(
+            Ticket::verify_request_timing(
+                signer.ticket(changed).unwrap().bytes(),
+                &signer.pin,
+                &planned,
+                103,
+                &metrics
+            )
+            .is_err()
+        );
+        let mut changed = actual;
+        changed.admitted_at = 99;
+        assert!(
+            Ticket::verify_request_timing(
+                signer.ticket(changed).unwrap().bytes(),
+                &signer.pin,
+                &planned,
+                103,
+                &metrics
+            )
+            .is_err()
+        );
+        let mut tampered = signed.bytes().to_vec();
+        *tampered.last_mut().unwrap() ^= 1;
+        assert!(
+            Ticket::verify_request_timing(&tampered, &signer.pin, &planned, 103, &metrics).is_err()
+        );
+    }
+    #[test]
+    fn signed_actual_protection_time_keeps_exact_term_members_and_charge() {
+        let metrics = Arc::new(Metrics::default());
+        let signer = ServiceSigner::from_seed(&[41; 32], [42; 32], metrics.clone()).unwrap();
+        let members = vec![Association {
+            object: [1; 32],
+            length: 2048,
+            digest: [2; 32],
+            grant: [3; 32],
+            generation: 1,
+            request: [4; 32],
+        }];
+        let units = set_units(&members).unwrap();
+        let planned = ProtectedFields {
+            namespace: [5; 32],
+            account: [6; 32],
+            policy: [7; 32],
+            original_grant: [8; 32],
+            original_request: [9; 32],
+            operation_grant: [8; 32],
+            operation_request: [9; 32],
+            previous: [0; 32],
+            generation: 1,
+            admitted_at: 100,
+            recorded_at: 100,
+            until: 990,
+            charge: cost(units, 100, 990).unwrap(),
+            units,
+            step: 0,
+            members,
+        };
+        let mut actual = planned.clone();
+        actual.admitted_at = 102;
+        actual.recorded_at = 102;
+        actual.charge = cost(units, 102, 990).unwrap();
+        let signed = signer.protected(actual.clone()).unwrap();
+        assert!(Protected::verify(signed.bytes(), &signer.pin, &planned, &metrics).is_err());
+        assert!(
+            Protected::verify_request_timing(signed.bytes(), &signer.pin, &planned, 103, &metrics)
+                .is_ok()
+        );
+        assert!(
+            Protected::verify_request_timing(signed.bytes(), &signer.pin, &planned, 101, &metrics)
+                .is_err()
+        );
+        assert!(
+            Protected::verify_request_timing(signed.bytes(), &signer.pin, &planned, 990, &metrics)
+                .is_err()
+        );
+        let mut changed = actual.clone();
+        changed.until = 991;
+        changed.charge = cost(units, 102, 991).unwrap();
+        assert!(
+            Protected::verify_request_timing(
+                signer.protected(changed).unwrap().bytes(),
+                &signer.pin,
+                &planned,
+                103,
+                &metrics
+            )
+            .is_err()
+        );
+        let mut changed = actual.clone();
+        changed.members[0].digest = [10; 32];
+        assert!(
+            Protected::verify_request_timing(
+                signer.protected(changed).unwrap().bytes(),
+                &signer.pin,
+                &planned,
+                103,
+                &metrics
+            )
+            .is_err()
+        );
+        let mut changed = actual.clone();
+        changed.charge = planned.charge;
+        assert!(
+            Protected::verify_request_timing(
+                signer.protected(changed).unwrap().bytes(),
+                &signer.pin,
+                &planned,
+                103,
+                &metrics
+            )
+            .is_err()
+        );
+        let mut changed = actual;
+        changed.recorded_at = 103;
+        assert!(
+            Protected::verify_request_timing(
+                signer.protected(changed).unwrap().bytes(),
+                &signer.pin,
+                &planned,
+                103,
+                &metrics
+            )
+            .is_err()
+        );
     }
 }

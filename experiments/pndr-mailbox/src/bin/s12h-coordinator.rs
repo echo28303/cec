@@ -1756,27 +1756,30 @@ impl Coordinator {
         let service = &self.services[i];
         let e = &service.catalog;
         let (head, mut verifier) = s17::preflight::at(s17::preflight::Stage::CatalogHead, || {
-        let challenge = l::random()?;
-        let request = c::request(1, e.discover(), challenge, &[])?;
-        let response = l::exchange(&service.endpoint, &request, c::MAX_RESPONSE11)?;
-        let raw = c::response_body(&response, 1, &challenge)?;
-        let head = c::Head::verify(raw, e, &challenge, &self.m)?;
-        let verifier = c::Verifier::begin(e.clone(), raw, challenge, None, &self.m)
-            .map_err(|_| Error::Denied)?;
-        Ok((head,verifier)) })?;
+            let challenge = l::random()?;
+            let request = c::request(1, e.discover(), challenge, &[])?;
+            let response = l::exchange(&service.endpoint, &request, c::MAX_RESPONSE11)?;
+            let raw = c::response_body(&response, 1, &challenge)?;
+            let head = c::Head::verify(raw, e, &challenge, &self.m)?;
+            let verifier = c::Verifier::begin(e.clone(), raw, challenge, None, &self.m)
+                .map_err(|_| Error::Denied)?;
+            Ok((head, verifier))
+        })?;
         let mut offset = 0;
         while offset < head.count() {
             s17::preflight::at(s17::preflight::Stage::CatalogPage, || {
-            let query = l::random()?;
-            let limit = e.discover().max_page();
-            let request = c::request(2, e.discover(), query, &c::page_body(&head, offset, limit))?;
-            let response = l::exchange(&service.endpoint, &request, c::MAX_RESPONSE11)?;
-            let raw = c::response_body(&response, 2, &query)?;
-            verifier
-                .accept(raw, query, limit, &self.m)
-                .map_err(|_| Error::Denied)?;
-            offset = (offset + u64::from(limit)).min(head.count());
-            Ok(()) })?;
+                let query = l::random()?;
+                let limit = e.discover().max_page();
+                let request =
+                    c::request(2, e.discover(), query, &c::page_body(&head, offset, limit))?;
+                let response = l::exchange(&service.endpoint, &request, c::MAX_RESPONSE11)?;
+                let raw = c::response_body(&response, 2, &query)?;
+                verifier
+                    .accept(raw, query, limit, &self.m)
+                    .map_err(|_| Error::Denied)?;
+                offset = (offset + u64::from(limit)).min(head.count());
+                Ok(())
+            })?;
         }
         verifier.finish().map_err(|_| Error::Denied)
     }
@@ -2296,13 +2299,34 @@ impl Coordinator {
                     q,
                     &a::reserve_body(q, fields.length, digest, expiry)
                 )?;
-                a::Ticket::verify(&raw, &service.enrollment.pin, &fields, &self.m)?;
+                if l::is_s28_path(&self.work) {
+                    self.stable(&dir.join(format!("ticket-response-{i}-{ordinal:02}")), &raw)?;
+                    a::Ticket::verify_request_timing(
+                        &raw,
+                        &service.enrollment.pin,
+                        &fields,
+                        self.now()?,
+                        &self.m,
+                    )?;
+                } else {
+                    a::Ticket::verify(&raw, &service.enrollment.pin, &fields, &self.m)?;
+                }
                 self.stable(&ticket_path, &raw)?;
                 raw
             };
             let ticket = traced!(
                 "ticket_verify",
-                a::Ticket::verify(&ticket_raw, &service.enrollment.pin, &fields, &self.m)
+                if l::is_s28_path(&self.work) {
+                    a::Ticket::verify_request_timing(
+                        &ticket_raw,
+                        &service.enrollment.pin,
+                        &fields,
+                        self.now()?,
+                        &self.m,
+                    )
+                } else {
+                    a::Ticket::verify(&ticket_raw, &service.enrollment.pin, &fields, &self.m)
+                }
             )?;
             let mut body = ticket.bytes().to_vec();
             body.extend(bytes);
@@ -2389,6 +2413,7 @@ impl Coordinator {
                 .filter(|until| *until <= 1000)
                 .ok_or(Error::Invalid)?
         };
+        let until = s17::current_local::retention_until(&self.work, dir, i, batch, until)?;
         let fields = a::ProtectedFields {
             namespace: service.enrollment.namespace,
             account: service.enrollment.account,
@@ -2411,6 +2436,25 @@ impl Coordinator {
             &dir.join(format!("expected-{i}-{batch}")),
             &fields.expected_body(&service.enrollment.pin)?,
         )?;
+        let verify_protection = |raw: &[u8]| -> Result<a::Protected> {
+            if l::is_s28_path(&self.work) {
+                self.stable(&dir.join(format!("protected-response-{i}-{batch}")), raw)?;
+                let checked = a::Protected::verify_request_timing(
+                    raw,
+                    &service.enrollment.pin,
+                    &fields,
+                    self.now()?,
+                    &self.m,
+                )?;
+                self.stable(
+                    &s17::current_local::expected_path(&self.work, dir, i, batch),
+                    &checked.fields().expected_body(&service.enrollment.pin)?,
+                )?;
+                Ok(checked)
+            } else {
+                a::Protected::verify(raw, &service.enrollment.pin, &fields, &self.m)
+            }
+        };
         let receipt_path = dir.join(format!("protected-{i}-{batch}"));
         let response = if receipt_path.exists() {
             l::read(&receipt_path, a::MAX_PROTECTED)?.to_vec()
@@ -2422,7 +2466,7 @@ impl Coordinator {
             }) {
                 // Full expected fields include members, request, grant, term,
                 // account/policy, charge and generation, never a mere marker.
-                a::Protected::verify(retained.bytes(), &service.enrollment.pin, &fields, &self.m)?;
+                verify_protection(retained.bytes())?;
                 retained.bytes().to_vec()
             } else {
                 l::schedule_preflight_for_capacity(
@@ -2438,7 +2482,7 @@ impl Coordinator {
                 self.ten(i, 3, sponsor, q, &a::protect_body(until, &fields.members)?)?
             }
         };
-        a::Protected::verify(&response, &service.enrollment.pin, &fields, &self.m)?;
+        verify_protection(&response)?;
         self.stable(&receipt_path, &response)?;
         Ok(reference)
     }

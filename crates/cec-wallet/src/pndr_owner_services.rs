@@ -81,6 +81,7 @@ pub(crate) struct OwnerServiceConfig {
     pub(crate) history_blocks: PathBuf,
     pub(crate) public_pages: PathBuf,
     pub(crate) required_until: u64,
+    pub(crate) current_local_plan: Option<crate::pndr_owner_runtime::PinnedFile>,
 }
 
 pub(crate) struct PndrOwnerServices {
@@ -372,14 +373,31 @@ pub(crate) struct WorkflowCapacityBudget {
     pub(crate) sender_sets_upper: usize,
     pub(crate) sender_bytes_upper: u64,
 }
+const CURRENT_LOCAL_STREAM: u32 = 851_968;
+const CURRENT_LOCAL_PUBLICATIONS: usize = 10;
+
+fn current_local_capacity_budget(publications: usize) -> Result<WorkflowCapacityBudget> {
+    capacity_budget(
+        u64::from(CURRENT_LOCAL_STREAM),
+        publications,
+        CURRENT_LOCAL_PUBLICATIONS,
+    )
+}
+
 pub(crate) fn workflow_capacity_budget(
     codec: ArchiveCodec,
     publications: usize,
 ) -> Result<WorkflowCapacityBudget> {
-    if !(1..=6).contains(&publications) {
+    capacity_budget(codec.sealed_stream_limit(), publications, 6)
+}
+fn capacity_budget(
+    stream: u64,
+    publications: usize,
+    maximum: usize,
+) -> Result<WorkflowCapacityBudget> {
+    if !(1..=maximum).contains(&publications) {
         return Err(WalletError::Limit);
     }
-    let stream = codec.sealed_stream_limit();
     let chunks = stream.div_ceil(65536);
     let members_per_publication = chunks.checked_add(2).ok_or(WalletError::Arithmetic)?;
     let sets_per_publication = chunks
@@ -616,6 +634,74 @@ impl PndrOwnerServices {
         read(&self.config.endpoint_root.join("enrollment"), 16384)
     }
 
+    fn current_local_capacity(&self) -> Result<bool> {
+        let Some(plan) = &self.config.current_local_plan else {
+            return Ok(false);
+        };
+        #[cfg(not(feature = "pndr-local-network-candidate"))]
+        {
+            let _ = plan;
+            return Err(WalletError::Network);
+        }
+        #[cfg(feature = "pndr-local-network-candidate")]
+        {
+            let parent = Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28");
+            let root = plan.path.parent().ok_or(WalletError::Network)?;
+            if !["run-01", "run-02"]
+                .iter()
+                .any(|name| root == parent.join(name))
+                || plan.path != root.join("provider-setup-plan")
+                || !["p", "q", "r"]
+                    .iter()
+                    .any(|name| self.config.endpoint_root == root.join(name))
+                || !matches!(
+                    self.config.archive_codec,
+                    ArchiveCodec::J5 | ArchiveCodec::J6
+                )
+            {
+                return Err(WalletError::Network);
+            }
+            let raw = plan
+                .private_bytes(16384)
+                .map_err(|_| WalletError::Artifact)?;
+            if !raw.starts_with(b"PNDRCURRENTD\x01\x01") {
+                return Err(WalletError::Artifact);
+            }
+            Ok(true)
+        }
+    }
+
+    /// The already published owner keeps its exact authority and ancestry.
+    /// Current checks, fresh provider challenges and marker attachment remain
+    /// required; an unreadable marker never becomes permission to bootstrap.
+    pub(crate) fn operation_authority(
+        &self,
+        wallet: &mut WalletV2,
+        view: &mut VerifiedIncremental,
+    ) -> Result<Arc<Authority>> {
+        if self.current_local_capacity()?
+            && wallet.store.joint_head()?.requires_publication_archive()
+        {
+            wallet.store.check_native_writable()?;
+            let selected = wallet
+                .store
+                .joint_head()?
+                .selection_hash()
+                .map_err(|_| WalletError::History)?;
+            let authority = self.connect()?;
+            authority
+                .verify_existing(selected)
+                .map_err(|_| WalletError::RecoveryGuarded)?;
+            wallet
+                .store
+                .activate_private_reopen(authority.clone(), view)?;
+            wallet.refresh_view(view)?;
+            Ok(authority)
+        } else {
+            self.bootstrap(wallet, view)
+        }
+    }
+
     /// Run after durable begin and before proving. The existing finite S18
     /// envelope allows six full snapshots in total, including the provenance
     /// commit and terminal completion. No smaller guessed archive size is used.
@@ -629,6 +715,7 @@ impl PndrOwnerServices {
         command: Id,
         remaining_native_publications: usize,
     ) -> Result<WorkflowCapacityPreflight> {
+        let current_local = self.current_local_capacity()?;
         let enrollment = self.enrollment()?;
         let (pair, _, _) = guarded(protection::enrollment_context(&enrollment))?;
         if pair.original != self.original()?.0 || pair.capacity != Capacity::S18LabV1 {
@@ -692,14 +779,24 @@ impl PndrOwnerServices {
         let planned = observed
             .checked_add(remaining_native_publications)
             .ok_or(WalletError::Arithmetic)?;
-        if planned > 6 {
+        if planned
+            > if current_local {
+                CURRENT_LOCAL_PUBLICATIONS
+            } else {
+                6
+            }
+        {
             return Err(WalletError::Limit);
         }
         let WorkflowCapacityBudget {
             sender_members_upper,
             sender_sets_upper,
             sender_bytes_upper,
-        } = workflow_capacity_budget(self.config.archive_codec, planned)?;
+        } = if current_local {
+            current_local_capacity_budget(planned)?
+        } else {
+            workflow_capacity_budget(self.config.archive_codec, planned)?
+        };
         let recipient_bytes = (recipient_key.len() as u64)
             .checked_add(2 * 2048)
             .ok_or(WalletError::Arithmetic)?;
@@ -710,8 +807,19 @@ impl PndrOwnerServices {
         {
             return Err(WalletError::Limit);
         }
-        let mut request_body = b"PNDRS25CAP\x01".to_vec();
-        request_body.push(u8::try_from(planned).map_err(|_| WalletError::Limit)?);
+        let mut request_body = if current_local {
+            b"PNDRCURRENTCAP\x01".to_vec()
+        } else {
+            b"PNDRS25CAP\x01".to_vec()
+        };
+        request_body.push(
+            u8::try_from(if current_local {
+                remaining_native_publications
+            } else {
+                planned
+            })
+            .map_err(|_| WalletError::Limit)?,
+        );
         request_body.extend(
             u32::try_from(recipient_key.len())
                 .map_err(|_| WalletError::Limit)?
@@ -732,12 +840,27 @@ impl PndrOwnerServices {
         )
         .map_err(|_| WalletError::Limit)?;
         let mut response = pndr_recovery::Decoder::new(&response);
-        if response.take(b"PNDRS25CAPR\x01".len())? != b"PNDRS25CAPR\x01"
+        let tag: &[u8] = if current_local {
+            b"PNDRCURRENTCAPR\x01"
+        } else {
+            b"PNDRS25CAPR\x01"
+        };
+        if response.take(tag.len())? != tag
             || response.array::<32>()? != pair.identity().map_err(|_| WalletError::Artifact)?
             || response.u64()? != now
             || response.u64()? != self.config.required_until
-            || usize::from(response.take(1)?[0]) != planned
         {
+            return Err(WalletError::Artifact);
+        }
+        if current_local {
+            if usize::from(response.take(1)?[0]) != observed
+                || usize::from(response.take(1)?[0]) != remaining_native_publications
+                || u32::from_be_bytes(response.array()?) != CURRENT_LOCAL_STREAM
+                || usize::from(response.take(1)?[0]) != CURRENT_LOCAL_PUBLICATIONS
+            {
+                return Err(WalletError::Artifact);
+            }
+        } else if usize::from(response.take(1)?[0]) != planned {
             return Err(WalletError::Artifact);
         }
         let mut prepaid = [0u64; 4];
@@ -753,13 +876,21 @@ impl PndrOwnerServices {
             if prepaid[index] == 0
                 || charge_upper[index] > prepaid[index]
                 || completion_records < 64
-                || objects
-                    != if sender {
-                        sender_members_upper as u64
-                    } else {
-                        3
-                    }
-                || sets != if sender { sender_sets_upper as u64 } else { 1 }
+                || if current_local && sender {
+                    objects == 0 || objects > sender_members_upper as u64
+                } else {
+                    objects
+                        != if sender {
+                            sender_members_upper as u64
+                        } else {
+                            3
+                        }
+                }
+                || if current_local && sender {
+                    sets == 0 || sets > sender_sets_upper as u64
+                } else {
+                    sets != if sender { sender_sets_upper as u64 } else { 1 }
+                }
                 || bytes
                     > if sender {
                         sender_bytes_upper
@@ -1257,6 +1388,32 @@ impl PndrOwnerServices {
         )
     }
 
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub(crate) fn submit_local(
+        &self,
+        wallet: &mut WalletV2,
+        view: &mut VerifiedIncremental,
+        native: &Authority,
+        refreshed: ProtectionResult,
+        selection: &crate::pndr_owner_runtime::CheckedLocalSelection,
+        maximum: usize,
+        timeout: Duration,
+    ) -> Result<cec_api::Response> {
+        self.check_protection_result(wallet, &refreshed)?;
+        let protected = refreshed.protected;
+        wallet.pndr_submit_transport(
+            view,
+            &self.genesis,
+            protected.command,
+            &refreshed.checked,
+            &protected.archive,
+            native,
+            crate::wallet_v2::pndr_send::SubmissionTransport::Local(selection),
+            maximum,
+            timeout,
+        )
+    }
+
     /// This only activates independently replayed history. The target height is
     /// a bound to verify, never a supplied paid/finality assertion.
     pub(crate) fn advance_history(
@@ -1667,4 +1824,29 @@ fn invoke_provider(pin: &WorkerPin, request: &Path, captures: &Path) -> Result<(
         return Err(WalletError::RecoveryGuarded);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod current_local_capacity_tests {
+    use super::*;
+    #[test]
+    fn bounded_local_snapshot_envelope_fits_without_expanding_wire_capacity() {
+        let local = current_local_capacity_budget(10).unwrap();
+        assert_eq!(local.sender_members_upper, 154);
+        assert_eq!(local.sender_sets_upper, 32);
+        assert!(local.sender_members_upper <= Capacity::S18LabV1.max_members());
+        assert!(local.sender_sets_upper <= Capacity::S18LabV1.max_sets());
+        assert!(local.sender_bytes_upper <= 10 * 1024 * 1024);
+        assert!(current_local_capacity_budget(11).is_err());
+        assert!(current_local_capacity_budget(0).is_err());
+        let old = workflow_capacity_budget(ArchiveCodec::J5, 6).unwrap();
+        assert_eq!((old.sender_members_upper, old.sender_sets_upper), (160, 32));
+        assert!(workflow_capacity_budget(ArchiveCodec::J5, 7).is_err());
+        assert!(
+            workflow_capacity_budget(ArchiveCodec::J6, 6)
+                .unwrap()
+                .sender_members_upper
+                > Capacity::S18LabV1.max_members()
+        );
+    }
 }

@@ -24,6 +24,27 @@ pub const PRIVATE_S23: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PN
 pub const PRIVATE_S25: &str =
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S25/attempt-01/offline";
 pub const PRIVATE_S26: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S26/attempt-01";
+pub const PRIVATE_S28: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-01";
+
+/// Current fresh local lifecycle allocation; no historical state is admitted.
+pub fn current_local_root(path: &Path) -> Option<PathBuf> {
+    let parent = Path::new(PRIVATE_S28).parent()?;
+    ["run-01", "run-02"]
+        .into_iter()
+        .map(|name| parent.join(name))
+        .find(|root| path.starts_with(root))
+}
+pub fn is_s28_path(path: &Path) -> bool {
+    path.is_absolute()
+        && current_local_root(path).is_some()
+        && path.components().all(|part| {
+            matches!(
+                part,
+                std::path::Component::Normal(_) | std::path::Component::RootDir
+            )
+        })
+}
+
 thread_local! {
     static S23_REQUEST_DEADLINE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
@@ -467,7 +488,8 @@ pub fn inside(path: &Path) -> Result<()> {
                 || is_s19_path(path)
                 || is_s23_path(path)
                 || is_s25_path(path)
-                || is_s26_path(path))
+                || is_s26_path(path)
+                || is_s28_path(path))
             && path.components().all(|c| {
                 matches!(
                     c,
@@ -771,7 +793,7 @@ fn read_config(root: &Path) -> Result<Zeroizing<Vec<u8>>> {
 /// Authenticate existing finite funding from the exact original signed catalog
 /// digest. This opens only the public configuration; no database or seed.
 pub fn original_funding_policy(root: &Path, original: &c::Enrollment) -> Result<a::Policy> {
-    need(is_s23_path(root) || is_s25_path(root) || is_s26_path(root))?;
+    need(is_s23_path(root) || is_s25_path(root) || is_s26_path(root) || is_s28_path(root))?;
     let raw = read_config(root)?;
     let policy = original_funding_policy_bytes(&raw, original)?;
     need(read_config(root)?.as_slice() == raw.as_slice())?;
@@ -852,6 +874,9 @@ pub(crate) fn original_funding_policy_bytes(
     raw: &[u8],
     original: &c::Enrollment,
 ) -> Result<a::Policy> {
+    Ok(original_funded_config_bytes(raw, original)?.policy)
+}
+fn original_funded_config_bytes(raw: &[u8], original: &c::Enrollment) -> Result<a::FundedConfig> {
     let m = Metrics::default();
     need(p::hash(raw, &m) == *original.config_digest())?;
     let base11 = if raw.starts_with(b"PNDRJ12F\x01") {
@@ -888,7 +913,33 @@ pub(crate) fn original_funding_policy_bytes(
             && funded.policy.account == *original.account()
             && funded.policy.id == *original.policy(),
     )?;
-    Ok(funded.policy)
+    Ok(funded)
+}
+/// Offline typed renewal-authority audit. Reads authenticated configuration,
+/// never opens the provider DB or issuer seed and exports only scalar counts.
+pub fn original_renewal_match_counts(
+    root: &Path,
+    original: &c::Enrollment,
+    set_requests: &[p::Id],
+) -> Result<(u64, u64)> {
+    need(is_s28_path(root))?;
+    let raw = read_config(root)?;
+    let funded = original_funded_config_bytes(&raw, original)?;
+    let grants: Vec<_> = funded
+        .permissions
+        .iter()
+        .filter(|permission| permission.fields().right == 3)
+        .collect();
+    let matching = set_requests
+        .iter()
+        .filter(|request| {
+            grants
+                .iter()
+                .any(|grant| grant.fields().set_request == **request)
+        })
+        .count();
+    need(read_config(root)?.as_slice() == raw.as_slice())?;
+    Ok((grants.len() as u64, matching as u64))
 }
 fn service_policy(
     root: &Path,
@@ -897,7 +948,9 @@ fn service_policy(
     account: p::Id,
     id: p::Id,
 ) -> Result<a::Policy> {
-    let s21 = s13 && is_s21_path(root);
+    // Current local enrollment selects the existing longer finite signed funding
+    // horizon; its migration metadata reserve remains unused. Storage caps do not change.
+    let s21 = (s13 && is_s21_path(root)) || is_s28_path(root);
     need(!s21 || capacity == v::wire::Capacity::S18LabV1)?;
     need(!s13 || capacity == v::wire::Capacity::Legacy || s21)?;
     Ok(if s21 {
@@ -929,6 +982,7 @@ fn provision_domain(
             || is_s23_path(root)
             || is_s25_path(root)
             || is_s26_path(root)
+            || is_s28_path(root)
             || is_recovery_closure_fixture(root),
     )?;
     let namespace = random()?;
@@ -2044,6 +2098,9 @@ pub fn provision_s18_capacity_domain(
                 || (is_s23_path(root) && is_s23_path(clock_path))
                 || (is_s25_path(root) && is_s25_path(clock_path))
                 || (is_s26_path(root) && is_s26_path(clock_path))
+                || (is_s28_path(root)
+                    && is_s28_path(clock_path)
+                    && current_local_root(root) == current_local_root(clock_path))
                 || (is_recovery_closure_fixture(root)
                     && is_recovery_closure_fixture(clock_path)
                     && root.parent() == clock_path.parent())),
@@ -2088,6 +2145,14 @@ pub(crate) fn reopen_s25_domain(root: &Path, clock_path: &Path) -> Result<Origin
     reopen_original_domain(root, clock_path)
 }
 /// Operator-only reopen of the original signed S26 namespace and credentials.
+pub fn reopen_s28_domain(root: &Path, clock_path: &Path) -> Result<Original> {
+    need(
+        is_s28_path(root)
+            && is_s28_path(clock_path)
+            && current_local_root(root) == current_local_root(clock_path),
+    )?;
+    reopen_original_domain(root, clock_path)
+}
 pub fn reopen_s26_domain(root: &Path, clock_path: &Path) -> Result<Original> {
     need(is_s26_path(root) && is_s26_path(clock_path))?;
     reopen_original_domain(root, clock_path)
@@ -2169,4 +2234,44 @@ fn reopen_original_domain(root: &Path, clock_path: &Path) -> Result<Original> {
             .collect(),
         permissions: funded.permissions,
     })
+}
+
+#[cfg(test)]
+mod current_local_policy_tests {
+    use super::*;
+    #[test]
+    fn current_local_selects_existing_signed_horizon_without_changing_capacity() {
+        let policy = service_policy(
+            &Path::new(PRIVATE_S28).join("p/sa"),
+            false,
+            v::wire::Capacity::S18LabV1,
+            [1; 32],
+            [2; 32],
+        )
+        .unwrap();
+        let existing = a::Policy::s21_laboratory([1; 32], [2; 32]);
+        assert_eq!(policy.prepaid, existing.prepaid);
+        assert_eq!(policy.new_admission_until, 980);
+        assert_eq!(policy.max_funded_until, 1000);
+        assert_eq!((policy.protected_members, policy.protected_sets), (160, 32));
+        let old = service_policy(
+            &Path::new(PRIVATE_S26).join("p/sa"),
+            false,
+            v::wire::Capacity::S18LabV1,
+            [1; 32],
+            [2; 32],
+        )
+        .unwrap();
+        assert_eq!(old.new_admission_until, 200);
+        assert!(
+            service_policy(
+                Path::new(PRIVATE_S28),
+                false,
+                v::wire::Capacity::Legacy,
+                [1; 32],
+                [2; 32]
+            )
+            .is_err()
+        );
+    }
 }

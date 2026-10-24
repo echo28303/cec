@@ -31,5 +31,18 @@ The upstream `orchard` dependency supplies current Ironwood cryptography. The
 base genesis representation supplies current verified initialization where
 required; neither is a retired wallet compatibility format.
 
-Public/mainnet admission remains disabled. S28 requires a fresh updated prompt
-and source/artifact binding; `next.execution_authorized=false`.
+The explicitly selected local PNDR feature admits fresh four- and nine-member
+configurations through the same checked descriptor/genesis/authorization path.
+The owner runtime's `local` release mode pins that authorization and one literal
+loopback member endpoint. It uses the ordinary protected outbox and write-time
+release gates; explicit private/Tor selections retain their own fail-closed
+policy. This is local experimental admission, not public-network activation.
+
+S28 reached nine genuine native participants but did not qualify its payment
+lifecycle. Its selected full-snapshot capacity was insufficient, and its finite
+signed funding horizon expired with both permitted initializations consumed.
+The signed candidate, frames, input lock and histories remain retained. Do not
+restart either context, create a replacement payment or extend its signed terms
+from this guide. See `cec-support/reports/CEC-PNDR/S28/SUMMARY.md` for the contained
+handoff and required owner decision. Public/mainnet admission remains disabled;
+S29 is not ready and `next.execution_authorized=false`.

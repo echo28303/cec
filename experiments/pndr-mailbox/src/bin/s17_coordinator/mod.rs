@@ -10,6 +10,7 @@ use std::{
 };
 mod closure_snapshot;
 mod controls;
+pub(super) mod current_local;
 mod delivery;
 #[cfg(test)]
 mod native_batch_tests;
@@ -143,7 +144,11 @@ fn native_publication_serial_allowed(
     selected4: bool,
     work: &Path,
 ) -> bool {
-    if s26::j6(work) {
+    if current_local::j5(work) || current_local::j6(work) {
+        capacity == w::Capacity::S18LabV1
+            && !selected4
+            && serial <= current_local::PUBLICATION_LIMIT
+    } else if s26::j6(work) {
         capacity == w::Capacity::S18LabV1 && !selected4 && serial <= 5
     } else if selected4 {
         capacity == w::Capacity::S18LabV1
@@ -160,6 +165,10 @@ fn s25_upload_only_allowed(
     sender_work: &Path,
     recipient_work: &Path,
 ) -> bool {
+    if current_local::upload_only(sender_work, recipient_work) {
+        return sender_capacity == w::Capacity::S18LabV1
+            && recipient_capacity == w::Capacity::S18LabV1;
+    }
     sender_capacity == w::Capacity::S18LabV1
         && recipient_capacity == w::Capacity::S18LabV1
         && [l::PRIVATE_S25, l::PRIVATE_S26].iter().any(|root| {
@@ -672,7 +681,7 @@ fn assemble_driver_with_endpoints(
             driver.domains[i],
         )?;
     }
-    if l::is_s26_path(root) {
+    if l::is_s26_path(root) || l::is_s28_path(root) {
         driver.sender.stable(&root.join("enrollment"), &enrolled)?;
     } else {
         l::write(&root.join("enrollment"), &enrolled)?;
@@ -684,7 +693,7 @@ fn assemble_driver_with_endpoints(
         .fields();
     let mut writer_context = writer.generation.to_be_bytes().to_vec();
     writer_context.extend(writer.session);
-    if l::is_s26_path(root) {
+    if l::is_s26_path(root) || l::is_s28_path(root) {
         driver
             .sender
             .stable(&root.join("writer-context"), &writer_context)?;
@@ -1800,7 +1809,7 @@ impl Driver {
                         self.sender.protect(&dir, domain, batch, 0, chunk)?
                     };
                     let expected = l::read(
-                        &dir.join(format!("expected-{domain}-{batch}")),
+                        &current_local::expected_path(&self.sender.work, &dir, domain, batch),
                         a::MAX_PROTECTED,
                     )?
                     .to_vec();
@@ -2080,7 +2089,11 @@ impl Driver {
                 if !uploaded.sets.contains(&reference) {
                     uploaded.sets.push(reference);
                     uploaded.receipts.push((
-                        l::read(&dir.join(format!("expected-{i}-0")), a::MAX_PROTECTED)?.to_vec(),
+                        l::read(
+                            &current_local::expected_path(&self.sender.work, &dir, i, 0),
+                            a::MAX_PROTECTED,
+                        )?
+                        .to_vec(),
                         l::read(&dir.join(format!("protected-{i}-0")), a::MAX_PROTECTED)?.to_vec(),
                     ));
                 }
@@ -2098,6 +2111,9 @@ impl Driver {
         tx.encode()
     }
     fn handle(&mut self, op: u8, body: &[u8]) -> Result<Vec<u8>> {
+        if l::is_s28_path(&self.sender.work) && matches!(op, 33 | 36) {
+            return Err(Error::Denied);
+        }
         if publication::final_observation_context(&self.sender.work, &self.child_receipt_root)
             && !publication::final_observation_operation_allowed(op)
         {
@@ -2125,12 +2141,18 @@ impl Driver {
             }
             // Read-only, fixed full-workflow admission for fresh S25 services.
             // This operation cannot reserve, upload, publish, fence or escape.
+            37 if current_local::upload_only(&self.sender.work, &self.recipient.work) => {
+                l::need(body.is_empty())?;
+                current_local::prefix_capacity(self)
+            }
             36 if s26::j6(&self.sender.work) => s26::rebind(self, body),
+            35 if l::is_s28_path(&self.sender.work) => current_local::workflow(self, body),
             35 if l::is_s26_path(&self.sender.work) => s26::workflow(self, body),
             35 => preflight::s25_workflow(self, body),
             32 if l::is_s19_path(&self.sender.work)
                 || l::is_s23_path(&self.sender.work)
-                || l::is_s26_path(&self.sender.work) =>
+                || l::is_s26_path(&self.sender.work)
+                || l::is_s28_path(&self.sender.work) =>
             {
                 l::need(body.is_empty())?;
                 s19::discover(self)
@@ -2141,7 +2163,8 @@ impl Driver {
             }
             33 if l::is_s19_path(&self.sender.work)
                 || l::is_s23_path(&self.sender.work)
-                || l::is_s26_path(&self.sender.work) =>
+                || l::is_s26_path(&self.sender.work)
+                || l::is_s28_path(&self.sender.work) =>
             {
                 l::need(body.is_empty())?;
                 s19::takeover(self)
@@ -2335,6 +2358,12 @@ fn run() -> Result<()> {
     let args: Vec<_> = std::env::args_os().collect();
     if args.len() == 4 && args[1] == "--closure-snapshot" {
         return closure_snapshot::capture(Path::new(&args[2]), Path::new(&args[3]));
+    }
+    if args.len() == 3 && args[1] == "--local-renewal-audit" {
+        return current_local::renewal_audit(Path::new(&args[2]));
+    }
+    if args.len() == 3 && args[1] == "--local-current" {
+        return current_local::run(&l::read(Path::new(&args[2]), 16384)?);
     }
     l::need(args.len() == 2)?;
     let raw = l::read(Path::new(&args[1]), 8192)?;

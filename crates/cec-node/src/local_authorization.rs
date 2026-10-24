@@ -128,6 +128,58 @@ pub fn validate_engine_configuration(raw: &[u8], nodes: &[Value], own: usize) ->
     Ok(())
 }
 
+fn validate_topology_routes(
+    routes: &[crate::runtime::Route],
+    sources: &[crate::anchor_sync::peer_hint::Source],
+    nodes: &[Value],
+    own: usize,
+) -> Result<()> {
+    if !matches!(nodes.len(), 4 | 9) || own >= nodes.len() {
+        return Err(Code::WrongNetwork);
+    }
+    let configured_routes = routes
+        .iter()
+        .map(|r| (r.peer_id.as_str(), r.address.as_str()))
+        .collect::<BTreeSet<_>>();
+    let expected = nodes
+        .iter()
+        .map(|n| {
+            Ok((
+                text(&n["transport_peer_id"])?,
+                text(&n["transport_address"])?,
+            ))
+        })
+        .collect::<Result<BTreeSet<_>>>()?;
+    if expected.len() != nodes.len()
+        || configured_routes.len() != nodes.len()
+        || routes.len() != nodes.len()
+        || configured_routes != expected
+    {
+        return Err(Code::WrongNetwork);
+    }
+    let expected_sources = nodes
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != own)
+        .map(|(_, n)| Ok((text(&n["engine_node_id"])?, text(&n["engine_rpc"])?)))
+        .collect::<Result<BTreeSet<_>>>()?;
+    let configured_sources = sources
+        .iter()
+        .map(|s| (s.node_id.as_str(), s.rpc.to_string()))
+        .collect::<Vec<_>>();
+    let actual_sources = configured_sources
+        .iter()
+        .map(|(id, a)| (*id, a.as_str()))
+        .collect::<BTreeSet<_>>();
+    if expected_sources.len() != nodes.len() - 1
+        || sources.len() != nodes.len() - 1
+        || actual_sources != expected_sources
+    {
+        return Err(Code::WrongNetwork);
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_configuration(config: &Config, genesis: &ApplicationGenesis) -> Result<()> {
     let descriptor = genesis.ledger().descriptor();
     let manifest = descriptor
@@ -149,48 +201,13 @@ pub(crate) fn validate_configuration(config: &Config, genesis: &ApplicationGenes
     {
         return Err(Code::WrongNetwork);
     }
-    let routes = config
-        .routes
-        .iter()
-        .map(|r| (r.peer_id.as_str(), r.address.as_str()))
-        .collect::<BTreeSet<_>>();
-    let expected = nodes
-        .iter()
-        .map(|n| {
-            Ok((
-                text(&n["transport_peer_id"])?,
-                text(&n["transport_address"])?,
-            ))
-        })
-        .collect::<Result<BTreeSet<_>>>()?;
-    if routes.len() != 4 || config.routes.len() != 4 || routes != expected {
-        return Err(Code::WrongNetwork);
-    }
+    validate_topology_routes(&config.routes, &config.anchor_sync.sources, nodes, own)?;
     let key = identity::Keypair::from_protobuf_encoding(&super::runtime::private(
         &config.transport_key,
         4096,
     )?)
     .map_err(|_| Code::WrongNetwork)?;
     if key.public().to_peer_id().to_string() != text(&node["transport_peer_id"])? {
-        return Err(Code::WrongNetwork);
-    }
-    let expected_sources = nodes
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| *i != own)
-        .map(|(_, n)| Ok((text(&n["engine_node_id"])?, text(&n["engine_rpc"])?)))
-        .collect::<Result<BTreeSet<_>>>()?;
-    let sources = config
-        .anchor_sync
-        .sources
-        .iter()
-        .map(|s| (s.node_id.as_str(), s.rpc.to_string()))
-        .collect::<Vec<_>>();
-    let actual_sources = sources
-        .iter()
-        .map(|(id, a)| (*id, a.as_str()))
-        .collect::<BTreeSet<_>>();
-    if sources.len() != 3 || actual_sources != expected_sources {
         return Err(Code::WrongNetwork);
     }
     for (index, node) in nodes.iter().enumerate() {
@@ -234,31 +251,100 @@ mod tests {
         );
     }
     #[test]
-    fn explicit_engine_preflight_positive_and_external_transport_negatives() {
-        let nodes = (0..4)
-            .map(|i| {
-                serde_json::json!({
-                    "engine_node_id":format!("{:040x}", i+1),
-                    "abci_address":format!("127.0.0.1:{}",41000+i*3),
-                    "engine_rpc":format!("127.0.0.1:{}",41001+i*3),
-                    "engine_p2p_address":format!("127.0.0.1:{}",41002+i*3),
+    fn explicit_topology_requires_complete_distinct_routes_and_other_sources() {
+        for count in [4, 9] {
+            let nodes = (0..count)
+                .map(|i| {
+                    serde_json::json!({
+                        "transport_peer_id":identity::Keypair::generate_ed25519().public().to_peer_id().to_string(),
+                        "transport_address":format!("/ip4/127.0.0.1/tcp/{}",42000+i),
+                        "engine_node_id":format!("{:040x}",i+1),
+                        "engine_rpc":format!("127.0.0.1:{}",43000+i),
+                    })
                 })
-            })
-            .collect::<Vec<_>>();
-        let peers = nodes
-            .iter()
-            .skip(1)
-            .map(|n| {
-                format!(
-                    "{}@{}",
-                    n["engine_node_id"].as_str().unwrap(),
-                    n["engine_p2p_address"].as_str().unwrap()
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(",");
-        let raw = format!(
-            r#"proxy_app = "tcp://127.0.0.1:41000"
+                .collect::<Vec<_>>();
+            let routes = nodes
+                .iter()
+                .map(|node| crate::runtime::Route {
+                    peer_id: text(&node["transport_peer_id"]).unwrap().into(),
+                    address: text(&node["transport_address"]).unwrap().into(),
+                })
+                .collect::<Vec<_>>();
+            for own in [0, count - 1] {
+                let sources = nodes
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != own)
+                    .map(|(_, node)| crate::anchor_sync::peer_hint::Source {
+                        node_id: text(&node["engine_node_id"]).unwrap().into(),
+                        rpc: text(&node["engine_rpc"]).unwrap().parse().unwrap(),
+                    })
+                    .collect::<Vec<_>>();
+                let check =
+                    |routes: &[crate::runtime::Route],
+                     sources: &[crate::anchor_sync::peer_hint::Source]| {
+                        validate_topology_routes(routes, sources, &nodes, own)
+                    };
+                assert_eq!(check(&routes, &sources), Ok(()));
+                assert_eq!(
+                    check(&routes[..count - 1], &sources),
+                    Err(Code::WrongNetwork)
+                );
+                assert_eq!(
+                    check(&routes, &sources[..count - 2]),
+                    Err(Code::WrongNetwork)
+                );
+                let mut wrong = routes.clone();
+                wrong.push(routes[0].clone());
+                assert_eq!(check(&wrong, &sources), Err(Code::WrongNetwork));
+                wrong = routes.clone();
+                wrong[1] = routes[0].clone();
+                assert_eq!(check(&wrong, &sources), Err(Code::WrongNetwork));
+                wrong = routes.clone();
+                wrong[0].address = "/ip4/192.0.2.1/tcp/42000".into();
+                assert_eq!(check(&wrong, &sources), Err(Code::WrongNetwork));
+                let mut wrong = sources.clone();
+                wrong.push(sources[0].clone());
+                assert_eq!(check(&routes, &wrong), Err(Code::WrongNetwork));
+                wrong = sources.clone();
+                wrong[1] = sources[0].clone();
+                assert_eq!(check(&routes, &wrong), Err(Code::WrongNetwork));
+                wrong = sources.clone();
+                wrong[0].node_id = text(&nodes[own]["engine_node_id"]).unwrap().into();
+                assert_eq!(check(&routes, &wrong), Err(Code::WrongNetwork));
+                wrong = sources.clone();
+                wrong[0].rpc = "192.0.2.1:43000".parse().unwrap();
+                assert_eq!(check(&routes, &wrong), Err(Code::WrongNetwork));
+            }
+        }
+    }
+    #[test]
+    fn explicit_engine_preflight_positive_and_external_transport_negatives() {
+        for count in [4, 9] {
+            let nodes = (0..count)
+                .map(|i| {
+                    serde_json::json!({
+                        "engine_node_id":format!("{:040x}", i+1),
+                        "abci_address":format!("127.0.0.1:{}",41000+i*3),
+                        "engine_rpc":format!("127.0.0.1:{}",41001+i*3),
+                        "engine_p2p_address":format!("127.0.0.1:{}",41002+i*3),
+                    })
+                })
+                .collect::<Vec<_>>();
+            let peers = nodes
+                .iter()
+                .skip(1)
+                .map(|n| {
+                    format!(
+                        "{}@{}",
+                        n["engine_node_id"].as_str().unwrap(),
+                        n["engine_p2p_address"].as_str().unwrap()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            let raw = format!(
+                r#"proxy_app = "tcp://127.0.0.1:41000"
 priv_validator_laddr = ""
 [rpc]
 laddr = "tcp://127.0.0.1:41001"
@@ -280,24 +366,33 @@ rpc_servers = ""
 prometheus = false
 prometheus_listen_addr = "127.0.0.1:0"
 "#
-        );
-        assert_eq!(
-            validate_engine_configuration(raw.as_bytes(), &nodes, 0),
-            Ok(())
-        );
-        for (from, to) in [
-            ("tcp://127.0.0.1:41001", "tcp://0.0.0.0:41001"),
-            ("pex = false", "pex = true"),
-            ("seed_mode = false", "seed_mode = true"),
-            ("enable = false", "enable = true"),
-            (
-                "rpc_servers = \"\"",
-                "rpc_servers = \"http://198.51.100.1:26657\"",
-            ),
-            ("seeds = \"\"", "seeds = \"external\""),
-        ] {
-            let wrong = raw.replace(from, to);
-            assert_ne!(wrong, raw);
+            );
+            assert_eq!(
+                validate_engine_configuration(raw.as_bytes(), &nodes, 0),
+                Ok(())
+            );
+            for (from, to) in [
+                ("tcp://127.0.0.1:41001", "tcp://0.0.0.0:41001"),
+                ("pex = false", "pex = true"),
+                ("seed_mode = false", "seed_mode = true"),
+                ("enable = false", "enable = true"),
+                (
+                    "rpc_servers = \"\"",
+                    "rpc_servers = \"http://198.51.100.1:26657\"",
+                ),
+                ("seeds = \"\"", "seeds = \"external\""),
+            ] {
+                let wrong = raw.replace(from, to);
+                assert_ne!(wrong, raw);
+                assert_eq!(
+                    validate_engine_configuration(wrong.as_bytes(), &nodes, 0),
+                    Err(Code::WrongNetwork)
+                );
+            }
+            let wrong = raw.replace(
+                &peers,
+                &peers.split(',').skip(1).collect::<Vec<_>>().join(","),
+            );
             assert_eq!(
                 validate_engine_configuration(wrong.as_bytes(), &nodes, 0),
                 Err(Code::WrongNetwork)

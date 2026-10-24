@@ -2269,6 +2269,9 @@ def initialize(args) -> dict:
                           "engine_node_id": node_ids[index]})
             nodes[-1]["native_guard_directory"] = f"validators/{name}/native-guard"
         if pndr_local:
+            require(plan["validator_count"] in (4, 9)
+                    and len(generated["validators"]) == len(nodes) == len(native_roster)
+                    == plan["validator_count"], "PNDR_LOCAL_COMPLETE_TOPOLOGY_REQUIRED")
             authorization_nodes = []
             for public, node, native in zip(generated["validators"], nodes, native_roster):
                 configuration = run / "validators" / node["operator_id"] / "comet-home/config/config.toml"

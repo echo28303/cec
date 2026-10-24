@@ -169,7 +169,7 @@ impl Plan {
             if !selected
                 || !cfg!(feature = "pndr-local-network-candidate")
                 || self.mode != "cec"
-                || self.validator_count != 4
+                || !matches!(self.validator_count, 4 | 9)
                 || self.recovery_contract.is_some()
                 || self.swap_contract.is_some()
                 || self.swap_fee_policy_id_hex.is_some()
@@ -1134,7 +1134,6 @@ mod tests {
                 .is_none()
         );
         plan.pndr_local_authorization = Some(true);
-        plan.validator_count = 4;
         plan.wallets = ["alice", "bob", "carol"]
             .into_iter()
             .map(|name| WalletPlan {
@@ -1150,7 +1149,11 @@ mod tests {
         {
             plan.consensus_limits.max_transaction_bytes = cec_crypto::pndr_public::T_LEN;
             plan.consensus_limits.max_frame_bytes = 65536;
-            plan.validate().unwrap();
+            for count in 1..=16 {
+                plan.validator_count = count;
+                assert_eq!(plan.validate().is_ok(), matches!(count, 4 | 9), "{count}");
+            }
+            plan.validator_count = 9;
         }
         #[cfg(not(feature = "pndr-local-network-candidate"))]
         assert!(plan.validate().is_err());

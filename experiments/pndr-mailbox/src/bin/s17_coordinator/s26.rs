@@ -88,10 +88,10 @@ impl SetupPlan {
     }
 }
 pub(super) fn j5(work: &Path) -> bool {
-    work == Path::new(l::PRIVATE_S26).join("p/send")
+    work == Path::new(l::PRIVATE_S26).join("p/send") || super::current_local::j5(work)
 }
 pub(super) fn j6(work: &Path) -> bool {
-    work == Path::new(l::PRIVATE_S26).join("q/send")
+    work == Path::new(l::PRIVATE_S26).join("q/send") || super::current_local::j6(work)
 }
 type Association = [u8; 140];
 type NativeObjectMap = std::collections::BTreeMap<Association, Vec<u8>>;
@@ -116,13 +116,20 @@ pub(super) fn native_inventory(
     statements: &[(u64, w::Statement)],
     objects: &[NativeObjectMap; 2],
 ) -> Result<(Vec<(u8, Vec<u8>)>, u64)> {
-    let (version, stream_limit, publication_limit) = if j5(work) {
-        (5, 1_572_864usize, 6usize)
-    } else if j6(work) {
-        (6, 1_638_400usize, 5usize)
-    } else {
-        return Err(Error::Denied);
-    };
+    let (version, stream_limit, publication_limit) =
+        if super::current_local::j5(work) || super::current_local::j6(work) {
+            (
+                if super::current_local::j6(work) { 6 } else { 5 },
+                super::current_local::STREAM_LIMIT as usize,
+                super::current_local::PUBLICATION_LIMIT as usize,
+            )
+        } else if j5(work) {
+            (5, 1_572_864usize, 6usize)
+        } else if j6(work) {
+            (6, 1_638_400usize, 5usize)
+        } else {
+            return Err(Error::Denied);
+        };
     l::need(
         pair.capacity == w::Capacity::S18LabV1 && !statements.is_empty() && statements.len() <= 64,
     )?;
@@ -347,8 +354,8 @@ pub(super) fn rebind(driver: &mut Driver, body: &[u8]) -> Result<Vec<u8>> {
     *driver = proposed;
     Ok(b"PNDRS26REBIND\x01".to_vec())
 }
-fn directory(path: &Path) -> Result<()> {
-    l::need(l::is_s26_path(path))?;
+pub(super) fn directory(path: &Path) -> Result<()> {
+    l::need(l::is_s26_path(path) || l::is_s28_path(path))?;
     match std::fs::DirBuilder::new().mode(0o700).create(path) {
         Ok(()) => {
             pndr_mailbox::private_root(path.parent().ok_or(Error::Denied)?)?
@@ -360,13 +367,13 @@ fn directory(path: &Path) -> Result<()> {
     }
     pndr_mailbox::private_root(path).map(drop)
 }
-fn stable(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(super) fn stable(path: &Path, bytes: &[u8]) -> Result<()> {
     if !path.try_exists().map_err(|_| Error::StorageUnavailable)? {
         l::write(path, bytes)?;
     }
     l::need(l::read(path, 16384)?.as_slice() == bytes)
 }
-fn retained_random(path: &Path) -> Result<Zeroizing<p::Id>> {
+pub(super) fn retained_random(path: &Path) -> Result<Zeroizing<p::Id>> {
     if !path.try_exists().map_err(|_| Error::StorageUnavailable)? {
         l::write(path, &l::random()?)?;
     }
@@ -377,7 +384,7 @@ fn retained_random(path: &Path) -> Result<Zeroizing<p::Id>> {
             .map_err(|_| Error::Invalid)?,
     ))
 }
-fn domain(
+pub(super) fn domain(
     root: &Path,
     network: p::Id,
     session: p::Id,
@@ -387,7 +394,11 @@ fn domain(
 ) -> Result<l::Original> {
     if root.try_exists().map_err(|_| Error::StorageUnavailable)? {
         // Never reprovision a partially written or uncertain namespace.
-        let original = l::reopen_s26_domain(root, clock)?;
+        let original = if l::is_s28_path(root) {
+            l::reopen_s28_domain(root, clock)?
+        } else {
+            l::reopen_s26_domain(root, clock)?
+        };
         l::need(
             *original.catalog.pin().network() == network
                 && original.enrollment.lane.writer_session == session
@@ -423,9 +434,9 @@ fn domain(
         )
     }
 }
-fn stale_socket(path: &Path) -> Result<()> {
+pub(super) fn stale_socket(path: &Path) -> Result<()> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
-    l::need(l::is_s26_path(path))?;
+    l::need(l::is_s26_path(path) || l::is_s28_path(path))?;
     pndr_mailbox::private_root(path.parent().ok_or(Error::Denied)?)?;
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -446,12 +457,12 @@ fn stale_socket(path: &Path) -> Result<()> {
     l::need(current.dev() == metadata.dev() && current.ino() == metadata.ino())?;
     std::fs::remove_file(path).map_err(|_| Error::StorageUnavailable)
 }
-struct Listener {
+pub(super) struct Listener {
     socket: PathBuf,
-    listener: Option<UnixListener>,
+    pub(super) listener: Option<UnixListener>,
 }
 impl Listener {
-    fn close(mut self) -> Result<()> {
+    pub(super) fn close(mut self) -> Result<()> {
         self.remove()
     }
     fn remove(&mut self) -> Result<()> {
@@ -536,7 +547,7 @@ impl Drop for Providers {
         }
     }
 }
-fn restore_inventory(driver: &mut Driver) -> Result<()> {
+pub(super) fn restore_inventory(driver: &mut Driver) -> Result<()> {
     let mut uploads = std::array::from_fn(|_| Upload {
         members: vec![],
         sets: vec![],
@@ -646,7 +657,11 @@ fn resume_successor_writer(driver: &mut Driver) -> Result<()> {
     driver.sender.install_writer(&proof)?;
     Ok(())
 }
-fn protect_keys(driver: &mut Driver, receive: Option<&[u8]>, change: Option<&[u8]>) -> Result<()> {
+pub(super) fn protect_keys(
+    driver: &mut Driver,
+    receive: Option<&[u8]>,
+    change: Option<&[u8]>,
+) -> Result<()> {
     let mut objects = vec![u8::from(receive.is_some()) + u8::from(change.is_some())];
     if let Some(receive) = receive {
         objects.extend([0, 0]);
@@ -688,7 +703,7 @@ fn protect_keys(driver: &mut Driver, receive: Option<&[u8]>, change: Option<&[u8
     driver.evidence(None)?;
     Ok(())
 }
-fn listener(root: &Path) -> Result<Listener> {
+pub(super) fn listener(root: &Path) -> Result<Listener> {
     let socket = root.join("c.sock");
     l::need(socket.as_os_str().len() <= 100)?;
     stale_socket(&socket)?;

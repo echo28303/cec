@@ -77,7 +77,7 @@ impl LocalPndrAuthorization {
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
             || height != 0
             || !descriptor.is_pndr_public_candidate()
-            || descriptor.members().len() != 4
+            || !matches!(descriptor.members().len(), 4 | 9)
             || descriptor.recovery_enabled()
             || descriptor.recovery_v2_enabled()
             || descriptor.swaps_enabled()
@@ -92,7 +92,7 @@ impl LocalPndrAuthorization {
         }
         let nodes = m["nodes"]
             .as_array()
-            .filter(|n| n.len() == 4)
+            .filter(|n| n.len() == descriptor.members().len())
             .ok_or(LedgerError::Descriptor)?;
         let mut addresses = BTreeSet::new();
         let mut engine_ids = BTreeSet::new();
@@ -186,8 +186,7 @@ mod tests {
 mod binding_tests {
     use super::*;
     use serde_json::json;
-    #[test]
-    fn explicit_local_candidate_manifest_binds_every_admission_input() {
+    fn candidate_descriptor(count: usize) -> crate::NetworkDescriptor {
         let mut value: Value = serde_json::from_slice(include_bytes!(
             "../../../artifacts/ledger-vectors/network-descriptor.json"
         ))
@@ -196,9 +195,25 @@ mod binding_tests {
         value["profile_id_hex"] = json!(hex::encode(cec_crypto::pndr_public::descriptor_id()));
         value["base_profile_id_hex"] = json!(hex::encode(cec_crypto::reference_profile_id()));
         value["consensus_limits"]["max_transaction_bytes"] = json!(cec_crypto::pndr_public::T_LEN);
+        value["roster"] = json!(
+            (0..count)
+                .map(|i| {
+                    let cec = ed25519_dalek::SigningKey::from_bytes(&[1 + i as u8; 32]);
+                    let comet = ed25519_dalek::SigningKey::from_bytes(&[65 + i as u8; 32]);
+                    let peer = libp2p_identity::Keypair::generate_ed25519()
+                        .public()
+                        .to_peer_id();
+                    json!({"cec_public_key_hex":hex::encode(cec.verifying_key().as_bytes()),
+                "comet_public_key_hex":hex::encode(comet.verifying_key().as_bytes()),
+                "transport_peer_id":peer.to_string()})
+                })
+                .collect::<Vec<_>>()
+        );
         let bytes = cj::encode(&value).unwrap();
         assert!(crate::NetworkDescriptor::parse(&bytes).is_err());
-        let mut descriptor = crate::NetworkDescriptor::parse_pndr_evaluation(&bytes).unwrap();
+        crate::NetworkDescriptor::parse_pndr_evaluation(&bytes).unwrap()
+    }
+    fn candidate_manifest(descriptor: &crate::NetworkDescriptor) -> Value {
         assert!(!descriptor.network_admission_allowed());
         let nodes = descriptor.members().iter().enumerate().map(|(i,m)| {
             let port = 40000 + i*5;
@@ -209,67 +224,120 @@ mod binding_tests {
                 "transport_address":format!("/ip4/127.0.0.1/tcp/{}",port+4),
                 "engine_config_path":format!("/public-test/config-{i}.toml"), "engine_config_sha256_hex":hex::encode([4;32])})
         }).collect::<Vec<_>>();
-        let manifest = json!({"schema_version":"cec-pndr-local-network-authorization-v1", "run_id":"11".repeat(16),
+        json!({"schema_version":"cec-pndr-local-network-authorization-v1", "run_id":"11".repeat(16),
             "network_id_hex":hex::encode(descriptor.network_id()), "config_hash_hex":hex::encode([1;32]),
             "genesis_hash_hex":hex::encode([2;32]), "engine_genesis_sha256_hex":hex::encode([3;32]),
             "base_profile_id_hex":hex::encode(descriptor.base_profile_id()), "payment_profile_id_hex":hex::encode(descriptor.profile_id()),
-            "nodes":nodes});
-        let verify = |m: &Value| {
-            LocalPndrAuthorization::verify(
-                &cj::encode(m).unwrap(),
-                &descriptor,
-                [1; 32],
-                [2; 32],
-                [3; 32],
-                0,
-            )
-        };
-        assert!(verify(&manifest).is_ok());
-        for field in [
-            "network_id_hex",
-            "config_hash_hex",
-            "genesis_hash_hex",
-            "engine_genesis_sha256_hex",
-            "base_profile_id_hex",
-            "payment_profile_id_hex",
-        ] {
+            "nodes":nodes})
+    }
+    #[test]
+    fn explicit_local_candidate_manifest_binds_every_admission_input() {
+        for count in [4, 9] {
+            let mut descriptor = candidate_descriptor(count);
+            let bytes = descriptor.bytes().to_vec();
+            let manifest = candidate_manifest(&descriptor);
+            let verify = |m: &Value| {
+                LocalPndrAuthorization::verify(
+                    &cj::encode(m).unwrap(),
+                    &descriptor,
+                    [1; 32],
+                    [2; 32],
+                    [3; 32],
+                    0,
+                )
+            };
+            assert!(verify(&manifest).is_ok());
+            for field in [
+                "network_id_hex",
+                "config_hash_hex",
+                "genesis_hash_hex",
+                "engine_genesis_sha256_hex",
+                "base_profile_id_hex",
+                "payment_profile_id_hex",
+            ] {
+                let mut wrong = manifest.clone();
+                wrong[field] = json!(hex::encode([9; 32]));
+                assert!(verify(&wrong).is_err(), "{field}");
+            }
+            for field in [
+                "api_address",
+                "abci_address",
+                "engine_rpc",
+                "engine_p2p_address",
+            ] {
+                let mut wrong = manifest.clone();
+                wrong["nodes"][0][field] = json!("0.0.0.0:40000");
+                assert!(verify(&wrong).is_err(), "{field}");
+            }
+            for field in [
+                "cec_public_key_hex",
+                "comet_public_key_hex",
+                "transport_peer_id",
+                "engine_node_id",
+            ] {
+                let mut wrong = manifest.clone();
+                wrong["nodes"][0][field] = json!("wrong");
+                assert!(verify(&wrong).is_err(), "{field}");
+            }
             let mut wrong = manifest.clone();
-            wrong[field] = json!(hex::encode([9; 32]));
-            assert!(verify(&wrong).is_err(), "{field}");
-        }
-        for field in [
-            "api_address",
-            "abci_address",
-            "engine_rpc",
-            "engine_p2p_address",
-        ] {
+            wrong["nodes"].as_array_mut().unwrap().pop();
+            assert!(verify(&wrong).is_err());
             let mut wrong = manifest.clone();
-            wrong["nodes"][0][field] = json!("0.0.0.0:40000");
-            assert!(verify(&wrong).is_err(), "{field}");
-        }
-        for field in [
-            "cec_public_key_hex",
-            "comet_public_key_hex",
-            "transport_peer_id",
-            "engine_node_id",
-        ] {
-            let mut wrong = manifest.clone();
-            wrong["nodes"][0][field] = json!("wrong");
-            assert!(verify(&wrong).is_err(), "{field}");
-        }
-        let mut wrong = manifest.clone();
-        wrong["nodes"].as_array_mut().unwrap().pop();
-        assert!(verify(&wrong).is_err());
-        let permit = verify(&manifest).unwrap();
-        descriptor.local_authorization = Some(Arc::new(permit));
-        assert!(descriptor.network_admission_allowed());
-        // Neither the bytes nor an unrelated parser acquire the in-memory permit.
-        assert_eq!(descriptor.bytes(), bytes);
-        assert!(
-            !crate::NetworkDescriptor::parse_pndr_evaluation(&bytes)
+            wrong["nodes"]
+                .as_array_mut()
                 .unwrap()
-                .network_admission_allowed()
-        );
-        assert!(crate::NetworkDescriptor::parse(&bytes).is_err());
+                .push(manifest["nodes"][0].clone());
+            assert!(verify(&wrong).is_err());
+            for field in [
+                "cec_public_key_hex",
+                "comet_public_key_hex",
+                "transport_peer_id",
+                "engine_node_id",
+                "engine_config_path",
+                "api_address",
+                "abci_address",
+                "engine_rpc",
+                "engine_p2p_address",
+                "transport_address",
+            ] {
+                let mut wrong = manifest.clone();
+                wrong["nodes"][1][field] = manifest["nodes"][0][field].clone();
+                assert!(verify(&wrong).is_err(), "duplicate {field}");
+            }
+            let mut wrong = manifest.clone();
+            wrong["nodes"][0]["transport_address"] = json!("/ip4/192.0.2.1/tcp/40004");
+            assert!(verify(&wrong).is_err());
+            let permit = verify(&manifest).unwrap();
+            descriptor.local_authorization = Some(Arc::new(permit));
+            assert!(descriptor.network_admission_allowed());
+            // Neither the bytes nor an unrelated parser acquire the in-memory permit.
+            assert_eq!(descriptor.bytes(), bytes);
+            assert!(
+                !crate::NetworkDescriptor::parse_pndr_evaluation(&bytes)
+                    .unwrap()
+                    .network_admission_allowed()
+            );
+            assert!(crate::NetworkDescriptor::parse(&bytes).is_err());
+        }
+    }
+    #[test]
+    fn otherwise_valid_unsupported_topologies_do_not_acquire_local_authority() {
+        for count in [1, 3, 5, 8, 10, 16] {
+            let descriptor = candidate_descriptor(count);
+            let manifest = candidate_manifest(&descriptor);
+            assert!(
+                LocalPndrAuthorization::verify(
+                    &cj::encode(&manifest).unwrap(),
+                    &descriptor,
+                    [1; 32],
+                    [2; 32],
+                    [3; 32],
+                    0
+                )
+                .is_err(),
+                "{count}"
+            );
+            assert!(!descriptor.network_admission_allowed());
+        }
     }
 }

@@ -214,6 +214,7 @@ fn workflow(driver: &Driver, body: &[u8], s26: bool) -> Result<Vec<u8>> {
             driver.native_stream_limit()?,
             false,
             false,
+            false,
             &driver.sender.m,
         )?;
         for value in report {
@@ -255,6 +256,7 @@ fn workflow(driver: &Driver, body: &[u8], s26: bool) -> Result<Vec<u8>> {
             driver.native_stream_limit()?,
             false,
             s26,
+            false,
             &driver.recipient.m,
         )?;
         for value in report {
@@ -297,11 +299,12 @@ fn project(
         sealed_stream_limit,
         retained,
         false,
+        false,
         metrics,
     )
 }
 
-fn project_mode(
+pub(super) fn project_mode(
     enrollment: &c::Enrollment,
     puts: &[p::Capability],
     permissions: &[a::Permission],
@@ -316,6 +319,7 @@ fn project_mode(
     sealed_stream_limit: u32,
     retained: bool,
     s26: bool,
+    current_local: bool,
     metrics: &Metrics,
 ) -> Result<[u64; 6]> {
     quota(
@@ -338,6 +342,13 @@ fn project_mode(
     // Only the S26 recipient has a prospectively protected key. The sender
     // retains its unchanged complete key/note/reference triplet projection.
     quota(!s26 || (!sender && !retained))?;
+    quota(
+        !current_local
+            || (!retained
+                && !s26
+                && sealed_stream_limit == super::current_local::STREAM_LIMIT
+                && (1..=6).contains(&snapshots)),
+    )?;
     quota(if retained {
         sender && snapshots == 2 && sealed_stream_limit == 1_638_400
     } else {
@@ -346,7 +357,7 @@ fn project_mode(
     let read = enrollment.read().grant();
     quota(read.capacity == policy.capacity && read.right == 2)?;
     let mut used = vec![(0u64, 0u64); puts.len()];
-    if retained || s26 {
+    if retained || s26 || current_local {
         quota(prefix.renewal_count() == 0)?;
         for receipt in prefix.objects() {
             let fields = receipt.fields();
@@ -411,7 +422,7 @@ fn project_mode(
     if !retained {
         append(
             0,
-            if s26 {
+            if s26 || (current_local && !sender) {
                 vec![2048, 2048]
             } else {
                 vec![key_length, 2048, 2048]
@@ -429,14 +440,25 @@ fn project_mode(
             let mut selected = None;
             for slot in [1usize, 0] {
                 let grant = puts[slot].grant();
-                let ordinary_objects = if retained {
+                let ordinary_objects = if current_local {
+                    add(base_used[slot].0, if slot == 0 { 3 } else { 0 })?
+                } else if retained {
                     base_used[slot].0
                 } else if slot == 0 {
                     3
                 } else {
                     0
                 };
-                let ordinary_bytes = if retained {
+                let ordinary_bytes = if current_local {
+                    add(
+                        base_used[slot].1,
+                        if slot == 0 {
+                            add(u64::from(key_length), 4096)?
+                        } else {
+                            0
+                        },
+                    )?
+                } else if retained {
                     base_used[slot].1
                 } else if slot == 0 {
                     add(u64::from(key_length), 4096)?
@@ -485,7 +507,7 @@ fn project_mode(
         .iter()
         .try_fold(0u64, |sum, (_, _, lengths)| add(sum, lengths.len() as u64))?;
     let checked = l::schedule_preflight_for_capacity(prefix, &plan, new_objects, policy.capacity)?;
-    let events = if retained || s26 {
+    let events = if retained || s26 || current_local {
         add(prefix.count(), add(new_objects, plan.len() as u64)?)?
     } else {
         add(objects, plan.len() as u64)?
@@ -507,7 +529,7 @@ fn project_mode(
     })?;
     // Cover protection at the maximum original funded horizon, every possible
     // publication transaction at full closure, and the retained32768 reserve.
-    let existing_charge = if retained || s26 {
+    let existing_charge = if retained || s26 || current_local {
         prefix
             .retained_sets()
             .iter()
@@ -608,7 +630,7 @@ fn mixed_j6_bounds() -> Result<(u64, u64, u64)> {
 fn archive_lengths(sealed_stream_limit: u32) -> Result<Vec<u32>> {
     quota(matches!(
         sealed_stream_limit,
-        1_500_000 | 1_572_864 | 1_638_400
+        851_968 | 1_500_000 | 1_572_864 | 1_638_400
     ))?;
     let mut lengths = vec![5623];
     lengths.extend(std::iter::repeat_n(
@@ -625,6 +647,17 @@ fn archive_lengths(sealed_stream_limit: u32) -> Result<Vec<u32>> {
 #[cfg(test)]
 mod codec_projection_tests {
     use super::*;
+    #[test]
+    fn current_local_ten_full_snapshots_keep_unchanged_authenticated_caps() -> Result<()> {
+        let archive = archive_lengths(super::super::current_local::STREAM_LIMIT)?;
+        let count = super::super::current_local::PUBLICATION_LIMIT as usize;
+        assert_eq!((archive.len(), archive.chunks(8).count()), (14, 2));
+        assert_eq!(count * (archive.len() + 1) + 4, 154);
+        assert_eq!(count * (archive.chunks(8).count() + 1) + 2, 32);
+        assert!(count * (851968 + 5623 + 61129) + 3 * 65536 + 61129 <= 10 * 1024 * 1024);
+        assert!(archive_lengths(851969).is_err());
+        Ok(())
+    }
     #[test]
     fn retained_j6_mixed_prefix_fits_but_fresh_six_j6_does_not() -> Result<()> {
         assert_eq!(mixed_j6_bounds()?, (160, 30, 10_080_777));

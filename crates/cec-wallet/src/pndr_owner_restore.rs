@@ -674,6 +674,7 @@ fn restore_mode(request: OwnerRestoreRequest, resume_existing: bool) -> Result<O
     }
     let services = PndrOwnerServices::new(
         OwnerServiceConfig {
+            current_local_plan: None,
             archive_codec: request.archive_codec.into(),
             owner_root,
             original: inputs.join("original"),

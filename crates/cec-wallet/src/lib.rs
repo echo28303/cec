@@ -72,6 +72,8 @@ mod pndr_s23_transport;
 mod pndr_s25_integration;
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]
 mod pndr_s26_integration;
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+mod pndr_s28_native;
 #[cfg(feature = "pndr-send-candidate")]
 pub(crate) mod pndr_seal;
 #[cfg(feature = "pndr-send-candidate")]

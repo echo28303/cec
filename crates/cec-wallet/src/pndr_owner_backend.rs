@@ -51,6 +51,12 @@ pub(crate) enum ReleaseTarget {
         maximum: usize,
         timeout: Duration,
     },
+    #[cfg(feature = "pndr-local-network-candidate")]
+    Local {
+        selection: Arc<crate::pndr_owner_runtime::CheckedLocalSelection>,
+        maximum: usize,
+        timeout: Duration,
+    },
 }
 pub(crate) struct PndrOwnerBackendConfig {
     pub(crate) crypto: Arc<NativeCrypto>,
@@ -425,6 +431,22 @@ impl PndrOwnerBackend {
             return Err(WalletError::Network);
         }
         let private = match &config.release {
+            #[cfg(feature = "pndr-local-network-candidate")]
+            ReleaseTarget::Local {
+                selection,
+                maximum,
+                timeout,
+            } => {
+                if !selection.matches_genesis(services.genesis())
+                    || *maximum < cec_crypto::pndr_public::T_LEN
+                    || *maximum > 64 * 1024 * 1024
+                    || timeout.is_zero()
+                    || *timeout > Duration::from_secs(30)
+                {
+                    return Err(WalletError::Network);
+                }
+                Some(selection.durable_pin())
+            }
             ReleaseTarget::Private {
                 selection,
                 maximum,
@@ -1240,7 +1262,9 @@ impl PndrOwnerBackend {
             .as_mut()
             .ok_or(WalletError::Artifact)?
             .remote_started = true;
-        let native = self.services.bootstrap(&mut self.wallet, &mut self.view)?;
+        let native = self
+            .services
+            .operation_authority(&mut self.wallet, &mut self.view)?;
         let protection = self
             .services
             .prepare_protection(&mut self.wallet, command)?;
@@ -1260,6 +1284,22 @@ impl PndrOwnerBackend {
         }
         let native = pending.native.clone().ok_or(WalletError::RecoveryGuarded)?;
         match &self.config.release {
+            #[cfg(feature = "pndr-local-network-candidate")]
+            ReleaseTarget::Local {
+                selection,
+                maximum,
+                timeout,
+            } => {
+                self.services.submit_local(
+                    &mut self.wallet,
+                    &mut self.view,
+                    &native,
+                    refreshed,
+                    selection,
+                    *maximum,
+                    *timeout,
+                )?;
+            }
             ReleaseTarget::Offline { path } => {
                 let mut file = OpenOptions::new()
                     .write(true)

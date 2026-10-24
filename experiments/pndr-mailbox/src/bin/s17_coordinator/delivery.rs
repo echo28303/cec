@@ -1,6 +1,9 @@
 //! Delivery-scoped capabilities. This type cannot hold journal writer, read,
 //! or recovery credentials. Each recipient namespace is dedicated to the three
 //! admitted objects: the enrolled key record, note, and final reference.
+fn current_local_path(path: &std::path::Path) -> bool {
+    super::l::is_s26_path(path) || super::l::is_s28_path(path)
+}
 use super::*;
 
 pub(super) struct DeliveryService {
@@ -101,7 +104,9 @@ impl RecipientDelivery {
         clock: PathBuf,
     ) -> Result<Self> {
         let [a, b] = originals;
-        if !(l::is_s26_path(&work) && work.try_exists().map_err(|_| Error::StorageUnavailable)?) {
+        if !(current_local_path(&work)
+            && work.try_exists().map_err(|_| Error::StorageUnavailable)?)
+        {
             std::fs::create_dir(&work).map_err(|_| Error::StorageUnavailable)?;
             std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o700))
                 .map_err(|_| Error::StorageUnavailable)?;
@@ -207,18 +212,35 @@ impl RecipientDelivery {
                 admitted_at: now,
                 expires: expiry,
             };
-            let ticket = a::Ticket::verify(
-                &self.ten(
+            let ticket_path = dir.join(format!("ticket-{i}-{ordinal:02}"));
+            let ticket_raw = if l::is_s28_path(&self.work) && ticket_path.exists() {
+                l::read(&ticket_path, a::TICKET_LEN)?.to_vec()
+            } else {
+                self.ten(
                     i,
                     1,
                     &s.stage,
                     q,
                     &a::reserve_body(q, fields.length, digest, expiry),
-                )?,
-                s.catalog.pin(),
-                &fields,
-                &self.m,
-            )?;
+                )?
+            };
+            let ticket = if l::is_s28_path(&self.work) {
+                Self::stable(
+                    &dir.join(format!("ticket-response-{i}-{ordinal:02}")),
+                    &ticket_raw,
+                )?;
+                let checked = a::Ticket::verify_request_timing(
+                    &ticket_raw,
+                    s.catalog.pin(),
+                    &fields,
+                    self.now()?,
+                    &self.m,
+                )?;
+                Self::stable(&ticket_path, &ticket_raw)?;
+                checked
+            } else {
+                a::Ticket::verify(&ticket_raw, s.catalog.pin(), &fields, &self.m)?
+            };
             let mut body = ticket.bytes().to_vec();
             body.extend(bytes);
             let raw = self.ten(i, 2, &s.stage, q, &body)?;
@@ -264,6 +286,7 @@ impl RecipientDelivery {
             .checked_add(self.protection_seconds)
             .filter(|n| *n <= 1000)
             .ok_or(Error::Invalid)?;
+        let until = current_local::retention_until(&self.work, dir, i, batch, until)?;
         let mut members = members.to_vec();
         members.sort_by_key(|m| m.object);
         let units = a::set_units(&members)?;
@@ -307,7 +330,22 @@ impl RecipientDelivery {
             q,
             &a::protect_body(until, &fields.members)?,
         )?;
-        a::Protected::verify(&raw, s.catalog.pin(), &fields, &self.m)?;
+        if l::is_s28_path(&self.work) {
+            Self::stable(&dir.join(format!("protected-response-{i}-{batch}")), &raw)?;
+            let checked = a::Protected::verify_request_timing(
+                &raw,
+                s.catalog.pin(),
+                &fields,
+                self.now()?,
+                &self.m,
+            )?;
+            Self::stable(
+                &current_local::expected_path(&self.work, dir, i, batch),
+                &checked.fields().expected_body(s.catalog.pin())?,
+            )?;
+        } else {
+            a::Protected::verify(&raw, s.catalog.pin(), &fields, &self.m)?;
+        }
         Self::stable(&dir.join(format!("protected-{i}-{batch}")), &raw)?;
         let mut reference = [0; 64];
         reference[..32].copy_from_slice(&s.sponsor.fields().grant);
@@ -376,7 +414,7 @@ pub(super) fn save_original(path: &Path, scopes: [(&Path, &c::Enrollment); 2]) -
         out.extend(e.discover().bytes());
         out.extend(e.read().bytes());
     }
-    if l::is_s26_path(path) && path.try_exists().map_err(|_| Error::StorageUnavailable)? {
+    if current_local_path(path) && path.try_exists().map_err(|_| Error::StorageUnavailable)? {
         l::need(l::read(path, 16384)?.as_slice() == out.as_slice())
     } else {
         l::write(path, &out)

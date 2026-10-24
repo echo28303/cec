@@ -472,6 +472,9 @@ impl Driver {
         Ok(())
     }
     pub(super) fn native_stream_limit(&self) -> Result<u32> {
+        if current_local::upload_only(&self.sender.work, &self.recipient.work) {
+            return Ok(current_local::STREAM_LIMIT);
+        }
         Ok(
             if s26::j6(&self.sender.work) || self.s25_j6_worker_selected()? {
                 1_638_400
@@ -912,6 +915,12 @@ impl Driver {
         let now = self.sender.now()?.to_be_bytes();
         for domain in 0..2 {
             for ordinal in (0..blobs.len()).chain(std::iter::once(127)) {
+                // Current local reserves retain each original time if present;
+                // otherwise deposit durably chooses it immediately before its
+                // own unchanged 40-tick request, after all bytes/IDs are bound.
+                if l::is_s28_path(&self.sender.work) {
+                    continue;
+                }
                 let path = dir.join(format!("admission-{domain}-{ordinal:02}"));
                 if !path.exists() {
                     self.sender.stable(&path, &now)?;
@@ -938,7 +947,7 @@ impl Driver {
         upload.sets.push(reference);
         upload.receipts.push((
             l::read(
-                &dir.join(format!("expected-{domain}-{batch}")),
+                &current_local::expected_path(&self.sender.work, dir, domain, batch),
                 a::MAX_PROTECTED,
             )?
             .to_vec(),
@@ -1069,15 +1078,26 @@ impl Driver {
                     admitted_at,
                     expires: admitted_at.checked_add(40).ok_or(Error::Invalid)?,
                 };
-                a::Ticket::verify(
-                    &l::read(
-                        &dir.join(format!("ticket-{domain}-{ordinal:02}")),
-                        a::TICKET_LEN,
-                    )?,
-                    service.catalog.pin(),
-                    &ticket_fields,
-                    &self.sender.m,
+                let ticket_raw = l::read(
+                    &dir.join(format!("ticket-{domain}-{ordinal:02}")),
+                    a::TICKET_LEN,
                 )?;
+                if l::is_s28_path(&self.sender.work) {
+                    a::Ticket::verify_retained_request_timing(
+                        &ticket_raw,
+                        service.catalog.pin(),
+                        &ticket_fields,
+                        self.sender.now()?,
+                        &self.sender.m,
+                    )?;
+                } else {
+                    a::Ticket::verify(
+                        &ticket_raw,
+                        service.catalog.pin(),
+                        &ticket_fields,
+                        &self.sender.m,
+                    )?;
+                }
                 let expected = self.planned_native_member(dir, domain, ordinal, selected, bytes)?;
                 let receipt = p::Receipt::verify(
                     &l::read(

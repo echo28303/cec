@@ -132,16 +132,44 @@ impl ApplicationGenesis {
         profile: ProfileArtifacts<'_>,
         authorization: &[u8],
     ) -> Result<Self, BootstrapError> {
-        let mut genesis = Self::load_pndr_evaluation(
+        Self::load_pndr_local_candidate_with_cancel(
             helper,
             engine_genesis,
             expected_engine_sha256,
             expected_config_hash,
             profile,
+            authorization,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + crate::native::DEFAULT_NATIVE_WAIT,
+        )
+    }
+
+    /// Same checked local admission, bounded by the caller's startup deadline.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn load_pndr_local_candidate_with_cancel(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        profile: ProfileArtifacts<'_>,
+        authorization: &[u8],
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, BootstrapError> {
+        let mut genesis = Self::load_pndr_evaluation_with_cancel(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            profile,
+            cancel.clone(),
+            deadline,
         )?;
+        check_control(&cancel, deadline)?;
         genesis
             .ledger
             .authorize_pndr_local(authorization, expected_engine_sha256)?;
+        check_control(&cancel, deadline)?;
         Ok(genesis)
     }
     /// Component callback injection only: the supplied ledger and crypto have
@@ -567,6 +595,27 @@ mod tests {
             [0; 32],
             [0; 32],
             missing_profile(),
+            Arc::new(AtomicBool::new(true)),
+            Instant::now() + crate::native::DEFAULT_NATIVE_WAIT,
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(
+            &error,
+            BootstrapError::Native(NativeError::Cancelled)
+        ));
+        assert_eq!(error.to_string(), "NATIVE_VERIFIER_CANCELLED");
+    }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
+    fn cancelled_local_admission_refuses_before_profile_or_native_start() {
+        let error = ApplicationGenesis::load_pndr_local_candidate_with_cancel(
+            Path::new("SYNTHETIC_PRIVATE_HELPER_CANARY"),
+            Path::new("SYNTHETIC_PRIVATE_GENESIS_CANARY"),
+            [0; 32],
+            [0; 32],
+            missing_profile(),
+            b"not an authorization",
             Arc::new(AtomicBool::new(true)),
             Instant::now() + crate::native::DEFAULT_NATIVE_WAIT,
         )
