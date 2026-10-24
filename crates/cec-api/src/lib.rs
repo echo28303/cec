@@ -357,8 +357,10 @@ pub fn decode(value: &str, max: usize) -> Result<Vec<u8>> {
     if value.len() > bound {
         return Err(Code::Malformed);
     }
+    // Pinned base64 0.22.1 STANDARD requires canonical padding and zero trailing
+    // bits, so a successful decode already establishes canonical encoding.
     let bytes = STANDARD.decode(value).map_err(|_| Code::Malformed)?;
-    if bytes.len() > max || STANDARD.encode(&bytes) != value {
+    if bytes.len() > max {
         return Err(Code::Malformed);
     }
     Ok(bytes)
@@ -449,6 +451,49 @@ mod tests {
     }
     #[test]
     fn strict_envelopes_and_binary_bounds() {
+        fn old_decode(value: &str, max: usize) -> Result<Vec<u8>> {
+            let bound = max
+                .checked_add(2)
+                .and_then(|n| n.checked_div(3))
+                .and_then(|n| n.checked_mul(4))
+                .ok_or(Code::Malformed)?;
+            if value.len() > bound {
+                return Err(Code::Malformed);
+            }
+            let bytes = STANDARD.decode(value).map_err(|_| Code::Malformed)?;
+            if bytes.len() > max || STANDARD.encode(&bytes) != value {
+                return Err(Code::Malformed);
+            }
+            Ok(bytes)
+        }
+        let mut corpus: Vec<String> = [
+            "", "A", "AA", "AAA", "AAAA", "AA=", "AA===", "AAAA=", "=AAA", "A=AA", "AA==AA==",
+            "AB==", "AAB=", " AA==", "AA==\n", "AA\t==", "AA\r\n==", "-w==", "_w==", "!!!!",
+            "é===",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        for len in 0..=12 {
+            let bytes: Vec<u8> = (0..len).map(|i| (i * 71 + 255) as u8).collect();
+            corpus.push(encode(&bytes));
+        }
+        for value in &corpus {
+            for max in (0..=13).chain([
+                usize::MAX / 4 * 3,
+                usize::MAX / 4 * 3 + 1,
+                usize::MAX - 1,
+                usize::MAX,
+            ]) {
+                assert_eq!(
+                    decode(value, max),
+                    old_decode(value, max),
+                    "{value:?}, {max}"
+                );
+            }
+        }
+        assert_eq!(decode("", 0), Ok(vec![]));
+        assert_eq!(decode("", usize::MAX), Err(Code::Malformed));
         assert!(
             serde_json::from_str::<Request>(
                 r#"{"operation":"get_network","viewing_key":"unused"}"#
