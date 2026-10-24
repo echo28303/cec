@@ -27,6 +27,10 @@ def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser()
     parser.add_argument('--record-reviewed-build', action='store_true')
+    parser.add_argument('--isolated', action='store_true',
+                        help='create fresh checkout-local evidence and executable, without support writes')
+    parser.add_argument('--shared-build-root', type=Path,
+                        help="reuse this reviewed checkout root's pinned Go toolchain and compatible caches")
     args = parser.parse_args()
     policy = load_policy()
     require_fixed_budget(policy, go_package_jobs=2, go_cpu_threads=2)
@@ -37,7 +41,7 @@ def main():
     support = _default_support()
     source = support / 'upstream/cometbft-v0.38.26-cec-reference'
     source_files = [ROOT / 'tools/engine-observer' / name for name in [
-        'main.go', 'main_test.go', 'llwr_suffix_test.go', 'llwr_history_fixture_test.go', 'llwr_competing_prefix_test.go']]
+        'main.go', 'main_test.go', 'llwr_suffix_test.go', 'llwr_history_fixture_test.go', 'llwr_competing_prefix_test.go', 'consensus_time_test.go']]
     # The signed 8192 fixture test explicitly skips without its exact compiled
     # fixture driver. That qualification runs separately with recorded pins.
     selected = engine_lock['engine']
@@ -50,17 +54,19 @@ def main():
     changes = subprocess.check_output(['git', 'status', '--porcelain'], cwd=source, text=True)
     if sorted(line[3:] for line in changes.splitlines()) != ['go.mod', 'go.sum']:
         raise RuntimeError('unexpected native source changes')
-    go = ROOT / '.local/toolchains' / engine_lock['go_toolchain']['version'] / 'go/bin/go'
+    build_root = args.shared_build_root.resolve(strict=True) if args.shared_build_root else ROOT
+    go = build_root / '.local/toolchains' / engine_lock['go_toolchain']['version'] / 'go/bin/go'
     if sha(go) != engine_lock['go_toolchain']['bin_go_sha256']:
         raise RuntimeError('Go executable checksum mismatch')
     stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S') + '-' + uuid.uuid4().hex[:8]
-    evidence = support / 'evidence/p3-abci' / ('observer-build-' + stamp)
+    evidence_root = ROOT / '.local/observer-builds' if args.isolated else support / 'evidence/p3-abci'
+    evidence = evidence_root / ('observer-build-' + stamp)
     evidence.mkdir(parents=True)
     (evidence / "cpu-envelope.json").write_text(json.dumps(envelope, indent=2) + "\n")
     (evidence / 'resource-policy.json').write_text(json.dumps(policy, indent=2) + '\n')
     environment = os.environ.copy()
     environment.update(GOTOOLCHAIN='local', GOMAXPROCS='2',
-                       GOPATH=str(ROOT / '.local/go-mod'), GOCACHE=str(ROOT / '.local/go-cache'))
+                       GOPATH=str(build_root / '.local/go-mod'), GOCACHE=str(build_root / '.local/go-cache'))
     (evidence / "cpu-envelope.json").write_text(json.dumps(envelope, indent=2) + "\n")
     records = []
 
@@ -84,12 +90,14 @@ def main():
         if code:
             raise RuntimeError(f'{name} failed; inspect {evidence}')
 
-    output = ROOT / '.local/bin/cec-engine-observer'
+    output = evidence / 'cec-engine-observer' if args.isolated else ROOT / '.local/bin/cec-engine-observer'
+    output.parent.mkdir(parents=True, exist_ok=True)
     run('module-verify', [str(go), 'mod', 'verify'])
     run('native-tests', [str(go), 'test', '-v', '-p', '2', '-mod=readonly', '-count=1', '-timeout=60s',
                          *map(str, source_files)])
     run('native-build', [str(go), 'build', '-p', '2', '-trimpath', '-mod=readonly', '-o', str(output), str(source_files[0])])
-    lock = {'schema': 'cec-native-observer-build-v0', 'status': 'VERIFIED_LOCAL_BUILD',
+    lock = {'schema': 'cec-native-observer-build-v1', 'replay_protocol': 'cec-native-observer-frames-v2',
+            'status': 'VERIFIED_LOCAL_BUILD',
             'engine_lock_sha256': sha(engine_lock_path), 'engine_commit': selected['commit'],
             'engine_go_mod_sha256': selected['go_mod_sha256'], 'engine_go_sum_sha256': selected['go_sum_sha256'],
             'go_toolchain': engine_lock['go_toolchain'],
@@ -102,7 +110,7 @@ def main():
     elif not lock_path.exists() or json.loads(lock_path.read_text()) != lock:
         raise RuntimeError('observer build differs from reviewed public lock; inspect before recording')
     (evidence / 'resolved-lock.json').write_text(json.dumps(lock, indent=2) + '\n')
-    print(json.dumps({'status': 'PASS', 'binary_sha256': lock['binary_sha256'], 'evidence': str(evidence)}))
+    print(json.dumps({'status': 'PASS', 'binary': str(output), 'binary_sha256': lock['binary_sha256'], 'evidence': str(evidence)}))
 
 
 if __name__ == '__main__':

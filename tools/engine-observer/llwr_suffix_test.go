@@ -4,7 +4,6 @@ package main
 // These tests are staged and NOT_RUN until the root activates exact sources.
 import (
 	"bytes"
-	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
@@ -14,7 +13,9 @@ import (
 
 func llwrSuffixPrefix(t *testing.T, raw []byte, height int64) nativePrefix {
 	t.Helper()
-	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder := newReplayTestDecoder(raw)
+	var selected nativePrefix
+	found, complete := false, false
 	for {
 		var row struct {
 			Schema string       `json:"schema"`
@@ -22,20 +23,27 @@ func llwrSuffixPrefix(t *testing.T, raw []byte, height int64) nativePrefix {
 		}
 		err := decoder.Decode(&row)
 		if err == io.EOF {
-			t.Fatal("missing completed native prefix")
+			break
 		}
-		if err != nil {
-			t.Fatal("invalid native output")
+		if err != nil || complete {
+			t.Fatal("invalid or trailing native output")
 		}
-		if row.Schema == "cec-native-observer-block-v1" && row.Prefix.Height == height {
-			return row.Prefix
+		if decoder.kind == 2 && row.Prefix.Height == height {
+			selected, found = row.Prefix, true
+		}
+		if decoder.kind == 3 {
+			complete = true
 		}
 	}
+	if !found || !complete {
+		t.Fatal("missing completed native prefix")
+	}
+	return selected
 }
 func TestLLWRSuffixPreservesFullNativePrefix(t *testing.T) {
 	genesis, sha, directory := llwrShortHistory(t)
 	var full bytes.Buffer
-	if err := runFrom(genesis, sha, directory, 2, nil, true, &full); err != nil {
+	if err := runFrom(genesis, sha, directory, 2, nil, &full); err != nil {
 		t.Fatal(err)
 	}
 	first := llwrSuffixPrefix(t, full.Bytes(), 1)
@@ -47,7 +55,7 @@ func TestLLWRSuffixPreservesFullNativePrefix(t *testing.T) {
 		}
 	}
 	var suffix bytes.Buffer
-	if err := runFrom(genesis, sha, directory, 2, &first, true, &suffix); err != nil {
+	if err := runFrom(genesis, sha, directory, 2, &first, &suffix); err != nil {
 		t.Fatal(err)
 	}
 	if got := llwrSuffixPrefix(t, suffix.Bytes(), 2); got != wanted {
@@ -57,7 +65,7 @@ func TestLLWRSuffixPreservesFullNativePrefix(t *testing.T) {
 func TestLLWRSuffixRejectsChangedContinuation(t *testing.T) {
 	genesis, sha, directory := llwrShortHistory(t)
 	var full bytes.Buffer
-	if err := runFrom(genesis, sha, directory, 1, nil, true, &full); err != nil {
+	if err := runFrom(genesis, sha, directory, 1, nil, &full); err != nil {
 		t.Fatal(err)
 	}
 	original := llwrSuffixPrefix(t, full.Bytes(), 1)
@@ -78,7 +86,7 @@ func TestLLWRSuffixRejectsChangedContinuation(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			p := original
 			change(&p)
-			if runFrom(genesis, sha, directory, 2, &p, true, io.Discard) == nil {
+			if runFrom(genesis, sha, directory, 2, &p, io.Discard) == nil {
 				t.Fatal("changed continuation accepted")
 			}
 		})
@@ -90,10 +98,10 @@ func TestLLWRSuffixPrefixInputFiniteAndStrict(t *testing.T) {
 			t.Fatal("invalid prefix encoding accepted")
 		}
 	}
-	if runFrom("", "", "", maxReplayBatch+1, nil, true, io.Discard) == nil {
+	if runFrom("", "", "", maxReplayBatch+1, nil, io.Discard) == nil {
 		t.Fatal("unbounded full batch accepted")
 	}
-	if runFrom("", "", "", 1, &nativePrefix{Height: 2}, true, io.Discard) == nil {
+	if runFrom("", "", "", 1, &nativePrefix{Height: 2}, io.Discard) == nil {
 		t.Fatal("rewinding batch accepted")
 	}
 }

@@ -7,6 +7,7 @@ package main
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -141,16 +142,15 @@ func inspectGenesis(genesisFile, expectedSHA string, out io.Writer) error {
 }
 
 type verifiedBlock struct {
-	Schema               string   `json:"schema"`
-	Height               int64    `json:"height"`
-	BlockHashHex         string   `json:"block_hash_hex"`
-	HeaderAppHashHex     string   `json:"header_app_hash_hex"`
-	EntriesHex           []string `json:"entries_hex"`
-	BlockFileSHA256      string   `json:"block_file_sha256"`
-	CommitFileSHA256     string   `json:"commit_file_sha256"`
-	NativeDataHashHex    string   `json:"native_data_hash_hex"`
-	NativeValidatorsHex  string   `json:"native_validators_hash_hex"`
-	NativePostResultsHex string   `json:"native_post_results_hash_hex"`
+	Schema               string `json:"schema"`
+	Height               int64  `json:"height"`
+	BlockHashHex         string `json:"block_hash_hex"`
+	HeaderAppHashHex     string `json:"header_app_hash_hex"`
+	BlockFileSHA256      string `json:"block_file_sha256"`
+	CommitFileSHA256     string `json:"commit_file_sha256"`
+	NativeDataHashHex    string `json:"native_data_hash_hex"`
+	NativeValidatorsHex  string `json:"native_validators_hash_hex"`
+	NativePostResultsHex string `json:"native_post_results_hash_hex"`
 }
 
 // Continuation is untrusted input to this helper. Only the Rust observer may
@@ -222,14 +222,13 @@ func prefixState(prefix nativePrefix, genesis *types.GenesisDoc, validators *typ
 }
 
 func run(genesisFile, expectedGenesisSHA, blockDirectory string, endHeight int64, out io.Writer) error {
-	return runFrom(genesisFile, expectedGenesisSHA, blockDirectory, endHeight, nil, false, out)
+	return runFrom(genesisFile, expectedGenesisSHA, blockDirectory, endHeight, nil, out)
 }
 
-func runFrom(genesisFile, expectedGenesisSHA, blockDirectory string, endHeight int64, prefix *nativePrefix, streamV1 bool, out io.Writer) error {
+func runFrom(genesisFile, expectedGenesisSHA, blockDirectory string, endHeight int64, prefix *nativePrefix, out io.Writer) error {
 	startHeight := int64(0)
 	if prefix != nil {
 		startHeight = prefix.Height
-		streamV1 = true
 	}
 	if startHeight < 0 || endHeight <= startHeight || endHeight-startHeight > maxReplayBatch || len(expectedGenesisSHA) != 64 {
 		return errors.New("invalid finite replay batch or missing trusted genesis SHA-256")
@@ -246,7 +245,6 @@ func runFrom(genesisFile, expectedGenesisSHA, blockDirectory string, endHeight i
 	if err != nil {
 		return err
 	}
-	encoder := json.NewEncoder(out)
 	publicKeys := make([]string, len(genesis.Validators))
 	for i, validator := range genesis.Validators {
 		publicKeys[i] = hex.EncodeToString(validator.PubKey.Bytes())
@@ -260,15 +258,10 @@ func runFrom(genesisFile, expectedGenesisSHA, blockDirectory string, endHeight i
 			return err
 		}
 	}
-	schema := "cec-native-observer-start-v0"
-	start := map[string]interface{}{"schema": schema, "genesis_sha256": digest(rawGenesis), "chain_id": genesis.ChainID,
-		"engine_public_keys_hex": publicKeys, "equal_power": genesis.Validators[0].Power, "end_height": endHeight}
-	if streamV1 {
-		start["schema"] = "cec-native-observer-start-v1"
-		start["prefix"] = prefixFor(genesis, validators, expectedGenesisSHA, startHeight, previousID, previousTime, previousResults)
-		start["genesis_bytes"] = uint64(len(rawGenesis))
-	}
-	if err := encoder.Encode(start); err != nil {
+	start := map[string]interface{}{"schema": "cec-native-observer-start-v2", "genesis_sha256": digest(rawGenesis), "chain_id": genesis.ChainID,
+		"engine_public_keys_hex": publicKeys, "equal_power": genesis.Validators[0].Power, "end_height": endHeight,
+		"prefix": prefixFor(genesis, validators, expectedGenesisSHA, startHeight, previousID, previousTime, previousResults), "genesis_bytes": uint64(len(rawGenesis))}
+	if err := writeMetadataFrame(out, 1, start); err != nil {
 		return err
 	}
 	// endHeight is positive int64 and the final iteration breaks before increment.
@@ -335,37 +328,31 @@ func runFrom(genesisFile, expectedGenesisSHA, blockDirectory string, endHeight i
 		if err := validators.VerifyCommit(genesis.ChainID, blockID, height, signed.Commit); err != nil {
 			return fmt.Errorf("height %d native commit: %w", height, err)
 		}
-		entries := make([]string, len(block.Txs))
 		results := make([]*abci.ExecTxResult, len(block.Txs))
-		for i, tx := range block.Txs {
-			entries[i] = hex.EncodeToString(tx)
+		for i := range block.Txs {
 			results[i] = &abci.ExecTxResult{} // CEC FinalizeBlock emits exactly this.
 		}
 		previousResults = types.NewResults(results).Hash()
 		verified := verifiedBlock{
-			Schema: "cec-native-observer-block-v0", Height: height,
+			Schema: "cec-native-observer-block-v2", Height: height,
 			BlockHashHex: hex.EncodeToString(block.Hash()), HeaderAppHashHex: hex.EncodeToString(block.AppHash),
-			EntriesHex: entries, BlockFileSHA256: digest(blockBytes), CommitFileSHA256: digest(commitBytes),
+			BlockFileSHA256: digest(blockBytes), CommitFileSHA256: digest(commitBytes),
 			NativeDataHashHex: hex.EncodeToString(block.DataHash), NativeValidatorsHex: hex.EncodeToString(block.ValidatorsHash),
 			NativePostResultsHex: hex.EncodeToString(previousResults),
 		}
-		if streamV1 {
-			verified.Schema = "cec-native-observer-block-v1"
-			if err := encoder.Encode(struct {
-				verifiedBlock
-				Prefix          nativePrefix `json:"prefix"`
-				BlockBytes      uint64       `json:"block_bytes"`
-				CommitBytes     uint64       `json:"commit_bytes"`
-				CommitsVerified uint64       `json:"commits_verified"`
-			}{verified, prefixFor(genesis, validators, expectedGenesisSHA, height, blockID, block.Time, previousResults), uint64(len(blockBytes)), uint64(len(commitBytes)), func() uint64 {
-				if height == 1 {
-					return 1
-				}
-				return 2
-			}()}); err != nil {
-				return err
+		metadata := struct {
+			verifiedBlock
+			Prefix          nativePrefix `json:"prefix"`
+			BlockBytes      uint64       `json:"block_bytes"`
+			CommitBytes     uint64       `json:"commit_bytes"`
+			CommitsVerified uint64       `json:"commits_verified"`
+		}{verified, prefixFor(genesis, validators, expectedGenesisSHA, height, blockID, block.Time, previousResults), uint64(len(blockBytes)), uint64(len(commitBytes)), func() uint64 {
+			if height == 1 {
+				return 1
 			}
-		} else if err := encoder.Encode(verified); err != nil {
+			return 2
+		}()}
+		if err := writeBlockFrame(out, metadata, block.Txs); err != nil {
 			return err
 		}
 
@@ -374,11 +361,103 @@ func runFrom(genesisFile, expectedGenesisSHA, blockDirectory string, endHeight i
 			break
 		}
 	}
-	completeSchema := "cec-native-observer-complete-v0"
-	if streamV1 {
-		completeSchema = "cec-native-observer-complete-v1"
+	return writeMetadataFrame(out, 3, map[string]interface{}{"schema": "cec-native-observer-complete-v2", "verified_height": endHeight})
+}
+
+const maxReplayMetadata = 128 * 1024
+const maxReplayPayload = 64 * 1024 * 1024
+
+var replayMagic = [8]byte{'C', 'E', 'C', 'O', 'B', 'S', '2', 0}
+
+func writeAll(out io.Writer, raw []byte) error {
+	for len(raw) > 0 {
+		n, err := out.Write(raw)
+		if n < 0 || n > len(raw) {
+			return io.ErrShortWrite
+		}
+		raw = raw[n:]
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return io.ErrShortWrite
+		}
 	}
-	return encoder.Encode(map[string]interface{}{"schema": completeSchema, "verified_height": endHeight})
+	return nil
+}
+func writeFrameHeader(out io.Writer, kind byte, size uint64) error {
+	bound := uint64(maxReplayMetadata)
+	if kind == 2 {
+		bound = maxReplayPayload
+	}
+	if kind < 1 || kind > 3 || size > bound {
+		return errors.New("native frame limit")
+	}
+	var header [16]byte
+	copy(header[:8], replayMagic[:])
+	header[8] = kind
+	binary.BigEndian.PutUint32(header[12:], uint32(size))
+	return writeAll(out, header[:])
+}
+func writeMetadataFrame(out io.Writer, kind byte, metadata interface{}) error {
+	if kind != 1 && kind != 3 {
+		return errors.New("native frame kind")
+	}
+	raw, err := json.Marshal(metadata)
+	if err != nil {
+		return err
+	}
+	if len(raw) > maxReplayMetadata {
+		return errors.New("native metadata limit")
+	}
+	if err = writeFrameHeader(out, kind, uint64(len(raw))); err != nil {
+		return err
+	}
+	return writeAll(out, raw)
+}
+func writeBlockFrame(out io.Writer, metadata interface{}, entries types.Txs) error {
+	raw, err := json.Marshal(metadata)
+	if err != nil {
+		return err
+	}
+	if len(raw) > maxReplayMetadata || len(entries) > maxReplayPayload/4 {
+		return errors.New("native frame limit")
+	}
+	size := uint64(8+len(raw)) + 4*uint64(len(entries))
+	if size > maxReplayPayload {
+		return errors.New("native frame limit")
+	}
+	for _, entry := range entries {
+		if uint64(len(entry)) > uint64(maxReplayPayload)-size {
+			return errors.New("native frame limit")
+		}
+		size += uint64(len(entry))
+	}
+	if err = writeFrameHeader(out, 2, size); err != nil {
+		return err
+	}
+	var length [4]byte
+	binary.BigEndian.PutUint32(length[:], uint32(len(raw)))
+	if err = writeAll(out, length[:]); err != nil {
+		return err
+	}
+	if err = writeAll(out, raw); err != nil {
+		return err
+	}
+	binary.BigEndian.PutUint32(length[:], uint32(len(entries)))
+	if err = writeAll(out, length[:]); err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		binary.BigEndian.PutUint32(length[:], uint32(len(entry)))
+		if err = writeAll(out, length[:]); err != nil {
+			return err
+		}
+		if err = writeAll(out, entry); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Complete native height-zero continuation from the pinned genesis, never a
@@ -399,43 +478,58 @@ func inspectPrefix(genesisFile, expectedSHA string, out io.Writer) error {
 	}{"cec-native-prefix-inspection-v1", prefixFor(genesis, validators, expectedSHA, 0, types.BlockID{}, genesis.GenesisTime, types.NewResults(nil).Hash()), uint64(len(raw))})
 }
 
-func main() {
-	genesis := flag.String("genesis", "", "public frozen engine genesis file")
-	genesisSHA := flag.String("genesis-sha256", "", "expected public genesis SHA-256")
-	blocks := flag.String("blocks", "", "public block-N.json and commit-N.json directory")
-	height := flag.Int64("height", 0, "last height to verify, inclusive")
-	suffix := flag.Bool("suffix", false, "read bounded retained-prefix JSON from stdin")
-	streamV1 := flag.Bool("stream-v1", false, "emit complete native continuation fields")
-	inspectPrefixOnly := flag.Bool("inspect-prefix", false, "emit verified native genesis continuation only")
-	inspect := flag.Bool("inspect-genesis", false, "emit hash-checked native InitChain protobuf only")
-	flag.Parse()
-	if flag.NArg() != 0 {
-		fmt.Fprintln(os.Stderr, "unexpected observer arguments")
-		os.Exit(2)
+func observerCommand(arguments []string, input io.Reader, output io.Writer) error {
+	flags := flag.NewFlagSet("observer", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	genesis := flags.String("genesis", "", "public frozen engine genesis file")
+	genesisSHA := flags.String("genesis-sha256", "", "expected public genesis SHA-256")
+	blocks := flags.String("blocks", "", "public block-N.json and commit-N.json directory")
+	height := flags.Int64("height", 0, "last height to verify, inclusive")
+	suffix := flags.Bool("suffix", false, "read bounded retained-prefix JSON from stdin")
+	streamV2 := flags.Bool("stream-v2", false, "emit bounded native replay frames v2")
+	inspectPrefixOnly := flags.Bool("inspect-prefix", false, "emit verified native genesis continuation only")
+	inspect := flags.Bool("inspect-genesis", false, "emit hash-checked native InitChain protobuf only")
+	if flags.Parse(arguments) != nil || flags.NArg() != 0 {
+		return errors.New("invalid observer arguments")
+	}
+	replayArgument := false
+	flags.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "height", "blocks", "suffix", "stream-v2":
+			replayArgument = true
+		}
+	})
+	if (*inspect || *inspectPrefixOnly) && replayArgument {
+		return errors.New("inspection does not accept replay arguments")
 	}
 	var err error
 	if *inspectPrefixOnly {
-		if *inspect || *height != 0 || *blocks != "" || *suffix || *streamV1 {
+		if *inspect || *height != 0 || *blocks != "" || *suffix || *streamV2 {
 			err = errors.New("prefix inspection does not accept replay arguments")
 		} else {
-			err = inspectPrefix(*genesis, *genesisSHA, os.Stdout)
+			err = inspectPrefix(*genesis, *genesisSHA, output)
 		}
 	} else if *inspect {
-		if *height != 0 || *blocks != "" || *suffix || *streamV1 {
+		if *height != 0 || *blocks != "" || *suffix || *streamV2 {
 			err = errors.New("genesis inspection does not accept block replay arguments")
 		} else {
-			err = inspectGenesis(*genesis, *genesisSHA, os.Stdout)
+			err = inspectGenesis(*genesis, *genesisSHA, output)
 		}
+	} else if !*streamV2 {
+		return errors.New("native replay requires stream-v2")
 	} else {
 		var prefix *nativePrefix
 		if *suffix {
-			prefix, err = decodePrefix(os.Stdin)
+			prefix, err = decodePrefix(input)
 		}
 		if err == nil {
-			err = runFrom(*genesis, *genesisSHA, *blocks, *height, prefix, *streamV1, os.Stdout)
+			err = runFrom(*genesis, *genesisSHA, *blocks, *height, prefix, output)
 		}
 	}
-	if err != nil {
+	return err
+}
+func main() {
+	if err := observerCommand(os.Args[1:], os.Stdin, os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, "native observer failed:", err)
 		os.Exit(1)
 	}

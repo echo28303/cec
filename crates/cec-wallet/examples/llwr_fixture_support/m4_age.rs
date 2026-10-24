@@ -301,28 +301,168 @@ fn checkpoint_bytes(p: &Page) -> Result<(Vec<u8>, Vec<u8>)> {
 #[derive(Deserialize)]
 #[serde(tag = "schema", deny_unknown_fields)]
 enum Frame {
-    #[serde(rename = "cec-native-observer-start-v0")]
+    #[serde(rename = "cec-native-observer-start-v2")]
     Start {
         genesis_sha256: String,
         chain_id: String,
         engine_public_keys_hex: Vec<String>,
         equal_power: u64,
         end_height: u64,
+        prefix: FramePrefix,
+        genesis_bytes: u64,
     },
-    #[serde(rename = "cec-native-observer-block-v0")]
+    #[serde(rename = "cec-native-observer-block-v2")]
     Block {
         height: u64,
         block_hash_hex: String,
         header_app_hash_hex: String,
-        entries_hex: Vec<String>,
         block_file_sha256: String,
         commit_file_sha256: String,
         native_data_hash_hex: String,
         native_validators_hash_hex: String,
         native_post_results_hash_hex: String,
+        prefix: FramePrefix,
+        block_bytes: u64,
+        commit_bytes: u64,
+        commits_verified: u64,
     },
-    #[serde(rename = "cec-native-observer-complete-v0")]
+    #[serde(rename = "cec-native-observer-complete-v2")]
     Complete { verified_height: u64 },
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FramePrefix {
+    schema: String,
+    height: u64,
+    genesis_sha256: String,
+    chain_id: String,
+    validators_hash_hex: String,
+    consensus_hash_hex: String,
+    block_version: u64,
+    app_version: u64,
+    block_hash_hex: String,
+    part_set_total: u32,
+    part_set_hash_hex: String,
+    time_seconds: i64,
+    time_nanos: i32,
+    results_hash_hex: String,
+}
+impl FramePrefix {
+    fn check(&self, input: &Inputs, height: u64) -> Result<()> {
+        need(
+            self.schema == "cec-native-prefix-v1"
+                && self.height == height
+                && self.genesis_sha256 == input.engine_genesis_sha256
+                && self.chain_id == input.chain_id
+                && hex32(&self.validators_hash_hex)
+                && hex32(&self.consensus_hash_hex)
+                && hex32(&self.results_hash_hex)
+                && (0..1_000_000_000).contains(&self.time_nanos)
+                && (-62135596800..=253402300799).contains(&self.time_seconds)
+                && if height == 0 {
+                    self.block_hash_hex.is_empty()
+                        && self.part_set_total == 0
+                        && self.part_set_hash_hex.is_empty()
+                } else {
+                    hex32(&self.block_hash_hex)
+                        && self.part_set_total > 0
+                        && hex32(&self.part_set_hash_hex)
+                },
+            "M4_AGE_NATIVE_PREFIX",
+        )
+    }
+}
+// This reader consumes an already captured bounded regular file after the
+// owned helper exits; it grants no native or CEC verification capability.
+fn replay_frame<R: Read>(
+    reader: &mut R,
+    deadline: Instant,
+) -> Result<Option<(Frame, Vec<Vec<u8>>)>> {
+    fn exact<R: Read>(reader: &mut R, mut bytes: &mut [u8], deadline: Instant) -> Result<()> {
+        while !bytes.is_empty() {
+            check_deadline(deadline)?;
+            let n = bytes.len().min(65536);
+            match reader.read(&mut bytes[..n]) {
+                Ok(0) => return Err("M4_AGE_NATIVE_TRUNCATED"),
+                Ok(n) => bytes = &mut bytes[n..],
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err("M4_AGE_NATIVE_OUTPUT"),
+            }
+        }
+        Ok(())
+    }
+    fn integer<R: Read>(reader: &mut R, remaining: &mut usize, deadline: Instant) -> Result<usize> {
+        *remaining = remaining
+            .checked_sub(4)
+            .ok_or("M4_AGE_NATIVE_FRAME_BOUND")?;
+        let mut n = [0; 4];
+        exact(reader, &mut n, deadline)?;
+        Ok(u32::from_be_bytes(n) as usize)
+    }
+    check_deadline(deadline)?;
+    let mut header = [0; 16];
+    loop {
+        match reader.read(&mut header[..1]) {
+            Ok(0) => return Ok(None),
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                check_deadline(deadline)?;
+                continue;
+            }
+            Err(_) => return Err("M4_AGE_NATIVE_OUTPUT"),
+        }
+    }
+    exact(reader, &mut header[1..], deadline)?;
+    need(
+        &header[..8] == b"CECOBS2\0" && (1..=3).contains(&header[8]) && header[9..12] == [0; 3],
+        "M4_AGE_NATIVE_FRAME_HEADER",
+    )?;
+    let mut remaining = u32::from_be_bytes(header[12..].try_into().unwrap()) as usize;
+    need(
+        remaining
+            <= if header[8] == 2 {
+                64 * 1024 * 1024
+            } else {
+                128 * 1024
+            },
+        "M4_AGE_NATIVE_FRAME_BOUND",
+    )?;
+    let m = if header[8] == 2 {
+        integer(reader, &mut remaining, deadline)?
+    } else {
+        remaining
+    };
+    need(
+        m <= 128 * 1024 && m <= remaining,
+        "M4_AGE_NATIVE_METADATA_BOUND",
+    )?;
+    let mut metadata = vec![0; m];
+    exact(reader, &mut metadata, deadline)?;
+    remaining -= m;
+    let frame: Frame = serde_json::from_slice(&metadata).map_err(|_| "M4_AGE_NATIVE_SCHEMA")?;
+    need(
+        matches!(
+            (&frame, header[8]),
+            (Frame::Start { .. }, 1) | (Frame::Block { .. }, 2) | (Frame::Complete { .. }, 3)
+        ),
+        "M4_AGE_NATIVE_FRAME_KIND",
+    )?;
+    let mut entries = Vec::new();
+    if header[8] == 2 {
+        let count = integer(reader, &mut remaining, deadline)?;
+        need(count <= remaining / 4, "M4_AGE_NATIVE_ENTRY_COUNT")?;
+        for _ in 0..count {
+            let n = integer(reader, &mut remaining, deadline)?;
+            need(n <= remaining, "M4_AGE_NATIVE_ENTRY_BOUND")?;
+            let mut entry = vec![0; n];
+            exact(reader, &mut entry, deadline)?;
+            remaining -= n;
+            entries.push(entry);
+        }
+    }
+    need(remaining == 0, "M4_AGE_NATIVE_FRAME_TRAILING")?;
+    check_deadline(deadline)?;
+    Ok(Some((frame, entries)))
 }
 struct Row {
     hash: String,
@@ -374,7 +514,7 @@ fn genesis(bytes: &[u8], chain: &str) -> Result<Genesis> {
         power: power.ok_or("M4_AGE_GENESIS_POWER")?,
     })
 }
-fn raw_entries(bytes: &[u8]) -> Result<Vec<String>> {
+fn raw_entries(bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
     let v: Value = serde_json::from_slice(bytes).map_err(|_| "M4_AGE_BLOCK_JSON")?;
     let v = v.get("result").unwrap_or(&v);
     let txs = &v["block"]["data"]["txs"];
@@ -387,12 +527,12 @@ fn raw_entries(bytes: &[u8]) -> Result<Vec<String>> {
         .map(|t| {
             let raw = cec_api::decode(t.as_str().ok_or("M4_AGE_BLOCK_TX")?, MAX_BLOCK)
                 .map_err(|_| "M4_AGE_BLOCK_TX")?;
-            Ok(hex::encode(raw))
+            Ok(raw)
         })
         .collect()
 }
 fn parse_stream<R: Read>(
-    reader: R,
+    mut reader: R,
     input: &Inputs,
     expected: &Genesis,
     head: u64,
@@ -400,11 +540,9 @@ fn parse_stream<R: Read>(
     pins: &mut BTreeMap<String, String>,
     deadline: Instant,
 ) -> Result<Vec<Row>> {
-    let mut frames = serde_json::Deserializer::from_reader(reader).into_iter::<Frame>();
-    match frames
-        .next()
+    match replay_frame(&mut reader, deadline)?
         .ok_or("M4_AGE_NATIVE_MISSING_START")?
-        .map_err(|_| "M4_AGE_NATIVE_SCHEMA")?
+        .0
     {
         Frame::Start {
             genesis_sha256,
@@ -412,35 +550,53 @@ fn parse_stream<R: Read>(
             engine_public_keys_hex,
             equal_power,
             end_height,
-        } => need(
-            genesis_sha256 == input.engine_genesis_sha256
-                && chain_id == input.chain_id
-                && engine_public_keys_hex == expected.keys
-                && equal_power == expected.power
-                && end_height == head,
-            "M4_AGE_NATIVE_START_BINDING",
-        )?,
+            prefix,
+            genesis_bytes,
+        } => {
+            prefix.check(input, 0)?;
+            need(
+                genesis_bytes > 0 && genesis_bytes <= MAX_GENESIS as u64,
+                "M4_AGE_NATIVE_GENESIS_BYTES",
+            )?;
+            need(
+                genesis_sha256 == input.engine_genesis_sha256
+                    && chain_id == input.chain_id
+                    && engine_public_keys_hex == expected.keys
+                    && equal_power == expected.power
+                    && end_height == head,
+                "M4_AGE_NATIVE_START_BINDING",
+            )?;
+        }
         _ => return Err("M4_AGE_NATIVE_START_ORDER"),
     }
     let mut rows = Vec::new();
     for height in 1..=head {
         check_deadline(deadline)?;
-        match frames
-            .next()
-            .ok_or("M4_AGE_NATIVE_MISSING_BLOCK")?
-            .map_err(|_| "M4_AGE_NATIVE_SCHEMA")?
-        {
+        let (frame, entries) =
+            replay_frame(&mut reader, deadline)?.ok_or("M4_AGE_NATIVE_MISSING_BLOCK")?;
+        match frame {
             Frame::Block {
                 height: h,
                 block_hash_hex,
                 header_app_hash_hex,
-                entries_hex,
                 block_file_sha256,
                 commit_file_sha256,
                 native_data_hash_hex,
                 native_validators_hash_hex,
                 native_post_results_hash_hex,
+                prefix,
+                block_bytes,
+                commit_bytes,
+                commits_verified,
             } => {
+                prefix.check(input, height)?;
+                need(
+                    prefix.block_hash_hex == block_hash_hex
+                        && prefix.validators_hash_hex == native_validators_hash_hex
+                        && prefix.results_hash_hex == native_post_results_hash_hex
+                        && commits_verified == if height == 1 { 1 } else { 2 },
+                    "M4_AGE_NATIVE_CONTINUATION",
+                )?;
                 need(
                     h == height
                         && hex32(&block_hash_hex)
@@ -453,32 +609,38 @@ fn parse_stream<R: Read>(
                 let b = export.join(format!("block-{height}.json"));
                 let c = export.join(format!("commit-{height}.json"));
                 let raw = pinned(&b, &block_file_sha256, MAX_BLOCK, deadline)?;
-                pinned(&c, &commit_file_sha256, MAX_COMMIT, deadline)?;
+                let commit = pinned(&c, &commit_file_sha256, MAX_COMMIT, deadline)?;
                 need(
-                    raw_entries(&raw)? == entries_hex,
+                    raw.len() as u64 == block_bytes && commit.len() as u64 == commit_bytes,
+                    "M4_AGE_NATIVE_FILE_COUNTS",
+                )?;
+                need(
+                    raw_entries(&raw)? == entries,
                     "M4_AGE_NATIVE_ENTRIES_BINDING",
                 )?;
                 pins.insert(b.to_string_lossy().into_owned(), block_file_sha256);
                 pins.insert(c.to_string_lossy().into_owned(), commit_file_sha256);
                 rows.push(Row {
                     hash: block_hash_hex,
-                    entries: entries_hex.len() as u64,
+                    entries: entries.len() as u64,
                 });
             }
             _ => return Err("M4_AGE_NATIVE_BLOCK_ORDER"),
         }
     }
-    match frames
-        .next()
+    match replay_frame(&mut reader, deadline)?
         .ok_or("M4_AGE_NATIVE_MISSING_COMPLETE")?
-        .map_err(|_| "M4_AGE_NATIVE_SCHEMA")?
+        .0
     {
         Frame::Complete { verified_height } => {
             need(verified_height == head, "M4_AGE_NATIVE_COMPLETE_HEIGHT")?
         }
         _ => return Err("M4_AGE_NATIVE_COMPLETE_ORDER"),
     }
-    need(frames.next().is_none(), "M4_AGE_NATIVE_TRAILING_FRAME")?;
+    need(
+        replay_frame(&mut reader, deadline)?.is_none(),
+        "M4_AGE_NATIVE_TRAILING_FRAME",
+    )?;
     check_deadline(deadline)?;
     Ok(rows)
 }
@@ -581,7 +743,7 @@ fn observer(
     let out = root.join("observer.stdout");
     let err = root.join("observer.stderr");
     let child = Command::new(&input.helper)
-        .args(["--genesis"])
+        .args(["--stream-v2", "--genesis"])
         .arg(&input.engine_genesis)
         .arg("--genesis-sha256")
         .arg(&input.engine_genesis_sha256)
@@ -871,7 +1033,7 @@ pub fn verify(input: &Inputs, anchors: &[ClosedAnchor], deadline: Instant) -> Re
     let final_observation_started_ns = origin.elapsed().as_nanos().to_string();
     current_tip_bracket(input.api_address, head, &before_hash, work)?;
     let final_observation_completed_ns = origin.elapsed().as_nanos().to_string();
-    let evidence = json!({"schema":"cec-llwr-m4-age-only-public-evidence-v1","status":"PASS_NATIVE_ANCESTRY_AGE_ONLY","timing_policy":input.timing_policy,"target_status":if max_suffix<=655 && max_entries<=4 {"PASS"}else{"FAIL"},"target_max_suffix_checkpoints":655,"target_max_all_raw_suffix_entries":4,"hard_max_authenticated_height":MAX_HEIGHT,"run_id":input.run_id,"manifest_sha256":input.manifest_sha256,"authenticated_height":head,"authenticated_block_hash_hex":rows.last().ok_or("M4_AGE_HEAD_MISSING")?.hash,"anchor_population":1000,"all_held_barrier_ns":input.all_held_barrier_ns,"age_phase_started_ns":input.age_phase_started_ns,"max_suffix_checkpoints":max_suffix,"max_all_raw_suffix_entries":max_entries,"current_tip_bracket_equal":true,"final_tip_observation":{"scope":"POST_INPUT_AND_EXPORT_PIN_REVALIDATION_UNSIGNED_SEMANTIC_HEAD_MATCHES_AUTHENTICATED_FULL_HEAD","started_elapsed_ns":final_observation_started_ns,"completed_elapsed_ns":final_observation_completed_ns,"head_may_advance_after_return":true},"input_pins":pins,"public_export_bytes":total,"anchors":selected,"helper_mode":"FULL_FROM_GENESIS_NATIVE_V0","helper_exit_code":0,"helper_reaped":true,"before_after_equal":true,"application_validation":"NOT_PERFORMED_NATIVE_AGE_ONLY","elapsed_ns":origin.elapsed().as_nanos().to_string()});
+    let evidence = json!({"schema":"cec-llwr-m4-age-only-public-evidence-v1","status":"PASS_NATIVE_ANCESTRY_AGE_ONLY","timing_policy":input.timing_policy,"target_status":if max_suffix<=655 && max_entries<=4 {"PASS"}else{"FAIL"},"target_max_suffix_checkpoints":655,"target_max_all_raw_suffix_entries":4,"hard_max_authenticated_height":MAX_HEIGHT,"run_id":input.run_id,"manifest_sha256":input.manifest_sha256,"authenticated_height":head,"authenticated_block_hash_hex":rows.last().ok_or("M4_AGE_HEAD_MISSING")?.hash,"anchor_population":1000,"all_held_barrier_ns":input.all_held_barrier_ns,"age_phase_started_ns":input.age_phase_started_ns,"max_suffix_checkpoints":max_suffix,"max_all_raw_suffix_entries":max_entries,"current_tip_bracket_equal":true,"final_tip_observation":{"scope":"POST_INPUT_AND_EXPORT_PIN_REVALIDATION_UNSIGNED_SEMANTIC_HEAD_MATCHES_AUTHENTICATED_FULL_HEAD","started_elapsed_ns":final_observation_started_ns,"completed_elapsed_ns":final_observation_completed_ns,"head_may_advance_after_return":true},"input_pins":pins,"public_export_bytes":total,"anchors":selected,"helper_mode":"FULL_FROM_GENESIS_NATIVE_FRAMES_V2","helper_exit_code":0,"helper_reaped":true,"before_after_equal":true,"application_validation":"NOT_PERFORMED_NATIVE_AGE_ONLY","elapsed_ns":origin.elapsed().as_nanos().to_string()});
     publish(
         &input.output_directory.join("age-evidence.json"),
         &serde_json::to_vec_pretty(&evidence).map_err(|_| "M4_AGE_EVIDENCE_JSON")?,
@@ -1139,14 +1301,34 @@ mod tests {
         changed[866].entries = 5;
         assert!(qualify(&a, &changed, &"20".repeat(32)).is_err());
     }
+    fn framed(kind: u8, value: &Value, entries: &[&[u8]]) -> Vec<u8> {
+        let metadata = serde_json::to_vec(value).unwrap();
+        let mut payload = Vec::new();
+        if kind == 2 {
+            payload.extend_from_slice(&(metadata.len() as u32).to_be_bytes());
+        }
+        payload.extend_from_slice(&metadata);
+        if kind == 2 {
+            payload.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+            for entry in entries {
+                payload.extend_from_slice(&(entry.len() as u32).to_be_bytes());
+                payload.extend_from_slice(entry);
+            }
+        }
+        let mut raw = b"CECOBS2\0".to_vec();
+        raw.extend_from_slice(&[kind, 0, 0, 0]);
+        raw.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        raw.extend(payload);
+        raw
+    }
     #[test]
     fn native_stream_schema_duplicate_field_and_trailing_output_refuse() {
-        let valid = r#"{"schema":"cec-native-observer-complete-v0","verified_height":2}"#;
+        let valid = r#"{"schema":"cec-native-observer-complete-v2","verified_height":2}"#;
         assert!(serde_json::from_str::<Frame>(valid).is_ok());
         for bad in [
             r#"{"schema":"cec-native-observer-complete-v1","verified_height":2}"#,
-            r#"{"schema":"cec-native-observer-complete-v0","verified_height":2,"verified_height":3}"#,
-            r#"{"schema":"cec-native-observer-complete-v0","verified_height":2,"extra":true}"#,
+            r#"{"schema":"cec-native-observer-complete-v2","verified_height":2,"verified_height":3}"#,
+            r#"{"schema":"cec-native-observer-complete-v2","verified_height":2,"extra":true}"#,
         ] {
             assert!(serde_json::from_str::<Frame>(bad).is_err());
         }
@@ -1304,12 +1486,18 @@ mod tests {
             keys: vec!["60".repeat(32)],
             power: 10,
         };
-        let start = json!({"schema":"cec-native-observer-start-v0","genesis_sha256":input.engine_genesis_sha256,"chain_id":input.chain_id,"engine_public_keys_hex":expected.keys,"equal_power":10,"end_height":1});
-        let frame = json!({"schema":"cec-native-observer-block-v0","height":1,"block_hash_hex":"70".repeat(32),"header_app_hash_hex":"80".repeat(32),"entries_hex":["010203"],"block_file_sha256":digest(block),"commit_file_sha256":digest(commit),"native_data_hash_hex":"90".repeat(32),"native_validators_hash_hex":"a0".repeat(32),"native_post_results_hash_hex":"b0".repeat(32)});
-        let complete = json!({"schema":"cec-native-observer-complete-v0","verified_height":1});
-        let stream = format!("{start}\n{frame}\n{complete}\n");
+        let prefix = |height: u64| json!({"schema":"cec-native-prefix-v1","height":height,"genesis_sha256":input.engine_genesis_sha256,"chain_id":input.chain_id,"validators_hash_hex":"a0".repeat(32),"consensus_hash_hex":"a1".repeat(32),"block_version":1,"app_version":0,"block_hash_hex":if height==0 {String::new()}else{"70".repeat(32)},"part_set_total":if height==0 {0}else{1},"part_set_hash_hex":if height==0 {String::new()}else{"a2".repeat(32)},"time_seconds":1,"time_nanos":0,"results_hash_hex":"b0".repeat(32)});
+        let start = json!({"schema":"cec-native-observer-start-v2","genesis_sha256":input.engine_genesis_sha256,"chain_id":input.chain_id,"engine_public_keys_hex":expected.keys,"equal_power":10,"end_height":1,"prefix":prefix(0),"genesis_bytes":10});
+        let frame = json!({"schema":"cec-native-observer-block-v2","height":1,"block_hash_hex":"70".repeat(32),"header_app_hash_hex":"80".repeat(32),"block_file_sha256":digest(block),"commit_file_sha256":digest(commit),"native_data_hash_hex":"90".repeat(32),"native_validators_hash_hex":"a0".repeat(32),"native_post_results_hash_hex":"b0".repeat(32),"prefix":prefix(1),"block_bytes":block.len(),"commit_bytes":commit.len(),"commits_verified":1});
+        let complete = json!({"schema":"cec-native-observer-complete-v2","verified_height":1});
+        let stream = [
+            framed(1, &start, &[]),
+            framed(2, &frame, &[&[1, 2, 3]]),
+            framed(3, &complete, &[]),
+        ]
+        .concat();
         let rows = parse_stream(
-            stream.as_bytes(),
+            stream.as_slice(),
             &input,
             &expected,
             1,
@@ -1319,16 +1507,35 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rows[0].entries, 1);
+        let mut wrong_commit = frame.clone();
+        wrong_commit["commit_file_sha256"] = "ff".repeat(32).into();
+        let mut wrong_start = start.clone();
+        wrong_start["chain_id"] = "foreign-chain".into();
         for bad in [
-            format!("{start}\n{frame}\n"),
-            format!("{stream}{complete}\n"),
-            stream.replace("010203", "010204"),
-            stream.replace(&digest(commit), &"ff".repeat(32)),
-            stream.replace("synthetic-parser", "foreign-chain"),
+            [framed(1, &start, &[]), framed(2, &frame, &[&[1, 2, 3]])].concat(),
+            [stream.clone(), framed(3, &complete, &[])].concat(),
+            [
+                framed(1, &start, &[]),
+                framed(2, &frame, &[&[1, 2, 4]]),
+                framed(3, &complete, &[]),
+            ]
+            .concat(),
+            [
+                framed(1, &start, &[]),
+                framed(2, &wrong_commit, &[&[1, 2, 3]]),
+                framed(3, &complete, &[]),
+            ]
+            .concat(),
+            [
+                framed(1, &wrong_start, &[]),
+                framed(2, &frame, &[&[1, 2, 3]]),
+                framed(3, &complete, &[]),
+            ]
+            .concat(),
         ] {
             assert!(
                 parse_stream(
-                    bad.as_bytes(),
+                    bad.as_slice(),
                     &input,
                     &expected,
                     1,

@@ -385,10 +385,10 @@ func llwrCecBuildBranch(genesis *types.GenesisDoc, roster *types.ValidatorSet, k
 
 func llwrCecNativeCheck(genesis, genesisSHA, directory string, rows []llwrScheduleRow) ([]nativePrefix, error) {
 	var output bytes.Buffer
-	if runFrom(genesis, genesisSHA, directory, 3, nil, true, &output) != nil || output.Len() > 4*1024*1024 {
+	if runFrom(genesis, genesisSHA, directory, 3, nil, &output) != nil || output.Len() > 4*1024*1024 {
 		return nil, errors.New("LLWR_CEC_PRODUCTION_NATIVE_BRANCH_REFUSED")
 	}
-	decoder := json.NewDecoder(bytes.NewReader(output.Bytes()))
+	decoder := newReplayTestDecoder(output.Bytes())
 	decoder.DisallowUnknownFields()
 	started, complete, next := false, false, int64(1)
 	prefixes := make([]nativePrefix, 0, 3)
@@ -405,7 +405,6 @@ func llwrCecNativeCheck(genesis, genesisSHA, directory string, rows []llwrSchedu
 			VerifiedHeight  int64        `json:"verified_height"`
 			BlockHash       string       `json:"block_hash_hex"`
 			HeaderAppHash   string       `json:"header_app_hash_hex"`
-			EntriesHex      []string     `json:"entries_hex"`
 			BlockFileSHA    string       `json:"block_file_sha256"`
 			CommitFileSHA   string       `json:"commit_file_sha256"`
 			DataHash        string       `json:"native_data_hash_hex"`
@@ -424,13 +423,13 @@ func llwrCecNativeCheck(genesis, genesisSHA, directory string, rows []llwrSchedu
 			return nil, errors.New("LLWR_CEC_NATIVE_STREAM_SHAPE")
 		}
 		switch frame.Schema {
-		case "cec-native-observer-start-v1":
+		case "cec-native-observer-start-v2":
 			if started || frame.GenesisSHA != genesisSHA || frame.Prefix.GenesisSHA != genesisSHA || frame.Prefix.Height != 0 || frame.EndHeight != 3 || frame.EqualPower != 10 || len(frame.PublicKeys) != 4 || frame.GenesisBytes == 0 {
 				return nil, errors.New("LLWR_CEC_NATIVE_START_BINDING")
 			}
 			started = true
-		case "cec-native-observer-block-v1":
-			if !started || next > 3 || frame.Height != next || frame.Prefix.Height != next || frame.BlockHash != frame.Prefix.BlockHash || frame.HeaderAppHash != rows[next-1].HeaderAppHashHex || fmt.Sprint(frame.EntriesHex) != fmt.Sprint(rows[next-1].EntriesHex) {
+		case "cec-native-observer-block-v2":
+			if !started || next > 3 || frame.Height != next || frame.Prefix.Height != next || frame.BlockHash != frame.Prefix.BlockHash || frame.HeaderAppHash != rows[next-1].HeaderAppHashHex || !replayEntriesMatchSchedule(decoder.entries, rows[next-1].EntriesHex) {
 				return nil, errors.New("LLWR_CEC_NATIVE_OUTPUT_LINKAGE")
 			}
 			block, e1 := llwrCecRead(filepath.Join(directory, fmt.Sprintf("block-%d.json", next)), maxFileBytes, true)
@@ -445,7 +444,7 @@ func llwrCecNativeCheck(genesis, genesisSHA, directory string, rows []llwrSchedu
 			}
 			prefixes = append(prefixes, frame.Prefix)
 			next++
-		case "cec-native-observer-complete-v1":
+		case "cec-native-observer-complete-v2":
 			if !started || next != 4 || frame.VerifiedHeight != 3 {
 				return nil, errors.New("LLWR_CEC_NATIVE_COMPLETE_POPULATION")
 			}
@@ -457,7 +456,7 @@ func llwrCecNativeCheck(genesis, genesisSHA, directory string, rows []llwrSchedu
 	if !complete || len(prefixes) != 3 {
 		return nil, errors.New("LLWR_CEC_NATIVE_INCOMPLETE_STREAM")
 	}
-	if llwrWrite(filepath.Join(directory, "native-observer.jsonl"), output.Bytes()) != nil {
+	if llwrWrite(filepath.Join(directory, "native-observer.frames"), output.Bytes()) != nil {
 		return nil, errors.New("LLWR_CEC_NATIVE_STREAM_RECEIPT")
 	}
 	return prefixes, nil
@@ -707,11 +706,11 @@ func llwrCecBuildCompeting(jobPath string) error {
 		"recipient_config": {Path: configPath, SHA256: digest(configRaw)},
 	}
 	for _, name := range []string{"branch-a", "branch-b"} {
-		observerPin, e := llwrCecPinOutput(filepath.Join(directory, name), "native-observer.jsonl", 4*1024*1024)
+		observerPin, e := llwrCecPinOutput(filepath.Join(directory, name), "native-observer.frames", 4*1024*1024)
 		if e != nil {
 			return e
 		}
-		closure[name+"/native-observer.jsonl"] = observerPin
+		closure[name+"/native-observer.frames"] = observerPin
 		files := branches[name].(map[string]interface{})["files"].(map[string]llwrCecPin)
 		for filename, pin := range files {
 			pin.Path = filepath.Join(directory, pin.Path)

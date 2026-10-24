@@ -42,11 +42,11 @@ func ethPublicVerifyHistory(genesis, sha, directory string, end, batch int64) (n
 			last = end
 		}
 		var output bytes.Buffer
-		if err := runFrom(genesis, sha, directory, last, prefix, true, &output); err != nil {
+		if err := runFrom(genesis, sha, directory, last, prefix, &output); err != nil {
 			return nativePrefix{}, "", err
 		}
 		transcript.Write(output.Bytes())
-		decoder := json.NewDecoder(bytes.NewReader(output.Bytes()))
+		decoder := newReplayTestDecoder(output.Bytes())
 		var verified nativePrefix
 		blocks, complete := int64(0), false
 		for {
@@ -62,11 +62,11 @@ func ethPublicVerifyHistory(genesis, sha, directory string, end, batch int64) (n
 			if err != nil {
 				return nativePrefix{}, "", errors.New("PUBLIC_NATIVE_TRANSCRIPT")
 			}
-			if row.Schema == "cec-native-observer-block-v1" {
+			if row.Schema == "cec-native-observer-block-v2" {
 				verified = row.Prefix
 				blocks++
 			}
-			if row.Schema == "cec-native-observer-complete-v1" {
+			if row.Schema == "cec-native-observer-complete-v2" {
 				complete = row.Height == last
 			}
 		}
@@ -82,7 +82,7 @@ func ethPublicVerifyHistory(genesis, sha, directory string, end, batch int64) (n
 func TestETHPublicWorkloadBatchedVerification(t *testing.T) {
 	genesis, sha, directory := llwrShortHistory(t)
 	var full bytes.Buffer
-	if err := runFrom(genesis, sha, directory, 2, nil, true, &full); err != nil {
+	if err := runFrom(genesis, sha, directory, 2, nil, &full); err != nil {
 		t.Fatal("NATIVE_REFERENCE_FAILED")
 	}
 	wanted := llwrSuffixPrefix(t, full.Bytes(), 2)

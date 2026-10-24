@@ -110,9 +110,76 @@ an independent verified object; a new fixture directory then passed. No failed
 run or public roster was overwritten. Its exact build manifest is
 `14d688611fc86c5635ff181cdf7e1b1ae5b85cba0029c92bf175dde7053be61d`.
 
-## Remaining sequential units
+## P3.2: raw native replay frames
 
-P3.2 and P3.3 are NOT_RUN. The observer remains the predecessor's v0 build lock
-and immutable executable while P3.1 is completed. P3.2 must rerun affected P3.1
-native replay with its new exact observer/Rust pair. Final acceptance, replayable
+The helper requires `--stream-v2` for every full/suffix replay. Missing, old,
+mixed and inspection-plus-replay flags refuse before stdout or suffix stdin.
+Small JSON inspection and bounded prefix input retain their existing contracts.
+The only replay protocol is `cec-native-observer-frames-v2`: a 16-byte big-endian
+CECOBS2\0 header, strictly typed bounded JSON metadata, and ordered raw entries.
+Metadata is capped at 128 KiB; block frames at 64 MiB plus the existing
+profile count/byte bounds. Empty entry, no entries, duplicates and arbitrary
+JSON-looking transaction bytes remain distinct DATA. Native signatures, quorum,
+continuity, exact nanosecond time and hashes still precede independent CEC work.
+
+Go writes lengths and existing transaction slices directly; its replay `[]string`
+hex materialization is removed. Rust reads directly into final bounded entry
+vectors with at most 64 KiB per controlled read. It has no whole-block payload
+buffer or replay string/hex decoding. Deadline/cancellation, descriptor-pinned
+open-file execution, child kill/reap, Complete + EOF + successful exit, and
+unselected replay/evidence publication boundaries remain. Schedule fixture input
+hex and small metadata hash strings remain intentionally unchanged.
+
+The isolated maintained builder includes consensus_time_test.go, retains exact
+module/toolchain bindings, and writes a new build-v1 lock with required protocol.
+Its immutable helper SHA-256 is
+`89f3cd466167a38caacb5a7fa78183136fd61c98b3a6a76197dddb27c1dfcf51`;
+artifact build `a8c9d0c0db25c2597cf57074c5c86c3d892cd18e1d0a6c0097b378a05ee621dc`.
+Rust tests rebuild with this lock. Wrong/missing/old lock fields and the actual
+predecessor executable are refused; no fallback or implicit rebuild occurs.
+Prior helpers and S28 pins remain intact. Diagnostic age and S16 consumers and
+candidate cache fixture callers now walk frames structurally and retain their
+independent exit, input-pin and native-validation checks.
+
+| Evidence JSON/log prefix | Selected result | Scope |
+| --- | --- | --- |
+| p3.2-go-structural | 8 PASS | Signed short/full/suffix/competing history, removed old files, every-signature quorum, exact nonmedian/nanosecond time |
+| p3.2-go-reviewed-golden | 4 PASS | Independent writer bytes, short writes, bounds, maximum roster metadata, mode refusal, raw schema-looking entry |
+| p3.2-observer-build | build PASS; 15 PASS, 2 SKIP | Maintained pinned build and selected explicit Go files; environment-gated history/release exporters skipped |
+| p3.2-go-affected-fixtures | 5 PASS | All top-level Go fixture files compile; bounded timestamp, workload, strict job codec and native certificate variations |
+| p3.2-native-io-corrected | 10 PASS | Independent reader bytes, framing/allocation bounds, actual stalled/cancelled/truncated child cleanup, EOF/exit and lock refusal |
+| p3.2-wallet-age-parsers | 12 PASS, 1 ignored | Changed captured-stream parser and existing related bounds/transport/cleanup; full native age campaign not run |
+| p3.2-checkpoint-final-pair | 1 PASS | P3.1's four genuine consumer/format replays and tampering on the new observer pair |
+| p3.2-candidate-audit-parser | 1 PASS | pndr-note-import-candidate diagnostic frame boundaries; raw JSON-like payload stays data |
+| p3.2-genuine-memory-paged-final | 1 PASS | Real pinned full/suffix memory and paged replay of the same three-height public fixture |
+
+On the maintained genuine signed short fixture, one entry contains three raw
+bytes across two heights. V1-equivalent output is 4,108 bytes; V2 is 4,149 bytes.
+The 41-byte increase for this tiny stream is framing overhead, not a speedup.
+The maximum 1,024-validator Start metadata is 69,721 bytes, below 131,072.
+Structural removal of payload hex/strings is the performance evidence; no
+whole-stream percentage, latency, throughput or RSS improvement is claimed.
+
+Read-only independent P3.2 source review passed. Resolved findings cover
+explicit default-valued inspection replay flags, JSON-looking raw entry tests,
+a stale backend fixture JSON decoder, and the obsolete age evidence mode label.
+`P3.2-REVIEW.json` retains routing, scope and dispositions. The corrected genuine replay gate also passed. P3.2-F/P/L/V/E pass;
+P3.1-I is renewed for this observer/Rust pair.
+
+Retained failed development invocations include a new-test spawn API mismatch
+and an accidentally changed include path while extracting lock validation; the
+corrected native test invocation passed. Initial paged replay test setup used a
+noncanonical `..` path, rejected by the unchanged tree-store path guard. An
+intermediate directory-only correction remained a failure. The canonical path
+then passed replay but exposed an overstrict test comparison: the evidence
+publication generation is one for a full batch and two for prefix plus suffix.
+The corrected test requires those exact values and compares every other evidence
+descriptor field, every record, the complete paged descriptor, native prefix,
+app hash, Orchard root and tree size. No storage or recovery rule changed.
+The initial formatting check found one changed match arm; final scoped formatting
+passes. All failed logs and public fixture outputs remain retained.
+
+## Remaining sequential unit
+
+P3.3 is NOT_RUN. Final acceptance, exact historical reconstruction, replayable
 patches and integration handoff remain pending all 22 package criteria.

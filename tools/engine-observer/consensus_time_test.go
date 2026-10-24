@@ -55,7 +55,7 @@ func TestS2ConsensusTimeSignedNanosFullSuffix(t *testing.T) {
 		t.Fatal(err)
 	}
 	var full bytes.Buffer
-	if err = runFrom(genesisFile, digest(raw), blocks, 2, nil, true, &full); err != nil {
+	if err = runFrom(genesisFile, digest(raw), blocks, 2, nil, &full); err != nil {
 		t.Fatal(err)
 	}
 	first, last := llwrSuffixPrefix(t, full.Bytes(), 1), llwrSuffixPrefix(t, full.Bytes(), 2)
@@ -63,7 +63,7 @@ func TestS2ConsensusTimeSignedNanosFullSuffix(t *testing.T) {
 		t.Fatal("signed nanoseconds changed or rounded")
 	}
 	var suffix bytes.Buffer
-	if err = runFrom(genesisFile, digest(raw), blocks, 2, &first, true, &suffix); err != nil {
+	if err = runFrom(genesisFile, digest(raw), blocks, 2, &first, &suffix); err != nil {
 		t.Fatal(err)
 	}
 	if llwrSuffixPrefix(t, suffix.Bytes(), 2) != last {
@@ -108,7 +108,7 @@ func TestS2ConsensusTimeSignedNanosFullSuffix(t *testing.T) {
 	if llwrWrite(filepath.Join(changed, "block-2.json"), alteredBlock) != nil || llwrWrite(filepath.Join(changed, "commit-2.json"), alteredCommit) != nil {
 		t.Fatal("altered fixture write")
 	}
-	err = runFrom(genesisFile, digest(raw), changed, 2, nil, true, io.Discard)
+	err = runFrom(genesisFile, digest(raw), changed, 2, nil, io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "invalid native median timestamp") {
 		t.Fatal("quorum-signed nonmedian nanosecond accepted", err)
 	}
@@ -190,12 +190,12 @@ func TestS2ExportSignedReleaseFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 	var full bytes.Buffer
-	if err = runFrom(filepath.Join(root, "engine-genesis.json"), digest(encoded), blocks, 3, nil, true, &full); err != nil {
+	if err = runFrom(filepath.Join(root, "engine-genesis.json"), digest(encoded), blocks, 3, nil, &full); err != nil {
 		t.Fatal(err)
 	}
 	prefix := llwrSuffixPrefix(t, full.Bytes(), 2)
 	var suffix bytes.Buffer
-	if err = runFrom(filepath.Join(root, "engine-genesis.json"), digest(encoded), blocks, 3, &prefix, true, &suffix); err != nil {
+	if err = runFrom(filepath.Join(root, "engine-genesis.json"), digest(encoded), blocks, 3, &prefix, &suffix); err != nil {
 		t.Fatal(err)
 	}
 	if llwrSuffixPrefix(t, full.Bytes(), 3) != llwrSuffixPrefix(t, suffix.Bytes(), 3) {

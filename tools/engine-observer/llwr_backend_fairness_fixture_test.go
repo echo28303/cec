@@ -476,24 +476,7 @@ func TestS2BoundedSignedTimestampSchedules(t *testing.T) {
 		rows[i] = llwrScheduleRow{Schema: "cec-llwr-signed-schedule-row-v1", Height: int64(i + 1), HeaderAppHashHex: hex.EncodeToString(initial), PostAppHashHex: hex.EncodeToString(initial), EntriesHex: []string{}}
 	}
 	prefix := func(raw []byte, height int64) nativePrefix {
-		decoder := json.NewDecoder(bytes.NewReader(raw))
-		for {
-			var row struct {
-				Prefix nativePrefix `json:"prefix"`
-			}
-			err := decoder.Decode(&row)
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			if row.Prefix.Height == height {
-				return row.Prefix
-			}
-		}
-		t.Fatal("missing authenticated timestamp prefix")
-		return nativePrefix{}
+		return llwrSuffixPrefix(t, raw, height)
 	}
 	for count := 1; count <= 6; count++ {
 		root := t.TempDir()
@@ -506,7 +489,7 @@ func TestS2BoundedSignedTimestampSchedules(t *testing.T) {
 			t.Fatal(count, err)
 		}
 		var full bytes.Buffer
-		if err := runFrom(path, digest(encoded), directory, int64(count), nil, true, &full); err != nil {
+		if err := runFrom(path, digest(encoded), directory, int64(count), nil, &full); err != nil {
 			t.Fatal(count, err)
 		}
 		tip := prefix(full.Bytes(), int64(count))
@@ -516,7 +499,7 @@ func TestS2BoundedSignedTimestampSchedules(t *testing.T) {
 		if count > 1 {
 			first := prefix(full.Bytes(), int64(count-1))
 			var suffix bytes.Buffer
-			if err := runFrom(path, digest(encoded), directory, int64(count), &first, true, &suffix); err != nil {
+			if err := runFrom(path, digest(encoded), directory, int64(count), &first, &suffix); err != nil {
 				t.Fatal(err)
 			}
 			if prefix(suffix.Bytes(), int64(count)) != tip {
@@ -652,7 +635,7 @@ func llwrSwapSignedPacket(raw []byte, requestPath string, seedInput io.Reader) e
 		return errors.New("S2_SIGNED_BUILD")
 	}
 	var verified bytes.Buffer
-	if runFrom(request.Genesis, request.GenesisSHA, request.Output, int64(len(rows)), nil, true, &verified) != nil {
+	if runFrom(request.Genesis, request.GenesisSHA, request.Output, int64(len(rows)), nil, &verified) != nil {
 		return errors.New("S2_SIGNED_NATIVE_VERIFICATION")
 	}
 	manifest["schema"] = "cec-swap-signed-native-prefix-fixture-v1"

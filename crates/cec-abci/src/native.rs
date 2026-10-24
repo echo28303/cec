@@ -9,8 +9,8 @@ use std::{
     path::Path,
     process::{Child, ChildStdout, Command, Stdio},
     sync::{
-        atomic::{AtomicBool, Ordering},
         Arc,
+        atomic::{AtomicBool, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -18,6 +18,8 @@ use std::{
 
 pub(crate) const DEFAULT_NATIVE_WAIT: Duration = Duration::from_secs(30 * 60);
 pub(crate) const MAX_NATIVE_JSON_LINE: usize = 128 * 1024 * 1024;
+const MAX_REPLAY_METADATA: usize = 128 * 1024;
+const MAX_REPLAY_PAYLOAD: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum NativeError {
@@ -25,6 +27,8 @@ pub enum NativeError {
     Io(#[from] std::io::Error),
     #[error("NATIVE_VERIFIER_ENCODING")]
     Encoding(#[from] serde_json::Error),
+    #[error("NATIVE_VERIFIER_REPLAY_PROTOCOL")]
+    Protocol,
     #[error("NATIVE_VERIFIER_BINARY_PIN_MISMATCH")]
     BinaryPin,
     #[error("NATIVE_VERIFIER_INPUT_OR_OUTPUT_LIMIT")]
@@ -47,6 +51,23 @@ struct BuildLock {
     status: String,
     binary_sha256: String,
     engine_lock_sha256: String,
+    replay_protocol: String,
+}
+
+impl BuildLock {
+    fn validate(&self) -> Result<(), NativeError> {
+        if self.schema != "cec-native-observer-build-v1"
+            || self.replay_protocol != "cec-native-observer-frames-v2"
+            || self.status != "VERIFIED_LOCAL_BUILD"
+            || self.engine_lock_sha256
+                != hex::encode(Sha256::digest(include_bytes!(
+                    "../../../artifacts/abci-engine-lock.json"
+                )))
+        {
+            return Err(NativeError::BinaryPin);
+        }
+        Ok(())
+    }
 }
 
 /// Actual application reads of the pinned executable, distinct from history
@@ -255,15 +276,7 @@ impl NativeProcess {
         }
         let lock: BuildLock =
             serde_json::from_slice(include_bytes!("../../../artifacts/abci-observer-lock.json"))?;
-        if lock.schema != "cec-native-observer-build-v0"
-            || lock.status != "VERIFIED_LOCAL_BUILD"
-            || lock.engine_lock_sha256
-                != hex::encode(Sha256::digest(include_bytes!(
-                    "../../../artifacts/abci-engine-lock.json"
-                )))
-        {
-            return Err(NativeError::BinaryPin);
-        }
+        lock.validate()?;
         let executable =
             inspect_executable_controlled(binary, &lock.binary_sha256, work, &cancel, deadline)?;
         let path = format!("/proc/self/fd/{}", executable.as_raw_fd());
@@ -328,6 +341,68 @@ impl NativeProcess {
         self.pin_work
     }
 
+    /// Bounded exact reads retain the same nonblocking process owner and
+    /// absolute control budget as inspection line reads. Never read a whole
+    /// block frame merely to decode it into a second set of entry buffers.
+    fn exact(&mut self, mut bytes: &mut [u8]) -> Result<(), NativeError> {
+        while !bytes.is_empty() {
+            check_control(&self.cancel, self.deadline)?;
+            let chunk = bytes.len().min(64 * 1024);
+            match self.output.read(&mut bytes[..chunk]) {
+                Ok(0) => return Err(NativeError::Incomplete),
+                Ok(n) => bytes = &mut bytes[n..],
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    wait_ready(
+                        self.output.get_ref().as_raw_fd(),
+                        POLLIN,
+                        &self.cancel,
+                        self.deadline,
+                    )?;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        check_control(&self.cancel, self.deadline)
+    }
+    pub(crate) fn frame(&mut self, kind: u8) -> Result<NativeFrame<'_>, NativeError> {
+        let mut header = [0; 16];
+        self.exact(&mut header)?;
+        if &header[..8] != b"CECOBS2\0"
+            || !(1..=3).contains(&kind)
+            || header[8] != kind
+            || header[9..12] != [0; 3]
+        {
+            return Err(NativeError::Protocol);
+        }
+        let remaining = u32::from_be_bytes(header[12..].try_into().unwrap()) as usize;
+        let maximum = if kind == 2 {
+            MAX_REPLAY_PAYLOAD
+        } else {
+            MAX_REPLAY_METADATA
+        };
+        if remaining > maximum {
+            return Err(NativeError::Limit);
+        }
+        Ok(NativeFrame {
+            process: self,
+            remaining,
+            kind,
+        })
+    }
+    pub(crate) fn frame_json<T: serde::de::DeserializeOwned>(
+        &mut self,
+        kind: u8,
+    ) -> Result<T, NativeError> {
+        let mut frame = self.frame(kind)?;
+        if kind == 2 {
+            return Err(NativeError::Protocol);
+        }
+        let length = frame.remaining;
+        let value = frame.json(length)?;
+        frame.end()?;
+        Ok(value)
+    }
     pub(crate) fn line<T: serde::de::DeserializeOwned>(&mut self) -> Result<T, NativeError> {
         let mut bytes = Vec::new();
         loop {
@@ -398,6 +473,81 @@ impl NativeProcess {
     }
 }
 
+/// A finite borrowed frame, never a verification or completion capability.
+/// Dropping an incomplete frame cannot bypass its parent's eventual EOF check.
+pub(crate) struct NativeFrame<'a> {
+    process: &'a mut NativeProcess,
+    remaining: usize,
+    kind: u8,
+}
+impl NativeFrame<'_> {
+    fn take(&mut self, bytes: &mut [u8]) -> Result<(), NativeError> {
+        self.remaining = self
+            .remaining
+            .checked_sub(bytes.len())
+            .ok_or(NativeError::Protocol)?;
+        self.process.exact(bytes)
+    }
+    fn integer(&mut self) -> Result<usize, NativeError> {
+        let mut bytes = [0; 4];
+        self.take(&mut bytes)?;
+        Ok(u32::from_be_bytes(bytes) as usize)
+    }
+    fn json<T: serde::de::DeserializeOwned>(&mut self, length: usize) -> Result<T, NativeError> {
+        if length > MAX_REPLAY_METADATA || length > self.remaining {
+            return Err(NativeError::Limit);
+        }
+        let mut bytes = vec![0; length];
+        self.take(&mut bytes)?;
+        let value = serde_json::from_slice(&bytes)?;
+        check_control(&self.process.cancel, self.process.deadline)?;
+        Ok(value)
+    }
+    pub(crate) fn metadata<T: serde::de::DeserializeOwned>(&mut self) -> Result<T, NativeError> {
+        if self.kind != 2 {
+            return Err(NativeError::Protocol);
+        }
+        let length = self.integer()?;
+        if self.remaining < 4 || length > self.remaining - 4 {
+            return Err(NativeError::Protocol);
+        }
+        self.json(length)
+    }
+    pub(crate) fn entries(
+        mut self,
+        maximum_count: usize,
+        maximum_bytes: usize,
+    ) -> Result<(Vec<Vec<u8>>, usize), NativeError> {
+        let count = self.integer()?;
+        if count > maximum_count || count > self.remaining / 4 {
+            return Err(NativeError::Limit);
+        }
+        let mut entries = Vec::with_capacity(count);
+        let mut total = 0usize;
+        for _ in 0..count {
+            let length = self.integer()?;
+            total = total
+                .checked_add(length)
+                .filter(|n| *n <= maximum_bytes)
+                .ok_or(NativeError::Limit)?;
+            if length > self.remaining {
+                return Err(NativeError::Protocol);
+            }
+            let mut entry = vec![0; length];
+            self.take(&mut entry)?;
+            entries.push(entry);
+        }
+        self.end()?;
+        Ok((entries, total))
+    }
+    fn end(self) -> Result<(), NativeError> {
+        if self.remaining != 0 {
+            return Err(NativeError::Protocol);
+        }
+        check_control(&self.process.cancel, self.process.deadline)
+    }
+}
+
 impl Drop for NativeProcess {
     fn drop(&mut self) {
         if !self.completed {
@@ -411,6 +561,10 @@ impl Drop for NativeProcess {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicU64;
+    mod frames {
+        use super::*;
+        include!("native_frames_tests.rs");
+    }
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     /// IO-only owned child, never a verified helper or replay capability.
     fn child(command: &str, cancel: Arc<AtomicBool>, wait: Duration) -> NativeProcess {

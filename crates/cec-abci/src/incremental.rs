@@ -19,6 +19,9 @@ use std::{
     time::Instant,
 };
 
+#[cfg(test)]
+mod frames_genuine_tests;
+
 fn storage<T>(result: page_store::Result<T>) -> Result<T, ReplayError> {
     result.map_err(|_| ReplayError::ProtectedState)
 }
@@ -1280,7 +1283,8 @@ impl JointRecoveryFailure {
                 ReplayError::Native(source) => {
                     100 + match source {
                         crate::native::NativeError::Io(_) => 1,
-                        crate::native::NativeError::Encoding(_) => 2,
+                        crate::native::NativeError::Encoding(_)
+                        | crate::native::NativeError::Protocol => 2,
                         crate::native::NativeError::BinaryPin => 3,
                         crate::native::NativeError::Limit => 4,
                         crate::native::NativeError::Rejected => 5,

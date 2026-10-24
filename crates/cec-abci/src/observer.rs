@@ -458,7 +458,6 @@ struct Block {
     height: u64,
     block_hash_hex: String,
     header_app_hash_hex: String,
-    entries_hex: Vec<String>,
     block_file_sha256: String,
     commit_file_sha256: String,
     native_data_hash_hex: String,
@@ -526,7 +525,7 @@ pub(crate) fn replay_batch_controlled(
             blocks_directory.as_os_str(),
             OsStr::new("--height"),
             OsStr::new(&height),
-            OsStr::new("--stream-v1"),
+            OsStr::new("--stream-v2"),
         ];
         // Height zero is reconstructed from independently verified genesis in Go.
         let input = if let Some(prefix) = previous.filter(|prefix| prefix.height > 0) {
@@ -546,7 +545,7 @@ pub(crate) fn replay_batch_controlled(
         );
         work = ReplayWork::from_pin(pin);
         let mut child = spawned?;
-        let start: Start = child.line()?;
+        let start: Start = child.frame_json(1)?;
         let supplied = start
             .engine_public_keys_hex
             .iter()
@@ -559,7 +558,7 @@ pub(crate) fn replay_batch_controlled(
             .iter()
             .map(|member| member.comet_public_key)
             .collect::<BTreeSet<_>>();
-        if start.schema != "cec-native-observer-start-v1"
+        if start.schema != "cec-native-observer-start-v2"
             || start.genesis_sha256 != sha
             || start.chain_id != genesis.ledger().chain_id()
             || start.end_height != end_height
@@ -582,21 +581,16 @@ pub(crate) fn replay_batch_controlled(
         work.native_bytes = start.genesis_bytes;
         let mut last_header_app_hash = [0; 32];
         for height in initial_height + 1..=end_height {
-            let block: Block = child.line()?;
+            let mut frame = child.frame(2)?;
+            let block: Block = frame.metadata()?;
             block.prefix.validate(genesis)?;
-            if block.schema != "cec-native-observer-block-v1"
+            if block.schema != "cec-native-observer-block-v2"
                 || block.height != height
                 || block.prefix.height != height
                 || !block.prefix.same_context(&prefix)
                 || block.prefix.block_hash_hex != block.block_hash_hex
                 || block.prefix.results_hash_hex != block.native_post_results_hash_hex
                 || block.prefix.validators_hash_hex != block.native_validators_hash_hex
-                || block.entries_hex.len()
-                    > genesis
-                        .ledger()
-                        .descriptor()
-                        .limits()
-                        .max_checkpoint_transactions
                 || block.block_bytes == 0
                 || block.block_bytes > 64 * 1024 * 1024
                 || block.commit_bytes == 0
@@ -605,21 +599,16 @@ pub(crate) fn replay_batch_controlled(
             {
                 return Err(ReplayError::Evidence);
             }
-            let maximum = genesis.ledger().descriptor().limits().max_checkpoint_bytes;
-            let mut bytes = 0usize;
-            let entries = block
-                .entries_hex
-                .iter()
-                .map(|entry| {
-                    bytes = bytes
-                        .checked_add(entry.len() / 2)
-                        .ok_or(ReplayError::Evidence)?;
-                    if bytes > maximum {
-                        return Err(ReplayError::Evidence);
-                    }
-                    decode_hex(entry, maximum).map_err(|_| ReplayError::Evidence)
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+            let limits = genesis.ledger().descriptor().limits();
+            let (entries, bytes) = frame
+                .entries(
+                    limits.max_checkpoint_transactions,
+                    limits.max_checkpoint_bytes,
+                )
+                .map_err(|error| match error {
+                    NativeError::Limit => ReplayError::Evidence,
+                    other => ReplayError::from(other),
+                })?;
             last_header_app_hash = id(&block.header_app_hash_hex)?;
             let consensus_time = if genesis.ledger().descriptor().swaps_enabled() {
                 if block.prefix.time_seconds < 0 {
@@ -663,8 +652,8 @@ pub(crate) fn replay_batch_controlled(
             evidence.push(item);
             prefix = block.prefix;
         }
-        let complete: Complete = child.line()?;
-        if complete.schema != "cec-native-observer-complete-v1"
+        let complete: Complete = child.frame_json(3)?;
+        if complete.schema != "cec-native-observer-complete-v2"
             || complete.verified_height != end_height
         {
             return Err(ReplayError::Evidence);
