@@ -877,8 +877,15 @@ fn finalize_next(helper: &Path, out: &Path, released: &Path, hop: u8) -> Check {
                 "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S25/attempt-01/offline/source",
             )
         && out.canonicalize().is_ok_and(|canonical| canonical == out);
+    let s28 = hop <= 1
+        && out
+            == Path::new(
+                "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/capacity-recovery-01/offline/source",
+            )
+        && out.canonicalize().is_ok_and(|canonical| canonical == out);
     need(
-        (s18 || s19 || s25) && released == out.join(format!("offline-hop-{hop}-candidate.bin")),
+        (s18 || s19 || s25 || s28)
+            && released == out.join(format!("offline-hop-{hop}-candidate.bin")),
         "OFFLINE_CAPACITY_SCOPE",
     )?;
     let before_height = 3 + u64::from(hop) * 3;

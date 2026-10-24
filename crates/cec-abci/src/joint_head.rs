@@ -611,6 +611,16 @@ impl OpenedJointHead {
         )
     }
 
+    /// DATA from the independently authenticated enrolled pair.
+    pub fn publication_capacity(&self) -> cec_core::pndr_publication::Capacity {
+        match &self.publication {
+            PublicationMode::Enrolled(authority) | PublicationMode::Recovering(authority) => {
+                authority.capacity()
+            }
+            _ => cec_core::pndr_publication::Capacity::Legacy,
+        }
+    }
+
     pub fn publication_budget(&self) -> Option<cec_ledger::page_store::PublicationBudget> {
         self.publication_budget.clone()
     }
@@ -761,6 +771,14 @@ impl OpenedJointHead {
             .publish(&binding, &token)
             .map_err(publication_error)?;
         self.activate_publication(authority)
+    }
+    fn check_publication_height(&self, height: u64) -> Result<()> {
+        if self.publication_capacity() == cec_core::pndr_publication::Capacity::S28LocalV1
+            && height > cec_core::pndr_publication::S28Local::MAX_NATIVE_HEIGHT
+        {
+            return Err(Error::Limit);
+        }
+        Ok(())
     }
     pub fn requires_publication_archive(&self) -> bool {
         matches!(self.publication, PublicationMode::Enrolled(_))
@@ -1204,6 +1222,11 @@ impl OpenedJointHead {
         private: &RootedPrivateSelection,
         generation: u64,
     ) -> Result<()> {
+        if self.publication_capacity() == cec_core::pndr_publication::Capacity::S28LocalV1
+            && generation >= cec_core::pndr_publication::S28Local::MAX_PRIVATE_GENERATIONS as u64
+        {
+            return Err(Error::Limit);
+        }
         if private.source_selection_sha != self.selected_hash || private.generation != generation {
             return Err(Error::Stale);
         }
@@ -1255,6 +1278,7 @@ impl OpenedJointHead {
             _ => return Err(Error::InitializationRequired),
         };
         let generation = old.generation.checked_add(1).ok_or(Error::Limit)?;
+        self.check_publication_height(record.height)?;
         if let Err(error) = self.validate_rooted_private(&private, generation) {
             if error == Error::Io {
                 self.set_poisoned(true);
@@ -1442,6 +1466,7 @@ impl OpenedJointHead {
             return Err(Error::Stale);
         }
         replay.record.validate()?;
+        self.check_publication_height(replay.record.height)?;
         if replay.record.public_kind != 2
             || replay.record.context != self.expected_context
             || replay.record.wallet != self.expected_wallet

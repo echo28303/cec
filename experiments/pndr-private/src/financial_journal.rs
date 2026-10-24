@@ -32,6 +32,10 @@ pub mod joint_v5;
 #[path = "joint_transport_v6.rs"]
 pub mod joint_v6;
 
+/// Explicit finite S28LocalV1 codec, never selected by fallback.
+#[path = "joint_transport_s28_local_v1.rs"]
+pub mod s28_local_v1;
+
 pub mod joint {
     use super::*;
     const STREAM: &[u8] = b"PNDRS12J\x02";

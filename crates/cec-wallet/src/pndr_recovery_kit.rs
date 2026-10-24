@@ -444,6 +444,7 @@ fn discovery_original(
         let prefix: &[u8] = match pair.capacity {
             Capacity::Legacy => b"PNDRS09C\x01",
             Capacity::S18LabV1 => b"PNDRS09C\x02",
+            Capacity::S28LocalV1 => b"PNDRS09C\x03",
         };
         let max_object = u32::from_be_bytes(
             read[138..142]
@@ -463,6 +464,7 @@ fn discovery_original(
         let (objects_limit, bytes_limit) = match pair.capacity {
             Capacity::Legacy => (64, 1_048_576),
             Capacity::S18LabV1 => (256, 17 * 1_048_576),
+            Capacity::S28LocalV1 => (4096, 4u64 * 1024 * 1024 * 1024),
         };
         if &read[..9] != prefix
             || read[9..41] != expected.network
@@ -471,7 +473,7 @@ fn discovery_original(
             || read[137] != 2
             || read[154..162] != generation.to_be_bytes()
             || max_object == 0
-            || max_object > 65536
+            || max_object as usize > pair.capacity.max_object()
             || max_objects == 0
             || max_objects > objects_limit
             || max_bytes == 0
@@ -537,6 +539,7 @@ fn service_recovery_structure(
     let prefix: &[u8] = match sender.capacity {
         Capacity::Legacy => b"PNDRS09C\x01",
         Capacity::S18LabV1 => b"PNDRS09C\x02",
+        Capacity::S28LocalV1 => b"PNDRS09C\x03",
     };
     for domain in 0..2 {
         if r.array::<32>()? != contexts[domain * 2].failure_domain {
@@ -565,7 +568,11 @@ fn service_recovery_structure(
             }
         }
         let count = r.take(1)?[0];
-        if count == 0 || count > 16 {
+        if if sender.capacity == Capacity::S28LocalV1 {
+            !(3..=8).contains(&count)
+        } else {
+            count == 0 || count > 16
+        } {
             return Err(WalletError::Limit);
         }
         for _ in 0..count {
@@ -633,7 +640,7 @@ fn semantic_check(
             let e = &contexts[domain * 2 + scope];
             if e.network != trust.original[..32]
                 || e.max_events == 0
-                || e.max_events > 256
+                || e.max_events > pair.capacity.max_catalog_events() as u64
                 || e.failure_domain == [0; 32]
                 || e.namespace == [0; 32]
                 || e.catalog == [0; 32]
@@ -874,6 +881,109 @@ impl SoftwareRecoveryKitV1 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn s28_discovery_fixture(
+        max_object: u32,
+        max_bytes: u64,
+        max_objects: u32,
+    ) -> (
+        Vec<u8>,
+        cec_core::pndr_publication::Pair,
+        Vec<crate::pndr_send_protection::CatalogEnrollment>,
+    ) {
+        use cec_core::pndr_publication::{Capacity, Domain, Pair};
+        use ed25519_dalek::{Signer, SigningKey};
+        let keys = [
+            SigningKey::from_bytes(&[11; 32]),
+            SigningKey::from_bytes(&[12; 32]),
+        ];
+        let pair = Pair {
+            capacity: Capacity::S28LocalV1,
+            original: [9; 160],
+            domains: [0, 1].map(|i| Domain {
+                service: [21 + i as u8; 32],
+                key: keys[i].verifying_key().to_bytes(),
+                enrollment: [31 + i as u8; 32],
+            }),
+        };
+        let mut contexts = Vec::new();
+        let mut raw = b"PNDRS17RK\x01".to_vec();
+        for domain in 0..2 {
+            let e = crate::pndr_send_protection::CatalogEnrollment {
+                network: [9; 32],
+                service: pair.domains[domain].service,
+                key: pair.domains[domain].key,
+                failure_domain: [41 + domain as u8; 32],
+                namespace: [51 + domain as u8; 32],
+                account: [61 + domain as u8; 32],
+                policy: [71 + domain as u8; 32],
+                catalog: [81 + domain as u8; 32],
+                config: [91 + domain as u8; 32],
+                max_events: 4096,
+            };
+            blob(&mut raw, b"/tmp/disposable-provider.sock").unwrap();
+            for id in [
+                e.network,
+                e.key,
+                e.namespace,
+                e.catalog,
+                e.config,
+                e.account,
+                e.policy,
+            ] {
+                raw.extend(id);
+            }
+            raw.extend(e.max_events.to_be_bytes());
+            raw.extend(1u64.to_be_bytes());
+            let sign = |prefix: &[u8], body: &mut Vec<u8>| {
+                let mut message = prefix.to_vec();
+                message.push(1);
+                message.extend((body.len() as u32).to_be_bytes());
+                message.extend_from_slice(body);
+                body.extend(keys[domain].sign(&message).to_bytes());
+            };
+            let mut discover = b"PNDRS11C\x01".to_vec();
+            for id in [e.network, e.service, e.namespace, e.catalog, [101; 32]] {
+                discover.extend(id);
+            }
+            discover.extend(1u64.to_be_bytes());
+            discover.extend([1, 8]);
+            sign(b"CEC-PNDR-S11-AUTH\x01", &mut discover);
+            raw.extend(discover);
+            let mut read = b"PNDRS09C\x03".to_vec();
+            for id in [e.network, e.service, e.namespace, [111; 32]] {
+                read.extend(id);
+            }
+            read.push(2);
+            read.extend(max_object.to_be_bytes());
+            read.extend(max_bytes.to_be_bytes());
+            read.extend(max_objects.to_be_bytes());
+            read.extend(1u64.to_be_bytes());
+            sign(b"CEC-PNDR-S09-AUTH\x01", &mut read);
+            raw.extend(read);
+            contexts.extend([e.clone(), e]);
+        }
+        (raw, pair, contexts)
+    }
+
+    #[test]
+    fn s28_discovery_authenticates_finite_read_grant_and_refuses_old_profile() {
+        use cec_core::pndr_publication::{Capacity, S28Local};
+        let object = S28Local::MAX_OBJECT_BYTES as u32;
+        let bytes = 4u64 * 1024 * 1024 * 1024;
+        let (raw, mut pair, contexts) = s28_discovery_fixture(object, bytes, 4096);
+        assert!(discovery_original(&raw, &pair, &contexts, 0).is_ok());
+        pair.capacity = Capacity::S18LabV1;
+        assert!(discovery_original(&raw, &pair, &contexts, 0).is_err());
+        for (object, bytes, objects) in [
+            (object + 1, bytes, 4096),
+            (object, bytes + 1, 4096),
+            (object, bytes, 4097),
+        ] {
+            let (raw, pair, contexts) = s28_discovery_fixture(object, bytes, objects);
+            assert!(discovery_original(&raw, &pair, &contexts, 0).is_err());
+        }
+    }
+
     #[test]
     fn critical_service_recovery_is_required_with_or_without_requests() {
         let mut files = [

@@ -116,23 +116,31 @@ pub(super) fn native_inventory(
     statements: &[(u64, w::Statement)],
     objects: &[NativeObjectMap; 2],
 ) -> Result<(Vec<(u8, Vec<u8>)>, u64)> {
-    let (version, stream_limit, publication_limit) =
-        if super::current_local::j5(work) || super::current_local::j6(work) {
-            (
-                if super::current_local::j6(work) { 6 } else { 5 },
-                super::current_local::STREAM_LIMIT as usize,
-                super::current_local::PUBLICATION_LIMIT as usize,
-            )
-        } else if j5(work) {
-            (5, 1_572_864usize, 6usize)
-        } else if j6(work) {
-            (6, 1_638_400usize, 5usize)
-        } else {
-            return Err(Error::Denied);
-        };
+    let (version, stream_limit, publication_limit) = if l::is_s28_capacity_path(work) {
+        (
+            0x28,
+            w::S28Local::SEALED_ARCHIVE_BYTES as usize,
+            w::S28Local::MAX_PUBLICATIONS,
+        )
+    } else if super::current_local::j5(work) || super::current_local::j6(work) {
+        (
+            if super::current_local::j6(work) { 6 } else { 5 },
+            super::current_local::STREAM_LIMIT as usize,
+            super::current_local::PUBLICATION_LIMIT as usize,
+        )
+    } else if j5(work) {
+        (5, 1_572_864usize, 6usize)
+    } else if j6(work) {
+        (6, 1_638_400usize, 5usize)
+    } else {
+        return Err(Error::Denied);
+    };
     l::need(
-        pair.capacity == w::Capacity::S18LabV1 && !statements.is_empty() && statements.len() <= 64,
+        pair.capacity == super::current_local::capacity(work)
+            && !statements.is_empty()
+            && statements.len() <= 64,
     )?;
+    let chunk_bytes = super::current_local::chunk_bytes(pair.capacity);
     let pair_id = checked(pair.identity())?;
     let object = |domain: usize, association: &Association| -> Result<&[u8]> {
         let bytes = objects[domain]
@@ -164,7 +172,11 @@ pub(super) fn native_inventory(
         let mut archive = [false; 2];
         for domain in 0..2 {
             let closure = &statement.closure[domain];
-            let capsule = native_capsule(object(domain, &closure.root)?, version)?;
+            let capsule = if pair.capacity == w::Capacity::S28LocalV1 {
+                object(domain, &closure.root)?.starts_with(b"PNDRS12R\x28")
+            } else {
+                native_capsule(object(domain, &closure.root)?, version)?
+            };
             for member in &closure.members {
                 object(domain, member)?;
             }
@@ -199,7 +211,7 @@ pub(super) fn native_inventory(
             l::need(
                 groups[0] == groups[1]
                     && groups[0].len() >= 2
-                    && groups[0].len() <= 1 + stream_limit.div_ceil(65536)
+                    && groups[0].len() <= 1 + stream_limit.div_ceil(chunk_bytes)
                     && groups[0][0].len() <= 5623
                     && statement.native.parent == head
                     && statement.native.head != head
@@ -210,8 +222,8 @@ pub(super) fn native_inventory(
             for (index, chunk) in chunks.iter().enumerate() {
                 l::need(
                     !chunk.is_empty()
-                        && chunk.len() <= 65536
-                        && (index + 1 == chunks.len() || chunk.len() == 65536),
+                        && chunk.len() <= chunk_bytes
+                        && (index + 1 == chunks.len() || chunk.len() == chunk_bytes),
                 )?;
                 stream_bytes = stream_bytes
                     .checked_add(chunk.len())
@@ -230,7 +242,7 @@ pub(super) fn native_inventory(
         }
         let a = object(0, &statement.intents[0])?;
         let b = object(1, &statement.intents[1])?;
-        l::need(a == b && a.starts_with(b"PNDRS12V\x03"))?;
+        l::need(a == b && super::current_local::control_cipher(pair.capacity, a))?;
         copies.push((2, a.to_vec()));
     }
     let expected = latest_native.ok_or(Error::MissingObject)?;
@@ -334,7 +346,7 @@ pub(super) fn rebind(driver: &mut Driver, body: &[u8]) -> Result<Vec<u8>> {
     let mut cipher = None;
     for receipt in prefix.objects() {
         let bytes = proposed.sender.fetch(0, receipt)?;
-        if bytes.starts_with(b"PNDRS12V\x03") {
+        if super::current_local::control_cipher(proposed.sender.pair.capacity, &bytes) {
             cipher = Some(bytes);
             break;
         }
@@ -409,11 +421,17 @@ pub(super) fn domain(
             .to_bytes();
         l::need(
             *original.catalog.pin().public_key() == expected
-                && l::original_capacity(&original) == w::Capacity::S18LabV1
+                && l::original_capacity(&original) == super::current_local::capacity(root)
                 && original.puts.iter().all(|put| {
                     put.grant().max_objects
                         == if delivery {
                             3
+                        } else if l::is_s28_capacity_path(root) {
+                            if put.grant().max_objects == 128 {
+                                128
+                            } else {
+                                4096
+                            }
                         } else if put.grant().max_objects == 16 {
                             16
                         } else {
@@ -430,7 +448,7 @@ pub(super) fn domain(
             clock,
             seed,
             delivery,
-            w::Capacity::S18LabV1,
+            super::current_local::capacity(root),
         )
     }
 }
@@ -548,6 +566,27 @@ impl Drop for Providers {
     }
 }
 pub(super) fn restore_inventory(driver: &mut Driver) -> Result<()> {
+    restore_inventory_mode(driver, false, false)
+}
+pub(super) fn restore_current_startup_inventory(driver: &mut Driver) -> Result<()> {
+    l::need(
+        driver.sender.pair.capacity == w::Capacity::S28LocalV1
+            && l::is_s28_capacity_path(&driver.sender.work),
+    )?;
+    restore_inventory_mode(driver, true, true)
+}
+pub(super) fn restore_current_complete_inventory(driver: &mut Driver) -> Result<()> {
+    l::need(
+        driver.sender.pair.capacity == w::Capacity::S28LocalV1
+            && l::is_s28_capacity_path(&driver.sender.work),
+    )?;
+    restore_inventory_mode(driver, false, true)
+}
+fn restore_inventory_mode(
+    driver: &mut Driver,
+    current_startup: bool,
+    complete_retry: bool,
+) -> Result<()> {
     let mut uploads = std::array::from_fn(|_| Upload {
         members: vec![],
         sets: vec![],
@@ -560,7 +599,7 @@ pub(super) fn restore_inventory(driver: &mut Driver) -> Result<()> {
         let sender = driver.sender.catalog(domain)?;
         for object in sender.objects() {
             let bytes = driver.sender.fetch(domain, object)?;
-            controls |= bytes.starts_with(b"PNDRS12V\x03");
+            controls |= super::current_local::control_cipher(driver.sender.pair.capacity, &bytes);
         }
         let recipient = driver.recipient.catalog(domain)?;
         any |= !sender.objects().is_empty() || !recipient.objects().is_empty();
@@ -576,7 +615,17 @@ pub(super) fn restore_inventory(driver: &mut Driver) -> Result<()> {
         driver.upload = Some(uploads);
     }
     if controls {
-        s19::discover(driver)?;
+        if current_startup {
+            s19::discover_current_startup(driver)?;
+        } else if complete_retry {
+            s19::discover_current_complete(driver)?;
+        } else {
+            s19::discover(driver)?;
+        }
+    } else if current_startup {
+        // A local pending operation without its complete authenticated control
+        // inventory cannot acquire a startup exception.
+        s19::require_no_startup_pending(driver)?;
     }
     Ok(())
 }
@@ -657,21 +706,51 @@ fn resume_successor_writer(driver: &mut Driver) -> Result<()> {
     driver.sender.install_writer(&proof)?;
     Ok(())
 }
+pub(super) fn key_upload_body(
+    capacity: w::Capacity,
+    receive: Option<&[u8]>,
+    change: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    let expanded = capacity == w::Capacity::S28LocalV1;
+    let count = u8::from(receive.is_some()) + u8::from(change.is_some());
+    let mut objects = if expanded {
+        let mut bytes = b"PNDRS28UP\x01".to_vec();
+        bytes.extend(capacity.identity());
+        bytes.extend(u32::from(count).to_be_bytes());
+        bytes
+    } else {
+        vec![count]
+    };
+    for (scope, bytes) in [(0u8, receive), (1, change)] {
+        if let Some(bytes) = bytes {
+            l::need(!bytes.is_empty() && bytes.len() <= 65536)?;
+            objects.push(scope);
+            if expanded {
+                objects.extend(0u32.to_be_bytes());
+            } else {
+                objects.push(0);
+            }
+            l::blob(&mut objects, bytes)?;
+        }
+    }
+    Ok(objects)
+}
 pub(super) fn protect_keys(
     driver: &mut Driver,
     receive: Option<&[u8]>,
     change: Option<&[u8]>,
 ) -> Result<()> {
-    let mut objects = vec![u8::from(receive.is_some()) + u8::from(change.is_some())];
-    if let Some(receive) = receive {
-        objects.extend([0, 0]);
-        l::blob(&mut objects, receive)?;
+    let quarantined = driver.startup_pending.is_some();
+    if quarantined {
+        l::need(
+            driver.sender.pair.capacity == w::Capacity::S28LocalV1
+                && l::is_s28_capacity_path(&driver.sender.work),
+        )?;
+    } else {
+        let objects = key_upload_body(driver.sender.pair.capacity, receive, change)?;
+        driver.upload_objects(&objects)?;
     }
-    if let Some(change) = change {
-        objects.extend([1, 0]);
-        l::blob(&mut objects, change)?;
-    }
-    driver.upload_objects(&objects)?;
+    let now = driver.sender.now()?;
     for domain in 0..2 {
         if let Some(change) = change {
             let prefix = driver.sender.catalog(domain)?;
@@ -682,8 +761,14 @@ pub(super) fn protect_keys(
                     receipt.fields().length as usize == change.len()
                         && receipt.fields().digest == p::hash(change, &driver.sender.m)
                 })
-                .count();
-            l::need(matches == 1 && !prefix.retained_sets().is_empty())?;
+                .collect::<Vec<_>>();
+            l::need(matches.len() == 1 && !prefix.retained_sets().is_empty())?;
+            if quarantined {
+                let member = a::Association::from_receipt(matches[0]);
+                l::need(prefix.retained_sets().iter().any(|set| {
+                    set.current_at(now).is_ok() && set.fields().members.contains(&member)
+                }))?;
+            }
         }
         if let Some(receive) = receive {
             let prefix = driver.recipient.catalog(domain)?;
@@ -694,8 +779,14 @@ pub(super) fn protect_keys(
                     receipt.fields().length as usize == receive.len()
                         && receipt.fields().digest == p::hash(receive, &driver.sender.m)
                 })
-                .count();
-            l::need(matches == 1 && !prefix.retained_sets().is_empty())?;
+                .collect::<Vec<_>>();
+            l::need(matches.len() == 1 && !prefix.retained_sets().is_empty())?;
+            if quarantined {
+                let member = a::Association::from_receipt(matches[0]);
+                l::need(prefix.retained_sets().iter().any(|set| {
+                    set.current_at(now).is_ok() && set.fields().members.contains(&member)
+                }))?;
+            }
         }
     }
     // Full authenticated catalog/protected-set verification uses the maintained

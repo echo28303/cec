@@ -135,6 +135,35 @@ pub(crate) struct Owner {
     keys: [Option<CheckedRecoveryKey>; 2],
 }
 impl Owner {
+    /// Exact S28 offline stopped-stage continuation. No enrollment, key
+    /// generation or fresh wallet fallback exists on this constructor.
+    pub(crate) fn from_s28_retained(
+        mut receiver: Receiver,
+        original: Original,
+        backend: PathBuf,
+    ) -> Check<Self> {
+        let root = Path::new(
+            "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/capacity-recovery-01/offline/cases",
+        );
+        need(
+            (1..=3).any(|index| receiver.root == root.join(format!("owner-{index}")))
+                && backend == receiver.root.join("recovery/original-recovery-backend"),
+            "S28_RETAINED_OWNER_SCOPE",
+        )?;
+        need(
+            pndr_recovery::joint_enrollment(&mut receiver.wallet.store)
+                .map_err(|_| "S28_RETAINED_ORIGINAL")?
+                .0
+                == original.0,
+            "S28_RETAINED_ORIGINAL",
+        )?;
+        Ok(Self {
+            receiver,
+            original,
+            backend,
+            keys: [None, None],
+        })
+    }
     pub(crate) fn from_s26_enrollment(
         receiver: Receiver,
         original: Original,

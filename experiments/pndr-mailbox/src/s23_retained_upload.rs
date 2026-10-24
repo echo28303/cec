@@ -3785,6 +3785,7 @@ fn complete_probe_mode(reader: &mut l::Cursor<'_>, scope_only: bool) -> Result<(
         publication_serial: 0,
         native_upload: std::array::from_fn(|_| empty()),
         native_copies: vec![],
+        startup_pending: None,
         evidence_fault: controls::EvidenceFault::None,
         same_failure_domain: false,
         lose_escape_ack: false,

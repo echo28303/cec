@@ -272,7 +272,8 @@ func TestPNDRS18BuildCapacityTerminal(t *testing.T) {
 	relative, err := filepath.Rel("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S19/attempt-01", directory)
 	s19 := err == nil && filepath.IsLocal(relative) && filepath.IsAbs(directory) &&
 		filepath.Clean(directory) == directory && filepath.Base(directory) == "source" && hop == "0"
-	if !s18 && !s19 {
+	s28 := directory == "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/capacity-recovery-01/offline/source" && (hop == "0" || hop == "1")
+	if !s18 && !s19 && !s28 {
 		t.Fatal("PNDR_S18_CAPACITY_SCOPE")
 	}
 	height, prefix, prefixHeight, monetary := int64(6), "blocks", 3, []int{1, 4}

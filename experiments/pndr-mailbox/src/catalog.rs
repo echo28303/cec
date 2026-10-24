@@ -138,7 +138,7 @@ pub fn maximum_events(p: &Policy) -> Result<u64> {
         .checked_add(p.protected_sets)
         .and_then(|x| x.checked_add(p.completion_records))
         .ok_or(Error::Invalid)?;
-    if n == 0 || n > 256 {
+    if n == 0 || n > p.capacity.max_catalog_events() as u64 {
         return Err(Error::Invalid);
     }
     Ok(n)
@@ -182,7 +182,10 @@ impl CatalogConfig {
         c.end()?;
         if max_events != maximum_events(p)?
             || reserved < reserved_metadata(p)?
-            || reserved > 256 * (MAX_EVENT + 10) as u64 + 42 + 2 * MAX_CONFIG as u64
+            || reserved
+                > p.capacity.max_catalog_events() as u64 * (MAX_EVENT + 10) as u64
+                    + 42
+                    + 2 * MAX_CONFIG as u64
             || discover.fields.namespace != *namespace
             || discover.fields.catalog != catalog
             || discover.fields.generation != p.generation
@@ -269,7 +272,7 @@ impl Enrollment {
         let discover = Discover::parse(discover.bytes(), &pin, m)?;
         let read = Capability::parse(read.bytes(), &pin, m)?;
         if max_events == 0
-            || max_events > 256
+            || max_events > read.grant().capacity.max_catalog_events() as u64
             || generation == 0
             || discover.fields.namespace != namespace
             || discover.fields.catalog != catalog
@@ -603,7 +606,8 @@ impl History {
             let object = raw[170..202].try_into().unwrap();
             let r = Receipt::verify(raw, &e.pin, &e.namespace, &object, m)?;
             let f = r.fields();
-            if f.sequence != self.objects.len() as u64 + 1
+            if f.length as usize > e.read.grant().capacity.max_object()
+                || f.sequence != self.objects.len() as u64 + 1
                 || f.generation != e.generation
                 || self.objects.iter().any(|x| x.fields().object == object)
                 || !self.operations.insert((1, f.put_grant, f.put_request))
@@ -1042,12 +1046,22 @@ impl Store {
         self.authorize_catalog_access(cap.bytes(), Access::Discover)
     }
     pub(super) fn catalog_row_limit(&self) -> Result<usize> {
-        let original = if let Some(c) = &self.config.catalog {
+        let original = if self.config.capacity == super::publication::wire::Capacity::S28LocalV1 {
+            // Every lifetime reservation, protected member/set, catalog event,
+            // completion record and publication journal row has a finite slot.
+            let l = super::publication::wire::S28Local::MAX_MEMBERS;
+            16 * l
+                + 8 * super::publication::wire::S28Local::MAX_SETS
+                + super::publication::wire::S28Local::MAX_CATALOG_EVENTS
+                + 16 * super::publication::wire::S28Local::MAX_PUBLICATIONS
+                + 4 * super::publication::wire::S28Local::COMPLETION_RECORDS
+                + 1024
+        } else if let Some(c) = &self.config.catalog {
             1600 + c.max_events as usize + 1
         } else if self.funded() {
             1600
         } else {
-            3 * 256 + 12
+            3 * self.config.capacity.max_catalog_events() + 12
         };
         // Only the explicit S13 opt-in adds migration rows. DB read errors
         // propagate instead of silently widening or weakening the scan ceiling.
@@ -1121,7 +1135,11 @@ impl Store {
         self.metrics.add(metric::READBACK, 1);
         Ok(())
     }
-    pub(super) fn catalog_audit(&self) -> Result<()> {
+    pub(super) fn catalog_audit(
+        &self,
+        ledger: Option<&admission::HistoricalProtectionAudit>,
+        associations: &super::AuditedAssociations,
+    ) -> Result<()> {
         if self.config.catalog.is_none() {
             return Ok(());
         }
@@ -1130,7 +1148,11 @@ impl Store {
         if count > e.max_events {
             return Err(Error::IntegrityFailure);
         }
-        let mut expected: BTreeSet<(u8, Vec<u8>)> = self.catalog_sources()?.into_iter().collect();
+        let mut expected: BTreeSet<(u8, Vec<u8>)> = ledger
+            .ok_or(Error::IntegrityFailure)?
+            .catalog_sources(associations)?
+            .into_iter()
+            .collect();
         if expected.len() as u64 != count {
             return Err(Error::IntegrityFailure);
         }

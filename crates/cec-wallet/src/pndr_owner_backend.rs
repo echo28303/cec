@@ -1425,7 +1425,7 @@ impl Backend for PndrOwnerBackend {
                 let capacity = self.services.preflight_full_workflow(
                     &mut self.wallet,
                     pending.operation.native_command,
-                    6,
+                    self.services.send_publication_bound(),
                 )?;
                 if !capacity.service_credit_authorization_verified {
                     return Err(WalletError::Limit);
@@ -1461,6 +1461,28 @@ impl Backend for PndrOwnerBackend {
                 // The dispatch history is part of the selected financial
                 // archive; bind the observer to that commit before dispatch.
                 self.wallet.refresh_view(&mut self.view)?;
+                if self.services.bounded_capacity_failures() {
+                    // Contact floors and dispatch history can select new bytes.
+                    // Rebind actual usage/funding/workload to the final head
+                    // before any proof worker receives spending material.
+                    let admitted = self.services.preflight_full_workflow(
+                        &mut self.wallet,
+                        pending.operation.native_command,
+                        self.services.send_publication_bound(),
+                    )?;
+                    if admitted.admitted_head
+                        != Some(
+                            self.wallet
+                                .store
+                                .joint_head()?
+                                .selection_hash()
+                                .map_err(|_| WalletError::History)?,
+                        )
+                        || admitted.admission_commitment.is_none()
+                    {
+                        return Err(WalletError::RecoveryGuarded);
+                    }
+                }
                 Ok(pending.intent.take())
             })();
             match result {
@@ -1485,7 +1507,11 @@ impl Backend for PndrOwnerBackend {
                     pending.phase = Phase::Deferred;
                     pending.error = Some(code(&error));
                     self.pending = Some(pending);
-                    Ok(None)
+                    if self.services.bounded_capacity_failures() {
+                        Err(terminal_backend_error("capacity_funding_preproof", &error))
+                    } else {
+                        Ok(None)
+                    }
                 }
             }
         } else if let Some(pending) = self
@@ -1984,7 +2010,14 @@ impl Backend for PndrOwnerBackend {
                 if ticket.id != self.policy_id {
                     self.defer_pending(&error);
                 }
-                Ok(Apply::DeferredRetained)
+                if self.services.bounded_capacity_failures() {
+                    Err(terminal_backend_error(
+                        "capacity_funding_or_protection",
+                        &error,
+                    ))
+                } else {
+                    Ok(Apply::DeferredRetained)
+                }
             }
         }
     }

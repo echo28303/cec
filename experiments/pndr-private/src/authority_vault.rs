@@ -24,6 +24,7 @@ pub const ARCHIVE_CAP: usize = 65536;
 pub const S18_CONTROL_PLAIN_CAP: usize = 51200;
 /// 17-byte header plus eight chunks, each with 1239 bytes of framing/authentication.
 pub const S18_CONTROL_OBJECT_CAP: usize = 61129;
+const S28_CONTROL_INFO: &[u8] = b"CEC-PNDR-S28-LOCAL-OWNER-CONTROL-v1\0plain=1048576;chunk=7000";
 const S18_CONTROL_INFO: &[u8] = b"CEC-PNDR-S18-LAB-OWNER-CONTROL-v1\0plain=51200;chunk=7000";
 const PREFIX: &[u8; 16] = b"PNDRS07E\x01\x00\x64\x7a\x00\x01\x00\x03";
 const HEADER: usize = 1142;
@@ -380,6 +381,37 @@ pub(crate) fn decrypt_joint_v6_piece(
     let (aad, enc, ct) = parse_frame_bounded(frame, JOINT_V6_PIECE_PLAIN_CAP)?;
     decrypt_checked(key, aad, enc, ct, info)
 }
+// S28LocalV1 keeps the exact J6 piece framing and primitive, with its own
+// authenticated purpose. No caller-selected arbitrary plaintext cap is exposed.
+fn s28_local_piece_info(info: &[u8]) -> Result<()> {
+    let prefix = b"CEC-PNDR-S28-LOCAL-JOINT-v1\0";
+    let purpose = prefix.len() + 160;
+    if info.len() != purpose + 3 + 32 + 8
+        || !info.starts_with(prefix)
+        || info.get(purpose..purpose + 3) != Some([40, 1, 1].as_slice())
+    {
+        return Err(Error::Domain);
+    }
+    Ok(())
+}
+pub(crate) fn encrypt_s28_local_piece(pk: &[u8], plaintext: &[u8], info: &[u8]) -> Result<Vec<u8>> {
+    s28_local_piece_info(info)?;
+    if plaintext.len() > JOINT_V6_PIECE_PLAIN_CAP {
+        return Err(Error::Bounds);
+    }
+    let frame = encrypt_checked(pk, plaintext, info)?;
+    parse_frame_bounded(&frame, JOINT_V6_PIECE_PLAIN_CAP)?;
+    Ok(frame)
+}
+pub(crate) fn decrypt_s28_local_piece(
+    key: &Secret,
+    frame: &[u8],
+    info: &[u8],
+) -> Result<Zeroizing<Vec<u8>>> {
+    s28_local_piece_info(info)?;
+    let (aad, enc, ct) = parse_frame_bounded(frame, JOINT_V6_PIECE_PLAIN_CAP)?;
+    decrypt_checked(key, aad, enc, ct, info)
+}
 fn mac_state(key: &[u8], info: &[u8], frame: &[u8]) -> Result<Hmac<Sha256>> {
     if info.len() > 1024 || frame.len() > FRAME_CAP {
         return Err(Error::Bounds);
@@ -681,6 +713,116 @@ impl SoftwareBackend {
             } else {
                 b"PNDRS12C\x02"
             })?;
+            let hash = chunk.array::<32>()?;
+            if whole.is_some_and(|prior| prior != hash) {
+                return Err(Error::Completeness);
+            }
+            whole = Some(hash);
+            let bytes = chunk.blob(7000)?;
+            let expected = if index + 1 == count {
+                total - index * 7000
+            } else {
+                7000
+            };
+            if bytes.len() != expected {
+                return Err(Error::Completeness);
+            }
+            chunk.end()?;
+            out.extend_from_slice(bytes);
+        }
+        r.end()?;
+        if out.len() != total || Some(digest(&out)) != whole {
+            return Err(Error::Completeness);
+        }
+        Ok(out)
+    }
+    /// Explicit finite S28LocalV1 control codec. Provider grants are independently checked.
+    pub fn seal_owner_coordinator_packet_s28_local_v1(
+        &self,
+        ordinal: u8,
+        plain: &[u8],
+    ) -> Result<Vec<u8>> {
+        let cap = crate::s28_capacity::S28Local::CONTROL_PLAINTEXT_BYTES;
+        if ordinal >= 6 || plain.is_empty() || plain.len() > cap {
+            return Err(Error::Bounds);
+        }
+        let count = plain.len().div_ceil(7000);
+        let sealed = count
+            .checked_mul(1239)
+            .and_then(|n| n.checked_add(plain.len()))
+            .and_then(|n| n.checked_add(17))
+            .ok_or(Error::Bounds)?;
+        if count > u8::MAX as usize || sealed > crate::s28_capacity::S28Local::CONTROL_SEALED_BYTES
+        {
+            return Err(Error::Bounds);
+        }
+        let whole = digest(plain);
+        let mut out = b"PNDRS12V\x28".to_vec();
+        out.extend([self.route as u8, 4, ordinal]);
+        out.extend((plain.len() as u32).to_be_bytes());
+        out.push(count as u8);
+        for (index, bytes) in plain.chunks(7000).enumerate() {
+            let mut info = owner_data_info(
+                &self.enrollment,
+                self.route,
+                OwnerDataPurpose::CoordinatorPacket,
+                ordinal,
+            );
+            info.extend_from_slice(S28_CONTROL_INFO);
+            info.extend((plain.len() as u32).to_be_bytes());
+            info.extend([count as u8, index as u8]);
+            let mut p = Zeroizing::new(b"PNDRS12C\x28".to_vec());
+            p.extend(whole);
+            blob(&mut p, bytes);
+            let frame = encrypt(&self.seed.public()?, &p, &info)?;
+            let mac = tag(&self.mac, &info, &frame)?;
+            blob(&mut out, &frame);
+            out.extend(mac);
+        }
+        let object_cap = crate::s28_capacity::S28Local::CONTROL_SEALED_BYTES;
+        if out.len() > object_cap {
+            return Err(Error::Bounds);
+        }
+        Ok(out)
+    }
+    pub fn open_owner_coordinator_packet_s28_local_v1(
+        &self,
+        ordinal: u8,
+        raw: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        let cap = crate::s28_capacity::S28Local::CONTROL_PLAINTEXT_BYTES;
+        let object_cap = crate::s28_capacity::S28Local::CONTROL_SEALED_BYTES;
+        if ordinal >= 6 || raw.len() > object_cap {
+            return Err(Error::Bounds);
+        }
+        let mut r = Reader::new(raw);
+        r.tag(b"PNDRS12V\x28")?;
+        if r.byte()? != self.route as u8 || r.byte()? != 4 || r.byte()? != ordinal {
+            return Err(Error::Domain);
+        }
+        let total = u32::from_be_bytes(r.array()?) as usize;
+        let count = r.byte()? as usize;
+        if total == 0 || total > cap || count != total.div_ceil(7000) {
+            return Err(Error::Bounds);
+        }
+        let mut out = Zeroizing::new(Vec::with_capacity(total));
+        let mut whole = None;
+        for index in 0..count {
+            let frame = r.blob(FRAME_CAP)?;
+            let mac = r.array::<32>()?;
+            let mut info = owner_data_info(
+                &self.enrollment,
+                self.route,
+                OwnerDataPurpose::CoordinatorPacket,
+                ordinal,
+            );
+            info.extend_from_slice(S28_CONTROL_INFO);
+            info.extend((total as u32).to_be_bytes());
+            info.extend([count as u8, index as u8]);
+            verify_tag(&self.mac, &info, frame, &mac)?;
+            let p = decrypt(&self.seed, frame, &info)?;
+            let mut chunk = Reader::new(&p);
+            chunk.tag(b"PNDRS12C\x28")?;
             let hash = chunk.array::<32>()?;
             if whole.is_some_and(|prior| prior != hash) {
                 return Err(Error::Completeness);

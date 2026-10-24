@@ -284,7 +284,7 @@ impl RecipientDelivery {
         );
         let until = now
             .checked_add(self.protection_seconds)
-            .filter(|n| *n <= 1000)
+            .filter(|n| l::is_s28_capacity_path(&self.work) || *n <= 1000)
             .ok_or(Error::Invalid)?;
         let until = current_local::retention_until(&self.work, dir, i, batch, until)?;
         let mut members = members.to_vec();
@@ -485,6 +485,84 @@ fn parallel_original_domains<T: Send>(
         Ok(values)
     })
 }
+// The kit's new-profile read capabilities select finite response framing only
+// after the maintained endpoint's complete original grant/configuration proof.
+fn authenticate_current_original(kit: &Path, scopes: &[OriginalReadScope]) -> Result<()> {
+    let root = kit.parent().ok_or(Error::Denied)?;
+    let selected = if kit.file_name().is_some_and(|n| n == "recipient-original") {
+        0
+    } else if kit.file_name().is_some_and(|n| n == "sender-original") {
+        1
+    } else {
+        return Err(Error::Denied);
+    };
+    pndr_mailbox::pndr_s28_grant::verify_s28_endpoint_files(&root.join("c.sock"))
+        .map_err(|_| Error::Denied)?;
+    let raw = l::read(&root.join("enrollment"), 16384)?;
+    let mut r = l::Cursor::new(&raw);
+    r.tag(b"PNDRS17EN\x01")?;
+    for _ in 0..2 {
+        checked(w::Pair::parse_for_capacity(
+            r.blob(4096)?,
+            w::Capacity::S28LocalV1,
+        ))?;
+    }
+    l::need(scopes.len() == 2)?;
+    for domain in 0..2 {
+        for role in 0..2 {
+            let mut fields = [[0; 32]; 9];
+            for field in &mut fields {
+                *field = r.array()?;
+            }
+            let maximum = u64::from_be_bytes(r.array()?);
+            if role == selected {
+                let e = &scopes[domain].enrollment;
+                let namespace_root = if selected == 0 && root.file_name().is_some_and(|n| n == "r")
+                {
+                    root.parent().ok_or(Error::Denied)?.join("q")
+                } else {
+                    root.to_path_buf()
+                };
+                let service = if selected == 1 {
+                    ["sa", "sb"][domain]
+                } else {
+                    ["ra", "rb"][domain]
+                };
+                l::need(scopes[domain].endpoint == namespace_root.join(service).join("m.sock"))?;
+                l::need(
+                    fields[0] == *e.pin().network()
+                        && fields[1] == *e.pin().service()
+                        && fields[2] == *e.pin().public_key()
+                        && fields[4] == *e.namespace()
+                        && fields[5] == *e.account()
+                        && fields[6] == *e.policy()
+                        && fields[7] == *e.catalog()
+                        && fields[8] == *e.config_digest()
+                        && maximum == e.max_events(),
+                )?;
+            }
+        }
+    }
+    r.end()
+}
+fn original_domain_count(capacity: w::Capacity, count: usize) -> Result<Vec<u8>> {
+    l::need(count <= capacity.max_members())?;
+    if capacity == w::Capacity::S28LocalV1 {
+        Ok(u16::try_from(count)
+            .map_err(|_| Error::Invalid)?
+            .to_be_bytes()
+            .to_vec())
+    } else {
+        Ok(vec![count as u8])
+    }
+}
+fn original_response_tag(capacity: w::Capacity) -> &'static [u8] {
+    if capacity == w::Capacity::S28LocalV1 {
+        b"PNDRS17RD\x02"
+    } else {
+        b"PNDRS17RD\x01"
+    }
+}
 fn retrieve_original_domain(
     scope: &OriginalReadScope,
     deadline: Option<Instant>,
@@ -497,14 +575,34 @@ fn retrieve_original_domain(
         None => catalog(&scope.endpoint, e, &m)?,
     };
     l::need(prefix.objects().len() <= selected.max_members())?;
-    let mut out = zeroize::Zeroizing::new(vec![prefix.objects().len() as u8]);
+    let expanded = selected == w::Capacity::S28LocalV1;
+    if expanded {
+        let grant = e.read().grant();
+        let bytes = prefix.objects().iter().try_fold(0u64, |sum, r| {
+            sum.checked_add(u64::from(r.fields().length))
+                .ok_or(Error::Invalid)
+        })?;
+        l::need(
+            prefix.objects().len() as u64 <= u64::from(grant.max_objects)
+                && bytes <= grant.max_bytes
+                && prefix
+                    .objects()
+                    .iter()
+                    .all(|r| r.fields().length <= grant.max_object),
+        )?;
+    }
+    let mut out = zeroize::Zeroizing::new(original_domain_count(selected, prefix.objects().len())?);
     for receipt in prefix.objects() {
         l::need(deadline.is_none_or(|deadline| Instant::now() < deadline))?;
         let q = l::random()?;
         let response = l::exchange(
             &scope.endpoint,
             &p::request(2, e.read(), q, receipt.fields().object, &[])?,
-            p::MAX_RESPONSE + 4,
+            if expanded {
+                p::RESPONSE_FIXED + p::RECEIPT_LEN + e.read().grant().max_object as usize + 4
+            } else {
+                p::MAX_RESPONSE + 4
+            },
         )?;
         let (actual, bytes) = p::verify_get(
             &response,
@@ -515,6 +613,13 @@ fn retrieve_original_domain(
             &m,
         )?;
         l::need(actual.bytes() == receipt.bytes())?;
+        if expanded {
+            l::need(
+                out.len()
+                    .checked_add(144 + bytes.len())
+                    .is_some_and(|n| n <= w::S28Local::MAX_INVENTORY_BYTES),
+            )?;
+        }
         out.extend(encode_association(&a::Association::from_receipt(&actual)));
         l::blob(&mut out, &bytes)?;
     }
@@ -559,16 +664,29 @@ pub(super) fn retrieve_original(r: &mut l::Cursor<'_>) -> Result<()> {
     }
     // Validate the entire original kit before contacting either domain.
     r.end()?;
+    let capacity = capacity.ok_or(Error::Denied)?;
+    if capacity == w::Capacity::S28LocalV1 {
+        authenticate_current_original(&kit, &scopes)?;
+    }
     let deadline =
         original_retrieval_deadline(&kit, [&scopes[0].endpoint, &scopes[1].endpoint], started);
     let domains = original_domains(deadline, |domain| {
         retrieve_original_domain(&scopes[domain], deadline)
     })?;
-    let mut out = zeroize::Zeroizing::new(b"PNDRS17RD\x01".to_vec());
+    let limit = if capacity == w::Capacity::S28LocalV1 {
+        w::S28Local::MAX_INVENTORY_BYTES
+    } else {
+        10 + 2 * (1 + capacity.max_members() * (140 + 4 + 65536))
+    };
+    let mut out = zeroize::Zeroizing::new(original_response_tag(capacity).to_vec());
     for domain in domains {
+        l::need(
+            out.len()
+                .checked_add(domain.len())
+                .is_some_and(|n| n <= limit),
+        )?;
         out.extend_from_slice(&domain);
     }
-    let limit = 10 + 2 * (1 + capacity.ok_or(Error::Denied)?.max_members() * (140 + 4 + 65536));
     l::need(out.len() <= limit && deadline.is_none_or(|deadline| Instant::now() < deadline))?;
     // No output exists until both full verified copies have succeeded.
     l::write(&output, &out)
@@ -577,6 +695,25 @@ pub(super) fn retrieve_original(r: &mut l::Cursor<'_>) -> Result<()> {
 #[cfg(test)]
 mod parallel_original_tests {
     use super::*;
+    #[test]
+    fn current_original_serialization_keeps_wide_counts_and_old_framing() -> Result<()> {
+        let cap = w::Capacity::S28LocalV1;
+        let mut response = original_response_tag(cap).to_vec();
+        response.extend(original_domain_count(cap, 256)?);
+        response.extend(original_domain_count(cap, 2500)?);
+        assert_eq!(response, b"PNDRS17RD\x02\x01\x00\x09\xc4");
+        assert!(original_domain_count(cap, 2501).is_err());
+        assert_eq!(
+            original_response_tag(w::Capacity::S18LabV1),
+            b"PNDRS17RD\x01"
+        );
+        assert_eq!(
+            original_domain_count(w::Capacity::S18LabV1, 160)?,
+            vec![160]
+        );
+        assert!(original_domain_count(w::Capacity::S18LabV1, 161).is_err());
+        Ok(())
+    }
     #[test]
     fn parallel120_requires_the_exact_s25_original_kit_and_ordered_pair() {
         let root = Path::new(l::PRIVATE_S25).join("p");

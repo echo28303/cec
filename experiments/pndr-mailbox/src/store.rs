@@ -41,7 +41,26 @@ pub(crate) fn namespace_config_capacity(raw: &[u8]) -> Result<(Capacity, usize)>
         {
             Ok((Capacity::S18LabV1, 41))
         }
+        Some(b"PNDRS09N\x03" | b"PNDRS10N\x03")
+            if raw.get(9..41) == Some(Capacity::S28LocalV1.identity().as_slice()) =>
+        {
+            Ok((Capacity::S28LocalV1, 41))
+        }
         _ => Err(Error::IntegrityFailure),
+    }
+}
+
+/// Metadata from the complete O/I/R pass of one immutable audit_inner call.
+/// No ciphertext is cached, no lookup can load unvalidated data, and this value
+/// is never stored on Store or returned to a mutating caller.
+pub(super) struct AuditedAssociations {
+    rows: BTreeMap<Id, (Receipt, usize)>,
+}
+impl AuditedAssociations {
+    pub(super) fn get(&self, object: &Id) -> Option<(&Receipt, usize)> {
+        self.rows
+            .get(object)
+            .map(|(receipt, length)| (receipt, *length))
     }
 }
 
@@ -101,8 +120,18 @@ impl Limits {
         let maximum = match capacity {
             Capacity::Legacy => 4 * 1024 * 1024,
             Capacity::S18LabV1 => 17 * 1024 * 1024,
+            Capacity::S28LocalV1 => 4u64 * 1024 * 1024 * 1024,
         };
-        if self.objects == 0 || self.objects > 256 || self.bytes == 0 || self.bytes > maximum {
+        if self.objects == 0
+            || self.objects
+                > if capacity == Capacity::S28LocalV1 {
+                    4096
+                } else {
+                    256
+                }
+            || self.bytes == 0
+            || self.bytes > maximum
+        {
             Err(Error::Invalid)
         } else {
             Ok(())
@@ -168,9 +197,9 @@ impl Config {
             // capacity. Legacy lane.config is opaque, including any value that
             // happens to equal a later profile's forward binding.
             if funded.policy.capacity != parsed.capacity
-                || (parsed.capacity == Capacity::S18LabV1
+                || (parsed.capacity != Capacity::Legacy
                     && e.lane.config
-                        != publication::wire::s18_config_binding(
+                        != parsed.capacity.config_binding(
                             e.namespace,
                             e.account,
                             e.policy,
@@ -179,7 +208,7 @@ impl Config {
             {
                 return Err(Error::IntegrityFailure);
             }
-        } else if parsed.capacity == Capacity::S18LabV1 {
+        } else if parsed.capacity != Capacity::Legacy {
             return Err(Error::IntegrityFailure);
         }
         Ok(parsed)
@@ -373,12 +402,7 @@ impl Store {
             let lane = journal_lane.as_ref().ok_or(Error::Invalid)?;
             if discovery.is_none()
                 || lane.config
-                    != publication::wire::s18_config_binding(
-                        namespace,
-                        policy.account,
-                        policy.id,
-                        lane.lane,
-                    )
+                    != capacity.config_binding(namespace, policy.account, policy.id, lane.lane)
             {
                 return Err(Error::Invalid);
             }
@@ -416,8 +440,12 @@ impl Store {
             }
             .to_vec(),
         );
-        if capacity == Capacity::S18LabV1 {
-            raw[8] = 2;
+        if capacity != Capacity::Legacy {
+            raw[8] = if capacity == Capacity::S28LocalV1 {
+                3
+            } else {
+                2
+            };
             raw.extend(capacity.identity());
         }
         raw.extend_from_slice(&network);
@@ -618,6 +646,9 @@ impl Store {
             return Err(Error::Busy);
         }
         Ok(())
+    }
+    pub(crate) fn admission_materialize_limit(&self) -> usize {
+        self.config.capacity.max_object() + admission::TICKET_LEN
     }
     pub fn pin(&self) -> Pin {
         self.signer.pin.clone()
@@ -982,6 +1013,9 @@ impl Store {
             .collect();
         let mut expected_retries = BTreeSet::new();
         let mut sequences = BTreeSet::new();
+        let mut associations = AuditedAssociations {
+            rows: BTreeMap::new(),
+        };
         for object in objects {
             let (receipt, bytes) = self.association(&object)?;
             let f = receipt.fields().clone();
@@ -997,6 +1031,7 @@ impl Store {
                 b'R',
                 &[&self.config.namespace, &f.put_grant, &f.put_request],
             ));
+            associations.rows.insert(object, (receipt, bytes.len()));
         }
         if retries != expected_retries
             || self.seq() != Ok(total.objects as u64)
@@ -1014,10 +1049,12 @@ impl Store {
                 return Err(Error::IntegrityFailure);
             }
         }
-        self.admission_audit()?;
-        self.catalog_audit()?;
+        // All physical, index, retry and quota checks above precede reuse.
+        // The checked metadata and funded view die here before any write.
+        let ledger = self.admission_audit(&associations)?;
+        self.catalog_audit(ledger.as_ref(), &associations)?;
         self.journal_audit()?;
-        self.publication_audit()?;
+        self.publication_audit(ledger.as_ref(), &associations)?;
         self.migration_audit()?;
         Ok(total)
     }

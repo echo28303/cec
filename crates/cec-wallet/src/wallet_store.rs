@@ -1018,6 +1018,14 @@ impl WalletStore {
         self.engine.check_native_writable()
     }
     #[cfg(feature = "pndr-recovery-candidate")]
+    pub(crate) fn install_s28_capacity(
+        &mut self,
+        authority: &cec_abci::pndr_publication::Authority,
+    ) -> Result<()> {
+        self.ensure_committed()?;
+        self.engine.install_s28_capacity(authority)
+    }
+    #[cfg(feature = "pndr-recovery-candidate")]
     pub(crate) fn bootstrap_pndr_publication(
         &mut self,
         authority: std::sync::Arc<cec_abci::pndr_publication::Authority>,

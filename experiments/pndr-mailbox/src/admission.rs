@@ -544,6 +544,7 @@ enum FundedProfile {
     Legacy,
     S18LabV1,
     S21MigrationV1,
+    S28LocalV1,
 }
 #[derive(Clone)]
 pub struct Policy {
@@ -619,6 +620,51 @@ impl Policy {
             ..Self::s18_laboratory(account, id)
         }
     }
+    /// Fresh finite current-local allowance. The absolute epoch is part of
+    /// the authenticated policy; old policy identities are never reinterpreted.
+    pub fn s28_local(account: Id, id: Id, origin: u64) -> Result<Self> {
+        let n = crate::pndr_s28_grant::policy_numbers(origin).map_err(|_| Error::Invalid)?;
+        let mut policy = Self::s18_laboratory(account, id);
+        policy.profile = FundedProfile::S28LocalV1;
+        policy.capacity = Capacity::S28LocalV1;
+        policy.generation = n[0];
+        policy.prepaid = n[1];
+        policy.new_admission_until = n[2];
+        policy.max_funded_until = n[3];
+        policy.drain = n[4];
+        policy.stage_lifetime = n[5];
+        policy.stage_objects = n[6];
+        policy.stage_bytes = n[7];
+        policy.lifetime_reservations = n[8];
+        policy.protected_sets = n[9];
+        policy.protected_members = n[10];
+        policy.protected_bytes = n[11];
+        policy.completion_records = n[12];
+        policy.completion_objects = n[13];
+        policy.completion_bytes = n[14];
+        Ok(policy)
+    }
+    pub fn is_s28_local(&self) -> bool {
+        self.profile == FundedProfile::S28LocalV1
+    }
+    pub fn origin(&self) -> Result<u64> {
+        if !self.is_s28_local() {
+            return Err(Error::Invalid);
+        }
+        self.max_funded_until
+            .checked_sub(super::publication::wire::S28Local::FUNDED_SECONDS)
+            .filter(|n| *n > 0)
+            .ok_or(Error::Invalid)
+    }
+    pub fn monetary_admission_until(&self) -> Result<u64> {
+        if self.is_s28_local() {
+            self.max_funded_until
+                .checked_sub(super::publication::wire::S28Local::MONETARY_ADMISSION_MARGIN)
+                .ok_or(Error::Invalid)
+        } else {
+            Ok(self.new_admission_until)
+        }
+    }
     pub fn is_s21_laboratory(&self) -> bool {
         self.profile == FundedProfile::S21MigrationV1
     }
@@ -656,7 +702,13 @@ impl Policy {
     fn validate(&self, limits: Limits) -> Result<()> {
         let n = self.numbers();
         let s18 = self.capacity == Capacity::S18LabV1;
-        let reservations_cap = if s18 { 160 } else { 128 };
+        let reservations_cap = if self.capacity == Capacity::S28LocalV1 {
+            super::publication::wire::S28Local::MAX_MEMBERS as u64
+        } else if s18 {
+            160
+        } else {
+            128
+        };
         if n.iter().any(|x| *x == 0)
             || self.lifetime_reservations > reservations_cap
             || match self.profile {
@@ -667,9 +719,18 @@ impl Policy {
                 FundedProfile::S21MigrationV1 => {
                     !s18 || n != Self::s21_laboratory(self.account, self.id).numbers()
                 }
+                FundedProfile::S28LocalV1 => {
+                    self.capacity != Capacity::S28LocalV1
+                        || n != Self::s28_local(self.account, self.id, self.origin()?)?.numbers()
+                }
             }
-            || self.protected_sets > 32
-            || self.protected_members > 256
+            || self.protected_sets > self.capacity.max_sets() as u64
+            || self.protected_members
+                > if self.capacity == Capacity::S28LocalV1 {
+                    self.capacity.max_members() as u64
+                } else {
+                    256
+                }
             || self.protected_members > self.protected_sets * 8
             || self.completion_records != self.protected_sets * 2
             || self.stage_objects > self.lifetime_reservations
@@ -703,6 +764,10 @@ impl Policy {
                 v.extend_from_slice(b"PNDRS10F\x03");
                 v.extend_from_slice(&Self::s21_laboratory_identity());
             }
+            FundedProfile::S28LocalV1 => {
+                v.extend_from_slice(b"PNDRS10F\x04");
+                v.extend_from_slice(&Capacity::S28LocalV1.identity());
+            }
         }
         v.extend_from_slice(&self.account);
         v.extend_from_slice(&self.id);
@@ -724,6 +789,12 @@ impl Policy {
                     return Err(Error::Invalid);
                 }
                 (Capacity::S18LabV1, FundedProfile::S21MigrationV1)
+            }
+            b"PNDRS10F\x04" => {
+                if c.id()? != Capacity::S28LocalV1.identity() {
+                    return Err(Error::Invalid);
+                }
+                (Capacity::S28LocalV1, FundedProfile::S28LocalV1)
             }
             _ => return Err(Error::Invalid),
         };
@@ -1009,6 +1080,56 @@ struct Ledger {
     publication: super::publication::Funding,
     migration_spent: u64,
 }
+/// One fully validated S10 view for a single immutable historical publication
+/// audit. It grants no live currentness, writer or mutation authority. Callers
+/// discard it when that audit returns, before any durable batch may run.
+pub(super) struct HistoricalProtectionAudit {
+    ledger: Ledger,
+}
+impl HistoricalProtectionAudit {
+    pub(super) fn catalog_sources(
+        &self,
+        associations: &super::AuditedAssociations,
+    ) -> Result<Vec<(u8, Vec<u8>)>> {
+        let mut records = Vec::new();
+        for row in self
+            .ledger
+            .stages
+            .values()
+            .filter(|row| row.materialized != 0)
+        {
+            let (receipt, _) = associations
+                .get(&row.ticket.fields.object)
+                .ok_or(Error::IntegrityFailure)?;
+            records.push((1, receipt.bytes().to_vec()));
+        }
+        for row in self.ledger.sets.values() {
+            records.push((2, row.bytes().to_vec()));
+        }
+        for row in self.ledger.renewals.values() {
+            records.push((3, row.bytes().to_vec()));
+        }
+        Ok(records)
+    }
+    pub(super) fn visit(
+        &self,
+        references: &[[u8; 64]],
+        mut check: impl FnMut(&Protected) -> Result<()>,
+    ) -> Result<()> {
+        for raw in references {
+            let grant: Id = raw[..32].try_into().map_err(|_| Error::Invalid)?;
+            let request: Id = raw[32..].try_into().map_err(|_| Error::Invalid)?;
+            let original = self
+                .ledger
+                .sets
+                .get(&key(b'P', &[&grant, &request]))
+                .ok_or(Error::Denied)?;
+            check(self.ledger.latest(original))?;
+        }
+        Ok(())
+    }
+}
+
 impl Ledger {
     /// S10 never reclaims materialized protected O/I/R rows or memberships on
     /// expiry. A v2 completion hold references these same allocated objects;
@@ -1262,6 +1383,12 @@ impl Store {
         }
     }
     fn ledger(&self) -> Result<Ledger> {
+        self.ledger_with_receipts(|object| self.association(object).map(|(receipt, _)| receipt))
+    }
+    fn ledger_with_receipts(
+        &self,
+        mut receipt: impl FnMut(&Id) -> Result<Receipt>,
+    ) -> Result<Ledger> {
         let f = self.fc()?;
         let mut l = Ledger::default();
         l.publication = self.publication_funding()?;
@@ -1306,7 +1433,7 @@ impl Store {
                         return Err(Error::IntegrityFailure);
                     }
                     if r.materialized != 0 {
-                        let (receipt, _) = self.association(&t.object)?;
+                        let receipt = receipt(&t.object)?;
                         if Association::from_receipt(&receipt) != t.association() {
                             return Err(Error::IntegrityFailure);
                         }
@@ -1414,7 +1541,7 @@ impl Store {
                 {
                     return Err(Error::IntegrityFailure);
                 }
-                let (receipt, _) = self.association(&a.object)?;
+                let receipt = receipt(&a.object)?;
                 if Association::from_receipt(&receipt) != *a {
                     return Err(Error::IntegrityFailure);
                 }
@@ -1494,6 +1621,13 @@ impl Store {
         batch.put(ACCOUNTING, encode_counts(ledger.counts()?));
         Ok(())
     }
+    /// Construct only inside one locked audit (or immutable unopened-state
+    /// audit). Historical closures may share this view; live checks never do.
+    pub(super) fn historical_protection_audit(&self) -> Result<HistoricalProtectionAudit> {
+        Ok(HistoricalProtectionAudit {
+            ledger: self.ledger()?,
+        })
+    }
     /// Read-only S12e bridge into the actual retained S10 ledger. Caller holds
     /// the existing Store mutation mutex (or is performing unopened-state audit).
     /// Original membership/association is immutable; only the latest funded term
@@ -1545,36 +1679,23 @@ impl Store {
         }
         Ok(())
     }
-    // Nonlocking, independently reconstructed from validated funded source rows.
-    // Called only with Store's mutation mutex held, or before publication at open.
-    pub(super) fn catalog_sources(&self) -> Result<Vec<(u8, Vec<u8>)>> {
-        let ledger = self.ledger()?;
-        let mut records = Vec::new();
-        for r in ledger.stages.values().filter(|r| r.materialized != 0) {
-            records.push((
-                1,
-                self.association(&r.ticket.fields.object)?
-                    .0
-                    .bytes()
-                    .to_vec(),
-            ));
+    // The caller has just checked every physical O/I/R association in the
+    // same immutable Store audit. Only that call may provide this metadata.
+    pub(super) fn admission_audit(
+        &self,
+        associations: &super::AuditedAssociations,
+    ) -> Result<Option<HistoricalProtectionAudit>> {
+        if !self.funded() {
+            return Ok(None);
         }
-        for r in ledger.sets.values() {
-            records.push((2, r.bytes().to_vec()));
-        }
-        for r in ledger.renewals.values() {
-            records.push((3, r.bytes().to_vec()));
-        }
-        Ok(records)
-    }
-    pub(super) fn admission_audit(&self) -> Result<()> {
-        if self.funded() {
-            self.ledger()
-                .map(|_| ())
-                .map_err(|_| Error::IntegrityFailure)
-        } else {
-            Ok(())
-        }
+        self.ledger_with_receipts(|object| {
+            associations
+                .get(object)
+                .map(|(receipt, _)| receipt.clone())
+                .ok_or(Error::IntegrityFailure)
+        })
+        .map(|ledger| Some(HistoricalProtectionAudit { ledger }))
+        .map_err(|_| Error::IntegrityFailure)
     }
     fn persist(&self, mut batch: WriteBatch, l: &Ledger, kind: u8) -> Result<()> {
         self.budget(l)?;
@@ -2146,7 +2267,10 @@ impl Store {
                     && cap.fields.generation == grant.generation
                     && !ledger.disabled.contains_key(&cap.fields.grant)
             });
-            if new_objects != 0 && (grant.max_object as usize != MAX_OBJECT || !protection) {
+            if new_objects != 0
+                && (grant.max_object as usize != self.fc()?.policy.capacity.max_object()
+                    || !protection)
+            {
                 return Err(Error::Busy);
             }
             let occupied = ledger
@@ -2175,7 +2299,7 @@ impl Store {
             // earlier qualified grant. Other grants can only reduce the demand.
             let waste = qualified
                 .saturating_sub(1)
-                .checked_mul(MAX_OBJECT as u64 - 1)
+                .checked_mul(policy.capacity.max_object() as u64 - 1)
                 .ok_or(Error::Busy)?;
             if qualified == 0
                 || available_bytes
@@ -2231,7 +2355,9 @@ impl Store {
             .stage_bytes
             .checked_sub(counts[2])
             .ok_or(Error::Busy)?;
-        let batch = slots.min(stage_bytes / MAX_OBJECT as u64).min(8);
+        let batch = slots
+            .min(stage_bytes / policy.capacity.max_object() as u64)
+            .min(8);
         let groups = if members == 0 {
             0
         } else if new_objects == 0 {
@@ -2390,9 +2516,10 @@ impl Store {
                 grant.grant().max_bytes.saturating_sub(occupied.1),
             ));
         }
+        let max_object = self.fc()?.policy.capacity.max_object() as u64;
         if let Some(index) = available[..first]
             .iter()
-            .position(|(objects, bytes)| *objects != 0 && *bytes >= MAX_OBJECT as u64)
+            .position(|(objects, bytes)| *objects != 0 && *bytes >= max_object)
         {
             first = index;
         }
@@ -2950,5 +3077,40 @@ mod request_timing_tests {
             )
             .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod s28_local_policy_tests {
+    use super::*;
+    #[test]
+    fn seven_day_policy_is_finite_exact_and_does_not_reinterpret_old_profiles() {
+        let p = Policy::s28_local([1; 32], [2; 32], 100).unwrap();
+        let limits = Limits {
+            objects: 4096,
+            bytes: 4 * 1024 * 1024 * 1024,
+        };
+        p.validate(limits).unwrap();
+        assert_eq!(p.origin().unwrap(), 100);
+        assert_eq!(p.max_funded_until, 604900);
+        assert_eq!(p.monetary_admission_until().unwrap(), 518500);
+        let mut raw = Vec::new();
+        p.encode(&mut raw);
+        assert_eq!(&raw[..9], b"PNDRS10F\x04");
+        let mut c = Cursor::new(&raw);
+        let decoded = Policy::read(&mut c).unwrap();
+        c.end().unwrap();
+        decoded.validate(limits).unwrap();
+        let mut widened = p.clone();
+        widened.protected_members += 1;
+        assert!(widened.validate(limits).is_err());
+        let mut shifted = p.clone();
+        shifted.max_funded_until += 1;
+        assert!(shifted.validate(limits).is_err());
+        assert_eq!(
+            Policy::s21_laboratory([1; 32], [2; 32]).max_funded_until,
+            1000
+        );
+        assert!(Policy::s28_local([1; 32], [2; 32], u64::MAX).is_err());
     }
 }

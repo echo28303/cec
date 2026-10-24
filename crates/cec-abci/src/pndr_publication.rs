@@ -17,7 +17,6 @@ pub(crate) const MARKER: &str = "pndr-publication-v1";
 const GUARDED: &[u8] = b"PNDR-NATIVE-GUARDED-v1\n";
 const ENROLLED: &[u8] = b"PNDR-NATIVE-ENROLLED-v1\n";
 const ENROLLED_S13: &[u8] = b"PNDR-NATIVE-ENROLLED-S13-v1\n";
-const MAX_RECORDS: usize = wire::MAX_TRANSACTIONS * 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -331,6 +330,10 @@ impl Authority {
         };
         d.record(stage, head, candidate, error);
     }
+    /// Selected by the authenticated original pair; never by a transport hint.
+    pub fn capacity(&self) -> wire::Capacity {
+        self.pair.capacity
+    }
     pub fn pair_identity(&self) -> Result<Id> {
         self.pair.identity().map_err(|_| Error::Protocol)
     }
@@ -432,7 +435,7 @@ impl Authority {
         }
         Ok(())
     }
-    pub(crate) fn check_native_context(
+    pub fn check_native_context(
         &self,
         context: &crate::joint_head::Context,
         wallet: Id,
@@ -516,7 +519,7 @@ impl Authority {
         for (i, observed) in observations.into_iter().enumerate() {
             let checked = (|| -> Result<Snapshot> {
                 let o = observed?;
-                if o.suffix.len() > MAX_RECORDS {
+                if o.suffix.len() > self.pair.capacity.max_transactions() * 3 {
                     return Err(Error::Protocol);
                 }
                 let snapshot = Snapshot::verify(&o.snapshot, &self.pair, challenge, i as u8)
@@ -711,6 +714,11 @@ impl Authority {
         identity: &[u8],
         archive: Vec<u8>,
     ) -> Result<crate::pndr_archive::ProtectedArchive> {
+        if self.pair.capacity == wire::Capacity::S28LocalV1
+            && archive.len() as u64 > wire::S28Local::RAW_ARCHIVE_BYTES
+        {
+            return Err(Error::Protocol);
+        }
         let verified = self.verifier.verify(
             self.pair.original,
             binding,
@@ -730,6 +738,11 @@ impl Authority {
         &self,
         archive: &crate::pndr_archive::ProtectedArchive,
     ) -> Result<()> {
+        if self.pair.capacity == wire::Capacity::S28LocalV1
+            && archive.bytes().len() as u64 > wire::S28Local::RAW_ARCHIVE_BYTES
+        {
+            return Err(Error::Protocol);
+        }
         self.transport
             .check_archive_admission(archive.bytes().len() as u64, archive.descriptor().len())
     }

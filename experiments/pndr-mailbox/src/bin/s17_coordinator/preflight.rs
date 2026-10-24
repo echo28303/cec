@@ -304,6 +304,62 @@ fn project(
     )
 }
 
+/// Reuse only three distinct, actually materialized and currently protected
+/// delivery objects in this exact original namespace. Ciphertext stays opaque.
+pub(super) fn completed_triplet(
+    prefix: &c::VerifiedCatalogPrefix,
+    put: &p::Capability,
+    digests: &[p::Id; 3],
+    key_length: u32,
+    now: u64,
+    until: u64,
+    recipient_only: bool,
+) -> Result<()> {
+    quota(
+        put.grant().capacity == w::Capacity::S28LocalV1
+            && put.grant().right == 1
+            && key_length > 0
+            && key_length <= 65536
+            && until > now
+            && (!recipient_only || prefix.objects().len() == 3),
+    )?;
+    let lengths = [key_length, 2048, 2048];
+    let mut selected = std::collections::BTreeSet::new();
+    for index in 0..3 {
+        let matches = prefix
+            .objects()
+            .iter()
+            .filter(|r| r.fields().digest == digests[index] && r.fields().length == lengths[index])
+            .collect::<Vec<_>>();
+        quota(matches.len() == 1)?;
+        let receipt = matches[0];
+        let fields = receipt.fields();
+        quota(
+            fields.put_grant == put.grant().id
+                && fields.generation == put.grant().generation
+                && fields.namespace == put.grant().namespace
+                && selected.insert(fields.object),
+        )?;
+        let member = a::Association::from_receipt(receipt);
+        quota(prefix.retained_sets().iter().any(|set| {
+            set.current_at(now).is_ok()
+                && set.fields().until >= until
+                && set.fields().members.contains(&member)
+        }))?;
+    }
+    Ok(())
+}
+pub(super) fn fresh_current_recipient(
+    prefix: &c::VerifiedCatalogPrefix,
+    digest: p::Id,
+    length: u32,
+) -> Result<()> {
+    l::need(
+        prefix.objects().len() == 1
+            && prefix.objects()[0].fields().digest == digest
+            && prefix.objects()[0].fields().length == length,
+    )
+}
 pub(super) fn project_mode(
     enrollment: &c::Enrollment,
     puts: &[p::Capability],
@@ -322,12 +378,93 @@ pub(super) fn project_mode(
     current_local: bool,
     metrics: &Metrics,
 ) -> Result<[u64; 6]> {
+    project_mode_inner(
+        enrollment,
+        puts,
+        permissions,
+        prefix,
+        policy,
+        now,
+        until,
+        reserve,
+        snapshots,
+        key_length,
+        sender,
+        sealed_stream_limit,
+        retained,
+        s26,
+        current_local,
+        false,
+        metrics,
+    )
+}
+pub(super) fn project_completion(
+    enrollment: &c::Enrollment,
+    puts: &[p::Capability],
+    permissions: &[a::Permission],
+    prefix: &c::VerifiedCatalogPrefix,
+    policy: &a::Policy,
+    now: u64,
+    until: u64,
+    reserve: u64,
+    snapshots: usize,
+    key_length: u32,
+    sender: bool,
+    sealed_stream_limit: u32,
+    metrics: &Metrics,
+) -> Result<[u64; 6]> {
+    project_mode_inner(
+        enrollment,
+        puts,
+        permissions,
+        prefix,
+        policy,
+        now,
+        until,
+        reserve,
+        snapshots,
+        key_length,
+        sender,
+        sealed_stream_limit,
+        false,
+        false,
+        true,
+        true,
+        metrics,
+    )
+}
+fn project_mode_inner(
+    enrollment: &c::Enrollment,
+    puts: &[p::Capability],
+    permissions: &[a::Permission],
+    prefix: &c::VerifiedCatalogPrefix,
+    policy: &a::Policy,
+    now: u64,
+    until: u64,
+    reserve: u64,
+    snapshots: usize,
+    key_length: u32,
+    sender: bool,
+    sealed_stream_limit: u32,
+    retained: bool,
+    s26: bool,
+    current_local: bool,
+    completion: bool,
+    metrics: &Metrics,
+) -> Result<[u64; 6]> {
     quota(
-        policy.capacity == w::Capacity::S18LabV1
+        !completion
+            || (current_local && !retained && !s26 && policy.capacity == w::Capacity::S28LocalV1),
+    )?;
+    quota(
+        (policy.capacity == w::Capacity::S18LabV1
+            || (current_local && policy.capacity == w::Capacity::S28LocalV1))
             && policy.account == *enrollment.account()
             && policy.id == *enrollment.policy()
             && now > 0
             && now < policy.new_admission_until
+            && (policy.capacity != w::Capacity::S28LocalV1
+                || now < policy.monetary_admission_until()?)
             && until > now
             && until <= policy.max_funded_until
             && until - now >= policy.drain
@@ -346,8 +483,18 @@ pub(super) fn project_mode(
         !current_local
             || (!retained
                 && !s26
-                && sealed_stream_limit == super::current_local::STREAM_LIMIT
-                && (1..=6).contains(&snapshots)),
+                && sealed_stream_limit
+                    == if policy.capacity == w::Capacity::S28LocalV1 {
+                        w::S28Local::SEALED_ARCHIVE_BYTES as u32
+                    } else {
+                        super::current_local::STREAM_LIMIT
+                    }
+                && (1..=if policy.capacity == w::Capacity::S28LocalV1 {
+                    w::S28Local::MAX_PUBLICATIONS
+                } else {
+                    6
+                })
+                    .contains(&snapshots)),
     )?;
     quota(if retained {
         sender && snapshots == 2 && sealed_stream_limit == 1_638_400
@@ -356,6 +503,24 @@ pub(super) fn project_mode(
     })?;
     let read = enrollment.read().grant();
     quota(read.capacity == policy.capacity && read.right == 2)?;
+    if completion {
+        // A zero-new-object projection still authenticates the unchanged PUT
+        // and sponsoring credentials whose already protected objects it reuses.
+        for put in puts {
+            let cap = p::Capability::parse_for_capacity(
+                put.bytes(),
+                enrollment.pin(),
+                metrics,
+                policy.capacity,
+            )?;
+            quota(cap.grant().right == 1 && cap.grant().namespace == *enrollment.namespace())?;
+            a::Permission::verify(
+                sponsor(permissions, cap.grant(), enrollment)?.bytes(),
+                enrollment.pin(),
+                metrics,
+            )?;
+        }
+    }
     let mut used = vec![(0u64, 0u64); puts.len()];
     if retained || s26 || current_local {
         quota(prefix.renewal_count() == 0)?;
@@ -419,7 +584,7 @@ pub(super) fn project_mode(
         Ok(())
     };
     // New S25 note and reference are exactly the opted-in padded2048 bytes.
-    if !retained {
+    if !retained && !completion {
         append(
             0,
             if s26 || (current_local && !sender) {
@@ -430,7 +595,7 @@ pub(super) fn project_mode(
         )?;
     }
     if sender {
-        let archive = archive_lengths(sealed_stream_limit)?;
+        let archive = archive_lengths_for_capacity(sealed_stream_limit, policy.capacity)?;
         let archive_objects = archive.len() as u64;
         // The ordinary triplet occupies grant0; complete archives use the same
         // fixed next-fit preference as native_archive_slot, never split grants.
@@ -441,7 +606,10 @@ pub(super) fn project_mode(
             for slot in [1usize, 0] {
                 let grant = puts[slot].grant();
                 let ordinary_objects = if current_local {
-                    add(base_used[slot].0, if slot == 0 { 3 } else { 0 })?
+                    add(
+                        base_used[slot].0,
+                        if slot == 0 && !completion { 3 } else { 0 },
+                    )?
                 } else if retained {
                     base_used[slot].0
                 } else if slot == 0 {
@@ -452,7 +620,7 @@ pub(super) fn project_mode(
                 let ordinary_bytes = if current_local {
                     add(
                         base_used[slot].1,
-                        if slot == 0 {
+                        if slot == 0 && !completion {
                             add(u64::from(key_length), 4096)?
                         } else {
                             0
@@ -474,7 +642,7 @@ pub(super) fn project_mode(
                     .and_then(|n| n.checked_add(ordinary_bytes))
                     .ok_or(Error::Busy)?;
                 let eligible = slot_eligibility(
-                    65536,
+                    super::current_local::chunk_bytes(policy.capacity) as u64,
                     (archive_objects, archive_bytes),
                     (occupied_objects, occupied_bytes),
                     (0, 0),
@@ -492,10 +660,10 @@ pub(super) fn project_mode(
             let slot = selected.ok_or(Error::Busy)?;
             append(slot, archive.clone())?;
             assigned[slot] = add(assigned[slot], 1)?;
-            append(2, vec![61129])?;
+            append(2, vec![control_bytes(policy.capacity) as u32])?;
         }
         // One additional control set is retained as the finite completion tail.
-        append(2, vec![61129])?;
+        append(2, vec![control_bytes(policy.capacity) as u32])?;
     }
     let objects = used
         .iter()
@@ -539,15 +707,22 @@ pub(super) fn project_mode(
     };
     let protection_charge = add(
         existing_charge,
-        a::cost(units, now, policy.max_funded_until)?,
+        if completion && units == 0 {
+            0
+        } else {
+            a::cost(units, now, policy.max_funded_until)?
+        },
     )?;
     let publication_units = add(
-        add(1 + 50, policy.protected_members)?,
+        add(
+            1 + (policy.capacity.max_statement() as u64).div_ceil(1024),
+            policy.protected_members,
+        )?,
         policy.protected_bytes.div_ceil(1024) + policy.protected_members,
     )?;
     let publication_charge = if sender {
         publication_units
-            .checked_mul(w::MAX_TRANSACTIONS as u64)
+            .checked_mul(policy.capacity.max_transactions() as u64)
             .ok_or(Error::Busy)?
     } else {
         0
@@ -558,7 +733,11 @@ pub(super) fn project_mode(
         policy.prepaid,
         charge,
         objects,
-        plan.len() as u64,
+        if completion {
+            checked[0]
+        } else {
+            plan.len() as u64
+        },
         bytes,
         policy.completion_records,
     ])
@@ -627,6 +806,19 @@ fn mixed_j6_bounds() -> Result<(u64, u64, u64)> {
 // Complete fixed-size storage objects plus the exact final fragment. This is
 // also the grouping used by actual native-publication preflight, before the
 // separate encrypted control object/set is appended.
+fn archive_lengths_for_capacity(limit: u32, capacity: w::Capacity) -> Result<Vec<u32>> {
+    if capacity != w::Capacity::S28LocalV1 {
+        return archive_lengths(limit);
+    }
+    quota(u64::from(limit) == w::S28Local::SEALED_ARCHIVE_BYTES)?;
+    let chunk = w::S28Local::ARCHIVE_CHUNK_BYTES as u32;
+    let mut lengths = vec![5623];
+    lengths.extend(std::iter::repeat_n(chunk, (limit / chunk) as usize));
+    if limit % chunk != 0 {
+        lengths.push(limit % chunk);
+    }
+    Ok(lengths)
+}
 fn archive_lengths(sealed_stream_limit: u32) -> Result<Vec<u32>> {
     quota(matches!(
         sealed_stream_limit,
@@ -647,6 +839,571 @@ fn archive_lengths(sealed_stream_limit: u32) -> Result<Vec<u32>> {
 #[cfg(test)]
 mod codec_projection_tests {
     use super::*;
+    #[test]
+    fn s28_authenticated_preflight_refusals_preserve_protected_state() -> Result<()> {
+        use pndr_mailbox::{metric, store::Limits};
+        use std::os::unix::fs::DirBuilderExt;
+        // Closed component stage labels only; never emit paths, credentials,
+        // signed records or arbitrary parser input when this fixture fails.
+        let stage = std::cell::Cell::new("PREPARE");
+        struct FailureStage<'a>(&'a std::cell::Cell<&'static str>);
+        impl Drop for FailureStage<'_> {
+            fn drop(&mut self) {
+                if self.0.get() != "COMPLETE" {
+                    eprintln!("S28_PREFLIGHT_CONTROL_FAILED stage={}", self.0.get());
+                }
+            }
+        }
+        let _failure_stage = FailureStage(&stage);
+        struct Clock;
+        impl a::Clock for Clock {
+            fn seconds(&self) -> Result<u64> {
+                Ok(100)
+            }
+        }
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let parent = std::env::temp_dir().join(format!(
+            "cec-s28-preflight-{}-{}",
+            std::process::id(),
+            hex_id(&l::random()?)
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&parent)
+            .map_err(|_| Error::StorageUnavailable)?;
+        let _cleanup = Cleanup(parent.clone());
+        let metrics = Arc::new(Metrics::default());
+        let cap = w::Capacity::S28LocalV1;
+        let namespace = [2; 32];
+        let policy = a::Policy::s28_local([3; 32], [4; 32], 100)?;
+        let stages = [[5; 32], [6; 32], [7; 32]];
+        let grants = stages
+            .into_iter()
+            .chain([[8; 32]])
+            .enumerate()
+            .map(|(i, id)| p::Grant {
+                capacity: cap,
+                namespace,
+                id,
+                right: if i < 3 { 1 } else { 2 },
+                max_object: cap.max_object() as u32,
+                max_bytes: 4u64 * 1024 * 1024 * 1024,
+                max_objects: 4096,
+                generation: 1,
+            })
+            .collect::<Vec<_>>();
+        let mut permissions = [1, 2]
+            .into_iter()
+            .flat_map(|right| {
+                stages
+                    .into_iter()
+                    .enumerate()
+                    .map(move |(i, stage)| a::PermissionFields {
+                        namespace,
+                        grant: if right == 1 {
+                            stage
+                        } else {
+                            [26 + i as u8; 32]
+                        },
+                        account: [3; 32],
+                        policy: [4; 32],
+                        stage,
+                        set_request: [0; 32],
+                        generation: 1,
+                        right,
+                    })
+            })
+            .collect::<Vec<_>>();
+        permissions.push(a::PermissionFields {
+            namespace,
+            grant: [30; 32],
+            account: policy.account,
+            policy: policy.id,
+            stage: stages[2],
+            set_request: [31; 32],
+            generation: 1,
+            right: 3,
+        });
+        let discover = c::DiscoverFields::new(namespace, [9; 32], [10; 32], 1, 8)?;
+        let lane = j::LaneFields {
+            lane: [11; 32],
+            config: cap.config_binding(namespace, policy.account, policy.id, [11; 32]),
+            writer_generation: 1,
+            writer_session: [12; 32],
+            writer_grant: [13; 32],
+            read_grant: [14; 32],
+            recovery_grant: [15; 32],
+        };
+        let provision = |leaf: &str, limits| {
+            Store::provision_journal_service(
+                &parent.join(leaf),
+                [1; 32],
+                namespace,
+                limits,
+                grants.clone(),
+                policy.clone(),
+                permissions.clone(),
+                discover.clone(),
+                c::reserved_metadata(&policy)?,
+                lane.clone(),
+                None,
+                metrics.clone(),
+            )
+        };
+        stage.set("PROVISION_VALID");
+        let (funded, _, _) = provision(
+            "valid",
+            Limits {
+                objects: 4096,
+                bytes: 4u64 * 1024 * 1024 * 1024,
+            },
+        )?;
+        let root = parent.join("valid");
+        // Read only the configuration produced immediately above. Parse the
+        // maintained framing and authenticate its actual signed capabilities.
+        stage.set("READ_CONFIG");
+        let config = std::fs::read(root.join("config")).map_err(|_| Error::StorageUnavailable)?;
+        stage.set("PARSE_CONFIG");
+        let mut outer = l::Cursor::new(&config);
+        outer.tag(b"PNDRJ12F\x01")?;
+        let mut base = l::Cursor::new(outer.blob(j::MAX_CONFIG12)?);
+        base.tag(b"PNDRS11N\x01")?;
+        base.blob(j::MAX_CONFIG12)?;
+        base.blob(j::MAX_CONFIG12)?;
+        let mut cat = l::Cursor::new(base.blob(j::MAX_CONFIG12)?);
+        cat.tag(b"PNDRS11F\x01")?;
+        let catalog = cat.array()?;
+        let max_events = u64::from_be_bytes(cat.array()?);
+        cat.array::<8>()?;
+        stage.set("VERIFY_DISCOVER_CAPABILITY");
+        let discover = c::Discover::parse(cat.take(243)?, &funded.legacy.pin, &metrics)?;
+        cat.end()?;
+        let read = funded
+            .legacy
+            .capabilities
+            .iter()
+            .find(|x| x.grant().right == 2)
+            .ok_or(Error::Invalid)?
+            .clone();
+        stage.set("VERIFY_CATALOG_ENROLLMENT");
+        let enrollment = c::Enrollment::new(
+            funded.legacy.pin.clone(),
+            namespace,
+            catalog,
+            p::hash(&config, &metrics),
+            max_events,
+            policy.account,
+            policy.id,
+            1,
+            discover,
+            read.clone(),
+            &metrics,
+        )?;
+        stage.set("OPEN_DISPOSABLE_PROVIDER");
+        let store = Store::open_with_clock(&root, metrics.clone(), Arc::new(Clock))?;
+        let call = |op, permission: &a::Permission, query, body: &[u8]| {
+            let raw = a::request(op, permission, query, body)?;
+            let header = a::Header10::parse(
+                raw.len() - 4,
+                &raw[4..4 + a::HEADER],
+                &store.pin(),
+                &metrics,
+            )?;
+            store.handle10(&header, &raw[4 + a::HEADER..])
+        };
+        stage.set("SELECT_ORIGINAL_PERMISSIONS");
+        let stage_permission = funded
+            .permissions
+            .iter()
+            .find(|x| x.fields().right == 1 && x.fields().stage == stages[0])
+            .ok_or(Error::Invalid)?;
+        let protect = funded
+            .permissions
+            .iter()
+            .find(|x| x.fields().right == 2 && x.fields().stage == stages[0])
+            .ok_or(Error::Invalid)?;
+        let object = [40; 32];
+        let bytes = b"S28 disposable protected refusal control";
+        stage.set("RESERVE_PROTECTED_OBJECT");
+        let ticket = call(
+            1,
+            stage_permission,
+            object,
+            &a::reserve_body(object, bytes.len() as u32, p::hash(bytes, &metrics), 140),
+        )?;
+        let mut body = ticket;
+        body.extend(bytes);
+        stage.set("MATERIALIZE_AND_VERIFY_RECEIPT");
+        let receipt = p::Receipt::verify(
+            &call(2, stage_permission, object, &body)?,
+            &store.pin(),
+            &namespace,
+            &object,
+            &metrics,
+        )?;
+        stage.set("VERIFY_MATERIALIZED_BYTES");
+        receipt.verify_bytes(bytes, &metrics)?;
+        stage.set("PROTECT_EXISTING_OBJECT");
+        let protected = call(
+            3,
+            protect,
+            [41; 32],
+            &a::protect_body(7300, &[a::Association::from_receipt(&receipt)])?,
+        )?;
+        let prefix = || -> Result<c::VerifiedCatalogPrefix> {
+            let challenge = l::random()?;
+            let catalog_call = |op, query, body: &[u8]| {
+                let raw = c::request(op, enrollment.discover(), query, body)?;
+                let header = c::Header11::parse(
+                    raw.len() - 4,
+                    &raw[4..4 + c::HEADER],
+                    &store.pin(),
+                    &metrics,
+                )?;
+                store.handle11(&header, &raw[4 + c::HEADER..])
+            };
+            stage.set("READ_CATALOG_HEAD");
+            let raw = catalog_call(1, challenge, &[])?;
+            stage.set("VERIFY_CATALOG_HEAD");
+            let head = c::Head::verify(&raw, &enrollment, &challenge, &metrics)?;
+            stage.set("BEGIN_CATALOG_VERIFIER");
+            let mut verifier =
+                c::Verifier::begin(enrollment.clone(), &raw, challenge, None, &metrics)
+                    .map_err(|_| Error::Invalid)?;
+            let mut offset = 0;
+            while offset < head.count() {
+                let query = l::random()?;
+                let limit = enrollment.discover().max_page();
+                stage.set("VERIFY_CATALOG_PAGE");
+                verifier
+                    .accept(
+                        &catalog_call(2, query, &c::page_body(&head, offset, limit))?,
+                        query,
+                        limit,
+                        &metrics,
+                    )
+                    .map_err(|_| Error::Invalid)?;
+                offset = (offset + u64::from(limit)).min(head.count());
+            }
+            stage.set("FINISH_CATALOG_VERIFIER");
+            verifier.finish().map_err(|_| Error::Invalid)
+        };
+        let before = prefix()?;
+        stage.set("CHECK_PROTECTED_PREFIX");
+        l::need(
+            before.objects().len() == 1
+                && before.retained_sets().len() == 1
+                && before.retained_sets()[0].bytes() == protected,
+        )?;
+        let puts = funded
+            .legacy
+            .capabilities
+            .iter()
+            .filter(|x| x.grant().right == 1)
+            .cloned()
+            .collect::<Vec<_>>();
+        let project = |now, until, reserve| {
+            project_mode(
+                &enrollment,
+                &puts,
+                &funded.permissions,
+                &before,
+                &policy,
+                now,
+                until,
+                reserve,
+                1,
+                1216,
+                true,
+                w::S28Local::SEALED_ARCHIVE_BYTES as u32,
+                false,
+                false,
+                true,
+                &metrics,
+            )
+        };
+        stage.set("POSITIVE_PREFLIGHT");
+        let positive = project(100, 7300, 32768)?;
+        l::need(positive[1] <= positive[0])?;
+        let mark = || {
+            let m = metrics.snapshot_s12();
+            [
+                m[metric::SYNC_BATCH],
+                m[metric::RESERVATION],
+                m[metric::PROTECTED_SET],
+                m[metric::PROTECTED_MEMBER],
+            ]
+        };
+        let mutations = mark();
+        stage.set("INSUFFICIENT_FUNDING_REFUSAL");
+        let insufficient = add(32768, add(positive[0] - positive[1], 1)?)?;
+        assert!(matches!(project(100, 7300, insufficient), Err(Error::Busy)));
+        stage.set("EXPIRED_ADMISSION_REFUSAL");
+        let cutoff = policy.monetary_admission_until()?;
+        assert!(matches!(
+            project(cutoff, cutoff + policy.drain, 32768),
+            Err(Error::Busy)
+        ));
+        assert!(matches!(
+            project(
+                policy.max_funded_until,
+                policy.max_funded_until + policy.drain,
+                32768
+            ),
+            Err(Error::Busy)
+        ));
+        // Keep the valid policy unchanged; only backing completion resources
+        // are one unit short. Rejection must precede durable provider state.
+        stage.set("INSUFFICIENT_COMPLETION_BACKING_REFUSAL");
+        for (leaf, limits) in [
+            (
+                "short-objects",
+                Limits {
+                    objects: (policy.stage_objects
+                        + policy.protected_members
+                        + policy.completion_objects
+                        - 1) as u32,
+                    bytes: 4u64 * 1024 * 1024 * 1024,
+                },
+            ),
+            (
+                "short-bytes",
+                Limits {
+                    objects: 4096,
+                    bytes: policy.stage_bytes + policy.protected_bytes + policy.completion_bytes
+                        - 1,
+                },
+            ),
+        ] {
+            assert!(matches!(provision(leaf, limits), Err(Error::Invalid)));
+            for name in ["seed", "config", "db"] {
+                assert!(!parent.join(leaf).join(name).exists());
+            }
+        }
+        stage.set("CHECK_PROTECTED_MUTATION_COUNTERS");
+        l::need(mark() == mutations)?;
+        let after = prefix()?;
+        stage.set("CHECK_PROTECTED_PREFIX_UNCHANGED");
+        l::need(
+            (after.count(), after.tail()) == (before.count(), before.tail())
+                && after.retained_sets()[0].bytes() == protected,
+        )?;
+        stage.set("READ_BACK_PROTECTED_OBJECT");
+        let (actual_receipt, actual) = store.get(&read, object)?;
+        stage.set("VERIFY_PROTECTED_READBACK");
+        actual_receipt.verify_bytes(bytes, &metrics)?;
+        stage.set("CHECK_PROTECTED_CONFIG_AND_BYTES_UNCHANGED");
+        l::need(
+            actual.as_slice() == bytes
+                && std::fs::read(root.join("config")).map_err(|_| Error::StorageUnavailable)?
+                    == config,
+        )?;
+        stage.set("CREATE_COMPLETED_DELIVERY_TRIPLET");
+        let frame_bytes = [vec![0xa7; 2048], vec![0xb8; 2048]];
+        let digests = [
+            p::hash(bytes, &metrics),
+            p::hash(&frame_bytes[0], &metrics),
+            p::hash(&frame_bytes[1], &metrics),
+        ];
+        fresh_current_recipient(&before, digests[0], bytes.len() as u32)?;
+        for (index, payload) in frame_bytes.iter().enumerate() {
+            let object = [42 + index as u8; 32];
+            let ticket = call(
+                1,
+                stage_permission,
+                object,
+                &a::reserve_body(object, 2048, p::hash(payload, &metrics), 140),
+            )?;
+            let mut materialize = ticket;
+            materialize.extend(payload);
+            let receipt = p::Receipt::verify(
+                &call(2, stage_permission, object, &materialize)?,
+                &store.pin(),
+                &namespace,
+                &object,
+                &metrics,
+            )?;
+            receipt.verify_bytes(payload, &metrics)?;
+            if index == 1 {
+                stage.set("UNPROTECTED_COMPLETED_FRAME_REFUSAL");
+                let incomplete = prefix()?;
+                assert!(matches!(
+                    completed_triplet(
+                        &incomplete,
+                        &puts[0],
+                        &digests,
+                        bytes.len() as u32,
+                        100,
+                        7300,
+                        true
+                    ),
+                    Err(Error::Busy)
+                ));
+            }
+            call(
+                3,
+                protect,
+                [44 + index as u8; 32],
+                &a::protect_body(7300, &[a::Association::from_receipt(&receipt)])?,
+            )?;
+        }
+        let complete = prefix()?;
+        let completion_mutations = mark();
+        stage.set("AUTHENTICATED_COMPLETED_TRIPLET_POSITIVE");
+        completed_triplet(
+            &complete,
+            &puts[0],
+            &digests,
+            bytes.len() as u32,
+            100,
+            7300,
+            true,
+        )?;
+        completed_triplet(
+            &complete,
+            &puts[0],
+            &digests,
+            bytes.len() as u32,
+            100,
+            7300,
+            false,
+        )?;
+        let complete_project = |sender, until, reserve| {
+            project_completion(
+                &enrollment,
+                if sender {
+                    puts.as_slice()
+                } else {
+                    std::slice::from_ref(&puts[0])
+                },
+                &funded.permissions,
+                &complete,
+                &policy,
+                100,
+                until,
+                reserve,
+                1,
+                bytes.len() as u32,
+                sender,
+                w::S28Local::SEALED_ARCHIVE_BYTES as u32,
+                &metrics,
+            )
+        };
+        let recipient_report = complete_project(false, 7300, 32768)?;
+        let sender_report = complete_project(true, 7300, 32768)?;
+        l::need(
+            recipient_report[2] == 3
+                && recipient_report[3] == 3
+                && recipient_report[4] == bytes.len() as u64 + 4096
+                && sender_report[2] > 3
+                && sender_report[1] <= sender_report[0],
+        )?;
+        stage.set("FRESH_MODE_REJECTS_COMPLETED_RECIPIENT");
+        assert!(fresh_current_recipient(&complete, digests[0], bytes.len() as u32).is_err());
+        stage.set("COMPLETED_TRIPLET_BINDING_AND_TERM_REFUSALS");
+        let mut wrong = digests;
+        wrong[1] = [99; 32];
+        assert!(
+            completed_triplet(
+                &complete,
+                &puts[0],
+                &wrong,
+                bytes.len() as u32,
+                100,
+                7300,
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            completed_triplet(
+                &complete,
+                &puts[0],
+                &digests,
+                bytes.len() as u32 + 1,
+                100,
+                7300,
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            completed_triplet(
+                &complete,
+                &puts[1],
+                &digests,
+                bytes.len() as u32,
+                100,
+                7300,
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            completed_triplet(
+                &complete,
+                &puts[0],
+                &digests,
+                bytes.len() as u32,
+                100,
+                7301,
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            completed_triplet(
+                &complete,
+                &puts[0],
+                &digests,
+                bytes.len() as u32,
+                7300,
+                7400,
+                true
+            )
+            .is_err()
+        );
+        stage.set("COMPLETION_FUNDING_REFUSAL");
+        let insufficient = add(32768, add(sender_report[0] - sender_report[1], 1)?)?;
+        assert!(matches!(
+            complete_project(true, 7300, insufficient),
+            Err(Error::Busy)
+        ));
+        l::need(mark() == completion_mutations)?;
+        let unchanged = prefix()?;
+        l::need((unchanged.count(), unchanged.tail()) == (complete.count(), complete.tail()))?;
+        stage.set("COMPLETE");
+        Ok(())
+    }
+
+    #[test]
+    fn s28_local_complete_sixty_four_publication_envelope() -> Result<()> {
+        let cap = w::Capacity::S28LocalV1;
+        let archive = archive_lengths_for_capacity(w::S28Local::SEALED_ARCHIVE_BYTES as u32, cap)?;
+        assert_eq!(archive.len(), 37);
+        assert_eq!(archive.chunks(8).count(), 5);
+        let members = 64 * (archive.len() + 1) + 4;
+        let sets = 64 * (archive.chunks(8).count() + 1) + 2;
+        assert_eq!((members, sets), (2436, 386));
+        assert!(members <= cap.max_members() && sets <= cap.max_sets());
+        let bytes = 64 * (w::S28Local::SEALED_ARCHIVE_BYTES + 5623 + control_bytes(cap))
+            + control_bytes(cap)
+            + 3 * 65536;
+        assert!(bytes <= w::S28Local::PROTECTED_BYTES);
+        assert!(
+            archive_lengths_for_capacity(
+                w::S28Local::SEALED_ARCHIVE_BYTES as u32,
+                w::Capacity::S18LabV1
+            )
+            .is_err()
+        );
+        Ok(())
+    }
     #[test]
     fn current_local_ten_full_snapshots_keep_unchanged_authenticated_caps() -> Result<()> {
         let archive = archive_lengths(super::super::current_local::STREAM_LIMIT)?;

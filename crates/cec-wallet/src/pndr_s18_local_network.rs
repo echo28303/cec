@@ -288,6 +288,8 @@ impl Adapter {
         if [
             "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-01",
             "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-02",
+            "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-03",
+            "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-04",
         ]
         .iter()
         .any(|root| self.providers == Path::new(root))

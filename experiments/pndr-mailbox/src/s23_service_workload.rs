@@ -303,6 +303,7 @@ fn fixture(root: &Path, socks: PathBuf, onion: String) -> Result<(Driver, Vec<g:
             receipts: vec![],
         }),
         native_copies: vec![],
+        startup_pending: None,
         evidence_fault: controls::EvidenceFault::None,
         same_failure_domain: false,
         lose_escape_ack: false,

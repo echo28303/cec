@@ -1967,6 +1967,9 @@ impl PinnedArchiveWorker {
     ) -> Result<()> {
         let request = match capacity {
             cec_core::pndr_publication::Capacity::Legacy => b"PNDRS17A\x01".to_vec(),
+            cec_core::pndr_publication::Capacity::S28LocalV1 if matches!(role, 4 | 5) => {
+                b"PNDRS17A\x06".to_vec()
+            }
             cec_core::pndr_publication::Capacity::S18LabV1 if matches!(role, 4 | 5) => {
                 b"PNDRS17A\x02".to_vec()
             }
@@ -1984,9 +1987,24 @@ impl PinnedArchiveWorker {
             process::{Command, Stdio},
             time::{Duration, Instant},
         };
+        let authority;
+        let mut selected_paths = Vec::new();
+        if tag == b"PNDRS17A\x06" {
+            if !matches!(role, 2..=5) || paths.len() < 2 {
+                return Err(WalletError::Artifact);
+            }
+            let raw = crate::secret_store::read_private(paths[0], 160)?;
+            let original = Original(raw.try_into().map_err(|_| WalletError::Artifact)?);
+            authority = s28_archive_authority(root, &original)?;
+            selected_paths.extend_from_slice(&paths[..2]);
+            selected_paths.extend(authority.iter().map(|p| p.as_path()));
+            selected_paths.extend_from_slice(&paths[2..]);
+        } else {
+            selected_paths.extend_from_slice(paths);
+        }
         let mut request = tag.to_vec();
         request.push(role);
-        for path in paths {
+        for path in selected_paths {
             let raw = path.to_str().ok_or(WalletError::Permissions)?.as_bytes();
             if raw.len() > 1000 {
                 return Err(WalletError::Limit);
@@ -2022,6 +2040,11 @@ impl PinnedArchiveWorker {
             .stdin(Stdio::null())
             .stdout(stdout)
             .stderr(stderr);
+        let output_limit = if tag == b"PNDRS17A\x06" {
+            cec_core::pndr_publication::S28Local::SEALED_ARCHIVE_BYTES
+        } else {
+            2 * 1024 * 1024
+        };
         unsafe {
             command.pre_exec(move || {
                 if libc::setpgid(0, 0) != 0 {
@@ -2033,8 +2056,8 @@ impl PinnedArchiveWorker {
                     rlim_max: 0,
                 };
                 let output = libc::rlimit {
-                    rlim_cur: 2 * 1024 * 1024,
-                    rlim_max: 2 * 1024 * 1024,
+                    rlim_cur: output_limit,
+                    rlim_max: output_limit,
                 };
                 if libc::setrlimit(libc::RLIMIT_CORE, &core) != 0
                     || libc::setrlimit(libc::RLIMIT_FSIZE, &output) != 0
@@ -2157,6 +2180,10 @@ impl PinnedArchiveWorker {
         let limit = match capacity {
             cec_core::pndr_publication::Capacity::Legacy => 32768,
             cec_core::pndr_publication::Capacity::S18LabV1 => capacity.max_statement(),
+            cec_core::pndr_publication::Capacity::S28LocalV1 => {
+                s28_archive_authority(private_root, original)?;
+                cec_core::pndr_publication::S28Local::CONTROL_PLAINTEXT_BYTES
+            }
         };
         if plain.is_empty() || plain.len() > limit {
             return Err(WalletError::Limit);
@@ -2184,7 +2211,7 @@ impl PinnedArchiveWorker {
         if reopened.as_slice() != plain {
             return Err(WalletError::Artifact);
         }
-        crate::secret_store::read_private(&cipher, 65536)
+        crate::secret_store::read_private(&cipher, capacity.max_object())
     }
     pub(crate) fn open_owner_record(
         &self,
@@ -2209,7 +2236,10 @@ impl PinnedArchiveWorker {
         private_root: &Path,
         capacity: cec_core::pndr_publication::Capacity,
     ) -> Result<Zeroizing<Vec<u8>>> {
-        if cipher.is_empty() || cipher.len() > 65536 {
+        if capacity == cec_core::pndr_publication::Capacity::S28LocalV1 {
+            s28_archive_authority(private_root, original)?;
+        }
+        if cipher.is_empty() || cipher.len() > capacity.max_object() {
             return Err(WalletError::Limit);
         }
         let root = self.new_root(private_root)?;
@@ -2227,6 +2257,9 @@ impl PinnedArchiveWorker {
         let limit = match capacity {
             cec_core::pndr_publication::Capacity::Legacy => 32768,
             cec_core::pndr_publication::Capacity::S18LabV1 => capacity.max_statement(),
+            cec_core::pndr_publication::Capacity::S28LocalV1 => {
+                cec_core::pndr_publication::S28Local::CONTROL_PLAINTEXT_BYTES
+            }
         };
         Ok(Zeroizing::new(crate::secret_store::read_private(
             &output, limit,
@@ -2610,7 +2643,11 @@ impl PinnedArchiveWorker {
         let reader_tag = archive_reader_tag(capacity, archive_codec)?;
         let stream_limit =
             usize::try_from(archive_codec.sealed_stream_limit()).map_err(|_| WalletError::Limit)?;
-        let part_limit = stream_limit.div_ceil(65536);
+        let chunk_bytes = archive_chunk_bytes(capacity);
+        let part_limit = stream_limit.div_ceil(chunk_bytes);
+        if capacity == cec_core::pndr_publication::Capacity::S28LocalV1 {
+            s28_archive_authority(private_root, original)?;
+        }
         if selected.is_some_and(|native| {
             !matches!(native.command_kind, 1 | 2 | 3)
                 || (native.command_kind == 3 && native.parent != [0; 32])
@@ -2627,10 +2664,17 @@ impl PinnedArchiveWorker {
         let mut stream = Zeroizing::new(Vec::new());
         for (index, part) in stream_parts.iter().enumerate() {
             if part.is_empty()
-                || part.len() > 65536
-                || (index + 1 != stream_parts.len() && part.len() != 65536)
+                || part.len() > chunk_bytes
+                || (index + 1 != stream_parts.len() && part.len() != chunk_bytes)
             {
                 return Err(WalletError::Artifact);
+            }
+            if stream
+                .len()
+                .checked_add(part.len())
+                .is_none_or(|n| n > stream_limit)
+            {
+                return Err(WalletError::Limit);
             }
             stream.extend_from_slice(part);
         }
@@ -2754,7 +2798,11 @@ impl PinnedArchiveWorker {
         let reader_tag = archive_reader_tag(capacity, archive_codec)?;
         let stream_limit =
             usize::try_from(archive_codec.sealed_stream_limit()).map_err(|_| WalletError::Limit)?;
-        let part_limit = stream_limit.div_ceil(65536);
+        let chunk_bytes = archive_chunk_bytes(capacity);
+        let part_limit = stream_limit.div_ceil(chunk_bytes);
+        if capacity == cec_core::pndr_publication::Capacity::S28LocalV1 {
+            s28_archive_authority(private_root, original)?;
+        }
         if capsule.is_empty()
             || capsule.len() > 5623
             || stream_parts.is_empty()
@@ -2792,10 +2840,17 @@ impl PinnedArchiveWorker {
         let mut stream = Vec::new();
         for (index, part) in stream_parts.iter().enumerate() {
             if part.is_empty()
-                || part.len() > 65536
-                || (index + 1 != stream_parts.len() && part.len() != 65536)
+                || part.len() > chunk_bytes
+                || (index + 1 != stream_parts.len() && part.len() != chunk_bytes)
             {
                 return Err(WalletError::Artifact);
+            }
+            if stream
+                .len()
+                .checked_add(part.len())
+                .is_none_or(|n| n > stream_limit)
+            {
+                return Err(WalletError::Limit);
             }
             stream.extend_from_slice(part);
         }
@@ -2939,7 +2994,7 @@ impl PinnedArchiveWorker {
                 ) as usize;
                 if bytes.len() != length
                     || length == 0
-                    || length > 65536
+                    || length > pair.capacity.max_object()
                     || Sha256::digest(bytes).as_slice() != &association[36..68]
                 {
                     return Err(WalletError::Artifact);
@@ -2964,6 +3019,7 @@ impl PinnedArchiveWorker {
             let control_tag: &[u8] = match pair.capacity {
                 cec_core::pndr_publication::Capacity::Legacy => b"PNDRS12V\x02",
                 cec_core::pndr_publication::Capacity::S18LabV1 => b"PNDRS12V\x03",
+                cec_core::pndr_publication::Capacity::S28LocalV1 => S28_CONTROL_TAG,
             };
             if !cipher.starts_with(control_tag) {
                 continue;
@@ -3025,7 +3081,13 @@ impl PinnedArchiveWorker {
             }
             if groups[0] != groups[1]
                 || groups[0].len() < 2
-                || !groups[0][0].starts_with(b"PNDRS12R\x03")
+                || !groups[0][0].starts_with(
+                    if pair.capacity == cec_core::pndr_publication::Capacity::S28LocalV1 {
+                        S28_CAPSULE_TAG
+                    } else {
+                        b"PNDRS12R\x03"
+                    },
+                )
             {
                 return Err(WalletError::Artifact);
             }
@@ -3040,7 +3102,7 @@ impl PinnedArchiveWorker {
             found = Some(groups[0].clone());
         }
         let objects = found.ok_or(WalletError::RecoveryGuarded)?;
-        self.audit_existing_sender_archive(
+        self.audit_existing_sender_archive_for_codec(
             store,
             original,
             backend,
@@ -3048,9 +3110,20 @@ impl PinnedArchiveWorker {
             &objects[0],
             &objects[1..],
             private_root,
+            pair.capacity,
+            if pair.capacity == cec_core::pndr_publication::Capacity::S28LocalV1 {
+                cec_abci::pndr_transport::ArchiveCodec::S28LocalV1
+            } else {
+                cec_abci::pndr_transport::ArchiveCodec::J3
+            },
         )
     }
 }
+
+#[cfg(feature = "pndr-send-candidate")]
+const S28_CONTROL_TAG: &[u8] = b"PNDRS12V\x28";
+#[cfg(feature = "pndr-send-candidate")]
+const S28_CAPSULE_TAG: &[u8] = b"PNDRS12R\x28";
 
 #[cfg(feature = "pndr-send-candidate")]
 #[path = "pndr_sender_restore.rs"]
@@ -3060,6 +3133,101 @@ mod sender_restore;
 #[path = "pndr_joint_tests.rs"]
 mod joint_tests;
 
+/// Select only the three maintained contexts. A root selects candidate DATA;
+/// the shared signature/configuration verifier supplies the parser authority.
+#[cfg(feature = "pndr-send-candidate")]
+fn s28_archive_authority(path: &Path, original: &Original) -> Result<[std::path::PathBuf; 4]> {
+    use cec_core::pndr_publication::Capacity;
+    const BASE: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28";
+    let run = ["run-03", "run-04", "capacity-recovery-01/offline"]
+        .into_iter()
+        .map(|suffix| Path::new(BASE).join(suffix))
+        .find(|root| path.starts_with(root))
+        .ok_or(WalletError::Permissions)?;
+    if path.canonicalize().map_err(|_| WalletError::Permissions)? != path {
+        return Err(WalletError::Permissions);
+    }
+    let mut selected = None;
+    for role in ["p", "q", "r"] {
+        let endpoint = run.join(role);
+        let enrollment = endpoint.join("enrollment");
+        let raw = match s28_read_authority(&enrollment) {
+            Ok(raw) => raw,
+            Err(_) => continue,
+        };
+        let (pair, _, _) = crate::pndr_send_protection::enrollment_context(&raw)
+            .map_err(|_| WalletError::Artifact)?;
+        if pair.original != original.0 {
+            continue;
+        }
+        if pair.capacity != Capacity::S28LocalV1 || selected.is_some() {
+            return Err(WalletError::Artifact);
+        }
+        let paths = [
+            enrollment,
+            endpoint.join("original-recovery-kit"),
+            endpoint.join("sa/config"),
+            endpoint.join("sb/config"),
+        ];
+        let kit = s28_read_authority(&paths[1])?;
+        let a = s28_read_authority(&paths[2])?;
+        let b = s28_read_authority(&paths[3])?;
+        cec_core::pndr_s28_grant::verify_s28_archive_authority(&original.0, &raw, &kit, [&a, &b])
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        selected = Some(paths);
+    }
+    selected.ok_or(WalletError::RecoveryGuarded)
+}
+
+#[cfg(feature = "pndr-send-candidate")]
+pub(crate) fn verify_s28_endpoint_authority(endpoint: &Path) -> Result<()> {
+    let root = endpoint.parent().ok_or(WalletError::Permissions)?;
+    let enrollment = s28_read_authority(&root.join("enrollment"))?;
+    let (pair, _, _) = crate::pndr_send_protection::enrollment_context(&enrollment)
+        .map_err(|_| WalletError::Artifact)?;
+    if pair.capacity != cec_core::pndr_publication::Capacity::S28LocalV1 {
+        return Err(WalletError::Artifact);
+    }
+    let selected = s28_archive_authority(root, &Original(pair.original))?;
+    if selected[0] != root.join("enrollment") {
+        return Err(WalletError::Artifact);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "pndr-send-candidate")]
+fn s28_read_authority(path: &Path) -> Result<Vec<u8>> {
+    use std::{io::Read, os::unix::fs::MetadataExt};
+    if path.canonicalize().map_err(|_| WalletError::Permissions)? != path {
+        return Err(WalletError::Permissions);
+    }
+    let file = crate::secret_store::open_private(path)?;
+    let metadata = file.metadata().map_err(|_| WalletError::Io)?;
+    if metadata.mode() & 0o7777 != 0o600 || metadata.nlink() != 1 {
+        return Err(WalletError::Permissions);
+    }
+    if metadata.len() > 16384 {
+        return Err(WalletError::Limit);
+    }
+    let mut bytes = Vec::new();
+    file.take(16385)
+        .read_to_end(&mut bytes)
+        .map_err(|_| WalletError::Io)?;
+    if bytes.len() > 16384 {
+        return Err(WalletError::Limit);
+    }
+    Ok(bytes)
+}
+
+fn archive_chunk_bytes(capacity: cec_core::pndr_publication::Capacity) -> usize {
+    match capacity {
+        cec_core::pndr_publication::Capacity::S28LocalV1 => {
+            cec_core::pndr_publication::S28Local::ARCHIVE_CHUNK_BYTES
+        }
+        _ => 65536,
+    }
+}
+
 fn archive_reader_tag(
     capacity: cec_core::pndr_publication::Capacity,
     codec: cec_abci::pndr_transport::ArchiveCodec,
@@ -3067,7 +3235,8 @@ fn archive_reader_tag(
     use cec_abci::pndr_transport::ArchiveCodec;
     use cec_core::pndr_publication::Capacity;
     match (capacity, codec) {
-        (_, ArchiveCodec::J3) => Ok(b"PNDRS17A\x01"),
+        (Capacity::S28LocalV1, ArchiveCodec::S28LocalV1) => Ok(b"PNDRS17A\x06"),
+        (Capacity::Legacy | Capacity::S18LabV1, ArchiveCodec::J3) => Ok(b"PNDRS17A\x01"),
         (Capacity::S18LabV1, ArchiveCodec::J4) => Ok(b"PNDRS17A\x03"),
         (Capacity::S18LabV1, ArchiveCodec::J5) => Ok(b"PNDRS17A\x04"),
         (Capacity::S18LabV1, ArchiveCodec::J6) => Ok(b"PNDRS17A\x05"),
@@ -3102,6 +3271,28 @@ mod archive_reader_codec_tests {
             b"PNDRS17A\x05"
         );
         assert!(archive_reader_tag(Capacity::Legacy, ArchiveCodec::J6).is_err());
+        assert_eq!(
+            archive_reader_tag(Capacity::S28LocalV1, ArchiveCodec::S28LocalV1).unwrap(),
+            b"PNDRS17A\x06"
+        );
+        for old in [
+            ArchiveCodec::J3,
+            ArchiveCodec::J4,
+            ArchiveCodec::J5,
+            ArchiveCodec::J6,
+        ] {
+            assert!(archive_reader_tag(Capacity::S28LocalV1, old).is_err());
+        }
+        for old in [Capacity::Legacy, Capacity::S18LabV1] {
+            assert!(archive_reader_tag(old, ArchiveCodec::S28LocalV1).is_err());
+        }
+        assert_eq!(archive_chunk_bytes(Capacity::S28LocalV1), 1024 * 1024);
+        assert_eq!(
+            ArchiveCodec::S28LocalV1
+                .sealed_stream_limit()
+                .div_ceil(1024 * 1024),
+            36
+        );
         assert_eq!(ArchiveCodec::J6.sealed_stream_limit(), 1_638_400);
         assert_eq!(ArchiveCodec::J6.sealed_stream_limit().div_ceil(65536), 25);
     }

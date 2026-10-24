@@ -2134,6 +2134,13 @@ def initialize(args) -> dict:
             (run / "native-peer-proxies.json").chmod(0o400)
             native_proxies_sha256 = digest(run / "native-peer-proxies.json")
         validators, original_genesis, node_ids, provisioned = [], [], [], {}
+        # This is the first financial/signing-identity creation boundary. A
+        # retained controller can debit failed generation without inferring
+        # absence of effects from a missing final manifest.
+        write_new(run / "FINANCIAL-INITIALIZATION-ENTERED.json", encoded({
+            "schema": "cec-lab-financial-initialization-entry-v1",
+            "run_id": run_id, "validator_count": plan["validator_count"],
+            "next": "native_guard_provision"}))
         for index in range(plan["validator_count"]):
             name = f"v{index:03}"
             directory = run / "validators" / name

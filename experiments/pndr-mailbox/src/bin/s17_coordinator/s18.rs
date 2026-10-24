@@ -759,6 +759,7 @@ fn reopen_s25_driver(
         publication_serial: 0,
         native_upload: std::array::from_fn(|_| empty_upload()),
         native_copies: vec![],
+        startup_pending: None,
         evidence_fault: controls::EvidenceFault::None,
         same_failure_domain: false,
         lose_escape_ack: false,
@@ -1825,6 +1826,7 @@ fn reopen_drivers(
             publication_serial: 0,
             native_upload: std::array::from_fn(|_| empty_upload()),
             native_copies: vec![],
+            startup_pending: None,
             evidence_fault: controls::EvidenceFault::None,
             same_failure_domain: false,
             lose_escape_ack: false,
@@ -2677,7 +2679,9 @@ pub(super) fn serve_request(
         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
         _ => return Err(Error::StorageUnavailable),
     };
-    if l::is_s26_path(&driver.sender.work) && !s26::peer_allowed(&stream) {
+    if (l::is_s26_path(&driver.sender.work) || l::is_s28_path(&driver.sender.work))
+        && !s26::peer_allowed(&stream)
+    {
         return Err(Error::Denied);
     }
     stream

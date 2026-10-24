@@ -273,6 +273,7 @@ pub enum ArchiveCodec {
     J4,
     J5,
     J6,
+    S28LocalV1,
 }
 impl ArchiveCodec {
     /// Exact plaintext ceiling of the explicitly selected owner codec.
@@ -282,6 +283,7 @@ impl ArchiveCodec {
             Self::J4 => 1_304_372,
             Self::J5 => 1_367_352,
             Self::J6 => 1_516_887,
+            Self::S28LocalV1 => cec_core::pndr_publication::S28Local::RAW_ARCHIVE_BYTES,
         }
     }
     /// Conservative sealed-stream bound used by complete workflow admission.
@@ -291,6 +293,7 @@ impl ArchiveCodec {
             Self::J3 | Self::J4 => 1_500_000,
             Self::J5 => 1_572_864,
             Self::J6 => 1_638_400,
+            Self::S28LocalV1 => cec_core::pndr_publication::S28Local::SEALED_ARCHIVE_BYTES,
         }
     }
     fn check_archive_admission(self, archive_length: u64, descriptor_length: usize) -> Result<()> {
@@ -333,6 +336,13 @@ impl UnixTransport {
         {
             return Err(Error::Guarded);
         }
+        if (archive_codec == ArchiveCodec::S28LocalV1) != (capacity == Capacity::S28LocalV1) {
+            return Err(Error::Guarded);
+        }
+        if capacity == Capacity::S28LocalV1 {
+            cec_core::pndr_s28_grant::verify_s28_endpoint_files(endpoint)
+                .map_err(|_| Error::Guarded)?;
+        }
         Ok(Self {
             endpoint: endpoint.to_path_buf(),
             capacity,
@@ -343,6 +353,18 @@ impl UnixTransport {
         validate_endpoint(&self.endpoint)?;
         if body.len() > MAX_REQUEST {
             return Err(Error::Protocol);
+        }
+        if self.capacity == Capacity::S28LocalV1 {
+            cec_core::pndr_s28_grant::verify_s28_endpoint_files(&self.endpoint)
+                .map_err(|_| Error::Guarded)?;
+            let maximum = if op == 24 {
+                cec_core::pndr_publication::S28Local::MAX_INVENTORY_BYTES
+            } else {
+                self.capacity.max_body()
+            };
+            let deadline = admitted_deadline(Duration::from_secs(120))?;
+            let stream = connect_owner_nonblocking(&self.endpoint)?;
+            return selected_exchange_bounded(stream, op, body, deadline, maximum);
         }
         if let Some(budget) = s23_request_budget(&self.endpoint, self.capacity, op) {
             admitted_deadline(budget)?;
@@ -397,10 +419,19 @@ impl UnixTransport {
     }
 }
 fn selected_exchange(
+    stream: UnixStream,
+    op: u8,
+    body: &[u8],
+    deadline: Instant,
+) -> Result<Vec<u8>> {
+    selected_exchange_bounded(stream, op, body, deadline, MAX_RESPONSE)
+}
+fn selected_exchange_bounded(
     mut stream: UnixStream,
     op: u8,
     body: &[u8],
     deadline: Instant,
+    maximum: usize,
 ) -> Result<Vec<u8>> {
     let ambiguous = || {
         if matches!(op, 3 | 17) {
@@ -427,10 +458,12 @@ fn selected_exchange(
     let mut length = [0; 8];
     read_exact_before(&mut stream, &mut length, deadline).map_err(|_| ambiguous())?;
     let length = usize::try_from(u64::from_be_bytes(length)).map_err(|_| Error::Protocol)?;
-    if length > MAX_RESPONSE {
+    if length > maximum {
         return Err(Error::Protocol);
     }
-    let mut out = vec![0; length];
+    let mut out = Vec::new();
+    out.try_reserve_exact(length).map_err(|_| Error::Protocol)?;
+    out.resize(length, 0);
     read_exact_before(&mut stream, &mut out, deadline).map_err(|_| ambiguous())?;
     let mut tail = [0];
     loop {
@@ -473,7 +506,7 @@ impl Transport for UnixTransport {
                     }
                     return Ok(Err(status_error(status)?));
                 }
-                Ok(Ok(observation(blob)?))
+                Ok(Ok(observation(blob, self.capacity)?))
             };
             let outcomes = [one()?, one()?];
             reader.end()?;
@@ -559,11 +592,16 @@ fn status_result(status: u8) -> Result<()> {
         Err(status_error(status)?)
     }
 }
-fn observation(raw: &[u8]) -> Result<Observation> {
+fn observation(raw: &[u8], capacity: Capacity) -> Result<Observation> {
     let mut r = Reader::new(raw);
     let snapshot = r.blob(1024)?.to_vec();
     let n = r.byte()? as usize;
-    if n > 48 {
+    let maximum = if capacity == Capacity::S28LocalV1 {
+        capacity.max_transactions() * 3
+    } else {
+        48
+    };
+    if n > maximum {
         return Err(Error::Protocol);
     }
     let suffix = (0..n)
@@ -571,6 +609,46 @@ fn observation(raw: &[u8]) -> Result<Observation> {
         .collect::<Result<Vec<_>>>()?;
     r.end()?;
     Ok(Observation { snapshot, suffix })
+}
+
+#[cfg(test)]
+mod observation_tests {
+    use super::*;
+
+    // Framing DATA only. Authority separately verifies the challenged signed
+    // snapshot and every contiguous record against authenticated enrollment.
+    fn suffix_frame(count: u8) -> Vec<u8> {
+        let mut raw = Vec::new();
+        raw.extend(1u32.to_be_bytes());
+        raw.push(1);
+        raw.push(count);
+        for _ in 0..count {
+            raw.extend(1u32.to_be_bytes());
+            raw.push(2);
+        }
+        raw
+    }
+
+    #[test]
+    fn s28_complete_suffix_uses_authenticated_capacity_and_preserves_old_bound() {
+        let actual_prefix = suffix_frame(69);
+        assert_eq!(
+            observation(&actual_prefix, Capacity::S28LocalV1)
+                .unwrap()
+                .suffix
+                .len(),
+            69
+        );
+        for old in [Capacity::Legacy, Capacity::S18LabV1] {
+            assert!(observation(&suffix_frame(48), old).is_ok());
+            assert!(observation(&actual_prefix, old).is_err());
+        }
+        assert!(observation(&suffix_frame(192), Capacity::S28LocalV1).is_ok());
+        assert!(observation(&suffix_frame(193), Capacity::S28LocalV1).is_err());
+        let mut trailing = actual_prefix;
+        trailing.push(0);
+        assert!(observation(&trailing, Capacity::S28LocalV1).is_err());
+    }
 }
 /// Decode bounded publication DATA; callers must authenticate all five records.
 pub fn publication(raw: &[u8], capacity: Capacity) -> Result<Publication> {

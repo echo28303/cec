@@ -6,6 +6,9 @@
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
+#[path = "pndr_s28_capacity.rs"]
+pub mod s28_capacity;
+pub use s28_capacity::S28Local;
 
 pub type Id = [u8; 32];
 pub const MAX_MEMBERS: usize = 54;
@@ -36,48 +39,87 @@ const SNAPSHOT: &[u8] = b"PNDRPUBO\x01";
 pub enum Capacity {
     Legacy,
     S18LabV1,
+    S28LocalV1,
 }
 impl Capacity {
     pub const fn max_members(self) -> usize {
         match self {
             Self::Legacy => MAX_MEMBERS,
             Self::S18LabV1 => 160,
+            Self::S28LocalV1 => S28Local::MAX_MEMBERS,
         }
     }
     pub const fn max_sets(self) -> usize {
         match self {
             Self::Legacy => MAX_SETS,
             Self::S18LabV1 => 32,
+            Self::S28LocalV1 => S28Local::MAX_SETS,
         }
     }
     pub const fn max_statement(self) -> usize {
         match self {
             Self::Legacy => MAX_STATEMENT,
             Self::S18LabV1 => 50 * 1024,
+            Self::S28LocalV1 => S28Local::MAX_STATEMENT_BYTES,
         }
     }
     pub const fn max_body(self) -> usize {
         match self {
             Self::Legacy => 32768,
             Self::S18LabV1 => 65536 - 420,
+            Self::S28LocalV1 => S28Local::MAX_BODY_BYTES,
         }
     }
     pub const fn reserved_metadata(self) -> usize {
         match self {
             Self::Legacy => RESERVED_METADATA,
             Self::S18LabV1 => 2 * 1024 * 1024,
+            Self::S28LocalV1 => S28Local::METADATA_BYTES,
         }
     }
     pub fn identity(self) -> Id {
         match self {
             Self::Legacy => [0; 32],
             Self::S18LabV1 => digest(b"CEC-PNDR-S18-LAB-CAPACITY-v1\0members=160;sets=32;statement=51200;body=65116;transactions=16;metadata=2097152"),
+            Self::S28LocalV1 => S28Local::identity(),
+        }
+    }
+    pub const fn max_transactions(self) -> usize {
+        match self {
+            Self::S28LocalV1 => S28Local::MAX_PUBLICATIONS,
+            _ => MAX_TRANSACTIONS,
+        }
+    }
+    pub const fn max_object(self) -> usize {
+        match self {
+            Self::S28LocalV1 => S28Local::MAX_OBJECT_BYTES,
+            _ => 65536,
+        }
+    }
+    pub const fn max_catalog_events(self) -> usize {
+        match self {
+            Self::S28LocalV1 => S28Local::MAX_CATALOG_EVENTS,
+            Self::S18LabV1 | Self::Legacy => 256,
+        }
+    }
+    pub fn config_binding(self, namespace: Id, account: Id, policy: Id, lane: Id) -> Id {
+        match self {
+            Self::S28LocalV1 => {
+                let mut bytes = b"CEC-PNDR-S28-LOCAL-SERVICE-CONFIG-v1\0".to_vec();
+                bytes.extend(self.identity());
+                for id in [namespace, account, policy, lane] {
+                    bytes.extend(id);
+                }
+                digest(&bytes)
+            }
+            _ => s18_config_binding(namespace, account, policy, lane),
         }
     }
     fn prefix(self, legacy: &[u8]) -> Vec<u8> {
         let mut out = legacy.to_vec();
         if self != Self::Legacy {
-            *out.last_mut().expect("nonempty wire tag") = 2;
+            *out.last_mut().expect("nonempty wire tag") =
+                if self == Self::S28LocalV1 { 3 } else { 2 };
             out.extend(self.identity());
         }
         out
@@ -89,13 +131,20 @@ impl Capacity {
         }
         let mut extended = legacy.to_vec();
         *extended.last_mut().ok_or(Error::Encoding)? = 2;
+        if tag == extended {
+            if r.array::<32>()? != Self::S18LabV1.identity() {
+                return Err(Error::Context);
+            }
+            return Ok(Self::S18LabV1);
+        }
+        *extended.last_mut().ok_or(Error::Encoding)? = 3;
         if tag != extended {
             return Err(Error::Encoding);
         }
-        if r.array::<32>()? != Self::S18LabV1.identity() {
+        if r.array::<32>()? != Self::S28LocalV1.identity() {
             return Err(Error::Context);
         }
-        Ok(Self::S18LabV1)
+        Ok(Self::S28LocalV1)
     }
 }
 
@@ -271,10 +320,10 @@ impl Closure {
     fn encode_to(&self, v: &mut Vec<u8>, capacity: Capacity) -> Result<()> {
         if self.members.is_empty()
             || self.members.len() > capacity.max_members()
-            || self.members.len() > u8::MAX as usize
+            || (capacity != Capacity::S28LocalV1 && self.members.len() > u8::MAX as usize)
             || self.sets.is_empty()
             || self.sets.len() > capacity.max_sets()
-            || self.sets.len() > u8::MAX as usize
+            || (capacity != Capacity::S28LocalV1 && self.sets.len() > u8::MAX as usize)
             || !self.members.contains(&self.root)
             || self.members.iter().collect::<BTreeSet<_>>().len() != self.members.len()
             || self.sets.iter().collect::<BTreeSet<_>>().len() != self.sets.len()
@@ -282,11 +331,27 @@ impl Closure {
             return Err(Error::Bounds);
         }
         v.extend(self.root);
-        v.push(self.members.len() as u8);
+        if capacity == Capacity::S28LocalV1 {
+            v.extend(
+                u32::try_from(self.members.len())
+                    .map_err(|_| Error::Bounds)?
+                    .to_be_bytes(),
+            );
+        } else {
+            v.push(self.members.len() as u8);
+        }
         for m in &self.members {
             v.extend(m);
         }
-        v.push(self.sets.len() as u8);
+        if capacity == Capacity::S28LocalV1 {
+            v.extend(
+                u32::try_from(self.sets.len())
+                    .map_err(|_| Error::Bounds)?
+                    .to_be_bytes(),
+            );
+        } else {
+            v.push(self.sets.len() as u8);
+        }
         for s in &self.sets {
             v.extend(s);
         }
@@ -294,12 +359,20 @@ impl Closure {
     }
     fn read(r: &mut Reader<'_>, capacity: Capacity) -> Result<Self> {
         let root = r.array()?;
-        let n = r.byte()? as usize;
+        let n = if capacity == Capacity::S28LocalV1 {
+            u32::from_be_bytes(r.array()?) as usize
+        } else {
+            r.byte()? as usize
+        };
         if n == 0 || n > capacity.max_members() {
             return Err(Error::Bounds);
         }
         let members = (0..n).map(|_| r.array()).collect::<Result<Vec<_>>>()?;
-        let n = r.byte()? as usize;
+        let n = if capacity == Capacity::S28LocalV1 {
+            u32::from_be_bytes(r.array()?) as usize
+        } else {
+            r.byte()? as usize
+        };
         if n == 0 || n > capacity.max_sets() {
             return Err(Error::Bounds);
         }
@@ -482,7 +555,7 @@ impl Statement {
         Self::parse_inner(raw, false)
     }
     fn parse_inner(raw: &[u8], preimage: bool) -> Result<Self> {
-        if raw.len() > Capacity::S18LabV1.max_statement() {
+        if raw.len() > Capacity::S28LocalV1.max_statement() {
             return Err(Error::Bounds);
         }
         let mut r = Reader::new(raw);
@@ -876,6 +949,48 @@ mod capacity_tests {
             next_session: [0; 32],
             next_grants: [[0; 32]; 2],
         }
+    }
+
+    #[test]
+    fn s28_wide_closure_is_bounded_and_profile_bound() {
+        let capacity = Capacity::S28LocalV1;
+        let mut maximum = statement(capacity, capacity.max_members(), 1);
+        for closure in &mut maximum.closure {
+            closure.sets = (0..capacity.max_sets())
+                .map(|i| {
+                    let mut set = [0; 64];
+                    set[..8].copy_from_slice(&(i as u64).to_be_bytes());
+                    set
+                })
+                .collect();
+        }
+        let raw = maximum.encode().unwrap();
+        assert!(raw.len() < capacity.max_statement());
+        assert!(Statement::parse_for_capacity(&raw, capacity).unwrap() == maximum);
+        assert!(Statement::parse_for_capacity(&raw, Capacity::S18LabV1).is_err());
+        assert!(Statement::parse(&raw).is_err());
+        assert!(
+            statement(capacity, capacity.max_members() + 1, 1)
+                .encode()
+                .is_err()
+        );
+        let mut unknown = raw;
+        unknown[9] ^= 1;
+        assert!(Statement::parse_any(&unknown).is_err());
+        assert_eq!(S28Local::MAX_PUBLICATIONS * (36 + 2) + 4, 2436);
+        assert_eq!(
+            S28Local::MAX_PUBLICATIONS * (37usize.div_ceil(8) + 1) + 2,
+            386
+        );
+        assert!(
+            S28Local::INITIAL_CIPHERTEXT_BYTES
+                + S28Local::MAX_PRIVATE_GENERATIONS as u64 * S28Local::GENERATION_GROWTH_BYTES
+                <= S28Local::CIPHERTEXT_ANCESTRY_BYTES
+        );
+        assert!(
+            S28Local::RAW_ARCHIVE_BYTES.div_ceil(15173) * (16384 + 4) + 13
+                < S28Local::SEALED_ARCHIVE_BYTES
+        );
     }
 
     #[test]

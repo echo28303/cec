@@ -170,6 +170,7 @@ impl Config {
         out.push(match self.capacity {
             v::wire::Capacity::Legacy => 0,
             v::wire::Capacity::S18LabV1 => 1,
+            v::wire::Capacity::S28LocalV1 => return Err(Error::Configuration),
         });
         for duration in [
             self.handshake_timeout,
@@ -283,7 +284,8 @@ impl Config {
         Ok((checked.not_before, checked.expires_at))
     }
     fn checked(&self) -> Result<Checked> {
-        if self.policy != routes::Policy::PrivateTorV1
+        if self.capacity == v::wire::Capacity::S28LocalV1
+            || self.policy != routes::Policy::PrivateTorV1
             || !path_syntax(&self.socks_socket)
             || !path_syntax(&self.listen_socket)
             || self.socks_socket == self.listen_socket
@@ -930,6 +932,14 @@ mod tests {
             service_timeout: Duration::from_secs(60),
             max_connections: 100,
         }
+    }
+    #[test]
+    fn current_local_capacity_cannot_activate_private_gateway() {
+        let mut config = config();
+        config.capacity = v::wire::Capacity::S28LocalV1;
+        assert!(matches!(config.checked(), Err(Error::Configuration)));
+        assert!(matches!(config.encode(), Err(Error::Configuration)));
+        assert!(matches!(config.route_validity(), Err(Error::Configuration)));
     }
     #[test]
     fn renewed_provider_loads_exact_floor_reopens_and_rejects_conflicts() {

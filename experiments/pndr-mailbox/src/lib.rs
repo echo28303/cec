@@ -1,6 +1,10 @@
 //! Inactive owner-local opaque mailbox node. No wallet or public-network role.
 pub mod laboratory;
 pub mod migration_client;
+#[path = "../../../crates/cec-core/src/pndr_s28_capacity.rs"]
+pub mod pndr_s28_capacity;
+#[path = "../../../crates/cec-core/src/pndr_s28_grant.rs"]
+pub mod pndr_s28_grant;
 pub mod protocol;
 pub mod s25_fixture;
 pub mod s25_requests;
@@ -676,6 +680,9 @@ impl Node {
                                     &metrics,
                                 )?;
                                 store.authorize10(&h.permission)?;
+                                if h.length > store.admission_materialize_limit() {
+                                    return Err(Error::Denied);
+                                }
                                 authorized = true;
                                 metrics.add(metric::BODY_LIVE, h.length as u64);
                                 metrics

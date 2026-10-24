@@ -104,6 +104,8 @@ struct Driver {
     publication_serial: u64,
     native_upload: [Upload; 2],
     native_copies: Vec<(u8, Vec<u8>)>,
+    // Same-owner startup quarantine; never installed by original-only discovery.
+    startup_pending: Option<s19::StartupPendingNative>,
     evidence_fault: controls::EvidenceFault,
     same_failure_domain: bool,
     lose_escape_ack: bool,
@@ -145,9 +147,9 @@ fn native_publication_serial_allowed(
     work: &Path,
 ) -> bool {
     if current_local::j5(work) || current_local::j6(work) {
-        capacity == w::Capacity::S18LabV1
+        capacity == current_local::capacity(work)
             && !selected4
-            && serial <= current_local::PUBLICATION_LIMIT
+            && serial <= current_local::publication_limit(work)
     } else if s26::j6(work) {
         capacity == w::Capacity::S18LabV1 && !selected4 && serial <= 5
     } else if selected4 {
@@ -166,8 +168,8 @@ fn s25_upload_only_allowed(
     recipient_work: &Path,
 ) -> bool {
     if current_local::upload_only(sender_work, recipient_work) {
-        return sender_capacity == w::Capacity::S18LabV1
-            && recipient_capacity == w::Capacity::S18LabV1;
+        return sender_capacity == current_local::capacity(sender_work)
+            && recipient_capacity == sender_capacity;
     }
     sender_capacity == w::Capacity::S18LabV1
         && recipient_capacity == w::Capacity::S18LabV1
@@ -364,7 +366,7 @@ fn native_archive_slot(
             )
         })
     })?;
-    let slots: &[usize] = if capacity == w::Capacity::S18LabV1 {
+    let slots: &[usize] = if capacity != w::Capacity::Legacy {
         &[1, 0]
     } else {
         &[1, 0, 2]
@@ -411,19 +413,142 @@ fn native_archive_slot(
 fn upload_object_limit(capacity: w::Capacity) -> usize {
     match capacity {
         w::Capacity::Legacy => 54,
-        w::Capacity::S18LabV1 => 3 + capacity.max_members(),
+        w::Capacity::S18LabV1 | w::Capacity::S28LocalV1 => 3 + capacity.max_members(),
     }
 }
 fn upload_object_count_allowed(capacity: w::Capacity, count: usize) -> bool {
     count > 0 && count <= upload_object_limit(capacity)
 }
+fn parse_upload_objects(
+    body: &[u8],
+    capacity: w::Capacity,
+) -> Result<[std::collections::BTreeMap<usize, Vec<u8>>; 2]> {
+    l::need(coordinator_request_length_allowed(capacity, body.len()))?;
+    let mut r = l::Cursor::new(body);
+    let expanded = capacity == w::Capacity::S28LocalV1;
+    let count = if expanded {
+        r.tag(b"PNDRS28UP\x01")?;
+        l::need(r.array::<32>()? == capacity.identity())?;
+        u32::from_be_bytes(r.array()?) as usize
+    } else {
+        r.byte()? as usize
+    };
+    l::need(upload_object_count_allowed(capacity, count))?;
+    let mut objects: [std::collections::BTreeMap<usize, Vec<u8>>; 2] =
+        std::array::from_fn(|_| std::collections::BTreeMap::new());
+    let mut aggregate = 0usize;
+    for _ in 0..count {
+        let scope = r.byte()? as usize;
+        let slot = if expanded {
+            u32::from_be_bytes(r.array()?) as usize
+        } else {
+            r.byte()? as usize
+        };
+        l::need(
+            scope < 2
+                && slot
+                    < if scope == 0 {
+                        3
+                    } else {
+                        capacity.max_members()
+                    },
+        )?;
+        let maximum = if expanded && scope == 1 {
+            capacity.max_object()
+        } else {
+            65536
+        };
+        let bytes = r.blob(maximum)?;
+        aggregate = aggregate.checked_add(bytes.len()).ok_or(Error::Invalid)?;
+        l::need(
+            aggregate <= coordinator_request_limit(capacity)
+                && !bytes.is_empty()
+                && !objects[scope].contains_key(&slot),
+        )?;
+        objects[scope].insert(slot, bytes.to_vec());
+    }
+    r.end()?;
+    Ok(objects)
+}
+
+#[cfg(test)]
+mod s28_upload_wire_tests {
+    use super::*;
+    fn header(count: u32) -> Vec<u8> {
+        let mut raw = b"PNDRS28UP\x01".to_vec();
+        raw.extend(w::Capacity::S28LocalV1.identity());
+        raw.extend(count.to_be_bytes());
+        raw
+    }
+    fn object(raw: &mut Vec<u8>, scope: u8, slot: u32, bytes: &[u8]) {
+        raw.push(scope);
+        raw.extend(slot.to_be_bytes());
+        raw.extend((bytes.len() as u32).to_be_bytes());
+        raw.extend(bytes);
+    }
+    #[test]
+    fn s28_upload_wide_slots_large_sender_and_refusals_are_profile_bound() -> Result<()> {
+        let cap = w::Capacity::S28LocalV1;
+        let receive = [0x31; 100];
+        let change = [0x32; 120];
+        let initial = s26::key_upload_body(cap, Some(&receive), Some(&change))?;
+        let initial = parse_upload_objects(&initial, cap)?;
+        assert_eq!(initial[0][&0], receive);
+        assert_eq!(initial[1][&0], change);
+        let old_initial =
+            s26::key_upload_body(w::Capacity::S18LabV1, Some(&receive), Some(&change))?;
+        assert!(parse_upload_objects(&old_initial, w::Capacity::S18LabV1).is_ok());
+        assert!(parse_upload_objects(&old_initial, cap).is_err());
+        let mut raw = header(300);
+        for slot in 0..299 {
+            object(&mut raw, 1, slot, &[slot as u8]);
+        }
+        let large = vec![0x52; w::S28Local::ARCHIVE_CHUNK_BYTES];
+        object(&mut raw, 1, 299, &large);
+        let parsed = parse_upload_objects(&raw, cap)?;
+        assert!(parsed[0].is_empty() && parsed[1].len() == 300);
+        assert_eq!(parsed[1][&299], large);
+        assert!(parse_upload_objects(&raw, w::Capacity::S18LabV1).is_err());
+        let mut wrong_profile = raw.clone();
+        wrong_profile[b"PNDRS28UP\x01".len()] ^= 1;
+        assert!(parse_upload_objects(&wrong_profile, cap).is_err());
+        assert!(parse_upload_objects(&header(upload_object_limit(cap) as u32 + 1), cap).is_err());
+        let mut invalid_slot = header(1);
+        object(&mut invalid_slot, 1, cap.max_members() as u32, &[1]);
+        assert!(parse_upload_objects(&invalid_slot, cap).is_err());
+        let mut oversized_recipient = header(1);
+        object(&mut oversized_recipient, 0, 0, &vec![1; 65537]);
+        assert!(parse_upload_objects(&oversized_recipient, cap).is_err());
+        let mut oversized_sender = header(1);
+        oversized_sender.push(1);
+        oversized_sender.extend(0u32.to_be_bytes());
+        oversized_sender.extend((cap.max_object() as u32 + 1).to_be_bytes());
+        assert!(parse_upload_objects(&oversized_sender, cap).is_err());
+        let mut old = vec![1, 1, 0];
+        l::blob(&mut old, &[7])?;
+        assert_eq!(
+            parse_upload_objects(&old, w::Capacity::S18LabV1)?[1][&0],
+            [7]
+        );
+        assert!(parse_upload_objects(&old, cap).is_err());
+        Ok(())
+    }
+}
+
 fn coordinator_request_limit(capacity: w::Capacity) -> usize {
-    (1 + upload_object_limit(capacity) * (65536 + 6)).max(8 * 1024 * 1024)
+    if capacity == w::Capacity::S28LocalV1 {
+        w::S28Local::MAX_INVENTORY_BYTES
+    } else {
+        (1 + upload_object_limit(capacity) * (65536 + 6)).max(8 * 1024 * 1024)
+    }
 }
 fn coordinator_request_length_allowed(capacity: w::Capacity, length: usize) -> bool {
     length <= coordinator_request_limit(capacity)
 }
 fn coordinator_response_limit(capacity: w::Capacity) -> usize {
+    if capacity == w::Capacity::S28LocalV1 {
+        return w::S28Local::MAX_INVENTORY_BYTES;
+    }
     // Two providers, each with recipient triplet and complete sender closure.
     // Four bounded authenticated catalogs and protection-receipt sections.
     (2 * (3 + capacity.max_members()) * (65536 + 144)
@@ -448,6 +573,7 @@ fn control_bytes(capacity: w::Capacity) -> u64 {
     match capacity {
         w::Capacity::Legacy => 38980,
         w::Capacity::S18LabV1 => 61129,
+        w::Capacity::S28LocalV1 => w::S28Local::CONTROL_SEALED_BYTES as u64,
     }
 }
 
@@ -455,6 +581,7 @@ fn control_plain_bytes(capacity: w::Capacity) -> usize {
     match capacity {
         w::Capacity::Legacy => 32768,
         w::Capacity::S18LabV1 => 51200,
+        w::Capacity::S28LocalV1 => w::S28Local::CONTROL_PLAINTEXT_BYTES,
     }
 }
 
@@ -659,6 +786,7 @@ fn assemble_driver_with_endpoints(
             receipts: vec![],
         }),
         native_copies: vec![],
+        startup_pending: None,
         evidence_fault: controls::EvidenceFault::None,
         same_failure_domain: false,
         lose_escape_ack: false,
@@ -1045,7 +1173,14 @@ fn read_evidence_at(
     diagnostic: &mut EvidenceDiagnostic,
 ) -> Result<Vec<u8>> {
     diagnostic.stage = EvidenceStage::ResponseEncode;
-    let mut out = b"PNDRS17CV\x01".to_vec();
+    let expanded = pair.capacity == w::Capacity::S28LocalV1;
+    let mut out = if expanded {
+        let mut b = b"PNDRS17CV\x02".to_vec();
+        b.extend(pair.capacity.identity());
+        b
+    } else {
+        b"PNDRS17CV\x01".to_vec()
+    };
     l::blob(&mut out, &checked(pair.encode())?)?;
     for (index, read) in scopes.iter().enumerate() {
         diagnostic.scope = index as u8;
@@ -1058,7 +1193,7 @@ fn read_evidence_at(
         diagnostic.stage = EvidenceStage::Bounds;
         l::need(
             u.members.len()
-                <= if scope == 0 && pair.capacity == w::Capacity::S18LabV1 {
+                <= if scope == 0 && pair.capacity != w::Capacity::Legacy {
                     3
                 } else {
                     pair.capacity.max_members()
@@ -1118,7 +1253,11 @@ fn read_evidence_at(
         }
         diagnostic.stage = EvidenceStage::CatalogFinish;
         verifier.finish().map_err(|_| Error::Denied)?;
-        out.push(u.receipts.len() as u8);
+        if expanded {
+            out.extend((u.receipts.len() as u16).to_be_bytes());
+        } else {
+            out.push(u.receipts.len() as u8);
+        }
         for (expected, receipt) in &u.receipts {
             diagnostic.stage = EvidenceStage::ProtectionParse;
             let protected = a::Protected::verify_saved_body(receipt, e.pin(), expected, m)?;
@@ -1130,7 +1269,11 @@ fn read_evidence_at(
             l::blob(&mut out, expected)?;
             l::blob(&mut out, receipt)?;
         }
-        out.push(u.members.len() as u8);
+        if expanded {
+            out.extend((u.members.len() as u16).to_be_bytes());
+        } else {
+            out.push(u.members.len() as u8);
+        }
         for member in &u.members {
             diagnostic.stage = EvidenceStage::ObjectRead;
             let query = l::random()?;
@@ -1214,7 +1357,10 @@ impl Driver {
             .as_slice()
                 == intent,
         )?;
-        let control = l::read(&dir.join("control"), 65536)?;
+        let control = l::read(
+            &dir.join("control"),
+            control_bytes(self.sender.pair.capacity) as usize,
+        )?;
         // Deliberately retain the old writer credential. A genuine committed
         // fence must make it stale, not silently grant this actor a successor.
         self.commit(&control)
@@ -1228,7 +1374,9 @@ impl Driver {
         let selected_j4 = matches!(role, 2 | 3) && self.s25_j4_worker_selected()?;
         let capture = self.s25_j4_owner_capture(dir, role)?;
         let dir = capture.as_path();
-        let mut plan = if selected_j6 {
+        let mut plan = if self.sender.pair.capacity == w::Capacity::S28LocalV1 {
+            b"PNDRS17A\x06".to_vec()
+        } else if selected_j6 {
             b"PNDRS17A\x05".to_vec()
         } else if selected_j5 {
             b"PNDRS17A\x04".to_vec()
@@ -1242,6 +1390,17 @@ impl Driver {
         plan.push(role);
         path_blob(&mut plan, &self.sender.original)?;
         path_blob(&mut plan, &self.owner_backend)?;
+        if self.sender.pair.capacity == w::Capacity::S28LocalV1 {
+            let root = self.sender.work.parent().ok_or(Error::Invalid)?;
+            for leaf in [
+                "enrollment",
+                "original-recovery-kit",
+                "sa/config",
+                "sb/config",
+            ] {
+                path_blob(&mut plan, &root.join(leaf))?;
+            }
+        }
         for path in paths {
             path_blob(&mut plan, path)?;
         }
@@ -1348,7 +1507,7 @@ impl Driver {
             let binding = checked(w::NativeBinding::parse(r.take(201)?))?;
             let descriptor = r.blob(24576)?;
             let n = u64::from_be_bytes(r.array()?) as usize;
-            l::need(n > 0 && n <= 4 * 1024 * 1024)?;
+            l::need(n > 0 && n <= current_local::raw_limit(self.sender.pair.capacity))?;
             let archive = r.take(n)?;
             r.end()?;
             if selected4 && !self.has_prospective_native_operation(&binding)? {
@@ -1402,13 +1561,16 @@ impl Driver {
             stage = "OWNER_ARCHIVE";
             self.prepare_native_archive(&dir, descriptor, archive)?;
             let mut blobs = vec![l::read(&dir.join("capsule"), 65536)?.to_vec()];
-            let stream = l::read(&dir.join("stream"), 4 * 1024 * 1024)?;
+            let stream = l::read(
+                &dir.join("stream"),
+                current_local::sealed_limit(self.sender.pair.capacity),
+            )?;
             l::need(
-                self.sender.pair.capacity != w::Capacity::S18LabV1
+                self.sender.pair.capacity == w::Capacity::Legacy
                     || (stream.len() <= self.native_stream_limit()? as usize
                         && blobs[0].len() <= 5623),
             )?;
-            for chunk in stream.chunks(65536) {
+            for chunk in stream.chunks(current_local::chunk_bytes(self.sender.pair.capacity)) {
                 blobs.push(chunk.to_vec());
             }
             // Preflight both complete authenticated catalogs and retained closure
@@ -1474,7 +1636,7 @@ impl Driver {
                             let slot = usize::from(*raw.first().ok_or(Error::Denied)?);
                             l::need(
                                 slot < 2
-                                    || self.sender.pair.capacity != w::Capacity::S18LabV1
+                                    || self.sender.pair.capacity == w::Capacity::Legacy
                                         && slot == 2,
                             )?;
                             slot
@@ -1557,7 +1719,10 @@ impl Driver {
             for (domain, (mut members, mut sets, slot)) in plans.iter().cloned().enumerate() {
                 let mut new = Vec::new();
                 for (batch, chunk) in blobs.chunks(8).enumerate() {
-                    l::need(chunk.iter().map(Vec::len).sum::<usize>() <= 524288)?;
+                    l::need(
+                        chunk.iter().map(Vec::len).sum::<usize>()
+                            <= 8 * current_local::chunk_bytes(self.sender.pair.capacity),
+                    )?;
                     let first = new.len();
                     for (offset, bytes) in chunk.iter().enumerate() {
                         new.push(self.planned_native_member(
@@ -1626,7 +1791,10 @@ impl Driver {
             );
             stage = "OWNER_CONTROL";
             self.prepare_native_control(&dir, &intent)?;
-            let control = l::read(&dir.join("control"), 65536)?;
+            let control = l::read(
+                &dir.join("control"),
+                control_bytes(self.sender.pair.capacity) as usize,
+            )?;
             for domain in 0..2 {
                 let member = self.planned_native_member(&dir, domain, 127, 2, &control)?;
                 statement.intents[domain] = encode_association(&member);
@@ -1729,27 +1897,7 @@ impl Driver {
     // complete evidence response. Explicitly scoped S23/S25 op34 dispatch
     // acknowledges this phase and leaves fresh challenged evidence to op21.
     fn upload_objects(&mut self, body: &[u8]) -> Result<()> {
-        let mut r = l::Cursor::new(body);
-        let n = r.byte()? as usize;
-        l::need(upload_object_count_allowed(self.sender.pair.capacity, n))?;
-        let mut objects: [std::collections::BTreeMap<usize, Vec<u8>>; 2] =
-            std::array::from_fn(|_| std::collections::BTreeMap::new());
-        for _ in 0..n {
-            let scope = r.byte()? as usize;
-            let slot = r.byte()? as usize;
-            l::need(
-                scope < 2
-                    && slot
-                        < if scope == 0 {
-                            3
-                        } else {
-                            self.sender.pair.capacity.max_members()
-                        },
-            )?;
-            let bytes = r.blob(65536)?;
-            l::need(!bytes.is_empty() && objects[scope].insert(slot, bytes.to_vec()).is_none())?;
-        }
-        r.end()?;
+        let objects = parse_upload_objects(body, self.sender.pair.capacity)?;
         if self.upload.is_none() {
             self.upload = Some(std::array::from_fn(|_| Upload {
                 members: vec![],
@@ -1889,7 +2037,15 @@ impl Driver {
     fn coverage_digest(&self, obligation: p::Id, until: u64) -> Result<p::Id> {
         let raw = self.evidence(None)?;
         let mut r = l::Cursor::new(&raw);
-        r.tag(b"PNDRS17CV\x01")?;
+        let expanded = self.sender.pair.capacity == w::Capacity::S28LocalV1;
+        r.tag(if expanded {
+            b"PNDRS17CV\x02"
+        } else {
+            b"PNDRS17CV\x01"
+        })?;
+        if expanded {
+            l::need(r.array::<32>()? == self.sender.pair.capacity.identity())?;
+        }
         r.blob(4096)?;
         let mut coverage = b"PNDRS17-COVERAGE\x01".to_vec();
         coverage.extend(obligation);
@@ -1907,7 +2063,11 @@ impl Driver {
                 for _ in 0..count {
                     r.blob(c::MAX_EVENT)?;
                 }
-                let count = r.byte()?;
+                let count = if expanded {
+                    u16::from_be_bytes(r.array()?) as usize
+                } else {
+                    r.byte()? as usize
+                };
                 for _ in 0..count {
                     r.blob(a::MAX_PROTECTED)?;
                     let receipt = r.blob(a::MAX_PROTECTED)?;
@@ -1926,10 +2086,14 @@ impl Driver {
                     l::need(receipt[43..75] == *e.pin().service())?;
                     coverage.extend(p::hash(receipt, &self.sender.m));
                 }
-                let count = r.byte()?;
+                let count = if expanded {
+                    u16::from_be_bytes(r.array()?) as usize
+                } else {
+                    r.byte()? as usize
+                };
                 for _ in 0..count {
                     r.take(140)?;
-                    r.blob(65536)?;
+                    r.blob(self.sender.pair.capacity.max_object())?;
                 }
             }
         }
@@ -2067,7 +2231,9 @@ impl Driver {
         Ok(intent)
     }
     fn commit(&mut self, cipher: &[u8]) -> Result<Vec<u8>> {
-        l::need(!cipher.is_empty() && cipher.len() <= 65536)?;
+        l::need(
+            !cipher.is_empty() && cipher.len() <= control_bytes(self.sender.pair.capacity) as usize,
+        )?;
         let mut statement = self.draft.take().ok_or(Error::MissingObject)?;
         let c = &self.sender;
         let dir = c.work.join(if statement.kind == w::FENCE {
@@ -2111,6 +2277,26 @@ impl Driver {
         tx.encode()
     }
     fn handle(&mut self, op: u8, body: &[u8]) -> Result<Vec<u8>> {
+        if let Some(pending) = self.startup_pending.as_ref() {
+            match op {
+                1 | 2 => (), // Only authenticated observation/current reads.
+                3 => {
+                    pending.check_request(body)?;
+                    let serial = pending.serial;
+                    let result = self.native_publish(body)?;
+                    l::need(self.publication_serial == serial)?;
+                    // The existing serving loop performs strict enumeration
+                    // after writing this reply and before accepting new work.
+                    // Publication and that full scan keep separate RPC budgets.
+                    self.startup_pending
+                        .as_mut()
+                        .ok_or(Error::Denied)?
+                        .reconciled = true;
+                    return Ok(result);
+                }
+                _ => return Err(Error::Busy),
+            }
+        }
         if l::is_s28_path(&self.sender.work) && matches!(op, 33 | 36) {
             return Err(Error::Denied);
         }
@@ -2219,7 +2405,13 @@ impl Driver {
             24 => {
                 l::need(body.is_empty())?;
                 l::need(self.native_copies.len() <= self.sender.pair.capacity.max_members())?;
-                let mut out = vec![self.native_copies.len() as u8];
+                let mut out = if self.sender.pair.capacity == w::Capacity::S28LocalV1 {
+                    let mut b = b"PNDRS28IN\x01".to_vec();
+                    b.extend((self.native_copies.len() as u32).to_be_bytes());
+                    b
+                } else {
+                    vec![self.native_copies.len() as u8]
+                };
                 for (kind, bytes) in &self.native_copies {
                     out.push(*kind);
                     l::blob(&mut out, bytes)?;

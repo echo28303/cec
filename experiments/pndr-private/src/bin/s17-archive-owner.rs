@@ -3,7 +3,7 @@
 //! the resulting hybrid capsule and stream, never this worker or its backend.
 use pndr_private::authority_vault::{
     recovery_contents::financial_journal::{
-        joint_v3 as j3, joint_v4 as j4, joint_v5 as j5, joint_v6 as j6,
+        joint_v3 as j3, joint_v4 as j4, joint_v5 as j5, joint_v6 as j6, s28_local_v1 as s28,
     },
     *,
 };
@@ -15,7 +15,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-const ROOTS: [&str; 10] = [
+const ROOTS: [&str; 13] = [
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/attempt-01",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/resumption-01",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S18/attempt-01",
@@ -26,10 +26,18 @@ const ROOTS: [&str; 10] = [
     S26_ROOT,
     S28_ROOT,
     S28_SECOND_ROOT,
+    S28_THIRD_ROOT,
+    S28_FOURTH_ROOT,
+    S28_OFFLINE_ROOT,
 ];
 const S26_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S26/attempt-01";
 const S28_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-01";
 const S28_SECOND_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-02";
+const S28_THIRD_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-03";
+const S28_FOURTH_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-04";
+const S28_OFFLINE_ROOT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/capacity-recovery-01/offline";
+const S28_LOCAL_TAG: &[u8] = b"PNDRS17A\x06";
 const TAG: &[u8] = b"PNDRS17A\x01";
 const S18_TAG: &[u8] = b"PNDRS17A\x02";
 // Explicit approved S25 codec selection, never an automatic retry/fallback.
@@ -49,6 +57,26 @@ fn j4_scope(paths: &[&Path]) -> Result<()> {
         )?;
     }
     Ok(())
+}
+fn s28_scope(paths: &[&Path]) -> Result<()> {
+    let roots = [S28_THIRD_ROOT, S28_FOURTH_ROOT, S28_OFFLINE_ROOT];
+    let selected = roots
+        .iter()
+        .find(|root| paths.first().is_some_and(|path| path.starts_with(root)))
+        .ok_or(Error::Permission)?;
+    for path in paths {
+        inside(path)?;
+        need(path.starts_with(selected), Error::Permission)?;
+    }
+    Ok(())
+}
+fn selected_s28_intent_profile(plain: &[u8]) -> Result<()> {
+    need(
+        plain.starts_with(b"PNDRPUBI\x03")
+            && plain.get(9..41)
+                == Some(pndr_private::s28_capacity::S28Local::identity().as_slice()),
+        Error::Context,
+    )
 }
 const REQUEST_CAP: usize = 16384;
 const STREAM_CAP: usize = 1_500_000;
@@ -236,16 +264,24 @@ fn run(raw: &[u8]) -> Result<u8> {
     let mut r = Request { bytes: raw, at: 0 };
     let tag = r.take(TAG.len())?;
     need(
-        tag == TAG || tag == S18_TAG || tag == S25_J4_TAG || tag == S25_J5_TAG || tag == S25_J6_TAG,
+        tag == TAG
+            || tag == S18_TAG
+            || tag == S25_J4_TAG
+            || tag == S25_J5_TAG
+            || tag == S25_J6_TAG
+            || tag == S28_LOCAL_TAG,
         Error::Encoding,
     )?;
+    let local = tag == S28_LOCAL_TAG;
     let j4 = tag == S25_J4_TAG;
     let j5 = tag == S25_J5_TAG;
     let j6 = tag == S25_J6_TAG;
     let s18 = tag == S18_TAG;
     let role = r.take(1)?[0];
     need(
-        matches!(role, 1..=8) && (!(j4 || j5 || j6) || matches!(role, 2 | 3)),
+        matches!(role, 1..=8)
+            && (!(j4 || j5 || j6) || matches!(role, 2 | 3))
+            && (!local || matches!(role, 2 | 3 | 4 | 5)),
         Error::Permission,
     )?;
     let original_path = r.path()?;
@@ -253,6 +289,25 @@ fn run(raw: &[u8]) -> Result<u8> {
     if j4 || j5 || j6 {
         j4_scope(&[&original_path, &backend_path])?;
     }
+    // S28 binds the maintained current enrollment to its actual signed kit and
+    // configurations. A request tag/root name cannot widen parser authority.
+    let local_authority = if local {
+        let path = r.path()?;
+        let kit = r.path()?;
+        let config_a = r.path()?;
+        let config_b = r.path()?;
+        s28_scope(&[
+            &original_path,
+            &backend_path,
+            &path,
+            &kit,
+            &config_a,
+            &config_b,
+        ])?;
+        Some((path, kit, [config_a, config_b]))
+    } else {
+        None
+    };
     let e = enrollment(&read(&original_path, 160)?)?;
     if role == 1 {
         r.end()?;
@@ -266,6 +321,28 @@ fn run(raw: &[u8]) -> Result<u8> {
         before.as_slice() == read(&backend_path, 234)?.as_slice(),
         Error::Storage,
     )?;
+    if let Some((current_enrollment, kit, configs)) = &local_authority {
+        let current_enrollment = read(current_enrollment, 16384)?;
+        let kit = read(kit, 16384)?;
+        let config_a = read(&configs[0], 16384)?;
+        let config_b = read(&configs[1], 16384)?;
+        let mut original_bytes = [0u8; 160];
+        for (slot, field) in [e.network, e.config, e.profile, e.genesis, e.vault]
+            .iter()
+            .enumerate()
+        {
+            original_bytes[slot * 32..(slot + 1) * 32].copy_from_slice(field);
+        }
+        // Static signed profile/config authority only. Actual provider admission
+        // independently enforces current time, funding and remaining capacity.
+        pndr_private::s28_grant::verify_s28_archive_authority(
+            &original_bytes,
+            &current_enrollment,
+            &kit,
+            [&config_a, &config_b],
+        )
+        .map_err(|_| Error::Context)?;
+    }
     if role == 7 || role == 8 {
         let input = r.path()?;
         let output = r.path()?;
@@ -295,25 +372,52 @@ fn run(raw: &[u8]) -> Result<u8> {
         let output = r.path()?;
         r.end()?;
         absent(&output)?;
+        if local {
+            s28_scope(&[&original_path, &input, &output])?;
+        }
         if role == 4 {
-            let plain = read(&input, if s18 { S18_CONTROL_PLAIN_CAP } else { 32768 })?;
-            if s18 {
+            let plain = read(
+                &input,
+                if local {
+                    pndr_private::s28_capacity::S28Local::CONTROL_PLAINTEXT_BYTES
+                } else if s18 {
+                    S18_CONTROL_PLAIN_CAP
+                } else {
+                    32768
+                },
+            )?;
+            if local {
+                selected_s28_intent_profile(&plain)?;
+            } else if s18 {
                 selected_intent_profile(&plain)?;
             }
-            let cipher = if s18 {
+            let cipher = if local {
+                backend.seal_owner_coordinator_packet_s28_local_v1(0, &plain)?
+            } else if s18 {
                 backend.seal_owner_coordinator_packet_s18(0, &plain)?
             } else {
                 backend.seal_owner_coordinator_packet(0, &plain)?
             };
             write(&output, &cipher)?;
         } else {
-            let cipher = read(&input, 65536)?;
-            let plain = if s18 {
+            let cipher = read(
+                &input,
+                if local {
+                    pndr_private::s28_capacity::S28Local::CONTROL_SEALED_BYTES
+                } else {
+                    65536
+                },
+            )?;
+            let plain = if local {
+                backend.open_owner_coordinator_packet_s28_local_v1(0, &cipher)?
+            } else if s18 {
                 backend.open_owner_coordinator_packet_s18(0, &cipher)?
             } else {
                 backend.open_owner_coordinator_packet(0, &cipher)?
             };
-            if s18 {
+            if local {
+                selected_s28_intent_profile(&plain)?;
+            } else if s18 {
                 selected_intent_profile(&plain)?;
             }
             write(&output, &plain)?;
@@ -327,13 +431,27 @@ fn run(raw: &[u8]) -> Result<u8> {
         if j4 || j5 || j6 {
             j4_scope(&[&descriptor, &archive, &capsule_out, &stream_out])?;
         }
+        if local {
+            s28_scope(&[
+                &original_path,
+                &descriptor,
+                &archive,
+                &capsule_out,
+                &stream_out,
+            ])?;
+        }
         need(capsule_out != stream_out, Error::Context)?;
         absent(&capsule_out)?;
         absent(&stream_out)?;
         let d = read(&descriptor, 4096)?;
+        if local {
+            s28::check_descriptor(&d, &e)?;
+        }
         let archive = read(
             &archive,
-            if j6 {
+            if local {
+                s28::STREAM_CAP
+            } else if j6 {
                 j6::STREAM_CAP
             } else if j5 {
                 j5::STREAM_CAP
@@ -344,7 +462,16 @@ fn run(raw: &[u8]) -> Result<u8> {
             } as usize,
         )?;
         let mut stream = Vec::new();
-        let capsule = if j6 {
+        let capsule = if local {
+            s28::seal_archive(
+                &backend.sealing_grant()?,
+                &d,
+                &mut Cursor::new(&*archive),
+                &mut stream,
+            )?
+            .0
+            .encode()?
+        } else if j6 {
             j6::seal_archive(
                 &backend.sealing_grant()?,
                 &d,
@@ -383,7 +510,9 @@ fn run(raw: &[u8]) -> Result<u8> {
         };
         need(
             stream.len()
-                <= if j6 {
+                <= if local {
+                    s28::SEALED_CAP as usize
+                } else if j6 {
                     j6::SEALED_CAP as usize
                 } else if j5 {
                     j5::SEALED_CAP as usize
@@ -403,13 +532,28 @@ fn run(raw: &[u8]) -> Result<u8> {
         if j4 || j5 || j6 {
             j4_scope(&[&capsule, &stream, &archive_out, &descriptor_out])?;
         }
+        if local {
+            s28_scope(&[
+                &original_path,
+                &capsule,
+                &stream,
+                &archive_out,
+                &descriptor_out,
+            ])?;
+        }
         need(archive_out != descriptor_out, Error::Context)?;
         absent(&archive_out)?;
         absent(&descriptor_out)?;
         let capsule = read(&capsule, 5623)?;
+        if local {
+            // Reject a foreign root codec before allocating its large stream.
+            let _ = s28::Capsule::decode(&capsule)?;
+        }
         let stream = read(
             &stream,
-            if j6 {
+            if local {
+                s28::SEALED_CAP as usize
+            } else if j6 {
                 j6::SEALED_CAP as usize
             } else if j5 {
                 j5::SEALED_CAP as usize
@@ -417,7 +561,17 @@ fn run(raw: &[u8]) -> Result<u8> {
                 STREAM_CAP
             },
         )?;
-        if j6 && capsule.starts_with(b"PNDRS12R\x06") {
+        if local {
+            let capsule = s28::Capsule::decode(&capsule)?;
+            s28::authenticate_to(
+                &backend,
+                &e,
+                &capsule,
+                &mut Cursor::new(&*stream),
+                &archive_out,
+            )?
+            .write_descriptor_owner_private_new(&descriptor_out)?;
+        } else if j6 && capsule.starts_with(b"PNDRS12R\x06") {
             let capsule = j6::Capsule::decode(&capsule)?;
             j6::authenticate_to(
                 &backend,
@@ -534,6 +688,37 @@ mod tests {
         assert!(selected_intent_profile(&plain).is_err());
     }
 
+    #[test]
+    fn s28_selected_scope_profile_and_roles_fail_closed() {
+        let mut plain = b"PNDRPUBI\x03".to_vec();
+        plain.extend(pndr_private::s28_capacity::S28Local::identity());
+        assert!(selected_s28_intent_profile(&plain).is_ok());
+        assert!(selected_s28_intent_profile(&plain[..40]).is_err());
+        plain[8] = 2;
+        assert!(selected_s28_intent_profile(&plain).is_err());
+        for root in [S28_THIRD_ROOT, S28_FOURTH_ROOT, S28_OFFLINE_ROOT] {
+            assert!(s28_scope(&[&PathBuf::from(root).join("private/input")]).is_ok());
+        }
+        for root in [
+            S28_ROOT,
+            S28_SECOND_ROOT,
+            "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-05",
+        ] {
+            assert!(s28_scope(&[&PathBuf::from(root).join("private/input")]).is_err());
+        }
+        assert!(
+            s28_scope(&[
+                &PathBuf::from(S28_THIRD_ROOT).join("a"),
+                &PathBuf::from(S28_FOURTH_ROOT).join("b")
+            ])
+            .is_err()
+        );
+        for role in [0, 1, 6, 7, 8, 9, 255] {
+            let mut raw = S28_LOCAL_TAG.to_vec();
+            raw.push(role);
+            assert!(matches!(run(&raw), Err(Error::Permission)));
+        }
+    }
     #[test]
     fn foreign_roles_and_paths_refuse_before_owner_access() {
         for tag in [S25_J4_TAG, S25_J5_TAG, S25_J6_TAG] {

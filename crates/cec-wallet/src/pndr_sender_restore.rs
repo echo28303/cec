@@ -23,7 +23,7 @@ fn catalog_maps<'a>(
                     .map_err(|_| WalletError::Artifact)?,
             ) as usize;
             if length == 0
-                || length > 65536
+                || length > pair.capacity.max_object()
                 || bytes.len() != length
                 || Sha256::digest(bytes).as_slice() != &association[36..68]
                 || maps[domain]
@@ -82,6 +82,7 @@ fn owner_controls<'a>(pair: &Pair, providers: [&'a CatalogObjects; 2]) -> Result
     let tag: &[u8] = match pair.capacity {
         Capacity::Legacy => b"PNDRS12V\x02",
         Capacity::S18LabV1 => b"PNDRS12V\x03",
+        Capacity::S28LocalV1 => S28_CONTROL_TAG,
     };
     let mut seen = BTreeSet::new();
     let mut controls = Vec::new();
@@ -164,7 +165,7 @@ fn archive_objects(
     archive_reader_tag(current.capacity, archive_codec)?;
     let max_objects = 1 + usize::try_from(archive_codec.sealed_stream_limit())
         .map_err(|_| WalletError::Limit)?
-        .div_ceil(65536);
+        .div_ceil(archive_chunk_bytes(current.capacity));
     if retained.kind != PUBLISH || retained.native.head != current.native.head {
         return Ok(None);
     }
@@ -191,11 +192,15 @@ fn archive_objects(
             ArchiveCodec::J4 => 4,
             ArchiveCodec::J5 => 5,
             ArchiveCodec::J6 => 6,
+            ArchiveCodec::S28LocalV1 => 0x28,
         };
-        if root
-            .get(8)
-            .is_none_or(|version| !(3..=maximum_version).contains(version))
-        {
+        if root.get(8).is_none_or(|version| {
+            if archive_codec == ArchiveCodec::S28LocalV1 {
+                !root.starts_with(S28_CAPSULE_TAG)
+            } else {
+                !(3..=maximum_version).contains(version)
+            }
+        }) {
             return Err(WalletError::Artifact);
         }
         let start = closure
@@ -330,6 +335,10 @@ impl PinnedArchiveWorker {
         {
             return Err(WalletError::Network);
         }
+        archive_reader_tag(pair.capacity, archive_codec)?;
+        if pair.capacity == Capacity::S28LocalV1 {
+            s28_archive_authority(private_root, original)?;
+        }
         let maps = catalog_maps(pair, providers)?;
         for domain in 0..2 {
             for member in &selected.closure[domain].members {
@@ -413,14 +422,21 @@ mod tests {
         fixture_for_capsule(3)
     }
     fn fixture_for_capsule(version: u8) -> (Pair, Statement, [Vec<(Association, Vec<u8>)>; 2]) {
-        let pair = pair();
+        let mut pair = pair();
+        if version == 0x28 {
+            pair.capacity = Capacity::S28LocalV1;
+        }
         let mut capsule = b"PNDRS12R".to_vec();
         capsule.push(version);
         capsule.extend(b"component-capsule");
         let objects = [
             capsule,
             vec![42; 64],
-            b"PNDRS12V\x03component-control".to_vec(),
+            if pair.capacity == Capacity::S28LocalV1 {
+                [S28_CONTROL_TAG, b"component-control"].concat()
+            } else {
+                b"PNDRS12V\x03component-control".to_vec()
+            },
         ];
         let providers = [0u8, 1].map(|domain| {
             objects
@@ -458,6 +474,28 @@ mod tests {
             next_grants: [[0; 32]; 2],
         };
         (pair, statement, providers)
+    }
+
+    #[test]
+    fn s28_selects_actual_worker_tags_and_refuses_version_seven() {
+        use cec_abci::pndr_transport::ArchiveCodec;
+        let (pair, publication, providers) = fixture_for_capsule(0x28);
+        let controls = owner_controls(&pair, [&providers[0], &providers[1]]).unwrap();
+        assert_eq!(controls.len(), 1);
+        assert!(controls[0].starts_with(b"PNDRS12V\x28"));
+        let maps = catalog_maps(&pair, [&providers[0], &providers[1]]).unwrap();
+        assert!(
+            archive_objects(&publication, &publication, &maps, ArchiveCodec::S28LocalV1)
+                .unwrap()
+                .is_some()
+        );
+        let (mut pair, mut publication, providers) = fixture_for_capsule(7);
+        pair.capacity = Capacity::S28LocalV1;
+        publication.capacity = Capacity::S28LocalV1;
+        let maps = catalog_maps(&pair, [&providers[0], &providers[1]]).unwrap();
+        assert!(
+            archive_objects(&publication, &publication, &maps, ArchiveCodec::S28LocalV1).is_err()
+        );
     }
 
     #[test]

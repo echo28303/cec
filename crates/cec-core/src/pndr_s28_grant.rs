@@ -1,0 +1,690 @@
+//! Authentication of the maintained current local enrollment/original kit and
+//! signed provider configuration before selecting S28's larger DATA parser.
+//! This returns static enrollment DATA, never live funding or release authority.
+use crate::pndr_s28_capacity::S28Local as L;
+use ed25519_dalek::{Signature, VerifyingKey};
+use sha2::{Digest, Sha256};
+
+type Id = [u8; 32];
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Bounds,
+    Encoding,
+    Context,
+    Signature,
+    Funding,
+}
+type Result<T> = std::result::Result<T, Error>;
+#[derive(Clone, Copy)]
+pub struct AuthoritySummary {
+    pub origin: u64,
+    pub max_funded_until: u64,
+    pub prepaid: [u64; 2],
+}
+fn need(ok: bool) -> Result<()> {
+    if ok { Ok(()) } else { Err(Error::Context) }
+}
+fn sha(b: &[u8]) -> Id {
+    Sha256::digest(b).into()
+}
+struct R<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+impl<'a> R<'a> {
+    fn new(b: &'a [u8]) -> Self {
+        Self { b, i: 0 }
+    }
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        let e = self.i.checked_add(n).ok_or(Error::Bounds)?;
+        let b = self.b.get(self.i..e).ok_or(Error::Encoding)?;
+        self.i = e;
+        Ok(b)
+    }
+    fn id(&mut self) -> Result<Id> {
+        self.take(32)?.try_into().map_err(|_| Error::Encoding)
+    }
+    fn byte(&mut self) -> Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+    fn u32(&mut self) -> Result<u32> {
+        Ok(u32::from_be_bytes(
+            self.take(4)?.try_into().map_err(|_| Error::Encoding)?,
+        ))
+    }
+    fn u64(&mut self) -> Result<u64> {
+        Ok(u64::from_be_bytes(
+            self.take(8)?.try_into().map_err(|_| Error::Encoding)?,
+        ))
+    }
+    fn blob(&mut self, cap: usize) -> Result<&'a [u8]> {
+        let n = self.u32()? as usize;
+        if n > cap {
+            return Err(Error::Bounds);
+        }
+        self.take(n)
+    }
+    fn tag(&mut self, t: &[u8]) -> Result<()> {
+        need(self.take(t.len())? == t)
+    }
+    fn end(&self) -> Result<()> {
+        need(self.i == self.b.len())
+    }
+}
+fn sig(key: Id, prefix: &[u8], kind: u8, raw: &[u8], body: usize) -> Result<()> {
+    if raw.len() != body + 64 {
+        return Err(Error::Bounds);
+    }
+    let key = VerifyingKey::from_bytes(&key).map_err(|_| Error::Signature)?;
+    if key.is_weak()
+        || key.to_edwards().compress().to_bytes() != key.to_bytes()
+        || !key.to_edwards().is_torsion_free()
+    {
+        return Err(Error::Signature);
+    }
+    let mut m = prefix.to_vec();
+    m.push(kind);
+    m.extend((body as u32).to_be_bytes());
+    m.extend(&raw[..body]);
+    let signature = Signature::from_slice(&raw[body..]).map_err(|_| Error::Signature)?;
+    key.verify_strict(&m, &signature)
+        .map_err(|_| Error::Signature)
+}
+fn hash_typed(prefix: &[u8], kind: u8, raw: &[u8]) -> Id {
+    let mut b = prefix.to_vec();
+    b.push(kind);
+    b.extend((raw.len() as u32).to_be_bytes());
+    b.extend(raw);
+    sha(&b)
+}
+fn service(key: Id) -> Id {
+    let mut b = b"CEC-PNDR-S09-SERVICE\x01".to_vec();
+    b.extend(key);
+    sha(&b)
+}
+#[derive(Clone, Copy)]
+struct Domain {
+    service: Id,
+    key: Id,
+    enrollment: Id,
+}
+struct Pair {
+    original: [u8; 160],
+    domains: [Domain; 2],
+}
+fn pair(raw: &[u8]) -> Result<Pair> {
+    let mut r = R::new(raw);
+    r.tag(b"PNDRPUBP\x03")?;
+    need(r.id()? == L::identity())?;
+    let original = r.take(160)?.try_into().map_err(|_| Error::Encoding)?;
+    let mut domain = || -> Result<Domain> {
+        Ok(Domain {
+            service: r.id()?,
+            key: r.id()?,
+            enrollment: r.id()?,
+        })
+    };
+    let domains = [domain()?, domain()?];
+    r.end()?;
+    need(domains[0].key != domains[1].key && domains[0].service != domains[1].service)?;
+    for d in domains {
+        need(service(d.key) == d.service && d.enrollment != [0; 32])?;
+    }
+    Ok(Pair { original, domains })
+}
+struct Cat<'a> {
+    network: Id,
+    key: Id,
+    namespace: Id,
+    catalog: Id,
+    config: Id,
+    account: Id,
+    policy: Id,
+    max: u64,
+    generation: u64,
+    discover: &'a [u8],
+    read: &'a [u8],
+}
+fn cap<'a>(raw: &'a [u8], c: &Cat<'_>, right: u8) -> Result<&'a [u8]> {
+    need(raw.len() == 226 && raw.starts_with(b"PNDRS09C\x03"))?;
+    sig(c.key, b"CEC-PNDR-S09-AUTH\x01", 1, raw, 162)?;
+    let mut r = R::new(&raw[9..162]);
+    need(r.id()? == c.network && r.id()? == service(c.key) && r.id()? == c.namespace)?;
+    r.id()?;
+    need(r.byte()? == right)?;
+    let object = r.u32()?;
+    let bytes = r.u64()?;
+    let objects = r.u32()?;
+    let generation = r.u64()?;
+    r.end()?;
+    need(
+        object > 0
+            && object as usize <= L::MAX_OBJECT_BYTES
+            && bytes > 0
+            && bytes <= 4u64 * 1024 * 1024 * 1024
+            && objects > 0
+            && objects <= 4096
+            && generation == c.generation,
+    )?;
+    Ok(raw)
+}
+fn catalog<'a>(r: &mut R<'a>, d: Domain, network: Id) -> Result<Cat<'a>> {
+    let c = Cat {
+        network: r.id()?,
+        key: r.id()?,
+        namespace: r.id()?,
+        catalog: r.id()?,
+        config: r.id()?,
+        account: r.id()?,
+        policy: r.id()?,
+        max: r.u64()?,
+        generation: r.u64()?,
+        discover: r.take(243)?,
+        read: r.take(226)?,
+    };
+    need(
+        c.network == network
+            && c.key == d.key
+            && c.generation == 1
+            && c.max > 0
+            && c.max <= L::MAX_CATALOG_EVENTS as u64,
+    )?;
+    cap(c.read, &c, 2)?;
+    need(c.discover.starts_with(b"PNDRS11C\x01"))?;
+    sig(c.key, b"CEC-PNDR-S11-AUTH\x01", 1, c.discover, 179)?;
+    let mut p = R::new(&c.discover[9..179]);
+    need(
+        p.id()? == network
+            && p.id()? == d.service
+            && p.id()? == c.namespace
+            && p.id()? == c.catalog,
+    )?;
+    p.id()?;
+    need(p.u64()? == 1 && p.byte()? == 1)?;
+    let page = p.byte()?;
+    need(page > 0 && page <= 8)?;
+    p.end()?;
+    Ok(c)
+}
+fn permission(raw: &[u8], c: &Cat<'_>) -> Result<()> {
+    need(raw.len() == 338 && raw.starts_with(b"PNDRS10C\x01"))?;
+    sig(c.key, b"CEC-PNDR-S10-AUTH\x01", 1, raw, 274)?;
+    let mut r = R::new(&raw[9..274]);
+    need(r.id()? == c.network && r.id()? == service(c.key) && r.id()? == c.namespace)?;
+    r.id()?;
+    need(r.id()? == c.account && r.id()? == c.policy)?;
+    r.id()?;
+    let set = r.id()?;
+    need(r.u64()? == 1)?;
+    let right = r.byte()?;
+    need(matches!(right, 1..=3) && (right == 3 || set == [0; 32]))?;
+    r.end()
+}
+fn reference(r: &mut R<'_>, c: &Cat<'_>, failure: Id) -> Result<()> {
+    need(
+        r.id()? == c.network
+            && r.id()? == service(c.key)
+            && r.id()? == c.key
+            && r.id()? == failure
+            && r.id()? == c.namespace
+            && r.id()? == c.account
+            && r.id()? == c.policy
+            && r.id()? == c.catalog
+            && r.id()? == c.config
+            && r.u64()? == c.max,
+    )
+}
+fn journal_cap(raw: &[u8], c: &Cat<'_>, enrolled: &[u8], right: u8) -> Result<()> {
+    need(raw.len() == 370 && raw.starts_with(b"PNDRJ12C\x01"))?;
+    sig(c.key, b"CEC-PNDR-S12E-AUTH\x01", 1, raw, 306)?;
+    let mut r = R::new(&raw[9..306]);
+    need(
+        r.id()? == c.network
+            && r.id()? == service(c.key)
+            && r.id()? == c.namespace
+            && r.id()? == c.account
+            && r.id()? == c.policy,
+    )?;
+    need(r.take(64)? == &enrolled[9 + 6 * 32..9 + 8 * 32])?;
+    let grant = r.id()?;
+    let session = r.id()?;
+    let generation = r.u64()?;
+    need(r.byte()? == right)?;
+    r.end()?;
+    let index = match right {
+        2 => 9,
+        1 => 10,
+        3 => 11,
+        _ => return Err(Error::Context),
+    };
+    need(grant.as_slice() == &enrolled[9 + index * 32..9 + (index + 1) * 32])?;
+    if right == 2 {
+        need(session.as_slice() == &enrolled[9 + 8 * 32..9 + 9 * 32] && generation == 1)
+    } else {
+        need(session == [0; 32] && generation == 0)
+    }
+}
+/// Checked tariff-derived signed policy vector, shared by all independent readers.
+pub fn policy_numbers(origin: u64) -> Result<[u64; 16]> {
+    if origin == 0 {
+        return Err(Error::Funding);
+    }
+    let maximum = origin
+        .checked_add(L::FUNDED_SECONDS)
+        .ok_or(Error::Funding)?;
+    let members = L::MAX_MEMBERS as u64;
+    let sets = L::MAX_SETS as u64;
+    let completion_objects = L::COMPLETION_OBJECTS;
+    let completion_bytes = L::COMPLETION_BYTES;
+    let units = sets
+        .checked_add(2 * members)
+        .and_then(|n| n.checked_add(L::PROTECTED_BYTES.div_ceil(1024)))
+        .ok_or(Error::Funding)?;
+    let protection = units.checked_mul(L::FUNDED_SECONDS).ok_or(Error::Funding)?;
+    let publication = (1
+        + (L::MAX_STATEMENT_BYTES as u64).div_ceil(1024)
+        + 2 * members
+        + L::PROTECTED_BYTES.div_ceil(1024))
+    .checked_mul(L::MAX_PUBLICATIONS as u64)
+    .ok_or(Error::Funding)?;
+    let completion = (2 * completion_objects + completion_bytes.div_ceil(1024))
+        .checked_mul(L::FUNDED_SECONDS)
+        .ok_or(Error::Funding)?;
+    let total = protection
+        .checked_add(publication)
+        .and_then(|n| n.checked_add(completion))
+        .ok_or(Error::Funding)?;
+    let prepaid = total.checked_add(total.div_ceil(4)).ok_or(Error::Funding)?;
+    Ok([
+        1,
+        prepaid,
+        maximum
+            .checked_sub(L::COMPLETION_SECONDS)
+            .ok_or(Error::Funding)?,
+        maximum,
+        L::COMPLETION_SECONDS,
+        40,
+        8,
+        8 * L::MAX_OBJECT_BYTES as u64,
+        members,
+        sets,
+        members,
+        L::PROTECTED_BYTES,
+        L::COMPLETION_RECORDS as u64,
+        completion_objects,
+        completion_bytes,
+        1,
+    ])
+}
+fn config(
+    raw: &[u8],
+    c: &Cat<'_>,
+    enrolled: &[u8],
+    puts: &[&[u8]],
+    funded: &[&[u8]],
+) -> Result<[u64; 16]> {
+    need(raw.len() <= 16384 && sha(raw) == c.config)?;
+    let mut r = R::new(raw);
+    r.tag(b"PNDRJ12F\x01")?;
+    let base = r.blob(8192)?;
+    let journal = r.blob(16384)?;
+    r.end()?;
+    need(journal.len() == 444 + 3 * 370 && &journal[..444] == enrolled)?;
+    need(enrolled.starts_with(b"PNDRJ12I\x01") && enrolled.len() == 444)?;
+    let mut er = R::new(&enrolled[9..]);
+    need(
+        er.id()? == c.network
+            && er.id()? == service(c.key)
+            && er.id()? == c.key
+            && er.id()? == c.namespace
+            && er.id()? == c.account
+            && er.id()? == c.policy,
+    )?;
+    let lane = er.id()?;
+    let mut binding = b"CEC-PNDR-S28-LOCAL-SERVICE-CONFIG-v1\0".to_vec();
+    binding.extend(L::identity());
+    for id in [c.namespace, c.account, c.policy, lane] {
+        binding.extend(id);
+    }
+    let mut h = Sha256::new();
+    h.update(b"CEC-PNDR-PUBLICATION-v1\0");
+    h.update((binding.len() as u64).to_be_bytes());
+    h.update(binding);
+    need(er.id()?.as_slice() == h.finalize().as_slice())?;
+    er.take(5 * 32)?;
+    need(er.u64()? == 1 && er.take(3)? == [8, 8, 4] && er.u64()? == 131072)?;
+    er.end()?;
+    need(
+        hash_typed(b"CEC-PNDR-S12E-HASH\x01", 3, base).as_slice()
+            == &enrolled[9 + 12 * 32..9 + 13 * 32],
+    )?;
+    for (i, right) in [2, 1, 3].into_iter().enumerate() {
+        journal_cap(
+            &journal[444 + i * 370..444 + (i + 1) * 370],
+            c,
+            enrolled,
+            right,
+        )?;
+    }
+    let mut r = R::new(base);
+    r.tag(b"PNDRS11N\x01")?;
+    let namespace = r.blob(8192)?;
+    let funding = r.blob(8192)?;
+    let cat = r.blob(8192)?;
+    r.end()?;
+    let mut r = R::new(namespace);
+    r.tag(b"PNDRS09N\x03")?;
+    need(
+        r.id()? == L::identity()
+            && r.id()? == c.network
+            && r.id()? == c.namespace
+            && r.id()? == c.key,
+    )?;
+    need(r.u32()? == 4096 && r.u64()? == 4u64 * 1024 * 1024 * 1024 && r.byte()? == 4)?;
+    for expected in puts.iter().copied().chain(std::iter::once(c.read)) {
+        need(r.take(226)? == expected)?;
+        cap(expected, c, if expected == c.read { 2 } else { 1 })?;
+    }
+    r.end()?;
+    let mut r = R::new(funding);
+    r.tag(b"PNDRS10F\x04")?;
+    need(r.id()? == L::identity() && r.id()? == c.account && r.id()? == c.policy)?;
+    let mut n = [0; 16];
+    for number in &mut n {
+        *number = r.u64()?;
+    }
+    let origin = n[3].checked_sub(L::FUNDED_SECONDS).ok_or(Error::Funding)?;
+    need(n == policy_numbers(origin)?)?;
+    need(r.byte()? as usize == funded.len())?;
+    for expected in funded {
+        need(r.take(338)? == *expected)?;
+        permission(expected, c)?;
+    }
+    r.end()?;
+    need(cat.len() == 300 && cat.starts_with(b"PNDRS11F\x01"))?;
+    let mut r = R::new(&cat[9..]);
+    need(r.id()? == c.catalog && r.u64()? == c.max)?;
+    let reserved = r.u64()?;
+    need(
+        c.max == n[8] + n[9] + n[12]
+            && reserved == (c.max * (1619 + 10) + 42 + 2 * 8192)
+            && reserved <= L::METADATA_BYTES as u64
+            && r.take(243)? == c.discover,
+    )?;
+    r.end()?;
+    Ok(n)
+}
+/// Verify the exact existing current enrollment and original kit, plus both
+/// original sender configurations. No key generation, DB open or time mutation.
+pub fn verify_s28_archive_authority(
+    original: &[u8; 160],
+    current_enrollment: &[u8],
+    original_kit: &[u8],
+    configs: [&[u8]; 2],
+) -> Result<AuthoritySummary> {
+    need(current_enrollment.len() <= 16384 && original_kit.len() <= 16384)?;
+    let mut intended = R::new(current_enrollment);
+    intended.tag(b"PNDRS17EN\x01")?;
+    let mut kit = R::new(original_kit);
+    kit.tag(b"PNDRS19SK\x01")?;
+    let a = kit.blob(4096)?;
+    let b = kit.blob(4096)?;
+    need(intended.blob(4096)? == a && intended.blob(4096)? == b)?;
+    let sender = pair(a)?;
+    let recipient = pair(b)?;
+    need(&sender.original == original && sender.original[..128] == recipient.original[..128])?;
+    let mut enrollment_ids = std::collections::BTreeSet::new();
+    for domain in 0..2 {
+        need(
+            sender.domains[domain].service == recipient.domains[domain].service
+                && sender.domains[domain].key == recipient.domains[domain].key
+                && enrollment_ids.insert(sender.domains[domain].enrollment)
+                && enrollment_ids.insert(recipient.domains[domain].enrollment),
+        )?;
+    }
+    let mut failures = std::collections::BTreeSet::new();
+    let mut namespaces = std::collections::BTreeSet::new();
+    let network: Id = original[..32].try_into().map_err(|_| Error::Context)?;
+    let mut policies = [[0; 16]; 2];
+    for domain in 0..2 {
+        let failure = kit.id()?;
+        need(failure != [0; 32] && failures.insert(failure))?;
+        kit.blob(1000)?;
+        let s = catalog(&mut kit, sender.domains[domain], network)?;
+        need(namespaces.insert(s.namespace))?;
+        let enrolled = kit.take(444)?;
+        need(
+            hash_typed(b"CEC-PNDR-S12E-HASH\x01", 1, enrolled) == sender.domains[domain].enrollment,
+        )?;
+        journal_cap(kit.take(370)?, &s, enrolled, 1)?;
+        journal_cap(kit.take(370)?, &s, enrolled, 3)?;
+        need(kit.byte()? == 3)?;
+        let puts = [kit.take(226)?, kit.take(226)?, kit.take(226)?];
+        for put in puts {
+            cap(put, &s, 1)?;
+        }
+        let count = kit.byte()? as usize;
+        need((3..=8).contains(&count))?;
+        let mut funded = Vec::with_capacity(count);
+        for _ in 0..count {
+            let p = kit.take(338)?;
+            permission(p, &s)?;
+            funded.push(p);
+        }
+        policies[domain] = config(configs[domain], &s, enrolled, &puts, &funded)?;
+        kit.blob(1000)?;
+        let recipient = catalog(&mut kit, recipient.domains[domain], network)?;
+        need(namespaces.insert(recipient.namespace))?;
+        cap(kit.take(226)?, &recipient, 1)?;
+        permission(kit.take(338)?, &recipient)?;
+        permission(kit.take(338)?, &recipient)?;
+        reference(&mut intended, &recipient, failure)?;
+        reference(&mut intended, &s, failure)?;
+    }
+    kit.end()?;
+    intended.end()?;
+    need(policies[0][3] == policies[1][3])?;
+    Ok(AuthoritySummary {
+        origin: policies[0][3] - L::FUNDED_SECONDS,
+        max_funded_until: policies[0][3],
+        prepaid: [policies[0][1], policies[1][1]],
+    })
+}
+
+/// Authenticate the maintained current endpoint's retained original enrollment
+/// and signed provider configurations before allowing the expanded DATA parser.
+/// This performs bounded file reads only; it proves neither current funding nor
+/// a live endpoint, and never opens a provider database.
+pub fn verify_s28_endpoint_files(endpoint: &std::path::Path) -> Result<AuthoritySummary> {
+    let root = s28_endpoint_root(endpoint)?;
+    let enrollment = read_endpoint_authority(&root.join("enrollment"))?;
+    let mut current = R::new(&enrollment);
+    current.tag(b"PNDRS17EN\x01")?;
+    let original = pair(current.blob(4096)?)?.original;
+    let kit = read_endpoint_authority(&root.join("original-recovery-kit"))?;
+    let a = read_endpoint_authority(&root.join("sa/config"))?;
+    let b = read_endpoint_authority(&root.join("sb/config"))?;
+    verify_s28_archive_authority(&original, &enrollment, &kit, [&a, &b])
+}
+fn s28_endpoint_root(endpoint: &std::path::Path) -> Result<std::path::PathBuf> {
+    const BASE: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28";
+    for run in ["run-03", "run-04", "capacity-recovery-01/offline"] {
+        for role in ["p", "q", "r"] {
+            let root = std::path::Path::new(BASE).join(run).join(role);
+            // Compare the exact path spelling: Path equality also normalizes
+            // dot components, which are not another admitted endpoint name.
+            if endpoint.as_os_str() == root.join("c.sock").as_os_str() {
+                return Ok(root);
+            }
+        }
+    }
+    Err(Error::Context)
+}
+#[cfg(target_os = "linux")]
+fn read_endpoint_authority(path: &std::path::Path) -> Result<Vec<u8>> {
+    use std::{
+        fs::OpenOptions,
+        io::Read,
+        os::unix::fs::{MetadataExt, OpenOptionsExt},
+    };
+    // The profile is explicitly workstation-local. These are Linux's stable
+    // open(2) flags; no new dependency or alternate filesystem authority is used.
+    const O_NOFOLLOW: i32 = 0x20000;
+    const O_NONBLOCK: i32 = 0x800;
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    let owner = unsafe { geteuid() };
+    let canonical = path.canonicalize().map_err(|_| Error::Context)?;
+    need(canonical.as_os_str() == path.as_os_str())?;
+    let before = std::fs::symlink_metadata(path).map_err(|_| Error::Context)?;
+    let valid = |m: &std::fs::Metadata| {
+        m.file_type().is_file()
+            && m.uid() == owner
+            && m.mode() & 0o7777 == 0o600
+            && m.nlink() == 1
+            && m.len() <= 16384
+    };
+    need(valid(&before))?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+        .open(path)
+        .map_err(|_| Error::Context)?;
+    let opened = file.metadata().map_err(|_| Error::Context)?;
+    need(valid(&opened) && before.dev() == opened.dev() && before.ino() == opened.ino())?;
+    let mut bytes = Vec::new();
+    (&file)
+        .take(16385)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Error::Context)?;
+    if bytes.len() > 16384 {
+        return Err(Error::Bounds);
+    }
+    let after = file.metadata().map_err(|_| Error::Context)?;
+    need(
+        valid(&after)
+            && after.dev() == opened.dev()
+            && after.ino() == opened.ino()
+            && after.len() == opened.len()
+            && bytes.len() as u64 == after.len()
+            && after.mtime() == opened.mtime()
+            && after.mtime_nsec() == opened.mtime_nsec()
+            && after.ctime() == opened.ctime()
+            && after.ctime_nsec() == opened.ctime_nsec()
+            && std::fs::symlink_metadata(path)
+                .is_ok_and(|m| valid(&m) && m.dev() == opened.dev() && m.ino() == opened.ino())
+            && path
+                .canonicalize()
+                .is_ok_and(|p| p.as_os_str() == path.as_os_str()),
+    )?;
+    Ok(bytes)
+}
+#[cfg(not(target_os = "linux"))]
+fn read_endpoint_authority(_: &std::path::Path) -> Result<Vec<u8>> {
+    // There is no authorized S28 local endpoint on another operating system.
+    Err(Error::Context)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn endpoint_selection_accepts_only_exact_current_role_socket_names() {
+        let base = std::path::Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28");
+        for run in ["run-03", "run-04", "capacity-recovery-01/offline"] {
+            for role in ["p", "q", "r"] {
+                let root = base.join(run).join(role);
+                assert_eq!(s28_endpoint_root(&root.join("c.sock")).unwrap(), root);
+            }
+        }
+        for tail in [
+            "run-01/p/c.sock",
+            "run-02/p/c.sock",
+            "run-05/p/c.sock",
+            "run-03/s/c.sock",
+            "run-03/p/m.sock",
+            "run-03/p/./c.sock",
+            "run-03/p/../p/c.sock",
+            "capacity-recovery-01/p/c.sock",
+        ] {
+            assert!(verify_s28_endpoint_files(&base.join(tail)).is_err());
+        }
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn endpoint_authority_reads_refuse_links_permissions_and_oversized_files() {
+        use std::{
+            fs::{self, OpenOptions},
+            io::Write,
+            os::unix::fs::{OpenOptionsExt, PermissionsExt},
+        };
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "cec-s28-authority-test-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir(&root).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let file = root.join("authority");
+        let mut out = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&file)
+            .unwrap();
+        out.write_all(b"test DATA").unwrap();
+        drop(out);
+        assert_eq!(read_endpoint_authority(&file).unwrap(), b"test DATA");
+        let linked = root.join("hardlink");
+        fs::hard_link(&file, &linked).unwrap();
+        assert!(read_endpoint_authority(&file).is_err());
+        fs::remove_file(linked).unwrap();
+        let symlink = root.join("symlink");
+        std::os::unix::fs::symlink(&file, &symlink).unwrap();
+        assert!(read_endpoint_authority(&symlink).is_err());
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(read_endpoint_authority(&file).is_err());
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_len(16385)
+            .unwrap();
+        assert!(read_endpoint_authority(&file).is_err());
+        assert!(read_endpoint_authority(&root).is_err());
+    }
+    #[test]
+    fn checked_policy_has_one_fresh_seven_day_origin() {
+        let p = policy_numbers(100).unwrap();
+        assert_eq!(p[3], 604900);
+        assert_eq!(p[2] + p[4], p[3]);
+        assert_eq!(p[9] * 2, p[12]);
+        assert_eq!(p[8], 2500);
+        assert!(p[1] > 0);
+        let next = policy_numbers(101).unwrap();
+        assert_eq!(p[1], next[1]);
+        assert_eq!(next[3], p[3] + 1);
+        assert!(policy_numbers(0).is_err());
+        assert!(policy_numbers(u64::MAX).is_err());
+    }
+    #[test]
+    fn new_archive_parser_requires_original_signed_current_context() {
+        assert!(
+            verify_s28_archive_authority(&[0; 160], b"PNDRS17EN\x01", b"PNDRS19SK\x01", [&[], &[]])
+                .is_err()
+        );
+        let oversized = vec![0; 16385];
+        assert!(verify_s28_archive_authority(&[0; 160], &oversized, &[], [&[], &[]]).is_err());
+    }
+}

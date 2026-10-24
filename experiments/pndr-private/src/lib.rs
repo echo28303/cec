@@ -6,6 +6,11 @@ pub mod nd1;
 pub mod payment_requests;
 pub mod s13_enrollment;
 pub mod s23_enrollment;
+#[path = "../../../crates/cec-core/src/pndr_s28_capacity.rs"]
+pub mod s28_capacity;
+pub use s28_capacity as pndr_s28_capacity;
+#[path = "../../../crates/cec-core/src/pndr_s28_grant.rs"]
+pub mod s28_grant;
 use cec_crypto::PaymentContext;
 use hpke::{
     Deserializable, Kem, OpModeR, OpModeS, Serializable, aead::ChaCha20Poly1305, kdf::HkdfSha256,

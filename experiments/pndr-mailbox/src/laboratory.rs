@@ -29,10 +29,33 @@ pub const PRIVATE_S28: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PN
 /// Current fresh local lifecycle allocation; no historical state is admitted.
 pub fn current_local_root(path: &Path) -> Option<PathBuf> {
     let parent = Path::new(PRIVATE_S28).parent()?;
-    ["run-01", "run-02"]
-        .into_iter()
-        .map(|name| parent.join(name))
-        .find(|root| path.starts_with(root))
+    [
+        "run-01",
+        "run-02",
+        "run-03",
+        "run-04",
+        "capacity-recovery-01/offline",
+    ]
+    .into_iter()
+    .map(|name| parent.join(name))
+    .find(|root| path.starts_with(root))
+}
+pub fn is_s28_capacity_path(path: &Path) -> bool {
+    let parent = Path::new(PRIVATE_S28).parent().expect("fixed root");
+    path.is_absolute()
+        && [
+            parent.join("run-03"),
+            parent.join("run-04"),
+            parent.join("capacity-recovery-01/offline"),
+        ]
+        .iter()
+        .any(|root| path.starts_with(root))
+        && path.components().all(|part| {
+            matches!(
+                part,
+                std::path::Component::Normal(_) | std::path::Component::RootDir
+            )
+        })
 }
 pub fn is_s28_path(path: &Path) -> bool {
     path.is_absolute()
@@ -950,6 +973,9 @@ fn service_policy(
 ) -> Result<a::Policy> {
     // Current local enrollment selects the existing longer finite signed funding
     // horizon; its migration metadata reserve remains unused. Storage caps do not change.
+    if is_s28_capacity_path(root) {
+        return Err(Error::Invalid);
+    } // provisioning supplies fresh clock explicitly
     let s21 = (s13 && is_s21_path(root)) || is_s28_path(root);
     need(!s21 || capacity == v::wire::Capacity::S18LabV1)?;
     need(!s13 || capacity == v::wire::Capacity::Legacy || s21)?;
@@ -973,7 +999,8 @@ fn provision_domain(
     capacity: v::wire::Capacity,
 ) -> Result<Original> {
     inside(root)?;
-    let expanded = capacity == v::wire::Capacity::S18LabV1;
+    let current = capacity == v::wire::Capacity::S28LocalV1;
+    let expanded = capacity != v::wire::Capacity::Legacy;
     need(
         !expanded
             || root.starts_with(PRIVATE_S18_NEXT)
@@ -988,21 +1015,34 @@ fn provision_domain(
     let namespace = random()?;
     let stages = [random()?, random()?, random()?];
     let mut grants = Vec::new();
-    for (slot, stage) in stages.into_iter().enumerate() {
+    let stage_count = if current && delivery_only { 1 } else { 3 };
+    for (slot, stage) in stages[..stage_count].iter().copied().enumerate() {
         grants.push(p::Grant {
             capacity,
             namespace,
             id: stage,
             right: 1,
-            max_object: 65536,
-            max_bytes: if delivery_only {
+            max_object: if current && !delivery_only {
+                capacity.max_object() as u32
+            } else {
+                65536
+            },
+            max_bytes: if current && !delivery_only {
+                match slot {
+                    0 => 384 * 1048576,
+                    1 => 3u64 * 1024 * 1048576,
+                    _ => 640 * 1048576,
+                }
+            } else if delivery_only {
                 3 * 65536
             } else if expanded {
                 if slot == 2 { 1048576 } else { 8 * 1048576 }
             } else {
                 1048576
             },
-            max_objects: if delivery_only {
+            max_objects: if current && !delivery_only {
+                if slot == 2 { 128 } else { 4096 }
+            } else if delivery_only {
                 3
             } else if expanded {
                 if slot == 2 { 16 } else { 128 }
@@ -1017,17 +1057,52 @@ fn provision_domain(
         namespace,
         id: random()?,
         right: 2,
-        max_object: 65536,
-        max_bytes: if expanded { 17 * 1048576 } else { 1048576 },
-        max_objects: if expanded { 256 } else { 64 },
+        max_object: if current && !delivery_only {
+            capacity.max_object() as u32
+        } else {
+            65536
+        },
+        max_bytes: if current && delivery_only {
+            3 * 65536
+        } else if current {
+            4u64 * 1024 * 1024 * 1024
+        } else if expanded {
+            17 * 1048576
+        } else {
+            1048576
+        },
+        max_objects: if current && delivery_only {
+            3
+        } else if current {
+            4096
+        } else if expanded {
+            256
+        } else {
+            64
+        },
         generation: 1,
     });
-    let mut policy = service_policy(root, s13, capacity, random()?, random()?)?;
+    let mut policy = if current {
+        need(is_s28_capacity_path(root))?;
+        {
+            let run = current_local_root(root).ok_or(Error::Denied)?;
+            let path = run.join("funding-origin");
+            if !path.exists() {
+                write(&path, &a::Clock::seconds(clock.as_ref())?.to_be_bytes())?;
+            }
+            let raw = read(&path, 8)?;
+            let origin = u64::from_be_bytes(raw.as_slice().try_into().map_err(|_| Error::Invalid)?);
+            need(origin > 0 && origin <= a::Clock::seconds(clock.as_ref())?)?;
+            a::Policy::s28_local(random()?, random()?, origin)?
+        }
+    } else {
+        service_policy(root, s13, capacity, random()?, random()?)?
+    };
     let s21 = policy.is_s21_laboratory();
-    if !s21 {
+    if !s21 && !current {
         policy.prepaid = if expanded { 32000000 } else { 16000000 };
     }
-    if s13 && !s21 {
+    if s13 && !s21 && !current {
         // Explicit finite operator-sponsored profile. The two possible imports
         // reserve all proof/control bytes through the unchanged policy horizon;
         // legacy S12 funding and all payload/storage quotas are untouched.
@@ -1041,17 +1116,19 @@ fn provision_domain(
             .checked_add(reservation.checked_mul(2).ok_or(Error::Invalid)?)
             .ok_or(Error::Invalid)?;
     }
-    policy.stage_bytes = 524288;
-    policy.lifetime_reservations = if expanded { 160 } else { 128 };
-    policy.protected_sets = 32;
-    policy.protected_members = if expanded { 160 } else { 240 };
-    policy.protected_bytes = if expanded { 10 * 1048576 } else { 3145728 };
-    policy.completion_records = 64;
-    policy.completion_objects = 8;
-    policy.completion_bytes = 524288;
+    if !current {
+        policy.stage_bytes = 524288;
+        policy.lifetime_reservations = if expanded { 160 } else { 128 };
+        policy.protected_sets = 32;
+        policy.protected_members = if expanded { 160 } else { 240 };
+        policy.protected_bytes = if expanded { 10 * 1048576 } else { 3145728 };
+        policy.completion_records = 64;
+        policy.completion_objects = 8;
+        policy.completion_bytes = 524288;
+    }
     let mut fields = Vec::new();
     for right in [1, 2] {
-        for stage in stages {
+        for stage in stages[..stage_count].iter().copied() {
             fields.push(a::PermissionFields {
                 namespace,
                 grant: if right == 1 { stage } else { random()? },
@@ -1069,7 +1146,7 @@ fn provision_domain(
         grant: random()?,
         account: policy.account,
         policy: policy.id,
-        stage: stages[2],
+        stage: stages[stage_count - 1],
         set_request: random()?,
         generation: 1,
         right: 3,
@@ -1079,7 +1156,7 @@ fn provision_domain(
     let lane = j::LaneFields {
         lane: lane_id,
         config: if expanded {
-            v::wire::s18_config_binding(namespace, policy.account, policy.id, lane_id)
+            capacity.config_binding(namespace, policy.account, policy.id, lane_id)
         } else {
             random()?
         },
@@ -1094,8 +1171,14 @@ fn provision_domain(
         network,
         namespace,
         Limits {
-            objects: 256,
-            bytes: if expanded { 17 * 1048576 } else { 4194304 },
+            objects: if current { 4096 } else { 256 },
+            bytes: if current {
+                4u64 * 1024 * 1024 * 1024
+            } else if expanded {
+                17 * 1048576
+            } else {
+                4194304
+            },
         },
         grants,
         policy.clone(),
@@ -1933,6 +2016,7 @@ pub fn schedule_preflight_for_capacity(
     new_reservations: u64,
     capacity: v::wire::Capacity,
 ) -> Result<[u64; 4]> {
+    let expanded = capacity == v::wire::Capacity::S28LocalV1;
     let mut sets = prefix.retained_sets().len() as u64;
     let mut members = 0u64;
     let mut bytes = 0u64;
@@ -1952,7 +2036,15 @@ pub fn schedule_preflight_for_capacity(
             identities.insert((*grant, *request))
                 && !lengths.is_empty()
                 && lengths.len() <= 8
-                && lengths.iter().all(|n| *n > 0 && *n <= 65536),
+                && lengths.iter().all(|n| {
+                    *n > 0
+                        && *n as usize
+                            <= if expanded {
+                                capacity.max_object()
+                            } else {
+                                65536
+                            }
+                }),
         )?;
         if let Some(existing) = prefix.retained_sets().iter().find(|p| {
             p.fields().original_grant == *grant && p.fields().original_request == *request
@@ -1983,29 +2075,41 @@ pub fn schedule_preflight_for_capacity(
         .checked_add(new_reservations)
         .ok_or(Error::Invalid)?;
     need(
-        sets <= 32
-            && members
-                <= if capacity == v::wire::Capacity::S18LabV1 {
-                    160
-                } else {
-                    240
-                }
+        sets <= if expanded {
+            capacity.max_sets() as u64
+        } else {
+            32
+        } && members
+            <= if expanded {
+                capacity.max_members() as u64
+            } else if capacity == v::wire::Capacity::S18LabV1 {
+                160
+            } else {
+                240
+            }
             && bytes
-                <= if capacity == v::wire::Capacity::S18LabV1 {
+                <= if expanded {
+                    v::wire::S28Local::PROTECTED_BYTES
+                } else if capacity == v::wire::Capacity::S18LabV1 {
                     10 * 1048576
                 } else {
                     3145728
                 }
             && reservations
-                <= if capacity == v::wire::Capacity::S18LabV1 {
+                <= if expanded {
+                    capacity.max_members() as u64
+                } else if capacity == v::wire::Capacity::S18LabV1 {
                     160
                 } else {
                     128
                 }
-            && prefix
-                .renewal_count()
-                .checked_add(16)
-                .is_some_and(|n| n <= 64),
+            && prefix.renewal_count().checked_add(16).is_some_and(|n| {
+                n <= if expanded {
+                    capacity.max_catalog_events() as u64
+                } else {
+                    64
+                }
+            }),
     )?;
     Ok([sets, members, bytes, reservations])
 }
@@ -2089,7 +2193,8 @@ pub fn provision_s18_capacity_domain(
     capacity: v::wire::Capacity,
 ) -> Result<Original> {
     need(
-        capacity == v::wire::Capacity::S18LabV1
+        (capacity == v::wire::Capacity::S18LabV1
+            || (capacity == v::wire::Capacity::S28LocalV1 && is_s28_capacity_path(root)))
             && ((root.starts_with(PRIVATE_S18_NEXT)
                 && clock_path.starts_with(PRIVATE_S18_NEXT)
                 && is_s18_path(root)

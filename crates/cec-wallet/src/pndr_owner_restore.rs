@@ -244,12 +244,16 @@ fn discover(endpoint: &Path, pair: &Pair) -> Result<Discovery> {
         pair.capacity,
     ))?);
     let mut r = Reader { raw: &raw, at: 0 };
-    if r.take(10)? != b"PNDRS19RD\x01" {
+    if pair.capacity == cec_core::pndr_publication::Capacity::S28LocalV1 {
+        if r.take(10)? != b"PNDRS19RD\x02" || r.take(32)? != pair.capacity.identity() {
+            return Err(WalletError::Artifact);
+        }
+    } else if r.take(10)? != b"PNDRS19RD\x01" {
         return Err(WalletError::Artifact);
     }
     let current = committed(r.blob(pair.capacity.max_body())?, pair)?;
     let n = usize::from(r.byte()?);
-    if n == 0 || n > 16 {
+    if n == 0 || n > pair.capacity.max_transactions() {
         return Err(WalletError::Limit);
     }
     let mut history = Vec::new();
@@ -258,14 +262,20 @@ fn discover(endpoint: &Path, pair: &Pair) -> Result<Discovery> {
     }
     let mut providers: [Objects; 2] = [Vec::new(), Vec::new()];
     for objects in &mut providers {
-        let n = usize::from(r.byte()?);
+        let n = if pair.capacity == cec_core::pndr_publication::Capacity::S28LocalV1 {
+            usize::from(u16::from_be_bytes(
+                r.take(2)?.try_into().map_err(|_| WalletError::Artifact)?,
+            ))
+        } else {
+            usize::from(r.byte()?)
+        };
         if n == 0 || n > pair.capacity.max_members() {
             return Err(WalletError::Limit);
         }
         for _ in 0..n {
             objects.push((
                 r.take(140)?.try_into().map_err(|_| WalletError::Artifact)?,
-                r.blob(65536)?.to_vec(),
+                r.blob(pair.capacity.max_object())?.to_vec(),
             ));
         }
     }

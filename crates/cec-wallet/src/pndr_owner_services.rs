@@ -29,7 +29,10 @@ use cec_abci::{
     pndr_publication::{Authority, Floor, Transport},
     pndr_transport::{ArchiveCodec, UnixTransport},
 };
-use cec_core::{Id, pndr_publication::Capacity};
+use cec_core::{
+    Id,
+    pndr_publication::{Capacity, S28Local},
+};
 use cec_crypto::pndr_nd1::{self as nd1, Purpose};
 use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256};
@@ -353,6 +356,8 @@ pub(crate) struct ImportedDelivery {
 /// The original enrollment wire authenticates namespace/profile associations;
 /// it does not carry the PUT grants, prepaid balance or outstanding usage.
 pub(crate) struct WorkflowCapacityPreflight {
+    pub(crate) admitted_head: Option<Id>,
+    pub(crate) admission_commitment: Option<Id>,
     pub(crate) native_publications_observed: usize,
     pub(crate) native_publications_planned: usize,
     pub(crate) sender_members_upper: usize,
@@ -364,6 +369,94 @@ pub(crate) struct WorkflowCapacityPreflight {
     pub(crate) service_credit_authorization_verified: bool,
     pub(crate) service_prepaid: [u64; 4],
     pub(crate) service_charge_upper: [u64; 4],
+}
+
+/// Captured only from this wallet's checkpointed outbox and verified head.
+struct RetainedCompletionBinding {
+    transaction: Id,
+    head: Id,
+    digests: [Id; 6],
+}
+
+fn retained_completion_digests(
+    recipient_key: Id,
+    sender_key: Id,
+    frames: &[crate::wallet_store::pndr_send_store::DeliveryFrames],
+) -> Result<[Id; 6]> {
+    if frames.len() != 2 {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    for frame in frames {
+        for (purpose, bytes) in [
+            (Purpose::Note, &frame.note),
+            (Purpose::LaterReference, &frame.reference),
+        ] {
+            if nd1::parse_frame(bytes, purpose)
+                .map_err(|_| WalletError::Artifact)?
+                .policy
+                != nd1::EnvelopePolicy::PaddedV2
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+    }
+    Ok([
+        recipient_key,
+        Sha256::digest(&frames[0].note).into(),
+        Sha256::digest(&frames[0].reference).into(),
+        sender_key,
+        Sha256::digest(&frames[1].note).into(),
+        Sha256::digest(&frames[1].reference).into(),
+    ])
+}
+
+fn capacity_request_prefix(
+    capacity: Capacity,
+    current_local: bool,
+    completion: bool,
+) -> Result<Vec<u8>> {
+    if completion && (capacity != Capacity::S28LocalV1 || !current_local) {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    Ok(if capacity == Capacity::S28LocalV1 {
+        let mut bytes = if completion {
+            b"PNDRCURRENTCAP\x03".to_vec()
+        } else {
+            b"PNDRCURRENTCAP\x02".to_vec()
+        };
+        bytes.extend(capacity.identity());
+        if completion {
+            bytes.push(1);
+        }
+        bytes
+    } else if current_local {
+        b"PNDRCURRENTCAP\x01".to_vec()
+    } else {
+        b"PNDRS25CAP\x01".to_vec()
+    })
+}
+
+/// A delivery cursor names exact catalog DATA, never import authority.
+pub(crate) fn catalog_delivery_cursor(transaction: Id, note: &[u8], reference: &[u8]) -> Vec<u8> {
+    let mut cursor = b"pndr-owner-catalog-v2".to_vec();
+    cursor.extend(transaction);
+    cursor.extend(<Id>::from(Sha256::digest(note)));
+    cursor.extend(<Id>::from(Sha256::digest(reference)));
+    cursor
+}
+
+fn completion_response_header(response: &mut pndr_recovery::Decoder<'_>) -> Result<()> {
+    // These counters describe NEW recipient work, never total retained usage.
+    if response.take(3)? != [1, 0, 0] {
+        return Err(WalletError::Artifact);
+    }
+    Ok(())
+}
+
+fn completion_recipient_usage(objects: u64, sets: u64, bytes: u64, expected_bytes: u64) -> bool {
+    objects == 3
+        && (1..=Capacity::S28LocalV1.max_sets() as u64).contains(&sets)
+        && bytes == expected_bytes
 }
 
 /// Conservative finite service admission for the explicitly selected codec.
@@ -384,21 +477,44 @@ fn current_local_capacity_budget(publications: usize) -> Result<WorkflowCapacity
     )
 }
 
+fn s28_capacity_budget(publications: usize) -> Result<WorkflowCapacityBudget> {
+    capacity_budget_selected(
+        S28Local::SEALED_ARCHIVE_BYTES,
+        publications,
+        S28Local::MAX_PUBLICATIONS,
+        S28Local::ARCHIVE_CHUNK_BYTES as u64,
+        S28Local::CONTROL_SEALED_BYTES as u64,
+    )
+}
+
 pub(crate) fn workflow_capacity_budget(
     codec: ArchiveCodec,
     publications: usize,
 ) -> Result<WorkflowCapacityBudget> {
-    capacity_budget(codec.sealed_stream_limit(), publications, 6)
+    if codec == ArchiveCodec::S28LocalV1 {
+        s28_capacity_budget(publications)
+    } else {
+        capacity_budget(codec.sealed_stream_limit(), publications, 6)
+    }
 }
 fn capacity_budget(
     stream: u64,
     publications: usize,
     maximum: usize,
 ) -> Result<WorkflowCapacityBudget> {
+    capacity_budget_selected(stream, publications, maximum, 65536, 61129)
+}
+fn capacity_budget_selected(
+    stream: u64,
+    publications: usize,
+    maximum: usize,
+    chunk: u64,
+    control: u64,
+) -> Result<WorkflowCapacityBudget> {
     if !(1..=maximum).contains(&publications) {
         return Err(WalletError::Limit);
     }
-    let chunks = stream.div_ceil(65536);
+    let chunks = stream.div_ceil(chunk);
     let members_per_publication = chunks.checked_add(2).ok_or(WalletError::Arithmetic)?;
     let sets_per_publication = chunks
         .checked_add(1)
@@ -422,9 +538,9 @@ fn capacity_budget(
     )
     .map_err(|_| WalletError::Arithmetic)?;
     let sender_bytes_upper = stream
-        .checked_add(5623 + 61129)
+        .checked_add(5623 + control)
         .and_then(|n| n.checked_mul(count))
-        .and_then(|n| n.checked_add(3 * 65536 + 61129))
+        .and_then(|n| n.checked_add(3 * chunk + control))
         .ok_or(WalletError::Arithmetic)?;
     Ok(WorkflowCapacityBudget {
         sender_members_upper,
@@ -541,6 +657,16 @@ impl WorkerPin {
 }
 
 impl PndrOwnerServices {
+    pub(crate) fn send_publication_bound(&self) -> usize {
+        if self.config.archive_codec == ArchiveCodec::S28LocalV1 {
+            S28Local::MAX_SEND_PUBLICATIONS
+        } else {
+            6
+        }
+    }
+    pub(crate) fn bounded_capacity_failures(&self) -> bool {
+        self.config.archive_codec == ArchiveCodec::S28LocalV1
+    }
     pub(crate) fn new(
         config: OwnerServiceConfig,
         genesis: Arc<ApplicationGenesis>,
@@ -647,16 +773,22 @@ impl PndrOwnerServices {
         {
             let parent = Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28");
             let root = plan.path.parent().ok_or(WalletError::Network)?;
-            if !["run-01", "run-02"]
-                .iter()
-                .any(|name| root == parent.join(name))
+            if ![
+                "run-01",
+                "run-02",
+                "run-03",
+                "run-04",
+                "capacity-recovery-01/offline",
+            ]
+            .iter()
+            .any(|name| root == parent.join(name))
                 || plan.path != root.join("provider-setup-plan")
                 || !["p", "q", "r"]
                     .iter()
                     .any(|name| self.config.endpoint_root == root.join(name))
                 || !matches!(
                     self.config.archive_codec,
-                    ArchiveCodec::J5 | ArchiveCodec::J6
+                    ArchiveCodec::J5 | ArchiveCodec::J6 | ArchiveCodec::S28LocalV1
                 )
             {
                 return Err(WalletError::Network);
@@ -666,6 +798,17 @@ impl PndrOwnerServices {
                 .map_err(|_| WalletError::Artifact)?;
             if !raw.starts_with(b"PNDRCURRENTD\x01\x01") {
                 return Err(WalletError::Artifact);
+            }
+            let prospective = ["run-03", "run-04", "capacity-recovery-01/offline"]
+                .iter()
+                .any(|name| root == parent.join(name));
+            if prospective != (self.config.archive_codec == ArchiveCodec::S28LocalV1) {
+                return Err(WalletError::Network);
+            }
+            if prospective {
+                pndr_recovery::verify_s28_endpoint_authority(
+                    &self.config.endpoint_root.join("c.sock"),
+                )?;
             }
             Ok(true)
         }
@@ -715,10 +858,97 @@ impl PndrOwnerServices {
         command: Id,
         remaining_native_publications: usize,
     ) -> Result<WorkflowCapacityPreflight> {
+        self.preflight_workflow(wallet, command, remaining_native_publications, None)
+    }
+
+    /// Admit only the remaining recovery/completion work of an included outbox.
+    /// The provider must verify the exact retained triplets without adding new
+    /// delivery objects or recipient protection sets.
+    pub(crate) fn preflight_retained_completion(
+        &self,
+        wallet: &mut WalletV2,
+        view: &mut VerifiedIncremental,
+        command: Id,
+        remaining_native_publications: usize,
+    ) -> Result<WorkflowCapacityPreflight> {
+        let binding = (|| {
+            if self.config.archive_codec != ArchiveCodec::S28LocalV1
+                || !self.current_local_capacity()?
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            wallet.store.check_joint_selection(view.selection_hash())?;
+            let outbox = wallet
+                .store
+                .pndr_outbox(&command)?
+                .ok_or(WalletError::UnknownOperation)?;
+            if outbox.command != command
+                || !wallet.store.state_data(&outbox.tx)?.is_some_and(|state| {
+                    state.state == crate::wallet_store::CurrentState::Checkpointed
+                })
+                || view
+                    .applied(&outbox.tx)
+                    .map_err(|_| WalletError::History)?
+                    .is_none()
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            let request = wallet
+                .store
+                .pndr_send_request(&command)?
+                .ok_or(WalletError::UnknownOperation)?;
+            if request.command != command {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            let frames = wallet
+                .store
+                .pndr_frames(&command)?
+                .ok_or(WalletError::RecoveryGuarded)?;
+            Ok(RetainedCompletionBinding {
+                transaction: outbox.tx,
+                head: view.selection_hash(),
+                digests: retained_completion_digests(
+                    request.recipient_recovery_locator,
+                    request.sender_recovery_locator,
+                    &frames,
+                )?,
+            })
+        })()
+        .inspect_err(|error| {
+            eprintln!("PNDR_COMPLETION_PREFLIGHT stage=RETAINED_STATE class={error}");
+        })?;
+        let result = self
+            .preflight_workflow(
+                wallet,
+                command,
+                remaining_native_publications,
+                Some(binding),
+            )
+            .inspect_err(|error| {
+                eprintln!("PNDR_COMPLETION_PREFLIGHT stage=CAPACITY_ADMISSION class={error}");
+            })?;
+        wallet.store.check_joint_selection(view.selection_hash())?;
+        Ok(result)
+    }
+
+    fn preflight_workflow(
+        &self,
+        wallet: &mut WalletV2,
+        command: Id,
+        remaining_native_publications: usize,
+        completion: Option<RetainedCompletionBinding>,
+    ) -> Result<WorkflowCapacityPreflight> {
         let current_local = self.current_local_capacity()?;
         let enrollment = self.enrollment()?;
         let (pair, _, _) = guarded(protection::enrollment_context(&enrollment))?;
-        if pair.original != self.original()?.0 || pair.capacity != Capacity::S18LabV1 {
+        let expanded = pair.capacity == Capacity::S28LocalV1;
+        if completion.is_some() && (!expanded || !current_local) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        if pair.original != self.original()?.0
+            || !matches!(pair.capacity, Capacity::S18LabV1 | Capacity::S28LocalV1)
+            || expanded != (self.config.archive_codec == ArchiveCodec::S28LocalV1)
+        {
             return Err(WalletError::RecoveryGuarded);
         }
         let request = wallet
@@ -727,7 +957,12 @@ impl PndrOwnerServices {
             .ok_or(WalletError::UnknownOperation)?;
         if request.completion_reserve < 32768
             || remaining_native_publications == 0
-            || remaining_native_publications > 6
+            || remaining_native_publications
+                > if expanded {
+                    S28Local::MAX_SEND_PUBLICATIONS
+                } else {
+                    6
+                }
         {
             return Err(WalletError::Limit);
         }
@@ -760,7 +995,7 @@ impl PndrOwnerServices {
             pair.capacity,
         ))?);
         let mut decoder = pndr_recovery::Decoder::new(&copies);
-        let count = decoder.take(1)?[0] as usize;
+        let count = inventory_count(&mut decoder, pair.capacity)?;
         if count > pair.capacity.max_members() {
             return Err(WalletError::Limit);
         }
@@ -773,14 +1008,16 @@ impl PndrOwnerServices {
             if kind == 0 {
                 observed = observed.checked_add(1).ok_or(WalletError::Arithmetic)?;
             }
-            decoder.blob(65536)?;
+            decoder.blob(pair.capacity.max_object())?;
         }
         decoder.end()?;
         let planned = observed
             .checked_add(remaining_native_publications)
             .ok_or(WalletError::Arithmetic)?;
         if planned
-            > if current_local {
+            > if expanded {
+                S28Local::MAX_PUBLICATIONS
+            } else if current_local {
                 CURRENT_LOCAL_PUBLICATIONS
             } else {
                 6
@@ -792,7 +1029,9 @@ impl PndrOwnerServices {
             sender_members_upper,
             sender_sets_upper,
             sender_bytes_upper,
-        } = if current_local {
+        } = if expanded {
+            s28_capacity_budget(planned)?
+        } else if current_local {
             current_local_capacity_budget(planned)?
         } else {
             workflow_capacity_budget(self.config.archive_codec, planned)?
@@ -802,16 +1041,18 @@ impl PndrOwnerServices {
             .ok_or(WalletError::Arithmetic)?;
         if sender_members_upper > pair.capacity.max_members()
             || sender_sets_upper > pair.capacity.max_sets()
-            || sender_bytes_upper > 10 * 1024 * 1024
+            || sender_bytes_upper
+                > if expanded {
+                    S28Local::PROTECTED_BYTES
+                } else {
+                    10 * 1024 * 1024
+                }
             || recipient_bytes > 3 * 65536
         {
             return Err(WalletError::Limit);
         }
-        let mut request_body = if current_local {
-            b"PNDRCURRENTCAP\x01".to_vec()
-        } else {
-            b"PNDRS25CAP\x01".to_vec()
-        };
+        let mut request_body =
+            capacity_request_prefix(pair.capacity, current_local, completion.is_some())?;
         request_body.push(
             u8::try_from(if current_local {
                 remaining_native_publications
@@ -832,31 +1073,88 @@ impl PndrOwnerServices {
         );
         request_body.extend(self.config.required_until.to_be_bytes());
         request_body.extend(request.completion_reserve.to_be_bytes());
+        if let Some(binding) = &completion {
+            for digest in binding.digests {
+                request_body.extend(digest);
+            }
+        }
+        let request_binding: Id = Sha256::digest(&request_body).into();
         let response = protection::coordinator_request_for_capacity(
             &self.config.endpoint_root.join("c.sock"),
             35,
             &request_body,
             pair.capacity,
         )
-        .map_err(|_| WalletError::Limit)?;
+        .map_err(|_| {
+            if completion.is_some() {
+                eprintln!(
+                    "PNDR_COMPLETION_PREFLIGHT stage=PROVIDER_CAP_V3 class=REFUSED_OR_TRANSPORT"
+                );
+            }
+            WalletError::Limit
+        })?;
+        let response_binding: Id = Sha256::digest(&response).into();
         let mut response = pndr_recovery::Decoder::new(&response);
-        let tag: &[u8] = if current_local {
+        let tag: &[u8] = if completion.is_some() {
+            b"PNDRCURRENTCAPR\x03"
+        } else if expanded {
+            b"PNDRCURRENTCAPR\x02"
+        } else if current_local {
             b"PNDRCURRENTCAPR\x01"
         } else {
             b"PNDRS25CAPR\x01"
         };
-        if response.take(tag.len())? != tag
-            || response.array::<32>()? != pair.identity().map_err(|_| WalletError::Artifact)?
-            || response.u64()? != now
-            || response.u64()? != self.config.required_until
-        {
+        if response.take(tag.len())? != tag {
+            return Err(WalletError::Artifact);
+        }
+        let mut funding_origin = None;
+        if expanded {
+            if response.array::<32>()? != pair.capacity.identity() {
+                return Err(WalletError::Artifact);
+            }
+            if completion.is_some() {
+                completion_response_header(&mut response)?;
+            }
+            let origin = response.u64()?;
+            if origin
+                .checked_add(S28Local::FUNDED_SECONDS)
+                .and_then(|n| n.checked_sub(1))
+                != Some(self.config.required_until)
+            {
+                return Err(WalletError::Artifact);
+            }
+            funding_origin = Some(origin);
+        }
+        if response.array::<32>()? != pair.identity().map_err(|_| WalletError::Artifact)? {
+            return Err(WalletError::Artifact);
+        }
+        let reported_now = response.u64()?;
+        let actual_now = self.trusted_now()?;
+        if if let Some(origin) = funding_origin {
+            !checked_s28_admission_time(origin, now, reported_now, actual_now)
+        } else {
+            reported_now != now
+        } {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        if response.u64()? != self.config.required_until {
             return Err(WalletError::Artifact);
         }
         if current_local {
             if usize::from(response.take(1)?[0]) != observed
                 || usize::from(response.take(1)?[0]) != remaining_native_publications
-                || u32::from_be_bytes(response.array()?) != CURRENT_LOCAL_STREAM
-                || usize::from(response.take(1)?[0]) != CURRENT_LOCAL_PUBLICATIONS
+                || u32::from_be_bytes(response.array()?)
+                    != if expanded {
+                        S28Local::SEALED_ARCHIVE_BYTES as u32
+                    } else {
+                        CURRENT_LOCAL_STREAM
+                    }
+                || usize::from(response.take(1)?[0])
+                    != if expanded {
+                        S28Local::MAX_PUBLICATIONS
+                    } else {
+                        CURRENT_LOCAL_PUBLICATIONS
+                    }
             {
                 return Err(WalletError::Artifact);
             }
@@ -886,7 +1184,9 @@ impl PndrOwnerServices {
                             3
                         }
                 }
-                || if current_local && sender {
+                || if completion.is_some() && !sender {
+                    !completion_recipient_usage(objects, sets, bytes, recipient_bytes)
+                } else if current_local && sender {
                     sets == 0 || sets > sender_sets_upper as u64
                 } else {
                     sets != if sender { sender_sets_upper as u64 } else { 1 }
@@ -902,7 +1202,41 @@ impl PndrOwnerServices {
             }
         }
         response.end()?;
+        let mut admitted_head = None;
+        let mut admission_commitment = None;
+        if expanded {
+            let authority = self.connect()?;
+            wallet.store.install_s28_capacity(&authority)?;
+            let reserve = wallet
+                .store
+                .prepare_export()?
+                .check_s28_completion_reserve(
+                    S28Local::MAX_SEND_GENERATIONS,
+                    S28Local::MAX_SEND_GENERATIONS * S28Local::GENERATION_GROWTH_OBJECTS,
+                )?;
+            let mut hash = Sha256::new();
+            if let Some(binding) = &completion {
+                if reserve.selected_head != binding.head {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+                hash.update(b"CEC-S28-RETAINED-COMPLETION-ADMISSION-v1\0");
+                hash.update(command);
+                hash.update(binding.transaction);
+                hash.update(binding.head);
+                hash.update(request_binding);
+            } else {
+                hash.update(b"CEC-S28-HEAD-FUNDING-WORKLOAD-ADMISSION-v1\0");
+            }
+            hash.update(pair.identity().map_err(|_| WalletError::Artifact)?);
+            hash.update(response_binding);
+            hash.update(reserve.commitment);
+            hash.update((planned as u64).to_be_bytes());
+            admitted_head = Some(reserve.selected_head);
+            admission_commitment = Some(hash.finalize().into());
+        }
         Ok(WorkflowCapacityPreflight {
+            admitted_head,
+            admission_commitment,
             native_publications_observed: observed,
             native_publications_planned: planned,
             sender_members_upper,
@@ -922,6 +1256,11 @@ impl PndrOwnerServices {
         let (pair, _, _) = guarded(protection::enrollment_context(&enrollment))?;
         if pair.original != self.original()?.0 {
             return Err(WalletError::RecoveryGuarded);
+        }
+        if pair.capacity == Capacity::S28LocalV1 {
+            pndr_recovery::verify_s28_endpoint_authority(
+                &self.config.endpoint_root.join("c.sock"),
+            )?;
         }
         let writer = read(&self.config.writer_context, 40)?;
         if writer.len() != 40 {
@@ -967,6 +1306,9 @@ impl PndrOwnerServices {
         view: &mut VerifiedIncremental,
     ) -> Result<Arc<Authority>> {
         let authority = self.connect()?;
+        if self.config.archive_codec == ArchiveCodec::S28LocalV1 {
+            wallet.store.install_s28_capacity(&authority)?;
+        }
         let root = workspace(&self.config.owner_root, "publication-bootstrap")?;
         let archive = root.join("native.archive");
         pndr_recovery::export_joint(&mut wallet.store, &self.original()?, &archive)?;
@@ -1190,7 +1532,7 @@ impl PndrOwnerServices {
             pair.capacity,
         ))?);
         let mut decoder = pndr_recovery::Decoder::new(&copies);
-        let count = decoder.take(1)?[0] as usize;
+        let count = inventory_count(&mut decoder, pair.capacity)?;
         if count == 0 || count > pair.capacity.max_members() {
             return Err(WalletError::Limit);
         }
@@ -1200,7 +1542,12 @@ impl PndrOwnerServices {
             if kind > 2 {
                 return Err(WalletError::Artifact);
             }
-            inventory.push((kind, decoder.blob(65536)?.to_vec()));
+            let maximum = if pair.capacity == Capacity::S28LocalV1 && kind == 1 {
+                S28Local::ARCHIVE_CHUNK_BYTES
+            } else {
+                pair.capacity.max_object()
+            };
+            inventory.push((kind, decoder.blob(maximum)?.to_vec()));
         }
         decoder.end()?;
         let latest = inventory
@@ -1308,14 +1655,7 @@ impl PndrOwnerServices {
         #[cfg(test)]
         eprintln!("PNDR_PROTECTION_PREPARE obligation");
         guarded(obligation.identity_for_capacity(pair.capacity))?;
-        let mut upload = vec![u8::try_from(objects.len()).map_err(|_| WalletError::Limit)?];
-        let mut slots = [0u8; 2];
-        for (scope, bytes) in &objects {
-            let owner = usize::from(*scope == Scope::Sender);
-            upload.extend([owner as u8, slots[owner]]);
-            slots[owner] = slots[owner].checked_add(1).ok_or(WalletError::Limit)?;
-            blob(&mut upload, bytes)?;
-        }
+        let upload = encode_protection_upload(&objects, pair.capacity)?;
         let source = guarded(protection::SocketProtectionSource::enrolled(
             endpoint.clone(),
             &enrollment,
@@ -1511,7 +1851,14 @@ impl PndrOwnerServices {
         invoke_provider(&self.config.provider_worker, &request_path, &root)?;
         let enrollment = self.enrollment()?;
         let (pair, _, _) = guarded(protection::enrollment_context(&enrollment))?;
-        let bound = 10 + 2 * (1 + pair.capacity.max_members() * (140 + 4 + 65536));
+        let bound = if pair.capacity == Capacity::S28LocalV1 {
+            pndr_recovery::verify_s28_endpoint_authority(
+                &self.config.endpoint_root.join("c.sock"),
+            )?;
+            S28Local::MAX_INVENTORY_BYTES
+        } else {
+            10 + 2 * (1 + pair.capacity.max_members() * (140 + 4 + 65536))
+        };
         let raw = read(&output, bound)?;
         let copies = decode_discovery(&raw, pair.capacity)?;
         if copies[0].len() != copies[1].len()
@@ -1625,27 +1972,58 @@ impl PndrOwnerServices {
         view: &mut VerifiedIncremental,
         deliveries: DiscoveredDeliveries,
     ) -> Result<Vec<ImportedDelivery>> {
+        // Fixed stage labels and WalletError's closed public class only. No
+        // note, transaction, owner path, memo, witness or frame is formatted.
+        macro_rules! import_stage {
+            ($stage:literal, $action:expr) => {
+                $action.inspect_err(|error| {
+                    eprintln!(
+                        concat!("PNDR_OWNER_IMPORT stage=", $stage, " class={}"),
+                        error
+                    );
+                })?
+            };
+        }
         let mut result = Vec::new();
         if let Some(key) = &deliveries.recovered_key {
-            for purpose in [Purpose::Note, Purpose::LaterReference] {
-                wallet.pndr_enroll_delivery(view, &key.grant(purpose))?;
-            }
+            // The enrollment method refreshes this view itself after any
+            // selection change; an exact already-enrolled grant writes nothing.
+            import_stage!(
+                "ENROLL_NOTE",
+                wallet.pndr_enroll_delivery(view, &key.grant(Purpose::Note))
+            );
+            import_stage!(
+                "ENROLL_REFERENCE",
+                wallet.pndr_enroll_delivery(view, &key.grant(Purpose::LaterReference))
+            );
         }
         for (transaction, note, reference, memo) in deliveries.frames {
-            let sequence = wallet.pndr_intake(
-                view,
-                b"pndr-owner-catalog-v1",
-                &note,
-                Some(&reference),
-                &self.envelope,
-            )?;
-            let plan =
-                wallet.pndr_prepare(view, sequence, &self.envelope, &self.genesis.crypto())?;
-            let disposition = wallet.pndr_commit(plan)?;
-            wallet.refresh_view(view)?;
-            let state = wallet.store.pndr_delivery_state(sequence)?;
+            // Re-observation may be nonconsecutive or retain a historical
+            // constant cursor. Reuse only the exact immutable ciphertext pair;
+            // every reuse still runs ordinary authenticated/native preparation.
+            let sequence = match import_stage!(
+                "RETAINED_DELIVERY",
+                wallet.store.pndr_find_delivery(&note, Some(&reference))
+            ) {
+                Some(sequence) => sequence,
+                None => {
+                    let cursor = catalog_delivery_cursor(transaction, &note, &reference);
+                    import_stage!(
+                        "INTAKE",
+                        wallet.pndr_intake(view, &cursor, &note, Some(&reference), &self.envelope)
+                    )
+                }
+            };
+            let plan = import_stage!(
+                "PREPARE",
+                wallet.pndr_prepare(view, sequence, &self.envelope, &self.genesis.crypto())
+            );
+            let disposition = import_stage!("COMMIT", wallet.pndr_commit(plan));
+            import_stage!("REFRESH", wallet.refresh_view(view));
+            let state = import_stage!("DELIVERY_STATE", wallet.store.pndr_delivery_state(sequence));
             let spendable = if disposition == ImportDisposition::Imported {
-                wallet.pndr_eligible(view, state.nullifier.ok_or(WalletError::Artifact)?)?;
+                let nf = import_stage!("NULLIFIER", state.nullifier.ok_or(WalletError::Artifact));
+                import_stage!("ELIGIBILITY", wallet.pndr_eligible(view, nf));
                 true
             } else {
                 false
@@ -1727,23 +2105,133 @@ mod mixed_catalog_tests {
 }
 
 fn decode_discovery(bytes: &[u8], capacity: Capacity) -> Result<[Vec<Vec<u8>>; 2]> {
+    if capacity == Capacity::S28LocalV1 && bytes.len() > S28Local::MAX_INVENTORY_BYTES {
+        return Err(WalletError::Limit);
+    }
     let mut decoder = pndr_recovery::Decoder::new(bytes);
-    if decoder.take(10)? != b"PNDRS17RD\x01" {
+    if decoder.take(10)?
+        != if capacity == Capacity::S28LocalV1 {
+            b"PNDRS17RD\x02"
+        } else {
+            b"PNDRS17RD\x01"
+        }
+    {
         return Err(WalletError::Artifact);
     }
     let mut copies: [Vec<Vec<u8>>; 2] = [Vec::new(), Vec::new()];
     for copy in &mut copies {
-        let count = decoder.take(1)?[0] as usize;
+        let count = if capacity == Capacity::S28LocalV1 {
+            u16::from_be_bytes(decoder.array()?) as usize
+        } else {
+            decoder.take(1)?[0] as usize
+        };
         if count > capacity.max_members() {
             return Err(WalletError::Limit);
         }
         for _ in 0..count {
             decoder.take(140)?;
-            copy.push(decoder.blob(65536)?.to_vec());
+            copy.push(decoder.blob(capacity.max_object())?.to_vec());
         }
     }
     decoder.end()?;
     Ok(copies)
+}
+
+fn encode_protection_upload(objects: &[(Scope, Vec<u8>)], capacity: Capacity) -> Result<Vec<u8>> {
+    let expanded = capacity == Capacity::S28LocalV1;
+    let count_limit = if capacity == Capacity::Legacy {
+        54
+    } else {
+        3 + capacity.max_members()
+    };
+    if objects.is_empty() || objects.len() > count_limit {
+        return Err(WalletError::Limit);
+    }
+    let maximum = if expanded {
+        S28Local::MAX_INVENTORY_BYTES
+    } else {
+        ((3 + capacity.max_members()) * (65536 + 6) + 1).max(8 * 1024 * 1024)
+    };
+    let mut length = if expanded {
+        b"PNDRS28UP\x01".len() + 32 + 4
+    } else {
+        1
+    };
+    let mut slots = [0u32; 2];
+    for (scope, bytes) in objects {
+        let owner = usize::from(*scope == Scope::Sender);
+        let limit = if expanded && owner == 1 {
+            capacity.max_object()
+        } else {
+            65536
+        };
+        if slots[owner] as usize
+            >= if owner == 0 {
+                3
+            } else {
+                capacity.max_members()
+            }
+            || bytes.is_empty()
+            || bytes.len() > limit
+        {
+            return Err(WalletError::Limit);
+        }
+        slots[owner] = slots[owner].checked_add(1).ok_or(WalletError::Limit)?;
+        length = length
+            .checked_add(if expanded { 9 } else { 6 })
+            .and_then(|n| n.checked_add(bytes.len()))
+            .ok_or(WalletError::Limit)?;
+        if length > maximum {
+            return Err(WalletError::Limit);
+        }
+    }
+    let mut upload = Vec::with_capacity(length);
+    if expanded {
+        upload.extend(b"PNDRS28UP\x01");
+        upload.extend(capacity.identity());
+        upload.extend(
+            u32::try_from(objects.len())
+                .map_err(|_| WalletError::Limit)?
+                .to_be_bytes(),
+        );
+    } else {
+        upload.push(u8::try_from(objects.len()).map_err(|_| WalletError::Limit)?);
+    }
+    slots = [0; 2];
+    for (scope, bytes) in objects {
+        let owner = usize::from(*scope == Scope::Sender);
+        upload.push(owner as u8);
+        if expanded {
+            upload.extend(slots[owner].to_be_bytes());
+        } else {
+            upload.push(u8::try_from(slots[owner]).map_err(|_| WalletError::Limit)?);
+        }
+        slots[owner] += 1;
+        blob(&mut upload, bytes)?;
+    }
+    Ok(upload)
+}
+
+fn inventory_count(decoder: &mut pndr_recovery::Decoder<'_>, capacity: Capacity) -> Result<usize> {
+    if capacity == Capacity::S28LocalV1 {
+        if decoder.take(10)? != b"PNDRS28IN\x01" {
+            return Err(WalletError::Artifact);
+        }
+        Ok(u32::from_be_bytes(decoder.array()?) as usize)
+    } else {
+        Ok(usize::from(decoder.take(1)?[0]))
+    }
+}
+
+fn checked_s28_admission_time(origin: u64, requested: u64, reported: u64, observed: u64) -> bool {
+    origin > 0
+        && origin <= requested
+        && requested <= reported
+        && reported <= observed
+        && origin
+            .checked_add(S28Local::FUNDED_SECONDS)
+            .and_then(|n| n.checked_sub(S28Local::MONETARY_ADMISSION_MARGIN))
+            .is_some_and(|cutoff| observed < cutoff)
 }
 
 fn invoke_provider(pin: &WorkerPin, request: &Path, captures: &Path) -> Result<()> {
@@ -1829,6 +2317,101 @@ fn invoke_provider(pin: &WorkerPin, request: &Path, captures: &Path) -> Result<(
 #[cfg(test)]
 mod current_local_capacity_tests {
     use super::*;
+    #[test]
+    fn retained_completion_binds_all_four_padded_frames_and_rejects_partial_or_legacy() {
+        use crate::wallet_store::pndr_send_store::DeliveryFrames;
+        let frame = |purpose, marker| {
+            let mut bytes = nd1::frame_header_for_policy(
+                &[marker; 1120],
+                purpose,
+                nd1::EnvelopePolicy::PaddedV2,
+            )
+            .unwrap();
+            bytes.resize(nd1::PADDED_FRAME_LEN, marker);
+            bytes
+        };
+        let mut frames = vec![
+            DeliveryFrames {
+                note: frame(Purpose::Note, 1),
+                reference: frame(Purpose::LaterReference, 2),
+            },
+            DeliveryFrames {
+                note: frame(Purpose::Note, 3),
+                reference: frame(Purpose::LaterReference, 4),
+            },
+        ];
+        let digests = retained_completion_digests([5; 32], [6; 32], &frames).unwrap();
+        assert_eq!(digests[0], [5; 32]);
+        assert_eq!(digests[3], [6; 32]);
+        for (slot, bytes) in [
+            (1, &frames[0].note),
+            (2, &frames[0].reference),
+            (4, &frames[1].note),
+            (5, &frames[1].reference),
+        ] {
+            assert_eq!(digests[slot], <Id>::from(Sha256::digest(bytes)));
+        }
+        *frames[1].reference.last_mut().unwrap() ^= 1;
+        let changed = retained_completion_digests([5; 32], [6; 32], &frames).unwrap();
+        assert_ne!(digests[5], changed[5]);
+        assert_eq!(&digests[..5], &changed[..5]);
+        assert!(retained_completion_digests([5; 32], [6; 32], &frames[..1]).is_err());
+        let mut legacy = nd1::frame_header(&[0; 1120], Purpose::Note).unwrap();
+        legacy.resize(nd1::EnvelopePolicy::Legacy.frame_len(Purpose::Note), 0);
+        frames[0].note = legacy;
+        assert!(retained_completion_digests([5; 32], [6; 32], &frames).is_err());
+    }
+
+    #[test]
+    fn retained_completion_wire_and_usage_refuse_new_delivery_or_wrong_mode() {
+        let capacity = Capacity::S28LocalV1;
+        let fresh = capacity_request_prefix(capacity, true, false).unwrap();
+        let completion = capacity_request_prefix(capacity, true, true).unwrap();
+        assert_eq!(&fresh[..15], b"PNDRCURRENTCAP\x02");
+        assert_eq!(&completion[..15], b"PNDRCURRENTCAP\x03");
+        assert_eq!(&completion[15..47], &capacity.identity());
+        assert_eq!(completion[47..], [1]);
+        assert!(capacity_request_prefix(Capacity::S18LabV1, true, true).is_err());
+        assert!(capacity_request_prefix(capacity, false, true).is_err());
+        assert!(completion_response_header(&mut pndr_recovery::Decoder::new(&[1, 0, 0])).is_ok());
+        for response in [&[0, 0, 0][..], &[1, 1, 0], &[1, 0, 1], &[1, 0]] {
+            assert!(
+                completion_response_header(&mut pndr_recovery::Decoder::new(response)).is_err()
+            );
+        }
+        assert!(completion_recipient_usage(3, 2, 4200, 4200));
+        for (objects, sets, bytes) in [
+            (2, 2, 4200),
+            (4, 2, 4200),
+            (3, 0, 4200),
+            (3, 401, 4200),
+            (3, 2, 4199),
+            (3, 2, 4201),
+        ] {
+            assert!(!completion_recipient_usage(objects, sets, bytes, 4200));
+        }
+    }
+
+    #[test]
+    fn s28_actual_codec_budget_and_advancing_admission_time_are_bounded() {
+        let budget = workflow_capacity_budget(ArchiveCodec::S28LocalV1, 64).unwrap();
+        assert_eq!(
+            (budget.sender_members_upper, budget.sender_sets_upper),
+            (2436, 386)
+        );
+        assert!(budget.sender_bytes_upper <= S28Local::PROTECTED_BYTES);
+        assert!(workflow_capacity_budget(ArchiveCodec::S28LocalV1, 65).is_err());
+        assert!(checked_s28_admission_time(100, 101, 103, 104));
+        assert!(!checked_s28_admission_time(100, 103, 102, 104));
+        assert!(!checked_s28_admission_time(100, 101, 105, 104));
+        assert!(!checked_s28_admission_time(100, 101, 103, 604900));
+        assert!(!checked_s28_admission_time(
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX
+        ));
+    }
     #[test]
     fn bounded_local_snapshot_envelope_fits_without_expanding_wire_capacity() {
         let local = current_local_capacity_budget(10).unwrap();

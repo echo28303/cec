@@ -57,7 +57,10 @@ impl S25J4Selection {
             &dir.join("native-binding"),
             201,
         )?))?;
-        let archive = l::read(&dir.join("archive"), 4 * 1024 * 1024)?;
+        let archive = l::read(
+            &dir.join("archive"),
+            current_local::raw_limit(driver.sender.pair.capacity),
+        )?;
         let descriptor = l::read(&dir.join("descriptor"), 24576)?;
         l::need(
             binding == self.binding
@@ -473,7 +476,7 @@ impl Driver {
     }
     pub(super) fn native_stream_limit(&self) -> Result<u32> {
         if current_local::upload_only(&self.sender.work, &self.recipient.work) {
-            return Ok(current_local::STREAM_LIMIT);
+            return Ok(current_local::stream_limit(&self.sender.work));
         }
         Ok(
             if s26::j6(&self.sender.work) || self.s25_j6_worker_selected()? {
@@ -582,7 +585,12 @@ impl Driver {
                 l::need(
                     matching.is_none()
                         && l::read(&dir.join("descriptor"), 24576)?.as_slice() == descriptor
-                        && l::read(&dir.join("archive"), 4 * 1024 * 1024)?.as_slice() == archive,
+                        && l::read(
+                            &dir.join("archive"),
+                            current_local::raw_limit(self.sender.pair.capacity),
+                        )?
+                        .as_slice()
+                            == archive,
                 )?;
                 matching = Some(serial);
             }
@@ -631,7 +639,12 @@ impl Driver {
         l::need(
             l::read(&dir.join("native-binding"), 201)?.as_slice() == binding.encode()
                 && l::read(&dir.join("descriptor"), 24576)?.as_slice() == descriptor
-                && l::read(&dir.join("archive"), 4 * 1024 * 1024)?.as_slice() == archive,
+                && l::read(
+                    &dir.join("archive"),
+                    current_local::raw_limit(self.sender.pair.capacity),
+                )?
+                .as_slice()
+                    == archive,
         )?;
         let raw = l::read(&path, self.sender.pair.capacity.max_body())?;
         let retained = v::Transaction::parse(&raw, &self.sender.pair)?;
@@ -865,7 +878,12 @@ impl Driver {
             ],
         )?;
         l::need(
-            l::read(&check.join(archive_name), 4 * 1024 * 1024)?.as_slice() == archive
+            l::read(
+                &check.join(archive_name),
+                current_local::raw_limit(self.sender.pair.capacity),
+            )?
+            .as_slice()
+                == archive
                 && l::read(&check.join(descriptor_name), 24576)?.as_slice() == descriptor,
         )
     }
@@ -1000,7 +1018,10 @@ impl Driver {
             Some(tx)
         };
         let descriptor = l::read(&dir.join("descriptor"), 24576)?;
-        let archive = l::read(&dir.join("archive"), 4 * 1024 * 1024)?;
+        let archive = l::read(
+            &dir.join("archive"),
+            current_local::raw_limit(self.sender.pair.capacity),
+        )?;
         l::need(
             archive.len() as u64 == statement.native.archive_length
                 && p::hash(&archive, &self.sender.m) == statement.native.archive_digest,
@@ -1008,9 +1029,20 @@ impl Driver {
         // Committed hydration must never manufacture missing sealed material.
         // Its absence is incomplete retained DATA, even with a valid decision.
         let capsule = l::read(&dir.join("capsule"), 65536)?;
-        let stream = l::read(&dir.join("stream"), 4 * 1024 * 1024)?;
-        let control = l::read(&dir.join("control"), 65536)?;
-        require_retained_native_requests(dir, 1 + stream.len().div_ceil(65536))?;
+        let stream = l::read(
+            &dir.join("stream"),
+            current_local::sealed_limit(self.sender.pair.capacity),
+        )?;
+        let control = l::read(
+            &dir.join("control"),
+            control_bytes(self.sender.pair.capacity) as usize,
+        )?;
+        require_retained_native_requests(
+            dir,
+            1 + stream
+                .len()
+                .div_ceil(current_local::chunk_bytes(self.sender.pair.capacity)),
+        )?;
         self.prepare_native_archive(dir, &descriptor, &archive)?;
         let intent = l::read(
             &dir.join("intent"),
@@ -1027,7 +1059,11 @@ impl Driver {
         )?;
         self.prepare_native_control(dir, &intent)?;
         let mut blobs = vec![capsule.to_vec()];
-        blobs.extend(stream.chunks(65536).map(|chunk| chunk.to_vec()));
+        blobs.extend(
+            stream
+                .chunks(current_local::chunk_bytes(self.sender.pair.capacity))
+                .map(|chunk| chunk.to_vec()),
+        );
         let mut uploads: [Upload; 2] = std::array::from_fn(|_| Upload {
             members: vec![],
             sets: vec![],

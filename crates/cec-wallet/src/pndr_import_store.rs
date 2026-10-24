@@ -135,6 +135,41 @@ impl WalletStore {
         }
         Ok(data)
     }
+    /// Read-only replay lookup over authenticated retained DATA, in bounded
+    /// pages. Return the earliest exact pair if historical callers retained it
+    /// more than once. A match does not authenticate an envelope or a payment;
+    /// the wallet must still prepare and commit the ordinary checked import.
+    pub(crate) fn pndr_find_delivery(
+        &mut self,
+        frame: &[u8],
+        reference: Option<&[u8]>,
+    ) -> Result<Option<u64>> {
+        self.ensure_committed()?;
+        let delivered = self.pndr_progress()?.delivered;
+        let mut cursor = None;
+        loop {
+            let page =
+                self.engine
+                    .prefix(DELIVERY, cursor.as_ref(), 32, indexed_store::MAX_PAGE_BYTES)?;
+            for (row, raw) in page.rows {
+                let delivery: DeliveryData = decode(&raw)?;
+                if delivery.sequence == 0
+                    || delivery.sequence > delivered
+                    || row != sequence_key(DELIVERY, delivery.sequence)
+                {
+                    return Err(WalletError::Artifact);
+                }
+                if delivery.frame == frame && delivery.reference.as_deref() == reference {
+                    return Ok(Some(delivery.sequence));
+                }
+            }
+            cursor = page.next;
+            if cursor.is_none() {
+                return Ok(None);
+            }
+        }
+    }
+
     pub(crate) fn pndr_delivery_state(&mut self, sequence: u64) -> Result<DeliveryState> {
         self.ensure_committed()?;
         self.required(state_key(sequence)?.as_bytes())
@@ -474,6 +509,113 @@ pub(super) fn fixture_frame(
 mod retention_policy_tests {
     use super::*;
     use cec_crypto::pndr_nd1::{EnvelopePolicy, Purpose};
+    #[test]
+    #[ignore = "S27b fresh scratch and existing genuine offline signed fixture required; DATA retention only"]
+    fn catalog_identity_reuses_legacy_and_nonconsecutive_exact_deliveries() {
+        let fixture = crate::pndr_current_state_tests::load().expect("CATALOG_CURRENT_FIXTURE");
+        let receiver = fixture
+            .fresh("catalog-cursor-replay", 2, 3)
+            .expect("CATALOG_CURRENT_JOINT");
+        let root = receiver.root;
+        let mut store = receiver.wallet.store;
+        drop(receiver.view);
+        let note = fixture_frame(EnvelopePolicy::PaddedV2, Purpose::Note, 1);
+        let reference = fixture_frame(EnvelopePolicy::PaddedV2, Purpose::LaterReference, 2);
+        let second_note = fixture_frame(EnvelopePolicy::PaddedV2, Purpose::Note, 3);
+        let second_reference = fixture_frame(EnvelopePolicy::PaddedV2, Purpose::LaterReference, 4);
+        let legacy = b"pndr-owner-catalog-v1";
+        let first = store
+            .pndr_retain_delivery(legacy, &note, Some(&reference), ImportDisposition::Pending)
+            .unwrap();
+        let first_data = store.pndr_delivery(first).unwrap();
+        // The original defect remains rejected by the strict storage contract.
+        assert!(matches!(
+            store.pndr_retain_delivery(
+                legacy,
+                &second_note,
+                Some(&second_reference),
+                ImportDisposition::Pending,
+            ),
+            Err(WalletError::Artifact)
+        ));
+        let retain_catalog = |store: &mut WalletStore, tx, note: &[u8], reference: &[u8]| {
+            if let Some(sequence) = store.pndr_find_delivery(note, Some(reference))? {
+                return Ok(sequence);
+            }
+            let cursor = crate::pndr_owner_services::catalog_delivery_cursor(tx, note, reference);
+            store.pndr_retain_delivery(&cursor, note, Some(reference), ImportDisposition::Pending)
+        };
+        let second = retain_catalog(&mut store, [2; 32], &second_note, &second_reference).unwrap();
+        assert_eq!((first, second), (1, 2));
+        let generation = store.generation();
+        // Both the old constant-cursor pair and the new stable pair are reused,
+        // even when the legacy pair is no longer the most recent delivery.
+        assert_eq!(
+            retain_catalog(&mut store, [1; 32], &note, &reference).unwrap(),
+            first
+        );
+        assert_eq!(
+            retain_catalog(&mut store, [2; 32], &second_note, &second_reference).unwrap(),
+            second
+        );
+        assert_eq!(store.generation(), generation);
+        assert_eq!(store.pndr_progress().unwrap().delivered, 2);
+        let retained = store.pndr_delivery(first).unwrap();
+        assert_eq!(retained.cursor, first_data.cursor);
+        assert_eq!(retained.frame, first_data.frame);
+        assert_eq!(retained.reference, first_data.reference);
+        assert!(
+            store
+                .pndr_find_delivery(&note, Some(&second_reference))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .pndr_find_delivery(&second_note, Some(&reference))
+                .unwrap()
+                .is_none()
+        );
+        let original_cursor =
+            crate::pndr_owner_services::catalog_delivery_cursor([1; 32], &note, &reference);
+        for cursor in [
+            crate::pndr_owner_services::catalog_delivery_cursor([1; 32], &second_note, &reference),
+            crate::pndr_owner_services::catalog_delivery_cursor([1; 32], &note, &second_reference),
+            crate::pndr_owner_services::catalog_delivery_cursor([2; 32], &note, &reference),
+        ] {
+            assert_ne!(cursor, original_cursor);
+        }
+        let third = retain_catalog(&mut store, [1; 32], &note, &second_reference).unwrap();
+        assert_eq!(third, 3);
+        assert_eq!(
+            retain_catalog(&mut store, [1; 32], &note, &reference).unwrap(),
+            first
+        );
+        assert_eq!(store.pndr_progress().unwrap().delivered, 3);
+        drop(store);
+        let (wallet, view) = crate::pndr_import_history::reopen(
+            &root.join("wallet"),
+            &root.join("keyring"),
+            &fixture.genesis,
+            &root.join("public-pages"),
+        )
+        .expect("CATALOG_CURRENT_REOPEN");
+        let mut store = wallet.store;
+        drop(view);
+        let generation = store.generation();
+        assert_eq!(
+            retain_catalog(&mut store, [1; 32], &note, &reference).unwrap(),
+            first
+        );
+        assert_eq!(
+            retain_catalog(&mut store, [2; 32], &second_note, &second_reference).unwrap(),
+            second
+        );
+        assert_eq!(store.pndr_progress().unwrap().delivered, 3);
+        assert_eq!(store.generation(), generation);
+        assert_eq!(store.pndr_delivery(first).unwrap().cursor, legacy);
+    }
+
     #[test]
     #[ignore = "S27b fresh scratch and existing genuine offline signed fixture required"]
     fn actual_retention_accepts_matched_legacy_and_padded_pairs_and_reopens() {

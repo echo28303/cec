@@ -12,6 +12,8 @@ pub mod pndr_private_routes;
 #[cfg(feature = "pndr-ledger-candidate")]
 pub mod pndr_public_framing;
 pub mod pndr_publication;
+pub use pndr_publication::s28_capacity as pndr_s28_capacity;
+pub mod pndr_s28_grant;
 pub mod pndr_send_protection;
 pub mod pndr_terminal;
 pub mod protocol;

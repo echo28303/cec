@@ -1,6 +1,6 @@
 //! S17 complete two-copy gate. No public Boolean or deserialized status grants
 //! release. Evidence is checked against the immutable independently saved plan.
-use cec_core::pndr_publication::{Capacity, Id, Pair};
+use cec_core::pndr_publication::{Capacity, Id, Pair, S28Local};
 pub use cec_core::pndr_send_protection::{EscapeDecision, EscapeIntent};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -83,14 +83,20 @@ impl Obligation {
             return Err(Error::Incomplete);
         }
         let mut roles = BTreeSet::new();
-        let mut bytes = b"PNDRS17-OBLIGATION\x01".to_vec();
+        let mut bytes = if capacity == Capacity::S28LocalV1 {
+            let mut bytes = b"PNDRS17-OBLIGATION\x02".to_vec();
+            bytes.extend(capacity.identity());
+            bytes
+        } else {
+            b"PNDRS17-OBLIGATION\x01".to_vec()
+        };
         bytes.extend(self.command);
         bytes.extend(self.candidate);
         bytes.extend(self.local_state);
         for (i, n) in self.nodes.iter().enumerate() {
             if n.digest == [0; 32]
                 || n.length == 0
-                || n.length > 65536
+                || n.length as usize > capacity.max_object()
                 || n.generation == 0
                 || n.ancestors.len() > capacity.max_members()
                 || n.ancestors.windows(2).any(|p| p[0] >= p[1])
@@ -113,9 +119,16 @@ impl Obligation {
             bytes.extend(n.digest);
             bytes.extend(n.length.to_be_bytes());
             bytes.extend(n.generation.to_be_bytes());
-            bytes.push(n.ancestors.len() as u8);
-            for a in &n.ancestors {
-                bytes.push(*a as u8)
+            if capacity == Capacity::S28LocalV1 {
+                bytes.extend((n.ancestors.len() as u16).to_be_bytes());
+                for a in &n.ancestors {
+                    bytes.extend((*a as u16).to_be_bytes());
+                }
+            } else {
+                bytes.push(n.ancestors.len() as u8);
+                for a in &n.ancestors {
+                    bytes.push(*a as u8)
+                }
             }
         }
         for role in [Role::Note, Role::FinalReference, Role::RecoveryKey] {
@@ -335,7 +348,7 @@ fn verify_scope(
 ) -> Result<()> {
     let e = &s.enrollment;
     if e.max_events == 0
-        || e.max_events > 256
+        || e.max_events > capacity.max_catalog_events() as u64
         || s.events.len() > e.max_events as usize
         || s.sets.is_empty()
         || s.sets.len() > capacity.max_sets()
@@ -653,6 +666,16 @@ impl<'a> EvidenceReader<'a> {
     fn id(&mut self) -> Result<Id> {
         self.take(32)?.try_into().map_err(|_| Error::Incomplete)
     }
+    fn count(&mut self, capacity: Capacity) -> Result<usize> {
+        if capacity == Capacity::S28LocalV1 {
+            Ok(
+                u16::from_be_bytes(self.take(2)?.try_into().map_err(|_| Error::Incomplete)?)
+                    as usize,
+            )
+        } else {
+            Ok(self.byte()? as usize)
+        }
+    }
     fn number(&mut self) -> Result<u64> {
         Ok(u64::from_be_bytes(
             self.take(8)?.try_into().map_err(|_| Error::Incomplete)?,
@@ -697,8 +720,18 @@ fn decode_evidence(
     if enrollments.len() != 4 {
         return Err(Error::Domain);
     }
+    if pair.capacity == Capacity::S28LocalV1 && raw.len() > S28Local::MAX_INVENTORY_BYTES {
+        return Err(Error::Incomplete);
+    }
     let mut r = EvidenceReader { bytes: raw, at: 0 };
-    r.tag(b"PNDRS17CV\x01")?;
+    if pair.capacity == Capacity::S28LocalV1 {
+        r.tag(b"PNDRS17CV\x02")?;
+        if r.id()? != pair.capacity.identity() {
+            return Err(Error::Domain);
+        }
+    } else {
+        r.tag(b"PNDRS17CV\x01")?;
+    }
     if &Pair::parse_for_capacity(r.blob(4096)?, pair.capacity).map_err(|_| Error::Domain)? != pair {
         return Err(Error::Domain);
     }
@@ -720,14 +753,14 @@ fn decode_evidence(
             let head = r.blob(307)?.to_vec();
             let count =
                 u16::from_be_bytes(r.take(2)?.try_into().map_err(|_| Error::Catalog)?) as usize;
-            if count > 256 {
+            if count > pair.capacity.max_catalog_events() {
                 return Err(Error::Catalog);
             }
             let mut events = Vec::new();
             for _ in 0..count {
                 events.push(r.blob(1619)?.to_vec())
             }
-            let count = r.byte()? as usize;
+            let count = r.count(pair.capacity)?;
             if count > pair.capacity.max_sets() {
                 return Err(Error::Incomplete);
             }
@@ -738,7 +771,7 @@ fn decode_evidence(
                     receipt: r.blob(1619)?.to_vec(),
                 })
             }
-            let count = r.byte()? as usize;
+            let count = r.count(pair.capacity)?;
             if count
                 > if scope == 0 {
                     3
@@ -751,7 +784,7 @@ fn decode_evidence(
             let mut objects = Vec::new();
             for _ in 0..count {
                 let a = r.take(140)?.try_into().map_err(|_| Error::Readback)?;
-                objects.push((a, r.blob(65536)?.to_vec()))
+                objects.push((a, r.blob(pair.capacity.max_object())?.to_vec()))
             }
             scopes.push(ScopeEvidence {
                 scope: if scope == 0 {
@@ -787,7 +820,15 @@ pub(crate) fn coordinator_request_for_capacity(
 ) -> Result<Vec<u8>> {
     use std::os::unix::net::UnixStream;
     cec_abci::pndr_transport::UnixTransport::new(endpoint).map_err(|_| Error::Authority)?;
-    let request_limit = ((3 + capacity.max_members()) * (65536 + 6) + 1).max(8 * 1024 * 1024);
+    if capacity == Capacity::S28LocalV1 {
+        crate::wallet_store::pndr_recovery::verify_s28_endpoint_authority(endpoint)
+            .map_err(|_| Error::Authority)?;
+    }
+    let request_limit = if capacity == Capacity::S28LocalV1 {
+        S28Local::MAX_INVENTORY_BYTES
+    } else {
+        ((3 + capacity.max_members()) * (65536 + 6) + 1).max(8 * 1024 * 1024)
+    };
     if body.len() > request_limit {
         return Err(Error::Incomplete);
     }
@@ -877,7 +918,7 @@ pub(crate) fn coordinator_upload_only(
     body: &[u8],
     capacity: Capacity,
 ) -> Result<()> {
-    if capacity != Capacity::S18LabV1 {
+    if !matches!(capacity, Capacity::S18LabV1 | Capacity::S28LocalV1) {
         return Err(Error::Domain);
     }
     check_upload_only_ack(&coordinator_request_for_capacity(
@@ -889,7 +930,9 @@ fn coordinator_timeout(op: u8, capacity: Capacity) -> std::time::Duration {
     // all read the complete finite provider catalogs/objects through Tor.
     // Keep the established native-publication budget; legacy stays unchanged.
     std::time::Duration::from_secs(
-        if capacity == Capacity::S18LabV1 && matches!(op, 18 | 21 | 32 | 34) {
+        if matches!(capacity, Capacity::S18LabV1 | Capacity::S28LocalV1)
+            && matches!(op, 18 | 21 | 32 | 34)
+        {
             600
         } else {
             120
@@ -990,11 +1033,15 @@ fn coordinator_exchange_with_deadline(
         .read_exact(&mut status)
         .and_then(|_| stream.read_exact(&mut len))
         .map_err(|_| Error::Authority)?;
-    let n = u64::from_be_bytes(len) as usize;
+    let n = usize::try_from(u64::from_be_bytes(len)).map_err(|_| Error::Authority)?;
     // Includes both domains, recipient objects, sender closure, and bounded catalog/set metadata.
-    let response_limit = (2 * (3 + capacity.max_members()) * (65536 + 144)
-        + 4 * (4096 + 256 * 1623 + capacity.max_sets() * 3130))
-        .max(16 * 1024 * 1024);
+    let response_limit = if capacity == Capacity::S28LocalV1 {
+        S28Local::MAX_INVENTORY_BYTES
+    } else {
+        (2 * (3 + capacity.max_members()) * (65536 + 144)
+            + 4 * (4096 + 256 * 1623 + capacity.max_sets() * 3130))
+            .max(16 * 1024 * 1024)
+    };
     if status[0] != 0 || n > response_limit {
         return Err(Error::Authority);
     }
@@ -1222,7 +1269,20 @@ mod evidence_wire_tests {
         assert!(Pair::parse_for_capacity(&encoded_pair, capacity).unwrap() == pair);
         let challenges = [[81; 32], [82; 32], [83; 32], [84; 32]];
         let mut enrollments = Vec::new();
-        let mut raw = b"PNDRS17CV\x01".to_vec();
+        let mut raw = if capacity == Capacity::S28LocalV1 {
+            let mut raw = b"PNDRS17CV\x02".to_vec();
+            raw.extend(capacity.identity());
+            raw
+        } else {
+            b"PNDRS17CV\x01".to_vec()
+        };
+        fn count(raw: &mut Vec<u8>, n: usize, capacity: Capacity) {
+            if capacity == Capacity::S28LocalV1 {
+                raw.extend((n as u16).to_be_bytes());
+            } else {
+                raw.push(n as u8);
+            }
+        }
         fn blob(raw: &mut Vec<u8>, bytes: &[u8]) {
             raw.extend((bytes.len() as u32).to_be_bytes());
             raw.extend(bytes);
@@ -1261,7 +1321,7 @@ mod evidence_wire_tests {
                 raw.extend(challenges[index]);
                 blob(&mut raw, &[0; 307]);
                 raw.extend(0u16.to_be_bytes()); // No catalog events in this decoder-only packet.
-                raw.push(1);
+                count(&mut raw, 1, capacity);
                 let mut body = vec![0; body_length];
                 body[..11].copy_from_slice(b"PNDRS10P\x01\x02\x01");
                 let grant = [91; 32];
@@ -1294,7 +1354,7 @@ mod evidence_wire_tests {
                 let mut receipt = body;
                 receipt.extend([0; 64]); // Deliberately unsigned; verify_scope is not bypassed.
                 blob(&mut raw, &receipt);
-                raw.push(object_counts[scope] as u8);
+                count(&mut raw, object_counts[scope], capacity);
                 for index in 0..object_counts[scope] {
                     let mut association = [0; 140];
                     association[0] = index as u8;
@@ -1308,12 +1368,25 @@ mod evidence_wire_tests {
     }
 
     #[test]
+    fn s28_inventory_envelope_requires_exact_original_profile() {
+        let (mut raw, pair, enrollments, challenges) =
+            packet_for_capacity(1501, Capacity::S28LocalV1, [3, 300]);
+        assert!(decode_evidence(&raw, &pair, &enrollments, &challenges).is_ok());
+        raw[b"PNDRS17CV\x02".len()] ^= 1;
+        assert!(decode_evidence(&raw, &pair, &enrollments, &challenges).is_err());
+        let (raw, _, _, _) = packet_for_capacity(1501, Capacity::S18LabV1, [3, 3]);
+        assert!(decode_evidence(&raw, &pair, &enrollments, &challenges).is_err());
+    }
+
+    #[test]
     fn sender_object_limits_require_original_selected_capacity() {
         for (capacity, count, accepted) in [
             (Capacity::Legacy, 54, true),
             (Capacity::Legacy, 55, false),
             (Capacity::S18LabV1, 160, true),
             (Capacity::S18LabV1, 161, false),
+            (Capacity::S28LocalV1, 2500, true),
+            (Capacity::S28LocalV1, 2501, false),
         ] {
             let (raw, pair, enrollments, challenges) =
                 packet_for_capacity(1501, capacity, [3, count]);

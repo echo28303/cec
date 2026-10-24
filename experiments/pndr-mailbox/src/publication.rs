@@ -34,7 +34,7 @@ pub const GET_ESCAPE: u8 = 12;
 pub const GET_ESCAPE_FOR: u8 = 13;
 pub const HEADER: usize = 416;
 pub const MAX_BODY: usize = 32768;
-pub const MAX_WIRE: usize = 65536;
+pub const MAX_WIRE: usize = wire::S28Local::MAX_BODY_BYTES + HEADER + 4;
 const RECORD_LEN: usize = 243;
 // Explicit S12h laboratory instrumentation. Ordinary builds and unconfigured
 // stores have no pause. The registry lock is never held across the barrier.
@@ -84,6 +84,19 @@ pub fn configure_s12h_prepare_pause(
     );
     Ok(())
 }
+// Lexically owned by publication_audit only. Nothing is stored on Store or
+// survives a write. Bound metadata by the authenticated physical-object quota,
+// never retain a second copy of ciphertext bytes.
+#[derive(Default)]
+struct HistoricalClosureAudit<'a> {
+    protections: Option<super::admission::HistoricalProtectionAudit>,
+    associations: BTreeSet<[u8; 140]>,
+    checked: Option<(
+        &'a super::AuditedAssociations,
+        &'a super::admission::HistoricalProtectionAudit,
+    )>,
+}
+
 #[cfg(any(test, feature = "s12h-coordinator"))]
 impl Store {
     fn s12h_prepare_pause(&self, s: &Statement, peer: Option<&Record>) -> Result<()> {
@@ -492,16 +505,22 @@ impl Observation {
         for r in &self.records {
             blob(&mut v, r.bytes())
         }
-        if v.len() > MAX_BODY {
+        if v.len()
+            > if self.snapshot.starts_with(b"PNDRPUBO\x03") {
+                wire::S28Local::MAX_BODY_BYTES
+            } else {
+                MAX_BODY
+            }
+        {
             return Err(Error::Invalid);
         }
         Ok(v)
     }
     pub fn parse(raw: &[u8], pair: &Pair) -> Result<Self> {
-        let mut c = Cursor::new(raw);
+        let mut c = Cursor::with_capacity(raw, pair.capacity);
         let snapshot = c.blob()?.to_vec();
         let n = c.byte()? as usize;
-        if n > wire::MAX_TRANSACTIONS * 3 {
+        if n > pair.capacity.max_transactions() * 3 {
             return Err(Error::Invalid);
         }
         let mut records = Vec::new();
@@ -520,9 +539,9 @@ impl Store {
         let e = self.enrollment12()?;
         let capacity = self.config.capacity;
         if self.fc()?.policy.capacity != capacity
-            || (capacity == Capacity::S18LabV1
+            || (capacity != Capacity::Legacy
                 && e.lane.config
-                    != wire::s18_config_binding(e.namespace, e.account, e.policy, e.lane.lane))
+                    != capacity.config_binding(e.namespace, e.account, e.policy, e.lane.lane))
         {
             return Err(Error::Denied);
         }
@@ -912,6 +931,85 @@ impl Store {
         }
         Ok((members.len() as u64, total))
     }
+    fn publication_validate_historical_closure(
+        &self,
+        closure: &wire::Closure,
+        audit: &mut HistoricalClosureAudit<'_>,
+    ) -> Result<(u64, u64)> {
+        let e = self.enrollment12()?;
+        let mut members = Vec::new();
+        let mut total = 0u64;
+        for raw in &closure.members {
+            let association = Association::from_wire(raw)?;
+            if let Some((checked, _)) = audit.checked {
+                let (receipt, length) = checked.get(&association.object).ok_or(Error::Denied)?;
+                if Association::from_receipt(receipt) != association
+                    || length != association.length as usize
+                {
+                    return Err(Error::Denied);
+                }
+            } else if !audit.associations.contains(raw) {
+                // Keep the original missing-object class and validation order.
+                if self
+                    .read(
+                        &super::key(b'O', &[&e.namespace, &association.object]),
+                        super::super::protocol::MAX_OBJECT,
+                    )?
+                    .is_none()
+                {
+                    return Err(Error::Denied);
+                }
+                let (receipt, bytes) = self.association(&association.object)?;
+                if Association::from_receipt(&receipt) != association
+                    || bytes.len() != association.length as usize
+                {
+                    return Err(Error::Denied);
+                }
+                if audit.associations.len() >= self.config.limits.objects as usize {
+                    return Err(Error::IntegrityFailure);
+                }
+                audit.associations.insert(*raw);
+            }
+            total = total
+                .checked_add(u64::from(association.length))
+                .ok_or(Error::Invalid)?;
+            members.push(association);
+        }
+        let mut covered = BTreeSet::new();
+        if !closure.sets.is_empty() {
+            let protections = if let Some((_, ledger)) = audit.checked {
+                ledger
+            } else {
+                // Standalone historical validation still reconstructs a fresh
+                // view after object checks; no live caller uses checked reuse.
+                if audit.protections.is_none() {
+                    audit.protections = Some(self.historical_protection_audit()?);
+                }
+                audit.protections.as_ref().ok_or(Error::IntegrityFailure)?
+            };
+            protections.visit(&closure.sets, |protection| {
+                let fields = protection.fields();
+                if fields.namespace != e.namespace
+                    || fields.account != e.account
+                    || fields.policy != e.policy
+                {
+                    return Err(Error::Denied);
+                }
+                for member in &fields.members {
+                    let index = members
+                        .iter()
+                        .position(|known| known == member)
+                        .ok_or(Error::Denied)?;
+                    covered.insert(index);
+                }
+                Ok(())
+            })?;
+        }
+        if covered.len() != members.len() {
+            return Err(Error::Denied);
+        }
+        Ok((members.len() as u64, total))
+    }
     fn publication_charge(s: &Statement, domain: usize) -> Result<u64> {
         let mut n = 1u64
             .checked_add((checked(s.encode())?.len() as u64).div_ceil(1024))
@@ -953,7 +1051,7 @@ impl Store {
         f.members = f.members.checked_add(members).ok_or(Error::Invalid)?;
         f.bytes = f.bytes.checked_add(bytes).ok_or(Error::Invalid)?;
         f.transactions = f.transactions.checked_add(1).ok_or(Error::Invalid)?;
-        if f.transactions > wire::MAX_TRANSACTIONS as u64 {
+        if f.transactions > self.publication_capacity()?.max_transactions() as u64 {
             return Err(Error::Busy);
         }
         self.publication_fund_batch(b, f)?;
@@ -1727,7 +1825,7 @@ impl Store {
         let mut seen = 0;
         while it.valid() && it.key().is_some_and(|k| k.starts_with(&prefix)) {
             seen += 1;
-            if seen > wire::MAX_TRANSACTIONS * 5 {
+            if seen > self.publication_capacity()?.max_transactions() * 5 {
                 return Err(Error::IntegrityFailure);
             }
             let r = checked(Record::parse(
@@ -1744,10 +1842,12 @@ impl Store {
         Ok(rows)
     }
     pub(super) fn publication_key(&self, k: &[u8], v: &[u8]) -> bool {
-        let maximum = self
-            .publication_capacity()
-            .unwrap_or(Capacity::Legacy)
-            .max_statement();
+        // An unreadable or inconsistent original configuration cannot select
+        // either the larger parser or a fallback profile for persisted rows.
+        let Ok(capacity) = self.publication_capacity() else {
+            return false;
+        };
+        let maximum = capacity.max_statement();
         (k.len() >= 34
             && k[1] == 3
             && match k[0] {
@@ -1757,7 +1857,7 @@ impl Store {
                 b'x' => k.len() == 66 && v.len() <= maximum,
                 b'y' => k.len() == 66 && v.len() == RECORD_LEN,
                 b'z' => k.len() == 66 && v.len() == send_wire::RECORD_LEN,
-                b'd' => k.len() == 66 && v.len() <= wire::MAX_TRANSACTIONS * 32,
+                b'd' => k.len() == 66 && v.len() <= capacity.max_transactions() * 32,
                 b't' => k.len() == 66 && v.len() == 184,
                 b'i' => k.len() == 66 && v.len() == 32,
                 _ => false,
@@ -1770,13 +1870,17 @@ impl Store {
                     b'x' => v.len() <= maximum,
                     b'y' => v.len() == RECORD_LEN,
                     b'z' => v.len() == send_wire::RECORD_LEN,
-                    b'd' => v.len() <= wire::MAX_TRANSACTIONS * 32,
+                    b'd' => v.len() <= capacity.max_transactions() * 32,
                     b't' => v.len() == 184,
                     b'i' => v.len() == 32,
                     _ => false,
                 })
     }
-    pub(super) fn publication_audit(&self) -> Result<()> {
+    pub(super) fn publication_audit(
+        &self,
+        ledger: Option<&super::admission::HistoricalProtectionAudit>,
+        associations: &super::AuditedAssociations,
+    ) -> Result<()> {
         if !self.publication_enrolled()? {
             let mut it = self.db.raw_iterator();
             it.seek_to_first();
@@ -1796,8 +1900,12 @@ impl Store {
             expected_keys.insert(FUNDING.to_vec());
         }
         let mut funding = Funding::default();
+        let mut closure_audit = HistoricalClosureAudit {
+            checked: Some((associations, ledger.ok_or(Error::IntegrityFailure)?)),
+            ..HistoricalClosureAudit::default()
+        };
         for scope in self.publication_retained_scopes()? {
-            let (f, keys) = self.publication_audit_scope(&scope)?;
+            let (f, keys) = self.publication_audit_scope(&scope, &mut closure_audit)?;
             funding.spent = funding
                 .spent
                 .checked_add(f.spent)
@@ -1817,7 +1925,7 @@ impl Store {
             expected_keys.extend(keys);
         }
         if funding != self.publication_funding()?
-            || funding.transactions > wire::MAX_TRANSACTIONS as u64
+            || funding.transactions > self.publication_capacity()?.max_transactions() as u64
         {
             return Err(Error::IntegrityFailure);
         }
@@ -1857,7 +1965,7 @@ impl Store {
         let mut it = self.db.raw_iterator();
         it.seek(&prefix);
         while it.valid() && it.key().is_some_and(|k| k.starts_with(&prefix)) {
-            if rows.len() >= wire::MAX_TRANSACTIONS {
+            if rows.len() >= self.publication_capacity()?.max_transactions() {
                 return Err(Error::IntegrityFailure);
             }
             let k = it.key().ok_or(Error::IntegrityFailure)?;
@@ -2076,6 +2184,7 @@ impl Store {
     fn publication_audit_scope(
         &self,
         scope: &PublicationScope,
+        closure_audit: &mut HistoricalClosureAudit<'_>,
     ) -> Result<(Funding, BTreeSet<Vec<u8>>)> {
         let pair = &scope.pair;
         let domain = scope.domain;
@@ -2098,7 +2207,7 @@ impl Store {
         let prefix = scope.row(b't', None);
         it.seek(&prefix);
         while it.valid() && it.key().is_some_and(|k| k.starts_with(&prefix)) {
-            if transactions.len() >= wire::MAX_TRANSACTIONS {
+            if transactions.len() >= self.publication_capacity()?.max_transactions() {
                 return Err(Error::IntegrityFailure);
             }
             let k = it.key().ok_or(Error::IntegrityFailure)?;
@@ -2124,7 +2233,7 @@ impl Store {
                 return Err(Error::IntegrityFailure);
             }
             if prepared {
-                self.publication_validate_closure(&s, domain, false)?;
+                self.publication_validate_historical_closure(&s.closure[domain], closure_audit)?;
             } else if domain != 1 || tx.records[3] == ZERO {
                 return Err(Error::IntegrityFailure);
             }
@@ -2321,7 +2430,7 @@ impl Store {
                 .is_some_and(|key| key.starts_with(&escape_prefix))
         {
             escape_count += 1;
-            if escape_count > wire::MAX_TRANSACTIONS {
+            if escape_count > self.publication_capacity()?.max_transactions() {
                 return Err(Error::IntegrityFailure);
             }
             let key = escaped.key().ok_or(Error::IntegrityFailure)?;
@@ -2372,7 +2481,7 @@ impl Store {
         }
         escaped.status().map_err(|_| Error::IntegrityFailure)?;
         for (key, expected) in escape_indices {
-            let raw = self.required(&key, wire::MAX_TRANSACTIONS * 32)?;
+            let raw = self.required(&key, self.publication_capacity()?.max_transactions() * 32)?;
             if raw.is_empty() || raw.len() % 32 != 0 {
                 return Err(Error::IntegrityFailure);
             }
@@ -2439,7 +2548,7 @@ impl Store {
         let mut lookup = command.to_vec();
         lookup.extend(candidate);
         let key = self.publication_row_key(b'd', &send_wire::digest(&lookup))?;
-        let existing = self.required(&key, wire::MAX_TRANSACTIONS * 32)?;
+        let existing = self.required(&key, self.publication_capacity()?.max_transactions() * 32)?;
         if existing.is_empty() || existing.len() % 32 != 0 {
             return Err(Error::IntegrityFailure);
         }
@@ -2699,7 +2808,7 @@ impl Store {
                 lookup.extend(candidate);
                 let ids = match self.read(
                     &self.publication_row_key(b'd', &send_wire::digest(&lookup))?,
-                    wire::MAX_TRANSACTIONS * 32,
+                    self.publication_capacity()?.max_transactions() * 32,
                 )? {
                     Some(ids) => ids,
                     // Advisory DATA from this audited store point only. It is
@@ -2829,7 +2938,7 @@ impl Store {
             let mut funding = self.publication_funding()?;
             funding.spent = funding.spent.checked_add(2).ok_or(Error::Invalid)?;
             funding.transactions = funding.transactions.checked_add(1).ok_or(Error::Invalid)?;
-            if funding.transactions > wire::MAX_TRANSACTIONS as u64 {
+            if funding.transactions > self.publication_capacity()?.max_transactions() as u64 {
                 return Err(Error::Busy);
             }
             self.publication_fund_batch(&mut batch, funding)?;
@@ -2838,9 +2947,14 @@ impl Store {
             lookup.extend(intent.candidate);
             let lookup_key = self.publication_row_key(b'd', &send_wire::digest(&lookup))?;
             let mut lookup_ids = self
-                .read(&lookup_key, wire::MAX_TRANSACTIONS * 32)?
+                .read(
+                    &lookup_key,
+                    self.publication_capacity()?.max_transactions() * 32,
+                )?
                 .unwrap_or_default();
-            if lookup_ids.len() % 32 != 0 || lookup_ids.len() >= wire::MAX_TRANSACTIONS * 32 {
+            if lookup_ids.len() % 32 != 0
+                || lookup_ids.len() >= self.publication_capacity()?.max_transactions() * 32
+            {
                 return Err(Error::Busy);
             }
             lookup_ids.extend(id);
@@ -2852,5 +2966,369 @@ impl Store {
             self.audit_inner()?;
             Ok(record)
         })())
+    }
+}
+
+#[cfg(test)]
+mod historical_audit_tests {
+    use super::*;
+    use crate::{Metrics, admission as a, catalog as c, metric, protocol as p, store::Limits};
+    use std::{os::unix::fs::DirBuilderExt, path::PathBuf, sync::Arc};
+
+    struct FixedClock;
+    impl a::Clock for FixedClock {
+        fn seconds(&self) -> Result<u64> {
+            Ok(100)
+        }
+    }
+    struct Temp(PathBuf);
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    fn call(
+        store: &Store,
+        permission: &a::Permission,
+        op: u8,
+        request: Id,
+        body: &[u8],
+    ) -> Result<Vec<u8>> {
+        store.handle10(
+            &a::Header10 {
+                op,
+                permission: permission.clone(),
+                request,
+                length: body.len(),
+            },
+            body,
+        )
+    }
+    fn fixture(
+        root: &std::path::Path,
+        metrics: Arc<Metrics>,
+    ) -> Result<(Store, Vec<wire::Closure>, Vec<Vec<u8>>)> {
+        let namespace = [2; 32];
+        let policy = a::Policy::s28_local([3; 32], [4; 32], 100)?;
+        let stage = [5; 32];
+        let sponsor = [6; 32];
+        let grants = vec![
+            p::Grant {
+                capacity: Capacity::S28LocalV1,
+                namespace,
+                id: stage,
+                right: 1,
+                max_object: wire::S28Local::MAX_OBJECT_BYTES as u32,
+                max_bytes: 64 * 1024 * 1024,
+                max_objects: 16,
+                generation: 1,
+            },
+            p::Grant {
+                capacity: Capacity::S28LocalV1,
+                namespace,
+                id: [7; 32],
+                right: 2,
+                max_object: wire::S28Local::MAX_OBJECT_BYTES as u32,
+                max_bytes: 64 * 1024 * 1024,
+                max_objects: 16,
+                generation: 1,
+            },
+        ];
+        let permissions = [
+            (1, stage, [0; 32]),
+            (2, sponsor, [0; 32]),
+            (3, [8; 32], [9; 32]),
+        ]
+        .into_iter()
+        .map(|(right, grant, set_request)| a::PermissionFields {
+            namespace,
+            grant,
+            account: policy.account,
+            policy: policy.id,
+            stage,
+            set_request,
+            generation: 1,
+            right,
+        })
+        .collect();
+        let lane_id = [10; 32];
+        let lane = j::LaneFields {
+            lane: lane_id,
+            config: Capacity::S28LocalV1.config_binding(
+                namespace,
+                policy.account,
+                policy.id,
+                lane_id,
+            ),
+            writer_generation: 1,
+            writer_session: [11; 32],
+            writer_grant: [12; 32],
+            read_grant: [13; 32],
+            recovery_grant: [14; 32],
+        };
+        let (funded, _, _) = Store::provision_journal_service(
+            root,
+            [1; 32],
+            namespace,
+            Limits {
+                objects: 4096,
+                bytes: 4 * 1024 * 1024 * 1024,
+            },
+            grants,
+            policy.clone(),
+            permissions,
+            c::DiscoverFields::new(namespace, [15; 32], [16; 32], 1, 2)?,
+            c::reserved_metadata(&policy)?,
+            lane,
+            Some(&[17; 32]),
+            metrics.clone(),
+        )?;
+        let store = Store::open_with_clock(root, metrics.clone(), Arc::new(FixedClock))?;
+        let reserve = funded
+            .permissions
+            .iter()
+            .find(|p| p.fields().right == 1)
+            .ok_or(Error::Invalid)?;
+        let protect = funded
+            .permissions
+            .iter()
+            .find(|p| p.fields().right == 2)
+            .ok_or(Error::Invalid)?;
+        let mut closures = Vec::new();
+        let mut members = Vec::new();
+        let mut sets = Vec::new();
+        let mut payloads = Vec::new();
+        for index in 0..3u8 {
+            let payload = vec![index + 21; 64];
+            let object = [index + 31; 32];
+            let request = [index + 41; 32];
+            let set = [index + 51; 32];
+            let ticket = call(
+                &store,
+                reserve,
+                1,
+                request,
+                &a::reserve_body(
+                    object,
+                    payload.len() as u32,
+                    p::hash(&payload, &metrics),
+                    140,
+                ),
+            )?;
+            let mut materialize = ticket;
+            materialize.extend(&payload);
+            let receipt = call(&store, reserve, 2, request, &materialize)?;
+            let receipt =
+                p::Receipt::verify(&receipt, &funded.legacy.pin, &namespace, &object, &metrics)?;
+            let member = Association::from_receipt(&receipt);
+            call(
+                &store,
+                protect,
+                3,
+                set,
+                &a::protect_body(policy.max_funded_until, std::slice::from_ref(&member))?,
+            )?;
+            let mut raw = [0; 140];
+            let mut encoded = Vec::new();
+            member.encode(&mut encoded);
+            raw.copy_from_slice(&encoded);
+            members.push(raw);
+            let mut reference = [0; 64];
+            reference[..32].copy_from_slice(&sponsor);
+            reference[32..].copy_from_slice(&set);
+            sets.push(reference);
+            closures.push(wire::Closure {
+                root: raw,
+                members: members.clone(),
+                sets: sets.clone(),
+            });
+            payloads.push(payload);
+        }
+        Ok((store, closures, payloads))
+    }
+    #[test]
+    fn scoped_store_audit_checks_bytes_once_and_rechecks_fresh_corruption() -> Result<()> {
+        let mut suffix = [0; 8];
+        getrandom::fill(&mut suffix).map_err(|_| Error::StorageUnavailable)?;
+        let root = std::env::temp_dir().join(format!(
+            "cec-scoped-audit-{}-{}",
+            std::process::id(),
+            u64::from_be_bytes(suffix)
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .map_err(|_| Error::StorageUnavailable)?;
+        let _temp = Temp(root.clone());
+        let metrics = Arc::new(Metrics::default());
+        let (store, closures, payloads) = fixture(&root.join("namespace"), metrics.clone())?;
+        let _guard = store.write.lock().map_err(|_| Error::StorageUnavailable)?;
+        for _ in 0..2 {
+            let before = metrics.snapshot();
+            store.audit_inner()?;
+            let after = metrics.snapshot();
+            // association() performs the complete receipt/O/I/R/byte check.
+            // A new audit repeats it once per physical object, never zero times.
+            assert_eq!(
+                after[metric::READBACK] - before[metric::READBACK],
+                payloads.len() as u64
+            );
+        }
+        {
+            // Exercise the production seeded historical path with real S10
+            // receipts. Only checked receipt/length metadata is retained.
+            let mut checked = super::super::AuditedAssociations {
+                rows: BTreeMap::new(),
+            };
+            for raw in &closures[2].members {
+                let member = Association::from_wire(raw)?;
+                let (receipt, bytes) = store.association(&member.object)?;
+                checked.rows.insert(member.object, (receipt, bytes.len()));
+            }
+            let ledger = store
+                .admission_audit(&checked)?
+                .ok_or(Error::IntegrityFailure)?;
+            let mut audit = HistoricalClosureAudit {
+                checked: Some((&checked, &ledger)),
+                ..HistoricalClosureAudit::default()
+            };
+            let before = metrics.snapshot();
+            for closure in &closures {
+                let (members, bytes) =
+                    store.publication_validate_historical_closure(closure, &mut audit)?;
+                assert_eq!(members, closure.members.len() as u64);
+                assert_eq!(bytes, members * 64);
+            }
+            let after = metrics.snapshot();
+            for counter in [metric::HASH, metric::VERIFY, metric::LOOKUP] {
+                assert_eq!(after[counter], before[counter]);
+            }
+        }
+        let namespace = store.config.namespace;
+        for key in [
+            super::super::key(b'O', &[&namespace, &[31; 32]]),
+            super::super::key(b'I', &[&namespace, &[31; 32]]),
+            super::super::key(b'R', &[&namespace, &[5; 32], &[41; 32]]),
+            super::super::key(b'P', &[&[6; 32], &[51; 32]]),
+        ] {
+            let original = store.required(&key, wire::S28Local::MAX_OBJECT_BYTES)?;
+            let mut corrupt = original.clone();
+            *corrupt.last_mut().ok_or(Error::Invalid)? ^= 1;
+            let mut batch = WriteBatch::default();
+            batch.put(&key, corrupt);
+            store
+                .db
+                .write_opt(batch, &durability())
+                .map_err(|_| Error::PersistenceUncertain)?;
+            assert!(matches!(store.audit_inner(), Err(Error::IntegrityFailure)));
+            let mut batch = WriteBatch::default();
+            batch.put(&key, original);
+            store
+                .db
+                .write_opt(batch, &durability())
+                .map_err(|_| Error::PersistenceUncertain)?;
+            let before = metrics.snapshot();
+            store.audit_inner()?;
+            let after = metrics.snapshot();
+            assert_eq!(
+                after[metric::READBACK] - before[metric::READBACK],
+                payloads.len() as u64
+            );
+        }
+        Ok(())
+    }
+    #[test]
+    fn cumulative_historical_closures_reuse_one_audit_and_fresh_corruption_refuses() -> Result<()> {
+        let mut suffix = [0; 8];
+        getrandom::fill(&mut suffix).map_err(|_| Error::StorageUnavailable)?;
+        let unique = u64::from_be_bytes(suffix);
+        let root = std::env::temp_dir().join(format!(
+            "cec-historical-audit-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .map_err(|_| Error::StorageUnavailable)?;
+        let _temp = Temp(root.clone());
+        let metrics = Arc::new(Metrics::default());
+        // Provisioning requires an absent namespace beneath an existing
+        // owner-private parent; the temporary parent itself is not a store.
+        let (store, closures, payloads) = fixture(&root.join("namespace"), metrics.clone())?;
+        let _guard = store.write.lock().map_err(|_| Error::StorageUnavailable)?;
+        let before = metrics.snapshot();
+        for closure in &closures {
+            let mut separate = HistoricalClosureAudit::default();
+            store.publication_validate_historical_closure(closure, &mut separate)?;
+        }
+        let separate = metrics.snapshot();
+        let mut shared = HistoricalClosureAudit::default();
+        for closure in &closures {
+            store.publication_validate_historical_closure(closure, &mut shared)?;
+        }
+        let reused = metrics.snapshot();
+        for counter in [metric::HASH, metric::VERIFY, metric::LOOKUP] {
+            assert!(reused[counter] - separate[counter] < separate[counter] - before[counter]);
+        }
+        // Every object is now cached. Repeating cumulative closures must do no
+        // DB lookup, signature check or hash: a full ledger reload would do all.
+        for closure in &closures {
+            store.publication_validate_historical_closure(closure, &mut shared)?;
+        }
+        let repeated = metrics.snapshot();
+        for counter in [metric::HASH, metric::VERIFY, metric::LOOKUP] {
+            assert_eq!(repeated[counter], reused[counter]);
+        }
+        drop(shared);
+        let namespace = store.config.namespace;
+        let object_key = super::super::key(b'O', &[&namespace, &[31; 32]]);
+        let mut corrupted = payloads[0].clone();
+        corrupted[0] ^= 1;
+        let mut batch = WriteBatch::default();
+        batch.put(&object_key, &corrupted);
+        store
+            .db
+            .write_opt(batch, &durability())
+            .map_err(|_| Error::PersistenceUncertain)?;
+        let mut fresh = HistoricalClosureAudit::default();
+        assert!(matches!(
+            store.publication_validate_historical_closure(&closures[2], &mut fresh),
+            Err(Error::IntegrityFailure)
+        ));
+        drop(fresh);
+        let mut batch = WriteBatch::default();
+        batch.put(&object_key, &payloads[0]);
+        let protection_key = super::super::key(b'P', &[&[6; 32], &[51; 32]]);
+        let original = store.required(&protection_key, a::MAX_PROTECTED)?;
+        let mut corrupted = original.clone();
+        *corrupted.last_mut().ok_or(Error::Invalid)? ^= 1;
+        batch.put(&protection_key, &corrupted);
+        store
+            .db
+            .write_opt(batch, &durability())
+            .map_err(|_| Error::PersistenceUncertain)?;
+        assert!(
+            store
+                .publication_validate_historical_closure(
+                    &closures[2],
+                    &mut HistoricalClosureAudit::default()
+                )
+                .is_err()
+        );
+        let mut batch = WriteBatch::default();
+        batch.put(&protection_key, &original);
+        batch.delete(&object_key);
+        store
+            .db
+            .write_opt(batch, &durability())
+            .map_err(|_| Error::PersistenceUncertain)?;
+        assert!(matches!(
+            store.publication_validate_historical_closure(
+                &closures[2],
+                &mut HistoricalClosureAudit::default()
+            ),
+            Err(Error::Denied)
+        ));
+        Ok(())
     }
 }

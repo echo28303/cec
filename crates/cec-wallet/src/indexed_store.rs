@@ -8,6 +8,7 @@ use cec_abci::{
     incremental::CompletedReplay,
     joint_head::{Context as JointContext, OpenedJointHead, RootedPrivateSelection},
 };
+use cec_core::pndr_publication::{Capacity as PublicationCapacity, S28Local};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -127,6 +128,7 @@ struct InitializationStage {
 
 #[derive(Clone)]
 struct ExportSelection {
+    capacity: PublicationCapacity,
     selected_head: Vec<u8>,
     metadata_objects: Vec<(Hash, Vec<u8>)>,
 }
@@ -159,7 +161,65 @@ pub(crate) struct ExportReport {
     pub selection_hash: Hash,
     pub work: Work,
 }
+/// Exact selected snapshot DATA plus a finite caller-supplied completion plan.
+/// No provider credit or financial authorization is created by this arithmetic.
+pub(crate) struct S28ArchiveBudget {
+    pub selected_head: Hash,
+    pub generation: u64,
+    pub usage: ArchiveExportUsage,
+    pub reserved_ciphertext_bytes: u64,
+    pub reserved_objects: u64,
+    pub reserved_generations: u64,
+    pub commitment: Hash,
+}
 impl FrozenExport {
+    /// The stage table must independently justify remaining generations. The
+    /// object reserve must cover their authenticated per-generation maximum;
+    /// every later selection still checks its exact byte and object growth.
+    pub(crate) fn check_s28_completion_reserve(
+        &mut self,
+        remaining_generations: u64,
+        remaining_objects: u64,
+    ) -> Result<S28ArchiveBudget> {
+        if self.reader.export_capacity() != PublicationCapacity::S28LocalV1 {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let usage = self.reader.count_export(s28_export_limits())?;
+        let growth = remaining_generations
+            .checked_mul(S28Local::GENERATION_GROWTH_BYTES)
+            .ok_or(WalletError::Limit)?;
+        check_s28_reserve(
+            self.generation(),
+            usage,
+            remaining_generations,
+            remaining_objects,
+        )?;
+        let mut hash = Sha256::new();
+        hash.update(b"CEC-S28-EXACT-ANCESTRY-RESERVE-v1\0");
+        hash.update(S28Local::identity());
+        hash.update(self.selection_hash);
+        for n in [
+            self.generation(),
+            usage.archive_bytes,
+            usage.ciphertext_ancestry_bytes,
+            usage.seen_files,
+            remaining_generations,
+            remaining_objects,
+            growth,
+        ] {
+            hash.update(n.to_le_bytes());
+        }
+        hash.update(usage.stream_sha256);
+        Ok(S28ArchiveBudget {
+            selected_head: self.selection_hash,
+            generation: self.generation(),
+            usage,
+            reserved_ciphertext_bytes: growth,
+            reserved_objects: remaining_objects,
+            reserved_generations: remaining_generations,
+            commitment: hash.finalize().into(),
+        })
+    }
     #[cfg(all(test, feature = "pndr-local-network-candidate"))]
     pub(crate) fn terminal_financial_projection(
         self,
@@ -207,9 +267,14 @@ impl FrozenExport {
         crate::wallet_store::pndr_recovery::retained_parent_projections_from_data(reader, command)
     }
     pub(crate) fn check_archive_binding(&mut self, digest: Hash, length: u64) -> Result<()> {
+        let bound = if self.reader.export_capacity() == PublicationCapacity::S28LocalV1 {
+            S28Local::RAW_ARCHIVE_BYTES
+        } else {
+            4 * 1024 * 1024
+        };
         let usage = self.reader.count_export(ArchiveExportLimits {
-            max_archive_bytes: 4 * 1024 * 1024,
-            max_seen_files: 4 * 1024 * 1024 / 36,
+            max_archive_bytes: bound,
+            max_seen_files: bound / 36,
         })?;
         if usage.stream_sha256 != digest || usage.archive_bytes != length {
             return Err(WalletError::JournalRollback);
@@ -510,8 +575,76 @@ pub struct ArchiveExportLimits {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ArchiveExportUsage {
     pub archive_bytes: u64,
+    /// Unique retained ciphertext frames only. The three public metadata
+    /// objects, archive head/anchor and trailer do not create dedup marks.
     pub seen_files: u64,
     pub stream_sha256: Hash,
+    /// Sum of unique retained ciphertext lengths plus each 36-byte frame.
+    pub ciphertext_ancestry_bytes: u64,
+}
+fn s28_export_limits() -> ArchiveExportLimits {
+    ArchiveExportLimits {
+        max_archive_bytes: S28Local::RAW_ARCHIVE_BYTES,
+        max_seen_files: S28Local::MAX_EXPORT_MARKS as u64,
+    }
+}
+fn check_s28_reserve(
+    generation: u64,
+    usage: ArchiveExportUsage,
+    generations: u64,
+    objects: u64,
+) -> Result<()> {
+    let growth = generations
+        .checked_mul(S28Local::GENERATION_GROWTH_BYTES)
+        .ok_or(WalletError::Limit)?;
+    let object_growth = generations
+        .checked_mul(S28Local::GENERATION_GROWTH_OBJECTS)
+        .ok_or(WalletError::Limit)?;
+    if objects < object_growth
+        || generation
+            .checked_add(generations)
+            .ok_or(WalletError::Limit)?
+            >= S28Local::MAX_PRIVATE_GENERATIONS as u64
+        || usage
+            .ciphertext_ancestry_bytes
+            .checked_add(growth)
+            .ok_or(WalletError::Limit)?
+            > S28Local::CIPHERTEXT_ANCESTRY_BYTES
+        || usage
+            .seen_files
+            .checked_add(objects)
+            .ok_or(WalletError::Limit)?
+            > S28Local::MAX_EXPORT_MARKS as u64
+        || usage.archive_bytes > S28Local::RAW_ARCHIVE_BYTES
+    {
+        return Err(WalletError::Limit);
+    }
+    Ok(())
+}
+
+fn check_s28_initial_usage(usage: ArchiveExportUsage) -> Result<()> {
+    if usage.ciphertext_ancestry_bytes > S28Local::INITIAL_CIPHERTEXT_BYTES
+        || usage.seen_files > S28Local::INITIAL_CIPHERTEXT_OBJECTS
+    {
+        return Err(WalletError::Limit);
+    }
+    Ok(())
+}
+
+fn check_s28_generation_growth(
+    before_bytes: u64,
+    after_bytes: u64,
+    new_objects: u64,
+) -> Result<()> {
+    if after_bytes
+        .checked_sub(before_bytes)
+        .ok_or(WalletError::JournalRollback)?
+        > S28Local::GENERATION_GROWTH_BYTES
+        || new_objects > S28Local::GENERATION_GROWTH_OBJECTS
+    {
+        return Err(WalletError::Limit);
+    }
+    Ok(())
 }
 /// Opaque source-bound plan; only the maintained count pass constructs it.
 pub(crate) struct PreparedNativeExport {
@@ -536,6 +669,10 @@ impl PreparedNativeExport {
         hash.update(self.frozen.reader.anchor.generation.to_le_bytes());
         hash.update(self.usage.archive_bytes.to_le_bytes());
         hash.update(self.usage.seen_files.to_le_bytes());
+        if self.frozen.reader.export_capacity() == PublicationCapacity::S28LocalV1 {
+            hash.update(S28Local::identity());
+            hash.update(self.usage.ciphertext_ancestry_bytes.to_le_bytes());
+        }
         hash.update(self.usage.stream_sha256);
         self.parent_binding.commitment(&mut hash);
         for path in [&self.destination, &self.temporary, &self.marker] {
@@ -682,6 +819,8 @@ struct ExportStream {
     seen: BTreeSet<Hash>,
     limits: ArchiveExportLimits,
     seen_files: u64,
+    ancestry_bytes: u64,
+    max_ancestry_bytes: u64,
     bytes: u64,
     hash: Sha256,
 }
@@ -693,6 +832,8 @@ impl ExportStream {
             seen: BTreeSet::new(),
             limits,
             seen_files: 0,
+            ancestry_bytes: 0,
+            max_ancestry_bytes: u64::MAX,
             bytes: 0,
             hash: Sha256::new(),
         }
@@ -704,6 +845,8 @@ impl ExportStream {
             seen: BTreeSet::new(),
             limits,
             seen_files: 0,
+            ancestry_bytes: 0,
+            max_ancestry_bytes: u64::MAX,
             bytes: 0,
             hash: Sha256::new(),
         }
@@ -713,7 +856,38 @@ impl ExportStream {
             archive_bytes: self.bytes,
             seen_files: self.seen_files,
             stream_sha256: self.hash.clone().finalize().into(),
+            ciphertext_ancestry_bytes: self.ancestry_bytes,
         }
+    }
+    fn select_capacity(&mut self, capacity: PublicationCapacity, generation: u64) -> Result<()> {
+        if capacity == PublicationCapacity::S28LocalV1 {
+            // Generation zero is retained too. This is a count of complete
+            // private generations, never a pruning or ancestry omission rule.
+            if generation >= S28Local::MAX_PRIVATE_GENERATIONS as u64 {
+                return Err(WalletError::Limit);
+            }
+            self.limits.max_archive_bytes = self
+                .limits
+                .max_archive_bytes
+                .min(S28Local::RAW_ARCHIVE_BYTES);
+            self.limits.max_seen_files = self
+                .limits
+                .max_seen_files
+                .min(S28Local::MAX_EXPORT_MARKS as u64);
+            self.max_ancestry_bytes = S28Local::CIPHERTEXT_ANCESTRY_BYTES;
+        }
+        Ok(())
+    }
+    fn account_frame(&mut self, ciphertext_length: usize) -> Result<()> {
+        let next = (ciphertext_length as u64)
+            .checked_add(36)
+            .and_then(|frame| self.ancestry_bytes.checked_add(frame))
+            .ok_or(WalletError::Limit)?;
+        if next > self.max_ancestry_bytes {
+            return Err(WalletError::Limit);
+        }
+        self.ancestry_bytes = next;
+        Ok(())
     }
     fn first_visit(&mut self, hash: Hash) -> Result<bool> {
         if let Some(writer) = &mut self.writer {
@@ -835,6 +1009,7 @@ pub struct IndexedStore {
     joint: Option<OpenedJointHead>,
     native_publication_budget: Option<cec_ledger::page_store::PublicationBudget>,
     export_snapshot: Option<ExportSelection>,
+    s28_capacity_installed: bool,
     export_control: Option<(Arc<AtomicBool>, Instant)>,
     exact_history_resume: Option<RetainedHistoryCandidate>,
     history_overlay: Option<Arc<cec_abci::joint_head::RecoveryReadLease>>,
@@ -901,6 +1076,7 @@ impl IndexedStore {
             identity,
             joint: Some(head),
             native_publication_budget: None,
+            s28_capacity_installed: false,
             export_snapshot: None,
             export_control: None,
             exact_history_resume: None,
@@ -930,6 +1106,9 @@ impl IndexedStore {
             return Err(WalletError::JournalRollback);
         }
         store.load_joint_manifest()?;
+        if store.export_capacity() == PublicationCapacity::S28LocalV1 {
+            store.audit_s28_retained_growth()?;
+        }
         Ok(store)
     }
 
@@ -963,6 +1142,7 @@ impl IndexedStore {
             identity,
             joint: Some(head),
             native_publication_budget: None,
+            s28_capacity_installed: false,
             export_snapshot: None,
             export_control: None,
             exact_history_resume: None,
@@ -1112,6 +1292,180 @@ impl IndexedStore {
     pub(crate) fn joint_head(&self) -> Result<&OpenedJointHead> {
         self.joint.as_ref().ok_or(WalletError::NotSynchronized)
     }
+    /// Install the prospective envelope only from the independently connected
+    /// original authority. This does not enroll/promote the local native head.
+    pub(crate) fn install_s28_capacity(
+        &mut self,
+        authority: &cec_abci::pndr_publication::Authority,
+    ) -> Result<()> {
+        // Capacity installation selects read/export bounds only. An interrupted
+        // first publication must export its exact guarded head for the normal
+        // bootstrap retry; ordinary mutations still require check_native_writable.
+        self.check_current()?;
+        let head = self.joint_head()?;
+        authority
+            .check_native_context(head.expected_context(), self.anchor.wallet)
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        if authority.capacity() != PublicationCapacity::S28LocalV1 {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        if head.replay_height().map_err(joint_error)? > S28Local::MAX_NATIVE_HEIGHT {
+            return Err(WalletError::Limit);
+        }
+        let enrolled = head.publication_capacity() == PublicationCapacity::S28LocalV1;
+        if enrolled {
+            self.audit_s28_retained_growth()?;
+        } else if !self.s28_capacity_installed {
+            let mut snapshot = self.prepare_export()?;
+            let usage = snapshot.reader.count_export(s28_export_limits())?;
+            if self.anchor.generation >= S28Local::MAX_PRIVATE_GENERATIONS as u64 {
+                return Err(WalletError::Limit);
+            }
+            check_s28_initial_usage(usage)?;
+        }
+        self.s28_capacity_installed = true;
+        Ok(())
+    }
+
+    /// Verify the finite bound on reopen without treating a grown archive as a
+    /// fresh initial archive. A retained prefix of at most 4MiB and 16384
+    /// ciphertext objects is an initial allowance; subsequent complete
+    /// generations add at most 256KiB and 512 unique ciphertext objects each.
+    fn audit_s28_retained_growth(&mut self) -> Result<()> {
+        if self.anchor.generation >= S28Local::MAX_PRIVATE_GENERATIONS as u64 {
+            return Err(WalletError::Limit);
+        }
+        let mut manifests = Vec::new();
+        let mut next = Some(self.anchor.manifest);
+        let mut expected = self.anchor.generation;
+        while let Some(hash) = next {
+            let Object::Manifest {
+                generation,
+                previous,
+                root,
+                metadata,
+            } = self.read_object(hash)?
+            else {
+                return Err(WalletError::Artifact);
+            };
+            if generation != expected
+                || metadata.len() > MAX_METADATA
+                || (generation == 0) != previous.is_none()
+            {
+                return Err(WalletError::Artifact);
+            }
+            manifests.push((hash, root));
+            next = previous;
+            expected = expected.saturating_sub(1);
+        }
+        let mut seen = BTreeSet::new();
+        let mut total = 0u64;
+        for (manifest, root) in manifests.into_iter().rev() {
+            let before = total;
+            let before_objects = seen.len() as u64;
+            let mut pending = vec![(manifest, 0usize)];
+            if let Some(root) = root {
+                self.load_page(&root)?;
+                pending.push((root.hash, 0));
+            }
+            while let Some((hash, depth)) = pending.pop() {
+                self.check_export_control()?;
+                if depth > MAX_DEPTH {
+                    return Err(WalletError::Limit);
+                }
+                if seen.contains(&hash) {
+                    continue;
+                }
+                if seen.len() >= S28Local::MAX_EXPORT_MARKS {
+                    return Err(WalletError::Limit);
+                }
+                seen.insert(hash);
+                let cipher = self.read_cipher(hash)?;
+                total = total
+                    .checked_add(cipher.len() as u64)
+                    .and_then(|v| v.checked_add(36))
+                    .ok_or(WalletError::Limit)?;
+                if total > S28Local::CIPHERTEXT_ANCESTRY_BYTES {
+                    return Err(WalletError::Limit);
+                }
+                match self.decode_object(&cipher)? {
+                    Object::Manifest { .. } => {
+                        if hash != manifest {
+                            return Err(WalletError::Artifact);
+                        }
+                    }
+                    Object::Branch { children } => {
+                        validate_branch(&children)?;
+                        for child in children {
+                            self.load_page(&child)?;
+                            pending.push((child.hash, depth + 1));
+                        }
+                    }
+                    Object::Leaf { rows } => {
+                        validate_leaf(&rows)?;
+                        for row in rows {
+                            self.read_record(&row)?;
+                            pending.push((row.record, depth + 1));
+                        }
+                    }
+                    Object::Record { key, value } => {
+                        check_key(&key)?;
+                        if value.len() > MAX_VALUE {
+                            return Err(WalletError::Limit);
+                        }
+                    }
+                }
+            }
+            if total > S28Local::INITIAL_CIPHERTEXT_BYTES
+                || seen.len() as u64 > S28Local::INITIAL_CIPHERTEXT_OBJECTS
+            {
+                check_s28_generation_growth(before, total, seen.len() as u64 - before_objects)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_s28_candidate_growth(
+        &self,
+        anchor: &Anchor,
+        root: Option<Reference>,
+        metadata: Zeroizing<Vec<u8>>,
+    ) -> Result<()> {
+        let head = self.joint_head()?;
+        let private = head.private_selection().map_err(joint_error)?;
+        let source_anchor = Anchor {
+            schema: SCHEMA.into(),
+            wallet: private.wallet,
+            context: context_digest(&private.context)?,
+            generation: private.generation,
+            manifest: private.manifest_cipher_sha,
+        };
+        let selection = ExportSelection {
+            capacity: PublicationCapacity::S28LocalV1,
+            selected_head: head.selected_head_bytes().map_err(joint_error)?,
+            metadata_objects: head.selected_backup_objects().map_err(joint_error)?,
+        };
+        let mut parent = self.history_comparison_reader(
+            source_anchor,
+            None,
+            Zeroizing::new(Vec::new()),
+            selection.clone(),
+        );
+        parent.load_joint_manifest()?;
+        let (before, old_objects) = parent.count_export_inventory(s28_export_limits())?;
+        let mut candidate =
+            self.history_comparison_reader(anchor.clone(), root, metadata, selection);
+        let (after, new_objects) = candidate.count_export_inventory(s28_export_limits())?;
+        if !old_objects.is_subset(&new_objects) {
+            return Err(WalletError::Limit);
+        }
+        let added_objects = new_objects.difference(&old_objects).count() as u64;
+        check_s28_generation_growth(
+            before.ciphertext_ancestry_bytes,
+            after.ciphertext_ancestry_bytes,
+            added_objects,
+        )
+    }
     pub(crate) fn check_native_writable(&mut self) -> Result<()> {
         self.check_current()?;
         if self.export_snapshot.is_some() {
@@ -1133,6 +1487,9 @@ impl IndexedStore {
             .ok_or(WalletError::NotSynchronized)?
             .activate_publication(authority)
             .map_err(joint_error)?;
+        if self.export_capacity() == PublicationCapacity::S28LocalV1 {
+            self.audit_s28_retained_growth()?;
+        }
         self.check_current()
     }
     #[cfg(feature = "pndr-recovery-candidate")]
@@ -1142,6 +1499,9 @@ impl IndexedStore {
         archive: Vec<u8>,
     ) -> Result<()> {
         self.check_current()?;
+        if authority.capacity() == PublicationCapacity::S28LocalV1 {
+            self.install_s28_capacity(&authority)?;
+        }
         self.joint
             .as_mut()
             .ok_or(WalletError::NotSynchronized)?
@@ -1691,7 +2051,9 @@ impl IndexedStore {
                 identity: identity.clone(),
                 joint: None,
                 native_publication_budget: None,
+                s28_capacity_installed: false,
                 export_snapshot: Some(ExportSelection {
+                    capacity: data.capacity,
                     selected_head: data.selected_head,
                     metadata_objects: data.metadata_objects,
                 }),
@@ -1797,6 +2159,7 @@ impl IndexedStore {
         let head = self.joint_head()?;
         let selected_head = head.selected_head_bytes().map_err(joint_error)?;
         let metadata_objects = head.selected_backup_objects().map_err(joint_error)?;
+        let capacity = self.export_capacity();
         let selection_hash = digest(&selected_head);
         if head.selection_hash().map_err(joint_error)? != selection_hash {
             return Err(WalletError::JournalRollback);
@@ -1809,7 +2172,9 @@ impl IndexedStore {
                 identity: self.identity.clone(),
                 joint: None,
                 native_publication_budget: None,
+                s28_capacity_installed: false,
                 export_snapshot: Some(ExportSelection {
+                    capacity,
                     selected_head,
                     metadata_objects,
                 }),
@@ -1856,7 +2221,9 @@ impl IndexedStore {
             identity: self.identity.clone(),
             joint: None,
             native_publication_budget: None,
+            s28_capacity_installed: false,
             export_snapshot: Some(ExportSelection {
+                capacity: self.export_capacity(),
                 selected_head: prepared.head_bytes().to_vec(),
                 metadata_objects: prepared.metadata_objects().to_vec(),
             }),
@@ -1955,6 +2322,7 @@ impl IndexedStore {
             return Err(WalletError::Busy);
         }
         let head = self.joint_head()?;
+        let capacity = self.export_capacity();
         let (selected_head, private, metadata_objects) = head
             .retained_private_backup(selected)
             .map_err(joint_error)?;
@@ -1977,7 +2345,9 @@ impl IndexedStore {
             identity: self.identity.clone(),
             joint: None,
             native_publication_budget: None,
+            s28_capacity_installed: false,
             export_snapshot: Some(ExportSelection {
+                capacity,
                 selected_head,
                 metadata_objects,
             }),
@@ -2102,6 +2472,7 @@ impl IndexedStore {
             identity: self.identity.clone(),
             joint: None,
             native_publication_budget: None,
+            s28_capacity_installed: false,
             export_snapshot: Some(selection),
             export_control: self.export_control.clone(),
             exact_history_resume: None,
@@ -2409,18 +2780,36 @@ impl IndexedStore {
         Ok(())
     }
 
+    fn export_capacity(&self) -> PublicationCapacity {
+        if self.s28_capacity_installed {
+            return PublicationCapacity::S28LocalV1;
+        }
+        self.export_snapshot
+            .as_ref()
+            .map(|s| s.capacity)
+            .or_else(|| self.joint.as_ref().map(|h| h.publication_capacity()))
+            .unwrap_or(PublicationCapacity::Legacy)
+    }
+
     fn count_export(&mut self, limits: ArchiveExportLimits) -> Result<ArchiveExportUsage> {
+        Ok(self.count_export_inventory(limits)?.0)
+    }
+    fn count_export_inventory(
+        &mut self,
+        limits: ArchiveExportLimits,
+    ) -> Result<(ArchiveExportUsage, BTreeSet<Hash>)> {
         self.check_current()?;
         let mut output = ExportStream::count(limits);
         self.stream_export(&mut output)?;
         self.check_current()?;
-        Ok(output.usage())
+        Ok((output.usage(), output.seen))
     }
     fn stream_export(&mut self, output: &mut ExportStream) -> Result<Option<Vec<u8>>> {
         let selection = if let Some(snapshot) = &self.export_snapshot {
             Some(snapshot.clone())
         } else if let Some(head) = self.joint.as_ref() {
             Some(ExportSelection {
+                capacity: self.export_capacity(),
                 selected_head: head.selected_head_bytes().map_err(joint_error)?,
                 metadata_objects: head.selected_backup_objects().map_err(joint_error)?,
             })
@@ -2428,6 +2817,7 @@ impl IndexedStore {
             return Err(WalletError::Permissions);
         };
         let selected = if let Some(selection) = selection {
+            output.select_capacity(selection.capacity, self.anchor.generation)?;
             let selected = selection.selected_head;
             output
                 .write_all(JOINT_EXPORT)
@@ -2452,10 +2842,7 @@ impl IndexedStore {
             return Err(WalletError::Permissions);
         };
         let head = encode_anchor(&self.anchor)?;
-        output
-            .write_all(&(head.len() as u32).to_le_bytes())
-            .and_then(|_| output.write_all(&head))
-            .map_err(|_| WalletError::Io)?;
+        write_bounded_bytes(output, &head, 2048)?;
         #[cfg(test)]
         let mut first_written_frame = true;
         let mut pending = vec![(self.anchor.manifest, 0usize)];
@@ -2467,7 +2854,18 @@ impl IndexedStore {
             if !output.first_visit(hash)? {
                 continue;
             }
+            // The retained immutable file's bounded length is available before
+            // allocating its ciphertext buffer. Refuse the frame first; still
+            // hash/check the actual bytes and length after the read.
+            let framed_length = fs::symlink_metadata(self.path(hash))
+                .map_err(|_| WalletError::Io)?
+                .len();
+            output
+                .account_frame(usize::try_from(framed_length).map_err(|_| WalletError::Limit)?)?;
             let ciphertext = self.read_cipher(hash)?;
+            if ciphertext.len() as u64 != framed_length {
+                return Err(WalletError::Artifact);
+            }
             let object = self.decode_object(&ciphertext)?;
             match object {
                 Object::Manifest {
@@ -3595,6 +3993,14 @@ impl Transaction<'_> {
                 .checked_add(1)
                 .ok_or(WalletError::Limit)?
         };
+        if self.store.export_capacity() == PublicationCapacity::S28LocalV1
+            && (generation >= S28Local::MAX_PRIVATE_GENERATIONS as u64
+                || completed
+                    .as_ref()
+                    .is_some_and(|c| c.height() > S28Local::MAX_NATIVE_HEIGHT))
+        {
+            return Err(WalletError::Limit);
+        }
         let previous = if staged {
             self.store.staging_parent
         } else {
@@ -3629,6 +4035,13 @@ impl Transaction<'_> {
             manifest,
             ..self.store.anchor.clone()
         };
+        if self.store.export_capacity() == PublicationCapacity::S28LocalV1 {
+            self.store.check_s28_candidate_growth(
+                &anchor,
+                self.root.clone(),
+                self.metadata.clone(),
+            )?;
+        }
         let len = self.store.read_cipher(manifest)?.len() as u64;
         #[cfg(test)]
         self.store.trip(Failpoint::ManifestDurable)?;
@@ -3834,6 +4247,13 @@ impl Transaction<'_> {
             "RETAINED_EQUALITY",
             IndexedStore::same_history_effects(&mut retained_here, &mut target.reader),
         )?;
+        if self.store.export_capacity() == PublicationCapacity::S28LocalV1 {
+            self.store.check_s28_candidate_growth(
+                &anchor,
+                target_root.clone(),
+                target_metadata.clone(),
+            )?;
+        }
         let head = self
             .store
             .joint
@@ -4833,6 +5253,221 @@ fn random_name() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn s28_exact_framed_ancestry_and_finite_completion_reserve() {
+        let mut output = ExportStream::count(s28_export_limits());
+        output
+            .select_capacity(PublicationCapacity::S28LocalV1, 95)
+            .unwrap();
+        output
+            .account_frame((S28Local::CIPHERTEXT_ANCESTRY_BYTES - 36) as usize)
+            .unwrap();
+        assert_eq!(
+            output.usage().ciphertext_ancestry_bytes,
+            S28Local::CIPHERTEXT_ANCESTRY_BYTES
+        );
+        assert!(matches!(output.account_frame(0), Err(WalletError::Limit)));
+        assert_eq!(
+            output.usage().ciphertext_ancestry_bytes,
+            S28Local::CIPHERTEXT_ANCESTRY_BYTES
+        );
+        let usage = ArchiveExportUsage {
+            archive_bytes: S28Local::RAW_ARCHIVE_BYTES,
+            seen_files: S28Local::MAX_EXPORT_MARKS as u64,
+            stream_sha256: [1; 32],
+            ciphertext_ancestry_bytes: S28Local::CIPHERTEXT_ANCESTRY_BYTES,
+        };
+        assert!(check_s28_reserve(95, usage, 0, 0).is_ok());
+        assert!(matches!(
+            check_s28_reserve(95, usage, 1, 0),
+            Err(WalletError::Limit)
+        ));
+        assert!(matches!(
+            check_s28_reserve(95, usage, 0, 1),
+            Err(WalletError::Limit)
+        ));
+        assert!(matches!(
+            check_s28_reserve(0, usage, u64::MAX, 0),
+            Err(WalletError::Limit)
+        ));
+        let initial = ArchiveExportUsage {
+            archive_bytes: S28Local::INITIAL_CIPHERTEXT_BYTES + 4096,
+            seen_files: S28Local::INITIAL_CIPHERTEXT_OBJECTS,
+            stream_sha256: [2; 32],
+            ciphertext_ancestry_bytes: S28Local::INITIAL_CIPHERTEXT_BYTES,
+        };
+        assert!(check_s28_initial_usage(initial).is_ok());
+        assert!(matches!(
+            check_s28_initial_usage(ArchiveExportUsage {
+                seen_files: initial.seen_files + 1,
+                ..initial
+            }),
+            Err(WalletError::Limit)
+        ));
+        assert!(
+            check_s28_generation_growth(
+                4096,
+                4096 + S28Local::GENERATION_GROWTH_BYTES,
+                S28Local::GENERATION_GROWTH_OBJECTS,
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            check_s28_generation_growth(4096, 4096, S28Local::GENERATION_GROWTH_OBJECTS + 1),
+            Err(WalletError::Limit)
+        ));
+        assert!(matches!(
+            check_s28_generation_growth(4096, 4096 + S28Local::GENERATION_GROWTH_BYTES + 1, 0),
+            Err(WalletError::Limit)
+        ));
+        let send_objects = S28Local::MAX_SEND_GENERATIONS * S28Local::GENERATION_GROWTH_OBJECTS;
+        assert!(
+            check_s28_reserve(0, initial, S28Local::MAX_SEND_GENERATIONS, send_objects).is_ok()
+        );
+        assert!(matches!(
+            check_s28_reserve(0, initial, S28Local::MAX_SEND_GENERATIONS, send_objects - 1),
+            Err(WalletError::Limit)
+        ));
+        let overhead =
+            JOINT_EXPORT.len() as u64 + 4 + 4096 + 4 + 3 * (32 + 4 + 1024 * 1024) + 4 + 2048 + 36;
+        assert!(S28Local::CIPHERTEXT_ANCESTRY_BYTES + overhead < S28Local::RAW_ARCHIVE_BYTES);
+        assert!(
+            S28Local::INITIAL_CIPHERTEXT_BYTES
+                + S28Local::MAX_PRIVATE_GENERATIONS as u64 * S28Local::GENERATION_GROWTH_BYTES
+                <= S28Local::CIPHERTEXT_ANCESTRY_BYTES
+        );
+        assert_eq!(
+            S28Local::INITIAL_CIPHERTEXT_OBJECTS
+                + S28Local::MAX_PRIVATE_GENERATIONS as u64 * S28Local::GENERATION_GROWTH_OBJECTS,
+            S28Local::MAX_EXPORT_MARKS as u64
+        );
+        let mut legacy = ExportStream::count(ArchiveExportLimits {
+            max_archive_bytes: u64::MAX,
+            max_seen_files: u64::MAX,
+        });
+        legacy
+            .select_capacity(PublicationCapacity::Legacy, u64::MAX)
+            .unwrap();
+        legacy
+            .account_frame(S28Local::CIPHERTEXT_ANCESTRY_BYTES as usize)
+            .unwrap();
+        assert!(matches!(
+            output.select_capacity(PublicationCapacity::S28LocalV1, 96),
+            Err(WalletError::Limit)
+        ));
+    }
+
+    #[test]
+    fn s28_real_ciphertext_walker_retains_replaced_roots_and_deduplicates() {
+        let directory = fixture();
+        make_dir(&directory.join("objects")).unwrap();
+        let mut store = IndexedStore {
+            keyring: directory.clone(),
+            directory: directory.clone(),
+            identity: x25519::Identity::generate(),
+            joint: None,
+            native_publication_budget: None,
+            s28_capacity_installed: false,
+            export_snapshot: Some(ExportSelection {
+                capacity: PublicationCapacity::S28LocalV1,
+                selected_head: b"synthetic private-store unit-test DATA".to_vec(),
+                metadata_objects: (0u8..3)
+                    .map(|v| {
+                        let b = vec![v];
+                        (digest(&b), b)
+                    })
+                    .collect(),
+            }),
+            export_control: None,
+            exact_history_resume: None,
+            history_overlay: None,
+            maintenance_space: Arc::new(Mutex::new(0)),
+            initializing: false,
+            staging_source: None,
+            staging_parent: None,
+            staging_generation: None,
+            anchor: Anchor {
+                schema: SCHEMA.into(),
+                wallet: [1; 32],
+                context: [2; 32],
+                generation: 0,
+                manifest: [0; 32],
+            },
+            root: None,
+            metadata: Zeroizing::new(Vec::new()),
+            poisoned: false,
+            work: Work::default(),
+            failpoint: None,
+            fixture_export_hook: None,
+        };
+        let mut previous = None;
+        let mut expected_objects = BTreeSet::new();
+        for generation in 0..2 {
+            let key = b"p/same-key".to_vec();
+            let record = store
+                .write_object(Object::Record {
+                    key: key.clone(),
+                    value: vec![generation as u8; 256],
+                })
+                .unwrap();
+            let leaf = store
+                .write_object(Object::Leaf {
+                    rows: vec![Row {
+                        key: key.clone(),
+                        record,
+                    }],
+                })
+                .unwrap();
+            let root = Reference {
+                hash: leaf,
+                min: key.clone(),
+                max: key,
+                count: 1,
+            };
+            let manifest = store
+                .write_object(Object::Manifest {
+                    generation,
+                    previous,
+                    root: Some(root.clone()),
+                    metadata: Vec::new(),
+                })
+                .unwrap();
+            expected_objects.extend([record, leaf, manifest]);
+            store.anchor.generation = generation;
+            store.anchor.manifest = manifest;
+            store.root = Some(root);
+            previous = Some(manifest);
+        }
+        let (usage, seen) = store.count_export_inventory(s28_export_limits()).unwrap();
+        assert_eq!(store.count(), 1);
+        assert_eq!(seen, expected_objects);
+        assert_eq!(usage.seen_files, 6);
+        let framed = seen
+            .iter()
+            .map(|h| store.read_cipher(*h).unwrap().len() as u64 + 36)
+            .sum::<u64>();
+        assert_eq!(usage.ciphertext_ancestry_bytes, framed);
+        store.audit_s28_retained_growth().unwrap();
+        // Reusing the exact old root in generation two must not recount its
+        // record/leaf; every immutable manifest remains a distinct frame.
+        let manifest = store
+            .write_object(Object::Manifest {
+                generation: 2,
+                previous,
+                root: store.root.clone(),
+                metadata: Vec::new(),
+            })
+            .unwrap();
+        store.anchor.generation = 2;
+        store.anchor.manifest = manifest;
+        let next = store.count_export(s28_export_limits()).unwrap();
+        assert_eq!(next.seen_files, 7);
+        assert_eq!(
+            next.ciphertext_ancestry_bytes - framed,
+            store.read_cipher(manifest).unwrap().len() as u64 + 36
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
     fn fixture() -> PathBuf {
         let root = std::env::temp_dir().join(format!("cec-llwr-store-{}", random_name().unwrap()));
         make_dir(&root).unwrap();

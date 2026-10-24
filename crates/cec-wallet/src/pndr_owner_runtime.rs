@@ -222,6 +222,7 @@ pub enum ArchiveCodecSettings {
     J4,
     J5,
     J6,
+    S28LocalV1,
 }
 impl From<ArchiveCodecSettings> for cec_abci::pndr_transport::ArchiveCodec {
     fn from(value: ArchiveCodecSettings) -> Self {
@@ -230,6 +231,7 @@ impl From<ArchiveCodecSettings> for cec_abci::pndr_transport::ArchiveCodec {
             ArchiveCodecSettings::J4 => Self::J4,
             ArchiveCodecSettings::J5 => Self::J5,
             ArchiveCodecSettings::J6 => Self::J6,
+            ArchiveCodecSettings::S28LocalV1 => Self::S28LocalV1,
         }
     }
 }

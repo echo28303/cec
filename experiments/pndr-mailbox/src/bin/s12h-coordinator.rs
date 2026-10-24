@@ -463,7 +463,10 @@ impl Coordinator {
         l::need(self.local.is_none())?;
         let dir = self.work.join("recovered");
         let current = v::Transaction::parse(
-            &l::read(&dir.join("current-transaction"), 32768)?,
+            &l::read(
+                &dir.join("current-transaction"),
+                self.pair.capacity.max_body(),
+            )?,
             &self.pair,
         )?;
         certificate(&self.pair, &current)?;
@@ -1828,7 +1831,10 @@ impl Coordinator {
         l::need(saved.kind == w::FENCE && saved.pair == checked(self.pair.identity())?)?;
         let recovered = self.work.join("recovered");
         let base = v::Transaction::parse(
-            &l::read(&recovered.join("current-transaction"), 32768)?,
+            &l::read(
+                &recovered.join("current-transaction"),
+                self.pair.capacity.max_body(),
+            )?,
             &self.pair,
         )?;
         certificate(&self.pair, &base)?;
@@ -2405,7 +2411,15 @@ impl Coordinator {
         } else {
             80
         };
-        let until = if let Some(context) = &self.s13 {
+        let until = if l::is_s28_capacity_path(&self.work) {
+            s17::current_local::retention_until(
+                &self.work,
+                dir,
+                i,
+                batch,
+                now.checked_add(duration).ok_or(Error::Invalid)?,
+            )?
+        } else if let Some(context) = &self.s13 {
             l::need(context.retention_until > now && context.retention_until <= 1000)?;
             context.retention_until
         } else {
@@ -3415,7 +3429,7 @@ fn decode_association(raw: &[u8; 140]) -> Result<a::Association> {
         request: r.array()?,
     };
     r.end()?;
-    l::need(a.length > 0 && a.length <= 65536 && a.generation > 0)?;
+    l::need(a.length > 0 && a.length as usize <= p::MAX_OBJECT && a.generation > 0)?;
     Ok(a)
 }
 fn cap_fields(

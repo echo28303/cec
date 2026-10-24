@@ -13,7 +13,7 @@ pub const REQUEST_FIXED: usize = 304;
 pub const RECEIPT_BODY: usize = 254;
 pub const RECEIPT_LEN: usize = 318;
 pub const RESPONSE_FIXED: usize = 43;
-pub const MAX_OBJECT: usize = 65536;
+pub const MAX_OBJECT: usize = super::publication::wire::S28Local::MAX_OBJECT_BYTES;
 pub const MAX_REQUEST: usize = REQUEST_FIXED + MAX_OBJECT;
 pub const MAX_RESPONSE: usize = RESPONSE_FIXED + RECEIPT_LEN + MAX_OBJECT;
 
@@ -90,6 +90,7 @@ impl ServiceSigner {
         let mut raw = Zeroizing::new(match grant.capacity {
             Capacity::Legacy => b"PNDRS09C\x01".to_vec(),
             Capacity::S18LabV1 => b"PNDRS09C\x02".to_vec(),
+            Capacity::S28LocalV1 => b"PNDRS09C\x03".to_vec(),
         });
         raw.extend_from_slice(&self.pin.network);
         raw.extend_from_slice(&self.pin.service);
@@ -140,12 +141,13 @@ impl Grant {
             (Capacity::Legacy, _) => (64, 1048576),
             (Capacity::S18LabV1, 1) => (128, 8 * 1048576),
             (Capacity::S18LabV1, 2) => (256, 17 * 1048576),
+            (Capacity::S28LocalV1, 1 | 2) => (4096, 4u64 * 1024 * 1024 * 1024),
             _ => return Err(Error::Invalid),
         };
         if !matches!(self.right, 1 | 2)
             || self.generation == 0
             || self.max_object == 0
-            || self.max_object as usize > MAX_OBJECT
+            || self.max_object as usize > self.capacity.max_object()
             || self.max_objects == 0
             || self.max_objects > max_objects
             || self.max_bytes == 0
@@ -186,6 +188,7 @@ impl Capability {
         let capacity = match &raw[..9] {
             b"PNDRS09C\x01" => Capacity::Legacy,
             b"PNDRS09C\x02" => Capacity::S18LabV1,
+            b"PNDRS09C\x03" => Capacity::S28LocalV1,
             _ => return Err(Error::Denied),
         };
         if raw[9..41] != pin.network || raw[41..73] != pin.service {
@@ -354,7 +357,8 @@ pub fn request(
     object: Id,
     bytes: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>> {
-    if bytes.len() > MAX_OBJECT {
+    if bytes.len() > cap.grant.capacity.max_object() || bytes.len() > cap.grant.max_object as usize
+    {
         return Err(Error::Invalid);
     }
     let mut v = Zeroizing::new(Vec::with_capacity(4 + REQUEST_FIXED + bytes.len()));

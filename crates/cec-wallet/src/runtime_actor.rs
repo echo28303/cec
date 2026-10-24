@@ -530,6 +530,8 @@ enum LateReadKey {
     Status,
     #[cfg(feature = "pndr-send-candidate")]
     OutgoingQuery(String),
+    #[cfg(feature = "pndr-send-candidate")]
+    Discover(u16),
 }
 impl LateReadKey {
     fn command(command: &TypedRuntimeCommand) -> Option<Self> {
@@ -540,6 +542,12 @@ impl LateReadKey {
                 operation: crate::pndr_api::Command::Query { command_id },
             } if crate::pndr_api::hex_id(command_id, 32) => {
                 Some(Self::OutgoingQuery(command_id.clone()))
+            }
+            #[cfg(feature = "pndr-send-candidate")]
+            TypedRuntimeCommand::ContactPayment {
+                operation: crate::pndr_api::Command::Discover { limit },
+            } if *limit > 0 && *limit <= crate::pndr_api::MAX_ACTIVITY => {
+                Some(Self::Discover(*limit))
             }
             _ => None,
         }
@@ -564,6 +572,19 @@ impl LateObservation {
                     return None;
                 }
                 expected.payload = Some(payload.clone());
+            }
+            #[cfg(feature = "pndr-send-candidate")]
+            LateReadKey::Discover(limit) => {
+                use crate::pndr_api::{Command, Response};
+                let discovery = response.contact_payment.as_ref()?;
+                if !matches!(discovery, Response::Discovery { .. })
+                    || !discovery.valid_for(&Command::Discover { limit: *limit })
+                {
+                    return None;
+                }
+                // Completed counts are informational only. No current head,
+                // command identity or authority-bearing response is retained.
+                expected.contact_payment = Some(discovery.clone());
             }
             #[cfg(feature = "pndr-send-candidate")]
             LateReadKey::OutgoingQuery(command) => {
@@ -1414,6 +1435,10 @@ mod late_read_tests {
         entered: SyncSender<()>,
         release: Receiver<()>,
         applied: SyncSender<()>,
+        #[cfg(feature = "pndr-send-candidate")]
+        completed_discovery: Option<(u16, u16)>,
+        #[cfg(feature = "pndr-send-candidate")]
+        discovery_passes: Arc<AtomicUsize>,
     }
     fn status(generation: u64) -> RuntimeResponse {
         let mut response = RuntimeResponse::new(ResponseStatus::Observed);
@@ -1446,6 +1471,33 @@ mod late_read_tests {
             !self.busy && !self.job.load(Ordering::SeqCst)
         }
         fn execute(&mut self, request: RuntimeRequest) -> Result<RuntimeResponse, ActorError> {
+            #[cfg(feature = "pndr-send-candidate")]
+            if matches!(
+                &request.command,
+                TypedRuntimeCommand::ContactPayment {
+                    operation: crate::pndr_api::Command::Discover { .. }
+                }
+            ) {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                // Match the production one-shot completed-result consumption:
+                // take it before blocking long enough to lose the real reply.
+                if let Some((new_requests, new_payments)) = self.completed_discovery.take() {
+                    if self.slow.swap(false, Ordering::SeqCst) {
+                        self.entered.try_send(()).map_err(|_| ActorError::Backend)?;
+                        self.release
+                            .recv_timeout(Duration::from_secs(5))
+                            .map_err(|_| ActorError::Backend)?;
+                    }
+                    let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+                    response.contact_payment = Some(crate::pndr_api::Response::Discovery {
+                        new_requests,
+                        new_payments,
+                    });
+                    return Ok(response);
+                }
+                self.discovery_passes.fetch_add(1, Ordering::SeqCst);
+                return Ok(RuntimeResponse::new(ResponseStatus::Accepted));
+            }
             if matches!(request.command, TypedRuntimeCommand::Status) {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 if self.slow.swap(false, Ordering::SeqCst) {
@@ -1457,6 +1509,10 @@ mod late_read_tests {
                 Ok(status(self.generation))
             } else {
                 self.generation += 1;
+                #[cfg(feature = "pndr-send-candidate")]
+                if matches!(request.command, TypedRuntimeCommand::Resume) {
+                    self.completed_discovery = Some((0, 1));
+                }
                 Ok(RuntimeResponse::new(ResponseStatus::Observed))
             }
         }
@@ -1528,6 +1584,10 @@ mod late_read_tests {
                 entered,
                 release: release_rx,
                 applied,
+                #[cfg(feature = "pndr-send-candidate")]
+                completed_discovery: None,
+                #[cfg(feature = "pndr-send-candidate")]
+                discovery_passes: Arc::new(AtomicUsize::new(0)),
             },
         )
         .unwrap();
@@ -1586,6 +1646,149 @@ mod late_read_tests {
         assert_eq!(calls.load(Ordering::SeqCst), 6);
         assert!(actor.shutdown().unwrap().result.is_ok());
         fs::remove_dir_all(root).unwrap();
+    }
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn dropped_completed_discovery_replays_exact_limit_once_without_another_pass() {
+        let root = std::env::temp_dir().join(format!(
+            "cec-late-discovery-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let socket = root.join("a.sock");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let passes = Arc::new(AtomicUsize::new(0));
+        let slow = Arc::new(AtomicBool::new(true));
+        let turns = Arc::new(AtomicUsize::new(0));
+        let (entered, entered_rx) = mpsc::sync_channel(1);
+        let (release, release_rx) = mpsc::sync_channel(1);
+        let (applied, _) = mpsc::sync_channel(1);
+        let actor = RuntimeActor::start(
+            &socket,
+            Model {
+                calls: calls.clone(),
+                slow: slow.clone(),
+                turns: turns.clone(),
+                job: Arc::new(AtomicBool::new(false)),
+                busy: false,
+                generation: 0,
+                entered,
+                release: release_rx,
+                applied,
+                completed_discovery: Some((0, 1)),
+                discovery_passes: passes.clone(),
+            },
+        )
+        .unwrap();
+        let discover = |limit| TypedRuntimeCommand::ContactPayment {
+            operation: crate::pndr_api::Command::Discover { limit },
+        };
+        let late = || {
+            slow.store(true, Ordering::SeqCst);
+            let socket = socket.clone();
+            let call = thread::spawn(move || {
+                runtime_ipc::call(
+                    &socket,
+                    TypedRuntimeCommand::ContactPayment {
+                        operation: crate::pndr_api::Command::Discover { limit: 1 },
+                    },
+                )
+                .unwrap()
+            });
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(call.join().unwrap().status == ResponseStatus::Unknown);
+            let turn = turns.load(Ordering::SeqCst);
+            release.try_send(()).unwrap();
+            let end = Instant::now() + Duration::from_secs(5);
+            while turns.load(Ordering::SeqCst) <= turn {
+                assert!(Instant::now() < end);
+                thread::yield_now();
+            }
+        };
+        late();
+        let (gone, receiver) = mpsc::sync_channel(1);
+        drop(receiver);
+        assert!(
+            actor
+                .channels()
+                .normal
+                .try_send(ActorMessage {
+                    command: discover(1),
+                    reply: gone
+                })
+                .is_ok()
+        );
+        let response = runtime_ipc::call(&socket, discover(1)).unwrap();
+        assert!(response.status == ResponseStatus::Observed);
+        assert!(matches!(
+            response.contact_payment,
+            Some(crate::pndr_api::Response::Discovery {
+                new_requests: 0,
+                new_payments: 1
+            })
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(passes.load(Ordering::SeqCst), 0);
+        // Acknowledgment consumes the one cache slot. This is a normal new
+        // command now, and the backend has already consumed its prior result.
+        assert!(
+            runtime_ipc::call(&socket, discover(1)).unwrap().status == ResponseStatus::Accepted
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(passes.load(Ordering::SeqCst), 1);
+        runtime_ipc::call(&socket, TypedRuntimeCommand::Resume).unwrap();
+        late();
+        assert!(
+            runtime_ipc::call(&socket, discover(2)).unwrap().status == ResponseStatus::Accepted
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        assert_eq!(passes.load(Ordering::SeqCst), 2);
+        assert!(
+            runtime_ipc::call(&socket, discover(1)).unwrap().status == ResponseStatus::Accepted
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+        runtime_ipc::call(&socket, TypedRuntimeCommand::Resume).unwrap();
+        late();
+        runtime_ipc::call(&socket, TypedRuntimeCommand::Pause).unwrap();
+        assert!(
+            runtime_ipc::call(&socket, discover(1)).unwrap().status == ResponseStatus::Accepted
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 7);
+        assert_eq!(passes.load(Ordering::SeqCst), 4);
+        assert!(actor.shutdown().unwrap().result.is_ok());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn late_discovery_rejects_wrong_limit_status_and_unexpected_shape() {
+        use crate::pndr_api::{Command, MAX_ACTIVITY, Response};
+        let command = |limit| TypedRuntimeCommand::ContactPayment {
+            operation: Command::Discover { limit },
+        };
+        assert!(LateReadKey::command(&command(0)).is_none());
+        assert!(LateReadKey::command(&command(MAX_ACTIVITY + 1)).is_none());
+        let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+        response.contact_payment = Some(Response::Discovery {
+            new_requests: 0,
+            new_payments: 2,
+        });
+        assert!(LateObservation::capture(LateReadKey::Discover(1), response.clone()).is_none());
+        assert!(LateObservation::capture(LateReadKey::Discover(2), response.clone()).is_some());
+        response.status = ResponseStatus::Accepted;
+        assert!(LateObservation::capture(LateReadKey::Discover(2), response.clone()).is_none());
+        response.status = ResponseStatus::Observed;
+        response.receive_address = Some("unexpected".into());
+        assert!(LateObservation::capture(LateReadKey::Discover(2), response.clone()).is_none());
+        response.receive_address = None;
+        response.error_code = Some(ResponseCode::RuntimeRefused);
+        assert!(LateObservation::capture(LateReadKey::Discover(2), response.clone()).is_none());
+        response.error_code = None;
+        response.contact_payment = Some(Response::Dismissed);
+        assert!(LateObservation::capture(LateReadKey::Discover(2), response).is_none());
     }
     #[test]
     fn cache_rejects_other_payloads_and_preserves_guarded_provenance() {

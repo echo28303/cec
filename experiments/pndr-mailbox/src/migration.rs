@@ -3167,7 +3167,7 @@ impl Store {
                 .checked_add(counts.completion_bytes)
                 .ok_or(Error::Invalid)?
                 .max(1),
-            object_bytes: (MAX_OBJECT as u64).min(
+            object_bytes: (self.config.capacity.max_object() as u64).min(
                 counts
                     .bytes
                     .checked_add(counts.completion_bytes)
