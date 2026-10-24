@@ -48,6 +48,14 @@ fn native_shared_journal_publication_crash_recovery() {
         crash(&root, index, "publish", point, occurrence);
         let writer = open(&root, index, &genesis);
         let recovered = writer.publication_retry_evidence();
+        let index_recovered = writer.publication_index_snapshot();
+        assert_eq!(
+            index_recovered
+                .iter()
+                .map(|(_, locations)| locations.len())
+                .sum::<usize>(),
+            1
+        );
         assert_eq!(
             recovered["sequence"].as_u64().unwrap(),
             initial[index]["sequence"].as_u64().unwrap() + occurrence as u64
@@ -99,10 +107,12 @@ fn native_shared_journal_publication_crash_recovery() {
             vec![published.vote.encode()]
         );
         writer.mark_delivered(published.id).unwrap();
+        assert_eq!(writer.publication_index_snapshot(), index_recovered);
         let before = writer.publication_retry_evidence();
         let image = writer.evidence_image_hash().unwrap();
         drop(writer);
         let writer = open(&root, index, &genesis);
+        assert_eq!(writer.publication_index_snapshot(), index_recovered);
         let reopened = writer.publication_retry_evidence();
         for key in [
             "sequence",
@@ -123,4 +133,101 @@ fn native_shared_journal_publication_crash_recovery() {
         assert_no_publication_growth(&writer, &before, image);
         snapshot_evidence(&root, &format!("completed-retries-{index}"), &writer);
     }
+}
+
+#[test]
+#[ignore = "genuine exact Publish retries, receipt-only RC, concurrency and original-state replay"]
+fn native_indexed_publication_retries_and_receipt_only_variant() {
+    let root = run_directory("efficiency-phase2-publication-index");
+    println!("EFFICIENCY_PHASE2_INDEX_RUN {}", root.display());
+    let (genesis, identities, payment, _) = unsigned_fixture(&root);
+    let tx = cec_crypto::transaction_id(&payment);
+    let mut writers = identities
+        .into_iter()
+        .enumerate()
+        .map(|(index, identity)| {
+            let writer = DurableWriter::create(
+                cfg(&root, index),
+                identity,
+                genesis.clone(),
+                ProfileArtifacts::embedded(),
+            )
+            .unwrap();
+            writer.enable_record_oracle();
+            writer
+        })
+        .collect::<Vec<_>>();
+    let reserves = writers
+        .iter()
+        .map(|w| must_vote(w.reserve(&payment).unwrap()).vote)
+        .collect::<Vec<_>>();
+    let rc = certificate(&genesis, Phase::Reserve, tx, &reserves[..3]);
+    let alternative = certificate(&genesis, Phase::Reserve, tx, &reserves[1..]);
+    let publications = writers[..3]
+        .iter()
+        .map(|w| must_vote(w.publish(&payment, &rc).unwrap()))
+        .collect::<Vec<_>>();
+    let pc = certificate(
+        &genesis,
+        Phase::Publish,
+        tx,
+        &publications
+            .iter()
+            .map(|v| v.vote.clone())
+            .collect::<Vec<_>>(),
+    );
+    let receipt = Receipt::encode(
+        &payment,
+        &Certificate::decode(&alternative, genesis.descriptor().roster()).unwrap(),
+        &Certificate::decode(&pc, genesis.descriptor().roster()).unwrap(),
+    )
+    .unwrap();
+    let target = writers.remove(0);
+    let before = target.publication_index_snapshot();
+    target.learn_receipt(&receipt).unwrap();
+    assert_eq!(target.publication_index_snapshot(), before);
+    assert!(
+        target
+            .artifacts(ArtifactKind::ReservationCertificate, tx, 8)
+            .unwrap()
+            .contains(&alternative)
+    );
+
+    // A durable post-commit failure cannot insert live index authority or return
+    // a signature. Original-state reopening authenticates and rebuilds it.
+    let failed = writers.pop().unwrap(); // Original writer 3, still unpublished.
+    assert!(failed.publication_index_snapshot().is_empty());
+    failed.inject(injected(Point::AfterCommit, Action::Error, 1));
+    assert!(failed.publish(&payment, &rc).is_err());
+    assert!(failed.publication_index_snapshot().is_empty());
+    assert!(matches!(
+        failed.publish(&payment, &rc),
+        Err(StoreError::SigningHalted)
+    ));
+    drop(failed);
+    let recovered = open(&root, 3, &genesis);
+    assert_eq!(recovered.publication_index_snapshot().len(), 1);
+    let pending = recovered.resume_pending_votes().unwrap();
+    let published = pending
+        .iter()
+        .find(|v| v.vote.phase == Phase::Publish)
+        .unwrap();
+    let before = recovered.publication_retry_evidence();
+    let image = recovered.evidence_image_hash().unwrap();
+    assert_eq!(
+        &must_vote(recovered.publish(&payment, &rc).unwrap()),
+        published
+    );
+    assert_no_publication_growth(&recovered, &before, image);
+    drop(recovered);
+    drop(writers);
+    exercise_completed_publication_retries(
+        &root,
+        genesis,
+        target,
+        &payment,
+        &rc,
+        &alternative,
+        publications[0].clone(),
+    );
 }

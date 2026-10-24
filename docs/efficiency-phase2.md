@@ -90,7 +90,44 @@ worktree's `.local/p2-runs/`, `.local/store-startup-runs/`,
 `.local/efficiency-phase2/guards/`, and `.local/efficiency-phase1/`; the latter is
 new owned test output, not the retained Phase 1 worktree.
 
+## P2.3 — exact completed-publication index
+
+P2.3-C / P2.3-D / P2.3-E: PASS. Only the historical search is replaced.
+The private BTreeMap stores a domain-separated digest and ordered compact
+locations (batch index, record index, full u64 sequence). It borrows original
+immutable event bytes for exact comparison, checks location/family/sequence-key
+integrity, and scans complete collision buckets backwards for the latest exact
+match. No payment/RC payload copy or persisted index is retained.
+
+Creation starts empty. Live insertion follows successful prepare/DB/commit and
+the AfterCommit fault boundary; failures remain poisoned. Startup recovers
+pending history first and indexes only after authenticated replay regenerates
+the identical ordered records. All current planning, vote/intent/outbox,
+continuity, payment/event/RC row, delivery and return fences remain intact.
+
+Seven selected test executions passed (five distinct tests, five invocations):
+`p2.3-index` and `p2.3-index-final` each pass the two algorithm tests; the latter
+also compiles removal of an unused variable left by extracting the historical
+measurement helper. `p2.3-genuine` covers real receipt-only alternate RC knowledge,
+first exact alternate Publish adding one event/no signature, no-growth retries,
+eight concurrent retries, delivery, original-state index reconstruction, full
+pending allowance, and poisoned return. It also verifies a post-commit failure
+leaves the live index empty/failed while original reopen reconstructs it.
+`p2.3-faults` reruns all four genuine boundaries with rebuilt-index assertions;
+`p2.3-durable` reruns the affected Phase 1 durable initialization/live/credit
+integration. Locked release, `pndr-local-network-candidate`, ignored genuine
+selectors explicitly run, `CEC_P1_METRICS=1` for durable checks.
+
+The deterministic mixed-history case visits 1 candidate instead of 101 batches
+and 303 records, with identical selected sequence. Three locators occupy 72
+represented bytes on this host; this excludes Vec capacities, digest keys,
+BTreeMap allocation and RSS. Metadata grows with actual retained authenticated
+Publish history, not a newly configured quota; collisions retain all locations.
+This is structural search evidence, not a measured speedup. Historical timing
+loops remain available but were NOT_RUN. Independent review PASS, no material
+findings; formatting/diff checks passed.
+
 ## Pending units
 
-P2.3-C/D/E, P2.4-C/T/E, P2.5-C/P/E, P2-FINAL and P2-HANDOFF:
+ P2.4-C/T/E, P2.5-C/P/E, P2-FINAL and P2-HANDOFF:
 NOT_RUN. No implementation of later units has begun.
