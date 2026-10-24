@@ -1,4 +1,6 @@
 //! Fault injection exists only in this test target; production has no fault flag.
+#[path = "efficiency_phase2_tests.rs"]
+mod efficiency_phase2_tests;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Point {
     BeforePrepare,

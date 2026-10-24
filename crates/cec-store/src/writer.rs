@@ -1813,6 +1813,7 @@ fn batch_event(batch: &PreparedBatch) -> Result<Event, StoreError> {
     let key = codec::event_key(batch.seq);
     let mut matches = batch
         .records
+        .records()
         .iter()
         .filter(|r| r.family().ok() == Some("meta") && r.key == key);
     let raw = matches.next().ok_or(StoreError::Integrity)?;
@@ -1846,7 +1847,7 @@ fn check_initialization(
         None,
         None,
     )?;
-    if first.records.as_slice() != expected.records() {
+    if first.records.records() != expected.records() {
         return Err(StoreError::Integrity);
     }
     Ok(())
@@ -1854,7 +1855,7 @@ fn check_initialization(
 fn expected_image(batches: &[PreparedBatch]) -> Result<crate::DatabaseImage, StoreError> {
     let mut expected = BTreeMap::new();
     for b in batches {
-        for r in &b.records {
+        for r in b.records.records() {
             r.family()?;
             expected.insert((r.family, r.key.clone()), r.value.clone());
         }
@@ -1880,7 +1881,7 @@ fn recover(store: &mut Store, guard: &mut Guard) -> Result<(), StoreError> {
         };
         if db_marker == old {
             compare_database(store, &guard.batches)?;
-            store.write_records(&pending.records, pending.seq, pending.hash)?;
+            store.write_records(pending.records.records(), pending.seq, pending.hash)?;
         } else if db_marker == Some(marker(pending.seq, pending.hash)) {
             let mut expected = guard.batches.clone();
             expected.push(pending.clone());
@@ -1937,6 +1938,7 @@ impl Inner {
                 let key = codec::event_key(batch.seq);
                 batch
                     .records
+                    .records()
                     .iter()
                     .find(|record| {
                         record.family == 0 && record.key == key && record.value == encoded
@@ -2096,14 +2098,14 @@ impl Inner {
             self.hit(crate::tests::Point::BeforePrepare)?;
             let batch = {
                 let _span = metrics.span(Timing::GuardPrepare);
-                self.guard.prepare(records.records())?
+                self.guard.prepare(&records)?
             };
             #[cfg(test)]
             self.hit(crate::tests::Point::AfterPrepare)?;
             {
                 let _span = metrics.span(Timing::DatabaseWrite);
                 self.store
-                    .write_records(&batch.records, batch.seq, batch.hash)?;
+                    .write_records(batch.records.records(), batch.seq, batch.hash)?;
             }
             #[cfg(test)]
             self.hit(crate::tests::Point::AfterDatabase)?;
@@ -2416,9 +2418,9 @@ impl DurableWriter {
         }
         // Bind the key before creating a database. Recovery may finish only this
         // exact interrupted initialization; it cannot reset an already-used key.
-        let batch = guard.prepare(records.records())?;
+        let batch = guard.prepare(&records)?;
         let mut store = Store::create(&database)?;
-        store.write_records(&batch.records, batch.seq, batch.hash)?;
+        store.write_records(batch.records.records(), batch.seq, batch.hash)?;
         guard.commit()?;
         Ok(Self {
             inner: Mutex::new(Inner {
@@ -2491,7 +2493,7 @@ impl DurableWriter {
         for batch in &guard.batches {
             let event = batch_event(batch)?;
             let (records, _) = state.apply(&crypto, &event, batch.seq, None, None)?;
-            if records.records() != batch.records.as_slice() {
+            if records.records() != batch.records.records() {
                 return Err(StoreError::Integrity);
             }
         }

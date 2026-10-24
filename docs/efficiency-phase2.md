@@ -47,7 +47,50 @@ Failure retained. Changed-file rustfmt and `git diff --check` passed.
 Independent read-only review found no material issue, including the compile
 prerequisite (requested gpt-6.1-sol/High; actual unexposed routing UNKNOWN).
 
+## P2.2 — shared journal records and direct live acceptance
+
+P2.2-C / P2.2-D / P2.2-E: PASS. CheckedRecords moves final record headers
+into Arc storage without copying key/value buffers; checked size stays bound to
+those immutable records. Returned/pending/committed preparations and recovery
+batch clones share this owner. DB writes borrow the same records. One actual
+record encoding remains; live append no longer reparses/decodes its own frame
+or constructs a separate returned payload list. The encoded-to-frame copy
+remains ephemeral. No second encoded history is retained.
+
+Pending refusal, real encoding, sequence checks, post-sync typed transitions,
+prepare/DB/commit sync order, fault hooks, poisoning and state publication remain
+at their existing boundaries. Disk reopening independently validates actual
+frames and decodes records; authenticated replay still regenerates and compares
+the complete ordered list. Limits, +190 accounting, initialization, emergency
+headroom and completion credits remain unchanged.
+
+Seventeen selected test executions passed across seven invocations:
+3 Phase 1 codec oracles, 2 new Guard tests (payload ownership, independent exact
+frame/hash oracle, no live decode, disk reconstruction, 10 corruptions),
+2 recovery-journal encoding/growth checks, owner/codec, 7 startup identity/tail
+recovery checks, the new four-boundary genuine publication fault test, and
+Phase 1's genuine ABCI durable initialization/live/credit/report/replay extension.
+All use locked release `pndr-local-network-candidate`; required ignored tests
+were explicitly included. See `p2.2-{codec,guard,growth,owner,startup,faults,durable}`
+JSON/logs. The codec run's initial source inventory is supplemented by
+`P2.2-CANDIDATE-SOURCE.json` for the new test files; later inventories include them.
+
+Four fresh distinct signers share one newly generated public fixture, each with
+its own original private history: Publish AfterPrepare/AfterDatabase/AfterCommit
+occurrence 1, and Signed AfterPrepare occurrence 2. Each child reached SIGKILL;
+these are four required fault boundaries inside one passing parent test, not
+four ordinary passing child tests or a power-loss experiment. Recovery resumes
+its own intent, verifies exact outbox/vote and DB image, preserves delivery on
+reopen, then completes two exact retries with zero durable growth.
+
+Independent read-only review PASS with no material findings. Formatting and
+diff checks passed. Existing ledger/ABCI warnings remain. No unrelated native
+writer/recovery/swap campaign was run. Private histories remain in this
+worktree's `.local/p2-runs/`, `.local/store-startup-runs/`,
+`.local/efficiency-phase2/guards/`, and `.local/efficiency-phase1/`; the latter is
+new owned test output, not the retained Phase 1 worktree.
+
 ## Pending units
 
-P2.2-C/D/E, P2.3-C/D/E, P2.4-C/T/E, P2.5-C/P/E, P2-FINAL and P2-HANDOFF:
+P2.3-C/D/E, P2.4-C/T/E, P2.5-C/P/E, P2-FINAL and P2-HANDOFF:
 NOT_RUN. No implementation of later units has begun.
