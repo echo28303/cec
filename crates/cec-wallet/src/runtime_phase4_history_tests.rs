@@ -31,6 +31,7 @@ struct SignedProviders {
     session: Id,
     state: Mutex<ProviderState>,
     fail_before_local: AtomicBool,
+    wrong_snapshot_head: AtomicBool,
 }
 fn random_id() -> Id {
     use rand_core::RngCore;
@@ -66,6 +67,7 @@ impl SignedProviders {
                 publications: 0,
             }),
             fail_before_local: AtomicBool::new(false),
+            wrong_snapshot_head: AtomicBool::new(false),
         }
     }
 }
@@ -106,7 +108,13 @@ impl Transport for SignedProviders {
                 challenge,
                 generation: 1,
                 session: self.session,
-                head: current.binding.head,
+                head: {
+                    let mut head = current.binding.head;
+                    if self.wrong_snapshot_head.load(Ordering::SeqCst) {
+                        head[0] ^= 1;
+                    }
+                    head
+                },
                 publication: current.id,
                 revision: log.len() as u64,
                 cut: log.last().map_or(pair, |r| wire::digest(r)),
@@ -529,7 +537,7 @@ fn publish_pndr(schedule: &Schedule, f: &mut Fixture, plan: &Plan, name: &str) {
     f.config.history_cache = output;
 }
 
-fn pndr_initial(f: &Fixture, binary: bool) -> WalletV2 {
+fn pndr_initial(f: &Fixture) -> WalletV2 {
     let (setup, identity) = crate::pndr_import_history::preflight_native_initial(
         &f.config.wallet_dir,
         &f.config.keyring_dir,
@@ -545,12 +553,7 @@ fn pndr_initial(f: &Fixture, binary: bool) -> WalletV2 {
         identity,
     )
     .unwrap();
-    let bootstrap = if binary {
-        incremental::bootstrap
-    } else {
-        incremental::qualification_bootstrap_legacy
-    };
-    let completed = bootstrap(
+    let completed = incremental::bootstrap(
         &f.genesis,
         &head,
         &f.pages(),
@@ -680,17 +683,13 @@ fn external_payment_pair(f: &Fixture) -> Vec<Vec<u8>> {
 
 #[test]
 #[ignore = "fresh pinned owned fixtures; authorized real verifier scratch copies"]
-fn genuine_archived_legacy_and_mixed_prospective_recovery() {
+fn genuine_archived_v4_prospective_recovery() {
     let plan = Plan::load();
     plan.verify();
-    let base = plan.fixture_root.join("phase3-history-layouts");
+    let base = plan.fixture_root.join("phase4-current-history");
     private_dir(&base);
     let mut results = Vec::new();
-    for (label, binary_parent, legacy_target) in [
-        ("archived-legacy", false, true),
-        ("archived-mixed", false, false),
-        ("archived-binary-parent", true, false),
-    ] {
+    for label in ["archived-current-parent"] {
         let root = base.join(label);
         let mut f = pndr_fixture(&root, &plan);
         let payments = external_payment_pair(&f);
@@ -703,7 +702,7 @@ fn genuine_archived_legacy_and_mixed_prospective_recovery() {
         );
         publish_pndr(&schedule, &mut f, &plan, "height1");
         let first_cache = f.config.history_cache.clone();
-        let mut wallet = pndr_initial(&f, binary_parent);
+        let mut wallet = pndr_initial(&f);
         let original =
             crate::wallet_store::pndr_recovery::joint_enrollment(&mut wallet.store).unwrap();
         let wallet_id: Id = original.0[128..].try_into().unwrap();
@@ -754,10 +753,8 @@ fn genuine_archived_legacy_and_mixed_prospective_recovery() {
             .find_map(|(_, raw)| PagedStateDescriptor::decode(&raw).ok().map(|_| raw))
             .unwrap();
         assert_eq!(
-            PagedStateDescriptor::decode(&parent_descriptor)
-                .unwrap()
-                .payment_binary_from(),
-            if binary_parent { Some(0) } else { None }
+            serde_json::from_slice::<serde_json::Value>(&parent_descriptor).unwrap()["schema"],
+            "cec-paged-ledger-v4"
         );
         assert_eq!(wallet.store.metadata().unwrap().public_scan_count, 1);
         let second = pndr_entry(&f, &payments[1]);
@@ -769,16 +766,7 @@ fn genuine_archived_legacy_and_mixed_prospective_recovery() {
         publish_pndr(&schedule, &mut f, &plan, "height2");
         exact_prefix(&first_cache, &f.config.history_cache, 1);
         assert_eq!(schedule.ledger.committed_payments().len(), 2);
-        let start = if legacy_target {
-            incremental::qualification_legacy_suffix(
-                &f.genesis,
-                wallet.store.joint_head().unwrap(),
-                &f.pages(),
-            )
-            .unwrap()
-        } else {
-            wallet.begin_runtime_suffix(&f.genesis, &f.pages()).unwrap()
-        };
+        let start = wallet.begin_runtime_suffix(&f.genesis, &f.pages()).unwrap();
         let completed = start
             .replay_with_cancel(
                 &f.genesis,
@@ -807,6 +795,26 @@ fn genuine_archived_legacy_and_mixed_prospective_recovery() {
         );
         assert_eq!(providers.state.lock().unwrap().publications, 2);
         drop(wallet);
+        let mut wrong_wallet = wallet_id;
+        wrong_wallet[0] ^= 1;
+        let mut wrong_context = f.context();
+        wrong_context.config[0] ^= 1;
+        for (context, wallet) in [(f.context(), wrong_wallet), (wrong_context, wallet_id)] {
+            assert!(
+                OpenedHistoryRecovery::open(
+                    &f.config.keyring_dir,
+                    &f.objects().join("objects"),
+                    context,
+                    wallet,
+                    authority.clone()
+                )
+                .is_err()
+            );
+            assert!(
+                read_bounded(&f.config.keyring_dir.join("current-head"), 4096) == parent.as_slice()
+            );
+            assert_eq!(providers.state.lock().unwrap().publications, 2);
+        }
         let recovery = OpenedHistoryRecovery::open(
             &f.config.keyring_dir,
             &f.objects().join("objects"),
@@ -823,16 +831,18 @@ fn genuine_archived_legacy_and_mixed_prospective_recovery() {
             .iter()
             .find_map(|(_, raw)| PagedStateDescriptor::decode(raw).ok())
             .unwrap();
-        assert_eq!(
-            target_descriptor.payment_binary_from(),
-            if legacy_target {
-                None
-            } else if binary_parent {
-                Some(0)
-            } else {
-                Some(1)
-            }
+        assert_eq!(target_descriptor.height(), 2);
+        let lease = recovery.read_lease().unwrap();
+        providers.wrong_snapshot_head.store(true, Ordering::SeqCst);
+        assert!(lease.check().is_err());
+        assert!(recovery.target_snapshot().is_err());
+        providers.wrong_snapshot_head.store(false, Ordering::SeqCst);
+        lease.check().unwrap();
+        assert!(
+            read_bounded(&f.config.keyring_dir.join("current-head"), 4096) == parent.as_slice()
         );
+        assert_eq!(providers.state.lock().unwrap().publications, 2);
+        drop(lease);
         drop(recovery);
         let pages = f.pages();
         let paths = crate::pndr_import_history::HistoryPaths {
@@ -841,36 +851,6 @@ fn genuine_archived_legacy_and_mixed_prospective_recovery() {
             blocks: &f.config.history_cache,
             pages: &pages,
         };
-        use incremental::QualificationHistoryLayout as BadLayout;
-        let negatives = if legacy_target {
-            vec![(BadLayout::ParentDefault, false)]
-        } else if binary_parent {
-            vec![(BadLayout::Legacy, true), (BadLayout::MovedCutoff, true)]
-        } else {
-            vec![
-                (BadLayout::Legacy, false),
-                (BadLayout::EarlierCutoff, true),
-                (BadLayout::MovedCutoff, false),
-            ]
-        };
-        let negative_count = negatives.len();
-        for (layout, before_replay) in negatives {
-            crate::pndr_import_history::qualification_history_layout_refused(
-                &f.objects(),
-                &f.config.keyring_dir,
-                wallet_id,
-                &f.genesis,
-                &paths,
-                authority.clone(),
-                layout,
-                before_replay,
-            )
-            .unwrap();
-            assert!(
-                read_bounded(&f.config.keyring_dir.join("current-head"), 4096) == parent.as_slice()
-            );
-            assert_eq!(providers.state.lock().unwrap().publications, 2);
-        }
         let (mut wallet, mut view) =
             crate::pndr_import_history::reopen_publication_with_history_until(
                 &f.objects(),
@@ -909,14 +889,12 @@ fn genuine_archived_legacy_and_mixed_prospective_recovery() {
         drop(wallet);
         drop(authority);
         drop(providers);
-        results.push(serde_json::json!({"scenario":label,"status":"PASS","native_heights":2,"payments":2,"parent_cursor":1,"target_cursor":2,"cutoff":target_descriptor.payment_binary_from(),"actual_historical_reopen":true,"exact_target_head_and_metadata":true,"negative_layout_cases":negative_count,"owned_receive_outputs":0,"provider_publications":2,"provider_scope":"signed in-memory component; not durable provider qualification","verifier_root":verifier_root}));
+        results.push(serde_json::json!({"scenario":label,"status":"PASS","native_heights":2,"payments":2,"parent_cursor":1,"target_cursor":2,"schema":"cec-paged-ledger-v4","actual_historical_reopen":true,"exact_target_head_and_metadata":true,"wrong_wallet_context_and_stale_scope_refused":true,"owned_receive_outputs":0,"provider_publications":2,"provider_scope":"signed in-memory component; not durable provider qualification","verifier_root":verifier_root}));
     }
     plan.verify();
     write600(
         &base.join("results.json"),
         &serde_json::to_vec_pretty(&results).unwrap(),
     );
-    println!(
-        "P3_ARCHIVED_HISTORY_PASS scenarios=3 payments=6 negatives=6 exact_historical_targets=true"
-    );
+    println!("P4_ARCHIVED_HISTORY_PASS scenarios=1 payments=2 exact_historical_targets=true");
 }

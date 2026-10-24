@@ -192,7 +192,7 @@ impl OpenedHistoryRecovery {
         })
     }
     /// Authenticated prospective target DATA under this exact recovery scope.
-    /// The parent continuation is deliberately not used to choose row layout.
+    /// This accessor grants no replay or selection authority.
     pub(crate) fn reconstruction_target(
         &self,
     ) -> Result<cec_ledger::paged_state::PagedStateDescriptor> {

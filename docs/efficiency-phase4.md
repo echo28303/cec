@@ -108,3 +108,100 @@ no latency, TPS, RSS or build-time improvement is claimed.
 P4.1 criteria ONE, SIZE, ERR, CALLERS and GENUINE are PASS. Full Phase 4 acceptance
 and compatibility with accepted S28 require the remaining sequential units and
 the later separate integration workspace. Old checkpoint clients are unsupported.
+
+## P4.2 — sole payment row and paged descriptor
+
+CECPAY02 is the only payment row codec: the unchanged 60-byte header followed
+by the complete profile-sized payment, with a 1 MiB row cap. Removed the JSON
+row encoder/decoder, virtual JSON size calculation, binary flags, cutoff fields,
+write policy and target-layout import/reconstruction APIs. The sole strict
+canonical descriptor is `cec-paged-ledger-v4`, with complete-or-absent swap
+fields and no cutoff. Unsupported v1/v2/v3/unknown descriptors and removed fields
+refuse; they are never converted or installed.
+
+All bootstrap, repair and historical replay use the same writer. Protected
+current targets are checked before reconstruction; context/genesis/swap/source
+bindings, advancing height and nondecreasing payment count remain. Head and
+prospective-publication validation decode current paged descriptors before
+issuing capabilities. Archive restore calls that same bounded DATA validator in
+its first pass, before creating a live destination or resume sidecar. Other
+current public-kind records retain their distinct semantics. Exact repair and
+historical finish comparisons remain, including the generation-only root
+exception and restoration of the original selected descriptor/head.
+
+### Focused current-format evidence
+
+| Evidence stem | Result and scope |
+| --- | --- |
+| `p4.2-ledger-codec` | PASS 2: independent golden, little-endian fields, big-endian key, exact length, numeric/profile bounds, 1 MiB limit and malformed/old JSON refusal |
+| `p4.2-ledger-descriptor` | PASS 1 genuine default fixture: strict v4 swap/nonswap shapes, old/unknown/cutoff refusal, exact full rows, semantic corruption, current empty successors and retained descriptor reopen |
+| `p4.2-ledger-default-replay` | PASS 1 genuine memory/paged differential: payments, state/history, commitments, positions, witnesses, duplicate refusal and empty suffixes |
+| `p4.2-ledger-resolve` | PASS 1 genuine Seal/Resolve: zero-payment Seal and one Resolve entry producing two complete payment rows with indices 0/1 |
+| `p4.2-ledger-swap` | PASS 1 genuine swap fencing, claim/refund, paged replay and ordinary re-spend |
+| `p4.2-genuine-pndr-paged` | PASS 1 genuine public candidate fixture: two complete rows, positions/witnesses/audit and default-admission refusal |
+| `p4.2-abci-repair-release` | PASS 4: unchanged generation-only exception and immutable root/evidence checks |
+| `p4.2-abci-head-ingress-corrected` | PASS 32: head/open/publication boundaries, rehashed unsupported descriptors, exact bindings and no selection/write on refusal |
+| `p4.2-wallet-restore-candidate` | PASS 11: existing indexed-store persistence and restore checks; compiles the genuine current wallet/history fixtures |
+| `p4.2-genuine-wallet-current` | PASS 1 composed fixture: ordinary + swap, six signed heights, four payments, four repairs and four full recoveries; nonzero scan cursor, cancellation/resume, source binding, nonempty private floors, notes/balances and exact original selected head/metadata |
+| `p4.2-archive-protocol-tests` | PASS 6: bounded real verifier parser/protocol refusals, truncation and same-length digest substitution |
+| `p4.2-history-source-bindings` | PASS 1: exact historical successor/source/session/generation fences |
+| `p4.2-genuine-current-history` | PASS 1 genuine archived v4 parent/successor composition: protected publication before selection, authenticated target reopen, exact replay/head/metadata, wrong wallet/context and signed stale-scope refusals; provider publications stay exactly two |
+
+The wallet composition additionally tests five unsupported descriptor variants
+against each of four genuine exports (20 refusal cases). Outer descriptor,
+record and head hashes are recomputed while preserving canonical field order.
+The real restore entry uses a fresh unrelated disposable identity and refuses
+before destination/sidecar creation. It copies no source wrapping key and leaves
+the original selected wallet intact. Historical qualification uses genuine
+signed in-memory provider components, not a durable-provider/network campaign;
+its two PNDR payments have zero owned receive outputs. Ordinary/swap fixtures
+separately establish notes, balances and private scan floors.
+
+Ledger checks use release/default features. ABCI candidate checks use
+`local-fault-tests,pndr-local-network-candidate`; wallet qualification uses
+`local-fault-tests,pndr-send-candidate`. The real archive verifier is rebuilt
+with `pndr-send-candidate`, without the local fault feature. These are explicit
+qualification configurations, not protocol activation. Toolchains, dependency
+versions, Cargo.lock, cryptographic profiles and feature defaults are unchanged.
+
+The current default row measured 9,317 bytes for a 9,257-byte payment; its
+unchanged PageStore outer object measured 19,150 bytes. No comparable throughput,
+latency, RSS or build-time measurement was made. Actual work removed is the old
+row JSON/hex encoding/decoding, virtual-size serialization and layout dispatch.
+
+### Review, retained failures and artifacts
+
+Independent read-only review found no material production issue. Its archive
+integration coverage finding was resolved by the executed 20-case restore
+regression above. Current wallet/history negative assertions received a further
+independent review. Actual model/effort/service-tier metadata remains UNKNOWN.
+
+Retained failures: the first ABCI command selected an uncached debug profile and
+was terminated only within its owned process subtree before switching to the
+existing release target; three new head fixtures initially called PageStore
+with an empty change set, then passed after using the empty root directly.
+The initial wallet configuration exposed the baseline `pndr-recovery-candidate`
+without `pndr-send-candidate` gating mismatch; the required existing feature
+composition was selected without editing that unrelated gate. A test call to a
+private head method was corrected to the existing checked public read. Original
+command exits and logs remain; these failures are not relabeled PASS.
+
+Pinned immutable qualification inputs:
+
+- Wallet test image: `b8b9f921042c1444672a3541fd04039f360f70d44ec5fa241b82e12f6588936c`.
+- Current Go fixture image: `1bf0d07090e2eaf637f1b6d8b0bfca94c1bdee816232f623a06beb639be08f10`.
+- Real archive verifier: `45b6f995c77bd04177175475b7d559b0c8ef1966fb2e694c0321b9d6c02c0ef6`.
+- Production observer: the reused P4.1 hash above.
+
+The historical run's logged `TERMINAL_STAGE_PERSISTENCE` is the deliberately
+injected publication-before-selection failure asserted by the scenario; the
+subsequent exact recovery and final test command pass.
+
+All five real verifier invocations succeeded. The established scoped retention
+procedure inventoried and removed five guarded scratch directories and five
+identity-bearing stdout files after owned children exited. It verified all
+links stayed within each scratch tree and preserved all 237 original fixture
+files, their content/metadata, archives and status/stderr evidence. No secure
+erasure is claimed. `P4.2-QUARANTINE-{INVENTORY,RETIREMENT}.json` records the
+checks, including unrelated host processes whose file descriptors were not
+inspectable. P4.2's six criteria are PASS; P4.3 remains NOT_RUN.

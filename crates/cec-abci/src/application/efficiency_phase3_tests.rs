@@ -15,7 +15,7 @@ fn genuine_pndr_binary_payments_preserve_memory_state_and_positions() {
         .ancestors()
         .nth(2)
         .unwrap()
-        .join(".local/efficiency-phase3/candidate-paged")
+        .join(".local/efficiency-phase4/candidate-paged")
         .join(format!(
             "{}-{}",
             std::process::id(),
@@ -41,7 +41,6 @@ fn genuine_pndr_binary_payments_preserve_memory_state_and_positions() {
         page_store::ReadAccess::OwnerReadOnly,
     )
     .unwrap();
-    assert_eq!(paged.descriptor().payment_binary_from(), Some(0));
     for (index, entry) in fixture.entries.iter().enumerate() {
         let height = index as u64 + 1;
         let entries = std::slice::from_ref(entry);
@@ -53,7 +52,6 @@ fn genuine_pndr_binary_payments_preserve_memory_state_and_positions() {
         memory.activate(&expected).unwrap();
         paged.activate(&candidate).unwrap();
         let selected = paged.descriptor();
-        assert_eq!(selected.payment_binary_from(), Some(0));
         assert_eq!(paged.state_hash(), memory.state_hash());
         assert_eq!(paged.tree_size(), memory.tree_size());
         // Default admission stays closed; candidate open uses owner-only pages.
@@ -80,6 +78,6 @@ fn genuine_pndr_binary_payments_preserve_memory_state_and_positions() {
     }
     assert_eq!(memory.committed_payments().len(), 2);
     eprintln!(
-        "P3_PNDR_PAGED_PASS payments=2 heights=2 exact_rows_positions_witnesses=true default_admission_refused=true"
+        "P4_PNDR_PAGED_PASS payments=2 heights=2 exact_rows_positions_witnesses=true default_admission_refused=true"
     );
 }

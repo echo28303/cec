@@ -280,29 +280,6 @@ fn genuine_seal_resolve_fold_replay_and_invalidated_survivor() {
         assert_eq!(row.payment, prepared.payments()[i as usize].bytes());
         assert_eq!(row.first_position, initial.tree_size() + 2 * i);
     }
-    let mut straddling: serde_json::Value =
-        serde_json::from_slice(&paged.descriptor().encode().unwrap()).unwrap();
-    straddling["payment_binary_from"] = json!(1);
-    let target =
-        crate::paged_state::PagedStateDescriptor::decode(&cj::encode(&straddling).unwrap())
-            .unwrap();
-    let straddle_dir = paged_dir.join("straddle");
-    std::fs::create_dir(&straddle_dir).unwrap();
-    let mut straddle = crate::paged_state::PagedLedger::import_genesis_reconstructing_target(
-        &straddle_dir,
-        &initial,
-        None,
-        None,
-        crate::page_store::ReadAccess::SharedReadOnly,
-        &target,
-    )
-    .unwrap();
-    assert_eq!(straddle.descriptor().payment_binary_from(), None);
-    let seal_page = straddle.prepare(&crypto, 1, &[seal_entry.clone()]).unwrap();
-    straddle.activate(&seal_page).unwrap();
-    assert!(straddle.prepare(&crypto, 2, &[entry.clone()]).is_err());
-    assert_eq!(straddle.height(), 1);
-    drop(straddle);
     drop(paged);
     std::fs::remove_dir_all(&paged_dir).unwrap();
 

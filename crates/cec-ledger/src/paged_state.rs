@@ -247,31 +247,6 @@ fn unresolved_nf_key(nf: &Id, seal: &Id) -> Vec<u8> {
 }
 mod payment_row;
 
-#[derive(Clone, Copy)]
-enum PaymentWritePolicy {
-    NormalLazy,
-    ReconstructTargetLayout(Option<u64>),
-}
-impl PaymentWritePolicy {
-    fn successor(self, prior: Option<u64>, before: u64, after: u64) -> Result<Option<u64>> {
-        if after < before {
-            return corrupt();
-        }
-        match self {
-            Self::NormalLazy => Ok(Some(prior.unwrap_or(before))),
-            Self::ReconstructTargetLayout(None) if prior.is_none() => Ok(None),
-            Self::ReconstructTargetLayout(Some(cutoff)) => {
-                if prior.is_some_and(|value| value != cutoff) || (before < cutoff && cutoff < after)
-                {
-                    return corrupt();
-                }
-                Ok((after >= cutoff).then_some(cutoff))
-            }
-            _ => corrupt(),
-        }
-    }
-}
-
 #[derive(Clone)]
 pub struct PagedStateDescriptor {
     context: Context,
@@ -284,12 +259,21 @@ pub struct PagedStateDescriptor {
     swap_digest: Option<Id>,
     block_context: crate::BlockContext,
     swap_release_count: u64,
-    payment_binary_from: Option<u64>,
 }
 impl PagedStateDescriptor {
-    /// DATA layout binding; not replay or selection authority.
-    pub fn payment_binary_from(&self) -> Option<u64> {
-        self.payment_binary_from
+    /// Check a protected current target before replay. This is a DATA binding
+    /// check only; the observer supplies authentication and selection authority.
+    pub fn check_reconstruction_target(&self, target: &PagedStateDescriptor) -> Result<()> {
+        target.check_shape()?;
+        if self.context != target.context
+            || self.genesis != target.genesis
+            || self.swap_root.is_some() != target.swap_root.is_some()
+            || self.height() >= target.height()
+            || self.summary.applied_count > target.summary.applied_count
+        {
+            return corrupt();
+        }
+        Ok(())
     }
     pub fn block_context(&self) -> crate::BlockContext {
         self.block_context
@@ -326,10 +310,9 @@ impl PagedStateDescriptor {
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
         let s = self.summary;
-        let mut value = json!({"schema":"cec-paged-ledger-v1","context":{"network":hex::encode(self.context.network),"config":hex::encode(self.context.config),"profile":hex::encode(self.context.profile)},"genesis":hex::encode(self.genesis),
+        let mut value = json!({"schema":"cec-paged-ledger-v4","context":{"network":hex::encode(self.context.network),"config":hex::encode(self.context.config),"profile":hex::encode(self.context.profile)},"genesis":hex::encode(self.genesis),
         "height":s.height,"root":hex::encode(s.root),"tree_size":s.tree_size,"history":hex::encode(s.history),"state_hash":hex::encode(s.state_hash),"issued":s.issued.to_string(),"burned":s.burned.to_string(),"spent_count":s.spent_count,"applied_count":s.applied_count,"root_count":s.root_count,"ordinary_outcomes":s.ordinary_outcomes,"sealed_count":s.sealed_count,"seal_count":s.seal_count,"control_count":s.control_count,"genesis_leaves":s.genesis_leaves,"recovery_digest":hex::encode(self.recovery_digest),"tree":hex::encode(self.tree.encode()),"indexes":self.roots.iter().map(|r|hex::encode(r.encode())).collect::<Vec<_>>() });
         if let Some(root) = &self.swap_root {
-            value["schema"] = json!("cec-paged-ledger-v2");
             value["swap_root"] = json!(hex::encode(root.encode()));
             value["swap_release_count"] = json!(self.swap_release_count);
             value["swap_digest"] = json!(hex::encode(
@@ -337,13 +320,6 @@ impl PagedStateDescriptor {
             ));
             value["block_context"] = serde_json::to_value(self.block_context)
                 .map_err(|_| LedgerError::PublicStateCorrupt)?;
-        }
-        if let Some(cutoff) = self.payment_binary_from {
-            if cutoff > self.summary.applied_count || cutoff > cj::MAX_INTEGER {
-                return corrupt();
-            }
-            value["schema"] = json!("cec-paged-ledger-v3");
-            value["payment_binary_from"] = json!(cutoff);
         }
         encode(&value)
     }
@@ -372,12 +348,10 @@ impl PagedStateDescriptor {
             "tree",
             "indexes",
         ];
-        let binary = v["schema"] == "cec-paged-ledger-v3";
-        if binary {
-            names.push("payment_binary_from");
+        if v["schema"] != "cec-paged-ledger-v4" {
+            return corrupt();
         }
-        let swaps =
-            v["schema"] == "cec-paged-ledger-v2" || (binary && v.get("swap_root").is_some());
+        let swaps = v.get("swap_root").is_some();
         if swaps {
             names.extend([
                 "swap_root",
@@ -387,9 +361,6 @@ impl PagedStateDescriptor {
             ]);
         }
         fields(&v, &names)?;
-        if !binary && !swaps && v["schema"] != "cec-paged-ledger-v1" {
-            return corrupt();
-        }
         fields(&v["context"], &["network", "config", "profile"])?;
         let context = Context {
             network: id(&v["context"]["network"])?,
@@ -427,11 +398,6 @@ impl PagedStateDescriptor {
             .try_into()
             .map_err(|_| LedgerError::PublicStateCorrupt)?;
         let result = Self {
-            payment_binary_from: if binary {
-                Some(number(&v["payment_binary_from"])?)
-            } else {
-                None
-            },
             context,
             genesis: id(&v["genesis"])?,
             summary,
@@ -471,13 +437,15 @@ impl PagedStateDescriptor {
             }
         }
         result.check_shape()?;
+        if result.encode()? != raw {
+            return corrupt();
+        }
         Ok(result)
     }
     fn check_shape(&self) -> Result<()> {
         let s = self.summary;
-        if self
-            .payment_binary_from
-            .is_some_and(|cutoff| cutoff > s.applied_count || cutoff > cj::MAX_INTEGER)
+        if self.swap_root.is_some() != self.swap_digest.is_some()
+            || (self.swap_root.is_none() && self.swap_release_count != 0)
             || s.tree_size != self.tree.len()
             || s.root != self.tree.root().map_err(tree_error)?.to_bytes()
             || s.burned > s.issued
@@ -568,7 +536,6 @@ pub struct PagedLedgerWork {
     pub touched_seals_loaded: u64,
 }
 pub struct PagedLedger {
-    payment_write_policy: PaymentWritePolicy,
     directory: PathBuf,
     descriptor: Arc<NetworkDescriptor>,
     head: PagedStateDescriptor,
@@ -583,28 +550,6 @@ pub struct PagedLedger {
     publication_budget: Option<page_store::PublicationBudget>,
 }
 impl PagedLedger {
-    /// Set the reconstruction write layout from the observer's protected target.
-    /// This only changes how future unselected DATA is encoded.
-    pub fn reconstruct_target_layout(&mut self, target: &PagedStateDescriptor) -> Result<()> {
-        target.check_shape()?;
-        if self.head.context != target.context
-            || self.head.genesis != target.genesis
-            || self.head.swap_root.is_some() != target.swap_root.is_some()
-            || self.height() > target.height()
-            || self.head.summary.applied_count > target.summary.applied_count
-        {
-            return corrupt();
-        }
-        match (self.head.payment_binary_from, target.payment_binary_from) {
-            (Some(parent), Some(target)) if parent == target => {}
-            (None, Some(target)) if target >= self.head.summary.applied_count => {}
-            (None, None) => {}
-            _ => return corrupt(),
-        }
-        self.payment_write_policy =
-            PaymentWritePolicy::ReconstructTargetLayout(target.payment_binary_from);
-        Ok(())
-    }
     pub fn set_publication_budget(&mut self, budget: Option<page_store::PublicationBudget>) {
         for store in &mut self.stores {
             store.set_publication_budget(budget.clone());
@@ -750,7 +695,6 @@ impl PagedLedger {
             None,
             None,
             page_store::ReadAccess::SharedReadOnly,
-            PaymentWritePolicy::NormalLazy,
         )
     }
     /// Explicit cold bootstrap/repair from an independently initialized genuine
@@ -789,52 +733,9 @@ impl PagedLedger {
     pub fn import_genesis_reusing_objects_observed_budgeted_with_access(
         directory: &Path,
         ledger: &Ledger,
-        observation: Option<&mut GenesisImportObservation>,
-        publication: Option<page_store::PublicationBudget>,
-        access: page_store::ReadAccess,
-    ) -> Result<Self> {
-        Self::import_genesis_with_policy(
-            directory,
-            ledger,
-            observation,
-            publication,
-            access,
-            PaymentWritePolicy::NormalLazy,
-        )
-    }
-    /// Recompute target-layout DATA from genuine genesis. The descriptor grants
-    /// no replay or selection authority; the observer must authenticate its source.
-    pub fn import_genesis_reconstructing_target(
-        directory: &Path,
-        ledger: &Ledger,
-        observation: Option<&mut GenesisImportObservation>,
-        publication: Option<page_store::PublicationBudget>,
-        access: page_store::ReadAccess,
-        target: &PagedStateDescriptor,
-    ) -> Result<Self> {
-        target.check_shape()?;
-        if target.context != ledger.context()
-            || target.genesis != ledger.genesis_hash()
-            || target.swap_root.is_some() != ledger.descriptor().swaps_enabled()
-        {
-            return corrupt();
-        }
-        Self::import_genesis_with_policy(
-            directory,
-            ledger,
-            observation,
-            publication,
-            access,
-            PaymentWritePolicy::ReconstructTargetLayout(target.payment_binary_from),
-        )
-    }
-    fn import_genesis_with_policy(
-        directory: &Path,
-        ledger: &Ledger,
         mut observation: Option<&mut GenesisImportObservation>,
         publication: Option<page_store::PublicationBudget>,
         access: page_store::ReadAccess,
-        payment_write_policy: PaymentWritePolicy,
     ) -> Result<Self> {
         if let Some(value) = observation.as_deref_mut() {
             value.begin();
@@ -846,7 +747,6 @@ impl PagedLedger {
             observation.as_deref_mut(),
             publication,
             access,
-            payment_write_policy,
         );
         if let Some(value) = observation {
             value.finish(&result);
@@ -860,7 +760,6 @@ impl PagedLedger {
         mut observation: Option<&mut GenesisImportObservation>,
         publication: Option<page_store::PublicationBudget>,
         access: page_store::ReadAccess,
-        payment_write_policy: PaymentWritePolicy,
     ) -> Result<Self> {
         if ledger.height() != 0 {
             return Err(LedgerError::Height);
@@ -982,7 +881,6 @@ impl PagedLedger {
                 None
             };
             let head = PagedStateDescriptor {
-                payment_binary_from: payment_write_policy.successor(None, 0, 0)?,
                 swap_root,
                 swap_release_count: 0,
                 swap_digest,
@@ -996,7 +894,6 @@ impl PagedLedger {
             };
             head.check_shape()?;
             Ok(Self {
-                payment_write_policy,
                 directory: directory.to_path_buf(),
                 descriptor: Arc::new(ledger.descriptor().clone()),
                 head,
@@ -1108,7 +1005,6 @@ impl PagedLedger {
         )
         .map_err(tree_error)?;
         let mut ledger = Self {
-            payment_write_policy: PaymentWritePolicy::NormalLazy,
             directory: directory.to_path_buf(),
             descriptor: Arc::new(descriptor),
             head: head.clone(),
@@ -1297,11 +1193,6 @@ impl PagedLedger {
                 u64::try_from(effects.payments.len()).map_err(|_| LedgerError::Arithmetic)?,
             )
             .ok_or(LedgerError::Arithmetic)?;
-        next.payment_binary_from = self.payment_write_policy.successor(
-            self.head.payment_binary_from,
-            base.applied_count,
-            next_payment_count,
-        )?;
         if self.descriptor.swaps_enabled() {
             next.swap_digest = Some(crate::swap::swap_digest(self, &effects)?);
             let mut changes = Vec::new();
@@ -1523,8 +1414,6 @@ impl PagedLedger {
                         u32::try_from(i).map_err(|_| LedgerError::Arithmetic)?,
                         effects.payment_positions[i],
                         p,
-                        next.payment_binary_from
-                            .is_some_and(|cutoff| base.applied_count + i as u64 >= cutoff),
                     )?,
                 ))
             })
@@ -1542,7 +1431,7 @@ impl PagedLedger {
             state_hash: [0; 32],
             burned: effects.burned,
             spent_count: next.roots[SPENDS].count(),
-            applied_count: next.roots[APPLIED].count(),
+            applied_count: next_payment_count,
             root_count: base
                 .root_count
                 .checked_add(1)
@@ -1597,15 +1486,6 @@ impl PagedLedger {
             || self.height().checked_add(1) != Some(prepared.height())
         {
             return Err(LedgerError::Height);
-        }
-        if prepared.next.payment_binary_from
-            != self.payment_write_policy.successor(
-                self.head.payment_binary_from,
-                self.head.summary.applied_count,
-                prepared.next.summary.applied_count,
-            )?
-        {
-            return corrupt();
         }
         let previous_work = self.tree_work()?;
         let opened = PagedCommitmentTree::open_observed_with_access(
@@ -1719,13 +1599,7 @@ impl PagedLedger {
         let raw = self
             .lookup(PAYMENTS, &key_u64(index))?
             .ok_or(LedgerError::PublicStateCorrupt)?;
-        let row = payment_row::decode(
-            &raw,
-            &self.descriptor,
-            self.head
-                .payment_binary_from
-                .is_some_and(|cutoff| index >= cutoff),
-        )?;
+        let row = payment_row::decode(&raw, &self.descriptor)?;
         if self.descriptor.payment_id(&row.payment)? != row.tx {
             return corrupt();
         }
@@ -2052,7 +1926,7 @@ fn add_tree_work(mut total: TreePageWork, next: TreePageWork) -> Result<TreePage
 #[cfg(test)]
 mod tests {
     use super::*;
-    mod payment_layout_tests;
+    mod current_formats_tests;
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     struct Directory(PathBuf);

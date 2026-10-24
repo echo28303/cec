@@ -1,11 +1,11 @@
-//! Owned genuine compatibility history. Ordinary selected-head scenarios retain
+//! Owned genuine current-format history. Ordinary selected-head scenarios retain
 //! one keyring; the historical submodule uses explicitly authorized verifier copies.
 use super::*;
 use crate::{indexed_store::IndexedStore, runtime_daemon::RuntimeEnvironment};
 use cec_ledger::paged_state::PagedStateDescriptor;
 
 #[cfg(feature = "pndr-recovery-candidate")]
-#[path = "runtime_phase3_history_tests.rs"]
+#[path = "runtime_phase4_history_tests.rs"]
 mod history_tests;
 
 fn descriptor(backend: &RuntimeBackend) -> Vec<u8> {
@@ -18,48 +18,12 @@ fn descriptor(backend: &RuntimeBackend) -> Vec<u8> {
         .unwrap()
         .into_iter()
         .find_map(|(_, raw)| PagedStateDescriptor::decode(&raw).ok().map(|_| raw))
-        .expect("P3_SELECTED_DESCRIPTOR")
+        .expect("P4_SELECTED_DESCRIPTOR")
 }
 fn notes(backend: &mut RuntimeBackend) -> Zeroizing<Vec<u8>> {
     let (rows, next) = backend.wallet.store.current_note_page(None, 32).unwrap();
     assert!(next.is_none());
     encoded(&rows)
-}
-
-fn legacy_initial(f: &Fixture, height: u64) -> RuntimeBackend {
-    let setup = WalletSetup::read_data(&f.config.wallet_dir, &f.config.keyring_dir).unwrap();
-    let (_, identity) = crate::pndr_import_history::preflight_native_initial(
-        &f.config.wallet_dir,
-        &f.config.keyring_dir,
-        &f.genesis,
-    )
-    .unwrap();
-    let indexed = f.objects();
-    private_dir(&indexed);
-    private_dir(&indexed.join("objects"));
-    let head = OpenedJointHead::create_fresh(
-        &f.config.keyring_dir,
-        &indexed.join("objects"),
-        f.context(),
-        identity,
-    )
-    .unwrap();
-    let completed = cec_abci::incremental::qualification_bootstrap_legacy(
-        &f.genesis,
-        &head,
-        &f.pages(),
-        &f.config.native_observer,
-        &f.config.engine_genesis_file,
-        &f.config.history_cache,
-        height,
-    )
-    .unwrap();
-    let engine = IndexedStore::stage_joint_fresh(&indexed, head).unwrap();
-    let store =
-        WalletStore::stage_fresh(engine, setup.seed, &f.genesis, setup.next_receiver).unwrap();
-    let (wallet, view) =
-        WalletV2::initialize_current(store, &f.genesis, completed, &f.pages()).unwrap();
-    RuntimeBackend::new(wallet, view, f.backend_config(), f.genesis.crypto()).unwrap()
 }
 
 // Export exact selected metadata; move only owned public cache DATA. The original
@@ -101,6 +65,13 @@ fn export_repair_recover(
     assert_eq!(snapshot.report().verified_height, height);
     snapshot.check_current().unwrap();
     drop(snapshot);
+    {
+        let reopened = f.reopen();
+        reopened
+            .wallet
+            .store
+            .test_unsupported_archive_descriptors(&read_bounded(&archive, 64 * 1024 * 1024));
+    }
     let retained = root.join(format!("{label}-retained-pages"));
     fs::rename(f.pages(), &retained).unwrap();
     let repaired = root.join(format!("{label}-repaired-pages"));
@@ -132,15 +103,6 @@ fn export_repair_recover(
     assert_eq!(reopened.view.state_hash(), state);
     let recovered_dir = root.join(format!("{label}-full-recovery-pages"));
     let protected = reopened.wallet.store.joint_head().unwrap();
-    cec_abci::incremental::qualification_wrong_layout_refused(
-        &f.genesis,
-        protected,
-        &root.join(format!("{label}-wrong-layout-pages")),
-        &f.config.native_observer,
-        &f.config.engine_genesis_file,
-        &f.config.history_cache,
-    )
-    .unwrap();
     let recovered = cec_abci::incremental::recover_joint_with_cancel(
         &f.genesis,
         protected,
@@ -151,7 +113,7 @@ fn export_repair_recover(
         Arc::new(AtomicBool::new(false)),
         Instant::now() + Duration::from_secs(120),
     )
-    .unwrap_or_else(|_| panic!("P3_GENUINE_FULL_RECOVERY"));
+    .unwrap_or_else(|_| panic!("P4_GENUINE_FULL_RECOVERY"));
     assert_eq!(recovered.height(), height);
     let view = recovered
         .into_view(&f.genesis, protected, &recovered_dir)
@@ -170,7 +132,7 @@ fn exact_prefix(before: &Path, after: &Path, height: u64) {
             assert!(
                 read_bounded(&before.join(&name), 8 * 1024 * 1024)
                     == read_bounded(&after.join(&name), 8 * 1024 * 1024),
-                "P3_FIXTURE_PREFIX_BYTES_CHANGED"
+                "P4_FIXTURE_PREFIX_BYTES_CHANGED"
             );
         }
     }
@@ -209,17 +171,13 @@ fn payment_pair(f: &Fixture) -> Vec<Vec<u8>> {
 
 #[test]
 #[ignore = "fresh pinned owned wallet plan; genuine proof/native/full recovery"]
-fn genuine_legacy_binary_wallet_scan_export_and_target_reconstruction() {
+fn genuine_v4_wallet_scan_export_and_target_reconstruction() {
     let plan = Plan::load();
     plan.verify();
-    let base = plan.fixture_root.join("phase3-payment-layouts");
+    let base = plan.fixture_root.join("phase4-current-payments");
     private_dir(&base);
     let mut results = Vec::new();
-    for (name, legacy, swaps) in [
-        ("legacy-ordinary", true, false),
-        ("legacy-swap", true, true),
-        ("fresh-binary", false, false),
-    ] {
+    for (name, swaps) in [("current-ordinary", false), ("current-swap", true)] {
         let root = base.join(name);
         let mut f = if swaps {
             Fixture::fresh_swap(&root, &plan)
@@ -233,19 +191,14 @@ fn genuine_legacy_binary_wallet_scan_export_and_target_reconstruction() {
         schedule.append(&f.genesis.crypto(), timestamp(now, 0, 1), vec![first]);
         schedule.publish(&mut f, &plan, "height1");
         let first_cache = f.config.history_cache.clone();
-        let mut backend = if legacy {
-            legacy_initial(&f, 1)
-        } else {
-            f.migrate_at_height(1)
-        };
+        let mut backend = f.migrate_at_height(1);
         assert_eq!(
             backend.wallet.store.metadata().unwrap().public_scan_count,
             1
         );
-        let selected = PagedStateDescriptor::decode(&descriptor(&backend)).unwrap();
         assert_eq!(
-            selected.payment_binary_from(),
-            if legacy { None } else { Some(0) }
+            serde_json::from_slice::<serde_json::Value>(&descriptor(&backend)).unwrap()["schema"],
+            "cec-paged-ledger-v4"
         );
         assert_eq!(backend.view.state_hash(), schedule.ledger.state_hash());
         assert_eq!(backend.view.payment(0).unwrap().payment, payment[0]);
@@ -271,6 +224,10 @@ fn genuine_legacy_binary_wallet_scan_export_and_target_reconstruction() {
             .unwrap()
             .private_floor
             .clone();
+        assert!(
+            before_floor.is_some(),
+            "genuine selected scan has a private floor"
+        );
         let second = ordinary_entry(&f, &schedule.ledger, &payment[1]);
         schedule.append(&f.genesis.crypto(), timestamp(now, 1, 2), vec![second]);
         schedule.publish(&mut f, &plan, "height2");
@@ -325,13 +282,6 @@ fn genuine_legacy_binary_wallet_scan_export_and_target_reconstruction() {
                 .unwrap(),
             old_public
         );
-        let cutoff = if legacy { 1 } else { 0 };
-        assert_eq!(
-            PagedStateDescriptor::decode(&descriptor(&backend))
-                .unwrap()
-                .payment_binary_from(),
-            Some(cutoff)
-        );
         for (i, raw) in payment.iter().enumerate() {
             let row = backend.view.payment(i as u64).unwrap();
             assert_eq!(&row.payment, raw);
@@ -357,12 +307,6 @@ fn genuine_legacy_binary_wallet_scan_export_and_target_reconstruction() {
         schedule.publish(&mut f, &plan, "height3");
         exact_prefix(&second_cache, &f.config.history_cache, 2);
         scan_to(&f, &mut backend, 3);
-        assert_eq!(
-            PagedStateDescriptor::decode(&descriptor(&backend))
-                .unwrap()
-                .payment_binary_from(),
-            Some(cutoff)
-        );
         assert_eq!(backend.view.state_hash(), schedule.ledger.state_hash());
         backend = export_repair_recover(&mut f, backend, &root, "suffix");
         let config = crate::cli::Config::read(&root.join("config.json")).unwrap();
@@ -378,7 +322,7 @@ fn genuine_legacy_binary_wallet_scan_export_and_target_reconstruction() {
         assert_eq!(balances.guarded, 0);
         let current_notes = current.current_notes().unwrap();
         assert!(current_notes.iter().all(|n| n.position.is_some()));
-        results.push(serde_json::json!({"scenario":name,"status":"PASS","heights":3,"payments":2,"cutoff":cutoff,"nonzero_cursor_preserved":true,"source_binding_checked":true,"pending_scan_cancelled_without_selection":true,"exact_original_head_after_repair_and_full_recovery":true,"keyring_copies":0,"exported_selected_metadata":true}));
+        results.push(serde_json::json!({"scenario":name,"status":"PASS","heights":3,"payments":2,"schema":"cec-paged-ledger-v4","nonzero_cursor_preserved":true,"source_binding_checked":true,"pending_scan_cancelled_without_selection":true,"exact_original_head_after_repair_and_full_recovery":true,"keyring_copies":0,"exported_selected_metadata":true}));
         drop(current);
     }
     write600(
@@ -386,6 +330,6 @@ fn genuine_legacy_binary_wallet_scan_export_and_target_reconstruction() {
         &serde_json::to_vec_pretty(&results).unwrap(),
     );
     println!(
-        "P3_PAYMENT_LAYOUT_WALLET_PASS scenarios=3 signed_heights=9 payments=6 repair=6 full_recovery=6 keyring_copies=0"
+        "P4_CURRENT_PAYMENT_WALLET_PASS scenarios=2 signed_heights=6 payments=4 repair=4 full_recovery=4 keyring_copies=0"
     );
 }

@@ -1188,5 +1188,5 @@ fn genuine_public_native_time_and_recipient_readiness() {
 }
 
 #[cfg(feature = "local-fault-tests")]
-#[path = "runtime_phase3_payment_tests.rs"]
-mod phase3_payment_tests;
+#[path = "runtime_phase4_payment_tests.rs"]
+mod phase4_payment_tests;

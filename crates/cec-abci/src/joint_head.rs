@@ -206,8 +206,68 @@ impl ReplayRecord {
         {
             return Err(Error::Codec);
         }
+        if self.public_kind == 2 {
+            let descriptor =
+                cec_ledger::paged_state::PagedStateDescriptor::decode(&self.paged_descriptor)
+                    .map_err(|_| Error::Codec)?;
+            let evidence = cec_ledger::page_store::Root::decode(&self.block_evidence_descriptor)
+                .map_err(|_| Error::Codec)?;
+            if descriptor.context().network != self.context.network
+                || descriptor.context().config != self.context.config
+                || descriptor.context().profile != self.context.profile
+                || descriptor.genesis() != self.context.genesis
+                || descriptor.height() != self.height
+                || descriptor.state_hash() != self.app_hash
+                || descriptor.recovery_digest() != self.recovery_global_digest
+                || evidence.count() != self.height
+                || evidence.encode() != self.block_evidence_descriptor
+            {
+                return Err(Error::Codec);
+            }
+            if descriptor.swap_root().is_some() && self.height > 0 {
+                let time = descriptor.block_context().time.ok_or(Error::Codec)?;
+                if time.seconds != self.header_time_seconds || time.nanos != self.header_time_nanos
+                {
+                    return Err(Error::Codec);
+                }
+            }
+            let mut roots = vec![(descriptor.root(), descriptor.tree_size())];
+            roots.extend(
+                descriptor
+                    .index_roots()
+                    .iter()
+                    .map(|root| (root.commitment(), root.count())),
+            );
+            roots.push((evidence.commitment(), evidence.count()));
+            if self
+                .state_roots
+                .iter()
+                .zip(roots)
+                .any(|(row, (root, count))| row.root != root || row.count != count)
+            {
+                return Err(Error::Codec);
+            }
+        }
         Ok(())
     }
+}
+
+/// Validate bounded archived public DATA before a wallet restore installs live
+/// state. This grants no replay capability and performs no page traversal.
+pub fn validate_archived_replay_record(
+    raw: &[u8],
+    context: &Context,
+    wallet: Hash,
+) -> Result<Hash> {
+    let record: ReplayRecord = decode(raw, MAX_RECORD)?;
+    record.validate()?;
+    if record.context != *context || record.wallet != wallet {
+        return Err(Error::Foreign);
+    }
+    if record.public_kind != 2 {
+        return Err(Error::Codec);
+    }
+    Ok(record.closure)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1861,6 +1921,7 @@ impl OpenedJointHead {
         self.finish_publication(prepared, None)
     }
     fn prepare_install(&mut self, head: Head, record: ReplayRecord) -> Result<PreparedPublication> {
+        record.validate()?;
         let mut encoded = JOINT.to_vec();
         encoded.extend(canonical(&head, MAX_HEAD - JOINT.len())?);
         let private = self.read_rooted_private(head.private_closure);
@@ -3220,9 +3281,70 @@ mod tests {
             Selected::Joint(head, record) => (head.clone(), record.clone()),
             _ => unreachable!(),
         };
+        // Current descriptor structure, not a native validity claim. Build actual
+        // bounded PageStore roots so the same strict decoder validates ingress.
+        use cec_ledger::page_store::{Budget, Change, Coverage, PageStore};
+        let tree = cec_crypto::tree_pages::TreePageDescriptor::empty();
+        let tree_root = tree.root().unwrap().to_bytes();
+        let mut indexes = Vec::new();
+        record.state_roots = vec![StateRoot {
+            namespace: "commitment_tree".into(),
+            root: tree_root,
+            count: 0,
+        }];
+        for name in &NAMESPACES[1..] {
+            let count = match *name {
+                "root_membership" => 1,
+                "root_history" => 4,
+                "block_evidence" => 3,
+                _ => 0,
+            };
+            let mut store = PageStore::open(
+                &fixture.root.join(name),
+                [1; 32],
+                cec_ledger::page_store::Context {
+                    network: record.context.network,
+                    config: record.context.config,
+                    profile: record.context.profile,
+                    genesis: record.context.genesis,
+                },
+                name,
+                Coverage::Sparse,
+            )
+            .unwrap();
+            let changes = (0u64..count)
+                .map(|i| Change::Put(i.to_be_bytes().to_vec(), vec![1]))
+                .collect::<Vec<_>>();
+            let root = if changes.is_empty() {
+                store.empty_root()
+            } else {
+                store
+                    .apply(&store.empty_root(), &changes, Budget::default())
+                    .unwrap()
+            };
+            record.state_roots.push(StateRoot {
+                namespace: name.to_string(),
+                root: root.commitment(),
+                count,
+            });
+            if *name == "block_evidence" {
+                record.block_evidence_descriptor = root.encode();
+            } else {
+                indexes.push(hex::encode(root.encode()));
+            }
+        }
+        record.paged_descriptor = cec_core::cj::encode(&serde_json::json!({
+            "schema":"cec-paged-ledger-v4",
+            "context":{"network":hex::encode(record.context.network),"config":hex::encode(record.context.config),"profile":hex::encode(record.context.profile)},
+            "genesis":hex::encode(record.context.genesis),"height":3,"root":hex::encode(tree_root),
+            "tree_size":0,"history":hex::encode([0;32]),"state_hash":hex::encode(record.app_hash),
+            "issued":"0","burned":"0","spent_count":0,"applied_count":0,"root_count":4,
+            "ordinary_outcomes":0,"sealed_count":0,"seal_count":0,"control_count":0,"genesis_leaves":0,
+            "recovery_digest":hex::encode(record.recovery_global_digest),"tree":hex::encode(tree.encode()),"indexes":indexes
+        })).unwrap();
+        record.paged_descriptor_sha = hash(&record.paged_descriptor);
         record.public_kind = 2;
         record.closure = record.paged_descriptor_sha;
-        record.block_evidence_descriptor = b"fixture-only-evidence-data".to_vec();
         record.validate().unwrap();
         opened.publish(&record.paged_descriptor).unwrap();
         let public_record = opened
@@ -3242,6 +3364,68 @@ mod tests {
         };
         opened.install(head, record).unwrap();
         opened
+    }
+    #[test]
+    fn current_descriptor_ingress_rejects_unsupported_rehashed_data_before_selection() {
+        let fixture = Fixture::new();
+        let mut opened = initialized_rooted_backup_fixture(&fixture);
+        let (head, record) = match &opened.selected {
+            Selected::Joint(head, record) => (head.clone(), record.clone()),
+            _ => unreachable!(),
+        };
+        let before_head = opened.selected_head_bytes().unwrap();
+        for change in 0..9 {
+            let mut bad = record.clone();
+            let mut value: serde_json::Value =
+                serde_json::from_slice(&bad.paged_descriptor).unwrap();
+            match change {
+                0..=2 => value["schema"] = format!("cec-paged-ledger-v{}", change + 1).into(),
+                3 => value["schema"] = "unknown".into(),
+                4 => value["payment_binary_from"] = 0.into(),
+                5 => value["context"]["network"] = hex::encode([99; 32]).into(),
+                6 => value["state_hash"] = hex::encode([99; 32]).into(),
+                7 => value["recovery_digest"] = hex::encode([99; 32]).into(),
+                8 => value["swap_digest"] = hex::encode([99; 32]).into(),
+                _ => unreachable!(),
+            }
+            bad.paged_descriptor = cec_core::cj::encode(&value).unwrap();
+            bad.paged_descriptor_sha = hash(&bad.paged_descriptor);
+            bad.closure = bad.paged_descriptor_sha;
+            let raw = canonical(&bad, MAX_RECORD).unwrap();
+            assert!(
+                validate_archived_replay_record(&raw, &fixture.context, fixture.wallet).is_err()
+            );
+            let before = opened.work();
+            assert!(opened.prepare_install(head.clone(), bad).is_err());
+            assert_eq!(opened.work(), before);
+            assert_eq!(opened.selected_head_bytes().unwrap(), before_head);
+        }
+        for damage in 0..3 {
+            let mut bad = record.clone();
+            match damage {
+                0 => bad.state_roots[1].root[0] ^= 1,
+                1 => bad.state_roots[13].count += 1,
+                _ => bad.block_evidence_descriptor.push(0),
+            }
+            assert!(bad.validate().is_err());
+        }
+        assert_eq!(
+            validate_archived_replay_record(
+                &canonical(&record, MAX_RECORD).unwrap(),
+                &fixture.context,
+                fixture.wallet
+            )
+            .unwrap(),
+            record.closure
+        );
+        assert!(
+            validate_archived_replay_record(
+                &canonical(&record, MAX_RECORD).unwrap(),
+                &fixture.context,
+                [99; 32]
+            )
+            .is_err()
+        );
     }
     #[test]
     fn retained_backup_is_exact_old_generation_without_refresh_or_ancestry_scan() {
