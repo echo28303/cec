@@ -127,7 +127,44 @@ This is structural search evidence, not a measured speedup. Historical timing
 loops remain available but were NOT_RUN. Independent review PASS, no material
 findings; formatting/diff checks passed.
 
+## P2.4 — shared local EVM guards and claim recognition
+
+P2.4-C / P2.4-T / P2.4-E: PASS. Base's existing engine-boundary feature
+exports one small `evm_guards` module. Base and ETH pair wrappers use its funding
+and disclosure checks, actual-body-write predicates, and one-transaction claim
+recognizer. Missing/binding/time error precedence and exact public evidence
+bytes/digest are unchanged. Each caller retains its own fixture feature gate,
+repeated exposure checks, signing, gas/token accounting, RPC ordering and bounds.
+Base commits at scan completion; ETH commits discoveries immediately and retains
+its final current/poison check with unchanged-payload append coalescing.
+
+Eleven selected executions passed across six successful invocations:
+`p2.4-guards-corrected` (2), `p2.4-base-rpc` (1), `p2.4-base-pair` (3),
+`p2.4-base-fault` (1), `p2.4-eth-pair` (3), `p2.4-eth-fault` (1).
+Locked release; Base default/engine-boundary/local-fault-tests and ETH
+normal/local-fault-tests are separate configurations. ETH's fault feature does
+not enable Base's fault feature; caller-local bypass assertions pass in both.
+No all-features invocation was used.
+
+Tests obtain genuine opaque permits through durable SwapEngine accept/execute
+using synthetic core observations and existing disposable test identities;
+no permit constructor/bypass is added. They cover missing/wrong action, intent,
+agreement and hashlock, actual deadline/freshness expiration and mixed-error
+precedence. The existing socket test verifies the post-connection body boundary.
+Real encrypted journals and bounded loopback mock RPCs distinguish both scan
+commit cadences on a later malformed result, original reopening and successful
+completion; ETH unchanged-payload and poisoning regressions also pass. These
+are helper/orchestration checks, not external-chain or native-swap qualification.
+
+Three failed development invocations are retained: `p2.4-guards` shortened the
+wrong synthetic funding cutoff; `p2.4-guards-fixed` caught an incomplete tuple
+edit at compile time; `p2.4-guards-final` used a freshness window that refused
+before the intended callback. The corrected case uses actual FundExternal
+latest_new_exposure and the existing four-second freshness fixture pattern.
+Production deadlines/limits were never changed. Independent review found the
+cutoff fixture mistake; correction and final source review PASS with no remaining
+material finding. Formatting/diff checks passed.
+
 ## Pending units
 
- P2.4-C/T/E, P2.5-C/P/E, P2-FINAL and P2-HANDOFF:
-NOT_RUN. No implementation of later units has begun.
+P2.5-C/P/E, P2-FINAL and P2-HANDOFF: NOT_RUN. P2.5 implementation has not begun.

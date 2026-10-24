@@ -2,7 +2,6 @@
 //! Public signing/broadcast remains disabled; synthetic assurance is explicit.
 use crate::{local_rpc::LocalRpc, *};
 use cec_swap_core::{
-    Secret,
     adapter::{
         self, Action, AssumptionFailureEvidence, AssumptionFailureKind, Assurance, ChainAdapter,
         Cursor, ExposurePermit, FundedLeg, FundingPermit, LegState, NativeCecLeg, Observation,
@@ -220,16 +219,8 @@ impl<C: NativeCecLeg> PairAdapter<C> {
                 return Ok(());
             }
             let _ = fixture;
-            let p = permit.ok_or(cec_swap_core::Error::State)?;
-            if p.action() != action
-                || p.intent() != intent
-                || p.agreement_digest() != self.recovery.agreement
-            {
-                return Err(cec_swap_core::Error::Terms);
-            }
-            p.check_funding_time()?;
         }
-        Ok(())
+        crate::evm_guards::funding_guard(action, intent, self.recovery.agreement, permit)
     }
     /// Deliberate adapter-only fixture bypass, excluded from production builds.
     #[cfg(feature = "local-fault-tests")]
@@ -257,17 +248,13 @@ impl<C: NativeCecLeg> PairAdapter<C> {
         intent: Hash,
         permit: Option<&ExposurePermit<'_>>,
     ) -> cec_swap_core::Result<()> {
-        if action == Action::ClaimExternal {
-            let p = permit.ok_or(cec_swap_core::Error::State)?;
-            if p.intent() != intent
-                || p.agreement_digest() != self.recovery.agreement
-                || hash_secret(p.secret()).map_err(adapter_error)? != self.terms.hashlock
-            {
-                return Err(cec_swap_core::Error::Terms);
-            }
-            p.check_disclosure_time()?;
-        }
-        Ok(())
+        crate::evm_guards::disclosure_guard(
+            action,
+            intent,
+            self.recovery.agreement,
+            self.terms.hashlock,
+            permit,
+        )
     }
     fn sign_preparation(
         &mut self,
@@ -383,11 +370,8 @@ impl<C: NativeCecLeg> PairAdapter<C> {
         p: Value,
     ) -> cec_swap_core::Result<Value> {
         let result = self.rpc.call_with_guard(m, p, || {
-            (action != Action::ClaimExternal
-                || permit.is_some_and(|p| p.check_disclosure_time().is_ok()))
-                && (action != Action::FundExternal
-                    || fixture
-                    || funding.is_some_and(|p| p.check_funding_time().is_ok()))
+            crate::evm_guards::disclosure_body_allowed(action, permit)
+                && (fixture || crate::evm_guards::funding_body_allowed(action, funding))
         });
         #[cfg(feature = "local-fault-tests")]
         if result.is_err() {
@@ -420,27 +404,13 @@ impl<C: NativeCecLeg> PairAdapter<C> {
                 return Err(cec_swap_core::Error::Limit);
             }
             for transaction in transactions {
-                if transaction["to"].as_str().map(|s| s.to_lowercase())
-                    != Some(hx(&self.identity.escrow))
-                {
-                    continue;
-                }
-                let input = raw(&transaction["input"])?;
-                if input.len() == 68 && input[..36] == prefix {
-                    let secret: &[u8] = &input[36..];
-                    if hash_secret(secret).map_err(adapter_error)? == self.terms.hashlock {
-                        self.recovery.disclosure = Some(PublicDisclosure {
-                            secret: Secret::from_bytes(
-                                secret
-                                    .try_into()
-                                    .map_err(|_| cec_swap_core::Error::Adapter)?,
-                            ),
-                            evidence_digest: digest(&input),
-                            // The shared engine hashes these independently fetched
-                            // evidence bytes, not a transaction locator.
-                            transaction: input.clone(),
-                        });
-                    }
+                if let Some(disclosure) = crate::evm_guards::recognize_claim(
+                    transaction,
+                    self.identity.escrow,
+                    &prefix,
+                    self.terms.hashlock,
+                )? {
+                    self.recovery.disclosure = Some(disclosure);
                 }
             }
         }
@@ -451,25 +421,13 @@ impl<C: NativeCecLeg> PairAdapter<C> {
                 return Err(cec_swap_core::Error::Limit);
             }
             for transaction in transactions {
-                if transaction["to"].as_str().map(|s| s.to_lowercase())
-                    != Some(hx(&self.identity.escrow))
-                {
-                    continue;
-                }
-                let input = raw(&transaction["input"])?;
-                if input.len() == 68
-                    && input[..36] == prefix
-                    && hash_secret(&input[36..]).map_err(adapter_error)? == self.terms.hashlock
-                {
-                    self.recovery.disclosure = Some(PublicDisclosure {
-                        secret: Secret::from_bytes(
-                            input[36..]
-                                .try_into()
-                                .map_err(|_| cec_swap_core::Error::Adapter)?,
-                        ),
-                        evidence_digest: digest(&input),
-                        transaction: input.clone(),
-                    });
+                if let Some(disclosure) = crate::evm_guards::recognize_claim(
+                    transaction,
+                    self.identity.escrow,
+                    &prefix,
+                    self.terms.hashlock,
+                )? {
+                    self.recovery.disclosure = Some(disclosure);
                 }
             }
         }
@@ -2039,3 +1997,7 @@ mod tests {
         // Retain this owned encrypted test journal; no production state is touched.
     }
 }
+
+#[cfg(test)]
+#[path = "pair_efficiency_tests.rs"]
+mod efficiency_tests;
