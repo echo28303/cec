@@ -8,7 +8,7 @@ use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
-    io::{Read, Write},
+    io::Write,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
@@ -429,18 +429,7 @@ impl EncryptedJournal {
 }
 
 fn decrypt(identity: &x25519::Identity, cipher: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-    let d = age::Decryptor::new_buffered(cipher).map_err(|_| Error::Encryption)?;
-    let r = d
-        .decrypt(std::iter::once(identity as &dyn age::Identity))
-        .map_err(|_| Error::Encryption)?;
-    let mut raw = Zeroizing::new(Vec::new());
-    r.take((MAX_PLAINTEXT + 1) as u64)
-        .read_to_end(&mut raw)
-        .map_err(|_| Error::Encryption)?;
-    if raw.len() > MAX_PLAINTEXT {
-        return Err(Error::Limit);
-    }
-    Ok(raw)
+    crate::private_io::decrypt(identity, cipher, MAX_PLAINTEXT).map_err(Error::from)
 }
 /// The held writer must have exactly the accounted authority shape. A failed
 /// head-replacement temporary or modified lock is never silently omitted.
@@ -537,30 +526,10 @@ fn private_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 pub(crate) fn open_private(path: &Path) -> Result<File> {
-    let f = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|_| Error::Io)?;
-    let m = f.metadata().map_err(|_| Error::Io)?;
-    if !m.is_file() || m.mode() & 0o077 != 0 || m.uid() != unsafe { libc::geteuid() } {
-        return Err(Error::Permissions);
-    }
-    Ok(f)
+    crate::private_io::open_private(path).map_err(Error::from)
 }
 fn read_private(path: &Path, limit: usize) -> Result<Vec<u8>> {
-    let f = open_private(path)?;
-    if f.metadata().map_err(|_| Error::Io)?.len() > limit as u64 {
-        return Err(Error::Limit);
-    }
-    let mut b = Vec::new();
-    f.take((limit + 1) as u64)
-        .read_to_end(&mut b)
-        .map_err(|_| Error::Io)?;
-    if b.len() > limit {
-        return Err(Error::Limit);
-    }
-    Ok(b)
+    crate::private_io::read_private(path, limit).map_err(Error::from)
 }
 pub(crate) fn write_new(path: &Path, b: &[u8]) -> Result<()> {
     private_dir(path.parent().ok_or(Error::Io)?)?;

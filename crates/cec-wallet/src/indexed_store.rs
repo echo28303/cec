@@ -4667,19 +4667,7 @@ fn decode_with_identity(
     bytes: &[u8],
     bound: usize,
 ) -> Result<Zeroizing<Vec<u8>>> {
-    let decryptor = age::Decryptor::new_buffered(bytes).map_err(|_| WalletError::Encryption)?;
-    let mut reader = decryptor
-        .decrypt(std::iter::once(identity as &dyn age::Identity))
-        .map_err(|_| WalletError::Encryption)?;
-    let mut raw = Zeroizing::new(Vec::new());
-    (&mut reader)
-        .take((bound + 1) as u64)
-        .read_to_end(&mut raw)
-        .map_err(|_| WalletError::Encryption)?;
-    if raw.len() > bound {
-        return Err(WalletError::Limit);
-    }
-    Ok(raw)
+    cec_swap_core::private_io::decrypt(identity, bytes, bound).map_err(WalletError::from)
 }
 fn checked_restore_archive(
     input: &mut impl Read,
@@ -5221,26 +5209,7 @@ fn lock(keyring: &Path, create: bool) -> Result<WriterLock> {
     Ok(lock)
 }
 fn read_private(path: &Path, max: usize) -> Result<Vec<u8>> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|_| WalletError::Io)?;
-    let meta = file.metadata().map_err(|_| WalletError::Io)?;
-    if !meta.is_file() || meta.mode() & 0o077 != 0 || meta.uid() != unsafe { libc::geteuid() } {
-        return Err(WalletError::Permissions);
-    }
-    if meta.len() > max as u64 {
-        return Err(WalletError::Limit);
-    }
-    let mut bytes = Vec::new();
-    file.take((max + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|_| WalletError::Io)?;
-    if bytes.len() > max {
-        return Err(WalletError::Limit);
-    }
-    Ok(bytes)
+    cec_swap_core::private_io::read_private(path, max).map_err(WalletError::from)
 }
 fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = new_file(path)?;

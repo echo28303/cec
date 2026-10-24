@@ -165,6 +165,88 @@ Production deadlines/limits were never changed. Independent review found the
 cutoff fixture mistake; correction and final source review PASS with no remaining
 material finding. Formatting/diff checks passed.
 
-## Pending units
+## P2.5 — shared private reads and bounded Age plaintext
 
-P2.5-C/P/E, P2-FINAL and P2-HANDOFF: NOT_RUN. P2.5 implementation has not begun.
+P2.5-C / P2.5-P / P2.5-E: PASS. Existing dependency cec-swap-core now
+exports the small private_io helper. EncryptedJournal, wallet secret_store and
+indexed_store delegate their equivalent leaf reads and generic bounded Age
+decryption. Four explicit error classes map exhaustively into the existing core
+and wallet errors. Opened-FD regular-file/owner/mode checks, O_NOFOLLOW and
+O_NONBLOCK, metadata refusal, limit+1 reads, post-read refusal, authenticated Age
+errors and Zeroizing plaintext ownership remain. The generic helper checks
+limit+1 overflow; no ciphertext-wide precheck is imposed on other callers.
+
+Secret-store retains its ciphertext precheck and 64/65 MiB plaintext/ciphertext
+limits; journal limits remain 16/17 MiB. Indexed generic bounds remain at their
+call sites. Its specialized object/job decoders and counter update points remain
+local and unchanged, including the 2 MiB object and 128/192 KiB job limits.
+Wallet ancestor checks, exact 0400/0600 readers, PID-aware locks, atomic writes,
+fsync, encrypted envelopes, restore/export and retention rules are unchanged.
+Indexed generic reading now obtains the size observation after the common
+opened-FD permission check, matching the other two readers; the post-read bound
+still handles concurrent growth. No format or storage migration occurs.
+
+Twelve selected executions passed across six invocations, locked release with
+default features: `p2.5-io` (2), `p2.5-journal` (1),
+`p2.5-wallet-enrollment-fixed` (6), and `p2.5-indexed-{stage,lock,read}` (1 each).
+Tests cover real Age authentication/limits, permission/error precedence,
+controlled post-metadata growth, FIFO refusal without blocking, stronger wallet
+ancestor policy, enrollment retry/refusal, journal single-writer persistence,
+encrypted restore-stage refusal on changed archive/head, lock error classes and
+real ciphertext reachability/deduplication accounting. The S28-named indexed
+case uses fresh small synthetic state here; it does not run active S28.
+
+The first enrollment invocation retained five passing existing tests and one
+failed new test: setup omitted the required parent for the deliberately
+nonrecursive directory API. Corrected test setup passed; production was unchanged.
+Independent review PASS, no material findings. Changed-file formatting and diff
+checks passed. The extraction removes three duplicate generic read/decrypt
+implementations in favor of one; it claims no new I/O reduction or measured
+latency improvement. Specialized indexed decoders intentionally remain local.
+
+## Combined acceptance and integration handoff
+
+The 19 required criteria are P2-BASE, P2-ISO, P2.1-C/P/E, P2.2-C/D/E,
+P2.3-C/D/E, P2.4-C/T/E, P2.5-C/P/E, P2-FINAL and P2-HANDOFF. Exact statuses,
+commands, exits, source hashes, counts, failures, ordered commit IDs, final tree,
+patch hashes and replay result are retained in `.local/efficiency-phase2/HANDOFF.json`.
+This report and per-unit review records explain what each composed result proves.
+
+P2-FINAL: PASS. Final independent integrated source review PASS with no unresolved material
+finding. P2.1 crypto sources remain unchanged by later units. P2.2 codec, guard
+and recovery-size checks still apply; P2.3 reran the affected real faults and
+durable ABCI case after adding index recovery. P2.5 changes the encrypted journal
+dependency used by P2.4, so final guard and Base/ETH pair checks are rerun under
+normal and caller-local fault configurations (`p2.final-*`). These checks cover
+ten selected executions, not a full swap campaign. All final execution outcomes
+and exact source applicability are recorded in the handoff.
+
+Inherited Phase 1 API decoder, proposal cache/callback and Node sizing/paging
+source are unchanged. Retained Phase 1 hashes/logs/patches were verified, rather
+than rerunning all prior tests. Its pure byte/size/cache oracles remain applicable;
+changed crypto construction and durable store paths have the focused Phase 2
+evidence above. Phase 1 journal size/credit and durable-before-cache behavior were
+explicitly exercised again. This is composed applicability, not a claim that the
+entire Phase 1 suite ran on this head.
+
+The original Phase 1 base is `197d8e691264fcc03143591c452f653e427427ad`.
+Phase 2 starts at the exact completed Phase 1 head stated above. Five local
+unit commits and Phase-2-only `patches/` with `SHA256SUMS` remain in the handoff
+directory; applying their deltas to a separate temporary index must reproduce
+the exact final tree. The original branches, public fixture evidence and private
+test histories remain intact. No owned daemon is intended to remain running;
+the final process observation is recorded with the handoff.
+
+Likely S28 overlap includes `cec-wallet/src/{indexed_store,secret_store,lib}.rs`,
+`cec-swap-core/src/{store,lib}.rs`, `cec-store/src/{writer,guard,codec}.rs`, and
+`cec-crypto/src/{lib,pndr_public,swap}.rs`, plus their tests. Phase 1 additionally
+touches API, ABCI and Node paths listed in its handoff. This is an integration
+risk list, not an assertion about S28's accepted final diff. S28 progress was not
+re-audited, and no S28 workspace/runtime object was modified by this work.
+
+After S28 finishes, integration must start from its actual accepted final main
+HEAD in a separate workspace. Replay Phase 1 then Phase 2 exactly once, resolve
+overlaps preserving both behaviors, and rerun checks invalidated by integration.
+A clean replay alone is not compatibility evidence. S28/main integration,
+push/PR/publication, protocol activation, Phase 3, broad campaigns, matched
+latency/throughput and peak RSS measurements remain NOT_RUN.
