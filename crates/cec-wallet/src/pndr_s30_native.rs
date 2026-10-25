@@ -2604,27 +2604,37 @@ impl Run {
         let label = format!("observe-{n}-{target}");
         self.actor(n, config.clone(), &label, |client, actor| {
             let end = self.observation_deadline(6900)?;
-            let mut discovery = false;
+            // Discovery schedules authenticated history advancement; Status
+            // alone cannot reach a newer requested target.
+            let mut discovery = discovery_observation(&check(
+                client.discover_contact_payments(api::MAX_ACTIVITY),
+                "S30_DISCOVERY",
+            )?)?;
+            let mut target_verified = false;
             loop {
                 need(
                     !actor.is_finished() && Instant::now() < end,
                     "S30_OBSERVE_DEADLINE",
                 )?;
-                let response = check(client.status(), "S30_STATUS")?;
-                let ready = response
-                    .payload
-                    .as_ref()
-                    .is_some_and(|status| pndr_target_status(status, target));
-                // Discovery schedules authenticated history advancement; a
-                // cached Status alone cannot reach a newer requested target.
-                if !discovery {
-                    discovery = discovery_observation(&check(
-                        client.discover_contact_payments(api::MAX_ACTIVITY),
-                        "S30_DISCOVERY",
-                    )?)?;
+                if !target_verified {
+                    let response = check(client.status(), "S30_STATUS")?;
+                    target_verified = response
+                        .payload
+                        .as_ref()
+                        .is_some_and(|status| pndr_target_status(status, target));
                 }
-                if ready && discovery {
-                    break;
+                if target_verified {
+                    // An intervening Status would discard a late Discovery
+                    // reply. The reopened-wallet checks below prove eligibility.
+                    if !discovery {
+                        discovery = discovery_observation(&check(
+                            client.discover_contact_payments(api::MAX_ACTIVITY),
+                            "S30_DISCOVERY",
+                        )?)?;
+                    }
+                    if discovery {
+                        break;
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(250));
             }
@@ -2636,6 +2646,10 @@ impl Run {
             "S30_OBSERVED_NOTES",
         )?;
         let (status, _, _) = check(owner.wallet.runtime_status(), "S30_OBSERVED_STATUS")?;
+        need(
+            owner.view.height() == target && !status.seed_only_guard && !status.contradiction_guard,
+            "S30_OBSERVED_VERIFIED_TARGET",
+        )?;
         need(
             locks.is_empty() && status.active_ordinary == 0 && status.active_recovery == 0,
             "S30_OBSERVED_TERMINAL",
