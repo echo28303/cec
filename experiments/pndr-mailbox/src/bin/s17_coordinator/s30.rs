@@ -817,9 +817,12 @@ fn migrate(
         objects: maximum.objects + maximum.completion_objects,
         bytes: maximum.bytes + maximum.completion_bytes,
         object_bytes: ns.enrollment.capacity.max_object() as u64,
-        catalog_records: maximum.records,
-        control_records: maximum.records,
-        migration_records: maximum.records,
+        // Discovery retains the original separate row-class requirements. The
+        // aggregate inventory is separately reserved against the authenticated
+        // namespace's actual row/byte profile and funding by the target Store.
+        catalog_records: m::FINITE_IMPORT_RECORDS,
+        control_records: m::FINITE_IMPORT_RECORDS,
+        migration_records: m::FINITE_IMPORT_RECORDS,
         completion_objects: maximum.completion_objects,
         completion_bytes: maximum.completion_bytes,
         retention_seconds: ns

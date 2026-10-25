@@ -414,7 +414,9 @@ pub fn resume(request: OwnerRestoreRequest) -> Result<OwnerRestoreReport> {
 }
 
 fn restore_mode(request: OwnerRestoreRequest, resume_existing: bool) -> Result<OwnerRestoreReport> {
-    if request.timeout_seconds == 0 || request.timeout_seconds > 1800 {
+    // Finite invocation watchdog only; signed service horizons and original
+    // financial clocks remain independently checked throughout restoration.
+    if request.timeout_seconds == 0 || request.timeout_seconds > 7200 {
         return Err(WalletError::Limit);
     }
     // The optional Tor carrier cannot silently fall back to this local adapter.

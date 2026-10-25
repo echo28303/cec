@@ -67,6 +67,9 @@ pub fn finite_import_maximum_for_capacity(capacity: publication::wire::Capacity)
     wire::Counts {
         objects: wire::MAX_OBJECTS - FINITE_COMPLETION_OBJECTS,
         bytes: 128 * 1024 * 1024,
+        // Aggregate inventory entries include OBJECTs, every retained metadata
+        // row and peer receipt aliases; they are not the m-table row count.
+        records: 3584,
         metadata_bytes: 64 * 1024 * 1024,
         ..finite_import_maximum()
     }
@@ -667,14 +670,14 @@ impl Store {
             return Err(Error::Busy);
         }
         if let Some(row) = live.first() {
+            // One live operation reserves its complete growth once. Rows it
+            // has already written consume that envelope, not a second copy.
+            // A later operation must reserve afresh from its actual new base.
             let actual = lengths.len() as u64;
             if actual > row.base.checked_add(row.growth).ok_or(Error::Busy)?
-                || actual
-                    .checked_add(row.growth)
-                    .is_none_or(|n| n > config.profile.metadata_records)
                 || row
                     .base
-                    .checked_add(row.growth.checked_mul(2).ok_or(Error::Busy)?)
+                    .checked_add(row.growth)
                     .is_none_or(|n| n > config.profile.metadata_records)
             {
                 return Err(Error::Busy);
@@ -3268,6 +3271,10 @@ impl Store {
 #[path = "migration_retain_tests.rs"]
 mod retain_tests;
 
+#[cfg(test)]
+#[path = "s30_capacity_census.rs"]
+mod s30_capacity_census;
+
 impl Store {
     fn migration_eligible(
         &self,
@@ -3292,6 +3299,17 @@ impl Store {
         let directory = trust
             .verify(&proof.directory, now)
             .map_err(|_| Error::Denied)?;
+        // The directory advertises separate row-class capacities. S28 retains
+        // its original class selection requirements rather than treating the
+        // aggregate inventory (payloads and opaque copies of other classes) as
+        // each class demand. The target separately admits and signs COMPLETE
+        // counts against its namespace profile/funding before FREEZE/DRAIN.
+        // Legacy class demands retain their original interpretation.
+        let directory_records = if self.config.capacity == publication::wire::Capacity::S28LocalV1 {
+            counts.records.min(FINITE_IMPORT_RECORDS).max(1)
+        } else {
+            counts.records.max(1)
+        };
         let requirement = pndr_directory::Requirements {
             objects: counts
                 .objects
@@ -3310,9 +3328,9 @@ impl Store {
                     .ok_or(Error::Invalid)?
                     .max(1),
             ),
-            catalog_records: counts.records.max(1),
-            control_records: counts.records.max(1),
-            migration_records: counts.records.max(1),
+            catalog_records: directory_records,
+            control_records: directory_records,
+            migration_records: directory_records,
             completion_objects: counts.completion_objects.max(1),
             completion_bytes: counts.completion_bytes.max(1),
             retention_seconds: intent.retention_until.checked_sub(now).ok_or(Error::Busy)?,

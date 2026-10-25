@@ -886,7 +886,7 @@ pub(crate) fn coordinator_request_for_capacity(
             .map_err(|_| Error::Authority)?;
         coordinator_admit_budget(budget)?;
         coordinator_exchange_with_deadline(stream, op, body, capacity, budget, true)
-    } else if matches!(op, 40..=42) {
+    } else if matches!(op, 40..=42) || capacity == Capacity::S28LocalV1 && op == 43 {
         let budget = coordinator_parent_deadline()
             .map(|deadline| {
                 deadline
@@ -986,10 +986,12 @@ pub(crate) fn coordinator_upload_only(
 fn coordinator_timeout(op: u8, capacity: Capacity) -> std::time::Duration {
     // The extended profile's upload reply, challenged evidence and discovery
     // all read the complete finite provider catalogs/objects through Tor.
+    // S28 replacement discovery and all-copy verification do the same work.
     // Keep the established native-publication budget; legacy stays unchanged.
     std::time::Duration::from_secs(
         if matches!(capacity, Capacity::S18LabV1 | Capacity::S28LocalV1)
-            && (matches!(op, 18 | 21 | 32 | 34) || capacity == Capacity::S28LocalV1 && op == 40)
+            && (matches!(op, 18 | 21 | 32 | 34)
+                || capacity == Capacity::S28LocalV1 && matches!(op, 40 | 43))
         {
             600
         } else {
@@ -1540,9 +1542,12 @@ mod evidence_wire_tests {
             os::unix::net::UnixStream,
             time::Duration,
         };
-        for op in [18, 21, 24, 32, 34] {
-            for capacity in [Capacity::Legacy, Capacity::S18LabV1] {
-                let seconds = if capacity == Capacity::S18LabV1 && matches!(op, 18 | 21 | 32 | 34) {
+        for op in [18, 21, 24, 32, 34, 40, 41, 42, 43] {
+            for capacity in [Capacity::Legacy, Capacity::S18LabV1, Capacity::S28LocalV1] {
+                let seconds = if matches!(capacity, Capacity::S18LabV1 | Capacity::S28LocalV1)
+                    && (matches!(op, 18 | 21 | 32 | 34)
+                        || capacity == Capacity::S28LocalV1 && matches!(op, 40 | 43))
+                {
                     600
                 } else {
                     120

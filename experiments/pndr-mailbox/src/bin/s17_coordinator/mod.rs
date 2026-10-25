@@ -2408,13 +2408,39 @@ impl Driver {
         tx.encode()
     }
     fn handle(&mut self, op: u8, body: &[u8]) -> Result<Vec<u8>> {
+        let timed = self.replacement.is_none()
+            && l::current_local_root(&self.sender.work).is_some_and(|root| s30::is_root(&root));
+        let started = Instant::now();
         let result = self.handle_inner(op, body);
-        // Journal observations establish currentness, without accepting new
-        // protection. Pending publication recovery still retries exact op3
-        // and its op4 barrier before local selection; both retain obligations.
-        if result.is_ok() && !matches!(op, 1 | 2) {
-            s30::retain_live_associations(self)?;
+        let core_ms = started.elapsed().as_millis();
+        let started = Instant::now();
+        // Observations keep their fresh authentication/readback. Exact object
+        // and publication mutations still retain obligations before ACK: op3
+        // precedes local selection and op34 precedes initial protection. Op4
+        // keeps its barrier core without repeating op3's retention. Op17 keeps
+        // fresh coverage and the durable, writer-fenced ESCAPE decision; it adds
+        // no object/receipt/publication obligation for this hook to retain.
+        // Unknown operations retain by default.
+        let retention = if result.is_ok() && !matches!(op, 1 | 2 | 4 | 17 | 21 | 23 | 24 | 35 | 37)
+        {
+            s30::retain_live_associations(self)
+        } else {
+            Ok(())
+        };
+        if timed {
+            let outcome = if result.is_err() {
+                "CORE_FAIL"
+            } else if retention.is_err() {
+                "RETENTION_FAIL"
+            } else {
+                "OK"
+            };
+            eprintln!(
+                "S30_HANDLE op={op} core_ms={core_ms} hook_ms={} outcome={outcome}",
+                started.elapsed().as_millis(),
+            );
         }
+        retention?;
         result
     }
     fn handle_inner(&mut self, op: u8, body: &[u8]) -> Result<Vec<u8>> {

@@ -251,7 +251,7 @@ fn load() -> Check<Run> {
         std::env::var("CEC_PNDR_S30_PHASE").as_deref(),
         Ok("send-1" | "send-2")
     ) {
-        3300
+        6900
     } else {
         1800
     };
@@ -1564,6 +1564,357 @@ impl Run {
             operation,
         ))
     }
+    fn s30_protected_binding(
+        &self,
+        current: &Value,
+        audit_path: &Path,
+        audit_raw: &[u8],
+    ) -> Check<Value> {
+        need(
+            current["material"]["frames_complete"] == true
+                && current["material"]["initial_protection_observed"] == true,
+            "S30_FULLY_PROTECTED_RETAINED_CANDIDATE",
+        )?;
+        let external_raw = read_private(
+            &self
+                .root
+                .join("captures/audit-after-protection-0003/audit-result.json"),
+            65536,
+        )?;
+        let external: Value = check(
+            serde_json::from_slice(&external_raw),
+            "S30_PROTECTED_EXTERNAL_AUDIT",
+        )?;
+        let digest = hex::encode(Sha256::digest(audit_raw));
+        need(
+            external["schema"] == "cec-pndr-s30-after-protection-audit-v1"
+                && external["status"] == "PASS"
+                && external["audit"] == audit_path.to_str().ok_or("S30_PROTECTED_AUDIT_PATH")?
+                && external["audit_sha256"] == digest
+                && external["retained_frames"] == 4
+                && external["initial_protection_observed"] == true
+                && external["verified_prefix"] == current["verified_height"]
+                && external["confirm_calls"] == 0
+                && external["proof_jobs"] == 0
+                && external["seal_jobs"] == 0
+                && external["native_release_calls"] == 0
+                && external["native_retry_authorized"] == false
+                && external["all_native_effects_reconciled"] == false
+                && external["release_authority"] == "NONE",
+            "S30_PROTECTED_SUCCESSFUL_AUDIT_ONLY_BOUNDARY",
+        )?;
+        let raw = read_private(
+            &self
+                .root
+                .join("sender-1-signed-transport-resume-intent.json"),
+            65536,
+        )?;
+        let sixth: Value = check(serde_json::from_slice(&raw), "S30_PROTECTED_SIXTH_INTENT")?;
+        let sixth_sha = hex::encode(Sha256::digest(raw.as_slice()));
+        let mut chain = current["material"]["prior_resume_intent_sha256"]
+            .as_array()
+            .ok_or("S30_PROTECTED_PRIOR_INTENTS")?
+            .clone();
+        need(chain.len() == 5, "S30_PROTECTED_PRIOR_INTENTS")?;
+        chain.push(json!(sixth_sha));
+        need(
+            external["external_retained_intent_sha256"] == json!(chain)
+                && sixth["schema"] == "cec-pndr-s30-signed-operator-resume-intent-v1"
+                && sixth["scope"] == "ONE_EXACT_RETAINED_SIGNED_CONFIRM_AFTER_TRANSPORT_FIX"
+                && sixth["command"] == current["material"]["command"]
+                && sixth["native_command"] == current["material"]["native_command"]
+                && sixth["previous_resume_intent_sha256"]
+                    == current["material"]["prior_resume_intent_sha256"][4]
+                && sixth["confirm_calls_authorized"] == 1
+                && sixth["proof_jobs_authorized"] == 0
+                && sixth["retained_frames_must_remain_exact"] == true
+                && sixth["release_authority"] == "NONE",
+            "S30_PROTECTED_EXACT_SIXTH_INTENT_CHAIN",
+        )?;
+        let client_request = read_json(&self.root.join("c1").join(format!(
+                "{}.request.json",
+                current["material"]["command"]
+                    .as_str()
+                    .ok_or("S30_PROTECTED_COMMAND")?
+            )))?;
+        need(
+            sixth["retained_request_sha256"] == client_request["request_sha256_hex"],
+            "S30_PROTECTED_ORIGINAL_REQUEST",
+        )?;
+        let pointer = read_json(
+            &self
+                .root
+                .join("controller/signed-outbox-transport-audit.json"),
+        )?;
+        let name = pointer["name"]
+            .as_str()
+            .ok_or("S30_PROTECTED_PREVIOUS_AUDIT")?;
+        check_signed_audit_leaf(name)?;
+        let old_raw = read_private(&self.root.join(name), 65536)?;
+        let old: Value = check(
+            serde_json::from_slice(&old_raw),
+            "S30_PROTECTED_PREVIOUS_AUDIT",
+        )?;
+        let old_sha = hex::encode(Sha256::digest(old_raw.as_slice()));
+        need(
+            pointer["schema"] == "cec-pndr-s30-signed-audit-binding-v1"
+                && pointer["sha256"] == old_sha
+                && sixth["signed_audit"]["audit_sha256"] == old_sha
+                && sixth["signed_audit"]["material"] == old["material"]
+                && old["schema"] == "cec-pndr-s30-signed-audit-v1"
+                && old["status"] == "PASS",
+            "S30_PROTECTED_THIRD_AUDIT_PRESERVED",
+        )?;
+        for key in [
+            "command",
+            "native_command",
+            "quote_sha256",
+            "transaction",
+            "native_bytes_sha256",
+            "send_request_sha256",
+            "intent_sha256",
+            "outbox_sha256",
+            "input_locks_sha256",
+            "retained_checked_at",
+            "proof_dispatched",
+            "prior_resume_intent_sha256",
+            "client_files",
+            "previous_audit_sha256",
+            "previous_audit_binding_sha256",
+            "previous_batch_audit_sha256",
+            "previous_batch_audit_binding_sha256",
+        ] {
+            need(
+                old["material"][key] == current["material"][key],
+                "S30_PROTECTED_IMMUTABLE_SIGNED_MATERIAL",
+            )?;
+        }
+        let old_frames = old["material"]["frame_sha256"]
+            .as_array()
+            .ok_or("S30_PROTECTED_OLD_FRAMES")?;
+        let frames = current["material"]["frame_sha256"]
+            .as_array()
+            .ok_or("S30_PROTECTED_CURRENT_FRAMES")?;
+        need(
+            old_frames.len() == 4
+                && frames.len() == 4
+                && frames.iter().all(Value::is_string)
+                && old_frames
+                    .iter()
+                    .zip(frames)
+                    .all(|(old, current)| old.is_null() || old == current),
+            "S30_PROTECTED_ALL_RETAINED_FRAMES",
+        )?;
+        let mut pointers = Vec::new();
+        for name in [
+            "signed-outbox-audit.json",
+            "signed-outbox-batch-audit.json",
+            "signed-outbox-transport-audit.json",
+        ] {
+            pointers.push(hex::encode(Sha256::digest(
+                read_private(&self.root.join("controller").join(name), 65536)?.as_slice(),
+            )));
+        }
+        Ok(
+            json!({"external_audit_result_sha256":hex::encode(Sha256::digest(external_raw.as_slice())),
+            "previous_resume_intent_sha256":sixth_sha,"external_retained_intent_sha256":chain,
+            "prior_audit_binding_sha256":pointers,"proof_jobs_authorized":0,"seal_jobs_authorized":0}),
+        )
+    }
+    fn s30_exposure_binding(
+        &self,
+        current: &Value,
+        audit_path: &Path,
+        audit_raw: &[u8],
+    ) -> Check<Value> {
+        let old_result = read_json(
+            &self
+                .root
+                .join("captures/audit-after-protection-0003/audit-result.json"),
+        )?;
+        let old_path = PathBuf::from(
+            old_result["audit"]
+                .as_str()
+                .ok_or("S30_EXPOSURE_OLD_AUDIT")?,
+        );
+        need(
+            old_path.parent() == Some(self.root.as_path()),
+            "S30_EXPOSURE_OLD_AUDIT_PATH",
+        )?;
+        check_signed_audit_leaf(
+            old_path
+                .file_name()
+                .and_then(|v| v.to_str())
+                .ok_or("S30_EXPOSURE_OLD_AUDIT_PATH")?,
+        )?;
+        let old_raw = read_private(&old_path, 65536)?;
+        let protected = self.s30_protected_binding(current, &old_path, &old_raw)?;
+        let seventh_raw = read_private(
+            &self
+                .root
+                .join("sender-1-signed-protected-resume-intent.json"),
+            65536,
+        )?;
+        let seventh: Value = check(
+            serde_json::from_slice(&seventh_raw),
+            "S30_EXPOSURE_SEVENTH_INTENT",
+        )?;
+        let old: Value = check(serde_json::from_slice(&old_raw), "S30_EXPOSURE_OLD_AUDIT")?;
+        need(
+            seventh["schema"] == "cec-pndr-s30-signed-operator-resume-intent-v1"
+                && seventh["scope"] == "ONE_EXACT_RETAINED_FULLY_PROTECTED_CONFIRM"
+                && seventh["command"] == current["material"]["command"]
+                && seventh["native_command"] == current["material"]["native_command"]
+                && seventh["confirm_calls_authorized"] == 1
+                && seventh["proof_jobs_authorized"] == 0
+                && seventh["seal_jobs_authorized"] == 0
+                && seventh["release_authority"] == "NONE"
+                && seventh["previous_resume_intent_sha256"]
+                    == protected["previous_resume_intent_sha256"]
+                && seventh["signed_audit"]["audit_sha256"]
+                    == hex::encode(Sha256::digest(old_raw.as_slice()))
+                && seventh["signed_audit"]["material"] == old["material"]
+                && seventh["signed_audit"]["protected_after_sixth"] == protected,
+            "S30_EXPOSURE_EXACT_SEVENTH_INTENT",
+        )?;
+        let raw = read_private(
+            &self
+                .root
+                .join("captures/observe-postescape-0001/postescape-observation.json"),
+            4 * 1024 * 1024,
+        )?;
+        let observed: Value = check(
+            serde_json::from_slice(&raw),
+            "S30_EXPOSURE_NATIVE_OBSERVATION",
+        )?;
+        let fresh: Value = check(
+            serde_json::from_slice(audit_raw),
+            "S30_EXPOSURE_FRESH_AUDIT",
+        )?;
+        let mut chain = protected["external_retained_intent_sha256"]
+            .as_array()
+            .ok_or("S30_EXPOSURE_INTENT_CHAIN")?
+            .clone();
+        let seventh_sha = hex::encode(Sha256::digest(seventh_raw.as_slice()));
+        chain.push(json!(seventh_sha));
+        need(
+            observed["schema"] == "cec-pndr-s30-postescape-observation-v1"
+                && observed["status"] == "PASS"
+                && observed["wallet_audit"]
+                    == audit_path.to_str().ok_or("S30_EXPOSURE_AUDIT_PATH")?
+                && observed["wallet_audit_sha256"] == hex::encode(Sha256::digest(audit_raw))
+                && observed["external_retained_intent_sha256"] == json!(chain)
+                && observed["candidate_bytes_sha256"] == current["material"]["native_bytes_sha256"]
+                && observed["candidate_result"] == "ABSENT_AT_AUTHENTICATED_PREFIX"
+                && observed["authenticated_escape_observation"]
+                    == "AUTHENTICATED_POSSIBLE_EXACT_ANCESTOR"
+                && observed["authenticated_escape_decisions"]
+                    .as_u64()
+                    .is_some_and(|n| n > 0)
+                && observed["financial_actions_authorized"] == 0
+                && observed["confirm_calls"] == 0
+                && observed["release_authority"] == "NONE"
+                && observed["unknown_status_is_noninclusion_certificate"] == false
+                && observed["latest_or_global_absence_claim"] == false
+                && observed["signing_height_advanced_during_cleanup"] == false
+                && observed["final_signing_height_above_audited_prefix"] == false
+                && fresh["audit_mode"] == "POST_SEVENTH_ESCAPE_OBSERVATION_ONLY"
+                && fresh["exposure_observation"] == "AUTHENTICATED_POSSIBLE_EXACT_ANCESTOR"
+                && fresh["authenticated_escape_decisions"]
+                    == observed["authenticated_escape_decisions"],
+            "S30_EXPOSURE_GENUINE_POSITIVE_AND_NATIVE_OBSERVATION",
+        )?;
+        let through = observed["verified_through"]
+            .as_u64()
+            .ok_or("S30_EXPOSURE_VERIFIED_HEIGHT")?;
+        need(
+            through == 106 && through <= cec_core::pndr_publication::S28Local::MAX_NATIVE_HEIGHT,
+            "S30_EXPOSURE_EXACT_OBSERVED_PREFIX",
+        )?;
+        let outputs = observed["verifier_outputs"]
+            .as_array()
+            .ok_or("S30_EXPOSURE_VERIFIER_OUTPUTS")?;
+        need(outputs.len() == 4, "S30_EXPOSURE_FOUR_VERIFIER_OUTPUTS")?;
+        let mut verifiers = Vec::new();
+        for (index, row) in outputs.iter().enumerate() {
+            let path = PathBuf::from(row["stdout"].as_str().ok_or("S30_EXPOSURE_VERIFIER_PATH")?);
+            need(
+                path == self.root.join(format!(
+                    "captures/observe-postescape-0001/postescape-replay-{index}/stdout"
+                )),
+                "S30_EXPOSURE_EXACT_VERIFIER_PATH",
+            )?;
+            let bytes = read_private(&path, 64 * 1024 * 1024)?;
+            let digest = hex::encode(Sha256::digest(bytes.as_slice()));
+            let value: Value = check(serde_json::from_slice(&bytes), "S30_EXPOSURE_VERIFIER_JSON")?;
+            need(
+                row["sha256"] == digest
+                    && value["schema"] == "cec-authenticated-prefix-v1"
+                    && value["summary"]["height"] == through
+                    && value["accepted_ordinary_tx_ids"]
+                        == observed["canonical"]["accepted_ordinary_tx_ids"]
+                    && value["accepted_ordinary_tx_ids"]
+                        .as_array()
+                        .is_some_and(|ids| !ids.contains(&current["material"]["transaction"])),
+                "S30_EXPOSURE_AUTHENTICATED_PREFIX_BINDING",
+            )?;
+            verifiers.push(digest);
+        }
+        Ok(
+            json!({"postescape_observation_sha256":hex::encode(Sha256::digest(raw.as_slice())),
+            "previous_resume_intent_sha256":seventh_sha,"external_retained_intent_sha256":chain,
+            "authenticated_native_prefix":through,"verifier_output_sha256":verifiers,
+            "positive_exposure_is_release_authority":false,"absence_is_release_authority":false,
+            "ordinary_fresh_protection_escape_and_write_guards_required":true}),
+        )
+    }
+    /// Observation only. Historical ESCAPE is possible exposure, not current
+    /// release authority or native inclusion; original wallet prefix stays put.
+    fn s30_postescape_audit(&self) -> Check<Value> {
+        let (mut audit, operation) = self.s30_signed_audit()?;
+        let config = self.s30_config(1, SETUP_HEIGHT)?;
+        let services = self.services(&config)?;
+        let mut owner = self.s30_open(&config)?;
+        let selected = owner.view.selection_hash();
+        let generation = owner.wallet.store.generation();
+        need(
+            audit["selected_head"] == hex::encode(selected)
+                && audit["private_generation"] == generation
+                && audit["verified_height"] == owner.view.height(),
+            "S30_POSTESCAPE_SAME_AUTHENTICATED_SELECTION",
+        )?;
+        let authority = check(services.connect(), "S30_POSTESCAPE_AUTHORITY")?;
+        let exposure = check(
+            services
+                .retained_exposure(&mut owner.wallet, &operation, &authority)
+                .inspect_err(|class| eprintln!("S30_POSTESCAPE_EXPOSURE class={class}")),
+            "S30_POSTESCAPE_EXPOSURE",
+        )?;
+        let (classification, decisions) = match exposure {
+            crate::wallet_store::pndr_send_store::ExposureObservation::Unknown => ("UNKNOWN", 0),
+            crate::wallet_store::pndr_send_store::ExposureObservation::AuthenticatedPossible {
+                decisions,
+            } => {
+                need(decisions > 0, "S30_POSTESCAPE_POSITIVE_DECISION_COUNT")?;
+                ("AUTHENTICATED_POSSIBLE_EXACT_ANCESTOR", decisions)
+            }
+        };
+        check(
+            owner.wallet.store.check_joint_selection(selected),
+            "S30_POSTESCAPE_SELECTION_UNCHANGED",
+        )?;
+        need(
+            owner.wallet.store.generation() == generation,
+            "S30_POSTESCAPE_GENERATION_UNCHANGED",
+        )?;
+        audit["audit_mode"] = json!("POST_SEVENTH_ESCAPE_OBSERVATION_ONLY");
+        audit["exposure_observation"] = json!(classification);
+        audit["authenticated_escape_decisions"] = json!(decisions);
+        audit["empty_lookup_is_negative_certificate"] = json!(false);
+        audit["metadata_or_anti_rewind_markers_may_advance"] = json!(true);
+        audit["financial_actions_authorized"] = json!(0);
+        Ok(audit)
+    }
     fn s30_send(&self, n: usize, target: u64) -> Check {
         let started = Instant::now();
         let config = self.s30_config(n, target)?;
@@ -1603,6 +1954,17 @@ impl Run {
             !signed_batch || signed_resume,
             "S30_SIGNED_BATCH_CONTINUATION_SCOPE",
         )?;
+        let (fully_protected, after_exposure) = match std::env::var("CEC_PNDR_S30_RESUME_PROTECTED")
+        {
+            Ok(value) if value == "1" => (true, false),
+            Ok(value) if value == "after-exposure-1" => (true, true),
+            Err(std::env::VarError::NotPresent) => (false, false),
+            _ => return Err("S30_PROTECTED_ENVIRONMENT"),
+        };
+        need(
+            !fully_protected || (signed_resume && signed_batch && signed_transport),
+            "S30_PROTECTED_EXACT_SIGNED_SCOPE",
+        )?;
         let mut signed_binding = None;
         let mut original_client = Vec::new();
         let mut unsigned_binding = None;
@@ -1621,9 +1983,26 @@ impl Run {
                     && baseline["material"] == current["material"],
                 "S30_SIGNED_AUDIT_MATERIAL_UNCHANGED",
             )?;
-            signed_binding = Some(
-                json!({"audit_sha256":hex::encode(Sha256::digest(raw.as_slice())), "material":current["material"]}),
-            );
+            let mut binding = json!({"audit_sha256":hex::encode(Sha256::digest(raw.as_slice())), "material":current["material"]});
+            if fully_protected {
+                let leaf = if after_exposure {
+                    "sender-1-signed-postescape-resume-intent.json"
+                } else {
+                    "sender-1-signed-protected-resume-intent.json"
+                };
+                need(
+                    matches!(std::fs::symlink_metadata(self.root.join(leaf)),Err(error) if error.kind()==std::io::ErrorKind::NotFound),
+                    "S30_PROTECTED_INTENT_UNCONSUMED",
+                )?;
+                if after_exposure {
+                    binding["after_seventh_exposure"] =
+                        self.s30_exposure_binding(&current, &audit_path, &raw)?;
+                } else {
+                    binding["protected_after_sixth"] =
+                        self.s30_protected_binding(&current, &audit_path, &raw)?;
+                }
+            }
+            signed_binding = Some(binding);
             for name in [
                 "context.json".to_owned(),
                 format!("{}.request.json", hex::encode(operation.command)),
@@ -1762,7 +2141,7 @@ impl Run {
         } else {
             None
         };
-        let end = self.observation_deadline(3300)?;
+        let end = self.observation_deadline(6900)?;
         let mut contacts = Vec::new();
         let mut recipient = String::new();
         if existing.is_none() {
@@ -1970,7 +2349,17 @@ impl Run {
                         "retained_request_sha256":retained.request_sha256_hex(),
                         "signed_audit":binding,"confirm_calls_authorized":1,
                         "proof_jobs_authorized":0,"retained_frames_must_remain_exact":true,"release_authority":"NONE"});
-                    if signed_transport {
+                    if after_exposure {
+                        intent["scope"]=json!("ONE_EXACT_RETAINED_SIGNED_CONFIRM_AFTER_AUTHENTICATED_EXPOSURE");
+                        intent["previous_resume_intent_sha256"]=intent["signed_audit"]["after_seventh_exposure"]["previous_resume_intent_sha256"].clone();
+                        intent["seal_jobs_authorized"]=json!(0);
+                        ("sender-1-signed-postescape-resume-intent.json",intent)
+                    } else if fully_protected {
+                        intent["scope"] = json!("ONE_EXACT_RETAINED_FULLY_PROTECTED_CONFIRM");
+                        intent["previous_resume_intent_sha256"] = intent["signed_audit"]["protected_after_sixth"]["previous_resume_intent_sha256"].clone();
+                        intent["seal_jobs_authorized"] = json!(0);
+                        ("sender-1-signed-protected-resume-intent.json", intent)
+                    } else if signed_transport {
                         intent["scope"] = json!("ONE_EXACT_RETAINED_SIGNED_CONFIRM_AFTER_TRANSPORT_FIX");
                         intent["previous_resume_intent_sha256"] = intent["signed_audit"]["material"]["prior_resume_intent_sha256"][4].clone();
                         ("sender-1-signed-transport-resume-intent.json", intent)
@@ -2052,7 +2441,8 @@ impl Run {
                 )?
             };
             confirmation_observation(&response, &command)?;
-            self.wait_for_checkpoint(n, &config, client, actor, &retained, &command, end, None)
+            let known = signed_binding.as_ref().filter(|_| fully_protected).and_then(|value| value["material"]["transaction"].as_str());
+            self.wait_for_checkpoint(n, &config, client, actor, &retained, &command, end, known)
         });
         for (path, expected) in original_client {
             need(
@@ -2569,7 +2959,7 @@ fn original_restore_phase() {
             engine_genesis: restore_path("CEC_PNDR_S30_ENGINE_GENESIS")?,
             clock: restore_path("CEC_PNDR_S30_CLOCK")?,
             archive_codec: crate::pndr_owner_runtime::ArchiveCodecSettings::S28LocalV1,
-            timeout_seconds: 1800,
+            timeout_seconds: 6900,
         };
         let resumed = std::env::var("CEC_PNDR_S30_RESUME_RESTORE").is_ok_and(|v| v == "1");
         let report = check(
@@ -2620,6 +3010,10 @@ fn native_recovery_phase() {
                 let name = signed_audit_leaf()?;
                 let (audit, _) = run.s30_signed_audit()?;
                 save(&run.root.join(name), &audit)
+            }
+            "postescape-audit-1" => {
+                let name = signed_audit_leaf()?;
+                save(&run.root.join(name), &run.s30_postescape_audit()?)
             }
             "send-1" => run.s30_send(1, height),
             "send-2" => run.s30_send(2, height),
