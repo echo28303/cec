@@ -1418,6 +1418,114 @@ fn selected_response(context: &Context) -> Result<Vec<u8>> {
 }
 
 type ObjectMaps = [std::collections::BTreeMap<[u8; 140], Vec<u8>>; 2];
+fn historical_member_source(
+    epoch: usize,
+    slots: [usize; 2],
+    statement: &w::Statement,
+    origin: usize,
+    association: &[u8; 140],
+) -> Result<(usize, [u8; 140])> {
+    l::need(origin < 2 && statement.closure[origin].members.contains(association))?;
+    if epoch != 1 || slots != [1, 2] || origin != 0 {
+        return Ok((slots[origin], *association));
+    }
+    // The authenticated B/C statement already commits both copies' content.
+    // B's later receipts need not be aliases in C's migration inventory. Use
+    // its unique same-statement C member, then the ordinary signed C->D graph;
+    // keep B's original association for the final byte verification below.
+    let mut peers = statement.closure[1]
+        .members
+        .iter()
+        .filter(|peer| peer[32..68] == association[32..68]);
+    let peer = peers.next().ok_or(Error::MissingObject)?;
+    l::need(peers.next().is_none())?;
+    Ok((2, *peer))
+}
+
+fn verify_historical_member_bytes(association: &[u8; 140], bytes: &[u8]) -> Result<()> {
+    l::need(
+        bytes.len()
+            == u32::from_be_bytes(association[32..36].try_into().map_err(|_| Error::Invalid)?)
+                as usize
+            && p::hash(bytes, &Metrics::default()).as_slice() == &association[36..68],
+    )
+}
+
+#[cfg(test)]
+mod historical_member_tests {
+    use super::*;
+
+    fn association(id: u8, bytes: &[u8]) -> [u8; 140] {
+        encode_association(&a::Association {
+            object: [id; 32],
+            length: bytes.len() as u32,
+            digest: p::hash(bytes, &Metrics::default()),
+            grant: [id + 20; 32],
+            generation: 1,
+            request: [id + 40; 32],
+        })
+    }
+
+    // Reconstruction DATA only: production authenticates the complete proof
+    // and each statement's certificate before this member-selection helper.
+    #[test]
+    fn departed_member_requires_unique_same_statement_peer_and_original_bytes() -> Result<()> {
+        let bytes = b"component historical ciphertext";
+        let members = [association(1, bytes), association(2, bytes)];
+        let statement = w::Statement {
+            capacity: w::Capacity::S28LocalV1,
+            pair: [3; 32],
+            request: [4; 32],
+            kind: w::PUBLISH,
+            generation: 2,
+            session: [5; 32],
+            native: w::NativeBinding {
+                parent: [6; 32],
+                head: [7; 32],
+                private_manifest: [8; 32],
+                public_record: [9; 32],
+                command: [10; 32],
+                command_kind: 1,
+                archive_digest: [11; 32],
+                archive_length: 1,
+            },
+            intents: members,
+            closure: std::array::from_fn(|domain| w::Closure {
+                root: members[domain],
+                members: vec![members[domain]],
+                sets: vec![[domain as u8 + 12; 64]],
+            }),
+            expected: [[0; 112]; 2],
+            next_session: [0; 32],
+            next_grants: [[0; 32]; 2],
+        };
+        checked(statement.encode())?;
+        assert_eq!(
+            historical_member_source(1, [1, 2], &statement, 0, &members[0])?,
+            (2, members[1]),
+        );
+        verify_historical_member_bytes(&members[0], bytes)?;
+        assert!(verify_historical_member_bytes(&members[0], b"wrong ciphertext").is_err());
+        assert!(verify_historical_member_bytes(&members[0], &vec![0; bytes.len()]).is_err());
+        for (epoch, slots, origin) in [(0, [0, 1], 0), (1, [1, 2], 1), (2, [2, 3], 0)] {
+            assert_eq!(
+                historical_member_source(epoch, slots, &statement, origin, &members[origin])?,
+                (slots[origin], members[origin]),
+            );
+        }
+        let mut missing = statement.clone();
+        missing.closure[1].members = vec![association(3, b"different ciphertext")];
+        assert!(historical_member_source(1, [1, 2], &missing, 0, &members[0]).is_err());
+        let mut ambiguous = statement.clone();
+        ambiguous.closure[1].members.push(association(3, bytes));
+        assert!(historical_member_source(1, [1, 2], &ambiguous, 0, &members[0]).is_err());
+        assert!(
+            historical_member_source(1, [1, 2], &statement, 0, &association(4, bytes)).is_err()
+        );
+        Ok(())
+    }
+}
+
 fn native_material(
     ns: &Namespace,
     proof: &aw::AnchorProof,
@@ -1444,33 +1552,44 @@ fn native_material(
         std::collections::BTreeMap::new();
     for source in &history {
         certificate(&source.pair, &source.transaction)?;
-        for origin in 0..2 {
-            let source_slot = ns
+        let mut source_slots = [0; 2];
+        for (origin, slot) in source_slots.iter_mut().enumerate() {
+            *slot = ns
                 .enrollment
                 .domains
                 .iter()
                 .position(|domain| domain.service == source.pair.domains[origin].service)
                 .ok_or(Error::Denied)?;
+        }
+        for origin in 0..2 {
             for association in &source.transaction.statement.closure[origin].members {
-                let receipts = if let Some(receipts) = resolved.get(&(source_slot, *association)) {
-                    receipts.clone()
-                } else {
-                    let receipts = [0, 1].map(|domain| {
-                        s13::resolved_receipt_data(
-                            &ns.enrollment,
-                            proof,
-                            &[],
-                            source_slot,
-                            association,
-                            slots[domain],
-                            &catalogs[domain],
-                            &Metrics::default(),
-                        )
-                    });
-                    let receipts = [receipts[0].clone()?, receipts[1].clone()?];
-                    resolved.insert((source_slot, *association), receipts.clone());
-                    receipts
-                };
+                let (mapped_slot, mapped_association) = historical_member_source(
+                    source.epoch,
+                    source_slots,
+                    &source.transaction.statement,
+                    origin,
+                    association,
+                )?;
+                let receipts =
+                    if let Some(receipts) = resolved.get(&(mapped_slot, mapped_association)) {
+                        receipts.clone()
+                    } else {
+                        let receipts = [0, 1].map(|domain| {
+                            s13::resolved_receipt_data(
+                                &ns.enrollment,
+                                proof,
+                                &[],
+                                mapped_slot,
+                                &mapped_association,
+                                slots[domain],
+                                &catalogs[domain],
+                                &Metrics::default(),
+                            )
+                        });
+                        let receipts = [receipts[0].clone()?, receipts[1].clone()?];
+                        resolved.insert((mapped_slot, mapped_association), receipts.clone());
+                        receipts
+                    };
                 for domain in 0..2 {
                     let receipt = &receipts[domain];
                     if let Some(previous) =
@@ -1510,6 +1629,7 @@ fn native_material(
             .get(&receipts[1].fields().object)
             .ok_or(Error::MissingObject)?;
         l::need(left == right)?;
+        verify_historical_member_bytes(&association, left)?;
         if let Some(previous) = maps[origin].insert(association, left.clone()) {
             l::need(previous == *left)?;
         }
