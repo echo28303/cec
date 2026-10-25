@@ -560,6 +560,18 @@ fn pending_parent_matches(
         && statement.native.public_record == parent.native.public_record
         && statement.native.private_manifest != parent.native.private_manifest
 }
+fn original_pending_successor_matches(
+    pending_serial: u64,
+    completed_serial: u64,
+    statement: &w::Statement,
+    binding: &w::NativeBinding,
+    parent: &w::Statement,
+    pair: p::Id,
+) -> bool {
+    completed_serial > 0
+        && completed_serial.checked_add(1) == Some(pending_serial)
+        && pending_parent_matches(statement, binding, parent, pair)
+}
 fn bare_pending_parent_matches(
     binding: &w::NativeBinding,
     parent: &w::Statement,
@@ -874,6 +886,56 @@ mod startup_pending_tests {
     }
 
     #[test]
+    fn original_pending_successor_binds_later_serial_to_signed_current() -> Result<()> {
+        let (pair, current) = signed_terminal(0, false)?;
+        certificate(&pair, &current)?;
+        let parent = &current.statement;
+        let mut pending = parent.clone();
+        pending.native.parent = parent.native.head;
+        pending.native.head = [61; 32];
+        pending.native.private_manifest = [62; 32];
+        let pair_id = checked(pair.identity())?;
+        let matches = |serial, completed, candidate: &w::Statement| {
+            original_pending_successor_matches(
+                serial,
+                completed,
+                candidate,
+                &candidate.native,
+                parent,
+                pair_id,
+            )
+        };
+        assert!(matches(45, 44, &pending));
+        assert!(matches(2, 1, &pending));
+        for (serial, completed) in [(44, 44), (46, 44), (1, 0), (0, u64::MAX)] {
+            assert!(!matches(serial, completed, &pending));
+        }
+        for field in 0..6 {
+            let mut wrong = pending.clone();
+            match field {
+                0 => wrong.generation += 1,
+                1 => wrong.session = [63; 32],
+                2 => wrong.native.parent = [64; 32],
+                3 => wrong.native.public_record = [65; 32],
+                4 => wrong.native.private_manifest = parent.native.private_manifest,
+                _ => wrong.native.command_kind = 2,
+            }
+            assert!(!matches(45, 44, &wrong));
+        }
+        let mut wrong_binding = pending.native.clone();
+        wrong_binding.head = [66; 32];
+        assert!(!original_pending_successor_matches(
+            45,
+            44,
+            &pending,
+            &wrong_binding,
+            parent,
+            pair_id,
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn exact_startup_pending_request_parent_and_cold_scope_refuse_changes() -> Result<()> {
         // Public synthetic DATA tests matching only; no certificate/availability
         // or financial authority is claimed by this source-level fixture.
@@ -1094,8 +1156,8 @@ pub(super) fn discover_current_complete(driver: &mut Driver) -> Result<()> {
         .map(|_| ())
 }
 
-/// The S30 sender may restart after its first private bootstrap candidate was
-/// sealed locally but refused before provider materialization. Authenticate the
+/// The S30 sender may restart with an exact private successor candidate sealed
+/// locally but not yet completely materialized by providers. Authenticate the
 /// complete provider prefix and owner-open that exact candidate separately;
 /// this grants no claim that its prospective obligations are already protected.
 pub(super) fn discover_s30_original_pending(driver: &mut Driver) -> Result<()> {
@@ -1154,7 +1216,14 @@ pub(super) fn discover_s30_original_pending(driver: &mut Driver) -> Result<()> {
             current_local::raw_limit(driver.sender.pair.capacity),
         )?;
         if let Some(statement) = &pending.statement {
-            l::need(pending.serial == 2 && driver.publication_serial == 1)?;
+            l::need(original_pending_successor_matches(
+                pending.serial,
+                driver.publication_serial,
+                statement,
+                &pending.binding,
+                &current.statement,
+                checked(driver.sender.pair.identity())?,
+            ))?;
             driver.retain_native_writer(&dir)?;
             driver.native_parent(&dir, &statement.native)?;
             driver.prepare_native_archive(&dir, &descriptor, &archive)?;

@@ -1526,21 +1526,16 @@ impl Store {
                     .get(&key(b'V', &[&a.grant, &a.request]))
                     .ok_or(Error::IntegrityFailure)?;
                 if origin.materialized == 0
+                    || origin.materialized < origin.ticket.fields.admitted_at
+                    || origin.materialized >= origin.ticket.fields.expires
                     || origin.materialized > r.fields.admitted_at
                     || origin.ticket.fields.association() != *a
                 {
                     return Err(Error::IntegrityFailure);
                 }
-                if r.fields.admitted_at >= origin.ticket.fields.expires
-                    && !l.sets.values().any(|early| {
-                        early.fields.admitted_at >= origin.materialized
-                            && early.fields.admitted_at < origin.ticket.fields.expires
-                            && early.fields.admitted_at <= r.fields.admitted_at
-                            && early.fields.members.contains(a)
-                    })
-                {
-                    return Err(Error::IntegrityFailure);
-                }
+                // Expiry bounds the original materialization, not the time of
+                // a freshly funded protection of those already retained bytes.
+                // The protected signature keeps its actual admission time.
                 let receipt = receipt(&a.object)?;
                 if Association::from_receipt(&receipt) != *a {
                     return Err(Error::IntegrityFailure);
@@ -1981,9 +1976,10 @@ impl Store {
                     if r.ticket.fields.association() != *a {
                         return Err(Error::ImmutableConflict);
                     }
-                    if now >= r.ticket.fields.expires && !l.retained(&a.object) {
-                        return Err(Error::Busy);
-                    }
+                    // The pre-write audit proves timely materialization. Its
+                    // ticket stays unchanged; new sponsorship still passes
+                    // today's grant, admission, term, funding and occupancy
+                    // checks. No assurance is backdated to ticket expiry.
                     let (r, _) = self.association(&a.object)?;
                     if Association::from_receipt(&r) != *a {
                         return Err(Error::IntegrityFailure);
@@ -3079,6 +3075,10 @@ mod request_timing_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "admission_completion_tests.rs"]
+mod completion_tests;
 
 #[cfg(test)]
 mod s28_local_policy_tests {
