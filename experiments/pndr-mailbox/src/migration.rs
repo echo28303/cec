@@ -33,6 +33,16 @@ pub const MAX_FRAME: usize = HEADER + MAX_BODY;
 pub const LEGACY_MAX_METADATA: usize = 4 * 1024 * 1024;
 pub const MAX_METADATA: usize = publication::wire::S28Local::METADATA_BYTES;
 pub const MAX_ROWS: usize = 4096;
+/// Local retained bookkeeping may outlive two complete wire inventories. This
+/// does not change any inventory, grant, payload or metadata-byte ceiling.
+pub const S28_MAX_BOOKKEEPING_ROWS: u64 = 8192;
+fn bookkeeping_record_limit(capacity: publication::wire::Capacity) -> u64 {
+    if capacity == publication::wire::Capacity::S28LocalV1 {
+        S28_MAX_BOOKKEEPING_ROWS
+    } else {
+        MAX_ROWS as u64
+    }
+}
 /// Sixteen phase rows: envelope, intent, proof binding, RESERVED intent/result,
 /// frozen package/record, READY intent/result/translation, SELECTED, ACK
 /// intent/result, activation proof/pointer, and one directory-floor row.
@@ -402,7 +412,7 @@ impl MigrationProfile {
         if self.metadata_bytes == 0
             || self.metadata_bytes > migration_metadata_bytes(capacity)
             || self.metadata_records == 0
-            || self.metadata_records > MAX_ROWS as u64
+            || self.metadata_records > bookkeeping_record_limit(capacity)
         {
             return Err(Error::Invalid);
         }
@@ -555,6 +565,92 @@ impl Store {
             Ok(credentials)
         })())
     }
+    /// Explicit owner-local resource overdelivery, never a wire capability or
+    /// grant extension. The caller supplies the exact retained old profile;
+    /// every subsequent reservation still needs its own funded admission.
+    pub fn grow_migration_bookkeeping(
+        &self,
+        enrollment: &wire::Enrollment,
+        expected: MigrationProfile,
+        records: u64,
+    ) -> Result<()> {
+        if enrollment.capacity != publication::wire::Capacity::S28LocalV1 {
+            return Err(Error::Denied);
+        }
+        expected.validate(enrollment.capacity)?;
+        let enlarged = MigrationProfile {
+            metadata_records: records,
+            ..expected
+        };
+        enlarged.validate(enrollment.capacity)?;
+        if records <= expected.metadata_records {
+            return Err(Error::Invalid);
+        }
+        let _guard = self.write.lock().map_err(|_| Error::StorageUnavailable)?;
+        self.guarded((|| {
+            if self.poisoned.load(Ordering::SeqCst) {
+                return Err(Error::StorageUnavailable);
+            }
+            self.audit_inner()?;
+            let config = self.migration_config()?.ok_or(Error::Denied)?;
+            let encoded = check(enrollment.encode())?;
+            if check(config.enrollment.encode())? != encoded {
+                return Err(Error::Denied);
+            }
+            if config.profile.metadata_bytes != expected.metadata_bytes
+                || config.profile.metadata_records != expected.metadata_records
+            {
+                return Err(Error::ImmutableConflict);
+            }
+            let funded = self.required(admission::ACCOUNTING, 128)?;
+            if self.migration_live_rows()?.is_some()
+                || self.migration_frozen_current()?
+                || self.migration_remaining_hold()? != (0, 0)
+                || self.migration_pending_allocation()? != (0, 0)
+                || self.migration_has_unfinished_tickets()?
+                || funded[8..40].iter().any(|byte| *byte != 0)
+                || self.publication_migration_binding()?.3 != ZERO
+            {
+                return Err(Error::Busy);
+            }
+            self.check_host_admission_disk()?;
+            self.migration_preflight_service(0, 0, enrollment.retention_until, 0)?;
+            // Preserve the exact signed enrollment, credentials and every other
+            // retained byte. Only this local profile's row allowance changes.
+            let mut raw = self.required(CONFIG, 20000)?;
+            let at = 9 + 4 + encoded.len() + 1 + 8;
+            raw.get_mut(at..at + 8)
+                .ok_or(Error::IntegrityFailure)?
+                .copy_from_slice(&records.to_be_bytes());
+            let mut batch = WriteBatch::default();
+            batch.put(CONFIG, &raw);
+            self.migration_write(batch)?;
+            if self.required(CONFIG, 20000)? != raw {
+                return Err(Error::PersistenceUncertain);
+            }
+            self.audit_inner()?;
+            self.barrier()
+        })())
+    }
+    /// Local readback for explicit resource admission and uncertainty
+    /// reconciliation. No barrier, signature, reservation or disk mutation.
+    pub fn migration_bookkeeping_profile(
+        &self,
+        enrollment: &wire::Enrollment,
+    ) -> Result<MigrationProfile> {
+        let _guard = self.write.lock().map_err(|_| Error::StorageUnavailable)?;
+        self.guarded((|| {
+            if self.poisoned.load(Ordering::SeqCst) {
+                return Err(Error::StorageUnavailable);
+            }
+            self.audit_inner()?;
+            let config = self.migration_config()?.ok_or(Error::Denied)?;
+            if check(config.enrollment.encode())? != check(enrollment.encode())? {
+                return Err(Error::Denied);
+            }
+            Ok(config.profile)
+        })())
+    }
     pub fn authorize13(&self, cap: &Capability13, maintenance: bool) -> Result<()> {
         let config = self.migration_config()?.ok_or(Error::Denied)?;
         Capability13::parse(cap.bytes(), &self.pin())?;
@@ -614,7 +710,10 @@ impl Store {
             {
                 envelopes.insert(
                     iterator.key().ok_or(Error::IntegrityFailure)?.to_vec(),
-                    RowEnvelope::parse(iterator.value().ok_or(Error::IntegrityFailure)?)?,
+                    RowEnvelope::parse(
+                        iterator.value().ok_or(Error::IntegrityFailure)?,
+                        config.profile.metadata_records,
+                    )?,
                 );
             }
             lengths.insert(
@@ -628,7 +727,10 @@ impl Store {
             match value {
                 Some(value) => {
                     if key.len() == 35 && key[2] == 46 {
-                        envelopes.insert(key.clone(), RowEnvelope::parse(&value)?);
+                        envelopes.insert(
+                            key.clone(),
+                            RowEnvelope::parse(&value, config.profile.metadata_records)?,
+                        );
                     }
                     lengths.insert(key, value.len());
                 }
@@ -951,18 +1053,14 @@ impl RowEnvelope {
         out.extend(self.growth.to_be_bytes());
         out
     }
-    fn parse(raw: &[u8]) -> Result<Self> {
+    fn parse(raw: &[u8], maximum: u64) -> Result<Self> {
         let mut r = Reader::new(raw);
         let mode = r.byte()?;
         let done = r.byte()?;
         let base = r.u64()?;
         let growth = r.u64()?;
         r.end()?;
-        if !(1..=4).contains(&mode)
-            || done > 1
-            || growth == 0
-            || growth > MAX_ROWS as u64
-            || base > MAX_ROWS as u64
+        if !(1..=4).contains(&mode) || done > 1 || growth == 0 || growth > maximum || base > maximum
         {
             return Err(Error::IntegrityFailure);
         }
@@ -976,11 +1074,15 @@ impl RowEnvelope {
 }
 impl Store {
     fn migration_live_rows(&self) -> Result<Option<(Id, RowEnvelope)>> {
+        let Some(config) = self.migration_config()? else {
+            return Ok(None);
+        };
+        let maximum = config.profile.metadata_records;
         let mut found = None;
         let mut it = self.db.raw_iterator();
         it.seek(b"m\x01\x2e");
         while it.valid() && it.key().is_some_and(|k| k.starts_with(b"m\x01\x2e")) {
-            let row = RowEnvelope::parse(it.value().ok_or(Error::IntegrityFailure)?)?;
+            let row = RowEnvelope::parse(it.value().ok_or(Error::IntegrityFailure)?, maximum)?;
             if !row.finished {
                 if found.is_some() {
                     return Err(Error::IntegrityFailure);
@@ -1012,7 +1114,7 @@ impl Store {
             return Ok(row);
         }
         if let Some(raw) = self.read(&mk(46, &scope), 18)? {
-            let row = RowEnvelope::parse(&raw)?;
+            let row = RowEnvelope::parse(&raw, config.profile.metadata_records)?;
             if row.mode != mode {
                 return Err(Error::ImmutableConflict);
             }
@@ -1026,7 +1128,7 @@ impl Store {
             it.next();
         }
         it.status().map_err(|_| Error::IntegrityFailure)?;
-        if growth == 0 || growth > MAX_ROWS as u64 {
+        if growth == 0 || growth > config.profile.metadata_records {
             return Err(Error::Busy);
         }
         let row = RowEnvelope {
@@ -1035,12 +1137,17 @@ impl Store {
             base,
             growth,
         };
-        RowEnvelope::parse(&row.encode())?;
+        RowEnvelope::parse(&row.encode(), config.profile.metadata_records)?;
         Ok(row)
     }
     fn migration_finish_rows(&self, batch: &mut WriteBatch, scope: Id, mode: u8) -> Result<()> {
         if let Some(raw) = self.read(&mk(46, &scope), 18)? {
-            let mut row = RowEnvelope::parse(&raw)?;
+            let maximum = self
+                .migration_config()?
+                .ok_or(Error::Denied)?
+                .profile
+                .metadata_records;
+            let mut row = RowEnvelope::parse(&raw, maximum)?;
             if row.mode != mode {
                 return Err(Error::ImmutableConflict);
             }
@@ -1720,6 +1827,44 @@ impl Store {
         check(inventory.verify(&config.enrollment))?;
         Ok((inventory, payloads))
     }
+    // Caller holds Store.write after its full audit. Complete funded-term
+    // coverage is separately checked before DRAIN, before any changed promise.
+    fn migration_freeze_bound(&self, initial: wire::Counts) -> Result<wire::Counts> {
+        let all_objects = initial
+            .objects
+            .checked_add(initial.completion_objects)
+            .ok_or(Error::Busy)?;
+        let funded = self.required(admission::ACCOUNTING, 128)?;
+        // Already-retained ciphertext needs no new P/C/M rows. The
+        // locked full audit authenticates these counters; the service
+        // preflight below separately verifies the complete funded term.
+        let protected_quiescent = self.config.capacity == publication::wire::Capacity::S28LocalV1
+            && initial.completion_objects == 0
+            && initial.completion_bytes == 0
+            && funded[8..40].iter().all(|byte| *byte == 0);
+        let protection_objects = if protected_quiescent { 0 } else { all_objects };
+        Ok(wire::Counts {
+            objects: all_objects,
+            bytes: initial
+                .bytes
+                .checked_add(initial.completion_bytes)
+                .ok_or(Error::Busy)?,
+            records: initial
+                .records
+                .checked_add(4)
+                .and_then(|n| n.checked_add(4 * initial.completion_objects))
+                .and_then(|n| n.checked_add(3 * protection_objects))
+                .ok_or(Error::Busy)?,
+            metadata_bytes: initial
+                .metadata_bytes
+                .checked_add(1219)
+                .and_then(|n| n.checked_add(1896 * initial.completion_objects))
+                .and_then(|n| n.checked_add(1702 * protection_objects))
+                .ok_or(Error::Busy)?,
+            completion_objects: 0,
+            completion_bytes: 0,
+        })
+    }
     pub fn migration_freeze(
         &self,
         cap: &Capability13,
@@ -1802,34 +1947,7 @@ impl Store {
                     self.migration_inventory(&config, &anchor, (intent, FREEZE)),
                 )?;
                 let initial = check(preflight.counts_for_capacity(self.config.capacity))?;
-                // Exact serialized upper bounds: O/I/R/catalog descriptors per
-                // admitted completion, and singleton P/C/M protection metadata.
-                // These finite reservations are checked before the irreversible CAS.
-                let all_objects = initial
-                    .objects
-                    .checked_add(initial.completion_objects)
-                    .ok_or(Error::Busy)?;
-                let anticipated = wire::Counts {
-                    objects: all_objects,
-                    bytes: initial
-                        .bytes
-                        .checked_add(initial.completion_bytes)
-                        .ok_or(Error::Busy)?,
-                    records: initial
-                        .records
-                        .checked_add(4)
-                        .and_then(|n| n.checked_add(4 * initial.completion_objects))
-                        .and_then(|n| n.checked_add(3 * all_objects))
-                        .ok_or(Error::Busy)?,
-                    metadata_bytes: initial
-                        .metadata_bytes
-                        .checked_add(1219)
-                        .and_then(|n| n.checked_add(1896 * initial.completion_objects))
-                        .and_then(|n| n.checked_add(1702 * all_objects))
-                        .ok_or(Error::Busy)?,
-                    completion_objects: 0,
-                    completion_bytes: 0,
-                };
+                let anticipated = self.migration_freeze_bound(initial)?;
                 if !reserved.fields().counts.covers(anticipated) {
                     return freeze_envelope_failure(
                         FreezeStage::AnticipatedEnvelope,
@@ -2679,7 +2797,7 @@ impl Store {
                     if key.len() != 35 {
                         return Err(Error::IntegrityFailure);
                     }
-                    RowEnvelope::parse(value)?;
+                    RowEnvelope::parse(value, config.profile.metadata_records)?;
                 }
                 44 | 45 => {
                     let fields = presign_fields(value, self.config.capacity)?;
@@ -4636,7 +4754,7 @@ impl Store {
             }
             let original = reader.blob(18)?.to_vec();
             reader.end()?;
-            RowEnvelope::parse(&original)?;
+            RowEnvelope::parse(&original, bookkeeping_record_limit(self.config.capacity))?;
             let mut expected = original.clone();
             expected[1] = 1;
             if self.required(&envelope_key, 18)? != expected {

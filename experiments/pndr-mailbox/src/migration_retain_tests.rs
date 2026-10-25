@@ -455,6 +455,11 @@ fn s30_discovery_floor_requires_actual_signed_reservation_capacity() -> Result<(
         let result = store.migration_reserve(&credentials.maintenance, &intent, maximum, &proof);
         if success {
             let reserved = result?;
+            // Local capacity admission cannot race an already funded import.
+            assert!(matches!(
+                store.grow_migration_bookkeeping(&enrollment, profile, S28_MAX_BOOKKEEPING_ROWS),
+                Err(Error::Busy)
+            ));
             let checked = check(wire::Record::parse(reserved.bytes(), &enrollment))?;
             assert_eq!(checked.fields().counts, maximum);
             assert_eq!(checked.fields().kind, wire::RESERVED);
@@ -476,6 +481,184 @@ fn s30_discovery_floor_requires_actual_signed_reservation_capacity() -> Result<(
         }
         store.audit_inner()?;
     }
+    Ok(())
+}
+
+#[test]
+fn s30_local_bookkeeping_growth_is_quiescent_cas_and_durable() -> Result<()> {
+    let mut suffix = [0; 8];
+    getrandom::fill(&mut suffix).map_err(|_| Error::StorageUnavailable)?;
+    let temp = Temp(std::env::temp_dir().join(format!(
+        "pndr-migration-grow-{}-{}",
+        std::process::id(),
+        u64::from_be_bytes(suffix),
+    )));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&temp.0)
+        .map_err(|_| Error::StorageUnavailable)?;
+    let profile = MigrationProfile::for_capacity(publication::wire::Capacity::S28LocalV1);
+    let root = temp.0.join("protected");
+    let (store, credentials, _) = fixture(&root, profile, 0)?;
+    let enrollment = store.migration_config()?.ok_or(Error::Invalid)?.enrollment;
+    // This receipt fixture has a J12 lane but no P3 state yet. Install the
+    // genuine original publication context so the local admission can check
+    // its native pending guard, as it does for the real selected source.
+    let arrangement = check(wire::Arrangement::genesis(&enrollment))?;
+    store.enroll_publication(&check(arrangement.pair(&enrollment))?, 0, ZERO)?;
+    assert_eq!(
+        store
+            .migration_bookkeeping_profile(&enrollment)?
+            .metadata_records,
+        4096
+    );
+    // The projection component uses two genuinely materialized ciphertexts;
+    // descriptor totals are an input to this accounting helper, not a native
+    // history or a claim that a migration has taken place.
+    let initial = wire::Counts {
+        objects: 2,
+        bytes: 128,
+        records: 40,
+        metadata_bytes: 4096,
+        ..wire::Counts::default()
+    };
+    store.audit_inner()?;
+    let unprotected = store.migration_freeze_bound(initial)?;
+    assert_eq!(
+        unprotected.records,
+        initial.records + 4 + 3 * initial.objects
+    );
+    assert!(matches!(
+        store.grow_migration_bookkeeping(&enrollment, profile, S28_MAX_BOOKKEEPING_ROWS),
+        Err(Error::Busy)
+    ));
+    store.migration_protect([152; 32], 10000, true)?;
+    store.audit_inner()?;
+    let protected = store.migration_freeze_bound(initial)?;
+    assert_eq!(protected.records, initial.records + 4);
+    assert_eq!(protected.metadata_bytes, initial.metadata_bytes + 1219);
+    let capture = |store: &Store| -> Result<BTreeMap<Vec<u8>, Vec<u8>>> {
+        let mut rows = BTreeMap::new();
+        let mut it = store.db.raw_iterator();
+        it.seek_to_first();
+        while it.valid() {
+            rows.insert(
+                it.key().ok_or(Error::IntegrityFailure)?.to_vec(),
+                it.value().ok_or(Error::IntegrityFailure)?.to_vec(),
+            );
+            it.next();
+        }
+        it.status().map_err(|_| Error::IntegrityFailure)?;
+        Ok(rows)
+    };
+    let before = capture(&store)?;
+    for records in [profile.metadata_records, profile.metadata_records - 1, 8193] {
+        assert!(matches!(
+            store.grow_migration_bookkeeping(&enrollment, profile, records),
+            Err(Error::Invalid)
+        ));
+    }
+    let mut other_enrollment = enrollment.clone();
+    other_enrollment.retention_until -= 1;
+    assert!(matches!(
+        store.grow_migration_bookkeeping(&other_enrollment, profile, 8192),
+        Err(Error::Denied)
+    ));
+    assert!(matches!(
+        store.migration_bookkeeping_profile(&other_enrollment),
+        Err(Error::Denied)
+    ));
+    assert!(matches!(
+        store.grow_migration_bookkeeping(
+            &enrollment,
+            MigrationProfile {
+                metadata_bytes: profile.metadata_bytes - 1,
+                ..profile
+            },
+            8192,
+        ),
+        Err(Error::ImmutableConflict)
+    ));
+    assert!(capture(&store)? == before);
+    store.grow_migration_bookkeeping(&enrollment, profile, 8192)?;
+    let mut expected = before.clone();
+    let config = expected.get_mut(CONFIG).ok_or(Error::Invalid)?;
+    let at = 9 + 4 + check(enrollment.encode())?.len() + 1 + 8;
+    config[at..at + 8].copy_from_slice(&8192u64.to_be_bytes());
+    assert!(capture(&store)? == expected);
+    assert_eq!(
+        store
+            .migration_bookkeeping_profile(&enrollment)?
+            .metadata_records,
+        8192
+    );
+    assert!(store.authorize13(&credentials.maintenance, true).is_ok());
+    assert!(matches!(
+        store.grow_migration_bookkeeping(&enrollment, profile, 8192),
+        Err(Error::ImmutableConflict)
+    ));
+    // The enlarged local capacity does not enlarge a wire inventory count.
+    let mut excessive_inventory = initial;
+    excessive_inventory.records = wire::MAX_RECORDS as u64 + 1;
+    assert!(
+        excessive_inventory
+            .validate_for_capacity(enrollment.capacity)
+            .is_err()
+    );
+    let envelope = RowEnvelope {
+        mode: 2,
+        finished: false,
+        base: 5000,
+        growth: 100,
+    };
+    assert!(RowEnvelope::parse(&envelope.encode(), 4096).is_err());
+    assert!(RowEnvelope::parse(&envelope.encode(), 8192).is_ok());
+    drop(store);
+    let reopened = Store::open_with_clock(&root, Arc::new(Metrics::default()), Arc::new(Clock))?;
+    reopened.audit_inner()?;
+    assert_eq!(
+        reopened
+            .migration_bookkeeping_profile(&enrollment)?
+            .metadata_records,
+        8192
+    );
+    assert!(capture(&reopened)? == expected);
+    drop(reopened);
+
+    let (pending, _, _) = fixture(&temp.0.join("pending"), profile, 2)?;
+    let original = pending
+        .migration_config()?
+        .ok_or(Error::Invalid)?
+        .enrollment;
+    let permission = pending
+        .fc()?
+        .permissions
+        .iter()
+        .find(|p| p.fields().right == 1)
+        .ok_or(Error::Invalid)?
+        .clone();
+    pending.handle10(
+        &a::Header10 {
+            op: 1,
+            permission,
+            request: [153; 32],
+            length: 76,
+        },
+        &a::reserve_body([154; 32], 64, [155; 32], 140),
+    )?;
+    assert!(matches!(
+        pending.grow_migration_bookkeeping(&original, profile, 8192),
+        Err(Error::Busy)
+    ));
+    assert_eq!(
+        pending
+            .migration_config()?
+            .ok_or(Error::Invalid)?
+            .profile
+            .metadata_records,
+        4096
+    );
+    pending.audit_inner()?;
     Ok(())
 }
 
