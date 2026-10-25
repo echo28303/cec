@@ -950,7 +950,8 @@ impl PndrOwnerBackend {
                         if let Some(pending) = &mut self.pending {
                             if pending.phase == Phase::Deferred && !pending.remote_started {
                                 if has_outbox {
-                                    pending.phase = Phase::SealReady;
+                                    pending.phase = Phase::RetainedReady;
+                                    pending.remote_started = true;
                                 } else if proof_dispatched {
                                     return Err(WalletError::RecoveryGuarded);
                                 } else if pending.intent.is_some() {
@@ -968,7 +969,8 @@ impl PndrOwnerBackend {
                                 .is_none()
                         {
                             // An exact repeated confirmation may request a
-                            // stage check, never a second proof or encryption.
+                            // stage check, never a second proof. Only missing
+                            // encryption before initial protection may resume.
                             // The scheduled guard authenticates the exact current
                             // bootstrap or protected private-publication stage.
                             // Verified application keeps Confirm observational.
@@ -1431,18 +1433,31 @@ impl Backend for PndrOwnerBackend {
                     return Err(WalletError::Limit);
                 }
                 let trusted_now = self.services.trusted_now()?;
-                let quote_remaining = pending
-                    .operation
-                    .quote
-                    .valid_until
+                let checked_at = Instant::now();
+                let creation = self
+                    .wallet
+                    .store
+                    .pndr_send_request(&pending.operation.native_command)?
+                    .ok_or(WalletError::Artifact)?;
+                let mut valid_until = creation.recipient_until.min(creation.sender_until);
+                if pending.operation.quote.request_id.is_some() {
+                    valid_until = valid_until.min(self.contact.accepted_request_expiry(
+                        &mut self.wallet,
+                        &pending.operation,
+                        trusted_now,
+                    )?);
+                }
+                let creation_remaining = valid_until
                     .checked_sub(trusted_now)
                     .filter(|seconds| *seconds > 0)
                     .ok_or(WalletError::RecoveryGuarded)?;
-                let deadline = Instant::now()
+                // Admission's exact quote remains immutable. Signing retains
+                // the configured proof cap and actual policy/request horizons.
+                let deadline = checked_at
                     .checked_add(
                         self.config
                             .proof_timeout
-                            .min(Duration::from_secs(quote_remaining)),
+                            .min(Duration::from_secs(creation_remaining)),
                     )
                     .ok_or(WalletError::Limit)?;
                 let intent = pending.intent.as_mut().ok_or(WalletError::Artifact)?;
@@ -1529,19 +1544,35 @@ impl Backend for PndrOwnerBackend {
                             Err(_) => return Err(WalletError::Io),
                         }
                     }
-                    self.services.prepare_retained_protection(
-                        &mut self.wallet,
-                        &mut self.view,
-                        &operation,
-                    )
+                    if self
+                        .wallet
+                        .store
+                        .pndr_frames(&operation.native_command)?
+                        .is_none()
+                    {
+                        self.services.check_partial_seal_resume(
+                            &mut self.wallet,
+                            &mut self.view,
+                            &operation,
+                        )?;
+                        return Ok(None);
+                    }
+                    self.services
+                        .prepare_retained_protection(&mut self.wallet, &mut self.view, &operation)
+                        .map(Some)
                 })();
                 match prepared {
-                    Ok((native, protection, initial_observed)) => {
+                    Ok(Some((native, protection, initial_observed))) => {
                         let pending = self.pending.as_mut().ok_or(ActorError::Backend)?;
                         pending.native = Some(native);
                         pending.initial_observed = initial_observed;
                         pending.protection = Some(protection);
                         pending.phase = Phase::ProtectionReady;
+                    }
+                    Ok(None) => {
+                        let pending = self.pending.as_mut().ok_or(ActorError::Backend)?;
+                        pending.phase = Phase::SealReady;
+                        pending.remote_started = false;
                     }
                     Err(error) => {
                         if let ActorError::BackendAt { class, .. } =

@@ -25,10 +25,21 @@ pub fn native_quiescent_preflight(
     audit: &m::Audit13,
     expected_arrangement: super::protocol::Id,
 ) -> Result<()> {
+    native_quiescent_preflight_for_capacity(
+        audit,
+        expected_arrangement,
+        m::pndr_publication::Capacity::Legacy,
+    )
+}
+pub fn native_quiescent_preflight_for_capacity(
+    audit: &m::Audit13,
+    expected_arrangement: super::protocol::Id,
+    capacity: m::pndr_publication::Capacity,
+) -> Result<()> {
     if audit.arrangement != expected_arrangement {
         return Err(Error::Denied);
     }
-    let maximum = m::native_quiescent_import_maximum();
+    let maximum = m::native_quiescent_import_maximum_for_capacity(capacity);
     if audit.funded[1] != 0
         || audit.funded[2] != 0
         || audit.funded[12] != 0
@@ -51,6 +62,26 @@ pub fn native_quiescent_requirements(retention_seconds: u64) -> m::pndr_director
         objects: payload.objects,
         bytes: payload.bytes,
         object_bytes: 65536,
+        catalog_records: payload.records,
+        control_records: payload.records,
+        migration_records: payload.records,
+        completion_objects: ordinary.completion_objects,
+        completion_bytes: ordinary.completion_bytes,
+        retention_seconds,
+    }
+}
+
+/// Current capacity is selected by the authenticated original enrollment.
+pub fn native_quiescent_requirements_for_capacity(
+    capacity: m::pndr_publication::Capacity,
+    retention_seconds: u64,
+) -> m::pndr_directory::Requirements {
+    let payload = m::native_quiescent_import_maximum_for_capacity(capacity);
+    let ordinary = m::finite_import_maximum_for_capacity(capacity);
+    m::pndr_directory::Requirements {
+        objects: payload.objects,
+        bytes: payload.bytes,
+        object_bytes: capacity.max_object() as u64,
         catalog_records: payload.records,
         control_records: payload.records,
         migration_records: payload.records,
@@ -335,7 +366,7 @@ pub fn replace(
     mut progress: impl FnMut(Progress, &w::MigrationIntent, &w::Record) -> Result<()>,
 ) -> Result<Transition> {
     wire(original.verify_directory(directory, now))?;
-    wire(maximum.validate())?;
+    wire(maximum.validate_for_capacity(original.capacity))?;
     let mut trust = m::pndr_directory::DirectoryTrust::from_retained(
         original.network,
         original.directory_key,
@@ -443,8 +474,9 @@ pub fn complete(
     if ready.fields().kind != w::READY
         || ready.fields().actor != intent.target
         || ready.fields().intent != id
-        || ready.fields().inventory != wire(package.inventory.commitment())?
-        || ready.fields().counts != wire(package.inventory.counts())?
+        || ready.fields().inventory
+            != wire(package.inventory.commitment_for_capacity(original.capacity))?
+        || ready.fields().counts != wire(package.inventory.counts_for_capacity(original.capacity))?
     {
         return Err(Error::IntegrityFailure);
     }

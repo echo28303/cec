@@ -108,6 +108,7 @@ fn recipient_services(base: &Path, q: &Path, bob: &Path) -> Check<ServiceSetting
         enrollment: pinned(&q.join("enrollment"), 16384)?,
         writer_context: pinned(&q.join("writer-context"), 40)?,
         original: pinned(&bob.join("original"), 160)?,
+        replacement_bootstrap: None,
         recovery_backend: pinned(&bob.join("recovery-backend"), 16384)?,
         clock: base.join("clock"),
         recipient_key_cipher: pinned(&bob.join("receive-key.cipher"), 65536)?,
@@ -522,7 +523,7 @@ fn factor_refusals(backup: &Path, trust: &KitTrust, archive: &ArchiveWorkerPin) 
     // alter only the bundled software recovery credential's secret tail.
     // The real archive worker must fail to open the covered owner record.
     let mut wrong = read_private(&original, 3 * 1024 * 1024)?;
-    let magic = b"CECS26KIT\x01";
+    let magic = b"CECS26KIT\x02";
     let length_at = magic.len() + 160 + 32 + 32 + 8 + 1;
     need(
         wrong.starts_with(magic) && wrong.len() >= length_at + 4 + 234,
@@ -1682,6 +1683,7 @@ fn diagnose_retained_protection_only() -> Check<RetainedPrepared> {
                 archive_codec: ArchiveCodec::J5,
                 owner_root: base.to_path_buf(),
                 original: a.join("original"),
+                replacement_bootstrap: None,
                 recovery_backend: a.join("recovery/original-recovery-backend"),
                 endpoint_root: p.clone(),
                 writer_context: p.join("writer-context"),

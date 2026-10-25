@@ -13,14 +13,46 @@ pub const MAX_REPLACEMENTS: u64 = 2;
 pub const ENROLLMENT_BYTES: usize = 996;
 /// Explicit fresh S21 enrollment: unchanged v1 body plus reviewed capacity ID.
 pub const S21_ENROLLMENT_BYTES: usize = ENROLLMENT_BYTES + 32;
-pub const MAX_ENROLLMENT_BYTES: usize = S21_ENROLLMENT_BYTES;
+pub const S30_ENROLLMENT_BYTES: usize = ENROLLMENT_BYTES + 32;
+pub const MAX_ENROLLMENT_BYTES: usize = S30_ENROLLMENT_BYTES;
 pub const MAX_RECORDS: usize = 4096;
 pub const MAX_OBJECTS: u64 = 256;
 pub const MAX_TRANSLATIONS: usize = MAX_OBJECTS as usize * 4;
 pub const MAX_DATA_BYTES: u64 = 4 * 1024 * 1024;
 pub const MAX_METADATA_BYTES: u64 = 4 * 1024 * 1024;
 pub const MAX_WIRE_BYTES: usize = 2 * 1024 * 1024;
-pub const MAX_PROOF_BYTES: usize = 6 * 1024 * 1024;
+pub const LEGACY_MAX_PROOF_BYTES: usize = 6 * 1024 * 1024;
+// Three epochs, each with the complete admitted publication history, plus two
+// finite inventory/translation transitions. Enrollment authenticates this choice.
+pub const MAX_PROOF_BYTES: usize = 3
+    * (publication::S28Local::MAX_PUBLICATIONS
+        * (publication::S28Local::MAX_STATEMENT_BYTES + 5 * 247 + 5))
+    + 4 * MAX_WIRE_BYTES
+    + 16384;
+pub const fn max_history(capacity: publication::Capacity) -> usize {
+    match capacity {
+        publication::Capacity::S28LocalV1 => publication::S28Local::MAX_PUBLICATIONS,
+        _ => MAX_HISTORY,
+    }
+}
+pub const fn max_proof_bytes(capacity: publication::Capacity) -> usize {
+    match capacity {
+        publication::Capacity::S28LocalV1 => MAX_PROOF_BYTES,
+        _ => LEGACY_MAX_PROOF_BYTES,
+    }
+}
+pub const fn max_data_bytes(capacity: publication::Capacity) -> u64 {
+    match capacity {
+        publication::Capacity::S28LocalV1 => publication::S28Local::PROTECTED_BYTES,
+        _ => MAX_DATA_BYTES,
+    }
+}
+pub const fn max_metadata_bytes(capacity: publication::Capacity) -> u64 {
+    match capacity {
+        publication::Capacity::S28LocalV1 => publication::S28Local::METADATA_BYTES as u64,
+        _ => MAX_METADATA_BYTES,
+    }
+}
 pub const MAX_HISTORY: usize = 16;
 pub const OBJECT: u8 = 1;
 pub const CATALOG: u8 = 2;
@@ -125,7 +157,7 @@ impl Enrollment {
         let mut v = match self.capacity {
             publication::Capacity::Legacy => b"PNDRS13E\x01".to_vec(),
             publication::Capacity::S18LabV1 => b"PNDRS13E\x02".to_vec(),
-            publication::Capacity::S28LocalV1 => return Err(Error::Context),
+            publication::Capacity::S28LocalV1 => b"PNDRS13E\x03".to_vec(),
         };
         v.extend(self.original);
         v.extend(self.network);
@@ -156,6 +188,9 @@ impl Enrollment {
         let capacity = match r.take(9)? {
             b"PNDRS13E\x01" if raw.len() == ENROLLMENT_BYTES => publication::Capacity::Legacy,
             b"PNDRS13E\x02" if raw.len() == S21_ENROLLMENT_BYTES => publication::Capacity::S18LabV1,
+            b"PNDRS13E\x03" if raw.len() == S30_ENROLLMENT_BYTES => {
+                publication::Capacity::S28LocalV1
+            }
             _ => return Err(Error::Encoding),
         };
         let original = r.array()?;
@@ -200,7 +235,10 @@ impl Enrollment {
     /// Membership only. The recovery envelope separately authenticates owner data.
     pub fn verify_directory(&self, directory: &VerifiedDirectory, now: u64) -> Result<()> {
         self.encode()?;
-        if directory.network() != &self.network || directory.directory_key() != &self.directory_key
+        if directory.network() != &self.network
+            || directory.directory_key() != &self.directory_key
+            || (self.capacity == publication::Capacity::S28LocalV1)
+                != (directory.capacity() == publication::Capacity::S28LocalV1)
         {
             return Err(Error::Context);
         }
@@ -419,6 +457,9 @@ impl Counts {
         })
     }
     pub fn validate(self) -> Result<()> {
+        self.validate_for_capacity(publication::Capacity::Legacy)
+    }
+    pub fn validate_for_capacity(self, capacity: publication::Capacity) -> Result<()> {
         if self
             .objects
             .checked_add(self.completion_objects)
@@ -428,9 +469,9 @@ impl Counts {
                 .bytes
                 .checked_add(self.completion_bytes)
                 .ok_or(Error::Bounds)?
-                > MAX_DATA_BYTES
+                > max_data_bytes(capacity)
             || self.records > MAX_RECORDS as u64
-            || self.metadata_bytes > MAX_METADATA_BYTES
+            || self.metadata_bytes > max_metadata_bytes(capacity)
         {
             return Err(Error::Bounds);
         }
@@ -463,6 +504,9 @@ pub struct Inventory {
 }
 impl Inventory {
     pub fn counts(&self) -> Result<Counts> {
+        self.counts_for_capacity(publication::Capacity::Legacy)
+    }
+    pub fn counts_for_capacity(&self, capacity: publication::Capacity) -> Result<Counts> {
         if self.source > 3 || self.items.len() > MAX_RECORDS {
             return Err(Error::Bounds);
         }
@@ -480,7 +524,7 @@ impl Inventory {
             out.records = out.records.checked_add(1).ok_or(Error::Bounds)?;
             if e.kind == OBJECT {
                 if e.length == 0
-                    || e.length > 65536
+                    || e.length > capacity.max_object() as u64
                     || e.association.len() != 318
                     || e.completion_objects != 0
                     || e.completion_bytes != 0
@@ -519,14 +563,17 @@ impl Inventory {
                 .ok_or(Error::Bounds)?;
         }
         out.metadata_bytes = out.metadata_bytes.checked_add(14).ok_or(Error::Bounds)?;
-        out.validate()?;
+        out.validate_for_capacity(capacity)?;
         Ok(out)
     }
     pub fn count(&self) -> Result<Counts> {
         self.counts()
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
-        self.counts()?;
+        self.encode_for_capacity(publication::Capacity::Legacy)
+    }
+    pub fn encode_for_capacity(&self, capacity: publication::Capacity) -> Result<Vec<u8>> {
+        self.counts_for_capacity(capacity)?;
         let mut v = b"PNDRS13V\x01".to_vec();
         v.push(self.source);
         v.extend((self.items.len() as u32).to_be_bytes());
@@ -545,6 +592,9 @@ impl Inventory {
         Ok(v)
     }
     pub fn parse(raw: &[u8]) -> Result<Self> {
+        Self::parse_for_capacity(raw, publication::Capacity::Legacy)
+    }
+    pub fn parse_for_capacity(raw: &[u8], capacity: publication::Capacity) -> Result<Self> {
         let mut r = Reader::bounded(raw)?;
         r.tag(b"PNDRS13V\x01")?;
         let source = r.byte()?;
@@ -566,16 +616,19 @@ impl Inventory {
         }
         r.end()?;
         let v = Self { source, items };
-        if v.encode()? != raw {
+        if v.encode_for_capacity(capacity)? != raw {
             return Err(Error::Encoding);
         }
         Ok(v)
     }
     pub fn commitment(&self) -> Result<Id> {
-        Ok(digest(&self.encode()?))
+        self.commitment_for_capacity(publication::Capacity::Legacy)
+    }
+    pub fn commitment_for_capacity(&self, capacity: publication::Capacity) -> Result<Id> {
+        Ok(digest(&self.encode_for_capacity(capacity)?))
     }
     pub fn verify(&self, e: &Enrollment) -> Result<()> {
-        self.counts()?;
+        self.counts_for_capacity(e.capacity)?;
         let mut associations = BTreeSet::new();
         for item in &self.items {
             if item.kind == OBJECT || item.kind == ASSOCIATION {
@@ -648,7 +701,7 @@ impl Association {
             .map_err(|_| Error::Signature)?;
         let length =
             u32::from_be_bytes(raw[202..206].try_into().map_err(|_| Error::Encoding)?) as u64;
-        if length == 0 || length > 65536 {
+        if length == 0 || length > e.capacity.max_object() as u64 {
             return Err(Error::Bounds);
         }
         Ok(Self {
@@ -781,6 +834,9 @@ pub struct RecordFields {
 }
 impl RecordFields {
     pub fn body(&self) -> Result<Vec<u8>> {
+        self.body_for_capacity(publication::Capacity::Legacy)
+    }
+    pub fn body_for_capacity(&self, capacity: publication::Capacity) -> Result<Vec<u8>> {
         if !(RESERVED..=ACK).contains(&self.kind)
             || self.actor > 3
             || self.enrollment == ZERO
@@ -792,7 +848,7 @@ impl RecordFields {
         {
             return Err(Error::Context);
         }
-        self.counts.validate()?;
+        self.counts.validate_for_capacity(capacity)?;
         let mut v = b"PNDRS13R\x01".to_vec();
         v.extend([self.kind, self.actor]);
         for id in [
@@ -845,7 +901,7 @@ impl Record {
             counts: Counts::read(&mut r)?,
         };
         r.end()?;
-        if fields.body()? != body || fields.enrollment != e.identity()? {
+        if fields.body_for_capacity(e.capacity)? != body || fields.enrollment != e.identity()? {
             return Err(Error::Context);
         }
         let signature: [u8; 64] = sig.try_into().map_err(|_| Error::Encoding)?;
@@ -915,7 +971,7 @@ impl AnchorProof {
         put(&mut v, &self.directory)?;
         v.push(self.epochs.len() as u8);
         for (i, epoch) in self.epochs.iter().enumerate() {
-            if epoch.history.len() > MAX_HISTORY
+            if epoch.history.len() > max_history(self.enrollment.capacity)
                 || epoch.transition.is_some() != (i + 1 < self.epochs.len())
             {
                 return Err(Error::Encoding);
@@ -940,7 +996,10 @@ impl AnchorProof {
             v.push(u8::from(epoch.transition.is_some()));
             if let Some(t) = &epoch.transition {
                 put(&mut v, &t.intent.encode()?)?;
-                put(&mut v, &t.inventory.encode()?)?;
+                put(
+                    &mut v,
+                    &t.inventory.encode_for_capacity(self.enrollment.capacity)?,
+                )?;
                 put(&mut v, &t.translation.encode()?)?;
                 for record in &t.records {
                     if record.len() != 451 {
@@ -950,7 +1009,7 @@ impl AnchorProof {
                 }
             }
         }
-        if v.len() > MAX_PROOF_BYTES {
+        if v.len() > max_proof_bytes(self.enrollment.capacity) {
             return Err(Error::Bounds);
         }
         Ok(v)
@@ -965,6 +1024,7 @@ impl AnchorProof {
         let enrollment_length = match raw.get(r.at..r.at + 9) {
             Some(b"PNDRS13E\x01") => ENROLLMENT_BYTES,
             Some(b"PNDRS13E\x02") => S21_ENROLLMENT_BYTES,
+            Some(b"PNDRS13E\x03") => S30_ENROLLMENT_BYTES,
             _ => return Err(Error::Encoding),
         };
         let enrollment = Enrollment::parse(r.take(enrollment_length)?)?;
@@ -976,7 +1036,7 @@ impl AnchorProof {
         let mut epochs = Vec::with_capacity(n);
         for _ in 0..n {
             let count = r.byte()? as usize;
-            if count > MAX_HISTORY {
+            if count > max_history(enrollment.capacity) {
                 return Err(Error::Bounds);
             }
             let mut history = Vec::with_capacity(count);
@@ -996,7 +1056,10 @@ impl AnchorProof {
                 0 => None,
                 1 => Some(TransitionProof {
                     intent: MigrationIntent::parse(&r.blob(4096)?)?,
-                    inventory: Inventory::parse(&r.blob(MAX_WIRE_BYTES)?)?,
+                    inventory: Inventory::parse_for_capacity(
+                        &r.blob(MAX_WIRE_BYTES)?,
+                        enrollment.capacity,
+                    )?,
                     translation: Translation::parse(&r.blob(MAX_WIRE_BYTES)?)?,
                     records: [
                         r.blob(451)?,
@@ -1104,7 +1167,7 @@ impl VerifiedTransition {
             Record::parse(raw[3], e)?,
             Record::parse(raw[4], e)?,
         ];
-        let counts = inventory.counts()?;
+        let counts = inventory.counts_for_capacity(e.capacity)?;
         let maps = translation.identity()?;
         for (i, r) in records.iter().enumerate() {
             let f = r.fields();
@@ -1118,8 +1181,10 @@ impl VerifiedTransition {
                 || f.intent != intent.identity()?
                 || f.old != intent.old.identity()?
                 || f.new != intent.new.identity()?
-                || (i != 0 && f.inventory != inventory.commitment()?)
-                || (i == 0 && f.inventory != ZERO && f.inventory != inventory.commitment()?)
+                || (i != 0 && f.inventory != inventory.commitment_for_capacity(e.capacity)?)
+                || (i == 0
+                    && f.inventory != ZERO
+                    && f.inventory != inventory.commitment_for_capacity(e.capacity)?)
                 || (i == 0 && !f.counts.covers(counts))
                 || (i != 0 && f.counts != counts)
                 || f.retention_until < intent.retention_until
@@ -1298,18 +1363,36 @@ impl NativeAnchor {
                 .history_steps
                 .checked_add(prefixes.len())
                 .ok_or(Error::Bounds)?
-                > MAX_HISTORY
+                > max_history(self.enrollment.capacity)
         {
             return Err(Error::Bounds);
         }
         let mut next = self.copy_data();
         for (index, prefix) in prefixes.iter().enumerate() {
             let s = prefix.statement();
+            // Current enrollment already authenticates the first committed
+            // PUBLISH's entire native binding. Replay still starts at the
+            // original pair's actual genesis floors, not an invented parent H.
+            // This one prefix certifies that enrolled H; later prefixes must
+            // extend it through the ordinary parent contract below.
+            let genesis_floor = context(TerminalFloor::genesis(&next.pair))?;
+            let enrolled_bootstrap = next.enrollment.capacity == publication::Capacity::S28LocalV1
+                && next.history_steps == 0
+                && next.arrangement.generation == 0
+                && next.floors == [genesis_floor; 2]
+                && prefix.starting_floors() == [genesis_floor; 2]
+                && s.kind == publication::PUBLISH
+                && s.native == next.enrollment.initial_native
+                && prefix.committed_native() == Some(&next.enrollment.initial_native)
+                && matches!(
+                    prefix.phase(),
+                    TerminalPhase::CommitResolved | TerminalPhase::CommitSettled
+                );
             if prefix.starting_floors() != next.floors
                 || s.pair != context(next.pair.identity())?
                 || s.generation != next.writer_generation
                 || s.session != next.session
-                || s.native.parent != next.native.head
+                || (s.native.parent != next.native.head && !enrolled_bootstrap)
             {
                 return Err(Error::Conflict);
             }
@@ -1717,6 +1800,101 @@ mod tests {
     }
 
     #[test]
+    fn s30_capacity_enrollment_inventory_and_reservation_are_explicit() {
+        let (legacy, _) = fixture();
+        let mut current = legacy.clone();
+        current.capacity = publication::Capacity::S28LocalV1;
+        let bytes = current.encode().unwrap();
+        assert_eq!(bytes.len(), S30_ENROLLMENT_BYTES);
+        assert_eq!(&bytes[..9], b"PNDRS13E\x03");
+        assert_eq!(
+            Enrollment::parse(&bytes).unwrap().capacity,
+            current.capacity
+        );
+        let mut wrong_identity = bytes.clone();
+        wrong_identity[8] = 2;
+        assert!(Enrollment::parse(&wrong_identity).is_err());
+        let payload = vec![73; publication::S28Local::ARCHIVE_CHUNK_BYTES];
+        let object = [91; 32];
+        let inventory = Inventory {
+            source: 1,
+            items: vec![Entry {
+                kind: OBJECT,
+                key: object,
+                digest: Sha256::digest(&payload).into(),
+                length: payload.len() as u64,
+                association: association(&current, 1, object, &payload),
+                completion_objects: 0,
+                completion_bytes: 0,
+            }],
+        };
+        assert_eq!(inventory.counts(), Err(Error::Bounds));
+        assert!(inventory.verify(&legacy).is_err());
+        inventory.verify(&current).unwrap();
+        let encoded = inventory.encode_for_capacity(current.capacity).unwrap();
+        assert!(Inventory::parse(&encoded).is_err());
+        let parsed = Inventory::parse_for_capacity(&encoded, current.capacity).unwrap();
+        parsed.verify(&current).unwrap();
+        let counts = Counts {
+            objects: 248,
+            bytes: 128 * 1024 * 1024,
+            records: 1648,
+            metadata_bytes: 64 * 1024 * 1024,
+            completion_objects: 8,
+            completion_bytes: 512 * 1024,
+        };
+        assert_eq!(counts.validate(), Err(Error::Bounds));
+        counts.validate_for_capacity(current.capacity).unwrap();
+        assert_eq!(
+            Counts {
+                completion_objects: 9,
+                ..counts
+            }
+            .validate_for_capacity(current.capacity),
+            Err(Error::Bounds)
+        );
+        assert_eq!(
+            Counts {
+                bytes: publication::S28Local::PROTECTED_BYTES,
+                ..counts
+            }
+            .validate_for_capacity(current.capacity),
+            Err(Error::Bounds)
+        );
+        let fields = RecordFields {
+            kind: RESERVED,
+            actor: 2,
+            enrollment: current.identity().unwrap(),
+            intent: [71; 32],
+            old: [72; 32],
+            new: [73; 32],
+            inventory: ZERO,
+            mappings: ZERO,
+            reservation: ZERO,
+            freeze: ZERO,
+            ready: ZERO,
+            selection: ZERO,
+            retention_until: 800,
+            counts,
+        };
+        assert_eq!(fields.body(), Err(Error::Bounds));
+        let mut signed = fields.body_for_capacity(current.capacity).unwrap();
+        signed.extend(key(4).sign(&signature_message(&signed)).to_bytes());
+        assert_eq!(
+            Record::parse(&signed, &current).unwrap().fields().counts,
+            counts
+        );
+        assert!(Record::parse(&signed, &legacy).is_err());
+        *signed.last_mut().unwrap() ^= 1;
+        assert!(matches!(
+            Record::parse(&signed, &current),
+            Err(Error::Signature)
+        ));
+        assert_eq!(max_history(current.capacity), 64);
+        assert_eq!(max_history(legacy.capacity), 16);
+    }
+
+    #[test]
     fn s21_enrollment_capacity_is_explicit_and_authenticated() {
         let (legacy, directory) = fixture();
         let legacy_bytes = legacy.encode().unwrap();
@@ -1933,7 +2111,7 @@ mod tests {
         native.head[0] = native.head[0].wrapping_add(1);
         native.command = [73; 32];
         let statement = publication::Statement {
-            capacity: publication::Capacity::Legacy,
+            capacity: anchor.enrollment.capacity,
             pair: anchor.pair.identity().unwrap(),
             request: [74; 32],
             kind: publication::PUBLISH,
@@ -1950,6 +2128,13 @@ mod tests {
             next_session: ZERO,
             next_grants: [ZERO; 2],
         };
+        signed_native_history(anchor, starting, statement)
+    }
+    fn signed_native_history(
+        anchor: &NativeAnchor,
+        starting: [TerminalFloor; 2],
+        statement: publication::Statement,
+    ) -> (publication::Statement, Vec<Vec<u8>>) {
         let mut local = starting;
         let mut records: Vec<Vec<u8>> = vec![];
         for (phase, domain) in [
@@ -1983,6 +2168,73 @@ mod tests {
             records.push(body);
         }
         (statement, records)
+    }
+
+    #[test]
+    fn s30_first_publish_replays_exact_enrolled_bootstrap_only_once() {
+        let (mut e, old_directory) = fixture();
+        e.capacity = publication::Capacity::S28LocalV1;
+        e.initial_native.parent = ZERO;
+        let roster = directory::Roster::parse(&old_directory[..old_directory.len() - 64]).unwrap();
+        let mut raw = roster.encode_for_capacity(e.capacity).unwrap();
+        raw.extend(
+            key(1)
+                .sign(&directory::signature_message(&raw).unwrap())
+                .to_bytes(),
+        );
+        let mut retained = trust(&e);
+        let directory = retained.verify(&raw, 150).unwrap();
+        let original = NativeAnchor::genesis(e.clone(), directory, 150).unwrap();
+        let (mut first, _) = native_history(&original, original.floors());
+        first.native = e.initial_native.clone();
+        let prefix = |anchor: &NativeAnchor, statement: publication::Statement, count: usize| {
+            let (statement, records) = signed_native_history(anchor, anchor.floors(), statement);
+            let slices: Vec<_> = records.iter().map(Vec::as_slice).collect();
+            TerminalPrefix::verify(anchor.pair(), statement, anchor.floors(), &slices[..count])
+                .unwrap()
+        };
+        let current = original
+            .advance_history(&[prefix(&original, first.clone(), 4)])
+            .unwrap();
+        assert_eq!(current.native_head(), e.initial_native.head);
+        assert!(current.activation_state().is_ok());
+        assert!(
+            original
+                .advance_history(&[prefix(&original, first.clone(), 5)])
+                .is_ok()
+        );
+        // A COMMIT alone cannot establish this bootstrap; its terminal peer
+        // resolution is required even though it exposes committed_native DATA.
+        assert!(matches!(
+            original.advance_history(&[prefix(&original, first.clone(), 3)]),
+            Err(Error::Conflict)
+        ));
+        let mut changed = first.clone();
+        changed.native.command[0] ^= 1;
+        assert!(matches!(
+            original.advance_history(&[prefix(&original, changed, 4)]),
+            Err(Error::Conflict)
+        ));
+        let mut changed = first.clone();
+        changed.native.parent = [99; 32];
+        assert!(matches!(
+            original.advance_history(&[prefix(&original, changed, 4)]),
+            Err(Error::Conflict)
+        ));
+        // Authentic later records cannot reuse the exception at non-genesis
+        // floors, even with the exact original enrollment's native binding.
+        assert!(matches!(
+            current.advance_history(&[prefix(&current, first, 4)]),
+            Err(Error::Conflict)
+        ));
+        let (later, _) = native_history(&current, current.floors());
+        let advanced = current
+            .advance_history(&[prefix(&current, later.clone(), 5)])
+            .unwrap();
+        assert_eq!(advanced.native_head(), later.native.head);
+        let mut zero = e;
+        zero.initial_native.head = ZERO;
+        assert_eq!(zero.encode(), Err(Error::Context));
     }
 
     #[test]

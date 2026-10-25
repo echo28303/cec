@@ -29,6 +29,8 @@ mod pndr_owner_backend;
 #[cfg(feature = "pndr-send-candidate")]
 pub mod pndr_owner_restore;
 #[cfg(feature = "pndr-send-candidate")]
+mod pndr_owner_replacement;
+#[cfg(feature = "pndr-send-candidate")]
 pub mod pndr_owner_runtime;
 #[cfg(feature = "pndr-send-candidate")]
 mod pndr_owner_services;

@@ -61,13 +61,16 @@ pub(super) fn chunk_bytes(cap: w::Capacity) -> usize {
 }
 pub(super) fn j5(work: &Path) -> bool {
     l::current_local_root(work).is_some_and(|root| {
-        ["p/send", "q/send"]
-            .iter()
-            .any(|name| work == root.join(name))
+        ["p/send", "q/send"].iter().any(|name| {
+            work == root.join(name)
+                || (s30::is_root(&root) && work == root.join("recovery").join(name))
+        })
     })
 }
 pub(super) fn j6(work: &Path) -> bool {
-    l::current_local_root(work).is_some_and(|root| work == root.join("r/send"))
+    l::current_local_root(work).is_some_and(|root| {
+        work == root.join("r/send") || (s30::is_root(&root) && work == root.join("recovery/r/send"))
+    })
 }
 pub(in super::super) fn retention_until(
     work: &Path,
@@ -118,9 +121,98 @@ pub(in super::super) fn expected_path(
 pub(super) fn upload_only(sender: &Path, recipient: &Path) -> bool {
     l::current_local_root(sender).is_some_and(|root| {
         ["p", "q", "r"].iter().any(|name| {
-            sender == root.join(name).join("send") && recipient == root.join(name).join("recv")
+            (sender == root.join(name).join("send") && recipient == root.join(name).join("recv"))
+                || (s30::is_root(&root)
+                    && sender == root.join("recovery").join(name).join("send")
+                    && recipient == root.join("recovery").join(name).join("recv"))
         })
     })
+}
+fn readmission_path(work: &Path, dir: &Path, domain: usize, ordinal: usize) -> Option<PathBuf> {
+    (work == Path::new(l::PRIVATE_S30).join("p/send")
+        && dir == work.join("native-2")
+        && domain == 0
+        && ordinal == 0)
+        .then(|| dir.join("readmission-0-00"))
+}
+pub(in super::super) fn retained_admission_time(
+    work: &Path,
+    dir: &Path,
+    domain: usize,
+    ordinal: usize,
+    original: u64,
+) -> Result<u64> {
+    if let Some(path) = readmission_path(work, dir, domain, ordinal) {
+        if path.try_exists().map_err(|_| Error::StorageUnavailable)? {
+            let time = u64::from_be_bytes(
+                l::read(&path, 8)?
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| Error::Invalid)?,
+            );
+            l::need(time >= original.checked_add(40).ok_or(Error::Invalid)?)?;
+            return Ok(time);
+        }
+    }
+    Ok(original)
+}
+pub(in super::super) fn reservation_admission_time(
+    coordinator: &Coordinator,
+    dir: &Path,
+    domain: usize,
+    ordinal: usize,
+    stage: &a::Permission,
+    planned: &a::TicketFields,
+) -> Result<u64> {
+    let Some(path) = readmission_path(&coordinator.work, dir, domain, ordinal) else {
+        return Ok(planned.admitted_at);
+    };
+    let retained =
+        retained_admission_time(&coordinator.work, dir, domain, ordinal, planned.admitted_at)?;
+    if retained != planned.admitted_at {
+        return Ok(retained);
+    }
+    let now = coordinator.now()?;
+    if now < planned.expires {
+        return Ok(planned.admitted_at);
+    }
+    l::need(coordinator.s13.is_some())?;
+    // A raw request under ACTIVE cannot create a new reservation. An existing
+    // exact V row is returned before that barrier, so only Stale demonstrates
+    // that this original request was not admitted. Keep that original evidence.
+    let request = a::request(
+        1,
+        stage,
+        planned.request,
+        &a::reserve_body(
+            planned.object,
+            planned.length,
+            planned.digest,
+            planned.expires,
+        ),
+    )?;
+    coordinator.stable(&dir.join("readmission-request-0-00"), &request)?;
+    let response = l::exchange(&coordinator.services[domain].endpoint, &request, 65536)?;
+    coordinator.stable(&dir.join("readmission-response-0-00"), &response)?;
+    match a::response_body(&response, 1, &planned.request) {
+        Err(Error::Stale) => (),
+        Err(error) => return Err(error),
+        Ok(ticket) => {
+            a::Ticket::verify_retained_request_timing(
+                ticket,
+                &coordinator.services[domain].enrollment.pin,
+                planned,
+                now,
+                &coordinator.m,
+            )?;
+            return Err(Error::Stale);
+        }
+    }
+    // The new term is prospective and single-use; the original timestamp,
+    // grant, request, object and digest remain intact. The Store atomically
+    // rejects a changed expiry if any prior V row appeared before this call.
+    coordinator.stable(&path, &now.to_be_bytes())?;
+    Ok(now)
 }
 struct Owner {
     original: PathBuf,
@@ -622,37 +714,49 @@ pub(super) fn workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
             && reserve >= 32768,
     )?;
     let run = l::current_local_root(&driver.sender.work).ok_or(Error::Denied)?;
-    let plan = Plan::parse(&l::read(&run.join("provider-setup-plan"), 16384)?)?;
-    let owner = if driver.sender.work == run.join("p/send") {
-        0
+    let (receive, change, selected_origin) = if driver.replacement.is_some() {
+        let (receive, change, origin) =
+            s30::workflow_keys(driver, completed.as_ref().map(|digests| &digests[0]))?;
+        (receive, change, Some(origin))
     } else {
-        1
-    };
-    let receive = l::read(&plan.owners[owner + 1].receive, 65536)?;
-    let change = l::read(&plan.owners[owner].change, 65536)?;
-    l::need(
-        receive.len() == recipient_key as usize
-            && change.len() == sender_key as usize
-            && driver.sender.pair.original.as_slice()
+        let plan = Plan::parse(&l::read(&run.join("provider-setup-plan"), 16384)?)?;
+        let owner = if driver.sender.work == run.join("p/send") {
+            0
+        } else {
+            1
+        };
+        let receive = l::read(&plan.owners[owner + 1].receive, 65536)?.to_vec();
+        let change = l::read(&plan.owners[owner].change, 65536)?.to_vec();
+        l::need(
+            driver.sender.pair.original.as_slice()
                 == l::read(&plan.owners[owner].original, 160)?.as_slice(),
-    )?;
+        )?;
+        if completed.is_some() {
+            l::need(
+                driver.recipient.pair.original.as_slice()
+                    == l::read(&plan.owners[owner + 1].original, 160)?.as_slice(),
+            )?;
+        }
+        let origin = if expanded {
+            Some(u64::from_be_bytes(
+                l::read(&run.join("funding-origin"), 8)?
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| Error::Invalid)?,
+            ))
+        } else {
+            None
+        };
+        (receive, change, origin)
+    };
+    l::need(receive.len() == recipient_key as usize && change.len() == sender_key as usize)?;
     if let Some(digests) = &completed {
         l::need(
             digests[0] == p::hash(&receive, &driver.sender.m)
-                && digests[3] == p::hash(&change, &driver.sender.m)
-                && driver.recipient.pair.original.as_slice()
-                    == l::read(&plan.owners[owner + 1].original, 160)?.as_slice(),
+                && digests[3] == p::hash(&change, &driver.sender.m),
         )?;
     }
     let now = driver.sender.now()?;
-    let selected_origin = if expanded {
-        let raw = l::read(&run.join("funding-origin"), 8)?;
-        Some(u64::from_be_bytes(
-            raw.as_slice().try_into().map_err(|_| Error::Invalid)?,
-        ))
-    } else {
-        None
-    };
     let mut response = if expanded {
         let mut b = match stage {
             WorkflowStage::Checkpointed => b"PNDRCURRENTCAPR\x03".to_vec(),
@@ -678,7 +782,11 @@ pub(super) fn workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
     for domain in 0..2 {
         let sender = driver.sender.catalog(domain)?;
         let recipient = driver.recipient.catalog(domain)?;
-        checked_stages(driver, &sender, &recipient, domain)?;
+        if driver.replacement.is_some() {
+            s30::checked_stages(driver, &sender, &recipient, until)?;
+        } else {
+            checked_stages(driver, &sender, &recipient, domain)?;
+        }
         if let Some(digests) = &completed {
             preflight::completed_triplet(
                 &recipient,
@@ -723,10 +831,14 @@ pub(super) fn workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
         ))?;
         l::need(snapshot.fields().pending == [0; 32])?;
         let root = driver.sender.work.parent().ok_or(Error::Denied)?;
-        let policy = l::original_funding_policy(
-            &root.join(if domain == 0 { "sa" } else { "sb" }),
-            &service.catalog,
-        )?;
+        let policy = if driver.replacement.is_some() {
+            s30::funding_policy(driver, false, domain)?
+        } else {
+            l::original_funding_policy(
+                &root.join(if domain == 0 { "sa" } else { "sb" }),
+                &service.catalog,
+            )?
+        };
         if let Some(origin) = selected_origin {
             l::need(policy.origin()? == origin)?;
         }
@@ -775,10 +887,14 @@ pub(super) fn workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
         } else {
             root.to_path_buf()
         };
-        let policy = l::original_funding_policy(
-            &policy_root.join(if domain == 0 { "ra" } else { "rb" }),
-            &service.catalog,
-        )?;
+        let policy = if driver.replacement.is_some() {
+            s30::funding_policy(driver, true, domain)?
+        } else {
+            l::original_funding_policy(
+                &policy_root.join(if domain == 0 { "ra" } else { "rb" }),
+                &service.catalog,
+            )?
+        };
         let permissions = [service.stage.clone(), service.sponsor.clone()];
         if let Some(origin) = selected_origin {
             l::need(policy.origin()? == origin)?;
@@ -929,6 +1045,75 @@ fn startup<T>(stage: &'static str, action: impl FnOnce() -> Result<T>) -> Result
 pub(super) fn run(raw: &[u8]) -> Result<()> {
     startup("SETUP_OR_SERVE", || run_at(raw))
 }
+fn run_offline_sender(plan: &Plan) -> Result<()> {
+    l::need(
+        s30::is_root(&plan.root)
+            && !plan
+                .root
+                .join("w/owner-2")
+                .try_exists()
+                .map_err(|_| Error::StorageUnavailable)?
+            && plan
+                .root
+                .join("q/original-replacement-bootstrap")
+                .try_exists()
+                .map_err(|_| Error::StorageUnavailable)?,
+    )?;
+    let root = plan.root.join("p");
+    let kit = l::read(&root.join("original-recovery-kit"), 16384)?;
+    let mut driver = s19::load_original_bytes(
+        &kit,
+        &root,
+        plan.owners[0].backend.clone(),
+        plan.clock.clone(),
+        &plan.worker,
+        plan.worker_hash,
+        true,
+    )?;
+    l::need(
+        driver.sender.pair.original.as_slice()
+            == l::read(&plan.owners[0].original, 160)?.as_slice()
+            && driver.recipient.pair.original.as_slice()
+                == l::read(&plan.owners[1].original, 160)?.as_slice(),
+    )?;
+    driver.sender.original = plan.owners[0].original.clone();
+    let roots: [PathBuf; 10] = [
+        "p/sa", "p/sb", "p/ra", "p/rb", "q/sa", "q/sb", "q/ra", "q/rb", "r/sa", "r/sb",
+    ]
+    .map(|path| plan.root.join(path));
+    let mut providers = Providers::start(&plan.root, &plan.clock, &roots)?;
+    s30::install_original_admission(&mut driver)?;
+    s19::discover_s30_original_pending(&mut driver)?;
+    let listener = s26::listener(&root)?;
+    unsafe {
+        libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t);
+    }
+    let result = (|| {
+        while !STOP.load(Ordering::SeqCst) {
+            providers.check()?;
+            s18::serve_request(
+                listener.listener.as_ref().ok_or(Error::IntegrityFailure)?,
+                &mut driver,
+                true,
+                false,
+            )?;
+            if let Some(pending) = driver
+                .startup_pending
+                .as_ref()
+                .filter(|pending| pending.reconciled)
+            {
+                let serial = pending.serial;
+                s26::restore_current_complete_inventory(&mut driver)?;
+                l::need(driver.publication_serial == serial)?;
+                driver.startup_pending = None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    })();
+    result.and(listener.close()).and(providers.finish())
+}
 fn run_at(raw: &[u8]) -> Result<()> {
     if raw.get(TAG.len()) == Some(&2) {
         return startup("PROVIDER_CHILD", || provider(raw));
@@ -939,6 +1124,14 @@ fn run_at(raw: &[u8]) -> Result<()> {
     })?;
     pndr_mailbox::private_root(&plan.root)?;
     s26::stable(&plan.root.join("provider-setup-plan"), raw)?;
+    if s30::is_root(&plan.root)
+        && !plan.owners[1]
+            .backend
+            .try_exists()
+            .map_err(|_| Error::StorageUnavailable)?
+    {
+        return startup("OFFLINE_SENDER", || run_offline_sender(&plan));
+    }
     let originals: Vec<Vec<u8>> = plan
         .owners
         .iter()
@@ -1054,14 +1247,33 @@ fn run_at(raw: &[u8]) -> Result<()> {
             plan.owners[1].backend.clone(),
             plan.worker.clone(),
             plan.worker_hash,
-            [originals[1].clone(), originals[2].clone()],
+            [
+                originals[1].clone(),
+                if s30::is_root(&plan.root) {
+                    originals[1].clone()
+                } else {
+                    originals[2].clone()
+                },
+            ],
             domain(4, 1, false)?,
-            domain(6, 2, true)?,
+            if s30::is_root(&plan.root) {
+                l::reopen_s28_domain(&roots[2], &plan.clock)?
+            } else {
+                domain(6, 2, true)?
+            },
             domain(5, 1, false)?,
-            domain(7, 2, true)?,
+            if s30::is_root(&plan.root) {
+                l::reopen_s28_domain(&roots[3], &plan.clock)?
+            } else {
+                domain(7, 2, true)?
+            },
             domains,
         )
     })?;
+    if s30::is_root(&plan.root) {
+        domain(6, 2, true)?;
+        domain(7, 2, true)?;
+    }
     let mut c = startup("ASSEMBLE_R", || {
         assemble_driver(
             &r_root,
@@ -1116,6 +1328,9 @@ fn run_at(raw: &[u8]) -> Result<()> {
         Providers::start(&plan.root, &plan.clock, &roots)
     })?;
     for (index, driver) in [&mut a, &mut b, &mut c].into_iter().enumerate() {
+        startup(["ADMISSION_P", "ADMISSION_Q", "ADMISSION_R"][index], || {
+            s30::install_original_admission(driver)
+        })?;
         startup(["INVENTORY_P", "INVENTORY_Q", "INVENTORY_R"][index], || {
             if driver.sender.pair.capacity == w::Capacity::S28LocalV1 {
                 s26::restore_current_startup_inventory(driver)
@@ -1131,22 +1346,60 @@ fn run_at(raw: &[u8]) -> Result<()> {
             .count()
             <= 1,
     )?;
-    // Initial recipient keys only. Outbound change keys are protected by the
-    // ordinary candidate upload and retained full snapshot before release.
+    // Ordinary owner setup challenges both original key records before its
+    // first archive. Other local workflows protect change during the candidate
+    // upload and retained full snapshot before release.
     startup("KEY_P", || {
+        let change = if s30::is_root(&plan.root) {
+            Some(l::read(&plan.owners[0].change, 65536)?)
+        } else {
+            None
+        };
         s26::protect_keys(
             &mut a,
             Some(&l::read(&plan.owners[1].receive, 65536)?),
-            None,
+            change.as_ref().map(|bytes| bytes.as_slice()),
         )
     })?;
+    if s30::is_root(&plan.root) {
+        startup("KEY_Q_HOME", || {
+            s26::protect_keys(&mut b, None, Some(&l::read(&plan.owners[1].change, 65536)?))
+        })?;
+    }
     startup("KEY_Q", || {
+        let change = if s30::is_root(&plan.root) {
+            Some(l::read(&plan.owners[2].change, 65536)?)
+        } else {
+            None
+        };
         s26::protect_keys(
-            &mut b,
+            if s30::is_root(&plan.root) {
+                &mut c
+            } else {
+                &mut b
+            },
             Some(&l::read(&plan.owners[2].receive, 65536)?),
-            None,
+            change.as_ref().map(|bytes| bytes.as_slice()),
         )
     })?;
+    if s30::is_root(&plan.root) {
+        // Bob's home route shares the receiving namespace already protected
+        // by the first sender. Reconstruct its genuine service inventory;
+        // another upload would duplicate the key and consume a delivery slot.
+        startup("KEY_Q_HOME_RECEIVE_INVENTORY", || {
+            let now = b.sender.now()?;
+            for domain in 0..2 {
+                let prefix = b.recipient.catalog(domain)?;
+                let upload = s19::discovered_upload(
+                    &prefix,
+                    b.recipient.services[domain].catalog.pin(),
+                    now,
+                )?;
+                b.upload.as_mut().ok_or(Error::MissingObject)?[domain * 2] = upload;
+            }
+            Ok(())
+        })?;
+    }
     let listeners = [
         startup("LISTENER_P", || s26::listener(&p_root))?,
         startup("LISTENER_Q", || s26::listener(&q_root))?,

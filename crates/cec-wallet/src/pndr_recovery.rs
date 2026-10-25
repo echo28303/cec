@@ -3155,7 +3155,7 @@ mod sender_restore;
 #[path = "pndr_joint_tests.rs"]
 mod joint_tests;
 
-/// Select only the maintained S28/S29 contexts. A root selects candidate DATA;
+/// Select only the maintained local contexts. A root selects candidate DATA;
 /// the shared signature/configuration verifier supplies the parser authority.
 #[cfg(feature = "pndr-send-candidate")]
 fn s28_archive_authority(path: &Path, original: &Original) -> Result<[std::path::PathBuf; 4]> {
@@ -3166,6 +3166,9 @@ fn s28_archive_authority(path: &Path, original: &Original) -> Result<[std::path:
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/capacity-recovery-01/offline",
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S29/run-01",
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S29/run-02",
+        "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/run-01",
+        "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/check-b-absent-02",
+        "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/check-r2-01",
     ]
     .into_iter()
     .map(std::path::PathBuf::from)
@@ -3174,9 +3177,26 @@ fn s28_archive_authority(path: &Path, original: &Original) -> Result<[std::path:
     if path.canonicalize().map_err(|_| WalletError::Permissions)? != path {
         return Err(WalletError::Permissions);
     }
+    let recovery = run.join("recovery");
+    // Once this isolated deployment enters recovery, only the original-kit
+    // projections in its replacement helper are admissible. Never fall back
+    // to the unavailable providers' or old helpers' config/data paths.
+    let recovering = run.parent().is_some_and(|p| p.ends_with("S30"))
+        && match std::fs::symlink_metadata(&recovery) {
+            Ok(m) if m.is_dir() && !m.file_type().is_symlink() => true,
+            Ok(_) => return Err(WalletError::Permissions),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => return Err(WalletError::Permissions),
+        };
+    let base = if recovering { &recovery } else { &run };
+    let roles: &[&str] = if recovering {
+        &["q", "r"]
+    } else {
+        &["p", "q", "r"]
+    };
     let mut selected = None;
-    for role in ["p", "q", "r"] {
-        let endpoint = run.join(role);
+    for role in roles {
+        let endpoint = base.join(role);
         let enrollment = endpoint.join("enrollment");
         let raw = match s28_read_authority(&enrollment) {
             Ok(raw) => raw,

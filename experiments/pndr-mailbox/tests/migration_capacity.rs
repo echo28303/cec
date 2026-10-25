@@ -2,12 +2,13 @@
 //! Stores and signed directory records; no services, native execution or payment.
 use ed25519_dalek::{Signer, SigningKey};
 use pndr_mailbox::{
-    Error, Metrics, Result, admission, catalog, journal, laboratory,
+    admission, catalog, journal, laboratory,
     migration::{self as m, pndr_directory as d, wire as w},
     migration_client as mc,
     protocol::{self as p, Id},
     publication::{self as v, wire as publication},
     store::{Limits, Store},
+    Error, Metrics, Result,
 };
 use std::{
     fs::{self, OpenOptions},
@@ -15,8 +16,8 @@ use std::{
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::PathBuf,
     sync::{
-        Arc,
         atomic::{AtomicU64, Ordering},
+        Arc,
     },
 };
 fn random() -> Result<Id> {
@@ -941,12 +942,10 @@ fn native_quiescent_fragmented_import_preserves_publication_reference_room() -> 
         association.encode(&mut encoded);
         let encoded: [u8; 140] = encoded.try_into().map_err(|_| Error::Invalid)?;
         assert!(required.insert(encoded));
-        assert!(
-            catalog
-                .objects()
-                .iter()
-                .any(|row| row.bytes() == receipt.bytes())
-        );
+        assert!(catalog
+            .objects()
+            .iter()
+            .any(|row| row.bytes() == receipt.bytes()));
         assert!(transition.translation.entries.iter().any(|mapping| {
             mapping.source == original.bytes() && mapping.destination == receipt.bytes()
         }));
@@ -1296,18 +1295,14 @@ fn native_quiescent_import_reuse_does_not_advance_copy_frontier() -> Result<()> 
     assert!(authenticated_audit(&f, 2)? == before_retry);
     let restored = prefix(&f, 2)?;
     assert_eq!(restored.objects().len(), 18);
-    assert!(
-        restored
-            .objects()
-            .iter()
-            .any(|receipt| receipt.bytes() == old.bytes())
-    );
-    assert!(
-        restored
-            .retained_sets()
-            .iter()
-            .any(|protected| protected.bytes() == old_protection)
-    );
+    assert!(restored
+        .objects()
+        .iter()
+        .any(|receipt| receipt.bytes() == old.bytes()));
+    assert!(restored
+        .retained_sets()
+        .iter()
+        .any(|protected| protected.bytes() == old_protection));
     for protected in restored.retained_sets() {
         protected.current_at(100)?;
         assert_eq!(protected.fields().until, 300);
@@ -2485,12 +2480,10 @@ fn drain_preserves_exact_reservation_and_completion_until_frozen_cut() -> Result
                 )?
                 .inventory
         };
-        assert!(
-            inventory
-                .items
-                .iter()
-                .any(|entry| entry.kind == w::OBJECT && entry.key == object)
-        );
+        assert!(inventory
+            .items
+            .iter()
+            .any(|entry| entry.kind == w::OBJECT && entry.key == object));
         assert!(wire(inventory.counts())?.completion_objects == 0);
         let frozen_accounting = f.accounting(actor)?.encode();
         assert!(matches!(
@@ -2526,5 +2519,425 @@ fn drain_preserves_exact_reservation_and_completion_until_frozen_cut() -> Result
         store.audit()?;
         assert!(f.accounting(actor)?.encode() == frozen_accounting);
     }
+    Ok(())
+}
+
+/// Genuine service signatures and disk reopen, without native or monetary
+/// execution. The caller supplies the active S30 private root explicitly.
+#[test]
+#[ignore = "explicit current-profile store component"]
+fn s30_existing_original_publication_survives_enrollment_and_reopen() -> Result<()> {
+    let parent = PathBuf::from(std::env::var_os("PNDR_S30_COMPONENT_DIR").ok_or(Error::Invalid)?);
+    assert!(parent == std::path::Path::new(laboratory::PRIVATE_S30));
+    let nonce = random()?;
+    let suffix: String = nonce[..8].iter().map(|b| format!("{b:02x}")).collect();
+    let root = parent.join(format!("component-p3-{suffix}"));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .map_err(|_| Error::StorageUnavailable)?;
+    let origin = u64::from_be_bytes(
+        fs::read(parent.join("funding-origin"))
+            .map_err(|_| Error::StorageUnavailable)?
+            .try_into()
+            .map_err(|_| Error::Invalid)?,
+    );
+    let clock_path = root.join("clock");
+    let mut clock_file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&clock_path)
+        .map_err(|_| Error::StorageUnavailable)?;
+    clock_file
+        .write_all(&origin.to_be_bytes())
+        .map_err(|_| Error::StorageUnavailable)?;
+    clock_file
+        .sync_all()
+        .map_err(|_| Error::StorageUnavailable)?;
+    let clock = Arc::new(Clock(AtomicU64::new(origin)));
+    let metrics = Arc::new(Metrics::default());
+    let network = random()?;
+    let session = random()?;
+    let capacity = publication::Capacity::S28LocalV1;
+    let mut originals = Vec::new();
+    for slot in 0..4 {
+        originals.push(laboratory::provision_s18_capacity_domain(
+            &root.join(format!("s{slot}")),
+            network,
+            session,
+            &clock_path,
+            &random()?,
+            false,
+            capacity,
+        )?);
+    }
+    let mut original = [0; 160];
+    original[..32].copy_from_slice(&network);
+    for id in original[32..].chunks_exact_mut(32) {
+        id.copy_from_slice(&random()?);
+    }
+    let pair = publication::Pair {
+        capacity,
+        original,
+        domains: std::array::from_fn(|slot| publication::Domain {
+            service: *originals[slot].catalog.pin().service(),
+            key: *originals[slot].catalog.pin().public_key(),
+            enrollment: originals[slot].enrollment.identity(&metrics),
+        }),
+    };
+    let mut stores = Vec::new();
+    for domain in &originals {
+        stores.push(Store::open_with_clock(
+            &domain.root,
+            metrics.clone(),
+            clock.clone(),
+        )?);
+    }
+    for slot in 0..2 {
+        stores[slot].enroll_publication(&pair, slot as u8, [0; 32])?;
+    }
+    let until = origin + publication::S28Local::FUNDED_SECONDS;
+    let data = b"current-scope-authenticated-ciphertext";
+    let mut members = [[0; 140]; 2];
+    let mut references = [[0; 64]; 2];
+    for slot in 0..2 {
+        let source = &originals[slot];
+        let store = &stores[slot];
+        let put = &source.puts[0];
+        let stage = source
+            .permissions
+            .iter()
+            .find(|c| c.fields().right == 1 && c.fields().grant == put.grant().id)
+            .ok_or(Error::Invalid)?;
+        let protect = source
+            .permissions
+            .iter()
+            .find(|c| c.fields().right == 2 && c.fields().stage == put.grant().id)
+            .ok_or(Error::Invalid)?;
+        let request = random()?;
+        let object = random()?;
+        let invoke = |op, cap: &admission::Permission, request, body: &[u8]| -> Result<Vec<u8>> {
+            let frame = admission::request(op, cap, request, body)?;
+            let header = admission::Header10::parse(
+                frame.len() - 4,
+                &frame[4..4 + admission::HEADER],
+                &store.pin(),
+                &metrics,
+            )?;
+            store.handle10(&header, &frame[4 + admission::HEADER..])
+        };
+        let ticket = invoke(
+            1,
+            stage,
+            request,
+            &admission::reserve_body(
+                object,
+                data.len() as u32,
+                p::hash(data, &metrics),
+                origin + 30,
+            ),
+        )?;
+        let mut materialize = ticket;
+        materialize.extend(data);
+        let raw = invoke(2, stage, request, &materialize)?;
+        let receipt = p::Receipt::verify(
+            &raw,
+            source.catalog.pin(),
+            source.catalog.namespace(),
+            &object,
+            &metrics,
+        )?;
+        receipt.verify_bytes(data, &metrics)?;
+        let association = admission::Association::from_receipt(&receipt);
+        let mut bytes = Vec::new();
+        association.encode(&mut bytes);
+        members[slot] = bytes.try_into().map_err(|_| Error::Invalid)?;
+        let request = random()?;
+        invoke(
+            3,
+            protect,
+            request,
+            &admission::protect_body(until, &[association])?,
+        )?;
+        references[slot][..32].copy_from_slice(&protect.fields().grant);
+        references[slot][32..].copy_from_slice(&request);
+    }
+    let make_statement = |parent, head, kind| -> Result<publication::Statement> {
+        Ok(publication::Statement {
+            capacity,
+            pair: pair.identity().map_err(|_| Error::Invalid)?,
+            request: random()?,
+            kind: publication::PUBLISH,
+            generation: 1,
+            session,
+            native: publication::NativeBinding {
+                parent,
+                head,
+                private_manifest: random()?,
+                public_record: random()?,
+                command: random()?,
+                command_kind: kind,
+                archive_digest: p::hash(data, &metrics),
+                archive_length: data.len() as u64,
+            },
+            intents: members,
+            closure: std::array::from_fn(|i| publication::Closure {
+                root: members[i],
+                members: vec![members[i]],
+                sets: vec![references[i]],
+            }),
+            expected: [[0; 112]; 2],
+            next_session: [0; 32],
+            next_grants: [[0; 32]; 2],
+        })
+    };
+    let commit = |stores: &[Store], statement: &publication::Statement| -> Result<v::Transaction> {
+        let a = stores[0].publication_prepare(&originals[0].credentials.writer, statement, None)?;
+        let b =
+            stores[1].publication_prepare(&originals[1].credentials.writer, statement, Some(&a))?;
+        let id = statement.identity().map_err(|_| Error::Invalid)?;
+        let c =
+            stores[0].publication_decide(&originals[0].credentials.writer, id, Some(&b), true)?;
+        let r =
+            stores[1].publication_resolve(&originals[1].credentials.recovery, statement, &a, &c)?;
+        let z = stores[0].publication_settle(&originals[0].credentials.recovery, id, &r)?;
+        publication::Committed::verify(
+            &pair,
+            statement.clone(),
+            [a.bytes(), b.bytes(), c.bytes(), r.bytes(), z.bytes()],
+        )
+        .map_err(|_| Error::IntegrityFailure)?;
+        let transaction = v::Transaction {
+            statement: statement.clone(),
+            records: vec![a, b, c, r, z],
+        };
+        stores[1].publication_retain_terminal(&originals[1].credentials.recovery, &transaction)?;
+        Ok(transaction)
+    };
+    let first = commit(&stores, &make_statement([0; 32], random()?, 3)?)?;
+    let authority = SigningKey::from_bytes(&random()?);
+    let enrollment = w::Enrollment {
+        capacity,
+        original,
+        network,
+        directory_key: authority.verifying_key().to_bytes(),
+        domains: std::array::from_fn(|slot| publication::Domain {
+            service: *originals[slot].catalog.pin().service(),
+            key: *originals[slot].catalog.pin().public_key(),
+            enrollment: originals[slot].enrollment.identity(&metrics),
+        }),
+        namespaces: std::array::from_fn(|slot| *originals[slot].catalog.namespace()),
+        initial_slots: [0, 1],
+        retention_until: until,
+        initial_native: first.statement.native.clone(),
+        initial_writer_generation: 1,
+        initial_session: session,
+    };
+    let maximum = m::finite_import_maximum_for_capacity(capacity);
+    let roster = d::Roster {
+        network,
+        directory_key: enrollment.directory_key,
+        generation: 1,
+        not_before: origin,
+        expires_at: origin + 86400,
+        services: std::array::from_fn(|slot| d::Descriptor {
+            slot: slot as u8,
+            service: enrollment.domains[slot].service,
+            public_key: enrollment.domains[slot].key,
+            protocol: 1,
+            suite: 1,
+            operator: "component".into(),
+            failure_domain: format!("domain-{slot}"),
+            endpoint: format!("bootstrap-{slot}"),
+            limits: d::Limits {
+                objects: maximum.objects + maximum.completion_objects,
+                bytes: maximum.bytes + maximum.completion_bytes,
+                object_bytes: capacity.max_object() as u64,
+                catalog_records: maximum.records,
+                control_records: maximum.records,
+                migration_records: maximum.records,
+                completion_objects: maximum.completion_objects,
+                completion_bytes: maximum.completion_bytes,
+                retention_seconds: until - origin,
+            },
+        }),
+    };
+    let mut directory = roster
+        .encode_for_capacity(capacity)
+        .map_err(|_| Error::Invalid)?;
+    directory.extend(
+        authority
+            .sign(&d::signature_message(&directory).map_err(|_| Error::Invalid)?)
+            .to_bytes(),
+    );
+    let proof = w::AnchorProof {
+        enrollment: enrollment.clone(),
+        directory,
+        epochs: vec![w::EpochProof {
+            history: vec![w::HistoryProof {
+                statement: first.statement.encode().map_err(|_| Error::Invalid)?,
+                records: first.records.iter().map(|r| r.bytes().to_vec()).collect(),
+            }],
+            transition: None,
+        }],
+    };
+    let mut credentials = Vec::new();
+    for slot in 0..4 {
+        credentials.push(stores[slot].enroll_migration(
+            &enrollment,
+            slot as u8,
+            m::MigrationProfile::for_capacity(capacity),
+        )?);
+    }
+    for slot in 0..2 {
+        stores[slot].migration_activate(&credentials[slot].maintenance, &proof)?;
+        assert!(
+            stores[slot]
+                .publication_current(&originals[slot].credentials.read)?
+                .encode()?
+                == first.encode()?
+        );
+        assert!(stores[slot].publication_history_data()?.len() == 1);
+    }
+    let mut wrong = proof.clone();
+    wrong.enrollment.original[159] ^= 1;
+    assert!(stores[0]
+        .migration_activate(&credentials[0].maintenance, &wrong)
+        .is_err());
+    assert!(
+        stores[0]
+            .publication_current(&originals[0].credentials.read)?
+            .encode()?
+            == first.encode()?
+    );
+    // Later original-pair publications extend the enrolled baseline rather
+    // than being mistaken for a different namespace or a frozen native head.
+    let second = commit(
+        &stores,
+        &make_statement(first.statement.native.head, random()?, 1)?,
+    )?;
+    drop(stores);
+    for slot in 0..2 {
+        let reopened =
+            Store::open_with_clock(&originals[slot].root, metrics.clone(), clock.clone())?;
+        assert!(
+            reopened
+                .publication_current(&originals[slot].credentials.read)?
+                .encode()?
+                == second.encode()?
+        );
+        assert!(reopened.publication_history_data()?.len() == 2);
+        let response = reopened.migration_discover(&credentials[slot].discovery)?;
+        let mut cursor = laboratory::Cursor::new(&response);
+        assert!(wire(w::Enrollment::parse(cursor.blob(16384)?))? == enrollment);
+        let discovered = wire(w::AnchorProof::parse(cursor.blob(w::MAX_PROOF_BYTES)?))?;
+        let mut trust = d::DirectoryTrust::new(network, enrollment.directory_key)
+            .map_err(|_| Error::Invalid)?;
+        assert!(
+            wire(discovered.verify(&enrollment, &mut trust, origin))?.native_head()
+                == second.statement.native.head
+        );
+    }
+    // An ACTIVE original namespace rejects raw new reservations, while an
+    // existing accepted request is immutable even after its term has expired.
+    let store = Store::open_with_clock(&originals[0].root, metrics.clone(), clock.clone())?;
+    let stage = originals[0]
+        .permissions
+        .iter()
+        .find(|permission| permission.fields().right == 1)
+        .ok_or(Error::Invalid)?;
+    let arrangement = wire(wire(w::Arrangement::genesis(&enrollment))?.identity())?;
+    let reserve = |request: Id, expires: u64, wrapped: bool| -> Result<Vec<u8>> {
+        let inner = admission::request(
+            1,
+            stage,
+            request,
+            &admission::reserve_body(request, data.len() as u32, p::hash(data, &metrics), expires),
+        )?;
+        if wrapped {
+            let mut body = arrangement.to_vec();
+            body.extend((inner.len() as u32).to_be_bytes());
+            body.extend(inner.as_slice());
+            let frame = m::request(m::ADMISSION, &credentials[0].discovery, request, &body)?;
+            let header =
+                m::Header13::parse(frame.len() - 4, &frame[4..4 + m::HEADER], &store.pin())?;
+            store.handle13(&header, &frame[4 + m::HEADER..])
+        } else {
+            let header = admission::Header10::parse(
+                inner.len() - 4,
+                &inner[4..4 + admission::HEADER],
+                &store.pin(),
+                &metrics,
+            )?;
+            store.handle10(&header, &inner[4 + admission::HEADER..])
+        }
+    };
+    let accepted = random()?;
+    let original_ticket = reserve(accepted, origin + 40, true)?;
+    let fields = admission::TicketFields {
+        namespace: originals[0].enrollment.namespace,
+        account: stage.fields().account,
+        policy: stage.fields().policy,
+        stage: stage.fields().grant,
+        request: accepted,
+        object: accepted,
+        digest: p::hash(data, &metrics),
+        generation: 1,
+        length: data.len() as u32,
+        admitted_at: origin,
+        expires: origin + 40,
+    };
+    admission::Ticket::verify_request_timing(
+        &original_ticket,
+        &store.pin(),
+        &fields,
+        origin,
+        &metrics,
+    )?;
+    clock.0.store(origin + 100, Ordering::SeqCst);
+    let before = store
+        .migration_accounting(&credentials[0].discovery)?
+        .encode();
+    assert!(matches!(
+        reserve(accepted, origin + 140, true),
+        Err(Error::ImmutableConflict)
+    ));
+    assert_eq!(
+        store
+            .migration_accounting(&credentials[0].discovery)?
+            .encode(),
+        before
+    );
+    assert_eq!(reserve(accepted, origin + 40, false)?, original_ticket);
+    let unadmitted = random()?;
+    assert!(matches!(
+        reserve(unadmitted, origin + 40, false),
+        Err(Error::Stale)
+    ));
+    assert_eq!(
+        store
+            .migration_accounting(&credentials[0].discovery)?
+            .encode(),
+        before
+    );
+    let fresh = reserve(unadmitted, origin + 140, true)?;
+    let fresh_fields = admission::TicketFields {
+        request: unadmitted,
+        object: unadmitted,
+        admitted_at: origin + 100,
+        expires: origin + 140,
+        ..fields
+    };
+    admission::Ticket::verify_request_timing(
+        &fresh,
+        &store.pin(),
+        &fresh_fields,
+        origin + 100,
+        &metrics,
+    )?;
+    store.audit()?;
+    println!("S30_SAME_REQUEST_READMISSION_CONTRACT PASS");
+    // Independent service state is retained privately; no live service exists.
     Ok(())
 }

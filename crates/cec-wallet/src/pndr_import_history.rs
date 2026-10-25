@@ -1066,9 +1066,13 @@ fn reopen_publication_with_history_inner(
     let mut completed = stage_public_effect_rows(&mut store, genesis, completed)?;
     store.finish_history_overlay(&mut completed, target_reader, &context, wallet)?;
     history_recovery_deadline(deadline)?;
-    let head = recovery
-        .finish(completed)
-        .map_err(|_| WalletError::JournalRollback)?;
+    let head = recovery.finish(completed).map_err(|error| {
+        #[cfg(feature = "pndr-local-network-candidate")]
+        eprintln!("S23_HISTORY_REOPEN stage=FINISH_PUBLICATION class={error:?}");
+        #[cfg(not(feature = "pndr-local-network-candidate"))]
+        let _ = error;
+        WalletError::JournalRollback
+    })?;
     let store = WalletStore::open_joint(indexed, head)?;
     let view = VerifiedIncremental::restore(genesis, store.joint_head()?, paths.pages)
         .map_err(|_| WalletError::History)?;

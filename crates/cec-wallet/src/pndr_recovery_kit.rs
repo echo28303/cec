@@ -17,8 +17,8 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-const MAGIC: &[u8] = b"CECS26KIT\x01";
-const MANIFEST: &[u8] = b"CEC-S26-KIT-MANIFEST\x01";
+const MAGIC: &[u8] = b"CECS26KIT\x02";
+const MANIFEST: &[u8] = b"CEC-S26-KIT-MANIFEST\x02";
 const MAX_FILE: usize = 262_144;
 const MAX_KIT: usize = 3 * 1024 * 1024;
 
@@ -55,6 +55,8 @@ pub enum KitFileRole {
     HistoryTrust = 7,
     RequestBootstrap = 8,
     ServiceRecovery = 9,
+    /// Original, pre-loss replacement enrollment and scoped service authority.
+    ReplacementBootstrap = 10,
 }
 impl KitFileRole {
     fn parse(n: u8) -> Result<Self> {
@@ -68,6 +70,7 @@ impl KitFileRole {
             7 => Self::HistoryTrust,
             8 => Self::RequestBootstrap,
             9 => Self::ServiceRecovery,
+            10 => Self::ReplacementBootstrap,
             _ => return Err(WalletError::Artifact),
         })
     }
@@ -82,6 +85,7 @@ impl KitFileRole {
             Self::HistoryTrust => "history-trust",
             Self::RequestBootstrap => "request-bootstrap",
             Self::ServiceRecovery => "service-recovery",
+            Self::ReplacementBootstrap => "replacement-bootstrap",
         }
     }
 }
@@ -243,9 +247,10 @@ struct Checked {
 fn required(files: &[(KitFileRole, Zeroizing<Vec<u8>>)]) -> Result<()> {
     // The original owner bootstrap and public-history trust are essential too.
     // ServiceRecovery contains the original provider recovery credentials.
-    // The optional request bootstrap is the sole additional original role.
+    // Optional request and replacement bootstraps are original enrollment
+    // material too. Their absence never authorizes a post-loss upgrade.
     if files.len() < 8
-        || files.len() > 9
+        || files.len() > 10
         || files.windows(2).any(|p| p[0].0 >= p[1].0)
         || files
             .iter()
@@ -730,6 +735,13 @@ fn semantic_check(
         file(checked, KitFileRole::ReceiveDiscovery)?,
         file(checked, KitFileRole::ChangeDiscovery)?,
     )?;
+    if let Some((_, bootstrap)) = checked
+        .files
+        .iter()
+        .find(|(role, _)| *role == KitFileRole::ReplacementBootstrap)
+    {
+        crate::pndr_owner_replacement::check_original(bootstrap, &sender, trust.required_until)?;
+    }
     Ok(())
 }
 impl SoftwareRecoveryKitV1 {
@@ -802,7 +814,7 @@ impl SoftwareRecoveryKitV1 {
         let backend = Zeroizing::new(r.blob(234)?.to_vec());
         check_backend(&backend, &request.trust)?;
         let n = r.take(1)?[0] as usize;
-        if !(8..=9).contains(&n) {
+        if !(8..=10).contains(&n) {
             return Err(WalletError::Artifact);
         }
         let mut files = Vec::with_capacity(n);
@@ -1012,7 +1024,8 @@ mod tests {
         assert!(supported(&RecoveryFactor::SoftwareRecoveryKitV1).is_ok());
         assert!(KitFileRole::parse(0).is_err());
         assert!(KitFileRole::parse(9).is_ok());
-        assert!(KitFileRole::parse(10).is_err());
+        assert!(KitFileRole::parse(10).is_ok());
+        assert!(KitFileRole::parse(11).is_err());
         assert!(matches!(TransportMode::default(), TransportMode::Off));
     }
     #[test]

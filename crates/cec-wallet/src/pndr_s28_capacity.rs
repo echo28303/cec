@@ -233,6 +233,7 @@ fn services_at(f: &Fixture, owner: usize, hop: usize, receiving: bool) -> Check<
                 archive_codec: ArchiveCodec::S28LocalV1,
                 owner_root: root.into(),
                 original: owner_root.join("original"),
+                replacement_bootstrap: None,
                 recovery_backend: owner_root.join("recovery/original-recovery-backend"),
                 endpoint_root: ep.clone(),
                 writer_context: ep.join("writer-context"),

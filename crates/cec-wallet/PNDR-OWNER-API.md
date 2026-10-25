@@ -99,6 +99,14 @@ retains its observed height, and grants no spending authority. This mechanism
 does not cache incoming Available results or spending commands. Publication and
 write-time fences can still delay the first response.
 
+An identical Contact read or Quote request can also retrieve one previously
+undelivered result while the owner remains idle. Contact matches the exact root;
+Quote matches the root, amount, memo and request association and retains its
+original quote bytes and expiry. These informational results do not establish
+freshness or spending authority; Confirm still checks current policy and the
+quote's expiry before admission. VerifyContact and Confirm are not cached or
+automatically repeated after an uncertain reply.
+
 A bounded process-local crypto cache may reuse an actually verified public-only
 payment for the same verifier, exact bytes, context and genesis. Canonical
 profile parsing and current anchor membership still run on every call. This
@@ -111,10 +119,22 @@ After reopening, an explicit identical Confirm can request a guarded continuatio
 of a fully signed, unapplied operation from its authenticated bootstrap or
 already protected private-publication stage. It reuses the exact original
 outbox, frames and locks, refreshes actual protection, and must pass the ordinary
-current-head, native escape and write gates before release. It never reproves,
-reseals, repeats bootstrap or rewrites established initial-protection provenance.
+current-head, native escape and write gates before release. Before initial
+protection, an authenticated two-output signed operation with incomplete delivery
+frames may seal only its missing frames under current policy. This requires the
+exact selected private/public binding and refuses any authenticated ESCAPE
+decision. It never reproves, reseals an existing frame, repeats bootstrap or
+rewrites established initial-protection provenance.
 An already applied operation remains observational; reopening alone queues no
 monetary work.
+
+The initial quote expiry gates first admission. A later begin or continuation
+authenticates the exact selected accepted operation and its unchanged quote;
+that initial expiry alone does not cancel accepted work. Current recipient and
+sender policies, signed request expiry, context, funding and writer checks still
+apply. Proof preparation keeps its configured time cap and the actual policy
+and request lifetimes. An unaccepted expired quote or changed accepted payload
+refuses; continuation never refreshes the quote or creates another command.
 
 Protected-stage reentry is explicit same-operation re-delivery, not proof that
 bytes never escaped. A positive authenticated ESCAPE record remains guarded;

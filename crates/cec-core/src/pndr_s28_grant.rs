@@ -316,20 +316,36 @@ pub fn policy_numbers(origin: u64) -> Result<[u64; 16]> {
         1,
     ])
 }
-fn config(
-    raw: &[u8],
-    c: &Cat<'_>,
-    enrolled: &[u8],
-    puts: &[&[u8]],
-    funded: &[&[u8]],
-) -> Result<[u64; 16]> {
-    need(raw.len() <= 16384 && sha(raw) == c.config)?;
-    let mut r = R::new(raw);
-    r.tag(b"PNDRJ12F\x01")?;
-    let base = r.blob(8192)?;
-    let journal = r.blob(16384)?;
-    r.end()?;
-    need(journal.len() == 444 + 3 * 370 && &journal[..444] == enrolled)?;
+/// Original-only recovery DATA. The projection excludes the live WRITER
+/// capability; the original authenticated kit separately binds this enrollment.
+pub struct S30ArchiveConfig<'a> {
+    pub base: &'a [u8],
+    pub enrollment: &'a [u8],
+    pub read: &'a [u8],
+    pub recovery: &'a [u8],
+}
+fn enrollment_context<'a>(enrolled: &'a [u8]) -> Result<Cat<'a>> {
+    need(enrolled.len() == 444 && enrolled.starts_with(b"PNDRJ12I\x01"))?;
+    let mut r = R::new(&enrolled[9..]);
+    let network = r.id()?;
+    let actual_service = r.id()?;
+    let key = r.id()?;
+    need(actual_service == service(key))?;
+    Ok(Cat {
+        network,
+        key,
+        namespace: r.id()?,
+        account: r.id()?,
+        policy: r.id()?,
+        catalog: [0; 32],
+        config: [0; 32],
+        max: 0,
+        generation: 1,
+        discover: &[],
+        read: &[],
+    })
+}
+fn config_enrollment(base: &[u8], enrolled: &[u8], c: &Cat<'_>) -> Result<()> {
     need(enrolled.starts_with(b"PNDRJ12I\x01") && enrolled.len() == 444)?;
     let mut er = R::new(&enrolled[9..]);
     need(
@@ -358,14 +374,157 @@ fn config(
         hash_typed(b"CEC-PNDR-S12E-HASH\x01", 3, base).as_slice()
             == &enrolled[9 + 12 * 32..9 + 13 * 32],
     )?;
-    for (i, right) in [2, 1, 3].into_iter().enumerate() {
+    Ok(())
+}
+// Independently extract the exact public base fields, then run the same
+// current S28 policy, namespace and signed grant checks used by original configs.
+fn projected_base(base: &[u8], enrolled: &[u8]) -> Result<()> {
+    let mut c = enrollment_context(enrolled)?;
+    let mut r = R::new(base);
+    r.tag(b"PNDRS11N\x01")?;
+    let namespace = r.blob(8192)?;
+    let funding = r.blob(8192)?;
+    let cat = r.blob(8192)?;
+    r.end()?;
+    let mut namespace = R::new(namespace);
+    namespace.tag(b"PNDRS09N\x03")?;
+    namespace.take(4 * 32 + 4 + 8)?;
+    need(namespace.byte()? == 4)?;
+    let puts = [
+        namespace.take(226)?,
+        namespace.take(226)?,
+        namespace.take(226)?,
+    ];
+    c.read = namespace.take(226)?;
+    namespace.end()?;
+    let mut funding = R::new(funding);
+    funding.tag(b"PNDRS10F\x04")?;
+    funding.take(3 * 32 + 16 * 8)?;
+    let count = funding.byte()? as usize;
+    need((3..=8).contains(&count))?;
+    let mut funded = Vec::with_capacity(count);
+    for _ in 0..count {
+        funded.push(funding.take(338)?);
+    }
+    funding.end()?;
+    let mut cat = R::new(cat);
+    cat.tag(b"PNDRS11F\x01")?;
+    c.catalog = cat.id()?;
+    c.max = cat.u64()?;
+    cat.u64()?;
+    c.discover = cat.take(243)?;
+    cat.end()?;
+    // The base extractor supplies DATA; verify its own signed catalog and read
+    // controls before using them as the expected fields in the shared parser.
+    cap(c.read, &c, 2)?;
+    sig(c.key, b"CEC-PNDR-S11-AUTH\x01", 1, c.discover, 179)?;
+    let mut discover = R::new(c.discover);
+    discover.tag(b"PNDRS11C\x01")?;
+    need(
+        discover.id()? == c.network
+            && discover.id()? == service(c.key)
+            && discover.id()? == c.namespace
+            && discover.id()? == c.catalog,
+    )?;
+    discover.id()?;
+    need(discover.u64()? == 1 && discover.byte()? == 1)?;
+    let page = discover.byte()?;
+    need(page > 0 && page <= 8)?;
+    discover.take(64)?;
+    discover.end()?;
+    config_base(base, &c, &puts, &funded)?;
+    Ok(())
+}
+/// Read the exact current recovery projection. Authenticity of the original
+/// enrollment is established by its independent original-kit membership check.
+pub fn parse_s30_archive_config(raw: &[u8]) -> Result<S30ArchiveConfig<'_>> {
+    need(raw.len() <= 16384)?;
+    let mut r = R::new(raw);
+    r.tag(b"PNDRS30CF1")?;
+    let base = r.blob(8192)?;
+    let enrollment = r.take(444)?;
+    let read = r.take(370)?;
+    let recovery = r.take(370)?;
+    r.end()?;
+    let context = enrollment_context(enrollment)?;
+    config_enrollment(base, enrollment, &context)?;
+    projected_base(base, enrollment)?;
+    journal_cap(read, &context, enrollment, 1)?;
+    journal_cap(recovery, &context, enrollment, 3)?;
+    Ok(S30ArchiveConfig {
+        base,
+        enrollment,
+        read,
+        recovery,
+    })
+}
+/// Strip only the live WRITER capability from an exact reviewed current config.
+/// Unknown or seed-bearing containers fail their exact layout/EOF checks.
+pub fn project_s30_archive_config(raw: &[u8]) -> Result<Vec<u8>> {
+    need(raw.len() <= 16384)?;
+    let mut r = R::new(raw);
+    r.tag(b"PNDRJ12F\x01")?;
+    let base = r.blob(8192)?;
+    let journal = r.blob(16384)?;
+    r.end()?;
+    need(journal.len() == 444 + 3 * 370)?;
+    let enrollment = &journal[..444];
+    let context = enrollment_context(enrollment)?;
+    config_enrollment(base, enrollment, &context)?;
+    projected_base(base, enrollment)?;
+    for (index, right) in [2, 1, 3].into_iter().enumerate() {
         journal_cap(
-            &journal[444 + i * 370..444 + (i + 1) * 370],
-            c,
-            enrolled,
+            &journal[444 + index * 370..444 + (index + 1) * 370],
+            &context,
+            enrollment,
             right,
         )?;
     }
+    let mut out = b"PNDRS30CF1".to_vec();
+    out.extend((base.len() as u32).to_be_bytes());
+    out.extend(base);
+    out.extend(enrollment);
+    out.extend(&journal[444 + 370..]);
+    parse_s30_archive_config(&out)?;
+    Ok(out)
+}
+fn config(
+    raw: &[u8],
+    c: &Cat<'_>,
+    enrolled: &[u8],
+    puts: &[&[u8]],
+    funded: &[&[u8]],
+) -> Result<[u64; 16]> {
+    need(raw.len() <= 16384)?;
+    let base = if raw.starts_with(b"PNDRS30CF1") {
+        let projected = parse_s30_archive_config(raw)?;
+        need(projected.enrollment == enrolled)?;
+        config_enrollment(projected.base, enrolled, c)?;
+        journal_cap(projected.read, c, enrolled, 1)?;
+        journal_cap(projected.recovery, c, enrolled, 3)?;
+        projected.base
+    } else {
+        need(sha(raw) == c.config)?;
+        let mut r = R::new(raw);
+        r.tag(b"PNDRJ12F\x01")?;
+        let base = r.blob(8192)?;
+        let journal = r.blob(16384)?;
+        r.end()?;
+        need(journal.len() == 444 + 3 * 370 && &journal[..444] == enrolled)?;
+        config_enrollment(base, enrolled, c)?;
+        for (i, right) in [2, 1, 3].into_iter().enumerate() {
+            journal_cap(
+                &journal[444 + i * 370..444 + (i + 1) * 370],
+                c,
+                enrolled,
+                right,
+            )?;
+        }
+        base
+    };
+    config_base(base, c, puts, funded)
+}
+fn config_base(base: &[u8], c: &Cat<'_>, puts: &[&[u8]], funded: &[&[u8]]) -> Result<[u64; 16]> {
     let mut r = R::new(base);
     r.tag(b"PNDRS11N\x01")?;
     let namespace = r.blob(8192)?;
@@ -507,12 +666,27 @@ pub fn verify_s28_endpoint_files(endpoint: &std::path::Path) -> Result<Authority
     verify_s28_archive_authority(&original, &enrollment, &kit, [&a, &b])
 }
 fn s28_endpoint_root(endpoint: &std::path::Path) -> Result<std::path::PathBuf> {
+    for run in ["run-01", "check-b-absent-02", "check-r2-01"] {
+        for role in ["q", "r"] {
+            let root =
+                std::path::Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30")
+                    .join(run)
+                    .join("recovery")
+                    .join(role);
+            if endpoint.as_os_str() == root.join("c.sock").as_os_str() {
+                return Ok(root);
+            }
+        }
+    }
     for run in [
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-03",
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-04",
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/capacity-recovery-01/offline",
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S29/run-01",
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S29/run-02",
+        "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/run-01",
+        "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/check-b-absent-02",
+        "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/check-r2-01",
     ] {
         for role in ["p", "q", "r"] {
             let root = std::path::Path::new(run).join(role);
@@ -610,6 +784,22 @@ mod tests {
                 assert_eq!(s28_endpoint_root(&root.join("c.sock")).unwrap(), root);
             }
         }
+        let s30 = std::path::Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30");
+        for run in ["run-01", "check-b-absent-02", "check-r2-01"] {
+            for role in ["p", "q", "r"] {
+                let root = s30.join(run).join(role);
+                assert_eq!(s28_endpoint_root(&root.join("c.sock")).unwrap(), root);
+            }
+            for role in ["q", "r"] {
+                let root = s30.join(run).join("recovery").join(role);
+                assert_eq!(s28_endpoint_root(&root.join("c.sock")).unwrap(), root);
+            }
+            assert!(s28_endpoint_root(&s30.join(run).join("recovery/p/c.sock")).is_err());
+            assert!(s28_endpoint_root(&s30.join(run).join("recovery/q/./c.sock")).is_err());
+        }
+        for run in ["run-02", "check-b-absent-02", "check-r2-02"] {
+            assert!(s28_endpoint_root(&s30.join(run).join("q/c.sock")).is_err());
+        }
         for tail in [
             "run-03/p/c.sock",
             "run-01/s/c.sock",
@@ -698,6 +888,181 @@ mod tests {
         assert!(policy_numbers(0).is_err());
         assert!(policy_numbers(u64::MAX).is_err());
     }
+    #[test]
+    fn s30_projection_retains_signed_original_base_and_excludes_writer() {
+        use ed25519_dalek::{Signer, SigningKey};
+        let signer = SigningKey::from_bytes(&[93; 32]);
+        let key = signer.verifying_key().to_bytes();
+        let network = [1; 32];
+        let namespace = [2; 32];
+        let account = [4; 32];
+        let policy = [5; 32];
+        let catalog = [6; 32];
+        let lane = [7; 32];
+        let signed = |mut body: Vec<u8>, prefix: &[u8]| {
+            let mut message = prefix.to_vec();
+            message.push(1);
+            message.extend((body.len() as u32).to_be_bytes());
+            message.extend(&body);
+            body.extend(signer.sign(&message).to_bytes());
+            body
+        };
+        let blob = |out: &mut Vec<u8>, bytes: &[u8]| {
+            out.extend((bytes.len() as u32).to_be_bytes());
+            out.extend(bytes);
+        };
+        let object_cap = |right: u8, grant: Id| {
+            let mut raw = b"PNDRS09C\x03".to_vec();
+            for id in [network, service(key), namespace, grant] {
+                raw.extend(id);
+            }
+            raw.push(right);
+            raw.extend((L::MAX_OBJECT_BYTES as u32).to_be_bytes());
+            raw.extend((4u64 * 1024 * 1024 * 1024).to_be_bytes());
+            raw.extend(4096u32.to_be_bytes());
+            raw.extend(1u64.to_be_bytes());
+            signed(raw, b"CEC-PNDR-S09-AUTH\x01")
+        };
+        let puts = [
+            object_cap(1, [20; 32]),
+            object_cap(1, [21; 32]),
+            object_cap(1, [22; 32]),
+        ];
+        let read = object_cap(2, [23; 32]);
+        let mut ns = b"PNDRS09N\x03".to_vec();
+        for id in [L::identity(), network, namespace, key] {
+            ns.extend(id);
+        }
+        ns.extend(4096u32.to_be_bytes());
+        ns.extend((4u64 * 1024 * 1024 * 1024).to_be_bytes());
+        ns.push(4);
+        for cap in puts.iter().chain(std::iter::once(&read)) {
+            ns.extend(cap);
+        }
+        let mut discover = b"PNDRS11C\x01".to_vec();
+        for id in [network, service(key), namespace, catalog, [24; 32]] {
+            discover.extend(id);
+        }
+        discover.extend(1u64.to_be_bytes());
+        discover.extend([1, 8]);
+        let discover = signed(discover, b"CEC-PNDR-S11-AUTH\x01");
+        let n = policy_numbers(100).unwrap();
+        let mut funding = b"PNDRS10F\x04".to_vec();
+        for id in [L::identity(), account, policy] {
+            funding.extend(id);
+        }
+        for number in n {
+            funding.extend(number.to_be_bytes());
+        }
+        funding.push(3);
+        for index in 0..3 {
+            let mut permission = b"PNDRS10C\x01".to_vec();
+            for id in [
+                network,
+                service(key),
+                namespace,
+                [30 + index; 32],
+                account,
+                policy,
+                [40 + index; 32],
+                [0; 32],
+            ] {
+                permission.extend(id);
+            }
+            permission.extend(1u64.to_be_bytes());
+            permission.push(1);
+            funding.extend(signed(permission, b"CEC-PNDR-S10-AUTH\x01"));
+        }
+        let mut cat = b"PNDRS11F\x01".to_vec();
+        cat.extend(catalog);
+        let max = n[8] + n[9] + n[12];
+        cat.extend(max.to_be_bytes());
+        cat.extend((max * (1619 + 10) + 42 + 2 * 8192).to_be_bytes());
+        cat.extend(discover);
+        let mut base = b"PNDRS11N\x01".to_vec();
+        for part in [&ns, &funding, &cat] {
+            blob(&mut base, part);
+        }
+        let mut binding = b"CEC-PNDR-S28-LOCAL-SERVICE-CONFIG-v1\0".to_vec();
+        binding.extend(L::identity());
+        for id in [namespace, account, policy, lane] {
+            binding.extend(id);
+        }
+        let mut h = Sha256::new();
+        h.update(b"CEC-PNDR-PUBLICATION-v1\0");
+        h.update((binding.len() as u64).to_be_bytes());
+        h.update(binding);
+        let config: Id = h.finalize().into();
+        let session = [9; 32];
+        let grants = [[10; 32], [11; 32], [12; 32]];
+        let mut enrollment = b"PNDRJ12I\x01".to_vec();
+        for id in [
+            network,
+            service(key),
+            key,
+            namespace,
+            account,
+            policy,
+            lane,
+            config,
+            session,
+            grants[0],
+            grants[1],
+            grants[2],
+            hash_typed(b"CEC-PNDR-S12E-HASH\x01", 3, &base),
+        ] {
+            enrollment.extend(id);
+        }
+        enrollment.extend(1u64.to_be_bytes());
+        enrollment.extend([8, 8, 4]);
+        enrollment.extend(131072u64.to_be_bytes());
+        let mut journal = enrollment.clone();
+        let mut writer = Vec::new();
+        for (index, right) in [2, 1, 3].into_iter().enumerate() {
+            let mut capability = b"PNDRJ12C\x01".to_vec();
+            for id in [
+                network,
+                service(key),
+                namespace,
+                account,
+                policy,
+                lane,
+                config,
+                grants[index],
+                if right == 2 { session } else { [0; 32] },
+            ] {
+                capability.extend(id);
+            }
+            capability.extend((if right == 2 { 1u64 } else { 0 }).to_be_bytes());
+            capability.push(right);
+            let capability = signed(capability, b"CEC-PNDR-S12E-AUTH\x01");
+            if right == 2 {
+                writer = capability.clone();
+            }
+            journal.extend(capability);
+        }
+        let mut raw = b"PNDRJ12F\x01".to_vec();
+        blob(&mut raw, &base);
+        blob(&mut raw, &journal);
+        let projected = project_s30_archive_config(&raw).unwrap();
+        assert_eq!(projected.len(), 10 + 4 + base.len() + 444 + 2 * 370);
+        let parsed = parse_s30_archive_config(&projected).unwrap();
+        assert_eq!(parsed.base, base);
+        assert_eq!(parsed.enrollment, enrollment);
+        assert!(!projected.windows(writer.len()).any(|w| w == writer));
+        let mut bad = projected.clone();
+        bad[14 + 10] ^= 1;
+        assert!(parse_s30_archive_config(&bad).is_err());
+        bad = projected.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        assert!(parse_s30_archive_config(&bad).is_err());
+        bad = projected;
+        bad.extend(writer);
+        assert!(parse_s30_archive_config(&bad).is_err());
+        raw.extend([99; 32]);
+        assert!(project_s30_archive_config(&raw).is_err());
+    }
+
     #[test]
     fn new_archive_parser_requires_original_signed_current_context() {
         assert!(

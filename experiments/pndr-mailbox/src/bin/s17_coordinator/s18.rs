@@ -747,6 +747,7 @@ fn reopen_s25_driver(
         .open(&worker)
         .map_err(|_| Error::StorageUnavailable)?;
     let driver = Driver {
+        replacement: None,
         sender,
         recipient,
         domains,
@@ -1814,6 +1815,7 @@ fn reopen_drivers(
             .open(worker)
             .map_err(|_| Error::StorageUnavailable)?;
         let driver = Driver {
+            replacement: None,
             sender,
             recipient,
             domains,

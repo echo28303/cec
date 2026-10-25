@@ -770,6 +770,10 @@ pub fn protect_wallet(
     let services = PndrOwnerServices::new(
         OwnerServiceConfig {
             current_local_plan: settings.current_local_plan.clone(),
+            replacement_bootstrap: settings
+                .replacement_bootstrap
+                .as_ref()
+                .map(|p| p.path.clone()),
             archive_codec: settings.archive_codec.into(),
             owner_root: root.clone(),
             original: settings.original.path,
@@ -928,6 +932,102 @@ pub fn protect_wallet(
     })
 }
 
+/// Select the exact public-history carrier before the first saved kit exists.
+/// This changes only the original recovery bootstrap's loopback endpoint and
+/// its setup binding. The original descriptor/context remain retained; native
+/// history, wallet heads, provider grants and recovery factors are untouched.
+/// The caller brings the original authenticated public prefix online first.
+pub fn set_first_kit_history_source(
+    request: &CreateWallet,
+    env: &SetupEnvironment<'_>,
+    settings: &crate::pndr_owner_runtime::ServiceSettings,
+    original_history_trust: &Path,
+    source: &crate::pndr_owner_restore::OriginalHistorySource,
+    first_kit_output: &Path,
+) -> Result<PathBuf> {
+    use crate::pndr_owner_restore::{HISTORY_SOURCE_SCHEMA, OriginalHistorySource};
+    let root = &request.directory;
+    let _lock = lock(root)?;
+    private_directory(first_kit_output.parent().ok_or(WalletError::Permissions)?)?;
+    if original_history_trust != root.join("history-trust")
+        || settings.original.path != root.join("original")
+        || status_locked(root, request.transport, None)?.state != SetupState::SaveRecoveryKit
+        || !absent(first_kit_output)?
+        || [
+            "saved-kit-exported",
+            "saved-kit-checked",
+            "saved-kit-replacement-binding",
+        ]
+        .iter()
+        .any(|name| !matches!(absent(&root.join(name)), Ok(true)))
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let command = request_bytes(request, env)?;
+    if read(&root.join("setup-command"), command.len())?.as_slice() != command.as_slice() {
+        return Err(WalletError::Request);
+    }
+    let original = Original(
+        mapped(settings.original.private_bytes(160))?
+            .as_slice()
+            .try_into()
+            .map_err(|_| WalletError::Artifact)?,
+    );
+    let enrollment = mapped(settings.enrollment.private_bytes(16384))?;
+    let prior: OriginalHistorySource = serde_json::from_slice(&read(original_history_trust, 4096)?)
+        .map_err(|_| WalletError::Artifact)?;
+    if request.transport != TransportMode::Off
+        || prior.schema != HISTORY_SOURCE_SCHEMA
+        || source.schema != prior.schema
+        || source.engine_genesis_sha256_hex != prior.engine_genesis_sha256_hex
+        || source.engine_genesis_sha256_hex != hex::encode(env.genesis.engine_sha256())
+        || !prior.address.ip().is_loopback()
+        || prior.address.port() == 0
+        || !source.address.ip().is_loopback()
+        || source.address.port() == 0
+        || source.address == prior.address
+    {
+        return Err(WalletError::Network);
+    }
+    let previous = protection_context(
+        request,
+        env,
+        settings,
+        original_history_trust,
+        &original,
+        &enrollment,
+    )?;
+    let current = read(&root.join("protection-context"), 32)?;
+    let provenance = root.join("protection-context-before-first-kit-history");
+    if absent(&provenance)? && current.as_slice() != previous {
+        return Err(WalletError::JournalRollback);
+    }
+    retain(&provenance, &previous)?;
+    let updated_history_trust = root.join("history-trust-first-kit");
+    let encoded = serde_json::to_vec(source).map_err(|_| WalletError::Artifact)?;
+    retain(&updated_history_trust, &encoded)?;
+    let next = protection_context(
+        request,
+        env,
+        settings,
+        &updated_history_trust,
+        &original,
+        &enrollment,
+    )?;
+    if current.as_slice() != previous && current.as_slice() != next {
+        return Err(WalletError::JournalRollback);
+    }
+    if current.as_slice() != next {
+        let temporary = work(root, "first-kit-history-context")?;
+        write_new(&temporary, &next)?;
+        fs::rename(&temporary, root.join("protection-context")).map_err(|_| WalletError::Io)?;
+        File::open(root)
+            .and_then(|file| file.sync_all())
+            .map_err(|_| WalletError::Io)?;
+    }
+    Ok(updated_history_trust)
+}
+
 impl ProtectedEnrollment {
     /// The stage after this handle's successful provider challenges. A durable
     /// marker alone, including after process reopen, gives no live observation.
@@ -952,18 +1052,54 @@ impl ProtectedEnrollment {
     ) -> Result<crate::pndr_recovery_kit::KitArtifact> {
         use crate::pndr_recovery_kit::*;
         let _lock = lock(&self.directory)?;
+        if read(&self.directory.join("protection-context"), 32)?.as_slice()
+            != self.context.as_slice()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let mut files: Vec<_> = self
+            .files
+            .iter()
+            .map(|s| KitFileSource {
+                role: s.role,
+                path: s.path.clone(),
+            })
+            .collect();
+        let enrollment_path = &files
+            .iter()
+            .find(|s| s.role == KitFileRole::Enrollment)
+            .ok_or(WalletError::Artifact)?
+            .path;
+        let replacement = enrollment_path
+            .parent()
+            .ok_or(WalletError::Permissions)?
+            .join("original-replacement-bootstrap");
+        let mut binding = vec![0];
+        if !absent(&replacement)? {
+            let raw = read(&replacement, crate::pndr_owner_replacement::MAX_BOOTSTRAP)?;
+            let (pair, _, _) = mapped(crate::pndr_send_protection::enrollment_context(&read(
+                enrollment_path,
+                16_384,
+            )?))?;
+            crate::pndr_owner_replacement::check_original(&raw, &pair, self.trust.required_until)?;
+            binding[0] = 1;
+            binding.extend(Sha256::digest(raw.as_slice()));
+            files.push(KitFileSource {
+                role: KitFileRole::ReplacementBootstrap,
+                path: replacement,
+            });
+        }
+        // The first saved kit fixes the presence and exact pre-loss authority.
+        // Re-export cannot add replacement credentials to an old enrollment.
+        retain(
+            &self.directory.join("saved-kit-replacement-binding"),
+            &binding,
+        )?;
         let request = KitExportRequest {
             trust: self.trust.clone(),
             factor: RecoveryFactor::SoftwareRecoveryKitV1,
             software_backend: self.directory.join("recovery-backend"),
-            files: self
-                .files
-                .iter()
-                .map(|s| KitFileSource {
-                    role: s.role,
-                    path: s.path.clone(),
-                })
-                .collect(),
+            files,
             worker: ArchiveWorkerPin {
                 path: self.worker.path.clone(),
                 sha256: self.worker.sha256,

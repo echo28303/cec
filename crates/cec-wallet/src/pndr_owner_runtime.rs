@@ -39,6 +39,7 @@ use std::{
 use zeroize::Zeroizing;
 
 pub const SCHEMA: &str = "cec-pndr-owner-runtime-v1";
+pub(crate) const RESTORE_INCOMPLETE_MARKER: &str = "pndr-restore-incomplete";
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -87,6 +88,8 @@ pub enum ReleaseSettings {
 
 /// Optional in-process scheduling only; no serialized financial authority.
 pub(crate) type NativeReadyHook = Arc<dyn Fn() -> cec_api::Result<()> + Send + Sync>;
+pub(crate) type NativeResponseHook =
+    Arc<dyn Fn(&cec_api::Response) -> cec_api::Result<()> + Send + Sync>;
 
 /// This is constructed only from a genesis with its checked local permit.
 /// It cannot reinterpret a selected Tor route or accept a caller's allow flag.
@@ -100,6 +103,7 @@ pub(crate) struct CheckedLocalSelection {
     pin: Vec<u8>,
     deadline: Option<Instant>,
     native_ready: Option<NativeReadyHook>,
+    native_response: Option<NativeResponseHook>,
 }
 
 #[cfg(feature = "pndr-local-network-candidate")]
@@ -172,6 +176,7 @@ impl CheckedLocalSelection {
             pin: local_selection_pin(context, genesis_hash, engine, authorization, address),
             deadline: None,
             native_ready: None,
+            native_response: None,
         })
     }
     pub(crate) fn durable_pin(&self) -> &[u8] {
@@ -213,7 +218,9 @@ impl CheckedLocalSelection {
         if !matches!(request, cec_api::Request::SubmitPayment { .. }) {
             return Err(cec_api::Code::Malformed);
         }
-        if self.native_ready.is_some() && self.deadline.is_none() {
+        if (self.native_ready.is_some() || self.native_response.is_some())
+            && self.deadline.is_none()
+        {
             return Err(cec_api::Code::Unavailable);
         }
         let deadline = self.request_deadline();
@@ -230,7 +237,7 @@ impl CheckedLocalSelection {
             }
             guard()
         };
-        match (deadline, &self.native_ready) {
+        let response = match (deadline, &self.native_ready) {
             (Some(deadline), Some(ready)) => {
                 cec_api::http::post_blocking_guarded_local_until_ready(
                     self.address,
@@ -260,7 +267,49 @@ impl CheckedLocalSelection {
                 checked_guard,
             ),
             (None, Some(_)) => Err(cec_api::Code::Unavailable),
+        }?;
+        self.observe_native_response(request, &response, deadline)?;
+        Ok(response)
+    }
+
+    fn observe_native_response(
+        &self,
+        request: &cec_api::Request,
+        response: &cec_api::Response,
+        deadline: Option<Instant>,
+    ) -> cec_api::Result<()> {
+        let Some(observe) = &self.native_response else {
+            return Ok(());
+        };
+        let check_deadline = || {
+            if deadline.is_none_or(|end| Instant::now() >= end) {
+                Err(cec_api::Code::Unavailable)
+            } else {
+                Ok(())
+            }
+        };
+        check_deadline()?;
+        let cec_api::Request::SubmitPayment { payment_b64 } = request else {
+            return Err(cec_api::Code::Malformed);
+        };
+        let payment = Zeroizing::new(cec_api::decode(
+            payment_b64,
+            cec_crypto::pndr_public::T_LEN,
+        )?);
+        if payment.len() != cec_crypto::pndr_public::T_LEN {
+            return Err(cec_api::Code::Malformed);
         }
+        let expected = serde_json::json!({
+            "tx_id_hex":hex::encode(cec_crypto::pndr_public::transaction_id(&payment)),
+            "status":"PENDING_UNKNOWN"
+        });
+        if response.clone().into_result()? != expected {
+            return Err(cec_api::Code::Malformed);
+        }
+        // Availability scheduling only, after the actual decoded queue reply.
+        // Preserve the exact response; finality still requires authenticated replay.
+        observe(response)?;
+        check_deadline()
     }
 }
 
@@ -298,6 +347,10 @@ pub struct ServiceSettings {
     pub enrollment: PinnedFile,
     pub writer_context: PinnedFile,
     pub original: PinnedFile,
+    /// Original-kit authenticated replacement authority, never a current route
+    /// assertion supplied by the selected provider.
+    #[serde(default)]
+    pub replacement_bootstrap: Option<PinnedFile>,
     pub recovery_backend: PinnedFile,
     pub clock: PathBuf,
     pub recipient_key_cipher: PinnedFile,
@@ -458,6 +511,16 @@ fn private_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn check_restore_guard(keyring: &Path) -> Result<()> {
+    match fs::symlink_metadata(keyring.join(RESTORE_INCOMPLETE_MARKER)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        // A partial restore can retain a genuine durable FENCE and active
+        // publication marker. It remains unavailable to the ordinary owner
+        // until the original restore/resume path completes its obligations.
+        Ok(_) | Err(_) => Err(Error::PrivateState),
+    }
+}
+
 impl PinnedFile {
     pub(crate) fn worker(&self) -> Result<WorkerPin> {
         canonical(&self.path)?;
@@ -548,30 +611,32 @@ impl OwnerRuntimeHandle {
     }
 
     pub fn start(config: OwnerRuntimeConfig) -> Result<Self> {
-        Self::start_inner(config, None, None)
+        Self::start_inner(config, None, None, None)
     }
 
     pub(crate) fn start_until(config: OwnerRuntimeConfig, deadline: Instant) -> Result<Self> {
-        Self::start_inner(config, Some(deadline), None)
+        Self::start_inner(config, Some(deadline), None, None)
     }
 
     pub(crate) fn start_until_with_native_ready(
         config: OwnerRuntimeConfig,
         deadline: Instant,
         ready: NativeReadyHook,
+        response: Option<NativeResponseHook>,
     ) -> Result<Self> {
-        Self::start_inner(config, Some(deadline), Some(ready))
+        Self::start_inner(config, Some(deadline), Some(ready), response)
     }
 
     fn start_inner(
         config: OwnerRuntimeConfig,
         parent: Option<Instant>,
         native_ready: Option<NativeReadyHook>,
+        native_response: Option<NativeResponseHook>,
     ) -> Result<Self> {
         if parent.is_some_and(|end| Instant::now() >= end) {
             return Err(Error::Configuration);
         }
-        if native_ready.is_some() {
+        if native_ready.is_some() || native_response.is_some() {
             if parent.is_none() {
                 return Err(Error::Configuration);
             }
@@ -601,6 +666,7 @@ impl OwnerRuntimeHandle {
         ] {
             private_directory(directory)?;
         }
+        check_restore_guard(&config.keyring_directory)?;
         let socket_parent = config.socket.parent().ok_or(Error::PrivateState)?;
         private_directory(socket_parent)?;
         if !config.socket.is_absolute()
@@ -707,6 +773,10 @@ impl OwnerRuntimeHandle {
                     archive_codec: service.archive_codec.into(),
                     owner_root: config.owner_root.clone(),
                     original: service.original.private_path(160)?,
+                    replacement_bootstrap: service
+                        .replacement_bootstrap
+                        .map(|bootstrap| bootstrap.private_path(262144))
+                        .transpose()?,
                     recovery_backend: service.recovery_backend.private_path(16384)?,
                     endpoint_root: service.endpoint_root,
                     writer_context: service.writer_context.path,
@@ -772,6 +842,7 @@ impl OwnerRuntimeHandle {
                 )?;
                 checked.deadline = parent;
                 checked.native_ready = native_ready;
+                checked.native_response = native_response;
                 ReleaseTarget::Local {
                     selection: Arc::new(checked),
                     maximum: maximum_response_bytes,
@@ -835,6 +906,10 @@ impl OwnerRuntimeHandle {
                 (WalletV2::from_store(store), view)
             }
         };
+        // Recheck while holding the actual wallet writer. Genesis loading and
+        // remote authority checks above may have overlapped a finishing or
+        // failed restore after the initial inexpensive refusal check.
+        check_restore_guard(&config.keyring_directory)?;
         let requests = config
             .requests
             .map(|request| request.checked(context.network))
@@ -927,6 +1002,31 @@ fn finish(report: ActorReport) -> OwnerRuntimeReport {
 mod archive_codec_settings_tests {
     use super::*;
     #[test]
+    fn incomplete_restore_refuses_regular_dangling_and_unreadable_marker_paths() {
+        let root = std::env::temp_dir().join(format!(
+            "cec-owner-restore-guard-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        fs::create_dir(&root).unwrap();
+        assert_eq!(check_restore_guard(&root), Ok(()));
+        let marker = root.join(RESTORE_INCOMPLETE_MARKER);
+        fs::write(&marker, b"incomplete").unwrap();
+        assert_eq!(check_restore_guard(&root), Err(Error::PrivateState));
+        // A non-directory parent produces an unreadable marker path too.
+        assert_eq!(check_restore_guard(&marker), Err(Error::PrivateState));
+        fs::remove_file(&marker).unwrap();
+        std::os::unix::fs::symlink(root.join("absent"), &marker).unwrap();
+        assert_eq!(check_restore_guard(&root), Err(Error::PrivateState));
+        fs::remove_file(&marker).unwrap();
+        assert_eq!(check_restore_guard(&root), Ok(()));
+        fs::remove_dir(&root).unwrap();
+    }
+
+    #[test]
     fn local_release_selection_is_explicit_and_feature_gated() {
         let raw = r#"{"mode":"local","authorization":{"path":"/public-test/authorization.json","sha256_hex":"1111111111111111111111111111111111111111111111111111111111111111"},"api_address":"127.0.0.1:40000","maximum_response_bytes":65536,"timeout_ms":1000}"#;
         #[cfg(feature = "pndr-local-network-candidate")]
@@ -958,6 +1058,7 @@ mod archive_codec_settings_tests {
             pin: Vec::new(),
             deadline: Some(now + Duration::from_secs(5)),
             native_ready: None,
+            native_response: None,
         };
         assert_eq!(selected.request_deadline(), selected.deadline);
         {
@@ -1002,6 +1103,132 @@ mod archive_codec_settings_tests {
         );
         assert_eq!(refused.unwrap_err(), cec_api::Code::Unavailable);
         assert!(!checked);
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
+    fn native_response_hook_follows_http_and_binds_exact_queue_reply() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+            sync::Mutex,
+        };
+        // Transport scheduling fixture only: these bytes are never submitted
+        // to a native node or represented as a cryptographically valid payment.
+        let payment = vec![0; cec_crypto::pndr_public::T_LEN];
+        let request = cec_api::Request::SubmitPayment {
+            payment_b64: cec_api::encode(&payment),
+        };
+        let response = cec_api::Response::success(serde_json::json!({
+            "tx_id_hex":hex::encode(cec_crypto::pndr_public::transaction_id(&payment)),
+            "status":"PENDING_UNKNOWN"
+        }));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let raw = serde_json::to_vec(&response).unwrap();
+        let server_events = events.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut received = Vec::new();
+            loop {
+                let mut bytes = [0; 16384];
+                let n = stream.read(&mut bytes).unwrap();
+                assert!(n > 0);
+                received.extend_from_slice(&bytes[..n]);
+                if let Some(end) = received.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = std::str::from_utf8(&received[..end]).unwrap();
+                    let size: usize = headers
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|n| n.trim().parse().unwrap())
+                        })
+                        .unwrap();
+                    if received.len() >= end + 4 + size {
+                        break;
+                    }
+                }
+            }
+            server_events.lock().unwrap().push("http_reply");
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                raw.len()
+            )
+            .unwrap();
+            stream.write_all(&raw).unwrap();
+        });
+        let ready_events = events.clone();
+        let response_events = events.clone();
+        let mut selected = CheckedLocalSelection {
+            context: cec_core::wire::Context {
+                network: [1; 32],
+                config: [2; 32],
+                profile: [3; 32],
+            },
+            genesis: [4; 32],
+            engine: [5; 32],
+            authorization: [6; 32],
+            address,
+            pin: Vec::new(),
+            deadline: Some(Instant::now() + Duration::from_secs(10)),
+            native_ready: Some(Arc::new(move || {
+                ready_events.lock().unwrap().push("ready");
+                Ok(())
+            })),
+            native_response: Some(Arc::new(move |_| {
+                response_events.lock().unwrap().push("response");
+                Ok(())
+            })),
+        };
+        let guard_events = events.clone();
+        let actual = selected
+            .post_guarded(&request, 4096, Duration::from_secs(5), || {
+                guard_events.lock().unwrap().push("guard");
+                Ok(())
+            })
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(
+            serde_json::to_vec(&actual).unwrap(),
+            serde_json::to_vec(&response).unwrap()
+        );
+        let observed = events.lock().unwrap().clone();
+        assert_eq!(observed.first(), Some(&"guard"));
+        let ready = observed.iter().position(|v| *v == "ready").unwrap();
+        let reply = observed.iter().position(|v| *v == "http_reply").unwrap();
+        assert!(observed[ready + 1..reply].contains(&"guard"));
+        assert_eq!(observed.last(), Some(&"response"));
+        events.lock().unwrap().clear();
+        let mut wrong = response.clone();
+        wrong.data.as_mut().unwrap()["tx_id_hex"] = serde_json::json!("00".repeat(32));
+        assert_eq!(
+            selected.observe_native_response(&request, &wrong, selected.deadline),
+            Err(cec_api::Code::Malformed)
+        );
+        assert_eq!(
+            selected.observe_native_response(
+                &request,
+                &cec_api::Response::error(cec_api::Code::Busy),
+                selected.deadline
+            ),
+            Err(cec_api::Code::Busy)
+        );
+        assert_eq!(
+            selected.observe_native_response(&request, &response, Some(Instant::now())),
+            Err(cec_api::Code::Unavailable)
+        );
+        assert!(events.lock().unwrap().is_empty());
+        selected.native_response = Some(Arc::new(|_| Err(cec_api::Code::Unavailable)));
+        assert_eq!(
+            selected.observe_native_response(&request, &response, selected.deadline),
+            Err(cec_api::Code::Unavailable)
+        );
     }
 
     #[cfg(feature = "pndr-local-network-candidate")]

@@ -961,9 +961,18 @@ impl Run {
             serde_json::from_slice(&read_private(&root.join("runtime.json"), 65536)?),
             "S28_INPUT",
         )?;
+        let s30 = [
+            "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/run-01",
+            "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/check-b-absent-02",
+            "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/check-r2-01",
+        ]
+        .iter()
+        .any(|allowed| root == Path::new(allowed));
         need(
             input["schema"]
-                == if s29 {
+                == if s30 && s29 {
+                    "cec-pndr-s30-runtime-v1"
+                } else if s29 {
                     "cec-pndr-s29-runtime-v1"
                 } else {
                     "cec-pndr-s28-runtime-v1"
@@ -1282,6 +1291,7 @@ impl Run {
         check(
             PndrOwnerServices::new(
                 OwnerServiceConfig {
+                    replacement_bootstrap: s.replacement_bootstrap.map(|p| p.path),
                     current_local_plan: s.current_local_plan,
                     archive_codec: s.archive_codec.into(),
                     owner_root: self.root.clone(),
@@ -1333,12 +1343,26 @@ impl Run {
             serde_json::from_value::<OwnerRuntimeConfig>(config),
             "S28_ACTOR_CONFIG",
         )?;
-        let started = if label.starts_with("bob-resume-signed-") {
+        let started = if self.root == Path::new(pndr_s30_native::S30_ROOT)
+            && matches!(label, "sender-1" | "sender-2")
+        {
+            let deadline = self.observation_deadline(1500)?;
+            let (ready, response) =
+                pndr_s30_native::actor_native_hooks(&self.root, label, deadline)?;
+            // The maintained API retains config's startup180/proof180/HTTP30
+            // caps; this adds the existing original phase end to native release.
+            OwnerRuntimeHandle::start_until_with_native_ready(
+                config,
+                deadline,
+                ready,
+                Some(response),
+            )
+        } else if label.starts_with("bob-resume-signed-") {
             let deadline = self.observation_deadline(300)?;
             if native_ready_gate_enabled()? {
                 let hook =
                     native_transport_ready_hook(self.root.clone(), label.to_owned(), deadline)?;
-                OwnerRuntimeHandle::start_until_with_native_ready(config, deadline, hook)
+                OwnerRuntimeHandle::start_until_with_native_ready(config, deadline, hook, None)
             } else {
                 OwnerRuntimeHandle::start_until(config, deadline)
             }
@@ -1520,6 +1544,9 @@ impl Run {
         known_transaction: Option<&str>,
     ) -> Check {
         let mut query_diagnostics = ObservationDiagnostics::default();
+        // A previously authenticated locator remains useful across later
+        // Unknown replies. It grants no inclusion or financial authority.
+        let mut known_transaction = known_transaction.map(str::to_owned);
         let result = (|| -> Check {
             loop {
                 need(!actor.is_finished(), "S28_SEND_ACTOR_TERMINAL")?;
@@ -1529,7 +1556,7 @@ impl Run {
                 query_diagnostics.record("SEND_QUERY", &query, call_start.elapsed());
                 let transaction = match query {
                     Ok(response) => {
-                        if let Some(expected) = known_transaction {
+                        if let Some(expected) = known_transaction.as_deref() {
                             signed_query_observation(&response, command, expected)?;
                             Some(expected.to_owned())
                         } else {
@@ -1546,7 +1573,8 @@ impl Run {
                                 else {
                                     return Err("S28_SEND_QUERY_CONTRADICTION");
                                 };
-                                operation.transaction_id_hex
+                                known_transaction = operation.transaction_id_hex;
+                                known_transaction.clone()
                             } else {
                                 None
                             }
@@ -1554,7 +1582,7 @@ impl Run {
                     }
                     Err(error) => {
                         transient_observation_error(error)?;
-                        known_transaction.map(str::to_owned)
+                        known_transaction.clone()
                     }
                 };
                 if let Some(tx) = transaction {
@@ -4315,6 +4343,7 @@ fn genuine_signed_reentry_keeps_candidate_and_refuses_included_or_changed_materi
         let services = Arc::new(check(
             PndrOwnerServices::new(
                 OwnerServiceConfig {
+                    replacement_bootstrap: None,
                     archive_codec: cec_abci::pndr_transport::ArchiveCodec::J3,
                     owner_root: provider_root.into(),
                     original: original_path,
@@ -4692,6 +4721,7 @@ fn case05_reentry_check(binding_only: bool) -> Check {
         let services = Arc::new(check(
             PndrOwnerServices::new(
                 OwnerServiceConfig {
+                    replacement_bootstrap: None,
                     archive_codec: cec_abci::pndr_transport::ArchiveCodec::J3,
                     owner_root: provider_root.into(),
                     original: provider_root.join("owner-1-original"),
@@ -5552,3 +5582,6 @@ fn native_lifecycle_phase() {
 #[cfg(feature = "local-fault-tests")]
 #[path = "pndr_s29_native.rs"]
 pub(crate) mod pndr_s29_native;
+
+#[path = "pndr_s30_native.rs"]
+pub(crate) mod pndr_s30_native;

@@ -3773,6 +3773,7 @@ fn complete_probe_mode(reader: &mut l::Cursor<'_>, scope_only: bool) -> Result<(
     gate.rescue = Some(cache);
     let mut post_bootstrap = Some(gate);
     let mut driver = Driver {
+        replacement: None,
         sender,
         recipient,
         domains,

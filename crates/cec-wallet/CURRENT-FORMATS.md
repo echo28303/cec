@@ -27,6 +27,15 @@ genesis and signed history. This setup is not an old wallet or an import path.
 Current archive restore and original-kit recovery remain supported through their
 existing exact-head and authentication gates.
 
+The current original software recovery package uses `CECS26KIT` version 2 and
+the version-2 manifest. Its optional replacement bootstrap must be enrolled and
+funded before the first export; the saved original package fixes its authority.
+Version-1 packages are not upgraded or decoded by the current reader. Preserve
+their original software and private evidence. Current local replacement uses
+an explicit S28-capacity enrollment and signed directory, with the existing
+authenticated migration, native replay and owner FENCE contracts. Recovery-only
+configuration projections omit ordinary provider WRITER capabilities.
+
 Preserve historical private wallets, keys, signing histories, exact outboxes,
 receipts and unresolved operations. Removing their executable support does not
 authorize deleting or rewriting them. Historical results apply to their original

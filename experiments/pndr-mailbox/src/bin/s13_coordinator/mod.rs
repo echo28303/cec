@@ -10,12 +10,33 @@ use m13::pndr_directory as directory;
 use pndr_mailbox::{migration as m13, migration::wire as aw, migration_client as mc};
 
 pub(super) struct OwnerContext {
+    admission_only: bool,
     original_kit: PathBuf,
     pair_path: PathBuf,
     arrangement: p::Id,
     admission_pair: p::Id,
     admission: [mc::Client; 2],
     pub(super) retention_until: u64,
+}
+/// Current-format callers reuse only the authenticated arrangement carrier.
+/// Their own owner worker owns encryption; the historical S13 owner kit path
+/// is deliberately unavailable through this context.
+pub(super) fn install_admission_context(
+    coordinator: &mut Coordinator,
+    arrangement: p::Id,
+    admission: [mc::Client; 2],
+    retention_until: u64,
+) -> Result<()> {
+    coordinator.s13 = Some(OwnerContext {
+        admission_only: true,
+        original_kit: PathBuf::new(),
+        pair_path: PathBuf::new(),
+        arrangement,
+        admission_pair: checked(coordinator.pair.identity())?,
+        admission,
+        retention_until,
+    });
+    Ok(())
 }
 struct S13 {
     coordinator: Coordinator,
@@ -277,6 +298,7 @@ fn capture(command: &mut std::process::Command, work: &Path, label: &str) -> Res
 }
 pub(super) fn owner(c: &mut Coordinator, role: u8, fields: &[u8]) -> Result<Vec<u8>> {
     let context = c.s13.as_ref().ok_or(Error::Denied)?;
+    l::need(!context.admission_only)?;
     let mut raw = Zeroizing::new(b"PNDRS13Y\x01".to_vec());
     raw.push(role);
     path_blob(&mut raw, &c.original)?;
@@ -1529,24 +1551,35 @@ impl S13 {
 }
 impl S13 {
     fn retain_associations(&self, dir: &Path, ordinals: std::ops::Range<usize>) -> Result<()> {
+        let mut receipts = Vec::new();
         for ordinal in ordinals {
             for domain in 0..2 {
-                let raw = l::read(
+                receipts.push(l::read(
                     &dir.join(format!("receipt-{domain}-{ordinal:02}")),
                     p::RECEIPT_LEN,
-                )?;
-                let mut body = Vec::new();
-                l::blob(&mut body, &raw)?;
-                for service in &self.coordinator.services {
-                    let slot = self
-                        .enrollment
-                        .domains
-                        .iter()
-                        .position(|d| d.service == *service.enrollment.pin.service())
-                        .ok_or(Error::Denied)?;
-                    l::need(self.maintenance[slot].call(13, &body)?.is_empty())?;
-                }
+                )?);
             }
+        }
+        if receipts.is_empty() {
+            return Ok(());
+        }
+        l::need(receipts.len() <= m13::RETAIN_ASSOCIATIONS_MAX_COUNT)?;
+        let mut body = (receipts.len() as u16).to_be_bytes().to_vec();
+        for raw in &receipts {
+            l::blob(&mut body, raw)?;
+        }
+        for service in &self.coordinator.services {
+            let slot = self
+                .enrollment
+                .domains
+                .iter()
+                .position(|d| d.service == *service.enrollment.pin.service())
+                .ok_or(Error::Denied)?;
+            l::need(
+                self.maintenance[slot]
+                    .call(m13::RETAIN_ASSOCIATIONS, &body)?
+                    .is_empty(),
+            )?;
         }
         Ok(())
     }
@@ -2327,6 +2360,7 @@ fn load(plan: &Path) -> Result<(S13, PathBuf)> {
     }
     let coordinator = Coordinator {
         s13: Some(OwnerContext {
+            admission_only: false,
             original_kit: kit.clone(),
             pair_path,
             arrangement: verified.arrangement_identity(),

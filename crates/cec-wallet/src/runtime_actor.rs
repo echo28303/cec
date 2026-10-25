@@ -529,6 +529,10 @@ fn reply(message: ActorMessage, response: RuntimeResponse) {
 enum LateReadKey {
     Status,
     #[cfg(feature = "pndr-send-candidate")]
+    Contact(String),
+    #[cfg(feature = "pndr-send-candidate")]
+    Quote(crate::pndr_api::Command),
+    #[cfg(feature = "pndr-send-candidate")]
     OutgoingQuery(String),
     #[cfg(feature = "pndr-send-candidate")]
     Discover(u16),
@@ -537,6 +541,14 @@ impl LateReadKey {
     fn command(command: &TypedRuntimeCommand) -> Option<Self> {
         match command {
             TypedRuntimeCommand::Status => Some(Self::Status),
+            #[cfg(feature = "pndr-send-candidate")]
+            TypedRuntimeCommand::ContactPayment {
+                operation: crate::pndr_api::Command::Contact { root_hex },
+            } if crate::pndr_api::hex_id(root_hex, 64) => Some(Self::Contact(root_hex.clone())),
+            #[cfg(feature = "pndr-send-candidate")]
+            TypedRuntimeCommand::ContactPayment {
+                operation: operation @ crate::pndr_api::Command::Quote { .. },
+            } if operation.valid() => Some(Self::Quote(operation.clone())),
             #[cfg(feature = "pndr-send-candidate")]
             TypedRuntimeCommand::ContactPayment {
                 operation: crate::pndr_api::Command::Query { command_id },
@@ -572,6 +584,35 @@ impl LateObservation {
                     return None;
                 }
                 expected.payload = Some(payload.clone());
+            }
+            #[cfg(feature = "pndr-send-candidate")]
+            LateReadKey::Contact(root) => {
+                use crate::pndr_api::{Command, Response};
+                let contact = response.contact_payment.as_ref()?;
+                if !matches!(contact, Response::Contact { .. })
+                    || !contact.valid_for(&Command::Contact {
+                        root_hex: root.clone(),
+                    })
+                {
+                    return None;
+                }
+                // This completed contact view is informational. Quote/Confirm
+                // still authenticate current policy at their own boundaries.
+                expected.contact_payment = Some(contact.clone());
+            }
+            #[cfg(feature = "pndr-send-candidate")]
+            LateReadKey::Quote(command) => {
+                use crate::pndr_api::{Command, Response};
+                let quote = response.contact_payment.as_ref()?;
+                if !matches!(command, Command::Quote { .. })
+                    || !matches!(quote, Response::Quote { .. })
+                    || !quote.valid_for(command)
+                {
+                    return None;
+                }
+                // Retain the exact informational quote, including its expiry.
+                // Confirmation independently rechecks current policy and time.
+                expected.contact_payment = Some(quote.clone());
             }
             #[cfg(feature = "pndr-send-candidate")]
             LateReadKey::Discover(limit) => {
@@ -1458,6 +1499,55 @@ mod late_read_tests {
         });
         response
     }
+    #[cfg(feature = "pndr-send-candidate")]
+    fn contact(root: &str, generation: u64) -> RuntimeResponse {
+        let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+        response.contact_payment = Some(crate::pndr_api::Response::Contact {
+            contact: crate::pndr_api::ContactView {
+                root_hex: root.into(),
+                label: format!("generation-{generation}"),
+                bundle_id_hex: "22".repeat(32),
+                policy_commitment_hex: "33".repeat(32),
+                bundle_generation: 1,
+                valid_until: 100,
+            },
+        });
+        response
+    }
+    #[cfg(feature = "pndr-send-candidate")]
+    fn quote(command: &crate::pndr_api::Command, generation: u64) -> RuntimeResponse {
+        use crate::pndr_api::{Command, Quote, Response, ServiceAllowance};
+        let Command::Quote {
+            root_hex,
+            amount,
+            memo,
+            request_id,
+        } = command
+        else {
+            panic!("LATE_QUOTE_FIXTURE_COMMAND");
+        };
+        let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+        response.contact_payment = Some(Response::Quote {
+            quote: Quote {
+                quote_id: "55".repeat(32),
+                root_hex: root_hex.clone(),
+                bundle_id_hex: "22".repeat(32),
+                policy_commitment_hex: "33".repeat(32),
+                network_hex: "66".repeat(32),
+                config_hex: "77".repeat(32),
+                profile_hex: "88".repeat(32),
+                genesis_hex: "99".repeat(32),
+                amount: *amount,
+                fee: 1,
+                total_debit: *amount + 1,
+                memo: memo.clone(),
+                request_id: request_id.clone(),
+                valid_until: 100 + generation,
+                service_allowance: ServiceAllowance::Covered,
+            },
+        });
+        response
+    }
     impl Backend for Model {
         type ProofJob = ();
         type NetworkJob = ();
@@ -1471,6 +1561,34 @@ mod late_read_tests {
             !self.busy && !self.job.load(Ordering::SeqCst)
         }
         fn execute(&mut self, request: RuntimeRequest) -> Result<RuntimeResponse, ActorError> {
+            #[cfg(feature = "pndr-send-candidate")]
+            if let TypedRuntimeCommand::ContactPayment {
+                operation: operation @ crate::pndr_api::Command::Quote { .. },
+            } = &request.command
+            {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if self.slow.swap(false, Ordering::SeqCst) {
+                    self.entered.try_send(()).map_err(|_| ActorError::Backend)?;
+                    self.release
+                        .recv_timeout(Duration::from_secs(5))
+                        .map_err(|_| ActorError::Backend)?;
+                }
+                return Ok(quote(operation, self.generation));
+            }
+            #[cfg(feature = "pndr-send-candidate")]
+            if let TypedRuntimeCommand::ContactPayment {
+                operation: crate::pndr_api::Command::Contact { root_hex },
+            } = &request.command
+            {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if self.slow.swap(false, Ordering::SeqCst) {
+                    self.entered.try_send(()).map_err(|_| ActorError::Backend)?;
+                    self.release
+                        .recv_timeout(Duration::from_secs(5))
+                        .map_err(|_| ActorError::Backend)?;
+                }
+                return Ok(contact(root_hex, self.generation));
+            }
             #[cfg(feature = "pndr-send-candidate")]
             if matches!(
                 &request.command,
@@ -1646,6 +1764,280 @@ mod late_read_tests {
         assert_eq!(calls.load(Ordering::SeqCst), 6);
         assert!(actor.shutdown().unwrap().result.is_ok());
         fs::remove_dir_all(root).unwrap();
+    }
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn actual_late_quote_preserves_exact_bytes_once_and_rejects_changed_request() {
+        use crate::pndr_api::Command;
+        let root = std::env::temp_dir().join(format!(
+            "cec-late-quote-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let socket = root.join("a.sock");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let slow = Arc::new(AtomicBool::new(true));
+        let turns = Arc::new(AtomicUsize::new(0));
+        let (entered, entered_rx) = mpsc::sync_channel(1);
+        let (release, release_rx) = mpsc::sync_channel(1);
+        let (applied, _) = mpsc::sync_channel(1);
+        let actor = RuntimeActor::start(
+            &socket,
+            Model {
+                calls: calls.clone(),
+                slow: slow.clone(),
+                turns: turns.clone(),
+                job: Arc::new(AtomicBool::new(false)),
+                busy: false,
+                generation: 0,
+                entered,
+                release: release_rx,
+                applied,
+                completed_discovery: None,
+                discovery_passes: Arc::new(AtomicUsize::new(0)),
+            },
+        )
+        .unwrap();
+        let request = Command::Quote {
+            root_hex: "11".repeat(32),
+            amount: 7,
+            memo: "exact quote request".into(),
+            request_id: Some("aa".repeat(32)),
+        };
+        let command = |operation| TypedRuntimeCommand::ContactPayment { operation };
+        let late = || {
+            slow.store(true, Ordering::SeqCst);
+            let socket = socket.clone();
+            let request = command(request.clone());
+            let call = thread::spawn(move || runtime_ipc::call(&socket, request).unwrap());
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(call.join().unwrap().status == ResponseStatus::Unknown);
+            let turn = turns.load(Ordering::SeqCst);
+            release.try_send(()).unwrap();
+            let end = Instant::now() + Duration::from_secs(5);
+            while turns.load(Ordering::SeqCst) <= turn {
+                assert!(Instant::now() < end);
+                thread::yield_now();
+            }
+        };
+        late();
+        let observed = runtime_ipc::call(&socket, command(request.clone())).unwrap();
+        assert!(
+            serde_json::to_vec(&observed).unwrap()
+                == serde_json::to_vec(&quote(&request, 0)).unwrap()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        runtime_ipc::call(&socket, command(request.clone())).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        late();
+        let mut changed = request.clone();
+        if let Command::Quote { memo, .. } = &mut changed {
+            *memo = "different quote request".into();
+        }
+        let observed = runtime_ipc::call(&socket, command(changed.clone())).unwrap();
+        assert!(observed.contact_payment.unwrap().valid_for(&changed));
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        runtime_ipc::call(&socket, command(request)).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+        assert!(actor.shutdown().unwrap().result.is_ok());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn late_quote_requires_full_request_and_exact_payload_and_never_confirm() {
+        use crate::pndr_api::{Command, Response};
+        let request = Command::Quote {
+            root_hex: "11".repeat(32),
+            amount: 7,
+            memo: "exact quote request".into(),
+            request_id: Some("aa".repeat(32)),
+        };
+        let key =
+            |operation| LateReadKey::command(&TypedRuntimeCommand::ContactPayment { operation });
+        for field in 0..4 {
+            let mut changed = request.clone();
+            if let Command::Quote {
+                root_hex,
+                amount,
+                memo,
+                request_id,
+            } = &mut changed
+            {
+                match field {
+                    0 => *root_hex = "44".repeat(32),
+                    1 => *amount += 1,
+                    2 => *memo = "different quote request".into(),
+                    3 => *request_id = None,
+                    _ => unreachable!(),
+                }
+            }
+            assert!(key(request.clone()) != key(changed.clone()));
+            assert!(
+                LateObservation::capture(LateReadKey::Quote(changed), quote(&request, 0)).is_none()
+            );
+        }
+        let mut response = quote(&request, 0);
+        response.payload = status(0).payload;
+        assert!(LateObservation::capture(LateReadKey::Quote(request.clone()), response).is_none());
+        let mut response = quote(&request, 0);
+        response.status = ResponseStatus::Accepted;
+        assert!(LateObservation::capture(LateReadKey::Quote(request.clone()), response).is_none());
+        let Some(Response::Quote { quote: data }) = quote(&request, 0).contact_payment else {
+            panic!("LATE_QUOTE_FIXTURE_PAYLOAD");
+        };
+        let confirm = Command::Confirm {
+            command_id: "bb".repeat(16),
+            quote: data,
+        };
+        assert!(key(confirm.clone()).is_none());
+        assert!(
+            LateObservation::capture(LateReadKey::Quote(confirm), quote(&request, 0)).is_none()
+        );
+        assert!(
+            key(Command::VerifyContact {
+                root_hex: "11".repeat(32),
+                label: "contact".into(),
+                history_b64: vec!["AQ==".into()]
+            })
+            .is_none()
+        );
+    }
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn actual_late_contact_is_exact_root_once_and_invalidated_by_command_and_worker() {
+        let root = std::env::temp_dir().join(format!(
+            "cec-late-contact-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let socket = root.join("a.sock");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let slow = Arc::new(AtomicBool::new(true));
+        let turns = Arc::new(AtomicUsize::new(0));
+        let job = Arc::new(AtomicBool::new(false));
+        let (entered, entered_rx) = mpsc::sync_channel(1);
+        let (release, release_rx) = mpsc::sync_channel(1);
+        let (applied, applied_rx) = mpsc::sync_channel(1);
+        let actor = RuntimeActor::start(
+            &socket,
+            Model {
+                calls: calls.clone(),
+                slow: slow.clone(),
+                turns: turns.clone(),
+                job: job.clone(),
+                busy: false,
+                generation: 0,
+                entered,
+                release: release_rx,
+                applied,
+                completed_discovery: None,
+                discovery_passes: Arc::new(AtomicUsize::new(0)),
+            },
+        )
+        .unwrap();
+        let command = |root_hex: String| TypedRuntimeCommand::ContactPayment {
+            operation: crate::pndr_api::Command::Contact { root_hex },
+        };
+        let first = "11".repeat(32);
+        let other = "44".repeat(32);
+        let late = || {
+            slow.store(true, Ordering::SeqCst);
+            let socket = socket.clone();
+            let request = command(first.clone());
+            let call = thread::spawn(move || runtime_ipc::call(&socket, request).unwrap());
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            // Lose the real finite IPC reply before releasing actual execution.
+            assert!(call.join().unwrap().status == ResponseStatus::Unknown);
+            let turn = turns.load(Ordering::SeqCst);
+            release.try_send(()).unwrap();
+            let end = Instant::now() + Duration::from_secs(5);
+            while turns.load(Ordering::SeqCst) <= turn {
+                assert!(Instant::now() < end);
+                thread::yield_now();
+            }
+        };
+        late();
+        let observed = runtime_ipc::call(&socket, command(first.clone())).unwrap();
+        assert!(
+            serde_json::to_vec(&observed).unwrap()
+                == serde_json::to_vec(&contact(&first, 0)).unwrap()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        runtime_ipc::call(&socket, command(first.clone())).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        late();
+        let observed = runtime_ipc::call(&socket, command(other.clone())).unwrap();
+        assert!(
+            observed
+                .contact_payment
+                .unwrap()
+                .valid_for(&crate::pndr_api::Command::Contact { root_hex: other })
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        runtime_ipc::call(&socket, command(first.clone())).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+
+        late();
+        runtime_ipc::call(&socket, TypedRuntimeCommand::Resume).unwrap();
+        let observed = runtime_ipc::call(&socket, command(first.clone())).unwrap();
+        assert!(
+            serde_json::to_vec(&observed).unwrap()
+                == serde_json::to_vec(&contact(&first, 1)).unwrap()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 7);
+
+        late();
+        job.store(true, Ordering::SeqCst);
+        applied_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let observed = runtime_ipc::call(&socket, command(first.clone())).unwrap();
+        assert!(
+            serde_json::to_vec(&observed).unwrap()
+                == serde_json::to_vec(&contact(&first, 2)).unwrap()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 9);
+        assert!(actor.shutdown().unwrap().result.is_ok());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn late_contact_rejects_wrong_root_status_payload_and_mutating_verification() {
+        use crate::pndr_api::Command;
+        let root = "11".repeat(32);
+        assert!(
+            LateObservation::capture(
+                LateReadKey::Contact(root.clone()),
+                contact(&"44".repeat(32), 0)
+            )
+            .is_none()
+        );
+        let mut response = contact(&root, 0);
+        response.status = ResponseStatus::Accepted;
+        assert!(LateObservation::capture(LateReadKey::Contact(root.clone()), response).is_none());
+        let mut response = contact(&root, 0);
+        response.payload = status(0).payload;
+        assert!(LateObservation::capture(LateReadKey::Contact(root.clone()), response).is_none());
+        let mut response = contact(&root, 0);
+        response.contact_payment = Some(crate::pndr_api::Response::Dismissed);
+        assert!(LateObservation::capture(LateReadKey::Contact(root.clone()), response).is_none());
+        assert!(
+            LateReadKey::command(&TypedRuntimeCommand::ContactPayment {
+                operation: Command::VerifyContact {
+                    root_hex: root,
+                    label: "contact".into(),
+                    history_b64: vec!["AQ==".into()]
+                },
+            })
+            .is_none()
+        );
     }
     #[cfg(feature = "pndr-send-candidate")]
     #[test]

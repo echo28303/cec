@@ -97,6 +97,17 @@ fn remaining(deadline: Instant) -> std::io::Result<Duration> {
         .ok_or_else(|| std::io::ErrorKind::TimedOut.into())
 }
 
+fn s28_request_budget(op: u8) -> Duration {
+    // Unscoped publication reads the complete finite retained workload. Keep
+    // every explicitly parented caller's original 120s admission unchanged.
+    // This reply watchdog extends no service lifetime or financial validity.
+    Duration::from_secs(if op == 3 && current_request_deadline().is_none() {
+        600
+    } else {
+        120
+    })
+}
+
 fn admitted_deadline(budget: Duration) -> Result<Instant> {
     let deadline = Instant::now()
         .checked_add(budget)
@@ -362,7 +373,7 @@ impl UnixTransport {
             } else {
                 self.capacity.max_body()
             };
-            let deadline = admitted_deadline(Duration::from_secs(120))?;
+            let deadline = admitted_deadline(s28_request_budget(op))?;
             let stream = connect_owner_nonblocking(&self.endpoint)?;
             return selected_exchange_bounded(stream, op, body, deadline, maximum);
         }
@@ -1095,6 +1106,41 @@ mod tests {
             assert_eq!(current_request_deadline(), Some(short));
             assert_eq!(admitted_deadline(budget), Err(Error::Unavailable));
         }
+    }
+    #[test]
+    fn s28_unscoped_publication_budget_preserves_explicit_parent_allowance() {
+        assert!(current_request_deadline().is_none());
+        let budget = s28_request_budget(3);
+        assert_eq!(budget, Duration::from_secs(600));
+        for op in 0..=u8::MAX {
+            if op != 3 {
+                assert_eq!(s28_request_budget(op), Duration::from_secs(120));
+            }
+        }
+        let now = Instant::now();
+        {
+            let _short = request_deadline_scope(now + Duration::from_secs(119));
+            assert_eq!(s28_request_budget(3), Duration::from_secs(120));
+            assert_eq!(
+                admitted_deadline(s28_request_budget(3)),
+                Err(Error::Unavailable)
+            );
+        }
+        {
+            let _parent = request_deadline_scope(now + Duration::from_secs(121));
+            assert_eq!(s28_request_budget(3), Duration::from_secs(120));
+            assert!(admitted_deadline(s28_request_budget(3)).is_ok());
+            let short = now + Duration::from_secs(119);
+            let _short = request_deadline_scope(short);
+            let _cannot_widen = request_deadline_scope(now + Duration::from_secs(3300));
+            assert_eq!(current_request_deadline(), Some(short));
+            assert_eq!(
+                admitted_deadline(s28_request_budget(3)),
+                Err(Error::Unavailable)
+            );
+        }
+        assert!(current_request_deadline().is_none());
+        assert_eq!(s28_request_budget(3), budget);
     }
     #[test]
     fn s23_retained_financial_budget_is_exact_and_requires_full_parent() {

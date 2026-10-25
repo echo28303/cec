@@ -565,9 +565,39 @@ impl SocketProtectionSource {
         clock: std::path::PathBuf,
         until: u64,
     ) -> Result<Self> {
-        let (_, recipient_refs, sender_refs) = enrollment_context(original_enrollment)?;
+        Self::enrolled_selected(
+            endpoint,
+            original_enrollment,
+            original_enrollment,
+            obligation,
+            archive,
+            clock,
+            until,
+        )
+    }
+
+    /// The caller authenticates the selected catalog association through the
+    /// original replacement enrollment and AnchorProof before reaching here.
+    /// Original contact references survive replacement; current protection is
+    /// still established by fresh challenges to both selected providers.
+    pub(crate) fn enrolled_selected(
+        endpoint: std::path::PathBuf,
+        selected_enrollment: &[u8],
+        original_enrollment: &[u8],
+        obligation: Obligation,
+        archive: crate::wallet_store::pndr_recovery::CheckedSenderArchive,
+        clock: std::path::PathBuf,
+        until: u64,
+    ) -> Result<Self> {
+        let (original_pair, recipient_refs, sender_refs) = enrollment_context(original_enrollment)?;
+        let (selected_pair, _, _) = enrollment_context(selected_enrollment)?;
+        if selected_pair.original != original_pair.original
+            || selected_pair.capacity != original_pair.capacity
+        {
+            return Err(Error::Domain);
+        }
         let mut r = EvidenceReader {
-            bytes: original_enrollment,
+            bytes: selected_enrollment,
             at: 0,
         };
         r.tag(b"PNDRS17EN\x01")?;
@@ -819,6 +849,21 @@ pub(crate) fn coordinator_request_for_capacity(
     capacity: Capacity,
 ) -> Result<Vec<u8>> {
     use std::os::unix::net::UnixStream;
+    if matches!(op, 40..=42)
+        && (capacity != Capacity::S28LocalV1
+            || match op {
+                40 | 42 => !body.is_empty(),
+                // Native binding, arrangement, writer epoch, session and
+                // publication: the existing exact selected-owner FENCE input.
+                41 => {
+                    body.len()
+                        != cec_core::pndr_publication::NATIVE_BINDING_BYTES + 32 + 8 + 32 + 32
+                }
+                _ => unreachable!(),
+            })
+    {
+        return Err(Error::Incomplete);
+    }
     cec_abci::pndr_transport::UnixTransport::new(endpoint).map_err(|_| Error::Authority)?;
     if capacity == Capacity::S28LocalV1 {
         crate::wallet_store::pndr_recovery::verify_s28_endpoint_authority(endpoint)
@@ -840,6 +885,19 @@ pub(crate) fn coordinator_request_for_capacity(
         let stream = cec_abci::pndr_transport::connect_owner_nonblocking(endpoint)
             .map_err(|_| Error::Authority)?;
         coordinator_admit_budget(budget)?;
+        coordinator_exchange_with_deadline(stream, op, body, capacity, budget, true)
+    } else if matches!(op, 40..=42) {
+        let budget = coordinator_parent_deadline()
+            .map(|deadline| {
+                deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .min(timeout)
+            })
+            .unwrap_or(timeout);
+        if budget.is_zero() {
+            return Err(Error::Authority);
+        }
+        let stream = UnixStream::connect(endpoint).map_err(|_| Error::Authority)?;
         coordinator_exchange_with_deadline(stream, op, body, capacity, budget, true)
     } else {
         let stream = UnixStream::connect(endpoint).map_err(|_| Error::Authority)?;
@@ -931,7 +989,7 @@ fn coordinator_timeout(op: u8, capacity: Capacity) -> std::time::Duration {
     // Keep the established native-publication budget; legacy stays unchanged.
     std::time::Duration::from_secs(
         if matches!(capacity, Capacity::S18LabV1 | Capacity::S28LocalV1)
-            && matches!(op, 18 | 21 | 32 | 34)
+            && (matches!(op, 18 | 21 | 32 | 34) || capacity == Capacity::S28LocalV1 && op == 40)
         {
             600
         } else {
@@ -1036,7 +1094,17 @@ fn coordinator_exchange_with_deadline(
     let n = usize::try_from(u64::from_be_bytes(len)).map_err(|_| Error::Authority)?;
     // Includes both domains, recipient objects, sender closure, and bounded catalog/set metadata.
     let response_limit = if capacity == Capacity::S28LocalV1 {
-        S28Local::MAX_INVENTORY_BYTES
+        match op {
+            // Five authenticated namespace proofs and exact selected service
+            // enrollment; no archive/catalog object inventory in this reply.
+            42 => (5 * (cec_core::pndr_arrangement::MAX_PROOF_BYTES + 4 + 4 + 32) + 16_384 + 128)
+                .min(S28Local::MAX_INVENTORY_BYTES),
+            // The FENCE reply is one ordinary complete publication certificate.
+            41 => capacity.max_body(),
+            // op40 carries the original complete archive inventory in addition
+            // to its scope proofs, under the already admitted inventory bound.
+            _ => S28Local::MAX_INVENTORY_BYTES,
+        }
     } else {
         (2 * (3 + capacity.max_members()) * (65536 + 144)
             + 4 * (4096 + 256 * 1623 + capacity.max_sets() * 3130))

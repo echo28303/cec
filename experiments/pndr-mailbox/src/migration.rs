@@ -30,7 +30,8 @@ pub const CAP_LEN: usize = CAP_BODY + 64;
 pub const HEADER: usize = 9 + 1 + CAP_LEN + 32 + 4;
 pub const MAX_BODY: usize = 2 * wire::MAX_PROOF_BYTES + wire::MAX_WIRE_BYTES + 16384;
 pub const MAX_FRAME: usize = HEADER + MAX_BODY;
-pub const MAX_METADATA: usize = 4 * 1024 * 1024;
+pub const LEGACY_MAX_METADATA: usize = 4 * 1024 * 1024;
+pub const MAX_METADATA: usize = publication::wire::S28Local::METADATA_BYTES;
 pub const MAX_ROWS: usize = 4096;
 /// Sixteen phase rows: envelope, intent, proof binding, RESERVED intent/result,
 /// frozen package/record, READY intent/result/translation, SELECTED, ACK
@@ -51,10 +52,59 @@ pub fn finite_import_maximum() -> wire::Counts {
         objects: FINITE_IMPORT_OBJECTS,
         bytes: FINITE_IMPORT_BYTES,
         records: FINITE_IMPORT_RECORDS,
-        metadata_bytes: MAX_METADATA as u64,
+        metadata_bytes: LEGACY_MAX_METADATA as u64,
         completion_objects: FINITE_COMPLETION_OBJECTS,
         completion_bytes: FINITE_COMPLETION_BYTES,
     }
+}
+
+/// Bounded S30 adapter: complete current archives and their dependencies must
+/// fit this explicit pre-loss funded promise; excess is refused, never cropped.
+pub fn finite_import_maximum_for_capacity(capacity: publication::wire::Capacity) -> wire::Counts {
+    if capacity != publication::wire::Capacity::S28LocalV1 {
+        return finite_import_maximum();
+    }
+    wire::Counts {
+        objects: wire::MAX_OBJECTS - FINITE_COMPLETION_OBJECTS,
+        bytes: 128 * 1024 * 1024,
+        metadata_bytes: 64 * 1024 * 1024,
+        ..finite_import_maximum()
+    }
+}
+pub fn native_quiescent_import_maximum_for_capacity(
+    capacity: publication::wire::Capacity,
+) -> wire::Counts {
+    if capacity != publication::wire::Capacity::S28LocalV1 {
+        return native_quiescent_import_maximum();
+    }
+    wire::Counts {
+        completion_objects: 0,
+        completion_bytes: 0,
+        ..finite_import_maximum_for_capacity(capacity)
+    }
+}
+pub const fn migration_metadata_bytes(capacity: publication::wire::Capacity) -> u64 {
+    match capacity {
+        publication::wire::Capacity::S28LocalV1 => {
+            publication::wire::S28Local::METADATA_BYTES as u64
+        }
+        _ => FINITE_METADATA_BYTES as u64,
+    }
+}
+// Bound the next selected proof from the complete current proof and both finite
+// transition tables. This reserves actual closure growth rather than allocating
+// the theoretical largest publication history for every small local operation.
+fn migration_control_bytes(proof: &wire::AnchorProof) -> Result<u64> {
+    if proof.enrollment.capacity != publication::wire::Capacity::S28LocalV1 {
+        return Ok((FINITE_METADATA_BYTES - LEGACY_MAX_METADATA) as u64);
+    }
+    let selected_proof =
+        check(proof.encode())?.len() as u64 + 2 * wire::MAX_WIRE_BYTES as u64 + 16384;
+    Ok(9 * selected_proof
+        + 6 * wire::MAX_WIRE_BYTES as u64
+        + 2 * (wire::MAX_TRANSLATIONS as u64 * 638 + 13)
+        + MAX_ROWS as u64 * 64
+        + 8 * (35 + 387))
 }
 
 /// Closed native payloads use the existing funded budget without reserving
@@ -74,10 +124,10 @@ pub fn native_quiescent_import_maximum() -> wire::Counts {
 /// packages, two departing-copy packages (old and selected proofs), incoming
 /// metadata, two translation tables and bounded row overhead.
 /// Existing object limits remain unchanged.
-pub const FINITE_METADATA_BYTES: usize = 3 * (wire::MAX_PROOF_BYTES + 12)
-    + 2 * (wire::MAX_PROOF_BYTES + wire::MAX_WIRE_BYTES + 16384)
-    + 2 * (2 * wire::MAX_PROOF_BYTES + wire::MAX_WIRE_BYTES + 16384)
-    + MAX_METADATA
+pub const FINITE_METADATA_BYTES: usize = 3 * (wire::LEGACY_MAX_PROOF_BYTES + 12)
+    + 2 * (wire::LEGACY_MAX_PROOF_BYTES + wire::MAX_WIRE_BYTES + 16384)
+    + 2 * (2 * wire::LEGACY_MAX_PROOF_BYTES + wire::MAX_WIRE_BYTES + 16384)
+    + LEGACY_MAX_METADATA
     + 2 * (1024 * 638 + 13)
     + MAX_ROWS * 64
     // At most seven signing intents per service: target RESERVED/READY/ACK
@@ -339,9 +389,15 @@ pub struct MigrationProfile {
     pub metadata_records: u64,
 }
 impl MigrationProfile {
-    fn validate(self) -> Result<()> {
+    pub fn for_capacity(capacity: publication::wire::Capacity) -> Self {
+        Self {
+            metadata_bytes: migration_metadata_bytes(capacity),
+            metadata_records: MAX_ROWS as u64,
+        }
+    }
+    fn validate(self, capacity: publication::wire::Capacity) -> Result<()> {
         if self.metadata_bytes == 0
-            || self.metadata_bytes > FINITE_METADATA_BYTES as u64
+            || self.metadata_bytes > migration_metadata_bytes(capacity)
             || self.metadata_records == 0
             || self.metadata_records > MAX_ROWS as u64
         {
@@ -368,7 +424,7 @@ impl Configuration {
             metadata_bytes: reader.u64()?,
             metadata_records: reader.u64()?,
         };
-        profile.validate()?;
+        profile.validate(enrollment.capacity)?;
         let credentials = MigrationCredentials::parse(reader.blob(2048)?, pin)?;
         reader.end()?;
         if slot > 3
@@ -391,12 +447,14 @@ impl Configuration {
 #[derive(Clone)]
 pub struct MigrationPublicationContext {
     pub arrangement: Id,
+    pub arrangement_generation: u64,
     pub pair: publication::wire::Pair,
     pub domain: usize,
     pub head: Id,
     pub generation: u64,
     pub session: Id,
     pub anchor: Id,
+    pub floors: [pndr_terminal::TerminalFloor; 2],
     pub ready: bool,
 }
 impl Store {
@@ -404,9 +462,17 @@ impl Store {
         Ok(self.migration_config()?.is_some())
     }
     fn migration_config(&self) -> Result<Option<Configuration>> {
-        self.read(CONFIG, 20000)?
+        let config = self
+            .read(CONFIG, 20000)?
             .map(|raw| Configuration::decode(&raw, &self.pin()))
-            .transpose()
+            .transpose()?;
+        if config
+            .as_ref()
+            .is_some_and(|c| c.enrollment.capacity != self.config.capacity)
+        {
+            return Err(Error::IntegrityFailure);
+        }
+        Ok(config)
     }
     /// Owner-local initial registration. All four domains must already exist.
     /// There is no wire enrollment or signer-key import endpoint.
@@ -416,11 +482,12 @@ impl Store {
         slot: u8,
         profile: MigrationProfile,
     ) -> Result<MigrationCredentials> {
-        profile.validate()?;
+        profile.validate(enrollment.capacity)?;
         let _guard = self.write.lock().map_err(|_| Error::StorageUnavailable)?;
         self.guarded((|| {
             self.audit_inner()?;
             if slot > 3
+                || enrollment.capacity != self.config.capacity
                 || enrollment.domains[slot as usize].key != *self.pin().public_key()
                 || enrollment.domains[slot as usize].enrollment
                     != self.enrollment12()?.identity(&self.metrics)
@@ -616,8 +683,10 @@ impl Store {
         if lengths.len() as u64 > config.profile.metadata_records
             || metadata > config.profile.metadata_bytes
             || snapshots
-                > 2 * (wire::MAX_DATA_BYTES + wire::MAX_METADATA_BYTES) + (2 * MAX_ROWS * 35) as u64
-            || staging > wire::MAX_DATA_BYTES + (256 * 35) as u64
+                > 2 * (wire::max_data_bytes(config.enrollment.capacity)
+                    + wire::max_metadata_bytes(config.enrollment.capacity))
+                    + (2 * MAX_ROWS * 35) as u64
+            || staging > wire::max_data_bytes(config.enrollment.capacity) + (256 * 35) as u64
         {
             return Err(Error::Busy);
         }
@@ -632,7 +701,9 @@ impl Store {
         }
     }
     pub(super) fn migration_key(&self, key: &[u8], value: &[u8]) -> bool {
-        key.starts_with(b"m\x01") && key.len() <= 100 && value.len() <= FINITE_METADATA_BYTES
+        key.starts_with(b"m\x01")
+            && key.len() <= 100
+            && value.len() <= migration_metadata_bytes(self.config.capacity) as usize
     }
     pub(super) fn migration_check_original_write(&self) -> Result<()> {
         if self.migration_has_barrier()? {
@@ -671,7 +742,10 @@ fn counts_bytes(counts: wire::Counts) -> Vec<u8> {
     .flat_map(u64::to_be_bytes)
     .collect()
 }
-fn read_counts(reader: &mut Reader<'_>) -> Result<wire::Counts> {
+fn read_counts(
+    reader: &mut Reader<'_>,
+    capacity: publication::wire::Capacity,
+) -> Result<wire::Counts> {
     let counts = wire::Counts {
         objects: reader.u64()?,
         bytes: reader.u64()?,
@@ -680,7 +754,7 @@ fn read_counts(reader: &mut Reader<'_>) -> Result<wire::Counts> {
         completion_objects: reader.u64()?,
         completion_bytes: reader.u64()?,
     };
-    check(counts.validate())?;
+    check(counts.validate_for_capacity(capacity))?;
     Ok(counts)
 }
 fn record_fields(
@@ -761,7 +835,10 @@ impl FrozenPackage {
         let mut out = b"PNDRM13F\x01".to_vec();
         for raw in [
             check(self.intent.encode())?,
-            check(self.inventory.encode())?,
+            check(
+                self.inventory
+                    .encode_for_capacity(self.anchor_proof.enrollment.capacity),
+            )?,
             self.reservation.bytes().to_vec(),
             self.freeze.bytes().to_vec(),
             check(self.anchor_proof.encode())?,
@@ -776,7 +853,10 @@ impl FrozenPackage {
             return Err(Error::Invalid);
         }
         let intent = check(wire::MigrationIntent::parse(reader.blob(4096)?))?;
-        let inventory = check(wire::Inventory::parse(reader.blob(wire::MAX_WIRE_BYTES)?))?;
+        let inventory = check(wire::Inventory::parse_for_capacity(
+            reader.blob(wire::MAX_WIRE_BYTES)?,
+            enrollment.capacity,
+        ))?;
         let reservation = check(wire::Record::parse(reader.blob(512)?, enrollment))?;
         let freeze = check(wire::Record::parse(reader.blob(512)?, enrollment))?;
         let anchor_proof = check(wire::AnchorProof::parse(
@@ -815,8 +895,8 @@ impl FrozenPackage {
             || f.old != r.old
             || f.new != r.new
             || f.reservation != self.reservation.identity()
-            || f.inventory != check(self.inventory.commitment())?
-            || f.counts != check(self.inventory.counts())?
+            || f.inventory != check(self.inventory.commitment_for_capacity(enrollment.capacity))?
+            || f.counts != check(self.inventory.counts_for_capacity(enrollment.capacity))?
             || !r.counts.covers(f.counts)
             || self.inventory.source != self.intent.survivor
             || r.retention_until < self.intent.retention_until
@@ -827,7 +907,7 @@ impl FrozenPackage {
         Ok(())
     }
 }
-fn presign_fields(raw: &[u8]) -> Result<wire::RecordFields> {
+fn presign_fields(raw: &[u8], capacity: publication::wire::Capacity) -> Result<wire::RecordFields> {
     let mut r = Reader::new(raw);
     if r.take(9)? != b"PNDRS13R\x01" {
         return Err(Error::IntegrityFailure);
@@ -846,10 +926,10 @@ fn presign_fields(raw: &[u8]) -> Result<wire::RecordFields> {
         ready: r.id()?,
         selection: r.id()?,
         retention_until: r.u64()?,
-        counts: read_counts(&mut r)?,
+        counts: read_counts(&mut r, capacity)?,
     };
     r.end()?;
-    if check(fields.body())? != raw {
+    if check(fields.body_for_capacity(capacity))? != raw {
         return Err(Error::IntegrityFailure);
     }
     Ok(fields)
@@ -918,7 +998,7 @@ impl Store {
         let config = self.migration_config()?.ok_or(Error::Denied)?;
         // Smaller profiles may enroll/discover, but cannot promise the complete
         // finite proof/package/import/retirement closure and future byte growth.
-        if config.profile.metadata_bytes != FINITE_METADATA_BYTES as u64 {
+        if config.profile.metadata_bytes != migration_metadata_bytes(config.enrollment.capacity) {
             return Err(Error::Busy);
         }
 
@@ -991,7 +1071,7 @@ impl Store {
         let mut key_body = vec![operation];
         key_body.extend(scope);
         let key = mk(44, &wire::digest(&key_body));
-        let body = check(fields.body())?;
+        let body = check(fields.body_for_capacity(config.enrollment.capacity))?;
         if let Some(saved) = self.read(&key, 387)? {
             if saved != body {
                 return Err(Error::ImmutableConflict);
@@ -1144,12 +1224,14 @@ impl Store {
             .ok_or(Error::Denied)?;
         Ok(MigrationPublicationContext {
             arrangement,
+            arrangement_generation: anchor.arrangement_generation(),
             pair,
             domain,
             head: anchor.native_head(),
             generation: anchor.writer_generation(),
             session: anchor.session(),
             anchor: anchor.publication(),
+            floors: anchor.floors(),
             ready: !self.migration_frozen_current_without_anchor(arrangement)?
                 && self.clock.seconds()? < config.enrollment.retention_until,
         })
@@ -1198,7 +1280,7 @@ impl Store {
             self.authorize13(cap, true)?;
             let config = self.migration_config()?.ok_or(Error::Denied)?;
             check(intent.verify(&config.enrollment))?;
-            check(maximum.validate())?;
+            check(maximum.validate_for_capacity(self.config.capacity))?;
             let id = check(intent.identity())?;
             let proof_id = wire::digest(&check(proof.encode())?);
             if let Some(raw) = self.read(&mk(11, &id), 512)? {
@@ -1217,7 +1299,7 @@ impl Store {
                 return Err(Error::Denied);
             }
             let fields = record_fields(intent, wire::RESERVED, config.slot, ZERO, maximum)?;
-            let body = check(fields.body())?;
+            let body = check(fields.body_for_capacity(config.enrollment.capacity))?;
             let pending = self.read(&mk(45, &id), 387)?;
             if pending.is_none() {
                 self.check_host_admission_disk()?;
@@ -1240,7 +1322,7 @@ impl Store {
             }
             let control_bound = maximum
                 .metadata_bytes
-                .checked_add((FINITE_METADATA_BYTES - MAX_METADATA) as u64)
+                .checked_add(migration_control_bytes(proof)?)
                 .ok_or(Error::Invalid)?;
             if control_bound > config.profile.metadata_bytes {
                 return Err(Error::Busy);
@@ -1346,7 +1428,7 @@ impl Store {
             let id = record.fields().intent;
             if self.read(&mk(20, &id), 512)?.is_some() {
                 let package = self.migration_package(&id, &config)?;
-                let counts = check(package.inventory.counts())?;
+                let counts = check(package.inventory.counts_for_capacity(self.config.capacity))?;
                 total.0 = total
                     .0
                     .checked_add(counts.completion_objects)
@@ -1389,7 +1471,10 @@ impl Store {
                 .key()
                 .is_some_and(|key| key.starts_with(b"m\x01\x2d"))
         {
-            let fields = presign_fields(pending.value().ok_or(Error::IntegrityFailure)?)?;
+            let fields = presign_fields(
+                pending.value().ok_or(Error::IntegrityFailure)?,
+                self.config.capacity,
+            )?;
             if self.read(&mk(11, &fields.intent), 512)?.is_none() {
                 total.0 = total
                     .0
@@ -1508,7 +1593,7 @@ impl Store {
             }
             let value = normalized.get(key).map(Vec::as_slice).unwrap_or(stored);
             if key == own_presign {
-                let fields = presign_fields(value)?;
+                let fields = presign_fields(value, self.config.capacity)?;
                 if fields.kind != wire::FROZEN
                     || fields.actor != config.slot
                     || fields.enrollment != check(config.enrollment.identity())?
@@ -1713,7 +1798,7 @@ impl Store {
                     FreezeStage::PreflightInventory,
                     self.migration_inventory(&config, &anchor, (intent, FREEZE)),
                 )?;
-                let initial = check(preflight.counts())?;
+                let initial = check(preflight.counts_for_capacity(self.config.capacity))?;
                 // Exact serialized upper bounds: O/I/R/catalog descriptors per
                 // admitted completion, and singleton P/C/M protection metadata.
                 // These finite reservations are checked before the irreversible CAS.
@@ -1783,9 +1868,13 @@ impl Store {
             )?;
             freeze_stage(
                 FreezeStage::FinalEligibility,
-                self.migration_eligible(intent, check(inventory.counts())?, proof),
+                self.migration_eligible(
+                    intent,
+                    check(inventory.counts_for_capacity(self.config.capacity))?,
+                    proof,
+                ),
             )?;
-            let counts = check(inventory.counts())?;
+            let counts = check(inventory.counts_for_capacity(self.config.capacity))?;
             if !fields.counts.covers(counts) {
                 return freeze_envelope_failure(FreezeStage::FinalEnvelope, fields.counts, counts);
             }
@@ -1793,7 +1882,7 @@ impl Store {
                 intent,
                 wire::FROZEN,
                 config.slot,
-                check(inventory.commitment())?,
+                check(inventory.commitment_for_capacity(self.config.capacity))?,
                 counts,
             )?;
             fields.reservation = reserved.identity();
@@ -1980,7 +2069,7 @@ impl Store {
                 return Ok(receipt);
             }
             let staging = mk(26, &object_key(&intent, &object));
-            if let Some(saved) = self.read(&staging, MAX_OBJECT)? {
+            if let Some(saved) = self.read(&staging, self.config.capacity.max_object())? {
                 if saved != bytes {
                     return Err(Error::ImmutableConflict);
                 }
@@ -2063,7 +2152,7 @@ impl Store {
                 if self
                     .read(
                         &super::key(b'O', &[&self.config.namespace, &entry.key]),
-                        MAX_OBJECT,
+                        self.config.capacity.max_object(),
                     )?
                     .is_none()
                 {
@@ -2117,8 +2206,12 @@ impl Store {
                 &package.intent,
                 wire::READY,
                 config.slot,
-                check(package.inventory.commitment())?,
-                check(package.inventory.counts())?,
+                check(
+                    package
+                        .inventory
+                        .commitment_for_capacity(self.config.capacity),
+                )?,
+                check(package.inventory.counts_for_capacity(self.config.capacity))?,
             )?;
             fields.reservation = package.reservation.identity();
             fields.freeze = package.freeze.identity();
@@ -2163,8 +2256,13 @@ impl Store {
                 || f.new != check(package.intent.new.identity())?
                 || f.ready != ZERO
                 || f.selection != ZERO
-                || f.inventory != check(package.inventory.commitment())?
-                || f.counts != check(package.inventory.counts())?
+                || f.inventory
+                    != check(
+                        package
+                            .inventory
+                            .commitment_for_capacity(self.config.capacity),
+                    )?
+                || f.counts != check(package.inventory.counts_for_capacity(self.config.capacity))?
                 || f.reservation != package.reservation.identity()
                 || f.freeze != package.freeze.identity()
                 || f.mappings != check(translation.identity())?
@@ -2336,9 +2434,15 @@ impl Store {
                     return Err(Error::Denied);
                 }
                 let package = self.migration_package(&id, &config)?;
-                if check(package.inventory.commitment())?
-                    != check(transition.inventory.commitment())?
-                {
+                if check(
+                    package
+                        .inventory
+                        .commitment_for_capacity(self.config.capacity),
+                )? != check(
+                    transition
+                        .inventory
+                        .commitment_for_capacity(self.config.capacity),
+                )? {
                     return Err(Error::Denied);
                 }
             }
@@ -2514,7 +2618,7 @@ impl Store {
                     }
                 }
                 15 | 25 | 26 => {
-                    if value.len() > MAX_METADATA {
+                    if value.len() > wire::max_metadata_bytes(config.enrollment.capacity) as usize {
                         return Err(Error::IntegrityFailure);
                     }
                 }
@@ -2575,7 +2679,7 @@ impl Store {
                     RowEnvelope::parse(value)?;
                 }
                 44 | 45 => {
-                    let fields = presign_fields(value)?;
+                    let fields = presign_fields(value, self.config.capacity)?;
                     if key.len() != 35
                         || fields.enrollment != check(config.enrollment.identity())?
                         || fields.actor != config.slot
@@ -2811,7 +2915,7 @@ impl Store {
             }
             RESERVE_IMPORT => {
                 let intent = check(wire::MigrationIntent::parse(reader.blob(4096)?))?;
-                let counts = read_counts(&mut reader)?;
+                let counts = read_counts(&mut reader, self.config.capacity)?;
                 let proof = check(wire::AnchorProof::parse(
                     reader.blob(wire::MAX_PROOF_BYTES)?,
                 ))?;
@@ -2870,7 +2974,7 @@ impl Store {
             IMPORT_OBJECT => {
                 let intent = reader.id()?;
                 let object = reader.id()?;
-                let bytes = reader.blob(MAX_OBJECT)?;
+                let bytes = reader.blob(self.config.capacity.max_object())?;
                 reader.end()?;
                 Ok(self
                     .migration_import_object(&header.capability, intent, object, bytes)?
@@ -2930,10 +3034,17 @@ impl Store {
                     self.migration_retirement(&header.capability, intent, &proof)
                 }
             }
-            RETAIN_ASSOCIATION => {
-                let raw = reader.blob(318)?;
+            RETAIN_ASSOCIATIONS => {
+                let count = usize::from(u16::from_be_bytes(reader.take(2)?.try_into().unwrap()));
+                if !(1..=RETAIN_ASSOCIATIONS_MAX_COUNT).contains(&count) {
+                    return Err(Error::Invalid);
+                }
+                let mut receipts = Vec::with_capacity(count);
+                for _ in 0..count {
+                    receipts.push(reader.blob(318)?);
+                }
                 reader.end()?;
-                self.migration_retain_association(&header.capability, raw)?;
+                self.migration_retain_associations(&header.capability, &receipts)?;
                 Ok(Vec::new())
             }
             ACTIVATE => {
@@ -2969,70 +3080,91 @@ impl Store {
     }
 }
 
-pub const RETAIN_ASSOCIATION: u8 = 13;
+pub const RETAIN_ASSOCIATIONS: u8 = 13;
+pub const RETAIN_ASSOCIATIONS_MAX_COUNT: usize = wire::MAX_OBJECTS as usize;
 impl Store {
-    /// Preserve a peer's genuine historical receipt. The matching ciphertext
-    /// must already exist locally; this grants neither READ nor owner authority.
-    pub fn migration_retain_association(&self, cap: &Capability13, raw: &[u8]) -> Result<()> {
+    /// Preserve genuine historical receipts in one freshly audited batch. Every
+    /// matching ciphertext must exist locally; this grants no READ or authority.
+    pub fn migration_retain_associations(&self, cap: &Capability13, raws: &[&[u8]]) -> Result<()> {
+        if raws.is_empty() || raws.len() > RETAIN_ASSOCIATIONS_MAX_COUNT {
+            return Err(Error::Invalid);
+        }
         self.authorize13(cap, true)?;
         let _guard = self.write.lock().map_err(|_| Error::StorageUnavailable)?;
         self.guarded((|| {
             self.audit_inner()?;
             let config = self.migration_config()?.ok_or(Error::Denied)?;
-            if raw.len() != 318 {
-                return Err(Error::Invalid);
+            let mut distinct = BTreeSet::new();
+            let mut wanted = BTreeMap::<_, Vec<Receipt>>::new();
+            let mut batch = WriteBatch::default();
+            let mut changed = false;
+            for &raw in raws {
+                if raw.len() != 318 || !distinct.insert(raw) {
+                    return Err(Error::Invalid);
+                }
+                let slot = config
+                    .enrollment
+                    .domains
+                    .iter()
+                    .position(|d| raw[42..74] == d.service)
+                    .ok_or(Error::Denied)?;
+                let pin = Pin::new(
+                    config.enrollment.network,
+                    config.enrollment.domains[slot].key,
+                    &self.metrics,
+                )?;
+                let receipt = Receipt::verify(
+                    raw,
+                    &pin,
+                    &config.enrollment.namespaces[slot],
+                    &raw[170..202].try_into().map_err(|_| Error::Invalid)?,
+                    &self.metrics,
+                )?;
+                let key = mk(35, &wire::digest(raw));
+                if let Some(saved) = self.read(&key, 318)? {
+                    if saved != raw {
+                        return Err(Error::ImmutableConflict);
+                    }
+                } else {
+                    batch.put(key, raw);
+                    changed = true;
+                }
+                wanted
+                    .entry((receipt.fields().digest, receipt.fields().length))
+                    .or_default()
+                    .push(receipt);
             }
-            let slot = config
-                .enrollment
-                .domains
-                .iter()
-                .position(|d| raw[42..74] == d.service)
-                .ok_or(Error::Denied)?;
-            let pin = Pin::new(
-                config.enrollment.network,
-                config.enrollment.domains[slot].key,
-                &self.metrics,
-            )?;
-            let receipt = Receipt::verify(
-                raw,
-                &pin,
-                &config.enrollment.namespaces[slot],
-                &raw[170..202].try_into().map_err(|_| Error::Invalid)?,
-                &self.metrics,
-            )?;
+            // Only this locked invocation shares readback. Hold at most one
+            // bounded object, rather than retaining every ciphertext in memory.
             let mut iterator = self.db.raw_iterator();
             iterator.seek(b"O\x01");
-            let mut found = false;
-            while iterator.valid() && iterator.key().is_some_and(|k| k.starts_with(b"O\x01")) {
+            while !wanted.is_empty()
+                && iterator.valid()
+                && iterator.key().is_some_and(|k| k.starts_with(b"O\x01"))
+            {
                 let object: Id = iterator.key().ok_or(Error::IntegrityFailure)?[34..66]
                     .try_into()
                     .map_err(|_| Error::IntegrityFailure)?;
                 let (local, bytes) = self.association(&object)?;
-                if local.fields().digest == receipt.fields().digest
-                    && local.fields().length == receipt.fields().length
+                if let Some(receipts) =
+                    wanted.remove(&(local.fields().digest, local.fields().length))
                 {
-                    receipt.verify_bytes(&bytes, &self.metrics)?;
-                    found = true;
-                    break;
+                    for receipt in receipts {
+                        receipt.verify_bytes(&bytes, &self.metrics)?;
+                    }
                 }
                 iterator.next();
             }
             iterator.status().map_err(|_| Error::IntegrityFailure)?;
-            if !found {
+            if !wanted.is_empty() {
                 return Err(Error::Denied);
             }
-            let key = mk(35, &wire::digest(raw));
-            if let Some(saved) = self.read(&key, 318)? {
-                return if saved == raw {
-                    self.barrier()
-                } else {
-                    Err(Error::ImmutableConflict)
-                };
+            if changed {
+                self.migration_check_write()?;
+                self.migration_write(batch)?;
+            } else {
+                self.barrier()?;
             }
-            self.migration_check_write()?;
-            let mut batch = WriteBatch::default();
-            batch.put(key, raw);
-            self.migration_write(batch)?;
             self.audit_inner()?;
             Ok(())
         })())
@@ -3131,6 +3263,10 @@ impl Store {
             .is_some())
     }
 }
+
+#[cfg(test)]
+#[path = "migration_retain_tests.rs"]
+mod retain_tests;
 
 impl Store {
     fn migration_eligible(
@@ -3372,7 +3508,10 @@ impl RetirementView {
         let mut out = b"PNDRM13V\x01".to_vec();
         for raw in [
             check(self.intent.encode())?,
-            check(self.inventory.encode())?,
+            check(
+                self.inventory
+                    .encode_for_capacity(self.anchor_proof.enrollment.capacity),
+            )?,
             self.frozen.bytes().to_vec(),
             check(self.anchor_proof.encode())?,
         ] {
@@ -3386,7 +3525,10 @@ impl RetirementView {
             return Err(Error::Invalid);
         }
         let intent = check(wire::MigrationIntent::parse(reader.blob(4096)?))?;
-        let inventory = check(wire::Inventory::parse(reader.blob(wire::MAX_WIRE_BYTES)?))?;
+        let inventory = check(wire::Inventory::parse_for_capacity(
+            reader.blob(wire::MAX_WIRE_BYTES)?,
+            enrollment.capacity,
+        ))?;
         let frozen = check(wire::Record::parse(reader.blob(451)?, enrollment))?;
         let anchor_proof = check(wire::AnchorProof::parse(
             reader.blob(wire::MAX_PROOF_BYTES)?,
@@ -3414,8 +3556,8 @@ impl RetirementView {
             || f.intent != check(self.intent.identity())?
             || f.old != check(self.intent.old.identity())?
             || f.new != check(self.intent.new.identity())?
-            || f.inventory != check(self.inventory.commitment())?
-            || f.counts != check(self.inventory.counts())?
+            || f.inventory != check(self.inventory.commitment_for_capacity(enrollment.capacity))?
+            || f.counts != check(self.inventory.counts_for_capacity(enrollment.capacity))?
             || f.reservation != ZERO
             || f.freeze != ZERO
             || f.ready != ZERO
@@ -3514,8 +3656,12 @@ impl Store {
                 self.migration_row_plan(id, 3, 1)?
             } else {
                 let (preflight, _) = self.migration_inventory(&config, &anchor, (intent, DRAIN))?;
-                self.migration_eligible(intent, check(preflight.counts())?, proof)?;
-                let pending = check(preflight.counts())?;
+                self.migration_eligible(
+                    intent,
+                    check(preflight.counts_for_capacity(self.config.capacity))?,
+                    proof,
+                )?;
+                let pending = check(preflight.counts_for_capacity(self.config.capacity))?;
                 let future = pending
                     .records
                     .checked_add(4)
@@ -3537,8 +3683,8 @@ impl Store {
                 intent,
                 wire::FROZEN,
                 config.slot,
-                check(inventory.commitment())?,
-                check(inventory.counts())?,
+                check(inventory.commitment_for_capacity(self.config.capacity))?,
+                check(inventory.counts_for_capacity(self.config.capacity))?,
             )?;
             let frozen = self.migration_sign_target(DRAIN, id, fields, &config)?;
             let view = RetirementView {
@@ -3660,7 +3806,7 @@ impl Store {
         }
         let units = 1
             + (raw.len() as u64).div_ceil(1024)
-            + check(view.inventory.counts())?
+            + check(view.inventory.counts_for_capacity(self.config.capacity))?
                 .metadata_bytes
                 .div_ceil(1024);
         let charge = admission::cost(units, now, view.intent.retention_until)?;
@@ -3670,7 +3816,7 @@ impl Store {
             view.intent.retention_until,
             charge,
         )?;
-        let incoming = check(view.inventory.counts())?;
+        let incoming = check(view.inventory.counts_for_capacity(self.config.capacity))?;
         let growth = incoming
             .records
             .checked_add(incoming.objects)
@@ -3967,8 +4113,8 @@ impl Store {
             &view.intent,
             wire::READY,
             config.slot,
-            check(view.inventory.commitment())?,
-            check(view.inventory.counts())?,
+            check(view.inventory.commitment_for_capacity(self.config.capacity))?,
+            check(view.inventory.counts_for_capacity(self.config.capacity))?,
         )?;
         fields.freeze = view.frozen.identity();
         fields.selection = selection.identity();
@@ -4148,8 +4294,8 @@ fn verify_retirement_copy(
         || f.intent != intent
         || f.old != check(view.intent.old.identity())?
         || f.new != check(view.intent.new.identity())?
-        || f.inventory != check(view.inventory.commitment())?
-        || f.counts != check(view.inventory.counts())?
+        || f.inventory != check(view.inventory.commitment_for_capacity(enrollment.capacity))?
+        || f.counts != check(view.inventory.counts_for_capacity(enrollment.capacity))?
         || f.freeze != view.frozen.identity()
         || f.selection != selection.identity()
         || f.mappings != check(mapping.identity())?
@@ -4258,7 +4404,12 @@ impl Store {
             let time = self.clock.seconds()?;
             let anchor = self.migration_anchor_at(proof, &config, time)?;
             self.migration_retirement_selection(&view, &anchor)?;
-            self.migration_eligible_at(&view.intent, check(view.inventory.counts())?, proof, time)?;
+            self.migration_eligible_at(
+                &view.intent,
+                check(view.inventory.counts_for_capacity(self.config.capacity))?,
+                proof,
+                time,
+            )?;
             // No new local obligation or changed reference may cross the cut.
             // This also compares prepared publications and their full controls.
             if let Some(saved) = self.read(&mk(30, &intent), 2048)? {
@@ -4386,7 +4537,12 @@ impl Store {
         .map_err(|_| Error::IntegrityFailure)?;
         let anchor = check(proof.verify(&config.enrollment, &mut trust, time))?;
         self.migration_retirement_selection(&view, &anchor)?;
-        self.migration_eligible_at(&view.intent, check(view.inventory.counts())?, &proof, time)?;
+        self.migration_eligible_at(
+            &view.intent,
+            check(view.inventory.counts_for_capacity(self.config.capacity))?,
+            &proof,
+            time,
+        )?;
         if time >= view.intent.retention_until {
             return Err(Error::IntegrityFailure);
         }

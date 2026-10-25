@@ -23,6 +23,7 @@ mod s19;
 #[path = "../../s23_coordinator.rs"]
 mod s23;
 mod s26;
+mod s30;
 use delivery::RecipientDelivery;
 
 // Closed local diagnostics for the explicitly enabled cfg(test) fixture only.
@@ -92,6 +93,7 @@ struct Upload {
     receipts: Vec<(Vec<u8>, Vec<u8>)>,
 }
 struct Driver {
+    replacement: Option<s30::Context>,
     sender: Coordinator,
     recipient: RecipientDelivery,
     domains: [p::Id; 2],
@@ -799,6 +801,7 @@ fn assemble_driver_with_endpoints(
         .open(&owner_worker_path)
         .map_err(|_| Error::Denied)?;
     let driver = Driver {
+        replacement: None,
         sender,
         recipient,
         domains,
@@ -2405,6 +2408,19 @@ impl Driver {
         tx.encode()
     }
     fn handle(&mut self, op: u8, body: &[u8]) -> Result<Vec<u8>> {
+        let result = self.handle_inner(op, body);
+        // Journal observations establish currentness, without accepting new
+        // protection. Pending publication recovery still retries exact op3
+        // and its op4 barrier before local selection; both retain obligations.
+        if result.is_ok() && !matches!(op, 1 | 2) {
+            s30::retain_live_associations(self)?;
+        }
+        result
+    }
+    fn handle_inner(&mut self, op: u8, body: &[u8]) -> Result<Vec<u8>> {
+        if self.replacement.is_some() && matches!(op, 32 | 33 | 36 | 40..=43) {
+            return s30::handle(self, op, body);
+        }
         if let Some(pending) = self.startup_pending.as_ref() {
             match op {
                 1 | 2 => (), // Only authenticated observation/current reads.
@@ -2676,6 +2692,14 @@ fn provider(r: &mut l::Cursor<'_>) -> Result<()> {
 }
 fn run() -> Result<()> {
     let args: Vec<_> = std::env::args_os().collect();
+    if args.len() == 3
+        && matches!(
+            args[1].to_str(),
+            Some("--s30-enroll" | "--s30-recover" | "--s30-provider" | "--s30-discover")
+        )
+    {
+        return s30::run(&l::read(Path::new(&args[2]), 32768)?);
+    }
     if args.len() == 4 && args[1] == "--closure-snapshot" {
         return closure_snapshot::capture(Path::new(&args[2]), Path::new(&args[3]));
     }
@@ -2687,6 +2711,9 @@ fn run() -> Result<()> {
     }
     l::need(args.len() == 2)?;
     let raw = l::read(Path::new(&args[1]), 8192)?;
+    if raw.starts_with(b"PNDRS30PLAN\x01") {
+        return s30::run(&raw);
+    }
     if raw.starts_with(s26::TAG) {
         return s26::run(&raw);
     }

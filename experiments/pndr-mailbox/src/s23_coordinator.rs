@@ -2894,6 +2894,7 @@ fn retained_impl(
         .open(&worker.0)
         .map_err(|_| Error::Denied)?;
     let driver = Driver {
+        replacement: None,
         sender,
         recipient,
         domains,
@@ -4821,6 +4822,7 @@ mod tests {
         // This retained file handle is structurally required by Driver but
         // never executed or read by the upload/evidence paths under test.
         let mut driver = Driver {
+            replacement: None,
             sender,
             recipient,
             domains: [l::random()?, l::random()?],

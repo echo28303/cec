@@ -15,7 +15,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-const ROOTS: [&str; 15] = [
+const ROOTS: [&str; 18] = [
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/attempt-01",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/resumption-01",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S18/attempt-01",
@@ -31,6 +31,9 @@ const ROOTS: [&str; 15] = [
     S28_OFFLINE_ROOT,
     S29_ROOT,
     S29_SECOND_ROOT,
+    S30_ROOT,
+    S30_OPPOSITE_ROOT,
+    S30_MISSING_ROOT,
 ];
 const S26_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S26/attempt-01";
 const S28_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-01";
@@ -41,6 +44,11 @@ const S28_OFFLINE_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/capacity-recovery-01/offline";
 const S29_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S29/run-01";
 const S29_SECOND_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S29/run-02";
+const S30_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/run-01";
+const S30_OPPOSITE_ROOT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/check-b-absent-02";
+const S30_MISSING_ROOT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/check-r2-01";
 const S28_LOCAL_TAG: &[u8] = b"PNDRS17A\x06";
 const TAG: &[u8] = b"PNDRS17A\x01";
 const S18_TAG: &[u8] = b"PNDRS17A\x02";
@@ -69,6 +77,9 @@ fn s28_scope(paths: &[&Path]) -> Result<()> {
         S28_OFFLINE_ROOT,
         S29_ROOT,
         S29_SECOND_ROOT,
+        S30_ROOT,
+        S30_OPPOSITE_ROOT,
+        S30_MISSING_ROOT,
     ];
     let selected = roots
         .iter()
@@ -712,6 +723,9 @@ mod tests {
             S28_OFFLINE_ROOT,
             S29_ROOT,
             S29_SECOND_ROOT,
+            S30_ROOT,
+            S30_OPPOSITE_ROOT,
+            S30_MISSING_ROOT,
         ] {
             assert!(s28_scope(&[&PathBuf::from(root).join("private/input")]).is_ok());
         }
@@ -720,6 +734,9 @@ mod tests {
             S28_SECOND_ROOT,
             "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-05",
             "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S29/run-03",
+            "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/run-02",
+            "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/check-b-absent-02",
+            "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/check-r2-02",
         ] {
             assert!(s28_scope(&[&PathBuf::from(root).join("private/input")]).is_err());
         }
@@ -737,6 +754,18 @@ mod tests {
             ])
             .is_err()
         );
+        for (left, right) in [
+            (S30_ROOT, S30_OPPOSITE_ROOT),
+            (S30_OPPOSITE_ROOT, S30_MISSING_ROOT),
+        ] {
+            assert!(
+                s28_scope(&[
+                    &PathBuf::from(left).join("a"),
+                    &PathBuf::from(right).join("b")
+                ])
+                .is_err()
+            );
+        }
         for role in [0, 1, 6, 7, 8, 9, 255] {
             let mut raw = S28_LOCAL_TAG.to_vec();
             raw.push(role);

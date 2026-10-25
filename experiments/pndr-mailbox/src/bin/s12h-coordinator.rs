@@ -2283,7 +2283,7 @@ impl Coordinator {
             let now = u64::from_be_bytes(raw.as_slice().try_into().map_err(|_| Error::Invalid)?);
             let expiry = now.checked_add(40).ok_or(Error::Invalid)?;
             let digest = p::hash(bytes, &self.m);
-            let fields = a::TicketFields {
+            let mut fields = a::TicketFields {
                 namespace: service.enrollment.namespace,
                 account: service.enrollment.account,
                 policy: service.enrollment.policy,
@@ -2296,6 +2296,11 @@ impl Coordinator {
                 admitted_at: now,
                 expires: expiry,
             };
+            let admitted = s17::current_local::reservation_admission_time(
+                self, dir, i, ordinal, stage, &fields,
+            )?;
+            fields.admitted_at = admitted;
+            fields.expires = admitted.checked_add(40).ok_or(Error::Invalid)?;
             let ticket_raw = if ticket_path.exists() {
                 l::read(&ticket_path, a::TICKET_LEN)?.to_vec()
             } else {
@@ -2303,7 +2308,7 @@ impl Coordinator {
                     1,
                     stage,
                     q,
-                    &a::reserve_body(q, fields.length, digest, expiry)
+                    &a::reserve_body(q, fields.length, digest, fields.expires)
                 )?;
                 if l::is_s28_path(&self.work) {
                     self.stable(&dir.join(format!("ticket-response-{i}-{ordinal:02}")), &raw)?;

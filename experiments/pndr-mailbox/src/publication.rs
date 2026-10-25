@@ -601,6 +601,70 @@ impl Store {
             {
                 return Err(Error::Denied);
             }
+            // Current-format enrollment may follow a genuinely published
+            // original bootstrap. Generation zero must keep that exact P3
+            // namespace, including later uncertainty, instead of hiding its
+            // durable history behind an empty migration namespace. The first
+            // actual replacement still selects its own independent namespace.
+            if context.pair.capacity == Capacity::S28LocalV1 && context.arrangement_generation == 0
+            {
+                if !self.publication_original_enrolled()? {
+                    let mut rows = self.db.raw_iterator();
+                    rows.seek(b"t\x01");
+                    let history_present =
+                        rows.valid() && rows.key().is_some_and(|k| k.starts_with(b"t\x01"));
+                    rows.status().map_err(|_| Error::IntegrityFailure)?;
+                    if history_present || self.read(STATE, 208)?.is_some() {
+                        return Err(Error::IntegrityFailure);
+                    }
+                } else {
+                    let (pair, domain) = self.publication_original_context()?;
+                    let scope = PublicationScope {
+                        initial: State::initial(&pair, &e)?,
+                        pair,
+                        domain,
+                        arrangement: None,
+                    };
+                    let state = self.publication_state_in(&scope)?;
+                    let prefix = scope.row(b't', None);
+                    let mut rows = self.db.raw_iterator();
+                    rows.seek(&prefix);
+                    let history_present =
+                        rows.valid() && rows.key().is_some_and(|key| key.starts_with(&prefix));
+                    rows.status().map_err(|_| Error::IntegrityFailure)?;
+                    let nonempty = history_present
+                        || state.revision != 0
+                        || state.pending != ZERO
+                        || state.publication != ZERO
+                        || state.head != ZERO;
+                    if nonempty {
+                        if scope.pair != context.pair || scope.domain != context.domain {
+                            return Err(Error::IntegrityFailure);
+                        }
+                        let floor = context.floors[domain];
+                        if floor.revision == 0
+                            || floor.cut == ZERO
+                            || state.revision < floor.revision
+                            || (state.revision == floor.revision && state.cut != floor.cut)
+                        {
+                            return Err(Error::IntegrityFailure);
+                        }
+                        let retained =
+                            self.publication_record_in(&floor.cut, &scope.pair, &scope)?;
+                        let fields = retained.fields();
+                        if fields.domain as usize != domain || fields.revision != floor.revision {
+                            return Err(Error::IntegrityFailure);
+                        }
+                        let enrolled = self.publication_statement_in(&context.anchor, &scope)?;
+                        if enrolled.pair != checked(scope.pair.identity())?
+                            || enrolled.native.head != context.head
+                        {
+                            return Err(Error::IntegrityFailure);
+                        }
+                        return Ok(scope);
+                    }
+                }
+            }
             let initial = State {
                 generation: context.generation,
                 session: context.session,

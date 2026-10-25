@@ -14,6 +14,7 @@ pub(super) struct DeliveryService {
     pub(super) sponsor: a::Permission,
 }
 pub(super) struct RecipientDelivery {
+    pub(super) admission: Option<(p::Id, [pndr_mailbox::migration_client::Client; 2])>,
     pub pair: w::Pair,
     pub services: [DeliveryService; 2],
     pub work: PathBuf,
@@ -63,6 +64,7 @@ impl RecipientDelivery {
         }
         pndr_mailbox::private_root(&work)?;
         Ok(Self {
+            admission: None,
             pair,
             services,
             work,
@@ -85,6 +87,7 @@ impl RecipientDelivery {
         let [a, b] = originals;
         pndr_mailbox::private_root(&work)?;
         Ok(Self {
+            admission: None,
             pair,
             services: [
                 DeliveryService::from_original(a)?,
@@ -113,6 +116,7 @@ impl RecipientDelivery {
         }
         pndr_mailbox::private_root(&work)?;
         Ok(Self {
+            admission: None,
             pair,
             services: [
                 DeliveryService::from_original(a)?,
@@ -166,11 +170,13 @@ impl RecipientDelivery {
         q: p::Id,
         body: &[u8],
     ) -> Result<Vec<u8>> {
-        let response = l::exchange(
-            &self.services[i].endpoint,
-            &a::request(op, permission, q, body)?,
-            65536,
-        )?;
+        let frame = a::request(op, permission, q, body)?;
+        if let Some((arrangement, clients)) = &self.admission {
+            let mut request = arrangement.to_vec();
+            l::blob(&mut request, &frame)?;
+            return clients[i].call(pndr_mailbox::migration::ADMISSION, &request);
+        }
+        let response = l::exchange(&self.services[i].endpoint, &frame, 65536)?;
         Ok(a::response_body(&response, op, &q)?.to_vec())
     }
     pub fn deposit(
@@ -354,7 +360,11 @@ impl RecipientDelivery {
     }
 }
 
-fn catalog(endpoint: &Path, e: &c::Enrollment, m: &Metrics) -> Result<c::VerifiedCatalogPrefix> {
+pub(super) fn catalog(
+    endpoint: &Path,
+    e: &c::Enrollment,
+    m: &Metrics,
+) -> Result<c::VerifiedCatalogPrefix> {
     catalog_until(endpoint, e, m, None)
 }
 fn catalog_until(

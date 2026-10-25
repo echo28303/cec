@@ -6,6 +6,7 @@
 //! All times are caller-supplied Unix seconds; no global-current oracle is implied.
 //! Callers must durably retain `DirectoryTrust::retained_bytes()` before using a
 //! newly accepted generation, and restore that floor after restart.
+use super::pndr_publication::{Capacity, S28Local};
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -94,13 +95,18 @@ pub struct Limits {
     pub retention_seconds: u64,
 }
 impl Limits {
-    fn validate(&self) -> Result<()> {
+    fn validate(&self, capacity: Capacity) -> Result<()> {
+        let (max_bytes, max_object) = if capacity == Capacity::S28LocalV1 {
+            (S28Local::PROTECTED_BYTES, S28Local::MAX_OBJECT_BYTES as u64)
+        } else {
+            (MAX_BYTES, MAX_OBJECT_BYTES)
+        };
         if self.objects == 0
             || self.objects > MAX_OBJECTS
             || self.bytes == 0
-            || self.bytes > MAX_BYTES
+            || self.bytes > max_bytes
             || self.object_bytes == 0
-            || self.object_bytes > MAX_OBJECT_BYTES
+            || self.object_bytes > max_object
             || self.object_bytes > self.bytes
             || self.catalog_records == 0
             || self.catalog_records > MAX_CONTROL_RECORDS
@@ -163,7 +169,7 @@ pub struct Descriptor {
     pub limits: Limits,
 }
 impl Descriptor {
-    fn validate(&self, slot: usize) -> Result<()> {
+    fn validate(&self, slot: usize, capacity: Capacity) -> Result<()> {
         if self.slot as usize != slot {
             return Err(Error::Encoding);
         }
@@ -177,7 +183,7 @@ impl Descriptor {
         for label in [&self.operator, &self.failure_domain, &self.endpoint] {
             validate_label(label)?;
         }
-        self.limits.validate()
+        self.limits.validate(capacity)
     }
     fn encode_to(&self, v: &mut Vec<u8>) {
         v.push(self.slot);
@@ -232,6 +238,9 @@ pub struct Roster {
 }
 impl Roster {
     pub fn encode(&self) -> Result<Vec<u8>> {
+        self.encode_for_capacity(Capacity::Legacy)
+    }
+    pub fn encode_for_capacity(&self, capacity: Capacity) -> Result<Vec<u8>> {
         strict_key(&self.directory_key)?;
         if self.generation == 0
             || self.expires_at <= self.not_before
@@ -245,7 +254,7 @@ impl Roster {
         keys.insert(self.directory_key);
         let mut endpoints = BTreeSet::new();
         for (slot, d) in self.services.iter().enumerate() {
-            d.validate(slot)?;
+            d.validate(slot, capacity)?;
             if !services.insert(d.service)
                 || !keys.insert(d.public_key)
                 || !endpoints.insert(&d.endpoint)
@@ -254,7 +263,17 @@ impl Roster {
             }
         }
         let mut v = MAGIC.to_vec();
-        v.extend(VERSION.to_be_bytes());
+        v.extend(
+            (if capacity == Capacity::S28LocalV1 {
+                2u16
+            } else {
+                VERSION
+            })
+            .to_be_bytes(),
+        );
+        if capacity == Capacity::S28LocalV1 {
+            v.extend(capacity.identity());
+        }
         v.extend(self.network);
         v.extend(self.directory_key);
         v.extend(self.generation.to_be_bytes());
@@ -277,9 +296,16 @@ impl Roster {
         if r.take(MAGIC.len())? != MAGIC {
             return Err(Error::Encoding);
         }
-        if r.u16()? != VERSION {
-            return Err(Error::Version);
-        }
+        let capacity = match r.u16()? {
+            VERSION => Capacity::Legacy,
+            2 => {
+                if r.array::<32>()? != Capacity::S28LocalV1.identity() {
+                    return Err(Error::Identity);
+                }
+                Capacity::S28LocalV1
+            }
+            _ => return Err(Error::Version),
+        };
         let network = r.array()?;
         let directory_key = r.array()?;
         let generation = r.u64()?;
@@ -303,7 +329,7 @@ impl Roster {
             expires_at,
             services,
         };
-        if roster.encode()? != body {
+        if roster.encode_for_capacity(capacity)? != body {
             return Err(Error::Encoding);
         }
         Ok(roster)
@@ -361,6 +387,13 @@ pub struct VerifiedDirectory {
     raw: Vec<u8>,
 }
 impl VerifiedDirectory {
+    pub fn capacity(&self) -> Capacity {
+        if self.raw.get(8..10) == Some(2u16.to_be_bytes().as_slice()) {
+            Capacity::S28LocalV1
+        } else {
+            Capacity::Legacy
+        }
+    }
     pub fn generation(&self) -> u64 {
         self.roster.generation
     }
@@ -610,6 +643,27 @@ mod tests {
     }
 
     #[test]
+    fn s30_directory_capacity_is_explicit_and_signed() {
+        let mut current = roster();
+        for descriptor in &mut current.services {
+            descriptor.limits.object_bytes = S28Local::ARCHIVE_CHUNK_BYTES as u64;
+            descriptor.limits.bytes = 128 * 1024 * 1024;
+        }
+        assert_eq!(current.encode(), Err(Error::Bounds));
+        let body = current.encode_for_capacity(Capacity::S28LocalV1).unwrap();
+        assert_eq!(Roster::parse(&body).unwrap(), current);
+        let signed = sign_body(&body, &key(1));
+        let mut trust = DirectoryTrust::new(current.network, current.directory_key).unwrap();
+        assert_eq!(
+            trust.verify(&signed, 150).unwrap().capacity(),
+            Capacity::S28LocalV1
+        );
+        let mut wrong = body;
+        wrong[10] ^= 1;
+        assert_eq!(Roster::parse(&wrong), Err(Error::Identity));
+    }
+
+    #[test]
     fn authentic_canonical_public_roster_and_two_domains() {
         let r = roster();
         let raw = sign(&r);
@@ -685,7 +739,7 @@ mod tests {
     fn unsupported_critical_format_and_noncanonical_encoding_refuse() {
         let r = roster();
         let mut body = r.encode().unwrap();
-        body[MAGIC.len() + 1] = 2;
+        body[MAGIC.len() + 1] = 3;
         assert_eq!(
             trust().verify(&sign_body(&body, &key(1)), 150),
             Err(Error::Version)

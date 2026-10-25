@@ -18,7 +18,8 @@ use zeroize::Zeroizing;
 
 pub const CORE_BYTES: usize = 996;
 pub const S21_CORE_BYTES: usize = CORE_BYTES + 32;
-pub const MAX_CORE_BYTES: usize = S21_CORE_BYTES;
+pub const S30_CORE_BYTES: usize = CORE_BYTES + 32;
+pub const MAX_CORE_BYTES: usize = S30_CORE_BYTES;
 const S18_CAPACITY_BODY: &[u8] = b"CEC-PNDR-S18-LAB-CAPACITY-v1\0members=160;sets=32;statement=51200;body=65116;transactions=16;metadata=2097152";
 /// Exact core publication digest framing, shared by both independent readers.
 /// This graph does not import the core Cargo graph or replace its identity.
@@ -111,9 +112,10 @@ fn core(bytes: &[u8], e: &Enrollment) -> Result<Core> {
         Error::Bounds,
     )?;
     let mut r = Reader::new(bytes);
-    let expanded = match r.take(9)? {
-        b"PNDRS13E\x01" if bytes.len() == CORE_BYTES => false,
-        b"PNDRS13E\x02" if bytes.len() == S21_CORE_BYTES => true,
+    let capacity = match r.take(9)? {
+        b"PNDRS13E\x01" if bytes.len() == CORE_BYTES => 0,
+        b"PNDRS13E\x02" if bytes.len() == S21_CORE_BYTES => 1,
+        b"PNDRS13E\x03" if bytes.len() == S30_CORE_BYTES => 2,
         _ => return Err(Error::Encoding),
     };
     need(
@@ -158,8 +160,13 @@ fn core(bytes: &[u8], e: &Enrollment) -> Result<Core> {
         Error::Context,
     )?;
     need(r.u64()? != 0 && r.array::<32>()? != [0; 32], Error::Context)?;
-    if expanded {
-        need(r.array::<32>()? == s21_capacity_id(), Error::Context)?;
+    if capacity != 0 {
+        let expected = if capacity == 1 {
+            s21_capacity_id()
+        } else {
+            crate::s28_capacity::S28Local::identity()
+        };
+        need(r.array::<32>()? == expected, Error::Context)?;
     }
     r.end()?;
     let mut identity = b"CEC-PNDR-S13-ARRANGEMENT-ID\x01".to_vec();
@@ -334,6 +341,9 @@ impl OpenedEnrollment {
     /// The capacity comes only from the authenticated exact enrollment format.
     pub fn s21_expanded(&self) -> bool {
         self.core.len() == S21_CORE_BYTES && self.core.starts_with(b"PNDRS13E\x02")
+    }
+    pub fn s28_local(&self) -> bool {
+        self.core.len() == S30_CORE_BYTES && self.core.starts_with(b"PNDRS13E\x03")
     }
     pub fn canonical_enrollment(&self) -> &[u8] {
         &self.core
@@ -560,6 +570,21 @@ mod tests {
         encoded[CORE_BYTES..].copy_from_slice(&bare);
         assert!(core(&encoded, &e).is_err());
     }
+    #[test]
+    fn s30_capacity_requires_exact_version_length_and_identity() {
+        let (e, legacy) = fixture();
+        let mut current = legacy;
+        current[8] = 3;
+        assert!(core(&current, &e).is_err());
+        current.extend(crate::s28_capacity::S28Local::identity());
+        assert!(core(&current, &e).is_ok());
+        current[8] = 2;
+        assert!(core(&current, &e).is_err());
+        current[8] = 3;
+        current[1027] ^= 1;
+        assert!(core(&current, &e).is_err());
+    }
+
     #[test]
     fn s21_capacity_requires_exact_version_length_and_identity() {
         let (e, legacy) = fixture();

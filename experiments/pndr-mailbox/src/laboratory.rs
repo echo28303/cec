@@ -26,6 +26,7 @@ pub const PRIVATE_S25: &str =
 pub const PRIVATE_S26: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S26/attempt-01";
 pub const PRIVATE_S28: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-01";
 pub const PRIVATE_S29: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S29/run-01";
+pub const PRIVATE_S30: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/run-01";
 pub const PRIVATE_S29_SECOND: &str =
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S29/run-02";
 
@@ -44,6 +45,9 @@ pub fn current_local_root(path: &Path) -> Option<PathBuf> {
     .chain([
         PathBuf::from(PRIVATE_S29),
         PathBuf::from(PRIVATE_S29_SECOND),
+        PathBuf::from(PRIVATE_S30),
+        PathBuf::from("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/check-b-absent-02"),
+        PathBuf::from("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/check-r2-01"),
     ])
     .find(|root| path.starts_with(root))
 }
@@ -56,6 +60,11 @@ pub fn is_s28_capacity_path(path: &Path) -> bool {
             parent.join("capacity-recovery-01/offline"),
             PathBuf::from(PRIVATE_S29),
             PathBuf::from(PRIVATE_S29_SECOND),
+            PathBuf::from(PRIVATE_S30),
+            PathBuf::from(
+                "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/check-b-absent-02",
+            ),
+            PathBuf::from("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/check-r2-01"),
         ]
         .iter()
         .any(|root| path.starts_with(root))
@@ -916,6 +925,63 @@ fn original_funded_config_bytes(raw: &[u8], original: &c::Enrollment) -> Result<
     } else {
         raw
     };
+    original_funded_base_bytes(base11, original)
+}
+/// Current replacement funding DATA, authenticated by the original signed
+/// journal enrollment and scoped READ capability, without a provider WRITER.
+pub fn s30_original_funding_policy(
+    base11: &[u8],
+    original: &c::Enrollment,
+    enrollment: &j::Enrollment,
+    read: &j::Capability12,
+) -> Result<a::Policy> {
+    let m = Metrics::default();
+    let checked = j::Enrollment::parse(&enrollment.encode(), original.pin(), &m)?;
+    let cap = j::Capability12::parse(read.bytes(), original.pin(), &m)?;
+    let fields = cap.fields();
+    need(
+        checked.namespace == *original.namespace()
+            && checked.account == *original.account()
+            && checked.policy == *original.policy()
+            && fields.namespace == checked.namespace
+            && fields.account == checked.account
+            && fields.policy == checked.policy
+            && fields.lane == checked.lane.lane
+            && fields.config == checked.lane.config
+            && fields.grant == checked.lane.read_grant
+            && fields.right == j::READ
+            && fields.generation == 0
+            && fields.session == [0; 32],
+    )?;
+    let mut framed = b"CEC-PNDR-S12E-HASH\x01".to_vec();
+    framed.push(3);
+    framed.extend((base11.len() as u32).to_be_bytes());
+    framed.extend(base11);
+    need(p::hash(&framed, &m) == checked.base_digest)?;
+    Ok(original_funded_base_bytes(base11, original)?.policy)
+}
+/// Export only the original public funding base. Delivery namespaces have one
+/// PUT grant and must not pass through the native archive's three-PUT codec.
+/// The signed enrollment and READ capability independently bind this base;
+/// the exported bytes contain no journal WRITER or owner RECOVERY capability.
+pub fn s30_public_funding_base(
+    raw: &[u8],
+    original: &c::Enrollment,
+    enrollment: &j::Enrollment,
+    read: &j::Capability12,
+) -> Result<Vec<u8>> {
+    need(p::hash(raw, &Metrics::default()) == *original.config_digest())?;
+    let (base, journal) = j::config_sections(raw)?;
+    need(
+        journal.len() == 444 + 3 * j::CAP_LEN12
+            && journal[..444] == enrollment.encode()
+            && journal[444 + j::CAP_LEN12..444 + 2 * j::CAP_LEN12] == *read.bytes(),
+    )?;
+    s30_original_funding_policy(base, original, enrollment, read)?;
+    Ok(base.to_vec())
+}
+fn original_funded_base_bytes(base11: &[u8], original: &c::Enrollment) -> Result<a::FundedConfig> {
+    let m = Metrics::default();
     let (base, funding, _) = c::config_sections(base11)?;
     let (capacity, offset) = super::store::namespace_config_capacity(base)?;
     need(capacity == original.read().grant().capacity)?;

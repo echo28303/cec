@@ -679,7 +679,9 @@ impl ServiceSigner {
         fields: super::migration::wire::RecordFields,
         enrollment: &super::migration::wire::Enrollment,
     ) -> Result<super::migration::wire::Record> {
-        let mut body = fields.body().map_err(|_| Error::Invalid)?;
+        let mut body = fields
+            .body_for_capacity(enrollment.capacity)
+            .map_err(|_| Error::Invalid)?;
         let signature = self
             .key
             .sign(&super::migration::wire::signature_message(&body));

@@ -287,6 +287,7 @@ fn fixture(root: &Path, socks: PathBuf, onion: String) -> Result<(Driver, Vec<g:
     // selected below are upload_objects, deposit/protect, catalog and evidence;
     // none reads or invokes an owner worker or performs publication.
     let driver = Driver {
+        replacement: None,
         sender,
         recipient,
         domains: [l::random()?, l::random()?],

@@ -36,7 +36,7 @@ fn original_kit(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
     Ok(raw)
 }
 
-fn save_catalog(out: &mut Vec<u8>, e: &c::Enrollment) {
+pub(super) fn save_catalog(out: &mut Vec<u8>, e: &c::Enrollment) {
     for id in [
         e.pin().network(),
         e.pin().public_key(),
@@ -84,13 +84,13 @@ fn load_catalog(
     )
 }
 
-fn save_sender(out: &mut Vec<u8>, s: &Service) -> Result<()> {
+pub(super) fn save_sender(out: &mut Vec<u8>, s: &Service) -> Result<()> {
     path_blob(out, &s.endpoint)?;
     save_catalog(out, &s.catalog);
     out.extend(s.enrollment.encode());
     out.extend(s.read.bytes());
     out.extend(s.recovery.bytes());
-    l::need(s.puts.len() == 3 && s.funded.len() <= 16)?;
+    l::need(matches!(s.puts.len(), 1 | 3) && s.funded.len() <= 16)?;
     out.push(s.puts.len() as u8);
     for cap in &s.puts {
         out.extend(cap.bytes());
@@ -146,6 +146,15 @@ pub(super) fn load_sender(
     domain: usize,
     m: &Metrics,
 ) -> Result<Service> {
+    load_sender_scoped(r, pair, domain, m, j::RECOVERY)
+}
+pub(super) fn load_sender_scoped(
+    r: &mut l::Cursor<'_>,
+    pair: &w::Pair,
+    domain: usize,
+    m: &Metrics,
+    recovery_right: u8,
+) -> Result<Service> {
     let endpoint = r.path()?;
     let catalog = load_catalog(r, pair, domain, m)?;
     let pin = catalog.pin();
@@ -162,10 +171,14 @@ pub(super) fn load_sender(
             && *recovery.fields()
                 == cap_fields(
                     &enrollment,
-                    j::RECOVERY,
+                    recovery_right,
                     0,
                     [0; 32],
-                    enrollment.lane.recovery_grant,
+                    if recovery_right == j::READ {
+                        enrollment.lane.read_grant
+                    } else {
+                        enrollment.lane.recovery_grant
+                    },
                 )
             && enrollment.lane.config
                 == pair.capacity.config_binding(
@@ -175,10 +188,11 @@ pub(super) fn load_sender(
                     enrollment.lane.lane,
                 ),
     )?;
-    l::need(r.byte()? == 3)?;
+    let puts_count = r.byte()?;
+    l::need(matches!(puts_count, 1 | 3))?;
     let mut puts = Vec::new();
     let mut grants = std::collections::BTreeSet::new();
-    for _ in 0..3 {
+    for _ in 0..puts_count {
         let cap = p::Capability::parse_for_capacity(r.take(p::CAP_LEN)?, pin, m, pair.capacity)?;
         let g = cap.grant();
         l::need(
@@ -410,6 +424,7 @@ pub(super) fn load_original_bytes(
         .open(worker)
         .map_err(|_| Error::Denied)?;
     Ok(Driver {
+        replacement: None,
         sender,
         recipient,
         domains,
@@ -467,7 +482,10 @@ pub(super) fn discovered_upload(
 pub(super) struct StartupPendingNative {
     pub(super) serial: u64,
     pub(super) reconciled: bool,
-    statement: w::Statement,
+    // None is an original S30 owner's exact local binding before any provider
+    // statement exists. It carries no protected or committed obligation claim.
+    statement: Option<w::Statement>,
+    binding: w::NativeBinding,
     descriptor: Vec<u8>,
     intent: Vec<u8>,
     control: p::Id,
@@ -480,7 +498,7 @@ impl StartupPendingNative {
         intent: &[u8],
     ) -> Option<&'a Self> {
         pending.filter(|pending| {
-            pending.statement == *statement
+            pending.statement.as_ref() == Some(statement)
                 && pending.intent == intent
                 && pending.control == p::hash(control, &Metrics::default())
         })
@@ -488,19 +506,17 @@ impl StartupPendingNative {
     pub(super) fn check_request(&self, body: &[u8]) -> Result<()> {
         let mut r = l::Cursor::new(body);
         l::need(
-            checked(w::NativeBinding::parse(r.take(201)?))? == self.statement.native
+            checked(w::NativeBinding::parse(r.take(201)?))? == self.binding
                 && r.blob(24576)? == self.descriptor,
         )?;
         let length = u64::from_be_bytes(r.array()?);
-        l::need(
-            length == self.statement.native.archive_length
-                && length <= w::S28Local::RAW_ARCHIVE_BYTES,
-        )?;
+        l::need(length == self.binding.archive_length && length <= w::S28Local::RAW_ARCHIVE_BYTES)?;
         let archive = r.take(usize::try_from(length).map_err(|_| Error::Invalid)?)?;
         r.end()?;
-        l::need(p::hash(archive, &Metrics::default()) == self.statement.native.archive_digest)
+        l::need(p::hash(archive, &Metrics::default()) == self.binding.archive_digest)
     }
     fn authenticate_retained_material(&self, driver: &mut Driver) -> Result<()> {
+        let statement = self.statement.as_ref().ok_or(Error::Denied)?;
         let dir = driver.sender.work.join(format!("native-{}", self.serial));
         // These helpers must find every original receipt/time/ID and open the
         // exact retained ciphertext. They cannot regenerate missing material.
@@ -511,13 +527,12 @@ impl StartupPendingNative {
         for service in &driver.sender.services {
             let writer = service.writer.as_ref().ok_or(Error::Denied)?.fields();
             l::need(
-                writer.generation == self.statement.generation
-                    && writer.session == self.statement.session,
+                writer.generation == statement.generation && writer.session == statement.session,
             )?;
         }
         let uploads = driver.native_upload.clone();
         let copies = driver.native_copies.clone();
-        let result = driver.hydrate_native_publication(&dir, &self.statement);
+        let result = driver.hydrate_native_publication(&dir, statement);
         // Authenticated pending physical obligations remain in upload/catalog,
         // but are never advertised as a completed native publication.
         driver.native_upload = uploads;
@@ -545,7 +560,33 @@ fn pending_parent_matches(
         && statement.native.public_record == parent.native.public_record
         && statement.native.private_manifest != parent.native.private_manifest
 }
+fn bare_pending_parent_matches(
+    binding: &w::NativeBinding,
+    parent: &w::Statement,
+    pair: p::Id,
+) -> bool {
+    parent.capacity == w::Capacity::S28LocalV1
+        && parent.kind == w::PUBLISH
+        && parent.pair == pair
+        && binding.command_kind == 1
+        && binding.parent == parent.native.head
+        && binding.head != binding.parent
+        && binding.public_record == parent.native.public_record
+        && binding.private_manifest != parent.native.private_manifest
+}
 fn load_startup_pending(driver: &Driver) -> Result<Option<StartupPendingNative>> {
+    load_startup_pending_at(driver, false)
+}
+fn load_startup_pending_at(
+    driver: &Driver,
+    original_s30_binding: bool,
+) -> Result<Option<StartupPendingNative>> {
+    l::need(
+        !original_s30_binding
+            || l::current_local_root(&driver.sender.work).is_some_and(|root| {
+                s30::is_root(&root) && driver.sender.work == root.join("p/send")
+            }),
+    )?;
     l::need(
         driver.sender.pair.capacity == w::Capacity::S28LocalV1
             && l::is_s28_capacity_path(&driver.sender.work),
@@ -592,6 +633,44 @@ fn load_startup_pending(driver: &Driver) -> Result<Option<StartupPendingNative>>
             predecessor = Some((transaction.statement.clone(), transaction.encode()?));
             continue;
         }
+        if original_s30_binding
+            && !dir
+                .join("statement")
+                .try_exists()
+                .map_err(|_| Error::StorageUnavailable)?
+        {
+            let (parent, _) = predecessor.as_ref().ok_or(Error::MissingObject)?;
+            l::need(bare_pending_parent_matches(
+                &binding,
+                parent,
+                checked(driver.sender.pair.identity())?,
+            ))?;
+            for entry in std::fs::read_dir(&dir).map_err(|_| Error::StorageUnavailable)? {
+                let entry = entry.map_err(|_| Error::StorageUnavailable)?;
+                l::need(entry.file_name().to_str().is_some_and(|name| {
+                    ["native-binding", "descriptor", "archive"].contains(&name)
+                }))?;
+            }
+            let descriptor = l::read(&dir.join("descriptor"), 24576)?.to_vec();
+            let archive = l::read(
+                &dir.join("archive"),
+                w::S28Local::RAW_ARCHIVE_BYTES as usize,
+            )?;
+            l::need(
+                archive.len() as u64 == binding.archive_length
+                    && p::hash(&archive, &driver.sender.m) == binding.archive_digest,
+            )?;
+            pending = Some(StartupPendingNative {
+                serial,
+                reconciled: false,
+                statement: None,
+                binding,
+                descriptor,
+                intent: Vec::new(),
+                control: [0; 32],
+            });
+            continue;
+        }
         let statement = checked(w::Statement::parse_for_capacity(
             &l::read(
                 &dir.join("statement"),
@@ -626,7 +705,8 @@ fn load_startup_pending(driver: &Driver) -> Result<Option<StartupPendingNative>>
         pending = Some(StartupPendingNative {
             serial,
             reconciled: false,
-            statement,
+            binding,
+            statement: Some(statement),
             descriptor,
             intent: l::read(
                 &dir.join("intent"),
@@ -803,7 +883,8 @@ mod startup_pending_tests {
         let pending = StartupPendingNative {
             serial: 15,
             reconciled: false,
-            statement: statement.clone(),
+            statement: Some(statement.clone()),
+            binding: statement.native.clone(),
             descriptor: b"retained-descriptor".to_vec(),
             intent: intent.to_vec(),
             control: p::hash(control, &Metrics::default()),
@@ -812,22 +893,40 @@ mod startup_pending_tests {
             StartupPendingNative::matching(Some(&pending), &statement, control, intent).is_some()
         );
         assert!(StartupPendingNative::matching(None, &statement, control, intent).is_none());
-        assert!(
-            StartupPendingNative::matching(Some(&pending), &statement, b"foreign-control", intent)
-                .is_none()
-        );
-        assert!(
-            StartupPendingNative::matching(Some(&pending), &statement, control, b"changed-intent")
-                .is_none()
-        );
+        assert!(StartupPendingNative::matching(
+            Some(&pending),
+            &statement,
+            b"foreign-control",
+            intent
+        )
+        .is_none());
+        assert!(StartupPendingNative::matching(
+            Some(&pending),
+            &statement,
+            control,
+            b"changed-intent"
+        )
+        .is_none());
         let mut request = statement.native.encode().to_vec();
         l::blob(&mut request, &pending.descriptor)?;
         request.extend(16u64.to_be_bytes());
         request.extend(b"retained-archive");
         pending.check_request(&request)?;
+        let bare = StartupPendingNative {
+            serial: pending.serial,
+            reconciled: false,
+            statement: None,
+            binding: statement.native.clone(),
+            descriptor: pending.descriptor.clone(),
+            intent: Vec::new(),
+            control: [0; 32],
+        };
+        bare.check_request(&request)?;
+        assert!(StartupPendingNative::matching(Some(&bare), &statement, control, intent).is_none());
         let mut changed = request.clone();
         *changed.last_mut().ok_or(Error::Invalid)? ^= 1;
         assert!(pending.check_request(&changed).is_err());
+        assert!(bare.check_request(&changed).is_err());
         let mut changed = request.clone();
         changed[201 + 4] ^= 1;
         assert!(pending.check_request(&changed).is_err());
@@ -837,6 +936,11 @@ mod startup_pending_tests {
         let mut parent = statement.clone();
         parent.native.head = statement.native.parent;
         parent.native.private_manifest = [6; 32];
+        assert!(bare_pending_parent_matches(
+            &statement.native,
+            &parent,
+            statement.pair
+        ));
         assert!(pending_parent_matches(
             &statement,
             &statement.native,
@@ -852,6 +956,11 @@ mod startup_pending_tests {
         ));
         parent.session = statement.session;
         parent.kind = w::FENCE;
+        assert!(!bare_pending_parent_matches(
+            &statement.native,
+            &parent,
+            statement.pair
+        ));
         assert!(!pending_parent_matches(
             &statement,
             &statement.native,
@@ -860,6 +969,11 @@ mod startup_pending_tests {
         ));
         parent.kind = w::PUBLISH;
         parent.native.head = [11; 32];
+        assert!(!bare_pending_parent_matches(
+            &statement.native,
+            &parent,
+            statement.pair
+        ));
         assert!(!pending_parent_matches(
             &statement,
             &statement.native,
@@ -893,13 +1007,14 @@ pub(super) fn discover_current_startup(driver: &mut Driver) -> Result<()> {
         );
     })?;
     if let Some(pending) = pending {
+        let statement = pending.statement.as_ref().ok_or(Error::Denied)?;
         let current = driver.sender.current()?;
         certificate(&driver.sender.pair, &current)?;
         l::need(
-            current.statement.generation == pending.statement.generation
-                && current.statement.session == pending.statement.session
-                && (current.statement.native.head == pending.statement.native.parent
-                    || current.statement == pending.statement)
+            current.statement.generation == statement.generation
+                && current.statement.session == statement.session
+                && (current.statement.native.head == statement.native.parent
+                    || current.statement == *statement)
                 && (driver.publication_serial == pending.serial - 1
                     || driver.publication_serial == pending.serial),
         )?;
@@ -977,6 +1092,93 @@ pub(super) fn discover_current_complete(driver: &mut Driver) -> Result<()> {
             );
         })
         .map(|_| ())
+}
+
+/// The S30 sender may restart after its first private bootstrap candidate was
+/// sealed locally but refused before provider materialization. Authenticate the
+/// complete provider prefix and owner-open that exact candidate separately;
+/// this grants no claim that its prospective obligations are already protected.
+pub(super) fn discover_s30_original_pending(driver: &mut Driver) -> Result<()> {
+    let run = l::current_local_root(&driver.sender.work).ok_or(Error::Denied)?;
+    l::need(s30::is_root(&run) && driver.sender.work == run.join("p/send"))?;
+    discover_current_complete(driver)?;
+    let current = driver.sender.current()?;
+    certificate(&driver.sender.pair, &current)?;
+    l::need(current.statement.kind == w::PUBLISH && driver.publication_serial > 0)?;
+    let retained_dir = driver
+        .sender
+        .work
+        .join(format!("native-{}", driver.publication_serial));
+    let retained = v::Transaction::parse(
+        &l::read(
+            &retained_dir.join("committed"),
+            driver.sender.pair.capacity.max_body(),
+        )?,
+        &driver.sender.pair,
+    )?;
+    certificate(&driver.sender.pair, &retained)?;
+    l::need(retained.encode()? == current.encode()?)?;
+    driver.retain_native_writer(&retained_dir)?;
+    for service in &driver.sender.services {
+        let lane = &service.enrollment.lane;
+        let fields = service.writer.as_ref().ok_or(Error::Denied)?.fields();
+        l::need(
+            current.statement.generation == lane.writer_generation
+                && current.statement.session == lane.writer_session
+                && *fields
+                    == cap_fields(
+                        &service.enrollment,
+                        j::WRITER,
+                        lane.writer_generation,
+                        lane.writer_session,
+                        lane.writer_grant,
+                    ),
+        )?;
+    }
+    let pending = load_startup_pending_at(driver, true)?;
+    if let Some(pending) = pending {
+        l::need(
+            pending.serial
+                == driver
+                    .publication_serial
+                    .checked_add(1)
+                    .ok_or(Error::Busy)?,
+        )?;
+        let dir = driver
+            .sender
+            .work
+            .join(format!("native-{}", pending.serial));
+        let descriptor = l::read(&dir.join("descriptor"), 24576)?;
+        let archive = l::read(
+            &dir.join("archive"),
+            current_local::raw_limit(driver.sender.pair.capacity),
+        )?;
+        if let Some(statement) = &pending.statement {
+            l::need(pending.serial == 2 && driver.publication_serial == 1)?;
+            driver.retain_native_writer(&dir)?;
+            driver.native_parent(&dir, &statement.native)?;
+            driver.prepare_native_archive(&dir, &descriptor, &archive)?;
+            let intent = checked(w::Intent::parse_for_capacity(
+                &pending.intent,
+                driver.sender.pair.capacity,
+            ))?;
+            l::need(checked(intent.finish(statement.intents))? == *statement)?;
+            driver.prepare_native_control(&dir, &pending.intent)?;
+        } else {
+            // Authenticate the original owner's exact local DATA without
+            // filling any missing files in the retained prospective operation.
+            let validation = driver.publication_validation_dir()?;
+            driver
+                .sender
+                .stable(&validation.join("descriptor"), &descriptor)?;
+            driver
+                .sender
+                .stable(&validation.join("archive"), &archive)?;
+            driver.prepare_native_archive(&validation, &descriptor, &archive)?;
+        }
+        driver.startup_pending = Some(pending);
+    }
+    Ok(())
 }
 
 /// Normal authenticated enumeration discovers every ciphertext and intent.
