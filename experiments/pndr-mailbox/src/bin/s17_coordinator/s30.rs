@@ -853,18 +853,26 @@ fn migrate(
         stable_proof(&source_path, &wire(old.encode())?)?;
         old
     };
-    let mut progress = |_: mc::Progress, intent: &aw::MigrationIntent, reservation: &aw::Record| {
-        s26::stable(&intent_path, &wire(intent.encode())?)?;
-        s26::stable(&reserved_path, reservation.bytes())
-    };
-    let maintenance = clients(ns, true);
-    let transition = if intent_path.exists() {
+    let resume = if intent_path.exists() {
         stage.phase = "RESUME_MIGRATION";
         let intent = wire(aw::MigrationIntent::parse(&l::read(&intent_path, 4096)?))?;
+        stage.slot = intent.target as usize;
         let reservation = wire(aw::Record::parse(
             &l::read(&reserved_path, 1024)?,
             &ns.enrollment,
         ))?;
+        Some((intent, reservation))
+    } else {
+        stage.phase = "REPLACE_MIGRATION";
+        None
+    };
+    let mut progress = |_: mc::Progress, intent: &aw::MigrationIntent, reservation: &aw::Record| {
+        stage.slot = intent.target as usize;
+        s26::stable(&intent_path, &wire(intent.encode())?)?;
+        s26::stable(&reserved_path, reservation.bytes())
+    };
+    let maintenance = clients(ns, true);
+    let transition = if let Some((intent, reservation)) = resume {
         mc::complete(
             &ns.enrollment,
             &old,
@@ -874,7 +882,6 @@ fn migrate(
             &mut progress,
         )?
     } else {
-        stage.phase = "REPLACE_MIGRATION";
         let mut trust = d::DirectoryTrust::new(ns.enrollment.network, ns.enrollment.directory_key)
             .map_err(|_| Error::Denied)?;
         let directory = trust

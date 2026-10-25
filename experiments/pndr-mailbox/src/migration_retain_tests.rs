@@ -478,3 +478,128 @@ fn s30_discovery_floor_requires_actual_signed_reservation_capacity() -> Result<(
     }
     Ok(())
 }
+
+#[test]
+fn s30_maintenance_reply_survives_work_but_not_incomplete_ingress() -> Result<()> {
+    use crate::{Node, Stage};
+    use std::{
+        io::{Read, Write},
+        net::Shutdown,
+        os::unix::net::UnixStream,
+        sync::atomic::{AtomicBool, AtomicUsize},
+        thread,
+        time::Duration,
+    };
+    struct Listener(Arc<AtomicBool>, Option<thread::JoinHandle<Result<()>>>);
+    impl Drop for Listener {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+            if let Some(worker) = self.1.take() {
+                let _ = worker.join();
+            }
+        }
+    }
+    let mut suffix = [0; 8];
+    getrandom::fill(&mut suffix).map_err(|_| Error::StorageUnavailable)?;
+    let temp = Temp(std::env::temp_dir().join(format!(
+        "pndr-s28-reply-{}-{}",
+        std::process::id(),
+        u64::from_be_bytes(suffix),
+    )));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&temp.0)
+        .map_err(|_| Error::StorageUnavailable)?;
+    for current in [false, true] {
+        let root = temp.0.join(if current { "current" } else { "ordinary" });
+        let (store, credentials, receipts) = fixture(
+            &root,
+            MigrationProfile::for_capacity(publication::wire::Capacity::S28LocalV1),
+            0,
+        )?;
+        drop(store);
+        let mut node = Node::open_with_clock(&root, Arc::new(Metrics::default()), Arc::new(Clock))?;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed_calls = calls.clone();
+        node.set_hook(Arc::new(move |stage| {
+            if stage == Stage::BeforeWork {
+                observed_calls.fetch_add(1, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(2100));
+            }
+            Ok(())
+        }));
+        let retained = node.test_store();
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let mut listener = Listener(
+            stop,
+            Some(thread::spawn(move || {
+                if current {
+                    node.serve_current_s28_batches(flag)
+                } else {
+                    node.serve(flag)
+                }
+            })),
+        );
+        let mut body = 2u16.to_be_bytes().to_vec();
+        for receipt in &receipts[..2] {
+            blob(&mut body, receipt)?;
+        }
+        let client = crate::migration_client::Client {
+            endpoint: root.join("m.sock"),
+            capability: credentials.maintenance.clone(),
+        };
+        let query = [151; 32];
+        let result = client.call_with_query(RETAIN_ASSOCIATIONS, query, &body);
+        if current {
+            assert!(result?.is_empty());
+        } else {
+            assert!(matches!(result, Err(Error::PersistenceUncertain)));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // Both listeners performed the same genuine authenticated durable work.
+        // The ordinary listener still drops its reply when its old budget ends.
+        retained.audit_inner()?;
+        for receipt in &receipts[..2] {
+            assert_eq!(
+                retained.required(&mk(35, &wire::digest(receipt)), 318)?,
+                *receipt
+            );
+        }
+        let request = request(RETAIN_ASSOCIATIONS, &credentials.maintenance, query, &body)?;
+        for slow in [false, true] {
+            let mut stream =
+                UnixStream::connect(&client.endpoint).map_err(|_| Error::StorageUnavailable)?;
+            stream
+                .set_read_timeout(Some(Duration::from_secs(4)))
+                .map_err(|_| Error::StorageUnavailable)?;
+            stream
+                .write_all(&request[..request.len() - 1])
+                .map_err(|_| Error::StorageUnavailable)?;
+            if slow {
+                thread::sleep(Duration::from_millis(2200));
+            } else {
+                stream
+                    .shutdown(Shutdown::Write)
+                    .map_err(|_| Error::StorageUnavailable)?;
+            }
+            let mut raw = Vec::new();
+            stream
+                .read_to_end(&mut raw)
+                .map_err(|_| Error::StorageUnavailable)?;
+            assert!(matches!(
+                response_body(&raw, RETAIN_ASSOCIATIONS, &query),
+                Err(Error::Invalid)
+            ));
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
+        listener.0.store(true, Ordering::SeqCst);
+        listener
+            .1
+            .take()
+            .ok_or(Error::Invalid)?
+            .join()
+            .map_err(|_| Error::StorageUnavailable)??;
+    }
+    Ok(())
+}

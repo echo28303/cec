@@ -525,6 +525,7 @@ impl Node {
                         let mut s12pub = false;
                         let mut s13 = false;
                         let mut authorized = false;
+                        let mut s28_maintenance_work = false;
                         let result: Result<Vec<u8>> = (|| {
                             let mut prefix = [0; 4];
                             read_deadline(&mut stream, &mut prefix, deadline, &metrics)?;
@@ -622,6 +623,12 @@ impl Node {
                                 };
                                 let mut body = Zeroizing::new(vec![0; header.length]);
                                 read_deadline(&mut stream, &mut body, deadline, &metrics)?;
+                                s28_maintenance_work =
+                                    allow_s28_batch && store.authorize_get_batch_profile().is_ok();
+                                #[cfg(test)]
+                                if let Some(hook) = &store.hook {
+                                    hook(Stage::BeforeWork)?;
+                                }
                                 let data = store.handle13(&header, &body)?;
                                 Ok(migration::response(op, &query, Ok(data)).to_vec())
                             } else if s12pub {
@@ -820,7 +827,16 @@ impl Node {
                                 }
                             }
                         };
-                        if !success && Instant::now() >= deadline {
+                        // Current S28 maintenance can finish durable work after
+                        // ingress expires. Keep its fully authenticated request
+                        // bounded by the original deadline, then bound only the
+                        // reply write separately; handler work was never cancelled.
+                        let reply_deadline = if s28_maintenance_work {
+                            Instant::now() + Duration::from_secs(2)
+                        } else {
+                            deadline
+                        };
+                        if !success && Instant::now() >= reply_deadline {
                             // The blocking budget is exhausted. Attempt the fixed refusal
                             // once without waiting; backpressure may still prevent delivery.
                             if stream.set_nonblocking(true).is_ok() {
@@ -828,7 +844,8 @@ impl Node {
                             }
                             return;
                         }
-                        if write_deadline(&mut stream, &raw, deadline, &metrics).is_ok() && success
+                        if write_deadline(&mut stream, &raw, reply_deadline, &metrics).is_ok()
+                            && success
                         {
                             #[cfg(test)]
                             if let Some(hook) = &store.hook {
