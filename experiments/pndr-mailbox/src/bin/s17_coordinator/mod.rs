@@ -2427,20 +2427,39 @@ impl Driver {
         } else {
             Ok(())
         };
+        let hook_ms = started.elapsed().as_millis();
+        let started = Instant::now();
+        let inventory: Result<()> = (|| {
+            if result.is_ok() && retention.is_ok() && op == 3 {
+                if let Some(pending) = self.startup_pending.as_ref().filter(|p| p.reconciled) {
+                    let serial = pending.serial;
+                    // Finish quarantine before this ACK. Otherwise the fresh
+                    // observation following op3 waits behind this full scan.
+                    // Keep the exact pending request on every failure.
+                    s26::restore_current_complete_inventory(self)?;
+                    l::need(self.publication_serial == serial)?;
+                    self.startup_pending = None;
+                }
+            }
+            Ok(())
+        })();
         if timed {
             let outcome = if result.is_err() {
                 "CORE_FAIL"
             } else if retention.is_err() {
                 "RETENTION_FAIL"
+            } else if inventory.is_err() {
+                "INVENTORY_FAIL"
             } else {
                 "OK"
             };
             eprintln!(
-                "S30_HANDLE op={op} core_ms={core_ms} hook_ms={} outcome={outcome}",
+                "S30_HANDLE op={op} core_ms={core_ms} hook_ms={hook_ms} inventory_ms={} outcome={outcome}",
                 started.elapsed().as_millis(),
             );
         }
         retention?;
+        inventory?;
         result
     }
     fn handle_inner(&mut self, op: u8, body: &[u8]) -> Result<Vec<u8>> {
@@ -2455,9 +2474,8 @@ impl Driver {
                     let serial = pending.serial;
                     let result = self.native_publish(body)?;
                     l::need(self.publication_serial == serial)?;
-                    // The existing serving loop performs strict enumeration
-                    // after writing this reply and before accepting new work.
-                    // Publication and that full scan keep separate RPC budgets.
+                    // handle completes retention and strict inventory before
+                    // returning this op3 reply and clearing quarantine.
                     self.startup_pending
                         .as_mut()
                         .ok_or(Error::Denied)?

@@ -1098,16 +1098,6 @@ fn run_offline_sender(plan: &Plan) -> Result<()> {
                 true,
                 false,
             )?;
-            if let Some(pending) = driver
-                .startup_pending
-                .as_ref()
-                .filter(|pending| pending.reconciled)
-            {
-                let serial = pending.serial;
-                s26::restore_current_complete_inventory(&mut driver)?;
-                l::need(driver.publication_serial == serial)?;
-                driver.startup_pending = None;
-            }
             std::thread::sleep(Duration::from_millis(20));
         }
         Ok(())
@@ -1425,14 +1415,6 @@ fn run_at(raw: &[u8]) -> Result<()> {
                     true,
                     false,
                 )?;
-                if let Some(pending) = driver.startup_pending.as_ref().filter(|p| p.reconciled) {
-                    let serial = pending.serial;
-                    // No next request is admitted until complete strict
-                    // enumeration accepts the just-reconciled operation.
-                    s26::restore_current_complete_inventory(driver)?;
-                    l::need(driver.publication_serial == serial)?;
-                    driver.startup_pending = None;
-                }
             }
             std::thread::sleep(Duration::from_millis(20));
         }
