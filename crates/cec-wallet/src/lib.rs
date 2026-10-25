@@ -27,6 +27,8 @@ pub(crate) mod pndr_optional_history;
 #[cfg(feature = "pndr-send-candidate")]
 mod pndr_owner_backend;
 #[cfg(feature = "pndr-send-candidate")]
+mod pndr_owner_handoff;
+#[cfg(feature = "pndr-send-candidate")]
 pub mod pndr_owner_restore;
 #[cfg(feature = "pndr-send-candidate")]
 mod pndr_owner_replacement;

@@ -111,7 +111,7 @@ fn safe(path: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn directory(path: &Path) -> Result<()> {
+pub(crate) fn directory(path: &Path) -> Result<()> {
     safe(path)?;
     fs::DirBuilder::new()
         .mode(0o700)
@@ -121,7 +121,7 @@ fn directory(path: &Path) -> Result<()> {
         .and_then(|f| f.sync_all())
         .map_err(|_| WalletError::Io)
 }
-fn write(path: &Path, raw: &[u8]) -> Result<()> {
+pub(crate) fn write(path: &Path, raw: &[u8]) -> Result<()> {
     safe(path)?;
     let mut f = OpenOptions::new()
         .write(true)
@@ -137,13 +137,13 @@ fn write(path: &Path, raw: &[u8]) -> Result<()> {
         .and_then(|f| f.sync_all())
         .map_err(|_| WalletError::Io)
 }
-fn read(path: &Path, max: usize) -> Result<Zeroizing<Vec<u8>>> {
+pub(crate) fn read(path: &Path, max: usize) -> Result<Zeroizing<Vec<u8>>> {
     safe(path)?;
     Ok(Zeroizing::new(crate::secret_store::read_private(
         path, max,
     )?))
 }
-fn retain_exact(path: &Path, raw: &[u8]) -> Result<()> {
+pub(crate) fn retain_exact(path: &Path, raw: &[u8]) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(_) if read(path, raw.len())?.as_slice() == raw => Ok(()),
         Ok(_) => Err(WalletError::JournalRollback),
@@ -222,7 +222,7 @@ impl<'a> Reader<'a> {
         }
     }
 }
-fn committed(raw: &[u8], pair: &Pair) -> Result<Committed> {
+pub(crate) fn committed(raw: &[u8], pair: &Pair) -> Result<Committed> {
     let p = guarded(cec_abci::pndr_transport::publication(raw, pair.capacity))?;
     let s = guarded(Statement::parse_for_capacity(&p.statement, pair.capacity))?;
     guarded(Committed::verify(
@@ -257,7 +257,7 @@ fn floors(c: &Committed) -> Result<[Floor; 2]> {
     }
     Ok(out)
 }
-fn epoch(c: &Committed) -> Result<(u64, [u8; 32])> {
+pub(crate) fn epoch(c: &Committed) -> Result<(u64, [u8; 32])> {
     let s = c.statement();
     if s.kind == FENCE {
         Ok((
@@ -368,20 +368,35 @@ fn authority(
     root: &Path,
     anchor: Option<cec_core::pndr_arrangement::NativeAnchor>,
 ) -> Result<Arc<Authority>> {
+    publication_authority(
+        &request.coordinator,
+        request.archive_codec.into(),
+        &worker(&request.archive_verifier),
+        pair,
+        c,
+        root,
+        anchor,
+    )
+}
+pub(crate) fn publication_authority(
+    endpoint: &Path,
+    codec: cec_abci::pndr_transport::ArchiveCodec,
+    verifier: &WorkerPin,
+    pair: Pair,
+    c: &Committed,
+    root: &Path,
+    anchor: Option<cec_core::pndr_arrangement::NativeAnchor>,
+) -> Result<Arc<Authority>> {
     directory(root)?;
     let v = Arc::new(guarded(cec_abci::pndr_archive::Verifier::pin(
-        &request.archive_verifier.path,
-        request.archive_verifier.sha256,
+        &verifier.path,
+        verifier.sha256,
         root,
         60,
     ))?);
     let (generation, session) = epoch(c)?;
     let transport = Arc::new(guarded(
-        UnixTransport::new_for_capacity_with_archive_codec(
-            &request.coordinator,
-            pair.capacity,
-            request.archive_codec.into(),
-        ),
+        UnixTransport::new_for_capacity_with_archive_codec(endpoint, pair.capacity, codec),
     )?);
     Ok(Arc::new(guarded(match anchor {
         Some(anchor) => {

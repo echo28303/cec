@@ -887,22 +887,26 @@ pub(crate) fn coordinator_request_for_capacity(
         coordinator_admit_budget(budget)?;
         coordinator_exchange_with_deadline(stream, op, body, capacity, budget, true)
     } else if matches!(op, 40..=42) || capacity == Capacity::S28LocalV1 && op == 43 {
-        let budget = coordinator_parent_deadline()
-            .map(|deadline| {
-                deadline
-                    .saturating_duration_since(std::time::Instant::now())
-                    .min(timeout)
-            })
-            .unwrap_or(timeout);
-        if budget.is_zero() {
-            return Err(Error::Authority);
-        }
+        let budget = coordinator_remaining_budget(timeout)?;
         let stream = UnixStream::connect(endpoint).map_err(|_| Error::Authority)?;
         coordinator_exchange_with_deadline(stream, op, body, capacity, budget, true)
     } else {
         let stream = UnixStream::connect(endpoint).map_err(|_| Error::Authority)?;
         coordinator_exchange(stream, op, body, capacity, timeout)
     }
+}
+fn coordinator_remaining_budget(timeout: std::time::Duration) -> Result<std::time::Duration> {
+    let budget = coordinator_parent_deadline()
+        .map(|deadline| {
+            deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .min(timeout)
+        })
+        .unwrap_or(timeout);
+    if budget.is_zero() {
+        return Err(Error::Authority);
+    }
+    Ok(budget)
 }
 fn coordinator_admit_budget(budget: std::time::Duration) -> Result<()> {
     if coordinator_parent_deadline().is_some_and(|deadline| {
@@ -986,18 +990,18 @@ pub(crate) fn coordinator_upload_only(
 fn coordinator_timeout(op: u8, capacity: Capacity) -> std::time::Duration {
     // The extended profile's upload reply, challenged evidence and discovery
     // all read the complete finite provider catalogs/objects through Tor.
-    // S28 replacement discovery and all-copy verification do the same work.
+    // S28 all-copy verification covers five complete migrated namespaces and
+    // their native epochs. Its finite reply allowance extends no signed term.
     // Keep the established native-publication budget; legacy stays unchanged.
-    std::time::Duration::from_secs(
-        if matches!(capacity, Capacity::S18LabV1 | Capacity::S28LocalV1)
-            && (matches!(op, 18 | 21 | 32 | 34)
-                || capacity == Capacity::S28LocalV1 && matches!(op, 40 | 43))
-        {
-            600
-        } else {
-            120
-        },
-    )
+    std::time::Duration::from_secs(if capacity == Capacity::S28LocalV1 && op == 43 {
+        7200
+    } else if matches!(capacity, Capacity::S18LabV1 | Capacity::S28LocalV1)
+        && (matches!(op, 18 | 21 | 32 | 34) || capacity == Capacity::S28LocalV1 && op == 40)
+    {
+        600
+    } else {
+        120
+    })
 }
 fn coordinator_exchange(
     stream: std::os::unix::net::UnixStream,
@@ -1544,9 +1548,11 @@ mod evidence_wire_tests {
         };
         for op in [18, 21, 24, 32, 34, 40, 41, 42, 43] {
             for capacity in [Capacity::Legacy, Capacity::S18LabV1, Capacity::S28LocalV1] {
-                let seconds = if matches!(capacity, Capacity::S18LabV1 | Capacity::S28LocalV1)
+                let seconds = if capacity == Capacity::S28LocalV1 && op == 43 {
+                    7200
+                } else if matches!(capacity, Capacity::S18LabV1 | Capacity::S28LocalV1)
                     && (matches!(op, 18 | 21 | 32 | 34)
-                        || capacity == Capacity::S28LocalV1 && matches!(op, 40 | 43))
+                        || capacity == Capacity::S28LocalV1 && op == 40)
                 {
                     600
                 } else {
@@ -1752,6 +1758,27 @@ mod evidence_wire_tests {
             assert_eq!(coordinator_parent_deadline(), Some(short));
             assert_eq!(coordinator_admit_budget(budget), Err(Error::Authority));
         }
+    }
+    #[test]
+    fn s28_all_copies_budget_preserves_shorter_and_expired_parent() {
+        use std::time::{Duration, Instant};
+        let budget = coordinator_timeout(43, Capacity::S28LocalV1);
+        assert_eq!(budget, Duration::from_secs(7200));
+        assert_eq!(coordinator_remaining_budget(budget), Ok(budget));
+        let now = Instant::now();
+        {
+            let _ample = coordinator_request_scope(now + Duration::from_secs(7201));
+            assert_eq!(coordinator_remaining_budget(budget), Ok(budget));
+            let short = now + Duration::from_secs(30);
+            let _short = coordinator_request_scope(short);
+            let _cannot_widen = coordinator_request_scope(now + Duration::from_secs(7201));
+            assert_eq!(coordinator_parent_deadline(), Some(short));
+            let remaining = coordinator_remaining_budget(budget).unwrap();
+            assert!(remaining > Duration::ZERO && remaining <= Duration::from_secs(30));
+            let _expired = coordinator_request_scope(now - Duration::from_secs(1));
+            assert_eq!(coordinator_remaining_budget(budget), Err(Error::Authority));
+        }
+        assert_eq!(coordinator_remaining_budget(budget), Ok(budget));
     }
     #[test]
     fn s23_retained_financial_budget_preserves_probe_and_full_parent_admission() {

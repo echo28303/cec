@@ -353,6 +353,23 @@ impl Authority {
         }
         Ok(())
     }
+    /// Authenticate retained owner enrollment for a same-head successor
+    /// handoff. An absent/guarded marker cannot create owner membership. An
+    /// exact new epoch is accepted only to resume an already durable attach.
+    pub fn check_owned_predecessor(&self, keyring: &Path) -> Result<()> {
+        let raw = read_marker(&keyring.join(MARKER))?.ok_or(Error::Guarded)?;
+        let previous = decode_marker(&raw)?;
+        if previous.epoch == self.marker_epoch()? {
+            return Ok(());
+        }
+        self.check_predecessor_marker(&previous)
+    }
+    /// Non-authorizing digest for the held owner's durable handoff intent.
+    pub fn owned_marker_digest(&self, keyring: &Path) -> Result<Id> {
+        self.check_owned_predecessor(keyring)?;
+        let raw = read_marker(&keyring.join(MARKER))?.ok_or(Error::Guarded)?;
+        Ok(wire::digest(&raw))
+    }
     /// Narrow retained-intent reconciliation. This does not enroll or expose a
     /// general writer: its sole caller immediately retries the exact native
     /// operation and must verify the shared decision before selecting locally.

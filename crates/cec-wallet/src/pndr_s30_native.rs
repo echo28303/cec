@@ -33,12 +33,14 @@ fn transport_marker_names(label: &str, ready: &str, handoff: &str) -> Check {
 #[test]
 fn native_ready_marker_names_bind_sender_and_fresh_leaf_nonce() {
     for sender in ["sender-1", "sender-2"] {
-        assert!(transport_marker_names(
-            sender,
-            &format!("{sender}-transport-ready-123.json"),
-            &format!("{sender}-transport-handoff-123.json")
-        )
-        .is_ok());
+        assert!(
+            transport_marker_names(
+                sender,
+                &format!("{sender}-transport-ready-123.json"),
+                &format!("{sender}-transport-handoff-123.json")
+            )
+            .is_ok()
+        );
     }
     for (label, ready, handoff) in [
         (
@@ -245,14 +247,17 @@ fn load() -> Check<Run> {
             .any(|allowed| root == Path::new(allowed)),
         "S30_SCOPE",
     )?;
-    let observation_seconds = if matches!(
-        std::env::var("CEC_PNDR_S30_PHASE").as_deref(),
-        Ok("send-1" | "send-2" | "observe-1" | "observe-2" | "observe-3")
-    ) {
-        6900
-    } else {
-        1800
-    };
+    let observation_seconds =
+        if std::env::var("CEC_PNDR_S30_PHASE").as_deref() == Ok("handoff-held") {
+            21600
+        } else if matches!(
+            std::env::var("CEC_PNDR_S30_PHASE").as_deref(),
+            Ok("send-1" | "send-2" | "observe-1" | "observe-2" | "observe-3" | "final-obligations")
+        ) {
+            6900
+        } else {
+            1800
+        };
     Run::load_scoped(root, Instant::now(), Some(observation_seconds), true)
 }
 fn read_json(path: &Path) -> Check<Value> {
@@ -1095,6 +1100,413 @@ impl Run {
             root: wallet.parent().ok_or("S30_WALLET_PARENT")?.to_owned(),
         })
     }
+    fn s30_second_signed_material(
+        &self,
+        owner: &mut Receiver,
+        config: &Value,
+    ) -> Check<(
+        Value,
+        crate::wallet_store::pndr_workflow_store::WorkflowOperation,
+    )> {
+        need(self.root == Path::new(S30_ROOT), "S30_SECOND_SIGNED_SCOPE")?;
+        check(
+            owner.wallet.store.audit_pndr_send(),
+            "S30_SECOND_SEND_AUDIT",
+        )?;
+        let saved = read_json(&self.root.join("operation-2.json"))?;
+        let received = read_json(&self.root.join("received-2.json"))?;
+        let first = read_json(&self.root.join("effect-1.json"))?;
+        let operations = check(
+            owner
+                .wallet
+                .store
+                .pndr_workflow_operations(None, api::MAX_ACTIVITY),
+            "S30_SECOND_WORKFLOW",
+        )?;
+        need(operations.len() == 1, "S30_SECOND_SOLE_OPERATION")?;
+        let operation = operations[0].clone();
+        need(
+            saved["command"] == hex::encode(operation.command)
+                && saved["quote"]
+                    == check(serde_json::to_value(&operation.quote), "S30_SECOND_QUOTE")?
+                && operation.quote.amount == self.amount(2)?
+                && operation.quote.fee == self.a.f.genesis.ledger().descriptor().fee()
+                && operation.quote.request_id.is_none(),
+            "S30_SECOND_ORIGINAL_COMMAND_QUOTE",
+        )?;
+        let context = self.a.f.genesis.ledger().context();
+        let mut derived = Sha256::new();
+        derived.update(b"CEC-PNDR-S25-NATIVE-COMMAND\x01");
+        derived.update(context.network);
+        derived.update(self.a.f.genesis.ledger().genesis_hash());
+        derived.update(hash(
+            config["own_contact_root_hex"]
+                .as_str()
+                .ok_or("S30_SECOND_OWN_ROOT")?,
+        )?);
+        derived.update(operation.command);
+        need(
+            operation.native_command == <[u8; 32]>::from(derived.finalize()),
+            "S30_SECOND_NATIVE_COMMAND",
+        )?;
+        let command = operation.native_command;
+        let request = check(
+            owner.wallet.store.pndr_send_request(&command),
+            "S30_SECOND_REQUEST",
+        )?
+        .ok_or("S30_SECOND_REQUEST")?;
+        let intent = check(
+            owner.wallet.store.intent_data(&command),
+            "S30_SECOND_INTENT",
+        )?;
+        let outbox = check(
+            owner.wallet.store.pndr_outbox(&command),
+            "S30_SECOND_OUTBOX",
+        )?
+        .ok_or("S30_SECOND_OUTBOX")?;
+        let (notes, locks) = check(
+            owner.wallet.store.inspection_notes_and_locks(),
+            "S30_SECOND_NOTES_LOCKS",
+        )?;
+        need(
+            notes.len() == 1
+                && notes[0].value == self.amount(1)?
+                && received["value"] == notes[0].value
+                && received["nullifier"] == hex::encode(notes[0].nullifier)
+                && received["origin"] == first["transaction"]
+                && received["internal"] == false
+                && hex::encode(notes[0].origin) == first["transaction"]
+                && intent.id == command
+                && intent.original.is_none()
+                && intent.inputs == vec![notes[0].nullifier]
+                && intent.amount == request.amount
+                && intent.amount == operation.quote.amount
+                && request.fee == operation.quote.fee
+                && intent.change == 199
+                && intent
+                    .amount
+                    .checked_add(intent.change)
+                    .and_then(|v| v.checked_add(request.fee))
+                    == Some(notes[0].value)
+                && request.command == command
+                && request.local_command != [0; 16]
+                && request.memo == operation.quote.memo.as_bytes()
+                && outbox.command == command
+                && outbox.packages.len() == 2
+                && outbox.references.len() == 2
+                && locks.len() == 1
+                && locks[0].0 == notes[0].nullifier
+                && locks[0].1.original == outbox.tx
+                && locks[0].1.current_child.is_none()
+                && matches!(check(owner.wallet.store.intent_state(&command), "S30_SECOND_INTENT_STATE")?, Some(crate::wallet_store::IntentState::Proved {tx}) if tx == outbox.tx)
+                && check(
+                    owner.wallet.pndr_owner_proof_dispatched(command),
+                    "S30_SECOND_PROOF_DISPATCH",
+                )?,
+            "S30_SECOND_EXACT_RECEIVED_INPUT_SIGNED_RESERVATION_LOCK",
+        )?;
+        let parsed = check(
+            cec_crypto::pndr_public::parse(&outbox.bytes),
+            "S30_SECOND_NATIVE_PARSE",
+        )?;
+        need(
+            check(
+                owner.view.accepted_root(&parsed.effects.anchor),
+                "S30_SECOND_ANCHOR",
+            )?,
+            "S30_SECOND_ANCHOR",
+        )?;
+        let payment_context = cec_crypto::PaymentContext {
+            network_id: context.network,
+            config_hash: context.config,
+            profile_id: context.profile,
+            fee: request.fee,
+        };
+        let verified = self
+            .a
+            .f
+            .genesis
+            .crypto()
+            .verify_checked_payment(
+                &outbox.bytes,
+                &payment_context,
+                &owner.view.genesis_hash(),
+                &[parsed.effects.anchor],
+                owner.view.network_descriptor().payment_profile(),
+            )
+            .map_err(|_| "S30_SECOND_NATIVE_VERIFY")?;
+        let native = check(
+            owner.wallet.store.operation(&outbox.tx),
+            "S30_SECOND_NATIVE_OPERATION",
+        )?
+        .ok_or("S30_SECOND_NATIVE_OPERATION")?;
+        need(
+            verified.kind() == cec_crypto::PaymentKind::Ordinary
+                && *verified.tx_id() == outbox.tx
+                && parsed.effects.id() == outbox.eid
+                && *verified.nullifiers() == native.candidate_scope
+                && native.owned_real_inputs == intent.inputs
+                && native.original.is_none()
+                && verified.nullifiers().contains(&notes[0].nullifier)
+                && check(owner.view.applied(&outbox.tx), "S30_SECOND_LOCAL_APPLIED")?.is_none()
+                && check(
+                    owner.view.spend(&notes[0].nullifier),
+                    "S30_SECOND_LOCAL_SPENT",
+                )?
+                .is_none()
+                && check(
+                    owner.view.sealed_by(&notes[0].nullifier),
+                    "S30_SECOND_LOCAL_SEALED",
+                )?
+                .is_none()
+                && owner.view.height() == 117
+                && owner.view.payment_count() == 1,
+            "S30_SECOND_SIGNED_NATIVE_AND_VERIFIED_PREFIX117",
+        )?;
+        let mut frames = Vec::new();
+        for (output, purpose) in [
+            (0, Purpose::Note),
+            (0, Purpose::LaterReference),
+            (1, Purpose::Note),
+            (1, Purpose::LaterReference),
+        ] {
+            let bytes = check(
+                owner.wallet.store.pndr_frame(&command, output, purpose),
+                "S30_SECOND_FRAME",
+            )?
+            .ok_or("S30_SECOND_FRAME")?;
+            need(
+                check(
+                    cec_crypto::pndr_nd1::parse_frame(&bytes, purpose),
+                    "S30_SECOND_FRAME_PARSE",
+                )?
+                .policy
+                    == cec_crypto::pndr_nd1::EnvelopePolicy::PaddedV2,
+                "S30_SECOND_FRAME_POLICY",
+            )?;
+            frames.push(hex::encode(Sha256::digest(bytes)));
+        }
+        need(
+            check(
+                owner.wallet.store.pndr_frames(&command),
+                "S30_SECOND_FRAME_PAIRS",
+            )?
+            .is_some(),
+            "S30_SECOND_FRAME_PAIRS",
+        )?;
+        let initial = check(
+            owner
+                .wallet
+                .store
+                .pndr_workflow_initial_protection(&command),
+            "S30_SECOND_INITIAL_PROTECTION",
+        )?;
+        let services = self.services(config)?;
+        let authority = check(services.connect(), "S30_SECOND_EXPOSURE_AUTHORITY")?;
+        need(
+            matches!(
+                check(
+                    services.retained_exposure(&mut owner.wallet, &operation, &authority),
+                    "S30_SECOND_EXPOSURE"
+                )?,
+                crate::wallet_store::pndr_send_store::ExposureObservation::Unknown
+            ),
+            "S30_SECOND_EXPECTED_UNKNOWN_EXPOSURE_NOT_NONINCLUSION",
+        )?;
+        let material = json!({"transaction":hex::encode(outbox.tx),"native_bytes_sha256":hex::encode(Sha256::digest(&outbox.bytes)),
+            "command":hex::encode(operation.command),"native_command":hex::encode(command),
+            "input_nullifier":hex::encode(notes[0].nullifier),"input_origin":first["transaction"],"input_value":notes[0].value,
+            "request_sha256":hex::encode(Sha256::digest(check(serde_json::to_vec(&request),"S30_SECOND_REQUEST_DATA")?)),
+            "reservation_sha256":hex::encode(Sha256::digest(check(serde_json::to_vec(&intent),"S30_SECOND_RESERVATION_DATA")?)),
+            "frames_sha256":frames,"initial_protection_observed":initial,"proof_dispatched":true,
+            "exposure":"UNKNOWN_NOT_A_NEGATIVE_CERTIFICATE"});
+        Ok((material, operation))
+    }
+
+    fn s30_current_handoff(&self) -> Check {
+        use crate::pndr_owner_handoff::OwnerHandoff;
+        let name = std::env::var("CEC_PNDR_S30_HANDOFF_NAME").map_err(|_| "S30_HANDOFF_NAME")?;
+        let nonce = name
+            .strip_prefix("current-handoff-")
+            .ok_or("S30_HANDOFF_NAME")?;
+        need(
+            self.root == Path::new(S30_ROOT)
+                && !nonce.is_empty()
+                && nonce.len() <= 32
+                && nonce.bytes().all(|b| b.is_ascii_digit()),
+            "S30_HANDOFF_NAME",
+        )?;
+        let ready_path = self.root.join(format!("{name}-ready.json"));
+        let continue_path = self.root.join(format!("{name}-continue.json"));
+        let report_path = self.root.join(format!("{name}-complete.json"));
+        need(
+            [&ready_path, &continue_path, &report_path]
+                .iter()
+                .all(|p| !p.exists()),
+            "S30_HANDOFF_FRESH_MARKERS",
+        )?;
+        let end = self.observation_deadline(21600)?;
+        let mut bob_config = self.s30_config(2, 117)?;
+        let mut carol_config = self.s30_config(3, 110)?;
+        let bob_work = PathBuf::from(
+            bob_config["keyring_directory"]
+                .as_str()
+                .ok_or("S30_HANDOFF_KEYRING")?,
+        )
+        .join("s30-current-handoff-2");
+        let carol_work = PathBuf::from(
+            carol_config["keyring_directory"]
+                .as_str()
+                .ok_or("S30_HANDOFF_KEYRING")?,
+        )
+        .join("s30-current-handoff-2");
+        let services_b = Arc::new(self.services(&bob_config)?);
+        let services_r = Arc::new(self.services(&carol_config)?);
+        let baseline_path = bob_work
+            .parent()
+            .ok_or("S30_HANDOFF_KEYRING")?
+            .join("s30-second-handoff-material.json");
+        let (bob_result, carol_result, baseline) = if bob_work.join("target.json").exists()
+            || carol_work.join("target.json").exists()
+            || self
+                .root
+                .join("recovery/q/arrangement-2/all-five-selected")
+                .exists()
+        {
+            need(
+                bob_work.join("source.json").is_file() && carol_work.join("source.json").is_file(),
+                "S30_HANDOFF_RETAINED_BOTH_OWNERS",
+            )?;
+            let baseline = read_json(&baseline_path)?;
+            // The maintained resume API authenticates local selected head/pages
+            // and its exact persisted source. Original history110 is not replayed.
+            let bob = check(
+                OwnerHandoff::resume(services_b, bob_work.clone(), end),
+                "S30_HANDOFF_BOB_RESUME",
+            )?;
+            let carol = check(
+                OwnerHandoff::resume(services_r, carol_work.clone(), end),
+                "S30_HANDOFF_CAROL_RESUME",
+            )?;
+            (bob, carol, baseline)
+        } else {
+            let (bob, baseline) = if bob_work.join("source.json").exists() {
+                (
+                    check(
+                        OwnerHandoff::resume_hold(services_b, bob_work.clone(), end),
+                        "S30_HANDOFF_BOB_RESUME_HOLD",
+                    )?,
+                    read_json(&baseline_path)?,
+                )
+            } else {
+                let mut owner = self.s30_open(&bob_config)?;
+                let (baseline, _) = self.s30_second_signed_material(&mut owner, &bob_config)?;
+                if baseline_path.exists() {
+                    need(
+                        read_json(&baseline_path)? == baseline,
+                        "S30_HANDOFF_RETAINED_MATERIAL",
+                    )?;
+                } else {
+                    save(&baseline_path, &baseline)?;
+                }
+                (
+                    check(
+                        OwnerHandoff::begin(
+                            owner.wallet,
+                            owner.view,
+                            services_b,
+                            bob_work.clone(),
+                            end,
+                        ),
+                        "S30_HANDOFF_BOB_BEGIN",
+                    )?,
+                    baseline,
+                )
+            };
+            let carol = if carol_work.join("source.json").exists() {
+                check(
+                    OwnerHandoff::resume_hold(services_r, carol_work.clone(), end),
+                    "S30_HANDOFF_CAROL_RESUME_HOLD",
+                )?
+            } else {
+                let mut owner = self.s30_open(&carol_config)?;
+                let (notes, locks) = check(
+                    owner.wallet.store.inspection_notes_and_locks(),
+                    "S30_HANDOFF_CAROL_NOTES",
+                )?;
+                need(
+                    owner.view.height() == 110 && notes.is_empty() && locks.is_empty(),
+                    "S30_HANDOFF_CAROL_VERIFIED_SOURCE",
+                )?;
+                check(
+                    OwnerHandoff::begin(
+                        owner.wallet,
+                        owner.view,
+                        services_r,
+                        carol_work.clone(),
+                        end,
+                    ),
+                    "S30_HANDOFF_CAROL_BEGIN",
+                )?
+            };
+            let ready = json!({"schema":"cec-pndr-s30-held-owners-ready-v1","bob_head":hex::encode(bob.info().selection),
+                "bob_height":bob.info().verified_height,"carol_head":hex::encode(carol.info().selection),
+                "carol_height":carol.info().verified_height,"material_sha256":hex::encode(Sha256::digest(check(serde_json::to_vec(&baseline),"S30_HANDOFF_MATERIAL")?)),
+                "sole_writers_held":true,"financial_actions":0,"release_authority":"NONE"});
+            save(&ready_path, &ready)?;
+            let ready_hash =
+                hex::encode(Sha256::digest(read_private(&ready_path, 16384)?.as_slice()));
+            loop {
+                need(
+                    Instant::now() < end,
+                    "S30_HANDOFF_CURRENT_ENDPOINT_DEADLINE",
+                )?;
+                if continue_path.exists() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            need(
+                read_json(&continue_path)?
+                    == json!({"schema":"cec-pndr-s30-held-owners-continue-v1",
+                "ready_sha256":ready_hash,"arrangement_generation":2,"all_scopes":5,"release_authority":"NONE"}),
+                "S30_HANDOFF_CURRENT_ENDPOINT_HANDSHAKE",
+            )?;
+            let bob = check(bob.complete(), "S30_HANDOFF_BOB_COMPLETE")?;
+            let carol = check(carol.complete(), "S30_HANDOFF_CAROL_COMPLETE")?;
+            (bob, carol, baseline)
+        };
+        need(
+            bob_result.writer_generation == 3 && carol_result.writer_generation == 3,
+            "S30_HANDOFF_REAL_WRITER3",
+        )?;
+        bob_config["services"]["writer_context"] = json!(pin(&bob_result.writer_context, 40)?);
+        carol_config["services"]["writer_context"] = json!(pin(&carol_result.writer_context, 40)?);
+        let mut bob = Receiver {
+            wallet: bob_result.wallet,
+            view: bob_result.view,
+            root: bob_work.clone(),
+        };
+        let carol = Receiver {
+            wallet: carol_result.wallet,
+            view: carol_result.view,
+            root: carol_work.clone(),
+        };
+        let (after, _) = self.s30_second_signed_material(&mut bob, &bob_config)?;
+        need(
+            after == baseline && carol.view.height() == 110,
+            "S30_HANDOFF_EXACT_SIGNED_MATERIAL_AND_VIEWS_RETAINED",
+        )?;
+        save(
+            &report_path,
+            &json!({"schema":"cec-pndr-s30-held-handoff-complete-v1","status":"PASS",
+            "bob_writer_context":bob_config["services"]["writer_context"],"carol_writer_context":carol_config["services"]["writer_context"],
+            "bob_writer_generation":3,"carol_writer_generation":3,"bob_height":bob.view.height(),"carol_height":carol.view.height(),
+            "material":after,"proof_jobs":0,"seal_jobs":0,"confirm_calls":0,"release_authority":"NONE"}),
+        )?;
+        Ok(())
+    }
+
     /// Provider-only ordinary authenticated open. This classifies a signed
     /// candidate at the verified prefix; it supplies no negative certificate
     /// and performs no confirmation, proof, encryption or native release.
@@ -1922,6 +2334,15 @@ impl Run {
         } else {
             None
         };
+        let second_signed = match std::env::var("CEC_PNDR_S30_RESUME_SECOND_SIGNED") {
+            Ok(value) if value == "1" => true,
+            Err(std::env::VarError::NotPresent) => false,
+            _ => return Err("S30_SECOND_RESUME_ENVIRONMENT"),
+        };
+        need(
+            !second_signed || (self.root == Path::new(S30_ROOT) && n == 2 && existing.is_some()),
+            "S30_SECOND_RESUME_SCOPE",
+        )?;
         let accepted_preproof = match std::env::var("CEC_PNDR_S30_RESUME_ACCEPTED_PREPROOF") {
             Ok(value) if value == "1" => Some(0u8),
             Ok(value) if value == "read-fix-1" => Some(1u8),
@@ -2008,6 +2429,53 @@ impl Run {
                 format!("{}.delivery.lock", hex::encode(operation.command)),
             ] {
                 let path = self.root.join("c1").join(name);
+                original_client.push((
+                    path.clone(),
+                    <[u8; 32]>::from(Sha256::digest(read_private(&path, 128 * 1024)?.as_slice())),
+                ));
+            }
+            Some(operation)
+        } else if second_signed {
+            need(
+                accepted_preproof.is_none() && !fully_protected,
+                "S30_SECOND_ONLY_SIGNED_MODE",
+            )?;
+            let mut owner = self.s30_open(&config)?;
+            let (material, operation) = self.s30_second_signed_material(&mut owner, &config)?;
+            let name = std::env::var("CEC_PNDR_S30_HANDOFF_REPORT")
+                .map_err(|_| "S30_SECOND_HANDOFF_REPORT")?;
+            need(
+                name.starts_with("current-handoff-")
+                    && name.ends_with("-complete.json")
+                    && name.len() < 100
+                    && !name.contains('/')
+                    && !name.contains(".."),
+                "S30_SECOND_HANDOFF_REPORT",
+            )?;
+            let raw = read_private(&self.root.join(name), 65536)?;
+            let report: Value = check(serde_json::from_slice(&raw), "S30_SECOND_HANDOFF_REPORT")?;
+            need(
+                report["schema"] == "cec-pndr-s30-held-handoff-complete-v1"
+                    && report["status"] == "PASS"
+                    && report["material"] == material
+                    && report["bob_writer_generation"] == 3
+                    && report["carol_writer_generation"] == 3
+                    && !self
+                        .root
+                        .join("sender-2-current-owner-resume-intent.json")
+                        .exists(),
+                "S30_SECOND_AUTHENTICATED_HANDOFF_MATERIAL",
+            )?;
+            signed_binding = Some(
+                json!({"material":material,"handoff_sha256":hex::encode(Sha256::digest(raw.as_slice()))}),
+            );
+            for name in [
+                "context.json".to_owned(),
+                format!("{}.request.json", hex::encode(operation.command)),
+                format!("{}.receipt.json", hex::encode(operation.command)),
+                format!("{}.delivery.lock", hex::encode(operation.command)),
+            ] {
+                let path = self.root.join("c2").join(name);
                 original_client.push((
                     path.clone(),
                     <[u8; 32]>::from(Sha256::digest(read_private(&path, 128 * 1024)?.as_slice())),
@@ -2338,7 +2806,13 @@ impl Run {
                     "command":command,"native_command":hex::encode(operation.native_command),
                     "retained_request_sha256":retained.request_sha256_hex(),
                     "confirm_calls_authorized":1,"release_authority":"NONE"});
-                let (intent_name, intent) = if signed_resume {
+                let (intent_name, intent) = if second_signed {
+                    ("sender-2-current-owner-resume-intent.json",json!({"schema":"cec-pndr-s30-second-signed-resume-intent-v1",
+                        "scope":"ONE_EXACT_RETAINED_SECOND_CONFIRM_AFTER_CURRENT_OWNER_HANDOFF","command":command,
+                        "native_command":hex::encode(operation.native_command),"retained_request_sha256":retained.request_sha256_hex(),
+                        "signed_material":signed_binding.clone().ok_or("S30_SECOND_RESUME_BINDING")?,"confirm_calls_authorized":1,
+                        "proof_jobs_authorized":0,"seal_jobs_authorized":0,"release_authority":"NONE"}))
+                } else if signed_resume {
                     let binding = signed_binding.clone().ok_or("S30_SIGNED_RESUME_BINDING")?;
                     let mut intent = json!({
                         "schema":"cec-pndr-s30-signed-operator-resume-intent-v1",
@@ -2419,7 +2893,7 @@ impl Run {
                 };
                 save(&self.root.join(intent_name), &intent)?;
                 match crate::runtime_ipc::call(
-                    &self.root.join("o1.sock"),
+                    &self.root.join(format!("o{n}.sock")),
                     exact_confirm.ok_or("S30_EXACT_ACCEPTED_CONFIRM")?,
                 ) {
                     Ok(response) => response,
@@ -2439,7 +2913,7 @@ impl Run {
                 )?
             };
             confirmation_observation(&response, &command)?;
-            let known = signed_binding.as_ref().filter(|_| fully_protected).and_then(|value| value["material"]["transaction"].as_str());
+            let known = signed_binding.as_ref().filter(|_| fully_protected || second_signed).and_then(|value| value["material"]["transaction"].as_str());
             self.wait_for_checkpoint(n, &config, client, actor, &retained, &command, end, known)
         });
         for (path, expected) in original_client {
@@ -2820,6 +3294,8 @@ impl Run {
     }
     fn s30_final_obligations(&self, target: u64) -> Check {
         use crate::pndr_owner_services::ProtectionJob;
+        let deadline = self.observation_deadline(6900)?;
+        let _scope = cec_abci::pndr_transport::request_deadline_scope(deadline);
         let accounting = read_json(&self.root.join("private-accounting.json"))?;
         need(
             accounting["ordinary_effect_delta"] == 2
@@ -2894,6 +3370,7 @@ impl Run {
             response == b"PNDRS30ALLCOPIES\x01",
             "S30_ALL_SELECTED_SCOPE_COMPLETE",
         )?;
+        need(Instant::now() < deadline, "S30_FINAL_OBLIGATIONS_DEADLINE")?;
         save(
             &self.root.join("final-obligations.json"),
             &json!({"status":"PASS","verified_height":target,
@@ -3031,6 +3508,7 @@ fn native_recovery_phase() {
             }
             "send-1" => run.s30_send(1, height),
             "send-2" => run.s30_send(2, height),
+            "handoff-held" => run.s30_current_handoff(),
             "observe-1" => run.s30_observe(1, height),
             "observe-2" => run.s30_observe(2, height),
             "observe-3" => run.s30_observe(3, height),

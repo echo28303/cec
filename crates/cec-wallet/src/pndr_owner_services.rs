@@ -89,8 +89,8 @@ pub(crate) struct OwnerServiceConfig {
 }
 
 pub(crate) struct PndrOwnerServices {
-    config: OwnerServiceConfig,
-    genesis: Arc<ApplicationGenesis>,
+    pub(crate) config: OwnerServiceConfig,
+    pub(crate) genesis: Arc<ApplicationGenesis>,
     archive: PinnedArchiveWorker,
     envelope: PinnedWorker,
 }
@@ -315,6 +315,42 @@ fn partial_seal_binding_matches(
         && binding.public_record == public_record
         && (retained_stage_binding_matches(binding, head, private_manifest, public_record, false)
             || protected_binding_matches(binding, head))
+}
+
+/// A current successor FENCE keeps the inherited owned head, but normalizes
+/// its parent to that head. Only its authenticated anchor retains the original
+/// private/history command binding. This projection grants no release permit.
+pub(crate) fn retained_publication_binding(
+    statement: &cec_core::pndr_publication::Statement,
+    generation: u64,
+    session: Id,
+    anchor: Option<&cec_core::pndr_arrangement::NativeAnchor>,
+) -> Result<cec_core::pndr_publication::NativeBinding> {
+    use cec_core::pndr_publication::{FENCE, PUBLISH};
+    if statement.kind == PUBLISH
+        && statement.generation == generation
+        && statement.session == session
+    {
+        return Ok(statement.native.clone());
+    }
+    let anchor = anchor.ok_or(WalletError::RecoveryGuarded)?;
+    let mut inherited = anchor.native_binding().clone();
+    inherited.parent = inherited.head;
+    if statement.kind != FENCE
+        || statement.pair
+            != anchor
+                .pair()
+                .identity()
+                .map_err(|_| WalletError::Artifact)?
+        || statement.native != inherited
+        || statement.generation != anchor.writer_generation()
+        || statement.session != anchor.session()
+        || statement.generation.checked_add(1) != Some(generation)
+        || statement.next_session != session
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    Ok(anchor.native_binding().clone())
 }
 
 fn partial_seal_exposure_allowed(initial_observed: bool, exposure: &ExposureObservation) -> bool {
@@ -1008,6 +1044,9 @@ fn workspace(parent: &Path, stage: &str) -> Result<PathBuf> {
         .map_err(|_| WalletError::Io)?;
     Ok(path)
 }
+pub(crate) fn handoff_verifier_workspace(parent: &Path) -> Result<PathBuf> {
+    Ok(workspace(parent, "handoff-verifier")?.join("authority"))
+}
 
 fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     private_directory(path.parent().ok_or(WalletError::Permissions)?)?;
@@ -1186,7 +1225,9 @@ impl PndrOwnerServices {
         read(&self.config.endpoint_root.join("enrollment"), 16384)
     }
 
-    fn selection(&self) -> Result<Option<crate::pndr_owner_replacement::SelectedArrangement>> {
+    pub(crate) fn selection(
+        &self,
+    ) -> Result<Option<crate::pndr_owner_replacement::SelectedArrangement>> {
         self.config
             .replacement_bootstrap
             .as_ref()
@@ -2053,7 +2094,7 @@ impl PndrOwnerServices {
 
     // Reused by the retained guard and the bounded genuine-history binding
     // observer. A verified certificate here is not protection or release.
-    fn checked_retained_publication(
+    pub(crate) fn checked_retained_publication(
         &self,
         selected: Id,
     ) -> Result<(Arc<Authority>, cec_core::pndr_publication::Statement)> {
@@ -2081,14 +2122,17 @@ impl PndrOwnerServices {
         )
         .map_err(|_| WalletError::RecoveryGuarded)?;
         let statement = committed.statement();
-        if statement.kind != cec_core::pndr_publication::PUBLISH
-            || statement.generation != authority.generation()
-            || statement.session != authority.session()
-            || authority
-                .escape_context(selected)
-                .map_err(|_| WalletError::RecoveryGuarded)?
-                .0
-                != statement.identity().map_err(|_| WalletError::Artifact)?
+        retained_publication_binding(
+            statement,
+            authority.generation(),
+            authority.session(),
+            authority.successor_anchor(),
+        )?;
+        if authority
+            .escape_context(selected)
+            .map_err(|_| WalletError::RecoveryGuarded)?
+            .0
+            != statement.identity().map_err(|_| WalletError::Artifact)?
         {
             return Err(WalletError::RecoveryGuarded);
         }
@@ -2454,6 +2498,12 @@ impl PndrOwnerServices {
         #[cfg(test)]
         eprintln!("PNDR_RETAINED_PREPARE current-publication");
         let (authority, statement) = self.checked_retained_publication(snapshot.selection)?;
+        let binding = retained_publication_binding(
+            &statement,
+            authority.generation(),
+            authority.session(),
+            authority.successor_anchor(),
+        )?;
         let head = wallet.store.joint_head()?;
         let private_manifest = head
             .private_manifest_hash()
@@ -2463,14 +2513,14 @@ impl PndrOwnerServices {
             .map_err(|_| WalletError::History)?;
         let binding_matches = if partial_seal {
             partial_seal_binding_matches(
-                &statement.native,
+                &binding,
                 snapshot.selection,
                 private_manifest,
                 public_record,
             )
         } else {
             retained_stage_binding_matches(
-                &statement.native,
+                &binding,
                 snapshot.selection,
                 private_manifest,
                 public_record,
@@ -2483,7 +2533,7 @@ impl PndrOwnerServices {
         #[cfg(test)]
         eprintln!(
             "PNDR_RETAINED_PREPARE verified-binding-kind={}",
-            statement.native.command_kind
+            binding.command_kind
         );
         // Lookup supplies no negative certificate and no release permit. A
         // positive decision must bind actual ancestor DATA and the unchanged
@@ -3231,7 +3281,88 @@ fn decode_discovery(bytes: &[u8], capacity: Capacity) -> Result<[Vec<Vec<u8>>; 2
         }
     }
     decoder.end()?;
+    if capacity == Capacity::S28LocalV1 {
+        // The pinned worker verified every physical association and GET receipt.
+        // Fresh associations may retain identical ciphertext; payment selection
+        // consumes the logical payload set only after all raw bounds pass.
+        for copy in &mut copies {
+            copy.sort();
+            copy.dedup();
+        }
+    }
     Ok(copies)
+}
+
+#[cfg(test)]
+mod discovery_payload_tests {
+    use super::*;
+
+    fn response(capacity: Capacity, copies: [&[&[u8]]; 2]) -> Vec<u8> {
+        let expanded = capacity == Capacity::S28LocalV1;
+        let mut raw = if expanded {
+            b"PNDRS17RD\x02".to_vec()
+        } else {
+            b"PNDRS17RD\x01".to_vec()
+        };
+        for copy in copies {
+            if expanded {
+                raw.extend((copy.len() as u16).to_be_bytes());
+            } else {
+                raw.push(copy.len() as u8);
+            }
+            for (index, payload) in copy.iter().enumerate() {
+                // Separate physical associations can name the same ciphertext.
+                raw.extend([index as u8; 140]);
+                blob(&mut raw, payload).unwrap();
+            }
+        }
+        raw
+    }
+
+    #[test]
+    fn s28_discovery_uses_exact_payload_sets_after_complete_bounded_decode() {
+        let key = b"key-cipher".as_slice();
+        let note = b"note-cipher".as_slice();
+        let reference = b"reference-cipher".as_slice();
+        let raw = response(
+            Capacity::S28LocalV1,
+            [&[key, key, note, reference], &[reference, note, key]],
+        );
+        let copies = decode_discovery(&raw, Capacity::S28LocalV1).unwrap();
+        assert_eq!(copies[0], copies[1]);
+        assert_eq!(copies[0].len(), 3);
+        assert_eq!(copies[0].iter().filter(|v| v.as_slice() == key).count(), 1);
+
+        for second in [&[key, note][..], &[key, note, b"different-reference"][..]] {
+            let raw = response(Capacity::S28LocalV1, [&[key, key, note, reference], second]);
+            let copies = decode_discovery(&raw, Capacity::S28LocalV1).unwrap();
+            assert_ne!(copies[0], copies[1]);
+        }
+
+        let legacy = response(Capacity::Legacy, [&[key, key], &[key, key]]);
+        assert_eq!(
+            decode_discovery(&legacy, Capacity::Legacy).unwrap()[0].len(),
+            2
+        );
+
+        let mut trailing = raw.clone();
+        trailing.push(0);
+        assert!(decode_discovery(&trailing, Capacity::S28LocalV1).is_err());
+        assert!(decode_discovery(&raw[..raw.len() - 1], Capacity::S28LocalV1).is_err());
+
+        // Deduplication cannot turn an over-limit physical inventory into a
+        // permitted one, even when every payload would have been identical.
+        let mut count = b"PNDRS17RD\x02".to_vec();
+        count.extend(((Capacity::S28LocalV1.max_members() + 1) as u16).to_be_bytes());
+        assert!(matches!(
+            decode_discovery(&count, Capacity::S28LocalV1),
+            Err(WalletError::Limit)
+        ));
+        let mut object = b"PNDRS17RD\x02\x00\x01".to_vec();
+        object.extend([0; 140]);
+        object.extend(((Capacity::S28LocalV1.max_object() + 1) as u32).to_be_bytes());
+        assert!(decode_discovery(&object, Capacity::S28LocalV1).is_err());
+    }
 }
 
 fn encode_protection_upload(objects: &[(Scope, Vec<u8>)], capacity: Capacity) -> Result<Vec<u8>> {

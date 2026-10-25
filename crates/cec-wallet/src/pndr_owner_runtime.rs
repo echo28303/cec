@@ -25,7 +25,7 @@ use cec_abci::{
     joint_head::{Context as JointContext, OpenedJointHead},
 };
 use cec_core::Id;
-use cec_crypto::{pndr_contacts::RequestContext, ProfileArtifacts};
+use cec_crypto::{ProfileArtifacts, pndr_contacts::RequestContext};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -33,7 +33,7 @@ use std::{
     fs,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::{atomic::AtomicBool, Arc},
+    sync::{Arc, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
@@ -512,13 +512,19 @@ fn private_directory(path: &Path) -> Result<()> {
 }
 
 fn check_restore_guard(keyring: &Path) -> Result<()> {
-    match fs::symlink_metadata(keyring.join(RESTORE_INCOMPLETE_MARKER)) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        // A partial restore can retain a genuine durable FENCE and active
-        // publication marker. It remains unavailable to the ordinary owner
-        // until the original restore/resume path completes its obligations.
-        Ok(_) | Err(_) => Err(Error::PrivateState),
+    for name in [
+        RESTORE_INCOMPLETE_MARKER,
+        crate::pndr_owner_handoff::INCOMPLETE_MARKER,
+    ] {
+        match fs::symlink_metadata(keyring.join(name)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            // Restore or handoff can retain a genuine durable FENCE and active
+            // publication marker. Its maintained continuation must finish
+            // before the ordinary owner is available again.
+            Ok(_) | Err(_) => return Err(Error::PrivateState),
+        }
     }
+    Ok(())
 }
 
 impl PinnedFile {
@@ -1014,16 +1020,21 @@ mod archive_codec_settings_tests {
         ));
         fs::create_dir(&root).unwrap();
         assert_eq!(check_restore_guard(&root), Ok(()));
-        let marker = root.join(RESTORE_INCOMPLETE_MARKER);
-        fs::write(&marker, b"incomplete").unwrap();
-        assert_eq!(check_restore_guard(&root), Err(Error::PrivateState));
-        // A non-directory parent produces an unreadable marker path too.
-        assert_eq!(check_restore_guard(&marker), Err(Error::PrivateState));
-        fs::remove_file(&marker).unwrap();
-        std::os::unix::fs::symlink(root.join("absent"), &marker).unwrap();
-        assert_eq!(check_restore_guard(&root), Err(Error::PrivateState));
-        fs::remove_file(&marker).unwrap();
-        assert_eq!(check_restore_guard(&root), Ok(()));
+        for name in [
+            RESTORE_INCOMPLETE_MARKER,
+            crate::pndr_owner_handoff::INCOMPLETE_MARKER,
+        ] {
+            let marker = root.join(name);
+            fs::write(&marker, b"incomplete").unwrap();
+            assert_eq!(check_restore_guard(&root), Err(Error::PrivateState));
+            // A non-directory parent produces an unreadable marker path too.
+            assert_eq!(check_restore_guard(&marker), Err(Error::PrivateState));
+            fs::remove_file(&marker).unwrap();
+            std::os::unix::fs::symlink(root.join("absent"), &marker).unwrap();
+            assert_eq!(check_restore_guard(&root), Err(Error::PrivateState));
+            fs::remove_file(&marker).unwrap();
+            assert_eq!(check_restore_guard(&root), Ok(()));
+        }
         fs::remove_dir(&root).unwrap();
     }
 

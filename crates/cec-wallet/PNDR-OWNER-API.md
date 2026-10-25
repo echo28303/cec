@@ -17,6 +17,20 @@ transport selection. `own_contact_root_hex` identifies receiving/request
 authority; `own_change_root_hex` selects the separately enrolled internal change
 arrangement. Payment commands do not accept provider configuration or keys.
 
+The internal [`OwnerHandoff`](src/pndr_owner_handoff.rs) composition consumes an
+already owned wallet and verified view before a service-pair transition. It
+retains the same selected financial state, outbox, proof, frames and locks;
+authenticates the original-rooted successor arrangement; and reconciles one
+genuine owner FENCE before using the existing predecessor/floor activation
+checks. It neither restores another original archive nor changes the original
+history source. Its durable incomplete marker blocks ordinary runtime opens.
+Exact continuation retains the FENCE/session and reconstructs the unchanged
+owned local head/pages. Completion writes a separate checked writer-context
+file; the normal configuration producer must pin that exact output before
+ordinary reopen. The old context remains immutable and cannot revive the old
+writer after the marker advances. Missing replies never authorize new proof,
+encryption, input release or a replacement payment.
+
 Keep launch configuration, authority/backend files, scoped mailbox kits and
 client state in owner-private storage outside Git and ordinary logs. Directories
 must be owned by the operator with mode 0700; private files use 0600. `PinnedFile`

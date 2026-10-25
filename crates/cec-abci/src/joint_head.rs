@@ -719,6 +719,41 @@ impl OpenedJointHead {
             PublicationMode::Enrolled(authority),
         )
     }
+    /// Reopen an unchanged owned head after a separately verified successor
+    /// arrangement and genuine owner FENCE. This is not archive recovery or
+    /// ordinary enrollment: an existing predecessor marker is mandatory.
+    pub fn open_successor_publication(
+        keyring: &Path,
+        objects: &Path,
+        context: Context,
+        wallet: Hash,
+        authority: Arc<crate::pndr_publication::Authority>,
+        expected_head: Hash,
+    ) -> Result<Self> {
+        let anchor = authority.successor_anchor().ok_or(Error::Stale)?;
+        if anchor.native_binding().head != expected_head {
+            return Err(Error::Stale);
+        }
+        authority
+            .check_owned_predecessor(keyring)
+            .map_err(publication_error)?;
+        Self::open_mode_handoff(
+            keyring,
+            objects,
+            context,
+            wallet,
+            PublicationMode::Enrolled(authority),
+            false,
+            Some(expected_head),
+        )
+    }
+    /// Check the current complete owner selection before holding it across a
+    /// service transition. A pending private/history publication must finish
+    /// through its original exact reconciliation path first.
+    pub fn check_successor_handoff_source(&self) -> Result<()> {
+        self.check_current()?;
+        self.require_no_pending_private_publication()
+    }
     /// Resume initial enrollment using the retained native publication marker,
     /// not a client status flag. An interrupted bootstrap remains guarded and
     /// may only replay its exact selected native binding. An enrolled marker
@@ -870,6 +905,25 @@ impl OpenedJointHead {
         publication: PublicationMode,
         create_initial: bool,
     ) -> Result<Self> {
+        Self::open_mode_handoff(
+            keyring,
+            objects,
+            context,
+            wallet,
+            publication,
+            create_initial,
+            None,
+        )
+    }
+    fn open_mode_handoff(
+        keyring: &Path,
+        objects: &Path,
+        context: Context,
+        wallet: Hash,
+        publication: PublicationMode,
+        create_initial: bool,
+        handoff: Option<Hash>,
+    ) -> Result<Self> {
         if !cfg!(target_os = "linux") {
             return Err(Error::Unsupported);
         }
@@ -981,7 +1035,12 @@ impl OpenedJointHead {
         // Retry durability when reopening after an uncertain selected-head sync.
         opened.sync_directory(&opened.keyring)?;
         opened.sync_directory(&opened.objects)?;
-        if matches!(opened.publication, PublicationMode::Enrolled(_)) {
+        if let Some(expected) = handoff {
+            if opened.selected_hash != expected {
+                return Err(Error::Stale);
+            }
+            opened.require_no_pending_private_publication()?;
+        } else if matches!(opened.publication, PublicationMode::Enrolled(_)) {
             opened.resume_private_publication()?;
             if opened.read_history_intent(opened.selected_hash)?.is_some() {
                 return Err(Error::Poisoned);
@@ -992,7 +1051,7 @@ impl OpenedJointHead {
                 .check_native_context(&opened.expected_context, opened.expected_wallet)
                 .map_err(publication_error)?;
             authority
-                .attach(&opened.keyring, opened.selected_hash, false)
+                .attach(&opened.keyring, opened.selected_hash, handoff.is_some())
                 .map_err(publication_error)?;
         }
         Ok(opened)
