@@ -25,7 +25,7 @@ use cec_abci::{
     joint_head::{Context as JointContext, OpenedJointHead},
 };
 use cec_core::Id;
-use cec_crypto::{ProfileArtifacts, pndr_contacts::RequestContext};
+use cec_crypto::{pndr_contacts::RequestContext, ProfileArtifacts};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -33,7 +33,7 @@ use std::{
     fs,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::{Arc, atomic::AtomicBool},
+    sync::{atomic::AtomicBool, Arc},
     time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
@@ -929,6 +929,7 @@ impl OwnerRuntimeHandle {
                 proof_timeout: Duration::from_secs(config.proof_timeout_seconds),
                 release,
                 history_target: config.history_target,
+                observation_deadline: parent,
                 requests,
             },
         )

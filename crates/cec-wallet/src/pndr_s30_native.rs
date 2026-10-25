@@ -33,14 +33,12 @@ fn transport_marker_names(label: &str, ready: &str, handoff: &str) -> Check {
 #[test]
 fn native_ready_marker_names_bind_sender_and_fresh_leaf_nonce() {
     for sender in ["sender-1", "sender-2"] {
-        assert!(
-            transport_marker_names(
-                sender,
-                &format!("{sender}-transport-ready-123.json"),
-                &format!("{sender}-transport-handoff-123.json")
-            )
-            .is_ok()
-        );
+        assert!(transport_marker_names(
+            sender,
+            &format!("{sender}-transport-ready-123.json"),
+            &format!("{sender}-transport-handoff-123.json")
+        )
+        .is_ok());
     }
     for (label, ready, handoff) in [
         (
@@ -249,7 +247,7 @@ fn load() -> Check<Run> {
     )?;
     let observation_seconds = if matches!(
         std::env::var("CEC_PNDR_S30_PHASE").as_deref(),
-        Ok("send-1" | "send-2")
+        Ok("send-1" | "send-2" | "observe-1" | "observe-2" | "observe-3")
     ) {
         6900
     } else {
@@ -2605,7 +2603,7 @@ impl Run {
         let config = self.s30_config(n, target)?;
         let label = format!("observe-{n}-{target}");
         self.actor(n, config.clone(), &label, |client, actor| {
-            let end = self.observation_deadline(1200)?;
+            let end = self.observation_deadline(6900)?;
             let mut discovery = false;
             loop {
                 need(
@@ -2617,7 +2615,9 @@ impl Run {
                     .payload
                     .as_ref()
                     .is_some_and(|status| pndr_target_status(status, target));
-                if ready {
+                // Discovery schedules authenticated history advancement; a
+                // cached Status alone cannot reach a newer requested target.
+                if !discovery {
                     discovery = discovery_observation(&check(
                         client.discover_contact_payments(api::MAX_ACTIVITY),
                         "S30_DISCOVERY",

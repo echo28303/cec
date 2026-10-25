@@ -1,7 +1,6 @@
 //! Thin S25 binding to the existing sole-owner runtime actor. Workers own only
 //! detached proof inputs or exact encryption inputs; the wallet stays here.
 use crate::{
-    Id, Result, WalletError,
     pndr_api::{self as api, Command, Response},
     pndr_contact_runtime::ContactRuntime,
     pndr_owner_services::{
@@ -22,15 +21,16 @@ use crate::{
         pndr_workflow_store::{IncomingRequestPayment, WorkflowOperation},
     },
     wallet_v2::{
-        WalletV2,
         pndr_send::{PndrBegin, PndrProofIntent, PndrProofResult},
+        WalletV2,
     },
+    Id, Result, WalletError,
 };
 use cec_abci::incremental::VerifiedIncremental;
 use cec_abci::pndr_publication::Authority;
 use cec_crypto::{
-    NativeCrypto,
     pndr_nd1::{self as nd1, Context, EnvelopePolicy, Purpose},
+    NativeCrypto,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -42,6 +42,43 @@ use std::{
     time::{Duration, Instant},
 };
 use zeroize::Zeroize;
+
+fn history_observation_deadline(parent: Option<Instant>, now: Instant) -> Result<Instant> {
+    let deadline = match parent {
+        Some(deadline) => deadline,
+        None => now
+            .checked_add(Duration::from_secs(120))
+            .ok_or(WalletError::Limit)?,
+    };
+    if deadline <= now {
+        return Err(WalletError::History);
+    }
+    Ok(deadline)
+}
+
+#[cfg(test)]
+#[test]
+fn history_turn_keeps_original_parent_instead_of_resetting_allowance() {
+    let start = Instant::now();
+    let parent = start + Duration::from_secs(6900);
+    assert_eq!(
+        history_observation_deadline(Some(parent), start + Duration::from_secs(121)).unwrap(),
+        parent
+    );
+    let short = start + Duration::from_secs(90);
+    assert_eq!(
+        history_observation_deadline(Some(short), start).unwrap(),
+        short
+    );
+    assert!(matches!(
+        history_observation_deadline(Some(parent), parent),
+        Err(WalletError::History)
+    ));
+    assert_eq!(
+        history_observation_deadline(None, start).unwrap(),
+        start + Duration::from_secs(120)
+    );
+}
 
 pub(crate) enum ReleaseTarget {
     /// Explicit finite offline fixture: release once into a fresh private file.
@@ -66,6 +103,8 @@ pub(crate) struct PndrOwnerBackendConfig {
     pub(crate) release: ReleaseTarget,
     /// A replay bound, never an assertion of finality or a supplied receipt.
     pub(crate) history_target: Option<u64>,
+    /// Original caller allowance; history turns must not reset it to 120s.
+    pub(crate) observation_deadline: Option<Instant>,
     pub(crate) requests: Option<RequestRuntime>,
 }
 #[derive(Serialize, Deserialize)]
@@ -1951,9 +1990,10 @@ impl Backend for PndrOwnerBackend {
                             &mut self.wallet,
                             &mut self.view,
                             height,
-                            Instant::now()
-                                .checked_add(Duration::from_secs(120))
-                                .ok_or(WalletError::Limit)?,
+                            history_observation_deadline(
+                                self.config.observation_deadline,
+                                Instant::now(),
+                            )?,
                         )?;
                     }
                     let before = self.wallet.store.pndr_progress()?.delivered;
