@@ -99,6 +99,12 @@ retains its observed height, and grants no spending authority. This mechanism
 does not cache incoming Available results or spending commands. Publication and
 write-time fences can still delay the first response.
 
+Status and read-only Discover allow up to 30 seconds for the actor's reply.
+Their client response window is 62 seconds, including one existing queued
+service turn. These reads perform fresh authenticated provider checks; the
+longer reply allowance does not change framing, queues, financial-command
+waits, validation, or the restrictions on reusing a late observation.
+
 An identical Contact read or Quote request can also retrieve one previously
 undelivered result while the owner remains idle. Contact matches the exact root;
 Quote matches the root, amount, memo and request association and retains its
