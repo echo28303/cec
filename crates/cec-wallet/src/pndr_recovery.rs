@@ -3155,17 +3155,22 @@ mod sender_restore;
 #[path = "pndr_joint_tests.rs"]
 mod joint_tests;
 
-/// Select only the three maintained contexts. A root selects candidate DATA;
+/// Select only the maintained S28/S29 contexts. A root selects candidate DATA;
 /// the shared signature/configuration verifier supplies the parser authority.
 #[cfg(feature = "pndr-send-candidate")]
 fn s28_archive_authority(path: &Path, original: &Original) -> Result<[std::path::PathBuf; 4]> {
     use cec_core::pndr_publication::Capacity;
-    const BASE: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28";
-    let run = ["run-03", "run-04", "capacity-recovery-01/offline"]
-        .into_iter()
-        .map(|suffix| Path::new(BASE).join(suffix))
-        .find(|root| path.starts_with(root))
-        .ok_or(WalletError::Permissions)?;
+    let run = [
+        "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-03",
+        "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-04",
+        "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/capacity-recovery-01/offline",
+        "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S29/run-01",
+        "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S29/run-02",
+    ]
+    .into_iter()
+    .map(std::path::PathBuf::from)
+    .find(|root| path.starts_with(root))
+    .ok_or(WalletError::Permissions)?;
     if path.canonicalize().map_err(|_| WalletError::Permissions)? != path {
         return Err(WalletError::Permissions);
     }

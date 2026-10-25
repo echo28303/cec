@@ -295,6 +295,8 @@ mod tests {
             budget.start(Duration::from_secs(2)).unwrap();
             let guard_budget = budget.clone();
             let mut writer = super::super::GuardedIo {
+                #[cfg(feature = "local-fault-tests")]
+                first_payment_write: false,
                 stream: BudgetIo {
                     stream,
                     budget: Some(budget.clone()),

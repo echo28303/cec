@@ -1090,7 +1090,21 @@ impl WalletV2 {
                     .map_err(|error| {
                         guard_failure = Some(error);
                         cec_api::Code::RecoveryGuarded
-                    })
+                    })?;
+                #[cfg(all(
+                    test,
+                    feature = "local-fault-tests",
+                    feature = "pndr-local-network-candidate"
+                ))]
+                crate::pndr_s28_native::pndr_s29_native::capture_live_release(
+                    self,
+                    view,
+                    command,
+                    protection,
+                    &released.decision,
+                )
+                .map_err(|_| cec_api::Code::RecoveryGuarded)?;
+                Ok(())
             };
             // Checked transport never changes policy or endpoint on failure.
             // Both HTTP implementations invoke this gate again on every actual

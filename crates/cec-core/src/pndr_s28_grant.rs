@@ -507,10 +507,15 @@ pub fn verify_s28_endpoint_files(endpoint: &std::path::Path) -> Result<Authority
     verify_s28_archive_authority(&original, &enrollment, &kit, [&a, &b])
 }
 fn s28_endpoint_root(endpoint: &std::path::Path) -> Result<std::path::PathBuf> {
-    const BASE: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28";
-    for run in ["run-03", "run-04", "capacity-recovery-01/offline"] {
+    for run in [
+        "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-03",
+        "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-04",
+        "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/capacity-recovery-01/offline",
+        "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S29/run-01",
+        "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S29/run-02",
+    ] {
         for role in ["p", "q", "r"] {
-            let root = std::path::Path::new(BASE).join(run).join(role);
+            let root = std::path::Path::new(run).join(role);
             // Compare the exact path spelling: Path equality also normalizes
             // dot components, which are not another admitted endpoint name.
             if endpoint.as_os_str() == root.join("c.sock").as_os_str() {
@@ -597,6 +602,21 @@ mod tests {
                 let root = base.join(run).join(role);
                 assert_eq!(s28_endpoint_root(&root.join("c.sock")).unwrap(), root);
             }
+        }
+        let s29 = std::path::Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S29");
+        for run in ["run-01", "run-02"] {
+            for role in ["p", "q", "r"] {
+                let root = s29.join(run).join(role);
+                assert_eq!(s28_endpoint_root(&root.join("c.sock")).unwrap(), root);
+            }
+        }
+        for tail in [
+            "run-03/p/c.sock",
+            "run-01/s/c.sock",
+            "run-01/p/./c.sock",
+            "run-01/p/m.sock",
+        ] {
+            assert!(s28_endpoint_root(&s29.join(tail)).is_err());
         }
         for tail in [
             "run-01/p/c.sock",

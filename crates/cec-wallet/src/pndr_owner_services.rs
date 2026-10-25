@@ -934,7 +934,25 @@ impl PndrOwnerServices {
         {
             let parent = Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28");
             let root = plan.path.parent().ok_or(WalletError::Network)?;
-            if ![
+            // The two explicitly owned S29 crash namespaces are available only
+            // to the wallet's fault-test build. All plan, codec and authentic
+            // endpoint checks below remain the ordinary S28Local contract.
+            let s29 = {
+                #[cfg(all(test, feature = "local-fault-tests"))]
+                {
+                    [
+                        "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S29/run-01",
+                        "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S29/run-02",
+                    ]
+                    .iter()
+                    .any(|allowed| root == Path::new(allowed))
+                }
+                #[cfg(not(all(test, feature = "local-fault-tests")))]
+                {
+                    false
+                }
+            };
+            let s28 = [
                 "run-01",
                 "run-02",
                 "run-03",
@@ -942,7 +960,8 @@ impl PndrOwnerServices {
                 "capacity-recovery-01/offline",
             ]
             .iter()
-            .any(|name| root == parent.join(name))
+            .any(|name| root == parent.join(name));
+            if !(s28 || s29)
                 || plan.path != root.join("provider-setup-plan")
                 || !["p", "q", "r"]
                     .iter()
@@ -960,9 +979,10 @@ impl PndrOwnerServices {
             if !raw.starts_with(b"PNDRCURRENTD\x01\x01") {
                 return Err(WalletError::Artifact);
             }
-            let prospective = ["run-03", "run-04", "capacity-recovery-01/offline"]
-                .iter()
-                .any(|name| root == parent.join(name));
+            let prospective = s29
+                || ["run-03", "run-04", "capacity-recovery-01/offline"]
+                    .iter()
+                    .any(|name| root == parent.join(name));
             if prospective != (self.config.archive_codec == ArchiveCodec::S28LocalV1) {
                 return Err(WalletError::Network);
             }

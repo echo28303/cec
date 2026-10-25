@@ -62,4 +62,7 @@ private histories stay paired with their recorded compatible executables.
 The [efficiency integration](../../docs/efficiency-integration.md) preserves S28
 behavior while applying the current formats above. Its recovery checks use fresh
 v4 state; source integration does not convert the retained S28 run or authorize
-restarting it. Public/mainnet activation and S29 execution remain unauthorized.
+restarting it. That integration did not authorize S29 execution. Subsequent
+bounded S29 work uses fresh current-format state and test-gated process cuts;
+its actual outcome is recorded in `cec-support/reports/CEC-PNDR/S29/SUMMARY.md`.
+Public/mainnet activation remains disabled.

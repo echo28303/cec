@@ -25,6 +25,9 @@ pub const PRIVATE_S25: &str =
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S25/attempt-01/offline";
 pub const PRIVATE_S26: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S26/attempt-01";
 pub const PRIVATE_S28: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-01";
+pub const PRIVATE_S29: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S29/run-01";
+pub const PRIVATE_S29_SECOND: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S29/run-02";
 
 /// Current fresh local lifecycle allocation; no historical state is admitted.
 pub fn current_local_root(path: &Path) -> Option<PathBuf> {
@@ -38,6 +41,10 @@ pub fn current_local_root(path: &Path) -> Option<PathBuf> {
     ]
     .into_iter()
     .map(|name| parent.join(name))
+    .chain([
+        PathBuf::from(PRIVATE_S29),
+        PathBuf::from(PRIVATE_S29_SECOND),
+    ])
     .find(|root| path.starts_with(root))
 }
 pub fn is_s28_capacity_path(path: &Path) -> bool {
@@ -47,6 +54,8 @@ pub fn is_s28_capacity_path(path: &Path) -> bool {
             parent.join("run-03"),
             parent.join("run-04"),
             parent.join("capacity-recovery-01/offline"),
+            PathBuf::from(PRIVATE_S29),
+            PathBuf::from(PRIVATE_S29_SECOND),
         ]
         .iter()
         .any(|root| path.starts_with(root))
@@ -2344,6 +2353,37 @@ fn reopen_original_domain(root: &Path, clock_path: &Path) -> Result<Original> {
 #[cfg(test)]
 mod current_local_policy_tests {
     use super::*;
+    #[test]
+    fn s29_exact_roots_select_existing_prospective_capacity() {
+        for root in [PRIVATE_S29, PRIVATE_S29_SECOND] {
+            let provider = Path::new(root).join("p/sa");
+            assert_eq!(current_local_root(&provider), Some(PathBuf::from(root)));
+            assert!(is_s28_capacity_path(&provider));
+            assert!(inside(&provider).is_ok());
+            // The old fixed-origin profile must not provision these fresh roots.
+            assert!(
+                service_policy(
+                    &provider,
+                    false,
+                    v::wire::Capacity::S18LabV1,
+                    [1; 32],
+                    [2; 32]
+                )
+                .is_err()
+            );
+            assert!(!is_s28_capacity_path(Path::new(&format!(
+                "{root}-other/p/sa"
+            ))));
+            assert!(!is_s28_capacity_path(Path::new(&format!("{root}/../p/sa"))));
+        }
+        assert!(!is_s28_capacity_path(Path::new(
+            "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S29/run-03/p/sa"
+        )));
+        assert_ne!(
+            current_local_root(Path::new(PRIVATE_S29)),
+            current_local_root(Path::new(PRIVATE_S29_SECOND))
+        );
+    }
     #[test]
     fn current_local_selects_existing_signed_horizon_without_changing_capacity() {
         let policy = service_policy(

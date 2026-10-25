@@ -29,6 +29,9 @@ mod bench;
 mod guarded_budget;
 #[path = "http_guarded_diagnostic.rs"]
 mod guarded_diagnostic;
+#[cfg(feature = "local-fault-tests")]
+#[path = "http_local_fault.rs"]
+mod local_fault;
 use guarded_diagnostic::{Diagnostic, Stage};
 #[path = "http_unix.rs"]
 mod unix;
@@ -233,6 +236,8 @@ pub fn post_checkpoints_blocking_private_until(
 struct GuardedIo<S, F> {
     stream: S,
     guard: Box<F>,
+    #[cfg(feature = "local-fault-tests")]
+    first_payment_write: bool,
 }
 impl<S: AsyncRead + Unpin, F> AsyncRead for GuardedIo<S, F> {
     fn poll_read(
@@ -253,6 +258,17 @@ impl<S: AsyncWrite + Unpin, F: FnMut() -> Result<()>> AsyncWrite for GuardedIo<S
         if (this.guard)().is_err() {
             return Poll::Ready(Err(io::ErrorKind::PermissionDenied.into()));
         }
+        #[cfg(feature = "local-fault-tests")]
+        if this.first_payment_write {
+            match local_fault::before_first_payment_write() {
+                Err(error) => return Poll::Ready(Err(error)),
+                Ok(true) if (this.guard)().is_err() => {
+                    return Poll::Ready(Err(io::ErrorKind::PermissionDenied.into()));
+                }
+                _ => (),
+            }
+            this.first_payment_write = false;
+        }
         Pin::new(&mut this.stream).poll_write(cx, buf)
     }
     fn poll_write_vectored(
@@ -263,6 +279,17 @@ impl<S: AsyncWrite + Unpin, F: FnMut() -> Result<()>> AsyncWrite for GuardedIo<S
         let this = self.get_mut();
         if (this.guard)().is_err() {
             return Poll::Ready(Err(io::ErrorKind::PermissionDenied.into()));
+        }
+        #[cfg(feature = "local-fault-tests")]
+        if this.first_payment_write {
+            match local_fault::before_first_payment_write() {
+                Err(error) => return Poll::Ready(Err(error)),
+                Ok(true) if (this.guard)().is_err() => {
+                    return Poll::Ready(Err(io::ErrorKind::PermissionDenied.into()));
+                }
+                _ => (),
+            }
+            this.first_payment_write = false;
         }
         Pin::new(&mut this.stream).poll_write_vectored(cx, bufs)
     }
@@ -380,6 +407,8 @@ async fn post_guarded_local_profile<F: FnMut() -> Result<()>, R: Fn() -> Result<
                 .await
                 .map_err(|_| Code::Unavailable)?;
             let stream = GuardedIo {
+                #[cfg(feature = "local-fault-tests")]
+                first_payment_write: matches!(request, Request::SubmitPayment { .. }),
                 stream: guarded_budget::BudgetIo {
                     stream,
                     budget: budget.clone(),
@@ -881,6 +910,8 @@ async fn post_private_body<F: FnMut() -> Result<()>>(
     let write_budget = io_budget.clone();
     let task = async {
         let stream = GuardedIo {
+            #[cfg(feature = "local-fault-tests")]
+            first_payment_write: false,
             stream: guarded_budget::BudgetIo {
                 stream,
                 budget: write_budget.clone(),
@@ -1400,7 +1431,21 @@ async fn serve_connection_profile<S, F, Fut>(
                     return ServerResponse::Json(Response::error(Code::Malformed));
                 };
                 let operation = Operation::from_request(&request);
-                match (operation, handler(request, authorization).await) {
+                #[cfg(feature = "local-fault-tests")]
+                let payment = matches!(request, Request::SubmitPayment { .. });
+                let handled = handler(request, authorization).await;
+                #[cfg(feature = "local-fault-tests")]
+                if payment {
+                    if let ServerResponse::Json(response) = &handled {
+                        if local_fault::withhold_successful_payment_response(response)
+                            .await
+                            .is_err()
+                        {
+                            return ServerResponse::Json(Response::error(Code::Unavailable));
+                        }
+                    }
+                }
+                match (operation, handled) {
                     (Some(expected), ServerResponse::Checkpoints { operation, result })
                         if expected == operation =>
                     {
@@ -2276,6 +2321,8 @@ mod tests {
         let (writer, mut reader) = tokio::io::duplex(1);
         let allowed = Cell::new(true);
         let mut writer = GuardedIo {
+            #[cfg(feature = "local-fault-tests")]
+            first_payment_write: false,
             stream: writer,
             guard: Box::new(|| {
                 if allowed.get() {

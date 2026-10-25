@@ -942,6 +942,16 @@ impl Run {
             .any(|allowed| root == Path::new(allowed)),
             "S28_SCOPE",
         )?;
+        Self::load_scoped(root, started, caller_observation_seconds, false)
+    }
+    // S29 has its own exact namespace and four-member admission. Keep the
+    // retained S28 constructor's nine-member gate and root list unchanged.
+    fn load_scoped(
+        root: PathBuf,
+        started: Instant,
+        caller_observation_seconds: Option<u64>,
+        s29: bool,
+    ) -> Check<Self> {
         private_dir(&root)?;
         need(
             root.canonicalize().map_err(|_| "S28_SCOPE")? == root,
@@ -951,7 +961,15 @@ impl Run {
             serde_json::from_slice(&read_private(&root.join("runtime.json"), 65536)?),
             "S28_INPUT",
         )?;
-        need(input["schema"] == "cec-pndr-s28-runtime-v1", "S28_INPUT")?;
+        need(
+            input["schema"]
+                == if s29 {
+                    "cec-pndr-s29-runtime-v1"
+                } else {
+                    "cec-pndr-s28-runtime-v1"
+                },
+            "S28_INPUT",
+        )?;
         need(
             input["capacity_identity_hex"]
                 == hex::encode(cec_core::pndr_publication::S28Local::identity()),
@@ -981,8 +999,10 @@ impl Run {
             "S28_GENESIS",
         )?;
         need(
-            genesis.ledger().descriptor().members().len() == 9
-                && genesis.ledger().descriptor().roster().quorum() == 7,
+            (
+                genesis.ledger().descriptor().members().len(),
+                genesis.ledger().descriptor().roster().quorum(),
+            ) == if s29 { (4, 3) } else { (9, 7) },
             "S28_NINE_MEMBER_AUTHORITY",
         )?;
         let role = |name: &str| -> Check<PinnedFile> {
@@ -5528,3 +5548,7 @@ fn native_lifecycle_phase() {
     };
     assert!(result.is_ok(), "S28_PHASE_FAILED");
 }
+
+#[cfg(feature = "local-fault-tests")]
+#[path = "pndr_s29_native.rs"]
+pub(crate) mod pndr_s29_native;

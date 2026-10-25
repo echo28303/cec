@@ -15,7 +15,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-const ROOTS: [&str; 13] = [
+const ROOTS: [&str; 15] = [
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/attempt-01",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S17/resumption-01",
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S18/attempt-01",
@@ -29,6 +29,8 @@ const ROOTS: [&str; 13] = [
     S28_THIRD_ROOT,
     S28_FOURTH_ROOT,
     S28_OFFLINE_ROOT,
+    S29_ROOT,
+    S29_SECOND_ROOT,
 ];
 const S26_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S26/attempt-01";
 const S28_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-01";
@@ -37,6 +39,8 @@ const S28_THIRD_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PND
 const S28_FOURTH_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-04";
 const S28_OFFLINE_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/capacity-recovery-01/offline";
+const S29_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S29/run-01";
+const S29_SECOND_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S29/run-02";
 const S28_LOCAL_TAG: &[u8] = b"PNDRS17A\x06";
 const TAG: &[u8] = b"PNDRS17A\x01";
 const S18_TAG: &[u8] = b"PNDRS17A\x02";
@@ -59,7 +63,13 @@ fn j4_scope(paths: &[&Path]) -> Result<()> {
     Ok(())
 }
 fn s28_scope(paths: &[&Path]) -> Result<()> {
-    let roots = [S28_THIRD_ROOT, S28_FOURTH_ROOT, S28_OFFLINE_ROOT];
+    let roots = [
+        S28_THIRD_ROOT,
+        S28_FOURTH_ROOT,
+        S28_OFFLINE_ROOT,
+        S29_ROOT,
+        S29_SECOND_ROOT,
+    ];
     let selected = roots
         .iter()
         .find(|root| paths.first().is_some_and(|path| path.starts_with(root)))
@@ -696,13 +706,20 @@ mod tests {
         assert!(selected_s28_intent_profile(&plain[..40]).is_err());
         plain[8] = 2;
         assert!(selected_s28_intent_profile(&plain).is_err());
-        for root in [S28_THIRD_ROOT, S28_FOURTH_ROOT, S28_OFFLINE_ROOT] {
+        for root in [
+            S28_THIRD_ROOT,
+            S28_FOURTH_ROOT,
+            S28_OFFLINE_ROOT,
+            S29_ROOT,
+            S29_SECOND_ROOT,
+        ] {
             assert!(s28_scope(&[&PathBuf::from(root).join("private/input")]).is_ok());
         }
         for root in [
             S28_ROOT,
             S28_SECOND_ROOT,
             "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S28/run-05",
+            "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S29/run-03",
         ] {
             assert!(s28_scope(&[&PathBuf::from(root).join("private/input")]).is_err());
         }
@@ -710,6 +727,13 @@ mod tests {
             s28_scope(&[
                 &PathBuf::from(S28_THIRD_ROOT).join("a"),
                 &PathBuf::from(S28_FOURTH_ROOT).join("b")
+            ])
+            .is_err()
+        );
+        assert!(
+            s28_scope(&[
+                &PathBuf::from(S29_ROOT).join("a"),
+                &PathBuf::from(S29_SECOND_ROOT).join("b")
             ])
             .is_err()
         );
