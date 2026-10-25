@@ -34,6 +34,35 @@ fn read_json(path: &Path) -> Check<Value> {
 fn digest(value: &[u8]) -> String {
     hex::encode(Sha256::digest(value))
 }
+fn continuation_index(value: &str) -> Check<u64> {
+    let index = value.parse::<u64>().map_err(|_| "S29_CONTINUATION_INDEX")?;
+    need(
+        (1..=9999).contains(&index) && index.to_string() == value,
+        "S29_CONTINUATION_INDEX",
+    )?;
+    Ok(index)
+}
+fn continuation(root: &Path) -> Check<Option<(u64, PathBuf)>> {
+    let value = match std::env::var("CEC_PNDR_S29_CONTINUATION_INDEX") {
+        Ok(value) => value,
+        Err(std::env::VarError::NotPresent) => return Ok(None),
+        Err(_) => return Err("S29_CONTINUATION_INDEX"),
+    };
+    let index = continuation_index(&value)?;
+    let path = root.join(format!("continuations/after-case-a-{index:02}"));
+    private_dir(&path)?;
+    need(
+        path.canonicalize().map_err(|_| "S29_CONTINUATION_SCOPE")? == path,
+        "S29_CONTINUATION_SCOPE",
+    )?;
+    Ok(Some((index, path)))
+}
+fn case_b_live_path(root: &Path) -> Check<PathBuf> {
+    Ok(continuation(root)?
+        .map(|(_, path)| path)
+        .unwrap_or_else(|| root.to_owned())
+        .join("live-b.json"))
+}
 fn immutable_snapshot(
     wallet: &mut WalletV2,
     view: &VerifiedIncremental,
@@ -126,7 +155,7 @@ pub(crate) fn capture_live_release(
     let root = scoped_root()?;
     let path = PathBuf::from(path);
     need(
-        path == root.join("live-a.json") || path == root.join("live-b.json"),
+        path == root.join("live-a.json") || path == case_b_live_path(&root)?,
         "S29_LIVE_SCOPE",
     )?;
     let mut current = immutable_snapshot(wallet, view, command, &root)?;
@@ -192,11 +221,11 @@ impl Run {
         let op = &operations[0];
         let command = op.native_command;
         let mut current = immutable_snapshot(&mut owner.wallet, &owner.view, command, &self.root)?;
-        let live = read_json(&self.root.join(if label == "a" {
-            "live-a.json"
+        let live = read_json(&if label == "a" {
+            self.root.join("live-a.json")
         } else {
-            "live-b.json"
-        }))?;
+            case_b_live_path(&self.root)?
+        })?;
         same_candidate(&live, &current, true)?;
         need(
             matches!(
@@ -267,6 +296,94 @@ impl Run {
         }
         save(&self.root.join(format!("snapshot-{label}.json")), &current)
     }
+    fn s29_retained_preflight(&self, target: u64) -> Check {
+        let (_, capture) = continuation(&self.root)?.ok_or("S29_CONTINUATION_REQUIRED")?;
+        let original = read_json(&self.root.join("snapshot-a.json"))?;
+        let config = self.config(1, target, true, true)?;
+        let services = self.services(&config)?;
+        let mut owner = self.published(1, &config)?;
+        check(
+            services.advance_history(
+                &mut owner.wallet,
+                &mut owner.view,
+                target,
+                self.observation_deadline(120)?,
+            ),
+            "S29_PREFLIGHT_AUTHENTIC_HISTORY",
+        )?;
+        let command = hash(original["native_command"].as_str().ok_or("S29_COMMAND")?)?;
+        let tx = hash(original["transaction"].as_str().ok_or("S29_TRANSACTION")?)?;
+        // Authenticated inclusion makes this completion-only; it never permits
+        // another confirm merely to reach the desired crash observation.
+        require_unapplied_signed_candidate(&mut owner.view, tx)?;
+        let current = immutable_snapshot(&mut owner.wallet, &owner.view, command, &self.root)?;
+        same_candidate(&original, &current, true)?;
+        let operations = check(
+            owner
+                .wallet
+                .store
+                .pndr_workflow_operations(None, api::MAX_ACTIVITY),
+            "S29_PREFLIGHT_OPERATION",
+        )?;
+        need(operations.len() == 1, "S29_PREFLIGHT_OPERATION")?;
+        let operation = &operations[0];
+        let now = self.now()?;
+        let funded_until = self.funded_until()?;
+        // Quote expiry bounds initial confirmation/proof admission. This exact
+        // durable outbox follows the retained path; original request horizons,
+        // funded protection and fresh ESCAPE still govern actual release.
+        need(
+            now < funded_until.checked_sub(1).ok_or("S29_FUNDING_HORIZON")?,
+            "S29_RETAINED_FUNDING_EXPIRED",
+        )?;
+        need(
+            target < cec_core::pndr_publication::S28Local::MAX_NATIVE_HEIGHT,
+            "S29_RETAINED_HEIGHT_EXHAUSTED",
+        )?;
+        let admission = check(
+            services.preflight_retained_pending_protected(
+                &mut owner.wallet,
+                &mut owner.view,
+                operation,
+            ),
+            "S29_RETAINED_FUNDING_CAPACITY",
+        )?;
+        need(
+            admission.service_credit_authorization_verified
+                && admission
+                    .service_prepaid
+                    .iter()
+                    .zip(admission.service_charge_upper)
+                    .all(|(prepaid, charge)| *prepaid > 0 && charge <= *prepaid),
+            "S29_RETAINED_FUNDING_BINDING",
+        )?;
+        retained_current_protection(
+            &services,
+            &mut owner.wallet,
+            &mut owner.view,
+            operation,
+            |initial| need(initial, "S29_RETAINED_INITIAL_PROTECTION"),
+        )?;
+        let checked = immutable_snapshot(&mut owner.wallet, &owner.view, command, &self.root)?;
+        same_candidate(&original, &checked, true)?;
+        save(
+            &capture.join("retained-preflight.json"),
+            &json!({
+                "schema":"cec-pndr-s29-retained-preflight-v1", "candidate":checked,
+                "authenticated_unapplied":true, "logical_now":now,
+                "quote_valid_until":operation.quote.valid_until, "funded_until":funded_until,
+                "quote_expired_at_reconciliation":now >= operation.quote.valid_until,
+                "required_until":config["services"]["required_until"],
+                "maximum_native_height":cec_core::pndr_publication::S28Local::MAX_NATIVE_HEIGHT,
+                "verified_height":owner.view.height(), "fresh_two_copy_protection_verified":true,
+                "service_credit_authorization_verified":admission.service_credit_authorization_verified,
+                "service_prepaid":admission.service_prepaid, "service_charge_upper":admission.service_charge_upper,
+                "native_publications_observed":admission.native_publications_observed,
+                "native_publications_planned":admission.native_publications_planned,
+                "proof_jobs_required":0,"resealing_required":false
+            }),
+        )
+    }
     fn s29_resume(&self, target: u64) -> Check {
         let original = read_json(&self.root.join("snapshot-a.json"))?;
         let config = self.config(1, target, true, true)?;
@@ -296,12 +413,16 @@ impl Run {
             need(ops.len() == 1, "S29_RESUME_OPERATION")?;
             ops[0].clone()
         };
-        self.actor(1, config.clone(), "alice-resume", |client, actor| {
+        let label = match continuation(&self.root)? {
+            Some((index, _)) => format!("alice-resume-after-case-a-{index:02}"),
+            None => "alice-resume".to_owned(),
+        };
+        self.actor(1, config.clone(), &label, |client, actor| {
             let command = hex::encode(operation.command);
             let (retained, confirm) =
                 exact_retained_confirmation(client, &command, &operation.quote)?;
             save(
-                &self.root.join("alice-resume-intent.json"),
+                &self.root.join(format!("{label}-intent.json")),
                 &json!({"same_retained_confirmation":true,
                 "workflow_command":command,"native_command":hex::encode(operation.native_command),
                 "proof_jobs_required":0,"resealing_required":false,"confirm_calls_authorized":1}),
@@ -480,6 +601,98 @@ impl Run {
             "available":total,"rows":rows,"same_candidate_after_two_process_cuts":true}),
         )
     }
+    fn s29_final_obligations(&self, target: u64) -> Check {
+        use crate::pndr_owner_services::ProtectionJob;
+
+        let accounting = read_json(&self.root.join("private-accounting.json"))?;
+        need(
+            accounting["ordinary_effect_delta"] == 1
+                && accounting["same_candidate_after_two_process_cuts"] == true,
+            "S29_FINAL_ACCOUNTING_REQUIRED",
+        )?;
+        let original = read_json(&self.root.join("snapshot-b.json"))?;
+        let command = hash(original["native_command"].as_str().ok_or("S29_COMMAND")?)?;
+        let transaction = hash(original["transaction"].as_str().ok_or("S29_TRANSACTION")?)?;
+        let required_until = self
+            .funded_until()?
+            .checked_sub(1)
+            .ok_or("S29_FUNDING_HORIZON")?;
+        let mut rows = Vec::new();
+        for n in 1..=2 {
+            let config = self.config(n, target, true, n == 1)?;
+            let services = self.services(&config)?;
+            let mut owner = self.published(n, &config)?;
+            need(
+                owner.view.height() == target
+                    && check(owner.view.applied(&transaction), "S29_FINAL_INCLUDED")?.is_some(),
+                "S29_FINAL_SELECTED_HISTORY",
+            )?;
+            let selected = owner.view.selection_hash();
+            let generation = owner.wallet.store.generation();
+            // Both owners retain their actual current private-publication
+            // archive, including the recipient's authenticated import state.
+            check(
+                check(services.connect(), "S29_FINAL_AUTHORITY")?.verify_existing(selected),
+                "S29_FINAL_CURRENT_ARCHIVE",
+            )?;
+            if n == 1 {
+                let before =
+                    immutable_snapshot(&mut owner.wallet, &owner.view, command, &self.root)?;
+                same_candidate(&original, &before, false)?;
+                // Reconstruct the existing complete graph, then challenge it
+                // without executing the detached upload prepared by this API.
+                let refresh = match check(
+                    services.prepare_protection(&mut owner.wallet, command),
+                    "S29_FINAL_PREPARE",
+                )? {
+                    ProtectionJob::Upload {
+                        snapshot,
+                        protected,
+                        ..
+                    }
+                    | ProtectionJob::Refresh {
+                        snapshot,
+                        protected,
+                    } => ProtectionJob::Refresh {
+                        snapshot,
+                        protected,
+                    },
+                    _ => return Err("S29_FINAL_REFRESH_ONLY"),
+                };
+                let result = check(refresh.run(), "S29_FINAL_OBLIGATED_CLOSURE")?;
+                check(
+                    services.check_protection_result(&mut owner.wallet, &result),
+                    "S29_FINAL_PROTECTION_BINDING",
+                )?;
+                same_candidate(
+                    &before,
+                    &immutable_snapshot(&mut owner.wallet, &owner.view, command, &self.root)?,
+                    true,
+                )?;
+            }
+            check(
+                owner.wallet.store.check_joint_selection(selected),
+                "S29_FINAL_SELECTION_UNCHANGED",
+            )?;
+            need(
+                owner.wallet.store.generation() == generation,
+                "S29_FINAL_GENERATION_UNCHANGED",
+            )?;
+            rows.push(
+                json!({"owner":n,"current_archive_verified":true,"selection_unchanged":true,
+                "provider_domains":2}),
+            );
+        }
+        save(
+            &self.root.join("final-obligations.json"),
+            &json!({
+                "schema":"cec-pndr-s29-final-obligations-v1", "verified_height":target,
+                "required_until":required_until,"logical_now":self.now()?,"rows":rows,
+                "sender_full_obligated_closure_verified":true,"recipient_delivery_closure_verified":true,
+                "provider_domains":2,"upload_performed":false,"financial_action_performed":false
+            }),
+        )
+    }
     fn s29_initial_send(&self, target: u64) -> Check {
         let mut owner = self.a.open(1)?;
         let (notes, locks) = check(
@@ -522,12 +735,14 @@ fn native_recovery_phase() {
             "bootstrap" => run.bootstrap_receivers(),
             "alice-send" => run.s29_initial_send(target),
             "snapshot-a" => run.s29_snapshot("a", target),
+            "retained-preflight" => run.s29_retained_preflight(target),
             "alice-resume" => run.s29_resume(target),
             "snapshot-b" => run.s29_snapshot("b", target),
             "alice-observe" => run.s29_observe_included(target),
             "alice-finish" => run.observe(1, target, true, "alice-finish"),
             "bob-receive" => run.observe(2, target, false, "bob-receive"),
             "accounting" => run.s29_accounting(target),
+            "final-obligations" => run.s29_final_obligations(target),
             _ => Err("S29_PHASE"),
         }
     })();
@@ -554,4 +769,13 @@ fn crash_snapshot_comparison_keeps_candidate_and_conservative_locks() {
     assert!(same_candidate(&original, &changed, false).is_ok());
     changed["native_bytes_sha256"] = json!("replacement");
     assert!(same_candidate(&original, &changed, false).is_err());
+}
+
+#[test]
+fn continuation_labels_require_one_canonical_positive_index() {
+    for value in ["", "0", "01", "+1", "-1", "1/../2", "10000"] {
+        assert!(continuation_index(value).is_err(), "{value}");
+    }
+    assert_eq!(continuation_index("1"), Ok(1));
+    assert_eq!(continuation_index("9999"), Ok(9999));
 }
