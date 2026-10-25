@@ -2739,7 +2739,13 @@ fn run() -> Result<()> {
     if args.len() == 3
         && matches!(
             args[1].to_str(),
-            Some("--s30-enroll" | "--s30-recover" | "--s30-provider" | "--s30-discover")
+            Some(
+                "--s30-enroll"
+                    | "--s30-recover"
+                    | "--s30-provider"
+                    | "--s30-discover"
+                    | "--s30-advance"
+            )
         )
     {
         return s30::run(&l::read(Path::new(&args[2]), 32768)?);

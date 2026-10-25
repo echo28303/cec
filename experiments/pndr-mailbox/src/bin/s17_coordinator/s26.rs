@@ -109,11 +109,54 @@ fn native_capsule(bytes: &[u8], maximum_version: u8) -> Result<bool> {
 /// DATA only. The caller has independently verified each complete certificate.
 /// Signed settlement order and native parent/selection links must agree before
 /// any reconstructed copies/counter become visible to ordinary owner services.
+struct NativeHistoryEntry<'a> {
+    position: (usize, u64),
+    pair: &'a w::Pair,
+    statement: &'a w::Statement,
+}
 pub(super) fn native_inventory(
     work: &Path,
     pair: &w::Pair,
     current: &w::Statement,
     statements: &[(u64, w::Statement)],
+    objects: &[NativeObjectMap; 2],
+) -> Result<(Vec<(u8, Vec<u8>)>, u64)> {
+    l::need(!statements.is_empty() && statements.len() <= 64 && pair.capacity == current.capacity)?;
+    let entries = statements
+        .iter()
+        .map(|(revision, statement)| NativeHistoryEntry {
+            position: (0, *revision),
+            pair,
+            statement,
+        })
+        .collect::<Vec<_>>();
+    native_inventory_entries(work, current, &entries, objects)
+}
+/// Each epoch/pair and signed position comes from the complete verified proof.
+/// Preserve the whole native/archive ancestry across pair changes.
+pub(super) fn native_inventory_history(
+    work: &Path,
+    current: &w::Statement,
+    history: &[s13::HistoricalTransaction],
+    objects: &[NativeObjectMap; 2],
+) -> Result<(Vec<(u8, Vec<u8>)>, u64)> {
+    let entries = history
+        .iter()
+        .map(|source| {
+            let committed = certificate(&source.pair, &source.transaction)?;
+            Ok(NativeHistoryEntry {
+                position: (source.epoch, committed.records()[4].fields().revision),
+                pair: &source.pair,
+                statement: &source.transaction.statement,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    native_inventory_entries(work, current, &entries, objects)
+}
+fn native_inventory_entries(
+    work: &Path,
+    current: &w::Statement,
+    entries: &[NativeHistoryEntry<'_>],
     objects: &[NativeObjectMap; 2],
 ) -> Result<(Vec<(u8, Vec<u8>)>, u64)> {
     let (version, stream_limit, publication_limit) = if l::is_s28_capacity_path(work) {
@@ -136,12 +179,11 @@ pub(super) fn native_inventory(
         return Err(Error::Denied);
     };
     l::need(
-        pair.capacity == super::current_local::capacity(work)
-            && !statements.is_empty()
-            && statements.len() <= 64,
+        current.capacity == super::current_local::capacity(work)
+            && !entries.is_empty()
+            && entries.len() <= current.capacity.max_members(),
     )?;
-    let chunk_bytes = super::current_local::chunk_bytes(pair.capacity);
-    let pair_id = checked(pair.identity())?;
+    let chunk_bytes = super::current_local::chunk_bytes(current.capacity);
     let object = |domain: usize, association: &Association| -> Result<&[u8]> {
         let bytes = objects[domain]
             .get(association)
@@ -154,25 +196,27 @@ pub(super) fn native_inventory(
         )?;
         Ok(bytes)
     };
-    let mut ordered = statements.iter().collect::<Vec<_>>();
-    ordered.sort_by_key(|(revision, _)| *revision);
-    let mut prior_revision = 0;
+    let mut ordered = entries.iter().collect::<Vec<_>>();
+    ordered.sort_by_key(|entry| entry.position);
+    let mut prior_position = None;
     let mut head = [0; 32];
     let mut latest_native: Option<w::NativeBinding> = None;
     let mut heads = std::collections::BTreeSet::new();
     let mut copies = Vec::new();
-    for (revision, statement) in &ordered {
+    for entry in &ordered {
+        let statement = entry.statement;
         l::need(
-            *revision > prior_revision
-                && statement.pair == pair_id
-                && statement.capacity == pair.capacity,
+            entry.position.1 > 0
+                && prior_position.is_none_or(|prior| entry.position > prior)
+                && statement.pair == checked(entry.pair.identity())?
+                && statement.capacity == current.capacity,
         )?;
-        prior_revision = *revision;
+        prior_position = Some(entry.position);
         let mut groups = [Vec::new(), Vec::new()];
         let mut archive = [false; 2];
         for domain in 0..2 {
             let closure = &statement.closure[domain];
-            let capsule = if pair.capacity == w::Capacity::S28LocalV1 {
+            let capsule = if current.capacity == w::Capacity::S28LocalV1 {
                 object(domain, &closure.root)?.starts_with(b"PNDRS12R\x28")
             } else {
                 native_capsule(object(domain, &closure.root)?, version)?
@@ -242,7 +286,7 @@ pub(super) fn native_inventory(
         }
         let a = object(0, &statement.intents[0])?;
         let b = object(1, &statement.intents[1])?;
-        l::need(a == b && super::current_local::control_cipher(pair.capacity, a))?;
+        l::need(a == b && super::current_local::control_cipher(current.capacity, a))?;
         copies.push((2, a.to_vec()));
     }
     let expected = latest_native.ok_or(Error::MissingObject)?;
@@ -251,8 +295,8 @@ pub(super) fn native_inventory(
     l::need(
         selected == expected
             && current.native.head == head
-            && current == &ordered.last().ok_or(Error::MissingObject)?.1
-            && copies.len() <= pair.capacity.max_members(),
+            && current == ordered.last().ok_or(Error::MissingObject)?.statement
+            && copies.len() <= current.capacity.max_members(),
     )?;
     Ok((copies, heads.len() as u64))
 }
@@ -404,12 +448,73 @@ pub(super) fn domain(
     seed: &[u8; 32],
     delivery: bool,
 ) -> Result<l::Original> {
+    let s30 = l::current_local_root(root).is_some_and(|run| super::s30::is_root(&run));
     if root.try_exists().map_err(|_| Error::StorageUnavailable)? {
         // Never reprovision a partially written or uncertain namespace.
         let original = if l::is_s28_path(root) {
             l::reopen_s28_domain(root, clock)?
         } else {
             l::reopen_s26_domain(root, clock)?
+        };
+        // Retained original three-object grants are immutable. Fresh S30
+        // receivers instead use the existing funded S28 profile, so their
+        // initial key cannot consume one of the three onward upload slots.
+        let delivery = if delivery && s30 {
+            let small = original.puts.len() == 1;
+            l::need(small || original.puts.len() == 3)?;
+            let namespace = original.catalog.namespace();
+            for (index, put) in original.puts.iter().enumerate() {
+                let grant = put.grant();
+                l::need(
+                    grant.capacity == w::Capacity::S28LocalV1
+                        && &grant.namespace == namespace
+                        && grant.right == 1
+                        && grant.generation == 1
+                        && grant.max_object
+                            == if small {
+                                65536
+                            } else {
+                                w::S28Local::MAX_OBJECT_BYTES as u32
+                            }
+                        && grant.max_bytes
+                            == if small {
+                                3 * 65536
+                            } else {
+                                [384 * 1048576, 3u64 * 1024 * 1048576, 640 * 1048576][index]
+                            }
+                        && grant.max_objects
+                            == if small {
+                                3
+                            } else if index == 2 {
+                                128
+                            } else {
+                                4096
+                            },
+                )?;
+            }
+            let read = original.catalog.read().grant();
+            l::need(
+                read.capacity == w::Capacity::S28LocalV1
+                    && &read.namespace == namespace
+                    && read.right == 2
+                    && read.generation == 1
+                    && read.max_object
+                        == if small {
+                            65536
+                        } else {
+                            w::S28Local::MAX_OBJECT_BYTES as u32
+                        }
+                    && read.max_bytes
+                        == if small {
+                            3 * 65536
+                        } else {
+                            4u64 * 1024 * 1024 * 1024
+                        }
+                    && read.max_objects == if small { 3 } else { 4096 },
+            )?;
+            small
+        } else {
+            delivery
         };
         l::need(
             *original.catalog.pin().network() == network
@@ -447,7 +552,7 @@ pub(super) fn domain(
             session,
             clock,
             seed,
-            delivery,
+            delivery && !s30,
             super::current_local::capacity(root),
         )
     }
@@ -1337,5 +1442,60 @@ mod inventory_tests {
         assert!(native_inventory(&work, &pair, &v6, &[(3, v6.clone())], &v6_objects).is_err());
         let q = Path::new(l::PRIVATE_S26).join("q/send");
         assert!(native_inventory(&q, &pair, &v6, &[(3, v6.clone())], &v6_objects).is_ok());
+    }
+    #[test]
+    fn epoch_inventory_keeps_prior_archives_when_signed_revisions_restart() {
+        // Archive framing/ancestry only. The public multi-epoch entry point
+        // independently requires genuine complete certificates for every row.
+        let first_pair = fixture_pair();
+        let mut next_pair = first_pair.clone();
+        next_pair.domains.swap(0, 1);
+        let work = Path::new(l::PRIVATE_S26).join("p/send");
+        let mut objects = std::array::from_fn(|_| NativeObjectMap::new());
+        let first = native_statement(&first_pair, 1, 4, None, &mut objects);
+        let next = native_statement(&next_pair, 2, 5, Some(&first), &mut objects);
+        let entries = [
+            NativeHistoryEntry {
+                position: (1, 3),
+                pair: &next_pair,
+                statement: &next,
+            },
+            NativeHistoryEntry {
+                position: (0, 9),
+                pair: &first_pair,
+                statement: &first,
+            },
+        ];
+        let (copies, serial) = native_inventory_entries(&work, &next, &entries, &objects).unwrap();
+        assert_eq!(serial, 2);
+        assert_eq!(copies.len(), 8);
+        assert_eq!(copies[1].1, vec![1; 65536]);
+        assert_eq!(copies[5].1, vec![2; 65536]);
+        assert!(
+            native_inventory(
+                &work,
+                &first_pair,
+                &next,
+                &[(9, first.clone()), (3, next.clone())],
+                &objects
+            )
+            .is_err()
+        );
+        let mut missing = objects.clone();
+        missing[1].remove(&first.closure[1].root);
+        assert!(native_inventory_entries(&work, &next, &entries, &missing).is_err());
+        let wrong = [
+            NativeHistoryEntry {
+                position: (1, 3),
+                pair: &first_pair,
+                statement: &next,
+            },
+            NativeHistoryEntry {
+                position: (0, 9),
+                pair: &first_pair,
+                statement: &first,
+            },
+        ];
+        assert!(native_inventory_entries(&work, &next, &wrong, &objects).is_err());
     }
 }

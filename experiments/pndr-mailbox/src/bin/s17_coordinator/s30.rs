@@ -681,11 +681,19 @@ fn discovered(
     stage: &mut EnrollmentStage,
 ) -> Result<aw::AnchorProof> {
     l::need(survivor < 2)?;
+    discovered_at(ns, Some(1 - survivor as usize), time, stage)
+}
+fn discovered_at(
+    ns: &Namespace,
+    absent: Option<usize>,
+    time: u64,
+    stage: &mut EnrollmentStage,
+) -> Result<aw::AnchorProof> {
     let mut selected: Option<aw::AnchorProof> = None;
     for (slot, client) in clients(ns, false).into_iter().enumerate() {
         // The lost original member is outside the recovery input boundary.
         // Do not inspect its socket or require its parent directory to exist.
-        if slot == 1 - survivor as usize {
+        if Some(slot) == absent {
             continue;
         }
         stage.slot = slot;
@@ -763,6 +771,257 @@ fn discovered(
         selected = Some(proof);
     }
     selected.ok_or(Error::StorageUnavailable)
+}
+fn advance_ancestry(
+    ns: &Namespace,
+    original: &aw::AnchorProof,
+    current: &aw::AnchorProof,
+    time: u64,
+) -> Result<()> {
+    let previous = anchor(ns, original, time)?;
+    let selected = anchor(ns, current, time)?;
+    l::need(
+        previous.arrangement_generation() == 1
+            && selected_slots(ns, original, time)? == [1, 2]
+            && selected.contains_arrangement(previous.arrangement_identity(), 1)
+            && original.epochs.first() == current.epochs.first(),
+    )
+}
+fn advance_namespace(
+    ns: &Namespace,
+    initial_work: &Path,
+    work: &Path,
+    maximum: aw::Counts,
+    time: u64,
+    stage: &mut EnrollmentStage,
+) -> Result<aw::AnchorProof> {
+    wire(maximum.validate_for_capacity(ns.enrollment.capacity))?;
+    l::need(maximum.completion_objects == 0 && maximum.completion_bytes == 0)?;
+    let leaf = ns.name.replace('/', "-");
+    let initial = wire(aw::AnchorProof::parse(&l::read(
+        &initial_work.join(format!("selected-{leaf}")),
+        aw::MAX_PROOF_BYTES,
+    )?))?;
+    let selected_path = work.join(format!("selected-{leaf}"));
+    if selected_path.exists() {
+        let selected = wire(aw::AnchorProof::parse(&l::read(
+            &selected_path,
+            aw::MAX_PROOF_BYTES,
+        )?))?;
+        advance_ancestry(ns, &initial, &selected, time)?;
+        l::need(
+            anchor(ns, &selected, time)?.arrangement_generation() == 2
+                && selected_slots(ns, &selected, time)? == [2, 3],
+        )?;
+        return Ok(selected);
+    }
+    let source_path = work.join(format!("migration-{leaf}-source-proof"));
+    let intent_path = work.join(format!("migration-{leaf}-intent"));
+    let reservation_path = work.join(format!("migration-{leaf}-reservation"));
+    let source = if source_path.exists() {
+        wire(aw::AnchorProof::parse(&l::read(
+            &source_path,
+            aw::MAX_PROOF_BYTES,
+        )?))?
+    } else {
+        let source = discovered_at(ns, Some(0), time, stage)?;
+        advance_ancestry(ns, &initial, &source, time)?;
+        l::need(anchor(ns, &source, time)?.arrangement_generation() == 1)?;
+        stable_proof(&source_path, &wire(source.encode())?)?;
+        source
+    };
+    advance_ancestry(ns, &initial, &source, time)?;
+    l::need(anchor(ns, &source, time)?.arrangement_generation() == 1)?;
+    let maintenance = clients(ns, true);
+    let resume = if intent_path.exists() {
+        let intent = wire(aw::MigrationIntent::parse(&l::read(&intent_path, 4096)?))?;
+        l::need(
+            intent.survivor == 2
+                && intent.target == 3
+                && intent.old.generation == 1
+                && intent.new.generation == 2,
+        )?;
+        stage.slot = intent.target as usize;
+        let reservation = wire(aw::Record::parse(
+            &l::read(&reservation_path, 1024)?,
+            &ns.enrollment,
+        ))?;
+        l::need(reservation.fields().counts == maximum)?;
+        Some((intent, reservation))
+    } else {
+        None
+    };
+    if resume.is_none() {
+        let audit = m::Audit13::parse(&clients(ns, false)[2].call(m::AUDIT, &[])?)?;
+        mc::native_quiescent_preflight_for_capacity(
+            &audit,
+            anchor(ns, &source, time)?.arrangement_identity(),
+            ns.enrollment.capacity,
+        )?;
+        l::need(audit.objects <= maximum.objects && audit.bytes <= maximum.bytes)?;
+    }
+    stage.phase = "SECOND_MIGRATION";
+    let mut progress = |_: mc::Progress, intent: &aw::MigrationIntent, reservation: &aw::Record| {
+        stage.slot = intent.target as usize;
+        s26::stable(&intent_path, &wire(intent.encode())?)?;
+        s26::stable(&reservation_path, reservation.bytes())
+    };
+    let transition = if let Some((intent, reservation)) = resume {
+        mc::complete(
+            &ns.enrollment,
+            &source,
+            &maintenance,
+            &intent,
+            &reservation,
+            &mut progress,
+        )?
+    } else {
+        let mut trust = d::DirectoryTrust::from_retained(
+            ns.enrollment.network,
+            ns.enrollment.directory_key,
+            &ns.directory,
+        )
+        .map_err(|_| Error::Denied)?;
+        let directory = trust
+            .verify(&ns.directory, time)
+            .map_err(|_| Error::Denied)?;
+        let mut requirements = mc::native_quiescent_requirements_for_capacity(
+            ns.enrollment.capacity,
+            ns.enrollment
+                .retention_until
+                .checked_sub(time)
+                .ok_or(Error::Busy)?,
+        );
+        requirements.objects = maximum.objects.max(requirements.completion_objects);
+        requirements.bytes = maximum.bytes.max(requirements.completion_bytes);
+        requirements.object_bytes =
+            (ns.enrollment.capacity.max_object() as u64).min(requirements.bytes);
+        requirements.catalog_records = m::FINITE_IMPORT_RECORDS;
+        requirements.control_records = m::FINITE_IMPORT_RECORDS;
+        requirements.migration_records = m::FINITE_IMPORT_RECORDS;
+        let request = *s26::retained_random(&work.join(format!("migration-{leaf}-request")))?;
+        mc::replace(
+            &ns.enrollment,
+            directory,
+            &source,
+            2,
+            &maintenance,
+            maximum,
+            &requirements,
+            time,
+            request,
+            &mut progress,
+        )?
+    };
+    let selected = transition.proof;
+    advance_ancestry(ns, &initial, &selected, time)?;
+    l::need(
+        anchor(ns, &selected, time)?.arrangement_generation() == 2
+            && selected_slots(ns, &selected, time)? == [2, 3],
+    )?;
+    stable_proof(&selected_path, &wire(selected.encode())?)?;
+    Ok(selected)
+}
+fn advance(r: &mut l::Cursor<'_>) -> Result<()> {
+    let root_path = r.path()?;
+    let clock = r.path()?;
+    let work = r.path()?;
+    let bootstrap = r.path()?;
+    let mut maxima = Vec::new();
+    for _ in NAMES {
+        maxima.push(aw::Counts {
+            objects: u64::from_be_bytes(r.array()?),
+            bytes: u64::from_be_bytes(r.array()?),
+            records: u64::from_be_bytes(r.array()?),
+            metadata_bytes: u64::from_be_bytes(r.array()?),
+            completion_objects: u64::from_be_bytes(r.array()?),
+            completion_bytes: u64::from_be_bytes(r.array()?),
+        });
+    }
+    r.end()?;
+    root(&root_path)?;
+    l::need(
+        root_path == Path::new(l::PRIVATE_S30)
+            && clock == root_path.join("clock")
+            && work == root_path.join("recovery/q/arrangement-2"),
+    )?;
+    let boot = parse_bootstrap(&l::read(&bootstrap, BOOT_LIMIT)?, now(&clock)?)?;
+    l::need(boot.primary == 0)?;
+    s26::directory(&work)?;
+    let mut stage = EnrollmentStage {
+        phase: "SECOND_INPUTS",
+        scope: 5,
+        slot: 4,
+    };
+    for (index, ns) in boot.namespaces.iter().enumerate() {
+        stage.scope = index;
+        advance_namespace(
+            ns,
+            &root_path.join("recovery/q"),
+            &work,
+            maxima[index],
+            now(&clock)?,
+            &mut stage,
+        )
+        .inspect_err(|error| {
+            eprintln!(
+                "S30_ADVANCE_FAIL stage={} scope={} slot={} class={}",
+                stage.phase, stage.scope, stage.slot, *error as u8
+            )
+        })?;
+    }
+    s26::stable(
+        &work.join("all-five-selected"),
+        b"S30_GENERATION_2_ALL_FIVE_SELECTED_NO_WRITER\n",
+    )
+}
+fn admit_bookkeeping(r: &mut l::Cursor<'_>) -> Result<()> {
+    let root_path = r.path()?;
+    let clock = r.path()?;
+    let bootstrap = r.path()?;
+    r.end()?;
+    root(&root_path)?;
+    l::need(root_path == Path::new(l::PRIVATE_S30) && clock == root_path.join("clock"))?;
+    let boot = parse_bootstrap(&l::read(&bootstrap, BOOT_LIMIT)?, now(&clock)?)?;
+    l::need(boot.primary == 0)?;
+    let enrollment = &boot.namespaces[4].enrollment;
+    let open = || {
+        Store::open_with_clock(
+            &root_path.join("p/sc"),
+            Arc::new(Metrics::default()),
+            Arc::new(l::LogicalClock(clock.clone())),
+        )
+    };
+    let store = open()?;
+    let profile = store.migration_bookkeeping_profile(enrollment)?;
+    let expected = m::MigrationProfile::for_capacity(w::Capacity::S28LocalV1);
+    l::need(
+        profile.metadata_bytes == expected.metadata_bytes
+            && matches!(profile.metadata_records, 4096 | 8192),
+    )?;
+    if profile.metadata_records == 8192 {
+        return Ok(());
+    }
+    let result = store.grow_migration_bookkeeping(enrollment, expected, 8192);
+    match result {
+        Ok(()) => {
+            let actual = store.migration_bookkeeping_profile(enrollment)?;
+            l::need(
+                actual.metadata_bytes == expected.metadata_bytes && actual.metadata_records == 8192,
+            )
+        }
+        Err(Error::PersistenceUncertain | Error::ImmutableConflict) => {
+            // A lost local acknowledgement permits readback only, never
+            // another write or a reset to the expected old profile.
+            drop(store);
+            let reopened = open()?;
+            let actual = reopened.migration_bookkeeping_profile(enrollment)?;
+            l::need(
+                actual.metadata_bytes == expected.metadata_bytes && actual.metadata_records == 8192,
+            )
+        }
+        Err(error) => Err(error),
+    }
 }
 fn selected_slots(ns: &Namespace, proof: &aw::AnchorProof, time: u64) -> Result<[usize; 2]> {
     let verified = anchor(ns, proof, time)?;
@@ -1159,6 +1418,122 @@ fn selected_response(context: &Context) -> Result<Vec<u8>> {
 }
 
 type ObjectMaps = [std::collections::BTreeMap<[u8; 140], Vec<u8>>; 2];
+fn native_material(
+    ns: &Namespace,
+    proof: &aw::AnchorProof,
+    time: u64,
+) -> Result<(Vec<(u8, Vec<u8>)>, u64)> {
+    let verified = anchor(ns, proof, time)?;
+    if verified.arrangement_generation() == 1 {
+        return old_discovery(ns, proof, time).map(|(_, copies, serial)| (copies, serial));
+    }
+    l::need(verified.arrangement_generation() == aw::MAX_REPLACEMENTS)?;
+    let history = s13::proof_history(&ns.enrollment, proof)?;
+    s13::archive_bindings_data(&ns.enrollment, proof, w::S28Local::MAX_PUBLICATIONS)?;
+    let slots = selected_slots(ns, proof, time)?;
+    l::need(slots == [2, 3])?;
+    let catalogs = [
+        catalog(&ns.services[slots[0]])?,
+        catalog(&ns.services[slots[1]])?,
+    ];
+    let mut needed: [std::collections::BTreeMap<p::Id, p::Receipt>; 2] =
+        std::array::from_fn(|_| std::collections::BTreeMap::new());
+    let mut bindings: std::collections::BTreeMap<(usize, [u8; 140]), [p::Receipt; 2]> =
+        std::collections::BTreeMap::new();
+    let mut resolved: std::collections::BTreeMap<(usize, [u8; 140]), [p::Receipt; 2]> =
+        std::collections::BTreeMap::new();
+    for source in &history {
+        certificate(&source.pair, &source.transaction)?;
+        for origin in 0..2 {
+            let source_slot = ns
+                .enrollment
+                .domains
+                .iter()
+                .position(|domain| domain.service == source.pair.domains[origin].service)
+                .ok_or(Error::Denied)?;
+            for association in &source.transaction.statement.closure[origin].members {
+                let receipts = if let Some(receipts) = resolved.get(&(source_slot, *association)) {
+                    receipts.clone()
+                } else {
+                    let receipts = [0, 1].map(|domain| {
+                        s13::resolved_receipt_data(
+                            &ns.enrollment,
+                            proof,
+                            &[],
+                            source_slot,
+                            association,
+                            slots[domain],
+                            &catalogs[domain],
+                            &Metrics::default(),
+                        )
+                    });
+                    let receipts = [receipts[0].clone()?, receipts[1].clone()?];
+                    resolved.insert((source_slot, *association), receipts.clone());
+                    receipts
+                };
+                for domain in 0..2 {
+                    let receipt = &receipts[domain];
+                    if let Some(previous) =
+                        needed[domain].insert(receipt.fields().object, receipt.clone())
+                    {
+                        l::need(previous.bytes() == receipt.bytes())?;
+                    }
+                }
+                bindings.insert((origin, *association), receipts);
+            }
+        }
+    }
+    let mut copies: [std::collections::BTreeMap<p::Id, Vec<u8>>; 2] =
+        std::array::from_fn(|_| std::collections::BTreeMap::new());
+    for domain in 0..2 {
+        let receipts = needed[domain].values().collect::<Vec<_>>();
+        let members = receipts
+            .iter()
+            .map(|receipt| a::Association::from_receipt(receipt))
+            .collect::<Vec<_>>();
+        let mut first = 0;
+        while first < receipts.len() {
+            let end = evidence_member_batch_end(&members, first, true);
+            let bytes = fetch_live_batch(&ns.services[slots[domain]], &receipts[first..end])?;
+            for (receipt, bytes) in receipts[first..end].iter().zip(bytes) {
+                copies[domain].insert(receipt.fields().object, bytes);
+            }
+            first = end;
+        }
+    }
+    let mut maps: ObjectMaps = std::array::from_fn(|_| std::collections::BTreeMap::new());
+    for ((origin, association), receipts) in bindings {
+        let left = copies[0]
+            .get(&receipts[0].fields().object)
+            .ok_or(Error::MissingObject)?;
+        let right = copies[1]
+            .get(&receipts[1].fields().object)
+            .ok_or(Error::MissingObject)?;
+        l::need(left == right)?;
+        if let Some(previous) = maps[origin].insert(association, left.clone()) {
+            l::need(previous == *left)?;
+        }
+    }
+    let current = history
+        .iter()
+        .rev()
+        .find(|source| {
+            source.native_committed
+                && source.transaction.statement.native == *verified.native_binding()
+        })
+        .ok_or(Error::MissingObject)?;
+    s26::native_inventory_history(
+        &ns.services[0]
+            .endpoint
+            .parent()
+            .and_then(Path::parent)
+            .ok_or(Error::Denied)?
+            .join("send"),
+        &current.transaction.statement,
+        &history,
+        &maps,
+    )
+}
 fn old_discovery(
     ns: &Namespace,
     proof: &aw::AnchorProof,
@@ -1166,6 +1541,7 @@ fn old_discovery(
 ) -> Result<(Vec<u8>, Vec<(u8, Vec<u8>)>, u64)> {
     let pair = wire(wire(aw::Arrangement::genesis(&ns.enrollment))?.pair(&ns.enrollment))?;
     let verified = anchor(ns, proof, time)?;
+    l::need(verified.arrangement_generation() == 1)?;
     let slots = selected_slots(ns, proof, time)?;
     let catalogs = [
         catalog(&ns.services[slots[0]])?,
@@ -1413,9 +1789,25 @@ fn fence(driver: &mut Driver, body: &[u8]) -> Result<Vec<u8>> {
                 members,
                 sets,
             });
-            let initial = driver.sender.services[domain]
-                .enrollment
-                .initial(&driver.sender.m);
+            let service = &driver.sender.services[domain];
+            let initial = if verified.arrangement_generation() == 2 {
+                let query = l::random()?;
+                let response = l::exchange(
+                    &service.endpoint,
+                    &j::request(j::OBSERVE, &service.read, query, &[])?,
+                    j::MAX_WIRE,
+                )?;
+                j::Observation::verify(
+                    j::response_body(&response, j::OBSERVE, &query)?,
+                    &service.enrollment,
+                    &query,
+                    None,
+                    &driver.sender.m,
+                )?
+                .expected()
+            } else {
+                service.enrollment.initial(&driver.sender.m)
+            };
             let mut raw = initial.revision.to_be_bytes().to_vec();
             raw.extend(initial.cut);
             raw.extend(initial.selected);
@@ -1545,6 +1937,15 @@ pub(super) fn handle(driver: &mut Driver, op: u8, body: &[u8]) -> Result<Vec<u8>
             let context = driver.replacement.as_ref().ok_or(Error::Denied)?;
             let mut out = selected_response(context)?;
             if op == 40 {
+                l::need(
+                    anchor(
+                        &context.bootstrap.namespaces[context.bootstrap.primary],
+                        &context.proofs[context.bootstrap.primary],
+                        driver.sender.now()?,
+                    )?
+                    .arrangement_generation()
+                        == 1,
+                )?;
                 // Fresh challenged readback on each restore request preserves
                 // detectable missing-dependency refusal through the real path.
                 let (mut discovery, _, _) = old_discovery(
@@ -1594,7 +1995,7 @@ pub(super) fn handle(driver: &mut Driver, op: u8, body: &[u8]) -> Result<Vec<u8>
                 }
                 l::need(copies[0] == copies[1])?;
                 if matches!(ns.name.as_str(), "q/s" | "r/s" | "p/s") {
-                    old_discovery(ns, &context.proofs[index], time)?;
+                    native_material(ns, &context.proofs[index], time)?;
                 }
             }
             Ok(b"PNDRS30ALLCOPIES\x01".to_vec())
@@ -1602,6 +2003,15 @@ pub(super) fn handle(driver: &mut Driver, op: u8, body: &[u8]) -> Result<Vec<u8>
         32 => {
             l::need(body.is_empty())?;
             let context = driver.replacement.as_ref().ok_or(Error::Denied)?;
+            l::need(
+                anchor(
+                    &context.bootstrap.namespaces[context.bootstrap.primary],
+                    &context.proofs[context.bootstrap.primary],
+                    driver.sender.now()?,
+                )?
+                .arrangement_generation()
+                    == 1,
+            )?;
             let (discovery, _, _) = old_discovery(
                 &context.bootstrap.namespaces[context.bootstrap.primary],
                 &context.proofs[context.bootstrap.primary],
@@ -1901,13 +2311,13 @@ fn serve_providers(root_path: &Path, clock: &Path, bootstrap: &Path, absent: u8)
     }
     l::need(success)
 }
-fn recover(r: &mut l::Cursor<'_>, reuse_providers: bool) -> Result<()> {
+fn recover(r: &mut l::Cursor<'_>, reuse_providers: bool, second: bool) -> Result<()> {
     let mut stage = EnrollmentStage {
         phase: "INPUTS",
         scope: NAMES.len(),
         slot: 4,
     };
-    recover_at(r, reuse_providers, &mut stage).inspect_err(|error| {
+    recover_at(r, reuse_providers, second, &mut stage).inspect_err(|error| {
         eprintln!(
             "S30_RECOVERY_FAIL stage={} scope={} slot={} class={}",
             stage.phase, stage.scope, stage.slot, *error as u8
@@ -1917,6 +2327,7 @@ fn recover(r: &mut l::Cursor<'_>, reuse_providers: bool) -> Result<()> {
 fn recover_at(
     r: &mut l::Cursor<'_>,
     reuse_providers: bool,
+    second: bool,
     stage: &mut EnrollmentStage,
 ) -> Result<()> {
     let root_path = r.path()?;
@@ -1930,7 +2341,13 @@ fn recover_at(
     let survivor = r.byte()?;
     r.end()?;
     root(&root_path)?;
-    l::need(survivor < 2 && clock == root_path.join("clock"))?;
+    l::need(
+        (if second {
+            survivor == 2 && root_path == Path::new(l::PRIVATE_S30)
+        } else {
+            survivor < 2
+        }) && clock == root_path.join("clock"),
+    )?;
     s26::directory(&root_path.join("recovery"))?;
     l::need(
         work == root_path.join(if reuse_providers {
@@ -1940,6 +2357,12 @@ fn recover_at(
         }),
     )?;
     s26::directory(&work)?;
+    let state_work = if second {
+        work.join("arrangement-2")
+    } else {
+        work.clone()
+    };
+    s26::directory(&state_work)?;
     stage.phase = "BOOTSTRAP";
     let boot = parse_bootstrap(&l::read(&bootstrap_path, BOOT_LIMIT)?, now(&clock)?)?;
     l::need(
@@ -1953,10 +2376,10 @@ fn recover_at(
     } else {
         Some(Providers::start(
             &root_path,
-            &work,
+            &state_work,
             &bootstrap_path,
             &clock,
-            1 - survivor,
+            if second { 0 } else { 1 - survivor },
         )?)
     };
     stage.phase = "PROVIDER_READINESS";
@@ -1969,7 +2392,7 @@ fn recover_at(
             ns.services
                 .iter()
                 .enumerate()
-                .filter(|(i, _)| *i != 1 - survivor as usize)
+                .filter(|(i, _)| *i != if second { 0 } else { 1 - survivor as usize })
                 .all(|(_, s)| UnixStream::connect(&s.endpoint).is_ok())
         }) {
             break;
@@ -1981,19 +2404,44 @@ fn recover_at(
     for (index, ns) in boot.namespaces.iter().enumerate() {
         stage.scope = index;
         stage.slot = 4;
-        proofs.push(migrate(ns, survivor, &work, now(&clock)?, stage)?);
+        if second {
+            let time = now(&clock)?;
+            let initial = wire(aw::AnchorProof::parse(&l::read(
+                &work.join(format!("selected-{}", ns.name.replace('/', "-"))),
+                aw::MAX_PROOF_BYTES,
+            )?))?;
+            let path = root_path
+                .join("recovery/q/arrangement-2")
+                .join(format!("selected-{}", ns.name.replace('/', "-")));
+            let selected = wire(aw::AnchorProof::parse(&l::read(
+                &path,
+                aw::MAX_PROOF_BYTES,
+            )?))?;
+            advance_ancestry(ns, &initial, &selected, time)?;
+            l::need(
+                anchor(ns, &selected, time)?.arrangement_generation() == 2
+                    && selected_slots(ns, &selected, time)? == [2, 3],
+            )?;
+            stable_proof(
+                &state_work.join(format!("selected-{}", ns.name.replace('/', "-"))),
+                &wire(selected.encode())?,
+            )?;
+            proofs.push(selected);
+        } else {
+            proofs.push(migrate(ns, survivor, &work, now(&clock)?, stage)?);
+        }
     }
     stage.scope = NAMES.len();
     stage.slot = 4;
     let time = now(&clock)?;
     let primary = boot.primary;
     stage.phase = "ORIGINAL_DISCOVERY";
-    let (_, copies, serial) = old_discovery(&boot.namespaces[primary], &proofs[primary], time)?;
+    let (copies, serial) = native_material(&boot.namespaces[primary], &proofs[primary], time)?;
     stage.phase = "LOAD_HOME";
     // Migration records already occupy work. Authenticate the original home
     // through the unchanged empty-session loader, then attach its new runtime
     // to the maintained send/recv paths without replacing any retained state.
-    let home_session = work.join("home-session");
+    let home_session = state_work.join("home-session");
     s26::directory(&home_session)?;
     let mut driver = s19::load_original_bytes(
         &boot.home,
@@ -2004,11 +2452,11 @@ fn recover_at(
         worker_hash,
         home_session.join("original-kit-binding").exists(),
     )?;
-    driver.sender.work = work.join("send");
+    driver.sender.work = state_work.join("send");
     driver.sender.private_dir(&driver.sender.work)?;
-    driver.recipient.work = work.join("recv");
+    driver.recipient.work = state_work.join("recv");
     s26::directory(&driver.recipient.work)?;
-    driver.child_receipt_root = work.clone();
+    driver.child_receipt_root = state_work.clone();
     driver.sender.original = original;
     stage.phase = "SELECTED_ROUTES";
     let selected_enrollment = enrollment_bytes(&boot, &proofs, time, false)?;
@@ -2031,10 +2479,13 @@ fn recover_at(
         }),
     ));
     stage.phase = "SAVE_HOME";
-    s26::stable(&work.join("enrollment"), &home_enrollment_bytes(&boot)?)?;
-    s26::stable(&work.join("original-recovery-kit"), &boot.home)?;
+    s26::stable(
+        &state_work.join("enrollment"),
+        &home_enrollment_bytes(&boot)?,
+    )?;
+    s26::stable(&state_work.join("original-recovery-kit"), &boot.home)?;
     for (domain, slot) in [0usize, 1].into_iter().enumerate() {
-        let target = work.join(if domain == 0 { "sa" } else { "sb" });
+        let target = state_work.join(if domain == 0 { "sa" } else { "sb" });
         s26::directory(&target)?;
         s26::stable(
             &target.join("config"),
@@ -2042,12 +2493,12 @@ fn recover_at(
         )?;
     }
     stable_bootstrap(
-        &work.join("original-replacement-bootstrap"),
+        &state_work.join("original-replacement-bootstrap"),
         &l::read(&bootstrap_path, BOOT_LIMIT)?,
     )?;
     stage.phase = "SAVE_DISCOVERY_ROUTES";
     delivery::save_original(
-        &work.join("sender-original"),
+        &state_work.join("sender-original"),
         [
             (
                 &driver.sender.services[0].endpoint,
@@ -2060,7 +2511,7 @@ fn recover_at(
         ],
     )?;
     delivery::save_original(
-        &work.join("recipient-original"),
+        &state_work.join("recipient-original"),
         [
             (
                 &driver.recipient.services[0].endpoint,
@@ -2121,7 +2572,7 @@ fn recover_at(
     // This marker contains no recovery result and no current-writer permission.
     stage.phase = "BOOTSTRAP_READY";
     s26::stable(
-        &work.join("bootstrap-ready"),
+        &state_work.join("bootstrap-ready"),
         b"S30_SELECTED_COPIES_READY_NATIVE_REPLAY_AND_FENCE_REQUIRED\n",
     )?;
     s26::stale_socket(&work.join("c.sock"))?;
@@ -2243,7 +2694,7 @@ pub(super) fn run(raw: &[u8]) -> Result<()> {
             r.end()?;
             enroll(&root, &clock)
         }
-        2 => recover(&mut r, false),
+        2 => recover(&mut r, false, false),
         3 => {
             let root = r.path()?;
             let clock = r.path()?;
@@ -2253,7 +2704,11 @@ pub(super) fn run(raw: &[u8]) -> Result<()> {
             serve_providers(&root, &clock, &bootstrap, absent)
         }
         4 => discovery_worker(&mut r),
-        5 => recover(&mut r, true),
+        5 => recover(&mut r, true, false),
+        6 => advance(&mut r),
+        7 => recover(&mut r, false, true),
+        8 => recover(&mut r, true, true),
+        9 => admit_bookkeeping(&mut r),
         _ => Err(Error::Denied),
     }
 }

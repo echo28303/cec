@@ -898,133 +898,34 @@ impl S13 {
         current_slot: usize,
         catalog: &c::VerifiedCatalogPrefix,
     ) -> Result<p::Receipt> {
-        let mut reachable = std::collections::BTreeSet::from([(source_slot as u8, *original)]);
-        let edges = self
-            .proof
-            .epochs
-            .iter()
-            .filter_map(|epoch| epoch.transition.as_ref())
-            .flat_map(|transition| transition.translation.entries.iter())
-            .chain(
-                self.retirement_copies
-                    .iter()
-                    .flat_map(|closure| closure.copy.translation.entries.iter()),
-            );
-        let mut verified_edges = Vec::new();
-        for edge in edges {
-            let source_pin = p::Pin::new(
-                self.enrollment.network,
-                self.enrollment.domains[edge.source_slot as usize].key,
-                &self.coordinator.m,
-            )?;
-            let destination_pin = p::Pin::new(
-                self.enrollment.network,
-                self.enrollment.domains[edge.target_slot as usize].key,
-                &self.coordinator.m,
-            )?;
-            let source_object = edge
-                .source
-                .get(170..202)
-                .ok_or(Error::Invalid)?
-                .try_into()
-                .map_err(|_| Error::Invalid)?;
-            let destination_object = edge
-                .destination
-                .get(170..202)
-                .ok_or(Error::Invalid)?
-                .try_into()
-                .map_err(|_| Error::Invalid)?;
-            let source = p::Receipt::verify(
-                &edge.source,
-                &source_pin,
-                &self.enrollment.namespaces[edge.source_slot as usize],
-                &source_object,
-                &self.coordinator.m,
-            );
-            let destination = p::Receipt::verify(
-                &edge.destination,
-                &destination_pin,
-                &self.enrollment.namespaces[edge.target_slot as usize],
-                &destination_object,
-                &self.coordinator.m,
-            );
-            if let (Ok(source), Ok(destination)) = (source, destination) {
-                let source = encode_association(&a::Association::from_receipt(&source));
-                verified_edges.push((
-                    edge.source_slot,
-                    source,
-                    edge.target_slot,
-                    encode_association(&a::Association::from_receipt(&destination)),
-                ));
-            }
-        }
-        // A finite receipt graph handles both the survivor's transition maps
-        // and departing-only associations authenticated by complete copy READYs.
-        for _ in 0..=2 * aw::MAX_REPLACEMENTS {
-            let mut next = reachable.clone();
-            for (source_slot, source, target_slot, destination) in &verified_edges {
-                if reachable.contains(&(*source_slot, *source)) {
-                    next.insert((*target_slot, *destination));
-                }
-            }
-            if next == reachable {
-                break;
-            }
-            reachable = next;
-        }
-        catalog
-            .objects()
-            .iter()
-            .find(|receipt| {
-                reachable.contains(&(
-                    current_slot as u8,
-                    encode_association(&a::Association::from_receipt(receipt)),
-                ))
-            })
-            .cloned()
-            .ok_or(Error::Denied)
+        resolved_receipt_data(
+            &self.enrollment,
+            &self.proof,
+            &self
+                .retirement_copies
+                .iter()
+                .map(|copy| &copy.copy.translation)
+                .collect::<Vec<_>>(),
+            source_slot,
+            original,
+            current_slot,
+            catalog,
+            &self.coordinator.m,
+        )
     }
     fn statement_source(&self, root_only: bool) -> Result<(w::Pair, w::Statement)> {
         let native = anchor(&self.proof, &self.enrollment, self.coordinator.now()?)?
             .native_binding()
             .clone();
-        let mut pair = wire(aw::Arrangement::genesis(&self.enrollment))?
-            .pair(&self.enrollment)
-            .map_err(|_| Error::Denied)?;
-        let mut floors =
-            [m13::pndr_terminal::TerminalFloor::genesis(&pair).map_err(|_| Error::Denied)?; 2];
         let mut selected = None;
-        for epoch in &self.proof.epochs {
-            for history in &epoch.history {
-                let statement = checked(w::Statement::parse_for_capacity(
-                    &history.statement,
-                    self.enrollment.capacity,
-                ))?;
-                let records: Vec<_> = history.records.iter().map(Vec::as_slice).collect();
-                let prefix = m13::pndr_terminal::TerminalPrefix::verify(
-                    &pair,
-                    statement.clone(),
-                    floors,
-                    &records,
-                )
-                .map_err(|_| Error::Denied)?;
-                floors = prefix.ending_floors();
-                // Authentic selected-effect DATA can come from B's resolved
-                // four-record prefix while A is permanently absent. Never
-                // fabricate the absent A settlement; new owner FENCE/WRITER
-                // still requires the actual new pair's complete five records.
-                if prefix.committed_native().is_some()
-                    && statement.native.archive_digest == native.archive_digest
-                    && statement.native.head == native.head
-                    && (!root_only || statement.kind == w::PUBLISH || selected.is_none())
-                {
-                    selected = Some((pair.clone(), statement));
-                }
-            }
-            if let Some(t) = &epoch.transition {
-                pair = wire(t.intent.new.pair(&self.enrollment))?;
-                floors = [m13::pndr_terminal::TerminalFloor::genesis(&pair)
-                    .map_err(|_| Error::Denied)?; 2];
+        for source in proof_history(&self.enrollment, &self.proof)? {
+            let statement = source.transaction.statement;
+            if source.native_committed
+                && statement.native.archive_digest == native.archive_digest
+                && statement.native.head == native.head
+                && (!root_only || statement.kind == w::PUBLISH || selected.is_none())
+            {
+                selected = Some((source.pair, statement));
             }
         }
         selected.ok_or(Error::MissingObject)
@@ -1597,27 +1498,7 @@ impl S13 {
         }
     }
     fn archive_bindings(&self) -> Result<Vec<w::NativeBinding>> {
-        let mut bindings = vec![self.enrollment.initial_native.clone()];
-        for epoch in &self.proof.epochs {
-            for history in &epoch.history {
-                let statement = checked(w::Statement::parse_for_capacity(
-                    &history.statement,
-                    self.enrollment.capacity,
-                ))?;
-                if statement.kind == w::PUBLISH {
-                    if let Some(old) = bindings
-                        .iter()
-                        .find(|old| old.head == statement.native.head)
-                    {
-                        l::need(old == &statement.native)?;
-                    } else {
-                        bindings.push(statement.native);
-                    }
-                }
-            }
-        }
-        l::need(bindings.len() <= self.archive_limit()?)?;
-        Ok(bindings)
+        archive_bindings_data(&self.enrollment, &self.proof, self.archive_limit()?)
     }
     fn publication_version(&self, binding: &w::NativeBinding) -> Result<usize> {
         let bindings = self.archive_bindings()?;
@@ -2288,6 +2169,189 @@ impl S13 {
         }
     }
 }
+/// Resolve only receipt edges already authenticated by the complete proof.
+/// Callers still freshly challenge each selected catalog and ciphertext copy.
+pub(super) fn resolved_receipt_data(
+    enrollment: &aw::Enrollment,
+    proof: &aw::AnchorProof,
+    retirements: &[&aw::Translation],
+    source_slot: usize,
+    original: &[u8; 140],
+    current_slot: usize,
+    catalog: &c::VerifiedCatalogPrefix,
+    metrics: &Metrics,
+) -> Result<p::Receipt> {
+    let mut reachable = std::collections::BTreeSet::from([(source_slot as u8, *original)]);
+    let edges = proof
+        .epochs
+        .iter()
+        .filter_map(|epoch| epoch.transition.as_ref())
+        .flat_map(|transition| transition.translation.entries.iter())
+        .chain(
+            retirements
+                .iter()
+                .flat_map(|translation| translation.entries.iter()),
+        );
+    let mut verified_edges = Vec::new();
+    for edge in edges {
+        let source_pin = p::Pin::new(
+            enrollment.network,
+            enrollment.domains[edge.source_slot as usize].key,
+            metrics,
+        )?;
+        let destination_pin = p::Pin::new(
+            enrollment.network,
+            enrollment.domains[edge.target_slot as usize].key,
+            metrics,
+        )?;
+        let source_object = edge
+            .source
+            .get(170..202)
+            .ok_or(Error::Invalid)?
+            .try_into()
+            .map_err(|_| Error::Invalid)?;
+        let destination_object = edge
+            .destination
+            .get(170..202)
+            .ok_or(Error::Invalid)?
+            .try_into()
+            .map_err(|_| Error::Invalid)?;
+        let source = p::Receipt::verify(
+            &edge.source,
+            &source_pin,
+            &enrollment.namespaces[edge.source_slot as usize],
+            &source_object,
+            metrics,
+        );
+        let destination = p::Receipt::verify(
+            &edge.destination,
+            &destination_pin,
+            &enrollment.namespaces[edge.target_slot as usize],
+            &destination_object,
+            metrics,
+        );
+        if let (Ok(source), Ok(destination)) = (source, destination) {
+            let source = encode_association(&a::Association::from_receipt(&source));
+            verified_edges.push((
+                edge.source_slot,
+                source,
+                edge.target_slot,
+                encode_association(&a::Association::from_receipt(&destination)),
+            ));
+        }
+    }
+    // A finite receipt graph handles both the survivor's transition maps
+    // and departing-only associations authenticated by complete copy READYs.
+    for _ in 0..=2 * aw::MAX_REPLACEMENTS {
+        let mut next = reachable.clone();
+        for (source_slot, source, target_slot, destination) in &verified_edges {
+            if reachable.contains(&(*source_slot, *source)) {
+                next.insert((*target_slot, *destination));
+            }
+        }
+        if next == reachable {
+            break;
+        }
+        reachable = next;
+    }
+    catalog
+        .objects()
+        .iter()
+        .find(|receipt| {
+            reachable.contains(&(
+                current_slot as u8,
+                encode_association(&a::Association::from_receipt(receipt)),
+            ))
+        })
+        .cloned()
+        .ok_or(Error::Denied)
+}
+
+/// Authenticated finite epoch walk shared with the current replacement adapter.
+/// The caller verifies the complete AnchorProof/directory before using its DATA.
+pub(super) struct HistoricalTransaction {
+    pub(super) epoch: usize,
+    pub(super) pair: w::Pair,
+    pub(super) transaction: v::Transaction,
+    pub(super) native_committed: bool,
+}
+pub(super) fn proof_history(
+    enrollment: &aw::Enrollment,
+    proof: &aw::AnchorProof,
+) -> Result<Vec<HistoricalTransaction>> {
+    let mut pair = wire(aw::Arrangement::genesis(enrollment))?
+        .pair(enrollment)
+        .map_err(|_| Error::Denied)?;
+    let mut floors =
+        [m13::pndr_terminal::TerminalFloor::genesis(&pair).map_err(|_| Error::Denied)?; 2];
+    let mut out = Vec::new();
+    for (epoch_index, epoch) in proof.epochs.iter().enumerate() {
+        for history in &epoch.history {
+            let statement = checked(w::Statement::parse_for_capacity(
+                &history.statement,
+                enrollment.capacity,
+            ))?;
+            let records: Vec<_> = history.records.iter().map(Vec::as_slice).collect();
+            let prefix = m13::pndr_terminal::TerminalPrefix::verify(
+                &pair,
+                statement.clone(),
+                floors,
+                &records,
+            )
+            .map_err(|_| Error::Denied)?;
+            floors = prefix.ending_floors();
+            let native_committed = prefix.committed_native().is_some();
+            out.push(HistoricalTransaction {
+                epoch: epoch_index,
+                pair: pair.clone(),
+                transaction: v::Transaction {
+                    statement,
+                    records: history
+                        .records
+                        .iter()
+                        .map(|raw| checked(w::Record::parse(raw, &pair)))
+                        .collect::<Result<Vec<_>>>()?,
+                },
+                native_committed,
+            });
+        }
+        if let Some(transition) = &epoch.transition {
+            pair = wire(transition.intent.new.pair(enrollment))?;
+            floors =
+                [m13::pndr_terminal::TerminalFloor::genesis(&pair).map_err(|_| Error::Denied)?; 2];
+        }
+    }
+    Ok(out)
+}
+
+pub(super) fn archive_bindings_data(
+    enrollment: &aw::Enrollment,
+    proof: &aw::AnchorProof,
+    limit: usize,
+) -> Result<Vec<w::NativeBinding>> {
+    let mut bindings = vec![enrollment.initial_native.clone()];
+    for epoch in &proof.epochs {
+        for history in &epoch.history {
+            let statement = checked(w::Statement::parse_for_capacity(
+                &history.statement,
+                enrollment.capacity,
+            ))?;
+            if statement.kind == w::PUBLISH {
+                if let Some(old) = bindings
+                    .iter()
+                    .find(|old| old.head == statement.native.head)
+                {
+                    l::need(old == &statement.native)?;
+                } else {
+                    bindings.push(statement.native);
+                }
+            }
+        }
+    }
+    l::need(bindings.len() <= limit)?;
+    Ok(bindings)
+}
+
 fn load(plan: &Path) -> Result<(S13, PathBuf)> {
     s13_path(plan)?;
     let raw = l::read(plan, 16384)?;

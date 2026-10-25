@@ -64,12 +64,16 @@ pub(super) fn j5(work: &Path) -> bool {
         ["p/send", "q/send"].iter().any(|name| {
             work == root.join(name)
                 || (s30::is_root(&root) && work == root.join("recovery").join(name))
-        })
+        }) || (root == Path::new(l::PRIVATE_S30)
+            && work == root.join("recovery/q/arrangement-2/send"))
     })
 }
 pub(super) fn j6(work: &Path) -> bool {
     l::current_local_root(work).is_some_and(|root| {
-        work == root.join("r/send") || (s30::is_root(&root) && work == root.join("recovery/r/send"))
+        work == root.join("r/send")
+            || (s30::is_root(&root) && work == root.join("recovery/r/send"))
+            || (root == Path::new(l::PRIVATE_S30)
+                && work == root.join("recovery/r/arrangement-2/send"))
     })
 }
 pub(in super::super) fn retention_until(
@@ -125,7 +129,11 @@ pub(super) fn upload_only(sender: &Path, recipient: &Path) -> bool {
                 || (s30::is_root(&root)
                     && sender == root.join("recovery").join(name).join("send")
                     && recipient == root.join("recovery").join(name).join("recv"))
-        })
+        }) || (root == Path::new(l::PRIVATE_S30)
+            && ["q", "r"].iter().any(|role| {
+                sender == root.join("recovery").join(role).join("arrangement-2/send")
+                    && recipient == root.join("recovery").join(role).join("arrangement-2/recv")
+            }))
     })
 }
 fn readmission_path(work: &Path, dir: &Path, domain: usize, ordinal: usize) -> Option<PathBuf> {

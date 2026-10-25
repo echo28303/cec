@@ -1308,10 +1308,12 @@ fn successor_fence_work(work: &Path, capacity: w::Capacity) -> bool {
     s26::j6(work)
         || (capacity == w::Capacity::S28LocalV1
             && l::current_local_root(work).is_some_and(|root| {
-                s30::is_root(&root)
-                    && ["recovery/q/send", "recovery/r/send"]
-                        .iter()
-                        .any(|name| work == root.join(name))
+                (s30::is_root(&root)
+                    && ["recovery/q/send", "recovery/r/send"].iter()
+                        .any(|name| work == root.join(name)))
+                    || (root == Path::new(l::PRIVATE_S30)
+                        && ["recovery/q/arrangement-2/send", "recovery/r/arrangement-2/send"].iter()
+                            .any(|name| work == root.join(name)))
             }))
 }
 
