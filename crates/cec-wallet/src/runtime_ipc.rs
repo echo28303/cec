@@ -30,6 +30,27 @@ const FRAME_WAIT: Duration = Duration::from_millis(800);
 const ACTOR_WAIT: Duration = Duration::from_millis(800);
 const RESPONSE_WAIT: Duration = Duration::from_millis(200);
 
+fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, Duration) {
+    let extended = matches!(command, TypedRuntimeCommand::Status);
+    #[cfg(feature = "pndr-send-candidate")]
+    let extended = extended
+        || matches!(
+            command,
+            TypedRuntimeCommand::ContactPayment {
+                operation: crate::pndr_api::Command::Discover { .. }
+            }
+        );
+    // These nonfinancial reads perform current authenticated provider checks.
+    // Framing, admission queues and every mutating command keep their bounds.
+    if extended {
+        // One existing worker-queue wave can precede this connection: each
+        // wave has 800ms framing, 30s actor work and 200ms reply writing.
+        (Duration::from_secs(30), Duration::from_secs(62))
+    } else {
+        (ACTOR_WAIT, Duration::from_millis(1800))
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(
     tag = "scope",
@@ -1276,13 +1297,14 @@ fn serve_connection(mut stream: UnixStream, control: bool, channels: &RuntimeCha
         &channels.normal
     };
     let (reply, response) = mpsc::sync_channel(1);
+    let (actor_wait, _) = command_reply_waits(&request.command);
     let message = ActorMessage {
         command: request.command,
         reply,
     };
     let result = match sender.try_send(message) {
         Ok(()) => response
-            .recv_timeout(ACTOR_WAIT)
+            .recv_timeout(actor_wait)
             .unwrap_or_else(|_| RuntimeResponse::unknown(id.clone())),
         Err(TrySendError::Full(_)) => {
             let mut response = RuntimeResponse::new(ResponseStatus::Deferred);
@@ -1450,6 +1472,7 @@ pub fn call_guarded(
     let mut stream = connect_before(&endpoint)?;
     authenticate(&stream)?;
     let id = command.id();
+    let (_, response_wait) = command_reply_waits(&command);
     let history = command.history_request();
     let explicit_query = matches!(
         command,
@@ -1490,14 +1513,12 @@ pub fn call_guarded(
     {
         return Ok(RuntimeResponse::unknown(id));
     }
-    // Server frame+actor waits can each consume 800ms. This response read still
-    // has a fixed whole-frame deadline below two seconds, including queue delay.
+    // Keep the finite whole-response allowance matched to the selected read.
+    // Other commands retain their original sub-two-second response deadline.
     let response =
-        read_frame_with_wait(&mut stream, MAX_RESPONSE, true, Duration::from_millis(1800))
-            .and_then(|bytes| {
-                serde_json::from_slice::<RuntimeResponse>(&bytes)
-                    .map_err(|_| IpcError::InvalidFrame)
-            });
+        read_frame_with_wait(&mut stream, MAX_RESPONSE, true, response_wait).and_then(|bytes| {
+            serde_json::from_slice::<RuntimeResponse>(&bytes).map_err(|_| IpcError::InvalidFrame)
+        });
     #[cfg(feature = "pndr-send-candidate")]
     let contact_valid = response.as_ref().is_ok_and(|r| {
         r.contact_payment.as_ref().is_none_or(|p| {
@@ -1645,6 +1666,45 @@ mod tests {
             address: "transport-only-test-data".into(),
             amount: 1,
         }
+    }
+    #[test]
+    fn only_status_and_discovery_have_extended_reply_waits() {
+        assert_eq!(
+            command_reply_waits(&TypedRuntimeCommand::Status),
+            (Duration::from_secs(30), Duration::from_secs(62))
+        );
+        for command in [
+            send(),
+            TypedRuntimeCommand::Stop,
+            TypedRuntimeCommand::Sync,
+            TypedRuntimeCommand::Pause,
+            TypedRuntimeCommand::Resume,
+        ] {
+            assert_eq!(
+                command_reply_waits(&command),
+                (ACTOR_WAIT, Duration::from_millis(1800))
+            );
+        }
+        #[cfg(feature = "pndr-send-candidate")]
+        {
+            use crate::pndr_api::Command;
+            assert_eq!(
+                command_reply_waits(&TypedRuntimeCommand::ContactPayment {
+                    operation: Command::Discover { limit: 1 },
+                }),
+                (Duration::from_secs(30), Duration::from_secs(62))
+            );
+            assert_eq!(
+                command_reply_waits(&TypedRuntimeCommand::ContactPayment {
+                    operation: Command::Contact {
+                        root_hex: "11".repeat(32)
+                    },
+                }),
+                (ACTOR_WAIT, Duration::from_millis(1800))
+            );
+        }
+        assert_eq!(FRAME_WAIT, Duration::from_millis(800));
+        assert_eq!(RESPONSE_WAIT, Duration::from_millis(200));
     }
     fn raw_call(path: &Path, bytes: &[u8]) -> RuntimeResponse {
         let mut stream = UnixStream::connect(path).expect("fixture connect");

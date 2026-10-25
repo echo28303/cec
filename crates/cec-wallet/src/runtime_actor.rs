@@ -1671,6 +1671,74 @@ mod late_read_tests {
             Ok(())
         }
     }
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn slow_uncacheable_status_and_discovery_complete_through_real_ipc() {
+        let commands = [
+            TypedRuntimeCommand::Status,
+            TypedRuntimeCommand::ContactPayment {
+                operation: crate::pndr_api::Command::Discover { limit: 1 },
+            },
+        ];
+        for (index, command) in commands.into_iter().enumerate() {
+            let root = std::env::temp_dir().join(format!(
+                "cec-slow-read-{}-{index}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+            let socket = root.join("a.sock");
+            let calls = Arc::new(AtomicUsize::new(0));
+            let (entered, entered_rx) = mpsc::sync_channel(1);
+            let (release, release_rx) = mpsc::sync_channel(1);
+            let (applied, _) = mpsc::sync_channel(1);
+            let actor = RuntimeActor::start(
+                &socket,
+                Model {
+                    calls: calls.clone(),
+                    slow: Arc::new(AtomicBool::new(true)),
+                    turns: Arc::new(AtomicUsize::new(0)),
+                    job: Arc::new(AtomicBool::new(false)),
+                    busy: true, // Production cache retention is unavailable during work.
+                    generation: 0,
+                    entered,
+                    release: release_rx,
+                    applied,
+                    completed_discovery: Some((0, 1)),
+                    discovery_passes: Arc::new(AtomicUsize::new(0)),
+                },
+            )
+            .unwrap();
+            let call = thread::spawn(move || runtime_ipc::call(&socket, command).unwrap());
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            // Exceed both former actor800ms and client1800ms waits with the
+            // backend gated; success cannot come from a completed/cached reply.
+            thread::sleep(Duration::from_millis(2100));
+            assert!(!call.is_finished());
+            release.try_send(()).unwrap();
+            let response = call.join().unwrap();
+            assert!(response.status == ResponseStatus::Observed);
+            assert!(response.error_code.is_none());
+            if index == 0 {
+                assert!(response.payload.unwrap().valid());
+            } else {
+                assert!(matches!(
+                    response.contact_payment,
+                    Some(crate::pndr_api::Response::Discovery {
+                        new_requests: 0,
+                        new_payments: 1
+                    })
+                ));
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert!(actor.shutdown().unwrap().result.is_ok());
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
     #[test]
     fn actual_late_status_is_cached_once_and_invalidated_by_command_and_worker() {
         let root = std::env::temp_dir().join(format!(
@@ -1711,14 +1779,19 @@ mod late_read_tests {
         .unwrap();
         let late = || {
             slow.store(true, Ordering::SeqCst);
-            let socket = socket.clone();
-            let call = thread::spawn(move || {
-                runtime_ipc::call(&socket, TypedRuntimeCommand::Status).unwrap()
-            });
+            let (reply, receiver) = mpsc::sync_channel(1);
+            drop(receiver);
+            actor
+                .channels()
+                .control
+                .try_send(ActorMessage {
+                    command: TypedRuntimeCommand::Status,
+                    reply,
+                })
+                .unwrap_or_else(|_| panic!("LATE_STATUS_DELIVERY"));
             entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            // The actual IPC server times out while the genuine actor execution
-            // remains gated. No timing guess or increased IPC deadline is used.
-            assert!(call.join().unwrap().status == ResponseStatus::Unknown);
+            // Model a lost receiver directly; the real Status reply budget is
+            // longer than this test-owned gate. Cache retrieval still uses IPC.
             let turn = turns.load(Ordering::SeqCst);
             release.try_send(()).unwrap();
             let end = Instant::now() + Duration::from_secs(5);
@@ -2081,18 +2154,17 @@ mod late_read_tests {
         };
         let late = || {
             slow.store(true, Ordering::SeqCst);
-            let socket = socket.clone();
-            let call = thread::spawn(move || {
-                runtime_ipc::call(
-                    &socket,
-                    TypedRuntimeCommand::ContactPayment {
-                        operation: crate::pndr_api::Command::Discover { limit: 1 },
-                    },
-                )
-                .unwrap()
-            });
+            let (reply, receiver) = mpsc::sync_channel(1);
+            drop(receiver);
+            actor
+                .channels()
+                .normal
+                .try_send(ActorMessage {
+                    command: discover(1),
+                    reply,
+                })
+                .unwrap_or_else(|_| panic!("LATE_DISCOVERY_DELIVERY"));
             entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            assert!(call.join().unwrap().status == ResponseStatus::Unknown);
             let turn = turns.load(Ordering::SeqCst);
             release.try_send(()).unwrap();
             let end = Instant::now() + Duration::from_secs(5);
