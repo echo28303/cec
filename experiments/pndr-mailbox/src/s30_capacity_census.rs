@@ -45,9 +45,14 @@ fn read_only_store(root: &Path, now: u64) -> Result<Store> {
     })
 }
 
-// Same authenticated original history assembled by migration_discover, without
+// Same authenticated active history assembled by migration_discover, without
 // its final WAL barrier or migration_anchor's optional directory-floor write.
-fn original_anchor(store: &Store, config: &Configuration, now: u64) -> Result<wire::NativeAnchor> {
+fn active_anchor(
+    store: &Store,
+    config: &Configuration,
+    now: u64,
+    expected_generation: u64,
+) -> Result<(wire::NativeAnchor, usize, u64)> {
     let id = store.required(ACTIVE, 32)?;
     let id: Id = id.as_slice().try_into().map_err(|_| Error::Invalid)?;
     let raw = store.required(&mk(32, &id), wire::MAX_PROOF_BYTES + 12)?;
@@ -86,10 +91,32 @@ fn original_anchor(store: &Store, config: &Configuration, now: u64) -> Result<wi
     )
     .map_err(|_| Error::IntegrityFailure)?;
     let anchor = check(proof.verify(&config.enrollment, &mut trust, now))?;
-    if anchor.arrangement_generation() != 0 {
+    if anchor.arrangement_generation() != expected_generation {
         return Err(Error::Denied);
     }
-    Ok(anchor)
+    if expected_generation == 1 {
+        // The postloss source is the genuinely active B/C arrangement, with
+        // its complete current signed history, not merely the initial import.
+        check(anchor.activation_state())?;
+        let (head, generation, session, pending) = store.publication_migration_binding()?;
+        if anchor.arrangement_identity() != id
+            || anchor.native_head() != head
+            || anchor.writer_generation() != generation
+            || anchor.session() != session
+            || pending != ZERO
+            || proof.epochs.len() != 2
+            || proof.epochs[0]
+                .transition
+                .as_ref()
+                .map(|t| t.intent.new.slots)
+                != Some([1, 2])
+        {
+            return Err(Error::IntegrityFailure);
+        }
+    }
+    let proof_bytes = check(proof.encode())?.len();
+    let control_bytes = migration_control_bytes(&proof)?;
+    Ok((anchor, proof_bytes, control_bytes))
 }
 
 fn row_kind(key: &[u8]) -> Result<&'static str> {
@@ -109,14 +136,20 @@ fn row_kind(key: &[u8]) -> Result<&'static str> {
     })
 }
 
-fn census(store: &Store, name: &str, slot: u8, now: u64) -> Result<String> {
+fn census(
+    store: &Store,
+    name: &str,
+    slot: u8,
+    now: u64,
+    source_generation: Option<u64>,
+) -> Result<String> {
     let _lock = store.write.lock().map_err(|_| Error::StorageUnavailable)?;
     let physical = store.audit_inner()?;
     let config = store.migration_config()?.ok_or(Error::Denied)?;
     if config.slot != slot {
         return Err(Error::Denied);
     }
-    let source = slot == 1;
+    let source = source_generation.is_some();
     if source && store.migration_frozen_current()? {
         return Err(Error::Denied);
     }
@@ -198,8 +231,14 @@ fn census(store: &Store, name: &str, slot: u8, now: u64) -> Result<String> {
     let extra_aliases = historical.difference(&local_receipts).count() as u64;
     let mut anchor_records = 0;
     let mut publications = 0;
-    if source {
-        let anchor = original_anchor(store, &config, now)?;
+    let mut proof_bytes = 0;
+    let mut next_control_bytes = 0;
+    let mut writer_generation = 0;
+    if let Some(generation) = source_generation {
+        let (anchor, encoded, control) = active_anchor(store, &config, now, generation)?;
+        proof_bytes = encoded;
+        next_control_bytes = control;
+        writer_generation = anchor.writer_generation();
         let entry = check(anchor.freeze_anchor().inventory_entry())?;
         projected_records += extra_aliases + 1;
         projected_metadata += extra_aliases * (93 + 318 + 318) + 93 + entry.length;
@@ -214,6 +253,19 @@ fn census(store: &Store, name: &str, slot: u8, now: u64) -> Result<String> {
     let policy = &store.fc()?.policy;
     let holds = store.migration_remaining_hold()?;
     let allocations = store.migration_pending_allocation()?;
+    if slot == 3
+        && (store.read(ACTIVE, 32)?.is_some()
+            || physical.objects != 0
+            || physical.bytes != 0
+            || m_rows != 2
+            || store.migration_spent()? != 0
+            || holds != (0, 0)
+            || allocations != (0, 0)
+            || funded[..15].iter().any(|n| *n != 0)
+            || funded[15] != 1)
+    {
+        return Err(Error::Denied);
+    }
     let anticipated_records = projected_records
         + 4
         + 4 * pending_objects
@@ -270,7 +322,8 @@ fn census(store: &Store, name: &str, slot: u8, now: u64) -> Result<String> {
         )
         .map_err(|_| Error::Invalid)?;
     }
-    out.push_str("]}");
+    write!(out,"],\"source_anchor\":{{\"available\":{source},\"arrangement_generation\":{},\"writer_generation\":{writer_generation},\"complete_proof_bytes\":{proof_bytes},\"next_control_bytes\":{next_control_bytes}}}}}",
+        source_generation.map_or_else(|| "null".to_owned(), |n| n.to_string())).map_err(|_| Error::Invalid)?;
     Ok(out)
 }
 
@@ -298,13 +351,48 @@ fn s30_read_only_complete_capacity_census() -> Result<()> {
                         "S30_CAPACITY_CENSUS_FAIL namespace={name} slot={slot} stage=READ_ONLY_OPEN"
                     );
                 })?;
-            rows.push(census(&store, name, slot, now).inspect_err(|_| {
+            rows.push(census(&store, name, slot, now, (slot == 1).then_some(0)).inspect_err(|_| {
                 eprintln!("S30_CAPACITY_CENSUS_FAIL namespace={name} slot={slot} stage=AUTHENTICATED_CENSUS");
             })?);
         }
     }
     println!(
         "S30_CAPACITY_CENSUS_JSON {{\"schema\":\"cec-pndr-s30-read-only-capacity-census-v1\",\"stores\":[{}]}}",
+        rows.join(",")
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "stopped postloss S30 C/D stores; read-only mounts; no migration or financial action"]
+fn s30_read_only_postloss_c_d_capacity_census() -> Result<()> {
+    let root = std::path::PathBuf::from(
+        std::env::var_os("CEC_PNDR_S30_CAPACITY_ROOT").ok_or(Error::Denied)?,
+    );
+    if root != Path::new(ROOT) || root.canonicalize().map_err(|_| Error::Denied)? != root {
+        return Err(Error::Denied);
+    }
+    let now = u64::from_be_bytes(
+        private_read(&root, "clock", 8)?
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::Invalid)?,
+    );
+    let mut rows = Vec::new();
+    for name in ["q/s", "p/r", "q/r", "r/s", "p/s"] {
+        for (slot, suffix) in [(2, 'c'), (3, 'd')] {
+            let store =
+                read_only_store(&root.join(format!("{name}{suffix}")), now).inspect_err(|_| {
+                    eprintln!(
+                        "S30_POSTLOSS_CENSUS_FAIL namespace={name} slot={slot} stage=READ_ONLY_OPEN"
+                    )
+                })?;
+            rows.push(census(&store, name, slot, now, (slot == 2).then_some(1))
+                .inspect_err(|_| eprintln!("S30_POSTLOSS_CENSUS_FAIL namespace={name} slot={slot} stage=AUTHENTICATED_CENSUS"))?);
+        }
+    }
+    println!(
+        "S30_POSTLOSS_CAPACITY_CENSUS_JSON {{\"schema\":\"cec-pndr-s30-read-only-postloss-c-d-capacity-census-v1\",\"stores\":[{}]}}",
         rows.join(",")
     );
     Ok(())
