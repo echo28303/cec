@@ -2904,7 +2904,8 @@ impl PndrOwnerServices {
 
     /// Notification-independent original-kit catalog/read flow. The pinned
     /// worker verifies catalog signatures, read responses and receipt equality.
-    pub(crate) fn discover(&self) -> Result<DiscoveredDeliveries> {
+    pub(crate) fn discover(&self, deadline: Option<Instant>) -> Result<DiscoveredDeliveries> {
+        check_discovery_deadline(deadline)?;
         let root = workspace(&self.config.owner_root, "catalog-discovery")?;
         let output = root.join("objects");
         let mut request;
@@ -2938,7 +2939,8 @@ impl PndrOwnerServices {
         }
         let request_path = root.join("request");
         write_new(&request_path, &request)?;
-        invoke_provider(&self.config.provider_worker, &request_path, &root)?;
+        invoke_provider(&self.config.provider_worker, &request_path, &root, deadline)?;
+        check_discovery_deadline(deadline)?;
         let enrollment = self.enrollment()?;
         let (pair, _, _) = guarded(protection::enrollment_context(&enrollment))?;
         let bound = if pair.capacity == Capacity::S28LocalV1 {
@@ -2959,6 +2961,7 @@ impl PndrOwnerServices {
             return Err(WalletError::RecoveryGuarded);
         }
         if copies[0].is_empty() {
+            check_discovery_deadline(deadline)?;
             return Ok(DiscoveredDeliveries {
                 frames: Vec::new(),
                 recovered_key: None,
@@ -2979,6 +2982,7 @@ impl PndrOwnerServices {
             &key,
             &root,
         )?;
+        check_discovery_deadline(deadline)?;
         let note_grant = recovered.grant(Purpose::Note);
         let reference_grant = recovered.grant(Purpose::LaterReference);
         let note_context = note_grant.context();
@@ -3002,6 +3006,7 @@ impl PndrOwnerServices {
             .iter()
             .filter(|value| value.as_slice() != key.as_slice())
         {
+            check_discovery_deadline(deadline)?;
             if !payment_frame_candidate(frame)? {
                 continue;
             }
@@ -3021,6 +3026,7 @@ impl PndrOwnerServices {
                     return Err(WalletError::Artifact);
                 }
             } else {
+                check_discovery_deadline(deadline)?;
                 let opened = pndr_envelope::open(
                     &self.envelope,
                     &reference_grant,
@@ -3050,6 +3056,7 @@ impl PndrOwnerServices {
                 .ok_or(WalletError::Artifact)?;
             frames.push((transaction, note, reference, memo));
         }
+        check_discovery_deadline(deadline)?;
         Ok(DiscoveredDeliveries {
             frames,
             recovered_key: Some(recovered),
@@ -3324,7 +3331,32 @@ fn checked_s28_admission_time(origin: u64, requested: u64, reported: u64, observ
             .is_some_and(|cutoff| observed < cutoff)
 }
 
-fn invoke_provider(pin: &WorkerPin, request: &Path, captures: &Path) -> Result<()> {
+fn check_discovery_deadline(deadline: Option<Instant>) -> Result<()> {
+    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    Ok(())
+}
+
+fn provider_discovery_deadline(
+    parent: Option<Instant>,
+    scoped: Option<Instant>,
+    now: Instant,
+) -> Result<Instant> {
+    let deadline = parent.unwrap_or_else(|| now + Duration::from_secs(120));
+    let deadline = scoped.map_or(deadline, |scoped| scoped.min(deadline));
+    if deadline <= now {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    Ok(deadline)
+}
+
+fn invoke_provider(
+    pin: &WorkerPin,
+    request: &Path,
+    captures: &Path,
+    parent: Option<Instant>,
+) -> Result<()> {
     let executable = pin.open()?;
     let capture = |name: &str| {
         OpenOptions::new()
@@ -3355,12 +3387,11 @@ fn invoke_provider(pin: &WorkerPin, request: &Path, captures: &Path) -> Result<(
             Ok(())
         });
     }
-    let deadline = Instant::now() + Duration::from_secs(120);
-    let deadline = cec_abci::pndr_transport::current_request_deadline()
-        .map_or(deadline, |parent| parent.min(deadline));
-    if Instant::now() >= deadline {
-        return Err(WalletError::RecoveryGuarded);
-    }
+    let deadline = provider_discovery_deadline(
+        parent,
+        cec_abci::pndr_transport::current_request_deadline(),
+        Instant::now(),
+    )?;
     let mut child = command.spawn().map_err(|_| WalletError::Io)?;
     let status = loop {
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
@@ -3407,6 +3438,29 @@ fn invoke_provider(pin: &WorkerPin, request: &Path, captures: &Path) -> Result<(
 #[cfg(test)]
 mod current_local_capacity_tests {
     use super::*;
+    #[test]
+    fn provider_discovery_keeps_original_parent_and_narrows_explicit_scope() {
+        let start = Instant::now();
+        let parent = start + Duration::from_secs(6900);
+        let turn = start + Duration::from_secs(121);
+        assert_eq!(
+            provider_discovery_deadline(Some(parent), None, turn).unwrap(),
+            parent
+        );
+        let scope = turn + Duration::from_secs(30);
+        assert_eq!(
+            provider_discovery_deadline(Some(parent), Some(scope), turn).unwrap(),
+            scope
+        );
+        assert_eq!(
+            provider_discovery_deadline(None, None, start).unwrap(),
+            start + Duration::from_secs(120)
+        );
+        assert!(matches!(
+            provider_discovery_deadline(Some(parent), None, parent),
+            Err(WalletError::RecoveryGuarded)
+        ));
+    }
     #[test]
     fn retained_completion_binds_all_four_padded_frames_and_rejects_partial_or_legacy() {
         use crate::wallet_store::pndr_send_store::DeliveryFrames;

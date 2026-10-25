@@ -2362,7 +2362,7 @@ fn run() -> Check {
             .is_some_and(|s| s.state == CurrentState::Checkpointed),
             "S28_CAPACITY_TERMINAL_RETIRED",
         )?;
-        let deliveries = checked(service.discover(), "S28_CAPACITY_CHANGE_PROVIDER_READBACK")?;
+        let deliveries = checked(service.discover(None), "S28_CAPACITY_CHANGE_PROVIDER_READBACK")?;
         let imported = checked(
             service.import_discovered(
                 &mut owner.receiver.wallet,
@@ -2467,7 +2467,7 @@ fn run() -> Check {
             "S28_CAPACITY_RECIPIENT_HISTORY",
         )?;
         let deliveries = checked(
-            recipient_service.discover(),
+            recipient_service.discover(None),
             "S28_CAPACITY_RECIPIENT_PROVIDER_READBACK",
         )?;
         let imported = checked(

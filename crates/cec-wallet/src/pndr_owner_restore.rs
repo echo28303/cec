@@ -913,7 +913,7 @@ fn restore_mode(request: OwnerRestoreRequest, resume_existing: bool) -> Result<O
         ))?,
     };
     services.advance_history(&mut wallet, &mut view, tip, deadline)?;
-    let deliveries = services.discover()?;
+    let deliveries = services.discover(Some(deadline))?;
     let imported = services.import_discovered(&mut wallet, &mut view, deliveries)?;
     let available_received = imported.iter().filter(|d| d.spendable).count();
     let nullifiers = imported

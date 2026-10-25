@@ -1,6 +1,7 @@
 //! Thin S25 binding to the existing sole-owner runtime actor. Workers own only
 //! detached proof inputs or exact encryption inputs; the wallet stays here.
 use crate::{
+    Id, Result, WalletError,
     pndr_api::{self as api, Command, Response},
     pndr_contact_runtime::ContactRuntime,
     pndr_owner_services::{
@@ -21,16 +22,15 @@ use crate::{
         pndr_workflow_store::{IncomingRequestPayment, WorkflowOperation},
     },
     wallet_v2::{
-        pndr_send::{PndrBegin, PndrProofIntent, PndrProofResult},
         WalletV2,
+        pndr_send::{PndrBegin, PndrProofIntent, PndrProofResult},
     },
-    Id, Result, WalletError,
 };
 use cec_abci::incremental::VerifiedIncremental;
 use cec_abci::pndr_publication::Authority;
 use cec_crypto::{
-    pndr_nd1::{self as nd1, Context, EnvelopePolicy, Purpose},
     NativeCrypto,
+    pndr_nd1::{self as nd1, Context, EnvelopePolicy, Purpose},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -168,6 +168,7 @@ pub(crate) enum OwnerNetworkJob {
     },
     Discover {
         services: Arc<PndrOwnerServices>,
+        deadline: Option<Instant>,
     },
 }
 pub(crate) enum OwnerNetworkResult {
@@ -1760,6 +1761,7 @@ impl Backend for PndrOwnerBackend {
                 ticket,
                 job: OwnerNetworkJob::Discover {
                     services: self.services.clone(),
+                    deadline: self.config.observation_deadline,
                 },
             }))
         } else {
@@ -1807,8 +1809,8 @@ impl Backend for PndrOwnerBackend {
                 }
                 Ok(OwnerNetworkResult::Sealed(frames))
             }
-            OwnerNetworkJob::Discover { services } => services
-                .discover()
+            OwnerNetworkJob::Discover { services, deadline } => services
+                .discover(deadline)
                 .map(OwnerNetworkResult::Discovered)
                 .map_err(|error| {
                     if let ActorError::BackendAt { class, .. } =
