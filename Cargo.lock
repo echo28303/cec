@@ -686,6 +686,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "cec-nam"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "ff 0.14.0",
+ "halo2_poseidon",
+ "pasta_curves",
+ "sha2 0.10.9",
+ "zeroize",
+]
+
+[[package]]
 name = "cec-network"
 version = "0.1.0"
 dependencies = [

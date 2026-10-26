@@ -1,0 +1,823 @@
+//! A single current wire contract. Candidate means syntactically parsed only.
+//! Monetary proof bytes are opaque here: there is no VerifiedEffect constructor.
+use crate::{Id, Reader, Reject, Result, digest, note::FieldBytes, put_bytes, supply};
+use ed25519_dalek::Signature;
+
+pub const MAX_INPUTS: usize = crate::note::INPUTS;
+pub const MAX_OUTPUTS: usize = crate::note::OUTPUTS;
+pub const MAX_PROOF: usize = 65_536;
+pub const MAX_CANDIDATE: usize = 67_000;
+#[derive(Clone, PartialEq, Eq)]
+pub struct Context {
+    pub bootstrap: Id,
+    pub genesis: Id,
+    pub proof: Id,
+    pub policy: Id,
+}
+impl Context {
+    fn put(&self, out: &mut Vec<u8>) {
+        out.extend(self.bootstrap);
+        out.extend(self.genesis);
+        out.extend(self.proof);
+        out.extend(self.policy);
+    }
+    fn read(r: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            bootstrap: r.array()?,
+            genesis: r.array()?,
+            proof: r.array()?,
+            policy: r.array()?,
+        })
+    }
+    pub fn identity(&self) -> Id {
+        let mut bytes = Vec::with_capacity(128);
+        self.put(&mut bytes);
+        digest(b"NAM/context", &[&bytes])
+    }
+}
+#[derive(Clone, PartialEq, Eq)]
+pub enum Kind {
+    Transfer,
+    FeeContribution {
+        target: Id,
+        exclusion: Id,
+    },
+    Register {
+        asset: Id,
+        precision: u8,
+        policy: supply::SupplyPolicy,
+        issuer: Id,
+        nonce: u64,
+    },
+    Mint {
+        asset: Id,
+        amount: u128,
+        nonce: u64,
+    },
+    Burn {
+        asset: Id,
+        amount: u128,
+    },
+    Rotate {
+        asset: Id,
+        new_issuer: Id,
+        nonce: u64,
+    },
+    NativeReward {
+        eligible_index: u64,
+        amount: u128,
+    },
+}
+impl Kind {
+    pub fn tag(&self) -> u8 {
+        match self {
+            Self::Transfer => 1,
+            Self::FeeContribution { .. } => 2,
+            Self::Register { .. } => 3,
+            Self::Mint { .. } => 4,
+            Self::Burn { .. } => 5,
+            Self::Rotate { .. } => 6,
+            Self::NativeReward { .. } => 7,
+        }
+    }
+    pub fn needs_signature(&self) -> bool {
+        matches!(
+            self,
+            Self::Register { .. } | Self::Mint { .. } | Self::Rotate { .. }
+        )
+    }
+    pub fn needs_proof(&self) -> bool {
+        !matches!(self, Self::Register { .. } | Self::Rotate { .. })
+    }
+}
+#[derive(Clone, PartialEq, Eq)]
+pub struct Body {
+    pub context: Context,
+    pub root: FieldBytes,
+    /// Strict ascending canonical field-byte order. No zero/dummy wire entries.
+    pub nullifiers: Vec<FieldBytes>,
+    /// Author-selected order, retained by proof, append and all private locators.
+    pub outputs: Vec<FieldBytes>,
+    pub fee: u64,
+    pub kind: Kind,
+}
+impl Body {
+    pub fn validate(&self) -> Result<()> {
+        if self.nullifiers.len() > MAX_INPUTS || self.outputs.len() > MAX_OUTPUTS {
+            return Err(Reject::Bounds);
+        }
+        for n in self.nullifiers.iter().chain(self.outputs.iter()) {
+            if n.bytes() == [0; 32] {
+                return Err(Reject::Shape);
+            }
+        }
+        if self
+            .nullifiers
+            .windows(2)
+            .any(|p| p[0].bytes() >= p[1].bytes())
+            || self
+                .outputs
+                .iter()
+                .enumerate()
+                .any(|(i, c)| self.outputs[..i].contains(c))
+        {
+            return Err(Reject::Shape);
+        }
+        if self.kind.needs_proof() && self.root.bytes() == [0; 32] {
+            return Err(Reject::Shape);
+        }
+        match &self.kind {
+            Kind::Transfer => {
+                if self.nullifiers.is_empty() || self.outputs.is_empty() {
+                    return Err(Reject::Shape);
+                }
+            }
+            Kind::FeeContribution { target, exclusion } => {
+                if self.nullifiers.is_empty()
+                    || self.fee == 0
+                    || *target == [0; 32]
+                    || *exclusion == [0; 32]
+                {
+                    return Err(Reject::Shape);
+                }
+            }
+            Kind::Register {
+                asset,
+                precision,
+                policy,
+                issuer,
+                nonce,
+            } => {
+                if *asset == [0; 32] || *precision > supply::MAX_PRECISION || *nonce != 0 {
+                    return Err(Reject::Bounds);
+                }
+                policy.validate()?;
+                supply::key(*issuer)?;
+                self.control_shape()?;
+            }
+            Kind::Rotate {
+                asset, new_issuer, ..
+            } => {
+                if *asset == [0; 32] {
+                    return Err(Reject::Authorization);
+                }
+                supply::key(*new_issuer)?;
+                self.control_shape()?;
+            }
+            Kind::Mint { asset, amount, .. } => {
+                if *asset == [0; 32] {
+                    return Err(Reject::Authorization);
+                }
+                self.issuance_shape(*amount)?;
+            }
+            Kind::NativeReward {
+                eligible_index,
+                amount,
+            } => {
+                if *eligible_index >= supply::ELIGIBLE_BLOCKS {
+                    return Err(Reject::Bounds);
+                }
+                self.issuance_shape(*amount)?;
+            }
+            Kind::Burn { amount, .. } => {
+                if self.nullifiers.is_empty()
+                    || *amount == 0
+                    || *amount > self.nullifiers.len() as u128 * u64::MAX as u128
+                {
+                    return Err(Reject::Shape);
+                }
+            }
+        }
+        Ok(())
+    }
+    fn control_shape(&self) -> Result<()> {
+        if !self.nullifiers.is_empty()
+            || !self.outputs.is_empty()
+            || self.fee != 0
+            || self.root.bytes() != [0; 32]
+        {
+            Err(Reject::Shape)
+        } else {
+            Ok(())
+        }
+    }
+    fn issuance_shape(&self, amount: u128) -> Result<()> {
+        if !self.nullifiers.is_empty()
+            || self.outputs.is_empty()
+            || self.fee != 0
+            || amount < self.outputs.len() as u128
+            || amount > self.outputs.len() as u128 * u64::MAX as u128
+        {
+            Err(Reject::Shape)
+        } else {
+            Ok(())
+        }
+    }
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        self.validate()?;
+        let mut out = b"NAM1".to_vec();
+        out.push(self.kind.tag());
+        self.context.put(&mut out);
+        out.extend(self.root.bytes());
+        out.push(self.nullifiers.len() as u8);
+        for n in &self.nullifiers {
+            out.extend(n.bytes());
+        }
+        out.push(self.outputs.len() as u8);
+        for c in &self.outputs {
+            out.extend(c.bytes());
+        }
+        out.extend(self.fee.to_le_bytes());
+        match &self.kind {
+            Kind::Transfer => {}
+            Kind::FeeContribution { target, exclusion } => {
+                out.extend(target);
+                out.extend(exclusion);
+            }
+            Kind::Register {
+                asset,
+                precision,
+                policy,
+                issuer,
+                nonce,
+            } => {
+                out.extend(asset);
+                out.push(*precision);
+                policy.put(&mut out)?;
+                out.extend(issuer);
+                out.extend(nonce.to_le_bytes());
+            }
+            Kind::Mint {
+                asset,
+                amount,
+                nonce,
+            } => {
+                out.extend(asset);
+                out.extend(amount.to_le_bytes());
+                out.extend(nonce.to_le_bytes());
+            }
+            Kind::Burn { asset, amount } => {
+                out.extend(asset);
+                out.extend(amount.to_le_bytes());
+            }
+            Kind::Rotate {
+                asset,
+                new_issuer,
+                nonce,
+            } => {
+                out.extend(asset);
+                out.extend(new_issuer);
+                out.extend(nonce.to_le_bytes());
+            }
+            Kind::NativeReward {
+                eligible_index,
+                amount,
+            } => {
+                out.extend(eligible_index.to_le_bytes());
+                out.extend(amount.to_le_bytes());
+            }
+        }
+        Ok(out)
+    }
+    fn read(r: &mut Reader<'_>) -> Result<Self> {
+        if r.array::<4>()? != *b"NAM1" {
+            return Err(Reject::Encoding);
+        }
+        let tag = r.byte()?;
+        if !(1..=7).contains(&tag) {
+            return Err(Reject::Encoding);
+        }
+        let context = Context::read(r)?;
+        let root = FieldBytes::new(r.array()?)?;
+        let count = r.byte()? as usize;
+        if count > MAX_INPUTS {
+            return Err(Reject::Bounds);
+        }
+        let mut nullifiers = Vec::with_capacity(count);
+        for _ in 0..count {
+            nullifiers.push(FieldBytes::new(r.array()?)?);
+        }
+        let count = r.byte()? as usize;
+        if count > MAX_OUTPUTS {
+            return Err(Reject::Bounds);
+        }
+        let mut outputs = Vec::with_capacity(count);
+        for _ in 0..count {
+            outputs.push(FieldBytes::new(r.array()?)?);
+        }
+        let fee = r.u64()?;
+        let kind = match tag {
+            1 => Kind::Transfer,
+            2 => Kind::FeeContribution {
+                target: r.array()?,
+                exclusion: r.array()?,
+            },
+            3 => Kind::Register {
+                asset: r.array()?,
+                precision: r.byte()?,
+                policy: supply::SupplyPolicy::read(r)?,
+                issuer: r.array()?,
+                nonce: r.u64()?,
+            },
+            4 => Kind::Mint {
+                asset: r.array()?,
+                amount: r.u128()?,
+                nonce: r.u64()?,
+            },
+            5 => Kind::Burn {
+                asset: r.array()?,
+                amount: r.u128()?,
+            },
+            6 => Kind::Rotate {
+                asset: r.array()?,
+                new_issuer: r.array()?,
+                nonce: r.u64()?,
+            },
+            7 => Kind::NativeReward {
+                eligible_index: r.u64()?,
+                amount: r.u128()?,
+            },
+            _ => unreachable!(),
+        };
+        let b = Self {
+            context,
+            root,
+            nullifiers,
+            outputs,
+            fee,
+            kind,
+        };
+        b.validate()?;
+        Ok(b)
+    }
+    pub fn intent(&self) -> Result<Id> {
+        Ok(digest(b"NAM/intent", &[&self.encode()?]))
+    }
+}
+#[derive(Clone, PartialEq, Eq)]
+pub struct Candidate {
+    pub body: Body,
+    pub proof: Vec<u8>,
+    pub signature: Option<[u8; 64]>,
+}
+impl Candidate {
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        if self.proof.len() > MAX_PROOF
+            || self.body.kind.needs_proof() == self.proof.is_empty()
+            || self.signature.is_some() != self.body.kind.needs_signature()
+        {
+            return Err(Reject::Shape);
+        }
+        let mut out = self.body.encode()?;
+        put_bytes(&mut out, &self.proof)?;
+        if let Some(s) = self.signature {
+            out.extend(s);
+        }
+        if out.len() > MAX_CANDIDATE {
+            return Err(Reject::Bounds);
+        }
+        Ok(out)
+    }
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > MAX_CANDIDATE {
+            return Err(Reject::Bounds);
+        }
+        let mut r = Reader::new(bytes);
+        let body = Body::read(&mut r)?;
+        let proof = r.bytes(MAX_PROOF)?;
+        let signature = if body.kind.needs_signature() {
+            Some(r.array()?)
+        } else {
+            None
+        };
+        r.end()?;
+        let c = Self {
+            body,
+            proof,
+            signature,
+        };
+        c.encode()?;
+        Ok(c)
+    }
+    pub fn authorization_message(&self) -> Result<Id> {
+        Ok(digest(
+            b"NAM/authorization",
+            &[&self.body.encode()?, &self.proof],
+        ))
+    }
+    /// expected_key is obtained from authenticated admission/issuer state by the
+    /// future evaluator. This verifies a signature, never a mint or state effect.
+    pub fn check_signature(&self, expected_context: &Context, expected_key: Id) -> Result<()> {
+        self.encode()?;
+        if &self.body.context != expected_context {
+            return Err(Reject::Context);
+        }
+        let signature = self.signature.ok_or(Reject::Authorization)?;
+        supply::key(expected_key)?
+            .verify_strict(
+                &self.authorization_message()?,
+                &Signature::from_bytes(&signature),
+            )
+            .map_err(|_| Reject::Authorization)
+    }
+    pub fn identity(&self) -> Result<Id> {
+        Ok(digest(b"NAM/transaction", &[&self.encode()?]))
+    }
+}
+
+impl Candidate {
+    /// Issuer-role check against a supplied authenticated token record. Does not
+    /// update its nonce/counters, verify the monetary proof, or grant admission.
+    pub fn check_token_authority(
+        &self,
+        context: &Context,
+        record: &supply::TokenRecord,
+    ) -> Result<()> {
+        record.validate()?;
+        let (asset, nonce) = match self.body.kind {
+            Kind::Mint {
+                asset,
+                amount,
+                nonce,
+            } => {
+                record.check_mint_amount(amount)?;
+                (asset, nonce)
+            }
+            Kind::Rotate { asset, nonce, .. } => (asset, nonce),
+            _ => return Err(Reject::Authorization),
+        };
+        if asset != record.asset || nonce != record.next_nonce()? {
+            return Err(Reject::Authorization);
+        }
+        self.check_signature(context, record.issuer)
+    }
+    pub fn check_registration(&self, context: &Context, admission_key: Id) -> Result<()> {
+        if !matches!(self.body.kind, Kind::Register { .. }) {
+            return Err(Reject::Authorization);
+        }
+        self.check_signature(context, admission_key)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+    use pasta_curves::Fp;
+    fn f(n: u64) -> FieldBytes {
+        FieldBytes::from_field(Fp::from(n))
+    }
+    fn ctx() -> Context {
+        Context {
+            bootstrap: [1; 32],
+            genesis: [2; 32],
+            proof: [3; 32],
+            policy: [4; 32],
+        }
+    }
+    fn transfer() -> Candidate {
+        Candidate {
+            body: Body {
+                context: ctx(),
+                root: f(2),
+                nullifiers: vec![f(3), f(4), f(5)],
+                outputs: (10..17).map(f).collect(),
+                fee: 7,
+                kind: Kind::Transfer,
+            },
+            proof: vec![1, 2, 3],
+            signature: None,
+        }
+    }
+    fn round(c: &Candidate) {
+        let bytes = c.encode().unwrap();
+        assert!(Candidate::decode(&bytes).unwrap() == *c);
+    }
+    #[test]
+    fn required_operation_roundtrips() {
+        let c = transfer();
+        round(&c);
+        let mut zero = c.clone();
+        zero.body.fee = 0;
+        round(&zero); // Asset privacy means no token/CEC label on the wire.
+        let mut fee = c.clone();
+        fee.body.kind = Kind::FeeContribution {
+            target: c.identity().unwrap(),
+            exclusion: [8; 32],
+        };
+        fee.body.nullifiers = vec![f(8)];
+        fee.body.outputs = vec![f(18)];
+        fee.body.fee = 3;
+        round(&fee);
+        assert_ne!(fee.identity().unwrap(), c.identity().unwrap());
+        let key = SigningKey::from_bytes(&[7; 32]);
+        for kind in [
+            Kind::Register {
+                asset: [1; 32],
+                precision: 8,
+                policy: supply::SupplyPolicy::LifetimeCap(1000),
+                issuer: key.verifying_key().to_bytes(),
+                nonce: 0,
+            },
+            Kind::Rotate {
+                asset: [1; 32],
+                new_issuer: key.verifying_key().to_bytes(),
+                nonce: 4,
+            },
+        ] {
+            let c = Candidate {
+                body: Body {
+                    context: ctx(),
+                    root: f(0),
+                    nullifiers: vec![],
+                    outputs: vec![],
+                    fee: 0,
+                    kind,
+                },
+                proof: vec![],
+                signature: Some([0; 64]),
+            };
+            round(&c);
+        }
+        for kind in [
+            Kind::Mint {
+                asset: [1; 32],
+                amount: 800,
+                nonce: 4,
+            },
+            Kind::NativeReward {
+                eligible_index: 0,
+                amount: 4_000_000,
+            },
+        ] {
+            let sig = kind.needs_signature().then_some([0; 64]);
+            let c = Candidate {
+                body: Body {
+                    context: ctx(),
+                    root: f(1),
+                    nullifiers: vec![],
+                    outputs: vec![f(2)],
+                    fee: 0,
+                    kind,
+                },
+                proof: vec![1],
+                signature: sig,
+            };
+            round(&c);
+        }
+        let mut burn = c.clone();
+        burn.body.kind = Kind::Burn {
+            asset: [1; 32],
+            amount: 5,
+        };
+        round(&burn);
+    }
+    #[test]
+    fn strict_bounded_current_only_decode() {
+        let c = transfer();
+        let bytes = c.encode().unwrap();
+        for end in 0..bytes.len() {
+            assert!(Candidate::decode(&bytes[..end]).is_err(), "{end}");
+        }
+        let mut b = bytes.clone();
+        b.push(0);
+        assert!(Candidate::decode(&b).is_err());
+        for tag in [0, 8, 255] {
+            let mut b = bytes.clone();
+            b[4] = tag;
+            assert!(Candidate::decode(&b).is_err());
+        }
+        let mut b = bytes.clone();
+        b[3] = b'0';
+        assert!(Candidate::decode(&b).is_err());
+        let mut b = bytes.clone();
+        b[165] = 4;
+        assert!(Candidate::decode(&b).is_err());
+        let mut b = bytes.clone();
+        b[133..165].fill(255);
+        assert!(Candidate::decode(&b).is_err());
+        let mut b = bytes.clone();
+        let offset = b.len() - c.proof.len() - 4;
+        b[offset..offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(Candidate::decode(&b).is_err());
+        for old in [b"PNDRND1E".as_slice(), b"CECPAY02", b"Ironwood"] {
+            assert!(Candidate::decode(old).is_err());
+        }
+        let mut bad = c.clone();
+        bad.body.nullifiers.swap(0, 1);
+        assert!(bad.encode().is_err());
+        bad = c.clone();
+        bad.body.outputs[1] = bad.body.outputs[0];
+        assert!(bad.encode().is_err());
+        bad = c.clone();
+        bad.body.nullifiers[0] = f(0);
+        assert!(bad.encode().is_err());
+        bad = c.clone();
+        bad.proof = vec![1; MAX_PROOF + 1];
+        assert!(bad.encode().is_err());
+    }
+    #[test]
+    fn real_issuer_signature_and_modified_message_refusals() {
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let mut c = Candidate {
+            body: Body {
+                context: ctx(),
+                root: f(2),
+                nullifiers: vec![],
+                outputs: vec![f(3), f(4)],
+                fee: 0,
+                kind: Kind::Mint {
+                    asset: [1; 32],
+                    amount: 800,
+                    nonce: 4,
+                },
+            },
+            proof: vec![1, 2, 3],
+            signature: Some([0; 64]),
+        };
+        c.signature = Some(key.sign(&c.authorization_message().unwrap()).to_bytes());
+        let record = supply::TokenRecord {
+            asset: [1; 32],
+            precision: 8,
+            issuer: key.verifying_key().to_bytes(),
+            policy: supply::SupplyPolicy::LifetimeCap(1000),
+            lifetime_issued: 100,
+            burned: 50,
+            authority_nonce: 3,
+        };
+        assert_eq!(c.check_token_authority(&ctx(), &record), Ok(()));
+        round(&c);
+        let mut changes = vec![];
+        let mut b = c.clone();
+        b.body.outputs.swap(0, 1);
+        changes.push(b);
+        let mut b = c.clone();
+        b.proof[0] ^= 1;
+        changes.push(b);
+        let mut b = c.clone();
+        b.body.context.genesis[0] ^= 1;
+        changes.push(b);
+        let mut b = c.clone();
+        b.body.kind = Kind::Mint {
+            asset: [1; 32],
+            amount: 801,
+            nonce: 4,
+        };
+        changes.push(b);
+        let mut b = c.clone();
+        b.body.kind = Kind::Mint {
+            asset: [2; 32],
+            amount: 800,
+            nonce: 4,
+        };
+        changes.push(b);
+        let mut b = c.clone();
+        b.body.kind = Kind::Rotate {
+            asset: [1; 32],
+            new_issuer: key.verifying_key().to_bytes(),
+            nonce: 4,
+        };
+        b.body.root = f(0);
+        b.body.outputs.clear();
+        b.proof.clear();
+        changes.push(b);
+        for b in changes {
+            assert!(b.check_signature(&ctx(), record.issuer).is_err());
+        }
+        let wrong = SigningKey::from_bytes(&[8; 32]);
+        assert!(
+            c.check_signature(&ctx(), wrong.verifying_key().to_bytes())
+                .is_err()
+        );
+        let mut r = record.clone();
+        r.authority_nonce = 4;
+        assert!(c.check_token_authority(&ctx(), &r).is_err());
+        r = record.clone();
+        r.lifetime_issued = 300;
+        assert!(c.check_token_authority(&ctx(), &r).is_err());
+        assert!(c.check_registration(&ctx(), record.issuer).is_err());
+        let mut reg = Candidate {
+            body: Body {
+                context: ctx(),
+                root: f(0),
+                nullifiers: vec![],
+                outputs: vec![],
+                fee: 0,
+                kind: Kind::Register {
+                    asset: [2; 32],
+                    precision: 8,
+                    policy: supply::SupplyPolicy::LifetimeCap(1000),
+                    issuer: wrong.verifying_key().to_bytes(),
+                    nonce: 0,
+                },
+            },
+            proof: vec![],
+            signature: Some([0; 64]),
+        };
+        reg.signature = Some(key.sign(&reg.authorization_message().unwrap()).to_bytes());
+        assert_eq!(
+            reg.check_registration(&ctx(), key.verifying_key().to_bytes()),
+            Ok(())
+        );
+        assert!(
+            reg.check_registration(&ctx(), wrong.verifying_key().to_bytes())
+                .is_err()
+        );
+    }
+    #[test]
+    fn native_and_impossible_shape_refusals() {
+        let mut c = transfer();
+        c.body.kind = Kind::Mint {
+            asset: [0; 32],
+            amount: 1,
+            nonce: 1,
+        };
+        c.body.nullifiers.clear();
+        c.body.fee = 0;
+        c.signature = Some([0; 64]);
+        assert!(c.encode().is_err());
+        let mut c = transfer();
+        c.body.kind = Kind::FeeContribution {
+            target: [1; 32],
+            exclusion: [1; 32],
+        };
+        c.body.fee = 0;
+        assert!(c.encode().is_err());
+    }
+}
+
+#[cfg(test)]
+mod final_boundary_tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+    use pasta_curves::Fp;
+    fn f(n: u64) -> FieldBytes {
+        FieldBytes::from_field(Fp::from(n))
+    }
+    #[test]
+    fn positive_issuance_actual_burn_capacity_and_rotation() {
+        let context = Context {
+            bootstrap: [1; 32],
+            genesis: [2; 32],
+            proof: [3; 32],
+            policy: [4; 32],
+        };
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let new = SigningKey::from_bytes(&[8; 32]);
+        let mut c = Candidate {
+            body: Body {
+                context: context.clone(),
+                root: f(1),
+                nullifiers: vec![],
+                outputs: vec![f(2), f(3)],
+                fee: 0,
+                kind: Kind::Mint {
+                    asset: [1; 32],
+                    amount: 1,
+                    nonce: 1,
+                },
+            },
+            proof: vec![1],
+            signature: Some([0; 64]),
+        };
+        assert!(c.encode().is_err());
+        c.body.kind = Kind::Burn {
+            asset: [1; 32],
+            amount: u64::MAX as u128 + 1,
+        };
+        c.body.nullifiers = vec![f(5)];
+        c.body.outputs.clear();
+        c.signature = None;
+        assert!(c.encode().is_err());
+        c.body.kind = Kind::Rotate {
+            asset: [1; 32],
+            new_issuer: new.verifying_key().to_bytes(),
+            nonce: 4,
+        };
+        c.body.nullifiers.clear();
+        c.body.root = f(0);
+        c.proof.clear();
+        c.signature = Some(key.sign(&c.authorization_message().unwrap()).to_bytes());
+        let r = supply::TokenRecord {
+            asset: [1; 32],
+            precision: 9,
+            issuer: key.verifying_key().to_bytes(),
+            policy: supply::SupplyPolicy::LifetimeCap(1000),
+            lifetime_issued: 700,
+            burned: 200,
+            authority_nonce: 3,
+        };
+        assert_eq!(c.check_token_authority(&context, &r), Ok(()));
+        assert!(
+            c.check_signature(&context, new.verifying_key().to_bytes())
+                .is_err()
+        );
+        let mut changed = c.clone();
+        changed.body.kind = Kind::Rotate {
+            asset: [1; 32],
+            new_issuer: key.verifying_key().to_bytes(),
+            nonce: 4,
+        };
+        assert!(changed.check_token_authority(&context, &r).is_err());
+    }
+}

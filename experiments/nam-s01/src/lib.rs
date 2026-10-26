@@ -3,7 +3,7 @@
 use ff::{Field, PrimeField};
 use halo2_gadgets::poseidon::{
     Hash, Pow5Chip, Pow5Config,
-    primitives::{self, ConstantLength, P128Pow5T3},
+    primitives::{ConstantLength, P128Pow5T3},
 };
 use halo2_proofs::{
     circuit::{AssignedCell, Layouter, SimpleFloorPlanner, Value},
@@ -13,21 +13,10 @@ use halo2_proofs::{
 use pasta_curves::Fp;
 
 pub mod fixtures;
-pub const INPUTS: usize = 3;
-pub const OUTPUTS: usize = 7;
-pub const DEPTH: usize = 32;
+pub use cec_nam::note::{
+    DEPTH, INPUTS, NF_TAG, NOTE_TAG, OUTPUTS, OWNER_TAG, TREE_TAG, hash, owner_hash as owner,
+};
 pub const K: u32 = 15;
-pub const OWNER_TAG: u64 = 0x4e414d01;
-pub const NOTE_TAG: u64 = 0x4e414d02;
-pub const NF_TAG: u64 = 0x4e414d03;
-pub const TREE_TAG: u64 = 0x4e414d04;
-
-pub fn hash<const L: usize>(message: [Fp; L]) -> Fp {
-    primitives::Hash::<Fp, P128Pow5T3, ConstantLength<L>, 3, 2>::init().hash(message)
-}
-pub fn owner(secret: Fp) -> Fp {
-    hash([Fp::from(OWNER_TAG), secret])
-}
 
 #[derive(Clone, Default)]
 pub struct Note {
@@ -39,14 +28,7 @@ pub struct Note {
 }
 impl Note {
     pub fn commitment(&self) -> Fp {
-        hash([
-            Fp::from(NOTE_TAG),
-            self.asset[0],
-            self.asset[1],
-            self.amount,
-            self.owner,
-            self.rho,
-        ])
+        cec_nam::note::note_hash(self.asset, self.amount, self.owner, self.rho)
     }
 }
 #[derive(Clone)]

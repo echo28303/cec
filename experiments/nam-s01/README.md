@@ -40,6 +40,11 @@ The same circuit/key layout supports fragmented zero-fee token-only payments
 and independent CEC funding/change, checked by `constraints`. Those two
 variants are **constraint-only**, not additional real proof samples.
 
+S02 promotes native note/hash helpers to [cec-nam](../../crates/cec-nam/src/note.rs),
+which this runner now imports. The circuit relation and original evidence scope
+are unchanged; new current context/fee/supply bindings remain S04 work. See the
+[maintained contract](../../docs/nam-contract.md).
+
 The code is split only by purpose: [relation/native primitives](src/lib.rs),
 [fresh synthetic fixtures and direct attacks](src/fixtures.rs),
 [backend runner](src/main.rs), and [independent integer oracle](oracle.py).

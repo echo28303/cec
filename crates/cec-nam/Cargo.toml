@@ -1,0 +1,15 @@
+[package]
+name = "cec-nam"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# Contract code only. No runtime crate depends on this package yet.
+[dependencies]
+ff = "=0.14.0"
+halo2_poseidon = "=0.2.0"
+pasta_curves = "=0.6.0"
+sha2.workspace = true
+ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "zeroize"] }
+zeroize = ">=1.9.0, <=1.9.1"

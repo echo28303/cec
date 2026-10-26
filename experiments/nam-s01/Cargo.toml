@@ -9,6 +9,7 @@ license = "MIT OR Apache-2.0"
 [workspace]
 
 [dependencies]
+cec-nam = { path = "../../crates/cec-nam" }
 ff = "=0.14.0"
 halo2_proofs = "=0.4.0"
 halo2_gadgets = "=0.6.0"
