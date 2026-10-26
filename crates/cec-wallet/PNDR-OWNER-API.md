@@ -238,6 +238,14 @@ decryption alone establish neither credit nor spendability.
 
 ## Privacy and scope
 
+Owner IPC is a private interface authenticated to the workstation UID. Its
+amounts, contacts, activity and exact command/request associations are intended
+owner data, not public API fields. That UID and owner-private files are the local
+trust boundary; this does not isolate mutually untrusted applications using the
+same UID. Late Status/Discover/Contact/Quote observations stay within one actor,
+bind their exact read request, are consumed once and are invalidated by other
+commands or worker changes. They carry no new confirmation or spending authority.
+
 Discovery works without notifications. An optional notifier can use
 [`generic_notification`](src/pndr_api.rs), whose entire payload is
 `Wallet activity available`; keep amounts, contacts, memos, request/transaction
@@ -254,7 +262,47 @@ does not hide provider access, equality or timing. The accepted
 [D09 observer model](../../../cec-support/programs/CEC-PNDR/decisions/D09-S24-METADATA.md)
 uses no PIR.
 
-This entry point provides no GUI, normal enrollment/restore journey or new
-recovery backend. It uses existing enrolled software-backed authority and
-retained storage contracts. Reopening local metadata is not a complete cold
-recovery, lifetime storage or production service qualification claim.
+The public PNDR payment format contains context, fees/net balance, anchor,
+commitments, nullifiers, randomized verification keys, proofs and signatures.
+Public receipts wrap that payment and certificates; checkpoints expose committed
+history and finality. Recipient/change openings, memos, contact roots, private
+delivery frames, mailbox credentials and recovery kits are not public attachments.
+The exact-ID node status/artifact APIs expose these public records, not wallet
+ownership or a public recipient/owned-note query. Legacy genesis/payment encrypted
+allocations and public swap locks/claim preimages have their own intended
+disclosures; the PNDR boundary does not remove them.
+
+Providers see scoped credentials, selected records/handles, ciphertext lengths
+and equality, timing, volume and replica/migration associations. Receipt aliases
+and batched reads can reveal historical service/namespace associations; batching
+does not hide record selection. Signed directory issuer/service pins, generations,
+renewal and writer-handoff/FENCE metadata remain visible to the relevant services.
+Co-hosted validators/providers can correlate their views. Keep original kits,
+bootstrap capabilities, selected arrangements, handoff/readiness records and raw
+helper captures private; they are not support/public exports. Closed stage/class
+and duration diagnostics still reveal workflow timing.
+
+Tor is optional and Off by default for new enrollment. Off exposes address/timing
+to a remote carrier and makes no anonymity claim. Explicit private routing keeps
+its authenticated selected route and refuses failures without direct, DNS,
+redirect or public-lookup fallback. The current local setup/restore adapters
+refuse unsupported Tor selections before dispatch; they do not implement a Tor
+enrollment/recovery carrier. The local S30 directory-renewal/helper path uses
+signed metadata and authenticated private Unix IPC, not an Internet fallback.
+
+The 2048-byte policy applies to note/reference envelopes, not every archive,
+recovery/control object, batch response or carrier. Encryption does not establish
+IP hiding, provider-query privacy, global timing resistance, physical provider
+independence, secure erasure, malicious-provider completeness, global latest-history
+detection or lifetime availability. An authenticated missing-dependency refusal
+does not detect every withheld newer suffix. Original-kit custody, required
+retained data and public history/service dependencies still matter.
+
+This payment entry point remains headless and consumes enrolled software-backed
+authority. Reopening metadata alone does not demonstrate complete cold recovery.
+The [streamlined S31 review](../../../cec-support/reports/CEC-PNDR/S31/SUMMARY.md)
+records its selected evidence. Before public testnet exposure, review the actual
+integrated wallet/API/explorer/native-asset exports and selected carrier
+DNS/redirect/egress failures. New external routes, exports, schemas, capabilities
+or transport modes trigger that review earlier. S31 does not qualify future
+NAM/Tauri integrations, production anonymity or public activation.
