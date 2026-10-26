@@ -1321,6 +1321,110 @@ impl Run {
         Ok((material, operation))
     }
 
+    /// Ordinary publication reconciliation and signed-state inspection only.
+    /// No actor, confirmation, proof, sealing or native transport is started.
+    fn s30_reconcile_second_publication(&self) -> Check {
+        need(
+            self.root == Path::new(S30_ROOT)
+                && !self
+                    .root
+                    .join("second-publication-reconciled.json")
+                    .exists(),
+            "S30_SECOND_PUBLICATION_SCOPE",
+        )?;
+        let name = std::env::var("CEC_PNDR_S30_HANDOFF_REPORT")
+            .map_err(|_| "S30_SECOND_HANDOFF_REPORT")?;
+        need(
+            name.starts_with("current-handoff-")
+                && name.ends_with("-complete.json")
+                && name.len() < 100
+                && !name.contains('/')
+                && !name.contains(".."),
+            "S30_SECOND_HANDOFF_REPORT",
+        )?;
+        let report_raw = read_private(&self.root.join(name), 65536)?;
+        let report: Value = check(
+            serde_json::from_slice(&report_raw),
+            "S30_SECOND_HANDOFF_REPORT",
+        )?;
+        need(
+            report["schema"] == "cec-pndr-s30-held-handoff-complete-v1"
+                && report["status"] == "PASS"
+                && report["bob_writer_generation"] == 3
+                && report["carol_writer_generation"] == 3,
+            "S30_SECOND_GENUINE_HANDOFF_REPORT",
+        )?;
+        let config = self.s30_config(2, 117)?;
+        let mut owner = self.s30_open(&config)?;
+        let (material, operation) = self.s30_second_signed_material(&mut owner, &config)?;
+        let old_initial = report["material"]["initial_protection_observed"]
+            .as_bool()
+            .ok_or("S30_SECOND_OLD_PROTECTION")?;
+        let initial = material["initial_protection_observed"]
+            .as_bool()
+            .ok_or("S30_SECOND_CURRENT_PROTECTION")?;
+        let mut unchanged = material.clone();
+        unchanged["initial_protection_observed"] = json!(old_initial);
+        need(
+            unchanged == report["material"] && (!old_initial || initial),
+            "S30_SECOND_RECONCILED_MATERIAL_ONLY_MONOTONIC_PROTECTION",
+        )?;
+        // Reconstruct the original typed request without retaining or delivering
+        // it. The three consumed intents retain their original protection state.
+        let request = crate::runtime_ipc::RuntimeRequest {
+            schema: crate::runtime_ipc::SCHEMA.into(),
+            command: crate::runtime_ipc::TypedRuntimeCommand::ContactPayment {
+                operation: Command::Confirm {
+                    command_id: hex::encode(operation.command),
+                    quote: operation.quote.clone(),
+                },
+            },
+        };
+        let mut expected = json!({"schema":"cec-pndr-s30-second-signed-resume-intent-v1",
+            "scope":"ONE_EXACT_RETAINED_SECOND_CONFIRM_AFTER_CURRENT_OWNER_HANDOFF",
+            "command":hex::encode(operation.command),"native_command":hex::encode(operation.native_command),
+            "retained_request_sha256":private_data_digest(&request)?,
+            "signed_material":{"material":report["material"],"handoff_sha256":hex::encode(Sha256::digest(report_raw.as_slice()))},
+            "confirm_calls_authorized":1,"proof_jobs_authorized":0,"seal_jobs_authorized":0,"release_authority":"NONE"});
+        let mut intents = Vec::new();
+        for (index, leaf) in [
+            "sender-2-current-owner-resume-intent.json",
+            "sender-2-retained-prepare-resume-intent.json",
+            "sender-2-retained-evidence-resume-intent.json",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let raw = read_private(&self.root.join(leaf), 65536)?;
+            let prior: Value = check(serde_json::from_slice(&raw), "S30_SECOND_CONSUMED_INTENT")?;
+            need(
+                prior == expected,
+                "S30_SECOND_CONSUMED_INTENT_CHAIN_UNCHANGED",
+            )?;
+            let digest = hex::encode(Sha256::digest(raw.as_slice()));
+            intents.push(json!({"name":leaf,"sha256":digest}));
+            if index == 0 {
+                expected["scope"] = json!("ONE_EXACT_RETAINED_SECOND_CONFIRM_AFTER_PREPARE_REPAIR");
+                expected["previous_resume_intent_sha256"] = json!(digest);
+            } else if index == 1 {
+                expected["scope"] =
+                    json!("ONE_EXACT_RETAINED_SECOND_CONFIRM_AFTER_EVIDENCE_REPAIR");
+                expected["previous_prepare_intent_sha256"] = json!(digest);
+            }
+        }
+        save(
+            &self.root.join("second-publication-reconciled.json"),
+            &json!({
+                "schema":"cec-pndr-s30-second-publication-reconciled-v1","status":"PASS",
+                "material":material,"selected_head":hex::encode(owner.view.selection_hash()),
+                "private_generation":owner.wallet.store.generation(),"verified_height":owner.view.height(),
+                "handoff_report_sha256":hex::encode(Sha256::digest(report_raw.as_slice())),"consumed_intents":intents,
+                "confirm_calls":0,"proof_jobs":0,"seal_jobs":0,"native_transport_calls":0,
+                "native_inclusion_verified":false,"all_native_effects_reconciled":false,"release_authority":"NONE"
+            }),
+        )
+    }
+
     fn s30_current_handoff(&self) -> Check {
         use crate::pndr_owner_handoff::OwnerHandoff;
         let name = std::env::var("CEC_PNDR_S30_HANDOFF_NAME").map_err(|_| "S30_HANDOFF_NAME")?;
@@ -3567,6 +3671,10 @@ fn native_recovery_phase() {
             "send-1" => run.s30_send(1, height),
             "send-2" => run.s30_send(2, height),
             "handoff-held" => run.s30_current_handoff(),
+            "reconcile-second-publication" => {
+                need(height == 117, "S30_SECOND_PUBLICATION_HEIGHT")?;
+                run.s30_reconcile_second_publication()
+            }
             "observe-1" => run.s30_observe(1, height),
             "observe-2" => run.s30_observe(2, height),
             "observe-3" => run.s30_observe(3, height),

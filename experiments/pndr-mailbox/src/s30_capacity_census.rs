@@ -397,3 +397,128 @@ fn s30_read_only_postloss_c_d_capacity_census() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "stopped S30 native31 C/D decision; read-only mounts and no network or effects"]
+fn s30_read_only_native31_decision() -> Result<()> {
+    let root = std::path::PathBuf::from(
+        std::env::var_os("CEC_PNDR_S30_CAPACITY_ROOT").ok_or(Error::Denied)?,
+    );
+    if root != Path::new(ROOT) || root.canonicalize().map_err(|_| Error::Denied)? != root {
+        return Err(Error::Denied);
+    }
+    let now = u64::from_be_bytes(
+        private_read(&root, "clock", 8)?
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::Invalid)?,
+    );
+    let work = root.join("recovery/q/arrangement-2");
+    let proof = check(wire::AnchorProof::parse(&private_read(
+        &work,
+        "selected-q-s",
+        wire::MAX_PROOF_BYTES,
+    )?))?;
+    let intent = check(wire::MigrationIntent::parse(&private_read(
+        &work,
+        "migration-q-s-intent",
+        4096,
+    )?))?;
+    check(intent.verify(&proof.enrollment))?;
+    if intent.new.generation != 2
+        || intent.new.slots != [2, 3]
+        || intent.survivor != 2
+        || intent.target != 3
+    {
+        return Err(Error::Denied);
+    }
+    let pair = check(intent.new.pair(&proof.enrollment))?;
+    let arrangement = check(intent.new.identity())?;
+    let native = work.join("send/native-31");
+    let statement = publication::wire::Statement::parse_for_capacity(
+        &private_read(&native, "statement", pair.capacity.max_statement())?,
+        pair.capacity,
+    )
+    .map_err(|_| Error::IntegrityFailure)?;
+    let binding =
+        publication::wire::NativeBinding::parse(&private_read(&native, "native-binding", 201)?)
+            .map_err(|_| Error::IntegrityFailure)?;
+    if statement.kind != publication::wire::PUBLISH
+        || statement.pair != pair.identity().map_err(|_| Error::IntegrityFailure)?
+        || statement.native != binding
+    {
+        return Err(Error::IntegrityFailure);
+    }
+    let id = statement.identity().map_err(|_| Error::IntegrityFailure)?;
+    let mut rows = Vec::new();
+    for (domain, suffix) in [(0, 'c'), (1, 'd')] {
+        let store = read_only_store(&root.join(format!("q/s{suffix}")), now)?;
+        let _lock = store.write.lock().map_err(|_| Error::StorageUnavailable)?;
+        store.audit_inner()?;
+        let config = store.migration_config()?.ok_or(Error::Denied)?;
+        let floor = store.required(&mk(31, &ZERO), pndr_directory::MAX_ROSTER_BYTES)?;
+        let mut trust = pndr_directory::DirectoryTrust::from_retained(
+            config.enrollment.network,
+            config.enrollment.directory_key,
+            &floor,
+        )
+        .map_err(|_| Error::IntegrityFailure)?;
+        let anchor = check(proof.verify(&config.enrollment, &mut trust, now))?;
+        check(anchor.activation_state())?;
+        if config.slot != domain + 2
+            || anchor.arrangement_generation() != 2
+            || anchor.arrangement_identity() != arrangement
+            || anchor.pair() != &pair
+            || store.required(ACTIVE, 32)?.as_slice() != arrangement
+        {
+            return Err(Error::IntegrityFailure);
+        }
+        let history = store.publication_history_data()?;
+        let found = history
+            .iter()
+            .find(|tx| tx.statement.identity().ok() == Some(id));
+        let mut phases = Vec::new();
+        if let Some(tx) = found {
+            if tx.statement != statement {
+                return Err(Error::IntegrityFailure);
+            }
+            for record in &tx.records {
+                let verified = publication::wire::Record::parse(record.bytes(), &pair)
+                    .map_err(|_| Error::IntegrityFailure)?;
+                verified
+                    .matches(&statement, verified.fields().phase)
+                    .map_err(|_| Error::IntegrityFailure)?;
+                let phase = match verified.fields().phase {
+                    publication::wire::PREPARED_A => "PREPARED_A",
+                    publication::wire::PREPARED_B => "PREPARED_B",
+                    publication::wire::COMMIT => "COMMIT",
+                    publication::wire::ABORT => "ABORT",
+                    publication::wire::RESOLVED_COMMIT => "RESOLVED_COMMIT",
+                    publication::wire::RESOLVED_ABORT => "RESOLVED_ABORT",
+                    publication::wire::SETTLED_COMMIT => "SETTLED_COMMIT",
+                    publication::wire::SETTLED_ABORT => "SETTLED_ABORT",
+                    _ => return Err(Error::IntegrityFailure),
+                };
+                phases.push(format!(
+                    "{{\"phase\":\"{phase}\",\"domain\":{}}}",
+                    verified.fields().domain
+                ));
+            }
+        }
+        let (head, generation, session, pending) = store.publication_migration_binding()?;
+        if generation != statement.generation
+            || session != statement.session
+            || pending != ZERO && pending != id
+            || pending == id && found.is_none()
+        {
+            return Err(Error::IntegrityFailure);
+        }
+        rows.push(format!("{{\"domain\":{domain},\"full_read_only_audit\":true,\"native31_present\":{},\"pending_native31\":{},\"selected_native31\":{},\"signed_phases\":[{}]}}",
+            found.is_some(), pending == id, head == statement.native.head, phases.join(",")));
+    }
+    println!(
+        "S30_NATIVE31_DECISION_JSON {{\"schema\":\"cec-pndr-s30-read-only-native31-decision-v1\",\"stores\":[{}]}}",
+        rows.join(",")
+    );
+    Ok(())
+}

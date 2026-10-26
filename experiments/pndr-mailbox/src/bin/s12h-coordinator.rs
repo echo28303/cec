@@ -3165,6 +3165,38 @@ impl Coordinator {
     fn reconcile(&self, s: &w::Statement, abort: bool) -> Result<v::Transaction> {
         self.reconcile_with_abort_peer(s, abort, None)
     }
+    fn reconcile_stage<T>(
+        &self,
+        stage: &'static str,
+        domain: usize,
+        op: u8,
+        action: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        if self.pair.capacity != w::Capacity::S28LocalV1 {
+            return action();
+        }
+        let started = Instant::now();
+        let result = action();
+        let outcome = match &result {
+            Ok(_) => "OK",
+            Err(error) => match error {
+                Error::Denied => "DENIED",
+                Error::Invalid => "INVALID",
+                Error::ImmutableConflict => "IMMUTABLE_CONFLICT",
+                Error::Busy => "BUSY",
+                Error::MissingObject => "MISSING_OBJECT",
+                Error::IntegrityFailure => "INTEGRITY_FAILURE",
+                Error::StorageUnavailable => "STORAGE_UNAVAILABLE",
+                Error::PersistenceUncertain => "PERSISTENCE_UNCERTAIN",
+                Error::Stale => "STALE",
+            },
+        };
+        eprintln!(
+            "S28_RECONCILE stage={stage} domain={domain} op={op} elapsed_ms={} outcome={outcome}",
+            started.elapsed().as_millis(),
+        );
+        result
+    }
     fn reconcile_with_abort_peer(
         &self,
         s: &w::Statement,
@@ -3181,7 +3213,7 @@ impl Coordinator {
             }
         };
         let record = |raw: Vec<u8>| checked(w::Record::parse(&raw, &self.pair));
-        let a = match self.get(0, id) {
+        let a = match self.reconcile_stage("GET_PREPARED", 0, v::GET, || self.get(0, id)) {
             Ok(tx) => tx
                 .records
                 .into_iter()
@@ -3189,7 +3221,9 @@ impl Coordinator {
                 .ok_or(Error::IntegrityFailure)?,
             Err(Error::MissingObject) => {
                 if self.s13.is_some() {
-                    s13::retain_previous(self)?;
+                    self.reconcile_stage("RETAIN_PREVIOUS", 1, v::RETAIN_TERMINAL, || {
+                        s13::retain_previous(self)
+                    })?;
                 }
                 // Exact owner-authenticated Statement is already durable;
                 // no publication mutation has occurred before this hook.
@@ -3205,30 +3239,32 @@ impl Coordinator {
                     Vec::new()
                 };
                 let body = v::prepare_body(s, None)?;
-                let response = if prelock_response_budget(
-                    self.pause_mask,
-                    0,
-                    v::PREPARE,
-                    s.kind,
-                    s.native.command_kind == 3,
-                    id,
-                    &completed,
-                ) {
-                    let request = v::request(v::PREPARE, cap(0)?, s.request, &body)?;
-                    let response = l::exchange_s12h_prelock(
-                        &self.services[0].endpoint,
-                        &request,
-                        v::MAX_WIRE,
-                    )?;
-                    v::response_body(&response, v::PREPARE, &s.request)?.to_vec()
-                } else {
-                    self.call(0, v::PREPARE, cap(0)?, s.request, &body)?
-                };
+                let response = self.reconcile_stage("PREPARE", 0, v::PREPARE, || {
+                    if prelock_response_budget(
+                        self.pause_mask,
+                        0,
+                        v::PREPARE,
+                        s.kind,
+                        s.native.command_kind == 3,
+                        id,
+                        &completed,
+                    ) {
+                        let request = v::request(v::PREPARE, cap(0)?, s.request, &body)?;
+                        let response = l::exchange_s12h_prelock(
+                            &self.services[0].endpoint,
+                            &request,
+                            v::MAX_WIRE,
+                        )?;
+                        Ok(v::response_body(&response, v::PREPARE, &s.request)?.to_vec())
+                    } else {
+                        self.call(0, v::PREPARE, cap(0)?, s.request, &body)
+                    }
+                })?;
                 record(response)?
             }
             Err(e) => return Err(e),
         };
-        let retained = self.get(0, id)?;
+        let retained = self.reconcile_stage("GET_DECISION", 0, v::GET, || self.get(0, id))?;
         let new_decision = !retained
             .records
             .iter()
@@ -3249,56 +3285,68 @@ impl Coordinator {
         {
             d
         } else if abort {
-            record(self.call(
-                0,
-                v::ABORT,
-                &self.services[0].recovery,
-                id,
-                &v::decide_body(id, abort_peer),
-            )?)?
+            record(self.reconcile_stage("ABORT", 0, v::ABORT, || {
+                self.call(
+                    0,
+                    v::ABORT,
+                    &self.services[0].recovery,
+                    id,
+                    &v::decide_body(id, abort_peer),
+                )
+            })?)?
         } else {
-            let b = match self.get(1, id) {
+            let b = match self.reconcile_stage("GET_PREPARED", 1, v::GET, || self.get(1, id)) {
                 Ok(tx) => tx
                     .records
                     .into_iter()
                     .find(|r| r.fields().phase == w::PREPARED_B)
                     .ok_or(Error::ImmutableConflict)?,
-                Err(Error::MissingObject) => record(self.call(
-                    1,
-                    v::PREPARE,
-                    cap(1)?,
-                    s.request,
-                    &v::prepare_body(s, Some(&a))?,
-                )?)?,
+                Err(Error::MissingObject) => {
+                    record(self.reconcile_stage("PREPARE", 1, v::PREPARE, || {
+                        self.call(
+                            1,
+                            v::PREPARE,
+                            cap(1)?,
+                            s.request,
+                            &v::prepare_body(s, Some(&a))?,
+                        )
+                    })?)?
+                }
                 Err(e) => return Err(e),
             };
             self.pause(5, id, s.kind == w::PUBLISH && s.native.command_kind == 3)?;
-            record(self.call(0, v::COMMIT, cap(0)?, id, &v::decide_body(id, Some(&b)))?)?
+            record(self.reconcile_stage("COMMIT", 0, v::COMMIT, || {
+                self.call(0, v::COMMIT, cap(0)?, id, &v::decide_body(id, Some(&b)))
+            })?)?
         };
         // Actual signed A decision is durable before this instrumentation.
         if new_decision {
             self.pause(6, id, s.kind == w::PUBLISH && s.native.command_kind == 3)?;
         }
-        let resolved = record(self.call(
-            1,
-            v::RESOLVE,
-            &self.services[1].recovery,
-            id,
-            &v::resolve_body(s, &a, &decision)?,
-        )?)?;
-        self.call(
-            0,
-            v::SETTLE,
-            &self.services[0].recovery,
-            id,
-            &v::settle_body(id, &resolved),
-        )?;
+        let resolved = record(self.reconcile_stage("RESOLVE", 1, v::RESOLVE, || {
+            self.call(
+                1,
+                v::RESOLVE,
+                &self.services[1].recovery,
+                id,
+                &v::resolve_body(s, &a, &decision)?,
+            )
+        })?)?;
+        self.reconcile_stage("SETTLE", 0, v::SETTLE, || {
+            self.call(
+                0,
+                v::SETTLE,
+                &self.services[0].recovery,
+                id,
+                &v::settle_body(id, &resolved),
+            )
+        })?;
         // Actual Bresolve and Asettle completed; only the coordinator reply is
         // withheld. Restart reconciliation reads the retained signed effects.
         if !already_settled {
             self.pause(7, id, s.kind == w::PUBLISH && s.native.command_kind == 3)?;
         }
-        let tx = self.get(0, id)?;
+        let tx = self.reconcile_stage("GET_COMPLETED", 0, v::GET, || self.get(0, id))?;
         Ok(tx)
     }
 }
