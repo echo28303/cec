@@ -1,10 +1,12 @@
-//! Current NAM contract boundaries. Parsing and authorization checks convey no
-//! monetary verification or ledger eligibility. No runtime admission path exists.
+//! Current NAM contracts, curated registry reducer and initial allocation state.
+//! Parsing and authorization convey no monetary verification/ledger eligibility.
+//! No live runtime admission path exists.
 pub mod amount;
 pub mod fees;
 pub mod note;
 pub mod operation;
 pub mod private;
+pub mod registry;
 pub mod supply;
 
 pub type Id = [u8; 32];

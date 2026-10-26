@@ -1,4 +1,4 @@
-//! Stateless authenticated configuration/authority boundaries, not registry state.
+//! Canonical configuration/authority records used by the registry reducer.
 //! Supply policies are owner-selected lifetime caps or issuer-managed issuance. Nothing
 //! here registers an asset, issues value, or grants mint authority.
 use crate::{Id, Reader, Reject, Result, digest};
@@ -97,7 +97,7 @@ impl SupplyPolicy {
         Ok(p)
     }
 }
-/// Registry boundary requested by operations. S03 owns authenticated storage.
+/// Current token record shared by operations and the registry reducer.
 /// CEC is a separate protocol-supply record and cannot inhabit TokenRecord.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TokenRecord {
@@ -163,27 +163,6 @@ pub struct Allocation {
     pub owner: crate::note::FieldBytes,
     pub amount: u64,
 }
-/// Validate one asset's already canonical declarations against declared issuance.
-/// All asset groups must subsequently match authenticated registry/native records.
-pub fn allocation_total(asset: Id, allocations: &[Allocation], declared: u128) -> Result<u128> {
-    if allocations.len() > MAX_ALLOCATIONS {
-        return Err(Reject::Bounds);
-    }
-    let mut total = 0u128;
-    for (i, a) in allocations.iter().enumerate() {
-        if a.asset != asset || a.amount == 0 || a.owner.bytes() == [0; 32] || a.ordinal != i as u32
-        {
-            return Err(Reject::Shape);
-        }
-        total = total
-            .checked_add(u128::from(a.amount))
-            .ok_or(Reject::Overflow)?;
-    }
-    if total != declared {
-        return Err(Reject::Bounds);
-    }
-    Ok(total)
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,7 +198,7 @@ mod tests {
         assert!(r.validate().is_err());
     }
     #[test]
-    fn bootstrap_order_and_allocations() {
+    fn bootstrap_identity_and_codec() {
         let b = Bootstrap {
             network: [1; 32],
             native_precision: 8,
@@ -234,29 +213,6 @@ mod tests {
         let mut bad = bytes.clone();
         bad.push(0);
         assert!(Bootstrap::decode(&bad).is_err());
-        let owner = crate::note::FieldBytes::from_field(pasta_curves::Fp::from(3));
-        let a = vec![
-            Allocation {
-                ordinal: 0,
-                asset: [0; 32],
-                owner,
-                amount: u64::MAX,
-            },
-            Allocation {
-                ordinal: 1,
-                asset: [0; 32],
-                owner,
-                amount: 1,
-            },
-        ];
-        assert_eq!(
-            allocation_total([0; 32], &a, u64::MAX as u128 + 1),
-            Ok(u64::MAX as u128 + 1)
-        );
-        let mut bad = a.clone();
-        bad.swap(0, 1);
-        assert!(allocation_total([0; 32], &bad, u64::MAX as u128 + 1).is_err());
-        assert!(allocation_total([0; 32], &a, 1).is_err());
     }
 }
 
@@ -394,7 +350,7 @@ mod codec_tests {
     }
 }
 
-/// Canonical native supply snapshot, to be persisted/authenticated by S03/S05/S08.
+/// Canonical native supply snapshot, shared by S03 state and S05/S08 integration.
 /// Future authorization is never part of issued/spendable value before rewards.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NativeSupply {
@@ -556,8 +512,9 @@ pub fn decode_registry(bytes: &[u8]) -> Result<(NativeSupply, Vec<TokenRecord>)>
     encode_registry(&native, &tokens)?;
     Ok((native, tokens))
 }
-/// Check only public declarations and their exact sums. S03 generates allocation
-/// state; S04 constructs commitments; S05 authenticates complete initialization.
+/// Check public declarations and their exact sums. registry::AllocationState uses
+/// this after matching trusted configuration. S04 constructs commitments; S05
+/// authenticates complete initialization.
 pub fn check_genesis_declarations(
     bootstrap: &Bootstrap,
     native: &NativeSupply,

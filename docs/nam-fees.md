@@ -34,8 +34,8 @@ bound by its canonical body, proof statement and applicable issuer
 authorization. For each ordinary asset, proved inputs equal proved outputs,
 plus this fee only for CEC. Positive fees cannot be funded by a token burn;
 token-only zero-fee transfers need no CEC input. Note/fee fields are u64;
-all aggregate fee accounting is checked u128. Issuance and holder burns have
-their separately authorized supply effects. Native protocol subsidy is not
+all aggregate fee accounting is checked u128. Issuance and issuer-held token burns
+have their separately authorized supply effects. Native protocol subsidy is not
 an ordinary fee-paying operation and cannot become a fee component merely
 because it has deterministic validation costs.
 
@@ -223,8 +223,8 @@ Current `Evaluator` adds predecessor fees to `effects.burned`; ABCI stages
 prepared checkpoints and has no such holding consumer. Renaming that field
 is insufficient. S05 replaces the affected state/hash/persistence effects;
 S10 joins the consumer. Historical burned money never becomes a new fee
-holding or validator reward. Holder asset burns remain their distinct supply
-operation. Proof verification, certificate arrival, retry and unfinalized
+holding or validator reward. Issuer-held/returned token burns remain their distinct
+supply operation. Proof verification, certificate arrival, retry and unfinalized
 work never collect an ordinary settlement fee.
 
 ## One deterministic resource interface

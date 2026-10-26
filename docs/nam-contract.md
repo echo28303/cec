@@ -1,11 +1,13 @@
 # Current NAM construction and contract
 
-This is the maintained S02 boundary for S03–S09. Canonical types and encodings
+This is the maintained S02/S03 boundary for subsequent NAM slices. Canonical
+types and encodings
 live in [`cec-nam`](../crates/cec-nam/src/lib.rs); this document states their
 meaning and enforcement owner. NAM admission remains disabled. Decoding,
 native hash computation, a signature check, proof verification and current
-ledger eligibility establish different facts. S02 does not supply a production
-proof verifier, verified monetary token, ledger, registry or wallet import.
+ledger eligibility establish different facts. S03 supplies a reusable curated
+registry reducer and configuration-authorized allocation state, not a production
+proof verifier, verified monetary token, complete genesis, ledger or wallet import.
 
 The owner selected two explicit token supply policies: immutable lifetime-issued
 caps for ordinary capped tokens, and issuer-managed supply without a fixed
@@ -121,8 +123,9 @@ fixtures, not allocation policy or practical startup benchmarks. The actual
 allocation manifest must obey amount, count, sum and tree-capacity checks;
 owner/recipient distribution can require more notes than these minima.
 Allocation declarations additionally refuse owner zero as a narrow obvious
-unspendability guard; this does not prove knowledge of a spending secret. S04
-authenticates allocation recipients and valid output ownership. Ordinary
+unspendability guard; this does not prove knowledge of a spending secret. S03
+authenticates the configured recipient/owner association; S04 constructs the
+matching note with fresh rho, and future spending proves secret knowledge. Ordinary
 S01 output owner fields retain their selected canonical-field domain. S03
 must declare every note explicitly. Ordinary payments remain one atomic 3/7
 operation and are never silently split to satisfy a value or slot bound.
@@ -161,18 +164,20 @@ is no policy conversion on rotation or fallback. The canonical enum codec
 in `supply.rs` has only these two cases; this is not an issuer hook framework.
 Live registration/mint remains disabled pending production integration.
 
-For issuer-managed assets, the issuer can burn only issuer-held or returned
-notes whose spending authority it possesses. Issuer status grants no forced
+For both token policies, the issuer can burn only issuer-held or returned
+notes whose spending authority it possesses. Ordinary holders have no direct
+burn right. A transfer/return to the issuer remains outstanding supply until
+the actual authorized burn. Issuer status grants no forced
 burn of another holder's notes, seizure, viewing privilege or ability to
-rewrite a balance. Holder burns continue to require the consumed notes'
-spending-secret knowledge. Burning alone proves no off-chain redemption,
-reserve backing or external collateral transfer.
+rewrite a balance. Burns require the consumed notes' spending-secret knowledge
+as well as current issuer authorization. Burning alone proves no off-chain
+redemption, reserve backing or external collateral transfer.
 
 | Operation | Authority and positive-value source | Current-state obligation / owner |
 | --- | --- | --- |
-| Register | Development-team admission signature over exact candidate authorization, including the selected supply policy; token ID cannot be native | S03 initial registry; S08 registration checks uniqueness, policy/precision and canonical initial nonce zero; no mint implied |
+| Register | Development-team admission signature over exact candidate authorization, including the selected supply policy; token ID cannot be native | S03 reducer checks current context/key, uniqueness, policy/precision and canonical initial nonce zero; S05 joins common-ledger application; no mint implied |
 | Mint | Current registered token issuer signature; declared issuance is the only allowed extra output value | S08 resolves current key/nonce and checked policy-specific supply accounting; S04 binds public mint asset/amount to committed notes |
-| Burn | Holder knowledge/proof over consumed notes, including issuer-held/returned notes; declared public burn delta plus outputs/fee exactly accounts for inputs | S04 proves the deficit for that asset; S08 updates exact burned/outstanding accounting; no fixed-cap headroom replenishment or forced burn |
+| Burn | Issuer-held/returned notes only, actual spending-secret knowledge and current issuer authorization; declared public burn delta plus outputs/fee exactly accounts for inputs | S04 proves the owned-note relation/deficit; S08 checks issuer and finalized spend eligibility before atomic counter effects; no direct ordinary-holder burn, cap replenishment or seizure |
 | Rotate | Current issuer signature covers new issuer and next nonce | S08 preserves supply policy, any cap and all counters, and rejects old-key/nonce replay after rotation |
 | Native reward | Reserved protocol authority and authenticated eligible-block context, never token issuer/admission authority | DPoS defines eligibility/distribution; S05/S08 validate exact amount/index and future cap |
 | Ordinary / contribution | Each payer proves knowledge of their own consumed notes' spending secrets and the kind-specific relation; sponsorship needs no target-owner authority | S04 proves independent funding and conservation; S05 enforces anchors, nullifiers and capacity; shared fee integration enforces fee conditions |
@@ -201,6 +206,69 @@ notes, roots, conversion records, legacy kit inputs or obligation bridges.
 S03 constructs this data, S04 supplies current note/proof construction, and
 S05 assembles and verifies complete initialization; S02 builds none of them.
 
+## S03 registry and authorized allocation state
+
+[`registry.rs`](../crates/cec-nam/src/registry.rs) provides one reusable state
+component using the types/codecs above. `GenesisConfig` contains the exact
+canonical S02 bootstrap, registry and allocation bytes selected independently
+by development configuration. It is a **trust input**, not a self-authenticating
+manifest or verified token. The trusted instance must not be populated from
+the same untrusted request being checked. This is direct configuration authority,
+with no extra genesis signature scheme. S05 must bind these exact declarations
+and real commitments/root to the authenticated final genesis below.
+
+`AllocationState::initialize(trusted, supplied)` compares every configuration
+byte, decodes only current bounded formats and uses
+`supply::check_genesis_declarations` for exact per-asset sums and initial counters.
+All validation finishes before returning owned records through immutable getters.
+Native genesis equals the entire configured 200T scaled authorization, future
+issued/reward count/burned are zero, and every token's lifetime issued equals
+its explicit allocations with burned/authority nonce zero. The selected cap
+applies immediately; issuer-managed uses its distinct policy. Allocation
+identities are `(asset, ordinal)`, with sorted asset groups and contiguous
+per-asset ordinals. Multiple legitimate declarations may share a recipient
+and amount. Reconstructing these records does not credit an account again.
+
+`AllocationState::registry(authenticated_context)` supplies the initial
+`Registry` for a current descriptor, checks its bootstrap identity and stores
+that context and the configured admission key. Descriptor provenance and the
+real final genesis/proof/policy identities remain S05's responsibility. Tests
+use explicitly synthetic descriptor IDs; no fake roots or commitments are made.
+`Registry::register(candidate)` uses the real strict Ed25519
+`Candidate::check_registration`, then checks current token uniqueness/capacity
+before atomically inserting a zero-issued token and its operation identity.
+The selected token ID is the exact signed nonzero 256-bit ID; S02 selects no
+issuer-derived ID rule. Register's per-asset nonce must be zero; subsequent
+issuer operations use `TokenRecord::next_nonce()`. There is no global admission
+nonce. Exact retries and conflicting duplicates refuse without mutation or
+resetting any issuer, policy, supply or nonce. A prior signature result conveys
+no reusable state bypass. Control shape requires zero fee and no note effects;
+registration neither funds/collects a fee nor implicitly mints money.
+
+`Registry::tokens()` exposes current issuer/policy/counters immutably for
+S05/S08. There is no mint, burn, rotation or native reward mutator. In particular,
+the existing `Kind::Burn` is only syntax and currently contains no issuer
+signature/ownership binding: S04/S08 must implement that selected enforcement
+before enabling burns. Neither an issuer key alone nor ordinary note ownership
+establishes the required issuer-held/returned spending authority.
+
+`Registry::encode_records()` reuses the existing sorted native/token codec.
+It omits context and admission operation identities and is not a full checkpoint
+codec. Focused tests round-trip the existing declaration codecs and reconstruct
+the entire reducer with the same ordered signed admissions, checking equal
+continuation and refusals. Durable checkpoint replay/recovery remains S05/S09.
+S05 can stage this reducer on proposed state and commit it in its one common
+ledger transition, without a separate registry database/service/tree or an
+openly constructible verified-effect token.
+
+S04 consumes `AllocationState::{bootstrap,native,tokens,allocations}` and the
+actual `Allocation` asset/ordinal/owner/amount records to construct fresh-rho
+notes and real proof artifacts. S05 combines those artifacts with these exact
+records and ordered roots, authenticates complete initialization and integrates
+the reducer/effects. S08 consumes current issuer/policy/counters/nonces for real
+issuance, issuer-held/returned burns and rotation, preserving consumed lifetime
+capacity and replay identity. These interfaces confer no spendability.
+
 ## Identity order and authentication
 
 `Id` is 32 bytes. The common `digest(domain, parts)` is SHA-256 of
@@ -228,8 +296,9 @@ The dependency graph is acyclic:
    `digest("NAM/genesis", [bootstrap_id, canonical_registry_bytes,
    canonical_allocation_manifest_bytes, canonical_commitments_and_root_bytes])`.
    Canonical registry/declaration bytes and stateless cross-declaration checks
-   live in `supply.rs`; S03–S05 construct the actual genesis commitments/root
-   and complete initialization.
+   live in `supply.rs`; S03 supplies authenticated allocation records in
+   `registry.rs`, S04 constructs real notes/proof artifacts, and S05 assembles
+   commitments/root and complete initialization.
 4. The current authenticated descriptor binds the production proof artifact
    identity and resource policy identity. They occur exclusively in operation
    `Context`, alongside bootstrap and final genesis IDs. S04 verifies this
@@ -348,8 +417,15 @@ not retain a separate NAM reference, paired-action schema, legacy codec,
 profile negotiation or a second fee engine. Active predecessor runtime removal
 remains with its actual S04–S09 replacements.
 
-The contracts are ready for S03 deterministic checked registry/allocation
-construction and S04 production relation/full intent binding. Both token supply
+S03 reuses the existing declaration validation and removes the unused
+single-asset `allocation_total` helper/test path; full cross-declaration checks
+now own all initialization accounting. Tests retain aggregate-above-u64 coverage
+through actual initialization. No second policy schema, journal, registry tree
+or placeholder cryptographic genesis was added. The still-used predecessor
+genesis generator remains with its S05 replacement after S04 constructors.
+
+S03 registry/allocation construction is implemented and ready for S04 production
+relation/full intent binding and S05 integration. Both token supply
 policies and manual sponsorship semantics are selected. Deployment precision within 0–9
 remains a configuration decision with no wire/proof dependency. This readiness
 does not authorize starting those slices. Full NAM initialization, proof
