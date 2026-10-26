@@ -2332,11 +2332,12 @@ impl Run {
         } else {
             None
         };
-        let (second_signed, second_prepare_repair) =
+        let (second_signed, second_prepare_repair, second_evidence_repair) =
             match std::env::var("CEC_PNDR_S30_RESUME_SECOND_SIGNED") {
-                Ok(value) if value == "1" => (true, false),
-                Ok(value) if value == "retained-prepare-1" => (true, true),
-                Err(std::env::VarError::NotPresent) => (false, false),
+                Ok(value) if value == "1" => (true, false, false),
+                Ok(value) if value == "retained-prepare-1" => (true, true, false),
+                Ok(value) if value == "retained-evidence-1" => (true, true, true),
+                Err(std::env::VarError::NotPresent) => (false, false, false),
                 _ => return Err("S30_SECOND_RESUME_ENVIRONMENT"),
             };
         need(
@@ -2386,6 +2387,7 @@ impl Run {
         )?;
         let mut signed_binding = None;
         let mut previous_second_intent = None;
+        let mut previous_second_prepare_intent = None;
         let mut original_client = Vec::new();
         let mut unsigned_binding = None;
         let resumed_operation = if signed_resume {
@@ -2466,9 +2468,14 @@ impl Run {
                             .root
                             .join("sender-2-current-owner-resume-intent.json")
                             .exists())
+                    && (second_evidence_repair
+                        || !self
+                            .root
+                            .join("sender-2-retained-prepare-resume-intent.json")
+                            .exists())
                     && !self
                         .root
-                        .join("sender-2-retained-prepare-resume-intent.json")
+                        .join("sender-2-retained-evidence-resume-intent.json")
                         .exists(),
                 "S30_SECOND_AUTHENTICATED_HANDOFF_MATERIAL",
             )?;
@@ -2483,6 +2490,21 @@ impl Run {
                     check(
                         serde_json::from_slice::<Value>(&prior),
                         "S30_PRIOR_SECOND_INTENT",
+                    )?,
+                    digest,
+                ));
+                original_client.push((path, digest));
+            }
+            if second_evidence_repair {
+                let path = self
+                    .root
+                    .join("sender-2-retained-prepare-resume-intent.json");
+                let prior = read_private(&path, 65536)?;
+                let digest: [u8; 32] = Sha256::digest(prior.as_slice()).into();
+                previous_second_prepare_intent = Some((
+                    check(
+                        serde_json::from_slice::<Value>(&prior),
+                        "S30_PRIOR_SECOND_PREPARE_INTENT",
                     )?,
                     digest,
                 ));
@@ -2836,7 +2858,15 @@ impl Run {
                         need(prior == &intent, "S30_EXACT_PREVIOUS_SECOND_CONFIRM_INTENT")?;
                         intent["scope"] = json!("ONE_EXACT_RETAINED_SECOND_CONFIRM_AFTER_PREPARE_REPAIR");
                         intent["previous_resume_intent_sha256"] = json!(hex::encode(digest));
-                        ("sender-2-retained-prepare-resume-intent.json", intent)
+                        if second_evidence_repair {
+                            let (prior, digest) = previous_second_prepare_intent.as_ref().ok_or("S30_PRIOR_SECOND_PREPARE_INTENT")?;
+                            need(prior == &intent, "S30_EXACT_PREVIOUS_SECOND_PREPARE_INTENT")?;
+                            intent["scope"] = json!("ONE_EXACT_RETAINED_SECOND_CONFIRM_AFTER_EVIDENCE_REPAIR");
+                            intent["previous_prepare_intent_sha256"] = json!(hex::encode(digest));
+                            ("sender-2-retained-evidence-resume-intent.json", intent)
+                        } else {
+                            ("sender-2-retained-prepare-resume-intent.json", intent)
+                        }
                     } else {
                         ("sender-2-current-owner-resume-intent.json", intent)
                     }

@@ -347,13 +347,15 @@ fn verify_scope(
     capacity: Capacity,
 ) -> Result<()> {
     let e = &s.enrollment;
+    // S28 evidence retains every physical catalog association, including
+    // ciphertext aliases. The obligation below still owns the logical set.
     if e.max_events == 0
         || e.max_events > capacity.max_catalog_events() as u64
         || s.events.len() > e.max_events as usize
         || s.sets.is_empty()
         || s.sets.len() > capacity.max_sets()
         || s.objects.len()
-            > if s.scope == Scope::Recipient {
+            > if s.scope == Scope::Recipient && capacity != Capacity::S28LocalV1 {
                 3
             } else {
                 capacity.max_members()
@@ -803,7 +805,7 @@ fn decode_evidence(
             }
             let count = r.count(pair.capacity)?;
             if count
-                > if scope == 0 {
+                > if scope == 0 && pair.capacity != Capacity::S28LocalV1 {
                     3
                 } else {
                     pair.capacity.max_members()
@@ -1450,6 +1452,161 @@ mod evidence_wire_tests {
         assert!(decode_evidence(&raw, &pair, &enrollments, &challenges).is_err());
         let (raw, _, _, _) = packet_for_capacity(1501, Capacity::S18LabV1, [3, 3]);
         assert!(decode_evidence(&raw, &pair, &enrollments, &challenges).is_err());
+    }
+
+    #[test]
+    fn s28_recipient_aliases_preserve_signed_readbacks_and_exact_obligation() {
+        use ed25519_dalek::{Signer, SigningKey};
+        fn sign(key: &SigningKey, prefix: &[u8], kind: u8, body: &[u8]) -> Vec<u8> {
+            let mut message = prefix.to_vec();
+            message.push(kind);
+            message.extend((body.len() as u32).to_be_bytes());
+            message.extend(body);
+            key.sign(&message).to_bytes().to_vec()
+        }
+        fn catalog(scope: &mut ScopeEvidence) {
+            let e = &scope.enrollment;
+            let mut anchor = b"CEC-PNDR-S11-EMPTY\x01".to_vec();
+            for id in [e.network, e.service, e.namespace, e.catalog, e.config] {
+                anchor.extend(id);
+            }
+            let mut event = b"PNDRS11E\x01".to_vec();
+            event.extend(1u64.to_be_bytes());
+            event.extend(hash(&anchor));
+            event.push(3);
+            let receipt = &scope.sets[0].receipt;
+            event.extend((receipt.len() as u32).to_be_bytes());
+            event.extend(receipt);
+            let mut entry = b"CEC-PNDR-S11-ENTRY\x01".to_vec();
+            entry.extend((event.len() as u32).to_be_bytes());
+            entry.extend(&event);
+            let mut head = b"PNDRS11H\x01".to_vec();
+            for id in [
+                e.network,
+                e.service,
+                e.namespace,
+                e.catalog,
+                e.config,
+                scope.challenge,
+            ] {
+                head.extend(id);
+            }
+            head.extend(1u64.to_be_bytes());
+            head.extend(hash(&entry));
+            head.extend([1, 1]);
+            head.extend(sign(
+                &SigningKey::from_bytes(&[7; 32]),
+                b"CEC-PNDR-S11-AUTH\x01",
+                2,
+                &head,
+            ));
+            scope.head = head;
+            scope.events = vec![event];
+        }
+        fn fixture() -> (ScopeEvidence, Obligation) {
+            let (raw, pair, enrollments, challenges) =
+                packet_for_capacity(1501, Capacity::S28LocalV1, [4, 1]);
+            let mut providers = decode_evidence(&raw, &pair, &enrollments, &challenges).unwrap();
+            let mut scope = providers[0].scopes.remove(0);
+            let payloads = [b"key".as_slice(), b"key", b"note", b"reference"];
+            for ((association, bytes), payload) in scope.objects.iter_mut().zip(payloads) {
+                *bytes = payload.to_vec();
+                association[32..36].copy_from_slice(&(bytes.len() as u32).to_be_bytes());
+                association[36..68].copy_from_slice(&hash(bytes));
+            }
+            let mut body = scope.sets[0].expected_body[..381].to_vec();
+            body[380] = 4;
+            for (association, _) in &scope.objects {
+                body.extend(association);
+            }
+            let signature = sign(
+                &SigningKey::from_bytes(&[7; 32]),
+                b"CEC-PNDR-S10-AUTH\x01",
+                3,
+                &body,
+            );
+            let mut receipt = body.clone();
+            receipt.extend(signature);
+            scope.sets = vec![SetReadback {
+                expected_body: body,
+                receipt,
+            }];
+            catalog(&mut scope);
+            let nodes = [Role::RecoveryKey, Role::Note, Role::FinalReference]
+                .into_iter()
+                .zip([b"key".as_slice(), b"note", b"reference"])
+                .map(|(role, bytes)| Dependency {
+                    scope: Scope::Recipient,
+                    role,
+                    digest: hash(bytes),
+                    length: bytes.len() as u32,
+                    generation: 1,
+                    ancestors: if role == Role::RecoveryKey {
+                        vec![]
+                    } else {
+                        vec![0]
+                    },
+                })
+                .collect();
+            (
+                scope,
+                Obligation {
+                    command: [1; 32],
+                    candidate: [2; 32],
+                    local_state: [3; 32],
+                    nodes,
+                },
+            )
+        }
+        // Component scope verification with real service/catalog signatures;
+        // this does not construct complete two-provider protection or release.
+        let (scope, obligation) = fixture();
+        assert!(verify_scope(&scope, &obligation, 120, 160, Capacity::S28LocalV1).is_ok());
+        assert!(verify_scope(&scope, &obligation, 120, 160, Capacity::S18LabV1).is_err());
+        for case in 0..6 {
+            let (mut scope, obligation) = fixture();
+            match case {
+                0 => {
+                    scope.objects.remove(0);
+                } // One alias still supplies key bytes, but not the full signed set.
+                1 => {
+                    scope.objects.retain(|(_, bytes)| bytes != b"note");
+                }
+                2 => {
+                    let (association, bytes) = &mut scope.objects[1];
+                    *bytes = b"unknown-fourth-content".to_vec();
+                    association[32..36].copy_from_slice(&(bytes.len() as u32).to_be_bytes());
+                    association[36..68].copy_from_slice(&hash(bytes));
+                }
+                3 => {
+                    *scope.sets[0].receipt.last_mut().unwrap() ^= 1;
+                    catalog(&mut scope);
+                }
+                4 => {
+                    *scope.head.last_mut().unwrap() ^= 1;
+                }
+                _ => {
+                    scope.objects[0].1[0] ^= 1;
+                }
+            }
+            assert!(verify_scope(&scope, &obligation, 120, 160, Capacity::S28LocalV1).is_err());
+        }
+        for (capacity, count, accepted) in [
+            (
+                Capacity::S28LocalV1,
+                Capacity::S28LocalV1.max_members() + 1,
+                false,
+            ),
+            (Capacity::Legacy, 4, false),
+            (Capacity::S18LabV1, 4, false),
+        ] {
+            let (raw, pair, enrollments, challenges) =
+                packet_for_capacity(1501, capacity, [count, 1]);
+            assert_eq!(
+                decode_evidence(&raw, &pair, &enrollments, &challenges).is_ok(),
+                accepted
+            );
+        }
     }
 
     #[test]

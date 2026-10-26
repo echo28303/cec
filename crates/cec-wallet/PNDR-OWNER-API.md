@@ -51,6 +51,12 @@ unknown; these reports are not payment evidence. Retained preparation and
 payment-discovery failures also emit closed stage/class diagnostics without
 private identifiers or payloads.
 
+S28 protection evidence retains every physical catalog association, including
+separate object IDs for identical ciphertext, within the selected capacity and
+response-byte limits. The recipient obligation still permits only its exact
+recovery-key, note and reference content. Every signed protected-set member
+requires authenticated readback; an alias cannot replace a missing member.
+
 `services.archive_codec` defaults to `j3`. The inactive S18 laboratory settings
 `j4`, `j5` and retained-completion `j6` require explicit selection and compatible
 pinned coordinator/owner workers; they refuse the legacy capacity profile. They preserve the native raw

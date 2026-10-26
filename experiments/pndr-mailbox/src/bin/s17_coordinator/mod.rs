@@ -1196,6 +1196,112 @@ fn read_evidence(
         &mut EvidenceDiagnostic::new(false),
     )
 }
+
+fn evidence_scope_members_allowed(capacity: w::Capacity, recipient: bool, count: usize) -> bool {
+    count
+        <= if recipient && capacity == w::Capacity::S18LabV1 {
+            3
+        } else {
+            capacity.max_members()
+        }
+}
+
+fn evidence_response_growth(
+    capacity: w::Capacity,
+    current: usize,
+    additional: usize,
+) -> Result<()> {
+    l::need(
+        current
+            .checked_add(additional)
+            .is_some_and(|length| coordinator_response_length_allowed(capacity, length)),
+    )
+}
+
+fn evidence_blob(capacity: w::Capacity, out: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
+    evidence_response_growth(
+        capacity,
+        out.len(),
+        bytes.len().checked_add(4).ok_or(Error::Invalid)?,
+    )?;
+    l::blob(out, bytes)
+}
+
+fn evidence_member_response_bound(
+    capacity: w::Capacity,
+    current: usize,
+    members: &[a::Association],
+) -> Result<()> {
+    let mut size = current;
+    for member in members {
+        l::need(member.length as usize <= capacity.max_object())?;
+        let additional = (member.length as usize)
+            .checked_add(140 + 4)
+            .ok_or(Error::Invalid)?;
+        evidence_response_growth(capacity, size, additional)?;
+        size = size.checked_add(additional).ok_or(Error::Invalid)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod evidence_profile_tests {
+    use super::*;
+
+    #[test]
+    fn retained_recipient_evidence_uses_profile_and_prechecks_response_growth() -> Result<()> {
+        let capacity = w::Capacity::S28LocalV1;
+        let bytes = b"component retained ciphertext";
+        let members: Vec<_> = (1..=4)
+            .map(|id| a::Association {
+                object: [id; 32],
+                length: bytes.len() as u32,
+                digest: p::hash(bytes, &Metrics::default()),
+                grant: [id + 10; 32],
+                generation: 1,
+                request: [id + 20; 32],
+            })
+            .collect();
+        assert!(evidence_scope_members_allowed(
+            capacity,
+            true,
+            members.len()
+        ));
+        assert!(!evidence_scope_members_allowed(
+            w::Capacity::S18LabV1,
+            true,
+            members.len()
+        ));
+        assert!(evidence_scope_members_allowed(
+            w::Capacity::Legacy,
+            true,
+            members.len()
+        ));
+        assert!(!evidence_scope_members_allowed(
+            capacity,
+            true,
+            capacity.max_members() + 1
+        ));
+        let encoded = members.len() * (140 + 4 + bytes.len());
+        let limit = coordinator_response_limit(capacity);
+        evidence_member_response_bound(capacity, limit - encoded, &members)?;
+        assert!(evidence_member_response_bound(capacity, limit - encoded + 1, &members).is_err());
+        assert!(evidence_member_response_bound(capacity, usize::MAX, &members).is_err());
+        let mut oversized = members[0].clone();
+        oversized.length = capacity.max_object() as u32 + 1;
+        assert!(evidence_member_response_bound(capacity, 0, &[oversized]).is_err());
+        let mut output = vec![0; 16];
+        let before = output.clone();
+        // Refusal is decided from lengths without constructing a profile-sized
+        // ciphertext or changing the existing response buffer.
+        assert!(evidence_response_growth(capacity, output.len(), limit).is_err());
+        assert_eq!(output, before);
+        evidence_blob(capacity, &mut output, bytes)?;
+        assert_eq!(output.len(), before.len() + 4 + bytes.len());
+        Ok(())
+    }
+}
+
 fn evidence_member_batch_end(members: &[a::Association], first: usize, enabled: bool) -> usize {
     let mut end = first + 1;
     if enabled {
@@ -1263,23 +1369,22 @@ fn read_evidence_at(
     } else {
         b"PNDRS17CV\x01".to_vec()
     };
-    l::blob(&mut out, &checked(pair.encode())?)?;
+    evidence_blob(pair.capacity, &mut out, &checked(pair.encode())?)?;
     for (index, read) in scopes.iter().enumerate() {
         diagnostic.scope = index as u8;
         diagnostic.stage = EvidenceStage::ResponseEncode;
         let scope = (index % 2) as u8;
         let (endpoint, e, m) = (read.endpoint, read.catalog, read.metrics);
+        evidence_response_growth(pair.capacity, out.len(), 1 + 32 * 9 + 8)?;
         out.push(scope);
         enrollment(&mut out, e, read.domain)?;
         let u = &read.upload;
         diagnostic.stage = EvidenceStage::Bounds;
         l::need(
-            u.members.len()
-                <= if scope == 0 && pair.capacity != w::Capacity::Legacy {
-                    3
-                } else {
-                    pair.capacity.max_members()
-                }
+            // Recovered S28 uploads include the complete retained catalog and
+            // sets, including distinct associations for identical ciphertext.
+            // The owner's exact obligation still selects the permitted content.
+            evidence_scope_members_allowed(pair.capacity, scope == 0, u.members.len())
                 && u.receipts.len() <= pair.capacity.max_sets(),
         )?;
         diagnostic.stage = EvidenceStage::HeadRead;
@@ -1298,8 +1403,10 @@ fn read_evidence_at(
         let head_bytes = c::response_body(&response, 1, &q)?;
         let head = c::Head::verify(head_bytes, e, &q, m)?;
         diagnostic.stage = EvidenceStage::ResponseEncode;
+        evidence_response_growth(pair.capacity, out.len(), 32)?;
         out.extend(q);
-        l::blob(&mut out, head_bytes)?;
+        evidence_blob(pair.capacity, &mut out, head_bytes)?;
+        evidence_response_growth(pair.capacity, out.len(), 2)?;
         out.extend((head.count() as u16).to_be_bytes());
         let mut at = 0;
         diagnostic.stage = EvidenceStage::HeadVerify;
@@ -1329,12 +1436,13 @@ fn read_evidence_at(
                 diagnostic.stage = EvidenceStage::PageVerify;
                 let event = page.blob(c::MAX_EVENT)?;
                 diagnostic.stage = EvidenceStage::ResponseEncode;
-                l::blob(&mut out, event)?;
+                evidence_blob(pair.capacity, &mut out, event)?;
             }
             at += u64::from(count);
         }
         diagnostic.stage = EvidenceStage::CatalogFinish;
         verifier.finish().map_err(|_| Error::Denied)?;
+        evidence_response_growth(pair.capacity, out.len(), if expanded { 2 } else { 1 })?;
         if expanded {
             out.extend((u.receipts.len() as u16).to_be_bytes());
         } else {
@@ -1348,9 +1456,10 @@ fn read_evidence_at(
                 eprintln!("S17_EXPIRED_ASSURANCE_REFUSED");
             })?;
             diagnostic.stage = EvidenceStage::ResponseEncode;
-            l::blob(&mut out, expected)?;
-            l::blob(&mut out, receipt)?;
+            evidence_blob(pair.capacity, &mut out, expected)?;
+            evidence_blob(pair.capacity, &mut out, receipt)?;
         }
+        evidence_response_growth(pair.capacity, out.len(), if expanded { 2 } else { 1 })?;
         if expanded {
             out.extend((u.members.len() as u16).to_be_bytes());
         } else {
@@ -1366,6 +1475,9 @@ fn read_evidence_at(
                 expanded && l::is_s28_path(endpoint),
             );
             let members = &u.members[member_index..end];
+            // Refuse the declared response before fetching this bounded batch,
+            // then check actual encoded bytes again before growing the output.
+            evidence_member_response_bound(pair.capacity, out.len(), members)?;
             diagnostic.stage = EvidenceStage::ObjectRead;
             let verified = if members.len() > 1 {
                 let queries = (0..members.len())
@@ -1417,8 +1529,9 @@ fn read_evidence_at(
             for (member, (receipt, bytes)) in members.iter().zip(verified) {
                 l::need(a::Association::from_receipt(&receipt) == *member)?;
                 diagnostic.stage = EvidenceStage::ResponseEncode;
+                evidence_response_growth(pair.capacity, out.len(), 140)?;
                 out.extend(encode_association(member));
-                l::blob(&mut out, &bytes)?;
+                evidence_blob(pair.capacity, &mut out, &bytes)?;
             }
             member_index = end;
         }
