@@ -31,6 +31,15 @@ ordinary reopen. The old context remains immutable and cannot revive the old
 writer after the marker advances. Missing replies never authorize new proof,
 encryption, input release or a replacement payment.
 
+Current replacement discovery may use an explicitly pinned
+`current_discovery_worker` while retaining the original kit's worker pin.
+The checked configuration producer first initializes the owner-keyring directory
+floor from the original signed roster. Selection authenticates that historical
+floor, requires fresh same-issuer directory proofs with unchanged service pins
+and limits, and durably advances the locked floor before returning authority.
+Missing floor custody refuses ordinary reopen; it is never recreated there.
+This auxiliary metadata does not select a financial head or change the writer.
+
 Keep launch configuration, authority/backend files, scoped mailbox kits and
 client state in owner-private storage outside Git and ordinary logs. Directories
 must be owned by the operator with mode 0700; private files use 0600. `PinnedFile`

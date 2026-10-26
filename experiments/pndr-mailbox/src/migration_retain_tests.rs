@@ -786,3 +786,178 @@ fn s30_maintenance_reply_survives_work_but_not_incomplete_ingress() -> Result<()
     }
     Ok(())
 }
+
+#[test]
+fn s30_directory_refresh_preserves_activation_and_only_advances_signed_floor() -> Result<()> {
+    use ed25519_dalek::{Signer, SigningKey};
+    struct LaterClock;
+    impl a::Clock for LaterClock {
+        fn seconds(&self) -> Result<u64> {
+            Ok(200)
+        }
+    }
+    let mut suffix = [0; 8];
+    getrandom::fill(&mut suffix).map_err(|_| Error::StorageUnavailable)?;
+    let temp = Temp(std::env::temp_dir().join(format!(
+        "pndr-directory-refresh-{}-{}",
+        std::process::id(),
+        u64::from_be_bytes(suffix),
+    )));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&temp.0)
+        .map_err(|_| Error::StorageUnavailable)?;
+    let root = temp.0.join("namespace");
+    let (store, credentials, _) = fixture(
+        &root,
+        MigrationProfile::for_capacity(publication::wire::Capacity::S28LocalV1),
+        0,
+    )?;
+    let enrollment = store.migration_config()?.ok_or(Error::Invalid)?.enrollment;
+    let authority = SigningKey::from_bytes(&[21; 32]);
+    let roster = pndr_directory::Roster {
+        network: enrollment.network,
+        directory_key: enrollment.directory_key,
+        generation: 1,
+        not_before: 50,
+        expires_at: 150,
+        services: std::array::from_fn(|slot| pndr_directory::Descriptor {
+            slot: slot as u8,
+            service: enrollment.domains[slot].service,
+            public_key: enrollment.domains[slot].key,
+            protocol: pndr_directory::MAILBOX_PROTOCOL,
+            suite: pndr_directory::ED25519_SHA256_SUITE,
+            operator: "local".into(),
+            failure_domain: format!("logical-{slot}"),
+            endpoint: format!("bootstrap-{slot}"),
+            limits: pndr_directory::Limits {
+                objects: 256,
+                bytes: 128 * 1024 * 1024 + 512 * 1024,
+                object_bytes: 8 * 1024 * 1024,
+                catalog_records: FINITE_IMPORT_RECORDS,
+                control_records: FINITE_IMPORT_RECORDS,
+                migration_records: FINITE_IMPORT_RECORDS,
+                completion_objects: 8,
+                completion_bytes: 512 * 1024,
+                retention_seconds: 9900,
+            },
+        }),
+    };
+    let sign = |roster: &pndr_directory::Roster, key: &SigningKey| -> Result<Vec<u8>> {
+        let mut raw = roster
+            .encode_for_capacity(enrollment.capacity)
+            .map_err(|_| Error::Invalid)?;
+        raw.extend(
+            key.sign(&pndr_directory::signature_message(&raw).map_err(|_| Error::Invalid)?)
+                .to_bytes(),
+        );
+        Ok(raw)
+    };
+    let original = sign(&roster, &authority)?;
+    let proof = wire::AnchorProof {
+        enrollment: enrollment.clone(),
+        directory: original.clone(),
+        epochs: vec![wire::EpochProof {
+            history: Vec::new(),
+            transition: None,
+        }],
+    };
+    let arrangement = check(wire::Arrangement::genesis(&enrollment))?;
+    let id = check(arrangement.identity())?;
+    store.enroll_publication(&check(arrangement.pair(&enrollment))?, 0, ZERO)?;
+    store.migration_protect([157; 32], enrollment.retention_until, true)?;
+    store.migration_activate(&credentials.maintenance, &proof)?;
+    let activation = store.required(&mk(32, &id), wire::MAX_PROOF_BYTES + 12)?;
+    drop(store);
+    let open = || Store::open_with_clock(&root, Arc::new(Metrics::default()), Arc::new(LaterClock));
+    let store = open()?;
+    store.audit_inner()?; // Expired original directory is still authenticated history.
+    assert!(store.migration_discover(&credentials.discovery).is_err());
+    let capture = |store: &Store| -> Result<BTreeMap<Vec<u8>, Vec<u8>>> {
+        let mut rows = BTreeMap::new();
+        let mut it = store.db.raw_iterator();
+        it.seek_to_first();
+        while it.valid() {
+            rows.insert(
+                it.key().ok_or(Error::IntegrityFailure)?.to_vec(),
+                it.value().ok_or(Error::IntegrityFailure)?.to_vec(),
+            );
+            it.next();
+        }
+        it.status().map_err(|_| Error::IntegrityFailure)?;
+        Ok(rows)
+    };
+    let before = capture(&store)?;
+    let mut renewed = roster.clone();
+    renewed.generation = 2;
+    renewed.not_before = 200;
+    renewed.expires_at = 300;
+    let fresh = sign(&renewed, &authority)?;
+    let mut changed = renewed.clone();
+    changed.services[0].limits.objects += 1;
+    let mut fork = renewed.clone();
+    fork.generation = 1;
+    let mut expired = renewed.clone();
+    expired.not_before = 60;
+    expired.expires_at = 90;
+    let other = SigningKey::from_bytes(&[99; 32]);
+    let mut wrong_issuer = renewed.clone();
+    wrong_issuer.directory_key = other.verifying_key().to_bytes();
+    for refused in [
+        sign(&changed, &authority)?,
+        sign(&fork, &authority)?,
+        sign(&expired, &authority)?,
+        sign(&wrong_issuer, &other)?,
+    ] {
+        assert!(
+            store
+                .advance_migration_directory(&enrollment, &original, &refused)
+                .is_err()
+        );
+        assert!(capture(&store)? == before);
+    }
+    store.advance_migration_directory(&enrollment, &original, &fresh)?;
+    let mut expected = before;
+    expected.insert(mk(31, &ZERO), fresh.clone());
+    assert!(capture(&store)? == expected);
+    store.advance_migration_directory(&enrollment, &original, &fresh)?;
+    assert!(capture(&store)? == expected);
+    assert_eq!(
+        store.required(&mk(32, &id), wire::MAX_PROOF_BYTES + 12)?,
+        activation
+    );
+    let mut same_generation_fork = renewed.clone();
+    same_generation_fork.not_before -= 1;
+    for refused in [original.clone(), sign(&same_generation_fork, &authority)?] {
+        assert!(
+            store
+                .advance_migration_directory(&enrollment, &original, &refused)
+                .is_err()
+        );
+        assert!(capture(&store)? == expected);
+    }
+    drop(store);
+    let reopened = open()?;
+    reopened.audit_inner()?;
+    assert!(capture(&reopened)? == expected);
+    reopened.migration_publication_context_for(id)?;
+    assert_eq!(
+        reopened.required(&mk(32, &id), wire::MAX_PROOF_BYTES + 12)?,
+        activation
+    );
+    let discovery = reopened.migration_discover(&credentials.discovery)?;
+    let mut r = Reader::new(&discovery);
+    r.blob(16384)?;
+    let current = check(wire::AnchorProof::parse(r.blob(wire::MAX_PROOF_BYTES)?))?;
+    assert_eq!(current.directory, fresh);
+    assert!(current.epochs == proof.epochs);
+    let mut trust = pndr_directory::DirectoryTrust::from_retained(
+        enrollment.network,
+        enrollment.directory_key,
+        &original,
+    )
+    .map_err(|_| Error::Invalid)?;
+    assert!(proof.verify(&enrollment, &mut trust, 200).is_err());
+    check(current.verify(&enrollment, &mut trust, 200))?;
+    Ok(())
+}

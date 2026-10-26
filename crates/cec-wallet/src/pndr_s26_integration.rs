@@ -119,6 +119,7 @@ fn recipient_services(base: &Path, q: &Path, bob: &Path) -> Check<ServiceSetting
         archive_verifier: role("CEC_PNDR_S17_ARCHIVE_VERIFIER")?,
         envelope_worker: role("CEC_PNDR_S17_ENVELOPE_WORKER")?,
         provider_worker: role("CEC_PNDR_S17_PROVIDER_WORKER")?,
+        current_discovery_worker: None,
         required_until: 140,
     })
 }
@@ -1696,6 +1697,8 @@ fn diagnose_retained_protection_only() -> Check<RetainedPrepared> {
                 archive_verifier: service_role("CEC_PNDR_S17_ARCHIVE_VERIFIER")?,
                 envelope_worker: service_role("CEC_PNDR_S17_ENVELOPE_WORKER")?,
                 provider_worker: service_role("CEC_PNDR_S17_PROVIDER_WORKER")?,
+                current_discovery_worker: None,
+                directory_floor: None,
                 history_helper: service_role("CEC_PNDR_S17_HISTORY_HELPER")?,
                 engine_genesis: engine,
                 history_blocks: f.source.join("blocks"),

@@ -80,6 +80,8 @@ pub(crate) struct OwnerServiceConfig {
     pub(crate) archive_verifier: WorkerPin,
     pub(crate) envelope_worker: WorkerPin,
     pub(crate) provider_worker: WorkerPin,
+    pub(crate) current_discovery_worker: Option<WorkerPin>,
+    pub(crate) directory_floor: Option<PathBuf>,
     pub(crate) history_helper: WorkerPin,
     pub(crate) engine_genesis: PathBuf,
     pub(crate) history_blocks: PathBuf,
@@ -1224,6 +1226,14 @@ impl PndrOwnerServices {
                 .map_err(|_| WalletError::Artifact)?;
         config.archive_verifier.open()?;
         config.provider_worker.open()?;
+        match (&config.current_discovery_worker, &config.directory_floor) {
+            (Some(worker), Some(floor)) if config.replacement_bootstrap.is_some() => {
+                worker.open()?;
+                read(floor, 32_768)?;
+            }
+            (None, None) => (),
+            _ => return Err(WalletError::Request),
+        }
         config.history_helper.open()?;
         let services = Self {
             config,
@@ -1290,12 +1300,18 @@ impl PndrOwnerServices {
         self.config
             .replacement_bootstrap
             .as_ref()
-            .map(|bootstrap| {
-                crate::pndr_owner_replacement::selection(
+            .map(|bootstrap| match &self.config.directory_floor {
+                Some(floor) => crate::pndr_owner_replacement::selection_with_directory_floor(
                     bootstrap,
                     &self.config.endpoint_root.join("c.sock"),
                     &self.config.clock,
-                )
+                    floor,
+                ),
+                None => crate::pndr_owner_replacement::selection(
+                    bootstrap,
+                    &self.config.endpoint_root.join("c.sock"),
+                    &self.config.clock,
+                ),
             })
             .transpose()
     }
@@ -3050,7 +3066,15 @@ impl PndrOwnerServices {
         }
         let request_path = root.join("request");
         write_new(&request_path, &request)?;
-        invoke_provider(&self.config.provider_worker, &request_path, &root, deadline)?;
+        let worker = if self.config.replacement_bootstrap.is_some() {
+            self.config
+                .current_discovery_worker
+                .as_ref()
+                .unwrap_or(&self.config.provider_worker)
+        } else {
+            &self.config.provider_worker
+        };
+        invoke_provider(worker, &request_path, &root, deadline)?;
         check_discovery_deadline(deadline)?;
         let enrollment = self.enrollment()?;
         let (pair, _, _) = guarded(protection::enrollment_context(&enrollment))?;

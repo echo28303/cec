@@ -789,6 +789,15 @@ pub fn protect_wallet(
             archive_verifier: mapped(settings.archive_verifier.worker())?,
             envelope_worker: mapped(settings.envelope_worker.worker())?,
             provider_worker: mapped(settings.provider_worker.worker())?,
+            directory_floor: settings.current_discovery_worker.as_ref().map(|_| {
+                root.join("keyring")
+                    .join(crate::pndr_owner_replacement::DIRECTORY_FLOOR)
+            }),
+            current_discovery_worker: settings
+                .current_discovery_worker
+                .as_ref()
+                .map(|p| mapped(p.worker()))
+                .transpose()?,
             history_helper: WorkerPin {
                 path: env.history_helper.to_path_buf(),
                 sha256: Sha256::digest(fs::read(env.history_helper).map_err(|_| WalletError::Io)?)

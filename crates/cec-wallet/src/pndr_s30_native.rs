@@ -33,12 +33,14 @@ fn transport_marker_names(label: &str, ready: &str, handoff: &str) -> Check {
 #[test]
 fn native_ready_marker_names_bind_sender_and_fresh_leaf_nonce() {
     for sender in ["sender-1", "sender-2"] {
-        assert!(transport_marker_names(
-            sender,
-            &format!("{sender}-transport-ready-123.json"),
-            &format!("{sender}-transport-handoff-123.json")
-        )
-        .is_ok());
+        assert!(
+            transport_marker_names(
+                sender,
+                &format!("{sender}-transport-ready-123.json"),
+                &format!("{sender}-transport-handoff-123.json")
+            )
+            .is_ok()
+        );
     }
     for (label, ready, handoff) in [
         (
@@ -250,7 +252,13 @@ fn load() -> Check<Run> {
             21600
         } else if matches!(
             std::env::var("CEC_PNDR_S30_PHASE").as_deref(),
-            Ok("send-1" | "send-2" | "observe-1" | "observe-2" | "observe-3" | "final-obligations")
+            Ok("send-1"
+                | "send-2"
+                | "observe-1"
+                | "observe-2"
+                | "observe-3"
+                | "final-obligations"
+                | "current-directory-readiness")
         ) {
             6900
         } else {
@@ -1047,6 +1055,121 @@ impl Run {
         }
         Ok(())
     }
+    fn s30_configure_current_discovery(&self) -> Check {
+        need(
+            self.root == Path::new(S30_ROOT),
+            "S30_CURRENT_DISCOVERY_SCOPE",
+        )?;
+        let runtime = read_json(&self.root.join("runtime.json"))?;
+        let current: crate::pndr_owner_runtime::PinnedFile = check(
+            serde_json::from_value(runtime["coordinator"].clone()),
+            "S30_CURRENT_DISCOVERY_PIN",
+        )?;
+        check(current.worker(), "S30_CURRENT_DISCOVERY_PIN")?;
+        for n in [2, 3] {
+            let path = self.root.join(format!("owner-{n}-config.json"));
+            let previous = self
+                .root
+                .join(format!("owner-{n}-config-before-current-discovery.json"));
+            let original = read_private(&path, 4 * 1024 * 1024)?;
+            let mut config: Value = check(
+                serde_json::from_slice(&original),
+                "S30_CURRENT_DISCOVERY_CONFIG",
+            )?;
+            need(
+                !previous.exists() && config["services"]["current_discovery_worker"].is_null(),
+                "S30_EXPLICIT_FIRST_CURRENT_DISCOVERY_CUTOVER",
+            )?;
+            let bootstrap: crate::pndr_owner_runtime::PinnedFile = check(
+                serde_json::from_value(config["services"]["replacement_bootstrap"].clone()),
+                "S30_CURRENT_DISCOVERY_BOOTSTRAP",
+            )?;
+            let bootstrap_path = check(
+                bootstrap.private_path(2 * 1024 * 1024),
+                "S30_CURRENT_DISCOVERY_BOOTSTRAP",
+            )?;
+            let keyring = Path::new(config["keyring_directory"].as_str().ok_or("S30_KEYRING")?);
+            check(
+                crate::pndr_owner_replacement::initialize_directory_floor(
+                    &bootstrap_path,
+                    &keyring.join("pndr-replacement-directory-floor"),
+                ),
+                "S30_INITIAL_CURRENT_DIRECTORY_FLOOR",
+            )?;
+            write_private_new(&previous, &original)?;
+            config["services"]["current_discovery_worker"] = runtime["coordinator"].clone();
+            let updated = check(
+                serde_json::to_vec_pretty(&config),
+                "S30_CURRENT_DISCOVERY_CONFIG",
+            )?;
+            check(
+                crate::secret_store::atomic_replace(
+                    &self.root,
+                    &format!("owner-{n}-config.json"),
+                    &updated,
+                ),
+                "S30_ATOMIC_CURRENT_DISCOVERY_CONFIG",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn s30_current_directory_readiness(&self) -> Check {
+        need(
+            self.root == Path::new(S30_ROOT)
+                && !self.root.join("current-directory-readiness.json").exists(),
+            "S30_CURRENT_DIRECTORY_READINESS_SCOPE",
+        )?;
+        let saved = read_json(&self.root.join("second-publication-reconciled.json"))?;
+        let (current, _) = self.s30_second_publication_audit()?;
+        need(
+            saved == current && current["material"]["initial_protection_observed"] == true,
+            "S30_CURRENT_DIRECTORY_SIGNED_MATERIAL_UNCHANGED",
+        )?;
+        let runtime = read_json(&self.root.join("runtime.json"))?;
+        let end = self.observation_deadline(6900)?;
+        let mut rows = Vec::new();
+        for n in [2, 3] {
+            let config = self.s30_config(n, if n == 2 { 117 } else { 110 })?;
+            need(
+                config["services"]["current_discovery_worker"] == runtime["coordinator"],
+                "S30_EXPLICIT_CURRENT_DIRECTORY_READER_PIN",
+            )?;
+            let settings: ServiceSettings = check(
+                serde_json::from_value(config["services"].clone()),
+                "S30_SERVICE_CONFIG",
+            )?;
+            let bootstrap = settings
+                .replacement_bootstrap
+                .ok_or("S30_CURRENT_DISCOVERY_BOOTSTRAP")?;
+            let floor = Path::new(config["keyring_directory"].as_str().ok_or("S30_KEYRING")?)
+                .join("pndr-replacement-directory-floor");
+            let services = self.services(&config)?;
+            let data = check(
+                services.discover(Some(end)),
+                "S30_CURRENT_DIRECTORY_DISCOVERY",
+            )?;
+            let generations = check(
+                crate::pndr_owner_replacement::directory_generations(&bootstrap.path, &floor),
+                "S30_ACCEPTED_CURRENT_DIRECTORY_GENERATIONS",
+            )?;
+            need(
+                generations == [2; 5],
+                "S30_CURRENT_DIRECTORY2_ACCEPTED_FOR_ALL_SCOPES",
+            )?;
+            rows.push(json!({"owner":n,"directory_generations":generations,"authenticated_data_frames":data.len(),
+                             "native_imports":0,"usable_credit_asserted":false}));
+        }
+        save(
+            &self.root.join("current-directory-readiness.json"),
+            &json!({
+            "schema":"cec-pndr-s30-current-directory-readiness-v1","status":"PASS","owners":rows,
+            "reconciled_audit_sha256":hex::encode(Sha256::digest(read_private(&self.root.join("second-publication-reconciled.json"),65536)?.as_slice())),"selected_head":current["selected_head"],
+            "private_generation":current["private_generation"],"data_only":true,"confirm_calls":0,
+            "proof_jobs":0,"seal_jobs":0,"native_starts":0,"native_imports":0,"release_authority":"NONE"}),
+        )
+    }
+
     fn s30_open(&self, config: &Value) -> Check<Receiver> {
         let settings: ServiceSettings = check(
             serde_json::from_value(config["services"].clone()),
@@ -3764,6 +3887,11 @@ fn native_recovery_phase() {
             "final-obligations" => run.s30_final_obligations(height),
             "dry-preflight-1" => run.s30_dry_preflight(1, &run.s30_config(1, height)?),
             "configure-recovered" => run.s30_configure_recovered(),
+            "configure-current-discovery" => run.s30_configure_current_discovery(),
+            "current-directory-readiness" => {
+                need(height == 117, "S30_CURRENT_DIRECTORY_READINESS_HEIGHT")?;
+                run.s30_current_directory_readiness()
+            }
             _ => Err("S30_PHASE"),
         }
     })();

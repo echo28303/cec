@@ -651,6 +651,79 @@ impl Store {
             Ok(config.profile)
         })())
     }
+    /// Local administration of the existing public-directory issuer's floor.
+    /// No enrollment, activation proof, grant or publication row is replaced.
+    pub fn advance_migration_directory(
+        &self,
+        enrollment: &wire::Enrollment,
+        previous: &[u8],
+        fresh: &[u8],
+    ) -> Result<()> {
+        if enrollment.capacity != publication::wire::Capacity::S28LocalV1 {
+            return Err(Error::Denied);
+        }
+        let _guard = self.write.lock().map_err(|_| Error::StorageUnavailable)?;
+        self.guarded((|| {
+            self.audit_inner()?;
+            let config = self.migration_config()?.ok_or(Error::Denied)?;
+            if check(config.enrollment.encode())? != check(enrollment.encode())? {
+                return Err(Error::Denied);
+            }
+            let mut trust = pndr_directory::DirectoryTrust::from_retained(
+                enrollment.network,
+                enrollment.directory_key,
+                previous,
+            )
+            .map_err(|_| Error::Denied)?;
+            let now = self.clock.seconds()?;
+            let directory = trust.verify(fresh, now).map_err(|_| Error::Denied)?;
+            check(enrollment.verify_directory(directory, now))?;
+            let old_body = previous
+                .get(..previous.len().checked_sub(64).ok_or(Error::Invalid)?)
+                .ok_or(Error::Invalid)?;
+            let fresh_body = fresh
+                .get(..fresh.len().checked_sub(64).ok_or(Error::Invalid)?)
+                .ok_or(Error::Invalid)?;
+            let old = pndr_directory::Roster::parse(old_body).map_err(|_| Error::Denied)?;
+            let new = pndr_directory::Roster::parse(fresh_body).map_err(|_| Error::Denied)?;
+            let mut expected = old;
+            expected.generation = expected.generation.checked_add(1).ok_or(Error::Invalid)?;
+            expected.not_before = new.not_before;
+            expected.expires_at = new.expires_at;
+            if expected
+                .encode_for_capacity(enrollment.capacity)
+                .map_err(|_| Error::Denied)?
+                != fresh_body
+            {
+                return Err(Error::Denied);
+            }
+            let key = mk(31, &ZERO);
+            let current = self.required(&key, pndr_directory::MAX_ROSTER_BYTES)?;
+            if current != previous && current != fresh {
+                return Err(Error::ImmutableConflict);
+            }
+            if self.read(ACTIVE, 32)?.is_none()
+                || self.migration_live_rows()?.is_some()
+                || self.migration_frozen_current()?
+                || self.migration_remaining_hold()? != (0, 0)
+                || self.migration_pending_allocation()? != (0, 0)
+                || self.migration_has_unfinished_tickets()?
+                || self.publication_migration_binding()?.3 != ZERO
+            {
+                return Err(Error::Busy);
+            }
+            if current != fresh {
+                let mut batch = WriteBatch::default();
+                batch.put(&key, fresh);
+                self.migration_write(batch)?;
+            }
+            if self.required(&key, pndr_directory::MAX_ROSTER_BYTES)? != fresh {
+                return Err(Error::PersistenceUncertain);
+            }
+            self.audit_inner()?;
+            self.barrier()
+        })())
+    }
     pub fn authorize13(&self, cap: &Capability13, maintenance: bool) -> Result<()> {
         let config = self.migration_config()?.ok_or(Error::Denied)?;
         Capability13::parse(cap.bytes(), &self.pin())?;
@@ -2604,6 +2677,23 @@ impl Store {
                 proof
             } else {
                 let mut current = check(wire::AnchorProof::parse(&proof))?;
+                if config.enrollment.capacity == publication::wire::Capacity::S28LocalV1 {
+                    let floor = self.required(&mk(31, &ZERO), pndr_directory::MAX_ROSTER_BYTES)?;
+                    let mut trust = pndr_directory::DirectoryTrust::from_retained(
+                        config.enrollment.network,
+                        config.enrollment.directory_key,
+                        &floor,
+                    )
+                    .map_err(|_| Error::IntegrityFailure)?;
+                    let now = self.clock.seconds()?;
+                    check(config.enrollment.verify_directory(
+                        trust.verify(&floor, now).map_err(|_| Error::Denied)?,
+                        now,
+                    ))?;
+                    // Public discovery carries the current signed directory;
+                    // immutable historical m32 activation bytes stay intact.
+                    current.directory = floor;
+                }
                 let history = self.publication_history_data()?;
                 let epoch = current.epochs.last_mut().ok_or(Error::IntegrityFailure)?;
                 for transaction in history {

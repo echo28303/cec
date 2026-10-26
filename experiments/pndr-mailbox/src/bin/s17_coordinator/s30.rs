@@ -113,6 +113,14 @@ fn encode_bootstrap(boot: &Bootstrap) -> Result<Zeroizing<Vec<u8>>> {
     Ok(out)
 }
 fn parse_bootstrap(raw: &[u8], now: u64) -> Result<Bootstrap> {
+    parse_bootstrap_at(raw, Some(now))
+}
+// Historical sealed enrollment DATA cannot establish current selection. Its
+// consumers must independently verify a fresh public directory before use.
+fn parse_bootstrap_historical(raw: &[u8]) -> Result<Bootstrap> {
+    parse_bootstrap_at(raw, None)
+}
+fn parse_bootstrap_at(raw: &[u8], now: Option<u64>) -> Result<Bootstrap> {
     let mut r = l::Cursor::new(raw);
     r.tag(BOOT)?;
     let primary = wire(aw::Enrollment::parse(r.blob(4096)?))?;
@@ -128,8 +136,12 @@ fn parse_bootstrap(raw: &[u8], now: u64) -> Result<Bootstrap> {
         let directory = r.blob(d::MAX_ROSTER_BYTES)?.to_vec();
         let mut trust = d::DirectoryTrust::new(enrollment.network, enrollment.directory_key)
             .map_err(|_| Error::Denied)?;
-        let verified = trust.verify(&directory, now).map_err(|_| Error::Denied)?;
-        wire(enrollment.verify_directory(verified, now))?;
+        let time = match now {
+            Some(time) => time,
+            None => directory_body(&directory)?.not_before,
+        };
+        let verified = trust.verify(&directory, time).map_err(|_| Error::Denied)?;
+        wire(enrollment.verify_directory(verified, time))?;
         let mut domains = [[0; 32]; 4];
         let mut services = Vec::new();
         let mut credentials = Vec::new();
@@ -191,6 +203,33 @@ fn parse_bootstrap(raw: &[u8], now: u64) -> Result<Bootstrap> {
         home,
         namespaces,
     })
+}
+fn directory_body(raw: &[u8]) -> Result<d::Roster> {
+    let body = raw
+        .get(..raw.len().checked_sub(64).ok_or(Error::Invalid)?)
+        .ok_or(Error::Invalid)?;
+    d::Roster::parse(body).map_err(|_| Error::Denied)
+}
+fn verify_current_directory(ns: &Namespace, raw: &[u8], time: u64) -> Result<()> {
+    let mut trust = d::DirectoryTrust::from_retained(
+        ns.enrollment.network,
+        ns.enrollment.directory_key,
+        &ns.directory,
+    )
+    .map_err(|_| Error::Denied)?;
+    let verified = trust.verify(raw, time).map_err(|_| Error::Denied)?;
+    wire(ns.enrollment.verify_directory(verified, time))?;
+    let new = directory_body(raw)?;
+    let mut expected = directory_body(&ns.directory)?;
+    expected.generation = new.generation;
+    expected.not_before = new.not_before;
+    expected.expires_at = new.expires_at;
+    l::need(
+        expected
+            .encode_for_capacity(ns.enrollment.capacity)
+            .map_err(|_| Error::Denied)?
+            == raw[..raw.len() - 64],
+    )
 }
 fn stable_bootstrap(path: &Path, raw: &[u8]) -> Result<()> {
     l::need(raw.len() <= BOOT_LIMIT)?;
@@ -622,6 +661,45 @@ fn clients(ns: &Namespace, maintenance: bool) -> [mc::Client; 4] {
         },
     })
 }
+fn current_directory(ns: &Namespace, time: u64) -> Result<Vec<u8>> {
+    let peers = clients(ns, false);
+    let mut directory = None;
+    for slot in [2, 3] {
+        let response = peers[slot].discover()?;
+        let mut r = l::Cursor::new(&response);
+        l::need(wire(aw::Enrollment::parse(r.blob(16384)?))? == ns.enrollment)?;
+        let proof = wire(aw::AnchorProof::parse(r.blob(aw::MAX_PROOF_BYTES)?))?;
+        l::need(proof.enrollment == ns.enrollment)?;
+        let count = r.byte()?;
+        l::need(count <= aw::MAX_REPLACEMENTS as u8)?;
+        for _ in 0..count {
+            r.blob(aw::MAX_WIRE_BYTES)?;
+        }
+        r.end()?;
+        verify_current_directory(ns, &proof.directory, time)?;
+        if let Some(previous) = &directory {
+            l::need(previous == &proof.directory)?;
+        } else {
+            directory = Some(proof.directory);
+        }
+    }
+    directory.ok_or(Error::MissingObject)
+}
+fn proof_with_directory(
+    ns: &Namespace,
+    frozen: &aw::AnchorProof,
+    directory: &[u8],
+    time: u64,
+) -> Result<aw::AnchorProof> {
+    verify_current_directory(ns, directory, time)?;
+    l::need(frozen.enrollment == ns.enrollment)?;
+    let mut proof = frozen.clone();
+    // Only the public directory changes. In particular the frozen epoch-2
+    // prefix, native binding and pre-FENCE writer never adopt DISCOVER history.
+    proof.directory = directory.to_vec();
+    anchor(ns, &proof, time)?;
+    Ok(proof)
+}
 pub(super) fn install_original_admission(driver: &mut Driver) -> Result<()> {
     let run = l::current_local_root(&driver.sender.work).ok_or(Error::Denied)?;
     if !is_root(&run) {
@@ -1022,6 +1100,101 @@ fn admit_bookkeeping(r: &mut l::Cursor<'_>) -> Result<()> {
         }
         Err(error) => Err(error),
     }
+}
+fn renew_directory(r: &mut l::Cursor<'_>) -> Result<()> {
+    let root_path = r.path()?;
+    let clock = r.path()?;
+    let bootstrap = r.path()?;
+    r.end()?;
+    root(&root_path)?;
+    l::need(root_path == Path::new(l::PRIVATE_S30) && clock == root_path.join("clock"))?;
+    let boot = parse_bootstrap_historical(&l::read(&bootstrap, BOOT_LIMIT)?)?;
+    l::need(boot.primary == 0)?;
+    // This is the retained independent public-directory issuer, never a new
+    // key or an owner/provider signing factor. private_read requires 0600,
+    // ownership and a regular non-symlink file, and never creates it.
+    let seed = l::read(&root_path.join("directory-authority"), 32)?;
+    let authority = SigningKey::from_bytes(seed.as_slice().try_into().map_err(|_| Error::Invalid)?);
+    let original = &boot.namespaces[0].directory;
+    l::need(boot.namespaces.iter().all(|ns| {
+        ns.directory == *original
+            && ns.enrollment.directory_key == authority.verifying_key().to_bytes()
+    }))?;
+    let work = root_path.join("recovery/directory-renewal-2");
+    s26::directory(&work)?;
+    s26::stable(&work.join("previous"), original)?;
+    let unsigned_path = work.join("unsigned");
+    let time = now(&clock)?;
+    let unsigned = if unsigned_path
+        .try_exists()
+        .map_err(|_| Error::StorageUnavailable)?
+    {
+        l::read(&unsigned_path, d::MAX_ROSTER_BYTES)?.to_vec()
+    } else {
+        let mut roster = directory_body(original)?;
+        l::need(roster.generation == 1)?;
+        roster.generation = 2;
+        roster.not_before = time;
+        roster.expires_at = time
+            .checked_add(d::MAX_DIRECTORY_LIFETIME_SECONDS)
+            .ok_or(Error::Invalid)?;
+        let body = roster
+            .encode_for_capacity(w::Capacity::S28LocalV1)
+            .map_err(|_| Error::Denied)?;
+        // This fixed unsigned intent is fsynced, including its parent, before
+        // the first signature. Reruns cannot select another time for gen2.
+        l::write(&unsigned_path, &body)?;
+        body
+    };
+    let roster = d::Roster::parse(&unsigned).map_err(|_| Error::Denied)?;
+    let mut expected = directory_body(original)?;
+    expected.generation = 2;
+    expected.not_before = roster.not_before;
+    expected.expires_at = roster.expires_at;
+    l::need(
+        expected
+            .encode_for_capacity(w::Capacity::S28LocalV1)
+            .map_err(|_| Error::Denied)?
+            == unsigned
+            && time >= roster.not_before
+            && time < roster.expires_at,
+    )?;
+    let signed_path = work.join("roster");
+    let signed = if signed_path
+        .try_exists()
+        .map_err(|_| Error::StorageUnavailable)?
+    {
+        l::read(&signed_path, d::MAX_ROSTER_BYTES)?.to_vec()
+    } else {
+        let mut raw = unsigned.clone();
+        raw.extend(
+            authority
+                .sign(&d::signature_message(&unsigned).map_err(|_| Error::Denied)?)
+                .to_bytes(),
+        );
+        l::write(&signed_path, &raw)?;
+        raw
+    };
+    l::need(
+        signed.get(..signed.len().checked_sub(64).ok_or(Error::Invalid)?)
+            == Some(unsigned.as_slice()),
+    )?;
+    for ns in &boot.namespaces {
+        verify_current_directory(ns, &signed, now(&clock)?)?;
+        for slot in [2, 3] {
+            let path = ns.services[slot].endpoint.parent().ok_or(Error::Denied)?;
+            l::need(
+                path.starts_with(&root_path) && path.join("m.sock") == ns.services[slot].endpoint,
+            )?;
+            let store = Store::open_with_clock(
+                path,
+                Arc::new(Metrics::default()),
+                Arc::new(l::LogicalClock(clock.clone())),
+            )?;
+            store.advance_migration_directory(&ns.enrollment, &ns.directory, &signed)?;
+        }
+    }
+    Ok(())
 }
 fn selected_slots(ns: &Namespace, proof: &aw::AnchorProof, time: u64) -> Result<[usize; 2]> {
     let verified = anchor(ns, proof, time)?;
@@ -2390,7 +2563,7 @@ impl Drop for Providers {
 fn serve_providers(root_path: &Path, clock: &Path, bootstrap: &Path, absent: u8) -> Result<()> {
     root(root_path)?;
     l::need(absent < 2)?;
-    let boot = parse_bootstrap(&l::read(bootstrap, BOOT_LIMIT)?, now(clock)?)?;
+    let boot = parse_bootstrap_historical(&l::read(bootstrap, BOOT_LIMIT)?)?;
     let mut nodes = Vec::new();
     for ns in &boot.namespaces {
         for slot in 0..4 {
@@ -2484,7 +2657,12 @@ fn recover_at(
     };
     s26::directory(&state_work)?;
     stage.phase = "BOOTSTRAP";
-    let boot = parse_bootstrap(&l::read(&bootstrap_path, BOOT_LIMIT)?, now(&clock)?)?;
+    let bootstrap_bytes = l::read(&bootstrap_path, BOOT_LIMIT)?;
+    let boot = if second {
+        parse_bootstrap_historical(&bootstrap_bytes)?
+    } else {
+        parse_bootstrap(&bootstrap_bytes, now(&clock)?)?
+    };
     l::need(
         boot.primary == if reuse_providers { 3 } else { 0 }
             && l::read(&original, 160)?.as_slice()
@@ -2537,6 +2715,10 @@ fn recover_at(
                 &path,
                 aw::MAX_PROOF_BYTES,
             )?))?;
+            let frozen = wire(selected.encode())?;
+            let directory = current_directory(ns, time)?;
+            let initial = proof_with_directory(ns, &initial, &directory, time)?;
+            let selected = proof_with_directory(ns, &selected, &directory, time)?;
             advance_ancestry(ns, &initial, &selected, time)?;
             l::need(
                 anchor(ns, &selected, time)?.arrangement_generation() == 2
@@ -2544,7 +2726,7 @@ fn recover_at(
             )?;
             stable_proof(
                 &state_work.join(format!("selected-{}", ns.name.replace('/', "-"))),
-                &wire(selected.encode())?,
+                &frozen,
             )?;
             proofs.push(selected);
         } else {
@@ -2750,7 +2932,7 @@ fn discovery_worker(r: &mut l::Cursor<'_>) -> Result<()> {
     let output = r.path()?;
     r.end()?;
     let time = now(&clock)?;
-    let boot = parse_bootstrap(&l::read(&bootstrap, BOOT_LIMIT)?, time)?;
+    let boot = parse_bootstrap_historical(&l::read(&bootstrap, BOOT_LIMIT)?)?;
     let inbound = if boot.primary == 0 { 1 } else { 2 };
     let requested = l::read(&original_discovery, 4096)?;
     let incoming = if requested.as_slice() == original_scope(&boot.namespaces[inbound])?.as_slice()
@@ -2779,6 +2961,7 @@ fn discovery_worker(r: &mut l::Cursor<'_>) -> Result<()> {
         .collect::<Option<Vec<_>>>()
         .ok_or(Error::Denied)?;
     for (ns, proof) in boot.namespaces.iter().zip(&proofs) {
+        verify_current_directory(ns, &proof.directory, time)?;
         anchor(ns, proof, time)?
             .activation_state()
             .map_err(|_| Error::Denied)?;
@@ -2829,6 +3012,7 @@ pub(super) fn run(raw: &[u8]) -> Result<()> {
         7 => recover(&mut r, false, true),
         8 => recover(&mut r, true, true),
         9 => admit_bookkeeping(&mut r),
+        10 => renew_directory(&mut r),
         _ => Err(Error::Denied),
     }
 }

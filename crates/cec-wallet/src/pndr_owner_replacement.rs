@@ -7,13 +7,184 @@ use cec_core::{
     pndr_directory::DirectoryTrust,
     pndr_publication::Pair,
 };
-use std::path::Path;
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::Write,
+    os::{
+        fd::AsRawFd,
+        unix::fs::{MetadataExt, OpenOptionsExt},
+    },
+    path::Path,
+};
 use zeroize::Zeroizing;
 
 pub(crate) const MAX_BOOTSTRAP: usize = 262_144;
 const BOOTSTRAP: &[u8] = b"PNDRS30BOOT\x01";
 const DISCOVERY: &[u8] = b"PNDRS30DISC\x01";
 const NAMES: [&[u8]; 5] = [b"q/s", b"p/r", b"q/r", b"r/s", b"p/s"];
+pub(crate) const DIRECTORY_FLOOR: &str = "pndr-replacement-directory-floor";
+const FLOOR_TAG: &[u8] = b"PNDRS30DF\x01";
+const MAX_FLOOR: usize = 32 + 64 + 5 * (4 + 4096);
+
+fn floor_lock(path: &Path) -> Result<File> {
+    let parent = path.parent().ok_or(WalletError::Permissions)?;
+    crate::pndr_owner_setup::private_directory(parent)?;
+    if path.file_name().and_then(|s| s.to_str()) != Some(DIRECTORY_FLOOR) {
+        return Err(WalletError::Permissions);
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(parent.join("pndr-replacement-directory-floor.lock"))
+        .map_err(|_| WalletError::Permissions)?;
+    let m = file.metadata().map_err(|_| WalletError::Io)?;
+    if !m.is_file()
+        || m.nlink() != 1
+        || m.uid() != unsafe { libc::geteuid() }
+        || m.mode() & 0o7777 != 0o600
+    {
+        return Err(WalletError::Permissions);
+    }
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(WalletError::Busy);
+    }
+    Ok(file)
+}
+fn floor_packet(original: &[u8], directories: &[Vec<u8>]) -> Result<Vec<u8>> {
+    if directories.len() != 5 {
+        return Err(WalletError::Artifact);
+    }
+    let mut out = FLOOR_TAG.to_vec();
+    out.extend(Sha256::digest(original));
+    for raw in directories {
+        if raw.is_empty() || raw.len() > 4096 {
+            return Err(WalletError::Limit);
+        }
+        out.extend((raw.len() as u32).to_be_bytes());
+        out.extend(raw);
+    }
+    Ok(out)
+}
+fn floor_directories<'a>(original: &[u8], raw: &'a [u8]) -> Result<[&'a [u8]; 5]> {
+    if raw.len() > MAX_FLOOR {
+        return Err(WalletError::Limit);
+    }
+    let mut r = Reader { raw, at: 0 };
+    if r.take(FLOOR_TAG.len())? != FLOOR_TAG || r.take(32)? != Sha256::digest(original).as_slice() {
+        return Err(WalletError::Network);
+    }
+    let mut directories = Vec::new();
+    for _ in NAMES {
+        directories.push(r.blob(4096)?);
+    }
+    r.end()?;
+    directories.try_into().map_err(|_| WalletError::Artifact)
+}
+fn roster(raw: &[u8]) -> Result<cec_core::pndr_directory::Roster> {
+    checked(cec_core::pndr_directory::Roster::parse(
+        raw.get(..raw.len().checked_sub(64).ok_or(WalletError::Artifact)?)
+            .ok_or(WalletError::Artifact)?,
+    ))
+}
+fn retained_trust(
+    enrollment: &Enrollment,
+    original_directory: &[u8],
+    retained: &[u8],
+) -> Result<DirectoryTrust> {
+    let original = checked(DirectoryTrust::from_retained(
+        enrollment.network,
+        enrollment.directory_key,
+        original_directory,
+    ))?;
+    let trust = checked(DirectoryTrust::from_retained(
+        enrollment.network,
+        enrollment.directory_key,
+        retained,
+    ))?;
+    if trust.generation_floor() < original.generation_floor()
+        || (trust.generation_floor() == original.generation_floor()
+            && retained != original_directory)
+        || roster(retained)?.services != roster(original_directory)?.services
+    {
+        return Err(WalletError::JournalRollback);
+    }
+    Ok(trust)
+}
+fn issuer_directory(
+    seen: &mut std::collections::BTreeMap<([u8; 32], [u8; 32]), Vec<u8>>,
+    enrollment: &Enrollment,
+    raw: &[u8],
+) -> Result<()> {
+    if seen
+        .insert((enrollment.network, enrollment.directory_key), raw.to_vec())
+        .is_some_and(|previous| previous != raw)
+    {
+        return Err(WalletError::JournalRollback);
+    }
+    Ok(())
+}
+/// Explicit first adoption by the checked configuration producer. Ordinary
+/// selection never initializes a missing floor or resets one after loss.
+pub(crate) fn initialize_directory_floor(bootstrap_path: &Path, path: &Path) -> Result<()> {
+    let original = crate::secret_store::read_private(bootstrap_path, MAX_BOOTSTRAP)?;
+    let b = bootstrap(&original)?;
+    let _lock = floor_lock(path)?;
+    let mut directories = Vec::new();
+    for scope in &b.scopes {
+        retained_trust(&scope.enrollment, scope.directory, scope.directory)?;
+        directories.push(scope.directory.to_vec());
+    }
+    crate::pndr_owner_restore::write(path, &floor_packet(&original, &directories)?)
+}
+pub(crate) fn directory_generations(bootstrap_path: &Path, path: &Path) -> Result<[u64; 5]> {
+    let original = crate::secret_store::read_private(bootstrap_path, MAX_BOOTSTRAP)?;
+    let b = bootstrap(&original)?;
+    let _lock = floor_lock(path)?;
+    let raw = crate::secret_store::read_private(path, MAX_FLOOR)?;
+    let directories = floor_directories(&original, &raw)?;
+    let mut generations = [0; 5];
+    for (index, scope) in b.scopes.iter().enumerate() {
+        generations[index] =
+            retained_trust(&scope.enrollment, scope.directory, directories[index])?
+                .generation_floor()
+                .ok_or(WalletError::Artifact)?;
+    }
+    Ok(generations)
+}
+fn replace_floor(path: &Path, expected: &[u8], next: &[u8]) -> Result<()> {
+    if crate::secret_store::read_private(path, MAX_FLOOR)?.as_slice() != expected {
+        return Err(WalletError::JournalRollback);
+    }
+    if expected == next {
+        return Ok(());
+    }
+    let parent = path.parent().ok_or(WalletError::Permissions)?;
+    use rand_core::RngCore;
+    let mut nonce = [0; 16];
+    rand_core::OsRng
+        .try_fill_bytes(&mut nonce)
+        .map_err(|_| WalletError::Io)?;
+    let temporary = parent.join(format!(".pndr-directory-floor-{}", hex::encode(nonce)));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&temporary)
+        .map_err(|_| WalletError::Io)?;
+    file.write_all(next)
+        .and_then(|_| file.sync_all())
+        .map_err(|_| WalletError::Io)?;
+    fs::rename(&temporary, path).map_err(|_| WalletError::Io)?;
+    File::open(parent)
+        .and_then(|f| f.sync_all())
+        .map_err(|_| WalletError::Io)
+}
 
 fn checked<T>(r: std::result::Result<T, impl Sized>) -> Result<T> {
     r.map_err(|_| WalletError::RecoveryGuarded)
@@ -253,7 +424,19 @@ pub(crate) fn decode_selection(
     now: u64,
     discovery: bool,
 ) -> Result<(SelectedArrangement, Option<Vec<u8>>)> {
+    Ok(decode_selection_floor(original_bootstrap, raw, now, discovery, None)?.0)
+}
+fn decode_selection_floor(
+    original_bootstrap: &[u8],
+    raw: &[u8],
+    now: u64,
+    discovery: bool,
+    floor: Option<&[u8]>,
+) -> Result<((SelectedArrangement, Option<Vec<u8>>), Vec<u8>)> {
     let b = bootstrap(original_bootstrap)?;
+    let retained = floor
+        .map(|bytes| floor_directories(original_bootstrap, bytes))
+        .transpose()?;
     let mut r = Reader { raw, at: 0 };
     if r.take(DISCOVERY.len())? != DISCOVERY {
         return Err(WalletError::Artifact);
@@ -293,20 +476,34 @@ pub(crate) fn decode_selection(
     };
     r.end()?;
     let mut anchors = Vec::new();
-    for (scope, raw) in b.scopes.iter().zip(proofs) {
+    let mut directories = Vec::new();
+    let mut issuers = std::collections::BTreeMap::new();
+    for (index, (scope, raw)) in b.scopes.iter().zip(proofs).enumerate() {
         let proof = checked(AnchorProof::parse(&raw))?;
-        // This finite original bootstrap preauthorizes one directory. A later
-        // roster is not silently installed without its retained floor contract.
-        if proof.directory != scope.directory {
+        // Directory generation is global to its network/issuer, not namespace.
+        // No scope may return assurance under a lower or forked sibling view.
+        issuer_directory(&mut issuers, &scope.enrollment, &proof.directory)?;
+        // Original-only callers have no custody for a newer retained floor.
+        // Current runtime renewal uses the explicitly initialized owner file.
+        if retained.is_none() && proof.directory != scope.directory {
             return Err(WalletError::JournalRollback);
         }
-        let mut trust = checked(DirectoryTrust::from_retained(
-            scope.enrollment.network,
-            scope.enrollment.directory_key,
+        let mut trust = retained_trust(
+            &scope.enrollment,
             scope.directory,
-        ))?;
+            retained.as_ref().map_or(scope.directory, |d| d[index]),
+        )?;
         let anchor = checked(proof.verify(&scope.enrollment, &mut trust, now))?;
+        if roster(&proof.directory)?.services != roster(scope.directory)?.services {
+            return Err(WalletError::Network);
+        }
         checked(anchor.activation_state())?;
+        directories.push(
+            trust
+                .retained_bytes()
+                .ok_or(WalletError::Artifact)?
+                .to_vec(),
+        );
         anchors.push(anchor);
     }
     let expected = outgoing(&b, [anchors[b.primary].pair(), anchors[2].pair()])?;
@@ -331,13 +528,16 @@ pub(crate) fn decode_selection(
     )?;
     let original_enrollment = outgoing(&b, [&original_sender, &original_recipient])?;
     Ok((
-        SelectedArrangement {
-            anchor: anchors.remove(b.primary),
-            enrollment,
-            original_enrollment,
-            proof: primary_proof,
-        },
-        objects,
+        (
+            SelectedArrangement {
+                anchor: anchors.remove(b.primary),
+                enrollment,
+                original_enrollment,
+                proof: primary_proof,
+            },
+            objects,
+        ),
+        floor_packet(original_bootstrap, &directories)?,
     ))
 }
 
@@ -346,22 +546,227 @@ pub(crate) fn selection(
     endpoint: &Path,
     clock: &Path,
 ) -> Result<SelectedArrangement> {
+    selection_inner(bootstrap_path, endpoint, clock, None)
+}
+pub(crate) fn selection_with_directory_floor(
+    bootstrap_path: &Path,
+    endpoint: &Path,
+    clock: &Path,
+    floor: &Path,
+) -> Result<SelectedArrangement> {
+    selection_inner(bootstrap_path, endpoint, clock, Some(floor))
+}
+fn selection_inner(
+    bootstrap_path: &Path,
+    endpoint: &Path,
+    clock: &Path,
+    floor: Option<&Path>,
+) -> Result<SelectedArrangement> {
     let original = Zeroizing::new(crate::secret_store::read_private(
         bootstrap_path,
         MAX_BOOTSTRAP,
     )?);
     let b = bootstrap(&original)?;
-    let now = u64::from_be_bytes(
-        crate::secret_store::read_private(clock, 8)?
-            .as_slice()
-            .try_into()
-            .map_err(|_| WalletError::Artifact)?,
-    );
     let raw = Zeroizing::new(checked(protection::coordinator_request_for_capacity(
         endpoint,
         42,
         &[],
         b.scopes[b.primary].enrollment.capacity,
     ))?);
-    Ok(decode_selection(&original, &raw, now, false)?.0)
+    let now = u64::from_be_bytes(
+        crate::secret_store::read_private(clock, 8)?
+            .as_slice()
+            .try_into()
+            .map_err(|_| WalletError::Artifact)?,
+    );
+    match floor {
+        Some(path) => {
+            let _lock = floor_lock(path)?;
+            // Missing/unreadable custody is a refusal, never BOOT1 reset.
+            let retained = crate::secret_store::read_private(path, MAX_FLOOR)?;
+            let ((selected, _), next) =
+                decode_selection_floor(&original, &raw, now, false, Some(&retained))?;
+            replace_floor(path, &retained, &next)?;
+            Ok(selected)
+        }
+        None => Ok(decode_selection(&original, &raw, now, false)?.0),
+    }
+}
+
+#[cfg(test)]
+mod directory_floor_tests {
+    use super::*;
+    use cec_core::{
+        pndr_arrangement::EpochProof,
+        pndr_directory as d,
+        pndr_publication::{Capacity, Domain, NativeBinding},
+    };
+    use ed25519_dalek::{Signer, SigningKey};
+    fn key(seed: u8) -> SigningKey {
+        SigningKey::from_bytes(&[seed; 32])
+    }
+    fn signed(roster: &d::Roster, signer: u8) -> Vec<u8> {
+        let mut raw = roster.encode_for_capacity(Capacity::S28LocalV1).unwrap();
+        raw.extend(
+            key(signer)
+                .sign(&d::signature_message(&raw).unwrap())
+                .to_bytes(),
+        );
+        raw
+    }
+    fn fixture() -> (Enrollment, d::Roster) {
+        let domains: [Domain; 4] = std::array::from_fn(|i| {
+            let public = key(i as u8 + 2).verifying_key().to_bytes();
+            Domain {
+                service: d::service_id(&public),
+                key: public,
+                enrollment: [i as u8 + 20; 32],
+            }
+        });
+        let roster = d::Roster {
+            network: [7; 32],
+            directory_key: key(1).verifying_key().to_bytes(),
+            generation: 1,
+            not_before: 100,
+            expires_at: 200,
+            services: std::array::from_fn(|i| d::Descriptor {
+                slot: i as u8,
+                service: domains[i].service,
+                public_key: domains[i].key,
+                protocol: d::MAILBOX_PROTOCOL,
+                suite: d::ED25519_SHA256_SUITE,
+                operator: "component".into(),
+                failure_domain: format!("domain-{i}"),
+                endpoint: format!("bootstrap-{i}"),
+                limits: d::Limits {
+                    objects: 256,
+                    bytes: 16_777_216,
+                    object_bytes: 65_536,
+                    catalog_records: 4096,
+                    control_records: 4096,
+                    migration_records: 4096,
+                    completion_objects: 256,
+                    completion_bytes: 16_777_216,
+                    retention_seconds: 3600,
+                },
+            }),
+        };
+        let mut original = [8; 160];
+        original[..32].copy_from_slice(&roster.network);
+        let e = Enrollment {
+            capacity: Capacity::S28LocalV1,
+            original,
+            network: roster.network,
+            directory_key: roster.directory_key,
+            domains,
+            namespaces: std::array::from_fn(|i| [i as u8 + 30; 32]),
+            initial_slots: [0, 1],
+            retention_until: 900,
+            initial_native: NativeBinding {
+                parent: [40; 32],
+                head: [41; 32],
+                private_manifest: [42; 32],
+                public_record: [43; 32],
+                command: [44; 32],
+                command_kind: 1,
+                archive_digest: [45; 32],
+                archive_length: 100,
+            },
+            initial_writer_generation: 1,
+            initial_session: [46; 32],
+        };
+        (e, roster)
+    }
+    #[test]
+    fn signed_directory_refresh_keeps_original_authority_and_monotonic_floor() {
+        let (e, mut roster) = fixture();
+        let original = signed(&roster, 1);
+        let mut trust = retained_trust(&e, &original, &original).unwrap();
+        let mut proof = AnchorProof {
+            enrollment: e.clone(),
+            directory: original.clone(),
+            epochs: vec![EpochProof {
+                history: vec![],
+                transition: None,
+            }],
+        };
+        assert!(proof.verify(&e, &mut trust, 210).is_err());
+        roster.generation = 2;
+        roster.not_before = 200;
+        roster.expires_at = 300;
+        let current = signed(&roster, 1);
+        let mut issuers = std::collections::BTreeMap::new();
+        issuer_directory(&mut issuers, &e, &current).unwrap();
+        issuer_directory(&mut issuers, &e, &current).unwrap();
+        assert!(issuer_directory(&mut issuers, &e, &original).is_err());
+        proof.directory = current.clone();
+        let anchor = proof.verify(&e, &mut trust, 210).unwrap();
+        assert!(anchor.native_binding() == &e.initial_native);
+        assert_eq!(anchor.writer_generation(), e.initial_writer_generation);
+        assert_eq!(trust.generation_floor(), Some(2));
+        let mut resumed = retained_trust(&e, &original, &current).unwrap();
+        assert!(proof.verify(&e, &mut resumed, 300).is_err());
+        proof.directory = signed(&roster, 6);
+        assert!(proof.verify(&e, &mut resumed, 210).is_err());
+        let mut fork = roster.clone();
+        fork.expires_at = 301;
+        proof.directory = signed(&fork, 1);
+        assert!(proof.verify(&e, &mut resumed, 210).is_err());
+        let mut rollback = roster.clone();
+        rollback.generation = 1;
+        proof.directory = signed(&rollback, 1);
+        assert!(proof.verify(&e, &mut resumed, 210).is_err());
+        let mut changed = roster;
+        changed.services[0].limits.objects += 1;
+        assert!(retained_trust(&e, &original, &signed(&changed, 1)).is_err());
+    }
+    #[test]
+    fn directory_floor_lock_cas_and_failure_never_reset_existing_custody() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let root = std::env::temp_dir().join(format!(
+            "cec-directory-floor-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let path = root.join(DIRECTORY_FLOOR);
+        let (e, mut roster) = fixture();
+        let one = signed(&roster, 1);
+        roster.generation = 2;
+        roster.not_before = 200;
+        roster.expires_at = 300;
+        let two = signed(&roster, 1);
+        let p1 = floor_packet(b"original", &vec![one.clone(); 5]).unwrap();
+        let p2 = floor_packet(b"original", &vec![two.clone(); 5]).unwrap();
+        let lock = floor_lock(&path).unwrap();
+        assert!(matches!(floor_lock(&path), Err(WalletError::Busy)));
+        assert!(replace_floor(&path, &p1, &p2).is_err());
+        assert!(!path.exists());
+        crate::pndr_owner_restore::write(&path, &p1).unwrap();
+        let dirs = floor_directories(b"original", &p2).unwrap();
+        for directory in dirs {
+            assert_eq!(
+                retained_trust(&e, &one, directory)
+                    .unwrap()
+                    .generation_floor(),
+                Some(2)
+            );
+        }
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(replace_floor(&path, &p1, &p2).is_err());
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), p1);
+        replace_floor(&path, &p1, &p2).unwrap();
+        assert!(replace_floor(&path, &p1, &p1).is_err());
+        assert_eq!(fs::read(&path).unwrap(), p2);
+        assert!(floor_directories(b"other original", &p2).is_err());
+        fs::remove_file(&path).unwrap();
+        assert!(replace_floor(&path, &p2, &p1).is_err());
+        assert!(!path.exists());
+        drop(lock);
+        fs::remove_dir_all(root).unwrap();
+    }
 }

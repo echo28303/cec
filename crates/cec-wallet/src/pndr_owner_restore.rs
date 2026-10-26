@@ -910,6 +910,8 @@ fn restore_mode(request: OwnerRestoreRequest, resume_existing: bool) -> Result<O
             archive_verifier: worker(&request.archive_verifier),
             envelope_worker: worker(&request.envelope_worker),
             provider_worker: worker(&request.provider_worker),
+            current_discovery_worker: None,
+            directory_floor: None,
             history_helper: worker(&request.history_helper),
             engine_genesis: engine_path,
             history_blocks: blocks.clone(),

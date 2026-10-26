@@ -361,6 +361,10 @@ pub struct ServiceSettings {
     pub archive_verifier: PinnedFile,
     pub envelope_worker: PinnedFile,
     pub provider_worker: PinnedFile,
+    /// Explicit maintained reader for current replacement directories. The
+    /// original kit's provider worker pin remains immutable.
+    #[serde(default)]
+    pub current_discovery_worker: Option<PinnedFile>,
     pub required_until: u64,
 }
 
@@ -795,6 +799,16 @@ impl OwnerRuntimeHandle {
                     archive_verifier: service.archive_verifier.worker()?,
                     envelope_worker: service.envelope_worker.worker()?,
                     provider_worker: service.provider_worker.worker()?,
+                    directory_floor: service.current_discovery_worker.as_ref().map(|_| {
+                        config
+                            .keyring_directory
+                            .join(crate::pndr_owner_replacement::DIRECTORY_FLOOR)
+                    }),
+                    current_discovery_worker: service
+                        .current_discovery_worker
+                        .as_ref()
+                        .map(PinnedFile::worker)
+                        .transpose()?,
                     history_helper: helper,
                     engine_genesis: config.engine_genesis.path,
                     history_blocks: config.history_blocks,

@@ -7,15 +7,15 @@ use crate::{
     pndr_owner_runtime::{OwnerRuntimeConfig, OwnerRuntimeHandle, PinnedFile, ServiceSettings},
     pndr_owner_services::{OwnerServiceConfig, PndrOwnerServices},
     pndr_s17_fixture::{
-        need, new_dir, private_dir, read_private, write_private_new, Check, Fixture, Receiver,
+        Check, Fixture, Receiver, need, new_dir, private_dir, read_private, write_private_new,
     },
-    pndr_s18_local_network::{public_inspection, Adapter},
+    pndr_s18_local_network::{Adapter, public_inspection},
     pndr_send_protection as protection,
     runtime_client::RuntimeClient,
     runtime_ipc::ResponseStatus,
     wallet_store::{
-        pndr_recovery::{self, PinnedArchiveWorker},
         CurrentState, WalletStore,
+        pndr_recovery::{self, PinnedArchiveWorker},
     },
     wallet_v2::WalletV2,
 };
@@ -25,12 +25,12 @@ use cec_abci::{
     joint_head::{Context as JointContext, OpenedJointHead},
 };
 use cec_crypto::{
+    FullViewingKey, Scope, SpendingKey,
     pndr_contacts::ContactIssuer,
     pndr_nd1::{Context, Purpose},
-    FullViewingKey, Scope, SpendingKey,
 };
 use rand_core::{OsRng, RngCore};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
@@ -1308,6 +1308,23 @@ impl Run {
                     archive_verifier: check(s.archive_verifier.worker(), "S28_SERVICE_PIN")?,
                     envelope_worker: check(s.envelope_worker.worker(), "S28_SERVICE_PIN")?,
                     provider_worker: check(s.provider_worker.worker(), "S28_SERVICE_PIN")?,
+                    directory_floor: if s.current_discovery_worker.is_some() {
+                        Some(
+                            PathBuf::from(
+                                config["keyring_directory"]
+                                    .as_str()
+                                    .ok_or("S28_SERVICE_KEYRING")?,
+                            )
+                            .join(crate::pndr_owner_replacement::DIRECTORY_FLOOR),
+                        )
+                    } else {
+                        None
+                    },
+                    current_discovery_worker: s
+                        .current_discovery_worker
+                        .as_ref()
+                        .map(|p| check(p.worker(), "S28_SERVICE_PIN"))
+                        .transpose()?,
                     history_helper: check(self.role("helper")?.worker(), "S28_SERVICE_PIN")?,
                     engine_genesis: self.a.engine.clone(),
                     history_blocks: self.a.blocks.clone(),
@@ -1892,10 +1909,12 @@ impl Run {
             } else {
                 "SIGNED_INCOMPLETE_DELIVERY_FRAMES"
             });
-            report["retained_frame_count"] = json!(frame_states
-                .iter()
-                .filter(|state| **state == "padded_v2")
-                .count());
+            report["retained_frame_count"] = json!(
+                frame_states
+                    .iter()
+                    .filter(|state| **state == "padded_v2")
+                    .count()
+            );
             let outbox = outbox.ok_or("S28_BOB_RECONCILE_SIGNED_OUTBOX_MISSING")?;
             report["outbox_bytes_retained"] = json!(true);
             report["transaction"] = json!(hex::encode(outbox.tx));
@@ -4360,6 +4379,8 @@ fn genuine_signed_reentry_keeps_candidate_and_refuses_included_or_changed_materi
                     archive_verifier: reentry_fixture_role("CEC_PNDR_S17_ARCHIVE_VERIFIER")?,
                     envelope_worker: reentry_fixture_role("CEC_PNDR_S17_ENVELOPE_WORKER")?,
                     provider_worker: reentry_fixture_role("CEC_PNDR_S17_PROVIDER_WORKER")?,
+                    current_discovery_worker: None,
+                    directory_floor: None,
                     history_helper: helper_pin,
                     engine_genesis: f.source.join("engine-genesis.json"),
                     history_blocks: f.source.join("offline-hop-0-blocks"),
@@ -4600,8 +4621,8 @@ fn genuine_signed_reentry_keeps_candidate_and_refuses_included_or_changed_materi
 
 #[test]
 #[ignore = "exact retained CASE05 candidate, same fixture providers and genuine finalize-next suffix only; no new proof or seal"]
-fn retained_case05_signed_reentry_releases_exact_candidate_and_refuses_included_or_changed_material(
-) {
+fn retained_case05_signed_reentry_releases_exact_candidate_and_refuses_included_or_changed_material()
+ {
     let result = case05_reentry_check(false);
     if let Err(stage) = result {
         eprintln!("S28_RETAINED_SIGNED_REENTRY_FIXTURE FAIL {stage}");
@@ -4740,6 +4761,8 @@ fn case05_reentry_check(binding_only: bool) -> Check {
                     archive_verifier: reentry_fixture_role("CEC_PNDR_S17_ARCHIVE_VERIFIER")?,
                     envelope_worker: reentry_fixture_role("CEC_PNDR_S17_ENVELOPE_WORKER")?,
                     provider_worker: reentry_fixture_role("CEC_PNDR_S17_PROVIDER_WORKER")?,
+                    current_discovery_worker: None,
+                    directory_floor: None,
                     history_helper: helper_pin,
                     engine_genesis: f.source.join("engine-genesis.json"),
                     history_blocks: f.source.join("offline-hop-0-blocks"),

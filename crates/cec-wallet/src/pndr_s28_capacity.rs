@@ -257,6 +257,8 @@ fn services_at(f: &Fixture, owner: usize, hop: usize, receiving: bool) -> Check<
                 archive_verifier: role("CEC_PNDR_S17_ARCHIVE_VERIFIER")?,
                 envelope_worker: role("CEC_PNDR_S17_ENVELOPE_WORKER")?,
                 provider_worker: role("CEC_PNDR_S17_PROVIDER_WORKER")?,
+                current_discovery_worker: None,
+                directory_floor: None,
                 history_helper: history_helper_pin(&f.helper)?,
                 engine_genesis: f.source.join("engine-genesis.json"),
                 history_blocks: f.source.join(format!("offline-hop-{hop}-blocks")),
@@ -2362,7 +2364,10 @@ fn run() -> Check {
             .is_some_and(|s| s.state == CurrentState::Checkpointed),
             "S28_CAPACITY_TERMINAL_RETIRED",
         )?;
-        let deliveries = checked(service.discover(None), "S28_CAPACITY_CHANGE_PROVIDER_READBACK")?;
+        let deliveries = checked(
+            service.discover(None),
+            "S28_CAPACITY_CHANGE_PROVIDER_READBACK",
+        )?;
         let imported = checked(
             service.import_discovered(
                 &mut owner.receiver.wallet,
