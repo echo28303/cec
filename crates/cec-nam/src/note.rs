@@ -49,7 +49,7 @@ impl Zeroize for FieldBytes {
 pub fn hash<const L: usize>(message: [Fp; L]) -> Fp {
     primitives::Hash::<Fp, P128Pow5T3, ConstantLength<L>, 3, 2>::init().hash(message)
 }
-/// Exact relation helper; unlike owner(), this also supports inactive S01 witnesses.
+/// Exact relation helper; unlike owner(), this also supports inactive circuit witnesses.
 pub fn owner_hash(secret: Fp) -> Fp {
     hash([Fp::from(OWNER_TAG), secret])
 }
@@ -87,6 +87,24 @@ pub struct Opening {
     pub rho: FieldBytes,
 }
 impl Opening {
+    /// Fresh current commitment data only; this never grants issuance/inclusion.
+    pub fn new(asset: AssetId, amount: u64, owner: FieldBytes) -> Result<Self> {
+        use rand::{rand_core::UnwrapErr, rngs::SysRng};
+        let opening = Self {
+            asset,
+            amount,
+            owner,
+            rho: FieldBytes::from_field(Fp::random(&mut UnwrapErr(SysRng))),
+        };
+        opening.validate()?;
+        Ok(opening)
+    }
+    /// Consume the association selected by authenticated S03 allocation records.
+    /// This constructor itself does not authenticate an Allocation or install it.
+    pub fn from_allocation(allocation: &crate::supply::Allocation) -> Result<Self> {
+        Self::new(allocation.asset, allocation.amount, allocation.owner)
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.amount == 0 {
             return Err(Reject::Bounds);

@@ -2,10 +2,14 @@
 //! Parsing and authorization convey no monetary verification/ledger eligibility.
 //! No live runtime admission path exists.
 pub mod amount;
+mod circuit;
+#[cfg(test)]
+mod constraint_tests;
 pub mod fees;
 pub mod note;
 pub mod operation;
 pub mod private;
+pub mod proof;
 pub mod registry;
 pub mod supply;
 
@@ -18,6 +22,8 @@ pub enum Reject {
     Shape,
     Authorization,
     Overflow,
+    Proof,
+    Artifact,
 }
 pub type Result<T> = std::result::Result<T, Reject>;
 

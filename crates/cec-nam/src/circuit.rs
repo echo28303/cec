@@ -1,5 +1,4 @@
-//! Experimental joined NAM relation, unreachable from production admission.
-//! All identities/notes made by this target are synthetic. No wallet state is read.
+//! Maintained joined NAM transfer relation. Only proof.rs exposes verification authority.
 use ff::{Field, PrimeField};
 use halo2_gadgets::poseidon::{
     Hash, Pow5Chip, Pow5Config,
@@ -12,54 +11,55 @@ use halo2_proofs::{
 };
 use pasta_curves::Fp;
 
-pub mod fixtures;
-pub use cec_nam::note::{
-    DEPTH, INPUTS, NF_TAG, NOTE_TAG, OUTPUTS, OWNER_TAG, TREE_TAG, hash, owner_hash as owner,
-};
-pub const K: u32 = 15;
+use crate::note::{DEPTH, INPUTS, NF_TAG, NOTE_TAG, OUTPUTS, OWNER_TAG, TREE_TAG, hash};
+pub(crate) const K: u32 = 15;
 
 #[derive(Clone, Default)]
-pub struct Note {
-    pub active: Fp,
-    pub asset: [Fp; 2],
-    pub amount: Fp,
-    pub owner: Fp,
-    pub rho: Fp,
+pub(crate) struct Note {
+    pub(crate) active: Fp,
+    pub(crate) asset: [Fp; 2],
+    pub(crate) amount: Fp,
+    pub(crate) owner: Fp,
+    pub(crate) rho: Fp,
 }
 impl Note {
-    pub fn commitment(&self) -> Fp {
-        cec_nam::note::note_hash(self.asset, self.amount, self.owner, self.rho)
+    pub(crate) fn commitment(&self) -> Fp {
+        crate::note::note_hash(self.asset, self.amount, self.owner, self.rho)
     }
 }
 #[derive(Clone)]
-pub struct Spend {
-    pub note: Note,
-    pub secret: Fp,
-    pub siblings: [Fp; DEPTH],
-    pub right: [Fp; DEPTH],
+pub(crate) struct Spend {
+    pub(crate) note: Note,
+    pub(crate) secret: Fp,
+    pub(crate) siblings: [Fp; DEPTH],
+    pub(crate) right: [Fp; DEPTH],
 }
 #[derive(Clone)]
-pub struct Payment {
-    pub inputs: [Spend; INPUTS],
-    pub outputs: [Note; OUTPUTS],
-    pub fee: Fp,
-    pub root: Fp,
-    pub nullifiers: [Fp; INPUTS],
-    pub commitments: [Fp; OUTPUTS],
+pub(crate) struct Payment {
+    pub(crate) inputs: [Spend; INPUTS],
+    pub(crate) outputs: [Note; OUTPUTS],
+    pub(crate) intent: [Fp; 2],
+    pub(crate) contribution: Fp,
+    pub(crate) fee: Fp,
+    pub(crate) root: Fp,
+    pub(crate) nullifiers: [Fp; INPUTS],
+    pub(crate) commitments: [Fp; OUTPUTS],
     /// Adversarial diagnostic only: replace the first asset-equality bit.
-    pub equality_override: Option<Fp>,
-    pub unknown: bool,
+    pub(crate) equality_override: Option<Fp>,
+    pub(crate) unknown: bool,
 }
 impl Payment {
-    pub fn public(&self) -> Vec<Fp> {
+    pub(crate) fn public(&self) -> Vec<Fp> {
         [
             vec![self.root, self.fee],
             self.nullifiers.to_vec(),
             self.commitments.to_vec(),
+            self.intent.to_vec(),
+            vec![self.contribution],
         ]
         .concat()
     }
-    pub fn refresh_effects(&mut self) {
+    pub(crate) fn refresh_effects(&mut self) {
         self.nullifiers = std::array::from_fn(|i| {
             self.inputs[i].note.active
                 * hash([
@@ -72,17 +72,9 @@ impl Payment {
             std::array::from_fn(|i| self.outputs[i].active * self.outputs[i].commitment());
     }
 }
-/// Explicit checked-verifier boundary, separate from circuit and state admission.
-/// Zero effects are padded and MUST NOT be appended/spent by a future ledger.
-pub fn check_public(public: &[Fp]) -> bool {
-    public.len() == 2 + INPUTS + OUTPUTS
-        && (0..INPUTS)
-            .all(|i| public[2 + i] == Fp::ZERO || (0..i).all(|j| public[2 + j] != public[2 + i]))
-}
-
 type Cell = AssignedCell<Fp, Fp>;
 #[derive(Clone, Debug)]
-pub struct Config {
+pub(crate) struct Config {
     advice: [Column<Advice>; 4],
     instance: Column<Instance>,
     arithmetic: Selector,
@@ -334,6 +326,17 @@ impl Circuit<Fp> for Payment {
         let fee = c.load(&mut l, self.value(self.fee))?;
         c.range(&mut l, &fee, 64)?;
         l.constrain_instance(fee.cell(), c.instance, 1)?;
+        // The complete SHA-256 intent is represented without field reduction.
+        // Copy to instance makes the ownership knowledge proof authorize this exact
+        // body through the Fiat-Shamir transcript, without a second signature.
+        for i in 0..2 {
+            let intent = c.load(&mut l, self.value(self.intent[i]))?;
+            c.range(&mut l, &intent, 128)?;
+            l.constrain_instance(intent.cell(), c.instance, 2 + INPUTS + OUTPUTS + i)?;
+        }
+        let contribution = c.load(&mut l, self.value(self.contribution))?;
+        c.bool(&mut l, &contribution, &zero)?;
+        l.constrain_instance(contribution.cell(), c.instance, 4 + INPUTS + OUTPUTS)?;
         let mut notes = vec![];
         for (i, spend) in self.inputs.iter().enumerate() {
             let n = self.note(&c, &mut l, &spend.note, &zero, &one, &minus)?;
@@ -376,6 +379,23 @@ impl Circuit<Fp> for Payment {
             let n = self.note(&c, &mut l, note, &zero, &one, &minus)?;
             self.expose_effect(&c, &mut l, &n.cm, &n.active, &zero, 2 + INPUTS + i)?;
             notes.push(n);
+        }
+        // Canonical compressed lists map to an active prefix, never holes. The
+        // same active cells govern ownership, membership, accounting and effects.
+        for group in [&notes[..INPUTS], &notes[INPUTS..]] {
+            for pair in group.windows(2) {
+                let off = c.mac(&mut l, &pair[0].active, &minus, &one)?;
+                let hole = c.mac(&mut l, &off, &pair[1].active, &zero)?;
+                c.equal(&mut l, &hole, &zero)?;
+            }
+        }
+        // A conditional contribution may move only CEC, including its change.
+        // Inactive assets are already constrained zero by note().
+        for n in &notes {
+            for limb in &n.asset {
+                let non_native = c.mac(&mut l, &contribution, limb, &zero)?;
+                c.equal(&mut l, &non_native, &zero)?;
+            }
         }
         // Complete union via every note's private asset, plus a mandatory CEC row.
         // Redundant same-asset rows are intentional; no host grouping or witness row list.

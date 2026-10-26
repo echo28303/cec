@@ -1,7 +1,11 @@
-//! Fresh synthetic current-NAM notes; never reads predecessor or wallet state.
-use super::*;
+//! Direct joined-relation diagnostics. Synthetic secrets only; no builder or
+//! parser can mask the enforcing circuit boundary in these cases.
+use crate::circuit::{K, Note, Payment, Spend};
+use crate::note::{DEPTH, INPUTS, OUTPUTS, TREE_TAG, hash, owner_hash as owner};
+use ff::{Field, PrimeField};
+use halo2_proofs::dev::MockProver;
+use pasta_curves::Fp;
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
-use serde_json::{Value as Json, json};
 
 fn random() -> Fp {
     Fp::random(&mut UnwrapErr(SysRng))
@@ -63,6 +67,8 @@ fn payment(ins: Vec<Note>, outs: Vec<Note>, fee: u64, secret: Fp) -> Payment {
         root: Fp::ZERO,
         nullifiers: [Fp::ZERO; INPUTS],
         commitments: [Fp::ZERO; OUTPUTS],
+        intent: [Fp::from(1), Fp::from(2)],
+        contribution: Fp::ZERO,
         equality_override: None,
         unknown: false,
     };
@@ -113,13 +119,14 @@ pub fn fragmented() -> Payment {
 pub fn contribution() -> Payment {
     let s = Fp::from(77);
     let c = [Fp::ZERO; 2];
-    payment(vec![note(c, 100, s)], vec![note(c, 97, s)], 3, s)
+    let mut p = payment(vec![note(c, 100, s)], vec![note(c, 97, s)], 3, s);
+    p.contribution = Fp::ONE;
+    p
 }
 pub struct Case {
     pub name: &'static str,
     pub payment: Payment,
     pub constraints: bool,
-    pub arithmetic: bool,
 }
 pub fn cases() -> Vec<Case> {
     let m = mixed();
@@ -130,49 +137,45 @@ pub fn cases() -> Vec<Case> {
             name: "mixed",
             payment: m.clone(),
             constraints: true,
-            arithmetic: true,
         },
         Case {
             name: "fragmented-zero-fee",
             payment: z.clone(),
             constraints: true,
-            arithmetic: true,
         },
         Case {
             name: "separate-contribution",
             payment: f.clone(),
             constraints: true,
-            arithmetic: true,
         },
     ];
-    let mut add = |name, payment, constraints, arithmetic| {
+    let mut add = |name, payment, constraints| {
         cases.push(Case {
             name,
             payment,
             constraints,
-            arithmetic,
         })
     };
     let mut p = m.clone();
     p.outputs[4].amount -= Fp::ONE;
     p.outputs[6].amount += Fp::ONE;
     p.refresh_effects();
-    add("cross-asset-inflation", p, false, false);
+    add("cross-asset-inflation", p, false);
     let mut p = m.clone();
     p.outputs[6].asset = [Fp::from(999), Fp::from(888)];
     p.refresh_effects();
-    add("output-only-asset", p, false, false);
+    add("output-only-asset", p, false);
     let mut p = m.clone();
     p.inputs[1].note.asset[0] += Fp::ONE;
-    add("substituted-input-asset", p, false, false);
+    add("substituted-input-asset", p, false);
     let mut p = m.clone();
     p.inputs[1].note.amount += Fp::ONE;
-    add("substituted-input-amount", p, false, false);
+    add("substituted-input-amount", p, false);
     let mut p = m.clone();
     p.inputs[1].note.amount += Fp::ONE;
     p.outputs[4].amount += Fp::ONE;
     p.refresh_effects();
-    add("balanced-substituted-input-amount", p, false, true);
+    add("balanced-substituted-input-amount", p, false);
     let mut p = m.clone();
     let old = p.inputs[1].note.asset;
     let new = [Fp::from(777), Fp::from(888)];
@@ -183,67 +186,67 @@ pub fn cases() -> Vec<Case> {
         }
     }
     p.refresh_effects();
-    add("balanced-substituted-input-asset", p, false, true);
+    add("balanced-substituted-input-asset", p, false);
     let mut p = m.clone();
     p.inputs[1].secret += Fp::ONE;
     p.refresh_effects();
-    add("wrong-owner-secret", p, false, true);
+    add("wrong-owner-secret", p, false);
     let mut p = m.clone();
     p.root += Fp::ONE;
-    add("wrong-root", p, false, true);
+    add("wrong-root", p, false);
     let mut p = m.clone();
     p.inputs[1].siblings[17] += Fp::ONE;
-    add("wrong-membership-path", p, false, true);
+    add("wrong-membership-path", p, false);
     let mut p = m.clone();
     p.inputs[1].right[17] = Fp::from(2);
-    add("nonboolean-path", p, false, true);
+    add("nonboolean-path", p, false);
     let mut p = m.clone();
     p.outputs[2].asset[0] += Fp::ONE;
-    add("unbound-output-asset", p, false, false);
+    add("unbound-output-asset", p, false);
     let mut p = m.clone();
     p.outputs[2].amount += Fp::ONE;
-    add("unbound-output-amount", p, false, false);
+    add("unbound-output-amount", p, false);
     let mut p = m.clone();
     p.outputs[2].owner += Fp::ONE;
-    add("unbound-output-owner", p, false, true);
+    add("unbound-output-owner", p, false);
     let mut p = m.clone();
     p.outputs[1].amount += Fp::from(7);
     p.outputs[4].amount -= Fp::from(7);
     p.refresh_effects();
-    add("token-funded-cec-fee", p, false, false);
+    add("token-funded-cec-fee", p, false);
     let mut p = m.clone();
     p.outputs[1].amount += Fp::ONE;
     p.refresh_effects();
-    add("cec-deficit", p, false, false);
+    add("cec-deficit", p, false);
     let mut p = z.clone();
     p.fee = Fp::ONE;
     p.outputs[2].amount -= Fp::ONE;
     p.refresh_effects();
-    add("no-cec-token-funded-fee", p, false, false);
+    add("no-cec-token-funded-fee", p, false);
     let mut p = m.clone();
     p.fee = Fp::from_u128(1u128 << 64);
-    add("oversized-fee", p, false, false);
+    add("oversized-fee", p, false);
     let mut p = f.clone();
     p.inputs[0].note.amount = Fp::from(u64::MAX);
     p.outputs[0].amount = Fp::from(u64::MAX - 3);
     tree(&mut p);
-    add("maximum-amount", p, true, true);
+    add("maximum-amount", p, true);
     let mut p = f.clone();
     p.inputs[0].note.amount = Fp::from(u64::MAX);
     p.outputs[0] = Note::default();
     p.fee = Fp::from(u64::MAX);
     tree(&mut p);
-    add("maximum-fee", p, true, true);
+    add("maximum-fee", p, true);
     let mut p = f.clone();
     p.inputs[0].note.amount = -Fp::ONE;
     p.outputs[0].amount = -Fp::from(4);
     tree(&mut p);
-    add("negative-modular-balance", p, false, false);
+    add("negative-modular-balance", p, false);
     let mut p = f.clone();
     p.inputs[0].note.amount = Fp::from_u128(1u128 << 64);
     p.outputs[0].amount = p.inputs[0].note.amount - Fp::from(3);
     tree(&mut p);
-    add("oversized-modular-balance", p, false, false);
+    add("oversized-modular-balance", p, false);
     let mut p = z.clone();
     for s in &mut p.inputs {
         s.note.amount = Fp::from(u64::MAX);
@@ -254,36 +257,36 @@ pub fn cases() -> Vec<Case> {
     p.outputs[3].amount = Fp::from(u64::MAX - 1);
     p.outputs[4].amount = Fp::ONE;
     tree(&mut p);
-    add("aggregate-above-u64", p, true, true);
+    add("aggregate-above-u64", p, true);
     let mut p = m.clone();
     p.equality_override = Some(Fp::ZERO);
-    add("inconsistent-equality-bit", p, false, true);
+    add("inconsistent-equality-bit", p, false);
     let mut p = m.clone();
     p.outputs[2].active = Fp::ZERO;
     p.refresh_effects();
-    add("omitted-output-selector", p, false, false);
+    add("omitted-output-selector", p, false);
     let mut p = z.clone();
     p.outputs[5].amount = Fp::ONE;
     p.refresh_effects();
-    add("dummy-hidden-value", p, false, false);
+    add("dummy-hidden-value", p, false);
     let mut p = z.clone();
     p.commitments[5] = Fp::from(12);
-    add("dummy-spendable-effect", p, false, true);
+    add("dummy-spendable-effect", p, false);
     let mut p = m.clone();
     p.inputs[0].note.active = Fp::ZERO;
     p.refresh_effects();
-    add("inactive-input-bypass", p, false, false);
+    add("inactive-input-bypass", p, false);
     let mut p = m.clone();
     p.outputs[0].active = Fp::from(2);
-    add("nonboolean-selector", p, false, false);
+    add("nonboolean-selector", p, false);
     let mut p = m.clone();
     p.nullifiers[0] += Fp::ONE;
-    add("chosen-nullifier", p, false, true);
+    add("chosen-nullifier", p, false);
     let mut p = z.clone();
     p.inputs[1] = p.inputs[0].clone();
     p.outputs[2].amount = Fp::from(250);
     tree(&mut p);
-    add("duplicate-input-circuit-only", p, true, true);
+    add("duplicate-input-circuit-only", p, true);
     let mut p = m.clone();
     p.outputs[2].owner = owner(Fp::from(987));
     p.outputs[2].rho = random();
@@ -291,7 +294,7 @@ pub fn cases() -> Vec<Case> {
     p.fee += Fp::ONE;
     p.refresh_effects();
     assert_eq!(p.nullifiers, m.nullifiers);
-    add("same-input-new-recipients-fee", p, true, true);
+    add("same-input-new-recipients-fee", p, true);
     let mut p = m.clone();
     p.inputs[0].siblings[31] += Fp::ONE;
     // All three paths have the same outer sibling; updates the current root without changing leaves.
@@ -310,11 +313,11 @@ pub fn cases() -> Vec<Case> {
     p.root = node;
     p.refresh_effects();
     assert_eq!(p.nullifiers, m.nullifiers);
-    add("same-input-alternate-root", p, true, true);
+    add("same-input-alternate-root", p, true);
     let mut p = z.clone();
     p.outputs[5] = note([Fp::from(999), Fp::from(888)], 0, Fp::from(1));
     p.refresh_effects();
-    add("zero-value-asset-invention", p, false, false);
+    add("zero-value-asset-invention", p, false);
     let mut p = m.clone();
     let old = p.inputs[1].note.asset;
     let new = [Fp::from_u128(u128::MAX), Fp::from_u128(u128::MAX)];
@@ -325,11 +328,11 @@ pub fn cases() -> Vec<Case> {
         }
     }
     tree(&mut p);
-    add("other-full-width-private-id", p, true, true);
+    add("other-full-width-private-id", p, true);
     let mut p = m.clone();
     p.outputs[4].asset[1] += Fp::ONE;
     p.refresh_effects();
-    add("high-limb-asset-distinction", p, false, false);
+    add("high-limb-asset-distinction", p, false);
     let mut p = m.clone();
     p.inputs[1].note.asset[0] = Fp::from_u128(1u128 << 127) * Fp::from(2);
     for n in &mut p.outputs {
@@ -338,31 +341,71 @@ pub fn cases() -> Vec<Case> {
         }
     }
     tree(&mut p);
-    add("oversized-asset-limb", p, false, false);
+    add("oversized-asset-limb", p, false);
+    let mut p = z.clone();
+    p.outputs.swap(4, 5);
+    p.refresh_effects();
+    add("output-padding-hole", p, false);
+    let mut p = f.clone();
+    p.inputs.swap(0, 1);
+    tree(&mut p);
+    add("input-padding-hole", p, false);
+    let mut p = f.clone();
+    p.contribution = Fp::from(2);
+    add("nonboolean-contribution-kind", p, false);
+    let mut p = m.clone();
+    p.contribution = Fp::ONE;
+    add("contribution-carries-token-value", p, false);
+    let mut p = f.clone();
+    p.inputs[0].secret = Fp::ZERO;
+    p.inputs[0].note.owner = owner(Fp::ZERO);
+    tree(&mut p);
+    add("self-consistent-zero-spending-secret", p, false);
+    let mut p = m.clone();
+    p.inputs[1].note.owner += Fp::ONE;
+    p.refresh_effects();
+    add("detached-input-owner", p, false);
+    let mut p = m.clone();
+    p.outputs[2].rho += Fp::ONE;
+    add("detached-output-randomness", p, false);
     cases
 }
-/// Canonical field representative as decimal, for the independent Python oracle.
-fn decimal(v: Fp) -> String {
-    let mut bytes = v.to_repr().as_ref().to_vec();
-    let mut digits = vec![];
-    while bytes.iter().any(|b| *b != 0) {
-        let mut carry = 0u16;
-        for b in bytes.iter_mut().rev() {
-            let x = carry * 256 + u16::from(*b);
-            *b = (x / 10) as u8;
-            carry = x % 10;
-        }
-        digits.push((b'0' + carry as u8) as char);
+
+#[test]
+fn direct_joined_relation_witnesses() {
+    let cases = cases();
+    assert_eq!(cases.len(), 46);
+    let mut accepted = 0;
+    let mut refused = 0;
+    for case in cases {
+        // No convenience constructor validation or outer signature intervenes.
+        let result = MockProver::run(K, &case.payment, vec![case.payment.public()])
+            .expect("selected complete circuit fits its retained row bound")
+            .verify();
+        assert_eq!(
+            result.is_ok(),
+            case.constraints,
+            "case {}: {:?}",
+            case.name,
+            result
+        );
+        accepted += usize::from(case.constraints);
+        refused += usize::from(!case.constraints);
     }
-    if digits.is_empty() {
-        "0".into()
-    } else {
-        digits.iter().rev().collect()
+    println!("direct joined witnesses: {accepted} satisfied, {refused} refused");
+}
+
+#[test]
+fn intent_instances_are_copy_bound() {
+    let p = mixed();
+    for index in [2 + INPUTS + OUTPUTS, 3 + INPUTS + OUTPUTS] {
+        let mut public = p.public();
+        public[index] += Fp::ONE;
+        assert!(
+            MockProver::run(K, &p, vec![public])
+                .unwrap()
+                .verify()
+                .is_err()
+        );
     }
-}
-fn arithmetic_note(n: &Note) -> Json {
-    json!({"active":decimal(n.active),"asset":n.asset.map(decimal),"amount":decimal(n.amount)})
-}
-pub fn oracle_cases(cases: &[Case]) -> Json {
-    json!({"cases":cases.iter().map(|c|json!({"name":c.name,"expected":c.arithmetic,"inputs":c.payment.inputs.iter().map(|s|arithmetic_note(&s.note)).collect::<Vec<_>>(),"outputs":c.payment.outputs.iter().map(arithmetic_note).collect::<Vec<_>>(),"fee":decimal(c.payment.fee)})).collect::<Vec<_>>()})
 }

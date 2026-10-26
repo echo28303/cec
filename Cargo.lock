@@ -691,8 +691,11 @@ version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
  "ff 0.14.0",
+ "halo2_gadgets",
  "halo2_poseidon",
+ "halo2_proofs",
  "pasta_curves",
+ "rand 0.10.2",
  "sha2 0.10.9",
  "zeroize",
 ]
