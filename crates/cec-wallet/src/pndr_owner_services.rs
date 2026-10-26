@@ -302,6 +302,11 @@ fn retained_stage_binding_matches(
             protected_binding_matches(binding, head)
         } else {
             bootstrap_binding_matches(binding, head)
+                // Sealing selects private state before first protection. A
+                // successor FENCE can inherit that exact signed selection.
+                || (protected_binding_matches(binding, head)
+                    && binding.private_manifest == private_manifest
+                    && binding.public_record == public_record)
         }
 }
 
@@ -313,8 +318,7 @@ fn partial_seal_binding_matches(
 ) -> bool {
     binding.private_manifest == private_manifest
         && binding.public_record == public_record
-        && (retained_stage_binding_matches(binding, head, private_manifest, public_record, false)
-            || protected_binding_matches(binding, head))
+        && retained_stage_binding_matches(binding, head, private_manifest, public_record, false)
 }
 
 /// A current successor FENCE keeps the inherited owned head, but normalizes
@@ -484,6 +488,49 @@ mod protection_snapshot_tests {
     }
 
     #[test]
+    fn before_initial_protection_requires_exact_private_selection_content() {
+        let mut binding = cec_core::pndr_publication::NativeBinding {
+            parent: [1; 32],
+            head: [2; 32],
+            private_manifest: [3; 32],
+            public_record: [4; 32],
+            command: [0; 32],
+            command_kind: 1,
+            archive_digest: [5; 32],
+            archive_length: 1,
+        };
+        let canonical = |b: &cec_core::pndr_publication::NativeBinding| -> Id {
+            let mut raw = b"CEC-PNDR-NATIVE-SELECT-v1\0".to_vec();
+            raw.extend(b.parent);
+            raw.extend(b.private_manifest);
+            raw.extend(b.public_record);
+            raw.push(1);
+            Sha256::digest(raw).into()
+        };
+        binding.command = canonical(&binding);
+        assert!(retained_stage_binding_matches(
+            &binding, [2; 32], [3; 32], [4; 32], false,
+        ));
+        for field in 0..6 {
+            let mut changed = binding.clone();
+            match field {
+                0 => changed.parent = [0; 32],
+                1 => changed.head = [6; 32],
+                2 => changed.private_manifest = [6; 32],
+                3 => changed.public_record = [6; 32],
+                4 => changed.command_kind = 3,
+                _ => changed.command = [6; 32],
+            }
+            if field == 2 || field == 3 {
+                changed.command = canonical(&changed);
+            }
+            assert!(!retained_stage_binding_matches(
+                &changed, [2; 32], [3; 32], [4; 32], false,
+            ));
+        }
+    }
+
+    #[test]
     fn signed_resume_stage_requires_exact_original_bootstrap_binding() {
         // C: this predicate is used only AFTER the genuine certificate and
         // current-provider checks. These fields do not construct authority.
@@ -593,6 +640,15 @@ mod protection_snapshot_tests {
         .unwrap();
         let binding = &committed.statement().native;
         assert_eq!(binding.command_kind, 1);
+        // The same authenticated private selection also covers fully sealed
+        // signed state whose first protection has not yet completed.
+        assert!(retained_stage_binding_matches(
+            binding,
+            binding.head,
+            binding.private_manifest,
+            binding.public_record,
+            false,
+        ));
         assert!(partial_seal_binding_matches(
             binding,
             binding.head,
@@ -606,6 +662,9 @@ mod protection_snapshot_tests {
         ] {
             assert!(!partial_seal_binding_matches(
                 binding, head, private, public
+            ));
+            assert!(!retained_stage_binding_matches(
+                binding, head, private, public, false,
             ));
         }
         let mut changed = binding.clone();
@@ -2422,7 +2481,7 @@ impl PndrOwnerServices {
         {
             return Err(WalletError::RecoveryGuarded);
         }
-        if partial_seal {
+        if partial_seal || !initial_observed {
             let intent_state = wallet.store.intent_state(&command)?;
             let state = wallet.store.state_data(&outbox.tx)?;
             if !pending_signed_state_matches(
@@ -2438,6 +2497,8 @@ impl PndrOwnerServices {
             ) {
                 return Err(WalletError::RecoveryGuarded);
             }
+        }
+        if partial_seal {
             if outbox.packages.len() != 2 || wallet.store.pndr_frames(&command)?.is_some() {
                 return Err(WalletError::RecoveryGuarded);
             }

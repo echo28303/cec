@@ -137,7 +137,10 @@ remain exact-byte delivery data; they do not enable old wallet decoding.
 
 After reopening, an explicit identical Confirm can request a guarded continuation
 of a fully signed, unapplied operation from its authenticated bootstrap or
-already protected private-publication stage. It reuses the exact original
+exact private SELECT. An inherited SELECT after a verified successor FENCE can
+precede first protection; it must match the owned head, private manifest and
+public record, with the exact signed/proof-dispatched pending operation still
+unapplied. This does not establish initial protection. It reuses the exact original
 outbox, frames and locks, refreshes actual protection, and must pass the ordinary
 current-head, native escape and write gates before release. Before initial
 protection, an authenticated two-output signed operation with incomplete delivery

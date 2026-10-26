@@ -33,14 +33,12 @@ fn transport_marker_names(label: &str, ready: &str, handoff: &str) -> Check {
 #[test]
 fn native_ready_marker_names_bind_sender_and_fresh_leaf_nonce() {
     for sender in ["sender-1", "sender-2"] {
-        assert!(
-            transport_marker_names(
-                sender,
-                &format!("{sender}-transport-ready-123.json"),
-                &format!("{sender}-transport-handoff-123.json")
-            )
-            .is_ok()
-        );
+        assert!(transport_marker_names(
+            sender,
+            &format!("{sender}-transport-ready-123.json"),
+            &format!("{sender}-transport-handoff-123.json")
+        )
+        .is_ok());
     }
     for (label, ready, handoff) in [
         (
@@ -2334,11 +2332,13 @@ impl Run {
         } else {
             None
         };
-        let second_signed = match std::env::var("CEC_PNDR_S30_RESUME_SECOND_SIGNED") {
-            Ok(value) if value == "1" => true,
-            Err(std::env::VarError::NotPresent) => false,
-            _ => return Err("S30_SECOND_RESUME_ENVIRONMENT"),
-        };
+        let (second_signed, second_prepare_repair) =
+            match std::env::var("CEC_PNDR_S30_RESUME_SECOND_SIGNED") {
+                Ok(value) if value == "1" => (true, false),
+                Ok(value) if value == "retained-prepare-1" => (true, true),
+                Err(std::env::VarError::NotPresent) => (false, false),
+                _ => return Err("S30_SECOND_RESUME_ENVIRONMENT"),
+            };
         need(
             !second_signed || (self.root == Path::new(S30_ROOT) && n == 2 && existing.is_some()),
             "S30_SECOND_RESUME_SCOPE",
@@ -2385,6 +2385,7 @@ impl Run {
             "S30_PROTECTED_EXACT_SIGNED_SCOPE",
         )?;
         let mut signed_binding = None;
+        let mut previous_second_intent = None;
         let mut original_client = Vec::new();
         let mut unsigned_binding = None;
         let resumed_operation = if signed_resume {
@@ -2460,15 +2461,33 @@ impl Run {
                     && report["material"] == material
                     && report["bob_writer_generation"] == 3
                     && report["carol_writer_generation"] == 3
+                    && (second_prepare_repair
+                        || !self
+                            .root
+                            .join("sender-2-current-owner-resume-intent.json")
+                            .exists())
                     && !self
                         .root
-                        .join("sender-2-current-owner-resume-intent.json")
+                        .join("sender-2-retained-prepare-resume-intent.json")
                         .exists(),
                 "S30_SECOND_AUTHENTICATED_HANDOFF_MATERIAL",
             )?;
             signed_binding = Some(
                 json!({"material":material,"handoff_sha256":hex::encode(Sha256::digest(raw.as_slice()))}),
             );
+            if second_prepare_repair {
+                let path = self.root.join("sender-2-current-owner-resume-intent.json");
+                let prior = read_private(&path, 65536)?;
+                let digest: [u8; 32] = Sha256::digest(prior.as_slice()).into();
+                previous_second_intent = Some((
+                    check(
+                        serde_json::from_slice::<Value>(&prior),
+                        "S30_PRIOR_SECOND_INTENT",
+                    )?,
+                    digest,
+                ));
+                original_client.push((path, digest));
+            }
             for name in [
                 "context.json".to_owned(),
                 format!("{}.request.json", hex::encode(operation.command)),
@@ -2807,11 +2826,20 @@ impl Run {
                     "retained_request_sha256":retained.request_sha256_hex(),
                     "confirm_calls_authorized":1,"release_authority":"NONE"});
                 let (intent_name, intent) = if second_signed {
-                    ("sender-2-current-owner-resume-intent.json",json!({"schema":"cec-pndr-s30-second-signed-resume-intent-v1",
+                    let mut intent = json!({"schema":"cec-pndr-s30-second-signed-resume-intent-v1",
                         "scope":"ONE_EXACT_RETAINED_SECOND_CONFIRM_AFTER_CURRENT_OWNER_HANDOFF","command":command,
                         "native_command":hex::encode(operation.native_command),"retained_request_sha256":retained.request_sha256_hex(),
                         "signed_material":signed_binding.clone().ok_or("S30_SECOND_RESUME_BINDING")?,"confirm_calls_authorized":1,
-                        "proof_jobs_authorized":0,"seal_jobs_authorized":0,"release_authority":"NONE"}))
+                        "proof_jobs_authorized":0,"seal_jobs_authorized":0,"release_authority":"NONE"});
+                    if second_prepare_repair {
+                        let (prior, digest) = previous_second_intent.as_ref().ok_or("S30_PRIOR_SECOND_INTENT")?;
+                        need(prior == &intent, "S30_EXACT_PREVIOUS_SECOND_CONFIRM_INTENT")?;
+                        intent["scope"] = json!("ONE_EXACT_RETAINED_SECOND_CONFIRM_AFTER_PREPARE_REPAIR");
+                        intent["previous_resume_intent_sha256"] = json!(hex::encode(digest));
+                        ("sender-2-retained-prepare-resume-intent.json", intent)
+                    } else {
+                        ("sender-2-current-owner-resume-intent.json", intent)
+                    }
                 } else if signed_resume {
                     let binding = signed_binding.clone().ok_or("S30_SIGNED_RESUME_BINDING")?;
                     let mut intent = json!({
