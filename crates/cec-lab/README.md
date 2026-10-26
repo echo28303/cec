@@ -84,9 +84,10 @@ is refused. Local timers and worker budgets remain operational settings.
 
 Four- and nine-validator development configurations use this same checked plan
 schema and derive exact rosters, quorum, genesis and endpoint bindings through
-the common initializer. The explicit PNDR local authorization currently admits
-four validators only; S28 must rebind its nine-validator source/artifacts and
-satisfy its authority gates before execution. Cleanup grants no S28 execution.
+the common initializer. The explicitly selected `pndr-local-network-candidate`
+feature admits four- and nine-validator PNDR local configurations through the
+checked authorization path. This remains local experimental admission; a new
+run requires its own scoped execution authority and matched source/artifacts.
 
 The sample selects four validators, fee one atomic unit, two 100-unit genesis
 notes each for Alice and Bob, and an initially unfunded recipient. Its fifteen-second
@@ -132,10 +133,10 @@ genesis scan finish before initialization succeeds. PNDR owner setup explicitly
 finalizes its current seed enrollment through the owner initialization path. `wallet-configs/NAME.json` is directly usable
 with the wallet CLI, including an initially unfunded receiver wallet.
 
-```text
-RUN/bin/cec-wallet address --config RUN/wallet-configs/recipient.json
-RUN/bin/cec-wallet scan --config RUN/wallet-configs/alice.json
-```
+Use the maintained [indexed runtime procedures](../cec-wallet/README.md#indexed-runtime)
+with the run's pinned wallet binary and configuration. The retired direct
+`address` and `scan` commands refuse; PNDR contact payments use the separate
+[enrolled owner API](../cec-wallet/PNDR-OWNER-API.md).
 
 Wallet status and private payment request files belong under the private run and
 must not be redirected into ordinary logs or public reports. Their balances,
