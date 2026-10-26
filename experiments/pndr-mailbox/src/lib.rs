@@ -526,6 +526,7 @@ impl Node {
                         let mut s13 = false;
                         let mut authorized = false;
                         let mut s28_maintenance_work = false;
+                        let mut s28_publication_work = false;
                         let result: Result<Vec<u8>> = (|| {
                             let mut prefix = [0; 4];
                             read_deadline(&mut stream, &mut prefix, deadline, &metrics)?;
@@ -661,6 +662,12 @@ impl Node {
                                 metrics.add(metric::BODY_ALLOCS, 1);
                                 let mut body = Zeroizing::new(vec![0; h.length]);
                                 read_deadline(&mut stream, &mut body, deadline, &metrics)?;
+                                s28_publication_work =
+                                    allow_s28_batch && store.authorize_get_batch_profile().is_ok();
+                                #[cfg(test)]
+                                if let Some(hook) = &store.hook {
+                                    hook(Stage::BeforeWork)?;
+                                }
                                 let data = store.handle_publication(&h, &body)?;
                                 Ok(publication::response(op, &query, Ok(data)).to_vec())
                             } else if s12e {
@@ -827,11 +834,11 @@ impl Node {
                                 }
                             }
                         };
-                        // Current S28 maintenance can finish durable work after
+                        // Current S28 maintenance/publication can finish durable work after
                         // ingress expires. Keep its fully authenticated request
                         // bounded by the original deadline, then bound only the
                         // reply write separately; handler work was never cancelled.
-                        let reply_deadline = if s28_maintenance_work {
+                        let reply_deadline = if s28_maintenance_work || s28_publication_work {
                             Instant::now() + Duration::from_secs(2)
                         } else {
                             deadline

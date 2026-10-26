@@ -3072,6 +3072,20 @@ mod historical_audit_tests {
         root: &std::path::Path,
         metrics: Arc<Metrics>,
     ) -> Result<(Store, Vec<wire::Closure>, Vec<Vec<u8>>)> {
+        let (store, closures, payloads, _, _) = fixture_with_credentials(root, metrics, 17)?;
+        Ok((store, closures, payloads))
+    }
+    fn fixture_with_credentials(
+        root: &std::path::Path,
+        metrics: Arc<Metrics>,
+        seed: u8,
+    ) -> Result<(
+        Store,
+        Vec<wire::Closure>,
+        Vec<Vec<u8>>,
+        j::Enrollment,
+        j::Credentials,
+    )> {
         let namespace = [2; 32];
         let policy = a::Policy::s28_local([3; 32], [4; 32], 100)?;
         let stage = [5; 32];
@@ -3130,7 +3144,7 @@ mod historical_audit_tests {
             read_grant: [13; 32],
             recovery_grant: [14; 32],
         };
-        let (funded, _, _) = Store::provision_journal_service(
+        let (funded, enrollment, credentials) = Store::provision_journal_service(
             root,
             [1; 32],
             namespace,
@@ -3144,7 +3158,7 @@ mod historical_audit_tests {
             c::DiscoverFields::new(namespace, [15; 32], [16; 32], 1, 2)?,
             c::reserved_metadata(&policy)?,
             lane,
-            Some(&[17; 32]),
+            Some(&[seed; 32]),
             metrics.clone(),
         )?;
         let store = Store::open_with_clock(root, metrics.clone(), Arc::new(FixedClock))?;
@@ -3208,7 +3222,207 @@ mod historical_audit_tests {
             });
             payloads.push(payload);
         }
-        Ok((store, closures, payloads))
+        Ok((store, closures, payloads, enrollment, credentials))
+    }
+    #[test]
+    fn s28_publication_reply_survives_work_but_not_incomplete_ingress() -> Result<()> {
+        use crate::{Node, Stage};
+        use std::{
+            io::{Read, Write},
+            net::Shutdown,
+            os::unix::net::UnixStream,
+            sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+            thread,
+            time::Duration,
+        };
+        struct Listener(Arc<AtomicBool>, Option<thread::JoinHandle<Result<()>>>);
+        impl Drop for Listener {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+                if let Some(worker) = self.1.take() {
+                    let _ = worker.join();
+                }
+            }
+        }
+        let mut suffix = [0; 8];
+        getrandom::fill(&mut suffix).map_err(|_| Error::StorageUnavailable)?;
+        let root = Temp(std::env::temp_dir().join(format!(
+            "pndr-s28-publication-reply-{}-{}",
+            std::process::id(),
+            u64::from_be_bytes(suffix),
+        )));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root.0)
+            .map_err(|_| Error::StorageUnavailable)?;
+        for current in [false, true] {
+            let path = root.0.join(if current { "current" } else { "ordinary" });
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&path)
+                .map_err(|_| Error::StorageUnavailable)?;
+            let metrics = Arc::new(Metrics::default());
+            let (a, ac, _, ae, credentials) =
+                fixture_with_credentials(&path.join("a"), metrics.clone(), 17)?;
+            let (b, bc, _, be, _) = fixture_with_credentials(&path.join("b"), metrics.clone(), 18)?;
+            let pair = Pair {
+                capacity: Capacity::S28LocalV1,
+                original: [1; 160],
+                domains: [&ae, &be].map(|e| wire::Domain {
+                    service: *e.pin.service(),
+                    key: *e.pin.public_key(),
+                    enrollment: e.identity(&metrics),
+                }),
+            };
+            a.enroll_publication(&pair, 0, ZERO)?;
+            b.enroll_publication(&pair, 1, ZERO)?;
+            let closure = [ac[2].clone(), bc[2].clone()];
+            let statement = Statement {
+                capacity: pair.capacity,
+                pair: checked(pair.identity())?,
+                request: [61; 32],
+                kind: wire::PUBLISH,
+                generation: ae.lane.writer_generation,
+                session: ae.lane.writer_session,
+                native: wire::NativeBinding {
+                    parent: ZERO,
+                    head: [62; 32],
+                    private_manifest: [63; 32],
+                    public_record: [64; 32],
+                    command: [65; 32],
+                    command_kind: 1,
+                    archive_digest: [66; 32],
+                    archive_length: 64,
+                },
+                intents: closure.each_ref().map(|c| *c.members.last().unwrap()),
+                closure,
+                expected: [[0; 112]; 2],
+                next_session: ZERO,
+                next_grants: [ZERO; 2],
+            };
+            checked(statement.encode())?;
+            drop(a);
+            let mut node = Node::open_with_clock(&path.join("a"), metrics, Arc::new(FixedClock))?;
+            let calls = Arc::new(AtomicUsize::new(0));
+            let observed = calls.clone();
+            node.set_hook(Arc::new(move |stage| {
+                if stage == Stage::BeforeWork {
+                    observed.fetch_add(1, Ordering::SeqCst);
+                    thread::sleep(Duration::from_millis(2100));
+                }
+                Ok(())
+            }));
+            let retained = node.test_store();
+            let stop = Arc::new(AtomicBool::new(false));
+            let flag = stop.clone();
+            let mut listener = Listener(
+                stop,
+                Some(thread::spawn(move || {
+                    if current {
+                        node.serve_current_s28_batches(flag)
+                    } else {
+                        node.serve(flag)
+                    }
+                })),
+            );
+            let request = request_for_capacity(
+                PREPARE,
+                &credentials.writer,
+                statement.request,
+                &prepare_body(&statement, None)?,
+                pair.capacity,
+            )?;
+            let exchange = || -> Result<Vec<u8>> {
+                let mut stream = UnixStream::connect(path.join("a/m.sock"))
+                    .map_err(|_| Error::StorageUnavailable)?;
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .map_err(|_| Error::StorageUnavailable)?;
+                stream
+                    .write_all(&request)
+                    .map_err(|_| Error::PersistenceUncertain)?;
+                let mut raw = Vec::new();
+                stream
+                    .read_to_end(&mut raw)
+                    .map_err(|_| Error::PersistenceUncertain)?;
+                Ok(raw)
+            };
+            let raw = exchange()?;
+            let id = checked(statement.identity())?;
+            let saved = retained.publication_get(&credentials.read, id)?;
+            assert_eq!(saved.records.len(), 1);
+            let record = &saved.records[0];
+            checked(record.matches(&statement, wire::PREPARED_A))?;
+            checked(wire::Record::parse(record.bytes(), &pair))?;
+            if current {
+                assert_eq!(
+                    response_body_for_capacity(&raw, PREPARE, &statement.request, pair.capacity)?,
+                    record.bytes()
+                );
+            } else {
+                assert!(raw.is_empty());
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            let before_state = retained.publication_state()?.encode();
+            let before_funding = retained.publication_funding()?.encode();
+            // A reply loss never re-signs or charges the exact prepared retry.
+            assert_eq!(
+                retained
+                    .publication_prepare(&credentials.writer, &statement, None)?
+                    .bytes(),
+                record.bytes()
+            );
+            if current {
+                let retry = exchange()?;
+                assert_eq!(
+                    response_body_for_capacity(&retry, PREPARE, &statement.request, pair.capacity)?,
+                    record.bytes()
+                );
+            }
+            assert_eq!(retained.publication_state()?.encode(), before_state);
+            assert_eq!(retained.publication_funding()?.encode(), before_funding);
+            let completed = calls.load(Ordering::SeqCst);
+            for slow in [false, true] {
+                let mut stream = UnixStream::connect(path.join("a/m.sock"))
+                    .map_err(|_| Error::StorageUnavailable)?;
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(4)))
+                    .map_err(|_| Error::StorageUnavailable)?;
+                stream
+                    .write_all(&request[..request.len() - 1])
+                    .map_err(|_| Error::StorageUnavailable)?;
+                if slow {
+                    thread::sleep(Duration::from_millis(2200));
+                } else {
+                    stream
+                        .shutdown(Shutdown::Write)
+                        .map_err(|_| Error::StorageUnavailable)?;
+                }
+                let mut refusal = Vec::new();
+                stream
+                    .read_to_end(&mut refusal)
+                    .map_err(|_| Error::StorageUnavailable)?;
+                assert!(
+                    response_body_for_capacity(
+                        &refusal,
+                        PREPARE,
+                        &statement.request,
+                        pair.capacity
+                    )
+                    .is_err()
+                );
+                assert_eq!(calls.load(Ordering::SeqCst), completed);
+            }
+            retained.audit_inner()?;
+            listener.0.store(true, Ordering::SeqCst);
+            listener
+                .1
+                .take()
+                .ok_or(Error::Invalid)?
+                .join()
+                .map_err(|_| Error::StorageUnavailable)??;
+        }
+        Ok(())
     }
     #[test]
     fn scoped_store_audit_checks_bytes_once_and_rechecks_fresh_corruption() -> Result<()> {

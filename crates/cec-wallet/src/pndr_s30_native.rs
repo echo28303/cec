@@ -1332,6 +1332,23 @@ impl Run {
                     .exists(),
             "S30_SECOND_PUBLICATION_SCOPE",
         )?;
+        let (report, _) = self.s30_second_publication_audit()?;
+        save(
+            &self.root.join("second-publication-reconciled.json"),
+            &report,
+        )
+    }
+
+    fn s30_second_publication_audit(
+        &self,
+    ) -> Check<(
+        Value,
+        crate::wallet_store::pndr_workflow_store::WorkflowOperation,
+    )> {
+        need(
+            self.root == Path::new(S30_ROOT),
+            "S30_SECOND_PUBLICATION_SCOPE",
+        )?;
         let name = std::env::var("CEC_PNDR_S30_HANDOFF_REPORT")
             .map_err(|_| "S30_SECOND_HANDOFF_REPORT")?;
         need(
@@ -1412,9 +1429,8 @@ impl Run {
                 expected["previous_prepare_intent_sha256"] = json!(digest);
             }
         }
-        save(
-            &self.root.join("second-publication-reconciled.json"),
-            &json!({
+        Ok((
+            json!({
                 "schema":"cec-pndr-s30-second-publication-reconciled-v1","status":"PASS",
                 "material":material,"selected_head":hex::encode(owner.view.selection_hash()),
                 "private_generation":owner.wallet.store.generation(),"verified_height":owner.view.height(),
@@ -1422,7 +1438,8 @@ impl Run {
                 "confirm_calls":0,"proof_jobs":0,"seal_jobs":0,"native_transport_calls":0,
                 "native_inclusion_verified":false,"all_native_effects_reconciled":false,"release_authority":"NONE"
             }),
-        )
+            operation,
+        ))
     }
 
     fn s30_current_handoff(&self) -> Check {
@@ -2436,14 +2453,19 @@ impl Run {
         } else {
             None
         };
-        let (second_signed, second_prepare_repair, second_evidence_repair) =
-            match std::env::var("CEC_PNDR_S30_RESUME_SECOND_SIGNED") {
-                Ok(value) if value == "1" => (true, false, false),
-                Ok(value) if value == "retained-prepare-1" => (true, true, false),
-                Ok(value) if value == "retained-evidence-1" => (true, true, true),
-                Err(std::env::VarError::NotPresent) => (false, false, false),
-                _ => return Err("S30_SECOND_RESUME_ENVIRONMENT"),
-            };
+        let (
+            second_signed,
+            second_prepare_repair,
+            second_evidence_repair,
+            second_publication_resume,
+        ) = match std::env::var("CEC_PNDR_S30_RESUME_SECOND_SIGNED") {
+            Ok(value) if value == "1" => (true, false, false, false),
+            Ok(value) if value == "retained-prepare-1" => (true, true, false, false),
+            Ok(value) if value == "retained-evidence-1" => (true, true, true, false),
+            Ok(value) if value == "retained-publication-1" => (true, false, false, true),
+            Err(std::env::VarError::NotPresent) => (false, false, false, false),
+            _ => return Err("S30_SECOND_RESUME_ENVIRONMENT"),
+        };
         need(
             !second_signed || (self.root == Path::new(S30_ROOT) && n == 2 && existing.is_some()),
             "S30_SECOND_RESUME_SCOPE",
@@ -2542,6 +2564,54 @@ impl Run {
                 ));
             }
             Some(operation)
+        } else if second_publication_resume {
+            need(
+                accepted_preproof.is_none()
+                    && !fully_protected
+                    && !signed_batch
+                    && !signed_transport,
+                "S30_SECOND_PUBLICATION_RESUME_ONLY",
+            )?;
+            let raw = read_private(&self.root.join("second-publication-reconciled.json"), 65536)?;
+            let saved: Value = check(serde_json::from_slice(&raw), "S30_SECOND_RECONCILED_AUDIT")?;
+            let (current, operation) = self.s30_second_publication_audit()?;
+            need(
+                saved == current
+                    && current["material"]["initial_protection_observed"] == true
+                    && !self
+                        .root
+                        .join("sender-2-reconciled-publication-resume-intent.json")
+                        .exists(),
+                "S30_SECOND_RECONCILED_CURRENT_PUBLICATION_AND_INITIAL_PROTECTION",
+            )?;
+            signed_binding = Some(
+                json!({"material":current["material"],"reconciled_audit":current,
+                "reconciled_audit_sha256":hex::encode(Sha256::digest(raw.as_slice()))}),
+            );
+            for leaf in [
+                "sender-2-current-owner-resume-intent.json",
+                "sender-2-retained-prepare-resume-intent.json",
+                "sender-2-retained-evidence-resume-intent.json",
+            ] {
+                let path = self.root.join(leaf);
+                original_client.push((
+                    path.clone(),
+                    Sha256::digest(read_private(&path, 65536)?.as_slice()).into(),
+                ));
+            }
+            for leaf in [
+                "context.json".to_owned(),
+                format!("{}.request.json", hex::encode(operation.command)),
+                format!("{}.receipt.json", hex::encode(operation.command)),
+                format!("{}.delivery.lock", hex::encode(operation.command)),
+            ] {
+                let path = self.root.join("c2").join(leaf);
+                original_client.push((
+                    path.clone(),
+                    Sha256::digest(read_private(&path, 128 * 1024)?.as_slice()).into(),
+                ));
+            }
+            Some(operation)
         } else if second_signed {
             need(
                 accepted_preproof.is_none() && !fully_protected,
@@ -2580,6 +2650,10 @@ impl Run {
                     && !self
                         .root
                         .join("sender-2-retained-evidence-resume-intent.json")
+                        .exists()
+                    && !self
+                        .root
+                        .join("sender-2-reconciled-publication-resume-intent.json")
                         .exists(),
                 "S30_SECOND_AUTHENTICATED_HANDOFF_MATERIAL",
             )?;
@@ -2951,7 +3025,15 @@ impl Run {
                     "command":command,"native_command":hex::encode(operation.native_command),
                     "retained_request_sha256":retained.request_sha256_hex(),
                     "confirm_calls_authorized":1,"release_authority":"NONE"});
-                let (intent_name, intent) = if second_signed {
+                let (intent_name, intent) = if second_publication_resume {
+                    ("sender-2-reconciled-publication-resume-intent.json",json!({
+                        "schema":"cec-pndr-s30-second-publication-resume-intent-v1",
+                        "scope":"ONE_EXACT_RETAINED_SECOND_CONFIRM_AFTER_AUTHENTICATED_INITIAL_PROTECTION",
+                        "command":command,"native_command":hex::encode(operation.native_command),
+                        "retained_request_sha256":retained.request_sha256_hex(),
+                        "signed_material":signed_binding.clone().ok_or("S30_SECOND_RESUME_BINDING")?,
+                        "confirm_calls_authorized":1,"proof_jobs_authorized":0,"seal_jobs_authorized":0,"release_authority":"NONE"}))
+                } else if second_signed {
                     let mut intent = json!({"schema":"cec-pndr-s30-second-signed-resume-intent-v1",
                         "scope":"ONE_EXACT_RETAINED_SECOND_CONFIRM_AFTER_CURRENT_OWNER_HANDOFF","command":command,
                         "native_command":hex::encode(operation.native_command),"retained_request_sha256":retained.request_sha256_hex(),
