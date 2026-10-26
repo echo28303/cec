@@ -63,7 +63,7 @@ integration with accepted S28 and the focused checks actually run.
 The main planned work includes:
 
 - **Custom delegated proof of stake (DPoS) on CometBFT.** Add stake-based validator selection, delegation, rewards, and the rules for joining, leaving, and validator accountability.
-- **Native Assets and Migration (NAM).** Add selected supported assets with confidential accounting, payments involving multiple recipients or assets, and migration of existing notes. CEC remains the fee currency.
+- **Native assets (NAM).** Add development-team-admitted assets with confidential per-asset accounting and atomic payments involving multiple assets or recipients. Use one current NAM monetary profile and NAM-native initialization, deleting displaced code and supporting files as their last callers move. Existing-note conversion and pre-NAM compatibility are outside scope. Fees are CEC-only with a zero minimum and a shared DPoS market contract; see the [S00 handoff](../cec-support/reports/CEC-NAM/S00/SUMMARY.md).
 - **Tauri wallet applications.** Build the user-facing light wallet and desktop node wallet, including payment requests, QR codes, activity, contacts, backups, and guided node operation.
 - **Wallet-integrated swaps.** Build the trading experience and offer discovery around the existing swap components.
 - **Public testnet services.** Prepare validator operations, network deployment, a faucet, an explorer, a website, and clear documentation for users, operators, developers, and agent integrations.
