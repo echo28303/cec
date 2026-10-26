@@ -622,6 +622,7 @@ pub(crate) fn replay_batch_controlled(
                 None
             };
             let context = BlockContext {
+                engine_hash: Some(id(&block.block_hash_hex)?),
                 height,
                 time: consensus_time,
             };

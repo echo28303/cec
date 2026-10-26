@@ -184,7 +184,7 @@ impl NodeOptions {
                 "{}",
                 serde_json::json!({"status":"VERIFIED_SIGNED_FULL_REPLAY","height":ledger.height(),"state_hash":hex::encode(ledger.state_hash()),
                 "root":hex::encode(ledger.root()),"tree_size":ledger.tree_size(),"spent_count":ledger.spends().len(),"issued_atomic":ledger.issued().to_string(),
-                "burned_atomic":ledger.burned().to_string(),"native_tip":hex::encode(replay.native_tip()),"verified_blocks":replay.blocks().len()})
+                "collected_fees_atomic":ledger.collected_fees().to_string(),"native_tip":hex::encode(replay.native_tip()),"verified_blocks":replay.blocks().len()})
             );
         } else if self.inspect {
             let profile = ProfileFiles::load(self.path("--profile")?)?;

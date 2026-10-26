@@ -23,8 +23,6 @@ mod public_composed_preflight;
 #[cfg(all(test, feature = "local-fault-tests"))]
 mod public_composed_recovery;
 mod public_recovery;
-#[cfg(test)]
-mod public_workload;
 mod recovery_bundle;
 mod rooted;
 use bitcoin::{PublicKey, ScriptBuf, hashes::Hash as _, secp256k1::SecretKey};
@@ -1037,11 +1035,11 @@ fn native_accounting(
         _ => return Err("SWAP_LAB_NON_MONETARY_STATE".into()),
     };
     check(
-        l.issued() == 100 && (l.burned() == 1 || l.burned() == 2),
+        l.issued() == 100 && (l.collected_fees() == 1 || l.collected_fees() == 2),
         "SWAP_LAB_FEE_ACCOUNTING",
     )?;
     return Ok(
-        json!({"state":"EXACT_MONETARY_ACCOUNTING_VERIFIED","status":format!("{:?}",r.status),"fees":l.burned().to_string(),"claim_commitments":cc,"refund_commitments":rc,"reserved_leaves":l.reserved_swap_leaves(),"original_nullifiers_consumed":2,"checkpoint_height":l.height(),"state_hash_hex":hex::encode(l.state_hash()),"swap_record_sha256":hex::encode(digest(&r.encode()?)),"terminal_height":r.resolution_height}),
+        json!({"state":"EXACT_MONETARY_ACCOUNTING_VERIFIED","status":format!("{:?}",r.status),"fees":l.collected_fees().to_string(),"claim_commitments":cc,"refund_commitments":rc,"reserved_leaves":l.reserved_swap_leaves(),"original_nullifiers_consumed":2,"checkpoint_height":l.height(),"state_hash_hex":hex::encode(l.state_hash()),"swap_record_sha256":hex::encode(digest(&r.encode()?)),"terminal_height":r.resolution_height}),
     );
 }
 

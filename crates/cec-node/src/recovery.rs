@@ -40,10 +40,14 @@ pub(crate) fn startup_bounds(
         return Ok(());
     }
     let roster = descriptor.roster();
-    let resolve = cec_core::recovery_v2::max_resolve_entry_bytes(roster, cec_crypto::PAYMENT_BYTES)
-        .map_err(error::core)?;
-    let seal = cec_core::recovery_v2::max_seal_entry_bytes(cec_crypto::PAYMENT_BYTES)
-        .map_err(error::core)?;
+    let resolve = cec_core::recovery_v2::max_resolve_entry_bytes(
+        roster,
+        descriptor.limits().max_transaction_bytes,
+    )
+    .map_err(error::core)?;
+    let seal =
+        cec_core::recovery_v2::max_seal_entry_bytes(descriptor.limits().max_transaction_bytes)
+            .map_err(error::core)?;
     let envelope = resolve.max(seal);
     // Peer response has an 83-byte header, u16 status and u32 artifact framing.
     let peer = envelope.checked_add(89).ok_or(Code::Malformed)?;
@@ -69,12 +73,15 @@ pub(crate) fn startup_bounds(
     Ok(())
 }
 fn bundle_bound(node: &Node) -> Result<usize> {
-    let candidate = cec_crypto::PAYMENT_BYTES
+    let candidate = node
+        .descriptor
+        .limits()
+        .max_transaction_bytes
         .checked_add(Certificate::max_size(node.descriptor.roster()).map_err(error::core)?)
         .and_then(|n| n.checked_add(40))
         .ok_or(Code::Malformed)?;
     candidate
-        .checked_mul(2)
+        .checked_mul(cec_core::protocol::MAX_INPUT_NULLIFIERS)
         .and_then(|n| n.checked_add(REPORT_BUNDLE_PREFIX.len() + 8 + MAX_REPORT_BYTES))
         .ok_or(Code::Malformed)
 }
@@ -84,7 +91,7 @@ pub(crate) fn encode_report_artifact(
     artifact: &RecoveryReportArtifact,
 ) -> Result<Vec<u8>> {
     enabled(node)?;
-    if artifact.candidates.len() > 2 {
+    if artifact.candidates.len() > artifact.report.scope.len() {
         return Err(Code::Malformed);
     }
     let mut bytes = REPORT_BUNDLE_PREFIX.to_vec();
@@ -126,16 +133,13 @@ fn decode_report_bundle(
     let report = Report::decode(r.bytes(MAX_REPORT_BYTES).map_err(error::core)?, context)
         .map_err(error::core)?;
     let count = r.u32().map_err(error::core)? as usize;
-    if count > 2 {
+    if count > cec_core::protocol::MAX_INPUT_NULLIFIERS {
         return Err(Code::Malformed);
     }
     let mut candidates = Vec::with_capacity(count);
     for _ in 0..count {
         let id = r.fixed().map_err(error::core)?;
-        let payment = r
-            .bytes(cec_crypto::PAYMENT_BYTES)
-            .map_err(error::core)?
-            .to_vec();
+        let payment = r.bytes(max).map_err(error::core)?.to_vec();
         let reserve = Certificate::decode(
             r.bytes(Certificate::max_size(roster).map_err(error::core)?)
                 .map_err(error::core)?,
@@ -197,7 +201,7 @@ pub(crate) async fn work(node: Arc<Node>, after: Option<Id>, limit: u16) -> Resu
                 .map_err(error::store)
         })
         .await?;
-    let entries=page.entries.into_iter().map(|entry|json!({"seal_id_hex":hex::encode(entry.seal_id),"payment_b64":cec_api::encode(&entry.payment),"scope_hex":entry.scope.map(hex::encode),"first_height":entry.first_height})).collect::<Vec<_>>();
+    let entries=page.entries.into_iter().map(|entry|json!({"seal_id_hex":hex::encode(entry.seal_id),"payment_b64":cec_api::encode(&entry.payment),"scope_hex":entry.scope.iter().map(hex::encode).collect::<Vec<_>>(),"first_height":entry.first_height})).collect::<Vec<_>>();
     Ok(json!({"work":entries,"next_seal_id_hex":page.next.map(hex::encode)}))
 }
 pub(crate) async fn report(node: Arc<Node>, seal_id: Id) -> Result<Value> {
@@ -515,7 +519,7 @@ mod tests {
             context,
             seal_id: [4; 32],
             seal_height: 1,
-            scope: [[5; 32], [6; 32]],
+            scope: vec![[5; 32], [6; 32]],
             signer,
             candidates,
             signature: [0; 64],

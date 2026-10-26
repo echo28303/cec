@@ -54,7 +54,7 @@ pub(crate) async fn status(node: Arc<Node>, id: Id) -> Result<Value> {
         Ok(
             json!({"schema_version":"cec-swap-record-v1", "status":status,
             "seal_id_hex":hex::encode(record.seal_id), "lock_id_hex":hex::encode(record.lock_id),
-            "lock_b64":cec_api::encode(&record.lock), "scope_hex":record.scope.map(hex::encode),
+            "lock_b64":cec_api::encode(&record.lock), "scope_hex":record.scope.iter().map(hex::encode).collect::<Vec<_>>(),
             "seal_height":record.first_height, "resolution_height":record.resolution_height,
             "first_commitment_position":record.first_position,
             "reserved_leaves":record.reserved_leaves(),

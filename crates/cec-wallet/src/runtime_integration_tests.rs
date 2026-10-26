@@ -574,7 +574,7 @@ fn compare(
     );
     need(
         data["issued"] == ledger.issued().to_string()
-            && data["burned"] == ledger.burned().to_string(),
+            && data["fees"] == ledger.collected_fees().to_string(),
         "GENUINE_SUPPLY_OR_FEES_MISMATCH",
     );
     let metadata = checked(store.metadata(), "ACTUAL_PRIVATE_METADATA").clone();
@@ -1318,7 +1318,7 @@ fn genuine_runtime_signed_fixture_lifecycle_and_sigkill() {
     let full = oracle(&plan, &genesis, HEIGHT);
     need(
         full.ledger().issued() == 100
-            && full.ledger().burned() == 4
+            && full.ledger().collected_fees() == 4
             && full.ledger().committed_payments().len() == 4,
         "SIGNED_FIXTURE_EXACT_DENOMINATOR",
     );

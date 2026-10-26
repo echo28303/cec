@@ -953,7 +953,8 @@ fn compare(p: &Plan, g: &ApplicationGenesis, height: u64, deadline: Instant) -> 
         "V2_DESCRIPTOR_CODEC",
     );
     need(
-        encoded["issued"] == l.issued().to_string() && encoded["burned"] == l.burned().to_string(),
+        encoded["issued"] == l.issued().to_string()
+            && encoded["fees"] == l.collected_fees().to_string(),
         "V2_SUPPLY_FEE_MISMATCH",
     );
     let m = checked(w.store.metadata(), "V2_SELECTED_METADATA");
@@ -1075,7 +1076,7 @@ fn retained_withheld_disjoint_native_winners_retire_all_real_episode_without_ref
             && initial.ledger().state_hash() == id(&p.initial_state_hash_hex),
         "V2_INITIAL_SIGNED_BINDING",
     );
-    let initial_burned = initial.ledger().burned();
+    let initial_collected_fees = initial.ledger().collected_fees();
     let initial_issued = initial.ledger().issued();
     drop(initial);
     let (mut w, v) = p.wallet(&g);
@@ -1211,7 +1212,7 @@ fn retained_withheld_disjoint_native_winners_retire_all_real_episode_without_ref
     need(
         ledger.applied().get(original.tx_id()).is_none()
             && ledger.applied().get(child.tx_id()).is_none()
-            && ledger.burned() == initial_burned + 2
+            && ledger.collected_fees() == initial_collected_fees + 2
             && ledger.issued() == initial_issued,
         "V2_NATIVE_DISTINCT_EFFECTS_FEES",
     );
@@ -1709,7 +1710,7 @@ fn retained_withheld_disjoint_native_winners_retire_all_real_episode_without_ref
     drop(w);
     let prepared_full = compare(&p, &g, prepared_height, deadline);
     need(
-        prepared_full.ledger().burned() == initial_burned + 4,
+        prepared_full.ledger().collected_fees() == initial_collected_fees + 4,
         "V2_FOUR_REAL_WINNER_FEES",
     );
     drop(prepared_full);
@@ -1782,7 +1783,7 @@ fn retained_withheld_disjoint_native_winners_retire_all_real_episode_without_ref
     let full = compare(&p, &g, terminal, deadline);
     need(
         full.ledger().applied().contains_key(&successor)
-            && full.ledger().burned() == initial_burned + 5
+            && full.ledger().collected_fees() == initial_collected_fees + 5
             && full.ledger().issued() == initial_issued,
         "V2_SUCCESSOR_NATIVE_EFFECTS_FEES",
     );
@@ -1826,11 +1827,11 @@ fn retained_withheld_disjoint_native_winners_retire_all_real_episode_without_ref
             other.native_tip() == final_tip
                 && other.ledger().state_hash() == final_hash
                 && other.ledger().root() == full.ledger().root()
-                && other.ledger().burned() == full.ledger().burned()
+                && other.ledger().collected_fees() == full.ledger().collected_fees()
                 && other.ledger().issued() == full.ledger().issued(),
             "V2_FOUR_REPLAY_DIVERGENCE",
         );
-        p.event(&format!("03-signed-oracle-{i}"),json!({"height":terminal,"native_tip_hex":hex::encode(other.native_tip()),"state_hash_hex":hex::encode(other.ledger().state_hash()),"burned_atomic":other.ledger().burned().to_string()}));
+        p.event(&format!("03-signed-oracle-{i}"),json!({"height":terminal,"native_tip_hex":hex::encode(other.native_tip()),"state_hash_hex":hex::encode(other.ledger().state_hash()),"collected_fees_atomic":other.ledger().collected_fees().to_string()}));
     }
     // Owning recipient activates the SAME actual signed final prefix before
     // reporting spendability. A checkpoint alone never substitutes for its

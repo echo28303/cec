@@ -1,17 +1,8 @@
 //! Genuine local experiment construction. Plan/resource limits are operational
 //! choices; the exact CEC descriptor and genesis remain ledger-validated bytes.
-use cec_abci::{
-    cli::ProfileFiles,
-    genesis::{ApplicationGenesis, EngineAppState},
-    observer::VerifiedReplay,
-};
-use cec_core::{Id, certificate::Certificate, cj};
-use cec_crypto::{NativeCrypto, PaymentOutput, ProfileArtifacts};
-use cec_ledger::{Ledger, NetworkDescriptor, generate_genesis};
-use cec_store::{DurableWriter, ProvisionedIdentity, WriterConfig};
-use cec_wallet::{address::decode_address, wallet_setup::WalletSetup};
-use libp2p_identity::Keypair;
-use rand_core::{OsRng, RngCore};
+use cec_abci::{cli::ProfileFiles, genesis::ApplicationGenesis, observer::VerifiedReplay};
+use cec_core::{Id, cj};
+use cec_crypto::ProfileArtifacts;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -19,7 +10,7 @@ use std::{
     collections::BTreeSet,
     fs::{self, File, OpenOptions},
     io::Write,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -30,7 +21,6 @@ const MAX_INPUT: u64 = 4 * 1024 * 1024;
 const MAX_WALLETS: usize = 2048;
 const MAX_ALLOCATIONS: usize = 2048;
 const MAX_AGGREGATE_WORKERS: usize = 256;
-const MAX_APP_STATE: usize = 63 * 1024 * 1024;
 pub const DEFAULT_NATIVE_BLOCK_MAX_BYTES: usize = 32 * 1024 * 1024;
 fn default_native_block_max_bytes() -> usize {
     DEFAULT_NATIVE_BLOCK_MAX_BYTES
@@ -331,11 +321,6 @@ pub fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     File::open(path.parent().ok_or("LAB_PATH")?)?.sync_all()?;
     Ok(())
 }
-fn private_directory(path: &Path) -> Result<()> {
-    fs::DirBuilder::new().mode(0o700).create(path)?;
-    File::open(path.parent().ok_or("LAB_PATH")?)?.sync_all()?;
-    Ok(())
-}
 fn check_run(run: &Path) -> Result<()> {
     if !run.is_absolute()
         || run.canonicalize()? != run
@@ -351,382 +336,9 @@ fn check_run(run: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn json_new(path: &Path, value: &Value) -> Result<()> {
-    write_new(path, &serde_json::to_vec_pretty(value)?)
-}
-
-#[cfg(target_os = "linux")]
-fn monotonic_ns() -> Result<u64> {
-    #[repr(C)]
-    struct Timespec {
-        seconds: std::ffi::c_long,
-        nanos: std::ffi::c_long,
-    }
-    unsafe extern "C" {
-        fn clock_gettime(clock: std::ffi::c_int, result: *mut Timespec) -> std::ffi::c_int;
-    }
-    let mut value = Timespec {
-        seconds: 0,
-        nanos: 0,
-    };
-    // SAFETY: value is an initialized Linux timespec, and Linux
-    // CLOCK_MONOTONIC=1 writes exactly one timespec through the valid pointer.
-    if unsafe { clock_gettime(1, &mut value) } != 0 || !(0..1_000_000_000).contains(&value.nanos) {
-        return Err("LAB_MONOTONIC_CLOCK".into());
-    }
-    u64::try_from(value.seconds)
-        .ok()
-        .and_then(|seconds| seconds.checked_mul(1_000_000_000))
-        .and_then(|seconds| seconds.checked_add(value.nanos as u64))
-        .ok_or_else(|| "LAB_MONOTONIC_CLOCK".into())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn monotonic_ns() -> Result<u64> {
-    Err("LAB_BENCHMARK_CLOCK_UNSUPPORTED".into())
-}
-
-fn benchmark_timings_path(directory: &Path) -> Result<PathBuf> {
-    let metadata = fs::symlink_metadata(directory)?;
-    if !directory.is_absolute()
-        || directory.canonicalize()? != directory
-        || !metadata.is_dir()
-        || metadata.permissions().mode() & 0o077 != 0
-    {
-        return Err("LAB_PRIVATE_TIMINGS_DIRECTORY".into());
-    }
-    let path = directory.join("generation-timings.json");
-    if fs::symlink_metadata(&path).is_ok() {
-        return Err("LAB_TIMINGS_ALREADY_EXISTS".into());
-    }
-    Ok(path)
-}
-
-fn timing_phase(start_ns: u64, end_ns: u64) -> Result<Value> {
-    let elapsed_ns = end_ns.checked_sub(start_ns).ok_or("LAB_MONOTONIC_CLOCK")?;
-    Ok(json!({"start_ns":start_ns,"end_ns":end_ns,"elapsed_ns":elapsed_ns}))
-}
-
-// Reserve the complete setup receiver range before exposing allocation addresses.
-// This purpose-tagged enrollment contains no historical wallet journal or locks.
-fn with_created_wallet<T>(
-    run: &Path,
-    plan: &WalletPlan,
-    network: &NetworkDescriptor,
-    work: impl FnOnce(&WalletSetup) -> Result<T>,
-) -> Result<T> {
-    let wallet = WalletSetup::create_with_receivers(
-        &run.join("wallets").join(&plan.name),
-        &run.join("keyrings").join(&plan.name),
-        network.network_id(),
-        network.base_profile_id(),
-        u16::try_from(plan.allocations_atomic.len().max(1))?,
-    )?;
-    work(&wallet)
-}
-
-/// Every key is fresh; operational wallet seeds are written only by age storage.
-pub fn generate(request: GenerationRequest) -> Result<Value> {
-    let run = &request.run_directory;
-    check_run(run)?;
-    request.plan.validate()?;
-    let plan = &request.plan;
-    if request.schema != "cec-lab-generation-request-v0"
-        || request.validators.len() != plan.validator_count
-    {
-        return Err("LAB_GENERATION_CONTRACT".into());
-    }
-    // Opt-in benchmark telemetry contains aggregate counts and phase clocks only.
-    // Reject an unsafe or already-used destination before provisioning fresh keys.
-    let timings_path = std::env::var_os("CEC_BENCH_TIMINGS_DIR")
-        .map(|directory| benchmark_timings_path(Path::new(&directory)))
-        .transpose()?;
-    let timestamp = || -> Result<u64> {
-        if timings_path.is_some() {
-            monotonic_ns()
-        } else {
-            Ok(0)
-        }
-    };
-    timestamp()?;
-    // Direct internal generation is also an active-reference entry point.
-    // Both artifact qualification and native known answers precede fresh keys.
-    profile_identity()?;
-    let initializer_threads = cec_wallet::current_proof_pool_threads();
-    require_initializer_pool_threads(plan.local.initializer_proof_threads, initializer_threads)?;
-    let crypto = NativeCrypto::checked_new()?;
-    let mut operators = BTreeSet::new();
-    let mut endpoints = BTreeSet::new();
-    let mut identities = Vec::new();
-    let mut members = Vec::new();
-    let mut resolved_validators = Vec::new();
-    let mut native_node_ids = BTreeSet::new();
-    let mut nonce = [0; 32];
-    OsRng
-        .try_fill_bytes(&mut nonce)
-        .map_err(|_| "LAB_ENTROPY")?;
-    let mut possession = Vec::new();
-    for validator in &request.validators {
-        if !identifier(&validator.operator_id)
-            || !operators.insert(validator.operator_id.clone())
-            || validator.engine_node_id.len() != 40
-            || !validator
-                .engine_node_id
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            || !native_node_ids.insert(validator.engine_node_id.clone())
-        {
-            return Err("LAB_VALIDATOR_IDENTITY".into());
-        }
-        for address in [
-            &validator.abci_listen_address,
-            &validator.api_listen_address,
-        ] {
-            let socket: std::net::SocketAddr = address.parse()?;
-            if !socket.ip().is_loopback()
-                || socket.port() == 0
-                || !endpoints.insert(address.clone())
-            {
-                return Err("LAB_LOOPBACK_ENDPOINT".into());
-            }
-        }
-        if !validator
-            .listen_multiaddress
-            .starts_with("/ip4/127.0.0.1/tcp/")
-        {
-            return Err("LAB_LOOPBACK_TRANSPORT".into());
-        }
-        let directory = run.join("validators").join(&validator.operator_id);
-        let identity = ProvisionedIdentity::provision(&directory.join("identity"))?;
-        let transport = Keypair::generate_ed25519();
-        write_new(
-            &directory.join("transport-key.bin"),
-            &transport.to_protobuf_encoding()?,
-        )?;
-        let peer = transport.public().to_peer_id().to_string();
-        let mut token = [0; 32];
-        OsRng
-            .try_fill_bytes(&mut token)
-            .map_err(|_| "LAB_ENTROPY")?;
-        write_new(
-            &directory.join("metrics-token"),
-            hex::encode(token).as_bytes(),
-        )?;
-        let comet = id(&validator.comet_public_key_hex)?;
-        members.push(
-            json!({"cec_public_key_hex":hex::encode(identity.public_key()),
-            "comet_public_key_hex":hex::encode(comet),"transport_peer_id":peer}),
-        );
-        resolved_validators.push(json!({"operator_id":validator.operator_id,
-            "cec_public_key_hex":hex::encode(identity.public_key()),"comet_public_key_hex":validator.comet_public_key_hex,
-            "libp2p_peer_id":peer,"listen_multiaddress":validator.listen_multiaddress,
-            "abci_listen_address":validator.abci_listen_address,"api_listen_address":validator.api_listen_address}));
-        possession.push(identity.prove_possession(nonce)?);
-        identities.push(identity);
-    }
-    let mut descriptor_value = json!({"schema_version":"cec-network-descriptor-v0","protocol_version":0,"epoch":0,
-        "network_nonce_hex":hex::encode(nonce),"mode":plan.mode,"profile_id_hex":hex::encode(cec_crypto::reference_profile_id()),
-        "roster":members,"fixed_fee_atomic":plan.fixed_fee_atomic,"consensus_limits":plan.consensus_limits});
-    if let Some(contract) = &plan.recovery_contract {
-        descriptor_value["schema_version"] =
-            json!(if contract == cec_ledger::RECOVERY_V2_CONTRACT {
-                "cec-network-descriptor-v2"
-            } else {
-                "cec-network-descriptor-v1"
-            });
-        descriptor_value["recovery_contract"] = json!(contract);
-    }
-    if let Some(contract) = &plan.swap_contract {
-        descriptor_value["schema_version"] = json!("cec-network-descriptor-v3");
-        descriptor_value["swap_contract"] = json!(contract);
-        descriptor_value["swap_fee_policy_id_hex"] = json!(plan.swap_fee_policy_id_hex);
-    }
-    #[cfg(feature = "pndr-local-network-candidate")]
-    if plan.pndr_local_authorization == Some(true) {
-        descriptor_value["schema_version"] = json!("cec-network-descriptor-pndr-public-v1");
-        descriptor_value["profile_id_hex"] =
-            json!(hex::encode(cec_crypto::pndr_public::descriptor_id()));
-        descriptor_value["base_profile_id_hex"] =
-            json!(hex::encode(cec_crypto::reference_profile_id()));
-    }
-    let descriptor = cj::encode(&descriptor_value)?;
-    let network = {
-        #[cfg(feature = "pndr-local-network-candidate")]
-        if plan.pndr_local_authorization == Some(true) {
-            NetworkDescriptor::parse_pndr_evaluation(&descriptor)?
-        } else {
-            NetworkDescriptor::parse(&descriptor)?
-        }
-        #[cfg(not(feature = "pndr-local-network-candidate"))]
-        NetworkDescriptor::parse(&descriptor)?
-    };
-    network.roster().verify_possession(nonce, &possession)?;
-    json_new(
-        &run.join("key-possession.json"),
-        &json!({"challenge_hex":hex::encode(nonce),
-        "signatures_hex":possession.iter().map(hex::encode).collect::<Vec<_>>()}),
-    )?;
-    private_directory(&run.join("wallets"))?;
-    private_directory(&run.join("keyrings"))?;
-    private_directory(&run.join("wallet-configs"))?;
-    private_directory(&run.join("public-history"))?;
-    let mut allocations = Vec::new();
-    let mut resolved_allocations = Vec::new();
-    let mut receiver_set = BTreeSet::new();
-    let wallet_creation_start_ns = timestamp()?;
-    for wallet_plan in &plan.wallets {
-        with_created_wallet(run, wallet_plan, &network, |wallet| {
-            for (index, encoded) in wallet_plan.allocations_atomic.iter().enumerate() {
-                let address = wallet.receiver_at(u16::try_from(index)?)?;
-                let receiver = decode_address(&address, &network.network_id())?;
-                let raw = hex::encode(receiver.to_raw_address_bytes());
-                if !receiver_set.insert(raw.clone()) {
-                    return Err("LAB_DUPLICATE_RECEIVER".into());
-                }
-                let value = cj::decimal_amount(encoded, i64::MAX as u64)?;
-                allocations.push(PaymentOutput::new(receiver, value));
-                resolved_allocations
-                    .push(json!({"recipient_receiver_hex":raw,"amount_atomic":encoded}));
-            }
-            Ok(())
-        })?;
-    }
-    let wallet_creation_end_ns = timestamp()?;
-    let genesis_funding_start_ns = timestamp()?;
-    let artifacts = generate_genesis(&crypto, &network, &allocations)?;
-    let ledger = {
-        #[cfg(feature = "pndr-local-network-candidate")]
-        if plan.pndr_local_authorization == Some(true) {
-            Ledger::initialize_pndr_evaluation(
-                &crypto,
-                &descriptor,
-                &artifacts.metadata,
-                &artifacts.bundles,
-            )?
-        } else {
-            Ledger::initialize(
-                &crypto,
-                &descriptor,
-                &artifacts.metadata,
-                &artifacts.bundles,
-            )?
-        }
-        #[cfg(not(feature = "pndr-local-network-candidate"))]
-        Ledger::initialize(
-            &crypto,
-            &descriptor,
-            &artifacts.metadata,
-            &artifacts.bundles,
-        )?
-    };
-    let genesis_funding_end_ns = timestamp()?;
-    let profile = ProfileArtifacts::embedded();
-    private_directory(&run.join("profile"))?;
-    for (name, bytes) in [
-        ("crypto-profile.json", profile.profile),
-        ("crypto-lock.json", profile.lock),
-        ("verification-key.bin", profile.verification_key),
-        ("Cargo.lock", profile.cargo_lock),
-    ] {
-        write_new(
-            &run.join("profile").join(name),
-            bytes.ok_or("LAB_PROFILE_MISSING")?,
-        )?;
-    }
-    write_new(&run.join("network-descriptor.json"), &descriptor)?;
-    write_new(&run.join("genesis-public.json"), &artifacts.metadata)?;
-    write_new(&run.join("genesis-bundles.bin"), &artifacts.bundles)?;
-    let wrapper = EngineAppState {
-        network_descriptor: descriptor,
-        crypto_profile_descriptor: profile.profile.ok_or("LAB_PROFILE_MISSING")?.to_vec(),
-        genesis_metadata: artifacts.metadata,
-        genesis_bundles: artifacts.bundles,
-        config_hash: ledger.context().config,
-    };
-    let app_state = wrapper.encode()?;
-    // JSON bytes become InitChain.app_state_bytes; decoded protobuf overhead is
-    // checked by the native inspection contract before services can start.
-    if app_state.len() > MAX_APP_STATE {
-        return Err("LAB_APP_STATE_LIMIT".into());
-    }
-    write_new(&run.join("app-state.json"), &app_state)?;
-    for (validator, identity) in request.validators.iter().zip(identities) {
-        let directory = run.join("validators").join(&validator.operator_id);
-        let writer = DurableWriter::create(
-            WriterConfig {
-                database: directory.join("cec-data"),
-                identity: directory.join("identity"),
-            },
-            identity,
-            ledger.clone(),
-            profile,
-        )?;
-        if writer.committed_head()?.state_hash != ledger.state_hash()
-            || writer.status()?.reserve_count != 0
-        {
-            return Err("LAB_INITIAL_DURABLE_STATE".into());
-        }
-    }
-    // This file intentionally remains private: it links genesis receiver bytes
-    // and individual amounts. Public exports contain only prescribed totals.
-    let resolved = json!({"schema_version":"cec-network-input-v0","mode":plan.mode,
-        "network_nonce_hex":hex::encode(nonce),"crypto_lock_path":run.join("profile/crypto-lock.json"),
-        "validators":resolved_validators,"genesis_allocations":resolved_allocations,
-        "fixed_fee_atomic":plan.fixed_fee_atomic,"consensus_limits":plan.consensus_limits,
-        "local":{"run_directory":run,"checkpoint_interval_ms":plan.local.checkpoint_interval_ms,
-        "proof_workers":plan.local.proof_workers,"verification_workers":plan.local.verification_workers,"load_profile_path":null}});
-    write_new(
-        &run.join("resolved-network-input.json"),
-        &cj::encode(&resolved)?,
-    )?;
-    let mut public = json!({"schema":"cec-lab-generated-v0","mode":plan.mode,"network_id_hex":hex::encode(ledger.context().network),
-        "config_hash_hex":hex::encode(ledger.context().config),"profile_id_hex":hex::encode(ledger.context().profile),
-        "genesis_hash_hex":hex::encode(ledger.genesis_hash()),"genesis_state_hash_hex":hex::encode(ledger.state_hash()),
-        "genesis_root_hex":hex::encode(ledger.root()),"issued_atomic":ledger.issued().to_string(),
-        "validators":resolved["validators"],"wallet_names":plan.wallets.iter().map(|w|&w.name).collect::<Vec<_>>(),
-        "chain_id":ledger.chain_id(),"tree_size":ledger.tree_size(),
-        "capacity":{
-            "initializer_proof_threads_requested":plan.local.initializer_proof_threads,
-            "initializer_proof_threads_actual":initializer_threads,
-            "certificate_max_bytes":Certificate::max_size(ledger.descriptor().roster())?,
-            "payment_bytes":network.payment_bytes(),
-            "swap_lock_bytes":cec_crypto::swap::SWAP_LOCK_BYTES,
-            "swaps_enabled":network.swaps_enabled(),
-            "quorum":network.roster().quorum(),
-            "genesis_bundle_bytes":cec_crypto::GENESIS_BYTES,
-            "app_state_bytes":app_state.len(),
-            "genesis_allocation_count":allocations.len(),
-            "wallet_count":plan.wallets.len(),
-            "max_wallets":MAX_WALLETS,"max_allocations":MAX_ALLOCATIONS}});
-    public["wallet_initialization"] =
-        json!("current purpose-tagged seed setup; explicit verified initialization required");
-    if plan.pndr_local_authorization == Some(true) {
-        public["pndr_local_authorization"] = json!(true);
-        public["base_profile_id_hex"] = json!(hex::encode(cec_crypto::reference_profile_id()));
-        public["payment_profile_id_hex"] = json!(hex::encode(network.profile_id()));
-        public["wallet_initialization"] =
-            json!("current purpose-tagged seed setup; explicit PNDR owner initialization required");
-    }
-    json_new(&run.join("generated-public.json"), &public)?;
-    if let Some(path) = timings_path {
-        json_new(
-            &path,
-            &json!({
-                "schema":"cec-lab-generation-timings-v1",
-                "clock":"CLOCK_MONOTONIC",
-                "initializer_proof_threads_requested":plan.local.initializer_proof_threads,
-                "initializer_proof_threads_actual":initializer_threads,
-                "wallet_count":plan.wallets.len(),
-                "allocation_count":allocations.len(),
-                "wallet_creation":timing_phase(wallet_creation_start_ns, wallet_creation_end_ns)?,
-                "genesis_funding":timing_phase(genesis_funding_start_ns, genesis_funding_end_ns)?,
-                "genesis_scan":null,
-                "genesis_scan_pending":true,
-                "genesis_scan_scope":"direct current initialization after native genesis assembly"
-            }),
-        )?;
-    }
-    Ok(public)
+/// The owner-runtime wallet setup remains an explicit S06 port boundary.
+pub fn generate(_request: GenerationRequest) -> Result<Value> {
+    Err("LAB_NAM_WALLET_PORT_REQUIRED_S06".into())
 }
 
 /// Public-only validation; it neither opens a validator DB nor reconstructs
@@ -807,7 +419,7 @@ fn replay_summary(history: &VerifiedReplay) -> Value {
     let ledger = history.ledger();
     json!({"status":"VERIFIED_SIGNED_FULL_REPLAY","height":ledger.height(),"state_hash_hex":hex::encode(ledger.state_hash()),
         "root_hex":hex::encode(ledger.root()),"tree_size":ledger.tree_size(),"spent_count":ledger.spends().len(),
-        "issued_atomic":ledger.issued().to_string(),"burned_atomic":ledger.burned().to_string(),
+        "issued_atomic":ledger.issued().to_string(),"collected_fees_atomic":ledger.collected_fees().to_string(),
         "native_tip_hex":hex::encode(history.native_tip()),"verified_blocks":history.blocks().len(),
         "engine_genesis_sha256":hex::encode(history.engine_genesis_sha256())})
 }
@@ -1020,7 +632,8 @@ pub fn replay_identity(run: &Path, blocks: &Path, height: u64) -> Result<Value> 
         // Positions come from the same authenticated deterministic replay as
         // the accepted IDs. Consumers must still distinguish a finalized H
         // from an effect present only in its consumed follow-on block H+1.
-        result["accepted_ordinary_effects"] = json!(
+        result["accepted_ordinary_effects"] =
+            json!(
             ledger.applied().iter().map(|(transaction, (height, index))| {
                 json!({"transaction":hex::encode(transaction),"height":height,"index":index})
             }).collect::<Vec<_>>()
@@ -1409,60 +1022,6 @@ mod tests {
         );
         plan.local.native_block_max_bytes = 262_144;
         assert!(plan.validate().is_ok());
-    }
-
-    #[test]
-    fn benchmark_timing_phase_preserves_exact_ns_and_rejects_rewind() {
-        assert_eq!(
-            timing_phase(10, 21).unwrap(),
-            json!({"start_ns":10,"end_ns":21,"elapsed_ns":11})
-        );
-        assert_eq!(
-            timing_phase(21, 10).unwrap_err().to_string(),
-            "LAB_MONOTONIC_CLOCK"
-        );
-    }
-
-    #[test]
-    fn benchmark_timing_destination_is_private_and_never_overwritten() {
-        let directory = std::env::temp_dir().join(format!(
-            "cec-lab-timing-test-{}-{}",
-            std::process::id(),
-            OsRng.next_u64()
-        ));
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&directory)
-            .unwrap();
-        let directory = directory.canonicalize().unwrap();
-        let path = benchmark_timings_path(&directory).unwrap();
-        write_new(&path, b"{}").unwrap();
-        assert_eq!(
-            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        assert_eq!(
-            benchmark_timings_path(&directory).unwrap_err().to_string(),
-            "LAB_TIMINGS_ALREADY_EXISTS"
-        );
-        assert!(write_new(&path, b"replacement").is_err());
-        assert_eq!(fs::read(&path).unwrap(), b"{}");
-        fs::remove_file(&path).unwrap();
-        fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(
-            benchmark_timings_path(&directory).unwrap_err().to_string(),
-            "LAB_PRIVATE_TIMINGS_DIRECTORY"
-        );
-        fs::remove_dir(&directory).unwrap();
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn benchmark_clock_reads_monotonic_nanoseconds() {
-        let first = monotonic_ns().unwrap();
-        let second = monotonic_ns().unwrap();
-        assert!(second >= first);
-        assert!(first > 0);
     }
 }
 

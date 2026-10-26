@@ -51,14 +51,12 @@ pub struct MonetaryAudit {
     pub checkpoint_tree_size: u64,
     pub checkpoint_spent_nullifiers: usize,
     pub issued_atomic: String,
-    pub checkpoint_burned_atomic: String,
-    pub conditional_value_at_checkpoint_atomic: String,
+    pub collected_fees_atomic: String,
     pub supplied_receipt_artifacts: usize,
     pub unique_supplied_final_receipts: usize,
     pub supplied_already_checkpointed_receipts: usize,
     pub known_uncheckpointed_final_receipts: usize,
     pub known_pending_fee_atomic: String,
-    pub conditional_value_after_known_pending_atomic: String,
     pub receipts: Vec<ReceiptAccounting>,
     pub receipt_set_scope: &'static str,
     pub global_final_receipt_census: &'static str,
@@ -90,19 +88,22 @@ pub fn audit_known_final_receipts(
     let mut observed = BTreeMap::<Id, ReceiptAccounting>::new();
     let mut pending_nullifiers = BTreeSet::new();
     let mut pending_fees = 0u128;
+    let mut pending_outputs = 0u64;
     let mut checkpointed = 0usize;
     let mut pending = 0usize;
     for bytes in receipts {
-        let receipt = Receipt::decode(
+        let receipt = Receipt::decode_selected(
             bytes,
             &ledger.context(),
             ledger.descriptor().roster(),
             ledger.descriptor().limits().max_transaction_bytes,
+            ledger.descriptor().receipt_profile(),
         )?;
         // Certificate quorums never replace monetary or authorization checks.
-        let payment = crypto.verify_payment(
+        let payment = crypto.verify_nam_payment(
             receipt.payment,
-            &ledger.payment_context(),
+            ledger.descriptor().nam_context(),
+            ledger.descriptor().nam_artifacts(),
             ledger.accepted_roots(),
         )?;
         let id = *payment.tx_id();
@@ -129,6 +130,12 @@ pub fn audit_known_final_receipts(
             pending_fees = pending_fees
                 .checked_add(u128::from(payment.fee()))
                 .ok_or(AuditError::Accounting)?;
+            pending_outputs = pending_outputs
+                .checked_add(
+                    u64::try_from(payment.commitments().len())
+                        .map_err(|_| AuditError::Accounting)?,
+                )
+                .ok_or(AuditError::Accounting)?;
             pending += 1;
         }
         observed.insert(
@@ -141,23 +148,15 @@ pub fn audit_known_final_receipts(
             },
         );
     }
-    let pending_leaves = u64::try_from(pending)
-        .ok()
-        .and_then(|count| count.checked_mul(2))
-        .and_then(|count| count.checked_add(ledger.tree_size()))
+    let pending_leaves = ledger
+        .tree_size()
+        .checked_add(pending_outputs)
         .ok_or(AuditError::Accounting)?;
     if pending_leaves > TREE_CAPACITY {
         return Err(AuditError::Accounting);
     }
-    let at_checkpoint = ledger
-        .issued()
-        .checked_sub(ledger.burned())
-        .ok_or(AuditError::Accounting)?;
-    let after_known_pending = at_checkpoint
-        .checked_sub(pending_fees)
-        .ok_or(AuditError::Accounting)?;
     Ok(MonetaryAudit {
-        schema: "cec-conditional-monetary-audit-v0",
+        schema: "cec-nam-monetary-audit-v1",
         status: "VERIFIED_SIGNED_CHECKPOINT_AND_SUPPLIED_FINAL_RECEIPTS",
         mode: match ledger.descriptor().mode() {
             Mode::Cec => "cec",
@@ -171,18 +170,16 @@ pub fn audit_known_final_receipts(
         checkpoint_tree_size: ledger.tree_size(),
         checkpoint_spent_nullifiers: ledger.spends().len(),
         issued_atomic: ledger.issued().to_string(),
-        checkpoint_burned_atomic: ledger.burned().to_string(),
-        conditional_value_at_checkpoint_atomic: at_checkpoint.to_string(),
+        collected_fees_atomic: ledger.collected_fees().to_string(),
         supplied_receipt_artifacts: receipts.len(),
         unique_supplied_final_receipts: observed.len(),
         supplied_already_checkpointed_receipts: checkpointed,
         known_uncheckpointed_final_receipts: pending,
         known_pending_fee_atomic: pending_fees.to_string(),
-        conditional_value_after_known_pending_atomic: after_known_pending.to_string(),
         receipts: observed.into_values().collect(),
         receipt_set_scope: "Only the explicitly supplied retained receipt artifacts; counts are relative to the selected checkpoint.",
         global_final_receipt_census: "NOT_ESTABLISHED; withheld or unprovided final receipts may exist.",
-        supply_condition: "Hidden-value conservation relies on the specified native proof relation and its soundness. Public counters alone do not prove absence of hidden inflation.",
-        effects: "Known pending fees are reported separately and have not been added to checkpoint-burned totals. This read-only audit neither signs nor changes state or wallet locks.",
+        supply_condition: "Issued CEC includes notes and conserved protocol fee holdings. Pending fees remain in their existing notes until finalized settlement. Hidden-value conservation relies on the NAM proof relation; public counters alone do not prove absence of inflation.",
+        effects: "Known pending fees are reported separately and have not been credited to finalized fee holdings. This read-only audit neither signs nor changes state or wallet locks.",
     })
 }

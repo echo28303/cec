@@ -593,6 +593,7 @@ dependencies = [
  "cec-core",
  "cec-crypto",
  "cec-ledger",
+ "cec-nam",
  "cec-store",
  "hex",
  "prost 0.13.5",
@@ -624,6 +625,7 @@ dependencies = [
 name = "cec-core"
 version = "0.1.0"
 dependencies = [
+ "cec-nam",
  "ed25519-dalek",
  "hex",
  "im",
@@ -638,6 +640,7 @@ dependencies = [
 name = "cec-crypto"
 version = "0.1.0"
 dependencies = [
+ "cec-nam",
  "hex",
  "incrementalmerkletree",
  "nonempty",
@@ -676,6 +679,7 @@ version = "0.1.0"
 dependencies = [
  "cec-core",
  "cec-crypto",
+ "cec-nam",
  "ed25519-dalek",
  "hex",
  "im",
@@ -720,6 +724,7 @@ dependencies = [
  "cec-core",
  "cec-crypto",
  "cec-ledger",
+ "cec-nam",
  "cec-network",
  "cec-store",
  "cec-wallet",
@@ -743,6 +748,7 @@ dependencies = [
  "cec-core",
  "cec-crypto",
  "cec-ledger",
+ "cec-nam",
  "ed25519-dalek",
  "hex",
  "im",

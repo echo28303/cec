@@ -1564,33 +1564,18 @@ fn legacy_default_privacy_guards(
     primary: &mut Receiver,
     change_nf: [u8; 32],
 ) -> Check {
-    let engine: cec_abci::genesis::EngineAppState = cec_abci::genesis::EngineAppState::decode(
-        &f.raw("app-state.json")?,
-        cec_crypto::ProfileArtifacts::embedded()
-            .profile
-            .ok_or("DEFAULT_BASE_PROFILE")?,
-        cec_abci::genesis::GenesisLimits {
-            app_state_bytes: 32 * 1024 * 1024,
-            descriptor_bytes: 1024 * 1024,
-            metadata_bytes: 16 * 1024 * 1024,
-            bundle_bytes: 32 * 1024 * 1024,
-        },
-    )
-    .map_err(|_| "DEFAULT_APP_STATE")?;
     need(
-        cec_ledger::NetworkDescriptor::parse(&engine.network_descriptor).is_err()
-            && !f.genesis.ledger().descriptor().network_admission_allowed(),
-        "CURRENT_ADMISSION_DISABLED",
-    )?;
-    need(
-        cec_ledger::Ledger::initialize(
-            &f.genesis.crypto(),
-            &engine.network_descriptor,
-            &engine.genesis_metadata,
-            &engine.genesis_bundles,
+        cec_abci::genesis::EngineAppState::decode(
+            &f.raw("app-state.json")?,
+            cec_abci::genesis::GenesisLimits {
+                app_state_bytes: 32 * 1024 * 1024,
+                descriptor_bytes: 1024 * 1024,
+                genesis_bytes: 32 * 1024 * 1024,
+            },
         )
-        .is_err(),
-        "LEGACY_LOADER_REFUSES_CANDIDATE",
+        .is_err()
+            && !f.genesis.ledger().descriptor().network_admission_allowed(),
+        "PRE_NAM_APP_STATE_REFUSED_AND_CURRENT_ADMISSION_DISABLED",
     )?;
     for operation in [
         "pndr_import",

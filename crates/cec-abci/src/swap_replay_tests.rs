@@ -140,6 +140,7 @@ fn genuine_signed_swap_full_paged_suffix_and_cache_reconstruction() {
     assert_eq!(
         reopened.block_context(),
         cec_core::block_context::BlockContext {
+            engine_hash: None,
             height: 3,
             time: oracle.consensus_time()
         }
@@ -545,7 +546,7 @@ fn retained_native_full_oracle_paged_prefix_suffix_time_and_effects_join() {
         .cec18_required("CEC18_DESCRIPTOR_ENCODING");
     for (field, oracle_field) in [
         ("issued", "issued_atomic"),
-        ("burned", "burned_atomic"),
+        ("fees", "collected_fees_atomic"),
         ("spent_count", "spent_count"),
     ] {
         assert!(

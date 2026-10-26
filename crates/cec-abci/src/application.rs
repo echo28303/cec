@@ -118,16 +118,26 @@ fn reject_or_stop(error: &LedgerError) {
 }
 
 // The ABCI request timestamp is authenticated by CometBFT proposal/finalize
-// processing. Legacy descriptors deliberately retain height-only semantics.
+// processing. Current monetary finalization also binds the engine block hash;
+// provisional PrepareProposal has no engine hash yet.
 fn block_context(
     ledger: &Ledger,
     height: u64,
     time: Option<&tendermint_proto::google::protobuf::Timestamp>,
+    engine_hash: Option<Id>,
 ) -> Result<BlockContext, &'static str> {
+    if engine_hash == Some([0; 32]) {
+        return Err("ENGINE_BLOCK_HASH_INVALID");
+    }
     if !ledger.descriptor().swaps_enabled() {
-        return Ok(BlockContext { height, time: None });
+        return Ok(BlockContext {
+            engine_hash,
+            height,
+            time: None,
+        });
     }
     Ok(BlockContext {
+        engine_hash,
         height,
         time: Some(consensus_time(time)?),
     })
@@ -327,6 +337,7 @@ impl Application for CecApplication {
             &snapshot,
             request.height as u64,
             request.time.as_ref(),
+            None,
         ));
         crate::callback_metrics::native_prepare_limit(request.max_tx_bytes);
         let limits = snapshot.descriptor().limits();
@@ -489,7 +500,14 @@ impl Application for CecApplication {
         let snapshot = self.snapshot();
         let valid = match u64::try_from(request.height) {
             Ok(height) => {
-                let Ok(context) = block_context(&snapshot, height, request.time.as_ref()) else {
+                let Ok(engine_hash) = Id::try_from(request.hash.as_ref()) else {
+                    return ResponseProcessProposal {
+                        status: response_process_proposal::ProposalStatus::Reject as i32,
+                    };
+                };
+                let Ok(context) =
+                    block_context(&snapshot, height, request.time.as_ref(), Some(engine_hash))
+                else {
                     return ResponseProcessProposal {
                         status: response_process_proposal::ProposalStatus::Reject as i32,
                     };
@@ -541,7 +559,6 @@ impl Application for CecApplication {
         let _span = crate::callback_metrics::Span::new(4);
         let height = require(u64::try_from(request.height));
         let snapshot = self.snapshot();
-        let context = require(block_context(&snapshot, height, request.time.as_ref()));
         let block_hash: Id = require(
             request
                 .hash
@@ -549,6 +566,12 @@ impl Application for CecApplication {
                 .try_into()
                 .map_err(|_| "invalid native block hash"),
         );
+        let context = require(block_context(
+            &snapshot,
+            height,
+            request.time.as_ref(),
+            Some(block_hash),
+        ));
         // Durable replay/conflict semantics precede any in-memory reuse. The
         // parent may already have advanced after an exact repeated FinalizeBlock.
         let existing = require(self.writer.checkpoint_record(height));
@@ -635,7 +658,7 @@ impl Application for CecApplication {
             "config_hash":hex::encode(snapshot.context().config),"height":snapshot.height(),
             "state_hash":hex::encode(snapshot.state_hash()),"root":hex::encode(snapshot.root()),
             "tree_size":snapshot.tree_size(),"spent_count":snapshot.spends().len(),
-            "issued_atomic":snapshot.issued().to_string(),"burned_atomic":snapshot.burned().to_string(),
+            "issued_atomic":snapshot.issued().to_string(),"collected_fees_atomic":snapshot.collected_fees().to_string(),
         })));
         ResponseQuery {
             value: value.into(),

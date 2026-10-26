@@ -1,4 +1,4 @@
-//! Inactive protected joint selection boundary. Not included by production lib.rs.
+//! Protected joint selection boundary for complete current public replay.
 //!
 //! Decoded records and object hashes are data, never VerifiedReplay authority.
 //! The crate-private replay factory consumes only incremental::CompletedReplay;
@@ -41,8 +41,10 @@ const JOINT: &[u8] = b"CEC-WALLET-JOINT-HEAD-v2\n";
 const NOFOLLOW: i32 = 0x20000; // Linux O_NOFOLLOW; other platforms fail closed.
 const DIRECTORY: i32 = 0x10000;
 const MAX_HEAD: usize = 4096;
-const MAX_RECORD: usize = 1024 * 1024;
-const MAX_DESCRIPTOR: usize = 128 * 1024;
+// The descriptor includes hex-encoded complete current genesis. A replay record
+// encodes that descriptor as a JSON byte array (at most four bytes per byte).
+const MAX_DESCRIPTOR: usize = 2 * cec_nam::genesis::MAX_ARTIFACT_BYTES + 128 * 1024;
+const MAX_RECORD: usize = 4 * MAX_DESCRIPTOR + 64 * 1024;
 const MAX_CLOSURE: usize = 256 * 1024;
 const MAX_OBJECT: u64 = 65 * 1024 * 1024;
 const MAX_CLOSURE_OBJECTS: usize = 4096;
@@ -128,22 +130,16 @@ struct StateRoot {
 // Complete common-ledger indexes plus witness tree and retained block evidence.
 // The full canonical PagedStateDescriptor is the authoritative metadata binding;
 // these rows must be derived by the sealed adapter, never caller assertions.
-const NAMESPACES: &[&str] = &[
-    "commitment_tree",
-    "spends",
-    "applied",
-    "sealed",
-    "seals",
-    "controls",
-    "root_membership",
-    "commitments",
-    "root_history",
-    "payments",
-    "seal_payments",
-    "unresolved_seals_by_nf",
-    "unresolved_seals",
-    "block_evidence",
-];
+fn namespaces() -> Vec<&'static str> {
+    std::iter::once("commitment_tree")
+        .chain(
+            cec_ledger::paged_state::PagedStateDescriptor::index_names()
+                .iter()
+                .copied(),
+        )
+        .chain(std::iter::once("block_evidence"))
+        .collect()
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -176,7 +172,7 @@ struct ReplayRecord {
 }
 impl ReplayRecord {
     fn validate(&self) -> Result<()> {
-        if self.version != 2
+        if self.version != 3
             || self.height > i64::MAX as u64
             || self.chain_id.is_empty()
             || self.chain_id.len() > 128
@@ -189,11 +185,11 @@ impl ReplayRecord {
             || (self.public_kind == 2
                 && (self.block_evidence_descriptor.is_empty()
                     || self.closure != self.paged_descriptor_sha))
-            || self.state_roots.len() != NAMESPACES.len()
+            || self.state_roots.len() != namespaces().len()
             || self
                 .state_roots
                 .iter()
-                .zip(NAMESPACES)
+                .zip(namespaces().iter())
                 .any(|(r, n)| r.namespace != *n)
             || (self.height > 0
                 && (self.native_part_set_total == 0
@@ -224,6 +220,10 @@ impl ReplayRecord {
             {
                 return Err(Error::Codec);
             }
+            let expected_block = (self.height > 0).then_some(self.native_block_hash);
+            if descriptor.block_context().engine_hash != expected_block {
+                return Err(Error::Codec);
+            }
             if descriptor.swap_root().is_some() && self.height > 0 {
                 let time = descriptor.block_context().time.ok_or(Error::Codec)?;
                 if time.seconds != self.header_time_seconds || time.nanos != self.header_time_nanos
@@ -239,6 +239,9 @@ impl ReplayRecord {
                     .map(|root| (root.commitment(), root.count())),
             );
             roots.push((evidence.commitment(), evidence.count()));
+            if self.state_roots.len() != roots.len() {
+                return Err(Error::Codec);
+            }
             if self
                 .state_roots
                 .iter()
@@ -1510,6 +1513,11 @@ impl OpenedJointHead {
             root: descriptor.root(),
             count: descriptor.tree_size(),
         }];
+        if cec_ledger::paged_state::PagedStateDescriptor::index_names().len()
+            != descriptor.index_roots().len()
+        {
+            return Err(Error::Corrupt);
+        }
         for (name, root) in cec_ledger::paged_state::PagedStateDescriptor::index_names()
             .iter()
             .zip(descriptor.index_roots())
@@ -1526,7 +1534,7 @@ impl OpenedJointHead {
             count: evidence.count(),
         });
         let record = ReplayRecord {
-            version: 2,
+            version: 3,
             context,
             wallet: self.expected_wallet,
             height: prefix.height(),
@@ -2373,7 +2381,7 @@ fn decode_selection(bytes: &[u8], context: &Context, wallet: Hash) -> Result<Sel
     }
     // Record loaded and validated from its exact immutable hash by open().
     let placeholder = ReplayRecord {
-        version: 2,
+        version: 3,
         context: context.clone(),
         wallet,
         height: 0,
@@ -2806,7 +2814,7 @@ mod tests {
         let objects = vec![format!("fixture-only-public-state-{height}").into_bytes()];
         let closure = closure(opened, &objects);
         let record = ReplayRecord {
-            version: 2,
+            version: 3,
             context: opened.expected_context.clone(),
             wallet: opened.expected_wallet,
             height,
@@ -2827,7 +2835,7 @@ mod tests {
             recovery_global_digest: [14; 32],
             paged_descriptor: br#"{"fixture_only":true}"#.to_vec(),
             paged_descriptor_sha: hash(br#"{"fixture_only":true}"#),
-            state_roots: NAMESPACES
+            state_roots: namespaces()
                 .iter()
                 .map(|n| StateRoot {
                     namespace: n.to_string(),
@@ -3351,7 +3359,7 @@ mod tests {
             root: tree_root,
             count: 0,
         }];
-        for name in &NAMESPACES[1..] {
+        for name in &namespaces()[1..] {
             let count = match *name {
                 "root_membership" => 1,
                 "root_history" => 4,
@@ -3393,13 +3401,14 @@ mod tests {
             }
         }
         record.paged_descriptor = cec_core::cj::encode(&serde_json::json!({
-            "schema":"cec-paged-ledger-v4",
+            "schema":"cec-paged-ledger-nam-v1","nam_genesis":hex::encode(b"NAMI1-synthetic-structural-only"),
             "context":{"network":hex::encode(record.context.network),"config":hex::encode(record.context.config),"profile":hex::encode(record.context.profile)},
             "genesis":hex::encode(record.context.genesis),"height":3,"root":hex::encode(tree_root),
             "tree_size":0,"history":hex::encode([0;32]),"state_hash":hex::encode(record.app_hash),
-            "issued":"0","burned":"0","spent_count":0,"applied_count":0,"root_count":4,
+            "issued":"0","fees":"0","fee_digest":hex::encode(cec_ledger::empty_fee_digest()),"spent_count":0,"applied_count":0,"root_count":4,
             "ordinary_outcomes":0,"sealed_count":0,"seal_count":0,"control_count":0,"genesis_leaves":0,
-            "recovery_digest":hex::encode(record.recovery_global_digest),"tree":hex::encode(tree.encode()),"indexes":indexes
+            "recovery_digest":hex::encode(record.recovery_global_digest),"tree":hex::encode(tree.encode()),"indexes":indexes,
+            "block_context":{"height":3,"time":null,"engine_hash":record.native_block_hash}
         })).unwrap();
         record.paged_descriptor_sha = hash(&record.paged_descriptor);
         record.public_kind = 2;
@@ -3571,5 +3580,33 @@ mod tests {
             opened.retained_private_backup(selected),
             Err(Error::Permissions)
         );
+    }
+
+    #[test]
+    fn current_replay_binds_every_fee_and_commitment_membership_root() {
+        let fixture = Fixture::new();
+        let opened = initialized_rooted_backup_fixture(&fixture);
+        let Selected::Joint(_, record) = &opened.selected else {
+            unreachable!()
+        };
+        let names = namespaces();
+        assert_eq!(names.len(), record.state_roots.len());
+        assert_eq!(
+            names.len(),
+            2 + cec_ledger::paged_state::PagedStateDescriptor::index_names().len()
+        );
+        for namespace in ["fee_holdings", "commitment_membership"] {
+            let position = names.iter().position(|name| *name == namespace).unwrap();
+            let mut altered = record.clone();
+            altered.state_roots[position].root[0] ^= 1;
+            assert_eq!(altered.validate(), Err(Error::Codec));
+            let mut missing = record.clone();
+            missing.state_roots.remove(position);
+            assert_eq!(missing.validate(), Err(Error::Codec));
+        }
+        let mut predecessor = record.clone();
+        predecessor.version = 2;
+        assert_eq!(predecessor.validate(), Err(Error::Codec));
+        assert!(MAX_RECORD as u64 <= MAX_OBJECT);
     }
 }

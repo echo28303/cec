@@ -438,7 +438,7 @@ pub(super) fn ordinary_case(assembly_late: bool, other_driver: bool) {
     need(
         protected_public.applied().contains_key(&parent)
             && !protected_public.applied().contains_key(&child)
-            && protected_public.burned() == 1
+            && protected_public.collected_fees() == 1
             && protected_public.ordinary_outcome_count() == 1
             && protected_public.committed_payments().len() == 1
             && real
@@ -561,7 +561,7 @@ pub(super) fn ordinary_case(assembly_late: bool, other_driver: bool) {
     );
     let final_replay = full(&p, &g, 6);
     need(
-        final_replay.ledger().burned() == 1
+        final_replay.ledger().collected_fees() == 1
             && final_replay.ledger().ordinary_outcome_count() == 1
             && final_replay.ledger().committed_payments().len() == 1,
         "T13_ONE_ACTUAL_ORDINARY_FEE",
@@ -844,7 +844,7 @@ fn contradiction_negative(
     compare_authenticated_prefix_with_guard(p, g, &final_replay, Some(tx));
     need(
         final_replay.ledger().state_hash() == replay.ledger().state_hash()
-            && final_replay.ledger().burned() == 1
+            && final_replay.ledger().collected_fees() == 1
             && final_replay.ledger().applied().get(&tx).is_none(),
         "T13_IMPOSSIBLE_EVIDENCE_HAS_NO_MONETARY_EFFECT",
     );

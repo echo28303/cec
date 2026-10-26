@@ -16,6 +16,8 @@ pub const TAGS: &[&str] = &[
     #[cfg(feature = "pndr-ledger-candidate")]
     "PNDR-PUBLIC-TXID-v1",
     "HISTORY",
+    "NAM-HISTORY",
+    "NAM-STATE-v1",
     "STATE",
     "KEY-POSSESSION",
     "SWAP-CONTROL-v1",

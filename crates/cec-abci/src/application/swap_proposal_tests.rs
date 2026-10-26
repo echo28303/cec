@@ -6,6 +6,7 @@ use cec_core::swap::Control;
 use std::{fs, path::PathBuf};
 fn block(height: u64, seconds: i64) -> BlockContext {
     BlockContext {
+        engine_hash: None,
         height,
         time: Some(ConsensusTime {
             seconds,
@@ -107,7 +108,7 @@ fn genuine_swap_prepare_proposal_scope_capacity_and_completion_priority() {
     active.activate(&p).unwrap();
     assert_eq!(active.reserved_swap_leaves(), 2);
     assert_eq!(active.tree_size(), sealed.tree_size());
-    assert_eq!(active.burned(), 1);
+    assert_eq!(active.collected_fees(), 1);
     let claim = read("claim.bin");
     let other = read("seal-other.bin");
     assert!(
@@ -133,7 +134,7 @@ fn genuine_swap_prepare_proposal_scope_capacity_and_completion_priority() {
     active.activate(&p).unwrap();
     assert_eq!(active.reserved_swap_leaves(), 0);
     assert_eq!(active.tree_size(), genesis.tree_size() + 2);
-    assert_eq!(active.burned(), 1);
+    assert_eq!(active.collected_fees(), 1);
     // Lock authority never accepts the seal alias as an alternative release ID.
     let record = active.committed_swap_releases().next().unwrap();
     let alias = Control::Claim {
@@ -171,12 +172,7 @@ fn genuine_swap_prepare_proposal_scope_capacity_and_completion_priority() {
     };
     let state = crate::genesis::EngineAppState {
         network_descriptor: genesis.descriptor().bytes().to_vec(),
-        crypto_profile_descriptor: cec_crypto::ProfileArtifacts::embedded()
-            .profile
-            .unwrap()
-            .to_vec(),
-        genesis_metadata: genesis.genesis_artifacts().metadata.clone(),
-        genesis_bundles: genesis.genesis_artifacts().bundles.clone(),
+        nam_genesis: genesis.descriptor().nam_genesis().bytes().to_vec(),
         config_hash: genesis.context().config,
     };
     store("app-state.json", &state.encode().unwrap());
@@ -236,6 +232,7 @@ fn genuine_swap_check_tx_claim_bursts_deadline_and_cache_isolation() {
         .unwrap();
     let lock_id = record.lock_id;
     let context = |height, seconds, nanos| BlockContext {
+        engine_hash: None,
         height,
         time: Some(ConsensusTime { seconds, nanos }),
     };

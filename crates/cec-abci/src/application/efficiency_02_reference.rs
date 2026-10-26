@@ -16,6 +16,7 @@ impl CecApplication {
             &snapshot,
             request.height as u64,
             request.time.as_ref(),
+            None,
         ));
         crate::callback_metrics::native_prepare_limit(request.max_tx_bytes);
         let limits = snapshot.descriptor().limits();

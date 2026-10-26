@@ -58,11 +58,13 @@ fn reachable_v1_two_publish_two_recover_split_stays_stalled_after_healing_and_re
     assert_eq!(roster.faults(), 1);
     let original = PaymentFacts {
         tx: [91; 32],
-        nullifiers: [[101; 32], [102; 32]],
+        nullifiers: vec![[101; 32], [102; 32]],
+        output_count: 2,
     };
     let recovery = PaymentFacts {
         tx: [92; 32],
-        nullifiers: original.nullifiers,
+        nullifiers: original.nullifiers.clone(),
+        output_count: 2,
     };
     let mut states = (0..roster.len())
         .map(|_| {
@@ -76,7 +78,7 @@ fn reachable_v1_two_publish_two_recover_split_stays_stalled_after_healing_and_re
     // In particular validator 2 reserves P before choosing overlapping R.
     let mut reserve_votes = Vec::new();
     for signer in 0..roster.quorum() {
-        assert_eq!(states[signer].reserve(original), Ok(Outcome::NewIntent));
+        assert_eq!(states[signer].reserve(&original), Ok(Outcome::NewIntent));
         reserve_votes.push(admitted_vote(
             &context,
             &roster,
@@ -105,12 +107,12 @@ fn reachable_v1_two_publish_two_recover_split_stays_stalled_after_healing_and_re
     for signer in 0..roster.len() {
         let phase = if signer < 2 {
             assert_eq!(
-                states[signer].publish(original, &reserve_certificate),
+                states[signer].publish(&original, &reserve_certificate),
                 Ok(Outcome::NewIntent)
             );
             Phase::Publish
         } else {
-            assert_eq!(states[signer].recover(recovery), Ok(Outcome::NewIntent));
+            assert_eq!(states[signer].recover(&recovery), Ok(Outcome::NewIntent));
             Phase::Recover
         };
         let vote = admitted_vote(
@@ -151,11 +153,11 @@ fn reachable_v1_two_publish_two_recover_split_stays_stalled_after_healing_and_re
                 let before = states[signer].clone();
                 if signer < 2 {
                     assert_eq!(
-                        states[signer].publish(original, &reserve_certificate),
+                        states[signer].publish(&original, &reserve_certificate),
                         Ok(Outcome::ExistingIntent)
                     );
                     assert_eq!(
-                        states[signer].recover(recovery),
+                        states[signer].recover(&recovery),
                         Err(Error::RecoveryGuarded)
                     );
                     assert!(!states[signer].signing_permitted(Phase::Recover, recovery.tx));
@@ -173,16 +175,16 @@ fn reachable_v1_two_publish_two_recover_split_stays_stalled_after_healing_and_re
                     );
                 } else {
                     assert_eq!(
-                        states[signer].recover(recovery),
+                        states[signer].recover(&recovery),
                         Ok(Outcome::ExistingIntent)
                     );
                     assert_eq!(
-                        states[signer].publish(original, &reserve_certificate),
+                        states[signer].publish(&original, &reserve_certificate),
                         Err(Error::CertifiedConflict)
                     );
                     assert!(!states[signer].signing_permitted(Phase::Publish, original.tx));
                     assert_eq!(
-                        states[signer].reserve(original),
+                        states[signer].reserve(&original),
                         Err(Error::CertifiedConflict)
                     );
                     assert_eq!(

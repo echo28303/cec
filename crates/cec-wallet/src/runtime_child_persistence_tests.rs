@@ -610,7 +610,8 @@ fn compare(p: &Plan, g: &ApplicationGenesis) {
         "CHILD_DESCRIPTOR_CODEC",
     );
     need(
-        encoded["issued"] == l.issued().to_string() && encoded["burned"] == l.burned().to_string(),
+        encoded["issued"] == l.issued().to_string()
+            && encoded["fees"] == l.collected_fees().to_string(),
         "CHILD_SUPPLY_FEE_MISMATCH",
     );
     let m = checked(s.metadata(), "CHILD_METADATA");

@@ -7,18 +7,19 @@
 use crate::{
     Error, Id, Result,
     certificate::{Certificate, Roster},
+    protocol::MAX_INPUT_NULLIFIERS,
     wire::{Context, HEADER_SIZE, Phase, Reader, hash, put_bytes},
 };
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
-pub const ENTRY_PREFIX: &[u8] = b"CEC-RCV2-ENTRY-v1\0";
-pub const SEAL_ID_PREFIX: &[u8] = b"CEC-RCV2-SEAL-v1\0";
-pub const RESOLVE_ID_PREFIX: &[u8] = b"CEC-RCV2-RESOLVE-v1\0";
-pub const REPORT_PREFIX: &[u8] = b"CEC-RCV2-REPORT-v1\0";
-pub const MIN_REPORT_BYTES: usize = 305;
-pub const MAX_REPORT_BYTES: usize = 369;
+pub const ENTRY_PREFIX: &[u8] = b"CEC-RCV2-ENTRY-v2\0";
+pub const SEAL_ID_PREFIX: &[u8] = b"CEC-RCV2-SEAL-v2\0";
+pub const RESOLVE_ID_PREFIX: &[u8] = b"CEC-RCV2-RESOLVE-v2\0";
+pub const REPORT_PREFIX: &[u8] = b"CEC-RCV2-REPORT-v2\0";
+pub const MIN_REPORT_BYTES: usize = 274;
+pub const MAX_REPORT_BYTES: usize = 434;
 const EPOCH: [u8; 16] = [0; 16];
 
 /// All bounds include the checkpoint entry's outer u32 length field.
@@ -28,7 +29,7 @@ pub fn max_seal_entry_bytes(max_payment_bytes: usize) -> Result<usize> {
         .ok_or(Error::LimitExceeded)
 }
 
-/// Conservative bound: q maximum reports, 2q candidates and two selected IDs.
+/// Conservative bound: q maximum reports, 3q candidates and three selected IDs.
 pub fn max_resolve_entry_bytes(roster: &Roster, max_payment_bytes: usize) -> Result<usize> {
     let candidate = max_payment_bytes
         .checked_add(Certificate::max_size(roster)?)
@@ -36,14 +37,14 @@ pub fn max_resolve_entry_bytes(roster: &Roster, max_payment_bytes: usize) -> Res
         .ok_or(Error::LimitExceeded)?;
     let reports = roster
         .quorum()
-        .checked_mul(373)
+        .checked_mul(MAX_REPORT_BYTES + 4)
         .ok_or(Error::LimitExceeded)?;
     roster
         .quorum()
-        .checked_mul(2)
+        .checked_mul(MAX_INPUT_NULLIFIERS)
         .and_then(|n| n.checked_mul(candidate))
         .and_then(|n| n.checked_add(reports))
-        .and_then(|n| n.checked_add(244))
+        .and_then(|n| n.checked_add(276))
         .ok_or(Error::LimitExceeded)
 }
 
@@ -103,19 +104,23 @@ pub struct Report {
     pub seal_id: Id,
     pub seal_height: u64,
     /// Strict increasing order; no real/dummy distinction is encoded.
-    pub scope: [Id; 2],
+    pub scope: Vec<Id>,
     pub signer: u32,
-    /// Complete candidate IDs, in strictly increasing order (at most two).
+    /// Complete candidate IDs, in strictly increasing order (at most the complete input bound).
     pub candidates: Vec<Id>,
     pub signature: [u8; 64],
 }
 
 impl Report {
     fn check(&self) -> Result<()> {
-        if self.scope[0] >= self.scope[1] || self.seal_height == 0 {
+        if self.scope.is_empty()
+            || self.scope.len() > MAX_INPUT_NULLIFIERS
+            || self.scope.windows(2).any(|pair| pair[0] >= pair[1])
+            || self.seal_height == 0
+        {
             return Err(Error::Malformed);
         }
-        if self.candidates.len() > 2 {
+        if self.candidates.len() > self.scope.len() {
             return Err(Error::LimitExceeded);
         }
         check_order(&self.candidates)
@@ -130,6 +135,7 @@ impl Report {
         out.extend_from_slice(&EPOCH);
         out.extend_from_slice(&self.seal_id);
         out.extend_from_slice(&self.seal_height.to_le_bytes());
+        out.push(u8::try_from(self.scope.len()).map_err(|_| Error::LimitExceeded)?);
         for nf in &self.scope {
             out.extend_from_slice(nf);
         }
@@ -156,13 +162,21 @@ impl Report {
         check_epoch(&mut r)?;
         let seal_id = r.fixed()?;
         let seal_height = r.u64()?;
-        let scope = [r.fixed()?, r.fixed()?];
+        let scope_count = usize::from(r.u8()?);
+        if scope_count == 0 || scope_count > MAX_INPUT_NULLIFIERS {
+            return Err(Error::LimitExceeded);
+        }
+        let scope = r
+            .take(scope_count.checked_mul(32).ok_or(Error::LimitExceeded)?)?
+            .as_chunks::<32>()
+            .0
+            .to_vec();
         let signer = r.u32()?;
         if r.u8()? != 1 {
             return Err(Error::Malformed);
         }
         let count = usize::from(r.u8()?);
-        if count > 2 {
+        if count > scope_count {
             return Err(Error::LimitExceeded);
         }
         let ids = r.take(count.checked_mul(32).ok_or(Error::LimitExceeded)?)?;
@@ -236,9 +250,9 @@ impl Resolve {
             > self
                 .reports
                 .len()
-                .checked_mul(2)
+                .checked_mul(MAX_INPUT_NULLIFIERS)
                 .ok_or(Error::LimitExceeded)?
-            || self.selected.len() > 2
+            || self.selected.len() > MAX_INPUT_NULLIFIERS
         {
             return Err(Error::LimitExceeded);
         }
@@ -379,7 +393,12 @@ impl Control {
                     reports.push(report);
                 }
                 let candidate_count = r.u32()? as usize;
-                if candidate_count > roster.quorum().checked_mul(2).ok_or(Error::LimitExceeded)? {
+                if candidate_count
+                    > roster
+                        .quorum()
+                        .checked_mul(MAX_INPUT_NULLIFIERS)
+                        .ok_or(Error::LimitExceeded)?
+                {
                     return Err(Error::LimitExceeded);
                 }
                 let max_certificate = Certificate::max_size(roster)?;
@@ -399,7 +418,7 @@ impl Control {
                     candidates.push(candidate);
                 }
                 let selected_count = r.u32()? as usize;
-                if selected_count > 2 {
+                if selected_count > MAX_INPUT_NULLIFIERS {
                     return Err(Error::LimitExceeded);
                 }
                 let selected = r
@@ -601,7 +620,7 @@ mod tests {
             payment: payment(&context, 2, 200, 160),
         };
         let seal_id = seal.id().unwrap();
-        let mut candidates = (0..2 * roster.quorum())
+        let mut candidates = (0..MAX_INPUT_NULLIFIERS * roster.quorum())
             .map(|i| candidate(&context, &keys, &roster, i as u8, 160))
             .collect::<Vec<_>>();
         candidates.sort_by_key(|c| c.id);
@@ -611,16 +630,16 @@ mod tests {
                     context,
                     seal_id,
                     seal_height: 1,
-                    scope: [[10; 32], [11; 32]],
+                    scope: vec![[10; 32], [11; 32], [12; 32]],
                     signer: i as u32,
-                    candidates: candidates[2 * i..2 * i + 2].iter().map(|c| c.id).collect(),
+                    candidates: candidates[3 * i..3 * i + 3].iter().map(|c| c.id).collect(),
                     signature: [0; 64],
                 };
                 sign(&mut report, &keys);
                 report
             })
             .collect();
-        let selected = candidates[..2].iter().map(|c| c.id).collect();
+        let selected = candidates[..3].iter().map(|c| c.id).collect();
         let resolve = Resolve {
             context,
             seal_id,
@@ -727,6 +746,7 @@ mod tests {
         resolve.candidates.clear();
         for report in &mut resolve.reports {
             report.candidates.clear();
+            report.scope.truncate(1);
             sign(report, &keys);
             assert_eq!(report.encode().unwrap().len(), MIN_REPORT_BYTES);
         }
@@ -805,7 +825,7 @@ mod tests {
         let (_, roster, seal, resolve) = fixture(4);
         let report = &resolve.reports[0];
         let raw = report.encode().unwrap();
-        let count_offset = REPORT_PREFIX.len() + 96 + 16 + 32 + 8 + 64 + 4 + 1;
+        let count_offset = REPORT_PREFIX.len() + 96 + 16 + 32 + 8 + 1 + 96 + 4 + 1;
         for offset in [
             0,
             REPORT_PREFIX.len() - 2,
@@ -814,7 +834,7 @@ mod tests {
             count_offset,
         ] {
             let mut bad = raw.clone();
-            bad[offset] = 3;
+            bad[offset] = 4;
             assert!(Report::decode(&bad, &seal.context).is_err());
         }
         let mut bad = raw.clone();

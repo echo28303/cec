@@ -1264,10 +1264,6 @@ impl PageStore {
         })
     }
     #[cfg(test)]
-    pub(crate) fn test_directory_failure(&mut self, fail: bool) {
-        self.fault = fail.then_some(TestFault::DirectoryError);
-    }
-    #[cfg(test)]
     fn publication_event(&mut self, stage: PublicationStage) -> Result<()> {
         if let Some(trace) = &mut self.publication_trace {
             trace.push(stage);

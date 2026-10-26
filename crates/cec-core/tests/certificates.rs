@@ -309,3 +309,142 @@ fn pndr_selected_receipt_preserves_identity_and_refuses_wrong_context_or_framing
     assert!(matches!(decode!(&bad_cert), Err(Error::Malformed)));
     assert_eq!(roster.verification_metrics(), before);
 }
+
+#[test]
+fn nam_receipt_carrier_preserves_all_inputs_outputs_and_selected_context() {
+    use cec_core::certificate::ReceiptProfile;
+    use cec_nam::{
+        note::FieldBytes,
+        operation::{Body, Candidate, Context as NamContext, Kind},
+    };
+    let field = |n| {
+        let mut bytes = [0; 32];
+        bytes[0] = n;
+        FieldBytes::new(bytes).unwrap()
+    };
+    let nam = NamContext {
+        bootstrap: [11; 32],
+        genesis: [12; 32],
+        proof: [13; 32],
+        policy: [14; 32],
+    };
+    // Opaque proof bytes are deliberate: this test establishes canonical
+    // carrier framing and authentic certificates, never monetary validity.
+    let candidate = Candidate {
+        body: Body {
+            context: nam.clone(),
+            root: field(1),
+            nullifiers: (2..5).map(field).collect(),
+            outputs: (5..12).map(field).collect(),
+            fee: 9,
+            kind: Kind::Transfer,
+        },
+        proof: vec![37; 128],
+        signature: None,
+    };
+    let (_, keys, roster) = setup();
+    let context = Context {
+        network: [4; 32],
+        config: [15; 32],
+        profile: nam.proof,
+    };
+    let tx = candidate.identity().unwrap();
+    let rc = Certificate::collect(
+        &context,
+        &roster,
+        Phase::Reserve,
+        tx,
+        &votes(&context, &keys, Phase::Reserve, tx, &[0, 1, 2]),
+    )
+    .unwrap();
+    let pc = Certificate::collect(
+        &context,
+        &roster,
+        Phase::Publish,
+        tx,
+        &votes(&context, &keys, Phase::Publish, tx, &[1, 2, 3]),
+    )
+    .unwrap();
+    let payment = candidate.encode().unwrap();
+    let raw = Receipt::encode_selected(&payment, &rc, &pc, ReceiptProfile::Nam).unwrap();
+    let receipt = Receipt::decode_selected(
+        &raw,
+        &context,
+        &roster,
+        cec_nam::operation::MAX_CANDIDATE,
+        ReceiptProfile::Nam,
+    )
+    .unwrap();
+    assert_eq!(receipt.payment, payment);
+    let decoded = Candidate::decode(receipt.payment).unwrap();
+    assert_eq!(decoded.body.nullifiers.len(), 3);
+    assert_eq!(decoded.body.outputs.len(), 7);
+    assert!(decoded == candidate);
+    assert!(
+        Receipt::decode_selected(
+            &raw,
+            &context,
+            &roster,
+            payment.len() - 1,
+            ReceiptProfile::Nam
+        )
+        .is_err()
+    );
+    let mut foreign = context;
+    foreign.config[0] ^= 1;
+    assert!(
+        Receipt::decode_selected(
+            &raw,
+            &foreign,
+            &roster,
+            cec_nam::operation::MAX_CANDIDATE,
+            ReceiptProfile::Nam
+        )
+        .is_err()
+    );
+    let mut bad = raw.clone();
+    bad.pop();
+    assert!(
+        Receipt::decode_selected(
+            &bad,
+            &context,
+            &roster,
+            cec_nam::operation::MAX_CANDIDATE,
+            ReceiptProfile::Nam
+        )
+        .is_err()
+    );
+    let mut contribution = candidate;
+    contribution.body.kind = Kind::FeeContribution {
+        target: [21; 32],
+        exclusion: [22; 32],
+    };
+    let payment = contribution.encode().unwrap();
+    assert_eq!(
+        Receipt::encode_selected(&payment, &rc, &pc, ReceiptProfile::Nam),
+        Err(cec_core::Error::InvalidState)
+    );
+    let raw = Receipt::encode(&payment, &rc, &pc).unwrap();
+    assert!(matches!(
+        Receipt::decode_selected(
+            &raw,
+            &context,
+            &roster,
+            cec_nam::operation::MAX_CANDIDATE,
+            ReceiptProfile::Nam
+        ),
+        Err(cec_core::Error::InvalidState)
+    ));
+    let predecessor = context.header(1).to_vec();
+    let raw = Receipt::encode(&predecessor, &rc, &pc).unwrap();
+    assert!(
+        Receipt::decode_selected(
+            &raw,
+            &context,
+            &roster,
+            cec_nam::operation::MAX_CANDIDATE,
+            ReceiptProfile::Nam
+        )
+        .is_err()
+    );
+}

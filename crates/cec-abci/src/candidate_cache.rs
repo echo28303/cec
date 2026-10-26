@@ -50,7 +50,11 @@ fn key(context: Context, parent: Id, height: u64, entries: &[Vec<u8>]) -> Id {
     key_with_context(
         context,
         parent,
-        BlockContext { height, time: None },
+        BlockContext {
+            engine_hash: None,
+            height,
+            time: None,
+        },
         entries,
     )
 }
@@ -71,6 +75,13 @@ fn key_with_context<T: AsRef<[u8]>>(
         digest.update(b"CEC-CONSENSUS-TIME-v1\0");
         digest.update(time.seconds.to_le_bytes());
         digest.update(time.nanos.to_le_bytes());
+    }
+    match block.engine_hash {
+        Some(hash) => {
+            digest.update([1]);
+            digest.update(hash);
+        }
+        None => digest.update([0]),
     }
     digest.update((entries.len() as u64).to_le_bytes());
     for entry in entries {
@@ -110,7 +121,15 @@ impl CandidateCache {
         height: u64,
         entries: &[Vec<u8>],
     ) -> Option<PreparedCheckpoint> {
-        self.get_with_context(ledger, BlockContext { height, time: None }, entries)
+        self.get_with_context(
+            ledger,
+            BlockContext {
+                engine_hash: None,
+                height,
+                time: None,
+            },
+            entries,
+        )
     }
     pub(crate) fn contains_with_context<T: AsRef<[u8]>>(
         &mut self,
@@ -253,6 +272,7 @@ mod tests {
             profile: [3; 32],
         };
         let at = BlockContext {
+            engine_hash: None,
             height: 8,
             time: Some(ConsensusTime {
                 seconds: 100,
@@ -261,6 +281,18 @@ mod tests {
         };
         let raw = [vec![1, 2]];
         let a = key_with_context(context, [4; 32], at, &raw);
+        assert_ne!(
+            a,
+            key_with_context(
+                context,
+                [4; 32],
+                BlockContext {
+                    engine_hash: Some([9; 32]),
+                    ..at
+                },
+                &raw
+            )
+        );
         assert_ne!(
             a,
             key_with_context(context, [4; 32], BlockContext { time: None, ..at }, &raw)
@@ -312,6 +344,7 @@ mod tests {
             .map(prost::bytes::Bytes::from)
             .collect::<Vec<_>>();
         let block = BlockContext {
+            engine_hash: None,
             height: 8,
             time: None,
         };

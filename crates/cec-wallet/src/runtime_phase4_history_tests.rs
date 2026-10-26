@@ -459,7 +459,7 @@ fn pndr_fixture(root: &Path, plan: &Plan) -> Fixture {
         (
             ledger.height(),
             ledger.issued(),
-            ledger.burned(),
+            ledger.collected_fees(),
             ledger.tree_size()
         ),
         (0, 202, 0, 2)

@@ -867,7 +867,7 @@ fn fixture_genesis(genesis: &ApplicationGenesis) -> Result<()> {
             && genesis.ledger().tree_size() == 2
             && genesis.ledger().commitments().len() == 2
             && genesis.ledger().issued() == 200
-            && genesis.ledger().burned() == 0
+            && genesis.ledger().collected_fees() == 0
             && genesis.ledger().applied().is_empty()
             && genesis.ledger().committed_payments().is_empty()
             && genesis.ledger().payment_context().fee == 1,
@@ -1022,7 +1022,7 @@ fn no_monetary_change(writer: &DurableWriter, genesis: &ApplicationGenesis) -> R
             && ledger.commitments() == original.commitments()
             && ledger.spends() == original.spends()
             && ledger.issued() == original.issued()
-            && ledger.burned() == original.burned()
+            && ledger.collected_fees() == original.collected_fees()
             && ledger.committed_payments().is_empty()
             && ledger.applied().is_empty(),
         "GENESIS_MONETARY_STATE_CHANGED",
@@ -1726,7 +1726,7 @@ fn included_monetary(
             && ledger.spends() == &spends
             && ledger.tree_size() == genesis.tree_size() + 2
             && ledger.issued() == genesis.issued()
-            && ledger.burned() == genesis.burned() + u128::from(payment.fee())
+            && ledger.collected_fees() == genesis.collected_fees() + u128::from(payment.fee())
             && ledger.committed_payments()[0].payment().bytes() == payment.bytes()
             && ledger.committed_payments()[0].height() == applied.0
             && ledger.committed_payments()[0].index() == applied.1
@@ -2219,7 +2219,7 @@ fn empty_monetary(ledger: &cec_ledger::Ledger, genesis: &cec_ledger::Ledger) -> 
             && ledger.commitments() == genesis.commitments()
             && ledger.spends() == genesis.spends()
             && ledger.issued() == genesis.issued()
-            && ledger.burned() == genesis.burned()
+            && ledger.collected_fees() == genesis.collected_fees()
             && ledger.applied().is_empty()
             && ledger.committed_payments().is_empty(),
         "EMPTY_SIGNED_MONETARY_STATE",

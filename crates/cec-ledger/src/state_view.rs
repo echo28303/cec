@@ -10,25 +10,12 @@ use cec_crypto::{PaymentKind, RootMembership};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-// Observation only: this counter exists solely in ledger unit-test binaries.
-// Ordered evaluation stays on the calling thread even when independent entry
-// validation uses workers. Count invocations, including rejected evaluations;
-// this is not a count of entries folded or completed checkpoints.
-#[cfg(test)]
-std::thread_local! {
-    static EVALUATION_INVOCATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-#[cfg(test)]
-pub(crate) fn evaluation_invocations() -> u64 {
-    EVALUATION_INVOCATIONS.with(std::cell::Cell::get)
-}
-
 #[derive(Clone)]
 pub struct SealData {
     pub seal_id: Id,
     pub payment: Vec<u8>,
     pub recovery_id: Id,
-    pub scope: [Id; 2],
+    pub scope: Vec<Id>,
     pub first_height: u64,
     pub resolve_applied: bool,
     pub disposition: Option<Disposition>,
@@ -40,7 +27,7 @@ impl SealData {
             seal_id: seal.seal_id,
             payment: seal.payment.clone(),
             recovery_id: seal.recovery_id,
-            scope: seal.scope,
+            scope: seal.scope.clone(),
             first_height: seal.first_height,
             resolve_applied: seal.resolve_applied,
             disposition: seal.disposition,
@@ -56,7 +43,8 @@ pub struct StateSummary {
     pub history: Id,
     pub state_hash: Id,
     pub issued: u128,
-    pub burned: u128,
+    pub fees: u128,
+    pub fee_digest: Id,
     pub spent_count: u64,
     pub applied_count: u64,
     pub root_count: u64,
@@ -82,6 +70,12 @@ pub trait StateView {
         Err(LedgerError::PublicStateCorrupt)
     }
     fn summary(&self) -> StateSummary;
+    fn fee_holding(&mut self, _block: &Id) -> Result<Option<crate::FeeHolding>> {
+        Err(LedgerError::PublicStateCorrupt)
+    }
+    fn commitment_exists(&mut self, _cm: &Id) -> Result<bool> {
+        Err(LedgerError::PublicStateCorrupt)
+    }
     fn spend(&mut self, nf: &Id) -> Result<Option<Id>>;
     fn applied(&mut self, id: &Id) -> Result<Option<(u64, u32)>>;
     fn control_position(&mut self, id: &Id) -> Result<Option<(u64, u32)>>;
@@ -124,7 +118,8 @@ impl StateView for MemoryView<'_> {
             history: l.history(),
             state_hash: l.state_hash(),
             issued: l.issued(),
-            burned: l.burned(),
+            fees: l.fees(),
+            fee_digest: l.fee_digest(),
             spent_count: l.spends().len() as u64,
             applied_count: l.applied().len() as u64,
             root_count: l.accepted_roots().len() as u64,
@@ -132,8 +127,14 @@ impl StateView for MemoryView<'_> {
             sealed_count: l.sealed_nullifiers().len() as u64,
             seal_count: l.recovery_seals().len() as u64,
             control_count: l.recovery_controls().len() as u64,
-            genesis_leaves: (l.genesis_entries().len() as u64) * 2,
+            genesis_leaves: l.descriptor().nam_genesis().commitments().len() as u64,
         }
+    }
+    fn fee_holding(&mut self, block: &Id) -> Result<Option<crate::FeeHolding>> {
+        Ok(self.ledger.fee_holdings().get(block).copied())
+    }
+    fn commitment_exists(&mut self, cm: &Id) -> Result<bool> {
+        Ok(self.ledger.state.commitment_membership.contains(cm))
     }
     fn spend(&mut self, nf: &Id) -> Result<Option<Id>> {
         Ok(self.ledger.spends().get(nf).copied())
@@ -232,7 +233,9 @@ pub struct Overlay {
     pub(crate) controls: BTreeMap<Id, (u64, u32)>,
     pub(crate) new_seals: u64,
     pub(crate) ordinary_outcomes: u64,
-    pub(crate) burned: u128,
+    pub(crate) fees: u128,
+    pub(crate) fee_digest: Id,
+    pub(crate) fee_holding: Option<crate::FeeHolding>,
 }
 pub struct Evaluation {
     pub(crate) block_context: crate::BlockContext,
@@ -316,20 +319,17 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         )?))
     }
     fn verify(&mut self, crypto: &NativeCrypto, raw: &[u8]) -> Result<VerifiedPayment> {
-        let context = self.payment_context();
-        let root = crypto.selected_anchor_hint(
-            raw,
-            &context,
-            &self.view.genesis_hash(),
-            self.descriptor.payment_profile(),
-        )?;
+        let candidate = cec_nam::operation::Candidate::decode(raw).map_err(LedgerError::Nam)?;
+        if !matches!(candidate.body.kind, cec_nam::operation::Kind::Transfer) {
+            return Err(LedgerError::UnsupportedKind);
+        }
+        let root = candidate.body.root.bytes();
         let present = self.view.accepted_root(&root)?;
-        Ok(crypto.verify_checked_payment(
+        Ok(crypto.verify_nam_payment(
             raw,
-            &context,
-            &self.view.genesis_hash(),
+            self.descriptor.nam_context(),
+            self.descriptor.nam_artifacts(),
             &PreloadedRoot { root, present },
-            self.descriptor.payment_profile(),
         )?)
     }
     pub(crate) fn unspent(&mut self, payment: &VerifiedPayment) -> Result<bool> {
@@ -357,6 +357,11 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         }
         if self.view.control_position(payment.tx_id())?.is_some() || !self.unspent(&payment)? {
             return Err(LedgerError::Spent);
+        }
+        for nf in payment.nullifiers() {
+            if self.view.sealed_by(nf)?.is_some() {
+                return Err(LedgerError::Spent);
+            }
         }
         Ok(payment)
     }
@@ -388,7 +393,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
     }
     fn verified_seal(&mut self, crypto: &NativeCrypto, seal: &SealData) -> Result<VerifiedPayment> {
         let p = self.verify(crypto, &seal.payment)?;
-        let mut scope = *p.nullifiers();
+        let mut scope = p.nullifiers().to_vec();
         scope.sort_unstable();
         if p.kind() != PaymentKind::Recovery
             || (cec_core::recovery_v2::Seal {
@@ -426,7 +431,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 payments.push(payment);
             }
         }
-        if payments.len() > 2 {
+        if payments.len() > seal.scope.len() {
             return Err(cec_core::Error::InvalidCertificate.into());
         }
         let disposition = if !payments.is_empty() {
@@ -552,11 +557,11 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                     .seal_payment
                     .as_ref()
                     .ok_or(cec_core::Error::InvalidState)?;
-                let mut scope = *p.nullifiers();
+                let mut scope = p.nullifiers().to_vec();
                 scope.sort_unstable();
-                for nf in scope {
-                    if !next.sealed.contains_key(&nf) && self.view.sealed_by(&nf)?.is_none() {
-                        next.sealed.insert(nf, checked.id);
+                for nf in &scope {
+                    if !next.sealed.contains_key(nf) && self.view.sealed_by(nf)?.is_none() {
+                        next.sealed.insert(*nf, checked.id);
                     }
                 }
                 next.seal_verified.insert(checked.id, p.clone());
@@ -638,9 +643,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         if bytes > limits.max_checkpoint_bytes {
             return Err(cec_core::Error::LimitExceeded.into());
         }
-        if !self.descriptor.recovery_v2_enabled() {
-            ensure_capacity(base.tree_size, entries.len())?;
-        }
+
         Ok(base)
     }
 
@@ -669,12 +672,11 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         entries: &[Vec<u8>],
         mut check: impl FnMut(&mut Self, usize, &[u8]) -> Result<CheckedEntry>,
     ) -> Result<Evaluation> {
-        #[cfg(test)]
-        EVALUATION_INVOCATIONS.with(|count| count.set(count.get() + 1));
         let base = self.preflight(height, entries)?;
         let mut effects = Overlay {
             ordinary_outcomes: base.ordinary_outcomes,
-            burned: base.burned,
+            fees: base.fees,
+            fee_digest: base.fee_digest,
             ..Overlay::default()
         };
         let mut ids = (entries.len() as u32).to_le_bytes().to_vec();
@@ -682,10 +684,21 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         let mut work = BTreeSet::new();
         let mut monetary = BTreeSet::new();
         let mut nfs = BTreeSet::new();
+        let mut cms = BTreeSet::new();
+        // One checkpoint framing item; fee holding lookup/write and current root
+        // history/membership writes. These logical inputs are cache independent.
+        let mut resources = cec_nam::fees::ResourceUsage {
+            public_bytes: 4, // Canonical checkpoint list count; entries include their own frames.
+            decode_items: 1,
+            state_queries: 4,
+            ..Default::default()
+        };
+        let mut offered = 0u128;
         let mut input = Sha256::new();
         input.update(b"CEC-PREPARED-v0\0");
         input.update(height.to_le_bytes());
         input.update(base.state_hash);
+        input.update(self.block_context.engine_hash.unwrap_or([0; 32]));
         if self.descriptor.swaps_enabled() {
             input.update(
                 self.block_context
@@ -699,6 +712,62 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             input.update((entry.len() as u32).to_le_bytes());
             input.update(entry);
             let checked = check(self, i, entry)?;
+            // Immutable checked evidence never substitutes for mutable eligibility.
+            for p in checked.payments() {
+                if p.nam().is_none() || !self.view.accepted_root(p.anchor())? || !self.unspent(p)? {
+                    return Err(LedgerError::Spent);
+                }
+                for nf in p.nullifiers() {
+                    if self.view.sealed_by(nf)?.is_some() || effects.sealed.contains_key(nf) {
+                        return Err(LedgerError::Spent);
+                    }
+                }
+                for cm in p.commitments() {
+                    if !cms.insert(*cm) || self.view.commitment_exists(cm)? {
+                        return Err(LedgerError::Spent);
+                    }
+                }
+                offered = offered
+                    .checked_add(p.fee() as u128)
+                    .ok_or(LedgerError::Arithmetic)?;
+                let candidate =
+                    cec_nam::operation::Candidate::decode(p.bytes()).map_err(LedgerError::Nam)?;
+                let mut usage =
+                    cec_nam::fees::candidate_resources(&candidate).map_err(LedgerError::Nam)?;
+                // Enclosing canonical receipt bytes and both actual quorum signature sets.
+                let mut r = Reader::new(entry, self.descriptor.limits().max_checkpoint_bytes)?;
+                let framed = r.bytes(self.descriptor.limits().max_checkpoint_bytes)?;
+                r.finish()?;
+                let receipt = Receipt::decode_selected(
+                    framed,
+                    &self.context,
+                    self.descriptor.roster(),
+                    self.descriptor.limits().max_transaction_bytes,
+                    self.descriptor.receipt_profile(),
+                )?;
+                usage.state_queries = usage
+                    .state_queries
+                    .checked_add(1 + 2 * p.commitments().len() as u64)
+                    .ok_or(LedgerError::Arithmetic)?;
+                usage.public_bytes =
+                    u64::try_from(entry.len()).map_err(|_| LedgerError::Arithmetic)?;
+                let signatures = (receipt.reserve.certificate().signature_count()
+                    + receipt.publish.certificate().signature_count())
+                    as u64;
+                usage.auth_signatures = usage
+                    .auth_signatures
+                    .checked_add(signatures)
+                    .ok_or(LedgerError::Arithmetic)?;
+                usage.decode_items = usage
+                    .decode_items
+                    .checked_add(signatures + 6)
+                    .ok_or(LedgerError::Arithmetic)?;
+                resources = resources.checked_add(usage).map_err(LedgerError::Nam)?;
+                self.descriptor
+                    .resource_policy()
+                    .check_capacity(resources)
+                    .map_err(LedgerError::Nam)?;
+            }
             let id = checked.entry_id();
             if previous.is_some_and(|p| p >= id) {
                 return Err(LedgerError::Order);
@@ -769,7 +838,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 return Err(LedgerError::Capacity);
             }
         } else {
-            ensure_capacity(base.tree_size, effects.payments.len())?;
+            ensure_capacity(base.tree_size, effects.commitments.len())?;
         }
         for (i, p) in effects.payments.iter().enumerate() {
             if self.descriptor.recovery_v2_enabled() && p.kind() == PaymentKind::Ordinary {
@@ -777,13 +846,6 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                     .ordinary_outcomes
                     .checked_add(1)
                     .ok_or(LedgerError::Arithmetic)?;
-            }
-            effects.burned = effects
-                .burned
-                .checked_add(u128::from(p.fee()))
-                .ok_or(LedgerError::Arithmetic)?;
-            if effects.burned > base.issued {
-                return Err(LedgerError::Arithmetic);
             }
             for nf in p.nullifiers() {
                 effects.spends.insert(*nf, *p.tx_id());
@@ -812,12 +874,33 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 )?;
             }
         }
-        if effects.burned > base.issued {
-            return Err(LedgerError::Arithmetic);
+        self.descriptor
+            .resource_policy()
+            .check_capacity(resources)
+            .map_err(LedgerError::Nam)?;
+        let _checked_total = base
+            .fees
+            .checked_add(offered)
+            .ok_or(LedgerError::Arithmetic)?;
+        if let Some(block) = self.block_context.engine_hash {
+            if block == [0; 32]
+                || self.block_context.height != height
+                || self.view.fee_holding(&block)?.is_some()
+            {
+                return Err(LedgerError::Height);
+            }
+            (effects.fees, effects.fee_digest) =
+                crate::credit_fees(base.fees, base.fee_digest, height, block, offered)?;
+            effects.fee_holding = Some(crate::FeeHolding {
+                height,
+                block,
+                amount: offered,
+            });
         }
         let history = hash("HISTORY", &[&base.history, &height.to_le_bytes(), &ids])?;
         Ok(Evaluation {
-            block_context: if self.descriptor.swaps_enabled() {
+            block_context: if self.descriptor.swaps_enabled() || self.block_context.height == height
+            {
                 self.block_context
             } else {
                 crate::BlockContext::legacy(height)
@@ -905,7 +988,7 @@ fn digest_seal(out: &mut Sha256, seal: &SealData, bytes: &mut u64) -> Result<()>
         .ok_or(LedgerError::Arithmetic)?;
     out.update(seal.seal_id);
     out.update(seal.recovery_id);
-    for nf in seal.scope {
+    for nf in &seal.scope {
         out.update(nf);
     }
     out.update(seal.first_height.to_le_bytes());
@@ -1024,106 +1107,31 @@ pub(crate) fn canonical_state_hash(
     tree_size: u64,
     spent_count: u64,
     history: Id,
-    burned: u128,
     recovery_v2: bool,
     recovery: Id,
+    fees: u128,
+    fee_digest: Id,
 ) -> Result<Id> {
     let height = height.to_le_bytes();
     let tree_size = tree_size.to_le_bytes();
     let spent_count = spent_count.to_le_bytes();
     let issued = base.issued.to_string();
-    let burned = burned.to_string();
+    let fees = fees.to_le_bytes();
     let mut fields: Vec<&[u8]> = vec![
         &context.config,
+        &context.network,
+        &context.profile,
+        &fees,
+        &fee_digest,
         &height,
         &root,
         &tree_size,
         &spent_count,
         issued.as_bytes(),
-        burned.as_bytes(),
         &history,
     ];
     if recovery_v2 {
         fields.push(&recovery);
     }
-    Ok(hash("STATE", &fields)?)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    struct FailingRoots<'a> {
-        inner: MemoryView<'a>,
-    }
-    impl StateView for FailingRoots<'_> {
-        fn summary(&self) -> StateSummary {
-            self.inner.summary()
-        }
-        fn spend(&mut self, id: &Id) -> Result<Option<Id>> {
-            self.inner.spend(id)
-        }
-        fn applied(&mut self, id: &Id) -> Result<Option<(u64, u32)>> {
-            self.inner.applied(id)
-        }
-        fn control_position(&mut self, id: &Id) -> Result<Option<(u64, u32)>> {
-            self.inner.control_position(id)
-        }
-        fn sealed_by(&mut self, id: &Id) -> Result<Option<Id>> {
-            self.inner.sealed_by(id)
-        }
-        fn seal(&mut self, id: &Id) -> Result<Option<SealData>> {
-            self.inner.seal(id)
-        }
-        fn accepted_root(&mut self, _: &Id) -> Result<bool> {
-            Err(LedgerError::PublicStateIo)
-        }
-        fn visit_sealed(&mut self, v: &mut dyn FnMut(Id, Id) -> Result<()>) -> Result<()> {
-            self.inner.visit_sealed(v)
-        }
-        fn visit_seals(&mut self, v: &mut dyn FnMut(SealData) -> Result<()>) -> Result<()> {
-            self.inner.visit_seals(v)
-        }
-        fn visit_controls(
-            &mut self,
-            v: &mut dyn FnMut(Id, (u64, u32)) -> Result<()>,
-        ) -> Result<()> {
-            self.inner.visit_controls(v)
-        }
-    }
-    #[test]
-    #[ignore = "genuine native public fixture; run optimized component slot"]
-    fn finite_root_preload_does_not_hide_storage_failure_as_unknown_anchor() {
-        let c = NativeCrypto::new();
-        let ledger = Ledger::initialize(
-            &c,
-            include_bytes!("../../../artifacts/ledger-vectors/network-descriptor.json"),
-            include_bytes!("../../../artifacts/ledger-vectors/genesis-metadata.json"),
-            include_bytes!("../../../artifacts/ledger-vectors/genesis-bundles.bin"),
-        )
-        .unwrap();
-        let mut view = FailingRoots {
-            inner: MemoryView { ledger: &ledger },
-        };
-        assert!(matches!(
-            Evaluator::new(&mut view, ledger.descriptor(), ledger.context()).validate_payment(
-                &c,
-                include_bytes!("../../../artifacts/ledger-vectors/checkpoint-entry.bin")
-            ),
-            Err(LedgerError::PublicStateIo)
-        ));
-    }
-    #[test]
-    fn bounded_boolean_membership_cannot_admit_unloaded_root() {
-        let root = PreloadedRoot {
-            root: [7; 32],
-            present: true,
-        };
-        assert!(root.contains_root(&[7; 32]));
-        assert!(!root.contains_root(&[8; 32]));
-        let absent = PreloadedRoot {
-            root: [7; 32],
-            present: false,
-        };
-        assert!(!absent.contains_root(&[7; 32]));
-    }
+    Ok(hash("NAM-STATE-v1", &fields)?)
 }

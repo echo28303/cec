@@ -769,6 +769,7 @@ fn run() -> Result<()> {
                 .prepare_with_context(
                     &crypto,
                     BlockContext {
+                        engine_hash: Some(evidence.block_hash),
                         height: evidence.height,
                         time: evidence.consensus_time,
                     },

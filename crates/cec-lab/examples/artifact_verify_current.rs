@@ -1002,7 +1002,7 @@ fn run() -> Result<Value> {
         "phase":job.phase,"plan_sha256":plan_pin,"input_sha256":input_pin,"run_id":plan.run_id,
         "history_height":ledger.height(),"state_hash_hex":hex::encode(ledger.state_hash()),
         "root_hex":hex::encode(ledger.root()),"tree_size":ledger.tree_size(),"spent_count":ledger.spends().len(),
-        "issued_atomic":ledger.issued().to_string(),"burned_atomic":ledger.burned().to_string(),
+        "issued_atomic":ledger.issued().to_string(),"collected_fees_atomic":ledger.collected_fees().to_string(),
         "native_tip_hex":hex::encode(history.native_tip()),"tx_ids":observed.iter().map(hex::encode).collect::<Vec<_>>(),
         "verified_artifacts":verified_count,"payment_tx_id_hex":plan.payment.tx_id_hex,
         "payment_validation":if job.phase==PhaseJob::Preflight {"VALID_UNSPENT"} else {"CHECKPOINTED"}}),

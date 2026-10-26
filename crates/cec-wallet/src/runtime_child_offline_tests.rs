@@ -671,7 +671,8 @@ fn compare_authenticated_prefix_with_guard(
         "CHILD_DESCRIPTOR_CODEC",
     );
     need(
-        encoded["issued"] == l.issued().to_string() && encoded["burned"] == l.burned().to_string(),
+        encoded["issued"] == l.issued().to_string()
+            && encoded["fees"] == l.collected_fees().to_string(),
         "CHILD_SUPPLY_FEE_MISMATCH",
     );
     let m = checked(s.metadata(), "CHILD_METADATA");
@@ -1539,7 +1540,7 @@ fn validate_private(
         .flat_map(|entry| entry.nullifiers().iter().map(|nf| (*nf, *entry.entry_id())))
         .collect::<BTreeMap<_, _>>();
     need(
-        l.burned() == 0
+        l.collected_fees() == 0
             && l.issued() == 101
             && l.spends()
                 .iter()
@@ -3347,7 +3348,7 @@ fn authenticated_offline_child_crashes_and_replay() {
         &p.evidence_directory.join("result.json"),
         &checked(
             serde_json::to_vec(
-                &json!({"schema":"cec-llwr-offline-child-component-result-v1","status":"PASS","signed_height":3,"full_reference":"genuine independent VerifiedReplay","incremental_batch_heights":[1,2,3],"actual_sigkill_boundaries":["reserve-object","reserve-manifest","reserve-head","publish-object","publish-manifest","publish-head","before-submit","submit-response-lost"],"actual_signal":libc::SIGKILL,"reaped":8,"intact_original_state_restart":"USABLE","full_private_index_enumerated":true,"private_notes_witnesses_and_history":"PASS","complete_private_reopen_equivalence":"PASS","policy_scope_and_one_candidate_fee_reservation":"PASS","pending_recovery_output":100,"fee_reserved":1,"committed_fees_burned":0,"simulated_transport":true,"native_delivery":"NOT_RUN","consensus_finality":"NOT_RUN","committed_child_invalidation_and_partial_survivor_cases":"NOT_RUN","private_writable_clones":0,"native_initializations":0,"native_continuations":0}),
+                &json!({"schema":"cec-llwr-offline-child-component-result-v1","status":"PASS","signed_height":3,"full_reference":"genuine independent VerifiedReplay","incremental_batch_heights":[1,2,3],"actual_sigkill_boundaries":["reserve-object","reserve-manifest","reserve-head","publish-object","publish-manifest","publish-head","before-submit","submit-response-lost"],"actual_signal":libc::SIGKILL,"reaped":8,"intact_original_state_restart":"USABLE","full_private_index_enumerated":true,"private_notes_witnesses_and_history":"PASS","complete_private_reopen_equivalence":"PASS","policy_scope_and_one_candidate_fee_reservation":"PASS","pending_recovery_output":100,"fee_reserved":1,"committed_fees_collected":0,"simulated_transport":true,"native_delivery":"NOT_RUN","consensus_finality":"NOT_RUN","committed_child_invalidation_and_partial_survivor_cases":"NOT_RUN","private_writable_clones":0,"native_initializations":0,"native_continuations":0}),
             ),
             "COMPONENT_SAFE_RESULT",
         ),

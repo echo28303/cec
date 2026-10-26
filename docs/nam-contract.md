@@ -308,7 +308,7 @@ The dependency graph is acyclic:
    identity and resource policy identity. They occur exclusively in operation
    `Context`, alongside bootstrap and final genesis IDs. The S04 verifier
    compares these with its independently supplied trusted `Context` and binds
-   them to the proof statement. S05 must authenticate descriptor provenance.
+   them to the proof statement. S05 authenticates descriptor provenance with an independent complete descriptor pin.
    Proof artifact identity is fixed independently of the per-network
    bootstrap/genesis, avoiding a circuit-identity cycle. Bootstrap contains no artifact/policy selection. There is one current proof
    profile. `context_id = digest("NAM/context", [bootstrap_id || genesis_id ||
@@ -428,18 +428,15 @@ S03 reuses the existing declaration validation and removes the unused
 single-asset `allocation_total` helper/test path; full cross-declaration checks
 now own all initialization accounting. Tests retain aggregate-above-u64 coverage
 through actual initialization. No second policy schema, journal, registry tree
-or placeholder cryptographic genesis was added. The still-used predecessor
-genesis generator remains with its S05 replacement after S04 constructors.
+or placeholder cryptographic genesis was added. S05 replaces the common genesis
+generator with complete authenticated current note construction.
 
-S03 registry/allocation construction and S04 complete transfer/contribution
-cryptography are implemented and ready for S05 integration. Both token supply
-policies and manual sponsorship semantics are selected. Deployment precision
-within 0–9 remains a configuration decision with no wire/proof dependency.
-This readiness
-does not authorize starting those slices. Full NAM initialization, runtime
-admission, real settlement, protection, import, FENCE and recovery remain with
-their owning slices and are not executed or
-authorized by this document.
+S03 registry/allocation construction, S04 cryptography and S05 direct genesis,
+common settlement, exclusion and durable replay are implemented. NAM network
+admission remains disabled. S06–S09 own the owner payment, private protection,
+import and recovery journeys; S08 owns post-genesis value entry; S10 owns the
+conditional lifecycle and economic calibration/distribution. Readiness does
+not authorize those slices or activation.
 
 ## Maintained S04 verifier and reproducible artifacts
 
@@ -501,10 +498,73 @@ Normal unit execution skips this explicitly invoked real-proof test. The S01
 standalone crate, duplicate lock/runner/fixtures and integer-export oracle were
 removed after promotion; historical evidence remains in support and Git history.
 
-This synchronous entry point has no new cache, executor or mutable-state guard.
-S05 must place it in the existing bounded verification scheduling/cache path,
-with exact candidate content plus trusted context/artifact in the identity,
-and independently recheck authenticated accepted roots, spent/conflict and
-commitment uniqueness, capacity, eligibility and atomic application on current
-state. Exact immutable evidence reuse cannot bypass those checks. Conditional
-funding admission remains disabled until S05/S10 implement its full lifecycle.
+The component verifier remains immutable. S05 integrates it into the existing
+bounded verification executor/cache using exact candidate bytes and all trusted
+context/artifact identities. The common evaluator separately checks current
+accepted roots, every spent/applied/excluded identity, prior and same-checkpoint
+output uniqueness, exact append capacity and deterministic resources. Conditional
+contributions remain refused before ordinary obligations or settlement.
+
+## Maintained S05 initialization and settlement
+
+[`genesis.rs`](../crates/cec-nam/src/genesis.rs) constructs canonical `NAMI1`
+artifacts from the complete public S03 declarations. Genesis rho is deterministically
+rejection-sampled from the full configuration and ordered allocation position;
+these genesis openings are public, while spending secrets remain private.
+Ordinary note rho remains random. The sole authenticated `Genesis` constructor
+checks an independently selected artifact/proof/policy anchor, reconstructs every
+allocation/opening/commitment/ordered position/root and closes the selected DAG.
+Future native issuance remains unissued and all fee/spent/applied indexes start
+empty. Replaying the same artifact cannot select new random genesis money.
+
+`Ledger::initialize_nam` additionally requires `InitializationTrust.descriptor`,
+an independent pin of `descriptor_digest(canonical_descriptor)`. The descriptor
+contains the current roster, finite limits and exact resource policy. The outer
+exclusion/finality configuration is
+`digest("NAM/config", [operation_context_id, descriptor_digest])`, binding roster
+and limits without cycling note/proof construction. NAM proof statements retain
+the exact inner operation context; reserve/publish certificates sign the full
+outer context. A descriptor cannot appoint its own roster or trust anchor.
+
+The existing common `Evaluator`, `Overlay`, prepared checkpoint and memory/paged
+adapters settle the verified token itself. They append only active ordered
+outputs (no tree padding), retain all three input scopes and exact output
+positions, and conserve offered CEC in protocol `FeeHolding` records keyed by
+finalized engine block hash. Positive and zero fees do not change supply counters.
+Preparation is provisional when PrepareProposal has no engine hash; it creates
+no holding, and all authoritative activation/stage boundaries refuse it.
+FinalizeBlock supplies the actual engine hash before state hashing. Holding
+credits, fee digest/total, commitments, spend/applied indexes and history share
+one atomic guarded commit. There is no debit or distribution API.
+
+The current depth-32 memory and persistent trees use the same NAM Poseidon
+relation as S04. `NAMTREE1`/`NAMTD001`, `CECPAY03`, current NAM state descriptors
+and current replay records refuse displaced formats. `nam_witness` supplies the
+actual current membership path; old Orchard wrapper types are byte carriers
+only and their old root computation is not a NAM verifier. Current payment rows
+retain every nullifier and every output position, including indices beyond1.
+
+`DurableWriter::create_nam/open_nam` use the existing private continuity guard,
+atomic database batches and exact current replay. They bind the full independent
+initialization before signing or recovery. Missing private signing history still
+forbids signing; public replay cannot recreate it. Reopen accepts the same
+initialization and refuses different populated state without reset/conversion.
+`ApplicationGenesis::load_nam` retains original trust pins for current public
+replay. Live admission remains unconditionally disabled.
+
+Predecessor initialization/profile dispatch and fee burning have been removed
+from the common ledger. Remaining owner/wallet/PNDR and swap/recovery consumers
+belong to S06–S09; their old initialization entry points explicitly refuse.
+Retained cryptographic helpers and historical fixtures are not alternate current
+ledger profiles. The old standalone generators, common-ledger proof fixtures
+and orphan generation scripts were removed. Historical reports/private runtime
+data remain untouched.
+
+Focused genuine core/store reproduction (synthetic keys and isolated stores):
+
+```sh
+RAYON_NUM_THREADS=4 CARGO_BUILD_JOBS=4 cargo test --release --locked --offline -p cec-store --test nam -- --ignored --nocapture --test-threads=1
+```
+
+This establishes core settlement/replay, not the S06 owner-runtime journey,
+PNDR delivery/import/recovery, network qualification or public activation.

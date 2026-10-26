@@ -2,9 +2,8 @@
 use super::*;
 use cec_core::{
     protocol::reserve_budget,
-    recovery_v2::{Candidate, Control, Disposition, ENTRY_PREFIX, Report, Resolve},
+    recovery_v2::{Candidate, Control, Disposition, Report, Resolve},
 };
-use cec_crypto::PaymentKind;
 
 /// Public retained work. Native proof bytes remain immutable; invalidation is
 /// derived from public spends and does not apply the first Resolve decision.
@@ -13,7 +12,7 @@ pub struct SealRecord {
     pub seal_id: Id,
     pub payment: Vec<u8>,
     pub recovery_id: Id,
-    pub scope: [Id; 2],
+    pub scope: Vec<Id>,
     pub first_height: u64,
     pub resolve_applied: bool,
     pub disposition: Option<Disposition>,
@@ -30,7 +29,7 @@ impl SealRecord {
     pub fn recovery_id(&self) -> Id {
         self.recovery_id
     }
-    pub fn scope(&self) -> &[Id; 2] {
+    pub fn scope(&self) -> &[Id] {
         &self.scope
     }
     pub fn first_height(&self) -> u64 {
@@ -62,9 +61,7 @@ pub struct ValidatedEntry {
     entry_id: Id,
     payments: Vec<VerifiedPayment>,
     control: Option<Control>,
-    seal_payment: Option<VerifiedPayment>,
     swap_control: Option<cec_core::swap::Control>,
-    swap_verified: Option<cec_crypto::swap::VerifiedSwapLock>,
     swap_work_id: Option<Id>,
 }
 impl ValidatedEntry {
@@ -73,9 +70,7 @@ impl ValidatedEntry {
             entry_id: c.id,
             payments: c.payments,
             control: c.control,
-            seal_payment: c.seal_payment,
             swap_control: c.swap_control,
-            swap_verified: c.swap_verified,
             swap_work_id: c.swap_work_id,
         }
     }
@@ -118,7 +113,7 @@ pub(crate) fn state_digest(state: &RecoveryState) -> Id {
     for (id, seal) in &state.seals {
         out.update(id);
         out.update(seal.recovery_id);
-        for nf in seal.scope {
+        for nf in &seal.scope {
             out.update(nf);
         }
         out.update(seal.first_height.to_le_bytes());
@@ -161,8 +156,7 @@ pub(crate) fn ensure_headroom(
         .checked_sub(ordinary_outcomes)
         .ok_or(LedgerError::Arithmetic)?;
     let final_size = remaining
-        .checked_mul(2)
-        .and_then(|n| next_tree_size.checked_add(n))
+        .checked_add(next_tree_size)
         .ok_or(LedgerError::Arithmetic)?;
     if final_size > TREE_CAPACITY {
         return Err(LedgerError::Capacity);
@@ -286,9 +280,7 @@ impl Ledger {
             entry_id: checked.id,
             payments: checked.payments,
             control: checked.control,
-            seal_payment: checked.seal_payment,
             swap_control: checked.swap_control,
-            swap_verified: checked.swap_verified,
             swap_work_id: checked.swap_work_id,
         })
     }
@@ -326,32 +318,6 @@ impl Ledger {
         let mut view = state_view::MemoryView { ledger: self };
         state_view::Evaluator::new(&mut view, self.descriptor(), self.context())
             .validate_report(crypto, seal_id, report, candidates)
-    }
-    fn verify_recovery_candidate(
-        &self,
-        crypto: &NativeCrypto,
-        seal: &SealRecord,
-        candidate: &Candidate,
-    ) -> Result<VerifiedPayment> {
-        let mut view = state_view::MemoryView { ledger: self };
-        state_view::Evaluator::new(&mut view, self.descriptor(), self.context()).verify_candidate(
-            crypto,
-            &state_view::SealData::from_record(seal),
-            candidate,
-        )
-    }
-    fn select_recovery(
-        &self,
-        crypto: &NativeCrypto,
-        seal: &SealRecord,
-        candidates: &[Candidate],
-    ) -> Result<(Disposition, Vec<VerifiedPayment>)> {
-        let mut view = state_view::MemoryView { ledger: self };
-        state_view::Evaluator::new(&mut view, self.descriptor(), self.context()).select_recovery(
-            crypto,
-            &state_view::SealData::from_record(seal),
-            candidates,
-        )
     }
     /// Construct exactly the deterministic prior-state outcome. Full encoded
     /// validation also authenticates q distinct reports and exact table use.
@@ -429,78 +395,6 @@ impl Ledger {
             .transpose()
             .map_err(Into::into)
     }
-    pub(crate) fn fold_control(
-        &self,
-        next: &mut State,
-        checked: &ValidatedEntry,
-        height: u64,
-        index: u32,
-    ) -> Result<()> {
-        let mut view = state_view::MemoryView { ledger: self };
-        let mut effects = state_view::Overlay::default();
-        // Preserve a prior fold in this explicitly supplied next state; work
-        // remains bounded to the current checked control's touched rows.
-        if let Some(cec_core::recovery_v2::Control::Seal(_)) = checked.control() {
-            if let Some(p) = &checked.seal_payment {
-                for nf in p.nullifiers() {
-                    if let Some(id) = next.recovery.sealed.get(nf) {
-                        effects.sealed.insert(*nf, *id);
-                    }
-                }
-            }
-        }
-        if let Some(cec_core::recovery_v2::Control::Resolve(r)) = checked.control() {
-            if let Some(s) = next.recovery.seals.get(&r.seal_id) {
-                effects
-                    .seals
-                    .insert(r.seal_id, state_view::SealData::from_record(s));
-            }
-        }
-        let common = state_view::CheckedEntry {
-            id: checked.entry_id,
-            payments: checked.payments.clone(),
-            control: checked.control.clone(),
-            seal_payment: checked.seal_payment.clone(),
-            swap_control: checked.swap_control.clone(),
-            swap_verified: checked.swap_verified.clone(),
-            swap_work_id: checked.swap_work_id,
-        };
-        state_view::Evaluator::new(&mut view, self.descriptor(), self.context()).fold(
-            &mut effects,
-            &common,
-            height,
-            index,
-        )?;
-        for (nf, id) in effects.sealed {
-            next.recovery.sealed.insert(nf, id);
-        }
-        for (id, data) in effects.seals {
-            let verified = effects
-                .seal_verified
-                .get(&id)
-                .cloned()
-                .or_else(|| next.recovery.seals.get(&id).map(|s| s.verified.clone()))
-                .ok_or(cec_core::Error::InvalidState)?;
-            next.recovery.seals.insert(
-                id,
-                SealRecord {
-                    seal_id: data.seal_id,
-                    payment: data.payment,
-                    recovery_id: data.recovery_id,
-                    scope: data.scope,
-                    first_height: data.first_height,
-                    resolve_applied: data.resolve_applied,
-                    disposition: data.disposition,
-                    selected: data.selected,
-                    verified,
-                },
-            );
-        }
-        for (id, pos) in effects.controls {
-            next.recovery.controls.insert(id, pos);
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -508,9 +402,9 @@ mod tests {
     use super::*;
     #[test]
     fn headroom_uses_checked_outcome_count_and_final_block_size() {
-        assert!(ensure_headroom(TREE_CAPACITY - 20, 10, 20).is_ok());
+        assert!(ensure_headroom(TREE_CAPACITY - 10, 10, 20).is_ok());
         assert!(matches!(
-            ensure_headroom(TREE_CAPACITY - 19, 10, 20),
+            ensure_headroom(TREE_CAPACITY - 9, 10, 20),
             Err(LedgerError::Capacity)
         ));
         assert!(matches!(
@@ -522,7 +416,7 @@ mod tests {
             Err(LedgerError::Arithmetic)
         ));
         assert!(matches!(
-            ensure_headroom(0, 0, u64::MAX),
+            ensure_headroom(1, 0, u64::MAX),
             Err(LedgerError::Arithmetic)
         ));
     }
@@ -546,141 +440,5 @@ mod tests {
         b = a.clone();
         b.controls.insert([255; 32], (99, 1));
         assert_ne!(state_digest(&a), state_digest(&b));
-    }
-    /// C13 component accounting over production fold_control/state_digest.
-    /// Crypto authentication and distinct Seal/control IDs are explicit test
-    /// assumptions. The genuine verified ordinary fixture supplies only an
-    /// abstract public effect token; this is not native recovery admission or
-    /// a reachable honest-report execution. Pair with the genuine Seal/Resolve
-    /// boundary test in recovery_v2_tests before drawing native conclusions.
-    #[test]
-    #[ignore = "real public fixture verification plus synthetic authenticated control effects; optimized component test"]
-    fn production_fold_more_than_2048_terminal_control_effects() {
-        let crypto = NativeCrypto::checked_new().unwrap();
-        let ledger = Ledger::initialize(
-            &crypto,
-            include_bytes!("../../../artifacts/ledger-vectors/network-descriptor.json"),
-            include_bytes!("../../../artifacts/ledger-vectors/genesis-metadata.json"),
-            include_bytes!("../../../artifacts/ledger-vectors/genesis-bundles.bin"),
-        )
-        .unwrap();
-        let effect = ledger
-            .validate_entry(
-                &crypto,
-                include_bytes!("../../../artifacts/ledger-vectors/checkpoint-entry.bin"),
-            )
-            .unwrap();
-        let mut next = ledger.state.clone();
-        next.recovery_v2_enabled = true;
-        next.recovery.ordinary_outcomes = 1;
-        let mut scope = *effect.nullifiers();
-        scope.sort_unstable();
-        // The ordinary monetary outcome is independently production verified
-        // and committed. Synthetic recovery work carries no monetary effects.
-        let ordinary = ledger
-            .prepare(
-                &crypto,
-                1,
-                &[
-                    include_bytes!("../../../artifacts/ledger-vectors/checkpoint-entry.bin")
-                        .to_vec(),
-                ],
-            )
-            .unwrap();
-        next.tree = ordinary.next.tree.clone();
-        next.spends = ordinary.next.spends.clone();
-        next.applied = ordinary.next.applied.clone();
-        let limit = ordinary_limit(
-            (ledger.genesis.len() as u64) * 2,
-            ledger.descriptor.roster(),
-        )
-        .unwrap();
-        let tree_before = next.tree.len();
-        let initial_digest = state_digest(&next.recovery);
-        for i in 0u64..2050 {
-            let seal_id: Id = Sha256::digest(
-                [b"synthetic-authenticated-seal".as_slice(), &i.to_le_bytes()].concat(),
-            )
-            .into();
-            let entry_id: Id = Sha256::digest(
-                [
-                    b"synthetic-authenticated-resolve".as_slice(),
-                    &i.to_le_bytes(),
-                ]
-                .concat(),
-            )
-            .into();
-            next.recovery.seals.insert(
-                seal_id,
-                SealRecord {
-                    seal_id,
-                    payment: effect.bytes().to_vec(),
-                    recovery_id: *effect.tx_id(),
-                    scope,
-                    first_height: 1,
-                    resolve_applied: false,
-                    disposition: None,
-                    selected: vec![],
-                    verified: effect.clone(),
-                },
-            );
-            for nf in scope {
-                if !next.recovery.sealed.contains_key(&nf) {
-                    next.recovery.sealed.insert(nf, seal_id);
-                }
-            }
-            // Signature/roster authenticity is assumed only at this internal
-            // fold boundary. These q-shaped empty reports are not evidence of
-            // honest completeness or of a reachable signing history.
-            let reports = (0..ledger.descriptor.roster().quorum())
-                .map(|signer| Report {
-                    context: ledger.context(),
-                    seal_id,
-                    seal_height: 1,
-                    scope,
-                    signer: signer as u32,
-                    candidates: vec![],
-                    signature: [0; 64],
-                })
-                .collect();
-            let resolve = Resolve {
-                context: ledger.context(),
-                seal_id,
-                reports,
-                candidates: vec![],
-                selected: vec![],
-                disposition: Disposition::AlreadyConsumed,
-            };
-            let checked = ValidatedEntry {
-                entry_id,
-                payments: vec![],
-                control: Some(Control::Resolve(resolve)),
-                seal_payment: None,
-                swap_control: None,
-                swap_verified: None,
-                swap_work_id: None,
-            };
-            ledger.fold_control(&mut next, &checked, i + 2, 0).unwrap();
-            assert!(next.recovery.seals.get(&seal_id).unwrap().resolve_applied);
-            assert_eq!(
-                next.recovery.seals.get(&seal_id).unwrap().disposition,
-                Some(Disposition::AlreadyConsumed)
-            );
-            assert!(matches!(
-                ledger.fold_control(&mut next, &checked, i + 3, 0),
-                Err(LedgerError::Spent)
-            ));
-            ensure_headroom(next.tree.len(), next.recovery.ordinary_outcomes, limit).unwrap();
-        }
-        assert_eq!(next.recovery.seals.len(), 2050);
-        assert_eq!(next.recovery.controls.len(), 2050);
-        assert_eq!(next.recovery.sealed.len(), 2);
-        assert_eq!(next.recovery.ordinary_outcomes, 1);
-        assert_eq!(next.tree.len(), tree_before);
-        assert_ne!(state_digest(&next.recovery), initial_digest);
-        let changed = state_hash(ledger.context(), &next).unwrap();
-        let mut legacy = next.clone();
-        legacy.recovery_v2_enabled = false;
-        assert_ne!(changed, state_hash(ledger.context(), &legacy).unwrap());
     }
 }

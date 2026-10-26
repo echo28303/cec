@@ -577,7 +577,7 @@ fn verify_history(helper: &Path, out: &Path) -> Check {
         need(
             positive.ledger().state_hash() == id(&expected["expected_final_state_hash_hex"])?
                 && positive.ledger().root() == id(&expected["expected_final_root_hex"])?
-                && positive.ledger().burned() == 2,
+                && positive.ledger().collected_fees() == 2,
             "AUTHENTIC_REPLAY_STATE",
         )?;
         let bad = out.join("altered-native-signature");

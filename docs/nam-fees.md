@@ -3,13 +3,13 @@
 S02 selects the engineering rules below under the current CEC development
 mandate and the owner's explicit third-party contribution decision below.
 This is the selected shared contract, **not a joint DPoS agreement** or
-runtime activation. Contribution admission remains disabled until
-S04/S05/S10 implementation. The canonical shared arithmetic is
+runtime activation. Contribution admission remains disabled until the complete
+S10 conditional lifecycle exists. The canonical shared arithmetic is
 [`cec-nam::fees`](../crates/cec-nam/src/fees.rs); operation bytes, kind/context
 binding and proof/signature boundaries are in
 [`cec-nam::operation`](../crates/cec-nam/src/operation.rs).
 
-The bounded local counterpart check on October 26, 2026 found source `main`
+The historical S02 bounded local counterpart check on October 26, 2026 found source `main`
 at `02e5695df68f847b9b0de77ea918939695506734` and support `main` at
 `e9e855e008ddb5829f902809a61642bda84d844f`, the S01 handoff identities. The
 committed source/support delta since that handoff is empty. Current local and
@@ -219,13 +219,12 @@ independent mint occurs. An unknown consumption result retains the intent;
 retry cannot distribute twice. NAM defines no validator weighting, commissions,
 selection or payout policy. Distribution remains **NOT_IMPLEMENTED**.
 
-Current `Evaluator` adds predecessor fees to `effects.burned`; ABCI stages
-prepared checkpoints and has no such holding consumer. Renaming that field
-is insufficient. S05 replaces the affected state/hash/persistence effects;
-S10 joins the consumer. Historical burned money never becomes a new fee
-holding or validator reward. Issuer-held/returned token burns remain their distinct
-supply operation. Proof verification, certificate arrival, retry and unfinalized
-work never collect an ordinary settlement fee.
+S05 removes the predecessor fee-burning counter, state hash field, serializers
+and current reporting. Its actual holding path conserves the existing CEC;
+S10 owns authorized distribution. Historical burned money never becomes a new
+fee holding or validator reward. Issuer-held/returned token burns retain their
+distinct supply semantics. Proof verification, certificate arrival, retry and
+unfinalized work never collect an ordinary settlement fee.
 
 ## One deterministic resource interface
 
@@ -295,3 +294,33 @@ expiry/cancellation mechanism, policy plug-in/multi-version engine, parallel
 ledger simulator or burn-to-reward conversion. Predecessor runtime readers
 remain assigned to their replacing slices; S02 cannot delete their current
 callers merely by defining this contract.
+
+## S05 conserved collection
+
+The common evaluator applies the exact proof-bound ordinary fee once, in the
+same finalized transition as all inputs and outputs. `FeeHolding {height, block,
+amount}` is real protocol-owned CEC, keyed by authenticated engine block hash
+within the pinned context. Memory and paged state expose read-only holdings;
+the existing durable writer persists holdings and checked cumulative total/digest
+in the same guarded atomic batch as monetary state. Existing applied identities
+prevent duplicate spends/credits. No separate receipt registry or fee journal
+was introduced. Preparation, reservation, certificates and publication collect
+nothing. Provisional proposals with no engine hash cannot activate.
+
+The outer configuration independently pins the roster, limits and this policy;
+the inner operation context binds its immutable policy identity. The existing
+`ResourceUsage` interface includes exact canonical receipt bytes, candidate
+proof/decode/state effects, actual reserve/publish signature counts and enclosing
+checkpoint work. Complete output membership reads/writes and applied writes
+are counted once in common state work; root/holding work is counted once per
+checkpoint. Cached verification produces the same consensus inputs. Byte/work
+capacities and all sums are checked independently; fixture weights are bounded
+synthetic configuration, not calibrated economics.
+
+There is no compatible current DPoS consumer. Distribution is unimplemented;
+held value has no unrestricted debit, payout, or consumed-claim API. Its later
+consumer must join equal held-value debit and authorized destination credit
+atomically once under the finalized effective economics/validator state. S08
+future issuance cannot spend or mint these fees again. A genuine independently
+funded S04 conditional proof still refuses at current receipt, admission,
+verification and direct checkpoint boundaries until its complete lifecycle.

@@ -75,9 +75,6 @@ pub struct Node {
 impl Node {
     /// Candidate evaluation never authorizes a node API, queue or network path.
     pub(crate) fn payment_id(&self, payment: &[u8]) -> Result<Id> {
-        if !self.descriptor.is_pndr_public_candidate() {
-            return Ok(cec_crypto::transaction_id(payment));
-        }
         self.descriptor.payment_id(payment).map_err(error::ledger)
     }
     pub(crate) fn require_network_admission(&self) -> Result<()> {
@@ -192,35 +189,9 @@ impl Node {
                     if let Some(event) = crypto_event {
                         node.metrics.bench_event(event);
                     }
-                    let verified: Result<cec_crypto::CheckedPayment> =
-                        if ledger.descriptor().is_pndr_public_candidate() {
-                            ledger
-                                .verify_payment_admission(&node.writer.crypto(), &payment)
-                                .map_err(error::ledger)
-                        } else {
-                            node.writer
-                                .crypto()
-                                .verify_payment_admission_observed(
-                                    &payment,
-                                    &ledger.payment_context(),
-                                    ledger.accepted_roots(),
-                                    |started, success| {
-                                        if let Some(mut event) = crypto_event {
-                                            event.stage = Stage::ColdVerification;
-                                            event.outcome = if started {
-                                                Outcome::Started
-                                            } else if success {
-                                                Outcome::Success
-                                            } else {
-                                                Outcome::Error
-                                            };
-                                            node.metrics.bench_event(event);
-                                        }
-                                    },
-                                )
-                                .map(Into::into)
-                                .map_err(error::crypto)
-                        };
+                    let verified = ledger
+                        .verify_payment_admission(&node.writer.crypto(), &payment)
+                        .map_err(error::ledger);
                     if let Some(event) = crypto_event {
                         node.metrics.bench_event(event.result(&verified));
                     }

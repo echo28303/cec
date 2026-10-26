@@ -1628,7 +1628,7 @@ mod warm_work_qualification {
             v.tree_size() == 8
                 && v.payment_count() == 3
                 && full.ledger().spends().len() == 8
-                && full.ledger().burned() == 3,
+                && full.ledger().collected_fees() == 3,
             "WARM_MATCHED_PUBLIC_POPULATION",
         );
         let selected = checked(w.store.joint_head(), "WARM_HEAD")

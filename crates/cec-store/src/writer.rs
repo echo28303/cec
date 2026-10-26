@@ -285,7 +285,7 @@ pub struct RecoveryReportArtifact {
 pub struct RecoveryWorkArtifact {
     pub seal_id: Id,
     pub payment: Vec<u8>,
-    pub scope: [Id; 2],
+    pub scope: Vec<Id>,
     pub first_height: u64,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -299,7 +299,7 @@ pub struct SwapWorkArtifact {
     pub seal_id: Id,
     pub lock_id: Id,
     pub lock: Vec<u8>,
-    pub scope: [Id; 2],
+    pub scope: Vec<Id>,
     pub first_height: u64,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -432,13 +432,18 @@ fn recovery_bounds(
     let limits = ledger.descriptor().limits();
     let b = limits.max_checkpoint_bytes;
     let k = limits.max_checkpoint_transactions;
-    // Native payment layout is fixed; descriptor admission caps may be larger.
-    let p = cec_crypto::PAYMENT_BYTES;
+    // Bound complete current candidates, including every active input/output.
+    let p = limits.max_transaction_bytes;
     let c = Certificate::max_size(ledger.descriptor().roster())?;
     let envelope = cec_core::recovery_v2::max_resolve_entry_bytes(ledger.descriptor().roster(), p)?;
     let response = cec_core::recovery_v2::MAX_REPORT_BYTES
         .checked_add(8)
-        .and_then(|n| n.checked_add(2usize.checked_mul(p.checked_add(c)?.checked_add(40)?)?))
+        .and_then(|n| {
+            n.checked_add(
+                cec_core::protocol::MAX_INPUT_NULLIFIERS
+                    .checked_mul(p.checked_add(c)?.checked_add(40)?)?,
+            )
+        })
         .ok_or(StoreError::Limit)?;
     let stage_event = b
         .checked_add(k.checked_mul(4).ok_or(StoreError::Limit)?)
@@ -547,7 +552,8 @@ fn recovery_bounds(
 fn facts(p: &CheckedPayment) -> PaymentFacts {
     PaymentFacts {
         tx: *p.tx_id(),
-        nullifiers: *p.nullifiers(),
+        nullifiers: p.nullifiers().to_vec(),
+        output_count: u8::try_from(p.commitments().len()).expect("verified output bound"),
     }
 }
 fn keyed_variant(tx: Id, bytes: &[u8]) -> Vec<u8> {
@@ -604,6 +610,11 @@ fn counter_records(s: &State) -> Vec<Record> {
         Record::new("meta", b"reserve_budget", s.local.budget().to_le_bytes()),
         Record::new(
             "meta",
+            b"obligated_leaves",
+            s.local.obligated_leaves().to_le_bytes(),
+        ),
+        Record::new(
+            "meta",
             b"signing_halted",
             [u8::from(s.local.halted() || s.integrity_halt)],
         ),
@@ -631,19 +642,12 @@ fn ledger_records_reference_counted(
     metrics: Option<&PerformanceMetrics>,
 ) -> Result<Vec<Record>, StoreError> {
     let l = &s.ledger;
-    let mut head = vec![1];
-    head.extend(l.height().to_le_bytes());
-    head.extend(l.state_hash());
-    head.extend(l.root());
-    head.extend(l.tree_size().to_le_bytes());
-    head.extend(l.history());
-    head.extend(l.issued().to_le_bytes());
-    head.extend(l.burned().to_le_bytes());
-    let mut out = vec![
-        Record::new("tree_state", b"head", head),
-        Record::new("meta", b"committed_height", l.height().to_le_bytes()),
-        Record::new("meta", b"committed_hash", l.state_hash()),
-    ];
+    let mut out = ledger_head_records(l);
+    for (block, holding) in l.fee_holdings() {
+        if previous.is_none_or(|p| p.fee_holding(block).is_none()) {
+            out.push(fee_holding_record(holding));
+        }
+    }
     for (i, c) in l
         .commitments()
         .iter()
@@ -756,11 +760,12 @@ fn ledger_records_reference_counted(
     Ok(out)
 }
 fn seal_record(seal: &cec_ledger::SealRecord) -> Result<Record, StoreError> {
-    let mut value = Vec::new();
+    let mut value = vec![2];
     if !seal.resolve_applied() {
         codec::bytes(&mut value, seal.payment())?;
     }
     value.extend(seal.recovery_id());
+    value.push(u8::try_from(seal.scope().len()).map_err(|_| StoreError::Limit)?);
     for nf in seal.scope() {
         value.extend(nf);
     }
@@ -801,20 +806,32 @@ fn swap_record(record: &cec_ledger::SwapRecord) -> Result<Record, StoreError> {
     Ok(Record::new("meta", key, record.encode()?))
 }
 fn ledger_head_records(l: &Ledger) -> Vec<Record> {
-    let mut head = vec![1];
+    let mut head = vec![2];
     head.extend(l.height().to_le_bytes());
     head.extend(l.state_hash());
     head.extend(l.root());
     head.extend(l.tree_size().to_le_bytes());
     head.extend(l.history());
     head.extend(l.issued().to_le_bytes());
-    head.extend(l.burned().to_le_bytes());
+    head.extend(l.collected_fees().to_le_bytes());
+    head.extend(l.fee_digest());
     vec![
         Record::new("tree_state", b"head", head),
         Record::new("meta", b"committed_height", l.height().to_le_bytes()),
         Record::new("meta", b"committed_hash", l.state_hash()),
+        Record::new("meta", b"collected_fees", l.collected_fees().to_le_bytes()),
+        Record::new("meta", b"fee_holdings_digest", l.fee_digest()),
     ]
 }
+fn fee_holding_record(holding: &cec_ledger::FeeHolding) -> Record {
+    let mut key = b"nam/fee-holding/".to_vec();
+    key.extend(holding.block);
+    let mut value = vec![1];
+    value.extend(holding.height.to_le_bytes());
+    value.extend(holding.amount.to_le_bytes());
+    Record::new("tree_state", key, value)
+}
+
 fn root_record(index: usize, root: Id, tree_size: u64) -> Record {
     let mut value = vec![1];
     value.extend(root);
@@ -838,6 +855,15 @@ fn ledger_records(
     }
     let l = &s.ledger;
     let mut out = ledger_head_records(l);
+    if delta.is_some() {
+        let block = l.block_context().engine_hash.ok_or(StoreError::Integrity)?;
+        let holding = l.fee_holding(&block).ok_or(StoreError::Integrity)?;
+        out.push(fee_holding_record(holding));
+    } else {
+        for holding in l.fee_holdings().values() {
+            out.push(fee_holding_record(holding));
+        }
+    }
     if let Some(delta) = delta {
         for (offset, commitment) in delta.commitments().iter().enumerate() {
             if let Some(metrics) = metrics {
@@ -984,15 +1010,15 @@ fn assert_record_equivalence(records: &[Record], reference: &[Record], seq: u64,
     );
 }
 fn initialization(genesis: &Ledger, signer: u32, nonce: Id) -> Result<Vec<u8>, StoreError> {
-    let mut b = vec![1];
+    let mut b = vec![2];
     b.extend(signer.to_le_bytes());
     b.extend(nonce);
     b.extend(genesis.genesis_hash());
     codec::bytes(&mut b, genesis.descriptor().bytes())?;
-    codec::bytes(&mut b, &genesis.genesis_artifacts().metadata)?;
-    codec::bytes(&mut b, &genesis.genesis_artifacts().bundles)?;
+    codec::bytes(&mut b, genesis.descriptor().nam_genesis().bytes())?;
     Ok(b)
 }
+
 impl State {
     fn new(genesis: Ledger, key: Id, nonce: Id) -> Result<Self, StoreError> {
         if genesis.height() != 0 {
@@ -1015,15 +1041,6 @@ impl State {
         } else if genesis.descriptor().recovery_v2_enabled() {
             local.enable_recovery_v2()?;
         }
-        let genesis_facts = genesis
-            .genesis_entries()
-            .iter()
-            .map(|g| PaymentFacts {
-                tx: *g.entry_id(),
-                nullifiers: *g.nullifiers(),
-            })
-            .collect::<Vec<_>>();
-        local.checkpoint(&genesis_facts)?;
         Ok(Self {
             ledger: Arc::new(genesis),
             local,
@@ -1089,14 +1106,18 @@ impl State {
     /// A common committed prefix prevents honest nodes from pinning disjoint
     /// work solely because collectors chose different request orders. Heights
     /// are monotonic and all same-block Seals apply atomically before reports.
-    fn report_scope(&self, seal_id: &Id) -> Result<([Id; 2], u64, bool), StoreError> {
+    fn report_scope(&self, seal_id: &Id) -> Result<(Vec<Id>, u64, bool), StoreError> {
         if let Some(seal) = self.ledger.recovery_seal(seal_id) {
-            return Ok((*seal.scope(), seal.first_height(), seal.resolve_applied()));
+            return Ok((
+                seal.scope().to_vec(),
+                seal.first_height(),
+                seal.resolve_applied(),
+            ));
         }
         if self.ledger.descriptor().swaps_enabled() {
             if let Some(swap) = self.ledger.swap_records().get(seal_id) {
                 return Ok((
-                    swap.scope,
+                    swap.scope.to_vec(),
                     swap.first_height,
                     swap.status != cec_ledger::SwapStatus::Sealed,
                 ));
@@ -1105,7 +1126,7 @@ impl State {
         Err(StoreError::NotFound)
     }
     fn report_admission_permitted(&self, seal_id: Id, slots: usize) -> bool {
-        // Includes every unresolved Seal, even when R is invalid or both scope
+        // Includes every unresolved Seal, even when R is invalid or all scope
         // inputs are consumed: only its first committed Resolve retires work.
         // Fresh v2 descriptors have no imported private scheduler history.
         let mut window = std::collections::BTreeSet::new();
@@ -1130,11 +1151,11 @@ impl State {
         }
         window.iter().any(|(_, id)| *id == seal_id)
     }
-    fn report_candidates(&self, scope: [Id; 2]) -> Result<Vec<Candidate>, StoreError> {
+    fn report_candidates(&self, scope: &[Id]) -> Result<Vec<Candidate>, StoreError> {
         let mut candidates = Vec::new();
         let mut live_inputs = std::collections::BTreeSet::new();
         for retained in self.ordinary_candidates.values() {
-            let p = retained.facts;
+            let p = &retained.facts;
             if !p.nullifiers.iter().any(|nf| scope.contains(nf))
                 || self.ledger.applied().contains_key(&p.tx)
                 || p.nullifiers
@@ -1143,7 +1164,9 @@ impl State {
             {
                 continue;
             }
-            if p.nullifiers.iter().any(|nf| !live_inputs.insert(*nf)) || candidates.len() >= 2 {
+            if p.nullifiers.iter().any(|nf| !live_inputs.insert(*nf))
+                || candidates.len() >= scope.len()
+            {
                 return Err(StoreError::Core(cec_core::Error::SafetyHalt));
             }
             candidates.push(retained.candidate.clone());
@@ -1273,7 +1296,7 @@ impl State {
                 }
                 records.push(Record::new("meta", b"initialization", b.clone()));
                 records.extend([
-                    Record::new("meta", b"schema", b"CEC-STORE-1"),
+                    Record::new("meta", b"schema", b"CEC-STORE-NAM-2"),
                     Record::new("meta", b"network", self.ledger.context().network),
                     Record::new("meta", b"config", self.ledger.context().config),
                     Record::new("meta", b"profile", self.ledger.context().profile),
@@ -1289,7 +1312,7 @@ impl State {
                     .and_then(|v| v.payment.as_ref())
                     .ok_or(StoreError::Integrity)?;
                 let tx = *payment.tx_id();
-                let result = self.local.reserve(facts(payment))?;
+                let result = self.local.reserve(&facts(payment))?;
                 if matches!(result, Outcome::NewIntent | Outcome::ExistingIntent) {
                     self.add_intent((Phase::Reserve, tx))?;
                     records.push(Record::new("tx", tx, raw.clone()));
@@ -1321,7 +1344,7 @@ impl State {
                     .and_then(|v| v.payment.as_ref())
                     .ok_or(StoreError::Integrity)?;
                 let tx = *payment.tx_id();
-                let result = self.local.recover(facts(payment))?;
+                let result = self.local.recover(&facts(payment))?;
                 if matches!(result, Outcome::NewIntent | Outcome::ExistingIntent) {
                     self.add_intent((Phase::Recover, tx))?;
                     records.push(Record::new("tx", tx, raw.clone()));
@@ -1346,7 +1369,7 @@ impl State {
                 let cert = checked
                     .and_then(|v| v.reserve.as_ref())
                     .ok_or(StoreError::Integrity)?;
-                let result = self.local.publish(facts(p), cert)?;
+                let result = self.local.publish(&facts(p), cert)?;
                 records.push(Record::new("tx", tx, payment.clone()));
                 records.push(Record::new("rc", keyed_variant(tx, rc), rc.clone()));
                 if result == Outcome::SafetyHalt {
@@ -1392,12 +1415,12 @@ impl State {
                             .and_then(|v| v.final_certificate.as_ref())
                             .ok_or(StoreError::Integrity)?;
                         if p.kind() == PaymentKind::Recovery {
-                            self.local.learn_recovery(facts(p), final_cert)?
+                            self.local.learn_recovery(&facts(p), final_cert)?
                         } else {
-                            self.local.learn_final(facts(p), final_cert)?
+                            self.local.learn_final(&facts(p), final_cert)?
                         }
                     } else {
-                        self.local.publish(facts(p), reserve)?
+                        self.local.publish(&facts(p), reserve)?
                     };
                     if result == Outcome::SafetyHalt {
                         records.push(evidence_record(event)?);
@@ -1469,7 +1492,7 @@ impl State {
                     {
                         return Err(StoreError::Integrity);
                     }
-                    let candidates = self.report_candidates(report.scope)?;
+                    let candidates = self.report_candidates(&report.scope)?;
                     if report.candidates != candidates.iter().map(|c| c.id).collect::<Vec<_>>() {
                         return Err(StoreError::HistoryUnavailable);
                     }
@@ -1539,6 +1562,7 @@ impl State {
                     .clone();
                 if prepared.block_context()
                     != (BlockContext {
+                        engine_hash: Some(*engine_block_hash),
                         height: *height,
                         time: *time,
                     })
@@ -1592,10 +1616,10 @@ impl State {
                 Arc::make_mut(&mut self.ledger).activate(&prepared)?;
                 if self.ledger.descriptor().recovery_v2_enabled() {
                     for seal in prepared.delta().recovery_seals() {
-                        self.local.apply_committed_seal(*seal.scope())?;
+                        self.local.apply_committed_seal(seal.scope())?;
                     }
                     for swap in prepared.delta().swap_records() {
-                        self.local.apply_committed_seal(swap.scope)?;
+                        self.local.apply_committed_seal(&swap.scope)?;
                         if swap.status == cec_ledger::SwapStatus::Active
                             && previous
                                 .swap_records()
@@ -1603,7 +1627,7 @@ impl State {
                                 .is_none_or(|old| old.status != cec_ledger::SwapStatus::Active)
                         {
                             self.local
-                                .apply_committed_swap_lock(swap.lock_id, swap.scope)?;
+                                .apply_committed_swap_lock(swap.lock_id, &swap.scope)?;
                             if swap_activation_credit.is_none() {
                                 swap_activation_credit = Some(swap.seal_id);
                             }
@@ -2337,25 +2361,37 @@ impl DurableWriter {
         g.resources.check().unwrap();
         self.resources = g.resources;
     }
+    /// Pre-NAM runtime consumer boundary; S06-S09 must select current genesis.
     pub fn create(
-        config: WriterConfig,
-        identity: ProvisionedIdentity,
-        genesis: Ledger,
-        profile: ProfileArtifacts<'_>,
+        _config: WriterConfig,
+        _identity: ProvisionedIdentity,
+        _genesis: Ledger,
+        _profile: ProfileArtifacts<'_>,
     ) -> Result<Self, StoreError> {
-        Self::create_with_limits(
-            config,
-            identity,
-            genesis,
-            profile,
-            WriterResourceLimits::default(),
-        )
+        Err(StoreError::Configuration)
     }
     pub fn create_with_limits(
+        _config: WriterConfig,
+        _identity: ProvisionedIdentity,
+        _genesis: Ledger,
+        _profile: ProfileArtifacts<'_>,
+        _resources: WriterResourceLimits,
+    ) -> Result<Self, StoreError> {
+        Err(StoreError::Configuration)
+    }
+    /// The supplied ledger already owns authenticated direct NAM genesis and
+    /// pinned verification artifacts; no predecessor cryptographic profile enters.
+    pub fn create_nam(
         config: WriterConfig,
         identity: ProvisionedIdentity,
         genesis: Ledger,
-        profile: ProfileArtifacts<'_>,
+    ) -> Result<Self, StoreError> {
+        Self::create_nam_with_limits(config, identity, genesis, WriterResourceLimits::default())
+    }
+    pub fn create_nam_with_limits(
+        config: WriterConfig,
+        identity: ProvisionedIdentity,
+        genesis: Ledger,
         resources: WriterResourceLimits,
     ) -> Result<Self, StoreError> {
         resources.check()?;
@@ -2365,8 +2401,7 @@ impl DurableWriter {
         if database.exists() || directory != identity.directory.canonicalize()? {
             return Err(StoreError::Exists);
         }
-        let mut checked_crypto =
-            NativeCrypto::checked_with_profile(profile, &genesis.descriptor().base_profile_id())?;
+        let mut checked_crypto = NativeCrypto::new();
         checked_crypto
             .configure_verification(resources.proof_workers, resources.queued_verifications)?;
         let crypto = Arc::new(checked_crypto);
@@ -2458,24 +2493,33 @@ impl DurableWriter {
         })
     }
     pub fn open(
-        config: WriterConfig,
-        genesis: Ledger,
-        profile: ProfileArtifacts<'_>,
+        _config: WriterConfig,
+        _genesis: Ledger,
+        _profile: ProfileArtifacts<'_>,
     ) -> Result<Self, StoreError> {
-        Self::open_with_limits(config, genesis, profile, WriterResourceLimits::default())
+        Err(StoreError::Configuration)
     }
     pub fn open_with_limits(
+        _config: WriterConfig,
+        _genesis: Ledger,
+        _profile: ProfileArtifacts<'_>,
+        _resources: WriterResourceLimits,
+    ) -> Result<Self, StoreError> {
+        Err(StoreError::Configuration)
+    }
+    pub fn open_nam(config: WriterConfig, genesis: Ledger) -> Result<Self, StoreError> {
+        Self::open_nam_with_limits(config, genesis, WriterResourceLimits::default())
+    }
+    pub fn open_nam_with_limits(
         config: WriterConfig,
         genesis: Ledger,
-        profile: ProfileArtifacts<'_>,
         resources: WriterResourceLimits,
     ) -> Result<Self, StoreError> {
         resources.check()?;
         check_journal_configuration(&genesis, resources)?;
         let metrics = Arc::new(PerformanceMetrics::from_env());
         let (database, directory) = normalized_paths(&config)?;
-        let mut checked_crypto =
-            NativeCrypto::checked_with_profile(profile, &genesis.descriptor().base_profile_id())?;
+        let mut checked_crypto = NativeCrypto::new();
         checked_crypto
             .configure_verification(resources.proof_workers, resources.queued_verifications)?;
         let crypto = Arc::new(checked_crypto);
@@ -2748,7 +2792,7 @@ impl DurableWriter {
         validated.check_current(&g.state.ledger, &event)?;
         g.state.require_fast_path()?;
         let mut planned = g.state.local.clone();
-        let outcome = planned.reserve(facts(p))?;
+        let outcome = planned.reserve(&facts(p))?;
         if outcome == Outcome::AlreadyCheckpointed {
             return Ok(VoteOutcome::AlreadyCheckpointed);
         }
@@ -2775,7 +2819,7 @@ impl DurableWriter {
         let reserve = validated.reserve.as_ref().ok_or(StoreError::Integrity)?;
         let tx = *payment.tx_id();
         let mut planned = g.state.local.clone();
-        let planned_outcome = planned.publish(facts(payment), reserve)?;
+        let planned_outcome = planned.publish(&facts(payment), reserve)?;
         if planned_outcome == Outcome::ExistingIntent
             && planned == g.state.local
             && g.completed_publication(&event, tx)?
@@ -2817,7 +2861,7 @@ impl DurableWriter {
         validated.check_current(&g.state.ledger, &event)?;
         g.state.require_fast_path()?;
         let mut planned = g.state.local.clone();
-        let result = planned.recover(facts(
+        let result = planned.recover(&facts(
             validated.payment.as_ref().ok_or(StoreError::Integrity)?,
         ))?;
         if result == Outcome::AlreadyCheckpointed {
@@ -2916,6 +2960,11 @@ impl DurableWriter {
         prepared: PreparedCheckpoint,
         engine_block_hash: Id,
     ) -> Result<CheckpointRecord, StoreError> {
+        if engine_block_hash == [0; 32]
+            || prepared.block_context().engine_hash != Some(engine_block_hash)
+        {
+            return Err(StoreError::Configuration);
+        }
         self.metrics.increment(Counter::StageCalls);
         let proposed = record_for(&prepared, engine_block_hash);
         let mut g = self.lock()?;
@@ -2945,7 +2994,11 @@ impl DurableWriter {
         engine_block_hash: Id,
     ) -> Result<CheckpointRecord, StoreError> {
         self.prepare_checkpoint_with_context(
-            BlockContext { height, time: None },
+            BlockContext {
+                engine_hash: None,
+                height,
+                time: None,
+            },
             entries,
             engine_block_hash,
         )
@@ -2958,6 +3011,14 @@ impl DurableWriter {
         entries: &[Vec<u8>],
         engine_block_hash: Id,
     ) -> Result<CheckpointRecord, StoreError> {
+        if engine_block_hash == [0; 32]
+            || context
+                .engine_hash
+                .is_some_and(|hash| hash != engine_block_hash)
+        {
+            return Err(StoreError::Configuration);
+        }
+        context.engine_hash = Some(engine_block_hash);
         let snapshot = self.snapshot()?;
         if !snapshot.descriptor().swaps_enabled() {
             context.time = None;
@@ -3162,7 +3223,7 @@ impl DurableWriter {
                 g.persist(&self.crypto, Event::ResourceRefusal(seal_id), None)?;
                 return Err(StoreError::Busy);
             }
-            let candidates = match g.state.report_candidates(scope) {
+            let candidates = match g.state.report_candidates(&scope) {
                 Ok(candidates) => candidates,
                 Err(error) => {
                     g.persist(
@@ -3318,7 +3379,7 @@ impl DurableWriter {
                 seal_id: *id,
                 lock_id: swap.lock_id,
                 lock: swap.lock.clone(),
-                scope: swap.scope,
+                scope: swap.scope.to_vec(),
                 first_height: swap.first_height,
             });
             last = Some(*id);
@@ -3382,7 +3443,7 @@ impl DurableWriter {
             entries.push(RecoveryWorkArtifact {
                 seal_id: *id,
                 payment: seal.payment().to_vec(),
-                scope: *seal.scope(),
+                scope: seal.scope().to_vec(),
                 first_height: seal.first_height(),
             });
             last = Some(*id);
@@ -3532,7 +3593,8 @@ mod record_scaling_tests {
         let index = index.to_le_bytes();
         PaymentFacts {
             tx: codec::digest(b"CEC-P1-SYNTHETIC-PRIVATE-TX", &[&index]),
-            nullifiers: [
+            output_count: 2,
+            nullifiers: vec![
                 codec::digest(b"CEC-P1-SYNTHETIC-PRIVATE-NF-0", &[&index]),
                 codec::digest(b"CEC-P1-SYNTHETIC-PRIVATE-NF-1", &[&index]),
             ],

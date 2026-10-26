@@ -3138,10 +3138,10 @@ fn final_readback(
     .value;
     need(
         totals == [199, 500]
-            && replay.ledger().burned() == 2
+            && replay.ledger().collected_fees() == 2
             && totals.iter().map(|v| u128::from(*v)).sum::<u128>()
                 + u128::from(prior_change)
-                + replay.ledger().burned()
+                + replay.ledger().collected_fees()
                 == 1000,
         "S25_NATIVE_ACCOUNTING_CONSERVATION",
     )?;

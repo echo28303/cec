@@ -283,7 +283,7 @@ fn native_v2_warm_cold_private_intents_and_finalize_commit_seal() {
         let s = w.snapshot().unwrap();
         assert_eq!(s.state_hash(), target.state_hash());
         assert_eq!(s.tree_size(), ledger.tree_size() + 2);
-        assert_eq!(s.burned(), 1);
+        assert_eq!(s.collected_fees(), 1);
         assert_eq!(s.ordinary_outcome_count(), 1);
         assert!(s.recovery_seal(&seal_id).unwrap().resolve_applied());
     }

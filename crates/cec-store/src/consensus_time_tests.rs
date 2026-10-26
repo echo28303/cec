@@ -85,6 +85,7 @@ fn authenticated_consensus_time_restart_exact_and_conflict() {
     .unwrap();
     assert!(writer.prepare_checkpoint(1, &[], [7; 32]).is_err());
     let context = BlockContext {
+        engine_hash: None,
         height: 1,
         time: Some(ConsensusTime {
             seconds: 100,
@@ -176,6 +177,7 @@ fn legacy_consensus_time_is_not_reinterpreted() {
     )
     .unwrap();
     let context = BlockContext {
+        engine_hash: None,
         height: 1,
         time: Some(ConsensusTime {
             seconds: 100,

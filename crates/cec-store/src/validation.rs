@@ -116,11 +116,13 @@ impl Validated {
                 height,
                 time,
                 entries,
+                engine_block_hash,
                 ..
             } => {
                 v.prepared = Some(ledger.prepare_with_context(
                     crypto,
                     cec_core::block_context::BlockContext {
+                        engine_hash: Some(*engine_block_hash),
                         height: *height,
                         time: *time,
                     },

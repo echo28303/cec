@@ -174,7 +174,7 @@ impl Fixture {
             }
             check(
                 reference.issued() == 202
-                    && reference.burned() == 0
+                    && reference.collected_fees() == 0
                     && reference.tree_size() == 2
                     && reference.applied().is_empty(),
                 "T12_EMPTY_PREFIX_NO_MONETARY_EFFECTS",
@@ -240,7 +240,7 @@ impl Fixture {
         check(
             genesis.ledger().height() == 0
                 && genesis.ledger().issued() == u128::from(note_value) * notes as u128
-                && genesis.ledger().burned() == 0
+                && genesis.ledger().collected_fees() == 0
                 && genesis.ledger().tree_size() == notes as u64
                 && genesis.ledger().context().network == network
                 && genesis.ledger().context().profile == profile

@@ -35,7 +35,7 @@ impl<const N: usize> RootMembership for [[u8; 32]; N] {
 }
 
 /// Observations count actual calls separately from cached evidence reuse.
-const ACTIVE_ENTRY_BYTES: usize = 64 * 1024;
+const ACTIVE_ENTRY_BYTES: usize = 2 * cec_nam::operation::MAX_CANDIDATE + 1024;
 // A conservative reservation includes a completed shared flight result even
 // if its cache entry is evicted before the follower wakes. It is a charge, not
 // a claim that every waiter owns a separate payment allocation.
@@ -136,6 +136,10 @@ fn wait<'a, T>(cv: &Condvar, g: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EvidenceBinding {
     Legacy,
+    Nam {
+        policy: [u8; 32],
+        artifacts: [u8; 32],
+    },
     #[cfg(feature = "pndr-public-candidate")]
     PndrPublic {
         genesis: [u8; 32],
@@ -150,6 +154,7 @@ enum EvidenceBinding {
 #[derive(Clone)]
 enum Evidence {
     Legacy(VerifiedPayment),
+    Nam(cec_nam::proof::VerifiedTransfer),
     #[cfg(feature = "pndr-public-candidate")]
     PndrPublic(super::pndr_public::NativeEvidence),
 }
@@ -184,6 +189,11 @@ impl Key {
         hash.update(b"CEC-process-payment-evidence-v1\0");
         match binding {
             EvidenceBinding::Legacy => hash.update(b"legacy"),
+            EvidenceBinding::Nam { policy, artifacts } => {
+                hash.update(b"nam-current");
+                hash.update(policy);
+                hash.update(artifacts);
+            }
             #[cfg(feature = "pndr-public-candidate")]
             EvidenceBinding::PndrPublic {
                 genesis,
@@ -303,7 +313,7 @@ impl Default for Bounds {
             // contexts. Completed entries and flights share this finite budget.
             items: 2048,
             bytes: 64 * 1024 * 1024,
-            entry: 64 * 1024,
+            entry: ACTIVE_ENTRY_BYTES,
             flights: 64,
             waiters: 128,
             waiters_per_flight: 32,
@@ -451,7 +461,34 @@ impl VerificationService {
         }) {
             Ok(Evidence::Legacy(payment)) => Ok(payment),
             Err(EvidenceError::Local(error)) => Err(error),
-            #[cfg(feature = "pndr-public-candidate")]
+            _ => Err(CryptoError::VerificationExecution),
+        }
+    }
+    pub(super) fn verify_nam(
+        &self,
+        bytes: &[u8],
+        context: &cec_nam::operation::Context,
+        artifacts: [u8; 32],
+        lane: Lane,
+        job: impl FnOnce(Arc<[u8]>) -> Result<cec_nam::proof::VerifiedTransfer>,
+    ) -> Result<cec_nam::proof::VerifiedTransfer> {
+        // The existing fixed header stores three context IDs; the binding owns
+        // the fourth plus the trusted artifact identity. Both are exact keys.
+        let cache_context = PaymentContext {
+            network_id: context.bootstrap,
+            config_hash: context.genesis,
+            profile_id: context.proof,
+            fee: 0,
+        };
+        let binding = EvidenceBinding::Nam {
+            policy: context.policy,
+            artifacts,
+        };
+        match self.verify_evidence(bytes, &cache_context, binding, lane, |owned| {
+            job(owned).map(Evidence::Nam).map_err(Into::into)
+        }) {
+            Ok(Evidence::Nam(verified)) => Ok(verified),
+            Err(EvidenceError::Local(error)) => Err(error),
             _ => Err(CryptoError::VerificationExecution),
         }
     }

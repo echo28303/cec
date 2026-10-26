@@ -81,6 +81,7 @@ pub fn verified_records(
         let prepared = ledger.prepare_with_context(
             &crypto,
             BlockContext {
+                engine_hash: Some(evidence.block_hash),
                 height: evidence.height,
                 time: evidence.consensus_time,
             },

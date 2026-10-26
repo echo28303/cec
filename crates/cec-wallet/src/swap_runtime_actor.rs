@@ -696,6 +696,7 @@ impl RuntimeBackend {
                     funding_cutoff(&row.context.agreement, uncertainty)?.min(captured_until);
                 let latest = self.native_common_latest(uncertainty)?;
                 let context = cec_core::block_context::BlockContext {
+                    engine_hash: None,
                     height: self.view.height(),
                     time: self.view.consensus_time(),
                 };
@@ -1020,6 +1021,7 @@ impl RuntimeBackend {
             return Err(ActorError::Backend);
         }
         let context = cec_core::block_context::BlockContext {
+            engine_hash: None,
             height: self.view.height(),
             time: self.view.consensus_time(),
         };

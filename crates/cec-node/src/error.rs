@@ -25,6 +25,16 @@ pub fn crypto(e: cec_crypto::CryptoError) -> Code {
     match e {
         E::Malformed(_) | E::Build | E::Witness => Code::Malformed,
         E::WrongContext => Code::WrongNetwork,
+        E::Nam(error) => match error {
+            cec_nam::Reject::Proof => Code::InvalidProof,
+            cec_nam::Reject::Authorization => Code::InvalidAuthorization,
+            cec_nam::Reject::Context => Code::WrongNetwork,
+            cec_nam::Reject::Artifact => Code::SafetyHalt,
+            cec_nam::Reject::Encoding
+            | cec_nam::Reject::Bounds
+            | cec_nam::Reject::Shape
+            | cec_nam::Reject::Overflow => Code::Malformed,
+        },
         E::InvalidFee => Code::InvalidFee,
         E::InvalidProof => Code::InvalidProof,
         E::InvalidAuthorization => Code::InvalidAuthorization,

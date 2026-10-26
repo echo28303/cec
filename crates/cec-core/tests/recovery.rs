@@ -30,7 +30,8 @@ fn roster(n: usize) -> Roster {
 fn payment(tx: u8, a: u8, b: u8) -> PaymentFacts {
     PaymentFacts {
         tx: [tx; 32],
-        nullifiers: [[a; 32], [b; 32]],
+        nullifiers: vec![[a; 32], [b; 32]],
+        output_count: 2,
     }
 }
 fn signed_votes(phase: Phase, tx: Id, subset: &[usize]) -> Vec<Vote> {
@@ -56,7 +57,7 @@ fn certificate(phase: Phase, tx: Id, subset: &[usize]) -> Certificate {
     )
     .unwrap()
 }
-fn cert(phase: Phase, p: PaymentFacts) -> VerifiedCertificate {
+fn cert(phase: Phase, p: &PaymentFacts) -> VerifiedCertificate {
     certificate(phase, p.tx, &[0, 1, 2])
         .verify(&context(), &roster(4))
         .unwrap()
@@ -71,11 +72,11 @@ fn state() -> LocalState {
 fn legacy_mode_and_enablement_cannot_silently_change_authority() {
     let mut legacy = LocalState::new(context(), 0, &roster(4)).unwrap();
     assert_eq!(
-        legacy.recover(payment(10, 1, 2)),
+        legacy.recover(&payment(10, 1, 2)),
         Err(Error::RecoveryGuarded)
     );
     assert_eq!(legacy.enable_recovery(0), Err(Error::InvalidState));
-    legacy.reserve(payment(10, 1, 2)).unwrap();
+    legacy.reserve(&payment(10, 1, 2)).unwrap();
     assert_eq!(legacy.enable_recovery(16), Err(Error::InvalidState));
     let mut enabled = state();
     enabled.enable_recovery(16).unwrap();
@@ -87,21 +88,21 @@ fn complete_reserve_without_publish_can_be_fenced_with_no_history_erasure() {
     let mut s = state();
     let old = payment(10, 1, 2);
     let recovery = payment(11, 1, 2);
-    s.reserve(old).unwrap();
+    s.reserve(&old).unwrap();
     let history = s.reserve_history().clone();
-    let rc = cert(Phase::Reserve, old);
-    assert_eq!(s.recover(recovery), Ok(Outcome::NewIntent));
-    assert_eq!(s.recover(recovery), Ok(Outcome::ExistingIntent));
+    let rc = cert(Phase::Reserve, &old);
+    assert_eq!(s.recover(&recovery), Ok(Outcome::NewIntent));
+    assert_eq!(s.recover(&recovery), Ok(Outcome::ExistingIntent));
     assert_eq!(s.recovery_count(), 1);
     assert_eq!(s.reserve_count(), 1);
     assert_eq!(s.reserve_history(), &history);
-    assert_eq!(s.reserve(old), Err(Error::CertifiedConflict));
-    assert_eq!(s.publish(old, &rc), Err(Error::CertifiedConflict));
+    assert_eq!(s.reserve(&old), Err(Error::CertifiedConflict));
+    assert_eq!(s.publish(&old, &rc), Err(Error::CertifiedConflict));
     assert!(!s.signing_permitted(Phase::Reserve, old.tx));
     assert!(s.signing_permitted(Phase::Recover, recovery.tx));
     let mut restarted = s.clone();
-    assert_eq!(restarted.publish(old, &rc), Err(Error::CertifiedConflict));
-    assert_eq!(restarted.recover(recovery), Ok(Outcome::ExistingIntent));
+    assert_eq!(restarted.publish(&old, &rc), Err(Error::CertifiedConflict));
+    assert_eq!(restarted.recover(&recovery), Ok(Outcome::ExistingIntent));
 }
 
 #[test]
@@ -110,7 +111,7 @@ fn any_publication_intent_blocks_atomic_recovery_even_without_an_emitted_vote() 
         let mut s = state();
         let published = payment(10, 1, 2);
         // publish() models intent persistence, before the adapter signs.
-        s.publish(published, &cert(Phase::Reserve, published))
+        s.publish(&published, &cert(Phase::Reserve, &published))
             .unwrap();
         let recovery = if second {
             payment(11, 3, 2)
@@ -118,10 +119,10 @@ fn any_publication_intent_blocks_atomic_recovery_even_without_an_emitted_vote() 
             payment(11, 1, 3)
         };
         let before = s.clone();
-        assert_eq!(s.recover(recovery), Err(Error::RecoveryGuarded));
+        assert_eq!(s.recover(&recovery), Err(Error::RecoveryGuarded));
         assert_eq!(s, before);
         assert_eq!(s.recovery_owner().get(&[3; 32]), None);
-        assert!(s.clone().recover(recovery).is_err());
+        assert!(s.clone().recover(&recovery).is_err());
     }
 }
 
@@ -130,25 +131,27 @@ fn quorum_recovery_supersedes_nonsigner_partial_publish_but_not_a_final_receipt(
     let old = payment(10, 1, 2);
     let recovery = payment(11, 1, 2);
     let mut nonsigner = state();
-    nonsigner.publish(old, &cert(Phase::Reserve, old)).unwrap();
+    nonsigner
+        .publish(&old, &cert(Phase::Reserve, &old))
+        .unwrap();
     let owners = nonsigner.certified_owner().clone();
     assert_eq!(
-        nonsigner.learn_recovery(recovery, &cert(Phase::Recover, recovery)),
+        nonsigner.learn_recovery(&recovery, &cert(Phase::Recover, &recovery)),
         Ok(Outcome::NewIntent)
     );
     assert_eq!(
-        nonsigner.learn_recovery(recovery, &cert(Phase::Recover, recovery)),
+        nonsigner.learn_recovery(&recovery, &cert(Phase::Recover, &recovery)),
         Ok(Outcome::ExistingIntent)
     );
     assert_eq!(nonsigner.recovery_count(), 0);
     assert!(!nonsigner.signing_permitted(Phase::Publish, old.tx));
     assert_eq!(nonsigner.certified_owner(), &owners);
     assert_eq!(
-        nonsigner.checkpoint_with_recovery(&[recovery], &[recovery.tx]),
+        nonsigner.checkpoint_with_recovery(&[recovery.clone()], &[recovery.tx]),
         Ok(CheckpointOutcome::Applied)
     );
     assert_eq!(
-        nonsigner.publish(old, &cert(Phase::Reserve, old)),
+        nonsigner.publish(&old, &cert(Phase::Reserve, &old)),
         Err(Error::AlreadyCheckpointed)
     );
     assert_eq!(nonsigner.certified_owner(), &owners);
@@ -156,11 +159,11 @@ fn quorum_recovery_supersedes_nonsigner_partial_publish_but_not_a_final_receipt(
 
     let mut final_known = state();
     final_known
-        .learn_final(old, &cert(Phase::Publish, old))
+        .learn_final(&old, &cert(Phase::Publish, &old))
         .unwrap();
-    assert_eq!(final_known.recover(recovery), Err(Error::RecoveryGuarded));
+    assert_eq!(final_known.recover(&recovery), Err(Error::RecoveryGuarded));
     assert_eq!(
-        final_known.learn_recovery(recovery, &cert(Phase::Recover, recovery)),
+        final_known.learn_recovery(&recovery, &cert(Phase::Recover, &recovery)),
         Ok(Outcome::SafetyHalt)
     );
     assert!(final_known.halted());
@@ -171,23 +174,23 @@ fn learned_final_supersedes_only_partial_local_recovery_and_never_certified_reco
     let ordinary = payment(10, 1, 2);
     let recovery = payment(11, 1, 2);
     let mut partial = state();
-    partial.recover(recovery).unwrap();
+    partial.recover(&recovery).unwrap();
     assert_eq!(
-        partial.learn_final(ordinary, &cert(Phase::Publish, ordinary)),
+        partial.learn_final(&ordinary, &cert(Phase::Publish, &ordinary)),
         Ok(Outcome::NewIntent)
     );
     assert!(!partial.signing_permitted(Phase::Recover, recovery.tx));
     assert_eq!(
-        partial.checkpoint(&[ordinary]),
+        partial.checkpoint(&[ordinary.clone()]),
         Ok(CheckpointOutcome::Applied)
     );
     assert!(!partial.signing_permitted(Phase::Recover, recovery.tx));
     let mut certified = state();
     certified
-        .learn_recovery(recovery, &cert(Phase::Recover, recovery))
+        .learn_recovery(&recovery, &cert(Phase::Recover, &recovery))
         .unwrap();
     assert_eq!(
-        certified.learn_final(ordinary, &cert(Phase::Publish, ordinary)),
+        certified.learn_final(&ordinary, &cert(Phase::Publish, &ordinary)),
         Ok(Outcome::SafetyHalt)
     );
     assert!(certified.halted());
@@ -199,27 +202,27 @@ fn checkpoint_conflict_retires_only_the_proven_invalid_active_reservation() {
     let loser = payment(10, 1, 2);
     let winner = payment(11, 1, 3);
     let unknown = payment(12, 4, 5);
-    s.reserve(loser).unwrap();
-    s.reserve(unknown).unwrap();
+    s.reserve(&loser).unwrap();
+    s.reserve(&unknown).unwrap();
     let history = s.reserve_history().clone();
-    s.checkpoint(&[winner]).unwrap();
+    s.checkpoint(&[winner.clone()]).unwrap();
     assert_eq!(s.reserve_history(), &history);
     assert_eq!(s.active_reservations().get(&[2; 32]), None);
     assert_eq!(s.active_reservations().get(&[4; 32]), Some(&unknown.tx));
-    assert_eq!(s.reserve(loser), Err(Error::AlreadyCheckpointed));
+    assert_eq!(s.reserve(&loser), Err(Error::AlreadyCheckpointed));
     assert!(!s.signing_permitted(Phase::Reserve, loser.tx));
     let successor = payment(13, 2, 6);
-    assert_eq!(s.reserve(successor), Ok(Outcome::NewIntent));
+    assert_eq!(s.reserve(&successor), Ok(Outcome::NewIntent));
     assert_eq!(s.reserve_history().get(&[2; 32]), Some(&loser.tx));
     assert_eq!(s.active_reservations().get(&[2; 32]), Some(&successor.tx));
     assert_eq!(
-        s.reserve(payment(14, 4, 7)),
+        s.reserve(&payment(14, 4, 7)),
         Err(Error::ReservationConflict)
     );
     // A second proven conflict retires the later exclusion without replacing
     // the first historical vote for this survivor.
     s.checkpoint(&[payment(15, 6, 8)]).unwrap();
-    assert_eq!(s.reserve(payment(16, 2, 9)), Ok(Outcome::NewIntent));
+    assert_eq!(s.reserve(&payment(16, 2, 9)), Ok(Outcome::NewIntent));
     assert_eq!(s.reserve_history().get(&[2; 32]), Some(&loser.tx));
     assert_eq!(s.reserve_count(), 4);
 }
@@ -235,48 +238,48 @@ fn accumulated_invalidated_partial_publish_owners_leave_survivor_quorum_eligible
         let successor = payment(14, 2, 6); // untouched survivor B
 
         for node in &mut nodes {
-            node.reserve(p1).unwrap();
+            node.reserve(&p1).unwrap();
         }
-        nodes[0].publish(p1, &cert(Phase::Reserve, p1)).unwrap();
-        assert_eq!(nodes[0].recover(r1), Err(Error::RecoveryGuarded));
+        nodes[0].publish(&p1, &cert(Phase::Reserve, &p1)).unwrap();
+        assert_eq!(nodes[0].recover(&r1), Err(Error::RecoveryGuarded));
         for node in &mut nodes[1..] {
-            node.recover(r1).unwrap();
+            node.recover(&r1).unwrap();
         }
         let q1 = certificate(Phase::Recover, r1.tx, &[1, 2, 3])
             .verify(&context(), &roster(4))
             .unwrap();
         for node in &mut nodes {
-            node.learn_recovery(r1, &q1).unwrap();
+            node.learn_recovery(&r1, &q1).unwrap();
             assert_eq!(
-                node.checkpoint_with_recovery(&[r1], &[r1.tx]),
+                node.checkpoint_with_recovery(&[r1.clone()], &[r1.tx]),
                 Ok(CheckpointOutcome::Applied)
             );
             // P1 remains in history, but is permanently invalid through A.
             assert!(!node.signing_permitted(Phase::Reserve, p1.tx));
-            node.reserve(p2).unwrap();
+            node.reserve(&p2).unwrap();
         }
-        nodes[1].publish(p2, &cert(Phase::Reserve, p2)).unwrap();
-        assert_eq!(nodes[1].recover(r2), Err(Error::RecoveryGuarded));
+        nodes[1].publish(&p2, &cert(Phase::Reserve, &p2)).unwrap();
+        assert_eq!(nodes[1].recover(&r2), Err(Error::RecoveryGuarded));
         for index in [0, 2, 3] {
-            nodes[index].recover(r2).unwrap();
+            nodes[index].recover(&r2).unwrap();
         }
         let q2 = certificate(Phase::Recover, r2.tx, &[0, 2, 3])
             .verify(&context(), &roster(4))
             .unwrap();
         for node in &mut nodes {
-            node.learn_recovery(r2, &q2).unwrap();
+            node.learn_recovery(&r2, &q2).unwrap();
             assert_eq!(
-                node.checkpoint_with_recovery(&[r2], &[r2.tx]),
+                node.checkpoint_with_recovery(&[r2.clone()], &[r2.tx]),
                 Ok(CheckpointOutcome::Applied)
             );
             assert_eq!(node.reserve_history().get(&[2; 32]), Some(&p1.tx));
             assert_eq!(node.reserve_count(), 2);
             assert_eq!(
-                node.publish(p1, &cert(Phase::Reserve, p1)),
+                node.publish(&p1, &cert(Phase::Reserve, &p1)),
                 Err(Error::AlreadyCheckpointed)
             );
             assert_eq!(
-                node.publish(p2, &cert(Phase::Reserve, p2)),
+                node.publish(&p2, &cert(Phase::Reserve, &p2)),
                 Err(Error::AlreadyCheckpointed)
             );
             assert!(!node.signing_permitted(Phase::Publish, p1.tx));
@@ -285,30 +288,30 @@ fn accumulated_invalidated_partial_publish_owners_leave_survivor_quorum_eligible
         }
         if recovery_successor {
             for node in &mut nodes {
-                assert_eq!(node.recover(successor), Ok(Outcome::NewIntent));
+                assert_eq!(node.recover(&successor), Ok(Outcome::NewIntent));
                 assert!(node.signing_permitted(Phase::Recover, successor.tx));
             }
-            let q3 = cert(Phase::Recover, successor);
+            let q3 = cert(Phase::Recover, &successor);
             for node in &mut nodes {
-                node.learn_recovery(successor, &q3).unwrap();
+                node.learn_recovery(&successor, &q3).unwrap();
                 assert_eq!(
-                    node.checkpoint_with_recovery(&[successor], &[successor.tx]),
+                    node.checkpoint_with_recovery(&[successor.clone()], &[successor.tx]),
                     Ok(CheckpointOutcome::Applied)
                 );
             }
         } else {
             for node in &mut nodes {
-                assert_eq!(node.reserve(successor), Ok(Outcome::NewIntent));
+                assert_eq!(node.reserve(&successor), Ok(Outcome::NewIntent));
                 assert_eq!(
-                    node.publish(successor, &cert(Phase::Reserve, successor)),
+                    node.publish(&successor, &cert(Phase::Reserve, &successor)),
                     Ok(Outcome::NewIntent)
                 );
                 assert_eq!(
-                    node.learn_final(successor, &cert(Phase::Publish, successor)),
+                    node.learn_final(&successor, &cert(Phase::Publish, &successor)),
                     Ok(Outcome::NewIntent)
                 );
                 assert_eq!(
-                    node.checkpoint(&[successor]),
+                    node.checkpoint(&[successor.clone()]),
                     Ok(CheckpointOutcome::Applied)
                 );
                 assert_eq!(node.reserve_count(), 3);
@@ -319,7 +322,7 @@ fn accumulated_invalidated_partial_publish_owners_leave_survivor_quorum_eligible
         for node in &nodes {
             let mut contradictory = node.clone();
             assert_eq!(
-                contradictory.learn_final(p1, &cert(Phase::Publish, p1)),
+                contradictory.learn_final(&p1, &cert(Phase::Publish, &p1)),
                 Ok(Outcome::SafetyHalt)
             );
             assert!(contradictory.halted());
@@ -335,49 +338,49 @@ fn accumulated_invalidated_partial_recover_fences_can_reindex_only_after_checkpo
     let partial2 = payment(12, 2, 4);
     let winner2 = payment(13, 4, 5);
     let successor = payment(14, 2, 6);
-    nodes[0].recover(partial1).unwrap();
+    nodes[0].recover(&partial1).unwrap();
     for node in &mut nodes[1..] {
-        node.recover(winner1).unwrap();
+        node.recover(&winner1).unwrap();
     }
     let q1 = certificate(Phase::Recover, winner1.tx, &[1, 2, 3])
         .verify(&context(), &roster(4))
         .unwrap();
     for node in &mut nodes {
-        node.learn_recovery(winner1, &q1).unwrap();
+        node.learn_recovery(&winner1, &q1).unwrap();
     }
-    assert_eq!(nodes[0].recover(partial2), Err(Error::RecoveryGuarded));
-    assert_eq!(nodes[0].recover(winner1), Err(Error::RecoveryGuarded));
+    assert_eq!(nodes[0].recover(&partial2), Err(Error::RecoveryGuarded));
+    assert_eq!(nodes[0].recover(&winner1), Err(Error::RecoveryGuarded));
     for node in &mut nodes {
-        node.checkpoint_with_recovery(&[winner1], &[winner1.tx])
+        node.checkpoint_with_recovery(&[winner1.clone()], &[winner1.tx])
             .unwrap();
     }
-    nodes[1].recover(partial2).unwrap();
+    nodes[1].recover(&partial2).unwrap();
     for index in [0, 2, 3] {
-        nodes[index].recover(winner2).unwrap();
+        nodes[index].recover(&winner2).unwrap();
     }
     let q2 = certificate(Phase::Recover, winner2.tx, &[0, 2, 3])
         .verify(&context(), &roster(4))
         .unwrap();
     for node in &mut nodes {
-        node.learn_recovery(winner2, &q2).unwrap();
-        node.checkpoint_with_recovery(&[winner2], &[winner2.tx])
+        node.learn_recovery(&winner2, &q2).unwrap();
+        node.checkpoint_with_recovery(&[winner2.clone()], &[winner2.tx])
             .unwrap();
     }
     for node in &mut nodes {
         let count = node.recovery_count();
-        assert_eq!(node.recover(successor), Ok(Outcome::NewIntent));
+        assert_eq!(node.recover(&successor), Ok(Outcome::NewIntent));
         assert_eq!(node.recovery_count(), count + 1);
         assert!(node.signing_permitted(Phase::Recover, successor.tx));
         assert!(!node.signing_permitted(Phase::Recover, partial1.tx));
         assert!(!node.signing_permitted(Phase::Recover, partial2.tx));
-        assert_eq!(node.recover(partial1), Err(Error::AlreadyCheckpointed));
-        assert_eq!(node.recover(partial2), Err(Error::AlreadyCheckpointed));
+        assert_eq!(node.recover(&partial1), Err(Error::AlreadyCheckpointed));
+        assert_eq!(node.recover(&partial2), Err(Error::AlreadyCheckpointed));
     }
-    let q3 = cert(Phase::Recover, successor);
+    let q3 = cert(Phase::Recover, &successor);
     for node in &mut nodes {
-        node.learn_recovery(successor, &q3).unwrap();
+        node.learn_recovery(&successor, &q3).unwrap();
         assert_eq!(
-            node.checkpoint_with_recovery(&[successor], &[successor.tx]),
+            node.checkpoint_with_recovery(&[successor.clone()], &[successor.tx]),
             Ok(CheckpointOutcome::Applied)
         );
         assert!(!node.halted());
@@ -391,11 +394,12 @@ fn partitioned_recovery_requires_quorum_then_exact_candidate_converges_after_rej
     bytes.extend_from_slice(b"synthetic monetary body; certificate/model test only");
     let candidate = PaymentFacts {
         tx: hash("TX-ID", &[&bytes]).unwrap(),
-        nullifiers: [[1; 32], [2; 32]],
+        nullifiers: vec![[1; 32], [2; 32]],
+        output_count: 2,
     };
     let mut nodes = (0..4).map(|_| state()).collect::<Vec<_>>();
     for node in &mut nodes[..2] {
-        node.recover(candidate).unwrap();
+        node.recover(&candidate).unwrap();
     }
     let before = nodes.clone();
     let minority = signed_votes(Phase::Recover, candidate.tx, &[0, 1]);
@@ -412,25 +416,25 @@ fn partitioned_recovery_requires_quorum_then_exact_candidate_converges_after_rej
     // No elapsed-time operation exists in this model. Retained restart state
     // and exact retries preserve the same fences and counters without quorum.
     for node in &mut nodes[..2] {
-        assert_eq!(node.recover(candidate), Ok(Outcome::ExistingIntent));
+        assert_eq!(node.recover(&candidate), Ok(Outcome::ExistingIntent));
         assert_eq!(
-            node.reserve(payment(20, 1, 3)),
+            node.reserve(&payment(20, 1, 3)),
             Err(Error::CertifiedConflict)
         );
     }
     assert_eq!(nodes, before);
-    nodes[2].recover(candidate).unwrap();
+    nodes[2].recover(&candidate).unwrap();
     let quorum = certificate(Phase::Recover, candidate.tx, &[0, 1, 2]);
     let receipt = Receipt::encode_recovery(&bytes, &quorum).unwrap();
     let finality = Receipt::decode(&receipt, &context(), &roster(4), 1024).unwrap();
     assert!(finality.is_recovery());
     for node in &mut nodes {
-        node.learn_recovery(candidate, &finality.reserve).unwrap();
+        node.learn_recovery(&candidate, &finality.reserve).unwrap();
         assert_eq!(
-            node.checkpoint_with_recovery(&[candidate], &[candidate.tx]),
+            node.checkpoint_with_recovery(&[candidate.clone()], &[candidate.tx]),
             Ok(CheckpointOutcome::Applied)
         );
-        assert_eq!(node.recover(candidate), Ok(Outcome::AlreadyCheckpointed));
+        assert_eq!(node.recover(&candidate), Ok(Outcome::AlreadyCheckpointed));
         assert_eq!(node.checkpoint_spends().get(&[1; 32]), Some(&candidate.tx));
         assert_eq!(node.checkpoint_spends().get(&[2; 32]), Some(&candidate.tx));
         assert!(!node.signing_permitted(Phase::Recover, candidate.tx));
@@ -442,28 +446,28 @@ fn recovery_candidate_selection_and_certificate_conflicts_are_atomic() {
     let mut s = state();
     let first = payment(10, 1, 2);
     let second = payment(11, 3, 2);
-    s.recover(first).unwrap();
+    s.recover(&first).unwrap();
     let before = s.clone();
-    assert_eq!(s.recover(second), Err(Error::RecoveryGuarded));
+    assert_eq!(s.recover(&second), Err(Error::RecoveryGuarded));
     assert_eq!(s, before);
     assert_eq!(s.recovery_owner().get(&[3; 32]), None);
     // A nonsigner's partial candidate does not constitute finality.
     assert_eq!(
-        s.learn_recovery(second, &cert(Phase::Recover, second)),
+        s.learn_recovery(&second, &cert(Phase::Recover, &second)),
         Ok(Outcome::NewIntent)
     );
     assert!(!s.signing_permitted(Phase::Recover, first.tx));
     let after_learning = s.clone();
-    assert_eq!(s.recover(second), Err(Error::RecoveryGuarded));
+    assert_eq!(s.recover(&second), Err(Error::RecoveryGuarded));
     assert_eq!(s, after_learning);
     assert!(!s.signing_permitted(Phase::Recover, second.tx));
     let mut committed = s.clone();
     assert_eq!(
-        committed.checkpoint_with_recovery(&[second], &[second.tx]),
+        committed.checkpoint_with_recovery(&[second.clone()], &[second.tx]),
         Ok(CheckpointOutcome::Applied)
     );
     assert_eq!(
-        s.learn_recovery(first, &cert(Phase::Recover, first)),
+        s.learn_recovery(&first, &cert(Phase::Recover, &first)),
         Ok(Outcome::SafetyHalt)
     );
 }
@@ -472,23 +476,23 @@ fn recovery_candidate_selection_and_certificate_conflicts_are_atomic() {
 fn capacity_and_recovery_quotas_are_lifetime_but_replay_is_free() {
     let mut s = LocalState::new(context(), NATIVE_TREE_CAPACITY - 8, &roster(4)).unwrap();
     s.enable_recovery(8).unwrap();
-    assert_eq!(s.budget(), 1);
+    assert_eq!(s.budget(), 2);
     let r = payment(10, 1, 2);
-    s.recover(r).unwrap();
-    assert_eq!(s.recover(r), Ok(Outcome::ExistingIntent));
-    assert_eq!(s.reserve(payment(11, 3, 4)), Err(Error::CapacityExhausted));
-    assert_eq!(s.recover(payment(12, 5, 6)), Err(Error::CapacityExhausted));
-    s.checkpoint_with_recovery(&[r], &[r.tx]).unwrap();
+    s.recover(&r).unwrap();
+    assert_eq!(s.recover(&r), Ok(Outcome::ExistingIntent));
+    assert_eq!(s.reserve(&payment(11, 3, 4)), Err(Error::CapacityExhausted));
+    assert_eq!(s.recover(&payment(12, 5, 6)), Err(Error::CapacityExhausted));
+    s.checkpoint_with_recovery(&[r.clone()], &[r.tx]).unwrap();
     assert_eq!(s.recovery_count(), 1);
-    assert_eq!(s.recover(payment(12, 5, 6)), Err(Error::CapacityExhausted));
+    assert_eq!(s.recover(&payment(12, 5, 6)), Err(Error::CapacityExhausted));
     let mut quota = LocalState::new(context(), 0, &roster(4)).unwrap();
     quota.enable_recovery(1).unwrap();
-    quota.recover(r).unwrap();
+    quota.recover(&r).unwrap();
     assert_eq!(
-        quota.recover(payment(12, 5, 6)),
+        quota.recover(&payment(12, 5, 6)),
         Err(Error::CapacityExhausted)
     );
-    assert_eq!(quota.reserve(payment(11, 3, 4)), Ok(Outcome::NewIntent));
+    assert_eq!(quota.reserve(&payment(11, 3, 4)), Ok(Outcome::NewIntent));
 }
 
 #[test]
@@ -502,19 +506,20 @@ fn configured_2048_recovery_limit_survives_retained_state_and_refuses_the_next_i
     fn request(index: u32) -> PaymentFacts {
         PaymentFacts {
             tx: indexed(1, index),
-            nullifiers: [indexed(2, index * 2), indexed(2, index * 2 + 1)],
+            nullifiers: vec![indexed(2, index * 2), indexed(2, index * 2 + 1)],
+            output_count: 2,
         }
     }
     let mut s = LocalState::new(context(), 0, &roster(4)).unwrap();
     s.enable_recovery(2048).unwrap();
     for index in 0..2048 {
-        assert_eq!(s.recover(request(index)), Ok(Outcome::NewIntent));
+        assert_eq!(s.recover(&request(index)), Ok(Outcome::NewIntent));
     }
     assert_eq!(s.recovery_count(), 2048);
     let mut retained = s.clone();
-    assert_eq!(retained.recover(request(0)), Ok(Outcome::ExistingIntent));
+    assert_eq!(retained.recover(&request(0)), Ok(Outcome::ExistingIntent));
     assert_eq!(
-        retained.recover(request(2048)),
+        retained.recover(&request(2048)),
         Err(Error::CapacityExhausted)
     );
     assert_eq!(retained, s);
@@ -522,7 +527,7 @@ fn configured_2048_recovery_limit_survives_retained_state_and_refuses_the_next_i
         .checkpoint_with_recovery(&[request(0)], &[request(0).tx])
         .unwrap();
     assert_eq!(
-        retained.recover(request(2048)),
+        retained.recover(&request(2048)),
         Err(Error::CapacityExhausted)
     );
     assert_eq!(retained.recovery_count(), 2048);
@@ -531,19 +536,19 @@ fn configured_2048_recovery_limit_survives_retained_state_and_refuses_the_next_i
 #[test]
 fn malformed_context_phase_and_checkpoint_labels_cannot_change_state() {
     let mut s = state();
-    s.reserve(payment(20, 5, 6)).unwrap();
+    s.reserve(&payment(20, 5, 6)).unwrap();
     let r = payment(10, 1, 2);
     let before = s.clone();
     assert_eq!(
-        s.learn_recovery(r, &cert(Phase::Reserve, r)),
+        s.learn_recovery(&r, &cert(Phase::Reserve, &r)),
         Err(Error::InvalidCertificate)
     );
     assert_eq!(
-        s.learn_final(r, &cert(Phase::Recover, r)),
+        s.learn_final(&r, &cert(Phase::Recover, &r)),
         Err(Error::InvalidCertificate)
     );
     assert_eq!(
-        s.learn_recovery(r, &cert(Phase::Recover, payment(11, 1, 2))),
+        s.learn_recovery(&r, &cert(Phase::Recover, &payment(11, 1, 2))),
         Err(Error::InvalidCertificate)
     );
     for field in 0..3 {
@@ -555,20 +560,20 @@ fn malformed_context_phase_and_checkpoint_labels_cannot_change_state() {
         }
         let mut other = LocalState::new(wrong, 0, &roster(4)).unwrap();
         other.enable_recovery(16).unwrap();
-        other.reserve(payment(20, 5, 6)).unwrap();
+        other.reserve(&payment(20, 5, 6)).unwrap();
         let retained = other.clone();
         assert_eq!(
-            other.learn_recovery(r, &cert(Phase::Recover, r)),
+            other.learn_recovery(&r, &cert(Phase::Recover, &r)),
             Err(Error::InvalidCertificate)
         );
         assert_eq!(other, retained);
     }
     assert_eq!(
-        s.checkpoint_with_recovery(&[r], &[[11; 32]]),
+        s.checkpoint_with_recovery(&[r.clone()], &[[11; 32]]),
         Err(Error::InvalidState)
     );
     assert_eq!(
-        s.checkpoint_with_recovery(&[r], &[r.tx, r.tx]),
+        s.checkpoint_with_recovery(&[r.clone()], &[r.tx, r.tx]),
         Err(Error::InvalidState)
     );
     assert_eq!(s, before);
@@ -578,7 +583,7 @@ fn malformed_context_phase_and_checkpoint_labels_cannot_change_state() {
 fn every_honest_signer_order_excludes_coexisting_publish_and_recover_quorums() {
     let old = payment(10, 1, 2);
     let recovered = payment(11, 1, 3);
-    let rc = cert(Phase::Reserve, old);
+    let rc = cert(Phase::Reserve, &old);
     for first_orders in 0..8 {
         // One Byzantine participant may sign both. Exhaust every honest order.
         let mut published = 1;
@@ -586,12 +591,12 @@ fn every_honest_signer_order_excludes_coexisting_publish_and_recover_quorums() {
         for signer in 0..3 {
             let mut s = state();
             if first_orders & (1 << signer) == 0 {
-                s.publish(old, &rc).unwrap();
-                assert_eq!(s.clone().recover(recovered), Err(Error::RecoveryGuarded));
+                s.publish(&old, &rc).unwrap();
+                assert_eq!(s.clone().recover(&recovered), Err(Error::RecoveryGuarded));
                 published += 1;
             } else {
-                s.recover(recovered).unwrap();
-                assert_eq!(s.clone().publish(old, &rc), Err(Error::CertifiedConflict));
+                s.recover(&recovered).unwrap();
+                assert_eq!(s.clone().publish(&old, &rc), Err(Error::CertifiedConflict));
                 recoveries += 1;
             }
         }

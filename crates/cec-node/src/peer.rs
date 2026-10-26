@@ -69,62 +69,23 @@ pub fn cheap_payment(node: &Node, raw: &[u8]) -> Result<()> {
 /// Public header kinds choose a protocol path only; native verification still
 /// authenticates the complete bytes before signing or ledger acceptance.
 pub fn payment_kind(node: &Node, raw: &[u8]) -> Result<u8> {
-    if node.descriptor.is_pndr_public_candidate() {
-        cheap_payment_for(node, raw, 1)?;
-        return Ok(1);
-    }
-    let kind = *raw.get(114).ok_or(Code::Malformed)?;
-    cheap_payment_for(node, raw, kind)?;
-    Ok(kind)
+    cheap_payment_for(node, raw, 1)?;
+    Ok(1)
 }
 pub fn cheap_payment_for(node: &Node, raw: &[u8], kind: u8) -> Result<()> {
     node.require_network_admission()?;
-    if node.descriptor.is_pndr_public_candidate() {
-        if kind != 1 {
-            return Err(Code::FastPathDisabled);
-        }
-        if raw.len() > node.descriptor.limits().max_transaction_bytes {
-            return Err(Code::Malformed);
-        }
-        node.writer
-            .crypto()
-            .selected_anchor_hint(
-                raw,
-                &node.genesis.ledger().payment_context(),
-                &node.genesis.ledger().genesis_hash(),
-                node.descriptor.payment_profile(),
-            )
-            .map_err(error::crypto)?;
-        return Ok(());
+    if kind != 1 {
+        return Err(Code::FastPathDisabled);
     }
-    cheap_payment_context(
-        &node.context,
-        node.descriptor.fee(),
-        node.descriptor.recovery_enabled() || node.descriptor.recovery_v2_enabled(),
-        raw,
-        kind,
-        node.descriptor.limits().max_transaction_bytes,
-    )
-}
-fn cheap_payment_context(
-    context: &cec_core::wire::Context,
-    fee: u64,
-    recovery_enabled: bool,
-    raw: &[u8],
-    kind: u8,
-    max: usize,
-) -> Result<()> {
-    match kind {
-        1 => {}
-        2 if recovery_enabled => {}
-        2 => return Err(Code::FastPathDisabled),
-        _ => return Err(Code::Malformed),
+    if raw.len() > node.descriptor.limits().max_transaction_bytes {
+        return Err(Code::Malformed);
     }
-    let mut reader = Reader::new(raw, max).map_err(error::core)?;
-    context
-        .check_header_for(&mut reader, fee, kind)
-        .map_err(error::core)
+    // The current descriptor selects canonical NAM ordinary transfers. Parsing
+    // remains separate from proof verification and mutable eligibility.
+    node.descriptor.payment_id(raw).map_err(error::ledger)?;
+    Ok(())
 }
+
 fn vote(node: &Node, raw: &[u8], rc: Option<&[u8]>) -> Result<(u8, Vec<u8>)> {
     node.require_ready()?;
     cheap_payment(node, raw)?;
@@ -360,51 +321,6 @@ mod recovery_tests {
                 .try_into()
                 .unwrap(),
         }
-    }
-    #[test]
-    fn recovery_header_requires_exact_kind_context_and_opt_in() {
-        let context = context();
-        let ordinary = context.header(1);
-        let mut recovery = ordinary;
-        recovery[114] = 2;
-        assert_eq!(
-            cheap_payment_context(&context, 1, true, &recovery, 2, 10000),
-            Ok(())
-        );
-        assert_eq!(
-            cheap_payment_context(&context, 1, true, &recovery, 1, 10000),
-            Err(Code::Malformed)
-        );
-        assert_eq!(
-            cheap_payment_context(&context, 1, true, &ordinary, 2, 10000),
-            Err(Code::Malformed)
-        );
-        assert_eq!(
-            cheap_payment_context(&context, 1, false, &recovery, 2, 10000),
-            Err(Code::FastPathDisabled)
-        );
-        assert_eq!(
-            cheap_payment_context(&context, 1, false, &ordinary, 1, 10000),
-            Ok(())
-        );
-        let mut wrong = context;
-        wrong.config[0] ^= 1;
-        assert_eq!(
-            cheap_payment_context(&wrong, 1, true, &recovery, 2, 10000),
-            Err(Code::WrongNetwork)
-        );
-        assert_eq!(
-            cheap_payment_context(&context, 2, true, &recovery, 2, 10000),
-            Err(Code::InvalidFee)
-        );
-        assert_eq!(
-            cheap_payment_context(&context, 1, true, &recovery[..114], 2, 10000),
-            Err(Code::Malformed)
-        );
-        assert_eq!(
-            cheap_payment_context(&context, 1, true, &recovery, 2, 114),
-            Err(Code::Malformed)
-        );
     }
     #[test]
     fn recovery_votes_reject_substitutions_and_require_unique_quorum() {

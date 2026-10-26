@@ -207,7 +207,7 @@ fn genuine_older_archive_missing_later_funded_swap_retains_original_refund_and_r
         must(original.view.swap_record(&id_b), "ENG11_B_RECORD")
             .is_some_and(|r| r.status == cec_ledger::SwapStatus::Active)
             && schedule.ledger.reserved_swap_leaves() == 4
-            && schedule.ledger.burned() == 2,
+            && schedule.ledger.collected_fees() == 2,
         "ENG11_B_GENUINELY_ACTIVE_NATIVE_FUNDS",
     );
     drop(original);
@@ -385,7 +385,7 @@ fn genuine_older_archive_missing_later_funded_swap_retains_original_refund_and_r
                 .swap_record(&id_b)
                 .is_some_and(|r| r.status == cec_ledger::SwapStatus::Active)
             && schedule.ledger.reserved_swap_leaves() == 2
-            && schedule.ledger.burned() == 3
+            && schedule.ledger.collected_fees() == 3
             && schedule.ledger.issued() == 404
             && schedule.ledger.tree_size() == 8,
         "ENG11_RETAINED_A_RECOVERED_B_LIABILITY_PRESERVED",

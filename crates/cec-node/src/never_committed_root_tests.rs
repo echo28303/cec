@@ -614,7 +614,7 @@ async fn run_case(mode: Mode) -> Check {
             && current.accepted_roots() == ledger.accepted_roots()
             && !current.accepted_roots().contains(&uncommitted.to_bytes())
             && current.issued() == ledger.issued()
-            && current.burned() == ledger.burned()
+            && current.collected_fees() == ledger.collected_fees()
             && current.committed_payments().is_empty(),
         "ROOT_NEVER_COMMITTED_IN_CASE",
     )?;

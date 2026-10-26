@@ -1,5 +1,5 @@
 //! Consensus authenticated block time, never a local wall clock.
-use crate::{Error, Result};
+use crate::{Error, Id, Result};
 use serde::{Deserialize, Serialize};
 /// Largest canonical protobuf Timestamp second (9999-12-31T23:59:59Z).
 pub const MAX_CONSENSUS_SECONDS: u64 = 253_402_300_799;
@@ -37,10 +37,16 @@ impl ConsensusTime {
 #[serde(deny_unknown_fields)]
 pub struct BlockContext {
     pub height: u64,
+    /// Authenticated consensus block identity when the engine has constructed it.
+    pub engine_hash: Option<Id>,
     pub time: Option<ConsensusTime>,
 }
 impl BlockContext {
     pub fn legacy(height: u64) -> Self {
-        Self { height, time: None }
+        Self {
+            height,
+            engine_hash: None,
+            time: None,
+        }
     }
 }

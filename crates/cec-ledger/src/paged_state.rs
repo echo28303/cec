@@ -19,7 +19,7 @@ use std::{
     sync::Arc,
 };
 
-const NAMES: [&str; 12] = [
+const NAMES: [&str; 14] = [
     "spends",
     "applied",
     "sealed",
@@ -32,6 +32,8 @@ const NAMES: [&str; 12] = [
     "seal_payments",
     "unresolved_seals_by_nf",
     "unresolved_seals",
+    "fee_holdings",
+    "commitment_membership",
 ];
 const SPENDS: usize = 0;
 const APPLIED: usize = 1;
@@ -45,6 +47,9 @@ const PAYMENTS: usize = 8;
 const SEALPAYMENTS: usize = 9;
 const UNRESOLVED_BY_NF: usize = 10;
 const UNRESOLVED: usize = 11;
+const FEES: usize = 12;
+const COMMITMENT_MEMBERSHIP: usize = 13;
+const MAX_GENESIS_BYTES: usize = cec_nam::genesis::MAX_ARTIFACT_BYTES;
 pub const MAX_UNRESOLVED_SEAL_ROWS: usize = 16;
 fn storage(error: page_store::Error) -> LedgerError {
     match error {
@@ -145,7 +150,7 @@ fn decode_id(raw: &[u8]) -> Result<Id> {
 }
 fn seal_encode(s: &SealData) -> Result<Vec<u8>> {
     encode(
-        &json!({"schema":"cec-public-seal-v1","seal_id":hex::encode(s.seal_id),"recovery_id":hex::encode(s.recovery_id),"scope":s.scope.map(hex::encode),"first_height":s.first_height,"resolve_applied":s.resolve_applied,"disposition":s.disposition.map(|d|d as u8),"selected":s.selected.iter().map(hex::encode).collect::<Vec<_>>() }),
+        &json!({"schema":"cec-public-seal-nam-v1","seal_id":hex::encode(s.seal_id),"recovery_id":hex::encode(s.recovery_id),"scope":s.scope.iter().map(hex::encode).collect::<Vec<_>>(),"first_height":s.first_height,"resolve_applied":s.resolve_applied,"disposition":s.disposition.map(|d|d as u8),"selected":s.selected.iter().map(hex::encode).collect::<Vec<_>>() }),
     )
 }
 fn seal_decode(raw: &[u8]) -> Result<SealData> {
@@ -163,17 +168,17 @@ fn seal_decode(raw: &[u8]) -> Result<SealData> {
             "selected",
         ],
     )?;
-    if v["schema"] != "cec-public-seal-v1" {
+    if v["schema"] != "cec-public-seal-nam-v1" {
         return corrupt();
     }
     let scope = v["scope"]
         .as_array()
         .ok_or(LedgerError::PublicStateCorrupt)?;
-    if scope.len() != 2 {
+    if scope.is_empty() || scope.len() > cec_nam::operation::MAX_INPUTS {
         return corrupt();
     }
-    let scope = [id(&scope[0])?, id(&scope[1])?];
-    if scope[0] >= scope[1] {
+    let scope = scope.iter().map(id).collect::<Result<Vec<_>>>()?;
+    if scope.windows(2).any(|pair| pair[0] >= pair[1]) {
         return corrupt();
     }
     let first_height = number(&v["first_height"])?;
@@ -197,7 +202,7 @@ fn seal_decode(raw: &[u8]) -> Result<SealData> {
     let selected = v["selected"]
         .as_array()
         .ok_or(LedgerError::PublicStateCorrupt)?;
-    if selected.len() > 2 {
+    if selected.len() > cec_nam::operation::MAX_INPUTS {
         return corrupt();
     }
     let selected = selected.iter().map(id).collect::<Result<Vec<_>>>()?;
@@ -225,6 +230,8 @@ pub struct PublicPaymentRow {
     pub index: u32,
     pub first_position: u64,
     pub tx: Id,
+    pub nullifiers: Vec<Id>,
+    pub output_positions: Vec<u64>,
     pub payment: Vec<u8>,
 }
 /// Rooted current-index DATA. `next` is the exclusive last Seal ID when more
@@ -242,6 +249,39 @@ pub struct UnresolvedSealPage {
     pub rows: Vec<Id>,
     pub next: Option<Id>,
 }
+fn fee_encode(holding: &crate::FeeHolding) -> Result<Vec<u8>> {
+    if holding.height == 0 || holding.block == [0; 32] {
+        return corrupt();
+    }
+    Ok([
+        holding.height.to_le_bytes().as_slice(),
+        holding.block.as_slice(),
+        holding.amount.to_le_bytes().as_slice(),
+    ]
+    .concat())
+}
+fn fee_decode(raw: &[u8]) -> Result<crate::FeeHolding> {
+    if raw.len() != 56 {
+        return corrupt();
+    }
+    let holding = crate::FeeHolding {
+        height: u64::from_le_bytes(
+            raw[..8]
+                .try_into()
+                .map_err(|_| LedgerError::PublicStateCorrupt)?,
+        ),
+        block: decode_id(&raw[8..40])?,
+        amount: u128::from_le_bytes(
+            raw[40..]
+                .try_into()
+                .map_err(|_| LedgerError::PublicStateCorrupt)?,
+        ),
+    };
+    if fee_encode(&holding)? != raw {
+        return corrupt();
+    }
+    Ok(holding)
+}
 fn unresolved_nf_key(nf: &Id, seal: &Id) -> Vec<u8> {
     [nf.as_slice(), seal.as_slice()].concat()
 }
@@ -251,10 +291,11 @@ mod payment_row;
 pub struct PagedStateDescriptor {
     context: Context,
     genesis: Id,
+    nam_genesis: Vec<u8>,
     summary: StateSummary,
     recovery_digest: Id,
     tree: TreePageDescriptor,
-    roots: [Root; 12],
+    roots: [Root; 14],
     swap_root: Option<Root>,
     swap_digest: Option<Id>,
     block_context: crate::BlockContext,
@@ -269,11 +310,22 @@ impl PagedStateDescriptor {
             || self.genesis != target.genesis
             || self.swap_root.is_some() != target.swap_root.is_some()
             || self.height() >= target.height()
+            || self.nam_genesis != target.nam_genesis
+            || self.summary.fees > target.summary.fees
             || self.summary.applied_count > target.summary.applied_count
         {
             return corrupt();
         }
         Ok(())
+    }
+    pub fn nam_genesis_bytes(&self) -> &[u8] {
+        &self.nam_genesis
+    }
+    pub fn collected_fees(&self) -> u128 {
+        self.summary.fees
+    }
+    pub fn fee_digest(&self) -> Id {
+        self.summary.fee_digest
     }
     pub fn block_context(&self) -> crate::BlockContext {
         self.block_context
@@ -299,43 +351,45 @@ impl PagedStateDescriptor {
     pub fn tree_size(&self) -> u64 {
         self.summary.tree_size
     }
-    pub fn index_names() -> &'static [&'static str; 12] {
+    pub fn index_names() -> &'static [&'static str; 14] {
         &NAMES
     }
     pub fn recovery_digest(&self) -> Id {
         self.recovery_digest
     }
-    pub fn index_roots(&self) -> &[Root; 12] {
+    pub fn index_roots(&self) -> &[Root; 14] {
         &self.roots
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
         let s = self.summary;
-        let mut value = json!({"schema":"cec-paged-ledger-v4","context":{"network":hex::encode(self.context.network),"config":hex::encode(self.context.config),"profile":hex::encode(self.context.profile)},"genesis":hex::encode(self.genesis),
-        "height":s.height,"root":hex::encode(s.root),"tree_size":s.tree_size,"history":hex::encode(s.history),"state_hash":hex::encode(s.state_hash),"issued":s.issued.to_string(),"burned":s.burned.to_string(),"spent_count":s.spent_count,"applied_count":s.applied_count,"root_count":s.root_count,"ordinary_outcomes":s.ordinary_outcomes,"sealed_count":s.sealed_count,"seal_count":s.seal_count,"control_count":s.control_count,"genesis_leaves":s.genesis_leaves,"recovery_digest":hex::encode(self.recovery_digest),"tree":hex::encode(self.tree.encode()),"indexes":self.roots.iter().map(|r|hex::encode(r.encode())).collect::<Vec<_>>() });
+        let mut value = json!({"schema":"cec-paged-ledger-nam-v1","context":{"network":hex::encode(self.context.network),"config":hex::encode(self.context.config),"profile":hex::encode(self.context.profile)},"genesis":hex::encode(self.genesis),"nam_genesis":hex::encode(&self.nam_genesis),
+        "height":s.height,"root":hex::encode(s.root),"tree_size":s.tree_size,"history":hex::encode(s.history),"state_hash":hex::encode(s.state_hash),"issued":s.issued.to_string(),"fees":s.fees.to_string(),"fee_digest":hex::encode(s.fee_digest),"spent_count":s.spent_count,"applied_count":s.applied_count,"root_count":s.root_count,"ordinary_outcomes":s.ordinary_outcomes,"sealed_count":s.sealed_count,"seal_count":s.seal_count,"control_count":s.control_count,"genesis_leaves":s.genesis_leaves,"recovery_digest":hex::encode(self.recovery_digest),"tree":hex::encode(self.tree.encode()),"indexes":self.roots.iter().map(|r|hex::encode(r.encode())).collect::<Vec<_>>() });
+        value["block_context"] = serde_json::to_value(self.block_context)
+            .map_err(|_| LedgerError::PublicStateCorrupt)?;
         if let Some(root) = &self.swap_root {
             value["swap_root"] = json!(hex::encode(root.encode()));
             value["swap_release_count"] = json!(self.swap_release_count);
             value["swap_digest"] = json!(hex::encode(
                 self.swap_digest.ok_or(LedgerError::PublicStateCorrupt)?
             ));
-            value["block_context"] = serde_json::to_value(self.block_context)
-                .map_err(|_| LedgerError::PublicStateCorrupt)?;
         }
         encode(&value)
     }
     pub fn decode(raw: &[u8]) -> Result<Self> {
-        let v = decode(raw, 128 * 1024)?;
+        let v = decode(raw, MAX_GENESIS_BYTES * 2 + 128 * 1024)?;
         let mut names = vec![
             "schema",
             "context",
             "genesis",
+            "nam_genesis",
             "height",
             "root",
             "tree_size",
             "history",
             "state_hash",
             "issued",
-            "burned",
+            "fees",
+            "fee_digest",
             "spent_count",
             "applied_count",
             "root_count",
@@ -347,18 +401,14 @@ impl PagedStateDescriptor {
             "recovery_digest",
             "tree",
             "indexes",
+            "block_context",
         ];
-        if v["schema"] != "cec-paged-ledger-v4" {
+        if v["schema"] != "cec-paged-ledger-nam-v1" {
             return corrupt();
         }
         let swaps = v.get("swap_root").is_some();
         if swaps {
-            names.extend([
-                "swap_root",
-                "swap_digest",
-                "block_context",
-                "swap_release_count",
-            ]);
+            names.extend(["swap_root", "swap_digest", "swap_release_count"]);
         }
         fields(&v, &names)?;
         fields(&v["context"], &["network", "config", "profile"])?;
@@ -374,7 +424,8 @@ impl PagedStateDescriptor {
             history: id(&v["history"])?,
             state_hash: id(&v["state_hash"])?,
             issued: amount(&v["issued"])?,
-            burned: amount(&v["burned"])?,
+            fees: amount(&v["fees"])?,
+            fee_digest: id(&v["fee_digest"])?,
             spent_count: number(&v["spent_count"])?,
             applied_count: number(&v["applied_count"])?,
             root_count: number(&v["root_count"])?,
@@ -400,6 +451,7 @@ impl PagedStateDescriptor {
         let result = Self {
             context,
             genesis: id(&v["genesis"])?,
+            nam_genesis: bytes(&v["nam_genesis"], MAX_GENESIS_BYTES)?,
             summary,
             recovery_digest: id(&v["recovery_digest"])?,
             swap_release_count: if swaps {
@@ -417,24 +469,13 @@ impl PagedStateDescriptor {
             } else {
                 None
             },
-            block_context: if swaps {
-                serde_json::from_value(v["block_context"].clone())
-                    .map_err(|_| LedgerError::PublicStateCorrupt)?
-            } else {
-                crate::BlockContext::legacy(summary.height)
-            },
+            block_context: serde_json::from_value(v["block_context"].clone())
+                .map_err(|_| LedgerError::PublicStateCorrupt)?,
             tree,
             roots,
         };
-        if swaps {
-            if result.block_context.height != result.height()
-                || (result.height() > 0 && result.block_context.time.is_none())
-            {
-                return corrupt();
-            }
-            if let Some(time) = result.block_context.time {
-                time.validate()?;
-            }
+        if swaps && result.height() > 0 && result.block_context.time.is_none() {
+            return corrupt();
         }
         result.check_shape()?;
         if result.encode()? != raw {
@@ -444,15 +485,20 @@ impl PagedStateDescriptor {
     }
     fn check_shape(&self) -> Result<()> {
         let s = self.summary;
+        if let Some(time) = self.block_context.time {
+            time.validate()?;
+        }
         if self.swap_root.is_some() != self.swap_digest.is_some()
             || (self.swap_root.is_none() && self.swap_release_count != 0)
             || s.tree_size != self.tree.len()
             || s.root != self.tree.root().map_err(tree_error)?.to_bytes()
-            || s.burned > s.issued
             || s.height.checked_add(1) != Some(s.root_count)
             || s.genesis_leaves > s.tree_size
-            || (self.swap_root.is_none()
-                && s.tree_size.checked_sub(s.genesis_leaves) != s.applied_count.checked_mul(2))
+            || self.nam_genesis.is_empty()
+            || self.nam_genesis.len() > MAX_GENESIS_BYTES
+            || s.fees > s.issued
+            || self.block_context.height != s.height
+            || self.block_context.engine_hash == Some([0; 32])
         {
             return corrupt();
         }
@@ -466,17 +512,24 @@ impl PagedStateDescriptor {
             (COMMITMENTS, s.tree_size),
             (ROOTS, s.root_count),
             (PAYMENTS, s.applied_count),
+            (COMMITMENT_MEMBERSHIP, s.tree_size),
         ] {
             if self.roots[index].count() != expected {
                 return corrupt();
             }
         }
+        if self.roots[FEES].count() > s.height {
+            return corrupt();
+        }
         if self.roots[MEMBERSHIP].count() == 0 || self.roots[MEMBERSHIP].count() > s.root_count {
             return corrupt();
         }
         if self.roots[UNRESOLVED].count() > s.seal_count
-            || self.roots[UNRESOLVED].count().checked_mul(2)
-                != Some(self.roots[UNRESOLVED_BY_NF].count())
+            || self.roots[UNRESOLVED_BY_NF].count() < self.roots[UNRESOLVED].count()
+            || self.roots[UNRESOLVED]
+                .count()
+                .checked_mul(cec_nam::operation::MAX_INPUTS as u64)
+                .is_none_or(|maximum| self.roots[UNRESOLVED_BY_NF].count() > maximum)
         {
             return corrupt();
         }
@@ -774,7 +827,7 @@ impl PagedLedger {
                     observed,
                     access,
                 )?;
-                let roots: [Root; 12] = stores
+                let roots: [Root; 14] = stores
                     .iter()
                     .map(PageStore::empty_root)
                     .collect::<Vec<_>>()
@@ -842,6 +895,14 @@ impl PagedLedger {
                 Self::apply_chunks(&mut stores[COMMITMENTS], &mut roots[COMMITMENTS], changes)
             })
         })?;
+        Self::apply_chunks(
+            &mut stores[COMMITMENT_MEMBERSHIP],
+            &mut roots[COMMITMENT_MEMBERSHIP],
+            leaves
+                .iter()
+                .map(|cm| Change::Put(cm.to_vec(), vec![1]))
+                .collect(),
+        )?;
         measure(&mut observation, Stage::RootIndexes, |observation| {
             measure(observation, Stage::RootHistoryApplication, |_| {
                 Self::apply_chunks(
@@ -887,6 +948,7 @@ impl PagedLedger {
                 block_context: ledger.block_context(),
                 context: ledger.context(),
                 genesis: ledger.genesis_hash(),
+                nam_genesis: ledger.descriptor().nam_genesis().bytes().to_vec(),
                 summary: MemoryView { ledger }.summary(),
                 recovery_digest: ledger.recovery_state_digest(),
                 tree: tree.descriptor(),
@@ -908,6 +970,26 @@ impl PagedLedger {
                 publication_budget: publication,
             })
         })
+    }
+    /// Reopen only with independently authenticated complete current genesis.
+    pub fn open_nam(
+        directory: &Path,
+        descriptor_bytes: &[u8],
+        genesis_bytes: &[u8],
+        trust: &crate::InitializationTrust,
+        artifacts: Arc<cec_nam::proof::Artifacts>,
+        head: &PagedStateDescriptor,
+    ) -> Result<Self> {
+        let genesis = cec_nam::genesis::Genesis::authenticate(genesis_bytes, &trust.genesis)
+            .map_err(|_| LedgerError::Genesis)?;
+        let descriptor =
+            NetworkDescriptor::parse_nam(descriptor_bytes, &genesis, artifacts, trust.descriptor)?;
+        Self::open_selected(
+            directory,
+            descriptor,
+            head,
+            page_store::ReadAccess::SharedReadOnly,
+        )
     }
     pub fn open(
         directory: &Path,
@@ -947,8 +1029,15 @@ impl PagedLedger {
         {
             return corrupt();
         }
-        let expected = crate::hash("CONFIG", &[&descriptor.boot_id(), &head.genesis])?;
-        if expected != head.context.config {
+        let genesis = descriptor.nam_genesis();
+        if genesis.bytes() != head.nam_genesis
+            || genesis.context().genesis != head.genesis
+            || head.summary.issued != genesis.registry().native().genesis_issued
+            || head.summary.genesis_leaves != genesis.commitments().len() as u64
+            || descriptor.configuration_id() != head.context.config
+            || head.roots[FEES].count() != head.height()
+            || (head.height() > 0 && head.block_context.engine_hash.is_none())
+        {
             return corrupt();
         }
         let mut canonical = state_view::canonical_state_hash(
@@ -959,9 +1048,10 @@ impl PagedLedger {
             head.tree_size(),
             head.summary.spent_count,
             head.summary.history,
-            head.summary.burned,
             descriptor.recovery_v2_enabled(),
             head.recovery_digest,
+            head.summary.fees,
+            head.summary.fee_digest,
         )?;
         if descriptor.swaps_enabled() != head.swap_root.is_some() {
             return corrupt();
@@ -1024,6 +1114,14 @@ impl PagedLedger {
             ledger.stores[index]
                 .page(&ledger.head.roots[index], &[], None, 1)
                 .map_err(storage)?;
+        }
+        if let Some(block) = head.block_context.engine_hash {
+            let holding = ledger
+                .fee_holding(&block)?
+                .ok_or(LedgerError::PublicStateCorrupt)?;
+            if holding.height != head.height() {
+                return corrupt();
+            }
         }
         if !ledger.accepted_root(&head.root())? {
             return corrupt();
@@ -1110,6 +1208,18 @@ impl PagedLedger {
     /// work. The observer accumulates each reported attempt and retains unknowns.
     pub fn last_candidate_tree_work(&self) -> Option<TreePageWork> {
         self.last_candidate_tree_work
+    }
+    pub fn nam_witness(&mut self, position: u64) -> Result<cec_nam::proof::Membership> {
+        self.tree.nam_witness(position).map_err(tree_error)
+    }
+    pub fn collected_fees(&self) -> u128 {
+        self.head.summary.fees
+    }
+    pub fn fee_holding(&mut self, block: &Id) -> Result<Option<crate::FeeHolding>> {
+        StateView::fee_holding(self, block)
+    }
+    pub fn nam_genesis(&self) -> &cec_nam::genesis::Genesis {
+        self.descriptor.nam_genesis()
     }
     pub fn witness(&mut self, position: u64) -> Result<cec_crypto::MerklePath> {
         self.tree.witness(position).map_err(tree_error)
@@ -1234,7 +1344,11 @@ impl PagedLedger {
         let mut unresolved = Vec::new();
         let mut by_nf = Vec::new();
         for (seal_id, seal) in &effects.seals {
-            if seal.seal_id != *seal_id || seal.scope[0] >= seal.scope[1] {
+            if seal.seal_id != *seal_id
+                || seal.scope.is_empty()
+                || seal.scope.len() > cec_nam::operation::MAX_INPUTS
+                || seal.scope.windows(2).any(|pair| pair[0] >= pair[1])
+            {
                 return corrupt();
             }
             let previous = self
@@ -1363,6 +1477,14 @@ impl PagedLedger {
                     .collect(),
             ),
             (
+                COMMITMENT_MEMBERSHIP,
+                effects
+                    .commitments
+                    .iter()
+                    .map(|cm| Change::Put(cm.to_vec(), vec![1]))
+                    .collect(),
+            ),
+            (
                 ROOTS,
                 vec![Change::Put(key_u64(base.root_count), root.to_vec())],
             ),
@@ -1402,6 +1524,13 @@ impl PagedLedger {
                 vec![Change::Put(root.to_vec(), vec![1])],
             )?;
         }
+        if let Some(holding) = &effects.fee_holding {
+            Self::apply_chunks(
+                &mut self.stores[FEES],
+                &mut next.roots[FEES],
+                vec![Change::Put(holding.block.to_vec(), fee_encode(holding)?)],
+            )?;
+        }
         let changes = effects
             .payments
             .iter()
@@ -1429,7 +1558,8 @@ impl PagedLedger {
             root,
             history: evaluation.history,
             state_hash: [0; 32],
-            burned: effects.burned,
+            fees: effects.fees,
+            fee_digest: effects.fee_digest,
             spent_count: next.roots[SPENDS].count(),
             applied_count: next_payment_count,
             root_count: base
@@ -1451,9 +1581,10 @@ impl PagedLedger {
             tree.len(),
             next.summary.spent_count,
             evaluation.history,
-            effects.burned,
             self.descriptor.recovery_v2_enabled(),
             recovery,
+            effects.fees,
+            effects.fee_digest,
         )?;
         if self.descriptor.swaps_enabled() {
             next.summary.state_hash = crate::hash(
@@ -1486,6 +1617,23 @@ impl PagedLedger {
             || self.height().checked_add(1) != Some(prepared.height())
         {
             return Err(LedgerError::Height);
+        }
+        let block = prepared
+            .next
+            .block_context
+            .engine_hash
+            .filter(|block| *block != [0; 32])
+            .ok_or(cec_core::Error::InvalidState)?;
+        if prepared.next.roots[FEES].count() != prepared.height() {
+            return corrupt();
+        }
+        let raw = self.stores[FEES]
+            .get(&prepared.next.roots[FEES], &block)
+            .map_err(storage)?
+            .ok_or(LedgerError::PublicStateCorrupt)?;
+        let holding = fee_decode(&raw)?;
+        if holding.height != prepared.height() || holding.block != block {
+            return corrupt();
         }
         let previous_work = self.tree_work()?;
         let opened = PagedCommitmentTree::open_observed_with_access(
@@ -1605,11 +1753,21 @@ impl PagedLedger {
         }
         if row.height == 0
             || row.height > self.height()
-            || (!self.descriptor.swaps_enabled()
-                && row.first_position != self.head.summary.genesis_leaves + 2 * index)
+            || row.first_position < self.head.summary.genesis_leaves
+            || row
+                .output_positions
+                .last()
+                .is_none_or(|last| *last >= self.tree_size())
             || self.applied(&row.tx)? != Some((row.height, row.index))
         {
             return corrupt();
+        }
+        let candidate = cec_nam::operation::Candidate::decode(&row.payment)
+            .map_err(|_| LedgerError::PublicStateCorrupt)?;
+        for (position, commitment) in row.output_positions.iter().zip(&candidate.body.outputs) {
+            if self.commitment(*position)? != commitment.bytes() {
+                return corrupt();
+            }
         }
         Ok(row)
     }
@@ -1703,6 +1861,26 @@ impl PagedLedger {
     }
 }
 impl StateView for PagedLedger {
+    fn fee_holding(&mut self, block: &Id) -> Result<Option<crate::FeeHolding>> {
+        let holding = self
+            .lookup(FEES, block)?
+            .map(|raw| fee_decode(&raw))
+            .transpose()?;
+        if holding
+            .as_ref()
+            .is_some_and(|holding| holding.block != *block || holding.height > self.height())
+        {
+            return corrupt();
+        }
+        Ok(holding)
+    }
+    fn commitment_exists(&mut self, cm: &Id) -> Result<bool> {
+        match self.lookup(COMMITMENT_MEMBERSHIP, cm)? {
+            None => Ok(false),
+            Some(value) if value == [1] => Ok(true),
+            Some(_) => corrupt(),
+        }
+    }
     fn genesis_hash(&self) -> Id {
         self.head.genesis
     }
@@ -1801,7 +1979,7 @@ impl StateView for PagedLedger {
             s.payment = self
                 .lookup(SEALPAYMENTS, id)?
                 .ok_or(LedgerError::PublicStateCorrupt)?;
-            if s.payment.len() != cec_crypto::PAYMENT_BYTES
+            if s.payment.len() > cec_nam::operation::MAX_CANDIDATE
                 || s.seal_id != *id
                 || s.first_height > self.height()
             {
@@ -1926,618 +2104,28 @@ fn add_tree_work(mut total: TreePageWork, next: TreePageWork) -> Result<TreePage
 #[cfg(test)]
 mod tests {
     use super::*;
-    mod current_formats_tests;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    struct Directory(PathBuf);
-    impl Directory {
-        fn new() -> Self {
-            let p = std::env::temp_dir().join(format!(
-                "cec-paged-state-test-{}-{}",
-                std::process::id(),
-                SEQUENCE.fetch_add(1, Ordering::Relaxed)
-            ));
-            std::fs::create_dir(&p).unwrap();
-            Self(p)
-        }
-    }
-    impl Drop for Directory {
-        fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.0).unwrap();
-        }
-    }
-    fn fixture() -> (NativeCrypto, Ledger, Vec<u8>) {
-        let c = NativeCrypto::new();
-        let l = Ledger::initialize(
-            &c,
-            include_bytes!("../../../artifacts/ledger-vectors/network-descriptor.json"),
-            include_bytes!("../../../artifacts/ledger-vectors/genesis-metadata.json"),
-            include_bytes!("../../../artifacts/ledger-vectors/genesis-bundles.bin"),
-        )
-        .unwrap();
-        (
-            c,
-            l,
-            include_bytes!("../../../artifacts/ledger-vectors/checkpoint-entry.bin").to_vec(),
-        )
-    }
     #[test]
-    #[ignore = "genuine public genesis; optimized isolated component test"]
-    fn public_genesis_import_refuses_before_first_object_publication() {
-        let (_, memory, _) = fixture();
-        let directory = Directory::new();
-        let refused = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let calls = refused.clone();
-        let publication: page_store::PublicationBudget = std::sync::Arc::new(move |_, growth| {
-            assert!(growth.bytes > 0);
-            assert_eq!(growth.files, 2);
-            calls.fetch_add(1, Ordering::Relaxed);
-            Err(())
-        });
-        assert!(
-            PagedLedger::import_genesis_reusing_objects_observed_budgeted(
-                &directory.0,
-                &memory,
-                None,
-                Some(publication)
-            )
-            .is_err()
-        );
-        assert_eq!(refused.load(Ordering::Relaxed), 1);
-        fn retained_files(path: &std::path::Path) -> usize {
-            std::fs::read_dir(path)
-                .unwrap()
-                .map(|entry| {
-                    let path = entry.unwrap().path();
-                    if path.is_dir() {
-                        retained_files(&path)
-                    } else {
-                        1
-                    }
-                })
-                .sum()
-        }
-        assert_eq!(retained_files(&directory.0), 0);
-    }
-
-    #[test]
-    #[ignore = "genuine public genesis; optimized isolated component test"]
-    fn observation_enabled_disabled_genesis_import_and_reimport_are_equivalent() {
-        let (_, memory, _) = fixture();
-        let plain_dir = Directory::new();
-        let observed_dir = Directory::new();
-        let plain = PagedLedger::import_genesis_reusing_objects(&plain_dir.0, &memory).unwrap();
-        assert!(plain.tree_observation().is_none());
-        assert!(plain.index_observations().iter().all(Option::is_none));
-        let expected = plain.descriptor().encode().unwrap();
-        let mut trace = GenesisImportObservation::new();
-        let first = PagedLedger::import_genesis_reusing_objects_observed(
-            &observed_dir.0,
-            &memory,
-            Some(&mut trace),
-        )
-        .unwrap();
-        assert_eq!(expected, first.descriptor().encode().unwrap());
-        assert!(first.tree_observation().is_some());
-        assert!(first.index_observations().iter().all(Option::is_some));
-        let snapshot = trace.snapshot();
-        assert_eq!(snapshot["status"], "completed");
-        assert_eq!(snapshot["spans"].as_array().unwrap().len(), 13);
-        assert_eq!(snapshot["not_run_outer"], json!([]));
-        assert_eq!(snapshot["omitted_spans"], 0);
-        drop(first);
-        let rebuilt = PagedLedger::import_genesis_reusing_objects_observed(
-            &observed_dir.0,
-            &memory,
-            Some(&mut trace),
-        )
-        .unwrap();
-        assert_eq!(expected, rebuilt.descriptor().encode().unwrap());
-        assert_eq!(rebuilt.tree_work().unwrap().pages_written, 0);
-        assert!(
-            rebuilt
-                .index_work()
-                .iter()
-                .all(|work| work.object_writes == 0)
-        );
-        assert_eq!(trace.snapshot()["spans"].as_array().unwrap().len(), 13);
-    }
-    #[test]
-    #[ignore = "genuine public genesis and suffix; optimized isolated component test"]
-    fn index_publication_failure_preserves_selected_genesis_and_exact_suffix_retry() {
-        let (crypto, mut memory, entry) = fixture();
-        let directory = Directory::new();
-        let mut paged = PagedLedger::import_genesis(&directory.0, &memory).unwrap();
-        let old = paged.descriptor();
-        let old_bytes = old.encode().unwrap();
-        // The regular genuine prepare/activate path supplies authority. The
-        // injected failure happens after linking a complete root-history row,
-        // before its final directory sync, so no PreparedPagedCheckpoint exists.
-        paged.stores[ROOTS].test_directory_failure(true);
-        let before = paged.stores[ROOTS].work();
-        assert!(matches!(
-            paged.prepare(&crypto, 1, std::slice::from_ref(&entry)),
-            Err(LedgerError::PublicStateIo)
-        ));
-        let failed = paged.stores[ROOTS].work();
-        assert_eq!(failed.objects_published - before.objects_published, 1);
-        assert_eq!(failed.file_syncs - before.file_syncs, 1);
-        assert_eq!(
-            failed.directory_sync_attempts - before.directory_sync_attempts,
-            2
-        );
-        assert_eq!(failed.directory_syncs - before.directory_syncs, 1);
-        assert_eq!(paged.descriptor().encode().unwrap(), old_bytes);
-        assert_eq!(paged.state_hash(), memory.state_hash());
-        drop(paged);
-        let mut old_view =
-            PagedLedger::open(&directory.0, memory.descriptor().bytes(), &old).unwrap();
-        assert_eq!(old_view.root(), memory.root());
-        for (position, cm) in memory.commitments().iter().enumerate() {
-            assert_eq!(old_view.commitment(position as u64).unwrap(), *cm);
-            assert_eq!(
-                old_view.witness(position as u64).unwrap().auth_path(),
-                memory.tree().witness(position as u64).unwrap().auth_path()
-            );
-        }
-        for (nf, tx) in memory.spends() {
-            assert_eq!(old_view.spend(nf).unwrap(), Some(*tx));
-        }
-        assert!(
-            old_view
-                .root_at(memory.accepted_roots().len() as u64)
-                .is_err()
-        );
-        let before_retry = old_view.stores[ROOTS].work();
-        let prepared = old_view
-            .prepare(&crypto, 1, std::slice::from_ref(&entry))
-            .unwrap();
-        assert!(old_view.stores[ROOTS].work().publication_reuses > before_retry.publication_reuses);
-        assert!(old_view.stores[ROOTS].work().directory_syncs > before_retry.directory_syncs);
-        assert_eq!(old_view.descriptor().encode().unwrap(), old_bytes);
-        let oracle = memory.prepare(&crypto, 1, &[entry]).unwrap();
-        memory.activate(&oracle).unwrap();
-        old_view.activate(&prepared).unwrap();
-        assert_eq!(old_view.state_hash(), memory.state_hash());
-        assert_eq!(old_view.root(), memory.root());
-        let next = old_view.descriptor();
-        drop(old_view);
-        let reopened = PagedLedger::open(&directory.0, memory.descriptor().bytes(), &next).unwrap();
-        assert_eq!(reopened.state_hash(), memory.state_hash());
-        let retained = PagedLedger::open(&directory.0, memory.descriptor().bytes(), &old).unwrap();
-        assert_eq!(retained.descriptor().encode().unwrap(), old_bytes);
-    }
-    #[test]
-    #[ignore = "genuine native public fixture; run optimized component slot"]
-    fn cold_genesis_rebuild_reuses_orphans_and_refuses_broken_matching_tree_page() {
-        use std::os::unix::fs::PermissionsExt;
-        let (crypto, memory, entry) = fixture();
-        let directory = Directory::new();
-        let mut first = PagedLedger::import_genesis(&directory.0, &memory).unwrap();
-        let expected = first.descriptor();
-        // Complete unselected checkpoint objects can survive a killed migration.
-        let prepared = first.prepare(&crypto, 1, &[entry]).unwrap();
-        assert_ne!(prepared.state_hash(), expected.state_hash());
-        drop(prepared);
-        drop(first);
-        assert!(PagedLedger::import_genesis(&directory.0, &memory).is_err());
-        let mut rebuilt =
-            PagedLedger::import_genesis_reusing_objects(&directory.0, &memory).unwrap();
-        assert_eq!(
-            rebuilt.descriptor().encode().unwrap(),
-            expected.encode().unwrap()
-        );
-        assert_eq!(rebuilt.height(), 0);
-        assert_eq!(rebuilt.state_hash(), memory.state_hash());
-        assert_eq!(rebuilt.root(), memory.root());
-        for position in 0..memory.tree_size() {
-            assert_eq!(
-                rebuilt.commitment(position).unwrap(),
-                *memory.commitments().get(position as usize).unwrap()
-            );
-            let witness = rebuilt.witness(position).unwrap();
-            let oracle = memory.tree().witness(position).unwrap();
-            assert_eq!(witness.auth_path(), oracle.auth_path());
-        }
-        drop(rebuilt);
-        assert!(memory.tree_size() > 0);
-        let encoded_tree = expected.tree.encode();
-        let matching = directory
-            .0
-            .join("orchard")
-            .join(format!("{}.tree", hex::encode(&encoded_tree[9..41])));
-        std::fs::set_permissions(&matching, std::fs::Permissions::from_mode(0o644)).unwrap();
-        std::fs::write(&matching, b"corrupt matching immutable object").unwrap();
-        std::fs::set_permissions(&matching, std::fs::Permissions::from_mode(0o444)).unwrap();
-        assert!(matches!(
-            PagedLedger::import_genesis_reusing_objects(&directory.0, &memory),
-            Err(LedgerError::PublicStateCorrupt)
-        ));
-        assert_eq!(
-            std::fs::read(&matching).unwrap(),
-            b"corrupt matching immutable object"
-        );
-    }
-    #[test]
-    #[ignore = "genuine public fixture; optimized private page policy regression"]
-    fn explicit_owner_readonly_survives_materialize_activate_and_reopen() {
-        use std::os::unix::fs::PermissionsExt;
-        let (crypto, mut memory, entry) = fixture();
-        let shared_dir = Directory::new();
-        let private_dir = Directory::new();
-        let mut shared = PagedLedger::import_genesis(&shared_dir.0, &memory).unwrap();
-        let mut private =
-            PagedLedger::import_genesis_reusing_objects_observed_budgeted_with_access(
-                &private_dir.0,
-                &memory,
-                None,
-                None,
-                page_store::ReadAccess::OwnerReadOnly,
-            )
-            .unwrap();
-        let objects = |directory: &Path, mode: u32| {
-            let mut pages = std::collections::BTreeMap::new();
-            for entry in std::fs::read_dir(directory.join("orchard")).unwrap() {
-                let entry = entry.unwrap();
-                let metadata = std::fs::symlink_metadata(entry.path()).unwrap();
-                assert!(metadata.is_file() && !metadata.file_type().is_symlink());
-                assert_eq!(metadata.permissions().mode() & 0o7777, mode);
-                pages.insert(entry.file_name(), std::fs::read(entry.path()).unwrap());
-            }
-            pages
+    fn fee_holding_codec_requires_complete_attribution() {
+        let holding = crate::FeeHolding {
+            height: 8,
+            block: [9; 32],
+            amount: 17,
         };
-        let genesis_pages = objects(&private_dir.0, 0o400).len();
+        let encoded = fee_encode(&holding).unwrap();
+        let restored = fee_decode(&encoded).unwrap();
         assert_eq!(
-            objects(&shared_dir.0, 0o444),
-            objects(&private_dir.0, 0o400)
+            (restored.height, restored.block, restored.amount),
+            (8, [9; 32], 17)
         );
-        for (height, entries) in [(1, vec![entry]), (2, vec![])] {
-            let expected = memory.prepare(&crypto, height, &entries).unwrap();
-            let public = shared.prepare(&crypto, height, &entries).unwrap();
-            let owner = private.prepare(&crypto, height, &entries).unwrap();
-            assert_eq!(owner.state_hash(), expected.state_hash());
-            assert_eq!(owner.root(), expected.root());
-            assert_eq!(owner.state_hash(), public.state_hash());
-            // The first real monetary checkpoint must create new tree pages;
-            // checking genesis files alone would miss the default-open bug.
-            if height == 1 {
-                assert!(objects(&private_dir.0, 0o400).len() > genesis_pages);
-            }
-            assert_eq!(
-                objects(&shared_dir.0, 0o444),
-                objects(&private_dir.0, 0o400)
-            );
-            shared.activate(&public).unwrap();
-            private.activate(&owner).unwrap();
-            memory.activate(&expected).unwrap();
-            assert_eq!(private.state_hash(), memory.state_hash());
-            assert_eq!(
-                private.descriptor().encode().unwrap(),
-                shared.descriptor().encode().unwrap()
-            );
-            assert_eq!(
-                objects(&shared_dir.0, 0o444),
-                objects(&private_dir.0, 0o400)
-            );
-            let selected = private.descriptor();
-            drop(private);
-            private = PagedLedger::open_selected(
-                &private_dir.0,
-                memory.descriptor().clone(),
-                &selected,
-                page_store::ReadAccess::OwnerReadOnly,
-            )
-            .unwrap();
+        for end in 0..encoded.len() {
+            assert!(fee_decode(&encoded[..end]).is_err());
         }
-    }
-
-    #[test]
-    #[ignore = "genuine native public fixture; run optimized component slot"]
-    fn ordinary_full_memory_paged_differential_empty_duplicates_reopen_and_suffix() {
-        let (c, mut memory, entry) = fixture();
-        let d = Directory::new();
-        let mut paged = PagedLedger::import_genesis(&d.0, &memory).unwrap();
-        assert_eq!(paged.state_hash(), memory.state_hash());
-        assert_eq!(paged.root(), memory.root());
-        for (height, entries) in [(1, vec![entry]), (2, vec![]), (3, vec![])] {
-            let before = paged.descriptor();
-            let prepared_memory = memory.prepare(&c, height, &entries).unwrap();
-            let prepared = paged.prepare(&c, height, &entries).unwrap();
-            assert_eq!(paged.state_hash(), before.state_hash());
-            assert_eq!(prepared.state_hash(), prepared_memory.state_hash());
-            assert_eq!(prepared.root(), prepared_memory.root());
-            assert_eq!(prepared.input_hash(), prepared_memory.input_hash());
-            assert!(paged.last_candidate_tree_work().is_some());
-            // A rejected attempt must not inherit this successful candidate's
-            // counters. Evaluation has not touched the candidate tree at all.
-            assert!(matches!(
-                paged.prepare(&c, height + 2, &[]),
-                Err(LedgerError::Height)
-            ));
-            assert_eq!(
-                paged.last_candidate_tree_work(),
-                Some(TreePageWork::default())
-            );
-            if height == 1 {
-                // Missing candidate directory produces an IO failure with
-                // unknown partial-open work, never a fabricated measured zero.
-                let orchard = d.0.join("orchard");
-                let withheld = d.0.join("withheld-orchard");
-                std::fs::rename(&orchard, &withheld).unwrap();
-                let failed = paged.prepare(&c, height, &[]);
-                std::fs::rename(&withheld, &orchard).unwrap();
-                assert!(failed.is_err());
-                assert_eq!(paged.last_candidate_tree_work(), None);
-                assert_eq!(paged.state_hash(), before.state_hash());
-            }
-            memory.activate(&prepared_memory).unwrap();
-            let selected_before = paged.tree_work().unwrap();
-            paged.activate(&prepared).unwrap();
-            let selected_after = paged.tree_work().unwrap();
-            assert_eq!(selected_after.witnesses, selected_before.witnesses);
-            assert!(selected_after.pages_read >= selected_before.pages_read);
-            assert!(selected_after.bytes_read >= selected_before.bytes_read);
-            assert_eq!(paged.state_hash(), memory.state_hash());
-            for (index, root) in memory.accepted_roots().iter().enumerate() {
-                assert_eq!(paged.root_at(index as u64).unwrap(), *root);
-            }
-            for (position, cm) in memory.commitments().iter().enumerate() {
-                assert_eq!(paged.commitment(position as u64).unwrap(), *cm);
-                assert_eq!(
-                    paged.witness(position as u64).unwrap().auth_path(),
-                    memory.tree().witness(position as u64).unwrap().auth_path()
-                );
-            }
-            for (nf, tx) in memory.spends() {
-                assert_eq!(paged.spend(nf).unwrap(), Some(*tx));
-            }
-            for (tx, pos) in memory.applied() {
-                assert_eq!(paged.applied(tx).unwrap(), Some(*pos));
-            }
-            let encoded = paged.descriptor().encode().unwrap();
-            let head = PagedStateDescriptor::decode(&encoded).unwrap();
-            paged = PagedLedger::open(&d.0, memory.descriptor().bytes(), &head).unwrap();
-        }
-        let row = paged.payment(0).unwrap();
-        let expected = &memory.committed_payments()[0];
-        assert_eq!(row.payment, expected.payment().bytes());
-        assert_eq!(row.first_position, expected.first_position());
-    }
-    #[test]
-    #[ignore = "genuine v2 genesis/recovery proofs and signatures; run optimized component slot"]
-    fn genuine_v2_seal_resolve_paged_memory_exact_hash_fee_scope_and_raw_proof_reopen() {
-        use cec_core::recovery_v2::{Report, Seal};
-        use cec_crypto::{
-            FullViewingKey, PaymentOutput, Scope, SpendInput, SpendingKey, generate_spending_key,
-        };
-        use ed25519_dalek::{Signer, SigningKey};
-        use libp2p_identity::Keypair;
-        let members=(0..4u8).map(|i|json!({"cec_public_key_hex":hex::encode(SigningKey::from_bytes(&[i+1;32]).verifying_key().to_bytes()),"comet_public_key_hex":hex::encode(SigningKey::from_bytes(&[i+60;32]).verifying_key().to_bytes()),"transport_peer_id":Keypair::ed25519_from_bytes([i+120;32]).unwrap().public().to_peer_id().to_string()})).collect::<Vec<_>>();
-        let key = generate_spending_key();
-        let view = FullViewingKey::from(&key);
-        let raw=cj::encode(&json!({"schema_version":"cec-network-descriptor-v2","protocol_version":0,"epoch":0,"recovery_contract":crate::RECOVERY_V2_CONTRACT,"network_nonce_hex":hex::encode(sha2::Sha256::digest(key.to_bytes())),"mode":"cec","profile_id_hex":hex::encode(cec_crypto::reference_profile_id()),"roster":members,"fixed_fee_atomic":"1","consensus_limits":{"max_transaction_bytes":10000,"max_frame_bytes":1048576,"max_checkpoint_bytes":1048576,"max_checkpoint_transactions":64}})).unwrap();
-        let c = NativeCrypto::checked_new().unwrap();
-        let descriptor = NetworkDescriptor::parse(&raw).unwrap();
-        let artifacts = crate::generate_genesis(
-            &c,
-            &descriptor,
-            &[
-                PaymentOutput::new(view.address_at(0u32, Scope::External), 100),
-                PaymentOutput::new(view.address_at(1u32, Scope::External), 100),
-            ],
-        )
-        .unwrap();
-        let mut memory =
-            Ledger::initialize(&c, &raw, &artifacts.metadata, &artifacts.bundles).unwrap();
-        let directory = Directory::new();
-        let mut paged = PagedLedger::import_genesis(&directory.0, &memory).unwrap();
-        let notes = memory.genesis_entries()[0].trial_decrypt(&view.to_ivk(Scope::External));
-        assert_eq!(notes.len(), 2);
-        let inputs = notes
-            .iter()
-            .map(|n| SpendInput {
-                spending_key: SpendingKey::from_bytes(*key.to_bytes()).unwrap(),
-                note: n.note.clone(),
-                path: memory.tree().witness(n.action_index as u64).unwrap(),
-            })
-            .collect::<Vec<_>>();
-        let payment = c
-            .build_recovery_payment(
-                &memory.payment_context(),
-                &inputs,
-                &[PaymentOutput::new(
-                    view.address_at(2u32, Scope::Internal),
-                    199,
-                )],
-                memory.tree().root(),
-            )
-            .unwrap();
-        let seal = Seal {
-            context: memory.context(),
-            payment: payment.clone(),
-        };
-        let seal_id = seal.id().unwrap();
-        let entry = seal.encode_entry().unwrap();
-        let a = memory.prepare(&c, 1, &[entry.clone()]).unwrap();
-        let b = paged.prepare(&c, 1, &[entry]).unwrap();
-        assert_eq!(a.state_hash(), b.state_hash());
-        memory.activate(&a).unwrap();
-        paged.activate(&b).unwrap();
-        assert_eq!(paged.root_at(0).unwrap(), paged.root_at(1).unwrap());
-        assert_eq!(paged.seal(&seal_id).unwrap().unwrap().payment, payment);
-        let second_payment = c
-            .build_recovery_payment(
-                &memory.payment_context(),
-                &inputs,
-                &[PaymentOutput::new(
-                    view.address_at(3u32, Scope::Internal),
-                    199,
-                )],
-                memory.tree().root(),
-            )
-            .unwrap();
-        let second_seal = Seal {
-            context: memory.context(),
-            payment: second_payment.clone(),
-        };
-        let second_id = second_seal.id().unwrap();
-        assert_ne!(seal_id, second_id);
-        let second_entry = second_seal.encode_entry().unwrap();
-        let a = memory.prepare(&c, 2, &[second_entry.clone()]).unwrap();
-        let b = paged.prepare(&c, 2, &[second_entry]).unwrap();
-        assert_eq!(a.state_hash(), b.state_hash());
-        memory.activate(&a).unwrap();
-        paged.activate(&b).unwrap();
-        let scope = *memory.recovery_seal(&seal_id).unwrap().scope();
-        let mut expected = vec![seal_id, second_id];
-        expected.sort_unstable();
-        assert_eq!(paged.unresolved_seals(None, 16).unwrap().rows, expected);
-        for nf in &scope {
-            assert_eq!(paged.sealed_by(nf).unwrap(), Some(seal_id));
-            assert_eq!(
-                paged
-                    .unresolved_seals_for_nullifier(nf, None, 16)
-                    .unwrap()
-                    .rows,
-                expected
-            );
-            let first = paged.unresolved_seals_for_nullifier(nf, None, 1).unwrap();
-            assert_eq!(first.rows, expected[..1]);
-            let last = paged
-                .unresolved_seals_for_nullifier(nf, first.next.as_ref(), 1)
-                .unwrap();
-            assert_eq!(last.rows, expected[1..]);
-            assert!(last.next.is_none());
-        }
-        let both_unresolved = paged.descriptor();
-        let stored = memory.recovery_seal(&seal_id).unwrap();
-        let reports = (0..descriptor.roster().quorum())
-            .map(|i| {
-                let mut r = Report {
-                    context: memory.context(),
-                    seal_id,
-                    seal_height: stored.first_height(),
-                    scope: *stored.scope(),
-                    signer: i as u32,
-                    candidates: vec![],
-                    signature: [0; 64],
-                };
-                r.signature = SigningKey::from_bytes(&[i as u8 + 1; 32])
-                    .sign(&r.statement().unwrap())
-                    .to_bytes();
-                r
-            })
-            .collect::<Vec<_>>();
-        let resolve = memory
-            .build_recovery_resolve(&c, &seal_id, reports.clone(), vec![])
-            .unwrap();
-        let paged_resolve = paged
-            .build_recovery_resolve(&c, &seal_id, reports, vec![])
-            .unwrap();
-        assert_eq!(
-            resolve.encode_entry().unwrap(),
-            paged_resolve.encode_entry().unwrap()
-        );
-        let entry = resolve.encode_entry().unwrap();
-        let a = memory.prepare(&c, 3, &[entry.clone()]).unwrap();
-        let b = paged.prepare(&c, 3, &[entry]).unwrap();
-        assert_eq!(a.state_hash(), b.state_hash());
-        assert_eq!(a.root(), b.root());
-        assert_eq!(a.input_hash(), b.input_hash());
-        memory.activate(&a).unwrap();
-        paged.activate(&b).unwrap();
-        assert_eq!(
-            paged.descriptor().recovery_digest(),
-            memory.recovery_state_digest()
-        );
-        assert_eq!(paged.summary().burned, memory.burned());
-        assert_eq!(
-            paged.payment(0).unwrap().payment,
-            memory.committed_payments()[0].payment().bytes()
-        );
-        assert_eq!(
-            paged.unresolved_seals(None, 16).unwrap().rows,
-            vec![second_id]
-        );
-        for nf in &scope {
-            assert_eq!(
-                paged
-                    .unresolved_seals_for_nullifier(nf, None, 16)
-                    .unwrap()
-                    .rows,
-                vec![second_id]
-            );
-            assert_eq!(paged.sealed_by(nf).unwrap(), Some(seal_id));
-        }
-        let reports = (0..descriptor.roster().quorum())
-            .map(|i| {
-                let mut report = Report {
-                    context: memory.context(),
-                    seal_id: second_id,
-                    seal_height: 2,
-                    scope,
-                    signer: i as u32,
-                    candidates: vec![],
-                    signature: [0; 64],
-                };
-                report.signature = SigningKey::from_bytes(&[i as u8 + 1; 32])
-                    .sign(&report.statement().unwrap())
-                    .to_bytes();
-                report
-            })
-            .collect::<Vec<_>>();
-        let second_resolve = memory
-            .build_recovery_resolve(&c, &second_id, reports.clone(), vec![])
-            .unwrap();
-        assert_eq!(
-            second_resolve.encode_entry().unwrap(),
-            paged
-                .build_recovery_resolve(&c, &second_id, reports, vec![])
-                .unwrap()
-                .encode_entry()
-                .unwrap()
-        );
-        let entry = second_resolve.encode_entry().unwrap();
-        let a = memory.prepare(&c, 4, &[entry.clone()]).unwrap();
-        let b = paged.prepare(&c, 4, &[entry]).unwrap();
-        assert_eq!(a.state_hash(), b.state_hash());
-        memory.activate(&a).unwrap();
-        paged.activate(&b).unwrap();
-        assert!(paged.unresolved_seals(None, 16).unwrap().rows.is_empty());
-        for nf in &scope {
-            assert!(
-                paged
-                    .unresolved_seals_for_nullifier(nf, None, 16)
-                    .unwrap()
-                    .rows
-                    .is_empty()
-            );
-            assert_eq!(paged.sealed_by(nf).unwrap(), Some(seal_id));
-        }
-        // Old rooted DATA remains readable; deleting current refs deletes no
-        // historical Seal/proof object or prior unresolved generation.
-        let mut historical = PagedLedger::open(&directory.0, &raw, &both_unresolved).unwrap();
-        assert_eq!(
-            historical.unresolved_seals(None, 16).unwrap().rows,
-            expected
-        );
-        assert_eq!(
-            paged.seal(&second_id).unwrap().unwrap().payment,
-            second_payment
-        );
-        let counters = paged.work();
-        assert!(counters.recovery_rows_loaded > 0);
-        assert!(counters.recovery_digest_bytes > 0);
-        let head = PagedStateDescriptor::decode(&paged.public_root_descriptor().unwrap()).unwrap();
-        let mut reopened = PagedLedger::open(&directory.0, &raw, &head).unwrap();
-        let retained = reopened.seal(&seal_id).unwrap().unwrap();
-        assert_eq!(retained.payment, payment);
-        assert_eq!(retained.disposition, Some(Disposition::RecoverySelected));
-        assert!(retained.resolve_applied);
-        assert!(matches!(
-            reopened.prepare(&c, 5, &[resolve.encode_entry().unwrap()]),
-            Err(LedgerError::Spent)
-        ));
+        let mut invalid = encoded.clone();
+        invalid[..8].fill(0);
+        assert!(fee_decode(&invalid).is_err());
+        let mut invalid = encoded;
+        invalid[8..40].fill(0);
+        assert!(fee_decode(&invalid).is_err());
     }
     #[test]
     fn compact_seal_codec_retains_terminal_metadata_without_loading_proof() {
@@ -2545,7 +2133,7 @@ mod tests {
             seal_id: [1; 32],
             payment: vec![7; cec_crypto::PAYMENT_BYTES],
             recovery_id: [2; 32],
-            scope: [[3; 32], [4; 32]],
+            scope: vec![[3; 32], [4; 32], [5; 32]],
             first_height: 10,
             resolve_applied: true,
             disposition: Some(Disposition::RecoverySelected),
@@ -2555,44 +2143,26 @@ mod tests {
         assert!(encoded.len() < 1024);
         let restored = seal_decode(&encoded).unwrap();
         assert!(restored.payment.is_empty());
+        assert_eq!(restored.scope, data.scope);
         assert_eq!(restored.seal_id, data.seal_id);
         assert_eq!(restored.disposition, data.disposition);
         assert_eq!(restored.selected, data.selected);
         let mut corrupt = decode(&encoded, 1024).unwrap();
+        for scope in [
+            json!([]),
+            json!([hex::encode([3; 32]), hex::encode([3; 32])]),
+            json!([
+                hex::encode([3; 32]),
+                hex::encode([4; 32]),
+                hex::encode([5; 32]),
+                hex::encode([6; 32])
+            ]),
+        ] {
+            let mut malformed = corrupt.clone();
+            malformed["scope"] = scope;
+            assert!(seal_decode(&encode(&malformed).unwrap()).is_err());
+        }
         corrupt["resolve_applied"] = json!(false);
         assert!(seal_decode(&encode(&corrupt).unwrap()).is_err());
-    }
-    #[test]
-    #[ignore = "genuine native public fixture; run optimized component slot"]
-    fn descriptor_counts_and_dense_missing_rows_fail_closed_without_changing_head() {
-        let (_c, memory, _) = fixture();
-        let d = Directory::new();
-        let mut paged = PagedLedger::import_genesis(&d.0, &memory).unwrap();
-        let original = paged.descriptor().encode().unwrap();
-        let mut bad = decode(&original, 128 * 1024).unwrap();
-        bad["spent_count"] = json!(memory.spends().len() as u64 + 1);
-        assert!(PagedStateDescriptor::decode(&encode(&bad).unwrap()).is_err());
-        for missing in [UNRESOLVED_BY_NF, UNRESOLVED] {
-            let mut bad = decode(&original, 128 * 1024).unwrap();
-            bad["indexes"].as_array_mut().unwrap().remove(missing);
-            assert!(PagedStateDescriptor::decode(&encode(&bad).unwrap()).is_err());
-        }
-        let mut legacy = decode(&original, 128 * 1024).unwrap();
-        legacy["indexes"].as_array_mut().unwrap().truncate(10);
-        assert!(PagedStateDescriptor::decode(&encode(&legacy).unwrap()).is_err());
-        // A present but foreign derived root cannot be hidden by a correct
-        // root count; restore validates all twelve namespaces before returning.
-        let mut foreign = paged.descriptor();
-        foreign.roots[UNRESOLVED] = foreign.roots[UNRESOLVED_BY_NF].clone();
-        assert!(PagedLedger::open(&d.0, memory.descriptor().bytes(), &foreign).is_err());
-        let root = paged.head.roots[COMMITMENTS].clone();
-        let forbidden = paged.stores[COMMITMENTS].apply(
-            &root,
-            &[Change::Delete(key_u64(0))],
-            Budget::default(),
-        );
-        assert!(forbidden.is_err());
-        assert_eq!(paged.descriptor().encode().unwrap(), original);
-        assert!(paged.commitment(memory.tree_size()).is_err());
     }
 }

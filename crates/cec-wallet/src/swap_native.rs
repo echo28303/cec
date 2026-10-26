@@ -680,6 +680,7 @@ mod boundary_tests {
         // the refusal clock across the signed quote cutoff. This is a transport
         // component regression; genuine Seal inclusion is tested by the lab.
         let context = cec_core::block_context::BlockContext {
+            engine_hash: None,
             height: 2,
             time: Some(cec_core::block_context::ConsensusTime {
                 seconds: (agreement.quote_expiry - 1) as i64,
@@ -721,6 +722,7 @@ mod boundary_tests {
     fn funding_deadline_check_preserves_authenticated_time_and_freshness() {
         let agreement = agreement();
         let mut context = cec_core::block_context::BlockContext {
+            engine_hash: None,
             height: 2,
             time: Some(cec_core::block_context::ConsensusTime {
                 seconds: 1_800_000_000,

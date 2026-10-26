@@ -1255,11 +1255,11 @@ fn compare_after_restore() -> Check {
     need(
         totals == [199, 500]
             && prior_change == 299
-            && replay.ledger().burned() == 2
+            && replay.ledger().collected_fees() == 2
             && u128::from(totals[0])
                 + u128::from(totals[1])
                 + u128::from(prior_change)
-                + replay.ledger().burned()
+                + replay.ledger().collected_fees()
                 == 1000,
         "S26_EXACT_ACCOUNTING_CONSERVATION",
     )?;

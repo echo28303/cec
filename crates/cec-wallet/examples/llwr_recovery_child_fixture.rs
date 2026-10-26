@@ -280,7 +280,7 @@ fn run() -> Result<()> {
     need(
         ledger.height() == 3
             && ledger.issued() == if t13 { 100 } else { u128::from(funding) }
-            && ledger.burned() == 0
+            && ledger.collected_fees() == 0
             && ledger.applied().is_empty(),
         "CHILD_FIXTURE_SUPPLY",
     )?;

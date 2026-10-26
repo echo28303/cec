@@ -26,6 +26,7 @@ use std::{
 };
 fn block(height: u64, seconds: i64) -> BlockContext {
     BlockContext {
+        engine_hash: None,
         height,
         time: Some(ConsensusTime {
             seconds,
@@ -417,7 +418,7 @@ fn genuine_swap_partial_publish_reports_quota_and_terminal_crash_reopen() {
         block(2, 110),
         &[fs::read(root.join("honest-hidden-receipt.bin")).unwrap()],
     );
-    assert_eq!(writers[0].snapshot().unwrap().burned(), 1);
+    assert_eq!(writers[0].snapshot().unwrap().collected_fees(), 1);
     for w in &writers[1..] {
         commit(w, block(2, 120), &[fund1.clone()]);
         assert_eq!(
@@ -451,7 +452,7 @@ fn genuine_swap_partial_publish_reports_quota_and_terminal_crash_reopen() {
             .status,
         SwapStatus::Guarded
     );
-    assert_eq!(writers[0].snapshot().unwrap().burned(), 1);
+    assert_eq!(writers[0].snapshot().unwrap().collected_fees(), 1);
     for w in &writers[1..] {
         commit(w, block(3, 120), &[]);
     }
@@ -579,7 +580,7 @@ fn genuine_swap_partial_publish_reports_quota_and_terminal_crash_reopen() {
             }
         );
         assert_eq!(snapshot.reserved_swap_leaves(), 0);
-        assert_eq!(snapshot.burned(), 2);
+        assert_eq!(snapshot.collected_fees(), 2);
         assert!(w.lock().unwrap().state.recovery_credits.is_empty());
         drop(w);
         let w = open(&root, i, &genesis, limits[i]);
@@ -783,7 +784,7 @@ fn genuine_swap_artifact_loss_substitution_and_installation_crash_reopen() {
             assert_eq!(before.height(), if i < 2 { height - 1 } else { height });
             let already_active = before.height() == 2;
             assert_eq!(before.tree_size(), genesis.tree_size());
-            assert_eq!(before.burned(), if already_active { 1 } else { 0 });
+            assert_eq!(before.collected_fees(), if already_active { 1 } else { 0 });
             assert_eq!(
                 before.reserved_swap_leaves(),
                 if already_active { 2 } else { 0 }
@@ -829,7 +830,7 @@ fn genuine_swap_artifact_loss_substitution_and_installation_crash_reopen() {
                 }
             );
             assert_eq!(snapshot.tree_size(), genesis.tree_size());
-            assert_eq!(snapshot.burned(), u128::from(height - 1));
+            assert_eq!(snapshot.collected_fees(), u128::from(height - 1));
             assert_eq!(
                 snapshot.reserved_swap_leaves(),
                 if height == 1 { 0 } else { 2 }
@@ -872,7 +873,7 @@ fn genuine_swap_artifact_loss_substitution_and_installation_crash_reopen() {
                     .unwrap(),
                 record.encode().unwrap()
             );
-            // Retrying committed bytes does not burn another fee or append leaves.
+            // Retrying committed bytes does not collect another fee or append leaves.
             commit(
                 &w,
                 block(height, if height == 1 { 100 } else { 120 }),

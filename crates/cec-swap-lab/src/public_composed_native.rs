@@ -2,10 +2,7 @@
 //! is test-only: injected time schedules real signed checkpoints, never a mocked
 //! monetary observation. Retained templates supply only public crypto artifacts.
 use super::{Result, digest};
-use cec_abci::{
-    genesis::{ApplicationGenesis, EngineAppState},
-    observer::VerifiedReplay,
-};
+use cec_abci::{genesis::ApplicationGenesis, observer::VerifiedReplay};
 use cec_core::{
     block_context::{BlockContext, ConsensusTime},
     certificate::{Certificate, Receipt as NativeReceipt, Vote},
@@ -13,14 +10,14 @@ use cec_core::{
     swap::Control,
     wire::Phase,
 };
-use cec_crypto::{NativeCrypto, PaymentOutput, ProfileArtifacts};
+use cec_crypto::NativeCrypto;
 use cec_swap_core::{
     Secret,
     terms::{Agreement, Role, SignedAgreement},
 };
 use cec_wallet::{
     CurrentWallet, EscrowPreparation, PaymentRequest, runtime_daemon::RuntimeEnvironment,
-    swap_native::NativePublicStoragePaths, wallet_setup::WalletSetup,
+    swap_native::NativePublicStoragePaths,
 };
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{Value, json};
@@ -28,10 +25,7 @@ use std::{
     collections::BTreeMap,
     fs,
     io::Write,
-    os::unix::{
-        fs::{DirBuilderExt, OpenOptionsExt},
-        process::CommandExt,
-    },
+    os::unix::{fs::OpenOptionsExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -61,18 +55,6 @@ impl std::fmt::Display for FreshNativeSetupError {
     }
 }
 impl std::error::Error for FreshNativeSetupError {}
-fn setup_stage<T, E>(
-    stage: &'static str,
-    class: &'static str,
-    result: std::result::Result<T, E>,
-) -> Result<T> {
-    result.map_err(|_| Box::new(FreshNativeSetupError { stage, class }) as _)
-}
-
-fn private_dir(path: &Path) -> Result<()> {
-    fs::DirBuilder::new().mode(0o700).create(path)?;
-    Ok(())
-}
 fn private_save(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut measurement =
         cec_swap_core::store::retention_measurement::PathMutation::begin(&[path])?;
@@ -607,375 +589,13 @@ impl FreshNative {
         Self::fresh_with_background_start(template, builder, root, start_seconds, 122)
     }
     fn fresh_with_background_start(
-        template: &Path,
-        builder: &Path,
-        root: &Path,
-        start_seconds: u64,
-        first_background_height: u64,
+        _template: &Path,
+        _builder: &Path,
+        _root: &Path,
+        _start_seconds: u64,
+        _first_background_height: u64,
     ) -> Result<(NativeHandle, [CurrentWallet; 2])> {
-        // Reserve the existing final checkpoint for the recipient's genuine
-        // ordinary re-spend. Neither profile extends any native height bound.
-        let last_background_height = first_background_height
-            .checked_add((ORDINARY_PAYMENTS as u64 - 1) * 720)
-            .ok_or("COMPOSED_NATIVE_BACKGROUND_HEIGHT_BOUND")?;
-        if first_background_height < 2 || last_background_height > WORKLOAD_HEIGHTS {
-            return Err("COMPOSED_NATIVE_BACKGROUND_HEIGHT_BOUND".into());
-        }
-        if !root.is_absolute() || !builder.is_absolute() {
-            return Err("COMPOSED_NATIVE_ABSOLUTE_PATHS".into());
-        }
-        setup_stage("ROOT", "CREATE_FAILED", private_dir(root))?;
-        // Observe original named aliases before their first wallet/keyring file.
-        // The producer, W wallet and signed network publications are separate.
-        let role_retention = [
-            Some(cec_swap_core::store::retention_measurement::register(
-                &root.join("A"),
-            )?),
-            Some(cec_swap_core::store::retention_measurement::register(
-                &root.join("B"),
-            )?),
-        ];
-        let role_publication_observers = [
-            Some(
-                cec_wallet::swap_actor_client::register_local_publication_observer(
-                    &root.join("A"),
-                )?,
-            ),
-            Some(
-                cec_wallet::swap_actor_client::register_local_publication_observer(
-                    &root.join("B"),
-                )?,
-            ),
-        ];
-        let template_bytes = setup_stage("TEMPLATE", "READ_FAILED", fs::read(template))?;
-        let config: Value = setup_stage(
-            "TEMPLATE",
-            "JSON_DECODE_FAILED",
-            serde_json::from_slice(&template_bytes),
-        )?;
-        let genesis_path = config["engine_genesis_file"]
-            .as_str()
-            .ok_or(FreshNativeSetupError {
-                stage: "GENESIS",
-                class: "PATH_MISSING",
-            })?;
-        let genesis_bytes = setup_stage("GENESIS", "READ_FAILED", fs::read(genesis_path))?;
-        let original: Value = setup_stage(
-            "GENESIS",
-            "JSON_DECODE_FAILED",
-            serde_json::from_slice(&genesis_bytes),
-        )?;
-        let descriptor_hex = original["app_state"]["network_descriptor_hex"]
-            .as_str()
-            .ok_or(FreshNativeSetupError {
-                stage: "DESCRIPTOR",
-                class: "FIELD_MISSING",
-            })?;
-        let descriptor_bytes = setup_stage(
-            "DESCRIPTOR",
-            "HEX_DECODE_FAILED",
-            hex::decode(descriptor_hex),
-        )?;
-        let mut descriptor: Value = setup_stage(
-            "DESCRIPTOR",
-            "JSON_DECODE_FAILED",
-            serde_json::from_slice(&descriptor_bytes),
-        )?;
-        let mut cec_seeds = Zeroizing::new(Vec::new());
-        let mut native_seeds = Zeroizing::new(Vec::new());
-        let mut public = Vec::new();
-        for member in descriptor["roster"]
-            .as_array_mut()
-            .ok_or(FreshNativeSetupError {
-                stage: "DESCRIPTOR",
-                class: "ROSTER_MISSING",
-            })?
-        {
-            let cec = setup_stage("CEC_KEY", "ENTROPY_FAILED", Secret::generate())?;
-            let native = setup_stage("COMET_KEY", "ENTROPY_FAILED", Secret::generate())?;
-            cec_seeds.extend_from_slice(cec.as_bytes());
-            native_seeds.extend_from_slice(native.as_bytes());
-            member["cec_public_key_hex"] = json!(hex::encode(
-                SigningKey::from_bytes(cec.as_bytes())
-                    .verifying_key()
-                    .to_bytes()
-            ));
-            member["comet_public_key_hex"] = json!(hex::encode(
-                SigningKey::from_bytes(native.as_bytes())
-                    .verifying_key()
-                    .to_bytes()
-            ));
-            member["transport_peer_id"] = json!(
-                libp2p_identity::Keypair::generate_ed25519()
-                    .public()
-                    .to_peer_id()
-                    .to_string()
-            );
-            public.push(member["comet_public_key_hex"].clone());
-        }
-        if public.len() != 4 {
-            return Err("COMPOSED_NATIVE_FOUR_VALIDATOR_BUILDER".into());
-        }
-        let network_nonce = setup_stage("NETWORK_NONCE", "ENTROPY_FAILED", Secret::generate())?;
-        descriptor["network_nonce_hex"] = json!(hex::encode(network_nonce.as_bytes()));
-        descriptor["schema_version"] = json!("cec-network-descriptor-v3");
-        descriptor["recovery_contract"] = json!("cec-recovery-convergence-v2");
-        descriptor["swap_contract"] = json!(cec_ledger::descriptor::SWAP_CONTRACT);
-        descriptor["swap_fee_policy_id_hex"] = json!(hex::encode([87; 32]));
-        let descriptor = setup_stage(
-            "CANONICAL",
-            "ENCODE_FAILED",
-            cec_core::cj::encode(&descriptor),
-        )?;
-        let network = setup_stage(
-            "DESCRIPTOR",
-            "PARSE_REJECTED",
-            cec_ledger::NetworkDescriptor::parse(&descriptor),
-        )?;
-        let crypto = NativeCrypto::checked_new().map_err(|error| FreshNativeSetupError {
-            stage: "CRYPTO",
-            class: match error {
-                cec_crypto::CryptoError::ProfileMismatch => "PROFILE_MISMATCH",
-                cec_crypto::CryptoError::MissingProfile => "PROFILE_MISSING",
-                _ => "CHECK_FAILED",
-            },
-        })?;
-        let mut paths = Vec::new();
-        let mut wallets = Vec::new();
-        for name in ["A", "B"] {
-            let role = root.join(name);
-            private_dir(&role)?;
-            let wallets_root = role.join("wallets");
-            let keyrings_root = role.join("keyrings");
-            private_dir(&wallets_root)?;
-            private_dir(&keyrings_root)?;
-            let wallet_dir = wallets_root.join(name);
-            let keyring = keyrings_root.join(name);
-            let history = role.join("history");
-            let pages = role.join("public-pages");
-            private_dir(&history)?;
-            private_dir(&pages)?;
-            let setup = WalletSetup::create(
-                &wallet_dir,
-                &keyring,
-                network.network_id(),
-                network.profile_id(),
-            )?;
-            let address = setup.receiver()?;
-            paths.push(NativeRolePaths {
-                root: role.clone(),
-                wallet: wallet_dir,
-                keyring,
-                history,
-                pages,
-                config: role.join(format!("swap-wallet-{name}.json")),
-                genesis: role.join("engine-genesis.json"),
-                address,
-            });
-        }
-        if paths[0].address == paths[1].address {
-            return Err("COMPOSED_NATIVE_DISTINCT_RECIPIENTS".into());
-        }
-        let recipient =
-            cec_wallet::address::decode_address(&paths[0].address, &network.network_id())?;
-        let ordinary_setup = WalletSetup::create(
-            &root.join("workload-wallet"),
-            &root.join("workload-keyring"),
-            network.network_id(),
-            network.profile_id(),
-        )?;
-        let ordinary_address = ordinary_setup.receiver()?;
-        let ordinary_recipient =
-            cec_wallet::address::decode_address(&ordinary_address, &network.network_id())?;
-        let mut genesis_outputs = vec![
-            PaymentOutput::new(recipient, 51),
-            PaymentOutput::new(recipient, 50),
-        ];
-        genesis_outputs
-            .extend((0..ORDINARY_PAYMENTS).map(|_| PaymentOutput::new(ordinary_recipient, 101)));
-        let generated = cec_ledger::generate_genesis(&crypto, &network, &genesis_outputs)?;
-        let ledger = cec_ledger::Ledger::initialize(
-            &crypto,
-            &descriptor,
-            &generated.metadata,
-            &generated.bundles,
-        )?;
-        let app = EngineAppState {
-            network_descriptor: descriptor,
-            crypto_profile_descriptor: fs::read(
-                config["crypto_profile"]
-                    .as_str()
-                    .ok_or("COMPOSED_PROFILE")?,
-            )?,
-            genesis_metadata: generated.metadata,
-            genesis_bundles: generated.bundles,
-            config_hash: ledger.context().config,
-        };
-        let genesis_path = root.join("engine-genesis.json");
-        let wrapper = root.join("genesis-request.json");
-        private_save(
-            &wrapper,
-            &serde_json::to_vec(
-                &json!({"schema":"cec-eth-public-composed-genesis-request-v1","output":genesis_path,"chain_id":ledger.chain_id(),"app_hash_hex":hex::encode(ledger.state_hash()),"app_state":serde_json::from_slice::<Value>(&app.encode()?)?,"native_public_keys_hex":public,"empty_prefix_rows":[],"genesis_time_seconds":start_seconds}),
-            )?,
-        )?;
-        let source_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .nth(2)
-            .ok_or("COMPOSED_SOURCE_ROOT")?
-            .to_path_buf();
-        run_builder(
-            builder,
-            root,
-            "genesis",
-            "TestETHPublicComposedGenesisWrapper",
-            &[
-                (
-                    "CEC_ETH_PUBLIC_COMPOSED_GENESIS_REQUEST",
-                    wrapper.to_string_lossy().into(),
-                ),
-                (
-                    "CEC_ETH_PUBLIC_COMPOSED_GENESIS_REQUEST_SHA256",
-                    sha(&wrapper)?,
-                ),
-                (
-                    "CEC_ETH_PUBLIC_WORKLOAD_SOURCE_SHA256",
-                    sha(&source_root
-                        .join("tools/engine-observer/eth_public_workload_fixture_test.go"))?,
-                ),
-            ],
-            None,
-        )?;
-        let profile = fs::read(
-            config["crypto_profile"]
-                .as_str()
-                .ok_or("COMPOSED_PROFILE")?,
-        )?;
-        let lock = fs::read(
-            config["crypto_lock"]
-                .as_str()
-                .ok_or("COMPOSED_CRYPTO_LOCK")?,
-        )?;
-        let vk = fs::read(config["verification_key"].as_str().ok_or("COMPOSED_VK")?)?;
-        let cargo = fs::read(config["cargo_lock"].as_str().ok_or("COMPOSED_CARGO_LOCK")?)?;
-        let observer = PathBuf::from(
-            config["native_observer"]
-                .as_str()
-                .ok_or("COMPOSED_OBSERVER")?,
-        );
-        let genesis = ApplicationGenesis::load(
-            &observer,
-            &genesis_path,
-            digest(&fs::read(&genesis_path)?),
-            ledger.context().config,
-            ProfileArtifacts {
-                profile: Some(&profile),
-                lock: Some(&lock),
-                verification_key: Some(&vk),
-                cargo_lock: Some(&cargo),
-            },
-        )?;
-        for paths in &paths {
-            {
-                let _measurement =
-                    cec_swap_core::store::retention_measurement::PathMutation::begin(&[
-                        &paths.genesis
-                    ])?;
-                fs::hard_link(&genesis_path, &paths.genesis)?;
-            }
-            let mut role_config = config.clone();
-            role_config["wallet_dir"] = json!(paths.wallet);
-            role_config["keyring_dir"] = json!(paths.keyring);
-            role_config["history_cache"] = json!(paths.history);
-            role_config["public_pages_v2"] = json!(paths.pages);
-            role_config["engine_genesis_file"] = json!(paths.genesis);
-            role_config["expected_engine_sha256"] = json!(sha(&genesis_path)?);
-            role_config["expected_config_hash"] = json!(hex::encode(ledger.context().config));
-            role_config["swap_clock_uncertainty_seconds"] = json!(5);
-            role_config["proof_threads"] = json!(2);
-            // A reserved loopback port avoids conflicts if a protected runtime
-            // is separately started from this exact config.
-            let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
-            role_config["api_address"] = json!(listener.local_addr()?.to_string());
-            private_save(&paths.config, &serde_json::to_vec(&role_config)?)?;
-            RuntimeEnvironment::load(&paths.config)?.initialize_fresh(&paths.config, 0)?;
-            wallets.push(CurrentWallet::open(&paths.config)?);
-        }
-        // The workload producer uses the same current Joint constructor and
-        // durable proof machinery as original A/B. Its private state remains
-        // separately owned and outside both role retention budgets.
-        let ordinary_history = root.join("workload-history");
-        let ordinary_pages = root.join("workload-public-pages");
-        private_dir(&ordinary_history)?;
-        private_dir(&ordinary_pages)?;
-        let ordinary_config = root.join("workload-wallet.json");
-        let mut ordinary_configuration = config.clone();
-        ordinary_configuration["wallet_dir"] = json!(root.join("workload-wallet"));
-        ordinary_configuration["keyring_dir"] = json!(root.join("workload-keyring"));
-        ordinary_configuration["history_cache"] = json!(ordinary_history);
-        ordinary_configuration["public_pages_v2"] = json!(ordinary_pages);
-        ordinary_configuration["engine_genesis_file"] = json!(genesis_path);
-        ordinary_configuration["expected_engine_sha256"] = json!(sha(&genesis_path)?);
-        ordinary_configuration["expected_config_hash"] =
-            json!(hex::encode(ledger.context().config));
-        ordinary_configuration["proof_threads"] = json!(2);
-        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
-        ordinary_configuration["api_address"] = json!(listener.local_addr()?.to_string());
-        private_save(
-            &ordinary_config,
-            &serde_json::to_vec(&ordinary_configuration)?,
-        )?;
-        RuntimeEnvironment::load(&ordinary_config)?.initialize_fresh(&ordinary_config, 0)?;
-        let mut ordinary_wallet = CurrentWallet::open(&ordinary_config)?;
-        let mut payment_schedule = BTreeMap::new();
-        for index in 0..ORDINARY_PAYMENTS {
-            let submission = ordinary_wallet.prepare_payment(
-                &crypto,
-                &PaymentRequest::from_address(&ordinary_address, &network.network_id(), 100)?,
-            )?;
-            payment_schedule.insert(
-                first_background_height + index as u64 * 720,
-                submission.bytes().to_vec(),
-            );
-        }
-        let roles: [NativeRolePaths; 2] = paths.try_into().map_err(|_| "COMPOSED_ROLE_COUNT")?;
-        let wallets: [CurrentWallet; 2] =
-            wallets.try_into().map_err(|_| "COMPOSED_WALLET_COUNT")?;
-        let crypto = genesis.crypto();
-        Ok((
-            NativeHandle(Arc::new(Mutex::new(Self {
-                root: root.into(),
-                genesis_path,
-                genesis,
-                crypto,
-                ledger,
-                roles,
-                role_retention,
-                role_publication_observers,
-                start_seconds,
-                safety_seconds: start_seconds,
-                visible_height: 0,
-                ordinary_count: 0,
-                signed_public: public,
-                builder: builder.into(),
-                observer,
-                source_root,
-                cec_seeds,
-                native_seeds,
-                rows: Vec::new(),
-                replay_roots: Vec::new(),
-                checkpoint_replays: Vec::new(),
-                payment_schedule,
-                published_height: 0,
-                publication: 0,
-                deferred_visibility: false,
-                http_producer_only: false,
-                verified_cache: Mutex::new(None),
-                current_publication: None,
-                handed_off_height: 0,
-            }))),
-            wallets,
-        ))
+        Err("COMPOSED_NATIVE_NAM_WALLET_PORT_REQUIRED_S06".into())
     }
     pub fn role(&self, role: Role) -> &NativeRolePaths {
         &self.roles[usize::from(role == Role::ExternalContributor)]
@@ -1069,6 +689,7 @@ impl FreshNative {
             )
             .ok_or("COMPOSED_NATIVE_TIME_OVERFLOW")?;
         Ok(BlockContext {
+            engine_hash: None,
             height,
             time: Some(ConsensusTime {
                 seconds: i64::try_from(seconds)?,

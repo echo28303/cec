@@ -319,7 +319,7 @@ fn run() -> Result<()> {
     require(
         ledger.height() == HEIGHTS
             && ledger.issued() == 100
-            && ledger.burned() == 4
+            && ledger.collected_fees() == 4
             && ledger.tree_size() == 10
             && ledger.applied().len() == 4
             && received.note.value().inner() == 56,

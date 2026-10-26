@@ -8,6 +8,7 @@ license.workspace = true
 pndr-ledger-candidate = []
 
 [dependencies]
+cec-nam = { path = "../cec-nam" }
 im.workspace = true
 sha2.workspace = true
 serde.workspace = true

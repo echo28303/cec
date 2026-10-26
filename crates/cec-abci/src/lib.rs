@@ -7,7 +7,6 @@ pub mod audit;
 pub mod callback_metrics;
 mod candidate_cache;
 pub mod cli;
-pub mod generation;
 pub mod genesis;
 pub mod incremental;
 pub mod joint_head;
@@ -18,7 +17,7 @@ pub mod pndr_publication;
 pub mod pndr_transport;
 pub mod probe;
 pub mod transport;
-pub use probe::{verify_snapshot, ProbeApplication, ProbeCrash, ProbeStore};
+pub use probe::{ProbeApplication, ProbeCrash, ProbeStore, verify_snapshot};
 // Expose the selected native application interface to independent composition
 // targets without requiring another version of the ABCI wire dependencies.
 pub use tendermint_abci::Application as NativeApplication;

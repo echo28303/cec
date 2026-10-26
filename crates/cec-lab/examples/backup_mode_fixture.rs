@@ -490,7 +490,7 @@ fn run() -> Result<(PathBuf, Value)> {
             "reserve_count":status.reserve_count,"reserve_budget":status.reserve_budget,"signing_halted":status.signing_halted,
             "durable_sequence":status.durable_sequence,"height":ledger.height(),"state_hash_hex":hex::encode(ledger.state_hash()),
             "root_hex":hex::encode(ledger.root()),"tree_size":ledger.tree_size(),"history_hex":hex::encode(ledger.history()),
-            "burned_atomic":ledger.burned().to_string(),"spent_count":ledger.spends().len(),"artifacts":artifacts,"pending_votes":outbox,
+            "collected_fees_atomic":ledger.collected_fees().to_string(),"spent_count":ledger.spends().len(),"artifacts":artifacts,"pending_votes":outbox,
             "continuity_unchanged":true,"physical_database_open_metadata_may_change":true}),
         ))
     }

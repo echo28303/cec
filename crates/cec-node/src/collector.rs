@@ -640,7 +640,15 @@ async fn collect_inner(node: Arc<Node>, payment: Vec<u8>) -> Result<()> {
                     if let Ok(pc) = publication {
                         let rc = Certificate::decode(rc, node.descriptor.roster())
                             .map_err(error::core)?;
-                        receipt = Some(Receipt::encode(&payment, &rc, &pc).map_err(error::core)?);
+                        receipt = Some(
+                            Receipt::encode_selected(
+                                &payment,
+                                &rc,
+                                &pc,
+                                node.descriptor.receipt_profile(),
+                            )
+                            .map_err(error::core)?,
+                        );
                     }
                 }
             }

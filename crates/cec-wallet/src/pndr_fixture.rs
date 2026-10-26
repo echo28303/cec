@@ -781,7 +781,7 @@ struct Projection {
     state_hash: Id,
     root: Id,
     issued_atomic: String,
-    burned_atomic: String,
+    collected_fees_atomic: String,
     tree_size: u64,
     spent_count: u64,
     applied: Vec<Id>,
@@ -863,7 +863,7 @@ fn verify_accounting(
                 state_hash: ledger.state_hash(),
                 root: ledger.root(),
                 issued_atomic: ledger.issued().to_string(),
-                burned_atomic: ledger.burned().to_string(),
+                collected_fees_atomic: ledger.collected_fees().to_string(),
                 tree_size: ledger.tree_size(),
                 spent_count: ledger.spends().len() as u64,
                 applied: ledger.applied().keys().copied().collect(),
@@ -895,8 +895,8 @@ fn verify_accounting(
         )?;
         let old: BTreeSet<Id> = prior.applied.into_iter().collect();
         let now: BTreeSet<Id> = actual.applied.iter().copied().collect();
-        let old_burned = prior
-            .burned_atomic
+        let old_collected_fees = prior
+            .collected_fees_atomic
             .parse::<u128>()
             .map_err(|_| WalletError::Artifact)?;
         let delta = (exact.len() as u128)
@@ -910,10 +910,10 @@ fn verify_accounting(
                 && now.difference(&old).copied().collect::<BTreeSet<_>>() == exact
                 && actual.issued_atomic == prior.issued_atomic
                 && actual
-                    .burned_atomic
+                    .collected_fees_atomic
                     .parse::<u128>()
                     .map_err(|_| WalletError::Artifact)?
-                    == old_burned
+                    == old_collected_fees
                         .checked_add(delta)
                         .ok_or(WalletError::Arithmetic)?
                 && actual.tree_size

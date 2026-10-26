@@ -1,9 +1,9 @@
-//! Complete payment DATA in the sole current CECPAY02 encoding.
+//! Complete current NAM payment DATA. Predecessor rows have no reader.
 use super::*;
 
-const MAGIC: &[u8; 8] = b"CECPAY02";
-const HEADER: usize = 60;
-const MAX_ROW: usize = 1024 * 1024;
+const MAGIC: &[u8; 8] = b"CECPAY03";
+const HEADER: usize = 66;
+const MAX_ROW: usize = HEADER + cec_nam::operation::MAX_CANDIDATE;
 
 pub(super) fn encode(
     height: u64,
@@ -11,11 +11,24 @@ pub(super) fn encode(
     first: u64,
     payment: &VerifiedPayment,
 ) -> Result<Vec<u8>> {
-    encode_parts(height, index, first, &payment.tx_id(), payment.bytes())
+    if payment.nam().is_none() {
+        return corrupt();
+    }
+    encode_parts(height, index, first, payment.tx_id(), payment.bytes())
 }
 
 fn encode_parts(height: u64, index: u32, first: u64, tx: &Id, payment: &[u8]) -> Result<Vec<u8>> {
-    if height > cj::MAX_INTEGER || first > cj::MAX_INTEGER {
+    let candidate = current_candidate(payment)?;
+    if height > cj::MAX_INTEGER
+        || first > cj::MAX_INTEGER
+        || candidate
+            .identity()
+            .map_err(|_| LedgerError::PublicStateCorrupt)?
+            != *tx
+        || first
+            .checked_add(candidate.body.outputs.len() as u64)
+            .is_none_or(|end| end > cec_crypto::TREE_CAPACITY)
+    {
         return corrupt();
     }
     let size = HEADER
@@ -30,19 +43,36 @@ fn encode_parts(height: u64, index: u32, first: u64, tx: &Id, payment: &[u8]) ->
     row.extend_from_slice(&index.to_le_bytes());
     row.extend_from_slice(&first.to_le_bytes());
     row.extend_from_slice(tx);
+    row.push(u8::try_from(candidate.body.nullifiers.len()).map_err(|_| LedgerError::Arithmetic)?);
+    row.push(u8::try_from(candidate.body.outputs.len()).map_err(|_| LedgerError::Arithmetic)?);
+    row.extend_from_slice(
+        &u32::try_from(payment.len())
+            .map_err(|_| LedgerError::Arithmetic)?
+            .to_le_bytes(),
+    );
     row.extend_from_slice(payment);
     Ok(row)
 }
 
-pub(super) fn decode(raw: &[u8], descriptor: &NetworkDescriptor) -> Result<PublicPaymentRow> {
-    decode_sized(raw, descriptor.payment_bytes())
+fn current_candidate(raw: &[u8]) -> Result<cec_nam::operation::Candidate> {
+    let candidate =
+        cec_nam::operation::Candidate::decode(raw).map_err(|_| LedgerError::PublicStateCorrupt)?;
+    if !matches!(candidate.body.kind, cec_nam::operation::Kind::Transfer) {
+        return corrupt();
+    }
+    Ok(candidate)
 }
 
-fn decode_sized(raw: &[u8], expected_len: usize) -> Result<PublicPaymentRow> {
-    if raw.len() > MAX_ROW
-        || HEADER.checked_add(expected_len) != Some(raw.len())
-        || !raw.starts_with(MAGIC)
-    {
+pub(super) fn decode(raw: &[u8], descriptor: &NetworkDescriptor) -> Result<PublicPaymentRow> {
+    let row = decode_current(raw)?;
+    if descriptor.payment_id(&row.payment)? != row.tx {
+        return corrupt();
+    }
+    Ok(row)
+}
+
+fn decode_current(raw: &[u8]) -> Result<PublicPaymentRow> {
+    if raw.len() < HEADER || raw.len() > MAX_ROW || !raw.starts_with(MAGIC) {
         return corrupt();
     }
     let height = u64::from_le_bytes(
@@ -60,17 +90,46 @@ fn decode_sized(raw: &[u8], expected_len: usize) -> Result<PublicPaymentRow> {
             .try_into()
             .map_err(|_| LedgerError::PublicStateCorrupt)?,
     );
-    if height > cj::MAX_INTEGER || first_position > cj::MAX_INTEGER {
-        return corrupt();
-    }
     let tx: Id = raw[28..60]
         .try_into()
         .map_err(|_| LedgerError::PublicStateCorrupt)?;
+    let payment_len = u32::from_le_bytes(
+        raw[62..66]
+            .try_into()
+            .map_err(|_| LedgerError::PublicStateCorrupt)?,
+    ) as usize;
+    if height > cj::MAX_INTEGER
+        || first_position > cj::MAX_INTEGER
+        || HEADER.checked_add(payment_len) != Some(raw.len())
+    {
+        return corrupt();
+    }
+    let candidate = current_candidate(&raw[HEADER..])?;
+    let count = candidate.body.outputs.len();
+    if usize::from(raw[60]) != candidate.body.nullifiers.len()
+        || usize::from(raw[61]) != count
+        || candidate
+            .identity()
+            .map_err(|_| LedgerError::PublicStateCorrupt)?
+            != tx
+        || first_position
+            .checked_add(count as u64)
+            .is_none_or(|end| end > cec_crypto::TREE_CAPACITY)
+    {
+        return corrupt();
+    }
     Ok(PublicPaymentRow {
         height,
         index,
         first_position,
         tx,
+        nullifiers: candidate
+            .body
+            .nullifiers
+            .iter()
+            .map(|n| n.bytes())
+            .collect(),
+        output_positions: (0..count).map(|i| first_position + i as u64).collect(),
         payment: raw[HEADER..].to_vec(),
     })
 }
@@ -78,72 +137,80 @@ fn decode_sized(raw: &[u8], expected_len: usize) -> Result<PublicPaymentRow> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn independent_binary_golden_and_big_endian_key() {
-        let tx = [0xa5; 32];
-        let payment = [0, 255, 0x7b];
-        let golden = hex::decode(concat!(
-            "4345435041593032",
-            "0807060504030200",
-            "0d0c0b0a",
-            "1716151413121100",
-            "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
-            "00ff7b"
-        ))
-        .unwrap();
-        let (height, index, first) = (0x02030405060708, 0x0a0b0c0d, 0x11121314151617);
-        assert_eq!(
-            encode_parts(height, index, first, &tx, &payment).unwrap(),
-            golden
-        );
-        let row = decode_sized(&golden, 3).unwrap();
-        assert_eq!(
-            (
-                row.height,
-                row.index,
-                row.first_position,
-                row.tx,
-                row.payment
-            ),
-            (height, index, first, tx, payment.to_vec())
-        );
-        assert_eq!(key_u64(height), height.to_be_bytes());
-        assert!(key_u64(255) < key_u64(256));
-        assert!(decode_sized(br#"{"schema":"cec-public-payment-v1"}"#, 0).is_err());
+    fn candidate() -> cec_nam::operation::Candidate {
+        use cec_nam::{
+            note::FieldBytes,
+            operation::{Body, Candidate, Context, Kind},
+        };
+        fn field(n: u8) -> FieldBytes {
+            let mut b = [0; 32];
+            b[0] = n;
+            FieldBytes::new(b).unwrap()
+        }
+        Candidate {
+            body: Body {
+                context: Context {
+                    bootstrap: [1; 32],
+                    genesis: [2; 32],
+                    proof: [3; 32],
+                    policy: [4; 32],
+                },
+                root: field(1),
+                nullifiers: (2..=4).map(field).collect(),
+                outputs: (5..=11).map(field).collect(),
+                fee: 17,
+                kind: Kind::Transfer,
+            },
+            proof: vec![1],
+            signature: None,
+        }
     }
     #[test]
-    fn strict_lengths_numeric_domain_and_capacity() {
-        let tx = [0x11; 32];
-        let good =
-            encode_parts(cj::MAX_INTEGER, u32::MAX, cj::MAX_INTEGER, &tx, &[0, 255]).unwrap();
-        assert!(decode_sized(&good, 2).is_ok());
-        for n in 0..good.len() {
-            assert!(decode_sized(&good[..n], 2).is_err());
+    fn complete_many_note_row_roundtrip_and_strict_locators() {
+        let c = candidate();
+        let payment = c.encode().unwrap();
+        let tx = c.identity().unwrap();
+        let raw = encode_parts(8, 3, 41, &tx, &payment).unwrap();
+        let row = decode_current(&raw).unwrap();
+        assert_eq!(
+            (row.height, row.index, row.first_position, row.tx),
+            (8, 3, 41, tx)
+        );
+        assert_eq!(row.payment, payment);
+        assert_eq!(
+            row.nullifiers,
+            c.body
+                .nullifiers
+                .iter()
+                .map(|n| n.bytes())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(row.output_positions, (41..48).collect::<Vec<_>>());
+        for n in 0..raw.len() {
+            assert!(decode_current(&raw[..n]).is_err());
         }
-        let mut bad = good.clone();
+        for offset in [0, 7, 15, 27, 28, 60, 61, 62] {
+            let mut bad = raw.clone();
+            bad[offset] ^= 0x80;
+            assert!(decode_current(&bad).is_err(), "offset {offset}");
+        }
+        let mut bad = raw;
         bad.push(0);
-        assert!(decode_sized(&bad, 2).is_err());
-        for offset in [0, 7, 15, 27] {
-            let mut bad = good.clone();
-            bad[offset] = 0xff;
-            assert!(decode_sized(&bad, 2).is_err());
-        }
-        assert!(decode_sized(&good, 3).is_err());
-        assert!(decode_sized(&good, usize::MAX).is_err());
-        assert!(encode_parts(cj::MAX_INTEGER + 1, 0, 0, &tx, &[]).is_err());
-        assert!(encode_parts(0, 0, cj::MAX_INTEGER + 1, &tx, &[]).is_err());
-        let payment = vec![0x5a; MAX_ROW - HEADER];
-        let exact = encode_parts(10, 0, 0, &tx, &payment).unwrap();
-        assert_eq!(exact.len(), MAX_ROW);
-        assert!(decode_sized(&exact, payment.len()).is_ok());
-        let mut over = payment;
-        over.push(0);
-        assert!(matches!(
-            encode_parts(10, 0, 0, &tx, &over),
-            Err(LedgerError::ResourceLimit)
-        ));
-        let mut raw = exact;
-        raw.push(0);
-        assert!(decode_sized(&raw, over.len()).is_err());
+        assert!(decode_current(&bad).is_err());
+        assert!(encode_parts(1, 0, cec_crypto::TREE_CAPACITY - 6, &tx, &payment).is_err());
+        assert!(encode_parts(1, 0, cec_crypto::TREE_CAPACITY - 7, &tx, &payment).is_ok());
+        assert!(encode_parts(cj::MAX_INTEGER + 1, 0, 0, &tx, &payment).is_err());
+        assert!(encode_parts(1, 0, 0, &[0; 32], &payment).is_err());
+    }
+    #[test]
+    fn predecessor_rows_and_conditional_kind_refuse() {
+        assert!(decode_current(b"CECPAY02").is_err());
+        let mut c = candidate();
+        c.body.kind = cec_nam::operation::Kind::FeeContribution {
+            target: [7; 32],
+            exclusion: [8; 32],
+        };
+        let payment = c.encode().unwrap();
+        assert!(encode_parts(1, 0, 0, &c.identity().unwrap(), &payment).is_err());
     }
 }

@@ -353,7 +353,7 @@ fn run() -> Result<Value> {
             out["validators"] = json!(ledger.descriptor().roster().len());
             out["quorum"] = json!(ledger.descriptor().roster().quorum());
             out["committed_payments"] = json!(ledger.committed_payments().len());
-            out["committed_fees_atomic"] = json!(ledger.burned().to_string());
+            out["committed_fees_atomic"] = json!(ledger.collected_fees().to_string());
         }
         "prepare" | "recovery" | "scan" | "assert" | "refuse-spend" => {
             let name = job.wallet.as_deref().ok_or("WALLET_REQUIRED")?;
@@ -590,7 +590,7 @@ fn run() -> Result<Value> {
             out["recovery_tx_id_hex"] = json!(hex::encode(seal.recovery_id()));
             out["payment_sha256"] = json!(sha(seal.payment()));
             out["committed_payments"] = json!(ledger.committed_payments().len());
-            out["committed_fees_atomic"] = json!(ledger.burned().to_string());
+            out["committed_fees_atomic"] = json!(ledger.collected_fees().to_string());
         }
         _ => return Err("ACTION"),
     }

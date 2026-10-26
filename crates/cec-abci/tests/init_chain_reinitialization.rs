@@ -132,7 +132,7 @@ struct DurableView {
     outbox: Vec<PendingVote>,
     checkpoint: Option<CheckpointRecord>,
     issued: u128,
-    burned: u128,
+    collected_fees: u128,
     journal: [u8; 32],
 }
 
@@ -144,7 +144,7 @@ fn view(writer: &DurableWriter, work: &Path) -> DurableView {
         outbox: writer.pending_votes().unwrap(),
         checkpoint: writer.checkpoint_record(1).unwrap(),
         issued: ledger.issued(),
-        burned: ledger.burned(),
+        collected_fees: ledger.collected_fees(),
         journal: digest(&work.join("identity/cec-continuity.bin")),
     }
 }

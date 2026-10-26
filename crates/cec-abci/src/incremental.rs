@@ -1,4 +1,4 @@
-//! Inactive protected, lazy public replay adapter. Not mod-included until review.
+//! Protected, lazy public replay adapter over authenticated current NAM state.
 //! The only restore input is the actual retained joint head. DATA descriptors,
 //! page roots and copied native continuation JSON never construct this capability.
 use crate::{
@@ -52,17 +52,13 @@ fn open_from_genesis(
     genesis: &ApplicationGenesis,
     descriptor: &PagedStateDescriptor,
 ) -> Result<PagedLedger, ReplayError> {
-    #[cfg(feature = "pndr-ledger-candidate")]
-    if genesis.ledger().descriptor().is_pndr_public_candidate() {
-        return Ok(PagedLedger::open_pndr_evaluation(
-            directory,
-            genesis.ledger().descriptor().bytes(),
-            descriptor,
-        )?);
-    }
-    Ok(PagedLedger::open(
+    let initialized = genesis.ledger().descriptor();
+    Ok(PagedLedger::open_nam(
         directory,
-        genesis.ledger().descriptor().bytes(),
+        initialized.bytes(),
+        initialized.nam_genesis().bytes(),
+        genesis.initialization_trust(),
+        initialized.nam_artifacts(),
         descriptor,
     )?)
 }
@@ -396,11 +392,15 @@ fn restore_public(
     let ledger = open_from_genesis(directory, genesis, &descriptor)?;
     let prefix = NativePrefix::from_retained(data, genesis)?;
     if data.height > 0
-        && genesis.ledger().descriptor().swaps_enabled()
         && ledger.block_context()
             != (cec_core::block_context::BlockContext {
+                engine_hash: Some(data.block_hash),
                 height: data.height,
-                time: Some(prefix.consensus_time()),
+                time: genesis
+                    .ledger()
+                    .descriptor()
+                    .swaps_enabled()
+                    .then(|| prefix.consensus_time()),
             })
     {
         return Err(ReplayError::ProtectedState);
@@ -1226,6 +1226,9 @@ fn check_retained_root_bindings(
     if descriptor.recovery_digest() != retained.recovery_global_digest {
         return Err(ReplayError::ProtectedState);
     }
+    if PagedStateDescriptor::index_names().len() != descriptor.index_roots().len() {
+        return Err(ReplayError::ProtectedState);
+    }
     let mut roots = vec![(
         "commitment_tree".to_string(),
         descriptor.root(),
@@ -1359,6 +1362,9 @@ fn check_repaired_record_diagnostic(
     }
     if original.recovery_digest() != retained.recovery_global_digest {
         return Err(failed(9, ReplayError::ProtectedState));
+    }
+    if rebuilt.index_roots().len() != original.index_roots().len() {
+        return Err(failed(20, ReplayError::ProtectedState));
     }
     for (index, (actual, expected)) in rebuilt
         .index_roots()

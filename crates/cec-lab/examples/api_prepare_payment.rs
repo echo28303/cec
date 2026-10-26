@@ -471,7 +471,7 @@ fn run(plan_path: &Path, pin: &str) -> Result<Value> {
             && replay.ledger().root() == initial.root()
             && replay.ledger().tree_size() == initial.tree_size()
             && replay.ledger().issued() == initial.issued()
-            && replay.ledger().burned() == initial.burned(),
+            && replay.ledger().collected_fees() == initial.collected_fees(),
         "EMPTY_SIGNED_BASELINE",
     )?;
     h.recheck()?;

@@ -1,13 +1,10 @@
-//! Public complete-chain Orchard tree pages; these are not private wallet indexes.
-//! Four tiers each cover eight Orchard levels. Every immutable page contains at
+//! Public complete-chain NAM tree pages; these are not private wallet indexes.
+//! Four tiers each cover eight NAM levels. Every immutable page contains at
 //! most 256 entries, and root/witness/append work never loads historical leaves.
 //! A descriptor is storage metadata, not verification authority: its length and
 //! root must be bound by the caller to independently authenticated ledger state.
-use incrementalmerkletree::{Hashable, Level};
-use orchard::{
-    note::ExtractedNoteCommitment,
-    tree::{Anchor, MerkleHashOrchard, MerklePath},
-};
+use crate::nam_tree;
+use orchard::tree::{Anchor, MerkleHashOrchard, MerklePath};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeSet, VecDeque},
@@ -127,7 +124,7 @@ const CAPACITY: u64 = 1_u64 << DEPTH;
 /// exposing only the final descriptor/root when that checkpoint is committed.
 pub const MAX_PAGED_APPEND: usize = 2048;
 const MAX_CACHE: usize = 64;
-const MAGIC: &[u8; 8] = b"CECTREE1";
+const MAGIC: &[u8; 8] = b"NAMTREE1";
 const HEADER: usize = 8 + 1 + 8 + 8 + 2;
 const REFERENCE_BYTES: usize = 32 + 32 + 8;
 const MAX_PAGE: usize = HEADER + FANOUT * REFERENCE_BYTES;
@@ -167,13 +164,10 @@ fn digest(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 fn node(bytes: &[u8; 32]) -> Result<MerkleHashOrchard> {
-    Option::<MerkleHashOrchard>::from(MerkleHashOrchard::from_bytes(bytes))
-        .ok_or(TreePageError::Corrupt)
+    nam_tree::node(bytes).ok_or(TreePageError::Corrupt)
 }
 fn leaf(bytes: &[u8; 32]) -> Result<MerkleHashOrchard> {
-    Option::<ExtractedNoteCommitment>::from(ExtractedNoteCommitment::from_bytes(bytes))
-        .map(|cmx| MerkleHashOrchard::from_cmx(&cmx))
-        .ok_or(TreePageError::Commitment)
+    nam_tree::leaf(bytes).ok_or(TreePageError::Commitment)
 }
 fn checked_append_len(len: u64, count: u64) -> Result<u64> {
     len.checked_add(count)
@@ -212,6 +206,7 @@ pub struct TreePageSpan {
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TreePageObservation {
+    /// Current NAM hashing; retained field name for observation consumers.
     pub orchard_compute: TreePageSpan,
     pub encode_validate: TreePageSpan,
     pub lookup_read: TreePageSpan,
@@ -313,6 +308,7 @@ pub struct TreePageWork {
     /// Actual bytes accepted by application writes, including partial writes.
     pub bytes_written: u64,
     pub object_hash_calls: u64,
+    /// Current NAM hashes; retained field name for observation consumers.
     pub orchard_hash_calls: u64,
     pub cache_hits: u64,
     pub cache_misses: u64,
@@ -356,13 +352,13 @@ impl TreePageDescriptor {
             .root
             .map(|r| node(&r.hash))
             .transpose()?
-            .unwrap_or_else(|| MerkleHashOrchard::empty_root(Level::from(DEPTH)))
+            .unwrap_or_else(|| nam_tree::empty_root(DEPTH))
             .into())
     }
     /// Fixed 81-byte format. Hash this encoding inside the authoritative store;
     /// accepting a descriptor does not independently authenticate chain history.
     pub fn encode(&self) -> Vec<u8> {
-        let mut raw = b"CECTD001".to_vec();
+        let mut raw = b"NAMTD001".to_vec();
         raw.push(u8::from(self.root.is_some()));
         let r = self.root.unwrap_or(Reference {
             object: [0; 32],
@@ -375,7 +371,7 @@ impl TreePageDescriptor {
         raw
     }
     pub fn decode(raw: &[u8]) -> Result<Self> {
-        ensure(raw.len() == 81 && &raw[..8] == b"CECTD001" && raw[8] <= 1)?;
+        ensure(raw.len() == 81 && &raw[..8] == b"NAMTD001" && raw[8] <= 1)?;
         let object = raw[9..41].try_into().map_err(|_| TreePageError::Corrupt)?;
         let hash = raw[41..73].try_into().map_err(|_| TreePageError::Corrupt)?;
         let count = u64::from_le_bytes(raw[73..81].try_into().map_err(|_| TreePageError::Corrupt)?);
@@ -519,7 +515,7 @@ impl Page {
     }
     /// Independent scalar test oracle; production uses the retained checked levels.
     #[cfg(test)]
-    /// Same pinned scalar Orchard combine schedule, with implicit empty subtrees.
+    /// Current scalar NAM hash schedule, with implicit empty subtrees.
     /// Eight levels of this page are rebuilt from at most 256 supplied hashes.
     fn root_and_path(
         &self,
@@ -529,15 +525,15 @@ impl Page {
         let base = self.height - STRIDE;
         let mut hashes = self.hashes()?;
         let mut pos = index.unwrap_or(0);
-        let mut path = [MerkleHashOrchard::empty_leaf(); 8];
+        let mut path = [nam_tree::empty_root(0); 8];
         for local in 0..STRIDE {
             let level = base + local;
-            let empty = MerkleHashOrchard::empty_root(Level::from(level));
+            let empty = nam_tree::empty_root(level);
             path[local as usize] = hashes.get(pos ^ 1).copied().unwrap_or(empty);
             let mut parents = Vec::with_capacity(hashes.len().div_ceil(2));
             for pair in hashes.chunks(2) {
-                parents.push(MerkleHashOrchard::combine(
-                    Level::from(level),
+                parents.push(nam_tree::combine(
+                    level,
                     &pair[0],
                     pair.get(1).unwrap_or(&empty),
                 ));
@@ -577,14 +573,14 @@ impl CachedPage {
         let mut levels = Vec::with_capacity(nodes);
         for local in 0..STRIDE {
             let level = page.height - STRIDE + local;
-            let empty = MerkleHashOrchard::empty_root(Level::from(level));
+            let empty = nam_tree::empty_root(level);
             let parents = hashes.len().div_ceil(2);
             // Reuse the level-zero construction buffer. Earlier parent writes
             // cannot overwrite a later pair, preserving the scalar schedule.
             for parent in 0..parents {
                 let left = hashes[2 * parent];
                 let right = hashes.get(2 * parent + 1).copied().unwrap_or(empty);
-                hashes[parent] = MerkleHashOrchard::combine(Level::from(level), &left, &right);
+                hashes[parent] = nam_tree::combine(level, &left, &right);
                 add(&mut work.orchard_hash_calls, 1)?;
             }
             hashes.truncate(parents);
@@ -607,12 +603,12 @@ impl CachedPage {
         };
         ensure(index < width)?;
         let base = self.height - STRIDE;
-        let mut path = [MerkleHashOrchard::empty_leaf(); 8];
+        let mut path = [nam_tree::empty_root(0); 8];
         path[0] = match &self.entries {
             Entries::Leaves(v) => v.get(index ^ 1).map(leaf).transpose()?,
             Entries::Children(v) => v.get(index ^ 1).map(|r| node(&r.hash)).transpose()?,
         }
-        .unwrap_or_else(|| MerkleHashOrchard::empty_root(Level::from(base)));
+        .unwrap_or_else(|| nam_tree::empty_root(base));
         let mut offset = 0;
         for local in 1..STRIDE {
             width = width.div_ceil(2);
@@ -620,7 +616,7 @@ impl CachedPage {
             path[local as usize] = if (index ^ 1) < width {
                 self.levels[offset + (index ^ 1)]
             } else {
-                MerkleHashOrchard::empty_root(Level::from(base + local))
+                nam_tree::empty_root(base + local)
             };
             offset += width;
         }
@@ -645,7 +641,7 @@ pub struct PagedCommitmentTree {
     fail_next_directory_sync: bool,
 }
 impl PagedCommitmentTree {
-    /// Validate only native object framing, shape and canonical Orchard fields.
+    /// Validate only native object framing, shape and canonical NAM fields.
     /// This does not authenticate a selected root, context or monetary history.
     pub fn validate_page_encoding(raw: &[u8]) -> Result<()> {
         Page::decode(raw).map(|_| ())
@@ -1185,12 +1181,20 @@ impl PagedCommitmentTree {
             entries,
         })
     }
+    /// Current NAM witness over the authenticated selected tree's exact prefix.
+    pub fn nam_witness(&mut self, position: u64) -> Result<cec_nam::proof::Membership> {
+        self.witness(position)
+            .map(|path| nam_tree::membership(&path))
+    }
+
+    /// Canonical path bytes for existing consumers. Use `nam_witness` for the
+    /// current relation; Orchard's `MerklePath::root` uses a different hash.
     pub fn witness(&mut self, position: u64) -> Result<MerklePath> {
         if position >= self.len() {
             return Err(TreePageError::Position);
         }
         let encoded = u32::try_from(position).map_err(|_| TreePageError::Position)?;
-        let mut path = [MerkleHashOrchard::empty_leaf(); 32];
+        let mut path = [nam_tree::empty_root(0); 32];
         let mut reference = self.descriptor.root.ok_or(TreePageError::Position)?;
         let mut start = 0;
         for height in [32, 24, 16, 8] {
@@ -1238,7 +1242,7 @@ mod tests {
         (start..start + count)
             .map(|i| {
                 let mut bytes = [0; 32];
-                bytes[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                bytes[..8].copy_from_slice(&((i as u64) + 1).to_le_bytes());
                 bytes
             })
             .collect()
@@ -1251,13 +1255,76 @@ mod tests {
             let expected = reference.witness(position).unwrap();
             assert_eq!(actual.position(), expected.position());
             assert_eq!(actual.auth_path(), expected.auth_path());
-            let cmx = Option::<ExtractedNoteCommitment>::from(ExtractedNoteCommitment::from_bytes(
-                &commitments(position as usize, 1)[0],
-            ))
-            .unwrap();
-            assert_eq!(actual.root(cmx), reference.root());
+            let cm = cec_nam::note::FieldBytes::new(commitments(position as usize, 1)[0]).unwrap();
+            assert_eq!(
+                nam_tree::membership(&actual).root(cm).bytes(),
+                reference.root().to_bytes()
+            );
         }
     }
+    #[test]
+    fn current_nam_notes_reopen_with_exact_root_witnesses_and_old_format_refusal() {
+        use cec_nam::{
+            note::{FieldBytes, NATIVE, Opening},
+            proof::NoteTree,
+        };
+        let directory = Directory::fresh();
+        let objects = directory.0.join("objects");
+        let mut tree = PagedCommitmentTree::create(&objects, 4, 256).unwrap();
+        let fields: Vec<_> = (0..9)
+            .map(|i| {
+                Opening {
+                    asset: NATIVE,
+                    amount: i as u64 + 1,
+                    owner: FieldBytes::new(commitments(20, 1)[0]).unwrap(),
+                    rho: FieldBytes::new(commitments(i, 1)[0]).unwrap(),
+                }
+                .commitment()
+                .unwrap()
+            })
+            .collect();
+        let leaves: Vec<_> = fields.iter().map(|cm| cm.bytes()).collect();
+        tree.append(&leaves[..3]).unwrap();
+        tree.append(&leaves[3..]).unwrap();
+        let direct = NoteTree::new(&fields).unwrap();
+        assert_eq!(tree.len(), 9);
+        assert_eq!(tree.root().unwrap().to_bytes(), direct.root().bytes());
+        let descriptor = tree.descriptor();
+        let mut reopened = PagedCommitmentTree::open(&objects, &descriptor, 4, 256).unwrap();
+        for position in [0, 2, 4, 8] {
+            let witness = reopened.nam_witness(position).unwrap();
+            let expected = direct.membership(position as u32).unwrap();
+            assert_eq!(
+                witness.siblings.map(FieldBytes::bytes),
+                expected.siblings.map(FieldBytes::bytes)
+            );
+            assert_eq!(
+                witness.root(fields[position as usize]).bytes(),
+                direct.root().bytes()
+            );
+        }
+        let old = reopened.descriptor();
+        assert!(matches!(
+            reopened.append(&[[0; 32]]),
+            Err(TreePageError::Commitment)
+        ));
+        assert_eq!(reopened.descriptor(), old);
+        for mut encoded in [descriptor.encode(), TreePageDescriptor::empty().encode()] {
+            encoded[..8].copy_from_slice(b"CECTD001");
+            assert!(matches!(
+                TreePageDescriptor::decode(&encoded),
+                Err(TreePageError::Corrupt)
+            ));
+        }
+        let root = descriptor.root.unwrap();
+        let mut page = fs::read(tree.path(&root.object)).unwrap();
+        page[..8].copy_from_slice(b"CECTREE1");
+        assert!(matches!(
+            PagedCommitmentTree::validate_page_encoding(&page),
+            Err(TreePageError::Corrupt)
+        ));
+    }
+
     #[test]
     fn cached_levels_match_independent_scalar_at_all_tiers_and_occupancies() {
         for height in [8, 16, 24, 32] {
@@ -1270,7 +1337,7 @@ mod tests {
                         (0..occupancy)
                             .map(|i| {
                                 let mut object = [0; 32];
-                                object[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                                object[..8].copy_from_slice(&((i as u64) + 1).to_le_bytes());
                                 Reference {
                                     object,
                                     hash: commitments(i, 1)[0],
@@ -1462,7 +1529,7 @@ mod tests {
         let mut children = Vec::with_capacity(FANOUT - 1);
         for i in 0..FANOUT {
             let mut object = [0; 32];
-            object[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            object[..8].copy_from_slice(&((i as u64) + 1).to_le_bytes());
             children.push(Reference {
                 object,
                 hash: commitments(i, 1)[0],
@@ -1700,7 +1767,7 @@ mod tests {
         reference.append(&leaves).unwrap();
         equivalent(&mut reopened, &reference, &[0, 1]);
         assert_eq!(objects(&shared, 0o444), objects(&private, 0o400));
-        assert!(PagedCommitmentTree::validate_page_encoding(b"CECTREE1").is_err());
+        assert!(PagedCommitmentTree::validate_page_encoding(b"NAMTREE1").is_err());
     }
     #[test]
     #[ignore = "requires an independently captured S17 metadata packet"]
@@ -1885,7 +1952,7 @@ mod tests {
         assert_eq!(observation.publication_write.failures, 0);
         // Four newly published pages derive once; warm witnesses derive nothing.
         assert_eq!(observation.orchard_compute.calls, 4);
-        // Orchard combines greatly outnumber page-level observations.
+        // NAM hashes greatly outnumber page-level observations.
         assert!(observed.work().orchard_hash_calls > observation.orchard_compute.calls);
         assert_eq!(
             observation.file_sync.calls,

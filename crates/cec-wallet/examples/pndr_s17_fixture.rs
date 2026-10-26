@@ -813,7 +813,7 @@ fn finalize(helper: &Path, out: &Path, released: &Path) -> Check {
     let mut memory = replay.ledger().clone();
     let payment = fs::read(released).map_err(|_| "RELEASED_CANDIDATE_READ")?;
     need(
-        payment.len() == public::T_LEN && memory.burned() == 1,
+        payment.len() == public::T_LEN && memory.collected_fees() == 1,
         "RELEASED_CANDIDATE_BOUND",
     )?;
     let mut keys = Vec::new();
@@ -846,7 +846,7 @@ fn finalize(helper: &Path, out: &Path, released: &Path) -> Check {
             .activate(&prepared)
             .map_err(|_| "RELEASED_NATIVE_ACTIVATE")?;
     }
-    need(memory.burned() == 2, "RELEASED_NATIVE_ACCOUNTING")?;
+    need(memory.collected_fees() == 2, "RELEASED_NATIVE_ACCOUNTING")?;
     write_new(&out.join("terminal-schedule.jsonl"), &schedule)?;
     write_new(&out.join("released-receipt.bin"), &released_receipt)?;
     json_new(
@@ -937,7 +937,7 @@ fn finalize_next(helper: &Path, out: &Path, released: &Path, hop: u8) -> Check {
     let mut memory = replay.ledger().clone();
     let payment = fs::read(released).map_err(|_| "RELEASED_CANDIDATE_READ")?;
     need(
-        payment.len() == public::T_LEN && memory.burned() == 1 + u128::from(hop),
+        payment.len() == public::T_LEN && memory.collected_fees() == 1 + u128::from(hop),
         "RELEASED_CANDIDATE_BOUND",
     )?;
     let mut keys = Vec::new();
@@ -971,7 +971,7 @@ fn finalize_next(helper: &Path, out: &Path, released: &Path, hop: u8) -> Check {
             .map_err(|_| "RELEASED_NATIVE_ACTIVATE")?;
     }
     need(
-        memory.burned() == 2 + u128::from(hop),
+        memory.collected_fees() == 2 + u128::from(hop),
         "RELEASED_NATIVE_ACCOUNTING",
     )?;
     write_new(

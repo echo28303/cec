@@ -68,13 +68,13 @@ fn default_capacity_preserves_independent_resource_bounds() {
     let service = VerificationService::default();
     assert_eq!(service.bounds.items, 2048);
     assert_eq!(service.bounds.bytes, 64 * 1024 * 1024);
-    assert_eq!(service.bounds.entry, 64 * 1024);
+    assert_eq!(service.bounds.entry, 2 * 67_000 + 1024);
     assert_eq!(service.bounds.flights, 64);
     assert_eq!(service.bounds.waiters, 128);
     assert_eq!(service.bounds.waiters_per_flight, 32);
     assert_eq!(service.workers, 2);
     assert_eq!(service.queued, 64);
-    assert_eq!(service.stats().retained_limit, 75_644_928);
+    assert_eq!(service.stats().retained_limit, 84_678_368);
 }
 #[test]
 fn default_item_capacity_retains_checkpoint_and_warmup_then_evicts_lru() {
@@ -119,7 +119,7 @@ fn default_item_capacity_retains_checkpoint_and_warmup_then_evicts_lru() {
 fn default_byte_capacity_accepts_exact_limit_and_evicts_one_over() {
     let service = VerificationService::default();
     let fixture = accounting_fixture();
-    // The largest admitted charge is exactly 64 KiB, so 1024 entries fill the
+    // A 64 KiB charge admits 1024 entries, exactly filling the
     // default 64 MiB byte budget while remaining below the 2048-item budget.
     let len = (64 * 1024 - 1024) / 2;
     for index in 0..1024 {
@@ -149,9 +149,12 @@ fn default_byte_capacity_accepts_exact_limit_and_evicts_one_over() {
     // error, before ownership or the mock verifier job, and cannot grow cache.
     let before = service.stats();
     assert!(matches!(
-        service.verify(&vec![0; len + 1], &context(), Lane::Consensus, |_| {
-            panic!("oversized accounting input reached verifier job")
-        }),
+        service.verify(
+            &vec![0; cec_nam::operation::MAX_CANDIDATE + 1],
+            &context(),
+            Lane::Consensus,
+            |_| { panic!("oversized accounting input reached verifier job") }
+        ),
         Err(CryptoError::VerificationExecution)
     ));
     let after = service.stats();
@@ -973,4 +976,47 @@ fn genuine_admission_followers_do_not_claim_own_cold_job() {
     assert_eq!(stats.hits + stats.joins, 7);
     assert_eq!(stats.active, 0);
     assert_eq!(stats.inflight, 0);
+}
+
+#[test]
+fn nam_cache_identity_binds_selected_context_artifacts_and_profile() {
+    let mut context = context();
+    context.fee = 0;
+    let binding = EvidenceBinding::Nam {
+        policy: [4; 32],
+        artifacts: [5; 32],
+    };
+    let (index, encoded_context) = Key::identity(PAYMENT, &context, binding).unwrap();
+    let key = Key {
+        index,
+        binding,
+        context: encoded_context,
+        bytes: Arc::from(PAYMENT),
+    };
+    assert!(key.matches(&index, &encoded_context, binding, PAYMENT));
+    for other in [
+        EvidenceBinding::Legacy,
+        EvidenceBinding::Nam {
+            policy: [6; 32],
+            artifacts: [5; 32],
+        },
+        EvidenceBinding::Nam {
+            policy: [4; 32],
+            artifacts: [6; 32],
+        },
+    ] {
+        assert!(!key.matches(&index, &encoded_context, other, PAYMENT));
+        assert_ne!(Key::identity(PAYMENT, &context, other).unwrap().0, index);
+    }
+    for field in 0..3 {
+        let mut other = context.clone();
+        match field {
+            0 => other.network_id[0] ^= 1,
+            1 => other.config_hash[0] ^= 1,
+            _ => other.profile_id[0] ^= 1,
+        }
+        let (other_index, other_context) = Key::identity(PAYMENT, &other, binding).unwrap();
+        assert_ne!(other_index, index);
+        assert!(!key.matches(&index, &other_context, binding, PAYMENT));
+    }
 }

@@ -434,7 +434,7 @@ fn genuine_v2_reports_preserve_unsigned_intents_and_sealed_old_votes_across_reop
     assert!(resumed.report.candidates.is_empty());
     assert!(!w.status().unwrap().signing_halted);
     assert_eq!(w.snapshot().unwrap().ordinary_outcome_count(), 1);
-    assert_eq!(w.snapshot().unwrap().burned(), 1);
+    assert_eq!(w.snapshot().unwrap().collected_fees(), 1);
     assert_eq!(w.recovery_report(seal_id).unwrap(), reports[0]);
     drop(w);
     let w = open(&root, 0, &genesis);

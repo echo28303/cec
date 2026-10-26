@@ -237,6 +237,7 @@ impl Fixture {
                 .validate_checkpoint_entry_with_context(
                     crypto,
                     BlockContext {
+                        engine_hash: None,
                         height: 1,
                         time: None,
                     },

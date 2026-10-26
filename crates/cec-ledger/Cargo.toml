@@ -9,6 +9,7 @@ pndr-local-network-candidate = ["pndr-ledger-candidate"]
 pndr-ledger-candidate = ["cec-core/pndr-ledger-candidate", "cec-crypto/pndr-ledger-candidate"]
 
 [dependencies]
+cec-nam = { path = "../cec-nam", version = "=0.1.0" }
 im.workspace = true
 cec-core = { path = "../cec-core", version = "=0.1.0" }
 cec-crypto = { path = "../cec-crypto", version = "=0.1.0" }

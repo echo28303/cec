@@ -962,7 +962,7 @@ impl WalletV2 {
             };
             if payment.kind() != PaymentKind::Recovery
                 || *payment.tx_id() != seal.recovery_id
-                || scope != seal.scope
+                || scope.as_slice() != seal.scope.as_slice()
                 || encoded_seal.id().map_err(|_| WalletError::Artifact)? != id
             {
                 return Err(WalletError::History);

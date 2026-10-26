@@ -2714,7 +2714,15 @@ async fn run_v2_private_case() -> Check {
     need(
         entries[0]["seal_id_hex"] == hex::encode(sid)
             && entries[0]["first_height"] == 1
-            && entries[0]["scope_hex"] == json!(reports[0].report.scope.map(hex::encode)),
+            && entries[0]["scope_hex"]
+                == json!(
+                    reports[0]
+                        .report
+                        .scope
+                        .iter()
+                        .map(hex::encode)
+                        .collect::<Vec<_>>()
+                ),
         "V2_PUBLIC_WORK_METADATA",
     )?;
     let decoded = checked(

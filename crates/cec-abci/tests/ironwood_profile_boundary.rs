@@ -235,7 +235,7 @@ fn snapshot(ledger: &Ledger) -> serde_json::Value {
     serde_json::json!({"height":ledger.height(), "state":ledger.state_hash(), "root":ledger.root(),
         "history":ledger.history(), "commitments":ledger.commitments().iter().copied().collect::<Vec<_>>(), "spent":ledger.spends().iter().collect::<Vec<_>>(),
         "applied":ledger.applied().iter().collect::<Vec<_>>(), "roots":ledger.accepted_roots().to_vec(),
-        "issued":ledger.issued().to_string(), "burned":ledger.burned().to_string(),
+        "issued":ledger.issued().to_string(), "collected_fees":ledger.collected_fees().to_string(),
         "payments":ledger.committed_payments().iter().map(|p|(p.height(),p.index(),p.first_position(),p.payment().tx_id())).collect::<Vec<_>>()})
 }
 

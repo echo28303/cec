@@ -214,7 +214,7 @@ impl Ledger {
             seal_id: record.seal_id,
             payment: vec![],
             recovery_id: record.lock_id,
-            scope: record.scope,
+            scope: record.scope.to_vec(),
             first_height: record.first_height,
             resolve_applied: false,
             disposition: None,
@@ -345,7 +345,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             seal_id: record.seal_id,
             payment: vec![],
             recovery_id: record.lock_id,
-            scope: record.scope,
+            scope: record.scope.to_vec(),
             first_height: record.first_height,
             resolve_applied: false,
             disposition: None,
@@ -563,10 +563,6 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                             return Err(LedgerError::Spent);
                         }
                     }
-                    next.burned = next
-                        .burned
-                        .checked_add(u128::from(self.descriptor.fee()))
-                        .ok_or(LedgerError::Arithmetic)?;
                 }
                 next.swaps.insert(r.seal_id, record);
             }

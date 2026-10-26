@@ -201,6 +201,9 @@ impl VerifiedCertificate {
 }
 
 impl Certificate {
+    pub fn signature_count(&self) -> usize {
+        self.signatures.len()
+    }
     pub fn max_size(roster: &Roster) -> Result<usize> {
         41usize
             .checked_add(roster.len().div_ceil(8))
@@ -344,6 +347,7 @@ impl Certificate {
 /// validate `payment` before an application reports a final receipt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReceiptProfile {
+    Nam,
     Legacy,
     #[cfg(feature = "pndr-ledger-candidate")]
     PndrPublic,
@@ -381,6 +385,23 @@ impl<'a> Receipt<'a> {
         let mut r = Reader::new(raw, max)?;
         let payment = r.bytes(max_payment)?;
         let (reserve, publish, id, kind) = match profile {
+            ReceiptProfile::Nam => {
+                let candidate =
+                    cec_nam::operation::Candidate::decode(payment).map_err(|_| Error::Malformed)?;
+                if !matches!(candidate.body.kind, cec_nam::operation::Kind::Transfer) {
+                    return Err(Error::InvalidState);
+                }
+                if candidate.body.context.proof != context.profile {
+                    return Err(Error::WrongProfile);
+                }
+                let id = candidate.identity().map_err(|_| Error::Malformed)?;
+                let reserve =
+                    Certificate::decode(r.bytes(max_cert)?, roster)?.verify(context, roster)?;
+                let publish =
+                    Certificate::decode(r.bytes(max_cert)?, roster)?.verify(context, roster)?;
+                r.finish()?;
+                (reserve, publish, id, 1)
+            }
             ReceiptProfile::Legacy => {
                 // Preserve established legacy parsing/error precedence.
                 let reserve =
@@ -433,6 +454,31 @@ impl<'a> Receipt<'a> {
         put_bytes(&mut out, &reserve.encode()?)?;
         put_bytes(&mut out, &publish.encode()?)?;
         Ok(out)
+    }
+    /// Encode the selected current framing. NAM's variable shape and complete
+    /// candidate identity are checked before producing a receipt carrier.
+    pub fn encode_selected(
+        payment: &[u8],
+        reserve: &Certificate,
+        publish: &Certificate,
+        profile: ReceiptProfile,
+    ) -> Result<Vec<u8>> {
+        if profile == ReceiptProfile::Nam {
+            let candidate =
+                cec_nam::operation::Candidate::decode(payment).map_err(|_| Error::Malformed)?;
+            if !matches!(candidate.body.kind, cec_nam::operation::Kind::Transfer) {
+                return Err(Error::InvalidState);
+            }
+            let id = candidate.identity().map_err(|_| Error::Malformed)?;
+            if reserve.phase != Phase::Reserve
+                || publish.phase != Phase::Publish
+                || reserve.tx != id
+                || publish.tx != id
+            {
+                return Err(Error::InvalidCertificate);
+            }
+        }
+        Self::encode(payment, reserve, publish)
     }
     /// Keep the established two-slot framing, with exactly the same recovery
     /// certificate in both slots. Different signer variants cannot be mixed.

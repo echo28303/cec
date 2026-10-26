@@ -196,7 +196,7 @@ pub(super) fn assert_ledger(a: &Ledger, b: &Ledger) {
     assert_eq!(a.applied(), b.applied());
     assert_eq!(a.accepted_roots(), b.accepted_roots());
     assert_eq!(a.issued(), b.issued());
-    assert_eq!(a.burned(), b.burned());
+    assert_eq!(a.collected_fees(), b.collected_fees());
     assert_eq!(a.reserved_swap_leaves(), b.reserved_swap_leaves());
     assert_eq!(a.committed_payments().len(), b.committed_payments().len());
     for (x, y) in a.committed_payments().iter().zip(b.committed_payments()) {
@@ -219,7 +219,7 @@ pub(super) fn assert_prepared(a: &PreparedCheckpoint, b: &PreparedCheckpoint, pa
     assert_eq!(a.history(), b.history());
     assert_eq!(a.root(), b.root());
     assert_eq!(a.tree_size(), b.tree_size());
-    assert_eq!(a.burned(), b.burned());
+    assert_eq!(a.collected_fees(), b.collected_fees());
     assert_eq!(a.spent_count(), b.spent_count());
     assert_eq!(a.payments().len(), b.payments().len());
     for (x, y) in a.payments().iter().zip(b.payments()) {

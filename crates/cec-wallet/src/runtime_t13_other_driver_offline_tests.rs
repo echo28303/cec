@@ -236,7 +236,7 @@ pub(super) fn protected(
         .unwrap();
     public.activate(&prepared).unwrap();
     need(
-        public.burned() == 1
+        public.collected_fees() == 1
             && public.applied().contains_key(&parent)
             && !public.applied().contains_key(&child)
             && !public.applied().contains_key(&other.tx)

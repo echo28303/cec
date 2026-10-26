@@ -748,7 +748,7 @@ fn fixture_genesis(genesis: &ApplicationGenesis) -> Result<()> {
             && genesis.ledger().tree_size() == 2
             && genesis.ledger().commitments().len() == 2
             && genesis.ledger().issued() == 200
-            && genesis.ledger().burned() == 0
+            && genesis.ledger().collected_fees() == 0
             && genesis.ledger().applied().is_empty()
             && genesis.ledger().committed_payments().is_empty()
             && genesis.ledger().payment_context().fee == 1,
@@ -903,7 +903,7 @@ fn no_monetary_change(writer: &DurableWriter, genesis: &ApplicationGenesis) -> R
             && ledger.commitments() == original.commitments()
             && ledger.spends() == original.spends()
             && ledger.issued() == original.issued()
-            && ledger.burned() == original.burned()
+            && ledger.collected_fees() == original.collected_fees()
             && ledger.committed_payments().is_empty()
             && ledger.applied().is_empty(),
         "GENESIS_MONETARY_STATE_CHANGED",
@@ -2014,7 +2014,7 @@ fn takeover_monetary(
             && ledger.spends() == &spends
             && ledger.tree_size() == genesis.tree_size() + 2
             && ledger.issued() == genesis.issued()
-            && ledger.burned() == genesis.burned() + u128::from(payment.fee())
+            && ledger.collected_fees() == genesis.collected_fees() + u128::from(payment.fee())
             && ledger.committed_payments()[0].payment().bytes() == payment.bytes()
             && ledger.committed_payments()[0].height() == applied.0
             && ledger.committed_payments()[0].index() == applied.1
@@ -2365,7 +2365,7 @@ fn inspect_collector(
     result["tree_size"] = json!(ledger.tree_size());
     result["checkpoint_height"] = json!(location.0);
     result["issued_atomic"] = json!(ledger.issued().to_string());
-    result["burned_atomic"] = json!(ledger.burned().to_string());
+    result["collected_fees_atomic"] = json!(ledger.collected_fees().to_string());
     result["no_U_receipt_or_checkpoint"] = json!(true);
     result["four_genuine_signed_replays"] = json!(true);
     result["physical_database_open_metadata_may_change"] = json!(true);

@@ -975,7 +975,7 @@ fn equal_prepared(a: &PreparedCheckpoint, b: &PreparedCheckpoint) {
             && a.root() == b.root()
             && a.tree_size() == b.tree_size()
             && a.history() == b.history()
-            && a.burned() == b.burned()
+            && a.collected_fees() == b.collected_fees()
             && a.spent_count() == b.spent_count()
             && a.entries() == b.entries()
             && a.commitments() == b.commitments()
@@ -996,7 +996,7 @@ fn equal_activated(parent: &Ledger, a: &PreparedCheckpoint, b: &PreparedCheckpoi
             && left.tree_size() == right.tree_size()
             && left.history() == right.history()
             && left.issued() == right.issued()
-            && left.burned() == right.burned()
+            && left.collected_fees() == right.collected_fees()
             && left.spends() == right.spends()
             && left.applied() == right.applied()
             && left.accepted_roots() == right.accepted_roots()
@@ -2182,15 +2182,15 @@ fn genuine_prepare_proposal_finite_native_and_exact_data_boundaries() {
                 .expect("NSR_PREPARE_COLD_ACTIVATION");
             need(
                 activated.issued() == parent.issued()
-                    && activated.burned()
+                    && activated.collected_fees()
                         == parent
-                            .burned()
+                            .collected_fees()
                             .checked_add(
                                 (parent.descriptor().fee() as u128)
                                     .checked_mul(selected.len() as u128)
                                     .expect("NSR_PREPARE_FEE_SUM"),
                             )
-                            .expect("NSR_PREPARE_BURN_OVERFLOW"),
+                            .expect("NSR_PREPARE_FEE_HOLDING_OVERFLOW"),
                 "NSR_PREPARE_GENUINE_FEE_CONSERVATION",
             );
         };

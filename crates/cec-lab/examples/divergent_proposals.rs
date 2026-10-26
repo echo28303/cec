@@ -416,7 +416,7 @@ fn run() -> Result<()> {
         "SAME_DURABLE_COMMITTED_INFO_AND_POSTSTATE",
         a.info(RequestInfo::default()) == b.info(RequestInfo::default())
             && writers[0].snapshot()?.state_hash() == writers[1].snapshot()?.state_hash()
-            && writers[0].snapshot()?.burned() == 2
+            && writers[0].snapshot()?.collected_fees() == 2
             && writers[0].snapshot()?.tree_size() == ledger.tree_size() + 4,
     )?;
     check(

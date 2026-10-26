@@ -584,7 +584,7 @@ fn history(
 }
 fn ledger_result(ledger: &cec_ledger::Ledger) -> Value {
     json!({"height":ledger.height(),"state_hash_hex":hex::encode(ledger.state_hash()),"root_hex":hex::encode(ledger.root()),
-  "tree_size":ledger.tree_size(),"spent_count":ledger.spends().len(),"burned_atomic":ledger.burned().to_string()})
+  "tree_size":ledger.tree_size(),"spent_count":ledger.spends().len(),"collected_fees_atomic":ledger.collected_fees().to_string()})
 }
 fn verified_bindings(
     mode: cec_ledger::Mode,

@@ -6,6 +6,7 @@ mod circuit;
 #[cfg(test)]
 mod constraint_tests;
 pub mod fees;
+pub mod genesis;
 pub mod note;
 pub mod operation;
 pub mod private;

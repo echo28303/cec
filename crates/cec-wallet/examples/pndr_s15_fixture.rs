@@ -285,9 +285,9 @@ fn decode_receipt<'a>(ledger: &Ledger, bytes: &'a [u8]) -> Check<Receipt<'a>> {
     )
     .map_err(|_| "RECEIPT_VERIFY")
 }
-fn unchanged(ledger: &Ledger, hash: [u8; 32], burned: u128) -> Check {
+fn unchanged(ledger: &Ledger, hash: [u8; 32], collected_fees: u128) -> Check {
     need(
-        ledger.state_hash() == hash && ledger.burned() == burned,
+        ledger.state_hash() == hash && ledger.collected_fees() == collected_fees,
         "PARTIAL_MUTATION",
     )
 }
@@ -297,7 +297,7 @@ fn compare(paged: &mut PagedLedger, memory: &Ledger) -> Check {
         paged.state_hash() == memory.state_hash()
             && paged.root() == memory.root()
             && s.issued == memory.issued()
-            && s.burned == memory.burned()
+            && s.fees == memory.collected_fees()
             && s.history == memory.history()
             && s.spent_count == memory.spends().len() as u64
             && s.applied_count == memory.applied().len() as u64
@@ -361,7 +361,7 @@ fn legacy(crypto: &NativeCrypto) -> Check<Ledger> {
             && ledger.root() == id(&frozen["height_one"]["root_hex"])?
             && ledger.history() == id(&frozen["height_one"]["history_hex"])?
             && ledger.issued() == 200
-            && ledger.burned() == 1,
+            && ledger.collected_fees() == 1,
         "LEGACY_FROZEN",
     )?;
     Ok(ledger)
@@ -642,14 +642,14 @@ fn generate(roster_path: &Path, out: &Path) -> Check {
                     .iter()
                     .map(|a| a.cmx)
                     .collect::<Vec<_>>()
-                && p.burned() == 1
+                && p.collected_fees() == 1
                 && p.tree_size() == baseline.tree_size() + 2,
             "FIRST_EXPECTED_EFFECTS",
         )?;
         memory.activate(&p).map_err(|_| "COMMON_ACTIVATE")?;
         need(
             memory.issued() == 1000
-                && memory.burned() == 1
+                && memory.collected_fees() == 1
                 && memory.applied().get(&public::transaction_id(&parent.bytes)) == Some(&(1, 0)),
             "FIRST_ACCOUNTING",
         )?;
@@ -672,7 +672,7 @@ fn generate(roster_path: &Path, out: &Path) -> Check {
     })?;
     case("T02.conflicts_and_accounting", || {
         let h = memory.state_hash();
-        let fee = memory.burned();
+        let fee = memory.collected_fees();
         need(
             memory
                 .prepare(&crypto, 2, std::slice::from_ref(&parent_entry))
@@ -763,7 +763,7 @@ fn generate(roster_path: &Path, out: &Path) -> Check {
         memory.activate(&p).map_err(|_| "SUCCESSOR_ACTIVATE")?;
         need(
             memory.issued() == 1000
-                && memory.burned() == 2
+                && memory.collected_fees() == 2
                 && memory.applied().len() == 2
                 && memory.tree_size() == baseline.tree_size() + 4,
             "SUCCESSOR_ACCOUNTING",
@@ -959,7 +959,7 @@ fn generate(roster_path: &Path, out: &Path) -> Check {
                 context: baseline.context(),
                 seal_id: [7; 32],
                 seal_height: 1,
-                scope: [[1; 32], [2; 32]],
+                scope: vec![[1; 32], [2; 32]],
                 signer: i as u32,
                 candidates: vec![],
                 signature: [0; 64],
@@ -1387,7 +1387,7 @@ fn verify_history(helper: &Path, out: &Path) -> Check {
         need(
             positive.ledger().state_hash() == id(&expected["expected_final_state_hash_hex"])?
                 && positive.ledger().root() == id(&expected["expected_final_root_hex"])?
-                && positive.ledger().burned() == 2,
+                && positive.ledger().collected_fees() == 2,
             "AUTHENTIC_REPLAY_STATE",
         )?;
         let bad = out.join("altered-native-signature");

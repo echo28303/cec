@@ -677,7 +677,7 @@ fn no_monetary_change(writer: &DurableWriter, genesis: &ApplicationGenesis) -> R
             && ledger.commitments() == original.commitments()
             && ledger.spends() == original.spends()
             && ledger.issued() == original.issued()
-            && ledger.burned() == original.burned()
+            && ledger.collected_fees() == original.collected_fees()
             && ledger.committed_payments().is_empty()
             && ledger.applied().is_empty(),
         "GENESIS_MONETARY_STATE_CHANGED",

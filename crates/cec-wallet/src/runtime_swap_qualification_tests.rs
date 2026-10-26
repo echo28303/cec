@@ -19,6 +19,7 @@ use ed25519_dalek::{Signer, SigningKey};
 
 fn timestamp(seconds: u64, nanos: u32, height: u64) -> BlockContext {
     BlockContext {
+        engine_hash: None,
         height,
         time: Some(ConsensusTime {
             seconds: seconds as i64,
@@ -40,7 +41,7 @@ fn reports(f: &Fixture, ledger: &cec_ledger::Ledger, seal: Id) -> Vec<Report> {
                 context: ledger.context(),
                 seal_id: seal,
                 seal_height: r.first_height,
-                scope: r.scope,
+                scope: r.scope.to_vec(),
                 signer: i as u32,
                 candidates: vec![],
                 signature: [0; 64],
@@ -960,7 +961,7 @@ fn lifecycle(
     }
     check(
         schedule.ledger.issued() == 202
-            && schedule.ledger.burned() == 2
+            && schedule.ledger.collected_fees() == 2
             && schedule.ledger.tree_size() == 6,
         "SWAP_NATIVE_AND_ORDINARY_SUPPLY_ACCOUNTING",
     );

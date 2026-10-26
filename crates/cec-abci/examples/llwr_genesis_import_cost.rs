@@ -278,7 +278,7 @@ fn verify(
             && s.history == memory.history()
             && s.state_hash == memory.state_hash()
             && s.issued == memory.issued()
-            && s.burned == memory.burned()
+            && s.fees == memory.collected_fees()
             && s.spent_count == memory.spends().len() as u64
             && s.applied_count == 0
             && s.root_count == 1

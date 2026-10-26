@@ -1116,7 +1116,7 @@ fn invalid_audit(job: &Job, manifest: &Value) -> Result<(Summary, Value)> {
         summary.signed_replays += 1;
         rows.push(json!({"operator":operator,"families":families,"history_authorization_bytes_examined":journal.len(),"history_authorization_record_count":guard.record_count,"history_authorization_matches":0,"trusted_minimum_durable_sequence":job.minimum_durable_sequences[operator],"verified_durable_sequence":guard.sequence,"full_guard_image_matches":true,"guard_image_rows_examined":guard.image_rows,
     "original_files_unchanged":true,"native_invalid_inclusions":0,"verified_height":replay.ledger().height(),"state_hash_hex":hex::encode(state),
-    "issued_atomic":replay.ledger().issued().to_string(),"burned_atomic":replay.ledger().burned().to_string(),"native_tip_hex":hex::encode(replay.native_tip())}));
+    "issued_atomic":replay.ledger().issued().to_string(),"collected_fees_atomic":replay.ledger().collected_fees().to_string(),"native_tip_hex":hex::encode(replay.native_tip())}));
     }
     Ok((
         summary,
@@ -1596,7 +1596,7 @@ fn pending_audit(job: &Job, manifest: &Value) -> Result<(Summary, Value)> {
         })
         .collect::<BTreeMap<_, _>>();
         let monetary=sha(&serde_json::to_vec(&json!({"root":hex::encode(ledger.root()),"tree_size":ledger.tree_size(),
-            "issued":ledger.issued().to_string(),"burned":ledger.burned().to_string(),
+            "issued":ledger.issued().to_string(),"fees":ledger.collected_fees().to_string(),
             "spends":ledger.spends().iter().map(|(nf,owner)|json!([hex::encode(nf),hex::encode(owner)])).collect::<Vec<_>>(),
             "applied":ledger.applied().iter().map(|(id,location)|json!([hex::encode(id),location.0,location.1])).collect::<Vec<_>>()
         })).map_err(|_|"PENDING_MONETARY_FINGERPRINT")?);
@@ -1657,7 +1657,7 @@ fn pending_audit(job: &Job, manifest: &Value) -> Result<(Summary, Value)> {
         head.extend(ledger.tree_size().to_le_bytes());
         head.extend(ledger.history());
         head.extend(ledger.issued().to_le_bytes());
-        head.extend(ledger.burned().to_le_bytes());
+        head.extend(ledger.collected_fees().to_le_bytes());
         require(
             database
                 .get("tree_state", b"head")
@@ -2083,7 +2083,7 @@ fn valid_audit(job: &Job, manifest: &Value) -> Result<(Summary, Value)> {
                 .ok_or("VALID_NATIVE_FEE_SUM_BOUND")?;
         }
         require(
-            ledger.issued() == genesis.ledger().issued() && ledger.burned() == total_fees,
+            ledger.issued() == genesis.ledger().issued() && ledger.collected_fees() == total_fees,
             "VALID_NATIVE_VALUE_AND_FEE_CONSERVATION",
         )?;
         if let Some(expected) = expected_state {
@@ -2102,7 +2102,7 @@ fn valid_audit(job: &Job, manifest: &Value) -> Result<(Summary, Value)> {
         expected_head.extend(ledger.tree_size().to_le_bytes());
         expected_head.extend(ledger.history());
         expected_head.extend(ledger.issued().to_le_bytes());
-        expected_head.extend(ledger.burned().to_le_bytes());
+        expected_head.extend(ledger.collected_fees().to_le_bytes());
         require(
             database
                 .get("tree_state", b"head")
@@ -2293,7 +2293,7 @@ fn valid_audit(job: &Job, manifest: &Value) -> Result<(Summary, Value)> {
             "trusted_minimum_durable_sequence":job.minimum_durable_sequences[operator],"verified_durable_sequence":guard.sequence,
             "guard_image_rows_examined":guard.image_rows,"verified_height":ledger.height(),"state_hash_hex":hex::encode(ledger.state_hash()),
             "native_tip_hex":hex::encode(replay.native_tip()),"native_inclusions":1,"applications":1,
-            "payment_fee_atomic":payment.fee(),"issued_atomic":ledger.issued().to_string(),"burned_atomic":ledger.burned().to_string()}));
+            "payment_fee_atomic":payment.fee(),"issued_atomic":ledger.issued().to_string(),"collected_fees_atomic":ledger.collected_fees().to_string()}));
         let outcome = json!({"signed_replay_verified":true,"tx_id_hex":hex::encode(tx),"native_inclusions":1,
             "applications":1,"fee_occurrences":1,"value_and_fee_conserved":true,"payment_fee_atomic":payment.fee(),
             "application_height":location.0,"application_index":location.1,"verified_n9_replays":9,
@@ -3007,7 +3007,7 @@ fn audit_conflict(job: &Job, manifest: &Value) -> Result<(Summary, Value)> {
             .map_err(|_| "LOCAL_LOSER_CHECKPOINT_READ")?
             .is_some();
         require(!local_loser, "LOCAL_LOSER_CHECKPOINT_PRESENT")?;
-        let row = json!({"operator":operator,"history_authorization_record_count":guard.record_count,"history_authorization_bytes_examined":journal.len(),"trusted_minimum_durable_sequence":job.minimum_durable_sequences[operator],"verified_durable_sequence":guard.sequence,"full_guard_image_matches":true,"guard_image_rows_examined":guard.image_rows,"seeded":seed.is_some(),"losing_nonoverlap_reservation_owner_hex":reservation.as_ref().map(hex::encode),"losing_nonoverlap_certified_owner_present":certified.is_some(),"losing_reserve_vote_sha256":vote_sha,"native_winner_inclusions":committed.len(),"native_loser_inclusions":loser_included,"local_checkpoint_winner_present":local_winner,"local_checkpoint_loser_present":local_loser,"verified_height":replay.ledger().height(),"state_hash_hex":hex::encode(state),"issued_atomic":replay.ledger().issued().to_string(),"burned_atomic":replay.ledger().burned().to_string(),"original_validator_files_unchanged":true});
+        let row = json!({"operator":operator,"history_authorization_record_count":guard.record_count,"history_authorization_bytes_examined":journal.len(),"trusted_minimum_durable_sequence":job.minimum_durable_sequences[operator],"verified_durable_sequence":guard.sequence,"full_guard_image_matches":true,"guard_image_rows_examined":guard.image_rows,"seeded":seed.is_some(),"losing_nonoverlap_reservation_owner_hex":reservation.as_ref().map(hex::encode),"losing_nonoverlap_certified_owner_present":certified.is_some(),"losing_reserve_vote_sha256":vote_sha,"native_winner_inclusions":committed.len(),"native_loser_inclusions":loser_included,"local_checkpoint_winner_present":local_winner,"local_checkpoint_loser_present":local_loser,"verified_height":replay.ledger().height(),"state_hash_hex":hex::encode(state),"issued_atomic":replay.ledger().issued().to_string(),"collected_fees_atomic":replay.ledger().collected_fees().to_string(),"original_validator_files_unchanged":true});
         if let Some(before) = &before {
             let old = before["data"]["operators"]
                 .as_array()
@@ -4182,7 +4182,7 @@ mod nsr_valid_census_tests {
         ledger.activate(&prepared).unwrap();
         let committed = valid_committed_payment(&ledger, &tx, &payment).unwrap();
         assert_eq!((committed.height(), committed.index()), (1, 0));
-        assert_eq!(ledger.burned(), 1);
+        assert_eq!(ledger.collected_fees(), 1);
         assert_eq!(ledger.issued(), initial.issued());
         assert!(valid_committed_payment(&initial, &tx, &payment).is_err());
         assert!(valid_committed_payment(&ledger, &[0; 32], &payment).is_err());

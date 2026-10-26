@@ -11,6 +11,7 @@ pndr-ledger-candidate = ["pndr-public-candidate"]
 local-fault-tests = []
 
 [dependencies]
+cec-nam = { path = "../cec-nam" }
 orchard = { version = "=0.16.0", default-features = false, features = ["circuit", "std", "multicore", "zeroize"] }
 incrementalmerkletree = "=0.9.0"
 nonempty = "=0.11.0"

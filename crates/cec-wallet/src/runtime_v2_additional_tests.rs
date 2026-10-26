@@ -327,7 +327,7 @@ struct Rig {
     initial_height: u64,
     initial_tip: Id,
     initial_hash: Id,
-    initial_burned: u128,
+    initial_collected_fees: u128,
     initial_issued: u128,
     initial_applied: BTreeSet<Id>,
     initial_seals: BTreeSet<Id>,
@@ -447,7 +447,7 @@ impl Rig {
             initial_height: 0,
             initial_tip: [0; 32],
             initial_hash: [0; 32],
-            initial_burned: 0,
+            initial_collected_fees: 0,
             initial_issued: 0,
             initial_applied: BTreeSet::new(),
             initial_seals: BTreeSet::new(),
@@ -465,7 +465,7 @@ impl Rig {
         r.initial_height = full.ledger().height();
         r.initial_tip = full.native_tip();
         r.initial_hash = full.ledger().state_hash();
-        r.initial_burned = full.ledger().burned();
+        r.initial_collected_fees = full.ledger().collected_fees();
         r.initial_issued = full.ledger().issued();
         r.initial_applied = full.ledger().applied().keys().copied().collect();
         r.initial_seals = full.ledger().recovery_seals().keys().copied().collect();
@@ -756,7 +756,7 @@ impl Rig {
                     == selected_set
                 && forbidden.iter().all(|tx| !l.applied().contains_key(tx))
                 && l.issued() == self.initial_issued
-                && l.burned() == self.initial_burned + 3
+                && l.collected_fees() == self.initial_collected_fees + 3
                 && l.tree_size() == self.initial_tree + 6
                 && l.spends().len() == self.initial_spent + 6,
             "T13_EXACT_EFFECT_POPULATION_FEES",
@@ -765,7 +765,7 @@ impl Rig {
         let tip = full.native_tip();
         let state = l.state_hash();
         let root = l.root();
-        let burned = l.burned();
+        let collected_fees = l.collected_fees();
         let issued = l.issued();
         let controls=l.recovery_seals().iter().filter(|(id,_)|!self.initial_seals.contains(*id)).map(|(id,s)|{
             need(s.resolve_applied && s.disposition.is_some(),"T13_UNRESOLVED_FINAL_OBLIGATION");json!({"seal_id_hex":hex::encode(id),"disposition":s.disposition.unwrap() as u8,"selected_ids_hex":s.selected.iter().map(hex::encode).collect::<Vec<_>>()})}).collect::<Vec<_>>();
@@ -808,7 +808,7 @@ impl Rig {
                 other.native_tip() == tip
                     && other.ledger().state_hash() == state
                     && other.ledger().root() == root
-                    && other.ledger().burned() == burned
+                    && other.ledger().collected_fees() == collected_fees
                     && other.ledger().issued() == issued,
                 "T13_FINAL_FOUR_NATIVE_DIVERGENCE",
             );
@@ -827,7 +827,7 @@ impl Rig {
                     && old.ledger().state_hash() == self.initial_hash,
                 "T13_RETAINED_PREFIX_CHANGED",
             );
-            self.p.event(&format!("native-final-{i}"),json!({"height":height,"native_tip_hex":hex::encode(tip),"state_hash_hex":hex::encode(state),"burned_atomic":burned.to_string()}));
+            self.p.event(&format!("native-final-{i}"),json!({"height":height,"native_tip_hex":hex::encode(tip),"state_hash_hex":hex::encode(state),"collected_fees_atomic":collected_fees.to_string()}));
         }
         self.p.recheck_inputs();
         let mut report_pins = Vec::new();
@@ -846,7 +846,7 @@ impl Rig {
             json!({"schema":"cec-llwr-retained-v2-additional-result-v2","status":"PASS","role":self.p.sender_role,"continuation_label":self.p.continuation_label,
             "native_initial_height":self.initial_height,"native_initial_tip_hex":hex::encode(self.initial_tip),"native_initial_state_hash_hex":hex::encode(self.initial_hash),
             "native_final_height":height,"native_final_tip_hex":hex::encode(tip),"native_final_state_hash_hex":hex::encode(state),
-            "delta_effects":3,"delta_fee_atomic":"3","issued_atomic":issued.to_string(),"burned_atomic":burned.to_string(),
+            "delta_effects":3,"delta_fee_atomic":"3","issued_atomic":issued.to_string(),"collected_fees_atomic":collected_fees.to_string(),
             "selected_ids_hex":selected.iter().map(hex::encode).collect::<Vec<_>>(),"forbidden_ids_hex":forbidden.iter().map(hex::encode).collect::<Vec<_>>(),"controls":controls,
             "actual_backend_reports":report_pins,"full_paged_native_oracle":"PASS","four_signed_corpora_comparisons":"PASS","private_clones":0,"initializers":0,"terminal_derived_budget_negative":if self.p.sender_role=="hidden" {"PASS_no_restore_fault_retained"}else{"NOT_APPLICABLE"}}),
         );
@@ -1228,7 +1228,7 @@ fn retained_hidden_late_ordinary_invalidates_child_and_preserves_unspent_child_p
     }
     let full = r.oracle_restart();
     need(
-        full.ledger().burned() == r.initial_burned + 1,
+        full.ledger().collected_fees() == r.initial_collected_fees + 1,
         "T13_HIDDEN_FIRST_FEE",
     );
     drop(full);

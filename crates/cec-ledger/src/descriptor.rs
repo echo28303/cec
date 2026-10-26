@@ -1,67 +1,64 @@
-//! The exact document 05 identity descriptor. No local routing or timing fields.
+//! One current NAM descriptor. Genesis and proof material are independently
+//! authenticated by the caller before this data can select a ledger context.
 use crate::{LedgerError, Result};
 use cec_core::{
     Id,
     certificate::{Certificate, Roster},
     cj,
-    wire::hash,
 };
-use cec_crypto::{PAYMENT_BYTES, reference_profile_id};
+use cec_nam::{
+    fees::{ResourcePolicy, ResourceUsage},
+    genesis::Genesis,
+    proof::Artifacts,
+};
 use libp2p_identity::PeerId;
 use serde_json::Value;
-use std::{collections::BTreeSet, str::FromStr};
+use std::{collections::BTreeSet, str::FromStr, sync::Arc};
 
-/// Startup input budget, not a new consensus parameter or alternate circuit.
 pub const MAX_DESCRIPTOR_BYTES: usize = 1024 * 1024;
-/// Explicit consensus amendment. Included in boot, genesis and config hashes.
+// Retained interface names for the S09 recovery and swap consumer ports. Current
+// NAM has no runtime recovery/supply/swap operation until its complete transition.
 pub const RECOVERY_CONTRACT: &str = "cec-safe-contention-recovery-v1";
-pub const SWAP_CONTRACT: &str = "cec-frozen-native-swaps-v1.1";
 pub const RECOVERY_V2_CONTRACT: &str = "cec-recovery-convergence-v2";
-
+pub const SWAP_CONTRACT: &str = "cec-frozen-native-swaps-v1.1";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Cec,
     BftControl,
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     pub max_transaction_bytes: usize,
-    /// Payload size, excluding the frame's four-byte length prefix.
     pub max_frame_bytes: usize,
-    /// Sum of the exact ABCI transaction byte lengths, including CEC framing.
     pub max_checkpoint_bytes: usize,
     pub max_checkpoint_transactions: usize,
 }
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RosterMember {
     pub cec_public_key: Id,
     pub comet_public_key: Id,
     pub transport_peer_id: PeerId,
 }
-
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct NetworkDescriptor {
     raw: Vec<u8>,
-    network_id: Id,
-    boot_id: Id,
-    profile_id: Id,
-    pndr_evaluation: bool,
-    #[cfg(feature = "pndr-local-network-candidate")]
-    pub(crate) local_authorization:
-        Option<std::sync::Arc<crate::local_authorization::LocalPndrAuthorization>>,
-    mode: Mode,
-    recovery_enabled: bool,
-    recovery_v2_enabled: bool,
-    swaps_enabled: bool,
-    swap_fee_policy_id: Option<Id>,
-    fee: u64,
+    genesis: Arc<Genesis>,
+    artifacts: Arc<Artifacts>,
+    policy: ResourcePolicy,
     limits: Limits,
     roster: Roster,
     members: Vec<RosterMember>,
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub(crate) local_authorization: Option<Arc<crate::local_authorization::LocalPndrAuthorization>>,
 }
-
+impl std::fmt::Debug for NetworkDescriptor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NetworkDescriptor")
+            .field("limits", &self.limits)
+            .field("policy", &self.policy)
+            .finish_non_exhaustive()
+    }
+}
 pub(crate) fn text(v: &Value) -> Result<&str> {
     v.as_str().ok_or(LedgerError::Descriptor)
 }
@@ -80,95 +77,96 @@ pub(crate) fn hex_id(v: &Value) -> Result<Id> {
         .map_err(|_| LedgerError::Descriptor)
 }
 fn positive(v: &Value) -> Result<usize> {
-    let n = v
-        .as_u64()
-        .filter(|n| *n > 0)
-        .ok_or(LedgerError::Descriptor)?;
-    usize::try_from(n).map_err(|_| LedgerError::ResourceLimit)
+    usize::try_from(
+        v.as_u64()
+            .filter(|v| *v > 0)
+            .ok_or(LedgerError::Descriptor)?,
+    )
+    .map_err(|_| LedgerError::Descriptor)
 }
-
 impl NetworkDescriptor {
-    pub fn parse(raw: &[u8]) -> Result<Self> {
-        Self::parse_selected(raw, false)
+    /// Predecessor/self-authenticating descriptors cannot select current state.
+    /// S06-S09 callers must supply the independently authenticated NAM genesis.
+    pub fn parse(_raw: &[u8]) -> Result<Self> {
+        Err(LedgerError::Descriptor)
     }
-    /// Explicit offline evaluation only. Disk bytes and compilation alone never
-    /// authorize network admission or a transition of an existing network.
     #[cfg(feature = "pndr-ledger-candidate")]
-    pub fn parse_pndr_evaluation(raw: &[u8]) -> Result<Self> {
-        Self::parse_selected(raw, true)
+    pub fn parse_pndr_evaluation(_raw: &[u8]) -> Result<Self> {
+        Err(LedgerError::Descriptor)
     }
-    fn parse_selected(raw: &[u8], pndr_evaluation: bool) -> Result<Self> {
-        let v = cj::parse(raw, MAX_DESCRIPTOR_BYTES)?;
-        if pndr_evaluation && v["schema_version"] != "cec-network-descriptor-pndr-public-v1" {
+    pub fn parse_nam(
+        raw: &[u8],
+        genesis: &Genesis,
+        artifacts: Arc<Artifacts>,
+        expected_descriptor: Id,
+    ) -> Result<Self> {
+        if crate::descriptor_digest(raw) != expected_descriptor {
             return Err(LedgerError::Descriptor);
         }
-        let recovery_enabled = v["schema_version"] == "cec-network-descriptor-v1";
-        let swaps_enabled = v["schema_version"] == "cec-network-descriptor-v3";
-        let recovery_v2_enabled =
-            v["schema_version"] == "cec-network-descriptor-v2" || swaps_enabled;
-        let mut fields = vec![
-            "schema_version",
-            "protocol_version",
-            "epoch",
-            "network_nonce_hex",
-            "mode",
-            "profile_id_hex",
-            "roster",
-            "fixed_fee_atomic",
-            "consensus_limits",
-        ];
-        if pndr_evaluation {
-            fields.push("base_profile_id_hex");
-        }
-        if recovery_enabled || recovery_v2_enabled {
-            fields.push("recovery_contract");
-        }
-        if swaps_enabled {
-            fields.extend(["swap_contract", "swap_fee_policy_id_hex"]);
-        }
-        let m = cj::exact_fields(&v, &fields)?;
-        if (!recovery_enabled
-            && !recovery_v2_enabled
-            && !pndr_evaluation
-            && m["schema_version"] != "cec-network-descriptor-v0")
-            || m["protocol_version"] != 0
-            || m["epoch"] != 0
-            || (recovery_enabled && m["recovery_contract"] != RECOVERY_CONTRACT)
-            || (recovery_v2_enabled && m["recovery_contract"] != RECOVERY_V2_CONTRACT)
+        let v = cj::parse(raw, MAX_DESCRIPTOR_BYTES)?;
+        let m = cj::exact_fields(
+            &v,
+            &[
+                "schema_version",
+                "genesis_artifact",
+                "profile_id",
+                "roster",
+                "consensus_limits",
+                "resource_policy",
+            ],
+        )?;
+        if m["schema_version"] != "cec-network-nam-v1"
+            || hex_id(&m["genesis_artifact"])? != genesis.artifact_identity()
+            || hex_id(&m["profile_id"])? != artifacts.identity()
+            || artifacts.identity() != genesis.context().proof
         {
             return Err(LedgerError::Descriptor);
         }
-        if swaps_enabled && m["swap_contract"] != SWAP_CONTRACT {
+        let l = cj::exact_fields(
+            &m["consensus_limits"],
+            &[
+                "max_transaction_bytes",
+                "max_frame_bytes",
+                "max_checkpoint_bytes",
+                "max_checkpoint_transactions",
+            ],
+        )?;
+        let limits = Limits {
+            max_transaction_bytes: positive(&l["max_transaction_bytes"])?,
+            max_frame_bytes: positive(&l["max_frame_bytes"])?,
+            max_checkpoint_bytes: positive(&l["max_checkpoint_bytes"])?,
+            max_checkpoint_transactions: positive(&l["max_checkpoint_transactions"])?,
+        };
+        let p = cj::exact_fields(
+            &m["resource_policy"],
+            &["weights", "max_public_bytes", "max_work"],
+        )?;
+        let w = p["weights"].as_array().ok_or(LedgerError::Descriptor)?;
+        if w.len() != 7 {
             return Err(LedgerError::Descriptor);
         }
-        let swap_fee_policy_id = if swaps_enabled {
-            Some(hex_id(&m["swap_fee_policy_id_hex"])?)
-        } else {
-            None
+        let w = w
+            .iter()
+            .map(|v| v.as_u64().ok_or(LedgerError::Descriptor))
+            .collect::<Result<Vec<_>>>()?;
+        let policy = ResourcePolicy {
+            weights: ResourceUsage {
+                public_bytes: w[0],
+                decode_items: w[1],
+                monetary_proofs: w[2],
+                auth_signatures: w[3],
+                state_queries: w[4],
+                nullifier_writes: w[5],
+                output_appends: w[6],
+            },
+            max_public_bytes: p["max_public_bytes"]
+                .as_u64()
+                .ok_or(LedgerError::Descriptor)?,
+            max_work: crate::amount128(&p["max_work"])?,
         };
-        let nonce = hex_id(&m["network_nonce_hex"])?;
-        let profile_id = hex_id(&m["profile_id_hex"])?;
-        if pndr_evaluation {
-            #[cfg(feature = "pndr-ledger-candidate")]
-            if profile_id != cec_crypto::pndr_public::descriptor_id()
-                || hex_id(&m["base_profile_id_hex"])? != reference_profile_id()
-            {
-                return Err(LedgerError::Profile);
-            }
-            #[cfg(not(feature = "pndr-ledger-candidate"))]
-            return Err(LedgerError::Profile);
-        } else if profile_id != reference_profile_id() {
-            return Err(LedgerError::Profile);
-        }
-        let mode = match text(&m["mode"])? {
-            "cec" => Mode::Cec,
-            "bft-control" => Mode::BftControl,
-            _ => return Err(LedgerError::Descriptor),
-        };
-        if (recovery_enabled || recovery_v2_enabled || pndr_evaluation) && mode != Mode::Cec {
+        if policy.id().map_err(LedgerError::Nam)? != genesis.context().policy {
             return Err(LedgerError::Descriptor);
         }
-        let fee = cj::decimal_amount(text(&m["fixed_fee_atomic"])?, i64::MAX as u64)?;
         let mut keys = BTreeSet::new();
         let mut peers = BTreeSet::new();
         let members = m["roster"]
@@ -186,13 +184,14 @@ impl NetworkDescriptor {
                 )?;
                 let cec_public_key = hex_id(&r["cec_public_key_hex"])?;
                 let comet_public_key = hex_id(&r["comet_public_key_hex"])?;
-                if !keys.insert(cec_public_key) || !keys.insert(comet_public_key) {
-                    return Err(LedgerError::Descriptor);
-                }
-                let peer_text = text(&r["transport_peer_id"])?;
+                let peer = text(&r["transport_peer_id"])?;
                 let transport_peer_id =
-                    PeerId::from_str(peer_text).map_err(|_| LedgerError::Descriptor)?;
-                if transport_peer_id.to_string() != peer_text || !peers.insert(transport_peer_id) {
+                    PeerId::from_str(peer).map_err(|_| LedgerError::Descriptor)?;
+                if !keys.insert(cec_public_key)
+                    || !keys.insert(comet_public_key)
+                    || !peers.insert(transport_peer_id)
+                    || transport_peer_id.to_string() != peer
+                {
                     return Err(LedgerError::Descriptor);
                 }
                 Ok(RosterMember {
@@ -203,204 +202,130 @@ impl NetworkDescriptor {
             })
             .collect::<Result<Vec<_>>>()?;
         let roster =
-            Roster::from_keys(&members.iter().map(|r| r.cec_public_key).collect::<Vec<_>>())?;
+            Roster::from_keys(&members.iter().map(|m| m.cec_public_key).collect::<Vec<_>>())?;
         Roster::from_keys(
             &members
                 .iter()
-                .map(|r| r.comet_public_key)
+                .map(|m| m.comet_public_key)
                 .collect::<Vec<_>>(),
         )?;
-        let l = cj::exact_fields(
-            &m["consensus_limits"],
-            &[
-                "max_transaction_bytes",
-                "max_frame_bytes",
-                "max_checkpoint_bytes",
-                "max_checkpoint_transactions",
-            ],
-        )?;
-        let limits = Limits {
-            max_transaction_bytes: positive(&l["max_transaction_bytes"])?,
-            max_frame_bytes: positive(&l["max_frame_bytes"])?,
-            max_checkpoint_bytes: positive(&l["max_checkpoint_bytes"])?,
-            max_checkpoint_transactions: positive(&l["max_checkpoint_transactions"])?,
-        };
-        let payment_bytes = {
-            #[cfg(feature = "pndr-ledger-candidate")]
-            {
-                if pndr_evaluation {
-                    cec_crypto::pndr_public::T_LEN
-                } else {
-                    PAYMENT_BYTES
-                }
-            }
-            #[cfg(not(feature = "pndr-ledger-candidate"))]
-            {
-                PAYMENT_BYTES
-            }
-        };
-        if pndr_evaluation
-            && (limits.max_transaction_bytes != payment_bytes
-                || limits.max_frame_bytes > 65536
-                || limits.max_checkpoint_bytes > 16 * 1024 * 1024
-                || limits.max_checkpoint_transactions > 1024)
-        {
-            return Err(LedgerError::Descriptor);
-        }
-        let max_receipt = payment_bytes
+        let receipt = cec_nam::operation::MAX_CANDIDATE
             .checked_add(
                 Certificate::max_size(&roster)?
                     .checked_mul(2)
                     .ok_or(LedgerError::Arithmetic)?,
             )
-            .and_then(|n| n.checked_add(12))
+            .and_then(|n| n.checked_add(16))
             .ok_or(LedgerError::Arithmetic)?;
-        let min_entry = if mode == Mode::Cec {
-            max_receipt
-        } else {
-            payment_bytes
-        }
-        .checked_add(4)
-        .ok_or(LedgerError::Arithmetic)?;
-        if limits.max_transaction_bytes < payment_bytes
-            || limits.max_frame_bytes
-                < max_receipt.checked_add(83).ok_or(LedgerError::Arithmetic)?
-            || limits.max_checkpoint_bytes < min_entry
-            || limits.max_transaction_bytes > u32::MAX as usize
-            || limits.max_frame_bytes > u32::MAX as usize
-            || limits.max_checkpoint_bytes > u32::MAX as usize
-            || limits.max_checkpoint_transactions > u32::MAX as usize
-        {
-            return Err(LedgerError::Descriptor);
-        }
-        if recovery_v2_enabled {
-            let recovery_entry =
-                cec_core::recovery_v2::max_resolve_entry_bytes(&roster, PAYMENT_BYTES)?
-                    .max(cec_core::recovery_v2::max_seal_entry_bytes(PAYMENT_BYTES)?);
-            // Reserve the existing authenticated peer request framing too. API
-            // transport applies its separately derived base64 response budget.
-            let framed = recovery_entry
-                .checked_add(256)
-                .ok_or(LedgerError::Arithmetic)?;
-            if framed > limits.max_frame_bytes
-                || recovery_entry > limits.max_checkpoint_bytes
-                || limits.max_checkpoint_bytes > 16 * 1024 * 1024
-                || limits.max_checkpoint_transactions > 1024
-                || framed > 32 * 1024 * 1024
-                || framed > 64 * 1024 * 1024
-            {
-                return Err(LedgerError::Descriptor);
-            }
-        }
-        if swaps_enabled
-            && (limits.max_checkpoint_bytes < cec_crypto::swap::SWAP_LOCK_BYTES + 32
-                || limits.max_frame_bytes < cec_crypto::swap::SWAP_LOCK_BYTES + 256)
+        if limits.max_transaction_bytes != cec_nam::operation::MAX_CANDIDATE
+            || limits.max_frame_bytes < receipt + 256
+            || limits.max_frame_bytes > 32 * 1024 * 1024
+            || limits.max_checkpoint_bytes < receipt
+            || limits.max_checkpoint_bytes > 16 * 1024 * 1024
+            || limits.max_checkpoint_transactions > 1024
         {
             return Err(LedgerError::Descriptor);
         }
         Ok(Self {
             raw: raw.to_vec(),
-            network_id: hash("NETWORK", &[&nonce])?,
-            boot_id: hash("BOOT", &[raw])?,
-            profile_id,
-            pndr_evaluation,
-            #[cfg(feature = "pndr-local-network-candidate")]
-            local_authorization: None,
-            mode,
-            recovery_enabled,
-            recovery_v2_enabled,
-            swaps_enabled,
-            swap_fee_policy_id,
-            fee,
+            genesis: Arc::new(genesis.clone()),
+            artifacts,
+            policy,
             limits,
             roster,
             members,
+            #[cfg(feature = "pndr-local-network-candidate")]
+            local_authorization: None,
         })
     }
     pub fn bytes(&self) -> &[u8] {
         &self.raw
     }
     pub fn network_id(&self) -> Id {
-        self.network_id
+        self.genesis.allocations().bootstrap().network
     }
     pub fn boot_id(&self) -> Id {
-        self.boot_id
+        self.genesis.context().bootstrap
     }
     pub fn profile_id(&self) -> Id {
-        self.profile_id
+        self.genesis.context().proof
+    }
+    pub fn nam_genesis(&self) -> &Genesis {
+        &self.genesis
+    }
+    pub fn configuration_id(&self) -> Id {
+        cec_nam::digest(
+            b"NAM/config",
+            &[
+                &self.nam_context().identity(),
+                &crate::descriptor_digest(&self.raw),
+            ],
+        )
+    }
+    pub fn nam_context(&self) -> &cec_nam::operation::Context {
+        self.genesis.context()
+    }
+    pub fn nam_artifacts(&self) -> Arc<Artifacts> {
+        self.artifacts.clone()
+    }
+    pub fn resource_policy(&self) -> ResourcePolicy {
+        self.policy
     }
     pub fn is_pndr_public_candidate(&self) -> bool {
-        self.pndr_evaluation
+        false
     }
     pub fn network_admission_allowed(&self) -> bool {
-        #[cfg(feature = "pndr-local-network-candidate")]
-        if self.pndr_evaluation && self.local_authorization.is_some() {
-            return true;
-        }
-        !self.pndr_evaluation
+        false
     }
     #[cfg(feature = "pndr-local-network-candidate")]
     pub fn local_pndr_authorization(
         &self,
     ) -> Option<&crate::local_authorization::LocalPndrAuthorization> {
-        self.local_authorization.as_deref()
+        None
     }
     pub fn base_profile_id(&self) -> Id {
-        reference_profile_id()
+        self.profile_id()
     }
     pub fn payment_bytes(&self) -> usize {
-        #[cfg(feature = "pndr-ledger-candidate")]
-        if self.pndr_evaluation {
-            return cec_crypto::pndr_public::T_LEN;
-        }
-        PAYMENT_BYTES
+        cec_nam::operation::MAX_CANDIDATE
     }
     pub fn payment_id(&self, bytes: &[u8]) -> Result<Id> {
-        if bytes.len() != self.payment_bytes() {
-            return Err(cec_core::Error::InvalidState.into());
+        let c = cec_nam::operation::Candidate::decode(bytes).map_err(LedgerError::Nam)?;
+        if c.body.context != *self.nam_context()
+            || !matches!(c.body.kind, cec_nam::operation::Kind::Transfer)
+        {
+            return Err(LedgerError::UnsupportedKind);
         }
-        #[cfg(feature = "pndr-ledger-candidate")]
-        if self.pndr_evaluation {
-            cec_crypto::pndr_public::parse(bytes).map_err(|_| LedgerError::PublicStateCorrupt)?;
-            return Ok(cec_crypto::pndr_public::transaction_id(bytes));
-        }
-        Ok(hash("TX-ID", &[bytes])?)
+        c.identity().map_err(LedgerError::Nam)
     }
+    // Old cryptographic consumer ports (S06-S09) retain this type only; current
+    // evaluator never dispatches through PaymentProfile or a predecessor parser.
     pub fn payment_profile(&self) -> cec_crypto::PaymentProfile {
-        #[cfg(feature = "pndr-ledger-candidate")]
-        if self.pndr_evaluation {
-            return cec_crypto::PaymentProfile::PndrPublic;
-        }
         cec_crypto::PaymentProfile::Legacy
     }
     pub fn receipt_profile(&self) -> cec_core::certificate::ReceiptProfile {
-        #[cfg(feature = "pndr-ledger-candidate")]
-        if self.pndr_evaluation {
-            return cec_core::certificate::ReceiptProfile::PndrPublic;
-        }
-        cec_core::certificate::ReceiptProfile::Legacy
+        cec_core::certificate::ReceiptProfile::Nam
     }
     pub fn mode(&self) -> Mode {
-        self.mode
+        Mode::Cec
     }
     pub fn recovery_enabled(&self) -> bool {
-        self.recovery_enabled
+        false
     }
     pub fn recovery_v2_enabled(&self) -> bool {
-        self.recovery_v2_enabled
+        false
     }
     pub fn swaps_enabled(&self) -> bool {
-        self.swaps_enabled
+        false
     }
-    /// v1.1 protects ordinary settlement headroom from every new swap lock.
     pub fn swap_capacity_protected(&self) -> bool {
-        self.swaps_enabled
+        false
     }
     pub fn swap_fee_policy_id(&self) -> Option<Id> {
-        self.swap_fee_policy_id
+        None
     }
     pub fn fee(&self) -> u64 {
-        self.fee
+        0
     }
     pub fn limits(&self) -> Limits {
         self.limits
