@@ -293,6 +293,14 @@ class Capture:
                         ready = parent.recv(1)
                     except socket.timeout:
                         continue
+                    if ready == b'':
+                        # Let the failed owner finish its closed diagnostic and
+                        # actor report before cleanup sends a signal. EOF still
+                        # refuses the handoff and never starts native services.
+                        try:
+                            process.wait(timeout=min(2, max(.001, deadline-time.monotonic())))
+                        except subprocess.TimeoutExpired:
+                            pass
                     need(ready == b'R', 'NATIVE_READY_HANDOFF_REFUSED')
                     break
                 native_ready(deadline)
