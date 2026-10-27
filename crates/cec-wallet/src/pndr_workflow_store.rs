@@ -507,7 +507,31 @@ impl WalletStore {
         self.commit(batch)
     }
     fn owner_recovery_preparation(&mut self, command: [u8; 16], native: Id) -> Result<Id> {
+        let head = self.joint_head()?;
+        let wallet = head.wallet_identity().map_err(|_| WalletError::History)?;
+        let context = head.expected_context().clone();
+        self.owner_recovery_preparation_data(command, native, &context, wallet)
+    }
+    fn check_workflow_audit_context(&self, expected: &cec_abci::joint_head::Context) -> Result<()> {
+        let context = self.workflow_context()?;
+        if context.network != expected.network
+            || context.config != expected.config
+            || context.profile != expected.profile
+            || context.genesis != expected.genesis
+        {
+            return Err(WalletError::Network);
+        }
+        Ok(())
+    }
+    fn owner_recovery_preparation_data(
+        &mut self,
+        command: [u8; 16],
+        native: Id,
+        expected: &cec_abci::joint_head::Context,
+        wallet: Id,
+    ) -> Result<Id> {
         self.ensure_committed()?;
+        self.check_workflow_audit_context(expected)?;
         let operation = self
             .pndr_workflow_operation(&command)?
             .ok_or(WalletError::Artifact)?;
@@ -527,10 +551,6 @@ impl WalletStore {
         }
         let dispatch: ProofDispatch =
             self.required(current_key(PROOF_DISPATCH, &native)?.as_bytes())?;
-        let wallet = self
-            .joint_head()?
-            .wallet_identity()
-            .map_err(|_| WalletError::History)?;
         let context = self.workflow_context()?;
         let raw = encode(&(
             wallet,
@@ -589,14 +609,30 @@ impl WalletStore {
         })
     }
     fn owner_recovery_consumed(&mut self, native: &Id) -> Result<Option<OwnerRecoveryConsumed>> {
+        let head = self.joint_head()?;
+        let wallet = head.wallet_identity().map_err(|_| WalletError::History)?;
+        let context = head.expected_context().clone();
+        self.owner_recovery_consumed_data(native, &context, wallet)
+    }
+    fn owner_recovery_consumed_data(
+        &mut self,
+        native: &Id,
+        expected: &cec_abci::joint_head::Context,
+        wallet: Id,
+    ) -> Result<Option<OwnerRecoveryConsumed>> {
         self.ensure_committed()?;
+        self.check_workflow_audit_context(expected)?;
         let value: Option<OwnerRecoveryConsumed> =
             self.optional(current_key(OWNER_RECOVERY, native)?.as_bytes())?;
         if let Some(value) = &value {
             value.validate(native)?;
             self.check_workflow_retained(value)?;
-            if self.owner_recovery_preparation(value.grant.binding.command, *native)?
-                != value.grant.binding.preparation
+            if self.owner_recovery_preparation_data(
+                value.grant.binding.command,
+                *native,
+                expected,
+                wallet,
+            )? != value.grant.binding.preparation
             {
                 return Err(WalletError::Artifact);
             }
@@ -645,6 +681,25 @@ impl WalletStore {
             return Err(WalletError::RecoveryGuarded);
         }
         self.owner_recovery_unsigned(&operation.native_command)
+    }
+    /// Read-only check after normal authenticated reopen. An audit error is not
+    /// absence, and no consumed row or mismatched selected head permits reuse.
+    #[cfg(test)]
+    pub(crate) fn pndr_owner_recovery_check_unconsumed(
+        &mut self,
+        grant: &OwnerAuthorizedProofRecovery,
+    ) -> Result<()> {
+        grant.validate()?;
+        if self
+            .owner_recovery_consumed(&grant.binding.native_command)?
+            .is_some()
+            || self
+                .pndr_owner_recovery_binding(grant.binding.command, grant.binding.native_command)?
+                != grant.binding
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(())
     }
     /// Focused refusal checks on the already-open genuine preparation. Every
     /// altered grant must fail before a selected write, including foreign IDs.
@@ -1572,7 +1627,20 @@ impl WalletStore {
     }
     /// Paged full audit at the existing wallet audit boundary, never a sidecar.
     pub(crate) fn audit_pndr_workflow(&mut self) -> Result<()> {
+        let head = self.joint_head()?;
+        let wallet = head.wallet_identity().map_err(|_| WalletError::History)?;
+        let context = head.expected_context().clone();
+        self.audit_pndr_workflow_data(&context, wallet)
+    }
+    /// Read-only archive snapshots have no Joint writer. The caller verifies
+    /// this identity/context against the actual prepared/rooted selection.
+    pub(crate) fn audit_pndr_workflow_data(
+        &mut self,
+        expected: &cec_abci::joint_head::Context,
+        wallet: Id,
+    ) -> Result<()> {
         self.ensure_committed()?;
+        self.check_workflow_audit_context(expected)?;
         for kind in [
             CONTACT,
             OPERATION,
@@ -1704,7 +1772,9 @@ impl WalletStore {
                         let value: OwnerRecoveryConsumed = decode(&raw)?;
                         let native = value.grant.binding.native_command;
                         if k != current_key(OWNER_RECOVERY, &native)?.as_bytes()
-                            || self.owner_recovery_consumed(&native)?.is_none()
+                            || self
+                                .owner_recovery_consumed_data(&native, expected, wallet)?
+                                .is_none()
                         {
                             return Err(WalletError::Artifact);
                         }
@@ -1737,6 +1807,277 @@ impl WalletStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn owner_recovery_audits_encrypted_data_snapshot_without_joint() {
+        use super::super::pndr_send_store::{RecipientData, SendLegData, SendRequestData};
+        use crate::pndr_api::{PaymentLeg, QuoteLeg, ServiceAllowance, SupplyRequest};
+        // Synthetic domain DATA in the genuine encrypted snapshot reader. No
+        // signing, native replay or financial acceptance is claimed by this test.
+        let expected = cec_abci::joint_head::Context {
+            network: [1; 32],
+            config: [3; 32],
+            profile: [2; 32],
+            genesis: [4; 32],
+        };
+        let wallet = [12; 32];
+        let mut consumed = recovery_record();
+        let command = consumed.grant.binding.command;
+        let native = consumed.grant.binding.native_command;
+        let payment = PaymentLeg {
+            root_hex: "11".repeat(32),
+            asset_hex: "09".repeat(32),
+            amount: 7,
+        };
+        let approval = SupplyApproval {
+            request: SupplyRequest::Mint {
+                asset_hex: payment.asset_hex.clone(),
+                legs: vec![payment.clone()],
+            },
+            signer_hex: "44".repeat(32),
+            nonce: 1,
+            delivery: Quote {
+                quote_id: "55".repeat(32),
+                legs: vec![QuoteLeg {
+                    payment,
+                    bundle_id_hex: "66".repeat(32),
+                    policy_commitment_hex: "77".repeat(32),
+                    bundle_generation: 1,
+                }],
+                sender_bundle_id_hex: "88".repeat(32),
+                sender_policy_commitment_hex: "99".repeat(32),
+                sender_bundle_generation: 1,
+                network_hex: hex::encode(expected.network),
+                config_hex: hex::encode(expected.config),
+                profile_hex: hex::encode(expected.profile),
+                genesis_hex: hex::encode(expected.genesis),
+                fee: 0,
+                memo: String::new(),
+                request_id: None,
+                valid_until: 1000,
+                service_allowance: ServiceAllowance::Covered,
+            },
+        };
+        assert!(approval.valid());
+        let operation = WorkflowOperation {
+            command,
+            native_command: native,
+            intent: WorkflowIntent::Supply(approval.clone()),
+        };
+        let recipient = RecipientData {
+            policy: vec![0; cec_crypto::pndr_contacts::BUNDLE_BODY_LEN + 64],
+            context: vec![0; cec_crypto::pndr_nd1::INFO_LEN],
+            key: vec![0; 1216],
+            recovery_key: vec![0; 1216],
+            until: 1000,
+            directory: [5; 32],
+            arrangement: [6; 32],
+            receiving_policy: [7; 32],
+            recovery_locator: [8; 32],
+        };
+        let request = SendRequestData {
+            command: native,
+            local_command: command,
+            legs: vec![SendLegData {
+                asset: [9; 32],
+                amount: 7,
+                recipient: recipient.clone(),
+            }],
+            supply: Some(approval.clone()),
+            sender_policy: recipient.policy.clone(),
+            change_context: recipient.context.clone(),
+            sender_key: recipient.key.clone(),
+            sender_recovery_key: recipient.recovery_key.clone(),
+            changes: Vec::new(),
+            memo: Vec::new(),
+            fee: 0,
+            checked_at: 100,
+            sender_until: 1000,
+            sender_directory: recipient.directory,
+            sender_arrangement: recipient.arrangement,
+            sender_receiving_policy: recipient.receiving_policy,
+            sender_recovery_locator: recipient.recovery_locator,
+            completion_reserve: 32768,
+        };
+        let intent = IntentData {
+            id: native,
+            original: None,
+            snapshot: CursorData {
+                height: 6,
+                state_hash: [10; 32],
+            },
+            anchor: [11; 32],
+            inputs: Vec::new(),
+            receiver: request.intent_commitment().unwrap().to_vec(),
+            amount: 1,
+            change: 0,
+            change_index: None,
+            sequence: 1,
+            witnesses: Vec::new(),
+            selection_hash: [13; 32],
+        };
+        let dispatch = ProofDispatch {
+            domain: PROOF_DISPATCH_DOMAIN.into(),
+            command,
+            native_command: native,
+        };
+        // Preserve the exact original preparation encoding, independent of the
+        // new snapshot entry point: wallet, four context IDs, and retained rows.
+        let mut h = Sha256::new();
+        h.update(b"CEC-NAM-OWNER-RECOVERY-RETAINED-PREPARATION-v1");
+        h.update(
+            encode(&(
+                wallet,
+                (
+                    expected.network,
+                    expected.config,
+                    expected.profile,
+                    expected.genesis,
+                ),
+                &operation,
+                &request,
+                &intent,
+                &dispatch,
+            ))
+            .unwrap()
+            .as_slice(),
+        );
+        consumed.grant.binding.preparation = h.finalize().into();
+        let metadata = Metadata {
+            schema: DOMAIN.into(),
+            seed: [0; 32],
+            network: expected.network,
+            profile: expected.profile,
+            binding: Some(BindingData {
+                config: expected.config,
+                genesis: expected.genesis,
+                fee: 0,
+            }),
+            recovery_v2: true,
+            next_receiver: [0; 11],
+            next_change: [0; 11],
+            seed_only_guard: true,
+            contradiction_guard: false,
+            contradiction: None,
+            observed_floor: None,
+            private_floor: None,
+            operation_count: 0,
+            receipt_count: 0,
+            event_count: 0,
+            intent_count: 1,
+            resolution_cursor: 0,
+            public_scan_count: 0,
+            swap_scan_count: 0,
+            swap_credit_objects: 0,
+            swap_credit_heads: 0,
+            swap_count: 0,
+            native_control_count: 0,
+            native_control_objects: 0,
+            native_control_heads: 0,
+            native_control_counts: [0; 4],
+            active_ordinary: 0,
+            active_recovery: 0,
+            admission: Admission {
+                ordinary_active: 4,
+                recovery_reserve: 2,
+            },
+            completion: CompletionBudget::default(),
+        };
+        let mut rows = vec![
+            (
+                key(b"p/nam-send-request/", &native),
+                encode(&request).unwrap().to_vec(),
+            ),
+            (
+                key(b"p/intent/", &native),
+                encode(&intent).unwrap().to_vec(),
+            ),
+            (
+                supply_sequence_key(&approval).unwrap(),
+                encode(&native).unwrap().to_vec(),
+            ),
+        ];
+        fn workflow_row<T: Serialize>(
+            rows: &mut Vec<(Vec<u8>, Vec<u8>)>,
+            current: CurrentIndexKey,
+            value: &T,
+        ) {
+            let raw = encode(value).unwrap().to_vec();
+            rows.push((retained_key(value).unwrap(), raw.clone()));
+            rows.push((current.as_bytes().to_vec(), raw));
+        }
+        workflow_row(
+            &mut rows,
+            command_key(OPERATION, &command).unwrap(),
+            &operation,
+        );
+        workflow_row(&mut rows, current_key(NATIVE, &native).unwrap(), &command);
+        workflow_row(
+            &mut rows,
+            current_key(PROOF_DISPATCH, &native).unwrap(),
+            &dispatch,
+        );
+        workflow_row(
+            &mut rows,
+            current_key(OWNER_RECOVERY, &native).unwrap(),
+            &consumed,
+        );
+        let context_hash = Sha256::digest(serde_json::to_vec(&expected).unwrap()).into();
+        let (directory, engine) = indexed_store::tests::workflow_audit_snapshot(
+            encode(&metadata).unwrap().to_vec(),
+            wallet,
+            context_hash,
+            rows,
+        );
+        let mut store = WalletStore {
+            engine,
+            metadata,
+            committed_metadata: None,
+            committed_generation: 0,
+            final_operation_failure: None,
+            intent_reservation_failure: None,
+        };
+        let before = store.engine.count();
+        assert!(matches!(
+            store.joint_head(),
+            Err(WalletError::NotSynchronized)
+        ));
+        store.audit_pndr_workflow_data(&expected, wallet).unwrap();
+        assert!(matches!(
+            store.audit_pndr_workflow(),
+            Err(WalletError::NotSynchronized)
+        ));
+        assert!(matches!(
+            store.audit_pndr_workflow_data(&expected, [99; 32]),
+            Err(WalletError::Artifact)
+        ));
+        for field in 0..4 {
+            let mut changed = expected.clone();
+            match field {
+                0 => changed.network[0] ^= 1,
+                1 => changed.config[0] ^= 1,
+                2 => changed.profile[0] ^= 1,
+                _ => changed.genesis[0] ^= 1,
+            }
+            assert!(matches!(
+                store.audit_pndr_workflow_data(&changed, wallet),
+                Err(WalletError::Network)
+            ));
+        }
+        assert!(matches!(
+            store.pndr_owner_recovery_check_unconsumed(&consumed.grant),
+            Err(WalletError::NotSynchronized)
+        ));
+        assert_eq!(store.engine.count(), before);
+        assert!(
+            store
+                .owner_recovery_consumed_data(&native, &expected, wallet)
+                .unwrap()
+                .as_ref()
+                == Some(&consumed)
+        );
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
     fn recovery_record() -> OwnerRecoveryConsumed {
         OwnerRecoveryConsumed {
             domain: OWNER_RECOVERY_DOMAIN.into(),

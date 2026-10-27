@@ -647,6 +647,17 @@ def select_owner_authorized_mint_c_recovery_attempt(args):
     native = Path(runtime['native_directory'])
     need(native == ROOT/'native' and native.resolve(strict=True) == native,
          'OWNER_AUTHORIZED_RECOVERY_ORIGINAL_NATIVE_REQUIRED')
+    correction = None
+    if args.owner_recovery_artifact_correction is not None:
+        correction_path = args.owner_recovery_artifact_correction
+        need(correction_path == ROOT/'owner-authorized-recovery-artifact-correction-2.json',
+             'EXACT_OWNER_RECOVERY_ARTIFACT_CORRECTION_PATH_REQUIRED')
+        info = correction_path.lstat()
+        need(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+             and info.st_mode & 0o777 == 0o600 and info.st_nlink == 1 and 0 < info.st_size <= 65536,
+             'BOUNDED_PRIVATE_OWNER_RECOVERY_ARTIFACT_CORRECTION_REQUIRED')
+        correction = read(correction_path)
+        need(isinstance(correction, dict), 'OWNER_RECOVERY_ARTIFACT_CORRECTION_OBJECT_REQUIRED')
     context = {'schema': 'cec-nam-owner-authorized-mint-c-recovery-attempt-v1',
                'boot_id': Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
                'command': command, 'request_sha256': request_sha256,
@@ -657,7 +668,8 @@ def select_owner_authorized_mint_c_recovery_attempt(args):
                'owner_build_id': ('db3025f55de9aba3add329235639199ace051979ea2266b22381edb3f7a28033'
                                   if args.owner_recovery_artifact_correction is not None else args.owner_build),
                'provider_build_id': args.provider_daemon_build,
-               'archive_verifier_build_id': args.archive_verifier_build}
+               'archive_verifier_build_id': (correction.get('archive_verifier_build_id')
+                                             if correction is not None else args.archive_verifier_build)}
     path = ROOT/'owner-authorized-recovery-attempt.json'
     if args.owner_recovery_artifact_correction is not None:
         need(path.is_file(), 'ARTIFACT_CORRECTION_REQUIRES_ORIGINAL_ATTEMPT')
@@ -687,27 +699,26 @@ def select_owner_authorized_mint_c_recovery_attempt(args):
          and 0 <= record['issued_monotonic_ns'] <= time.monotonic_ns() < record['deadline_monotonic_ns'],
          'OWNER_AUTHORIZED_ATTEMPT_CONTEXT_OR_ORIGINAL_DEADLINE_REFUSED')
     if args.owner_recovery_artifact_correction is not None:
-        correction_path = args.owner_recovery_artifact_correction
-        need(correction_path == ROOT/'owner-authorized-recovery-artifact-correction.json',
-             'EXACT_OWNER_RECOVERY_ARTIFACT_CORRECTION_PATH_REQUIRED')
-        info = correction_path.lstat()
-        need(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
-             and info.st_mode & 0o777 == 0o600 and info.st_nlink == 1 and 0 < info.st_size <= 65536,
-             'BOUNDED_PRIVATE_OWNER_RECOVERY_ARTIFACT_CORRECTION_REQUIRED')
         expected = {'schema': 'cec-nam-owner-authorized-mint-c-recovery-artifact-correction-v1',
                     'original_attempt_sha256': sha(path),
+                    'predecessor_artifact_correction_sha256': sha(ROOT/'owner-authorized-recovery-artifact-correction.json'),
                     'original_owner_build_id': record['owner_build_id'],
                     'corrected_owner_build_id': args.owner_build,
+                    'corrected_archive_verifier_build_id': args.archive_verifier_build,
                     'primary_verifier_sha256': runtime['roles']['verifier']['sha256_hex'],
-                    'supplemental_verifier_sha256': 'f0df82e18578f5166ac54d42254b588c3b8257bb3f21852ba48a9648e27fd33c'}
+                    'supplemental_verifier_sha256': correction.get('supplemental_verifier_sha256')}
         expected.update({name: record[name] for name in ['provider_build_id', 'archive_verifier_build_id',
                         'decision_sha256', 'evidence_sha256', 'runtime_sha256', 'manifest_sha256',
                         'boot_id', 'issued_monotonic_ns', 'deadline_monotonic_ns', 'proof_seconds', 'attempt_seconds']})
-        need(expected['original_attempt_sha256'] == '07c78cf1dc4671399d7bccdbcb3d14f0fcfad61f2799f84be9fcbfa866ba3c53'
+        need(expected['predecessor_artifact_correction_sha256'] == 'be11e30ba26b7b0e26229e76855ce233308a8bd40563a5165f206a56de69e93b'
+             and expected['original_attempt_sha256'] == '07c78cf1dc4671399d7bccdbcb3d14f0fcfad61f2799f84be9fcbfa866ba3c53'
              and args.owner_build != record['owner_build_id']
              and args.provider_daemon_build == '55367635ca3cc782cbcc402a448b45a70a956bae22d12fceb478e89e534cc38c'
-             and args.archive_verifier_build == '92fb2fb1c8fccf189ae621d37f5502ec1a89b9136c21a7e2f82e845e91b142de'
-             and read(correction_path) == expected,
+             and record['archive_verifier_build_id'] == '92fb2fb1c8fccf189ae621d37f5502ec1a89b9136c21a7e2f82e845e91b142de'
+             and args.archive_verifier_build != record['archive_verifier_build_id']
+             and isinstance(expected['supplemental_verifier_sha256'], str)
+             and re.fullmatch('[0-9a-f]{64}', expected['supplemental_verifier_sha256']) is not None
+             and correction == expected,
              'OWNER_RECOVERY_EXACT_ARTIFACT_CORRECTION_CONTEXT_REQUIRED')
     return record
 
@@ -816,7 +827,8 @@ class Journey:
         self.roles = select_archive_verifier(self.runtime, initial_roles, archive_verifier_build)
         if owner_recovery_artifact_correction is not None:
             correction = read(owner_recovery_artifact_correction)
-            need(self.roles['supplemental_verifier']['sha256_hex'] == correction['supplemental_verifier_sha256']
+            need(archive_verifier_build == correction['corrected_archive_verifier_build_id']
+                 and self.roles['supplemental_verifier']['sha256_hex'] == correction['supplemental_verifier_sha256']
                  and self.roles['verifier'] == self.runtime['roles']['verifier'],
                  'RECOVERY_BOTH_ACTUAL_VERIFIER_PINS_REQUIRED')
         self.current_discovery_selection = select_current_discovery(self.runtime, self.roles, current_discovery_build)
@@ -1356,7 +1368,7 @@ def main():
          'ARCHIVE_VERIFIER_SELECTION_REQUIRES_EXACT_FRESH_RETAINED_CONTINUATION')
     need(args.owner_recovery_artifact_correction is None or (args.owner_authorized_mint_c_recovery
          and args.action == 'resume' and ROOT == FRESH_SUPPLY_ROOT
-         and args.owner_recovery_artifact_correction == ROOT/'owner-authorized-recovery-artifact-correction.json'),
+         and args.owner_recovery_artifact_correction == ROOT/'owner-authorized-recovery-artifact-correction-2.json'),
          'EXPLICIT_EXACT_RECOVERY_ARTIFACT_CORRECTION_REQUIRED')
     # This explicit owner choice is required on every invocation; an existing
     # attempt record alone never selects recovery or grants another execution.

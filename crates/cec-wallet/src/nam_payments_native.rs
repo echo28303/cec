@@ -3105,7 +3105,22 @@ impl Run {
                 && now < u128::from(end),
             "OWNER_RECOVERY_EXACT_ABSOLUTE_ATTEMPT",
         )?;
-        let verifier_build = attempt["archive_verifier_build_id"]
+        let correction_path = std::env::var_os("CEC_NAM_OWNER_RECOVERY_ARTIFACT_CORRECTION")
+            .map(PathBuf::from)
+            .ok_or("OWNER_RECOVERY_EXPLICIT_PRECONSUMPTION_CORRECTION")?;
+        need(
+            correction_path
+                == self
+                    .root
+                    .join("owner-authorized-recovery-artifact-correction-2.json"),
+            "OWNER_RECOVERY_CORRECTION_PATH",
+        )?;
+        let correction_raw = read(&correction_path, 65536)?;
+        let correction: Value = ck(
+            serde_json::from_slice(&correction_raw),
+            "OWNER_RECOVERY_CORRECTION",
+        )?;
+        let verifier_build = correction["corrected_archive_verifier_build_id"]
             .as_str()
             .ok_or("OWNER_RECOVERY_VERIFIER_BUILD")?;
         hash(verifier_build)?;
@@ -3120,25 +3135,18 @@ impl Run {
                     != self.input["roles"]["verifier"]["sha256_hex"],
             "OWNER_RECOVERY_CURRENT_WORKFLOW_AUDITOR",
         )?;
-        let correction_path = std::env::var_os("CEC_NAM_OWNER_RECOVERY_ARTIFACT_CORRECTION")
-            .map(PathBuf::from)
-            .ok_or("OWNER_RECOVERY_EXPLICIT_PRECONSUMPTION_CORRECTION")?;
-        need(
-            correction_path
-                == self
-                    .root
-                    .join("owner-authorized-recovery-artifact-correction.json"),
-            "OWNER_RECOVERY_CORRECTION_PATH",
-        )?;
-        let correction_raw = read(&correction_path, 65536)?;
-        let correction: Value = ck(
-            serde_json::from_slice(&correction_raw),
-            "OWNER_RECOVERY_CORRECTION",
-        )?;
         let attempt_sha = hex::encode(Sha256::digest(&attempt_raw));
         need(
             attempt_sha == "07c78cf1dc4671399d7bccdbcb3d14f0fcfad61f2799f84be9fcbfa866ba3c53"
-                && correction.as_object().is_some_and(|v| v.len() == 17)
+                && correction.as_object().is_some_and(|v| v.len() == 19)
+                && correction["predecessor_artifact_correction_sha256"]
+                    == "be11e30ba26b7b0e26229e76855ce233308a8bd40563a5165f206a56de69e93b"
+                && hex::encode(Sha256::digest(read(
+                    &self
+                        .root
+                        .join("owner-authorized-recovery-artifact-correction.json"),
+                    65536,
+                )?)) == "be11e30ba26b7b0e26229e76855ce233308a8bd40563a5165f206a56de69e93b"
                 && correction["schema"]
                     == "cec-nam-owner-authorized-mint-c-recovery-artifact-correction-v1"
                 && correction["original_attempt_sha256"] == attempt_sha
@@ -3148,6 +3156,8 @@ impl Run {
                 && correction["corrected_owner_build_id"] != correction["original_owner_build_id"]
                 && correction["provider_build_id"] == attempt["provider_build_id"]
                 && correction["archive_verifier_build_id"] == attempt["archive_verifier_build_id"]
+                && correction["corrected_archive_verifier_build_id"]
+                    != correction["archive_verifier_build_id"]
                 && correction["primary_verifier_sha256"] == self.roles["verifier"]["sha256_hex"]
                 && correction["supplemental_verifier_sha256"]
                     == self.roles["supplemental_verifier"]["sha256_hex"]
@@ -3228,6 +3238,36 @@ impl Run {
             owner.view.height() == target,
             "OWNER_RECOVERY_AUTHENTICATED_HEIGHT",
         )?;
+        let previously_prepared: OwnerAuthorizedProofRecovery = ck(
+            serde_json::from_slice(&read(
+                &self.root.join("owner-authorized-recovery-grant.json"),
+                65536,
+            )?),
+            "OWNER_RECOVERY_PRIOR_UNCONSUMED_PREPARATION",
+        )?;
+        need(
+            previously_prepared.request_sha256 == hash(REQUEST)?
+                && previously_prepared.owner_decision_sha256 == hash(DECISION)?
+                && previously_prepared.recovery_actor_sha256
+                    == hash("ecb972ca447c53faba9f60f01aae076b9ac512fb5ea79e707d3b51bcf67f6dc2")?,
+            "OWNER_RECOVERY_EXACT_PRIOR_PRECONSUMPTION_FAILURE",
+        )?;
+        ck(
+            owner
+                .wallet
+                .store
+                .pndr_owner_recovery_check_unconsumed(&previously_prepared),
+            "OWNER_RECOVERY_AUTHENTICATED_UNCHANGED_HEAD_AND_UNCONSUMED_DISPOSITION",
+        )?;
+        save(
+            &self
+                .root
+                .join("owner-authorized-recovery-preconsumption-readback.json"),
+            &json!({
+                "binding":previously_prepared.binding,"consumed_record_present":false,
+                "authenticated_height":owner.view.height(),"scope":"normal published open, exact original selected head/preparation and explicit absence; no permit or mutation"
+            }),
+        )?;
         let command: [u8; 16] = ck(
             ck(hex::decode(COMMAND), "OWNER_RECOVERY_COMMAND")?.try_into(),
             "OWNER_RECOVERY_COMMAND_LENGTH",
@@ -3260,6 +3300,13 @@ impl Run {
             "captures/supply-recover-2/stdout",
             "captures/supply-recover-2/stderr",
             "captures/supply-recover-2/wait.json",
+            "execution-outcome-2.json",
+            "captures/supply-recover-2-02/process.json",
+            "captures/supply-recover-2-02/stdout",
+            "captures/supply-recover-2-02/stderr",
+            "captures/supply-recover-2-02/wait.json",
+            "owner-authorized-recovery-grant.json",
+            "owner-authorized-recovery-preconsumption-readback.json",
         ] {
             evidence_hash.update(Sha256::digest(read(
                 &self.root.join(name),
@@ -3280,7 +3327,9 @@ impl Run {
             recovery_actor_sha256: hash(&actual.sha256_hex)?,
         };
         save(
-            &self.root.join("owner-authorized-recovery-grant.json"),
+            &self
+                .root
+                .join("owner-authorized-recovery-grant-correction-2.json"),
             &grant,
         )?;
         Ok(grant)
@@ -3671,7 +3720,9 @@ impl Run {
         if stage == 2 && suffix == "inspect" && self.root == Path::new(FRESH_SUPPLY_ROOT) {
             let grant: OwnerAuthorizedProofRecovery = ck(
                 serde_json::from_slice(&read(
-                    &self.root.join("owner-authorized-recovery-grant.json"),
+                    &self
+                        .root
+                        .join("owner-authorized-recovery-grant-correction-2.json"),
                     65536,
                 )?),
                 "OWNER_RECOVERY_REOPEN_GRANT",

@@ -994,7 +994,7 @@ impl WalletStore {
         #[cfg(feature = "pndr-send-candidate")]
         store.audit_pndr_contacts()?;
         #[cfg(feature = "pndr-send-candidate")]
-        store.audit_pndr_workflow()?;
+        store.audit_pndr_workflow_data(expected, wallet)?;
         crate::runtime_backend::audit_pndr_runtime_data(&mut store, wallet)?;
         Ok(store.engine)
     }
