@@ -1204,6 +1204,7 @@ class Journey:
                  and replay['registry_records_sha256_hex'] == result['supplies']['records_sha256'],
                  'SUPPLY_SIGNED_FULL_REPLAY_EXACT_FINAL_RECONCILIATION')
             exact(ROOT/'supply-final-replay.json', encoded(replay))
+            need(self.clock_error is None, self.clock_error or 'CLOCK_FAILURE')
             complete = True
         except Exception as problem:
             error = str(problem)
@@ -1222,10 +1223,12 @@ class Journey:
             self.stop_clock.set()
             if self.clock_thread is not None:
                 self.clock_thread.join(3)
-            save(outcome_path, {'success': complete and not cleanup and not native_running,
+            clock_stopped = self.clock_thread is None or not self.clock_thread.is_alive()
+            save(outcome_path, {'success': complete and not cleanup and not native_running
+                                           and self.clock_error is None and clock_stopped,
                  'work_success': complete, 'primary_error': error, 'native_stopped': not native_running,
                  'owned_stop': stopped, 'cleanup_errors': cleanup,
-                 'clock_thread_stopped': self.clock_thread is None or not self.clock_thread.is_alive(),
+                 'clock_thread_stopped': clock_stopped,
                  'clock_failure': self.clock_error})
 
     def execute(self, resume=False):
@@ -1304,6 +1307,7 @@ class Journey:
             self.phase_unless_complete('accounting', 'result.json', second)
             self.capture.call('native-replay', [self.run.binary('generator'), '__replay_identity',
                                                self.native_directory, ROOT/'history', str(second)], env, 180)
+            need(self.clock_error is None, self.clock_error or 'CLOCK_FAILURE')
             work = True
         except Exception as problem:
             error = str(problem)
@@ -1323,10 +1327,12 @@ class Journey:
             self.stop_clock.set()
             if self.clock_thread is not None:
                 self.clock_thread.join(3)
-            save(outcome_path, {'success': work and not cleanup and native_stop == 'STOPPED',
+            clock_stopped = self.clock_thread is None or not self.clock_thread.is_alive()
+            save(outcome_path, {'success': work and not cleanup and native_stop == 'STOPPED'
+                                           and self.clock_error is None and clock_stopped,
                  'work_success': work, 'primary_error': error, 'native_stop': native_stop,
                  'native_start_attempted': native_start, 'owned_stop': stopped, 'cleanup_errors': cleanup,
-                 'clock_thread_stopped': self.clock_thread is None or not self.clock_thread.is_alive(),
+                 'clock_thread_stopped': clock_stopped,
                  'clock_failure': self.clock_error})
 
 
