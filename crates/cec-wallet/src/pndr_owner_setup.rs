@@ -1120,7 +1120,8 @@ pub fn protect_wallet(
         &original,
         &enrollment,
     )?;
-    retain(&root.join("protection-context"), &protection_context)?;
+    retain(&root.join("protection-context"), &protection_context)
+        .inspect_err(|error| eprintln!("PNDR_SETUP_PROTECT stage=CONTEXT class={error}"))?;
     let endpoint = settings.endpoint_root.clone();
     let required_until = settings.required_until;
     let services = PndrOwnerServices::new(
@@ -1142,10 +1143,18 @@ pub fn protect_wallet(
             sender_key_cipher: settings.sender_key_cipher.path,
             discovery_original: settings.discovery_original.path,
             discovery_key_cipher: settings.discovery_key_cipher.path,
-            archive_worker: mapped(settings.archive_worker.worker())?,
-            archive_verifier: mapped(settings.archive_verifier.worker())?,
-            envelope_worker: mapped(settings.envelope_worker.worker())?,
-            provider_worker: mapped(settings.provider_worker.worker())?,
+            archive_worker: mapped(settings.archive_worker.worker()).inspect_err(|error| {
+                eprintln!("PNDR_SETUP_PROTECT stage=ARCHIVE_WORKER_PIN class={error}")
+            })?,
+            archive_verifier: mapped(settings.archive_verifier.worker()).inspect_err(|error| {
+                eprintln!("PNDR_SETUP_PROTECT stage=ARCHIVE_VERIFIER_PIN class={error}")
+            })?,
+            envelope_worker: mapped(settings.envelope_worker.worker()).inspect_err(|error| {
+                eprintln!("PNDR_SETUP_PROTECT stage=ENVELOPE_WORKER_PIN class={error}")
+            })?,
+            provider_worker: mapped(settings.provider_worker.worker()).inspect_err(|error| {
+                eprintln!("PNDR_SETUP_PROTECT stage=PROVIDER_WORKER_PIN class={error}")
+            })?,
             directory_floor: settings.current_discovery_worker.as_ref().map(|_| {
                 root.join("keyring")
                     .join(crate::pndr_owner_replacement::DIRECTORY_FLOOR)
@@ -1166,8 +1175,11 @@ pub fn protect_wallet(
             required_until,
         },
         env.genesis.clone(),
-    )?;
-    let now = services.trusted_now()?;
+    )
+    .inspect_err(|error| eprintln!("PNDR_SETUP_PROTECT stage=SERVICES_NEW class={error}"))?;
+    let now = services
+        .trusted_now()
+        .inspect_err(|error| eprintln!("PNDR_SETUP_PROTECT stage=CLOCK class={error}"))?;
     mapped(protection::check_enrollment_protection(
         &endpoint.join("c.sock"),
         &enrollment,
@@ -1175,7 +1187,8 @@ pub fn protect_wallet(
         required_until,
         &outgoing_receive,
         &change,
-    ))?;
+    ))
+    .inspect_err(|error| eprintln!("PNDR_SETUP_PROTECT stage=OUTGOING_PROTECTION class={error}"))?;
     mapped(protection::check_enrollment_protection_at(
         &endpoint.join("c.sock"),
         &receive_enrollment,
@@ -1184,8 +1197,13 @@ pub fn protect_wallet(
         &receive,
         &change,
         44,
-    ))?;
-    let authority = services.connect()?;
+    ))
+    .inspect_err(|error| {
+        eprintln!("PNDR_SETUP_PROTECT stage=OWN_RECEIVE_PROTECTION class={error}")
+    })?;
+    let authority = services
+        .connect()
+        .inspect_err(|error| eprintln!("PNDR_SETUP_PROTECT stage=CONNECT class={error}"))?;
     let indexed = root.join("wallet/indexed-objects-v2");
     let keyring = root.join("keyring");
     let c = env.genesis.ledger().context();
@@ -1204,28 +1222,42 @@ pub fn protect_wallet(
         context,
         identity,
         authority.clone(),
-    ))?;
-    let store = WalletStore::open_joint(&indexed, head)?;
+    ))
+    .inspect_err(|error| eprintln!("PNDR_SETUP_PROTECT stage=OPEN_HEAD class={error}"))?;
+    let store = WalletStore::open_joint(&indexed, head)
+        .inspect_err(|error| eprintln!("PNDR_SETUP_PROTECT stage=OPEN_STORE class={error}"))?;
     let mut view = mapped(VerifiedIncremental::restore(
         &env.genesis,
         store.joint_head()?,
         &root.join("public-pages"),
-    ))?;
+    ))
+    .inspect_err(|error| eprintln!("PNDR_SETUP_PROTECT stage=RESTORE_VIEW class={error}"))?;
     let mut wallet = WalletV2::from_store(store);
     if !wallet.store.joint_head()?.requires_publication_archive() {
-        services.bootstrap(&mut wallet, &mut view)?;
+        services
+            .bootstrap(&mut wallet, &mut view)
+            .inspect_err(|error| eprintln!("PNDR_SETUP_PROTECT stage=BOOTSTRAP class={error}"))?;
     }
-    wallet.store.check_native_writable()?;
+    wallet
+        .store
+        .check_native_writable()
+        .inspect_err(|error| eprintln!("PNDR_SETUP_PROTECT stage=WRITER class={error}"))?;
     if pndr_recovery::joint_enrollment(&mut wallet.store)?.0 != original.0 {
         return Err(WalletError::Network);
     }
     let seed = wallet.store.seed_copy()?;
-    let recovery = archive.recovery_public_key(&original, &backend, root)?;
+    let recovery = archive
+        .recovery_public_key(&original, &backend, root)
+        .inspect_err(|error| eprintln!("PNDR_SETUP_PROTECT stage=RECOVERY_KEY class={error}"))?;
     for (index, (cipher, refs)) in [(&receive, recv_refs), (&change, change_refs)]
         .into_iter()
         .enumerate()
     {
-        let key = archive.recover_delivery_key(&original, &backend, cipher, root)?;
+        let key = archive
+            .recover_delivery_key(&original, &backend, cipher, root)
+            .inspect_err(|error| {
+                eprintln!("PNDR_SETUP_PROTECT stage=DELIVERY_KEY class={error}")
+            })?;
         let name = if index == 0 {
             "receive-bundle"
         } else {

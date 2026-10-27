@@ -1160,7 +1160,6 @@ pub(crate) fn coordinator_request_for_capacity(
     body: &[u8],
     capacity: Capacity,
 ) -> Result<Vec<u8>> {
-    use std::os::unix::net::UnixStream;
     if matches!(op, 40..=42)
         && (capacity != Capacity::S28LocalV1
             || match op {
@@ -1209,10 +1208,12 @@ pub(crate) fn coordinator_request_for_capacity(
         || capacity == Capacity::S28LocalV1 && matches!(op, 43 | 45 | 46)
     {
         let budget = coordinator_remaining_budget(timeout)?;
-        let stream = UnixStream::connect(endpoint).map_err(|_| Error::Authority)?;
+        let stream = cec_abci::pndr_transport::connect_owner_nonblocking(endpoint)
+            .map_err(|_| Error::Authority)?;
         coordinator_exchange_with_deadline(stream, op, body, capacity, budget, true)
     } else {
-        let stream = UnixStream::connect(endpoint).map_err(|_| Error::Authority)?;
+        let stream = cec_abci::pndr_transport::connect_owner_nonblocking(endpoint)
+            .map_err(|_| Error::Authority)?;
         coordinator_exchange(stream, op, body, capacity, timeout)
     }
 }
@@ -2220,6 +2221,87 @@ mod evidence_wire_tests {
             Err(Error::Domain)
         );
     }
+    #[test]
+    fn actual_long_coordinator_endpoint_covers_protection_and_route_requests() {
+        use std::{
+            io::{Read, Write},
+            os::unix::{
+                fs::{DirBuilderExt, PermissionsExt},
+                net::UnixListener,
+            },
+        };
+        let root = crate::tests::scratch();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let parent = root.join(format!("coordinator-parent-{}", "x".repeat(100)));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&parent)
+            .unwrap();
+        let endpoint = parent.join("c.sock");
+        assert!(endpoint.as_os_str().as_encoded_bytes().len() > 108);
+        let selected = cec_core::local_socket::PinnedSocketPath::new(&endpoint).unwrap();
+        let listener = UnixListener::bind(selected.kernel_path()).unwrap();
+        selected.check_current().unwrap();
+        std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let route = [7; 32];
+        let mut routed = route.to_vec();
+        routed.push(35);
+        routed.extend(b"component");
+        let expected = vec![
+            (21, b"component".to_vec()),
+            (44, b"component".to_vec()),
+            (45, routed),
+        ];
+        let server = std::thread::spawn(move || {
+            for (op, body) in expected {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                    .unwrap();
+                let mut request = Vec::new();
+                stream.read_to_end(&mut request).unwrap();
+                let mut expected = b"PNDR-NATIVE-COORD-v1\n".to_vec();
+                expected.push(op);
+                expected.extend((body.len() as u64).to_be_bytes());
+                expected.extend(body);
+                assert_eq!(request, expected);
+                stream.write_all(b"PNDR-NATIVE-COORD-RESULT-v1\n").unwrap();
+                stream.write_all(&[0]).unwrap();
+                stream.write_all(&2u64.to_be_bytes()).unwrap();
+                stream.write_all(b"OK").unwrap();
+                stream.shutdown(std::net::Shutdown::Write).unwrap();
+            }
+        });
+        for op in [21, 44] {
+            assert_eq!(
+                coordinator_request_for_capacity(&endpoint, op, b"component", Capacity::Legacy)
+                    .unwrap(),
+                b"OK"
+            );
+        }
+        assert_eq!(
+            coordinator_route_request(
+                &endpoint,
+                route,
+                [0; 32],
+                35,
+                b"component",
+                Capacity::Legacy
+            )
+            .unwrap(),
+            b"OK"
+        );
+        server.join().unwrap();
+        std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert_eq!(
+            coordinator_request_for_capacity(&endpoint, 21, b"component", Capacity::Legacy),
+            Err(Error::Authority)
+        );
+        selected.check_current().unwrap();
+        drop(selected);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn coordinator_socket_budget_preserves_legacy_and_bounds_extended_evidence() {
         use std::{
