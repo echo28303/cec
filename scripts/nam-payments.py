@@ -287,10 +287,13 @@ class Capture:
         return rows
 
 
-def phase(capture, roles, name, height=1):
+def phase(capture, roles, name, height=1, current_discovery_selection=None):
     env = {**os.environ, 'RAYON_NUM_THREADS': '4', 'RUST_TEST_THREADS': '1',
            'CEC_NAM_PAYMENTS_PHASE': name, 'CEC_NAM_PAYMENTS_HEIGHT': str(height),
            'CEC_NAM_PAYMENTS_ROOT': str(ROOT)}
+    env.pop('CEC_NAM_CURRENT_DISCOVERY_SELECTION', None)
+    if current_discovery_selection is not None:
+        env['CEC_NAM_CURRENT_DISCOVERY_SELECTION'] = str(current_discovery_selection)
     if name == 'contacts':
         env['CEC_NAM_PAYMENTS_CONTACT_TRACE'] = '1'
     folder = capture.call(name, [roles['wallet_test']['path'], SELECTOR, '--ignored',
@@ -439,7 +442,10 @@ def select_current_discovery(runtime, roles, build_id=None):
              'CURRENT_DISCOVERY_SELECTION_SCHEMA')
         if build_id is None:
             build_id = previous.get('discovery_build_id')
-        need(build_id == previous.get('discovery_build_id'), 'RETAINED_CURRENT_DISCOVERY_SELECTION_CHANGED')
+        if build_id != previous.get('discovery_build_id'):
+            # An explicit code repair gets its own immutable record. The
+            # original fixed selection remains retained and stays the default.
+            path = ROOT/f'current-discovery-selection-{build_id}.json'
     if build_id is None:
         return
     need(ROOT == SUPPLY_ROOT and isinstance(build_id, str) and len(build_id) == 64
@@ -461,6 +467,7 @@ def select_current_discovery(runtime, roles, build_id=None):
     worker = {'path': str(store.object(row['sha256'])), 'sha256_hex': row['sha256']}
     exact(path, encoded({'schema': 'cec-nam-current-discovery-selection-v1',
                         'discovery_build_id': build_id, **bindings, 'current_discovery': worker}))
+    return path if path.name != 'current-discovery-selection.json' else None
 
 
 def prepare(args):
@@ -558,7 +565,7 @@ class Journey:
         self.runtime = read(ROOT/'runtime.json')
         initial_roles = select_pre_enrollment_workers(self.runtime, select_owner(self.runtime, owner_build), pre_enrollment_build)
         self.roles = initial_roles
-        select_current_discovery(self.runtime, self.roles, current_discovery_build)
+        self.current_discovery_selection = select_current_discovery(self.runtime, self.roles, current_discovery_build)
         effective_runtime = self.runtime
         if (ROOT/'pre-enrollment-worker-selection.json').exists():
             effective_runtime = {**self.runtime, 'coordinator': initial_roles['provider']}
@@ -693,14 +700,14 @@ class Journey:
 
     def phase_unless_complete(self, name, marker, height=1):
         if not (ROOT/marker).exists():
-            phase(self.capture, self.roles, name, height)
+            phase(self.capture, self.roles, name, height, self.current_discovery_selection)
 
     def leg(self, payment, previous_height):
         submitted_path = ROOT/f'submitted-{payment}.json'
         if not submitted_path.exists():
             owner = ['alice', 'carol'][payment]
             continuation = (ROOT/f'operation-{payment}.json').exists()
-            phase(self.capture, self.roles, owner+('-continue' if continuation else '-send'), previous_height)
+            phase(self.capture, self.roles, owner+('-continue' if continuation else '-send'), previous_height, self.current_discovery_selection)
         self.inspect_retained(payment, previous_height)
         submitted = read(submitted_path)
         tx = submitted['transaction']
@@ -734,7 +741,7 @@ class Journey:
     def inspect_retained(self, payment, previous_height):
         if not all((ROOT/f'send-{payment}-{suffix}.json').exists()
                    for suffix in ['retained', 'reopen-retained']):
-            phase(self.capture, self.roles, ['alice-inspect', 'carol-inspect'][payment], previous_height)
+            phase(self.capture, self.roles, ['alice-inspect', 'carol-inspect'][payment], previous_height, self.current_discovery_selection)
 
     def receipt(self, name, height):
         self.phase_unless_complete(name, name+'-snapshot.json', height)
@@ -866,7 +873,7 @@ class Journey:
                     # with checkpoint production stopped, under original deadlines.
                     self.phase_unless_complete(f'supply-prepare-{stage}', f'supply-{stage}-prepared-retained.json', previous)
                     start(f'supply-native-start-{stage}')
-                    phase(self.capture, self.roles, f'supply-submit-{stage}', previous)
+                    phase(self.capture, self.roles, f'supply-submit-{stage}', previous, self.current_discovery_selection)
                     through = self.supply_settlement(stage)
                     stop(f'supply-native-pause-{stage}')
                 for owner in ['issuer', 'holder']:
@@ -1062,8 +1069,8 @@ def main():
         try:
             runtime = read(ROOT/'runtime.json')
             roles = select_pre_enrollment_workers(runtime, select_owner(runtime, args.owner_build), args.pre_enrollment_build)
-            select_current_discovery(runtime, roles, args.current_discovery_build)
-            phase(capture, roles, args.phase, args.height)
+            discovery_selection = select_current_discovery(runtime, roles, args.current_discovery_build)
+            phase(capture, roles, args.phase, args.height, discovery_selection)
         finally:
             capture.stop()
 

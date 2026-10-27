@@ -216,8 +216,20 @@ fn select_current_discovery_input(
     input: &mut Value,
     roles: &Value,
 ) -> Check {
-    let path = root.join("current-discovery-selection.json");
+    let explicit = std::env::var_os("CEC_NAM_CURRENT_DISCOVERY_SELECTION");
+    let path = explicit
+        .as_ref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("current-discovery-selection.json"));
+    need(
+        path.parent() == Some(root),
+        "CURRENT_DISCOVERY_SELECTION_PATH",
+    )?;
     if !path.exists() {
+        need(
+            explicit.is_none(),
+            "EXPLICIT_CURRENT_DISCOVERY_SELECTION_REQUIRED",
+        )?;
         return Ok(());
     }
     need(
@@ -228,6 +240,15 @@ fn select_current_discovery_input(
         serde_json::from_slice(&read(&path, 65536)?),
         "CURRENT_DISCOVERY_SELECTION",
     )?;
+    if explicit.is_some() {
+        need(
+            path == root.join(format!(
+                "current-discovery-selection-{}.json",
+                selected.discovery_build_id
+            )),
+            "EXACT_CURRENT_DISCOVERY_BUILD_SELECTION_PATH",
+        )?;
+    }
     need(
         selected.schema == "cec-nam-current-discovery-selection-v1"
             && hash(&selected.discovery_build_id).is_ok()
