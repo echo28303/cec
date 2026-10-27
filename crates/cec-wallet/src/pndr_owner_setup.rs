@@ -675,29 +675,41 @@ fn prepare_identity_locked(root: &Path) -> Result<()> {
 /// replacement wallet. The local carrier cannot satisfy an explicit Tor choice.
 pub fn create_wallet(request: &CreateWallet, env: &SetupEnvironment<'_>) -> Result<SetupStatus> {
     let _lock = lock(&request.directory)?;
-    check_setup_request(request, env, true)?;
+    check_setup_request(request, env, true)
+        .inspect_err(|error| eprintln!("PNDR_SETUP_CREATE stage=REQUEST class={error}"))?;
     if request.transport == TransportMode::Tor {
         return Err(WalletError::RecoveryGuarded);
     }
     if !absent(&request.directory.join("identity-ready"))? {
         return status_locked(&request.directory, request.transport, None);
     }
-    let worker = PinnedArchiveWorker::pin(&env.archive_worker.path, env.archive_worker.sha256)?;
-    if let Some(selected) = archive_selection(&request.directory)? {
+    let worker = PinnedArchiveWorker::pin(&env.archive_worker.path, env.archive_worker.sha256)
+        .inspect_err(|error| eprintln!("PNDR_SETUP_CREATE stage=PIN class={error}"))?;
+    if let Some(selected) = archive_selection(&request.directory)
+        .inspect_err(|error| eprintln!("PNDR_SETUP_CREATE stage=SELECTION_RECORD class={error}"))?
+    {
         if absent(&request.directory.join("recovery-backend"))? {
-            let current = pre_enrollment_wallet(request, env)?;
+            let current = pre_enrollment_wallet(request, env).inspect_err(|error| {
+                eprintln!("PNDR_SETUP_CREATE stage=PRE_ENROLLMENT_STATE class={error}")
+            })?;
             if current.original != selected.original
                 || current.head != selected.head
                 || current.generation != selected.generation
             {
+                eprintln!(
+                    "PNDR_SETUP_CREATE stage=SELECTED_HEAD class={}",
+                    WalletError::JournalRollback
+                );
                 return Err(WalletError::JournalRollback);
             }
         }
     }
     let root = &request.directory;
-    prepare_identity_locked(root)?;
+    prepare_identity_locked(root)
+        .inspect_err(|error| eprintln!("PNDR_SETUP_CREATE stage=PREPARE_IDENTITY class={error}"))?;
     let secrets_path = root.join("setup-secrets");
-    let secrets = read(&secrets_path, 224)?;
+    let secrets = read(&secrets_path, 224)
+        .inspect_err(|error| eprintln!("PNDR_SETUP_CREATE stage=READ_IDENTITY class={error}"))?;
     if secrets.len() != 224 {
         return Err(WalletError::RecoveryGuarded);
     }
@@ -723,17 +735,24 @@ pub fn create_wallet(request: &CreateWallet, env: &SetupEnvironment<'_>) -> Resu
             pages: &pages,
         },
         env.original_height,
-    )?;
+    )
+    .inspect_err(|error| eprintln!("PNDR_SETUP_CREATE stage=OPEN_OR_RESUME class={error}"))?;
     if wallet.store.seed_copy()?.as_slice() != &secrets[..32] {
         return Err(WalletError::RecoveryGuarded);
     }
-    let original = pndr_recovery::joint_enrollment(&mut wallet.store)?;
-    retain(&root.join("original"), &original.0)?;
+    let original = pndr_recovery::joint_enrollment(&mut wallet.store)
+        .inspect_err(|error| eprintln!("PNDR_SETUP_CREATE stage=ORIGINAL class={error}"))?;
+    retain(&root.join("original"), &original.0)
+        .inspect_err(|error| eprintln!("PNDR_SETUP_CREATE stage=RETAIN_ORIGINAL class={error}"))?;
     let backend = root.join("recovery-backend");
     if absent(&backend)? {
-        worker.enroll_original(&original, &backend, root)?;
+        worker
+            .enroll_original(&original, &backend, root)
+            .inspect_err(|error| eprintln!("PNDR_SETUP_CREATE stage=ENROLL class={error}"))?;
     }
-    worker.recovery_public_key(&original, &backend, root)?;
+    worker
+        .recovery_public_key(&original, &backend, root)
+        .inspect_err(|error| eprintln!("PNDR_SETUP_CREATE stage=VERIFY_BACKEND class={error}"))?;
     let c = env.genesis.ledger().context();
     for role in 1..=2u8 {
         let context = |purpose| {
