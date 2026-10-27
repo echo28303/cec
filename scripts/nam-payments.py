@@ -28,6 +28,7 @@ SUPPLY_ROOT = C / '.local/CEC-NAM/S08/integration-run-01'
 ROOT = MIXED_ROOT
 os.environ.setdefault('CEC_ARTIFACT_STORE', str(MAIN / '.local/artifact-store'))
 SELECTOR = 'nam_payments_native::native_two_payment_phase'
+_VALIDATED_BUILDS = {}
 os.umask(0o077)
 
 
@@ -330,6 +331,16 @@ def select_owner(runtime, build_id=None):
     return roles
 
 
+def validated_build_selection(store, build_id):
+    """Reuse this process's actual immutable Store.select result, never a saved flag."""
+    canonical = store.root.resolve(strict=True)
+    need(canonical == store.root, 'CANONICAL_VALIDATED_BUILD_STORE_REQUIRED')
+    key = (str(canonical), build_id)
+    if key not in _VALIDATED_BUILDS:
+        _VALIDATED_BUILDS[key] = store.select(build_id)
+    return _VALIDATED_BUILDS[key]
+
+
 def select_provider_daemon(runtime, build_id=None):
     """Select only the local daemon server, preserving every enrolled client pin."""
     if build_id is None:
@@ -339,7 +350,7 @@ def select_provider_daemon(runtime, build_id=None):
     artifact = module('nam_payments_daemon_artifacts', C/'scripts/cec_artifacts.py')
     store = artifact.Store()
     need(store.root == MAIN/'.local/artifact-store', 'CANONICAL_PROVIDER_DAEMON_STORE_REQUIRED')
-    selected, build = store.select(build_id)
+    selected, build = validated_build_selection(store, build_id)
     need(selected == build_id and set(build['roles']) == {'provider'},
          'EXACT_SINGLE_PROVIDER_DAEMON_ROLE_REQUIRED')
     bindings = {'original_runtime_sha256': sha(ROOT/'runtime.json'),
@@ -441,7 +452,7 @@ def select_current_discovery(runtime, roles, build_id=None):
     artifact = module('nam_payments_current_discovery_artifacts', C/'scripts/cec_artifacts.py')
     store = artifact.Store()
     need(store.root == MAIN/'.local/artifact-store', 'CANONICAL_CURRENT_DISCOVERY_STORE_REQUIRED')
-    selected, build = store.select(build_id)
+    selected, build = validated_build_selection(store, build_id)
     need(selected == build_id and set(build['roles']) == {'provider'}, 'EXACT_CURRENT_DISCOVERY_ROLE_REQUIRED')
     need(isinstance(build['provenance'], dict)
          and all(build['provenance'].get(name) == digest for name, digest in bindings.items()),
