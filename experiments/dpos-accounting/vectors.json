@@ -1,0 +1,126 @@
+{
+  "schema": "cec-dpos-s01-public-vectors-v1",
+  "status": "PUBLIC_SYNTHETIC_EXPECTATIONS_NOT_EXECUTION_EVIDENCE",
+  "number_encoding": "Integer decimal strings; exact rational objects with numerator/denominator strings. Never parse through float.",
+  "source": "reference/S00/SUMMARY.md, Proposed S01 handoff",
+  "native_contract": {
+    "precision": "0",
+    "genesis": "200000000000000",
+    "subsidy_per_paying_block": "4000000",
+    "paying_block_limit": "200000000",
+    "subsidy_limit": "800000000000000",
+    "lifetime_limit": "1000000000000000",
+    "u64_max": "18446744073709551615",
+    "u128_max": "340282366920938463463374607431768211455"
+  },
+  "cases": [
+    {
+      "id": "S01-A01",
+      "pool_ids": [
+        "A",
+        "B",
+        "C"
+      ],
+      "effective_powers": [
+        "1",
+        "1",
+        "1"
+      ],
+      "subsidy": "4000000",
+      "fee_holding": "1",
+      "separate_source_allocation": [
+        "1333335",
+        "1333333",
+        "1333333"
+      ],
+      "combined_source_allocation": [
+        "1333334",
+        "1333334",
+        "1333333"
+      ],
+      "allocation_policy": "OPEN: model one proposed rule; compare the alternative arithmetically.",
+      "commission_example": {
+        "backing": "100",
+        "old_shares": "100",
+        "gross_reward": "10",
+        "commission_value": "1",
+        "net_reward_backing": "109",
+        "new_commission_shares": {
+          "numerator": "100",
+          "denominator": "109"
+        },
+        "final_backing": "110",
+        "old_shares_final_value": "109",
+        "new_commission_value": "1"
+      }
+    },
+    {
+      "id": "S01-A02",
+      "height_H": "240",
+      "activation_height": "242",
+      "at_H_after_rewards": {
+        "backing": "100",
+        "shares": "100",
+        "pending_exit_shares": "20",
+        "pending_deposit": "30",
+        "scheduled_power": "110"
+      },
+      "H_plus_1_net_old_reward": "10",
+      "exit_value_at_activation": "22",
+      "activation_backing": "118",
+      "new_deposit_shares": {
+        "numerator": "300",
+        "denominator": "11"
+      },
+      "final_share_total": {
+        "numerator": "1180",
+        "denominator": "11"
+      },
+      "retained_growth_not_in_scheduled_power": "8",
+      "qualification": "Arithmetic only; demonstrate a coherent power/eligibility/exposure construction or retain a blocker."
+    },
+    {
+      "id": "S01-A03",
+      "source_offense_accountable_value": "4000",
+      "late_source_deposit": "1000",
+      "moved_accountable_value": "2000",
+      "slash_fraction": {
+        "numerator": "1",
+        "denominator": "20"
+      },
+      "no_growth_single_offense": {
+        "source_retained_penalty": "100",
+        "moved_penalty": "100",
+        "treasury_receipt": "200",
+        "late_deposit_penalty": "0"
+      },
+      "lifetime_event_cap": "1",
+      "open_cases": [
+        "subsequent-growth exposure",
+        "source/destination overlap",
+        "fractional collection/carry",
+        "canonical first finalized offense reference"
+      ]
+    },
+    {
+      "id": "S01-A04",
+      "final_bonded_backing": "1000",
+      "prior_exit_reserve": "200",
+      "final_owner_entitlement": "1000",
+      "prior_exit_reserve_preserved": "200",
+      "additional_cases": [
+        "split/recombine with owned carry",
+        "zero backing with positive old shares",
+        "fresh funding cannot revive depleted old claims",
+        "duplicate redemption"
+      ]
+    }
+  ],
+  "construction": {
+    "allocation": "PROPOSED separate fee/subsidy largest remainder; pool ID ascending ties",
+    "historical_basis": "PROPOSED fixed offense-height principal, subsequent growth excluded, independent obligations additive, insufficient backing refuses",
+    "power": "PROPOSED frozen H snapshot plus separately recorded growth until next snapshot",
+    "fractions": "Owned exact rational entitlements against integer synthetic escrow; whole-only redemption preserves residual",
+    "claim_identity": "Synthetic owner/lineage labels only, no production wire or authority"
+  }
+}
