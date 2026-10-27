@@ -577,6 +577,8 @@ class Model:
         self._now(now)
         require(bool(batch), "empty evidence batch")
         require(all(isinstance(e, Evidence) for e in batch), "evidence shape")
+        for e in batch:
+            uint(e.height, U64, positive=True)
         require(len({e.identity for e in batch}) == len(batch), "duplicate batch evidence identity")
         canonical = tuple(sorted(batch, key=lambda e: (e.validator, e.height, e.category,
                                                        e.identity, e.key)))

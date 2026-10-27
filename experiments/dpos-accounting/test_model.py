@@ -350,6 +350,7 @@ class Accounting(unittest.TestCase):
         self.assertEqual(m.events['A'].reference, reference)
         self.refuses(m, m.collect_penalty, 'A', earlier)
         for invalid in (replace(reference, key='wrong'), replace(reference, context='other'),
+                        replace(reference, height=float(reference.height)),
                         replace(reference, valid=False)):
             self.refuses(m, m.select_evidence, (invalid,), 7, height=18, identity='invalid')
         destination = Evidence(m.context, 'B', 13, 'destination-key', 'duplicate-vote', 'dest')
