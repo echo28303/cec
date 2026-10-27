@@ -744,6 +744,11 @@ impl Run {
         native_ready: Option<NativeReadyHook>,
         action: impl FnOnce(&RuntimeClient, &OwnerRuntimeHandle) -> Check<T>,
     ) -> Check<T> {
+        // A failed backend drops its release target before this thread can
+        // collect the terminal report. Retain the same channel until the report
+        // is captured, so EOF cannot make the supervisor kill those diagnostics.
+        // This clone neither invokes the hook nor permits another handoff.
+        let _ready_diagnostic_lifetime = native_ready.clone();
         let config = self.config(n, target, change)?;
         save(&self.root.join(format!("{label}-config.json")), &config)?;
         let config = ck(
@@ -758,20 +763,49 @@ impl Run {
                 (Some(deadline), None) => OwnerRuntimeHandle::start_until(config, deadline),
                 (None, None) => OwnerRuntimeHandle::start(config),
                 (None, Some(_)) => return Err("NATIVE_READY_ORIGINAL_PARENT_REQUIRED".into()),
-            },
+            }
+            .inspect_err(|error| eprintln!("NAM_OWNER_ACTOR stage=START class={error}")),
             "ACTOR_START",
         )?;
         let clients = self.owner(n).join("client");
-        new_dir(&clients)?;
         let result = (|| {
+            new_dir(&clients)?;
             let client = ck(
                 RuntimeClient::open(&self.root.join(format!("owner-{n}.sock")), &clients),
                 "CLIENT_OPEN",
             )?;
             action(&client, &actor)
         })();
-        let report = ck(actor.stop(), "ACTOR_STOP")?;
-        save(&self.root.join(format!("{label}-actor.json")), &report)?;
+        if let Err(error) = &result {
+            let class = match error.as_str() {
+                "SUPPLY_OWNER_ACTOR_TERMINATED" => "SUPPLY_OWNER_ACTOR_TERMINATED",
+                "SUPPLY_ORIGINAL_OBSERVATION_DEADLINE" => "SUPPLY_ORIGINAL_OBSERVATION_DEADLINE",
+                "AUTHENTICATED_IMPORT_ACTOR_TERMINATED" => "AUTHENTICATED_IMPORT_ACTOR_TERMINATED",
+                "SUPPLY_QUERY_EXACT_SETTLED_OPERATION" => "SUPPLY_QUERY_EXACT_SETTLED_OPERATION",
+                _ => "PHASE_ACTION_FAILED",
+            };
+            eprintln!("NAM_OWNER_ACTOR stage=ACTION class={class}");
+        }
+        let report = ck(
+            actor
+                .stop()
+                .inspect_err(|error| eprintln!("NAM_OWNER_ACTOR stage=STOP class={error}")),
+            "ACTOR_STOP",
+        )?;
+        // These report fields are closed runtime classes/counters, never
+        // request bodies, note data, keys or arbitrary error payloads.
+        eprintln!(
+            "NAM_OWNER_ACTOR stage=REPORT terminal={} terminal_stage={} wallet_class={} proof_jobs={} network_jobs={} worker_failures={}",
+            report.terminal_error.unwrap_or("none"),
+            report.terminal_stage.unwrap_or("none"),
+            report.terminal_wallet_error.unwrap_or("none"),
+            report.proof_jobs_started,
+            report.network_jobs_started,
+            report.worker_failures,
+        );
+        save(&self.root.join(format!("{label}-actor.json")), &report).inspect_err(|_| {
+            eprintln!("NAM_OWNER_ACTOR stage=REPORT_SAVE class=PRIVATE_CAPTURE_FAILED");
+        })?;
         result
     }
     fn unused_label(&self, base: &str) -> Check<String> {
@@ -2943,7 +2977,10 @@ impl Run {
                                 operation.command_id.as_deref() == original["command"].as_str()
                                     && operation.transaction_id_hex.as_deref()
                                         == prepared["transaction"].as_str()
-                                    && operation.supply == self.supply_request(stage)?,
+                                    && operation.supply == self.supply_request(stage)?
+                                    && operation.financial == api::FinancialState::VerifiedFinal
+                                    && operation.initial_protection
+                                        == api::InitialProtection::Established,
                                 "SUPPLY_QUERY_EXACT_SETTLED_OPERATION",
                             )?;
                             return Ok(());
@@ -2964,7 +3001,13 @@ impl Run {
             report["proof_jobs_started"] == 0 && report["network_jobs_started"] == 0,
             "SUPPLY_SETTLED_QUERY_REOPEN_CREATES_NO_WORK",
         )?;
-        self.supply_capture(stage, target, "inspect")
+        self.supply_capture(stage, target, "inspect")?;
+        save(
+            &self
+                .root
+                .join(format!("supply-{stage}-verified-final-query.json")),
+            &json!({"stage":stage,"height":target,"command":original["command"],"transaction":prepared["transaction"],"financial":"verified_final","initial_protection":"established","proof_jobs_started":0,"network_jobs_started":0}),
+        )
     }
     fn supply_capture(&self, stage: usize, target: u64, suffix: &str) -> Check {
         need(stage < 10, "EXACT_SUPPLY_STAGE")?;

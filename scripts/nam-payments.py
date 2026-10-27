@@ -982,7 +982,7 @@ class Journey:
                     self.phase_unless_complete(f'supply-{owner}-observe', f'supply-{owner}-{through}-snapshot.json', through)
                 # Inspect after authenticated finality without replacement proof,
                 # key selection, signature, supply mutation or new funding.
-                self.phase_unless_complete(f'supply-inspect-{stage}', f'supply-{stage}-inspect-retained.json', through)
+                self.phase_unless_complete(f'supply-inspect-{stage}', f'supply-{stage}-verified-final-query.json', through)
                 if stage in (6, 7, 8):
                     label = {6: 'capped-21', 7: 'old-key', 8: 'capped-extra-1'}[stage]
                     self.phase_unless_complete(f'supply-refusals-{stage}', f'supply-refusal-{label}.json', through)
