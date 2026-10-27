@@ -286,14 +286,20 @@ fn discover(endpoint: &Path, pair: &Pair) -> Result<Discovery> {
 fn decode_discovery(raw: &[u8], pair: &Pair) -> Result<Discovery> {
     let mut r = Reader { raw, at: 0 };
     if pair.capacity == cec_core::pndr_publication::Capacity::S28LocalV1 {
-        if r.take(10)? != b"PNDRS19RD\x02" || r.take(32)? != pair.capacity.identity() {
+        if r.take(10)? != b"PNDRS19RD\x03" || r.take(32)? != pair.capacity.identity() {
             return Err(WalletError::Artifact);
         }
     } else if r.take(10)? != b"PNDRS19RD\x01" {
         return Err(WalletError::Artifact);
     }
     let current = committed(r.blob(pair.capacity.max_body())?, pair)?;
-    let n = usize::from(r.byte()?);
+    let n = if pair.capacity == cec_core::pndr_publication::Capacity::S28LocalV1 {
+        usize::from(u16::from_be_bytes(
+            r.take(2)?.try_into().map_err(|_| WalletError::Artifact)?,
+        ))
+    } else {
+        usize::from(r.byte()?)
+    };
     if n == 0 || n > pair.capacity.max_transactions() {
         return Err(WalletError::Limit);
     }
@@ -1008,6 +1014,176 @@ fn restore_mode(request: OwnerRestoreRequest, resume_existing: bool) -> Result<O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn signed_discovery(
+        capacity: cec_core::pndr_publication::Capacity,
+        count: usize,
+    ) -> Result<(Pair, Vec<u8>, usize)> {
+        use cec_core::pndr_publication as w;
+        use ed25519_dalek::{Signer, SigningKey};
+
+        fn blob(out: &mut Vec<u8>, bytes: &[u8]) {
+            out.extend((bytes.len() as u32).to_be_bytes());
+            out.extend(bytes);
+        }
+        let keys = [
+            SigningKey::from_bytes(&[41; 32]),
+            SigningKey::from_bytes(&[42; 32]),
+        ];
+        let pair = Pair {
+            capacity,
+            original: [9; 160],
+            domains: std::array::from_fn(|domain| w::Domain {
+                service: [domain as u8 + 1; 32],
+                key: keys[domain].verifying_key().to_bytes(),
+                enrollment: [domain as u8 + 3; 32],
+            }),
+        };
+        let pair_id = guarded(pair.identity())?;
+        let mut revisions = [0; 2];
+        let mut cuts = [pair_id; 2];
+        let mut parent = [0; 32];
+        let mut history = Vec::new();
+        for ordinal in 0..count {
+            let head = w::digest(&(ordinal as u64).to_be_bytes());
+            let statement = Statement {
+                capacity,
+                pair: pair_id,
+                request: head,
+                kind: w::PUBLISH,
+                generation: 1,
+                session: [9; 32],
+                native: w::NativeBinding {
+                    parent,
+                    head,
+                    private_manifest: head,
+                    public_record: [4; 32],
+                    command: [5; 32],
+                    command_kind: if ordinal == 0 { 3 } else { 1 },
+                    archive_digest: w::digest(b"archive"),
+                    archive_length: 7,
+                },
+                intents: [[11; 140], [12; 140]],
+                closure: std::array::from_fn(|domain| w::Closure {
+                    root: [domain as u8 + 11; 140],
+                    members: vec![[domain as u8 + 11; 140]],
+                    sets: vec![[domain as u8 + 20; 64]],
+                }),
+                expected: [[0; 112]; 2],
+                next_session: [0; 32],
+                next_grants: [[0; 32]; 2],
+            };
+            let statement_id = guarded(statement.identity())?;
+            let mut records = Vec::<Vec<u8>>::new();
+            for (phase, domain) in [
+                (w::PREPARED_A, 0),
+                (w::PREPARED_B, 1),
+                (w::COMMIT, 0),
+                (w::RESOLVED_COMMIT, 1),
+                (w::SETTLED_COMMIT, 0),
+            ] {
+                revisions[domain] += 1;
+                let fields = w::RecordFields {
+                    pair: pair_id,
+                    request: statement.request,
+                    statement: statement_id,
+                    revision: revisions[domain],
+                    previous: cuts[domain],
+                    peer_record: records.last().map_or([0; 32], |raw| w::digest(raw)),
+                    phase,
+                    domain: domain as u8,
+                };
+                let mut raw = guarded(fields.body())?;
+                raw.extend(keys[domain].sign(&w::signature_message(&raw)).to_bytes());
+                cuts[domain] = w::digest(&raw);
+                records.push(raw);
+            }
+            let mut transaction = Vec::new();
+            blob(&mut transaction, &guarded(statement.encode())?);
+            transaction.push(5);
+            for record in records {
+                blob(&mut transaction, &record);
+            }
+            history.push(transaction);
+            parent = head;
+        }
+        let expanded = capacity == w::Capacity::S28LocalV1;
+        let mut out = if expanded {
+            let mut out = b"PNDRS19RD\x03".to_vec();
+            out.extend(capacity.identity());
+            out
+        } else {
+            b"PNDRS19RD\x01".to_vec()
+        };
+        blob(&mut out, history.last().ok_or(WalletError::Artifact)?);
+        let count_offset = out.len();
+        if expanded {
+            out.extend((count as u16).to_be_bytes());
+        } else {
+            out.push(count as u8);
+        }
+        for transaction in history {
+            blob(&mut out, &transaction);
+        }
+        // This envelope test authenticates the genuine signed history. Object
+        // DATA is returned for the separate existing archive/receipt checks.
+        for domain in 0..2 {
+            if expanded {
+                out.extend(1u16.to_be_bytes());
+            } else {
+                out.push(1);
+            }
+            out.extend([domain + 11; 140]);
+            blob(&mut out, b"ciphertext");
+        }
+        Ok((pair, out, count_offset))
+    }
+
+    #[test]
+    fn discovery_v3_decodes_full_signed_capacity_and_refuses_old_or_changed_frames() -> Result<()> {
+        use cec_core::pndr_publication::Capacity;
+        let capacity = Capacity::S28LocalV1;
+        let (pair, raw, count_offset) = signed_discovery(capacity, capacity.max_transactions())?;
+        let decoded = decode_discovery(&raw, &pair)?;
+        assert_eq!(decoded.history.len(), capacity.max_transactions());
+        assert_eq!(decoded.providers[0].len(), 1);
+        assert_eq!(decoded.providers[1].len(), 1);
+        let mut old = raw.clone();
+        old[9] = 2;
+        assert!(matches!(
+            decode_discovery(&old, &pair),
+            Err(WalletError::Artifact)
+        ));
+        for count in [0, capacity.max_transactions() + 1] {
+            let mut oversized = raw.clone();
+            oversized[count_offset..count_offset + 2]
+                .copy_from_slice(&(count as u16).to_be_bytes());
+            assert!(matches!(
+                decode_discovery(&oversized, &pair),
+                Err(WalletError::Limit)
+            ));
+        }
+        assert!(decode_discovery(&raw[..count_offset + 1], &pair).is_err());
+        let mut corrupt_signature = raw;
+        corrupt_signature[count_offset - 1] ^= 1;
+        assert!(decode_discovery(&corrupt_signature, &pair).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn discovery_v1_profiles_keep_their_existing_signed_envelope() -> Result<()> {
+        use cec_core::pndr_publication::Capacity;
+        for capacity in [Capacity::Legacy, Capacity::S18LabV1] {
+            let (pair, raw, _) = signed_discovery(capacity, 1)?;
+            assert_eq!(&raw[..10], b"PNDRS19RD\x01");
+            assert_eq!(decode_discovery(&raw, &pair)?.history.len(), 1);
+            let mut wrong = raw;
+            wrong[9] = 3;
+            assert!(decode_discovery(&wrong, &pair).is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     fn pre_history_resume_refuses_any_later_restore_state() {
         let root = std::env::temp_dir().join(format!(

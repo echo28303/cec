@@ -471,6 +471,16 @@ writer/FENCE authorization; a timeout or absent reply never releases money.
 There is no old-kit reader, history bridge, reconstruction of lost private
 signing history from public replay, or reset tool.
 
+Same-owner published reopen uses the existing retained history WAL. A pending
+NAM public-history update may be quarantined at provider startup, but selecting
+it still requires fresh genuine `CompletedReplay`, the original source lease,
+exact parent/epoch/context and matching private overlay/archive. Archive validity
+alone grants no public-state authority. Existing signed decisions and all private
+signing obligations remain retained. The S28 discovery response is current
+`PNDRS19RD` version3, with a u16 history count bounded by the selected capacity;
+the displaced version2 refuses. Provider and owner readers must match. This
+same-owner continuation does not qualify full device-loss/FENCE restoration.
+
 Opening/payload types intentionally omit Debug and clear their owned private
 bytes on drop. Encoded private buffers are `Zeroizing<Vec<u8>>`; copied field
 values, upstream temporaries and compiler copies have separately limited

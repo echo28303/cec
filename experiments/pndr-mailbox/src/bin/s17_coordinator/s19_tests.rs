@@ -3,6 +3,38 @@ use super::*;
 use std::os::unix::fs::DirBuilderExt;
 
 #[test]
+fn discovery_v3_uses_selected_capacity_and_u16_history_count() -> Result<()> {
+    let capacity = w::Capacity::S28LocalV1;
+    let maximum = capacity.max_transactions();
+    assert!(maximum > usize::from(u8::MAX));
+    for count in [1, 65, 256, maximum] {
+        assert!(discovery_controls_allowed(capacity, count));
+        let raw = discovery_response_prefix(capacity, b"signed-current", count)?;
+        let mut reader = l::Cursor::new(&raw);
+        reader.tag(b"PNDRS19RD\x03")?;
+        assert_eq!(reader.array::<32>()?, capacity.identity());
+        assert_eq!(reader.blob(64)?, b"signed-current");
+        assert_eq!(usize::from(u16::from_be_bytes(reader.array()?)), count);
+        reader.end()?;
+    }
+    for count in [0, maximum + 1, usize::from(u16::MAX) + 1] {
+        assert!(!discovery_controls_allowed(capacity, count));
+        assert!(discovery_response_prefix(capacity, b"signed-current", count).is_err());
+    }
+    for capacity in [w::Capacity::Legacy, w::Capacity::S18LabV1] {
+        assert!(discovery_controls_allowed(capacity, 64));
+        assert!(!discovery_controls_allowed(capacity, 65));
+        let raw = discovery_response_prefix(capacity, b"signed-current", 1)?;
+        let mut reader = l::Cursor::new(&raw);
+        reader.tag(b"PNDRS19RD\x01")?;
+        assert_eq!(reader.blob(64)?, b"signed-current");
+        assert_eq!(reader.byte()?, 1);
+        reader.end()?;
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "explicit fresh S19 private component directory required"]
 fn original_kit_keeps_recovery_scopes_and_excludes_writer() -> Result<()> {
     let parent = PathBuf::from(std::env::var_os("CEC_PNDR_S19_PRIVATE_DIR").ok_or(Error::Invalid)?);

@@ -3507,6 +3507,58 @@ impl PndrOwnerServices {
         )
     }
 
+    /// Reopen the selected wallet through the existing history recovery path.
+    /// An interrupted public change still needs a genuine CompletedReplay;
+    /// archive validity alone never authorizes selecting its public state.
+    pub(crate) fn reopen_published(
+        &self,
+        indexed: &Path,
+        keyring: &Path,
+        wallet: Id,
+        deadline: Option<Instant>,
+    ) -> Result<(WalletV2, VerifiedIncremental)> {
+        let _scope = match deadline {
+            Some(deadline) => {
+                if Instant::now() >= deadline {
+                    return Err(WalletError::History);
+                }
+                Some(cec_abci::pndr_transport::request_deadline_scope(deadline))
+            }
+            None => None,
+        };
+        let authority = self.connect()?;
+        authority
+            .check_retained_epoch(keyring)
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        // new() already pinned this startup's actual helper bytes. Reuse its
+        // trusted paths; no caller-supplied replay verdict or new timeout exists.
+        let paths = HistoryPaths {
+            helper: &self.config.history_helper.path,
+            engine_genesis: &self.config.engine_genesis,
+            blocks: &self.config.history_blocks,
+            pages: &self.config.public_pages,
+        };
+        match deadline {
+            Some(deadline) => pndr_import_history::reopen_publication_with_history_until(
+                indexed,
+                keyring,
+                wallet,
+                &self.genesis,
+                &paths,
+                authority,
+                deadline,
+            ),
+            None => pndr_import_history::reopen_publication_with_history(
+                indexed,
+                keyring,
+                wallet,
+                &self.genesis,
+                &paths,
+                authority,
+            ),
+        }
+    }
+
     /// This only activates independently replayed history. The target height is
     /// a bound to verify, never a supplied paid/finality assertion.
     pub(crate) fn advance_history(

@@ -16,14 +16,9 @@ use crate::{
     pndr_seal::PinnedSealWorker,
     pndr_send_contact::PinnedContactWorker,
     runtime_actor::{ActorError, ActorReport, RuntimeActor},
-    wallet_store::{WalletStore, pndr_workflow_store::OwnerAuthorizedProofRecovery},
-    wallet_v2::WalletV2,
+    wallet_store::pndr_workflow_store::OwnerAuthorizedProofRecovery,
 };
-use cec_abci::{
-    genesis::ApplicationGenesis,
-    incremental::VerifiedIncremental,
-    joint_head::{Context as JointContext, OpenedJointHead},
-};
+use cec_abci::genesis::ApplicationGenesis;
 use cec_core::Id;
 use cec_crypto::pndr_contacts::RequestContext;
 use serde::{Deserialize, Serialize};
@@ -947,10 +942,6 @@ impl OwnerRuntimeHandle {
             )
             .map_err(|_| Error::Wallet)?,
             OpenMode::Published => {
-                let authority = services.connect().map_err(|_| Error::Wallet)?;
-                authority
-                    .check_retained_epoch(&config.keyring_directory)
-                    .map_err(|_| Error::Wallet)?;
                 let identity = crate::secret_store::read_private(
                     &config.keyring_directory.join("llwr-wallet-id"),
                     32,
@@ -967,28 +958,9 @@ impl OwnerRuntimeHandle {
                     }
                     None => config.wallet_directory.join("indexed-objects-v2"),
                 };
-                let context = genesis.ledger().context();
-                let head = OpenedJointHead::open_publication(
-                    &config.keyring_directory,
-                    &indexed.join("objects"),
-                    JointContext {
-                        network: context.network,
-                        config: context.config,
-                        genesis: genesis.ledger().genesis_hash(),
-                        profile: context.profile,
-                    },
-                    identity,
-                    authority,
-                )
-                .map_err(|_| Error::Wallet)?;
-                let store = WalletStore::open_joint(&indexed, head).map_err(|_| Error::Wallet)?;
-                let view = VerifiedIncremental::restore(
-                    &genesis,
-                    store.joint_head().map_err(|_| Error::Wallet)?,
-                    &config.public_pages,
-                )
-                .map_err(|_| Error::Wallet)?;
-                (WalletV2::from_store(store), view)
+                services
+                    .reopen_published(&indexed, &config.keyring_directory, identity, parent)
+                    .map_err(|_| Error::Wallet)?
             }
         };
         // Recheck while holding the actual wallet writer. Genesis loading and

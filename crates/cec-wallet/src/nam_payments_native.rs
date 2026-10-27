@@ -10,14 +10,10 @@ use crate::{
     pndr_recovery_kit::{ArchiveWorkerPin, TransportMode},
     runtime_client::{ClientError, RuntimeClient},
     runtime_ipc::ResponseStatus,
-    wallet_store::{WalletStore, pndr_workflow_store::OwnerAuthorizedProofRecovery},
+    wallet_store::pndr_workflow_store::OwnerAuthorizedProofRecovery,
     wallet_v2::WalletV2,
 };
-use cec_abci::{
-    genesis::ApplicationGenesis,
-    incremental::VerifiedIncremental,
-    joint_head::{Context as JointContext, OpenedJointHead},
-};
+use cec_abci::{genesis::ApplicationGenesis, incremental::VerifiedIncremental};
 use cec_core::Id;
 use rand_core::{OsRng, RngCore};
 use serde_json::{Value, json};
@@ -796,45 +792,15 @@ impl Run {
     pub(super) fn published(&self, n: usize, config: &Value) -> Check<Owner> {
         let services = self.services(config)?;
         let root = self.owner(n);
-        let authority = ck(services.connect(), "PUBLICATION_AUTHORITY")?;
-        ck(
-            authority.check_retained_epoch(&root.join("keyring")),
-            "RETAINED_EPOCH",
-        )?;
         let identity: Id = read(&root.join("keyring/llwr-wallet-id"), 32)?
             .try_into()
             .map_err(|_| "WALLET_IDENTITY")?;
-        let c = self.genesis.ledger().context();
         let indexed = root.join("wallet/indexed-objects-v2");
-        let head = ck(
-            OpenedJointHead::open_publication(
-                &root.join("keyring"),
-                &indexed.join("objects"),
-                JointContext {
-                    network: c.network,
-                    config: c.config,
-                    genesis: self.genesis.ledger().genesis_hash(),
-                    profile: c.profile,
-                },
-                identity,
-                authority,
-            ),
+        let (wallet, view) = ck(
+            services.reopen_published(&indexed, &root.join("keyring"), identity, None),
             "PUBLISHED_HEAD",
         )?;
-        let store = ck(WalletStore::open_joint(&indexed, head), "PUBLISHED_WALLET")?;
-        let view = ck(
-            VerifiedIncremental::restore(
-                &self.genesis,
-                ck(store.joint_head(), "JOINT_HEAD")?,
-                &root.join("public-pages"),
-            ),
-            "PUBLISHED_VIEW",
-        )?;
-        Ok(Owner {
-            wallet: WalletV2::from_store(store),
-            view,
-            root,
-        })
+        Ok(Owner { wallet, view, root })
     }
     fn actor<T>(
         &self,

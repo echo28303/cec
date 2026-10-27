@@ -568,6 +568,37 @@ fn pending_parent_matches(
         && statement.native.public_record == parent.native.public_record
         && statement.native.private_manifest != parent.native.private_manifest
 }
+// A NAM history candidate may be retained as quarantined DATA on same-owner
+// startup. This does not authorize its public change: discovery can finish an
+// existing signed COMMIT, but an undecided candidate waits for the original
+// owner's exact request after genuine history replay through its retained WAL.
+fn nam_history_pending_parent_matches(
+    work: &Path,
+    statement: &w::Statement,
+    binding: &w::NativeBinding,
+    parent: &w::Statement,
+    pair: p::Id,
+) -> bool {
+    l::current_local_root(work).is_some_and(|root| {
+        l::is_current_nam_root(&root)
+            && ["p", "q", "r"]
+                .iter()
+                .any(|owner| work == root.join(owner).join("send"))
+    }) && statement.capacity == w::Capacity::S28LocalV1
+        && parent.capacity == statement.capacity
+        && statement.kind == w::PUBLISH
+        && parent.kind == w::PUBLISH
+        && statement.native.command_kind == 2
+        && statement.native == *binding
+        && statement.pair == pair
+        && parent.pair == pair
+        && statement.native.parent == parent.native.head
+        && statement.native.head != statement.native.parent
+        && statement.generation == parent.generation
+        && statement.session == parent.session
+        && statement.native.public_record != parent.native.public_record
+        && statement.native.private_manifest != parent.native.private_manifest
+}
 fn original_pending_successor_matches(
     pending_serial: u64,
     completed_serial: u64,
@@ -700,17 +731,25 @@ fn load_startup_pending_at(
         ))?;
         let (parent, parent_bytes) = predecessor.as_ref().ok_or(Error::MissingObject)?;
         l::need(
-            pending_parent_matches(
+            (pending_parent_matches(
                 &statement,
                 &binding,
                 parent,
                 checked(driver.sender.pair.identity())?,
-            ) && l::read(
-                &dir.join("parent-committed"),
-                driver.sender.pair.capacity.max_body(),
-            )?
-            .as_slice()
-                == parent_bytes.as_slice()
+            ) || (!original_s30_binding
+                && nam_history_pending_parent_matches(
+                    &driver.sender.work,
+                    &statement,
+                    &binding,
+                    parent,
+                    checked(driver.sender.pair.identity())?,
+                )))
+                && l::read(
+                    &dir.join("parent-committed"),
+                    driver.sender.pair.capacity.max_body(),
+                )?
+                .as_slice()
+                    == parent_bytes.as_slice()
                 && l::read(&dir.join("publication-request"), 32)?.as_slice() == statement.request,
         )?;
         let descriptor = l::read(&dir.join("descriptor"), 24576)?.to_vec();
@@ -939,6 +978,100 @@ mod startup_pending_tests {
             &wrong_binding,
             parent,
             pair_id,
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn nam_history_pending_data_binds_signed_parent_and_keeps_s30_private_only() -> Result<()> {
+        let (pair, current) = signed_terminal(0, false)?;
+        certificate(&pair, &current)?;
+        let parent = &current.statement;
+        let mut pending = parent.clone();
+        pending.native.parent = parent.native.head;
+        pending.native.head = [61; 32];
+        pending.native.private_manifest = [62; 32];
+        pending.native.public_record = [63; 32];
+        pending.native.command_kind = 2;
+        let pair_id = checked(pair.identity())?;
+        let work = Path::new(l::PRIVATE_NAM_S08_SECOND).join("p/send");
+        let matches = |candidate: &w::Statement, parent: &w::Statement| {
+            nam_history_pending_parent_matches(&work, candidate, &candidate.native, parent, pair_id)
+        };
+        assert!(matches(&pending, parent));
+        assert!(!pending_parent_matches(
+            &pending,
+            &pending.native,
+            parent,
+            pair_id
+        ));
+        assert!(!original_pending_successor_matches(
+            55,
+            54,
+            &pending,
+            &pending.native,
+            parent,
+            pair_id,
+        ));
+        assert!(!bare_pending_parent_matches(
+            &pending.native,
+            parent,
+            pair_id
+        ));
+        for owner in ["p", "q", "r"] {
+            assert!(nam_history_pending_parent_matches(
+                &Path::new(l::PRIVATE_NAM_S08_SECOND)
+                    .join(owner)
+                    .join("send"),
+                &pending,
+                &pending.native,
+                parent,
+                pair_id,
+            ));
+        }
+        for foreign in [
+            Path::new(l::PRIVATE_S30).join("p/send"),
+            Path::new(l::PRIVATE_S28).join("p/send"),
+            Path::new(l::PRIVATE_NAM_S08_SECOND).join("p/recv"),
+            Path::new(l::PRIVATE_NAM_S08_SECOND).join("p/routes/foreign/send"),
+        ] {
+            assert!(!nam_history_pending_parent_matches(
+                &foreign,
+                &pending,
+                &pending.native,
+                parent,
+                pair_id,
+            ));
+        }
+        for field in 0..9 {
+            let mut wrong = pending.clone();
+            match field {
+                0 => wrong.capacity = w::Capacity::S18LabV1,
+                1 => wrong.kind = w::FENCE,
+                2 => wrong.native.command_kind = 1,
+                3 => wrong.native.head = wrong.native.parent,
+                4 => wrong.native.public_record = parent.native.public_record,
+                5 => wrong.native.private_manifest = parent.native.private_manifest,
+                6 => wrong.pair = [64; 32],
+                7 => wrong.generation += 1,
+                _ => wrong.session = [65; 32],
+            }
+            assert!(!matches(&wrong, parent));
+        }
+        for field in 0..4 {
+            let mut wrong = parent.clone();
+            match field {
+                0 => wrong.capacity = w::Capacity::S18LabV1,
+                1 => wrong.kind = w::FENCE,
+                2 => wrong.pair = [66; 32],
+                _ => wrong.native.head = [67; 32],
+            }
+            assert!(!matches(&pending, &wrong));
+        }
+        let mut binding = pending.native.clone();
+        binding.archive_digest = [68; 32];
+        assert!(!nam_history_pending_parent_matches(
+            &work, &pending, &binding, parent, pair_id,
         ));
         Ok(())
     }
@@ -1487,6 +1620,43 @@ fn existing_discovery_bound(
     Ok(None)
 }
 
+fn discovery_controls_allowed(capacity: w::Capacity, count: usize) -> bool {
+    count > 0
+        && count
+            <= if capacity == w::Capacity::S28LocalV1 {
+                capacity.max_transactions()
+            } else {
+                64
+            }
+}
+
+pub(super) fn discovery_response_prefix(
+    capacity: w::Capacity,
+    current: &[u8],
+    transactions: usize,
+) -> Result<Vec<u8>> {
+    l::need(transactions > 0 && transactions <= capacity.max_transactions())?;
+    let expanded = capacity == w::Capacity::S28LocalV1;
+    let mut out = if expanded {
+        let mut out = b"PNDRS19RD\x03".to_vec();
+        out.extend(capacity.identity());
+        out
+    } else {
+        b"PNDRS19RD\x01".to_vec()
+    };
+    l::blob(&mut out, current)?;
+    if expanded {
+        out.extend(
+            u16::try_from(transactions)
+                .map_err(|_| Error::Invalid)?
+                .to_be_bytes(),
+        );
+    } else {
+        out.push(u8::try_from(transactions).map_err(|_| Error::Invalid)?);
+    }
+    Ok(out)
+}
+
 fn discover_at(
     d: &mut Driver,
     stage: &mut u8,
@@ -1535,7 +1705,10 @@ fn discover_at(
                 .or_insert_with(|| bytes.clone());
         }
     }
-    l::need(!controls.is_empty() && controls.len() <= 64)?;
+    l::need(discovery_controls_allowed(
+        d.sender.pair.capacity,
+        controls.len(),
+    ))?;
     // S26 explicitly rebinds imported recovery factors after simulated device
     // loss. Cached owner plaintext must never stand in for opening that factor.
     let factor_binding = if current_local_path(&d.sender.work) {
@@ -1800,16 +1973,12 @@ fn discover_at(
     d.native_copies = copies;
     d.publication_serial = serial;
     let expanded = d.sender.pair.capacity == w::Capacity::S28LocalV1;
-    let mut out = zeroize::Zeroizing::new(if expanded {
-        let mut b = b"PNDRS19RD\x02".to_vec();
-        b.extend(d.sender.pair.capacity.identity());
-        b
-    } else {
-        b"PNDRS19RD\x01".to_vec()
-    });
     *stage = 11;
-    l::blob(&mut out, &current.encode()?)?;
-    out.push(transactions.len() as u8);
+    let mut out = zeroize::Zeroizing::new(discovery_response_prefix(
+        d.sender.pair.capacity,
+        &current.encode()?,
+        transactions.len(),
+    )?);
     for transaction in transactions {
         l::blob(&mut out, &transaction.encode()?)?;
     }
