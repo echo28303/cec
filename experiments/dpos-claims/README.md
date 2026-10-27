@@ -59,17 +59,26 @@ already-issued liquid reserve; the scheduler mints no fee/subsidy. These fractio
 are not encoded in S02 proofs, whose denominator/width limits remain unchanged.
 This is not the full reward, commission, slash, monetary or private-claim engine.
 
-**S04-A02 BLOCKED: inactive-exit/activation conflict.** If P has zero current power
-but H schedules its delegation100 plus pending self-bond1 as power101 at H+2,
-a full exit of the delegation finalized H+1 must start its countdown under
-decision30C.1. Remaining backing1 cannot support emitted101, while
-any H+1 correction only reaches H+3. Reserving it through another epoch would
-change a confirmed exit right. `diagnose_block` names
-`InactiveExitConflictsWithEmittedPower`; applying that unsupported normal event
-refuses unchanged. This diagnostic preserves the counterexample and explicitly
-means the general transition construction is incomplete. It is not a protocol
-rejection policy, successful runtime recovery or an excuse to halt at H+2.
-An owner decision is required before this component can become a native reducer.
+**Owner-amended30C.1: emitted activation commits stake.** Immediate inactive-pool
+unbonding applies only when the affected stake has neither effective active power
+nor backing/eligibility committed in an already-finalized, emitted update.
+An exit of committed stake is accepted as pending and uses the existing scheduled
+exit/power-reduction path. The next applicable routine calculation includes it
+once; the already-emitted activation and its backing remain intact. There is no
+expedited ordinary-withdrawal update, rewritten validator set or activation halt.
+Rewards follow effective membership and entitlements. Unbonding starts at the
+actual effective exit using selected finalized consensus-time DATA. Truly inactive,
+unscheduled stake keeps immediate request-finality unbonding. Exit requests remain
+selected owner-authorized component DATA; native financial-owner authorization,
+historical-liability enforcement and private recovery remain production joins.
+
+The original S04-A02 BLOCKED trace is retained unchanged in source commit52d4c46
+and the original portion of the support report atdcba969. This continuation
+removes the obsolete blocker diagnostic/duplicate future-economics simulation and
+reuses the existing pending queue. Its regression carries the original pending
+exit at241 through unchanged activation242, the next snapshot480, and effective
+exit482, including final rewards, exact accounting, obligation references and
+replay. The earlier aggregate-exit trace likewise reaches its next routine exit.
 
 Removal-only security events use S03's actual strict lifecycle signatures as
 explicit component trust inputs; they create no production emergency key or
@@ -89,8 +98,8 @@ Old evidence remains attributable but cannot authorize current admission.
 Durable private signing restrictions and obligation transfer across disjoint
 rosters remain required; weighted signatures alone do not provide that safety.
 
-**Native activation NOT_READY; durable/PNDR/native consensus NOT_RUN.** Resolve the
-30C.1 counterexample first, then obtain named shared-file owners for S04-I's true
+**Native activation NOT_READY; durable/PNDR/native consensus NOT_RUN.** Obtain
+named shared-file owners for S04-I's true
 NAM initializer/full claims, accounting/time/durable schedule, dynamic ABCI/observer
 verification, historical weighted CEC authority and cross-roster obligations.
 S05 requires actual block-bound fees under native effective authority. No native

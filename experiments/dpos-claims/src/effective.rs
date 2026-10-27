@@ -592,19 +592,6 @@ pub struct Outcome {
     pub reward_positions: Vec<Id>,
     pub update: Option<Scheduled>,
 }
-/// A named component incompleteness, not a new protocol rejection rule. The
-/// reducer cannot handle this otherwise valid 30C.1 event without an owner
-/// decision; tests preserve the counterexample and report A02 BLOCKED.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum IntegrationBlocker {
-    InactiveExitConflictsWithEmittedPower {
-        pool: Id,
-        request_height: u64,
-        effective_height: u64,
-        emitted_power: i64,
-        remaining_backing: Fraction,
-    },
-}
 #[derive(Clone, PartialEq, Eq)]
 pub struct Reducer {
     registry: Registry,
@@ -882,94 +869,10 @@ impl Reducer {
                 Err(Reject::Conflict)
             };
         }
-        if self.diagnose_block(b)?.is_some() {
-            return Err(Reject::State);
-        }
         let mut next = self.clone();
         let outcome = next.apply_new(b, id)?;
         *self = next;
         Ok(outcome)
-    }
-    /// Exposes the retained normal-event counterexample. Returning this diagnostic
-    /// is an honest missing-construction boundary, NOT successful runtime recovery.
-    /// No H+2 halt, rewrite, delayed inactive exit or fabricated backing is claimed.
-    pub fn diagnose_block(&self, b: &ComponentBlock) -> Result<Option<IntegrationBlocker>> {
-        if b.network != self.registry.network()
-            || b.context != self.context
-            || b.state != self.state_binding()
-            || b.height != self.height.checked_add(1).ok_or(Reject::Bounds)?
-        {
-            return Err(Reject::Context);
-        }
-        // Classify authority at the request height, including an update activating
-        // in this very block. Current registry metadata is not effective authority.
-        let current = self.projected(b.height)?;
-        let inactive_exits: BTreeSet<_> = b
-            .events
-            .iter()
-            .filter_map(|event| {
-                if let Operation::Exit { position, .. } = &event.operation {
-                    self.economy
-                        .positions
-                        .get(position)
-                        .filter(|p| !current.contains(p.pool))
-                        .map(|p| p.pool)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        if inactive_exits.is_empty() {
-            return Ok(None);
-        }
-        // Simulate all ordered accepted operations, then all already-emitted
-        // economic changes. Looking at each exit or today's backing alone misses
-        // aggregate withdrawals and a previously scheduled outgoing move.
-        let mut candidate = self.clone();
-        candidate.apply_new(b, b.identity()?)?;
-        let mut projected = candidate.economy.clone();
-        for schedule in candidate.scheduled.values() {
-            projected.settle(&schedule.operations, schedule.effective_at, b.maturity_time)?;
-            for member in schedule
-                .roster
-                .members
-                .iter()
-                .filter(|m| inactive_exits.contains(&m.pool))
-            {
-                let backing = projected
-                    .pools
-                    .get(&member.pool)
-                    .map(|p| p.backing)
-                    .unwrap_or(Fraction::ZERO);
-                let mut self_bond = Fraction::ZERO;
-                for (id, p) in &projected.positions {
-                    if p.pool == member.pool && p.role == Role::SelfBond {
-                        self_bond = self_bond.add(projected.value(*id)?)?;
-                    }
-                }
-                // A future activation can only be one intervening block away;
-                // this pre-request registry is the emission's eligibility context.
-                let minimum = self
-                    .registry
-                    .get(&member.pool)?
-                    .self_bond_minimum
-                    .max(self.registry.protocol_floor());
-                if backing.sub(Fraction::atoms(member.power as u128)).is_err()
-                    || self_bond.sub(Fraction::atoms(u128::from(minimum))).is_err()
-                {
-                    return Ok(Some(
-                        IntegrationBlocker::InactiveExitConflictsWithEmittedPower {
-                            pool: member.pool,
-                            request_height: b.height,
-                            effective_height: schedule.effective_at,
-                            emitted_power: member.power,
-                            remaining_backing: backing,
-                        },
-                    ));
-                }
-            }
-        }
-        Ok(None)
     }
     fn apply_new(&mut self, b: &ComponentBlock, id: Id) -> Result<Outcome> {
         if b.network != self.registry.network()
@@ -1176,7 +1079,12 @@ impl Reducer {
         {
             return Err(Reject::Conflict);
         }
-        let inactive = !current.contains(p.pool);
+        // Amended30C.1: a finalized, emitted future activation commits this
+        // pool's backing/eligibility even before it has effective voting power.
+        // Keep the owner-requested exit pending for the next routine calculation;
+        // do not consume committed backing or invent an expedited ordinary update.
+        let inactive = !current.contains(p.pool)
+            && !self.scheduled.values().any(|s| s.roster.contains(p.pool));
         self.economy.pending.insert(
             id,
             Pending::Outgoing {

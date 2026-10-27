@@ -772,7 +772,7 @@ fn s04_future_removals_rotation_and_redelegation() {
     assert!(target.roster().members().iter().any(|m| m.key == pk(180)));
     assert!(!target.roster().members().iter().any(|m| m.key == pk(101)));
     println!(
-        "S04_FUTURE_PASS routine/emergency both orderings; same-block composition; old/new key history; projected replacement removal; redelegation single entitlement; empty-set refusal. General30C.1 inactive-activation collision separately BLOCKED"
+        "S04_FUTURE_PASS routine/emergency both orderings; same-block composition; old/new key history; projected replacement removal; redelegation single entitlement; empty-set refusal. amended30C.1 committed exits use routine scheduling"
     );
 }
 
@@ -865,13 +865,25 @@ fn s04_weighted_history_current_boundary_and_obligations() {
 }
 
 #[test]
-fn s04_confirmed_inactive_exit_counterexample_is_blocked() {
-    // More than32 candidates is not needed to show the policy conflict: an
-    // underfloor inactive pool gains proposed self-bond atH and becomes selected.
-    // Its pre-existing delegation is still an already-inactive30C.1 right atH+1.
-    let mut s = setup(&[(1, 100, 0), (2, 0, 100)], 10);
+fn s04_amended_inactive_exit_preserves_emitted_backing_and_recovers() {
+    // The original BLOCKED trace remains in source52d4c46/supportdcba969.
+    // Owner-amended30C.1 commits P's stake at emission, so an authorized exit
+    // declared by this component fixture waits for the ordinary reduction.
+    let mut s = setup(&[(1, 100, 0), (2, 0, 100)], 500);
     advance(&mut s, 239);
-    let (_, h) = run(
+    let past = s.historical_roster(239).unwrap().clone();
+    let obligation_message = past.message(239, [81; 32], [82; 32]);
+    s.record_current_example(
+        &obligation_message,
+        &signatures(&obligation_message, &[101]),
+        [81; 32],
+        [82; 32],
+        [83; 32],
+    )
+    .unwrap();
+    let initial = s.clone();
+    let mut stream = vec![];
+    let (block, h) = run(
         &mut s,
         vec![event(
             70,
@@ -882,7 +894,10 @@ fn s04_confirmed_inactive_exit_counterexample_is_blocked() {
             },
         )],
     );
-    assert_eq!(power(h.update.as_ref().unwrap().roster(), 2), Some(101));
+    stream.push(block);
+    let activation = h.update.unwrap();
+    assert_eq!(power(activation.roster(), 2), Some(101));
+    assert_eq!(activation.effective_at, 242);
     assert_eq!(power(s.historical_roster(240).unwrap(), 2), None);
     let b = selected(
         &s,
@@ -894,29 +909,145 @@ fn s04_confirmed_inactive_exit_counterexample_is_blocked() {
             },
         )],
     );
-    let diagnosis = s.diagnose_block(&b).unwrap().unwrap();
-    assert_eq!(
-        diagnosis,
-        IntegrationBlocker::InactiveExitConflictsWithEmittedPower {
-            pool: pool(2),
-            request_height: 241,
-            effective_height: 242,
-            emitted_power: 101,
-            remaining_backing: Fraction::atoms(1)
-        }
+    let before = s.clone();
+    let preview = s.prepare(&b).unwrap();
+    assert!(s == before);
+    let h1 = s.apply_selected_block(&b).unwrap();
+    assert_eq!(preview, h1);
+    assert!(h1.update.is_none());
+    assert!(!h1.reward_positions.contains(&pos(2, Role::Delegation)));
+    assert!(s.exited([71; 32]).is_none());
+    assert_eq!(s.pending_count(), 2); // committed deposit + requested exit
+    assert_eq!(s.backing(pool(2)).unwrap(), Fraction::atoms(100));
+    assert_eq!(s.scheduled().get(&242), Some(&activation));
+    let once = s.clone();
+    assert_eq!(s.apply_selected_block(&b).unwrap(), h1);
+    assert!(s == once);
+    let mut conflicting = b.clone();
+    conflicting.block[0] ^= 1;
+    refuses(&mut s, &conflicting);
+    stream.push(b);
+    let (block, h2) = run(
+        &mut s,
+        vec![event(
+            78,
+            Operation::NetReward {
+                pool: pool(2),
+                amount: Fraction::atoms(101),
+            },
+        )],
     );
-    let old = s.clone();
-    assert_eq!(s.apply_selected_block(&b), Err(Reject::State));
-    assert!(s == old);
-    assert_eq!(s.scheduled().get(&242), h.update.as_ref());
-    // H+1 removal/correction can only be effective atH+3; it cannot repair the
-    // already emitted H+2 update. Neither delay the30C.1 request nor claim a halt
-    // atH+2 is a successful implementation. This test preserves incompleteness.
-    assert_eq!(EpochClock::activation(241).unwrap(), 243);
-    // Reachable aggregate/queued-outgoing regression. A prior epoch creates two
-    // separate inactive delegation lots. AtH480 a move20 and selfbond1 freeze
-    // P101 from backing120. Each H481 exit6 alone looks covered by today's120;
-    // after both exits and the queued move, actual activation backing is89.
+    stream.push(block);
+    assert!(h2.update.is_none()); // activation consumes exactly the emitted plan
+    assert_eq!(power(s.historical_roster(242).unwrap(), 2), Some(101));
+    assert!(h2.reward_positions.contains(&pos(2, Role::Delegation)));
+    assert!(s.exited([71; 32]).is_none());
+    assert_eq!(
+        s.position_value(pos(2, Role::Delegation)).unwrap(),
+        Fraction::atoms(200)
+    );
+    assert_eq!(s.backing(pool(2)).unwrap(), Fraction::atoms(202));
+    assert_eq!(s.pending_count(), 1);
+    while s.height() < 479 {
+        let (block, outcome) = run(&mut s, vec![]);
+        assert!(outcome.update.is_none());
+        assert!(s.exited([71; 32]).is_none());
+        stream.push(block);
+    }
+    let (block, routine) = run(&mut s, vec![]);
+    stream.push(block);
+    let reduction = routine.update.unwrap();
+    assert_eq!(reduction.effective_at, 482);
+    assert_eq!(power(reduction.roster(), 2), Some(2));
+    assert!(s.exited([71; 32]).is_none());
+    let (block, last_reward) = run(
+        &mut s,
+        vec![event(
+            79,
+            Operation::NetReward {
+                pool: pool(2),
+                amount: Fraction::atoms(101),
+            },
+        )],
+    );
+    stream.push(block);
+    assert!(last_reward.update.is_none());
+    assert!(
+        last_reward
+            .reward_positions
+            .contains(&pos(2, Role::Delegation))
+    );
+    assert_eq!(s.scheduled().get(&482), Some(&reduction));
+    assert_eq!(
+        s.position_value(pos(2, Role::Delegation)).unwrap(),
+        Fraction::atoms(300)
+    );
+    let mut effective = selected(
+        &s,
+        vec![event(
+            80,
+            Operation::NetReward {
+                pool: pool(2),
+                amount: Fraction::atoms(3),
+            },
+        )],
+    );
+    effective.maturity_time = 9_000_000; // selected finalized-time DATA, not height*15
+    let effective_result = s.apply_selected_block(&effective).unwrap();
+    stream.push(effective.clone());
+    assert!(
+        !effective_result
+            .reward_positions
+            .contains(&pos(2, Role::Delegation))
+    );
+    assert_eq!(power(s.historical_roster(482).unwrap(), 2), Some(2));
+    let exit = s.exited([71; 32]).unwrap();
+    assert_eq!(exit.value, Fraction::atoms(300));
+    assert_eq!(exit.effective_height, 482);
+    assert_eq!(exit.started_at, effective.maturity_time);
+    assert_eq!(exit.mature_at, effective.maturity_time + EXIT_SECONDS);
+    assert_eq!(s.backing(pool(2)).unwrap(), Fraction::atoms(6));
+    assert_eq!(s.pending_count(), 0);
+    assert!(s.obligations().contains(&[83; 32]));
+    assert_eq!(s.historical_roster(239).unwrap(), &past);
+    assert_eq!(power(s.historical_roster(481).unwrap(), 2), Some(101));
+    // Every accepted block plus retained obligation context replays exactly.
+    let mut replay = initial;
+    for block in &stream {
+        replay.apply_selected_block(block).unwrap();
+    }
+    assert!(replay == s);
+    let once = s.clone();
+    assert_eq!(
+        s.apply_selected_block(&effective).unwrap(),
+        effective_result
+    );
+    assert!(s == once);
+
+    // Truly inactive, unscheduled stake still exits at request-finality time.
+    let mut inactive = setup(&[(1, 100, 0), (2, 0, 20)], 10);
+    let mut request = selected(
+        &inactive,
+        vec![event(
+            81,
+            Operation::Exit {
+                position: pos(2, Role::Delegation),
+                shares: Fraction::atoms(20),
+            },
+        )],
+    );
+    request.maturity_time = 777_000;
+    let outcome = inactive.apply_selected_block(&request).unwrap();
+    assert!(outcome.update.is_none());
+    assert!(inactive.scheduled().is_empty());
+    assert_eq!(inactive.pending_count(), 0);
+    let exit = inactive.exited([81; 32]).unwrap();
+    assert_eq!(exit.effective_height, 1);
+    assert_eq!(exit.started_at, request.maturity_time);
+    assert_eq!(exit.mature_at, request.maturity_time + EXIT_SECONDS);
+
+    // Prior aggregate counterexample: committed outgoing20 and selfbond1 must
+    // activate unchanged even after two independent6-share exit requests.
     let mut aggregate = setup(&[(1, 100, 0), (2, 0, 100)], 100);
     advance(&mut aggregate, 239);
     run(
@@ -962,9 +1093,10 @@ fn s04_confirmed_inactive_exit_counterexample_is_blocked() {
             ),
         ],
     );
-    assert_eq!(power(h.update.as_ref().unwrap().roster(), 2), Some(101));
-    let b = selected(
-        &aggregate,
+    let activation = h.update.unwrap();
+    assert_eq!(power(activation.roster(), 2), Some(101));
+    let (_, pending) = run(
+        &mut aggregate,
         vec![
             event(
                 76,
@@ -982,18 +1114,36 @@ fn s04_confirmed_inactive_exit_counterexample_is_blocked() {
             ),
         ],
     );
+    assert!(pending.update.is_none());
+    assert_eq!(aggregate.scheduled().get(&482), Some(&activation));
+    assert_eq!(aggregate.backing(pool(2)).unwrap(), Fraction::atoms(120));
+    assert!(aggregate.exited([76; 32]).is_none());
+    assert!(aggregate.exited([77; 32]).is_none());
+    advance(&mut aggregate, 482);
+    assert_eq!(aggregate.backing(pool(2)).unwrap(), Fraction::atoms(101));
     assert_eq!(
-        aggregate.diagnose_block(&b).unwrap(),
-        Some(IntegrationBlocker::InactiveExitConflictsWithEmittedPower {
-            pool: pool(2),
-            request_height: 481,
-            effective_height: 482,
-            emitted_power: 101,
-            remaining_backing: Fraction::atoms(89)
-        })
+        power(aggregate.historical_roster(482).unwrap(), 2),
+        Some(101)
     );
-    refuses(&mut aggregate, &b);
+    assert_eq!(aggregate.pending_count(), 2);
+    advance(&mut aggregate, 719);
+    let (_, next) = run(&mut aggregate, vec![]);
+    assert_eq!(power(next.update.as_ref().unwrap().roster(), 2), Some(89));
+    advance(&mut aggregate, 722);
+    assert_eq!(aggregate.backing(pool(2)).unwrap(), Fraction::atoms(89));
+    assert_eq!(
+        power(aggregate.historical_roster(722).unwrap(), 2),
+        Some(89)
+    );
+    assert_eq!(aggregate.pending_count(), 0);
+    for id in [[76; 32], [77; 32]] {
+        let exit = aggregate.exited(id).unwrap();
+        assert_eq!(exit.value, Fraction::atoms(6));
+        assert_eq!(exit.effective_height, 722);
+        assert_eq!(exit.started_at, 10_722);
+        assert_eq!(exit.mature_at, 10_722 + EXIT_SECONDS);
+    }
     println!(
-        "S04_A02_BLOCKED confirmed30C.1 inactive exit versus emitted activation: request241,scheduled242,earliest correction243; owner policy decision required. Diagnostic refusal is NOT runtime totality PASS."
+        "S04_A02_CONTINUATION_PASS amended30C.1 pending241->activation242->snapshot480->exit482; rewards and exact replay; aggregate481->activation482->snapshot720->exit722; truly inactive immediate; original BLOCKED evidence retained"
     );
 }

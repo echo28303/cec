@@ -548,9 +548,6 @@ impl Registry {
     pub fn network(&self) -> Id {
         self.network
     }
-    pub fn protocol_floor(&self) -> u64 {
-        self.protocol_floor
-    }
     pub fn get(&self, pool: &Id) -> Result<&Record> {
         self.records.get(pool).ok_or(Reject::State)
     }
